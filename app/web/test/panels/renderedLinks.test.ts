@@ -156,7 +156,9 @@ describe('attachRenderedLinks', () => {
 
   it('leaves an outer anchor alone when the click is inside the container on non-link content', () => {
     const outer = document.createElement('a');
-    outer.setAttribute('href', 'https://example.com/outer');
+    // A same-document href: the click's default action is then a hash change, which jsdom
+    // implements, rather than a navigation it only logs as not implemented.
+    outer.setAttribute('href', '#outer');
     const inner = document.createElement('div');
     const text = document.createElement('span');
     inner.append(text);

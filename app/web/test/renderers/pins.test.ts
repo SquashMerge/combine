@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -31,6 +32,34 @@ describe('renderer package pins', () => {
   it('pins pele 1.13.0 with its recorded integrity', () => {
     expect(manifest.dependencies['pele']).toBe('1.13.0');
     expect(lockfile.packages['node_modules/pele']?.integrity).toBe(PELE_INTEGRITY);
+  });
+
+  describe("the daemon's vendored Pele is the web's npm Pele", () => {
+    const peleRs = readFileSync(
+      resolve(webRoot, '../../crates/combined/src/adapters/loader/pele.rs'),
+      'utf8',
+    );
+    /** A `pub const NAME: &str = "value";` in pele.rs, which may wrap after the `=`. */
+    const rustConst = (name: string): string => {
+      const found = new RegExp(`pub const ${name}: &str =\\s*"([^"]*)";`).exec(peleRs);
+      if (!found?.[1]) throw new Error(`pele.rs has no ${name}`);
+      return found[1];
+    };
+
+    it('has the same version', () => {
+      expect(rustConst('PELE_VERSION')).toBe(manifest.dependencies['pele']);
+      expect(peleRs).toContain(`vendor/pele-${manifest.dependencies['pele']}.global.js`);
+    });
+
+    it('has the same npm integrity', () => {
+      expect(rustConst('PELE_INTEGRITY')).toBe(lockfile.packages['node_modules/pele']?.integrity);
+    });
+
+    it('has the same global bundle bytes', () => {
+      const bundle = readFileSync(join(webRoot, 'node_modules/pele/dist/pele.global.js'));
+      const sha256 = createHash('sha256').update(bundle).digest('hex');
+      expect(sha256).toBe(rustConst('PELE_GLOBAL_SHA256'));
+    });
   });
 
   it('names the pinned renderer versions in the SPEC suggested stack', () => {

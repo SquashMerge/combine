@@ -14,14 +14,14 @@ import { stubCanvas } from '../support/canvas';
 import { cspViolations } from '../support/cspPolicy';
 
 const webRoot = resolve(import.meta.dirname, '../..');
-const classSource = readFileSync(join(webRoot, 'test/fixtures/renderers/class.mmd'), 'utf8');
+const classSource = readFileSync(join(webRoot, 'test/fixtures/renderers/render-class.mmd'), 'utf8');
 
 beforeEach(() => {
   stubCanvas();
 });
 
 describe('fixtures under the CSP policy', () => {
-  it.each([...MERMAID_FIXTURES, { id: 'class.mmd', source: classSource }])(
+  it.each([...MERMAID_FIXTURES, { id: 'render-class.mmd', source: classSource }])(
     'Mermaid $id has no violations',
     async ({ source }) => {
       const outcome = await renderMermaid(source);
@@ -95,8 +95,8 @@ describe('cspViolations', () => {
     ['cross-fade in style', '<p style="x:cross-fade(a)">t</p>'],
     ['element( in style', '<p style="x:element(a)">t</p>'],
     ['backslash in style', '<p style="x:\\75rl(a)">t</p>'],
-    ['javascript: value', '<p title=" java\tscript:alert(1)">t</p>'],
-    ['vbscript: value', '<p title="vbscript:x">t</p>'],
+    ['javascript: value', '<svg><set attributeName="href" to=" java\tscript:alert(1)"/></svg>'],
+    ['vbscript: value', '<svg><animate attributeName="href" values="vbscript:x"/></svg>'],
   ];
 
   it.each(violating)('reports %s', (_name, html) => {
@@ -107,6 +107,14 @@ describe('cspViolations', () => {
     const html =
       '<svg><rect fill="url(#g)"/></svg><img src="data:image/png;base64,iVBORw0KGgo=">' +
       '<a data-combine-open-url="https://example.com/">t</a>';
+    expect(cspViolations(dom(html))).toEqual([]);
+  });
+
+  it('accepts a script URL in text a browser only shows: title, alt and aria-*', () => {
+    const html =
+      '<a data-combine-open-url="https://example.com/" title="javascript:alert(1)">t</a>' +
+      '<img src="data:image/png;base64,iVBORw0KGgo=" alt="vbscript:x">' +
+      '<p aria-label="javascript:alert(1)">t</p>';
     expect(cspViolations(dom(html))).toEqual([]);
   });
 

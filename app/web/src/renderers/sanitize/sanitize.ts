@@ -123,7 +123,12 @@ export function sanitize(markup: string, profile: SanitizeProfile): DocumentFrag
   }
   for (const anchor of fragment.querySelectorAll('a')) {
     const url = openable.get(anchor);
-    if (url === undefined) continue;
+    if (url === undefined) {
+      // An unmarked link opens nothing, so it must not look or focus like one.
+      anchor.removeAttribute('role');
+      anchor.removeAttribute('tabindex');
+      continue;
+    }
     anchor.setAttribute(OPEN_URL_ATTRIBUTE, url);
     anchor.setAttribute('role', 'link');
     anchor.setAttribute('tabindex', '0');

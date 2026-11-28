@@ -18,14 +18,14 @@ describe('renderMermaid failures', () => {
     pele.render.mockImplementation(async () => {
       throw new TypeError('boom');
     });
-    await expect(renderMermaid('x')).resolves.toEqual({ ok: false, error: { message: 'boom' } });
+    await expect(renderMermaid('x')).resolves.toStrictEqual({ ok: false, error: { message: 'boom' } });
   });
 
   it('maps a thrown non-Error to the generic message', async () => {
     pele.render.mockImplementation(async () => {
       throw 'str';
     });
-    await expect(renderMermaid('x')).resolves.toEqual({
+    await expect(renderMermaid('x')).resolves.toStrictEqual({
       ok: false,
       error: { message: 'The source could not be rendered.' },
     });
@@ -35,12 +35,12 @@ describe('renderMermaid failures', () => {
     pele.render.mockImplementation(() => {
       throw new Error('sync');
     });
-    await expect(renderMermaid('x')).resolves.toEqual({ ok: false, error: { message: 'sync' } });
+    await expect(renderMermaid('x')).resolves.toStrictEqual({ ok: false, error: { message: 'sync' } });
   });
 
   it('fails when sanitizing leaves no svg', async () => {
     pele.render.mockResolvedValue({ svg: '<script>alert(1)</script>' });
-    await expect(renderMermaid('x')).resolves.toEqual({
+    await expect(renderMermaid('x')).resolves.toStrictEqual({
       ok: false,
       error: { message: 'The diagram has no SVG after sanitizing.' },
     });

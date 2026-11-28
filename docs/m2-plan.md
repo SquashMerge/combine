@@ -1,6 +1,6 @@
 # M2 plan: agent-built diagrams
 
-This is the working plan for SPEC.md milestone 2 (rev 39). SPEC.md is the source of truth for behavior; this file only orders the work.
+This is the working plan for SPEC.md milestone 2 (rev 40). SPEC.md is the source of truth for behavior; this file only orders the work.
 
 M2 covers "MCP server and shim, `create_panel` / `update_panel` / `show_diagram` / `panel_status` with revisions and states, Mermaid with Pele and Markdown renderers, headless validation" (SPEC roadmap). M0 handed it this done criterion: **M2 is done when an agent creates a class diagram panel and fixes its own Mermaid errors with no client attached.**
 
@@ -95,7 +95,7 @@ The owner decided these on 2026-11-23. They take the plan's recommendations unle
 - **D14. Terminal tabs.** They are in M2 as S8, but not part of the done criterion. S8 also decides whether a terminal with no input owner should refit. S8 outcome: the focused panel claims a terminal with no owner, after storing its fit size (`resize`, then `request_ownership`, once per ownership generation); other panels stay letterboxed (SPEC rev 34).
 - **D15. Which tools M2 exposes.** `create_panel`, `update_panel`, `show_diagram`, `panel_status`, `list_panels`, `remove_panel`. Later tools stay hidden.
 - **D16. What `create_panel` makes.** Mermaid or Markdown with static content only. `kind`, `loader` and live sources are refused with an error naming the milestone that adds them. Terminals can't be created through MCP.
-- **D17. Links.** A minimal `open_url` host command. Rust checks the scheme (`https:` or `http:` only), and it opens on a click only, through `/usr/bin/open` with no shell.
+- **D17. Links.** A minimal `open_url` host command. Rust checks the scheme (`https:` or `http:` only), and it opens on a click or an Enter press on a marked link, through `/usr/bin/open` with no shell.
 - **D18. Markdown libraries.** `markdown-it` with `html: false`, then DOMPurify, plus `highlight.js` core with a few languages. All are pinned exactly, declared in `package.json`, and added to the `web-renderers` external list in `rules.toml`.
 - **D19. Render status.** It is kept per connection, in memory, and dropped on disconnect. S5 outcome: kept per connection in `core/render_status.rs`, at most 1,024 panels per connection, the least recently reported dropped first; reports for a newer-than-current revision, or an unknown or removed panel, are ignored (SPEC rev 28).
 - **D20. How the panel list reaches a client.** It rides on `watch_layout`: no new subscription. S5 outcome: `panels` follows the `layout` answer and is pushed after any change of the watched space's panels, trimmed to one frame (SPEC rev 28).
@@ -111,7 +111,7 @@ The owner decided these on 2026-11-23. They take the plan's recommendations unle
 
 - **Pele under QuickJS.** Compatibility, the cold parse of a ~712 KB bundle, and staying within the 10 s and 64 MB caps and the 5 s tool wait are all unproven. S2 measures them first.
 - **The JS-engine boundary.** Validator code outside `adapters/loader/` fails arch-guard.
-- **Drift between the two copies of Pele.** The daemon's vendored copy and the web's npm copy must be the same artifact. The hash test guards this.
+- **Drift between the two copies of Pele.** The daemon's vendored copy and the web's npm copy must be the same artifact. The daemon's hash test checks its vendored bundle against its own recorded SHA-256, and the web's `test/renderers/pins.test.ts` checks that the daemon's `PELE_VERSION`, `PELE_INTEGRITY` and `PELE_GLOBAL_SHA256` match the npm pin, its lockfile integrity and the npm bundle's SHA-256.
 - **Bundle size.** Pele is about 265 KB gzipped. Mitigate with lazy literal imports and a short list of highlighted languages.
 - **The CSP.** DOMPurify's SVG profile may strip Pele's styles. jsdom doesn't apply the CSP; that is how M1 shipped a CSP bug. S5 and S9 check in the packaged app. Outcome: S5's probe build and the x86_64 bundle check (`docs/m2-s5-csp.md`).
 - **Undeclared npm imports.** trellis rates them `unknown`, which passes. Declare every renderer package.

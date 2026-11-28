@@ -1,6 +1,12 @@
 import { PeleError, render } from 'pele';
 import type { Renderer } from '../../model/render';
-import { failure, failureFrom, refuseOversizedSource, wrapFragment } from '../outcome';
+import {
+  MAX_SOURCE_BYTES,
+  failure,
+  failureFrom,
+  refuseOversizedSource,
+  wrapFragment,
+} from '../outcome';
 import { sanitize } from '../sanitize/sanitize';
 import './mermaid.css';
 
@@ -11,7 +17,7 @@ export const renderMermaid: Renderer = async (source) => {
     const refused = refuseOversizedSource(source);
     if (refused) return refused;
     const result = await render(source, {
-      limit: 204_800,
+      limit: MAX_SOURCE_BYTES,
       maxEdges: 51_200,
       outputLimit: 4_000_000,
       linkSchemes: ['https', 'http'],

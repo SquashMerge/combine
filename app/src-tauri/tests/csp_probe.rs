@@ -256,7 +256,12 @@ fn probe(plant: bool) -> (Outcome, Value) {
     daemon.start();
     let space = daemon.space();
     for (id, renderer, title, file) in [
-        (MERMAID, Renderer::Mermaid, "Probe Mermaid", "class.mmd"),
+        (
+            MERMAID,
+            Renderer::Mermaid,
+            "Probe Mermaid",
+            "render-class.mmd",
+        ),
         (MARKDOWN, Renderer::Markdown, "Probe Markdown", "probe.md"),
     ] {
         daemon
