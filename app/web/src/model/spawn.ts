@@ -206,6 +206,27 @@ export class SpawnError extends Error {
 export const SPAWN_WAIT_TIMEOUT_MS = 30_000;
 export const EARLY_REPLY_LIMIT = 32;
 
+/** The code a reply that can't be read is refused with; the wire's own code for a bad frame. */
+export const MALFORMED_REPLY = 'malformed';
+export const MALFORMED_REPLY_MESSAGE = "The host's reply couldn't be read.";
+
+/**
+ * The host and request a spawn event that failed to parse still names, when both are readable, so
+ * the call that waits for it can fail at once instead of at the timeout.
+ */
+export function malformedReplyOf(
+  json: unknown,
+): { hostId: string; request: DecimalU64 } | null {
+  if (json === null || typeof json !== 'object' || Array.isArray(json)) return null;
+  const r = json as Record<string, unknown>;
+  if (typeof r['hostId'] !== 'string') return null;
+  try {
+    return { hostId: r['hostId'], request: parseDecimalU64(r['request']) };
+  } catch {
+    return null;
+  }
+}
+
 type ReplyEvent = Exclude<SpawnEvent, { kind: 'disconnected' }>;
 
 interface PendingWait {
@@ -237,6 +258,17 @@ export class SpawnReplies {
         reject(new SpawnError(null, 'No reply from the host within 30 s.'));
       }, SPAWN_WAIT_TIMEOUT_MS);
       this.pending.set(key, { hostId, resolve, reject, timer });
+    });
+  }
+
+  /** A reply for `request` arrived but couldn't be read: its call fails now, as a refusal. */
+  onMalformed(hostId: string, request: DecimalU64): void {
+    this.onEvent({
+      kind: 'error',
+      hostId,
+      request,
+      code: MALFORMED_REPLY,
+      message: MALFORMED_REPLY_MESSAGE,
     });
   }
 
