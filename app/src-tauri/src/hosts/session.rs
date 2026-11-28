@@ -1059,7 +1059,9 @@ mod tests {
     /// and waits for the stream to hear the session is ready.
     fn open_ready(rig: &mut Rig, instance: &str) {
         let request = watch_request(read_client(&mut rig.daemon));
-        rig.attachments.open_stream(STREAM, host_id(HOST_A));
+        rig.attachments
+            .open_stream(STREAM, host_id(HOST_A), rig.attachments.page())
+            .expect("opened");
         write_daemon(
             rig,
             DaemonMessage::Terminals(Terminals {
@@ -1131,7 +1133,9 @@ mod tests {
         let (events, _published) = RecordingEvents::new();
         let mut rig = start(events);
         let request = watch_request(read_client(&mut rig.daemon));
-        rig.attachments.open_stream(STREAM, host_id(HOST_A));
+        rig.attachments
+            .open_stream(STREAM, host_id(HOST_A), rig.attachments.page())
+            .expect("opened");
         assert_eq!(
             rig.terminals.deliveries(),
             [(STREAM, down())],
@@ -1177,7 +1181,9 @@ mod tests {
         let (events, _published) = RecordingEvents::new();
         let mut rig = start(events);
         let request = watch_request(read_client(&mut rig.daemon));
-        rig.attachments.open_stream(STREAM, host_id(HOST_A));
+        rig.attachments
+            .open_stream(STREAM, host_id(HOST_A), rig.attachments.page())
+            .expect("opened");
         write_daemon(
             &mut rig,
             DaemonMessage::Error(ErrorMessage {
@@ -1199,7 +1205,9 @@ mod tests {
         );
         wait_connection(&rig, up(CORE_A));
         const LATER: StreamId = StreamId(2);
-        rig.attachments.open_stream(LATER, host_id(HOST_A));
+        rig.attachments
+            .open_stream(LATER, host_id(HOST_A), rig.attachments.page())
+            .expect("opened");
         assert_eq!(
             rig.terminals.deliveries(),
             [

@@ -15,6 +15,12 @@
 //! it, and never for an attachment on an open panel stream. Otherwise Rust never resumes and
 //! never acks, and it forwards acks untouched.
 //!
+//! Page loads: every reload or close of the webview closes all its streams and starts a new page
+//! generation. A page learns its generation once, when it loads ([`Attachments::page`]), and
+//! names it when it opens a stream, so an open the old page sent before it was torn down is
+//! refused instead of outliving it. The generation is kept under the router lock, so a stream is
+//! either opened before the close that ends its page, and closed by it, or refused.
+//!
 //! Lock order is always the router, then [`Outbound`]. The sink is called under the router
 //! lock, which keeps each stream's deliveries in order, and so it must never call back into
 //! the router.
@@ -53,6 +59,11 @@ pub enum StreamDelivery<'a> {
 pub trait TerminalSink: Send + Sync {
     fn deliver(&self, stream: StreamId, event: StreamDelivery<'_>);
 }
+
+/// An open named a page generation that has ended: the webview reloaded or closed since that
+/// page loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StalePage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForwardError {
@@ -103,6 +114,8 @@ struct HostState {
 struct RouterState {
     hosts: BTreeMap<String, HostState>,
     streams: BTreeMap<StreamId, HostId>,
+    /// The current page generation. Each [`Attachments::close_all_streams`] starts a new one.
+    page: u64,
 }
 
 impl RouterState {
@@ -164,9 +177,24 @@ impl Attachments {
         }
     }
 
-    /// Records the stream's host and tells the stream whether that host is connected.
-    pub fn open_stream(&self, stream: StreamId, host_id: HostId) {
+    /// The current page generation, which a page reads once when it loads.
+    pub fn page(&self) -> u64 {
+        self.state().page
+    }
+
+    /// Records the stream's host and tells the stream whether that host is connected. `page` is
+    /// the generation the opening page loaded in; an open from an earlier page is refused and
+    /// records nothing.
+    pub fn open_stream(
+        &self,
+        stream: StreamId,
+        host_id: HostId,
+        page: u64,
+    ) -> Result<(), StalePage> {
         let mut state = self.state();
+        if page != state.page {
+            return Err(StalePage);
+        }
         let host = state.host(&host_id);
         let (connected, instance) = (host.connected, host.instance.clone());
         state.streams.insert(stream, host_id);
@@ -177,6 +205,7 @@ impl Attachments {
                 instance: instance.as_deref(),
             },
         );
+        Ok(())
     }
 
     /// Closes a stream. Whatever it still owns becomes an orphan, and is finished.
@@ -187,9 +216,11 @@ impl Attachments {
         }
     }
 
-    /// Closes every stream: the webview that owned them reloaded or closed.
+    /// Closes every stream: the webview that owned them reloaded or closed. A new page generation
+    /// starts, so an open the old page still sends is refused.
     pub fn close_all_streams(&self, outbound: &Outbound) {
         let mut state = self.state();
+        state.page += 1;
         state.streams.clear();
         state.orphan(outbound, |_| true);
     }
@@ -610,8 +641,13 @@ mod tests {
 
         fn with_streams() -> Rig {
             let rig = Rig::new();
-            rig.router.open_stream(S1, rig.host.clone());
-            rig.router.open_stream(S2, rig.host.clone());
+            let page = rig.router.page();
+            rig.router
+                .open_stream(S1, rig.host.clone(), page)
+                .expect("opened");
+            rig.router
+                .open_stream(S2, rig.host.clone(), page)
+                .expect("opened");
             rig.seen();
             rig
         }
@@ -1077,7 +1113,9 @@ mod tests {
         rig.route(data(10, 1));
         rig.route(closed(10, 2));
         rig.router.close_stream(&rig.outbound, S2);
-        rig.router.open_stream(S2, rig.host.clone());
+        rig.router
+            .open_stream(S2, rig.host.clone(), rig.router.page())
+            .expect("opened");
         assert!(rig.sent().is_empty());
         let sent_by_the_panel = ClientMessage::Detach(Detach {
             attachment: AttachmentId(10),
@@ -1150,18 +1188,50 @@ mod tests {
     }
 
     #[test]
+    fn an_open_from_a_page_that_ended_is_refused_and_records_nothing() {
+        let rig = Rig::new();
+        let old = rig.router.page();
+        rig.router
+            .open_stream(S1, rig.host.clone(), old)
+            .expect("the current page opens");
+        // A reload: every stream closes and a new page starts.
+        rig.router.close_all_streams(&rig.outbound);
+        let new = rig.router.page();
+        assert_ne!(new, old);
+        rig.seen();
+        rig.sent();
+
+        // The old page sent this before it was torn down; it arrives after the reload.
+        assert_eq!(
+            rig.router.open_stream(S2, rig.host.clone(), old),
+            Err(StalePage)
+        );
+        assert!(rig.seen().is_empty(), "a refused open is told nothing");
+        assert_eq!(rig.attach(S2), Err(ForwardError::UnknownStream));
+        assert!(rig.sent().is_empty(), "nothing reached the daemon");
+
+        // The new page's own open works.
+        rig.router
+            .open_stream(S2, rig.host.clone(), new)
+            .expect("the new page opens");
+        assert_eq!(rig.attach(S2), Ok(()));
+    }
+
+    #[test]
     fn session_start_reports_connected() {
         let sink = Arc::new(RecordingSink::default());
         let router = Attachments::new(sink.clone());
         let outbound = Arc::new(Outbound::default());
         let host = host_id(HOST_A);
-        router.open_stream(S1, host.clone());
+        router
+            .open_stream(S1, host.clone(), router.page())
+            .expect("opened");
         assert_eq!(
             router.attach(&outbound, S1, TermId("t".to_string()), options(), None),
             Err(ForwardError::NotConnected)
         );
         let (_rx, _registration) = connect(&outbound, &router, &host);
-        router.open_stream(S2, host);
+        router.open_stream(S2, host, router.page()).expect("opened");
         let seen = std::mem::take(&mut *sink.0.lock().expect("sink"));
         assert_eq!(seen, [(S1, down()), (S1, up()), (S2, up()),]);
     }
@@ -1171,11 +1241,15 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         let router = Attachments::new(sink.clone());
         let host = host_id(HOST_A);
-        router.open_stream(S1, host.clone());
+        router
+            .open_stream(S1, host.clone(), router.page())
+            .expect("opened");
         let first = router.session_started(&host, Some("core-a".to_string()));
         router.session_ended_by(&host, first);
         router.session_started(&host, Some("core-b".to_string()));
-        router.open_stream(S2, host.clone());
+        router
+            .open_stream(S2, host.clone(), router.page())
+            .expect("opened");
         router.session_ended(&host);
         router.session_started(&host, None);
         let seen = std::mem::take(&mut *sink.0.lock().expect("sink"));
@@ -1216,7 +1290,9 @@ mod tests {
         rig.router
             .instance_learned(&host, session, "core-c".to_string());
         assert!(rig.seen().is_empty(), "the first instance stays");
-        rig.router.open_stream(StreamId(3), host.clone());
+        rig.router
+            .open_stream(StreamId(3), host.clone(), rig.router.page())
+            .expect("opened");
         assert_eq!(rig.seen(), [(StreamId(3), core_b())]);
         assert_eq!(
             rig.forward(

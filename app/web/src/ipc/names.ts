@@ -11,6 +11,7 @@ export const MUTATE_LAYOUT_COMMAND = 'mutate_layout';
 export const SPAWN_EVENT = 'spawn-reply';
 export const LIST_TEMPLATES_COMMAND = 'list_templates';
 export const SPAWN_TERMINAL_COMMAND = 'spawn_terminal';
+export const TERMINAL_PAGE_COMMAND = 'terminal_page';
 export const TERMINAL_OPEN_STREAM_COMMAND = 'terminal_open_stream';
 export const TERMINAL_CLOSE_STREAM_COMMAND = 'terminal_close_stream';
 export const TERMINAL_ATTACH_COMMAND = 'terminal_attach';

@@ -10,6 +10,7 @@ import {
   TERMINAL_FOCUS_COMMAND,
   TERMINAL_INPUT_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
+  TERMINAL_PAGE_COMMAND,
   TERMINAL_REQUEST_OWNERSHIP_COMMAND,
   TERMINAL_RESIZE_COMMAND,
   TERMINAL_RESUME_COMMAND,
@@ -101,7 +102,16 @@ function createStream(stream: string): TerminalStream {
   };
 }
 
+/**
+ * The port for this page. It reads the page generation from Rust once, here, when the page
+ * loads, and names it in every `terminal_open_stream`, so Rust can refuse an open this page
+ * sends after it began to reload (SPEC, terminal panels, page loads). It is read now rather than
+ * at the first open, which on an old page could come after the reload.
+ */
 export function createTauriTerminalPort(): TerminalPort {
+  const page = invoke<string>(TERMINAL_PAGE_COMMAND);
+  // Read by every open; a failure is reported there, not as an unhandled rejection.
+  page.catch(() => undefined);
   return {
     async openStream(hostId, listener: TerminalStreamListener) {
       const channel = new Channel<unknown>();
@@ -125,7 +135,11 @@ export function createTauriTerminalPort(): TerminalPort {
       };
       let stream: string;
       try {
-        stream = await invoke<string>(TERMINAL_OPEN_STREAM_COMMAND, { hostId, channel });
+        stream = await invoke<string>(TERMINAL_OPEN_STREAM_COMMAND, {
+          hostId,
+          page: await page,
+          channel,
+        });
       } catch (error) {
         releaseChannel(channel);
         throw error;

@@ -18,6 +18,7 @@ import {
   SET_CLIENT_SPACE_STATE_COMMAND,
   SET_LAST_SPACE_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
+  TERMINAL_PAGE_COMMAND,
   TERMINAL_CLOSE_STREAM_COMMAND,
   TERMINAL_ATTACH_COMMAND,
   TERMINAL_RESUME_COMMAND,
@@ -48,6 +49,7 @@ const contract = JSON.parse(
     watchLayout: string;
     unwatchLayout: string;
     mutateLayout: string;
+    terminalPage: string;
     terminalOpenStream: string;
     terminalCloseStream: string;
     terminalAttach: string;
@@ -80,6 +82,7 @@ it('matches the shared ipc contract fixture', () => {
   expect(WATCH_LAYOUT_COMMAND).toBe(contract.commands.watchLayout);
   expect(UNWATCH_LAYOUT_COMMAND).toBe(contract.commands.unwatchLayout);
   expect(MUTATE_LAYOUT_COMMAND).toBe(contract.commands.mutateLayout);
+  expect(TERMINAL_PAGE_COMMAND).toBe(contract.commands.terminalPage);
   expect(TERMINAL_OPEN_STREAM_COMMAND).toBe(contract.commands.terminalOpenStream);
   expect(TERMINAL_CLOSE_STREAM_COMMAND).toBe(contract.commands.terminalCloseStream);
   expect(TERMINAL_ATTACH_COMMAND).toBe(contract.commands.terminalAttach);
