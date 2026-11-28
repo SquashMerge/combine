@@ -2,7 +2,7 @@ import { act, render, waitFor } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { describe, expect, it } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import { type PanelContent, PanelFetchError, type PanelEntry, type PanelState } from '../../src/model/panels';
+import { type PanelContent, PanelRequestError, type PanelEntry, type PanelState } from '../../src/model/panels';
 import type { RenderOutcome } from '../../src/model/render';
 import { INERT_OPEN_URL, ViewPanel, type ViewPanelProps } from '../../src/panels/ViewPanel';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
@@ -196,7 +196,7 @@ describe('ViewPanel', () => {
     const port = new MemoryPanelPort();
     const panel = mountPanel({ port, entry: listed('5') });
     await flush();
-    await act(async () => port.sends[0]?.reject(new PanelFetchError('unknown_panel', 'gone')));
+    await act(async () => port.sends[0]?.reject(new PanelRequestError('unknown_panel', 'gone')));
     expect(panel.viewState()).toBe('fetch_failed');
     expect(panel.section().querySelector('[role="alert"]')?.textContent).toBe("Couldn't load panel p: gone");
     expect(panel.section().querySelector('[role="alert"] code')?.textContent).toBe('p');
@@ -256,7 +256,7 @@ describe('ViewPanel', () => {
     expect(port.sends).toHaveLength(1);
     panel.update({ connected: false, session: 2 });
     // The rejection lands after the bumped session was synced.
-    await act(async () => port.sends[0]?.reject(new PanelFetchError(null, 'The host disconnected.')));
+    await act(async () => port.sends[0]?.reject(new PanelRequestError(null, 'The host disconnected.')));
     panel.update({ connected: true, entry: listed('5') });
     await flush();
     expect(port.sends).toHaveLength(2);
@@ -346,7 +346,7 @@ describe('ViewPanel', () => {
 
     panel.update({ entry: listed('2') });
     await flush();
-    port.sends[1]?.reject(new PanelFetchError(null, 'No reply'));
+    port.sends[1]?.reject(new PanelRequestError(null, 'No reply'));
     await waitFor(() => expect(panel.viewState()).toBe('fetch_failed'));
     expect(panel.section().querySelector('[role="alert"]')?.textContent).toBe("Couldn't load panel p: No reply");
     expect(panel.section().querySelector('[role="alert"] code')?.textContent).toBe('p');

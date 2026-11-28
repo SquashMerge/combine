@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { type HostId, parseDecimalU64 } from '../model/ids';
 import {
-  PanelFetchError,
+  PanelRequestError,
   PanelFetchQueue,
   PanelReplies,
   type PanelsEvent,
@@ -37,9 +37,9 @@ export function createTauriPanelPort(): PanelPort {
     try {
       id = parseDecimalU64(await invoke(GET_PANEL_COMMAND, { hostId, space, panel }));
     } catch (error) {
-      throw new PanelFetchError(null, failureText(error));
+      throw new PanelRequestError(null, failureText(error));
     }
-    if (generation(hostId) !== started) throw new PanelFetchError(null, 'The host disconnected.');
+    if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
     return replies.wait(hostId, id);
   });
 
@@ -55,9 +55,9 @@ export function createTauriPanelPort(): PanelPort {
     try {
       id = parseDecimalU64(await invoke(command, { hostId, space, panel }));
     } catch (error) {
-      throw new PanelFetchError(null, failureText(error));
+      throw new PanelRequestError(null, failureText(error));
     }
-    if (generation(hostId) !== started) throw new PanelFetchError(null, 'The host disconnected.');
+    if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
     await replies.waitDone(hostId, id);
   }
 

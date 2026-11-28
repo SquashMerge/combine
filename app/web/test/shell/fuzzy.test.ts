@@ -1,3 +1,6 @@
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { MAX_RESULTS, fuzzyFilter, fuzzyScore } from '../../src/shell/fuzzy';
 
@@ -117,8 +120,24 @@ describe('fuzzy', () => {
     }
   });
 
-  it('scores a 64 KiB text with a 32-character query within the test timeout', () => {
-    const text = 'ab'.repeat(32 * 1024);
-    expect(fuzzyScore('ab'.repeat(16), text)).not.toBeNull();
-  });
+  it('scores a 64 KiB text with a 32-character query within a hard time bound', () => {
+    // A synchronous scorer can't be interrupted in this thread, and the test timeout doesn't stop
+    // it, so the scoring runs in a child Node process that is killed after the bound. A scorer
+    // that is slow, or never returns, fails here instead of hanging the run.
+    const fuzzy = pathToFileURL(join(import.meta.dirname, '../../src/shell/fuzzy.ts')).href;
+    const script = [
+      `const { fuzzyScore } = await import(${JSON.stringify(fuzzy)});`,
+      `const score = fuzzyScore('ab'.repeat(16), 'ab'.repeat(32 * 1024));`,
+      'process.stdout.write(JSON.stringify({ score }));',
+    ].join('\n');
+    const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      killSignal: 'SIGKILL',
+    });
+    expect(run.error, 'the scorer ran past the 10 s bound').toBeUndefined();
+    expect(run.signal).toBeNull();
+    expect(run.status, run.stderr).toBe(0);
+    expect((JSON.parse(run.stdout) as { score: number | null }).score).not.toBeNull();
+  }, 20_000);
 });

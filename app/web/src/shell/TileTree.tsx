@@ -65,7 +65,12 @@ type NodeProps = Omit<TileTreeProps, 'layout' | 'notice' | 'error' | 'actionErro
   closable: boolean;
   /** Every tab the layout holds. */
   openTabs: ReadonlySet<string>;
+  /** The layout is read-only: its tabs' × and Pin are disabled, as the palette has no panel actions. */
+  readOnly: boolean;
 };
+
+/** The title of a tab's × and Pin while the layout is read-only. */
+export const READ_ONLY_TITLE = 'This layout is read-only';
 
 interface TerminalTabBodyProps {
   tabId: string;
@@ -218,8 +223,12 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onPinPanel,
     busyPanels,
     held = null,
+    readOnly,
   } = rest;
   const heldTitle = held === null ? undefined : HELD_TITLE[held];
+  // A held tree disables the tab controls with its reason; a read-only layout disables × and Pin.
+  const tabLocked = held !== null || readOnly;
+  const tabLockTitle = heldTitle ?? (readOnly ? READ_ONLY_TITLE : undefined);
   const active = shownTab(node, activeTabs);
   const focused = focusedTile === node.id;
   const list = panels?.list ?? null;
@@ -262,8 +271,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                       type="button"
                       className="tab-close"
                       aria-label={`Close panel ${label}`}
-                      title={heldTitle ?? (pending ? 'Loading…' : 'Close panel')}
-                      disabled={held !== null || pending}
+                      title={tabLockTitle ?? (pending ? 'Loading…' : 'Close panel')}
+                      disabled={tabLocked || pending}
                       onClick={() => onCloseTab(node.id, panel)}
                     >
                       ×
@@ -277,8 +286,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
             const labelMarked = panelPort === undefined ? [{ code: panel }] : tabLabelMarked(list, panel);
             const busy = busyPanels?.has(panel) ?? false;
             const loading = tabEntry.kind === 'loading';
-            const blocked = held !== null || busy || loading;
-            const controlTitle = heldTitle ?? (busy ? 'Working…' : loading ? 'Loading…' : undefined);
+            const blocked = tabLocked || busy || loading;
+            const controlTitle = tabLockTitle ?? (busy ? 'Working…' : loading ? 'Loading…' : undefined);
             return (
               <span key={panel} role="presentation" className="tab-wrap">
                 <button
@@ -429,6 +438,7 @@ export function TileTree({ layout, notice, error, actionError = null, ...rest }:
         node={layout.root}
         closable={layout.root.type === 'split'}
         openTabs={openTabs}
+        readOnly={layout.readOnly}
         {...rest}
       />
     </main>

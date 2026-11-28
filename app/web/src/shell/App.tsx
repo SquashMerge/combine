@@ -36,6 +36,7 @@ import {
   terminalTabLabel,
 } from '../model/terminalTabs';
 import { AddTerminalMenu } from './AddTerminalMenu';
+import { busyKey, busyPanelsOf } from './busyPanels';
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
 import { heldReason } from './heldLayout';
@@ -371,6 +372,9 @@ export function App({
     ) === true;
   const held =
     shownLayout !== null && layout.snapshot === null ? heldReason(hostConnected, layout.error) : null;
+  // Panel actions need a live layout the user may change: not a held tree, not a read-only one.
+  // The controls are disabled in both cases too; this check doesn't rely on them.
+  const layoutEditable = layout.snapshot !== null && !layout.snapshot.readOnly;
   const panelList = layout.panels?.list ?? null;
 
   useEffect(() => {
@@ -380,9 +384,11 @@ export function App({
     setConfirmClose(null);
   }, [selectedId]);
 
+  // The question is dropped, as a Cancel, once the layout stops being live and writable: held, or
+  // a newer layout for the same space that is read-only.
   useEffect(() => {
-    if (held !== null) setConfirmClose(null);
-  }, [held]);
+    if (!layoutEditable) setConfirmClose(null);
+  }, [layoutEditable]);
 
   // A panel the daemon put in front of a tile replaces whatever tab the user had chosen there, and a
   // panel placed from the palette takes focus once a tile holds it.
@@ -412,7 +418,7 @@ export function App({
     (kind: 'close' | 'pin', space: SpaceKey, panel: string, label: string) => {
       if (panelPort === undefined) return;
       const spaceId = spaceKeyId(space);
-      const key = `${spaceId}:${panel}`;
+      const key = busyKey(spaceId, panel);
       setPanelActionError(null);
       setBusyActions((current) => new Set(current).add(key));
       const request =
@@ -439,6 +445,7 @@ export function App({
 
   const closePanel = useCallback(
     (space: SpaceKey, panel: string) => {
+      if (!layoutEditable) return;
       if (isTerminalTab(panel)) {
         // A terminal tab is only ever taken out of the layout; the terminal itself is never closed.
         if (terminalTabs !== null && terminalTabEntry(panel, terminalTabs)?.kind === 'pending') return;
@@ -455,13 +462,15 @@ export function App({
       if (entry.summary.lifetime === 'persistent') sendPanelAction('close', space, panel, label);
       else setConfirmClose({ space, panel, label });
     },
-    [layout, panelList, sendPanelAction, terminalTabs],
+    [layout, layoutEditable, panelList, sendPanelAction, terminalTabs],
   );
 
   const pinPanel = useCallback(
-    (space: SpaceKey, panel: string) =>
-      sendPanelAction('pin', space, panel, tabLabel(panelList, panel)),
-    [panelList, sendPanelAction],
+    (space: SpaceKey, panel: string) => {
+      if (!layoutEditable) return;
+      sendPanelAction('pin', space, panel, tabLabel(panelList, panel));
+    },
+    [layoutEditable, panelList, sendPanelAction],
   );
 
   const showPanel = useCallback(
@@ -471,6 +480,7 @@ export function App({
         return;
       }
       if (tile === null) {
+        if (!layoutEditable) return;
         pendingFocus.current = { space: selectedId, panel };
         layout.addPanel(panel);
         return;
@@ -481,7 +491,7 @@ export function App({
         activeTabs: dictWith(state.activeTabs, tile, panel),
       }));
     },
-    [changeSpaceState, layout, selectSpace, selectedId],
+    [changeSpaceState, layout, layoutEditable, selectSpace, selectedId],
   );
 
   const openTerminal = useCallback(
@@ -542,10 +552,7 @@ export function App({
     [changeSpaceState, layout, selectedId, shownLayout],
   );
 
-  const busyPanels = useMemo(() => {
-    const prefix = `${selectedId}:`;
-    return new Set([...busyActions].filter((key) => key.startsWith(prefix)).map((key) => key.slice(prefix.length)));
-  }, [busyActions, selectedId]);
+  const busyPanels = useMemo(() => busyPanelsOf(busyActions, selectedId), [busyActions, selectedId]);
 
   const palettePanels = useMemo<PalettePanels | null>(() => {
     if (selected === null || shownLayout === null || !hostConnected) return null;
@@ -577,9 +584,9 @@ export function App({
               ...(terminalEntry === null ? {} : { label: terminalTabLabel(panel, terminalEntry) }),
             },
       focusedTile: focusedTileData === undefined ? null : focusedId,
-      editable: held === null && layout.snapshot !== null && !layout.snapshot.readOnly,
+      editable: layoutEditable,
     };
-  }, [selected, shownLayout, hostConnected, layout.panels, layout.snapshot, panelList, restoredTiles, snapshot, held, terminalTabs]);
+  }, [selected, shownLayout, hostConnected, layout.panels, panelList, restoredTiles, snapshot, layoutEditable, terminalTabs]);
 
   const retry = useCallback((name: string) => void port.retryHost(name), [port]);
 
@@ -661,13 +668,17 @@ export function App({
         onClosePanel={closePanel}
         onPinPanel={pinPanel}
         onShowActiveTerminal={showActiveTerminalHere}
+        blocked={confirmClose !== null}
       />
       {confirmClose !== null && (
         <ConfirmClosePanel
           label={confirmClose.label}
           onCancel={() => setConfirmClose(null)}
           onConfirm={() => {
-            sendPanelAction('close', confirmClose.space, confirmClose.panel, confirmClose.label);
+            // Checked again here: the layout may have changed since the question opened.
+            if (layoutEditable && selectedId === spaceKeyId(confirmClose.space)) {
+              sendPanelAction('close', confirmClose.space, confirmClose.panel, confirmClose.label);
+            }
             setConfirmClose(null);
           }}
         />
