@@ -18,6 +18,7 @@ use combine_protocol::{
 };
 use combine_protocol::{PanelState, Renderer};
 use combined::adapters::fs::data_dir::DataDir;
+use combined::adapters::fs::file_store::FsFileStore;
 use combined::adapters::loader::DiagramLimits;
 use combined::core::{LayoutTiming, PanelApiError, PanelCreate, PanelTiming, PanelView};
 use combined::mcp_server::McpAudit;
@@ -314,17 +315,37 @@ struct Hook {
     bytes: Vec<u8>,
 }
 
-/// A [`MemoryFileStore`] with a one-shot hook: on the next read of a path it writes outside, as
-/// someone else would, either just before or just after the read.
+/// Writes a file as someone outside the daemon would.
+type OutsideWrite = Box<dyn Fn(&SpaceId, &str, Vec<u8>) + Send + Sync>;
+
+/// A file store with a one-shot hook: on the next read of a path it writes outside, as someone
+/// else would, either just before or just after the read. It wraps a [`MemoryFileStore`]
+/// ([`RacingStore::new`]) or the real [`FsFileStore`] ([`RacingStore::on_disk`]).
 pub struct RacingStore {
-    inner: Arc<MemoryFileStore>,
+    inner: Arc<dyn FileStore>,
+    outside: OutsideWrite,
     hook: Mutex<Option<Hook>>,
 }
 
 impl RacingStore {
     pub fn new(inner: Arc<MemoryFileStore>) -> RacingStore {
+        let memory = Arc::clone(&inner);
         RacingStore {
             inner,
+            outside: Box::new(move |space, path, bytes| memory.write_outside(space, path, bytes)),
+            hook: Mutex::new(None),
+        }
+    }
+
+    /// The real file store; an outside write goes straight to `<space>/.workspace/<path>`.
+    pub fn on_disk() -> RacingStore {
+        RacingStore {
+            inner: Arc::new(FsFileStore::new()),
+            outside: Box::new(|space, path, bytes| {
+                let file = Path::new(&space.0).join(".workspace").join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, bytes).unwrap();
+            }),
             hook: Mutex::new(None),
         }
     }
@@ -374,11 +395,11 @@ impl FileStore for RacingStore {
             .as_ref()
             .filter(|hook| hook.when == Race::BeforeCompare)
         {
-            self.inner.write_outside(space, path, hook.bytes.clone());
+            (self.outside)(space, path, hook.bytes.clone());
         }
         let read = self.inner.read(space, path, max_bytes).await;
         if let Some(hook) = hook.filter(|hook| hook.when == Race::AfterCompare) {
-            self.inner.write_outside(space, path, hook.bytes);
+            (self.outside)(space, path, hook.bytes);
         }
         read
     }
@@ -695,6 +716,19 @@ impl PanelRig {
             ..PanelServerConfig::default()
         });
         inner.store = store;
+        (PanelRig { inner }, racing)
+    }
+
+    /// [`PanelRig::racing_with`] on the real file store, so the space's files are on disk. The
+    /// rig's memory store is unused; read the files under [`PanelRig::space`] directly.
+    pub fn racing_on_disk(options: ServeOptions) -> (PanelRig, Arc<RacingStore>) {
+        let racing = Arc::new(RacingStore::on_disk());
+        let served: Arc<dyn FileStore> = racing.clone();
+        let inner = PanelServer::start(PanelServerConfig {
+            served: Some(served),
+            options,
+            ..PanelServerConfig::default()
+        });
         (PanelRig { inner }, racing)
     }
 

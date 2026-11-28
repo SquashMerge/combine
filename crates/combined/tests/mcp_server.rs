@@ -462,7 +462,13 @@ fn panel_status_ends_with_render_status() {
     let (result, _) = tool(&server, &none, "panel_status", r#"{"panel":"p"}"#);
     assert_eq!(result["render_status"], serde_json::json!([]));
 
+    api.list = Ok(PanelList {
+        panels: vec![view("p", 1, PanelState::Validated, Lifetime::Persistent)],
+        skipped: Vec::new(),
+        error: None,
+    });
     let (result, _) = tool(&server, &api, "list_panels", "{}");
+    assert_eq!(result["panels"][0]["panel"], "p", "{result}");
     assert!(result.get("render_status").is_none());
     assert!(
         result.to_string().find("render_status").is_none(),

@@ -404,6 +404,22 @@ fn space_sha256_hex_matches_the_fallback_folder() {
 }
 
 #[test]
+fn space_sha256_hex_matches_known_vectors() {
+    for (id, expected) in [
+        (
+            "",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            "abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+    ] {
+        assert_eq!(SpaceId(id.to_owned()).sha256_hex(), expected, "{id:?}");
+    }
+}
+
+#[test]
 fn attach_options_come_from_the_wire_options() {
     let wire: AttachRequestOptions = request_options(120, 40, true);
     let options = AttachOptions::from(wire.clone());

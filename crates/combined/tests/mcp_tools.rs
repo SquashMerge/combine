@@ -7,6 +7,8 @@ mod daemon_support;
 mod mcp_support;
 mod panel_support;
 
+use std::fs;
+use std::path::Path;
 use std::time::Duration;
 
 use combine_protocol::{
@@ -131,6 +133,24 @@ fn a_repeated_key_makes_a_new_panel_after_a_scratch_expiry() {
         }),
         "the scratch panel never expired"
     );
+    let renewed = wire.tool("create_panel", args);
+    assert!(!renewed.is_error, "{renewed:?}");
+    assert_ne!(renewed.body["panel"], id.as_str());
+}
+
+#[test]
+fn a_repeated_key_makes_a_new_panel_after_a_remove() {
+    let (rig, mut wire) = rig_and_wire();
+    let args = json!({"renderer": "markdown", "content": "one", "idempotency_key": "K"});
+    let first = wire.tool("create_panel", args.clone());
+    assert!(!first.is_error, "{first:?}");
+    let id = first.body["panel"].as_str().unwrap().to_string();
+    wait_validated(&rig, &id);
+    let again = wire.tool("create_panel", args.clone());
+    assert_eq!(again.body["panel"], id.as_str());
+
+    let removed = wire.tool("remove_panel", json!({"panel": id}));
+    assert!(!removed.is_error, "{removed:?}");
     let renewed = wire.tool("create_panel", args);
     assert!(!renewed.is_error, "{renewed:?}");
     assert_ne!(renewed.body["panel"], id.as_str());
@@ -596,6 +616,61 @@ fn a_create_that_gives_way_answers_the_folders_panel_superseded() {
     let status = wire.tool("panel_status", json!({"panel": "x"}));
     assert_eq!(status.body["title"], "theirs");
     assert_eq!(rig.write_count(&content_path("x")), 0);
+}
+
+#[test]
+fn a_create_that_gives_way_to_a_folder_with_no_view_panel_answers_removed() {
+    let (rig, racing) = PanelRig::racing_with(wire_options());
+    let mut wire = wire_of(&rig);
+    racing.arm(
+        &rig.space,
+        &file_path("x"),
+        Race::BeforeCompare,
+        b"{not json".to_vec(),
+    );
+
+    let created = wire.tool("create_panel", markdown_args("x", "ours"));
+
+    assert!(!racing.armed(), "the create never read the file");
+    assert!(!created.is_error, "{created:?}");
+    assert_eq!(created.body["state"], "removed");
+    assert_eq!(created.body["superseded"], false);
+    assert_eq!(rig.write_count(&content_path("x")), 0);
+    assert_eq!(rig.bytes(&file_path("x")).unwrap(), b"{not json");
+}
+
+#[test]
+fn on_disk_a_create_that_gives_way_to_a_folder_with_no_view_panel_answers_removed() {
+    let (rig, racing) = PanelRig::racing_on_disk(wire_options());
+    let mut wire = wire_of(&rig);
+    racing.arm(
+        &rig.space,
+        &file_path("x"),
+        Race::BeforeCompare,
+        b"{not json".to_vec(),
+    );
+
+    let created = wire.tool("create_panel", markdown_args("x", "ours"));
+
+    assert!(!racing.armed(), "the create never read the file");
+    assert!(!created.is_error, "{created:?}");
+    assert_eq!(created.body["state"], "removed");
+    assert_eq!(created.body["superseded"], false);
+    assert!(created.body["revision"].is_u64(), "{created:?}");
+    let status = wire.tool("panel_status", json!({"panel": "x"}));
+    assert_eq!(status.body["state"], "removed");
+    assert_eq!(status.body["revision"], created.body["revision"]);
+    let folder = Path::new(&rig.space.0).join(".workspace/panels/x");
+    assert_eq!(fs::read(folder.join("panel.json")).unwrap(), b"{not json");
+    let files: Vec<_> = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        files,
+        ["panel.json"],
+        "the create wrote into the outside folder"
+    );
 }
 
 #[test]

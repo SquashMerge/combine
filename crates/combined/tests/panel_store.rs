@@ -159,6 +159,24 @@ fn logs(effects: &[PanelEffect]) -> Vec<String> {
         .collect()
 }
 
+#[test]
+fn a_space_without_an_absolute_root_is_refused_and_logged_once() {
+    let mut store = started_store(PanelTiming::default());
+    for _ in 0..3 {
+        store.add_space(&SpaceId(String::new()), Millis(0));
+        store.add_space(&SpaceId("relative/dir".to_owned()), Millis(0));
+    }
+    let effects = store.take_effects();
+    assert_eq!(
+        logs(&effects),
+        [
+            "the space  is not an absolute folder; its panels are ignored",
+            "the space relative/dir is not an absolute folder; its panels are ignored",
+        ]
+    );
+    assert_eq!(effects.len(), 2, "{effects:?}");
+}
+
 fn changed(events: &[PanelEvent]) -> Vec<(String, u64, PanelState)> {
     events
         .iter()
@@ -2880,6 +2898,28 @@ fn two_failed_pins_in_a_row_carry_one_couldnt_pin_prefix() {
         "{error}"
     );
     assert!(error.ends_with("retrying."), "{error}");
+}
+
+#[test]
+fn a_panel_id_holding_the_save_failure_text_keeps_the_rollback_text_stable() {
+    const ID: &str = "Couldn't save the scratch panel x";
+    let mut rig = Rig::new();
+    rig.screate(ID, "a", T).unwrap();
+    let (ticket, _) = saves(&rig.fx()).remove(0);
+    fail_save(&mut rig, ticket, "content.md");
+    rig.fx();
+    let mut errors = Vec::new();
+    for _ in 0..2 {
+        rig.store.pin(&space(), ID, rig.t()).unwrap();
+        let (ticket, _) = workspace_saves(&rig.fx()).remove(0);
+        rig.store
+            .apply_saved(ticket, conflict_on_panel_json(), rig.t());
+        rig.fx();
+        errors.push(rig.get(ID).0.file_error.unwrap());
+    }
+    assert_eq!(errors[0], errors[1]);
+    assert!(errors[1].starts_with("Couldn't pin: "), "{}", errors[1]);
+    assert!(errors[1].ends_with("retrying."), "{}", errors[1]);
 }
 
 #[test]

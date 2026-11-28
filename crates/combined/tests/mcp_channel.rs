@@ -107,7 +107,10 @@ fn mcp_open_without_a_match_is_unknown_caller() {
 #[test]
 fn a_terminal_with_an_empty_cwd_does_not_make_every_caller_match() {
     let server = server();
-    server.spawn_terminal_in(std::path::Path::new(""));
+    let term = server.spawn_terminal_in(std::path::Path::new(""));
+    wait_listed(&server, &term);
+    let socket = server.socket.to_str().unwrap().to_string();
+    server.callers.set_socket(Some(&socket));
     let mut wire = McpWire::unopened(WireClient::open(&server.socket).0);
     let nowhere = McpCaller {
         terminal_id: None,
@@ -116,7 +119,31 @@ fn a_terminal_with_an_empty_cwd_does_not_make_every_caller_match() {
     };
     let error = wire.try_open(nowhere).unwrap_err();
     assert_eq!(error.code, ErrorCode::UnknownCaller);
+    // The terminal itself names the empty space, which holds no panels: it counts as no
+    // terminal.
+    let in_empty = McpCaller {
+        terminal_id: Some(term.0.strip_prefix("fake:").unwrap().to_string()),
+        terminal_socket: Some(socket),
+        cwd: None,
+    };
+    let error = wire.try_open(in_empty).unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnknownCaller);
     assert!(wire.try_open(cwd_caller(&server)).is_ok());
+}
+
+/// Waits until the server's terminal list holds `term`.
+fn wait_listed(server: &PanelServer, term: &combine_protocol::TermId) {
+    let (mut client, _) = WireClient::open(&server.socket);
+    client.send(&ClientMessage::WatchTerminals(WatchTerminals {
+        request: RequestId(1),
+    }));
+    let listed = wait_until(Duration::from_secs(5), || {
+        matches!(
+            client.recv_within(Duration::from_millis(50)),
+            Some(DaemonMessage::Terminals(list)) if list.terminals.iter().any(|t| t.id == *term)
+        )
+    });
+    assert!(listed, "{term:?} was never listed");
 }
 
 #[test]

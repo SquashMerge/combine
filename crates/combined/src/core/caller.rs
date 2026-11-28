@@ -22,8 +22,8 @@ pub struct ResolvedCaller {
     pub by: CallerMatch,
 }
 
-/// The caller's terminal when the backend's identity accepts it and the terminal is listed,
-/// else the nearest listed space holding the caller's working directory, else `None`. Empty
+/// The caller's terminal when the backend's identity accepts it and the terminal is listed in a
+/// space with an absolute root, else the nearest listed space holding the caller's working directory, else `None`. Empty
 /// strings count as absent.
 pub fn resolve_caller(
     caller: &McpCaller,
@@ -56,5 +56,9 @@ fn terminal_space(
         .as_deref()
         .filter(|socket| !socket.is_empty())?;
     let term = identity?.terminal(id, socket)?;
-    terminals.space_of_terminal(&term)
+    // A terminal whose cwd isn't absolute (an empty one included) is in a space that holds no
+    // panels, so it counts as no terminal.
+    terminals
+        .space_of_terminal(&term)
+        .filter(|space| space.0.starts_with('/'))
 }
