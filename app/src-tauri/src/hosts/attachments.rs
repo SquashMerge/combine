@@ -15,11 +15,19 @@
 //! it, and never for an attachment on an open panel stream. Otherwise Rust never resumes and
 //! never acks, and it forwards acks untouched.
 //!
-//! Page loads: every reload or close of the webview closes all its streams and starts a new page
-//! generation. A page learns its generation once, when it loads ([`Attachments::page`]), and
-//! names it when it opens a stream, so an open the old page sent before it was torn down is
-//! refused instead of outliving it. The generation is kept under the router lock, so a stream is
-//! either opened before the close that ends its page, and closed by it, or refused.
+//! Pages: neither Tauri nor the webview names the document an IPC request came from, so each
+//! document names itself. At the start of its script it picks a random page ID and registers it
+//! ([`Attachments::register_page`]), and it names that ID in every stream it opens. A reload or a
+//! closed window ends the current page ([`Attachments::close_all_streams`]), and the next
+//! registration becomes current, closing whatever an earlier page still had open. An open naming
+//! any other page is refused and records nothing, so an open the old document sent before it was
+//! torn down can't outlive the reload. The current page is kept under the router lock, so a
+//! stream is either opened under a page that is still current, and closed when that page ends, or
+//! refused.
+//!
+//! The one assumption is that IPC from the webview is handled in the order it was sent. Then a
+//! registration the old document sent before the reload is handled before the new document's,
+//! which supersedes it and closes anything opened under it.
 //!
 //! Lock order is always the router, then [`Outbound`]. The sink is called under the router
 //! lock, which keeps each stream's deliveries in order, and so it must never call back into
@@ -60,8 +68,8 @@ pub trait TerminalSink: Send + Sync {
     fn deliver(&self, stream: StreamId, event: StreamDelivery<'_>);
 }
 
-/// An open named a page generation that has ended: the webview reloaded or closed since that
-/// page loaded.
+/// An open named a page that isn't current: the webview reloaded or closed since that page
+/// registered, or it never registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StalePage;
 
@@ -114,8 +122,9 @@ struct HostState {
 struct RouterState {
     hosts: BTreeMap<String, HostState>,
     streams: BTreeMap<StreamId, HostId>,
-    /// The current page generation. Each [`Attachments::close_all_streams`] starts a new one.
-    page: u64,
+    /// The page the current document registered. `None` after a reload or a closed window until
+    /// the next registration.
+    page: Option<String>,
 }
 
 impl RouterState {
@@ -177,22 +186,30 @@ impl Attachments {
         }
     }
 
-    /// The current page generation, which a page reads once when it loads.
-    pub fn page(&self) -> u64 {
-        self.state().page
+    /// A document registers the page ID it chose. It becomes the current page, and whatever an
+    /// earlier page still had open is closed, as on a reload. Registering the current page again
+    /// changes nothing.
+    pub fn register_page(&self, outbound: &Outbound, page: String) {
+        let mut state = self.state();
+        if state.page.as_deref() == Some(page.as_str()) {
+            return;
+        }
+        state.page = Some(page);
+        state.streams.clear();
+        state.orphan(outbound, |_| true);
     }
 
     /// Records the stream's host and tells the stream whether that host is connected. `page` is
-    /// the generation the opening page loaded in; an open from an earlier page is refused and
-    /// records nothing.
+    /// the ID the opening document registered; an open naming any page but the current one is
+    /// refused and records nothing.
     pub fn open_stream(
         &self,
         stream: StreamId,
         host_id: HostId,
-        page: u64,
+        page: &str,
     ) -> Result<(), StalePage> {
         let mut state = self.state();
-        if page != state.page {
+        if state.page.as_deref() != Some(page) {
             return Err(StalePage);
         }
         let host = state.host(&host_id);
@@ -216,11 +233,12 @@ impl Attachments {
         }
     }
 
-    /// Closes every stream: the webview that owned them reloaded or closed. A new page generation
-    /// starts, so an open the old page still sends is refused.
+    /// Closes every stream: the webview that owned them reloaded or closed. The current page
+    /// ends, so an open the old document still sends is refused; the next registration starts
+    /// the new one.
     pub fn close_all_streams(&self, outbound: &Outbound) {
         let mut state = self.state();
-        state.page += 1;
+        state.page = None;
         state.streams.clear();
         state.orphan(outbound, |_| true);
     }
@@ -641,7 +659,7 @@ mod tests {
 
         fn with_streams() -> Rig {
             let rig = Rig::new();
-            let page = rig.router.page();
+            let page = page(&rig.router, &rig.outbound);
             rig.router
                 .open_stream(S1, rig.host.clone(), page)
                 .expect("opened");
@@ -699,6 +717,14 @@ mod tests {
                 .is_none());
             self.seen();
         }
+    }
+
+    const PAGE: &str = "00112233445566778899aabbccddeeff";
+
+    /// Registers the tests' page on `router` and returns it. Registering it again changes nothing.
+    fn page(router: &Attachments, outbound: &Outbound) -> &'static str {
+        router.register_page(outbound, PAGE.to_string());
+        PAGE
     }
 
     fn options() -> AttachRequestOptions {
@@ -1114,7 +1140,7 @@ mod tests {
         rig.route(closed(10, 2));
         rig.router.close_stream(&rig.outbound, S2);
         rig.router
-            .open_stream(S2, rig.host.clone(), rig.router.page())
+            .open_stream(S2, rig.host.clone(), page(&rig.router, &rig.outbound))
             .expect("opened");
         assert!(rig.sent().is_empty());
         let sent_by_the_panel = ClientMessage::Detach(Detach {
@@ -1190,18 +1216,23 @@ mod tests {
     #[test]
     fn an_open_from_a_page_that_ended_is_refused_and_records_nothing() {
         let rig = Rig::new();
-        let old = rig.router.page();
+        let old = page(&rig.router, &rig.outbound);
         rig.router
             .open_stream(S1, rig.host.clone(), old)
             .expect("the current page opens");
-        // A reload: every stream closes and a new page starts.
+        // A reload: every stream closes and the page ends.
         rig.router.close_all_streams(&rig.outbound);
-        let new = rig.router.page();
-        assert_ne!(new, old);
         rig.seen();
         rig.sent();
 
-        // The old page sent this before it was torn down; it arrives after the reload.
+        // The old document sent this before it was torn down; it arrives after the reload,
+        // before the new document registers and after it.
+        assert_eq!(
+            rig.router.open_stream(S2, rig.host.clone(), old),
+            Err(StalePage)
+        );
+        let new = "ffeeddccbbaa99887766554433221100";
+        rig.router.register_page(&rig.outbound, new.to_string());
         assert_eq!(
             rig.router.open_stream(S2, rig.host.clone(), old),
             Err(StalePage)
@@ -1210,10 +1241,57 @@ mod tests {
         assert_eq!(rig.attach(S2), Err(ForwardError::UnknownStream));
         assert!(rig.sent().is_empty(), "nothing reached the daemon");
 
-        // The new page's own open works.
+        // The new document's own open works.
         rig.router
             .open_stream(S2, rig.host.clone(), new)
             .expect("the new page opens");
+        assert_eq!(rig.attach(S2), Ok(()));
+    }
+
+    #[test]
+    fn a_page_that_never_registered_opens_nothing() {
+        let rig = Rig::new();
+        assert_eq!(
+            rig.router.open_stream(S1, rig.host.clone(), PAGE),
+            Err(StalePage)
+        );
+        assert!(rig.seen().is_empty());
+    }
+
+    /// The old document's registration was still on its way at the reload, so it is handled
+    /// after it and becomes current until the new document's arrives. That registration closes
+    /// whatever the old page opened in between, as a reload does.
+    #[test]
+    fn a_registration_the_old_page_sent_before_the_reload_is_superseded_by_the_new_one() {
+        let rig = Rig::new();
+        rig.router.close_all_streams(&rig.outbound);
+        let old = "0123456789abcdef0123456789abcdef";
+        rig.router.register_page(&rig.outbound, old.to_string());
+        rig.router
+            .open_stream(S1, rig.host.clone(), old)
+            .expect("the late old registration is current for now");
+        rig.attached(S1, 10);
+
+        let new = "fedcba9876543210fedcba9876543210";
+        rig.router.register_page(&rig.outbound, new.to_string());
+        assert_eq!(
+            rig.sent(),
+            [ClientMessage::Detach(Detach {
+                attachment: AttachmentId(10)
+            })],
+            "the old page's attachment is finished as an orphan"
+        );
+        assert_eq!(rig.attach(S1), Err(ForwardError::UnknownStream));
+        assert_eq!(
+            rig.router.open_stream(S2, rig.host.clone(), old),
+            Err(StalePage)
+        );
+        rig.router
+            .open_stream(S2, rig.host.clone(), new)
+            .expect("the new page opens");
+
+        // The new document registering again keeps its streams.
+        rig.router.register_page(&rig.outbound, new.to_string());
         assert_eq!(rig.attach(S2), Ok(()));
     }
 
@@ -1224,14 +1302,16 @@ mod tests {
         let outbound = Arc::new(Outbound::default());
         let host = host_id(HOST_A);
         router
-            .open_stream(S1, host.clone(), router.page())
+            .open_stream(S1, host.clone(), page(&router, &Outbound::default()))
             .expect("opened");
         assert_eq!(
             router.attach(&outbound, S1, TermId("t".to_string()), options(), None),
             Err(ForwardError::NotConnected)
         );
         let (_rx, _registration) = connect(&outbound, &router, &host);
-        router.open_stream(S2, host, router.page()).expect("opened");
+        router
+            .open_stream(S2, host, page(&router, &Outbound::default()))
+            .expect("opened");
         let seen = std::mem::take(&mut *sink.0.lock().expect("sink"));
         assert_eq!(seen, [(S1, down()), (S1, up()), (S2, up()),]);
     }
@@ -1242,13 +1322,13 @@ mod tests {
         let router = Attachments::new(sink.clone());
         let host = host_id(HOST_A);
         router
-            .open_stream(S1, host.clone(), router.page())
+            .open_stream(S1, host.clone(), page(&router, &Outbound::default()))
             .expect("opened");
         let first = router.session_started(&host, Some("core-a".to_string()));
         router.session_ended_by(&host, first);
         router.session_started(&host, Some("core-b".to_string()));
         router
-            .open_stream(S2, host.clone(), router.page())
+            .open_stream(S2, host.clone(), page(&router, &Outbound::default()))
             .expect("opened");
         router.session_ended(&host);
         router.session_started(&host, None);
@@ -1291,7 +1371,7 @@ mod tests {
             .instance_learned(&host, session, "core-c".to_string());
         assert!(rig.seen().is_empty(), "the first instance stays");
         rig.router
-            .open_stream(StreamId(3), host.clone(), rig.router.page())
+            .open_stream(StreamId(3), host.clone(), page(&rig.router, &rig.outbound))
             .expect("opened");
         assert_eq!(rig.seen(), [(StreamId(3), core_b())]);
         assert_eq!(

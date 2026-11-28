@@ -10,7 +10,7 @@ import {
   TERMINAL_FOCUS_COMMAND,
   TERMINAL_INPUT_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
-  TERMINAL_PAGE_COMMAND,
+  TERMINAL_REGISTER_PAGE_COMMAND,
   TERMINAL_REQUEST_OWNERSHIP_COMMAND,
   TERMINAL_RESIZE_COMMAND,
   TERMINAL_RESUME_COMMAND,
@@ -102,16 +102,36 @@ function createStream(stream: string): TerminalStream {
   };
 }
 
+/** This document's page: the ID it picked for itself, and its registration with Rust. */
+export interface TerminalPage {
+  readonly id: string;
+  readonly registered: Promise<void>;
+}
+
+/** 128 random bits as 32 lowercase hex digits. */
+function pageId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 /**
- * The port for this page. It reads the page generation from Rust once, here, when the page
- * loads, and names it in every `terminal_open_stream`, so Rust can refuse an open this page
- * sends after it began to reload (SPEC, terminal panels, page loads). It is read now rather than
- * at the first open, which on an old page could come after the reload.
+ * Picks this document's page ID and registers it. `main.ts` calls this first, before anything
+ * waits, so the registration leaves before any of this document's opens (SPEC, terminal panels,
+ * page loads). Nothing else names the document an IPC request came from: Rust refuses an open
+ * naming any page but the one registered last, so a document that has begun to reload can't
+ * open a stream that outlives it.
  */
-export function createTauriTerminalPort(): TerminalPort {
-  const page = invoke<string>(TERMINAL_PAGE_COMMAND);
-  // Read by every open; a failure is reported there, not as an unhandled rejection.
-  page.catch(() => undefined);
+export function startTerminalPage(): TerminalPage {
+  const id = pageId();
+  const registered = invoke<void>(TERMINAL_REGISTER_PAGE_COMMAND, { page: id });
+  // Awaited by every open; a failure is reported there, not as an unhandled rejection.
+  registered.catch(() => undefined);
+  return { id, registered };
+}
+
+/** The port for `page`'s document. Every open waits for the page's registration and names it. */
+export function createTauriTerminalPort(page: TerminalPage): TerminalPort {
   return {
     async openStream(hostId, listener: TerminalStreamListener) {
       const channel = new Channel<unknown>();
@@ -135,9 +155,10 @@ export function createTauriTerminalPort(): TerminalPort {
       };
       let stream: string;
       try {
+        await page.registered;
         stream = await invoke<string>(TERMINAL_OPEN_STREAM_COMMAND, {
           hostId,
-          page: await page,
+          page: page.id,
           channel,
         });
       } catch (error) {

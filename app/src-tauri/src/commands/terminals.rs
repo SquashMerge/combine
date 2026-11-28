@@ -24,6 +24,7 @@ use crate::hosts::attachments::{
     Attachments, ForwardError, StalePage, StreamDelivery, StreamId, TerminalSink,
 };
 use crate::hosts::model::{DecimalU64, IpcCursor};
+use crate::hosts::outbound::Outbound;
 use crate::hosts::service::HostsService;
 
 /// The bytes before the payload of a data frame: attachment, epoch and seq, each a big-endian
@@ -328,16 +329,38 @@ fn send(service: &HostsService, stream: StreamId, message: ClientMessage) -> Res
         .map_err(forward_error)
 }
 
-/// The page generation the webview loaded in, a decimal string. A page reads it once, when it
-/// loads, and names it in every `terminal_open_stream`.
-#[tauri::command]
-pub fn terminal_page(service: State<'_, HostsService>) -> String {
-    service.attachments().page().to_string()
+/// A page ID: 128 random bits as 32 lowercase hex digits, which the document picks itself.
+fn page_id(text: &str) -> Result<&str, String> {
+    let well_formed = text.len() == 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if well_formed {
+        Ok(text)
+    } else {
+        Err(MALFORMED.to_string())
+    }
 }
 
-/// Opens a panel stream on `host_id` for the page that loaded in generation `page`, and returns
-/// the stream's ID, a decimal string. An open from a page that has since reloaded or closed is
-/// refused with `stale page`, and its channel is let go.
+/// The document registers the page ID it picked at the start of its script. It becomes the
+/// current page, and whatever an earlier page still had open is closed.
+#[tauri::command]
+pub fn terminal_register_page(
+    service: State<'_, HostsService>,
+    page: String,
+) -> Result<(), String> {
+    register_page(&service.attachments(), &service.outbound(), page)
+}
+
+fn register_page(router: &Attachments, outbound: &Outbound, page: String) -> Result<(), String> {
+    page_id(&page)?;
+    router.register_page(outbound, page);
+    Ok(())
+}
+
+/// Opens a panel stream on `host_id` for the document that registered `page`, and returns the
+/// stream's ID, a decimal string. An open naming any page but the current one (the document
+/// reloaded or closed since) is refused with `stale page`, and its channel is let go.
 #[tauri::command]
 pub fn terminal_open_stream(
     service: State<'_, HostsService>,
@@ -356,7 +379,7 @@ fn open_stream(
     page: &str,
     channel: Channel<InvokeResponseBody>,
 ) -> Result<String, String> {
-    let page = parse_decimal(page)?;
+    let page = page_id(page)?;
     let stream = sink.register(channel);
     match router.open_stream(stream, HostId(host_id), page) {
         Ok(()) => Ok(stream.0.to_string()),
@@ -773,7 +796,7 @@ mod tests {
         let fixture: Value = serde_json::from_str(&text).expect("fixture is JSON");
         let commands = &fixture["commands"];
         let ours = [
-            ("terminalPage", "terminal_page"),
+            ("terminalRegisterPage", "terminal_register_page"),
             ("terminalOpenStream", "terminal_open_stream"),
             ("terminalCloseStream", "terminal_close_stream"),
             ("terminalAttach", "terminal_attach"),
@@ -801,40 +824,58 @@ mod tests {
 
     #[test]
     fn an_open_from_a_page_that_reloaded_is_refused_and_its_channel_let_go() {
-        use crate::hosts::outbound::Outbound;
-
         let sink = Arc::new(TauriTerminalSink::default());
         let router = Attachments::new(sink.clone());
         let outbound = Outbound::default();
-        let old = router.page().to_string();
-        let first = open_stream(&sink, &router, "h".into(), &old, Channel::new(|_| Ok(())))
-            .expect("the current page opens");
-        assert_eq!(first, "1");
+        let old = "0123456789abcdef0123456789abcdef";
+        register_page(&router, &outbound, old.to_string()).expect("registered");
+        let open =
+            |page: &str| open_stream(&sink, &router, "h".into(), page, Channel::new(|_| Ok(())));
+        assert_eq!(open(old), Ok("1".to_string()));
 
         // The page reloads, as `on_page_load(Started)` does it.
         router.close_all_streams(&outbound);
         sink.clear();
-        let new = router.page().to_string();
-        assert_ne!(new, old);
 
-        // An open the old page sent before it was torn down arrives now.
-        assert_eq!(
-            open_stream(&sink, &router, "h".into(), &old, Channel::new(|_| Ok(()))),
-            Err("stale page".to_string())
-        );
-        assert!(sink.channels().is_empty(), "the refused channel was kept");
+        // An open the old document sent before it was torn down arrives now, before the new
+        // document registers and after.
+        assert_eq!(open(old), Err("stale page".to_string()));
+        let new = "fedcba9876543210fedcba9876543210";
+        register_page(&router, &outbound, new.to_string()).expect("registered");
+        assert_eq!(open(old), Err("stale page".to_string()));
+        assert!(sink.channels().is_empty(), "a refused channel was kept");
 
-        let opened = open_stream(&sink, &router, "h".into(), &new, Channel::new(|_| Ok(())))
-            .expect("the new page opens");
+        let opened = open(new).expect("the new page opens");
         assert_eq!(sink.channels().len(), 1);
         assert!(sink
             .channels()
             .contains_key(&stream_id(&opened).expect("an ID").0));
-        assert_eq!(
-            open_stream(&sink, &router, "h".into(), "x", Channel::new(|_| Ok(()))),
-            Err("malformed".to_string())
-        );
-        assert_eq!(sink.channels().len(), 1);
+    }
+
+    #[test]
+    fn a_page_id_is_32_lowercase_hex_digits() {
+        let sink = Arc::new(TauriTerminalSink::default());
+        let router = Attachments::new(sink.clone());
+        let outbound = Outbound::default();
+        for bad in [
+            "",
+            "x",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+        ] {
+            assert_eq!(
+                register_page(&router, &outbound, bad.to_string()),
+                Err("malformed".to_string()),
+                "{bad:?}"
+            );
+            assert_eq!(
+                open_stream(&sink, &router, "h".into(), bad, Channel::new(|_| Ok(()))),
+                Err("malformed".to_string()),
+                "{bad:?}"
+            );
+        }
+        assert!(sink.channels().is_empty());
     }
 
     #[test]

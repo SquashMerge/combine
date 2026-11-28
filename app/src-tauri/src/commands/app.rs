@@ -25,7 +25,7 @@ macro_rules! with_commands {
             state::client_state,
             state::set_client_space_state,
             state::set_last_space,
-            terminals::terminal_page,
+            terminals::terminal_register_page,
             terminals::terminal_open_stream,
             terminals::terminal_close_stream,
             terminals::terminal_attach,

@@ -1060,7 +1060,11 @@ mod tests {
     fn open_ready(rig: &mut Rig, instance: &str) {
         let request = watch_request(read_client(&mut rig.daemon));
         rig.attachments
-            .open_stream(STREAM, host_id(HOST_A), rig.attachments.page())
+            .open_stream(STREAM, host_id(HOST_A), {
+                rig.attachments
+                    .register_page(&rig.outbound, "p".to_string());
+                "p"
+            })
             .expect("opened");
         write_daemon(
             rig,
@@ -1134,7 +1138,11 @@ mod tests {
         let mut rig = start(events);
         let request = watch_request(read_client(&mut rig.daemon));
         rig.attachments
-            .open_stream(STREAM, host_id(HOST_A), rig.attachments.page())
+            .open_stream(STREAM, host_id(HOST_A), {
+                rig.attachments
+                    .register_page(&rig.outbound, "p".to_string());
+                "p"
+            })
             .expect("opened");
         assert_eq!(
             rig.terminals.deliveries(),
@@ -1182,7 +1190,11 @@ mod tests {
         let mut rig = start(events);
         let request = watch_request(read_client(&mut rig.daemon));
         rig.attachments
-            .open_stream(STREAM, host_id(HOST_A), rig.attachments.page())
+            .open_stream(STREAM, host_id(HOST_A), {
+                rig.attachments
+                    .register_page(&rig.outbound, "p".to_string());
+                "p"
+            })
             .expect("opened");
         write_daemon(
             &mut rig,
@@ -1206,7 +1218,11 @@ mod tests {
         wait_connection(&rig, up(CORE_A));
         const LATER: StreamId = StreamId(2);
         rig.attachments
-            .open_stream(LATER, host_id(HOST_A), rig.attachments.page())
+            .open_stream(LATER, host_id(HOST_A), {
+                rig.attachments
+                    .register_page(&rig.outbound, "p".to_string());
+                "p"
+            })
             .expect("opened");
         assert_eq!(
             rig.terminals.deliveries(),
