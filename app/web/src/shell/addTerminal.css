@@ -12,10 +12,14 @@
   padding: 0;
 }
 
+/* Everything in the menu comes from the host or the repo (labels, slots, folders, panel IDs,
+   reasons, errors), so any of it may be one unbroken word: all of it wraps anywhere, and a long
+   one never widens the menu or the rail. Commands keep their own whitespace handling below. */
 .add-terminal [role="menu"] {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-wrap: anywhere;
   margin-top: 8px;
   padding: 4px;
   background: var(--raised);
@@ -58,11 +62,6 @@
 
 .add-terminal [role="menu"] button:hover:not(:disabled) {
   background: var(--surface);
-}
-
-/* "Shell in <folder>" wraps anywhere, so a long folder never widens the menu. */
-.add-terminal [role="menu"] .detail {
-  overflow-wrap: anywhere;
 }
 
 .add-terminal .command {

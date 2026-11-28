@@ -213,7 +213,15 @@ describe('rail', () => {
       'max-width': '100%',
     });
     expect(declarations('.add-terminal [role="menu"] button > *')).toEqual({ 'max-width': '100%' });
-    expect(declarations('.add-terminal [role="menu"] .detail')).toEqual({ 'overflow-wrap': 'anywhere' });
+    // All of the menu's text wraps anywhere: labels, slots, folders, panel IDs, reasons, errors.
+    expect(declarations('.add-terminal [role="menu"]')['overflow-wrap']).toBe('anywhere');
+    const menuRules = rules.filter((r) => selectorList(r).some((s) => s.startsWith('.add-terminal')));
+    for (const r of menuRules) {
+      expect(r.declarations['overflow-wrap'] ?? 'anywhere', r.selector).toBe('anywhere');
+      expect(r.declarations['white-space'] ?? 'pre-wrap', r.selector).toMatch(/^(pre-wrap|normal)$/);
+      expect(r.declarations['word-break'], r.selector).toBeUndefined();
+      expect(r.declarations['text-overflow'], r.selector).toBeUndefined();
+    }
     expect(declarations('.add-terminal .command')).toMatchObject({
       'white-space': 'pre-wrap',
       'overflow-wrap': 'anywhere',

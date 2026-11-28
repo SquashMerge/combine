@@ -315,7 +315,7 @@ export function AddTerminalMenu({
               choose(SHELL_KEY, { kind: 'shell' });
             }}
           >
-            <span>{itemLabel(SHELL_KEY, 'Shell')}</span>
+            <span className="label">{itemLabel(SHELL_KEY, 'Shell')}</span>
             <span className="detail"> Shell in <code>{folderName(selected.path)}</code></span>
           </button>
           {listing.kind === 'loading' && <p role="status">Loading templates…</p>}
@@ -333,7 +333,7 @@ export function AddTerminalMenu({
                   choose(key, { kind: 'template', panel: template.panel, hash: template.hash });
                 }}
               >
-                <span>{itemLabel(key, template.title ?? template.slot)}</span>
+                <span className="label">{itemLabel(key, template.title ?? template.slot)}</span>
                 <code className="command">{formatCommandLine(template)}</code>
                 {template.cwd !== '' && (
                   <span className="detail">
