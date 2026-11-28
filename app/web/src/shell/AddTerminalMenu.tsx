@@ -54,6 +54,7 @@ export function AddTerminalMenu({
   const busy = useRef(false);
   const focusFirst = useRef(false);
   const firstItem = useRef<HTMLButtonElement>(null);
+  const root = useRef<HTMLDivElement>(null);
   const handledRequest = useRef(openRequest);
   // True from a palette request until a fresh key press: the key that ran the palette entry
   // may still be down, and its auto-repeat must not activate the item it focused.
@@ -84,7 +85,8 @@ export function AddTerminalMenu({
   useEffect(() => {
     if (!showMenu) return;
     function onKeyDown(event: globalThis.KeyboardEvent) {
-      if (event.key !== 'Escape') return;
+      // A dialog above the menu (the palette) that handled this Escape keeps it.
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
       event.preventDefault();
       close();
     }
@@ -173,7 +175,12 @@ export function AddTerminalMenu({
     const item = firstItem.current;
     if (item === null || item.disabled) return;
     focusFirst.current = false;
-    item.focus();
+    // The request yields to whatever took the focus since: a palette opened again, a close
+    // question, any other control. It takes the focus only from nowhere (the body) or from
+    // inside this menu.
+    const current = document.activeElement;
+    const free = current === null || current === document.body || root.current?.contains(current) === true;
+    if (free) item.focus();
   }
 
   useEffect(() => {
@@ -254,7 +261,7 @@ export function AddTerminalMenu({
   const itemLabel = (key: string, label: string) => (starting === key ? 'Starting…' : label);
 
   return (
-    <div className="add-terminal">
+    <div className="add-terminal" ref={root}>
       <button
         type="button"
         className="button-primary"

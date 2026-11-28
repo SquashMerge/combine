@@ -230,6 +230,42 @@ describe('App Add terminal', () => {
     expect(screen.getByRole('alert').textContent).toBe("Couldn't add the terminal: The host disconnected.");
   });
 
+  it('a_palette_opened_again_keeps_the_focus_when_the_pick_is_refused', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    spawn.deferSpawn();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add terminal' }));
+    });
+    await act(async () => {
+      fireEvent.click(shell(), { detail: 1 });
+    });
+    await runPaletteAddTerminal();
+    fireEvent.keyUp(document.body, { key: 'Enter' });
+    // The palette opens again over the starting menu, with a query that matches nothing.
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    await screen.findByRole('dialog', { name: 'Command palette' });
+    const input = screen.getByRole('combobox');
+    fireEvent.change(input, { target: { value: 'zzzz no match' } });
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      spawn.rejectSpawn('The host disconnected.');
+    });
+    // The waiting focus yields to the palette: its input keeps the focus, and Enter there picks
+    // nothing behind it.
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      fireEvent.keyDown(input, { key: 'Enter' });
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+    // Escape closes the palette, not the menu under it.
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
+    });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    expect(screen.getByRole('menu', { name: 'Add terminal' })).not.toBeNull();
+    expect(spawn.spawnCalls()).toHaveLength(1);
+  });
+
   it('the_palette_entry_with_the_menu_open_focuses_shell_without_listing_again', async () => {
     const { spawn } = await mount([terminal('t1', 'first')]);
     await act(async () => {
