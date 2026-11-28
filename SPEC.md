@@ -21,7 +21,7 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 **Changes from rev 38 (#91, S7 follow-ups):**
 
 - **Read-only layouts.** A tab's × and Pin are disabled while the layout is read-only, titled "This layout is read-only", as the palette already has no panel actions then. The app's close, pin and place handlers also check for a live, read-write layout themselves rather than relying on the disabled controls.
-- **Palette.** Cmd+K doesn't open the palette while the "Close scratch panel?" question is open.
+- **Close question.** Cmd+K doesn't open the palette while "Close scratch panel?" is open. The question is dropped when the layout becomes read-only, as it already was when the tree became held, and "Close and delete" checks the layout again before it sends.
 - **Daemon.** A panel that a close or remove has queued for unplacing isn't also unplaced by its `removed` event; only an expiry is unplaced from the event.
 - **Unchanged.** A stored tab choice still shows in front of a panel the daemon placed while the app was closed: a placement is compared only with a layout this client received just before it (see Client state, restore).
 
@@ -672,7 +672,7 @@ A rail of spaces grouped by host swaps the whole screen; a terminal navigator sw
 **Panel tabs**
 
 - Every tab of a listed panel has a × control; a tab that names no listed panel (missing or skipped) has it too. It is disabled while the panel list is still loading. A scratch panel's tab also has a Pin control; a persistent panel's tab doesn't.
-- × on a persistent panel sends `close_panel` at once. × on a scratch panel first asks: "Close scratch panel?" with "Closing <label> deletes its content, and it can't be restored. Pin it first to keep it in the project." and the buttons Cancel and "Close and delete". Escape, a click outside and Cancel cancel it, Cmd+K doesn't open the palette over it, and Tab moves between its two buttons. It is dropped when the space changes or the tree becomes held. × on a missing or skipped panel sends the layout op `remove_panel` and no `close_panel`, since the daemon holds no panel to close.
+- × on a persistent panel sends `close_panel` at once. × on a scratch panel first asks: "Close scratch panel?" with "Closing <label> deletes its content, and it can't be restored. Pin it first to keep it in the project." and the buttons Cancel and "Close and delete". Escape, a click outside and Cancel cancel it, Cmd+K doesn't open the palette over it, and Tab moves between its two buttons. It is dropped, as a Cancel, when the space changes, the tree becomes held or the layout becomes read-only, and "Close and delete" checks again that the layout is live and writable before it sends. × on a missing or skipped panel sends the layout op `remove_panel` and no `close_panel`, since the daemon holds no panel to close.
 - Pin sends `pin_panel` with no question.
 - A terminal tab has a × too, sending the layout op `remove_panel`, never `close_panel`. A loading panel list never disables it, but it is disabled while the tab waits for the host's terminal list. It has no Pin. Labels: `Active: <name>` (or `Active terminal`), the terminal's name, or the `TermId` when the tab is gone or waiting.
 - While the layout is read-only, every tab's × and Pin are disabled, titled "This layout is read-only", as the palette has no panel actions then. A held tree's own title wins.

@@ -307,6 +307,17 @@ describe('App panel placement and close', () => {
     expect(panelPort.actions).toEqual([]);
   });
 
+  it('the confirm dialog closes as a Cancel when the layout turns read-only', async () => {
+    const { panelPort, layoutPort } = await setup(twoTiles);
+    fireEvent.click(button('Close panel p1'));
+    expect(screen.getByRole('alertdialog')).not.toBeNull();
+    act(() => layoutPort.push(HOST_A, { ...layoutOf(twoTiles), layoutRevision: '2' as DecimalU64, readOnly: true }));
+    const stale = screen.queryByRole('button', { name: 'Close and delete' });
+    if (stale !== null) fireEvent.click(stale);
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(panelPort.actions).toEqual([]);
+  });
+
   it('Cmd+K does not open the palette over the confirm dialog', async () => {
     await setup(twoTiles);
     fireEvent.click(button('Close panel p1'));

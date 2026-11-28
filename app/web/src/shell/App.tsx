@@ -384,9 +384,11 @@ export function App({
     setConfirmClose(null);
   }, [selectedId]);
 
+  // The question is dropped, as a Cancel, once the layout stops being live and writable: held, or
+  // a newer layout for the same space that is read-only.
   useEffect(() => {
-    if (held !== null) setConfirmClose(null);
-  }, [held]);
+    if (!layoutEditable) setConfirmClose(null);
+  }, [layoutEditable]);
 
   // A panel the daemon put in front of a tile replaces whatever tab the user had chosen there, and a
   // panel placed from the palette takes focus once a tile holds it.
@@ -673,7 +675,10 @@ export function App({
           label={confirmClose.label}
           onCancel={() => setConfirmClose(null)}
           onConfirm={() => {
-            sendPanelAction('close', confirmClose.space, confirmClose.panel, confirmClose.label);
+            // Checked again here: the layout may have changed since the question opened.
+            if (layoutEditable && selectedId === spaceKeyId(confirmClose.space)) {
+              sendPanelAction('close', confirmClose.space, confirmClose.panel, confirmClose.label);
+            }
             setConfirmClose(null);
           }}
         />
