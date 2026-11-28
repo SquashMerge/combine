@@ -24,6 +24,7 @@ use daemon_support::{
     layout_server, refuse_default_herdr_core, seed_project_terminal, wait_until, LayoutServer,
     ShortTempDir, WireClient,
 };
+use panel_support::settled_read_count;
 use serde_json::{json, Map};
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -31,10 +32,9 @@ const WAIT: Duration = Duration::from_secs(10);
 const QUIET: Duration = Duration::from_millis(300);
 
 /// How long a test waits for the answer to a request: longer than `RECV_TIMEOUT`, because the
-/// answer to the first `watch_layout` of a space waits while the server loop has
-/// `FsFileStore::watch` set up its FSEvents streams, and a request sent after it waits too.
-/// That took up to 2 s with 32 of these test binaries running at once, and past 5 s under
-/// heavier load (#88).
+/// first `watch_layout` answer waits for the space's first read on the layout lane, and a
+/// request sent after it waits too. That took up to 2 s with 32 of these test binaries running
+/// at once, and past 5 s under heavier load (#88). The watch setup no longer delays it (#105).
 const REPLY_WAIT: Duration = Duration::from_secs(30);
 
 /// The next message within `wait`, skipping the `panels` frames a client that watches a space is
@@ -278,6 +278,8 @@ fn own_write_causes_no_reload_end_to_end() {
     let env = Env::new(PROMPT);
     let mut client = env.client();
     env.watch(&mut client, 1);
+    // The first read and the read after the watch are done, so the count is steady.
+    settled_read_count(&env.store, &env.space, LAYOUT_FILE, 2);
     let reads = env.reads();
     let revision = env.mutate(&mut client, 2, 0, split_main()).layout_revision;
     assert_eq!(revision, 1);

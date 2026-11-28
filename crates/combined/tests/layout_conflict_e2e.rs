@@ -32,11 +32,10 @@ const HOUR: LayoutTiming = LayoutTiming {
 /// FSEvents can be slow, so a push caused by an outside edit gets the bound `fs_watcher.rs` uses.
 const PUSH_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long a test waits for the answer to a request: longer than `RECV_TIMEOUT`, because the
-/// answer to the first `watch_layout` of a space waits while the server loop has
-/// `FsFileStore::watch` set up its FSEvents streams, and a request sent after it waits too.
-/// That took up to 2 s with 32 of these test binaries running at once, and past 5 s under
-/// heavier load (#88).
+/// How long a test waits for the answer to a request, or for a flush to reach the file: longer
+/// than `RECV_TIMEOUT`. Answers wait for the layout lane's file work queued ahead of them, and a
+/// flush's write runs on that lane after the answer that caused it. Under load (32 of these test
+/// binaries running at once, #88) file work took past 5 s.
 const REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The next message, skipping the `panels` frames a client that watches a space is sent. Use it
@@ -157,6 +156,22 @@ fn stored_ratio(work: &Path) -> f64 {
     }
 }
 
+/// Waits, up to `REPLY_WAIT`, until `layout.json` exists and holds a split at `ratio`. A flush
+/// runs on the layout lane, so an answer sent after it can arrive before its write lands. The
+/// write is a rename, so the file is never seen half written.
+fn wait_for_stored_ratio(work: &Path, ratio: f64) {
+    let file = work.join(".workspace").join(LAYOUT_FILE);
+    let deadline = std::time::Instant::now() + REPLY_WAIT;
+    while !(file.exists() && stored_ratio(work) == ratio) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never held ratio {ratio}",
+            file.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Serves a project over real files, splits it and flushes, then leaves one pending
 /// `set_ratio(0.3)` at revision 2. Returns what the tests need.
 struct Pending {
@@ -185,10 +200,11 @@ fn pending_ratio_change() -> Pending {
         panel: None,
     }];
     assert_eq!(mutate(&mut client, &space, 2, 0, split).layout_revision, 1);
-    // An unwatch flushes; the reply to the next watch proves it was handled.
+    // An unwatch flushes. Its write runs on the layout lane, and the reply to the next watch
+    // can come first, so wait for the file before the next change is made.
     client.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
     assert_eq!(watch(&mut client, &space, 3).layout_revision, 1);
-    assert_eq!(stored_ratio(&server.work), 0.5);
+    wait_for_stored_ratio(&server.work, 0.5);
 
     let set = vec![LayoutOp::SetRatio {
         leaves: vec!["main".to_string(), "side".to_string()],
@@ -473,7 +489,8 @@ fn unreadable_layout_file_is_never_replaced() {
     );
     // Well past the debounce and the max wait.
     std::thread::sleep(std::time::Duration::from_millis(300));
-    // An unwatch flushes; the reply to the next watch proves it was handled.
+    // An unwatch tries to flush. The reply to the next watch doesn't prove the attempt ran:
+    // shutdown below finishes the layout lane's work before the file is checked.
     client.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
     client.send(&ClientMessage::WatchLayout(WatchLayout {
         request: RequestId(3),

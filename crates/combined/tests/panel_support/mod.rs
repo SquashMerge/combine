@@ -25,7 +25,7 @@ use combined::ports::{
 };
 use combined::rpc::ServeOptions;
 use combined::testing::MemoryFileStore;
-use futures::stream::BoxStream;
+use futures::stream::{BoxStream, StreamExt};
 
 #[allow(unused_imports)]
 pub use combined::testing::{
@@ -204,6 +204,9 @@ pub enum StoreOp {
 enum StallKind {
     Read,
     List,
+    Write,
+    Landed,
+    Watch,
 }
 
 struct StallSlot {
@@ -231,6 +234,7 @@ pub struct StallingStore {
     slots: Mutex<Vec<StallSlot>>,
     entered: AtomicBool,
     log: Mutex<Vec<StoreOp>>,
+    muted: Arc<AtomicBool>,
 }
 
 impl StallingStore {
@@ -240,6 +244,7 @@ impl StallingStore {
             slots: Mutex::new(Vec::new()),
             entered: AtomicBool::new(false),
             log: Mutex::new(Vec::new()),
+            muted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -252,6 +257,29 @@ impl StallingStore {
     /// As [`StallingStore::stall`], for the next `list_dir`.
     pub fn stall_list(&self, space: &SpaceId, path: &str) -> Stall {
         self.arm_stall(StallKind::List, space, path)
+    }
+
+    /// As [`StallingStore::stall`], for the next `write`. `write_project` is never stalled.
+    pub fn stall_write(&self, space: &SpaceId, path: &str) -> Stall {
+        self.arm_stall(StallKind::Write, space, path)
+    }
+
+    /// As [`StallingStore::stall_write`], but the write lands first: the file holds the new
+    /// bytes while the call is held, and its outcome comes back on release.
+    pub fn stall_after_write(&self, space: &SpaceId, path: &str) -> Stall {
+        self.arm_stall(StallKind::Landed, space, path)
+    }
+
+    /// From now on, the changes the store reports are dropped, as if the watcher hadn't
+    /// delivered them yet. A daemon write's own echo is dropped too.
+    pub fn mute_changes(&self) {
+        self.muted.store(true, Ordering::SeqCst);
+    }
+
+    /// As [`StallingStore::stall`], for the next `watch` of `space`. The held watch hasn't reached
+    /// the memory store, so its watch count doesn't move until it is released.
+    pub fn stall_watch(&self, space: &SpaceId) -> Stall {
+        self.arm_stall(StallKind::Watch, space, "")
     }
 
     fn arm_stall(&self, kind: StallKind, space: &SpaceId, path: &str) -> Stall {
@@ -326,7 +354,10 @@ impl FileStore for StallingStore {
         bytes: Vec<u8>,
     ) -> Result<WriteOutcome, StoreError> {
         self.record(StoreOp::Write(path.to_string(), bytes.clone()));
-        self.inner.write(space, path, bytes).await
+        self.block_if_stalled(StallKind::Write, space, path);
+        let outcome = self.inner.write(space, path, bytes).await;
+        self.block_if_stalled(StallKind::Landed, space, path);
+        outcome
     }
 
     async fn write_project(
@@ -365,11 +396,16 @@ impl FileStore for StallingStore {
     }
 
     async fn watch(&self, space: &SpaceId) -> Result<(), StoreError> {
+        self.block_if_stalled(StallKind::Watch, space, "");
         self.inner.watch(space).await
     }
 
     fn changes(&self) -> BoxStream<'static, FileChange> {
-        self.inner.changes()
+        let muted = Arc::clone(&self.muted);
+        self.inner
+            .changes()
+            .filter(move |_| std::future::ready(!muted.load(Ordering::SeqCst)))
+            .boxed()
     }
 }
 
@@ -414,12 +450,17 @@ impl PanelRig {
 
     /// A rig whose file store is a [`StallingStore`] over the rig's memory store.
     pub fn stalling() -> (PanelRig, Arc<StallingStore>) {
+        PanelRig::stalling_with(PanelServerConfig::default())
+    }
+
+    /// [`PanelRig::stalling`], built from `config`, whose `served` store is replaced.
+    pub fn stalling_with(config: PanelServerConfig) -> (PanelRig, Arc<StallingStore>) {
         let store = Arc::new(MemoryFileStore::new());
         let stalling = Arc::new(StallingStore::new(Arc::clone(&store)));
         let served: Arc<dyn FileStore> = stalling.clone();
         let mut inner = PanelServer::start(PanelServerConfig {
             served: Some(served),
-            ..PanelServerConfig::default()
+            ..config
         });
         inner.store = store;
         (PanelRig { inner }, stalling)

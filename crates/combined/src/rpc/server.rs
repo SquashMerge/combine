@@ -27,6 +27,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::connection::{self, ConnEvent, WriterCmd};
 use super::flush::{FlushAt, FlushSchedule};
+use super::layout_lane::{LayoutIo, LayoutOutcome, LayoutQueued, LayoutWork, WatchSetup};
 use super::mcp_channel::{self, ChannelStart, McpLink, Offer};
 use super::panel_calls::{PanelCall, PanelHandle};
 use super::panel_lane::{LaneOutcome, PanelIo};
@@ -35,11 +36,10 @@ use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     dropped_notice, layout_snapshot, ops_from_wire, panel_error_code, panel_folder_refusal,
     panel_reply, panels_loading, panels_message, pin_answer, resolve_caller, ClientRender,
-    ConnectionId, DeleteFailure, Driver, LayoutEffect, LayoutOp, LayoutRead, LayoutWritten,
-    Layouts, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
-    PanelRead, PanelStore, PanelView, RenderStatuses, SpawnEffect, SpawnTicket, Spawns,
-    TerminalList, WatchError, LAYOUT_FILE, LAYOUT_MAX_BYTES, PANELS_DIR, PANEL_FILE,
-    PANEL_LIST_MAX, PANEL_MAX_BYTES,
+    ConnectionId, DeleteFailure, Driver, LayoutEffect, LayoutOp, Layouts, MutateError,
+    PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView,
+    RenderStatuses, SpawnEffect, SpawnTicket, Spawns, TerminalList, WatchError, LAYOUT_FILE,
+    PANELS_DIR,
 };
 use crate::mcp_server::{McpAudit, McpOptions};
 use crate::model::{
@@ -47,7 +47,7 @@ use crate::model::{
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, FileStore, StoreError, TerminalBackend, WallClock,
+    FileMark, StoreError, TerminalBackend, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -158,6 +158,8 @@ enum Wake {
     Panel,
     PanelCall(Option<PanelCall>),
     PanelIo(Result<LaneOutcome, JoinError>),
+    LayoutIo(Result<LayoutOutcome, JoinError>),
+    SetupDone(Result<WatchSetup, JoinError>),
     Housekeeping,
     WatchRetry,
 }
@@ -287,7 +289,6 @@ struct Server {
     listener: UnixListener,
     watch: Option<Watch>,
     layouts: Layouts,
-    store: Arc<dyn FileStore>,
     changes: Option<Changes>,
     flush_timer: Pin<Box<Sleep>>,
     flush_armed: bool,
@@ -296,6 +297,17 @@ struct Server {
     spawns: Spawns,
     spawning: Spawning,
     panels: PanelStore,
+    layout_io: LayoutIo,
+    /// The layout or template file work running on a blocking thread, if any.
+    layout_running: Option<BoxFuture<'static, Result<LayoutOutcome, JoinError>>>,
+    /// Layout and template work asked for and not started yet, in the order asked.
+    layout_queue: VecDeque<LayoutQueued>,
+    /// The watch setup running on its own blocking thread, if any.
+    setup_running: Option<BoxFuture<'static, Result<WatchSetup, JoinError>>>,
+    /// The space `setup_running` is setting up.
+    setup_space: Option<SpaceId>,
+    /// Spaces waiting for a watch setup, each at most once, in the order asked.
+    setup_queue: VecDeque<SpaceId>,
     panel_io: PanelIo,
     /// The panel file effect running on a blocking thread, if any.
     panel_running: Option<BoxFuture<'static, Result<LaneOutcome, JoinError>>>,
@@ -444,7 +456,6 @@ pub async fn serve_watched(
         watch: Some(watch),
         layouts: Layouts::new(layout_timing),
         changes: Some(file_store.changes()),
-        store: file_store,
         flush_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         flush_armed: false,
         layout_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
@@ -452,6 +463,12 @@ pub async fn serve_watched(
         spawns: Spawns::new(project_dirs),
         spawning: FuturesUnordered::new(),
         panels: PanelStore::new(panel_timing),
+        layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane)),
+        layout_running: None,
+        layout_queue: VecDeque::new(),
+        setup_running: None,
+        setup_space: None,
+        setup_queue: VecDeque::new(),
         panel_io: PanelIo::new(Arc::clone(&file_store_for_lane), scratch),
         panel_running: None,
         panel_queue: VecDeque::new(),
@@ -493,16 +510,18 @@ pub async fn serve_watched(
     if let Some(running) = server.panel_running.take() {
         let _ = running.await;
     }
+    // A watch setup in flight is awaited too, and the ones still queued are dropped.
+    if let Some(running) = server.setup_running.take() {
+        let _ = running.await;
+    }
+    server.setup_queue.clear();
     // A write that found an outside edit is rebased by the conflict and written by the second
     // pass. Panels have nothing to flush: a save retry still held here is lost, and a call
     // still queued is dropped with the receiver, which its handle reports as a stopped server.
-    for _ in 0..2 {
-        server.layouts.flush_all(server.clock.now());
-        server.run_layout_effects().await;
-    }
+    let flushed = server.finish_layouts().await;
     server.close_all();
     drop(lock);
-    result
+    result.and(flushed)
 }
 
 async fn next_item<T>(watch: &mut Option<BoxStream<'static, T>>) -> Option<T> {
@@ -512,12 +531,21 @@ async fn next_item<T>(watch: &mut Option<BoxStream<'static, T>>) -> Option<T> {
     }
 }
 
-async fn lane_next(
-    running: &mut Option<BoxFuture<'static, Result<LaneOutcome, JoinError>>>,
-) -> Result<LaneOutcome, JoinError> {
+async fn lane_next<T>(
+    running: &mut Option<BoxFuture<'static, Result<T, JoinError>>>,
+) -> Result<T, JoinError> {
     match running {
         Some(running) => running.await,
         None => std::future::pending().await,
+    }
+}
+
+/// What a lane's blocking thread produced: a panic is rethrown, a cancel stops the server.
+fn lane_result<T>(result: Result<T, JoinError>, cancelled: &str) -> Result<T, ServeError> {
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Err(ServeError::State(cancelled.to_string())),
     }
 }
 
@@ -540,6 +568,8 @@ impl Server {
                 () = &mut self.panel_timer, if self.panel_armed && self.panel_lane_idle() => Wake::Panel,
                 item = next_item(&mut self.panel_calls), if self.panel_calls.is_some() && self.panel_lane_idle() && self.parked_create.is_none() => Wake::PanelCall(item),
                 result = lane_next(&mut self.panel_running), if self.panel_running.is_some() => Wake::PanelIo(result),
+                result = lane_next(&mut self.layout_running), if self.layout_running.is_some() => Wake::LayoutIo(result),
+                result = lane_next(&mut self.setup_running), if self.setup_running.is_some() => Wake::SetupDone(result),
                 _ = self.housekeeping.tick() => Wake::Housekeeping,
                 _ = self.watch_retry.tick() => Wake::WatchRetry,
             };
@@ -610,20 +640,22 @@ impl Server {
                 Wake::PanelCall(None) => self.panel_calls = None,
                 Wake::PanelIo(result) => {
                     self.panel_running = None;
-                    match result {
-                        Ok(outcome) => self.apply_lane_outcome(outcome),
-                        Err(error) if error.is_panic() => {
-                            std::panic::resume_unwind(error.into_panic())
-                        }
-                        Err(_) => {
-                            return Err(ServeError::State(
-                                "the panel file work was cancelled".to_string(),
-                            ))
-                        }
-                    }
+                    let outcome = lane_result(result, "the panel file work was cancelled")?;
+                    self.apply_lane_outcome(outcome);
+                }
+                Wake::LayoutIo(result) => {
+                    self.layout_running = None;
+                    let outcome = lane_result(result, "the layout file work was cancelled")?;
+                    self.apply_layout_outcome(outcome);
+                }
+                Wake::SetupDone(result) => {
+                    self.setup_running = None;
+                    self.setup_space = None;
+                    let setup = lane_result(result, "the watch setup was cancelled")?;
+                    self.apply_watch_setup(setup);
                 }
                 Wake::Housekeeping => self.driver.core_mut().tick(self.clock.now()),
-                Wake::WatchRetry => self.retry_watches().await,
+                Wake::WatchRetry => self.retry_watches(),
             }
             self.settle().await?;
         }
@@ -951,7 +983,7 @@ impl Server {
             state.watch_unanswered = Some(request);
         }
         match self.layouts.watch(conn, space, request.0, known, now) {
-            Ok(()) => {}
+            Ok(()) => self.check_layout_backlog(conn),
             Err(WatchError::UnknownSpace) => {
                 if let Some(state) = self.conns.get_mut(&conn) {
                     state.watch_unanswered = None;
@@ -1040,7 +1072,17 @@ impl Server {
             return;
         };
         state.layout_out.push_back(item);
-        if state.layout_out.len() > self.options.watch_answer_limit {
+        self.check_layout_backlog(conn);
+    }
+
+    /// Disconnects `conn` when its layout replies pass `watch_answer_limit`: those unread, and
+    /// the answers to its watches still waiting for the space's first read.
+    fn check_layout_backlog(&mut self, conn: ConnectionId) {
+        let Some(state) = self.conns.get(&conn).filter(|state| !state.closing) else {
+            return;
+        };
+        let backlog = state.layout_out.len() + self.layouts.waiting_for(conn);
+        if backlog > self.options.watch_answer_limit {
             eprintln!(
                 "combined: connection {} left more than {} layout replies unread; disconnecting",
                 conn.0, self.options.watch_answer_limit
@@ -1262,12 +1304,6 @@ impl Server {
         })
     }
 
-    /// Asks the file store to watch `space`.
-    async fn watch_space(&mut self, space: &SpaceId) {
-        let result = self.store.watch(space).await;
-        self.watched(space, result);
-    }
-
     /// What the file store answered when asked to watch `space`. A refusal is remembered and
     /// retried every `watch_retry`, and logged when it starts or its text changes, not on every
     /// retry.
@@ -1294,58 +1330,199 @@ impl Server {
         }
     }
 
-    async fn retry_watches(&mut self) {
+    /// Queues a watch setup for every space the file store could not watch.
+    fn retry_watches(&mut self) {
         let spaces: Vec<SpaceId> = self.unwatched.keys().cloned().collect();
         for space in spaces {
-            self.watch_space(&space).await;
+            self.queue_watch(space);
         }
     }
 
-    /// Runs the file store work the layouts asked for. Each outcome is reported before the next
-    /// effect runs and before the change stream is polled again, so the hash of the daemon's
-    /// own write is known by the time its echo arrives.
-    async fn run_layout_effects(&mut self) {
+    /// Queues a watch setup for `space`, unless one is running or queued for it already.
+    fn queue_watch(&mut self, space: SpaceId) {
+        if self.setup_space.as_ref() == Some(&space) || self.setup_queue.contains(&space) {
+            return;
+        }
+        self.setup_queue.push_back(space);
+    }
+
+    /// Starts the next queued watch setup if none is running. Setups run one at a time on a
+    /// thread of their own, so a slow one holds neither the loop nor the layout lane.
+    fn start_watch_setup(&mut self) {
+        if self.setup_running.is_some() {
+            return;
+        }
+        if let Some(space) = self.setup_queue.pop_front() {
+            self.setup_space = Some(space.clone());
+            self.setup_running = Some(self.layout_io.watch(space));
+        }
+    }
+
+    /// Reports what a watch setup found. A space watched for the first time is read again,
+    /// since an edit made while the watch was being set up raised no event; a recovery already
+    /// re-reads the layout and the panels.
+    fn apply_watch_setup(&mut self, setup: WatchSetup) {
+        let ok = setup.result.is_ok();
+        let recovered = ok && self.unwatched.contains_key(&setup.space);
+        self.watched(&setup.space, setup.result);
+        if ok && !recovered {
+            self.layouts.apply_change(&setup.space);
+        }
+    }
+
+    /// Takes what the layouts and the spawns asked for. A watch joins the watch-setup queue;
+    /// reads, writes and template work join the layout lane's queue, and the next item of each
+    /// starts if its thread is idle. A spawn is started and not awaited: its
+    /// outcome arrives as `Wake::Spawned`. This is the only place the daemon starts a terminal,
+    /// and only a `spawn_terminal` request leads here.
+    fn pump_layouts(&mut self) {
         loop {
-            let effects = self.layouts.take_effects();
-            if effects.is_empty() {
-                return;
+            let layout_effects = self.layouts.take_effects();
+            let spawn_effects = self.spawns.take_effects();
+            if layout_effects.is_empty() && spawn_effects.is_empty() {
+                break;
             }
-            for effect in effects {
+            for effect in layout_effects {
                 match effect {
-                    LayoutEffect::Watch { space } => {
-                        self.watch_space(&space).await;
-                    }
+                    LayoutEffect::Watch { space } => self.queue_watch(space),
                     LayoutEffect::Read { space } => {
-                        let read =
-                            match self.store.read(&space, LAYOUT_FILE, LAYOUT_MAX_BYTES).await {
-                                Ok(file) => LayoutRead::from(file),
-                                Err(error) => LayoutRead::from(error),
-                            };
-                        self.layouts.apply_read(&space, read, self.clock.now());
+                        self.layout_queue.push_back(LayoutQueued::Read(space));
                     }
-                    LayoutEffect::Write { space, bytes, .. } => {
-                        // The file must still be what the daemon last saw. The window between
-                        // this read and the write's rename can't be closed: an outside write
-                        // landing in it is overwritten.
-                        let expected = FileMark::from(self.layouts.known_hash(&space));
-                        let current = self.store.read(&space, LAYOUT_FILE, LAYOUT_MAX_BYTES).await;
-                        if !expected.matches(&current) {
-                            let read = match current {
-                                Ok(file) => LayoutRead::from(file),
-                                Err(error) => LayoutRead::from(error),
-                            };
-                            self.layouts
-                                .apply_write_conflict(&space, read, self.clock.now());
-                            continue;
-                        }
-                        let written = match self.store.write(&space, LAYOUT_FILE, bytes).await {
-                            Ok(outcome) => LayoutWritten::from(outcome),
-                            Err(error) => LayoutWritten::from(error),
-                        };
-                        self.layouts.apply_write(&space, written, self.clock.now());
+                    LayoutEffect::Write { space, .. } => {
+                        self.layout_queue.push_back(LayoutQueued::Write(space));
                     }
                 }
             }
+            for effect in spawn_effects {
+                match effect {
+                    SpawnEffect::ListPanels { ticket, space } => {
+                        self.layout_queue
+                            .push_back(LayoutQueued::ListPanels { ticket, space });
+                    }
+                    SpawnEffect::ReadPanels {
+                        ticket,
+                        space,
+                        panels,
+                    } => {
+                        self.layout_queue.push_back(LayoutQueued::ReadPanels {
+                            ticket,
+                            space,
+                            panels,
+                        });
+                    }
+                    SpawnEffect::Spawn { ticket, spec } => {
+                        let backend = Arc::clone(self.driver.backend());
+                        self.spawning
+                            .push(Box::pin(async move { (ticket, backend.spawn(spec).await) }));
+                    }
+                }
+            }
+        }
+        self.start_layout_work();
+        self.start_watch_setup();
+    }
+
+    /// Starts the next queued item if the lane is idle. A write takes its bytes and the hash its
+    /// comparing read expects now, after every earlier outcome has been applied, and is skipped
+    /// when the layouts no longer want it. Template work whose connection has gone is skipped
+    /// with no file work.
+    fn start_layout_work(&mut self) {
+        while self.layout_running.is_none() {
+            let Some(queued) = self.layout_queue.pop_front() else {
+                return;
+            };
+            let work = match queued {
+                LayoutQueued::Read(space) => LayoutWork::Read { space },
+                LayoutQueued::Write(space) => {
+                    match self.layouts.start_write(&space, self.clock.now()) {
+                        Some(start) => LayoutWork::Write {
+                            space,
+                            bytes: start.bytes,
+                            expected: FileMark::from(start.known_hash),
+                        },
+                        None => continue,
+                    }
+                }
+                LayoutQueued::ListPanels { ticket, space } => {
+                    if !self.spawns.is_live(ticket) {
+                        continue;
+                    }
+                    LayoutWork::ListPanels { ticket, space }
+                }
+                LayoutQueued::ReadPanels {
+                    ticket,
+                    space,
+                    panels,
+                } => {
+                    if !self.spawns.is_live(ticket) {
+                        continue;
+                    }
+                    LayoutWork::ReadPanels {
+                        ticket,
+                        space,
+                        panels,
+                    }
+                }
+            };
+            self.layout_running = Some(self.layout_io.start(work));
+        }
+    }
+
+    /// Reports what the lane found to the layouts or the spawns.
+    fn apply_layout_outcome(&mut self, outcome: LayoutOutcome) {
+        let now = self.clock.now();
+        match outcome {
+            LayoutOutcome::Read { space, read } => self.layouts.apply_read(&space, read, now),
+            LayoutOutcome::Conflict { space, read } => {
+                self.layouts.apply_write_conflict(&space, read, now);
+            }
+            LayoutOutcome::Written { space, written } => {
+                self.layouts.apply_write(&space, written, now);
+            }
+            LayoutOutcome::Listing { ticket, listing } => {
+                self.spawns.apply_listing(ticket, listing);
+            }
+            LayoutOutcome::Panels { ticket, reads } => self.spawns.apply_panels(ticket, reads),
+        }
+    }
+
+    /// Runs the layouts' last flush at shutdown: queued template work is dropped, and the lane's
+    /// running and queued reads and writes are run dry first, so a write still in flight
+    /// doesn't hold its space out of the flush. Then two passes flush the pending ops and run
+    /// the lane dry: a write that found an outside edit is rebased by the conflict and written
+    /// by the second pass.
+    async fn finish_layouts(&mut self) -> Result<(), ServeError> {
+        self.layout_queue
+            .retain(|queued| matches!(queued, LayoutQueued::Read(_) | LayoutQueued::Write(_)));
+        self.drain_layout_lane().await?;
+        for _ in 0..2 {
+            self.layouts.flush_all(self.clock.now());
+            self.drain_layout_lane().await?;
+        }
+        Ok(())
+    }
+
+    /// Awaits the running item, applies its outcome and starts the next, until the lane is
+    /// idle. Only reads and writes are queued: watches are dropped and spawns never taken.
+    async fn drain_layout_lane(&mut self) -> Result<(), ServeError> {
+        loop {
+            for effect in self.layouts.take_effects() {
+                match effect {
+                    LayoutEffect::Read { space } => {
+                        self.layout_queue.push_back(LayoutQueued::Read(space));
+                    }
+                    LayoutEffect::Write { space, .. } => {
+                        self.layout_queue.push_back(LayoutQueued::Write(space));
+                    }
+                    LayoutEffect::Watch { .. } => {}
+                }
+            }
+            self.start_layout_work();
+            let Some(running) = self.layout_running.take() else {
+                return Ok(());
+            };
+            let outcome = lane_result(running.await, "the layout file work was cancelled")?;
+            self.apply_layout_outcome(outcome);
         }
     }
 
@@ -1361,48 +1538,6 @@ impl Server {
             for conn in self.layouts.subscribers(&space) {
                 if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
                     state.layout_stale = true;
-                }
-            }
-        }
-    }
-
-    /// Runs the file store and backend work the spawns asked for. A spawn is started and not
-    /// awaited here: its outcome arrives as `Wake::Spawned`. This is the only place the daemon
-    /// starts a terminal, and only a `spawn_terminal` request leads here.
-    async fn run_spawn_effects(&mut self) {
-        loop {
-            let effects = self.spawns.take_effects();
-            if effects.is_empty() {
-                return;
-            }
-            for effect in effects {
-                match effect {
-                    SpawnEffect::ListPanels { ticket, space } => {
-                        let listing = self
-                            .store
-                            .list_dir(&space, PANELS_DIR, PANEL_LIST_MAX)
-                            .await;
-                        self.spawns.apply_listing(ticket, listing);
-                    }
-                    SpawnEffect::ReadPanels {
-                        ticket,
-                        space,
-                        panels,
-                    } => {
-                        let limit = usize::try_from(PANEL_MAX_BYTES).unwrap_or(usize::MAX);
-                        let mut reads = Vec::with_capacity(panels.len());
-                        for panel in panels {
-                            let path = format!("{PANELS_DIR}/{panel}/{PANEL_FILE}");
-                            let read = self.store.read(&space, &path, limit).await;
-                            reads.push((panel, PanelRead::from(read)));
-                        }
-                        self.spawns.apply_panels(ticket, reads);
-                    }
-                    SpawnEffect::Spawn { ticket, spec } => {
-                        let backend = Arc::clone(self.driver.backend());
-                        self.spawning
-                            .push(Box::pin(async move { (ticket, backend.spawn(spec).await) }));
-                    }
                 }
             }
         }
@@ -1835,9 +1970,8 @@ impl Server {
     async fn settle(&mut self) -> Result<(), ServeError> {
         loop {
             self.driver.run_effects(self.clock.now()).await;
-            self.run_layout_effects().await;
+            self.pump_layouts();
             self.queue_layouts();
-            self.run_spawn_effects().await;
             self.queue_spawn_replies();
             self.settle_panels();
             // A removed connection's unwatch can flush a layout.
