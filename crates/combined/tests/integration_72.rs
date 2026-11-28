@@ -209,8 +209,10 @@ fn releasing_the_panel_read_first_leaves_the_layout_read_held() {
     expect_push_with_ratio(&client, 0.3);
 }
 
-/// A held layout watch setup and a held panel read at once: terminal output flows and the
-/// panel read completes on release, with the watch setup still held.
+/// A held layout watch setup, with the space's panel watch already in place: terminal output
+/// flows, and the panel lane still creates, reads and applies a panel while the setup is held.
+/// No panel read is held. A panel watch queued behind a slow setup would wait for it on the
+/// watcher's lock (SPEC.md, `FileStore` port); this test doesn't queue one.
 #[test]
 fn a_held_watch_setup_does_not_hold_the_panel_lane() {
     let (rig, store) = PanelRig::stalling_with(PanelServerConfig {
