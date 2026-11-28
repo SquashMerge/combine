@@ -38,6 +38,9 @@ export function AddTerminalMenu({ port, snapshot, selected, onSpawned }: AddTerm
   const [spawnError, setSpawnError] = useState<string | null>(null);
   const generation = useRef(0);
   const busy = useRef(false);
+  // The host reconnected while a pick was running: the list is stale, but listing again then would
+  // drop the pick's answer, so the refresh waits for that answer.
+  const refreshOwed = useRef(false);
   const selectedId = selected === null ? null : spaceKeyId(selected);
 
   const host =
@@ -49,6 +52,7 @@ export function AddTerminalMenu({ port, snapshot, selected, onSpawned }: AddTerm
   useEffect(() => {
     generation.current += 1;
     busy.current = false;
+    refreshOwed.current = false;
     setOpen(false);
     setStarting(null);
     setSpawnError(null);
@@ -68,12 +72,17 @@ export function AddTerminalMenu({ port, snapshot, selected, onSpawned }: AddTerm
     };
   }, [showMenu]);
 
-  // The host connected again while the menu was open: its old list may be stale, so list again.
+  // The host connected again while the menu was open: its old list may be stale, so list again,
+  // now or, while a pick runs, once it is answered.
   const wasConnected = useRef(connected);
+  const connectedNow = useRef(connected);
+  connectedNow.current = connected;
   useEffect(() => {
     const reconnected = connected && !wasConnected.current;
     wasConnected.current = connected;
-    if (reconnected && open && !busy.current && selected !== null) loadTemplates(selected);
+    if (!reconnected || !open || selected === null) return;
+    if (busy.current) refreshOwed.current = true;
+    else loadTemplates(selected);
     // Only a change of connection lists again; `open` and `selected` are read as they are now.
   }, [connected]);
 
@@ -83,11 +92,13 @@ export function AddTerminalMenu({ port, snapshot, selected, onSpawned }: AddTerm
     if (busy.current) return;
     generation.current += 1;
     busy.current = false;
+    refreshOwed.current = false;
     setOpen(false);
     setStarting(null);
   }
 
   function loadTemplates(space: SpaceKey) {
+    refreshOwed.current = false;
     generation.current += 1;
     const mine = generation.current;
     setListing({ kind: 'loading' });
@@ -122,6 +133,7 @@ export function AddTerminalMenu({ port, snapshot, selected, onSpawned }: AddTerm
       (terminal) => {
         if (generation.current !== mine) return;
         busy.current = false;
+        refreshOwed.current = false;
         setStarting(null);
         setOpen(false);
         onSpawned(selected, terminal);
@@ -137,6 +149,9 @@ export function AddTerminalMenu({ port, snapshot, selected, onSpawned }: AddTerm
           return;
         }
         setSpawnError(`Couldn't add the terminal: ${messageOf(error)}`);
+        // A reconnect during the pick owes the menu a new list; the refusal stays shown above it.
+        // Still disconnected, the reconnect itself lists again.
+        if (refreshOwed.current && connectedNow.current) loadTemplates(selected);
       },
     );
   }

@@ -2,6 +2,10 @@
 //! command, the user's click in Add terminal. These textual checks hold that layout: outside
 //! `commands/spawn.rs`, no production code builds a `spawn_terminal` or `list_templates`
 //! message. Test modules at the end of a file are left out, and so are comment lines.
+//!
+//! This is a guard over today's spellings, not a proof of exclusivity: an imported variant (`use
+//! ClientMessage::SpawnTerminal`) or an aliased payload type would get past it. Review still owns
+//! that rule.
 
 use std::fs;
 use std::path::{Path, PathBuf};

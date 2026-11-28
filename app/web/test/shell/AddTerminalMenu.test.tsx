@@ -442,6 +442,63 @@ describe('AddTerminalMenu', () => {
     expect(screen.queryByRole('menuitem', { name: /Claude/ })).toBeNull();
   });
 
+  describe('a reconnect while a pick is starting', () => {
+    const at = (state: Parameters<typeof host>[2]) =>
+      snapshot([host('mac', HOST_A, state, [space(HOST_A, alpha.path)])]);
+
+    async function reconnectDuringPick() {
+      const port = new MemorySpawnPort();
+      port.setList(list({ templates: [template()] }));
+      port.deferSpawn();
+      const onSpawned = vi.fn();
+      const view = render(
+        <AddTerminalMenu port={port} snapshot={at(connected)} selected={alpha} onSpawned={onSpawned} />,
+      );
+      const show = (state: Parameters<typeof host>[2]) =>
+        view.rerender(
+          <AddTerminalMenu port={port} snapshot={at(state)} selected={alpha} onSpawned={onSpawned} />,
+        );
+      await open();
+      await click(/^Shell/);
+      show({ kind: 'connecting' });
+      port.setList(list({ templates: [template({ panel: 'fresh', title: 'Fresh', hash: HASH_2 })] }));
+      await act(async () => {
+        show(connected);
+      });
+      // Listing now would drop the pick's answer: the refresh waits for it.
+      expect(port.listCalls()).toHaveLength(1);
+      expect(screen.getByText('Starting…')).toBeTruthy();
+      return { port, onSpawned };
+    }
+
+    it('a_refusal_stays_shown_and_the_menu_lists_again', async () => {
+      const { port, onSpawned } = await reconnectDuringPick();
+      await act(async () => {
+        port.rejectSpawn('The host disconnected.');
+      });
+      expect(port.listCalls()).toHaveLength(2);
+      expect(screen.getByRole('menuitem', { name: /Fresh/ })).toBeTruthy();
+      expect(screen.queryByRole('menuitem', { name: /Claude/ })).toBeNull();
+      expect(screen.getByRole('alert').textContent).toBe(
+        "Couldn't add the terminal: The host disconnected.",
+      );
+      expect(onSpawned).not.toHaveBeenCalled();
+    });
+
+    it('a_success_still_opens_the_new_terminal_and_closes', async () => {
+      const { port, onSpawned } = await reconnectDuringPick();
+      await act(async () => {
+        port.resolveSpawn('hc:t8' as TermId);
+      });
+      expect(onSpawned).toHaveBeenCalledExactlyOnceWith(alpha, 'hc:t8');
+      expect(menu()).toBeNull();
+      expect(port.listCalls()).toHaveLength(1);
+      await open();
+      expect(port.listCalls()).toHaveLength(2);
+      expect(screen.getByRole('menuitem', { name: /Fresh/ })).toBeTruthy();
+    });
+  });
+
   it('a_reconnect_while_closed_lists_nothing', async () => {
     const port = new MemorySpawnPort();
     const onSpawned = vi.fn();
