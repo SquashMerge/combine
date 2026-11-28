@@ -16,9 +16,7 @@ use std::time::{Duration, Instant};
 use combine_protocol::PanelState;
 use combined::adapters::fs::file_store::FsFileStore;
 use combined::adapters::fs::scratch_store::FsScratchStore;
-use combined::core::{
-    PanelApiError, PanelCreate, PanelUpdate, PanelView, MAX_PANELS, SCRATCH_TTL_MS,
-};
+use combined::core::{PanelApiError, PanelCreate, PanelUpdate, PanelView};
 use combined::model::{Lifetime, SpaceId};
 use combined::ports::{FileStore, ScratchStore};
 use combined::rpc::{PanelHandle, ServerHandle};
@@ -371,8 +369,11 @@ fn an_idempotency_key_on_disk_survives_a_restart() {
 
 #[test]
 fn the_101st_panel_on_disk_is_refused_and_nothing_is_written() {
+    // SPEC: a space holds at most 100 panels. Spelled out, not taken from MAX_PANELS, so a
+    // changed constant fails here.
+    const LIMIT: usize = 100;
     let rig = FsRig::new();
-    for n in 0..MAX_PANELS {
+    for n in 0..LIMIT {
         rig.panels
             .create(&rig.space, named(&format!("p{n}"), markdown("x")))
             .unwrap();
@@ -384,11 +385,15 @@ fn the_101st_panel_on_disk_is_refused_and_nothing_is_written() {
     assert_eq!(
         refused,
         PanelApiError::PanelLimit {
-            count: MAX_PANELS,
-            limit: MAX_PANELS
+            count: LIMIT,
+            limit: LIMIT
         }
     );
     assert!(!rig.panel_dir("extra").exists());
+    let folders = fs::read_dir(rig.work.join(".workspace/panels"))
+        .unwrap()
+        .count();
+    assert_eq!(folders, LIMIT);
 }
 
 // AC9
@@ -412,10 +417,18 @@ fn a_scratch_panel_on_disk_survives_a_restart_and_expires_after_7_days() {
     let (view, source) = rig.get("s").unwrap();
     assert_eq!((view.lifetime, source.as_str()), (Lifetime::Scratch, "one"));
 
-    rig.wall.advance(SCRATCH_TTL_MS + 1);
+    // SPEC: 7 days after its last change. Spelled out, not taken from SCRATCH_TTL_MS. The
+    // sweep runs every 50 ms here, so several run a millisecond short of the boundary.
+    const SEVEN_DAYS_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+    rig.wall.advance(SEVEN_DAYS_MS - 1);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(folder.exists(), "swept before 7 days had passed");
+    assert_eq!(rig.get("s").unwrap().0.state, PanelState::Validated);
+
+    rig.wall.advance(1);
     assert!(
         wait_until(BOUND, || !folder.exists()),
-        "the expired scratch panel was never swept"
+        "the scratch panel wasn't swept at 7 days"
     );
     assert_eq!(rig.get("s").unwrap().0.state, PanelState::Removed);
     assert!(rig.panel_dir("q").join("panel.json").exists());
