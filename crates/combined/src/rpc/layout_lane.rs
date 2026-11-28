@@ -1,6 +1,8 @@
 //! The layout lane: the layouts' reads and writes and the template reads run on a blocking
 //! thread, one at a time, beside the panel lane, so a slow layout or template file never holds
-//! the server loop. The loop applies each outcome before the next item starts.
+//! the server loop. The loop applies each outcome before the next item starts. A space's watch
+//! setups run on their own blocking thread, one at a time, so a slow setup holds neither the loop
+//! nor the lane.
 
 use std::sync::Arc;
 
@@ -77,6 +79,12 @@ pub(super) enum LayoutOutcome {
     },
 }
 
+/// What a watch setup found, for the server's `watched` call.
+pub(super) struct WatchSetup {
+    pub space: SpaceId,
+    pub result: Result<(), StoreError>,
+}
+
 /// The store the lane's work uses.
 pub(super) struct LayoutIo {
     store: Arc<dyn FileStore>,
@@ -96,6 +104,22 @@ impl LayoutIo {
     ) -> BoxFuture<'static, Result<LayoutOutcome, JoinError>> {
         let store = Arc::clone(&self.store);
         let work = async move { run(&*store, work).await };
+        let handle = tokio::runtime::Handle::current();
+        Box::pin(tokio::task::spawn_blocking(move || handle.block_on(work)))
+    }
+
+    /// Sets up the watch of `space` on a blocking thread of its own, beside the lane's.
+    ///
+    /// It must be called inside the server's runtime.
+    pub(super) fn watch(
+        &self,
+        space: SpaceId,
+    ) -> BoxFuture<'static, Result<WatchSetup, JoinError>> {
+        let store = Arc::clone(&self.store);
+        let work = async move {
+            let result = store.watch(&space).await;
+            WatchSetup { space, result }
+        };
         let handle = tokio::runtime::Handle::current();
         Box::pin(tokio::task::spawn_blocking(move || handle.block_on(work)))
     }

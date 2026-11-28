@@ -27,7 +27,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::connection::{self, ConnEvent, WriterCmd};
 use super::flush::{FlushAt, FlushSchedule};
-use super::layout_lane::{LayoutIo, LayoutOutcome, LayoutQueued, LayoutWork};
+use super::layout_lane::{LayoutIo, LayoutOutcome, LayoutQueued, LayoutWork, WatchSetup};
 use super::mcp_channel::{self, ChannelStart, McpLink, Offer};
 use super::panel_calls::{PanelCall, PanelHandle};
 use super::panel_lane::{LaneOutcome, PanelIo};
@@ -47,7 +47,7 @@ use crate::model::{
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, FileStore, StoreError, TerminalBackend, WallClock,
+    FileMark, StoreError, TerminalBackend, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -159,6 +159,7 @@ enum Wake {
     PanelCall(Option<PanelCall>),
     PanelIo(Result<LaneOutcome, JoinError>),
     LayoutIo(Result<LayoutOutcome, JoinError>),
+    SetupDone(Result<WatchSetup, JoinError>),
     Housekeeping,
     WatchRetry,
 }
@@ -288,7 +289,6 @@ struct Server {
     listener: UnixListener,
     watch: Option<Watch>,
     layouts: Layouts,
-    store: Arc<dyn FileStore>,
     changes: Option<Changes>,
     flush_timer: Pin<Box<Sleep>>,
     flush_armed: bool,
@@ -302,6 +302,12 @@ struct Server {
     layout_running: Option<BoxFuture<'static, Result<LayoutOutcome, JoinError>>>,
     /// Layout and template work asked for and not started yet, in the order asked.
     layout_queue: VecDeque<LayoutQueued>,
+    /// The watch setup running on its own blocking thread, if any.
+    setup_running: Option<BoxFuture<'static, Result<WatchSetup, JoinError>>>,
+    /// The space `setup_running` is setting up.
+    setup_space: Option<SpaceId>,
+    /// Spaces waiting for a watch setup, each at most once, in the order asked.
+    setup_queue: VecDeque<SpaceId>,
     panel_io: PanelIo,
     /// The panel file effect running on a blocking thread, if any.
     panel_running: Option<BoxFuture<'static, Result<LaneOutcome, JoinError>>>,
@@ -450,7 +456,6 @@ pub async fn serve_watched(
         watch: Some(watch),
         layouts: Layouts::new(layout_timing),
         changes: Some(file_store.changes()),
-        store: file_store,
         flush_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         flush_armed: false,
         layout_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
@@ -461,6 +466,9 @@ pub async fn serve_watched(
         layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane)),
         layout_running: None,
         layout_queue: VecDeque::new(),
+        setup_running: None,
+        setup_space: None,
+        setup_queue: VecDeque::new(),
         panel_io: PanelIo::new(Arc::clone(&file_store_for_lane), scratch),
         panel_running: None,
         panel_queue: VecDeque::new(),
@@ -502,6 +510,11 @@ pub async fn serve_watched(
     if let Some(running) = server.panel_running.take() {
         let _ = running.await;
     }
+    // A watch setup in flight is awaited too, and the ones still queued are dropped.
+    if let Some(running) = server.setup_running.take() {
+        let _ = running.await;
+    }
+    server.setup_queue.clear();
     // A write that found an outside edit is rebased by the conflict and written by the second
     // pass. Panels have nothing to flush: a save retry still held here is lost, and a call
     // still queued is dropped with the receiver, which its handle reports as a stopped server.
@@ -556,6 +569,7 @@ impl Server {
                 item = next_item(&mut self.panel_calls), if self.panel_calls.is_some() && self.panel_lane_idle() && self.parked_create.is_none() => Wake::PanelCall(item),
                 result = lane_next(&mut self.panel_running), if self.panel_running.is_some() => Wake::PanelIo(result),
                 result = lane_next(&mut self.layout_running), if self.layout_running.is_some() => Wake::LayoutIo(result),
+                result = lane_next(&mut self.setup_running), if self.setup_running.is_some() => Wake::SetupDone(result),
                 _ = self.housekeeping.tick() => Wake::Housekeeping,
                 _ = self.watch_retry.tick() => Wake::WatchRetry,
             };
@@ -634,8 +648,14 @@ impl Server {
                     let outcome = lane_result(result, "the layout file work was cancelled")?;
                     self.apply_layout_outcome(outcome);
                 }
+                Wake::SetupDone(result) => {
+                    self.setup_running = None;
+                    self.setup_space = None;
+                    let setup = lane_result(result, "the watch setup was cancelled")?;
+                    self.apply_watch_setup(setup);
+                }
                 Wake::Housekeeping => self.driver.core_mut().tick(self.clock.now()),
-                Wake::WatchRetry => self.retry_watches().await,
+                Wake::WatchRetry => self.retry_watches(),
             }
             self.settle().await?;
         }
@@ -1274,12 +1294,6 @@ impl Server {
         })
     }
 
-    /// Asks the file store to watch `space`.
-    async fn watch_space(&mut self, space: &SpaceId) {
-        let result = self.store.watch(space).await;
-        self.watched(space, result);
-    }
-
     /// What the file store answered when asked to watch `space`. A refusal is remembered and
     /// retried every `watch_retry`, and logged when it starts or its text changes, not on every
     /// retry.
@@ -1306,19 +1320,52 @@ impl Server {
         }
     }
 
-    async fn retry_watches(&mut self) {
+    /// Queues a watch setup for every space the file store could not watch.
+    fn retry_watches(&mut self) {
         let spaces: Vec<SpaceId> = self.unwatched.keys().cloned().collect();
         for space in spaces {
-            self.watch_space(&space).await;
+            self.queue_watch(space);
         }
     }
 
-    /// Takes what the layouts and the spawns asked for. A watch runs here, before the space's
-    /// first read is queued; reads, writes and template work join the layout lane's queue, and
-    /// the next item starts if the lane is idle. A spawn is started and not awaited: its
+    /// Queues a watch setup for `space`, unless one is running or queued for it already.
+    fn queue_watch(&mut self, space: SpaceId) {
+        if self.setup_space.as_ref() == Some(&space) || self.setup_queue.contains(&space) {
+            return;
+        }
+        self.setup_queue.push_back(space);
+    }
+
+    /// Starts the next queued watch setup if none is running. Setups run one at a time on a
+    /// thread of their own, so a slow one holds neither the loop nor the layout lane.
+    fn start_watch_setup(&mut self) {
+        if self.setup_running.is_some() {
+            return;
+        }
+        if let Some(space) = self.setup_queue.pop_front() {
+            self.setup_space = Some(space.clone());
+            self.setup_running = Some(self.layout_io.watch(space));
+        }
+    }
+
+    /// Reports what a watch setup found. A space watched for the first time is read again,
+    /// since an edit made while the watch was being set up raised no event; a recovery already
+    /// re-reads the layout and the panels.
+    fn apply_watch_setup(&mut self, setup: WatchSetup) {
+        let ok = setup.result.is_ok();
+        let recovered = ok && self.unwatched.contains_key(&setup.space);
+        self.watched(&setup.space, setup.result);
+        if ok && !recovered {
+            self.layouts.apply_change(&setup.space);
+        }
+    }
+
+    /// Takes what the layouts and the spawns asked for. A watch joins the watch-setup queue;
+    /// reads, writes and template work join the layout lane's queue, and the next item of each
+    /// starts if its thread is idle. A spawn is started and not awaited: its
     /// outcome arrives as `Wake::Spawned`. This is the only place the daemon starts a terminal,
     /// and only a `spawn_terminal` request leads here.
-    async fn pump_layouts(&mut self) {
+    fn pump_layouts(&mut self) {
         loop {
             let layout_effects = self.layouts.take_effects();
             let spawn_effects = self.spawns.take_effects();
@@ -1327,7 +1374,7 @@ impl Server {
             }
             for effect in layout_effects {
                 match effect {
-                    LayoutEffect::Watch { space } => self.watch_space(&space).await,
+                    LayoutEffect::Watch { space } => self.queue_watch(space),
                     LayoutEffect::Read { space } => {
                         self.layout_queue.push_back(LayoutQueued::Read(space));
                     }
@@ -1362,6 +1409,7 @@ impl Server {
             }
         }
         self.start_layout_work();
+        self.start_watch_setup();
     }
 
     /// Starts the next queued item if the lane is idle. A write takes its bytes and the hash its
@@ -1909,7 +1957,7 @@ impl Server {
     async fn settle(&mut self) -> Result<(), ServeError> {
         loop {
             self.driver.run_effects(self.clock.now()).await;
-            self.pump_layouts().await;
+            self.pump_layouts();
             self.queue_layouts();
             self.queue_spawn_replies();
             self.settle_panels();

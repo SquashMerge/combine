@@ -205,6 +205,7 @@ enum StallKind {
     Read,
     List,
     Write,
+    Watch,
 }
 
 struct StallSlot {
@@ -258,6 +259,12 @@ impl StallingStore {
     /// As [`StallingStore::stall`], for the next `write`. `write_project` is never stalled.
     pub fn stall_write(&self, space: &SpaceId, path: &str) -> Stall {
         self.arm_stall(StallKind::Write, space, path)
+    }
+
+    /// As [`StallingStore::stall`], for the next `watch` of `space`. The held watch hasn't reached
+    /// the memory store, so its watch count doesn't move until it is released.
+    pub fn stall_watch(&self, space: &SpaceId) -> Stall {
+        self.arm_stall(StallKind::Watch, space, "")
     }
 
     fn arm_stall(&self, kind: StallKind, space: &SpaceId, path: &str) -> Stall {
@@ -372,6 +379,7 @@ impl FileStore for StallingStore {
     }
 
     async fn watch(&self, space: &SpaceId) -> Result<(), StoreError> {
+        self.block_if_stalled(StallKind::Watch, space, "");
         self.inner.watch(space).await
     }
 
