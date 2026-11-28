@@ -4,7 +4,7 @@ import type { PanelPort, Unsubscribe } from '../../src/ipc/port';
 import type { HostId } from '../../src/model/ids';
 import {
   type PanelContent,
-  PanelFetchError,
+  PanelRequestError,
   PanelFetchQueue,
   type PanelsChanged,
   type PanelsEvent,
@@ -18,7 +18,7 @@ export interface RawSend {
   space: string;
   panel: string;
   resolve: (content: PanelContent) => void;
-  reject: (error: PanelFetchError) => void;
+  reject: (error: PanelRequestError) => void;
 }
 
 /** One `close_panel` or `pin_panel` call, left unanswered until the test settles it. */
@@ -28,7 +28,7 @@ export interface PanelAction {
   space: string;
   panel: string;
   resolve: () => void;
-  reject: (error: PanelFetchError) => void;
+  reject: (error: PanelRequestError) => void;
 }
 
 /** A panel port over a real PanelFetchQueue, with a raw `get_panel` send the test can answer. */
@@ -87,7 +87,7 @@ export class MemoryPanelPort implements PanelPort {
     if (event.kind === 'disconnected') {
       this.queue.disconnected(event.hostId as HostId);
       for (const send of this.sends.filter((s) => s.hostId === event.hostId)) {
-        send.reject(new PanelFetchError(null, 'The host disconnected.'));
+        send.reject(new PanelRequestError(null, 'The host disconnected.'));
       }
     }
     for (const listener of [...this.listeners]) listener(event);

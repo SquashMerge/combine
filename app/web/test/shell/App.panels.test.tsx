@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { type ClientState, defaultClientState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
-import { type PanelContent, PanelFetchError, type PanelSummary, parsePanelsChanged } from '../../src/model/panels';
+import { type PanelContent, PanelRequestError, type PanelSummary, parsePanelsChanged } from '../../src/model/panels';
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -235,7 +235,7 @@ describe('App panel placement and close', () => {
   it('a failed close shows its error text', async () => {
     const { panelPort } = await setup();
     fireEvent.click(button('Close panel p2'));
-    await act(async () => panelPort.actions[0]?.reject(new PanelFetchError('panel_busy', 'it is busy')));
+    await act(async () => panelPort.actions[0]?.reject(new PanelRequestError('panel_busy', 'it is busy')));
     expect((await screen.findByText("Couldn't close p2: it is busy")).getAttribute('role')).toBe('alert');
   });
 
@@ -243,7 +243,7 @@ describe('App panel placement and close', () => {
     const { panelPort } = await setup();
     fireEvent.click(button('Pin panel p1'));
     expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['pin', 'p1']]);
-    await act(async () => panelPort.actions[0]?.reject(new PanelFetchError(null, 'no room')));
+    await act(async () => panelPort.actions[0]?.reject(new PanelRequestError(null, 'no room')));
     expect(await screen.findByText("Couldn't pin p1: no room")).not.toBeNull();
   });
 
@@ -304,6 +304,31 @@ describe('App panel placement and close', () => {
     expect(screen.getByRole('alertdialog')).not.toBeNull();
     act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(panelPort.actions).toEqual([]);
+  });
+
+  it('Cmd+K does not open the palette over the confirm dialog', async () => {
+    await setup(twoTiles);
+    fireEvent.click(button('Close panel p1'));
+    expect(screen.getByRole('alertdialog')).not.toBeNull();
+    openPalette();
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    fireEvent.click(button('Cancel'));
+    openPalette();
+    expect(screen.getByRole('dialog', { name: 'Command palette' })).not.toBeNull();
+  });
+
+  it('a read-only layout disables every tab × and Pin, as the palette has no panel actions', async () => {
+    const { panelPort, layoutPort } = await setup(twoTiles);
+    act(() => layoutPort.push(HOST_A, { ...layoutOf(twoTiles), layoutRevision: '2' as DecimalU64, readOnly: true }));
+    await waitFor(() => expect((button('Close panel p4') as HTMLButtonElement).disabled).toBe(true));
+    for (const name of ['Close panel p1', 'Close panel p6', 'Pin panel p1', 'Pin panel p6']) {
+      const control = button(name) as HTMLButtonElement;
+      expect(control.disabled, name).toBe(true);
+      expect(control.title, name).toBe('This layout is read-only');
+    }
+    openPalette();
+    expect(screen.queryByRole('option', { name: /Close panel/ })).toBeNull();
     expect(panelPort.actions).toEqual([]);
   });
 

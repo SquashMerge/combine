@@ -117,8 +117,24 @@ describe('fuzzy', () => {
     }
   });
 
-  it('scores a 64 KiB text with a 32-character query within the test timeout', () => {
-    const text = 'ab'.repeat(32 * 1024);
-    expect(fuzzyScore('ab'.repeat(16), text)).not.toBeNull();
+  it('scores a 64 KiB text with a 32-character query in bounded time', () => {
+    // A synchronous scorer can't be stopped by the test timeout, so a slow one would hang. The
+    // sizes grow in steps (text doubled, query two characters longer) and each step must finish
+    // within the budget, so a scorer worse than query × text fails at the first step over it,
+    // a few times the budget at most, instead of running on.
+    const budgetMs = 1000;
+    let text = 'ab'.repeat(2);
+    let query = 'ab';
+    for (;;) {
+      const started = performance.now();
+      const score = fuzzyScore(query, text);
+      const took = performance.now() - started;
+      expect(score, `${query.length} in ${text.length}`).not.toBeNull();
+      expect(took, `${query.length}-character query in ${text.length} bytes`).toBeLessThan(budgetMs);
+      if (text.length >= 64 * 1024 && query.length >= 32) break;
+      if (text.length < 64 * 1024) text = text.repeat(2);
+      if (query.length < 32) query = query + 'ab';
+    }
+    expect([text.length, query.length]).toEqual([64 * 1024, 32]);
   });
 });

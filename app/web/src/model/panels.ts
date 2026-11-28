@@ -283,12 +283,13 @@ export interface SpacePanelsView {
   list: PanelList | null;
 }
 
-export class PanelFetchError extends Error {
+/** A failed panel call: a fetch, a close or a pin. `code` is the daemon's error code, if it sent one. */
+export class PanelRequestError extends Error {
   readonly code: string | null;
 
   constructor(code: string | null, message: string) {
     super(message);
-    this.name = 'PanelFetchError';
+    this.name = 'PanelRequestError';
     this.code = code;
   }
 }
@@ -301,7 +302,7 @@ type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'disconnected' }>;
 interface PendingWait {
   hostId: string;
   resolve: (event: ReplyEvent) => void;
-  reject: (error: PanelFetchError) => void;
+  reject: (error: PanelRequestError) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -342,12 +343,12 @@ export class PanelReplies {
     if (displaced !== undefined) {
       clearTimeout(displaced.timer);
       this.pending.delete(key);
-      displaced.reject(new PanelFetchError(null, 'Another request took this reply.'));
+      displaced.reject(new PanelRequestError(null, 'Another request took this reply.'));
     }
     return new Promise<ReplyEvent>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key);
-        reject(new PanelFetchError(null, 'No reply from the host within 30 s.'));
+        reject(new PanelRequestError(null, 'No reply from the host within 30 s.'));
       }, PANEL_FETCH_TIMEOUT_MS);
       this.pending.set(key, { hostId, resolve, reject, timer });
     });
@@ -360,7 +361,7 @@ export class PanelReplies {
         if (wait.hostId !== event.hostId) continue;
         clearTimeout(wait.timer);
         this.pending.delete(key);
-        wait.reject(new PanelFetchError(null, 'The host disconnected.'));
+        wait.reject(new PanelRequestError(null, 'The host disconnected.'));
       }
       for (const [key, buffered] of [...this.early]) {
         if (buffered.hostId === event.hostId) this.early.delete(key);
@@ -372,7 +373,7 @@ export class PanelReplies {
     if (wait !== undefined) {
       clearTimeout(wait.timer);
       this.pending.delete(key);
-      if (event.kind === 'error') wait.reject(new PanelFetchError(event.code, event.message));
+      if (event.kind === 'error') wait.reject(new PanelRequestError(event.code, event.message));
       else wait.resolve(event);
       return;
     }
@@ -388,12 +389,12 @@ export class PanelReplies {
 
 function settled(event: ReplyEvent): Promise<ReplyEvent> {
   return event.kind === 'error'
-    ? Promise.reject(new PanelFetchError(event.code, event.message))
+    ? Promise.reject(new PanelRequestError(event.code, event.message))
     : Promise.resolve(event);
 }
 
-function unexpectedReply(): PanelFetchError {
-  return new PanelFetchError(null, 'The host sent an unexpected reply.');
+function unexpectedReply(): PanelRequestError {
+  return new PanelRequestError(null, 'The host sent an unexpected reply.');
 }
 
 export const PANEL_FETCHES_IN_FLIGHT = 4;
@@ -403,7 +404,7 @@ interface Waiting {
   panel: string;
   urgent: boolean;
   resolve: (content: PanelContent) => void;
-  reject: (error: PanelFetchError) => void;
+  reject: (error: PanelRequestError) => void;
 }
 
 interface HostQueue {
@@ -440,7 +441,7 @@ export class PanelFetchQueue {
       } else {
         call.urgent = urgent || replaced.urgent;
         host.waiting[at] = call;
-        replaced.reject(new PanelFetchError('superseded', 'A newer request replaced this one.'));
+        replaced.reject(new PanelRequestError('superseded', 'A newer request replaced this one.'));
       }
       this.pump(hostId, host);
     });
@@ -452,7 +453,7 @@ export class PanelFetchQueue {
     if (host === undefined) return;
     const rejected = host.waiting;
     host.waiting = [];
-    for (const call of rejected) call.reject(new PanelFetchError(null, 'The host disconnected.'));
+    for (const call of rejected) call.reject(new PanelRequestError(null, 'The host disconnected.'));
   }
 
   inFlight(hostId: HostId): number {
@@ -491,8 +492,8 @@ export class PanelFetchQueue {
         },
         (cause: unknown) => {
           done();
-          if (cause instanceof PanelFetchError) next.reject(cause);
-          else next.reject(new PanelFetchError(null, cause instanceof Error ? cause.message : String(cause)));
+          if (cause instanceof PanelRequestError) next.reject(cause);
+          else next.reject(new PanelRequestError(null, cause instanceof Error ? cause.message : String(cause)));
         },
       );
     }

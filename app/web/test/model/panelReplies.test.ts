@@ -4,7 +4,7 @@ import {
   EARLY_PANEL_REPLY_LIMIT,
   PANEL_FETCH_TIMEOUT_MS,
   type PanelContent,
-  PanelFetchError,
+  PanelRequestError,
   PanelReplies,
   type PanelsChanged,
 } from '../../src/model/panels';
@@ -63,7 +63,7 @@ describe('PanelReplies', () => {
   it('rejects an early error when it is waited for', async () => {
     const replies = new PanelReplies();
     replies.onEvent(failure(2));
-    await expect(replies.wait('h1', req(2))).rejects.toBeInstanceOf(PanelFetchError);
+    await expect(replies.wait('h1', req(2))).rejects.toBeInstanceOf(PanelRequestError);
   });
 
   it('ignores list events', async () => {
@@ -155,7 +155,7 @@ describe('PanelReplies', () => {
     const replies = new PanelReplies();
     const first = replies.wait('h1', req(1));
     const second = replies.wait('h1', req(1));
-    await expect(first).rejects.toBeInstanceOf(PanelFetchError);
+    await expect(first).rejects.toBeInstanceOf(PanelRequestError);
     replies.onEvent(panel(1));
     await expect(second).resolves.toBe(content);
     expect(vi.getTimerCount()).toBe(0);

@@ -1976,7 +1976,7 @@ fn unknown_ids_while_loading_are_space_loading() {
 
 #[test]
 fn close_and_pin_on_a_space_that_failed_to_list_answer_the_listing_text() {
-    let mut rig = Rig::new();
+    let rig = Rig::new();
     let mut store = started_store(rig.timing);
     store.add_space(&space(), rig.t());
     store.take_effects();
@@ -1996,7 +1996,6 @@ fn close_and_pin_on_a_space_that_failed_to_list_answer_the_listing_text() {
         close.to_string(),
         "the space's panels couldn't be listed: boom"
     );
-    let _ = &mut rig;
 }
 
 #[test]

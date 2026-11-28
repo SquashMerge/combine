@@ -1748,7 +1748,14 @@ impl Server {
                     state: PanelState::Removed,
                     ..
                 } => {
-                    let expired = !self.panels.close_pending(&space, &panel)
+                    // Only an expiry is taken out here. A close or remove queued its own
+                    // unplace in `removals`, which `answer_panel_requests` runs.
+                    let queued = self
+                        .removals
+                        .iter()
+                        .any(|(gone_space, gone)| *gone_space == space && *gone == panel);
+                    let expired = !queued
+                        && !self.panels.close_pending(&space, &panel)
                         && matches!(
                             self.panels.get(&space, &panel),
                             Ok((view, _)) if view.state == PanelState::Removed

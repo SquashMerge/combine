@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { dictWith, emptyDict } from '../../src/model/dict';
 import { type LayoutNode, type LayoutSnapshot, parseLayoutEvent } from '../../src/model/layout';
@@ -172,13 +172,15 @@ describe('TileTree panel controls', () => {
     lifetime,
   });
 
-  function mountPanels(options: { held?: HeldReason | null; actionError?: string | null; busy?: string[] } = {}) {
+  function mountPanels(
+    options: { held?: HeldReason | null; actionError?: string | null; busy?: string[]; readOnly?: boolean } = {},
+  ) {
     const handlers = { onCloseTab: vi.fn(), onPinPanel: vi.fn() };
     const onSplit = vi.fn();
     const onClose = vi.fn();
     render(
       <TileTree
-        layout={fixtureLayout({ error: null, dropped: null })}
+        layout={fixtureLayout({ error: null, dropped: null, readOnly: options.readOnly ?? false })}
         notice={null}
         error={null}
         focusedTile="t1"
@@ -230,6 +232,18 @@ describe('TileTree panel controls', () => {
     expect(control('Close panel p1').title).toBe('Working…');
     expect(control('Pin panel p1').disabled).toBe(true);
     expect(control('Close panel p2').disabled).toBe(false);
+  });
+
+  it('a read-only layout disables every × and Pin with its own title, and a held title wins', () => {
+    mountPanels({ readOnly: true });
+    for (const name of ['Close panel p1', 'Close panel p2', 'Pin panel p1']) {
+      expect(control(name).disabled, name).toBe(true);
+      expect(control(name).title, name).toBe('This layout is read-only');
+    }
+    cleanup();
+    mountPanels({ readOnly: true, held: 'disconnected' });
+    expect(control('Close panel p1').title).toBe('Host disconnected');
+    expect(control('Pin panel p1').title).toBe('Host disconnected');
   });
 
   it('shows an action error as an alert', () => {

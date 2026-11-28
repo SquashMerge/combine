@@ -6,16 +6,19 @@ import { fuzzyFilter } from './fuzzy';
 import {
   type PaletteHandlers,
   type PalettePanels,
-  buildPaletteEntries,   runPaletteAction,
+  buildPaletteEntries,
+  runPaletteAction,
 } from './paletteEntries';
 import { useGlobalShortcut } from './useGlobalShortcut';
 
 interface CommandPaletteProps extends PaletteHandlers {
   snapshot: HostsSnapshot;
   panels?: PalettePanels | null;
+  /** Another modal dialog is open: Cmd+K doesn't open the palette over it. */
+  blocked?: boolean;
 }
 
-interface PaletteDialogProps extends CommandPaletteProps {
+interface PaletteDialogProps extends Omit<CommandPaletteProps, 'blocked'> {
   onClose: () => void;
 }
 
@@ -120,9 +123,11 @@ function PaletteDialog({ snapshot, panels = null, onClose, ...handlers }: Palett
   );
 }
 
-export function CommandPalette(props: CommandPaletteProps) {
+export function CommandPalette({ blocked = false, ...props }: CommandPaletteProps) {
   const [open, setOpen] = useState(false);
-  const toggle = useCallback(() => setOpen((on) => !on), []);
+  const blockedRef = useRef(blocked);
+  blockedRef.current = blocked;
+  const toggle = useCallback(() => setOpen((on) => (on ? false : !blockedRef.current)), []);
   const close = useCallback(() => setOpen(false), []);
   useGlobalShortcut('k', toggle);
   if (!open) return null;

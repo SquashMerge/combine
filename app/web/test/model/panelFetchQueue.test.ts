@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import { PANEL_FETCHES_IN_FLIGHT, type PanelContent, PanelFetchError, PanelFetchQueue } from '../../src/model/panels';
+import { PANEL_FETCHES_IN_FLIGHT, type PanelContent, PanelRequestError, PanelFetchQueue } from '../../src/model/panels';
 
 const A = 'host-a' as HostId;
 const B = 'host-b' as HostId;
@@ -114,8 +114,8 @@ describe('PanelFetchQueue', () => {
     const otherHost = queue.fetch(B, '/w', 'q', false);
     queue.disconnected(A);
     await expect(waiting).rejects.toMatchObject({ code: null, message: 'The host disconnected.' });
-    await expect(waiting).rejects.toBeInstanceOf(PanelFetchError);
-    sent[0]?.reject(new PanelFetchError(null, 'The host disconnected.'));
+    await expect(waiting).rejects.toBeInstanceOf(PanelRequestError);
+    sent[0]?.reject(new PanelRequestError(null, 'The host disconnected.'));
     await expect(running).rejects.toBeDefined();
     await tick();
     expect(sent.map((s) => s.panel)).toEqual(['p0', 'q']);
