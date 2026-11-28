@@ -74,6 +74,7 @@ export function AddTerminalMenu({
     generation.current += 1;
     busy.current = false;
     refreshOwed.current = false;
+    focusFirst.current = false;
     setOpen(false);
     setStarting(null);
     setSpawnError(null);
@@ -114,6 +115,7 @@ export function AddTerminalMenu({
     generation.current += 1;
     busy.current = false;
     refreshOwed.current = false;
+    focusFirst.current = false;
     setOpen(false);
     setStarting(null);
   }
@@ -149,26 +151,34 @@ export function AddTerminalMenu({
   }
 
   // The palette's Add terminal entry: open as the button would, never pick anything. A menu that
-  // is already open keeps its listing and any pending pick; only the focus moves.
+  // is already open keeps its listing and any pending pick; only the focus moves. While a pick is
+  // starting its items are disabled and can't take focus, so the focus waits for the answer.
   useEffect(() => {
     if (openRequest === handledRequest.current) return;
     handledRequest.current = openRequest;
     if (disabled) return;
     heldKey.current = true;
     setHolding(true);
+    focusFirst.current = true;
     if (open) {
-      firstItem.current?.focus();
+      focusFirstItem();
       return;
     }
-    focusFirst.current = true;
     openMenu();
   }, [openRequest]);
 
-  useEffect(() => {
-    if (!showMenu || !focusFirst.current) return;
+  /** Hands a waiting focus request to the first item once it can take it. */
+  function focusFirstItem() {
+    if (!focusFirst.current || !showMenu || starting !== null) return;
+    const item = firstItem.current;
+    if (item === null || item.disabled) return;
     focusFirst.current = false;
-    firstItem.current?.focus();
-  }, [showMenu]);
+    item.focus();
+  }
+
+  useEffect(() => {
+    focusFirstItem();
+  }, [showMenu, starting]);
 
   // The palette runs its entry on Enter, so Enter is the key that may still be held. Its release,
   // or a fresh press of an activation key (Enter or Space, not an auto-repeat), ends the hold;
@@ -215,6 +225,7 @@ export function AddTerminalMenu({
         if (generation.current !== mine) return;
         busy.current = false;
         refreshOwed.current = false;
+        focusFirst.current = false;
         setStarting(null);
         setOpen(false);
         onSpawned(selected, terminal);

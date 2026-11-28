@@ -192,6 +192,44 @@ describe('App Add terminal', () => {
     expect(spawn.spawnCalls()).toHaveLength(1);
   });
 
+  it('the_palette_entry_during_a_pick_hands_focus_to_shell_once_the_pick_is_refused', async () => {
+    const { spawn, hostsPort } = await mount([terminal('t1', 'first')]);
+    spawn.deferSpawn();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add terminal' }));
+    });
+    await act(async () => {
+      fireEvent.click(shell(), { detail: 1 });
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+    // The host drops and comes back while the pick is pending: a refresh is owed, not done.
+    act(() =>
+      hostsPort.push(
+        snapshot([host('mac', HOST_A, { kind: 'connecting' }, [space(HOST_A, PATH, [terminal('t1', 'first')])])], '2'),
+      ),
+    );
+    await act(async () => {
+      hostsPort.push(hosts([terminal('t1', 'first')], '3'));
+    });
+    expect(spawn.listCalls()).toHaveLength(1);
+    // The palette entry runs while Shell is disabled: nothing starts or lists, and the palette
+    // gives the focus back to where it was.
+    await runPaletteAddTerminal();
+    expect(spawn.listCalls()).toHaveLength(1);
+    expect(spawn.spawnCalls()).toHaveLength(1);
+    const first = screen.getAllByRole('menuitem')[0];
+    expect(first?.textContent).toContain('Starting…');
+    expect(document.activeElement).not.toBe(first);
+    await act(async () => {
+      spawn.rejectSpawn('The host disconnected.');
+    });
+    // The refusal re-enables Shell: the waiting focus lands on it, and the owed refresh lists once.
+    expect(document.activeElement).toBe(shell());
+    expect(spawn.listCalls()).toHaveLength(2);
+    expect(spawn.spawnCalls()).toHaveLength(1);
+    expect(screen.getByRole('alert').textContent).toBe("Couldn't add the terminal: The host disconnected.");
+  });
+
   it('the_palette_entry_with_the_menu_open_focuses_shell_without_listing_again', async () => {
     const { spawn } = await mount([terminal('t1', 'first')]);
     await act(async () => {
