@@ -116,15 +116,19 @@ function pageId(): string {
 }
 
 /**
- * Picks this document's page ID and registers it. `main.ts` calls this first, before anything
- * waits, so the registration leaves before any of this document's opens (SPEC, terminal panels,
- * page loads). Nothing else names the document an IPC request came from: Rust refuses an open
- * naming any page but the one registered last, so a document that has begun to reload can't
- * open a stream that outlives it.
+ * Picks this document's page ID and registers it with `performance.timeOrigin`, the moment this
+ * document's navigation started. `main.ts` calls this first, before anything waits (SPEC,
+ * terminal panels, pages). Nothing else names the document an IPC request came from, and IPC
+ * requests can be handled out of order, so Rust orders registrations by that time: it accepts a
+ * page only if it started later than every page before it, and refuses an open naming any page
+ * but the current one. A document that has begun to reload can't open a stream that outlives it.
  */
 export function startTerminalPage(): TerminalPage {
   const id = pageId();
-  const registered = invoke<void>(TERMINAL_REGISTER_PAGE_COMMAND, { page: id });
+  const registered = invoke<void>(TERMINAL_REGISTER_PAGE_COMMAND, {
+    page: id,
+    origin: performance.timeOrigin,
+  });
   // Awaited by every open; a failure is reported there, not as an unhandled rejection.
   registered.catch(() => undefined);
   return { id, registered };

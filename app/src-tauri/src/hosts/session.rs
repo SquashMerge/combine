@@ -1062,7 +1062,8 @@ mod tests {
         rig.attachments
             .open_stream(STREAM, host_id(HOST_A), {
                 rig.attachments
-                    .register_page(&rig.outbound, "p".to_string());
+                    .register_page(&rig.outbound, "p".to_string(), 1.0)
+                    .expect("registered");
                 "p"
             })
             .expect("opened");
@@ -1140,7 +1141,8 @@ mod tests {
         rig.attachments
             .open_stream(STREAM, host_id(HOST_A), {
                 rig.attachments
-                    .register_page(&rig.outbound, "p".to_string());
+                    .register_page(&rig.outbound, "p".to_string(), 1.0)
+                    .expect("registered");
                 "p"
             })
             .expect("opened");
@@ -1192,7 +1194,8 @@ mod tests {
         rig.attachments
             .open_stream(STREAM, host_id(HOST_A), {
                 rig.attachments
-                    .register_page(&rig.outbound, "p".to_string());
+                    .register_page(&rig.outbound, "p".to_string(), 1.0)
+                    .expect("registered");
                 "p"
             })
             .expect("opened");
@@ -1220,7 +1223,8 @@ mod tests {
         rig.attachments
             .open_stream(LATER, host_id(HOST_A), {
                 rig.attachments
-                    .register_page(&rig.outbound, "p".to_string());
+                    .register_page(&rig.outbound, "p".to_string(), 1.0)
+                    .expect("registered");
                 "p"
             })
             .expect("opened");

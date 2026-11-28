@@ -229,6 +229,14 @@ impl TauriTerminalSink {
     pub fn clear(&self) {
         self.channels().clear();
     }
+
+    /// Drops the channels of `streams`, which the router closed, and no other.
+    pub fn release(&self, streams: &[StreamId]) {
+        let mut channels = self.channels();
+        for stream in streams {
+            channels.remove(&stream.0);
+        }
+    }
 }
 
 impl TerminalSink for TauriTerminalSink {
@@ -342,19 +350,41 @@ fn page_id(text: &str) -> Result<&str, String> {
     }
 }
 
-/// The document registers the page ID it picked at the start of its script. It becomes the
-/// current page, and whatever an earlier page still had open is closed.
+/// The document registers the page ID it picked at the start of its script, with its
+/// `performance.timeOrigin`. It becomes the current page only if that is later than every page
+/// registered before; then whatever an earlier page still had open is closed, channels
+/// included. An earlier one is refused with `stale page`.
 #[tauri::command]
 pub fn terminal_register_page(
     service: State<'_, HostsService>,
+    sink: State<'_, Arc<TauriTerminalSink>>,
     page: String,
+    origin: f64,
 ) -> Result<(), String> {
-    register_page(&service.attachments(), &service.outbound(), page)
+    register_page(
+        &sink,
+        &service.attachments(),
+        &service.outbound(),
+        page,
+        origin,
+    )
 }
 
-fn register_page(router: &Attachments, outbound: &Outbound, page: String) -> Result<(), String> {
+fn register_page(
+    sink: &TauriTerminalSink,
+    router: &Attachments,
+    outbound: &Outbound,
+    page: String,
+    origin: f64,
+) -> Result<(), String> {
     page_id(&page)?;
-    router.register_page(outbound, page);
+    if !origin.is_finite() || origin < 0.0 {
+        return Err(MALFORMED.to_string());
+    }
+    let closed = router
+        .register_page(outbound, page, origin)
+        .map_err(|StalePage| STALE_PAGE.to_string())?;
+    sink.release(&closed);
     Ok(())
 }
 
@@ -828,20 +858,21 @@ mod tests {
         let router = Attachments::new(sink.clone());
         let outbound = Outbound::default();
         let old = "0123456789abcdef0123456789abcdef";
-        register_page(&router, &outbound, old.to_string()).expect("registered");
+        register_page(&sink, &router, &outbound, old.to_string(), 1.0).expect("registered");
         let open =
             |page: &str| open_stream(&sink, &router, "h".into(), page, Channel::new(|_| Ok(())));
         assert_eq!(open(old), Ok("1".to_string()));
 
-        // The page reloads, as `on_page_load(Started)` does it.
-        router.close_all_streams(&outbound);
-        sink.clear();
+        // The page reloads, as `on_page_load(Started)` does it: its streams close and their
+        // channels are released.
+        sink.release(&router.close_all_streams(&outbound));
+        assert!(sink.channels().is_empty());
 
         // An open the old document sent before it was torn down arrives now, before the new
         // document registers and after.
         assert_eq!(open(old), Err("stale page".to_string()));
         let new = "fedcba9876543210fedcba9876543210";
-        register_page(&router, &outbound, new.to_string()).expect("registered");
+        register_page(&sink, &router, &outbound, new.to_string(), 2.0).expect("registered");
         assert_eq!(open(old), Err("stale page".to_string()));
         assert!(sink.channels().is_empty(), "a refused channel was kept");
 
@@ -852,8 +883,50 @@ mod tests {
             .contains_key(&stream_id(&opened).expect("an ID").0));
     }
 
+    /// The old document's registration arrives after the reload and before the new
+    /// document's, and the old document opens a stream under it. The new document's
+    /// registration supersedes it: the old stream's channel goes with the stream, and the new
+    /// page's channel and a re-registration of the new page leave each other alone.
     #[test]
-    fn a_page_id_is_32_lowercase_hex_digits() {
+    fn a_superseded_page_releases_exactly_its_channels() {
+        let sink = Arc::new(TauriTerminalSink::default());
+        let router = Attachments::new(sink.clone());
+        let outbound = Outbound::default();
+        let open =
+            |page: &str| open_stream(&sink, &router, "h".into(), page, Channel::new(|_| Ok(())));
+        let first = "00112233445566778899aabbccddeeff";
+        register_page(&sink, &router, &outbound, first.to_string(), 1.0).expect("registered");
+        sink.release(&router.close_all_streams(&outbound));
+
+        let old = "0123456789abcdef0123456789abcdef";
+        register_page(&sink, &router, &outbound, old.to_string(), 2.0).expect("the late old one");
+        let old_stream = stream_id(&open(old).expect("opened under the old page")).expect("an ID");
+        assert!(sink.channels().contains_key(&old_stream.0));
+
+        let new = "fedcba9876543210fedcba9876543210";
+        register_page(&sink, &router, &outbound, new.to_string(), 3.0).expect("registered");
+        assert!(
+            !sink.channels().contains_key(&old_stream.0),
+            "the superseded page's channel is released"
+        );
+        let new_stream = stream_id(&open(new).expect("the new page opens")).expect("an ID");
+        register_page(&sink, &router, &outbound, new.to_string(), 3.0).expect("again");
+        assert_eq!(
+            sink.channels().keys().copied().collect::<Vec<_>>(),
+            [new_stream.0],
+            "a re-registration keeps the page's channels"
+        );
+
+        // A registration older than the current page is refused and releases nothing.
+        assert_eq!(
+            register_page(&sink, &router, &outbound, old.to_string(), 2.0),
+            Err("stale page".to_string())
+        );
+        assert_eq!(sink.channels().len(), 1);
+    }
+
+    #[test]
+    fn a_page_id_is_32_lowercase_hex_digits_and_its_origin_a_time() {
         let sink = Arc::new(TauriTerminalSink::default());
         let router = Attachments::new(sink.clone());
         let outbound = Outbound::default();
@@ -865,7 +938,7 @@ mod tests {
             "0123456789abcdef0123456789abcdef0",
         ] {
             assert_eq!(
-                register_page(&router, &outbound, bad.to_string()),
+                register_page(&sink, &router, &outbound, bad.to_string(), 1.0),
                 Err("malformed".to_string()),
                 "{bad:?}"
             );
@@ -873,6 +946,14 @@ mod tests {
                 open_stream(&sink, &router, "h".into(), bad, Channel::new(|_| Ok(()))),
                 Err("malformed".to_string()),
                 "{bad:?}"
+            );
+        }
+        let good = "0123456789abcdef0123456789abcdef";
+        for origin in [f64::NAN, f64::INFINITY, -1.0] {
+            assert_eq!(
+                register_page(&sink, &router, &outbound, good.to_string(), origin),
+                Err("malformed".to_string()),
+                "{origin}"
             );
         }
         assert!(sink.channels().is_empty());

@@ -17,17 +17,18 @@
 //!
 //! Pages: neither Tauri nor the webview names the document an IPC request came from, so each
 //! document names itself. At the start of its script it picks a random page ID and registers it
-//! ([`Attachments::register_page`]), and it names that ID in every stream it opens. A reload or a
-//! closed window ends the current page ([`Attachments::close_all_streams`]), and the next
-//! registration becomes current, closing whatever an earlier page still had open. An open naming
-//! any other page is refused and records nothing, so an open the old document sent before it was
-//! torn down can't outlive the reload. The current page is kept under the router lock, so a
-//! stream is either opened under a page that is still current, and closed when that page ends, or
-//! refused.
-//!
-//! The one assumption is that IPC from the webview is handled in the order it was sent. Then a
-//! registration the old document sent before the reload is handled before the new document's,
-//! which supersedes it and closes anything opened under it.
+//! with its `performance.timeOrigin`, the moment its navigation started
+//! ([`Attachments::register_page`]), and it names that ID in every stream it opens. IPC requests
+//! from the webview can be handled out of order, so registrations are ordered by document, not
+//! by arrival: a registration becomes current only if its time origin is later than that of
+//! every registration accepted before it, and one that isn't is refused, so its document's opens
+//! are refused too. A reload or a closed window ends the current page
+//! ([`Attachments::close_all_streams`]) without lowering that bar. An accepted registration
+//! closes whatever an earlier page still had open. An open naming any page but the current one
+//! is refused and records nothing, so an open the old document sent before it was torn down
+//! can't outlive the reload. The pages are kept under the router lock, so a stream is either
+//! opened under a page that is still current, and closed when that page ends, or refused. Every
+//! close returns the streams it closed, so their IPC channels can be released with them.
 //!
 //! Lock order is always the router, then [`Outbound`]. The sink is called under the router
 //! lock, which keeps each stream's deliveries in order, and so it must never call back into
@@ -125,11 +126,21 @@ struct RouterState {
     /// The page the current document registered. `None` after a reload or a closed window until
     /// the next registration.
     page: Option<String>,
+    /// The time origin of the newest registration accepted so far, current or ended. A
+    /// registration must be later to be accepted.
+    newest: Option<f64>,
 }
 
 impl RouterState {
     fn host(&mut self, host_id: &HostId) -> &mut HostState {
         self.hosts.entry(host_id.0.clone()).or_default()
+    }
+
+    /// Closes every stream, finishing what they owned, and returns them.
+    fn close_all(&mut self, outbound: &Outbound) -> Vec<StreamId> {
+        let closed: Vec<StreamId> = std::mem::take(&mut self.streams).into_keys().collect();
+        self.orphan(outbound, |_| true);
+        closed
     }
 
     /// Turns everything owned by a stream in `closing` into orphans and detaches the attachments
@@ -186,17 +197,27 @@ impl Attachments {
         }
     }
 
-    /// A document registers the page ID it chose. It becomes the current page, and whatever an
-    /// earlier page still had open is closed, as on a reload. Registering the current page again
-    /// changes nothing.
-    pub fn register_page(&self, outbound: &Outbound, page: String) {
+    /// A document registers the page ID it chose, with the time its navigation started. It
+    /// becomes the current page only if that time is later than every registration accepted so
+    /// far; then whatever an earlier page still had open is closed, as on a reload, and the
+    /// closed streams are returned so their channels can be released. A registration that isn't
+    /// later is refused and changes nothing. Registering the current page again changes nothing.
+    pub fn register_page(
+        &self,
+        outbound: &Outbound,
+        page: String,
+        origin: f64,
+    ) -> Result<Vec<StreamId>, StalePage> {
         let mut state = self.state();
         if state.page.as_deref() == Some(page.as_str()) {
-            return;
+            return Ok(Vec::new());
+        }
+        if state.newest.is_some_and(|newest| origin <= newest) {
+            return Err(StalePage);
         }
         state.page = Some(page);
-        state.streams.clear();
-        state.orphan(outbound, |_| true);
+        state.newest = Some(origin);
+        Ok(state.close_all(outbound))
     }
 
     /// Records the stream's host and tells the stream whether that host is connected. `page` is
@@ -233,14 +254,13 @@ impl Attachments {
         }
     }
 
-    /// Closes every stream: the webview that owned them reloaded or closed. The current page
-    /// ends, so an open the old document still sends is refused; the next registration starts
-    /// the new one.
-    pub fn close_all_streams(&self, outbound: &Outbound) {
+    /// Closes every stream and returns them: the webview that owned them reloaded or closed. The
+    /// current page ends, so an open the old document still sends is refused; the next
+    /// registration that is later than every earlier one starts the new page.
+    pub fn close_all_streams(&self, outbound: &Outbound) -> Vec<StreamId> {
         let mut state = self.state();
         state.page = None;
-        state.streams.clear();
-        state.orphan(outbound, |_| true);
+        state.close_all(outbound)
     }
 
     /// Sends an `attach` for `stream`. Its reply is delivered to the stream only while the request
@@ -723,7 +743,9 @@ mod tests {
 
     /// Registers the tests' page on `router` and returns it. Registering it again changes nothing.
     fn page(router: &Attachments, outbound: &Outbound) -> &'static str {
-        router.register_page(outbound, PAGE.to_string());
+        router
+            .register_page(outbound, PAGE.to_string(), 1.0)
+            .expect("registered");
         PAGE
     }
 
@@ -1221,7 +1243,7 @@ mod tests {
             .open_stream(S1, rig.host.clone(), old)
             .expect("the current page opens");
         // A reload: every stream closes and the page ends.
-        rig.router.close_all_streams(&rig.outbound);
+        assert_eq!(rig.router.close_all_streams(&rig.outbound), [S1]);
         rig.seen();
         rig.sent();
 
@@ -1232,7 +1254,11 @@ mod tests {
             Err(StalePage)
         );
         let new = "ffeeddccbbaa99887766554433221100";
-        rig.router.register_page(&rig.outbound, new.to_string());
+        assert_eq!(
+            rig.router
+                .register_page(&rig.outbound, new.to_string(), 2.0),
+            Ok(Vec::new())
+        );
         assert_eq!(
             rig.router.open_stream(S2, rig.host.clone(), old),
             Err(StalePage)
@@ -1258,22 +1284,33 @@ mod tests {
         assert!(rig.seen().is_empty());
     }
 
-    /// The old document's registration was still on its way at the reload, so it is handled
-    /// after it and becomes current until the new document's arrives. That registration closes
-    /// whatever the old page opened in between, as a reload does.
+    /// The old document's registration was still on its way at the reload and is handled after
+    /// it, before the new document's. It is later than every earlier registration, so it is
+    /// current until the new document's arrives; that one is later still, and closes whatever
+    /// the old page opened in between, as a reload does.
     #[test]
-    fn a_registration_the_old_page_sent_before_the_reload_is_superseded_by_the_new_one() {
+    fn a_late_old_registration_is_superseded_by_the_newer_document() {
         let rig = Rig::new();
+        page(&rig.router, &rig.outbound);
         rig.router.close_all_streams(&rig.outbound);
         let old = "0123456789abcdef0123456789abcdef";
-        rig.router.register_page(&rig.outbound, old.to_string());
+        assert_eq!(
+            rig.router
+                .register_page(&rig.outbound, old.to_string(), 2.0),
+            Ok(Vec::new())
+        );
         rig.router
             .open_stream(S1, rig.host.clone(), old)
             .expect("the late old registration is current for now");
         rig.attached(S1, 10);
 
         let new = "fedcba9876543210fedcba9876543210";
-        rig.router.register_page(&rig.outbound, new.to_string());
+        assert_eq!(
+            rig.router
+                .register_page(&rig.outbound, new.to_string(), 3.0),
+            Ok(vec![S1]),
+            "the superseded page's stream is returned, to release its channel"
+        );
         assert_eq!(
             rig.sent(),
             [ClientMessage::Detach(Detach {
@@ -1291,8 +1328,70 @@ mod tests {
             .expect("the new page opens");
 
         // The new document registering again keeps its streams.
-        rig.router.register_page(&rig.outbound, new.to_string());
+        assert_eq!(
+            rig.router
+                .register_page(&rig.outbound, new.to_string(), 3.0),
+            Ok(Vec::new())
+        );
         assert_eq!(rig.attach(S2), Ok(()));
+    }
+
+    /// IPC from the webview isn't handled in send order: the old document's registration can
+    /// arrive after the new document's. It is earlier, so it is refused, and the new page and
+    /// its stream stay.
+    #[test]
+    fn a_delayed_old_registration_after_the_newer_one_is_refused() {
+        let rig = Rig::new();
+        page(&rig.router, &rig.outbound);
+        rig.router.close_all_streams(&rig.outbound);
+        let new = "fedcba9876543210fedcba9876543210";
+        rig.router
+            .register_page(&rig.outbound, new.to_string(), 3.0)
+            .expect("the new document registers");
+        rig.router
+            .open_stream(S2, rig.host.clone(), new)
+            .expect("the new page opens");
+        rig.seen();
+
+        let old = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            rig.router
+                .register_page(&rig.outbound, old.to_string(), 2.0),
+            Err(StalePage)
+        );
+        assert_eq!(
+            rig.router.open_stream(S1, rig.host.clone(), old),
+            Err(StalePage)
+        );
+        assert_eq!(rig.attach(S2), Ok(()), "the new page's stream survives");
+    }
+
+    /// After a reload the next registration must still be later than the page that ended, and a
+    /// registration as old as the current one, under another ID, is refused.
+    #[test]
+    fn a_registration_must_be_later_than_every_one_accepted_before() {
+        let rig = Rig::new();
+        let first = "0123456789abcdef0123456789abcdef";
+        rig.router
+            .register_page(&rig.outbound, first.to_string(), 5.0)
+            .expect("the first page");
+        let twin = "1123456789abcdef0123456789abcdef";
+        assert_eq!(
+            rig.router
+                .register_page(&rig.outbound, twin.to_string(), 5.0),
+            Err(StalePage),
+            "the same time origin under another ID"
+        );
+        rig.router.close_all_streams(&rig.outbound);
+        assert_eq!(
+            rig.router
+                .register_page(&rig.outbound, twin.to_string(), 4.0),
+            Err(StalePage),
+            "earlier than the page that ended"
+        );
+        rig.router
+            .register_page(&rig.outbound, twin.to_string(), 6.0)
+            .expect("a later page");
     }
 
     #[test]

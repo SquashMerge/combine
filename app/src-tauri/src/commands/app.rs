@@ -48,13 +48,15 @@ macro_rules! with_commands {
     };
 }
 
-/// The webview that owned the panel streams is gone or reloading: finish what they held.
+/// The webview that owned the panel streams is gone or reloading: finish what they held, and
+/// release their channels.
 fn close_streams(app: &AppHandle) {
-    if let Some(service) = app.try_state::<HostsService>() {
-        service.attachments().close_all_streams(&service.outbound());
-    }
+    let closed = match app.try_state::<HostsService>() {
+        Some(service) => service.attachments().close_all_streams(&service.outbound()),
+        None => Vec::new(),
+    };
     if let Some(sink) = app.try_state::<Arc<TauriTerminalSink>>() {
-        sink.clear();
+        sink.release(&closed);
     }
 }
 

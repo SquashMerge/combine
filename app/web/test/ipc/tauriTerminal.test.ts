@@ -79,7 +79,10 @@ describe('createTauriTerminalPort', () => {
     const page = startTerminalPage();
     expect(page.id).toMatch(PAGE_ID);
     expect(startTerminalPage().id).not.toBe(page.id);
-    expect(mocks.invoke.mock.calls[0]).toEqual([TERMINAL_REGISTER_PAGE_COMMAND, { page: page.id }]);
+    expect(mocks.invoke.mock.calls[0]).toEqual([
+      TERMINAL_REGISTER_PAGE_COMMAND,
+      { page: page.id, origin: performance.timeOrigin },
+    ]);
     mocks.invoke.mockClear();
     rust.page = page.id;
 
