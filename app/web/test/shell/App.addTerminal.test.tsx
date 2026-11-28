@@ -111,6 +111,198 @@ describe('App Add terminal', () => {
     expect(spaceWrites(clientStatePort)).toEqual(['t9']);
   });
 
+  async function runPaletteAddTerminal() {
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    await screen.findByRole('dialog', { name: 'Command palette' });
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'add terminal' } });
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Enter' });
+    });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+  }
+
+  const shell = () => screen.getByRole('menuitem', { name: /^Shell/ });
+
+  it('the_palette_entry_opens_the_menu_and_a_mouse_click_spawns_once', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    await runPaletteAddTerminal();
+    expect(document.activeElement).toBe(shell());
+    expect(spawn.spawnCalls()).toHaveLength(0);
+    await act(async () => {
+      fireEvent.click(shell(), { detail: 1 });
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+  });
+
+  it('the_held_palette_key_cannot_pick_shell_and_a_fresh_press_can', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    await runPaletteAddTerminal();
+    // The Enter that ran the entry is still down: its auto-repeat reaches the focused Shell, and
+    // a keyboard-made click (detail 0) follows it, as a browser's native activation does.
+    await act(async () => {
+      fireEvent.keyDown(shell(), { key: 'Enter', repeat: true });
+      fireEvent.click(shell());
+      fireEvent.keyDown(shell(), { key: 'Enter', repeat: true });
+      fireEvent.click(shell());
+    });
+    expect(spawn.spawnCalls()).toHaveLength(0);
+    // Released, then pressed again: that press is the pick.
+    await act(async () => {
+      fireEvent.keyUp(shell(), { key: 'Enter' });
+      fireEvent.keyDown(shell(), { key: 'Enter' });
+      fireEvent.click(shell());
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+  });
+
+  it('releasing_another_key_does_not_end_the_hold_on_the_palette_key', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    await screen.findByRole('dialog', { name: 'Command palette' });
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'add terminal' } });
+    // Shift down, then Enter runs the entry while Shift is held.
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Shift' });
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Enter', shiftKey: true });
+    });
+    expect(document.activeElement).toBe(shell());
+    await act(async () => {
+      fireEvent.keyUp(shell(), { key: 'Shift' });
+      // The still-held Enter repeats: the item refuses the repeat, and a keyboard click that a
+      // browser made anyway is ignored.
+      expect(fireEvent.keyDown(shell(), { key: 'Enter', repeat: true })).toBe(false);
+      fireEvent.click(shell());
+    });
+    expect(spawn.spawnCalls()).toHaveLength(0);
+    await act(async () => {
+      fireEvent.keyUp(shell(), { key: 'Enter' });
+      expect(fireEvent.keyDown(shell(), { key: 'Enter' })).toBe(true);
+      fireEvent.click(shell());
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+  });
+
+  it('a_fresh_key_press_without_a_release_also_ends_the_hold', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    await runPaletteAddTerminal();
+    await act(async () => {
+      fireEvent.keyDown(shell(), { key: 'Enter' });
+      fireEvent.click(shell());
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+  });
+
+  it('the_palette_entry_during_a_pick_hands_focus_to_shell_once_the_pick_is_refused', async () => {
+    const { spawn, hostsPort } = await mount([terminal('t1', 'first')]);
+    spawn.deferSpawn();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add terminal' }));
+    });
+    await act(async () => {
+      fireEvent.click(shell(), { detail: 1 });
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+    // The host drops and comes back while the pick is pending: a refresh is owed, not done.
+    act(() =>
+      hostsPort.push(
+        snapshot([host('mac', HOST_A, { kind: 'connecting' }, [space(HOST_A, PATH, [terminal('t1', 'first')])])], '2'),
+      ),
+    );
+    await act(async () => {
+      hostsPort.push(hosts([terminal('t1', 'first')], '3'));
+    });
+    expect(spawn.listCalls()).toHaveLength(1);
+    // The palette entry runs while Shell is disabled: nothing starts or lists, and the palette
+    // gives the focus back to where it was.
+    await runPaletteAddTerminal();
+    expect(spawn.listCalls()).toHaveLength(1);
+    expect(spawn.spawnCalls()).toHaveLength(1);
+    const first = screen.getAllByRole('menuitem')[0];
+    expect(first?.textContent).toContain('Starting…');
+    expect(document.activeElement).not.toBe(first);
+    await act(async () => {
+      spawn.rejectSpawn('The host disconnected.');
+    });
+    // The refusal re-enables Shell: the waiting focus lands on it, and the owed refresh lists once.
+    expect(document.activeElement).toBe(shell());
+    expect(spawn.listCalls()).toHaveLength(2);
+    expect(spawn.spawnCalls()).toHaveLength(1);
+    expect(screen.getByRole('alert').textContent).toBe("Couldn't add the terminal: The host disconnected.");
+  });
+
+  it('the_palette_entry_focuses_shell_from_an_outside_control_with_the_menu_closed', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    const alpha = screen.getByRole('button', { name: 'alpha' });
+    alpha.focus();
+    expect(document.activeElement).toBe(alpha);
+    await runPaletteAddTerminal();
+    expect(document.activeElement).toBe(shell());
+    expect(spawn.spawnCalls()).toHaveLength(0);
+  });
+
+  it('the_palette_entry_focuses_shell_from_an_outside_control_with_the_menu_open', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add terminal' }));
+    });
+    const alpha = screen.getByRole('button', { name: 'alpha' });
+    alpha.focus();
+    expect(document.activeElement).toBe(alpha);
+    await runPaletteAddTerminal();
+    expect(document.activeElement).toBe(shell());
+    expect(spawn.listCalls()).toHaveLength(1);
+    expect(spawn.spawnCalls()).toHaveLength(0);
+  });
+
+  it('a_palette_opened_again_keeps_the_focus_when_the_pick_is_refused', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    spawn.deferSpawn();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add terminal' }));
+    });
+    await act(async () => {
+      fireEvent.click(shell(), { detail: 1 });
+    });
+    await runPaletteAddTerminal();
+    fireEvent.keyUp(document.body, { key: 'Enter' });
+    // The palette opens again over the starting menu, with a query that matches nothing.
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    await screen.findByRole('dialog', { name: 'Command palette' });
+    const input = screen.getByRole('combobox');
+    fireEvent.change(input, { target: { value: 'zzzz no match' } });
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      spawn.rejectSpawn('The host disconnected.');
+    });
+    // The waiting focus yields to the palette: its input keeps the focus, and Enter there picks
+    // nothing behind it.
+    expect(document.activeElement).toBe(input);
+    await act(async () => {
+      fireEvent.keyDown(input, { key: 'Enter' });
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+    // Escape closes the palette, not the menu under it.
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
+    });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    expect(screen.getByRole('menu', { name: 'Add terminal' })).not.toBeNull();
+    expect(spawn.spawnCalls()).toHaveLength(1);
+  });
+
+  it('the_palette_entry_with_the_menu_open_focuses_shell_without_listing_again', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add terminal' }));
+    });
+    expect(spawn.listCalls()).toHaveLength(1);
+    await runPaletteAddTerminal();
+    expect(screen.getByRole('menu', { name: 'Add terminal' })).not.toBeNull();
+    expect(document.activeElement).toBe(shell());
+    expect(spawn.listCalls()).toHaveLength(1);
+    expect(spawn.spawnCalls()).toHaveLength(0);
+  });
+
   it('activation_adds_no_spawn', async () => {
     const { spawn, hostsPort } = await mount([terminal('t1', 'first')]);
     await addShell();

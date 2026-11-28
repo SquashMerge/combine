@@ -281,4 +281,38 @@ describe('paletteEntries', () => {
       expect(calls).toEqual(['close wip', 'pin wip', 'show notes tile-1', 'show plain null', 'show wip tile-1']);
     });
   });
+  describe('add terminal', () => {
+    const alpha = { hostId: HOST_A, path: '/src/alpha' };
+    const base = { onSelectSpace: () => {}, onSelectTerminal: () => {}, onRetryHost: () => {} };
+
+    it('lists one Add terminal entry for the given space, first among the actions', () => {
+      const entries = buildPaletteEntries(sample(), null, alpha);
+      const added = entries.filter((e) => e.action.kind === 'add-terminal');
+      expect(added).toEqual([
+        {
+          id: `add-terminal:${HOST_A}:/src/alpha`,
+          group: 0,
+          label: 'Add terminal',
+          detail: 'in alpha',
+          detailMarked: ['in ', { code: 'alpha' }],
+          action: { kind: 'add-terminal', space: alpha },
+        },
+      ]);
+      expect(entries[0]?.action.kind).toBe('add-terminal');
+    });
+
+    it('has no entry without a space', () => {
+      const kinds = buildPaletteEntries(sample(), null, null).map((e) => e.action.kind);
+      expect(kinds).not.toContain('add-terminal');
+    });
+
+    it('runs the add-terminal handler, and nothing else', () => {
+      const calls: string[] = [];
+      const entry = buildPaletteEntries(sample(), null, alpha).find((e) => e.action.kind === 'add-terminal');
+      if (entry === undefined) throw new Error('no entry');
+      runPaletteAction(entry.action, { ...base, onAddTerminal: (space) => calls.push(space.path) });
+      runPaletteAction(entry.action, base);
+      expect(calls).toEqual(['/src/alpha']);
+    });
+  });
 });
