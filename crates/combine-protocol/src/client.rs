@@ -147,7 +147,8 @@ pub struct MutateLayout {
 
 /// Asks for the terminal templates of a space's panels. The daemon answers
 /// `templates` carrying this `request`. An unknown `space` gets
-/// `unknown_space`.
+/// `unknown_space`, and a connection that already has 4 `list_templates` and
+/// `spawn_terminal` requests unanswered gets `invalid_request`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListTemplates {
     pub request: RequestId,
@@ -156,7 +157,9 @@ pub struct ListTemplates {
 
 /// Starts a terminal in a space. The daemon answers `spawned` carrying this
 /// `request`, or an `error` with `unknown_space`, `unknown_template`,
-/// `template_changed`, `cwd_refused` or `spawn_failed`.
+/// `template_changed`, `cwd_refused`, `spawn_failed`, or `invalid_request`
+/// (4 requests already unanswered, or a template's panel ID that isn't
+/// valid).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnTerminal {
     pub request: RequestId,

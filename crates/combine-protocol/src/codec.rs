@@ -95,6 +95,12 @@ impl fmt::Write for CappedText {
     }
 }
 
+/// At most the first 64 bytes of `text`, cut on a character boundary: an unknown tag quoted in
+/// a decode error stays short.
+pub(crate) fn clip(text: &str) -> &str {
+    &text[..floor_char_boundary(text, text.len().min(64))]
+}
+
 pub(crate) fn floor_char_boundary(s: &str, mut index: usize) -> usize {
     while !s.is_char_boundary(index) {
         index -= 1;

@@ -1,6 +1,6 @@
-//! Core's fallbacks for the version 5 messages the server handles: `mcp_open` and `mcp`,
-//! `get_panel`, `close_panel`, `pin_panel` and `report_render`. A real connection never reaches
-//! them.
+//! Core's fallbacks for messages the server handles: `list_templates` and `spawn_terminal`, and
+//! the version 5 messages `mcp_open` and `mcp`, `get_panel`, `close_panel`, `pin_panel` and
+//! `report_render`. A real connection never reaches them.
 
 use combine_protocol as wire;
 use combined::core::{Core, CoreConfig};
@@ -82,6 +82,46 @@ fn v5_requests_get_invalid_request_and_v5_frames_get_nothing() {
         core.client_message(connection, message, Millis(0));
         assert!(core.pull(connection, usize::MAX, Millis(0)).is_empty());
         assert!(core.take_effects().is_empty());
+    }
+}
+
+#[test]
+fn spawn_requests_reaching_core_get_invalid_request_and_start_nothing() {
+    const SPAWN: &str = "unexpected spawn message";
+    let requests = [
+        (
+            wire::ClientMessage::ListTemplates(wire::ListTemplates {
+                request: wire::RequestId(21),
+                space: "/work/repo".to_string(),
+            }),
+            error(SPAWN, 21),
+        ),
+        (
+            wire::ClientMessage::SpawnTerminal(wire::SpawnTerminal {
+                request: wire::RequestId(22),
+                space: "/work/repo".to_string(),
+                source: wire::SpawnSource::Shell,
+            }),
+            error(SPAWN, 22),
+        ),
+        (
+            wire::ClientMessage::SpawnTerminal(wire::SpawnTerminal {
+                request: wire::RequestId(23),
+                space: "/work/repo".to_string(),
+                source: wire::SpawnSource::Template {
+                    panel: "claude".to_string(),
+                    hash: "0".repeat(64),
+                },
+            }),
+            error(SPAWN, 23),
+        ),
+    ];
+    for (message, reply) in requests {
+        let mut core = core();
+        let connection = core.connect();
+        core.client_message(connection, message, Millis(0));
+        assert_eq!(core.pull(connection, usize::MAX, Millis(0)), vec![reply]);
+        assert!(core.take_effects().is_empty(), "core never spawns");
     }
 }
 
