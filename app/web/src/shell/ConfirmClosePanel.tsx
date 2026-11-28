@@ -3,12 +3,32 @@ import type { KeyboardEvent } from 'react';
 
 interface ConfirmClosePanelProps {
   label: string;
+  /** A scratch close deletes the panel; a persistent close keeps its files. */
+  lifetime: 'scratch' | 'persistent';
   onConfirm: () => void;
   onCancel: () => void;
 }
 
-/** Asks before a scratch panel is closed, since closing deletes its content. */
-export function ConfirmClosePanel({ label, onConfirm, onCancel }: ConfirmClosePanelProps) {
+const WORDING = {
+  scratch: {
+    title: 'Close scratch panel?',
+    text: (label: string) =>
+      `Closing ${label} deletes its content, and it can't be restored. Pin it first to keep it in the project.`,
+    confirm: 'Close and delete',
+    confirmClass: 'button-danger',
+  },
+  persistent: {
+    title: 'Close panel?',
+    text: (label: string) =>
+      `Closing ${label} takes it off the screen. Its files stay in the project, and it's listed again after the daemon restarts.`,
+    confirm: 'Close',
+    confirmClass: undefined,
+  },
+} as const;
+
+/** Asks before a panel is closed: a scratch close deletes its content, a persistent one hides it. */
+export function ConfirmClosePanel({ label, lifetime, onConfirm, onCancel }: ConfirmClosePanelProps) {
+  const wording = WORDING[lifetime];
   const cancel = useRef<HTMLButtonElement>(null);
   const confirm = useRef<HTMLButtonElement>(null);
 
@@ -47,16 +67,14 @@ export function ConfirmClosePanel({ label, onConfirm, onCancel }: ConfirmClosePa
         aria-labelledby="confirm-close-title"
         aria-describedby="confirm-close-text"
       >
-        <h2 id="confirm-close-title">Close scratch panel?</h2>
-        <p id="confirm-close-text">
-          {`Closing ${label} deletes its content, and it can't be restored. Pin it first to keep it in the project.`}
-        </p>
+        <h2 id="confirm-close-title">{wording.title}</h2>
+        <p id="confirm-close-text">{wording.text(label)}</p>
         <div className="confirm-actions">
           <button ref={cancel} type="button" onClick={onCancel}>
             Cancel
           </button>
-          <button ref={confirm} type="button" className="button-danger" onClick={onConfirm}>
-            Close and delete
+          <button ref={confirm} type="button" className={wording.confirmClass} onClick={onConfirm}>
+            {wording.confirm}
           </button>
         </div>
       </div>

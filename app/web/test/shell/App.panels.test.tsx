@@ -186,6 +186,14 @@ describe('App panel placement and close', () => {
     return { panelPort, layoutPort };
   }
 
+  const twoTilesPersistent: LayoutNode = {
+    type: 'split',
+    dir: 'h',
+    ratio: 0.5,
+    a: { type: 'tile', id: 't1', panels: ['p2', 'p1'], active: 'p2' },
+    b: { type: 'tile', id: 't2', panels: ['p4'], active: 'p4' },
+  };
+
   const mutates = (layoutPort: MemoryLayoutPort) => layoutPort.calls.filter((call) => call.kind === 'mutate');
   const button = (name: string) => screen.getByRole('button', { name });
   const openPalette = () => fireEvent.keyDown(window, { key: 'k', metaKey: true });
@@ -200,9 +208,19 @@ describe('App panel placement and close', () => {
   const selectedTab = (tile: string) =>
     document.querySelector(`[data-tile-id="${tile}"] [role="tab"][aria-selected="true"]`)?.getAttribute('data-panel-id');
 
-  it('closing a persistent tab sends close_panel without asking and leaves the layout to the daemon', async () => {
+  it('closing a persistent tab asks first, then sends close_panel and leaves the layout to the daemon', async () => {
     const { panelPort, layoutPort } = await setup();
     fireEvent.click(button('Close panel p2'));
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog.textContent).toContain('Close panel?');
+    expect(dialog.textContent).toContain(
+      "Closing p2 takes it off the screen. Its files stay in the project, and it's listed again after the daemon restarts.",
+    );
+    expect(dialog.textContent).not.toContain('delete');
+    expect(document.activeElement).toBe(button('Cancel'));
+    expect(screen.queryByRole('button', { name: 'Close and delete' })).toBeNull();
+    expect(panelPort.actions).toEqual([]);
+    fireEvent.click(button('Close'));
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(panelPort.actions.map((a) => [a.kind, a.hostId, a.space, a.panel])).toEqual([['close', HOST_A, PATH, 'p2']]);
     expect((button('Close panel p2') as HTMLButtonElement).disabled).toBe(true);
@@ -232,9 +250,51 @@ describe('App panel placement and close', () => {
     expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['close', 'p1']]);
   });
 
+  it('closing a persistent tab and cancelling sends nothing', async () => {
+    const { panelPort } = await setup();
+    fireEvent.click(button('Close panel p2'));
+    fireEvent.click(button('Cancel'));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    fireEvent.click(button('Close panel p2'));
+    fireEvent.keyDown(screen.getByRole('alertdialog'), { key: 'Escape' });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(panelPort.actions).toEqual([]);
+  });
+
+  it('palette Close panel on a persistent tab asks first', async () => {
+    const { panelPort } = await setup({
+      type: 'split',
+      dir: 'h',
+      ratio: 0.5,
+      a: { type: 'tile', id: 't1', panels: ['p1', 'p2'], active: 'p2' },
+      b: { type: 'tile', id: 't2', panels: ['p4'], active: 'p4' },
+    });
+    fireEvent.click(document.querySelector('[data-tile-id="t1"] .tile-body') as HTMLElement);
+    openPalette();
+    choose('Close panel');
+    expect(screen.getByRole('alertdialog').textContent).toContain('Close panel?');
+    expect(panelPort.actions).toEqual([]);
+    fireEvent.click(button('Close'));
+    expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['close', 'p2']]);
+  });
+
+  it('the persistent close question closes as a Cancel when the layout turns read-only, and Cmd+K stays shut over it', async () => {
+    const { panelPort, layoutPort } = await setup(twoTilesPersistent);
+    fireEvent.click(button('Close panel p2'));
+    expect(screen.getByRole('alertdialog')).not.toBeNull();
+    openPalette();
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    act(() =>
+      layoutPort.push(HOST_A, { ...layoutOf(twoTilesPersistent), layoutRevision: '2' as DecimalU64, readOnly: true }),
+    );
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(panelPort.actions).toEqual([]);
+  });
+
   it('a failed close shows its error text', async () => {
     const { panelPort } = await setup();
     fireEvent.click(button('Close panel p2'));
+    fireEvent.click(button('Close'));
     await act(async () => panelPort.actions[0]?.reject(new PanelRequestError('panel_busy', 'it is busy')));
     expect((await screen.findByText("Couldn't close p2: it is busy")).getAttribute('role')).toBe('alert');
   });

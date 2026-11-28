@@ -79,6 +79,7 @@ interface ConfirmClose {
   space: SpaceKey;
   panel: string;
   label: string;
+  lifetime: 'scratch' | 'persistent';
 }
 
 interface PendingSelection {
@@ -459,10 +460,11 @@ export function App({
         return;
       }
       if (entry.kind === 'loading') return;
-      if (entry.summary.lifetime === 'persistent') sendPanelAction('close', space, panel, label);
-      else setConfirmClose({ space, panel, label });
+      // Both kinds ask first: a scratch close deletes, a persistent one hides the panel until the
+      // daemon restarts.
+      setConfirmClose({ space, panel, label, lifetime: entry.summary.lifetime });
     },
-    [layout, layoutEditable, panelList, sendPanelAction, terminalTabs],
+    [layout, layoutEditable, panelList, terminalTabs],
   );
 
   const pinPanel = useCallback(
@@ -673,6 +675,7 @@ export function App({
       {confirmClose !== null && (
         <ConfirmClosePanel
           label={confirmClose.label}
+          lifetime={confirmClose.lifetime}
           onCancel={() => setConfirmClose(null)}
           onConfirm={() => {
             // Checked again here: the layout may have changed since the question opened.
