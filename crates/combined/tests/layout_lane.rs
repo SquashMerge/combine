@@ -19,6 +19,7 @@ use combine_protocol::{
     SpawnSource, SpawnTerminal, SplitDirection, TermId,
 };
 use combined::core::{LayoutTiming, LAYOUT_FILE};
+use combined::ports::StoreError;
 use combined::rpc::ServeOptions;
 use daemon_support::{wait_until, WireClient};
 use panel_support::{
@@ -82,14 +83,15 @@ fn wait_for_setup(rig: &PanelRig) {
     );
 }
 
-/// Has `client` watch the layout and waits until its first read is done.
+/// Has `client` watch the layout and waits until its first read and the read after the watch
+/// are done.
 fn watched_layout(rig: &PanelRig, client: &mut WireClient) -> Layout {
     let (layout, _) = watch_panels(client, &rig.space, 1);
     assert!(
         wait_until(WAIT, || rig.store.watch_count(&rig.space) >= 2),
         "the layout was never watched"
     );
-    settled_read_count(&rig.store, &rig.space, LAYOUT_FILE, 1);
+    settled_read_count(&rig.store, &rig.space, LAYOUT_FILE, 2);
     layout
 }
 
@@ -137,7 +139,8 @@ fn mutate(
     }
 }
 
-/// Splits `main` and waits until the daemon wrote it, with its comparing read and the echo read.
+/// Splits `main` and waits until the daemon wrote it, with its comparing read and the echo read
+/// after the two reads of `watched_layout`.
 fn split_written(rig: &PanelRig, client: &mut WireClient) {
     assert_eq!(
         mutate(rig, client, 2, 0, split_main())
@@ -149,7 +152,7 @@ fn split_written(rig: &PanelRig, client: &mut WireClient) {
         wait_until(WAIT, || rig.write_count(LAYOUT_FILE) == 1),
         "the split was never written"
     );
-    settled_read_count(&rig.store, &rig.space, LAYOUT_FILE, 3);
+    settled_read_count(&rig.store, &rig.space, LAYOUT_FILE, 4);
 }
 
 fn ratio_of(root: &LayoutNode) -> f64 {
@@ -591,4 +594,102 @@ fn shutdown_finishes_held_lane_work_and_the_write_queued_behind_it() {
     let layout = stored(&rig);
     assert_eq!(layout["root"]["ratio"], 0.7);
     assert_eq!(side_panels(&layout), ["notes"]);
+}
+
+#[test]
+fn a_stalled_watch_setup_leaves_terminal_frames_flowing() {
+    let (rig, store, term) = rig_with(PROMPT);
+    let mut marker = rig.client();
+    let attachment = attach(&mut marker, &term);
+    let mut client = rig.client();
+
+    let stall = store.stall_watch(&rig.space);
+    watch_panels(&mut client, &rig.space, 1);
+    assert!(
+        wait_until(WAIT, || store.entered()),
+        "the stalled watch setup never started"
+    );
+
+    assert_output_flows(
+        &rig,
+        &mut marker,
+        attachment,
+        &term,
+        "a watch setup was stalled",
+    );
+
+    stall.release();
+    assert!(
+        wait_until(WAIT, || rig.store.watch_count(&rig.space) >= 2),
+        "the layout was never watched"
+    );
+}
+
+#[test]
+fn an_edit_made_during_the_watch_setup_reaches_the_client() {
+    let (rig, store, _term) = rig_with(PROMPT);
+    let mut client = rig.client();
+
+    let stall = store.stall_watch(&rig.space);
+    watch_panels(&mut client, &rig.space, 1);
+    assert!(
+        wait_until(WAIT, || store.entered()),
+        "the stalled watch setup never started"
+    );
+
+    rig.store
+        .write_quiet(&rig.space, LAYOUT_FILE, OUTSIDE.as_bytes().to_vec());
+    assert!(
+        !pushed_within_quiet(&client),
+        "the edit was seen before the watch was set up"
+    );
+
+    stall.release();
+    expect_push_with_ratio(&client, 0.3);
+}
+
+#[test]
+fn a_stalled_watch_retry_leaves_terminal_frames_flowing() {
+    let (rig, store) = PanelRig::stalling_with(PanelServerConfig {
+        layout_timing: PROMPT,
+        options: ServeOptions {
+            watch_retry: Duration::from_millis(100),
+            ..ServeOptions::default()
+        },
+        ..PanelServerConfig::default()
+    });
+    rig.store.fail_watch(
+        &rig.space,
+        Some(StoreError::Unavailable("refused".to_string())),
+    );
+    let term = rig.spawn_terminal();
+    assert!(
+        wait_until(WAIT, || rig.panels.list(&rig.space).is_ok()),
+        "the space's panels were never read"
+    );
+    let mut marker = rig.client();
+    let attachment = attach(&mut marker, &term);
+
+    let stall = store.stall_watch(&rig.space);
+    rig.store.fail_watch(&rig.space, None);
+    assert!(
+        wait_until(WAIT, || store.entered()),
+        "the stalled watch retry never started"
+    );
+
+    assert_output_flows(
+        &rig,
+        &mut marker,
+        attachment,
+        &term,
+        "a watch retry was stalled",
+    );
+    let listings = rig.store.list_count(&rig.space, "panels");
+
+    stall.release();
+    assert!(
+        wait_until(WAIT, || rig.store.list_count(&rig.space, "panels")
+            > listings),
+        "the panels were never read again after the watch recovered"
+    );
 }
