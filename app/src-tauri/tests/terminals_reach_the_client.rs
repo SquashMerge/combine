@@ -1,7 +1,8 @@
 //! A terminal panel's traffic through the hosts service and the attachment router, against the
 //! real `combined` serving in this process on the fake backend: attach, output, ack and detach
-//! end to end, and `not connected` while the host is down and again after it drops, with the
-//! stream working once it reconnects. The calls are the ones the terminal commands make
+//! end to end, with each ack observed on the daemon's side through its answer to a resume, and
+//! `not connected` while the host is down and again after it drops, with the stream working once
+//! it reconnects. The calls are the ones the terminal commands make
 //! (`service.attachments()` with `service.outbound()`). No ssh, no network listener and no
 //! herdr-core.
 
@@ -22,7 +23,7 @@ use combine_app::hosts::session::LayoutSink;
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_protocol::{
     Ack, AttachRequestOptions, AttachmentId, ClientMessage, CloseReason, Cursor, DaemonMessage,
-    Detach, Display, ErrorCode, Focus, HostId, LayoutSnapshot, Panels, RequestId, TermId,
+    Detach, Display, ErrorCode, Focus, HostId, Input, LayoutSnapshot, Panels, RequestId, TermId,
 };
 use support::{write_hosts, PanelDaemon, ScratchDir};
 
@@ -143,6 +144,50 @@ fn forward(service: &HostsService, message: ClientMessage) -> Result<(), Forward
         .forward(&service.outbound(), STREAM, message)
 }
 
+/// Asks the daemon to resume `cursor`'s attachment from `cursor`, and returns its answer:
+/// `resumed`, or `gap` when it can't serve it exactly (the attachment is finished, or `cursor`
+/// is before the point it was acked to).
+fn resumed_or_gap(
+    service: &HostsService,
+    seen: &Receiver<(StreamId, Seen)>,
+    cursor: Cursor,
+) -> DaemonMessage {
+    service
+        .attachments()
+        .resume(&service.outbound(), STREAM, cursor, None)
+        .expect("resume");
+    next(seen, "the answer to the resume", |event| match event {
+        Seen::Message(m @ (DaemonMessage::Resumed(_) | DaemonMessage::Gap(_))) => Some(m.clone()),
+        _ => None,
+    })
+}
+
+/// Emits `text` on `term` and collects the attachment's `data` until it has arrived, checking
+/// the cursors rise from `after`. Returns the last cursor.
+fn output(
+    daemon: &PanelDaemon,
+    seen: &Receiver<(StreamId, Seen)>,
+    term: &TermId,
+    attachment: AttachmentId,
+    after: Cursor,
+    text: &str,
+) -> Cursor {
+    daemon.control.emit(term, text.as_bytes());
+    let mut got = Vec::new();
+    let mut last = after;
+    while !String::from_utf8_lossy(&got).contains(text) {
+        let (cursor, bytes) = next(seen, "the terminal's output", |event| match event {
+            Seen::Message(DaemonMessage::Data(d)) => Some((d.cursor, d.bytes.clone())),
+            _ => None,
+        });
+        assert_eq!(cursor.attachment, attachment);
+        assert!(cursor.seq > last.seq, "{cursor:?} after {last:?}");
+        got.extend_from_slice(&bytes);
+        last = cursor;
+    }
+    last
+}
+
 /// Attaches and waits for the reply, returning the attachment.
 fn attached(
     service: &HostsService,
@@ -190,25 +235,20 @@ fn attach_output_ack_and_detach_go_through_the_router_to_the_real_daemon() {
     assert_eq!(started.attachment, attachment);
 
     // Output from the terminal arrives in order, after `started`, and is acked.
-    daemon.control.emit(&term, b"hello from the fake");
-    let mut text = Vec::new();
-    let mut last = started;
-    while !String::from_utf8_lossy(&text).contains("hello from the fake") {
-        let (cursor, bytes) = next(&seen, "the terminal's output", |event| match event {
-            Seen::Message(DaemonMessage::Data(d)) => Some((d.cursor, d.bytes.clone())),
-            _ => None,
-        });
-        assert_eq!(cursor.attachment, attachment);
-        assert!(cursor.seq > last.seq, "{cursor:?} after {last:?}");
-        text.extend_from_slice(&bytes);
-        last = cursor;
-    }
+    let last = output(
+        &daemon,
+        &seen,
+        &term,
+        attachment,
+        started,
+        "hello from the fake",
+    );
     forward(&service, ClientMessage::Ack(Ack { cursor: last })).expect("ack the output");
 
     // Input reaches the terminal.
     forward(
         &service,
-        ClientMessage::Input(combine_protocol::Input {
+        ClientMessage::Input(Input {
             attachment,
             bytes: b"typed".to_vec(),
         }),
@@ -243,6 +283,59 @@ fn attach_output_ack_and_detach_go_through_the_router_to_the_real_daemon() {
     wait_until("the daemon to close the attachment's halves", || {
         daemon.control.open_halves(&term) == 0
     });
+
+    // The final ack reached the daemon, which finished the attachment: a resume from the last
+    // output is a `gap`. Had the ack not arrived, the daemon would still hold the attachment
+    // and answer `resumed`.
+    assert!(
+        matches!(
+            resumed_or_gap(&service, &seen, last),
+            DaemonMessage::Gap(g) if g.attachment == attachment && g.request.is_some()
+        ),
+        "the daemon still held the attachment after its final ack"
+    );
+
+    service.stop();
+    daemon.stop();
+}
+
+#[test]
+fn a_mid_stream_ack_advances_the_daemons_cursor() {
+    let scratch = ScratchDir::new();
+    let mut daemon = PanelDaemon::new(&scratch, "core", HOST);
+    daemon.start();
+    let client_dir = scratch.path.join("client");
+    write_hosts(
+        &client_dir,
+        serde_json::json!([{ "name": "core", "socket": daemon.checked_socket() }]),
+    );
+    let (service, seen) = start_service(&client_dir);
+    let host = daemon.host_id.clone();
+    let term = daemon.term.clone();
+    wait_until("the host to connect", || connected_to(&service, &host));
+    service.attachments().open_stream(STREAM, host.clone());
+    connection(&seen, true);
+    let attachment = attached(&service, &seen, &term);
+    let started: Cursor = next(&seen, "started", |event| match event {
+        Seen::Message(DaemonMessage::Started(s)) => Some(s.cursor),
+        _ => None,
+    });
+
+    let first = output(&daemon, &seen, &term, attachment, started, "first");
+    let second = output(&daemon, &seen, &term, attachment, first, "second");
+    assert!(second.seq > first.seq);
+
+    // Acking the second output frees everything up to it on the daemon, so a resume from the
+    // first is before the acked point and gets `gap`. Had the ack not arrived, the first would
+    // still be in the daemon's log and the resume would be answered with `resumed`.
+    forward(&service, ClientMessage::Ack(Ack { cursor: second })).expect("ack");
+    assert!(
+        matches!(
+            resumed_or_gap(&service, &seen, first),
+            DaemonMessage::Gap(g) if g.attachment == attachment && g.request.is_some()
+        ),
+        "the daemon still had output before the acked point"
+    );
 
     service.stop();
     daemon.stop();
