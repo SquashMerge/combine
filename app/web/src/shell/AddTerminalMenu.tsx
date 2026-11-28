@@ -53,6 +53,8 @@ export function AddTerminalMenu({
   const generation = useRef(0);
   const busy = useRef(false);
   const focusFirst = useRef(false);
+  // The focus request had to wait for a starting pick.
+  const focusWaited = useRef(false);
   const firstItem = useRef<HTMLButtonElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const handledRequest = useRef(openRequest);
@@ -162,6 +164,7 @@ export function AddTerminalMenu({
     heldKey.current = true;
     setHolding(true);
     focusFirst.current = true;
+    focusWaited.current = false;
     if (open) {
       focusFirstItem();
       return;
@@ -169,18 +172,30 @@ export function AddTerminalMenu({
     openMenu();
   }, [openRequest]);
 
-  /** Hands a waiting focus request to the first item once it can take it. */
+  /**
+   * Hands a focus request to the first item once it can take it. A request the menu could serve at
+   * once takes the focus wherever it is (the palette has just put it back where it was). One that
+   * had to wait for a pick yields to whatever took the focus meanwhile: a palette opened again, a
+   * close question, any other control. It then takes the focus only from nowhere (the body) or
+   * from inside this menu.
+   */
   function focusFirstItem() {
-    if (!focusFirst.current || !showMenu || starting !== null) return;
+    if (!focusFirst.current || !showMenu) return;
     const item = firstItem.current;
-    if (item === null || item.disabled) return;
+    if (starting !== null || item === null || item.disabled) {
+      if (starting !== null) focusWaited.current = true;
+      return;
+    }
     focusFirst.current = false;
-    // The request yields to whatever took the focus since: a palette opened again, a close
-    // question, any other control. It takes the focus only from nowhere (the body) or from
-    // inside this menu.
-    const current = document.activeElement;
-    const free = current === null || current === document.body || root.current?.contains(current) === true;
-    if (free) item.focus();
+    const waited = focusWaited.current;
+    focusWaited.current = false;
+    if (waited) {
+      const current = document.activeElement;
+      const free =
+        current === null || current === document.body || root.current?.contains(current) === true;
+      if (!free) return;
+    }
+    item.focus();
   }
 
   useEffect(() => {

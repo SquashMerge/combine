@@ -230,6 +230,30 @@ describe('App Add terminal', () => {
     expect(screen.getByRole('alert').textContent).toBe("Couldn't add the terminal: The host disconnected.");
   });
 
+  it('the_palette_entry_focuses_shell_from_an_outside_control_with_the_menu_closed', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    const alpha = screen.getByRole('button', { name: 'alpha' });
+    alpha.focus();
+    expect(document.activeElement).toBe(alpha);
+    await runPaletteAddTerminal();
+    expect(document.activeElement).toBe(shell());
+    expect(spawn.spawnCalls()).toHaveLength(0);
+  });
+
+  it('the_palette_entry_focuses_shell_from_an_outside_control_with_the_menu_open', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add terminal' }));
+    });
+    const alpha = screen.getByRole('button', { name: 'alpha' });
+    alpha.focus();
+    expect(document.activeElement).toBe(alpha);
+    await runPaletteAddTerminal();
+    expect(document.activeElement).toBe(shell());
+    expect(spawn.listCalls()).toHaveLength(1);
+    expect(spawn.spawnCalls()).toHaveLength(0);
+  });
+
   it('a_palette_opened_again_keeps_the_focus_when_the_pick_is_refused', async () => {
     const { spawn } = await mount([terminal('t1', 'first')]);
     spawn.deferSpawn();
