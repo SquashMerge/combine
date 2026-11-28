@@ -21,6 +21,7 @@ use crate::wiring::ids::IdReservation;
 pub mod connect;
 mod connection;
 pub mod flush;
+mod layout_lane;
 mod mcp_channel;
 mod panel_calls;
 mod panel_lane;

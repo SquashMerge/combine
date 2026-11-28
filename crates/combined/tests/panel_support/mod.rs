@@ -204,6 +204,7 @@ pub enum StoreOp {
 enum StallKind {
     Read,
     List,
+    Write,
 }
 
 struct StallSlot {
@@ -252,6 +253,11 @@ impl StallingStore {
     /// As [`StallingStore::stall`], for the next `list_dir`.
     pub fn stall_list(&self, space: &SpaceId, path: &str) -> Stall {
         self.arm_stall(StallKind::List, space, path)
+    }
+
+    /// As [`StallingStore::stall`], for the next `write`. `write_project` is never stalled.
+    pub fn stall_write(&self, space: &SpaceId, path: &str) -> Stall {
+        self.arm_stall(StallKind::Write, space, path)
     }
 
     fn arm_stall(&self, kind: StallKind, space: &SpaceId, path: &str) -> Stall {
@@ -326,6 +332,7 @@ impl FileStore for StallingStore {
         bytes: Vec<u8>,
     ) -> Result<WriteOutcome, StoreError> {
         self.record(StoreOp::Write(path.to_string(), bytes.clone()));
+        self.block_if_stalled(StallKind::Write, space, path);
         self.inner.write(space, path, bytes).await
     }
 
@@ -414,12 +421,17 @@ impl PanelRig {
 
     /// A rig whose file store is a [`StallingStore`] over the rig's memory store.
     pub fn stalling() -> (PanelRig, Arc<StallingStore>) {
+        PanelRig::stalling_with(PanelServerConfig::default())
+    }
+
+    /// [`PanelRig::stalling`], built from `config`, whose `served` store is replaced.
+    pub fn stalling_with(config: PanelServerConfig) -> (PanelRig, Arc<StallingStore>) {
         let store = Arc::new(MemoryFileStore::new());
         let stalling = Arc::new(StallingStore::new(Arc::clone(&store)));
         let served: Arc<dyn FileStore> = stalling.clone();
         let mut inner = PanelServer::start(PanelServerConfig {
             served: Some(served),
-            ..PanelServerConfig::default()
+            ..config
         });
         inner.store = store;
         (PanelRig { inner }, stalling)
