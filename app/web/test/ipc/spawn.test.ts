@@ -135,6 +135,72 @@ describe('createTauriSpawnPort', () => {
     expect(error).toMatchObject({ code: null, message: 'not connected' });
   });
 
+  it('a failed listen rejects with a SpawnError, and the next call listens again', async () => {
+    listen.mockRejectedValueOnce('event.listen not allowed');
+    const port = createTauriSpawnPort();
+    const error = await port.listTemplates(hostId, '/work').catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SpawnError);
+    expect(error).toMatchObject({
+      code: null,
+      message: "Couldn't listen for the host's replies: event.listen not allowed",
+    });
+    expect(invoke).not.toHaveBeenCalled();
+
+    invoke.mockImplementation(async () => {
+      reply({ ...fixture['templates'], request: '12' });
+      return '12';
+    });
+    expect((await port.listTemplates(hostId, '/work')).templates[0]?.panel).toBe('claude');
+    expect(listen).toHaveBeenCalledTimes(2);
+  });
+
+  it('a malformed reply that names its request fails that call at once', async () => {
+    vi.useFakeTimers();
+    try {
+      invoke.mockImplementation(async () => {
+        reply({ kind: 'templates', hostId, request: '11', list: 'not a list' });
+        return '11';
+      });
+      const port = createTauriSpawnPort();
+      const settled = port.listTemplates(hostId, '/work').catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(10);
+      const error = await settled;
+      expect(error).toBeInstanceOf(SpawnError);
+      expect(error).toMatchObject({
+        code: 'malformed',
+        message: "The host's reply couldn't be read.",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a malformed reply for another request leaves this call waiting', async () => {
+    vi.useFakeTimers();
+    try {
+      invoke.mockImplementation(async () => {
+        reply({ kind: 'templates', hostId, request: '3', list: 'not a list' });
+        reply({ kind: 'templates', request: '4' });
+        return '4';
+      });
+      const port = createTauriSpawnPort();
+      let outcome: unknown = 'pending';
+      void port.listTemplates(hostId, '/work').then(
+        (list) => (outcome = list),
+        (e: unknown) => (outcome = e),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome).toBe('pending');
+      reply({ ...fixture['templates'], request: '4' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect((outcome as { templates: Array<{ panel: string }> }).templates[0]?.panel).toBe(
+        'claude',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rejects a request id that is not a decimal string', async () => {
     invoke.mockResolvedValue(7);
     await expect(createTauriSpawnPort().listTemplates(hostId, '/work')).rejects.toBeInstanceOf(

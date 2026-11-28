@@ -20,8 +20,11 @@ use tauri::http::HeaderMap;
 use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody, Request};
 use tauri::State;
 
-use crate::hosts::attachments::{ForwardError, StreamDelivery, StreamId, TerminalSink};
+use crate::hosts::attachments::{
+    Attachments, ForwardError, StalePage, StreamDelivery, StreamId, TerminalSink,
+};
 use crate::hosts::model::{DecimalU64, IpcCursor};
+use crate::hosts::outbound::Outbound;
 use crate::hosts::service::HostsService;
 
 /// The bytes before the payload of a data frame: attachment, epoch and seq, each a big-endian
@@ -222,9 +225,12 @@ impl TauriTerminalSink {
         self.channels().remove(&stream.0);
     }
 
-    /// Drops every channel: the webview that held them reloaded or closed.
-    pub fn clear(&self) {
-        self.channels().clear();
+    /// Drops the channels of `streams`, which the router closed, and no other.
+    pub fn release(&self, streams: &[StreamId]) {
+        let mut channels = self.channels();
+        for stream in streams {
+            channels.remove(&stream.0);
+        }
     }
 }
 
@@ -244,6 +250,7 @@ const UNKNOWN_STREAM: &str = "unknown stream";
 const UNKNOWN_ATTACHMENT: &str = "unknown attachment";
 const TOO_LARGE: &str = "too large";
 const MALFORMED: &str = "malformed";
+const STALE_PAGE: &str = "stale page";
 
 const STREAM_HEADER: &str = "Combine-Stream";
 const ATTACHMENT_HEADER: &str = "Combine-Attachment";
@@ -325,17 +332,87 @@ fn send(service: &HostsService, stream: StreamId, message: ClientMessage) -> Res
         .map_err(forward_error)
 }
 
-/// Opens a panel stream on `host_id` and returns its ID, a decimal string.
+/// A page ID: 128 random bits as 32 lowercase hex digits, which the document picks itself.
+fn page_id(text: &str) -> Result<&str, String> {
+    let well_formed = text.len() == 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if well_formed {
+        Ok(text)
+    } else {
+        Err(MALFORMED.to_string())
+    }
+}
+
+/// The document registers the page ID it picked at the start of its script, with its
+/// `performance.timeOrigin`. It becomes the current page only if that is later than every page
+/// registered before; then whatever an earlier page still had open is closed, channels
+/// included. An earlier one is refused with `stale page`.
+#[tauri::command]
+pub fn terminal_register_page(
+    service: State<'_, HostsService>,
+    sink: State<'_, Arc<TauriTerminalSink>>,
+    page: String,
+    origin: f64,
+) -> Result<(), String> {
+    register_page(
+        &sink,
+        &service.attachments(),
+        &service.outbound(),
+        page,
+        origin,
+    )
+}
+
+fn register_page(
+    sink: &TauriTerminalSink,
+    router: &Attachments,
+    outbound: &Outbound,
+    page: String,
+    origin: f64,
+) -> Result<(), String> {
+    page_id(&page)?;
+    if !origin.is_finite() || origin < 0.0 {
+        return Err(MALFORMED.to_string());
+    }
+    let closed = router
+        .register_page(outbound, page, origin)
+        .map_err(|StalePage| STALE_PAGE.to_string())?;
+    sink.release(&closed);
+    Ok(())
+}
+
+/// Opens a panel stream on `host_id` for the document that registered `page`, and returns the
+/// stream's ID, a decimal string. An open naming any page but the current one (the document
+/// reloaded or closed since) is refused with `stale page`, and its channel is let go.
 #[tauri::command]
 pub fn terminal_open_stream(
     service: State<'_, HostsService>,
     sink: State<'_, Arc<TauriTerminalSink>>,
     host_id: String,
+    page: String,
     channel: Channel<InvokeResponseBody>,
-) -> String {
+) -> Result<String, String> {
+    open_stream(&sink, &service.attachments(), host_id, &page, channel)
+}
+
+fn open_stream(
+    sink: &TauriTerminalSink,
+    router: &Attachments,
+    host_id: String,
+    page: &str,
+    channel: Channel<InvokeResponseBody>,
+) -> Result<String, String> {
+    let page = page_id(page)?;
     let stream = sink.register(channel);
-    service.attachments().open_stream(stream, HostId(host_id));
-    stream.0.to_string()
+    match router.open_stream(stream, HostId(host_id), page) {
+        Ok(()) => Ok(stream.0.to_string()),
+        Err(StalePage) => {
+            sink.unregister(stream);
+            Err(STALE_PAGE.to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -681,7 +758,9 @@ mod tests {
             json_of(received),
             json!({"type": "connection", "connected": true, "instance": "core-a"})
         );
-        sink.clear();
+        // Releasing a closed stream drops its channel, and only its.
+        sink.channels().insert(7, Channel::new(|_| Ok(())));
+        sink.release(&[StreamId(5)]);
         sink.deliver(
             StreamId(5),
             StreamDelivery::Connection {
@@ -690,6 +769,7 @@ mod tests {
             },
         );
         assert!(rx.try_recv().is_err());
+        assert_eq!(sink.channels().keys().copied().collect::<Vec<_>>(), [7]);
     }
 
     const MAX: &str = "18446744073709551615";
@@ -744,6 +824,7 @@ mod tests {
         let fixture: Value = serde_json::from_str(&text).expect("fixture is JSON");
         let commands = &fixture["commands"];
         let ours = [
+            ("terminalRegisterPage", "terminal_register_page"),
             ("terminalOpenStream", "terminal_open_stream"),
             ("terminalCloseStream", "terminal_close_stream"),
             ("terminalAttach", "terminal_attach"),
@@ -767,6 +848,113 @@ mod tests {
             .filter(|key| key.starts_with("terminal"))
             .count();
         assert_eq!(terminal_keys, ours.len());
+    }
+
+    #[test]
+    fn an_open_from_a_page_that_reloaded_is_refused_and_its_channel_let_go() {
+        let sink = Arc::new(TauriTerminalSink::default());
+        let router = Attachments::new(sink.clone());
+        let outbound = Outbound::default();
+        let old = "0123456789abcdef0123456789abcdef";
+        register_page(&sink, &router, &outbound, old.to_string(), 1.0).expect("registered");
+        let open =
+            |page: &str| open_stream(&sink, &router, "h".into(), page, Channel::new(|_| Ok(())));
+        assert_eq!(open(old), Ok("1".to_string()));
+
+        // The page reloads, as `on_page_load(Started)` does it: its streams close and their
+        // channels are released.
+        sink.release(&router.close_all_streams(&outbound));
+        assert!(sink.channels().is_empty());
+
+        // An open the old document sent before it was torn down arrives now, before the new
+        // document registers and after.
+        assert_eq!(open(old), Err("stale page".to_string()));
+        let new = "fedcba9876543210fedcba9876543210";
+        register_page(&sink, &router, &outbound, new.to_string(), 2.0).expect("registered");
+        assert_eq!(open(old), Err("stale page".to_string()));
+        assert!(sink.channels().is_empty(), "a refused channel was kept");
+
+        let opened = open(new).expect("the new page opens");
+        assert_eq!(sink.channels().len(), 1);
+        assert!(sink
+            .channels()
+            .contains_key(&stream_id(&opened).expect("an ID").0));
+    }
+
+    /// The old document's registration arrives after the reload and before the new
+    /// document's, and the old document opens a stream under it. The new document's
+    /// registration supersedes it: the old stream's channel goes with the stream, and the new
+    /// page's channel and a re-registration of the new page leave each other alone.
+    #[test]
+    fn a_superseded_page_releases_exactly_its_channels() {
+        let sink = Arc::new(TauriTerminalSink::default());
+        let router = Attachments::new(sink.clone());
+        let outbound = Outbound::default();
+        let open =
+            |page: &str| open_stream(&sink, &router, "h".into(), page, Channel::new(|_| Ok(())));
+        let first = "00112233445566778899aabbccddeeff";
+        register_page(&sink, &router, &outbound, first.to_string(), 1.0).expect("registered");
+        sink.release(&router.close_all_streams(&outbound));
+
+        let old = "0123456789abcdef0123456789abcdef";
+        register_page(&sink, &router, &outbound, old.to_string(), 2.0).expect("the late old one");
+        let old_stream = stream_id(&open(old).expect("opened under the old page")).expect("an ID");
+        assert!(sink.channels().contains_key(&old_stream.0));
+
+        let new = "fedcba9876543210fedcba9876543210";
+        register_page(&sink, &router, &outbound, new.to_string(), 3.0).expect("registered");
+        assert!(
+            !sink.channels().contains_key(&old_stream.0),
+            "the superseded page's channel is released"
+        );
+        let new_stream = stream_id(&open(new).expect("the new page opens")).expect("an ID");
+        register_page(&sink, &router, &outbound, new.to_string(), 3.0).expect("again");
+        assert_eq!(
+            sink.channels().keys().copied().collect::<Vec<_>>(),
+            [new_stream.0],
+            "a re-registration keeps the page's channels"
+        );
+
+        // A registration older than the current page is refused and releases nothing.
+        assert_eq!(
+            register_page(&sink, &router, &outbound, old.to_string(), 2.0),
+            Err("stale page".to_string())
+        );
+        assert_eq!(sink.channels().len(), 1);
+    }
+
+    #[test]
+    fn a_page_id_is_32_lowercase_hex_digits_and_its_origin_a_time() {
+        let sink = Arc::new(TauriTerminalSink::default());
+        let router = Attachments::new(sink.clone());
+        let outbound = Outbound::default();
+        for bad in [
+            "",
+            "x",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef0",
+        ] {
+            assert_eq!(
+                register_page(&sink, &router, &outbound, bad.to_string(), 1.0),
+                Err("malformed".to_string()),
+                "{bad:?}"
+            );
+            assert_eq!(
+                open_stream(&sink, &router, "h".into(), bad, Channel::new(|_| Ok(()))),
+                Err("malformed".to_string()),
+                "{bad:?}"
+            );
+        }
+        let good = "0123456789abcdef0123456789abcdef";
+        for origin in [f64::NAN, f64::INFINITY, -1.0] {
+            assert_eq!(
+                register_page(&sink, &router, &outbound, good.to_string(), origin),
+                Err("malformed".to_string()),
+                "{origin}"
+            );
+        }
+        assert!(sink.channels().is_empty());
     }
 
     #[test]
@@ -986,5 +1174,215 @@ mod tests {
             let decoded = decode(message);
             assert!(IpcTerminalEvent::from_message(&decoded).is_none());
         }
+    }
+}
+
+/// Every `terminal_*` command invoked through Tauri's mock runtime with the arguments the webview
+/// sends (`app/web/test/fixtures/terminal-args.json`, which the web's own test holds the webview
+/// to). A renamed or mis-cased argument gets Tauri's "missing required key" or "invalid args"
+/// instead of Combine's own answer, so it fails here.
+#[cfg(test)]
+mod arguments {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use combine_protocol::{ErrorCode, LayoutSnapshot, RequestId};
+    use serde_json::{json, Value};
+    use tauri::http::{HeaderMap, HeaderName, HeaderValue};
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{
+        get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+    };
+    use tauri::webview::InvokeRequest;
+    use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
+
+    use super::*;
+    use crate::hosts::model::HostsSnapshot;
+    use crate::hosts::service::{ServiceDeps, SnapshotSink};
+    use crate::hosts::session::LayoutSink;
+    use crate::hosts::spawn::{SpawnReply, SpawnSink};
+
+    struct Ignore;
+
+    impl LayoutSink for Ignore {
+        fn layout(&self, _: &HostId, _: Option<RequestId>, _: LayoutSnapshot) {}
+        fn layout_error(&self, _: &HostId, _: RequestId, _: ErrorCode, _: String) {}
+        fn layout_disconnected(&self, _: &HostId) {}
+    }
+
+    impl SpawnSink for Ignore {
+        fn spawn_reply(&self, _: &HostId, _: SpawnReply) {}
+    }
+
+    impl SnapshotSink for Ignore {
+        fn publish(&self, _: &HostsSnapshot) {}
+    }
+
+    /// A data directory with no `hosts.json`: no host, so stream 9 is never opened.
+    struct EmptyDataDir(PathBuf);
+
+    impl EmptyDataDir {
+        fn new() -> EmptyDataDir {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "combine-terminal-args-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("a scratch data directory");
+            EmptyDataDir(dir)
+        }
+    }
+
+    impl Drop for EmptyDataDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn read_json(name: &str) -> Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../web/test/fixtures")
+            .join(name);
+        serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("fixture json")
+    }
+
+    fn window(data: &EmptyDataDir) -> WebviewWindow<MockRuntime> {
+        let sink = Arc::new(TauriTerminalSink::default());
+        let service = HostsService::start(
+            &data.0,
+            ServiceDeps::system(Arc::new(Ignore), Arc::new(Ignore), sink.clone()),
+            Arc::new(Ignore),
+        );
+        let app = mock_builder()
+            .invoke_handler(tauri::generate_handler![
+                terminal_register_page,
+                terminal_open_stream,
+                terminal_close_stream,
+                terminal_attach,
+                terminal_resume,
+                terminal_detach,
+                terminal_ack,
+                terminal_resize,
+                terminal_focus,
+                terminal_set_display,
+                terminal_request_ownership,
+                terminal_input,
+                terminal_automatic_reply,
+            ])
+            .build(mock_context(noop_assets()))
+            .expect("a mock app");
+        app.manage(service);
+        app.manage(sink);
+        WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("a mock window")
+    }
+
+    fn invoke(
+        window: &WebviewWindow<MockRuntime>,
+        command: &str,
+        spec: &Value,
+    ) -> Result<Value, Value> {
+        let mut headers = HeaderMap::new();
+        let body = match spec.get("headers") {
+            Some(named) => {
+                for (name, value) in named.as_object().expect("headers") {
+                    headers.insert(
+                        HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+                        HeaderValue::from_str(value.as_str().expect("a header value"))
+                            .expect("a header value"),
+                    );
+                }
+                InvokeBody::Raw(vec![b'x'])
+            }
+            None => InvokeBody::Json(spec["args"].clone()),
+        };
+        let request = InvokeRequest {
+            cmd: command.to_string(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            // The app's own origin on macOS, so Tauri treats the call as local.
+            url: "tauri://localhost".parse().expect("a URL"),
+            body,
+            headers,
+            invoke_key: INVOKE_KEY.to_string(),
+        };
+        get_ipc_response(window, request).map(|body| body.deserialize::<Value>().expect("json"))
+    }
+
+    /// What Combine answers each command when every argument arrives under its name.
+    fn answer(command: &str) -> Result<Value, Value> {
+        match command {
+            "terminal_register_page" => Ok(Value::Null),
+            "terminal_open_stream" => Ok(json!("1")),
+            "terminal_close_stream" => Ok(Value::Null),
+            _ => Err(json!("unknown stream")),
+        }
+    }
+
+    #[test]
+    fn the_fixture_names_every_terminal_command() {
+        let named: BTreeSet<String> = read_json("terminal-args.json")["commands"]
+            .as_object()
+            .expect("commands")
+            .keys()
+            .cloned()
+            .collect();
+        let terminal: BTreeSet<String> = read_json("ipc-contract.json")["commands"]
+            .as_object()
+            .expect("commands")
+            .iter()
+            .filter(|(key, _)| key.starts_with("terminal"))
+            .map(|(_, name)| name.as_str().expect("a name").to_string())
+            .collect();
+        assert_eq!(named, terminal);
+    }
+
+    #[test]
+    fn every_command_takes_the_arguments_the_webview_sends() {
+        let data = EmptyDataDir::new();
+        let window = window(&data);
+        let fixture = read_json("terminal-args.json");
+        // The page registers first, so the open names the current page. Registering it again
+        // in the loop changes nothing.
+        let register = "terminal_register_page";
+        assert_eq!(
+            invoke(&window, register, &fixture["commands"][register]),
+            answer(register)
+        );
+        for (command, spec) in fixture["commands"].as_object().expect("commands") {
+            assert_eq!(invoke(&window, command, spec), answer(command), "{command}");
+        }
+    }
+
+    /// Tauri lets an `Option` argument go missing, so a renamed one would read as `None`. A
+    /// wrongly typed value under the webview's name proves the command reads that name.
+    #[test]
+    fn every_optional_argument_is_read_under_its_name() {
+        let data = EmptyDataDir::new();
+        let window = window(&data);
+        let fixture = read_json("terminal-args.json");
+        let mut probed = 0;
+        for (command, spec) in fixture["commands"].as_object().expect("commands") {
+            let optional = spec.get("optional").and_then(Value::as_array);
+            for key in optional.into_iter().flatten() {
+                let key = key.as_str().expect("an argument name");
+                let mut wrong = spec.clone();
+                wrong["args"][key] = json!(5);
+                let error = invoke(&window, command, &wrong).expect_err(command);
+                let text = error.as_str().unwrap_or_default();
+                assert!(
+                    text.starts_with(&format!("invalid args `{key}` for command `{command}`")),
+                    "{command} {key}: {error}"
+                );
+                probed += 1;
+            }
+        }
+        assert_eq!(probed, 3, "instance twice and ifVacant");
     }
 }

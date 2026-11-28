@@ -1,12 +1,15 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   TERMINAL_AUTOMATIC_REPLY_COMMAND,
   TERMINAL_INPUT_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
+  TERMINAL_REGISTER_PAGE_COMMAND,
   TERMINAL_RESIZE_COMMAND,
 } from '../../src/ipc/names';
-import { createTauriTerminalPort } from '../../src/ipc/tauriTerminal';
-import type { DecimalU64, HostId } from '../../src/model/ids';
+import { createTauriTerminalPort, startTerminalPage } from '../../src/ipc/tauriTerminal';
+import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { TerminalStreamEvent } from '../../src/model/terminal';
 
 const mocks = vi.hoisted(() => ({
@@ -41,19 +44,116 @@ function frame(attachment: bigint, epoch: bigint, seq: bigint, payload: number[]
   return bytes;
 }
 
+/** Rust's page rule: the last registration is current, and a reload ends it. */
+const rust = { page: null as string | null };
+
 beforeEach(() => {
   mocks.invoke.mockReset();
   mocks.channels.length = 0;
-  mocks.invoke.mockImplementation(async (command: string) =>
-    command === TERMINAL_OPEN_STREAM_COMMAND ? '7' : undefined,
-  );
+  rust.page = null;
+  mocks.invoke.mockImplementation(async (command: string, args?: unknown) => answer(command, args));
 });
 
+/** What Rust answers: a registration becomes the current page, and an open naming any other is
+ * refused; every open that passes is stream 7. */
+function answer(command: string, args?: unknown): string | undefined {
+  const page = (args as { page?: string } | undefined)?.page;
+  if (command === TERMINAL_REGISTER_PAGE_COMMAND) {
+    rust.page = page ?? null;
+    return undefined;
+  }
+  if (command === TERMINAL_OPEN_STREAM_COMMAND) {
+    if (page !== rust.page) throw 'stale page';
+    return '7';
+  }
+  return undefined;
+}
+
+/** A port for a fresh document. */
+function port() {
+  return createTauriTerminalPort(startTerminalPage());
+}
+
+const PAGE_ID = /^[0-9a-f]{32}$/;
+
 describe('createTauriTerminalPort', () => {
+  it('picks a 128-bit page ID, registers it at once, and names it in every open', async () => {
+    const page = startTerminalPage();
+    expect(page.id).toMatch(PAGE_ID);
+    expect(startTerminalPage().id).not.toBe(page.id);
+    expect(mocks.invoke.mock.calls[0]).toEqual([
+      TERMINAL_REGISTER_PAGE_COMMAND,
+      { page: page.id, origin: performance.timeOrigin },
+    ]);
+    mocks.invoke.mockClear();
+    rust.page = page.id;
+
+    const terminals = createTauriTerminalPort(page);
+    await terminals.openStream(hostId, () => undefined);
+    await terminals.openStream(hostId, () => undefined);
+    expect(mocks.invoke.mock.calls).toEqual([
+      [TERMINAL_OPEN_STREAM_COMMAND, { hostId, page: page.id, channel: mocks.channels[0] }],
+      [TERMINAL_OPEN_STREAM_COMMAND, { hostId, page: page.id, channel: mocks.channels[1] }],
+    ]);
+  });
+
+  it('an open waits for the registration, and fails, letting its channel go, when it failed', async () => {
+    let fail: (reason: unknown) => void = () => undefined;
+    mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === TERMINAL_REGISTER_PAGE_COMMAND) {
+        return new Promise((_, reject) => {
+          fail = reject;
+        });
+      }
+      return answer(command, args);
+    });
+    const opening = port().openStream(hostId, () => undefined);
+    await Promise.resolve();
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual([
+      TERMINAL_REGISTER_PAGE_COMMAND,
+    ]);
+    fail('no hosts service');
+    await expect(opening).rejects.toThrow('no hosts service');
+    expect(mocks.channels[0]!.cleaned).toBe(1);
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual([
+      TERMINAL_REGISTER_PAGE_COMMAND,
+    ]);
+  });
+
+  // opencode-128's scenario: the old document's open is still on its way when the page reloads.
+  // The old document can't be handed the new page: it only ever names its own ID.
+  it("an old document's open that crosses a reload is refused and lets its channel go", async () => {
+    const old = startTerminalPage();
+    const oldPort = createTauriTerminalPort(old);
+    await old.registered;
+    let deliver: () => void = () => undefined;
+    mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === TERMINAL_OPEN_STREAM_COMMAND && (args as { page: string }).page === old.id) {
+        await new Promise<void>((resolve) => {
+          deliver = resolve;
+        });
+      }
+      return answer(command, args);
+    });
+    const crossing = oldPort.openStream(hostId, () => undefined);
+    await vi.waitFor(() => expect(mocks.channels).toHaveLength(1));
+
+    // The reload: Rust ends the page, and the new document registers its own.
+    rust.page = null;
+    const fresh = startTerminalPage();
+    await fresh.registered;
+    deliver();
+
+    await expect(crossing).rejects.toThrow('stale page');
+    expect(mocks.channels[0]!.cleaned).toBe(1);
+    await createTauriTerminalPort(fresh).openStream(hostId, () => undefined);
+    expect(mocks.channels[1]!.cleaned).toBe(0);
+  });
+
   it('a listener that throws does not stop later events from being delivered', async () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const events: TerminalStreamEvent[] = [];
-    await createTauriTerminalPort().openStream(hostId, (event) => {
+    await port().openStream(hostId, (event) => {
       events.push(event);
       if (events.length === 1) throw new Error('listener failed');
     });
@@ -68,7 +168,7 @@ describe('createTauriTerminalPort', () => {
 
   it('routes ArrayBuffer messages to data events', async () => {
     const events: TerminalStreamEvent[] = [];
-    await createTauriTerminalPort().openStream(hostId, (event) => events.push(event));
+    await port().openStream(hostId, (event) => events.push(event));
     const channel = mocks.channels[0]!;
     const bytes = frame(1n, 2n, 18446744073709551615n, [104, 105]);
     channel.onmessage(bytes.buffer);
@@ -88,7 +188,7 @@ describe('createTauriTerminalPort', () => {
   it('parses JSON messages as control events', async () => {
     const events: TerminalStreamEvent[] = [];
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    await createTauriTerminalPort().openStream(hostId, (event) => events.push(event));
+    await port().openStream(hostId, (event) => events.push(event));
     const channel = mocks.channels[0]!;
     channel.onmessage({ type: 'connection', connected: true, instance: 'core-a' });
     channel.onmessage({ type: 'nonsense' });
@@ -100,9 +200,10 @@ describe('createTauriTerminalPort', () => {
   });
 
   it('sends input as a raw body with stream and attachment headers', async () => {
-    const stream = await createTauriTerminalPort().openStream(hostId, () => undefined);
+    const stream = await port().openStream(hostId, () => undefined);
     expect(mocks.invoke).toHaveBeenCalledWith(TERMINAL_OPEN_STREAM_COMMAND, {
       hostId,
+      page: expect.stringMatching(PAGE_ID),
       channel: mocks.channels[0],
     });
     const body = new Uint8Array([1, 2, 3]);
@@ -131,27 +232,34 @@ describe('createTauriTerminalPort', () => {
 
   it('delivers events that arrive before open_stream resolves', async () => {
     const events: TerminalStreamEvent[] = [];
-    mocks.invoke.mockImplementation(async (command: string) => {
-      if (command !== TERMINAL_OPEN_STREAM_COMMAND) return undefined;
+    mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command !== TERMINAL_OPEN_STREAM_COMMAND) return answer(command, args);
       mocks.channels[0]!.onmessage({ type: 'connection', connected: false, instance: null });
       return '7';
     });
-    await createTauriTerminalPort().openStream(hostId, (event) => events.push(event));
+    await port().openStream(hostId, (event) => events.push(event));
     expect(events).toEqual([{ type: 'connection', connected: false, instance: null }]);
   });
 
   it('releases the channel when open_stream is refused, so a retry leaves nothing behind', async () => {
     const events: TerminalStreamEvent[] = [];
-    mocks.invoke.mockRejectedValueOnce('no host');
+    let refuse = true;
+    mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === TERMINAL_OPEN_STREAM_COMMAND && refuse) {
+        refuse = false;
+        throw 'stale page';
+      }
+      return answer(command, args);
+    });
     await expect(
-      createTauriTerminalPort().openStream(hostId, (event) => events.push(event)),
-    ).rejects.toThrow('no host');
+      port().openStream(hostId, (event) => events.push(event)),
+    ).rejects.toThrow('stale page');
     const refused = mocks.channels[0]!;
     expect(refused.cleaned).toBe(1);
     refused.onmessage({ type: 'connection', connected: true, instance: 'core-a' });
     expect(events).toEqual([]);
 
-    await createTauriTerminalPort().openStream(hostId, (event) => events.push(event));
+    await port().openStream(hostId, (event) => events.push(event));
     const opened = mocks.channels[1]!;
     expect(opened.cleaned).toBe(0);
     opened.onmessage({ type: 'connection', connected: true, instance: 'core-a' });
@@ -159,7 +267,7 @@ describe('createTauriTerminalPort', () => {
   });
 
   it('turns a bare string rejection into an Error with the same message', async () => {
-    const stream = await createTauriTerminalPort().openStream(hostId, () => undefined);
+    const stream = await port().openStream(hostId, () => undefined);
     mocks.invoke.mockRejectedValue('not connected');
     for (const call of [
       () => stream.input(u64('1'), new Uint8Array([1])),
@@ -169,7 +277,7 @@ describe('createTauriTerminalPort', () => {
       expect(error).toBeInstanceOf(Error);
       expect((error as Error).message).toBe('not connected');
     }
-    const open: unknown = await createTauriTerminalPort()
+    const open: unknown = await port()
       .openStream(hostId, () => undefined)
       .catch((e: unknown) => e);
     expect(open).toBeInstanceOf(Error);
@@ -177,5 +285,60 @@ describe('createTauriTerminalPort', () => {
     const original = new Error('boom');
     mocks.invoke.mockRejectedValue(original);
     await expect(stream.focus(u64('1'))).rejects.toBe(original);
+  });
+});
+
+describe('the terminal commands\' argument names', () => {
+  const fixture = JSON.parse(
+    readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'terminal-args.json'), 'utf8'),
+  ) as {
+    commands: Record<string, { args?: Record<string, unknown>; headers?: Record<string, string> }>;
+  };
+
+  /** The names each command was invoked with: its JSON args, or a raw command's headers. */
+  function sent(): Map<string, string[]> {
+    const names = new Map<string, string[]>();
+    for (const [command, args, options] of mocks.invoke.mock.calls as [
+      string,
+      unknown,
+      { headers?: Record<string, string> } | undefined,
+    ][]) {
+      const named =
+        args instanceof Uint8Array ? (options?.headers ?? {}) : ((args ?? {}) as object);
+      names.set(command, Object.keys(named).sort());
+    }
+    return names;
+  }
+
+  it('are the names in terminal-args.json, which the Rust side is invoked with', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    const cursor = { attachment: u64('4'), epoch: u64('1'), seq: u64('2') };
+    const display = {
+      foreground: '#ffffff',
+      background: '#000000',
+      cursor_color: '#ffffff',
+      cell_width: 8,
+      cell_height: 17,
+    };
+    const options = { cols: 80, rows: 24, display, observe: false, history: 1000 };
+    await stream.attach('t1' as TermId, options, 'core-a');
+    await stream.resume(cursor, null);
+    await stream.detach(u64('4'));
+    await stream.ack(cursor);
+    await stream.input(u64('4'), new Uint8Array([1]));
+    await stream.automaticReply(u64('4'), u64('1'), u64('5'), new Uint8Array([1]));
+    await stream.resize(u64('4'), { cols: 80, rows: 24 }, u64('5'));
+    await stream.focus(u64('4'));
+    await stream.setDisplay(u64('4'), display);
+    await stream.requestOwnership(u64('4'), u64('5'));
+    await stream.close();
+
+    const expected = new Map(
+      Object.entries(fixture.commands).map(([command, spec]) => [
+        command,
+        Object.keys(spec.args ?? spec.headers ?? {}).sort(),
+      ]),
+    );
+    expect(sent()).toEqual(expected);
   });
 });

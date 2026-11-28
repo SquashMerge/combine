@@ -19,6 +19,9 @@ url = "=2.5.9"
 [dev-dependencies]
 combined = { path = "../../crates/combined", version = "=0.0.0", features = ["test-support"] }
 futures = { version = "=0.3.34", default-features = false, features = ["std", "executor"] }
+# The mock runtime, for the terminal commands' argument test. A dev-dependency feature, so the
+# shipped build doesn't have it.
+tauri = { version = "=2.12.7", features = ["test"] }
 
 [build-dependencies]
 tauri-build = { version = "=2.7.6", features = [] }

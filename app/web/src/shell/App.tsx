@@ -554,6 +554,18 @@ export function App({
 
   const busyPanels = useMemo(() => busyPanelsOf(busyActions, selectedId), [busyActions, selectedId]);
 
+  // The palette's Add terminal entry follows the Add terminal button: a selected space whose host is
+  // connected. It opens the menu, so the menu's click stays the approval.
+  const [addTerminalRequest, setAddTerminalRequest] = useState(0);
+  const addTerminalSpace = spawnPort !== undefined && hostConnected ? selected : null;
+  const openAddTerminal = useCallback(
+    (space: SpaceKey) => {
+      if (selectedIdRef.current !== spaceKeyId(space)) return;
+      setAddTerminalRequest((n) => n + 1);
+    },
+    [],
+  );
+
   const palettePanels = useMemo<PalettePanels | null>(() => {
     if (selected === null || shownLayout === null || !hostConnected) return null;
     if (layout.panels === null || !layout.panels.connected || panelList === null) return null;
@@ -622,6 +634,7 @@ export function App({
               snapshot={snapshot}
               selected={selected}
               onSpawned={autoOpen.activateWhenListed}
+              openRequest={addTerminalRequest}
             />
           )
         }
@@ -668,6 +681,8 @@ export function App({
         onClosePanel={closePanel}
         onPinPanel={pinPanel}
         onShowActiveTerminal={showActiveTerminalHere}
+        addTerminal={addTerminalSpace}
+        onAddTerminal={openAddTerminal}
         blocked={confirmClose !== null}
       />
       {confirmClose !== null && (

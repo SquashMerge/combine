@@ -15,7 +15,8 @@ export type PaletteAction =
   | { kind: 'show-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'close-panel'; space: SpaceKey; panel: string }
   | { kind: 'pin-panel'; space: SpaceKey; panel: string }
-  | { kind: 'show-active-terminal'; space: SpaceKey; tile: string };
+  | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
+  | { kind: 'add-terminal'; space: SpaceKey };
 
 export interface PaletteEntry extends Searchable {
   id: string;
@@ -34,6 +35,7 @@ export interface PaletteHandlers {
   onClosePanel?: (space: SpaceKey, panel: string) => void;
   onPinPanel?: (space: SpaceKey, panel: string) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
+  onAddTerminal?: (space: SpaceKey) => void;
 }
 
 /** The watched space's panels, as the shell knows them; `editable` is false while the layout is held. */
@@ -125,11 +127,25 @@ function panelEntries(panels: PalettePanels): PaletteEntry[] {
   return entries;
 }
 
+/**
+ * `addTerminal` is the space whose Add terminal button is enabled (selected, its host
+ * connected), or null. The entry opens that menu; the menu's click stays the approval.
+ */
 export function buildPaletteEntries(
   snapshot: HostsSnapshot,
   panels: PalettePanels | null = null,
+  addTerminal: SpaceKey | null = null,
 ): PaletteEntry[] {
   const entries: PaletteEntry[] = panels === null ? [] : panelActionEntries(panels);
+  if (addTerminal !== null) {
+    entries.push({
+      id: `add-terminal:${spaceKeyId(addTerminal)}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Add terminal',
+      ...described(['in ', { code: folderName(addTerminal.path) }]),
+      action: { kind: 'add-terminal', space: addTerminal },
+    });
+  }
   for (const host of snapshot.hosts) {
     for (const space of sortSpaces(host.spaces)) {
       entries.push({
@@ -190,6 +206,9 @@ export function runPaletteAction(action: PaletteAction, handlers: PaletteHandler
       return;
     case 'show-active-terminal':
       handlers.onShowActiveTerminal?.(action.space, action.tile);
+      return;
+    case 'add-terminal':
+      handlers.onAddTerminal?.(action.space);
       return;
   }
 }

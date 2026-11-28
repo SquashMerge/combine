@@ -107,6 +107,33 @@ describe('App never spawns on its own', () => {
     none(spawn);
   });
 
+  it('the_palette_add_terminal_entry_opens_the_menu_and_never_spawns', async () => {
+    const { spawn } = await mount();
+    fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+    await act(async () => {});
+    await act(async () => {
+      await palette('add-terminal');
+    });
+    expect(screen.getByRole('menu', { name: 'Add terminal' })).not.toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /^Shell/ }));
+    expect(spawn.listCalls()).toHaveLength(1);
+    expect(spawn.spawnCalls()).toHaveLength(0);
+  });
+
+  it('the_palette_has_no_add_terminal_entry_while_the_host_is_down', async () => {
+    const { hostsPort } = await mount();
+    fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+    await act(async () => {});
+    act(() => hostsPort.push(hosts(false, { kind: 'failed', message: 'dropped', detail: null }, '2')));
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const list = await screen.findByRole('listbox');
+    const kinds = within(list)
+      .getAllByRole('option')
+      .map((option) => option.getAttribute('data-palette-entry'));
+    expect(kinds).not.toContain('add-terminal');
+    expect(kinds).toContain('switch-space');
+  });
+
   it('closing_the_menu_without_a_click_never_spawns', async () => {
     const { spawn } = await mount();
     fireEvent.click(screen.getByRole('button', { name: 'alpha' }));

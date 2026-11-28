@@ -11,10 +11,13 @@ import {
   createTauriLayoutPort,
   createTauriOpenUrlPort,
 } from './ipc/tauri';
-import { createTauriTerminalPort } from './ipc/tauriTerminal';
+import { createTauriTerminalPort, startTerminalPage } from './ipc/tauriTerminal';
 import { App } from './shell/App';
 import { renderAfterFonts } from './shell/fontLoad';
 
+// First, before anything waits: this document's page ID, so Rust can tell its terminal streams
+// from an earlier document's (SPEC, terminal panels, page loads).
+const terminalPage = startTerminalPage();
 const panelPort = withCspProbe(createTauriPanelPort());
 const root = document.getElementById('root');
 if (root === null) throw new Error('missing #root');
@@ -27,7 +30,7 @@ void renderAfterFonts(document.fonts, () => {
       clientStatePort: createTauriClientStatePort(),
       layoutPort: createTauriLayoutPort(),
       spawnPort: createTauriSpawnPort(),
-      terminalPort: createTauriTerminalPort(),
+      terminalPort: createTauriTerminalPort(terminalPage),
       panelPort,
       openUrlPort: createTauriOpenUrlPort(),
     }),
