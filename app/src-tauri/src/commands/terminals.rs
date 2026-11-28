@@ -1176,3 +1176,213 @@ mod tests {
         }
     }
 }
+
+/// Every `terminal_*` command invoked through Tauri's mock runtime with the arguments the webview
+/// sends (`app/web/test/fixtures/terminal-args.json`, which the web's own test holds the webview
+/// to). A renamed or mis-cased argument gets Tauri's "missing required key" or "invalid args"
+/// instead of Combine's own answer, so it fails here.
+#[cfg(test)]
+mod arguments {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use combine_protocol::{ErrorCode, LayoutSnapshot, RequestId};
+    use serde_json::{json, Value};
+    use tauri::http::{HeaderMap, HeaderName, HeaderValue};
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{
+        get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+    };
+    use tauri::webview::InvokeRequest;
+    use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
+
+    use super::*;
+    use crate::hosts::model::HostsSnapshot;
+    use crate::hosts::service::{ServiceDeps, SnapshotSink};
+    use crate::hosts::session::LayoutSink;
+    use crate::hosts::spawn::{SpawnReply, SpawnSink};
+
+    struct Ignore;
+
+    impl LayoutSink for Ignore {
+        fn layout(&self, _: &HostId, _: Option<RequestId>, _: LayoutSnapshot) {}
+        fn layout_error(&self, _: &HostId, _: RequestId, _: ErrorCode, _: String) {}
+        fn layout_disconnected(&self, _: &HostId) {}
+    }
+
+    impl SpawnSink for Ignore {
+        fn spawn_reply(&self, _: &HostId, _: SpawnReply) {}
+    }
+
+    impl SnapshotSink for Ignore {
+        fn publish(&self, _: &HostsSnapshot) {}
+    }
+
+    /// A data directory with no `hosts.json`: no host, so stream 9 is never opened.
+    struct EmptyDataDir(PathBuf);
+
+    impl EmptyDataDir {
+        fn new() -> EmptyDataDir {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "combine-terminal-args-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("a scratch data directory");
+            EmptyDataDir(dir)
+        }
+    }
+
+    impl Drop for EmptyDataDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn read_json(name: &str) -> Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../web/test/fixtures")
+            .join(name);
+        serde_json::from_str(&fs::read_to_string(path).expect("fixture")).expect("fixture json")
+    }
+
+    fn window(data: &EmptyDataDir) -> WebviewWindow<MockRuntime> {
+        let sink = Arc::new(TauriTerminalSink::default());
+        let service = HostsService::start(
+            &data.0,
+            ServiceDeps::system(Arc::new(Ignore), Arc::new(Ignore), sink.clone()),
+            Arc::new(Ignore),
+        );
+        let app = mock_builder()
+            .invoke_handler(tauri::generate_handler![
+                terminal_register_page,
+                terminal_open_stream,
+                terminal_close_stream,
+                terminal_attach,
+                terminal_resume,
+                terminal_detach,
+                terminal_ack,
+                terminal_resize,
+                terminal_focus,
+                terminal_set_display,
+                terminal_request_ownership,
+                terminal_input,
+                terminal_automatic_reply,
+            ])
+            .build(mock_context(noop_assets()))
+            .expect("a mock app");
+        app.manage(service);
+        app.manage(sink);
+        WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("a mock window")
+    }
+
+    fn invoke(
+        window: &WebviewWindow<MockRuntime>,
+        command: &str,
+        spec: &Value,
+    ) -> Result<Value, Value> {
+        let mut headers = HeaderMap::new();
+        let body = match spec.get("headers") {
+            Some(named) => {
+                for (name, value) in named.as_object().expect("headers") {
+                    headers.insert(
+                        HeaderName::from_bytes(name.as_bytes()).expect("a header name"),
+                        HeaderValue::from_str(value.as_str().expect("a header value"))
+                            .expect("a header value"),
+                    );
+                }
+                InvokeBody::Raw(vec![b'x'])
+            }
+            None => InvokeBody::Json(spec["args"].clone()),
+        };
+        let request = InvokeRequest {
+            cmd: command.to_string(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            // The app's own origin on macOS, so Tauri treats the call as local.
+            url: "tauri://localhost".parse().expect("a URL"),
+            body,
+            headers,
+            invoke_key: INVOKE_KEY.to_string(),
+        };
+        get_ipc_response(window, request).map(|body| body.deserialize::<Value>().expect("json"))
+    }
+
+    /// What Combine answers each command when every argument arrives under its name.
+    fn answer(command: &str) -> Result<Value, Value> {
+        match command {
+            "terminal_register_page" => Ok(Value::Null),
+            "terminal_open_stream" => Ok(json!("1")),
+            "terminal_close_stream" => Ok(Value::Null),
+            _ => Err(json!("unknown stream")),
+        }
+    }
+
+    #[test]
+    fn the_fixture_names_every_terminal_command() {
+        let named: BTreeSet<String> = read_json("terminal-args.json")["commands"]
+            .as_object()
+            .expect("commands")
+            .keys()
+            .cloned()
+            .collect();
+        let terminal: BTreeSet<String> = read_json("ipc-contract.json")["commands"]
+            .as_object()
+            .expect("commands")
+            .iter()
+            .filter(|(key, _)| key.starts_with("terminal"))
+            .map(|(_, name)| name.as_str().expect("a name").to_string())
+            .collect();
+        assert_eq!(named, terminal);
+    }
+
+    #[test]
+    fn every_command_takes_the_arguments_the_webview_sends() {
+        let data = EmptyDataDir::new();
+        let window = window(&data);
+        let fixture = read_json("terminal-args.json");
+        // The page registers first, so the open names the current page. Registering it again
+        // in the loop changes nothing.
+        let register = "terminal_register_page";
+        assert_eq!(
+            invoke(&window, register, &fixture["commands"][register]),
+            answer(register)
+        );
+        for (command, spec) in fixture["commands"].as_object().expect("commands") {
+            assert_eq!(invoke(&window, command, spec), answer(command), "{command}");
+        }
+    }
+
+    /// Tauri lets an `Option` argument go missing, so a renamed one would read as `None`. A
+    /// wrongly typed value under the webview's name proves the command reads that name.
+    #[test]
+    fn every_optional_argument_is_read_under_its_name() {
+        let data = EmptyDataDir::new();
+        let window = window(&data);
+        let fixture = read_json("terminal-args.json");
+        let mut probed = 0;
+        for (command, spec) in fixture["commands"].as_object().expect("commands") {
+            let optional = spec.get("optional").and_then(Value::as_array);
+            for key in optional.into_iter().flatten() {
+                let key = key.as_str().expect("an argument name");
+                let mut wrong = spec.clone();
+                wrong["args"][key] = json!(5);
+                let error = invoke(&window, command, &wrong).expect_err(command);
+                let text = error.as_str().unwrap_or_default();
+                assert!(
+                    text.starts_with(&format!("invalid args `{key}` for command `{command}`")),
+                    "{command} {key}: {error}"
+                );
+                probed += 1;
+            }
+        }
+        assert_eq!(probed, 3, "instance twice and ifVacant");
+    }
+}

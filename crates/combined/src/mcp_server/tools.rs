@@ -2,7 +2,8 @@
 
 use super::TOOL_NAMES;
 
-pub(super) struct Tool {
+/// One tool as `tools/list` offers it. The tool a call names is [`super::calls::Tool`].
+pub(super) struct ToolSpec {
     pub name: &'static str,
     pub description: &'static str,
     /// The input schema, as JSON text.
@@ -34,33 +35,33 @@ const REMOVE_DESCRIPTION: &str = r#"Remove a panel. A persistent panel's .worksp
 const REMOVE_SCHEMA: &str = r#"{"type":"object","properties":{"panel":{"type":"string","description":"The panel's ID."}},"required":["panel"],"additionalProperties":false}"#;
 
 /// The six tools, in `TOOL_NAMES` order.
-pub(super) const TOOLS: [Tool; 6] = [
-    Tool {
+pub(super) const TOOLS: [ToolSpec; 6] = [
+    ToolSpec {
         name: TOOL_NAMES[0],
         description: CREATE_DESCRIPTION,
         input_schema: CREATE_SCHEMA,
     },
-    Tool {
+    ToolSpec {
         name: TOOL_NAMES[1],
         description: UPDATE_DESCRIPTION,
         input_schema: UPDATE_SCHEMA,
     },
-    Tool {
+    ToolSpec {
         name: TOOL_NAMES[2],
         description: SHOW_DESCRIPTION,
         input_schema: SHOW_SCHEMA,
     },
-    Tool {
+    ToolSpec {
         name: TOOL_NAMES[3],
         description: STATUS_DESCRIPTION,
         input_schema: STATUS_SCHEMA,
     },
-    Tool {
+    ToolSpec {
         name: TOOL_NAMES[4],
         description: LIST_DESCRIPTION,
         input_schema: LIST_SCHEMA,
     },
-    Tool {
+    ToolSpec {
         name: TOOL_NAMES[5],
         description: REMOVE_DESCRIPTION,
         input_schema: REMOVE_SCHEMA,

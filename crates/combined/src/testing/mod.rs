@@ -1,7 +1,8 @@
 #![cfg(feature = "test-support")]
 //! The in-memory fakes, for tests: the TerminalBackend, the file store, the scratch store, the
 //! wall clock, the diagram check and the caller identity. Also the pieces the test crates
-//! share: scratch directories and a wire client.
+//! share: scratch directories, a wire client, and an in-process daemon wired to the fakes
+//! ([`PanelServer`]).
 //!
 //! [`FakeBackend::new`] gives the backend and a [`FakeControl`] handle. The control handle
 //! drives the program in each terminal, injects faults and observes what the backend was asked
@@ -14,6 +15,7 @@ mod diagram_check;
 mod fake_attachment;
 mod fake_backend;
 mod file_store;
+mod panel_server;
 mod scratch_dir;
 mod scratch_store;
 mod wall_clock;
@@ -29,6 +31,9 @@ pub use control::FakeControl;
 pub use diagram_check::{FakeAnswer, FakeDiagramCheck, FakeHold};
 pub use fake_backend::FakeBackend;
 pub use file_store::MemoryFileStore;
+pub use panel_server::{
+    launch, AuditLog, PanelServer, PanelServerConfig, TestDiagramCheck, START_WALL_MS, TEST_TIMING,
+};
 pub use scratch_dir::{check_in_scratch, fresh_dir, wait_until, work_dir, ShortTempDir};
 pub use scratch_store::MemoryScratchStore;
 pub use wall_clock::FakeWallClock;

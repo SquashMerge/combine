@@ -17,7 +17,7 @@ use combined::model::{SpaceId, SpawnSpec};
 use combined::ports::TerminalBackend;
 use combined::rpc::socket::{bind, MAX_SOCKET_PATH};
 use combined::rpc::{self, PanelHandle, ServeOptions, ServerHandle};
-use combined::testing::{fresh_dir, FakeBackend, FakeConfig};
+use combined::testing::{fresh_dir, FakeBackend, FakeConfig, FakeControl};
 use combined::wiring::ids::IdReservation;
 use combined::wiring::server_parts;
 
@@ -43,6 +43,8 @@ impl Drop for ScratchDir {
 /// check `server_parts` gives. Its project is `<scratch>/<name>/work` with one terminal in it.
 pub struct PanelDaemon {
     backend: Arc<FakeBackend>,
+    /// Drives the fake backend: the seeded terminal's output, and what reached it.
+    pub control: FakeControl,
     data_dir: PathBuf,
     socket: PathBuf,
     work: PathBuf,
@@ -58,7 +60,7 @@ impl PanelDaemon {
         let data_dir = root.join("data");
         let work = root.join("work");
         fs::create_dir_all(work.join(".git")).expect("create the project");
-        let (backend, _control) = FakeBackend::new(FakeConfig::default());
+        let (backend, control) = FakeBackend::new(FakeConfig::default());
         let spec = SpawnSpec {
             argv: vec!["sh".to_string()],
             cwd: work.to_string_lossy().into_owned(),
@@ -71,6 +73,7 @@ impl PanelDaemon {
             .expect("seed a terminal");
         PanelDaemon {
             backend,
+            control,
             socket: data_dir.join("combined.sock"),
             data_dir,
             work,

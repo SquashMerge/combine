@@ -1,8 +1,6 @@
 #![allow(dead_code)]
-//! Test support for the shim: an in-process daemon, and the real `combine mcp` binary run against
-//! it over stdio.
-
-mod daemon;
+//! Test support for the shim: the real `combine mcp` binary, run over stdio against the
+//! in-process daemon `combined::testing::PanelServer` that `combined`'s own tests use.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -15,7 +13,7 @@ use std::time::{Duration, Instant};
 use combined::testing::check_in_scratch;
 use serde_json::{json, Value};
 
-pub use daemon::{PanelServer, PanelServerConfig, TestDiagramCheck};
+pub use combined::testing::{PanelServer, PanelServerConfig, TestDiagramCheck};
 
 /// How long a test waits for a reply the daemon gives by itself, past the tool wait.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);

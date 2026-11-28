@@ -2,11 +2,13 @@
 
 mod shim_support;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{ClientMessage, CreatedBy, DaemonMessage, McpCaller, McpOpen, RequestId};
+use combined::adapters::loader::DiagramLimits;
 use combined::core::parse_view_panel;
-use combined::ports::{DiagramFailure, DiagramVerdict, FailureCode, ScratchDir};
+use combined::ports::{DiagramCheck, DiagramFailure, DiagramVerdict, FailureCode, ScratchDir};
 use combined::rpc::ServeOptions;
 use combined::testing::{attach, read_until_tail, wait_until, WireClient};
 use serde_json::{json, Value};
@@ -34,12 +36,18 @@ fn server_with(options: ServeOptions) -> PanelServer {
     PanelServer::start(PanelServerConfig {
         options,
         diagram: TestDiagramCheck::Fake,
+        ..PanelServerConfig::default()
     })
 }
 
 /// A server with a terminal in its project folder, whose space the daemon already lists.
 fn server() -> PanelServer {
     server_ready(server_with(options(Duration::from_millis(200))))
+}
+
+/// The daemon's real diagram check, built as `combined serve` builds it.
+fn pele() -> Arc<dyn DiagramCheck> {
+    combined::wiring::diagram::build(DiagramLimits::default())
 }
 
 fn server_ready(server: PanelServer) -> PanelServer {
@@ -130,8 +138,8 @@ fn broken_mermaid_fails_with_line_and_column_within_5s() {
 #[test]
 fn broken_mermaid_fails_with_line_and_column_within_5s_with_pele() {
     let server = server_ready(PanelServer::start(PanelServerConfig {
-        options: ServeOptions::default(),
-        diagram: TestDiagramCheck::Pele,
+        diagram: TestDiagramCheck::Built(pele),
+        ..PanelServerConfig::default()
     }));
     // Pele starts its engine beside the server: the timed call is the second, on a warm engine.
     let mut warm = shim_for(&server);

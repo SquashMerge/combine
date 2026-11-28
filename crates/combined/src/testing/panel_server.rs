@@ -1,33 +1,31 @@
-//! An in-process daemon on the fake backend with in-memory stores, for the shim to talk to.
-//!
-//! A thin copy of the rig in `crates/combined/tests/panel_support/mod.rs`, which `combined`'s own
-//! tests keep to themselves: it holds only what the shim tests use.
+#![cfg(feature = "test-support")]
+//! An in-process daemon for tests: a server on the fake backend with in-memory stores, a fake
+//! diagram check, a fake wall clock and a fake caller identity, on a socket in a scratch dir.
+//! `combined`'s panel and MCP tests and the `combine mcp` shim's tests share it.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, HostId, McpCaller, McpOpen, RequestId, TermId,
 };
-use combined::adapters::fs::data_dir::DataDir;
-use combined::adapters::loader::DiagramLimits;
-use combined::core::{LayoutTiming, PanelTiming};
-use combined::mcp_server::McpAudit;
-use combined::model::{SpaceId, SpawnSpec};
-use combined::ports::{DiagramCheck, FileStore, ScratchStore, TerminalBackend};
-use combined::rpc::{self, ServeOptions, ServerHandle};
-use combined::testing::{
+
+use super::{
     check_in_scratch, work_dir, FakeBackend, FakeCallerIdentity, FakeConfig, FakeControl,
     FakeDiagramCheck, FakeWallClock, MemoryFileStore, MemoryScratchStore, ShortTempDir, WireClient,
 };
-use combined::wiring::ids::IdReservation;
-use combined::wiring::panels::PanelParts;
-use combined::wiring::server_parts_with_panels;
+use crate::adapters::fs::data_dir::DataDir;
+use crate::core::{LayoutTiming, PanelTiming};
+use crate::mcp_server::McpAudit;
+use crate::model::{SpaceId, SpawnSpec};
+use crate::ports::{DiagramCheck, FileStore, ScratchStore, TerminalBackend};
+use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle};
+use crate::wiring::ids::IdReservation;
+use crate::wiring::panels::PanelParts;
+use crate::wiring::server_parts_with_panels;
 
 /// The wall time every server starts at: far from the epoch, so a stamp is never 0.
 pub const START_WALL_MS: u64 = 1_700_000_000_000;
@@ -42,24 +40,34 @@ pub const TEST_TIMING: PanelTiming = PanelTiming {
 };
 
 /// Which diagram check the server runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum TestDiagramCheck {
     /// The test's own [`FakeDiagramCheck`].
     Fake,
-    /// The daemon's real checker, built as `combined serve` builds it.
-    Pele,
+    /// A checker the test builds, such as the daemon's real one
+    /// (`combined::wiring::diagram::build`). It is called inside the server's runtime, which
+    /// Pele's warm-up needs.
+    Built(fn() -> Arc<dyn DiagramCheck>),
 }
 
 /// How a [`PanelServer`] is built.
 pub struct PanelServerConfig {
+    pub timing: PanelTiming,
+    /// How the server debounces its layout writes.
+    pub layout_timing: LayoutTiming,
     pub options: ServeOptions,
+    /// The file store the server uses, when it isn't the memory store itself.
+    pub served: Option<Arc<dyn FileStore>>,
     pub diagram: TestDiagramCheck,
 }
 
 impl Default for PanelServerConfig {
     fn default() -> Self {
         PanelServerConfig {
+            timing: TEST_TIMING,
+            layout_timing: LayoutTiming::default(),
             options: ServeOptions::default(),
+            served: None,
             diagram: TestDiagramCheck::Fake,
         }
     }
@@ -72,6 +80,10 @@ pub struct AuditLog {
 }
 
 impl AuditLog {
+    pub fn new() -> AuditLog {
+        AuditLog::default()
+    }
+
     /// Every line recorded so far, in order.
     pub fn lines(&self) -> Vec<String> {
         self.lines
@@ -90,9 +102,11 @@ impl McpAudit for AuditLog {
     }
 }
 
-/// A server on the fake backend with in-memory stores.
+/// A server on the fake backend with in-memory stores, called through its [`PanelHandle`] or
+/// its socket.
 pub struct PanelServer {
     pub server: ServerHandle,
+    pub panels: PanelHandle,
     pub backend: Arc<FakeBackend>,
     pub control: FakeControl,
     pub store: Arc<MemoryFileStore>,
@@ -105,6 +119,7 @@ pub struct PanelServer {
     pub space: SpaceId,
     pub socket: PathBuf,
     pub dir: ShortTempDir,
+    served: Arc<dyn FileStore>,
     config: PanelServerConfig,
     starts: u32,
 }
@@ -112,6 +127,10 @@ pub struct PanelServer {
 impl PanelServer {
     pub fn start(config: PanelServerConfig) -> PanelServer {
         let store = Arc::new(MemoryFileStore::new());
+        let served: Arc<dyn FileStore> = match &config.served {
+            Some(served) => Arc::clone(served),
+            None => store.clone(),
+        };
         let dir = ShortTempDir::new();
         let (backend, control) = FakeBackend::new(FakeConfig::default());
         let work = work_dir(&dir);
@@ -121,11 +140,17 @@ impl PanelServer {
         let check = Arc::new(FakeDiagramCheck::new());
         let wall = Arc::new(FakeWallClock::new(START_WALL_MS));
         let callers = Arc::new(FakeCallerIdentity::new(None));
-        let audit = Arc::new(AuditLog::default());
-        let (server, socket) = launch_server(
-            &dir, 1, &backend, &store, &check, &wall, &scratch, &callers, &audit, &config,
-        );
+        let audit = Arc::new(AuditLog::new());
+        let fixtures = Fixtures {
+            scratch: scratch.clone(),
+            check: check.clone(),
+            wall: wall.clone(),
+            callers: callers.clone(),
+            audit: audit.clone(),
+        };
+        let (server, socket) = launch_server(&dir, 1, &backend, &served, &fixtures, &config);
         PanelServer {
+            panels: server.panels(),
             server,
             backend,
             control,
@@ -138,6 +163,7 @@ impl PanelServer {
             space,
             socket,
             dir,
+            served,
             config,
             starts: 1,
         }
@@ -147,18 +173,22 @@ impl PanelServer {
     pub fn restart(&mut self) {
         assert!(self.server.shutdown().is_none());
         self.starts += 1;
+        let fixtures = Fixtures {
+            scratch: self.scratch.clone(),
+            check: self.check.clone(),
+            wall: self.wall.clone(),
+            callers: self.callers.clone(),
+            audit: self.audit.clone(),
+        };
         let (server, socket) = launch_server(
             &self.dir,
             self.starts,
             &self.backend,
-            &self.store,
-            &self.check,
-            &self.wall,
-            &self.scratch,
-            &self.callers,
-            &self.audit,
+            &self.served,
+            &fixtures,
             &self.config,
         );
+        self.panels = server.panels();
         self.server = server;
         self.socket = socket;
     }
@@ -178,11 +208,11 @@ impl PanelServer {
             cols: 80,
             rows: 24,
         };
-        block_on(TerminalBackend::spawn(&*self.backend, spec)).unwrap()
+        futures::executor::block_on(TerminalBackend::spawn(&*self.backend, spec)).unwrap()
     }
 
-    /// Waits until the daemon accepts a caller whose working directory is `cwd`: a terminal that
-    /// just started is listed a moment later, and the shim would exit 1 before that.
+    /// Waits until the daemon accepts an MCP caller whose working directory is `cwd`: a terminal
+    /// that just started is listed a moment later.
     pub fn wait_listed(&self, cwd: &Path) {
         let caller = McpCaller {
             terminal_id: None,
@@ -208,18 +238,49 @@ impl PanelServer {
     }
 }
 
-/// Starts a server on a fresh socket and the data dir `dir` keeps across starts.
+/// The fakes a server is wired to, which a restart keeps.
+struct Fixtures {
+    scratch: Arc<dyn ScratchStore>,
+    check: Arc<FakeDiagramCheck>,
+    wall: Arc<FakeWallClock>,
+    callers: Arc<FakeCallerIdentity>,
+    audit: Arc<AuditLog>,
+}
+
+/// Starts a server on a fresh socket and the data dir `dir` keeps across starts, with the
+/// default serve options and its own caller identity and audit log.
 #[allow(clippy::too_many_arguments)]
+pub fn launch(
+    dir: &ShortTempDir,
+    start: u32,
+    backend: &Arc<FakeBackend>,
+    served: &Arc<dyn FileStore>,
+    scratch: Arc<dyn ScratchStore>,
+    check: &Arc<FakeDiagramCheck>,
+    wall: &Arc<FakeWallClock>,
+    timing: PanelTiming,
+) -> (ServerHandle, PathBuf) {
+    let fixtures = Fixtures {
+        scratch,
+        check: check.clone(),
+        wall: wall.clone(),
+        callers: Arc::new(FakeCallerIdentity::new(None)),
+        audit: Arc::new(AuditLog::new()),
+    };
+    let config = PanelServerConfig {
+        timing,
+        ..PanelServerConfig::default()
+    };
+    launch_server(dir, start, backend, served, &fixtures, &config)
+}
+
+/// Starts a server on a fresh socket and the data dir `dir` keeps across starts.
 fn launch_server(
     dir: &ShortTempDir,
     start: u32,
     backend: &Arc<FakeBackend>,
-    store: &Arc<MemoryFileStore>,
-    check: &Arc<FakeDiagramCheck>,
-    wall: &Arc<FakeWallClock>,
-    scratch: &Arc<MemoryScratchStore>,
-    callers: &Arc<FakeCallerIdentity>,
-    audit: &Arc<AuditLog>,
+    served: &Arc<dyn FileStore>,
+    fixtures: &Fixtures,
     config: &PanelServerConfig,
 ) -> (ServerHandle, PathBuf) {
     let data_path = dir.path().join("p").join("data");
@@ -230,24 +291,23 @@ fn launch_server(
     let (ids, id_base) = IdReservation::start(&data_dir.ids_json()).unwrap();
     let socket = rpc::socket::bind(&socket_path).unwrap();
     let backend: Arc<dyn TerminalBackend> = backend.clone();
-    let served: Arc<dyn FileStore> = store.clone();
-    let fake_check: Arc<dyn DiagramCheck> = check.clone();
+    let served = Arc::clone(served);
+    let fake_check: Arc<dyn DiagramCheck> = fixtures.check.clone();
     let diagram = config.diagram;
-    let wall = wall.clone();
-    let scratch: Arc<dyn ScratchStore> = scratch.clone();
-    let callers = callers.clone();
-    let audit = audit.clone();
+    let wall = fixtures.wall.clone();
+    let scratch = fixtures.scratch.clone();
+    let timing = config.timing;
+    let layout_timing = config.layout_timing;
+    let callers = fixtures.callers.clone();
+    let audit = fixtures.audit.clone();
     let server = rpc::spawn(
         socket,
         move || {
-            // The test serves its own data dir, so no other writer needs the lock.
+            // Each test serves its own data dir, so no other writer needs the lock.
             drop(data_dir);
-            // Built here, inside the server's runtime, which Pele's warm-up needs.
             let diagram_check = match diagram {
                 TestDiagramCheck::Fake => fake_check,
-                TestDiagramCheck::Pele => {
-                    combined::wiring::diagram::build(DiagramLimits::default())
-                }
+                TestDiagramCheck::Built(build) => build(),
             };
             let mut parts = server_parts_with_panels(
                 backend,
@@ -255,12 +315,12 @@ fn launch_server(
                 HostId("host-a".to_string()),
                 ids,
                 served,
-                LayoutTiming::default(),
+                layout_timing,
                 PanelParts {
                     diagram_check,
                     wall_clock: wall,
                     scratch,
-                    timing: TEST_TIMING,
+                    timing,
                 },
             )
             .unwrap();
@@ -272,25 +332,4 @@ fn launch_server(
     )
     .unwrap();
     (server, socket_path)
-}
-
-struct ThreadWaker(std::thread::Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// Runs a future that never needs a runtime, as the fake backend's calls don't.
-fn block_on<T>(future: impl Future<Output = T>) -> T {
-    let mut future = Box::pin(future);
-    let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) {
-            return value;
-        }
-        std::thread::park();
-    }
 }

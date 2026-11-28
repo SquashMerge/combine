@@ -188,6 +188,11 @@ order = 0
 paths = ["crates/combined/tests/**"]
 
 # The in-memory fake TerminalBackend, compiled only with the test-support feature.
+# It also holds the in-process test daemon (src/testing/panel_server.rs, PanelServer), which
+# composes the server from daemon-entry (rpc, wiring, the MCP audit seam). That is a peer
+# dependency by the letter of these layers; trellis reports the references as `unknown`
+# (`test_only`) because the file compiles only under test-support. They are reviewed and
+# accepted, as for app-tests and cli-tests (SPEC.md, "Repository layout and architecture rules").
 [layers.daemon-test-support]
 app = "combined"
 display = "hidden"

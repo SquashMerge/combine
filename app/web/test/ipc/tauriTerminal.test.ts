@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   TERMINAL_AUTOMATIC_REPLY_COMMAND,
@@ -7,7 +9,7 @@ import {
   TERMINAL_RESIZE_COMMAND,
 } from '../../src/ipc/names';
 import { createTauriTerminalPort, startTerminalPage } from '../../src/ipc/tauriTerminal';
-import type { DecimalU64, HostId } from '../../src/model/ids';
+import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { TerminalStreamEvent } from '../../src/model/terminal';
 
 const mocks = vi.hoisted(() => ({
@@ -283,5 +285,60 @@ describe('createTauriTerminalPort', () => {
     const original = new Error('boom');
     mocks.invoke.mockRejectedValue(original);
     await expect(stream.focus(u64('1'))).rejects.toBe(original);
+  });
+});
+
+describe('the terminal commands\' argument names', () => {
+  const fixture = JSON.parse(
+    readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'terminal-args.json'), 'utf8'),
+  ) as {
+    commands: Record<string, { args?: Record<string, unknown>; headers?: Record<string, string> }>;
+  };
+
+  /** The names each command was invoked with: its JSON args, or a raw command's headers. */
+  function sent(): Map<string, string[]> {
+    const names = new Map<string, string[]>();
+    for (const [command, args, options] of mocks.invoke.mock.calls as [
+      string,
+      unknown,
+      { headers?: Record<string, string> } | undefined,
+    ][]) {
+      const named =
+        args instanceof Uint8Array ? (options?.headers ?? {}) : ((args ?? {}) as object);
+      names.set(command, Object.keys(named).sort());
+    }
+    return names;
+  }
+
+  it('are the names in terminal-args.json, which the Rust side is invoked with', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    const cursor = { attachment: u64('4'), epoch: u64('1'), seq: u64('2') };
+    const display = {
+      foreground: '#ffffff',
+      background: '#000000',
+      cursor_color: '#ffffff',
+      cell_width: 8,
+      cell_height: 17,
+    };
+    const options = { cols: 80, rows: 24, display, observe: false, history: 1000 };
+    await stream.attach('t1' as TermId, options, 'core-a');
+    await stream.resume(cursor, null);
+    await stream.detach(u64('4'));
+    await stream.ack(cursor);
+    await stream.input(u64('4'), new Uint8Array([1]));
+    await stream.automaticReply(u64('4'), u64('1'), u64('5'), new Uint8Array([1]));
+    await stream.resize(u64('4'), { cols: 80, rows: 24 }, u64('5'));
+    await stream.focus(u64('4'));
+    await stream.setDisplay(u64('4'), display);
+    await stream.requestOwnership(u64('4'), u64('5'));
+    await stream.close();
+
+    const expected = new Map(
+      Object.entries(fixture.commands).map(([command, spec]) => [
+        command,
+        Object.keys(spec.args ?? spec.headers ?? {}).sort(),
+      ]),
+    );
+    expect(sent()).toEqual(expected);
   });
 });
