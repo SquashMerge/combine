@@ -1,16 +1,29 @@
 #!/usr/bin/env python3
 """Lists the MCP server definitions agent configs hold for one project, read-only.
 
-Prints the source, server name, transport and command or URL only. Values under env,
-headers, environment and oauth are never printed: only whether such keys exist.
+Prints the source, server name, transport, the executable's basename and its argument
+count, or a URL reduced to scheme://host[:port]/path. Arguments, URL userinfo and query,
+and the values under env, headers, environment and oauth are never printed: they can hold
+credentials. Only the presence of the secret-bearing keys is shown.
 Usage: python3 -I inventory.py <project-dir>
 """
 import json
 import os
 import sys
+from urllib.parse import urlsplit
 
 HOME = os.path.expanduser("~")
 SECRET_KEYS = ("env", "headers", "environment", "oauth")
+
+
+def reduce_url(url):
+    try:
+        u = urlsplit(url)
+        host = u.hostname or ""
+        port = f":{u.port}" if u.port else ""
+        return f"{u.scheme}://{host}{port}{u.path}"
+    except ValueError:
+        return "<unparseable url>"
 
 
 def describe(name, spec, source):
@@ -24,7 +37,12 @@ def describe(name, spec, source):
         kind = "stdio" if argv else ("http" if url else "?")
     kind = {"local": "stdio (opencode local)", "remote": "http (opencode remote)"}.get(kind, kind)
     secret = sorted(k for k in spec if k in SECRET_KEYS)
-    where = " ".join(argv) if argv else (url or "")
+    if argv:
+        where = f"{os.path.basename(str(argv[0]))} (+{len(argv) - 1} args)"
+    elif url:
+        where = reduce_url(str(url))
+    else:
+        where = ""
     print(f"{source}\t{name}\t{kind}\t{where}\tsecret-bearing keys: {secret or '-'}")
 
 
