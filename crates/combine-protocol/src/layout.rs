@@ -104,13 +104,9 @@ impl TryFrom<RawNode> for LayoutNode {
                 panels: raw.panels.ok_or_else(|| missing("a tile", "panels"))?,
                 active: raw.active,
             }),
-            other => Err(format!("unknown node type `{}`", clip(other))),
+            other => Err(format!("unknown node type `{}`", crate::codec::clip(other))),
         }
     }
-}
-
-fn clip(text: &str) -> &str {
-    &text[..crate::codec::floor_char_boundary(text, text.len().min(64))]
 }
 
 /// A batch of ops the daemon threw away because an outside edit conflicted
@@ -231,7 +227,7 @@ impl TryFrom<RawOp> for LayoutOp {
             "remove_panel" => Ok(LayoutOp::RemovePanel {
                 panel: raw.panel.ok_or_else(|| need("panel"))?,
             }),
-            other => Err(format!("unknown op `{}`", clip(other))),
+            other => Err(format!("unknown op `{}`", crate::codec::clip(other))),
         }
     }
 }

@@ -68,7 +68,19 @@ export function AddTerminalMenu({ port, snapshot, selected, onSpawned }: AddTerm
     };
   }, [showMenu]);
 
+  // The host connected again while the menu was open: its old list may be stale, so list again.
+  const wasConnected = useRef(connected);
+  useEffect(() => {
+    const reconnected = connected && !wasConnected.current;
+    wasConnected.current = connected;
+    if (reconnected && open && !busy.current && selected !== null) loadTemplates(selected);
+    // Only a change of connection lists again; `open` and `selected` are read as they are now.
+  }, [connected]);
+
   function close() {
+    // A pick already sent is the user's approval and can't be taken back: the menu stays open
+    // until it is answered, so a refusal is shown and a success still opens the new terminal.
+    if (busy.current) return;
     generation.current += 1;
     busy.current = false;
     setOpen(false);

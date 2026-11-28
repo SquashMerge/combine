@@ -74,13 +74,9 @@ impl TryFrom<RawCreatedBy> for CreatedBy {
         match raw.kind.as_str() {
             "user" => Ok(CreatedBy::User),
             "agent" => Ok(CreatedBy::Agent { slot: raw.slot }),
-            other => Err(format!("unknown creator `{}`", clip(other))),
+            other => Err(format!("unknown creator `{}`", crate::codec::clip(other))),
         }
     }
-}
-
-fn clip(text: &str) -> &str {
-    &text[..crate::codec::floor_char_boundary(text, text.len().min(64))]
 }
 
 /// Where a panel lives: `persistent` in the project's `.workspace/`, `scratch` in the daemon's data.

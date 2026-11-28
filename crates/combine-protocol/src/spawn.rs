@@ -39,13 +39,12 @@ impl TryFrom<RawSource> for SpawnSource {
                     .hash
                     .ok_or_else(|| "`template` is missing `hash`".to_owned())?,
             }),
-            other => Err(format!("unknown spawn source `{}`", clip(other))),
+            other => Err(format!(
+                "unknown spawn source `{}`",
+                crate::codec::clip(other)
+            )),
         }
     }
-}
-
-fn clip(text: &str) -> &str {
-    &text[..crate::codec::floor_char_boundary(text, text.len().min(64))]
 }
 
 /// One panel's terminal template, as the daemon read it from `panel.json`.

@@ -369,6 +369,103 @@ describe('AddTerminalMenu', () => {
     expect(menu()).toBeNull();
   });
 
+  describe('closing while an item is starting', () => {
+    async function starting() {
+      const port = new MemorySpawnPort();
+      port.deferSpawn();
+      const rig = mount(port);
+      await open();
+      await click(/^Shell/);
+      expect(screen.getByText('Starting…')).toBeTruthy();
+      await act(async () => {
+        fireEvent.keyDown(document, { key: 'Escape' });
+        fireEvent.click(button());
+      });
+      return { port, ...rig };
+    }
+
+    it('keeps_the_menu_open_and_still_opens_the_new_terminal', async () => {
+      const { port, onSpawned } = await starting();
+      expect(menu()).not.toBeNull();
+      expect(screen.getByText('Starting…')).toBeTruthy();
+      await act(async () => {
+        port.resolveSpawn('hc:t7' as TermId);
+      });
+      expect(onSpawned).toHaveBeenCalledExactlyOnceWith(alpha, 'hc:t7');
+      expect(menu()).toBeNull();
+    });
+
+    it('keeps_the_menu_open_and_shows_a_refusal', async () => {
+      const { port, onSpawned } = await starting();
+      await act(async () => {
+        port.rejectSpawn('the host refused');
+      });
+      expect(screen.getByRole('alert').textContent).toBe(
+        "Couldn't add the terminal: the host refused",
+      );
+      expect(onSpawned).not.toHaveBeenCalled();
+      await act(async () => {
+        fireEvent.keyDown(document, { key: 'Escape' });
+      });
+      expect(menu()).toBeNull();
+    });
+  });
+
+  it('a_reconnect_while_open_lists_again', async () => {
+    const port = new MemorySpawnPort();
+    port.setList(list({ templates: [template()] }));
+    const onSpawned = vi.fn();
+    const at = (state: Parameters<typeof host>[2]) =>
+      snapshot([host('mac', HOST_A, state, [space(HOST_A, alpha.path)])]);
+    const view = render(
+      <AddTerminalMenu port={port} snapshot={at(connected)} selected={alpha} onSpawned={onSpawned} />,
+    );
+    await open();
+    expect(port.listCalls()).toHaveLength(1);
+    view.rerender(
+      <AddTerminalMenu
+        port={port}
+        snapshot={at({ kind: 'connecting' })}
+        selected={alpha}
+        onSpawned={onSpawned}
+      />,
+    );
+    expect(menu()).toBeNull();
+    port.setList(list({ templates: [template({ panel: 'fresh', title: 'Fresh', hash: HASH_2 })] }));
+    await act(async () => {
+      view.rerender(
+        <AddTerminalMenu port={port} snapshot={at(connected)} selected={alpha} onSpawned={onSpawned} />,
+      );
+    });
+    expect(port.listCalls()).toHaveLength(2);
+    expect(screen.getByRole('menuitem', { name: /Fresh/ })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: /Claude/ })).toBeNull();
+  });
+
+  it('a_reconnect_while_closed_lists_nothing', async () => {
+    const port = new MemorySpawnPort();
+    const onSpawned = vi.fn();
+    const at = (state: Parameters<typeof host>[2]) =>
+      snapshot([host('mac', HOST_A, state, [space(HOST_A, alpha.path)])]);
+    const view = render(
+      <AddTerminalMenu port={port} snapshot={at(connected)} selected={alpha} onSpawned={onSpawned} />,
+    );
+    view.rerender(
+      <AddTerminalMenu
+        port={port}
+        snapshot={at({ kind: 'connecting' })}
+        selected={alpha}
+        onSpawned={onSpawned}
+      />,
+    );
+    await act(async () => {
+      view.rerender(
+        <AddTerminalMenu port={port} snapshot={at(connected)} selected={alpha} onSpawned={onSpawned} />,
+      );
+    });
+    expect(port.listCalls()).toHaveLength(0);
+  });
+
   it('disabled_when_host_disconnected', () => {
     const port = new MemorySpawnPort();
     mount(port, { hostId: HOST_B, path: '/src/mimir' });

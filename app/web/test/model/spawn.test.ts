@@ -118,7 +118,7 @@ describe('parseSpawnEvent', () => {
   });
 
   it('parse_keeps_argv_env_cwd_exact', () => {
-    const odd = ' a‮b\n', key = '__proto__';
+    const odd = ' a\u202Eb\n', key = '__proto__';
     const json = JSON.parse(
       `{"kind":"templates","hostId":"h","request":"1","list":{"space":"/s","templates":[` +
         `{"panel":"p","title":null,"slot":"p","argv":["", "${odd.replace('\n', '\\n')}"],` +
@@ -190,9 +190,9 @@ describe('quoteWord', () => {
   });
 
   it('quoteWord_escapes_bidi_and_format', () => {
-    expect(quoteWord('a‮b')).toBe('"a\\u{202E}b"');
-    expect(quoteWord('a​b')).toBe('"a\\u{200B}b"');
-    expect(quoteWord('﻿a')).toBe('"\\u{FEFF}a"');
+    expect(quoteWord('a\u202Eb')).toBe('"a\\u{202E}b"');
+    expect(quoteWord('a\u200Bb')).toBe('"a\\u{200B}b"');
+    expect(quoteWord('\uFEFFa')).toBe('"\\u{FEFF}a"');
     expect(quoteWord('a\u{e0001}')).toBe('"a\\u{E0001}"');
   });
 
@@ -211,8 +211,8 @@ describe('quoteWord', () => {
 
   it('quoteWord_keeps_space_and_escapes_nbsp', () => {
     expect(quoteWord('a b')).toBe('"a b"');
-    expect(quoteWord('a b')).toBe('"a\\u{00A0}b"');
-    expect(quoteWord('a b')).toBe('"a\\u{2028}b"');
+    expect(quoteWord('a\u00A0b')).toBe('"a\\u{00A0}b"');
+    expect(quoteWord('a\u2028b')).toBe('"a\\u{2028}b"');
   });
 });
 
@@ -262,7 +262,7 @@ describe('formatCommandLine', () => {
   });
 
   it('formatCommandLine_quotes_env_keys_and_values', () => {
-    const env = { FOO: 'bar baz', 'K‮EY': '', PLAIN: 'ok' };
+    const env = { FOO: 'bar baz', 'K\u202EEY': '', PLAIN: 'ok' };
     expect(formatCommandLine({ argv: ['claude', '', 'a b'], env })).toBe(
       'FOO="bar baz" "K\\u{202E}EY"="" PLAIN=ok claude "" "a b"',
     );
