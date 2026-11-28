@@ -23,7 +23,9 @@ describe('SpaceRail', () => {
     const view = render(
       <SpaceRail snapshot={hosts} selected={null} port={new MemoryHostsPort(hosts)} onSelect={() => undefined} />,
     );
-    const brand = view.container.querySelector('nav[aria-label="Spaces"]')?.firstElementChild;
+    const header = view.container.querySelector('nav[aria-label="Spaces"]')?.firstElementChild;
+    expect(header?.className).toBe('rail-header');
+    const brand = header?.firstElementChild;
     expect(brand?.className).toBe('rail-brand');
     const logo = brand?.querySelector('img[alt=""]');
     expect(logo?.getAttribute('src')).toMatch(/combine-icon-small\.svg$/);
@@ -157,7 +159,7 @@ describe('SpaceRail', () => {
         ]),
       ),
     );
-    const buttons = within(screen.getByRole('region', { name: 'a' })).getAllByRole('button');
+    const buttons = [...screen.getByRole('region', { name: 'a' }).querySelectorAll('button.space-button')];
     expect(buttons.map((b) => b.textContent)).toEqual(['alpha', 'Beta', 'Zed']);
     expect(buttons[0]?.getAttribute('title')).toBe('/src/alpha');
   });

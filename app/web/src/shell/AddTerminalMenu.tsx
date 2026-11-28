@@ -279,14 +279,15 @@ export function AddTerminalMenu({
     <div className="add-terminal" ref={root}>
       <button
         type="button"
-        className="button-primary"
+        className="button-primary add-terminal__trigger"
+        aria-label="Add terminal"
         aria-haspopup="menu"
         aria-expanded={showMenu}
         disabled={disabled}
-        title={title}
+        title={title ?? 'Add terminal'}
         onClick={toggle}
       >
-        Add terminal
+        <span aria-hidden="true">+</span>
       </button>
       {showMenu && selected !== null && (
         <div role="menu" aria-label="Add terminal">

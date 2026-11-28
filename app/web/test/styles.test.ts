@@ -164,7 +164,6 @@ describe('buttons', () => {
 describe('rail', () => {
   it('sits on the surface with the selected space in purple and 600', () => {
     expect(declarations('.shell > nav').background).toBe('var(--surface)');
-    expect(declarations('.shell > section').background).toBe('var(--surface)');
     expect(declarations('nav[aria-label="Spaces"] button[aria-current="true"]')).toEqual({
       background: 'var(--purple)',
       color: 'var(--ink)',
@@ -173,7 +172,7 @@ describe('rail', () => {
   });
 
   it('raises the pressed All spaces toggle with a lavender border and 600', () => {
-    expect(declarations('section[aria-label="Terminals"] > button[aria-pressed="true"]')).toEqual({
+    expect(declarations('.rail-header > button[aria-pressed="true"]')).toEqual({
       background: 'var(--raised)',
       'border-color': 'var(--lavender)',
       'font-weight': '600',

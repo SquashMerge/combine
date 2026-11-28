@@ -23,7 +23,7 @@ import { TerminalPanel } from '../panels/TerminalPanel';
 import { ViewPanel } from '../panels/ViewPanel';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 
-const NO_ACTIVE_TERMINAL = 'No active terminal. Pick one in the navigator.';
+const NO_ACTIVE_TERMINAL = 'No active terminal. Pick one in the rail.';
 const PENDING_TERMINALS = "Waiting for the host's terminal list…";
 const ALREADY_OPEN_TITLE = 'Already open in this layout';
 const UNPINNABLE_TITLE = "This terminal can't be pinned: its ID is invalid or too long";

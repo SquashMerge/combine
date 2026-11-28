@@ -3,8 +3,23 @@
   display: inline-block;
 }
 
-.add-terminal .button-primary {
-  width: 100%;
+.add-terminal__trigger {
+  flex: none;
+  width: 36px;
+  min-height: 36px;
+  padding: 0;
+  font-size: 18px;
+  line-height: 20px;
+}
+
+/* On a space row, the + sits beside the space and its menu opens on its own line below it. */
+.space-row .add-terminal {
+  display: contents;
+}
+
+.space-row .add-terminal [role="menu"] {
+  flex: 1 0 100%;
+  margin-top: 4px;
 }
 
 .add-terminal [role="menu"] {

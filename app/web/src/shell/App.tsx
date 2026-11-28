@@ -43,7 +43,7 @@ import { heldReason } from './heldLayout';
 import type { PalettePanels } from './paletteEntries';
 import { SpaceRail } from './SpaceRail';
 import { TileTree } from './TileTree';
-import { type ActiveTerminals, TerminalNavigator } from './TerminalNavigator';
+import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
 import { useAutoOpenTerminal } from './useAutoOpenTerminal';
 import { useHostsSnapshot } from './useHostsSnapshot';
@@ -557,7 +557,13 @@ export function App({
   // The palette's Add terminal entry follows the Add terminal button: a selected space whose host is
   // connected. It opens the menu, so the menu's click stays the approval.
   const [addTerminalRequest, setAddTerminalRequest] = useState(0);
-  const addTerminalSpace = spawnPort !== undefined && hostConnected ? selected : null;
+  // The menu lives on the selected space's row, so a space the rail doesn't list has none.
+  const selectedListed =
+    selected !== null &&
+    snapshot?.hosts.some((host) => host.spaces.some((space) => sameSpace(space.key, selected))) ===
+      true;
+  const addTerminalSpace =
+    spawnPort !== undefined && hostConnected && selectedListed ? selected : null;
   const openAddTerminal = useCallback(
     (space: SpaceKey) => {
       if (selectedIdRef.current !== spaceKeyId(space)) return;
@@ -619,15 +625,11 @@ export function App({
         port={port}
         readOnlySpaces={layout.readOnlySpaces}
         onSelect={selectSpace}
-      />
-      <TerminalNavigator
-        snapshot={snapshot}
-        selected={selected}
         active={activeTerminals}
         onSelectTerminal={openTerminal}
         allSpaces={allSpaces}
         onToggleAllSpaces={() => setAllSpaces((on) => !on)}
-        actions={
+        addTerminal={
           spawnPort === undefined ? undefined : (
             <AddTerminalMenu
               port={spawnPort}
