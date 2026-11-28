@@ -104,7 +104,7 @@ All are defaults, set in `settings.json` with the other Limits, and all are star
 | Ring per space | 1,024 events and 1 MiB of payload text, whichever comes first |
 | All rings on a host | 16 MiB; past it, the space whose oldest event is oldest gives up its oldest events |
 | Payload | 16 KiB of JSON text for a custom topic; built-in payloads are bounded by their fields |
-| Built-in text fields | `msg` 1,024 bytes, `title` 256, `app` and `word` 64, measured as their JSON encoding (a control character counts the 6 bytes of its `\uXXXX` escape), cut on a character boundary |
+| Built-in text fields | `msg` 1,024 bytes; `title` 256, for both the status `title` inside `agent` and the terminal's own top-level `title`; `app` and `word` 64. Each is measured as its JSON encoding (a control character counts the 6 bytes of its `\uXXXX` escape) and cut on a character boundary |
 | Appends per space | a token bucket of 200 per second, burst 400; past it, an emitter gets `rate_limited` and daemon-derived events are coalesced |
 | `agent.status` per terminal | a change of `state` or `kind` is appended even when the space's bucket is empty, up to 20 per second per terminal, past which those are coalesced too; changes of `progress`, `msg` or `title` alone are coalesced to one per 250 ms; the latest is always kept |
 | `emit_event` per MCP channel | 10 per second, burst 20 |
@@ -242,7 +242,7 @@ A plugin declares its events in its manifest, next to the panel types it provide
 
 ### Payload checks
 
-- **Checked at emit.** The daemon checks every payload of a declared topic when it is emitted, before it enters the ring, as the selection contract does for `select` (Selection contract). That holds for every emitter: a view, a loader or an agent.
+- **Checked at emit.** The daemon checks every payload of a declared topic when it is emitted, before it enters the ring (or, for a group-local event, before it reaches the scheduler), as the selection contract does for `select` (Selection contract). That holds for every emitter: a view, a loader or an agent.
 - **Failures go back to the emitter.** A payload that fails is refused with `invalid_payload`: a view's panel shows it like a dropped selection value, a loader's `ctx.events.emit` rejects, and an agent's tool call fails.
 - **Where the check runs.** SPEC keeps schemas opaque to Rust ("Rust stays opaque", Validation pipeline), so the check is a `PayloadCheck` port whose adapter is the loader isolate, run off the server loop like a diagram check.
 
@@ -286,14 +286,15 @@ Panels, loaders and agents can now cause each other's events, so the bus bounds 
 
 **Decided:** generalize both into the bus, with the old meaning as the default.
 
-- **`emit`.** `emit { event, value }` resolves `event` to a declaration. A full topic (`group/<group>/<name>` or `plugin/<plugin>/<name>`) names it exactly. A bare name resolves to the panel's group declaration, else its plugin's; when both declare that name, a bare name is a validation error and the view must give the full topic. The declaration's `to` decides where it goes:
+- **`emit`.** `emit { event, value }` resolves `event` to a declaration. A full topic (`group/<group>/<name>` or `plugin/<plugin>/<name>`) names it exactly, and a full topic nothing declares is a validation error (`unknown_topic` at run time). A bare name resolves to the panel's group declaration, else its plugin's; when both declare that name, a bare name is a validation error and the view must give the full topic. The declaration's `to` decides where it goes:
   - `to: "group"`, the default, keeps today's scope. The event is delivered only to `OnEvent` triggers of panels in the same group instance, for the same connection. It never enters the space's ring, so agents, other clients, `watch_events` and `ctx.events.recent` never see it, and it can't be replayed.
   - `to: "space"` must be declared by a plugin with that scope and with `view` among its emitters, and makes the event visible to every subscriber. A view emits it only from a direct user gesture.
 - **`OnEvent`.**
   - Today "file change, terminal output match, backend event, or group state change".
   - It gains `topics: [<pattern>]` for bus topics, and "backend event" is spelled `terminal.*` or `agent.*`. An `agent/` entry also gives its schema (above).
   - Admission is unchanged, keyed by provenance. `gesture`, `backend` and `daemon` events count as "user gesture or outside change" and aren't limited. `automatic` and `agent` events coalesce under the 10 s rule. An agent's event is not a user gesture, and an agent emitting 10 a second must not run loaders 10 times a second.
-- **Today's `emit` keeps a legacy local path.** An `event` that resolves to no declaration is today's group event: no schema, any `value`, group-local, outside the ring, exactly as SPEC has it now. Only declared events are schema-checked. So a view written for today's `emit` keeps working, and declaring the event later adds its checks.
+- **Today's `emit` keeps a legacy local path.** A bare name that resolves to no declaration is today's group event: no schema, any `value`, group-local, outside the ring, exactly as SPEC has it now. Only declared events are schema-checked. So a view written for today's `emit` keeps working, and declaring the event later adds its checks.
+- **How a group-local event travels.** It never uses the wire `emit_event`, which carries only space events (E4). The client sends it with M4's group-state message, the one that carries `set_state` and selection to the daemon, as `{ group_instance, panel, event, value }` on that connection. For a declared event the daemon checks the payload (`PayloadCheck`, off the loop), then hands it to that connection's scheduler for that group instance as an `OnEvent` trigger; a legacy bare-name event skips the check. It gets no `seq` and enters no ring.
 - **One audience rule.** An event's audience is the space, or for a group-local event the emitting connection's group instance. Live delivery, replay, a loader's `ctx.event` and `ctx.events.recent`, and a cached loader result all apply it: a group-local event reaches only runs for that connection and group instance, and those runs are already per client (Loader runs), so their cached results aren't shared with another client.
 
 ## 6. Producers and consumers
@@ -303,7 +304,7 @@ Panels, loaders and agents can now cause each other's events, so the bus bounds 
 **A rendered view emits on user interaction, through the action dispatcher.** The dispatcher is the one boundary for effects (View language, The action dispatcher).
 
 - **Who can emit.** Built-in nodes, Template `data-action` attributes and the CustomHtml SDK (`combine.action({ type: "emit", ... })`) all emit through it. No new channel opens from sandboxed content: CustomHtml still speaks only `postMessage`, accepted only from its own frame (Fallbacks).
-- **The panel is stamped by the host.** The dispatcher stamps the panel ID from the dispatch site, never from the action's arguments, and sends `emit_event` over the wire.
+- **The panel is stamped by the host.** The dispatcher stamps the panel ID from the dispatch site, never from the action's arguments, and sends a space event as `emit_event` over the wire, and a group-local one with the group-state message (section 5).
 - **Space events need a gesture.** A view's `emit` of a `to: "space"` topic is allowed only from a direct click or key the host itself saw, so it always carries `gesture`. Timers, countdowns and visibility actions keep `emit` for group-local events, at the existing 1-per-second rate. This keeps every view emit to the space a root of the cause chain, and keeps automatic view chains inside one client.
 - **CustomHtml and `gesture`.** Whether the host can see a user gesture inside a sandboxed iframe is unverified, so CustomHtml emits are `automatic` until a check proves otherwise. Until then a CustomHtml panel can emit only group-local events.
 
@@ -397,17 +398,18 @@ Combine delivers a subscription's events as prompts, through herdr-core's termin
 
 **How Combine uses it** (owner decision, 2026-11-28).
 
-- **A backend port method.** The trait gains `send_prompt(id, text, guard)`, a `prompt_delivery` capability, and `submit_guard`, true when the backend withholds the submit key from a program that turned `blocked` after the paste. `guard` is `Idle` or `NotBlocked`, and Combine asks for `NotBlocked` only from a backend with `submit_guard`. The herdr-core adapter sends `terminal.send` with `text`, `if: "idle"` for `Idle` and no `if` for `NotBlocked`, and never `force` or `wait`; `submit_guard` stays false until herdr-core ships the fix. It runs each send on its own connection, as `list`, `spawn` and `kill` do, with a 90 s timeout, since the draft rule can hold a send for about a minute. `prompt_delivery` is true when `hello` lists `terminal.send`.
+- **A backend port method.** The trait gains `send_prompt(id, text)`, a `prompt_delivery` capability, and `submit_guard`: true when the backend never sends the submit key to a program that is `blocked` at that moment, even one that turned `blocked` while receiving the paste. The herdr-core adapter sends `terminal.send` with `text`, and never `if`, `force` or `wait`. It runs each send on its own connection, as `list`, `spawn` and `kill` do, with a 90 s timeout, since the draft rule can hold a send for about a minute. `prompt_delivery` is true when `hello` lists `terminal.send`; `submit_guard` is true only when `hello` names the herdr-core feature that provides the guarantee (below).
 - **Never into a blocked agent; a working one queues it.** A subscription delivers whenever it has pending events and its terminal isn't `blocked`, including while the agent is `working`: the agent's TUI queues the prompt, as it would a message a person typed mid-turn. Combine never forces, because typing into a blocked program would answer its permission dialog. Combine also holds a batch while it sees `blocked`, to save a refused send.
-- **herdr-core's check isn't atomic yet.** herdr-core 0.1.22 checks `blocked` before the paste, then pastes, waits `paste_gap_ms` and writes the submit key without checking again (`input.rs`, review opencode-134). A program that turns `blocked` during that gap still gets Enter. So:
-  - **A dependency.** Combine asks herdr-core to check `blocked` again immediately before the submit key, or for a guard that covers paste and submit together.
-  - **Until it ships** (needs the owner's confirmation, section 12): delivery goes only into `idle` agents, with `terminal.send`'s `if: "idle"`. An idle program is waiting for input, so it doesn't turn `blocked` during the gap. Delivery while `working` switches on when herdr-core has the fix.
-  - **An E2 acceptance gate.** No submit key reaches a program that became `blocked` during the delivery. A lane test covers that transition (section 10). With the fix, herdr-core reports it as typed but not submitted, which is distinct from a refusal before anything was typed.
+- **Delivery needs `submit_guard`, in every state.** herdr-core 0.1.22 checks `blocked` before the paste, then pastes, waits `paste_gap_ms` and writes the submit key without checking again (`input.rs`, reviews opencode-134 and opencode-135). Receiving the paste can itself turn a program `blocked`, from `idle` as well as from `working`, and it still gets Enter; `if: "idle"` doesn't help. So:
+  - **A prerequisite.** A herdr-core change: check `blocked` again immediately before the submit key, or an atomic "not blocked" guard over paste and submit, reporting typed-but-not-submitted distinctly. The owner decides whether to file it.
+  - **Until it ships, E2 types nothing.** E2 ships the bus, `emit_event`, `list_event_topics`, `subscribe_events` and `unsubscribe_events`, and on a backend without `submit_guard`, `subscribe_events` answers `not_supported`. That is clearer than accepting a subscription that never delivers: the agent learns at once that nothing will be typed, and the navigator never marks a terminal Combine won't type into. Relaxing this needs an explicit owner decision (section 12).
+  - **An acceptance gate.** No submit key reaches a program that became `blocked` during delivery, starting from `idle` or from `working`. The lane test of both transitions (section 10) must pass before `submit_guard` is trusted, and the result, typed but not submitted, is distinct from a refusal before anything was typed.
+  - **A second precondition, per TUI.** With bracketed paste off, herdr-core writes the text as-is, newlines included, before the submit key, so a TUI could submit each line. Delivery is enabled only for agents whose reported `app` is on a list verified to submit a multi-line paste once; for any other, `subscribe_events` answers `not_supported`.
 - **One prompt per batch.** Every event pending at that moment goes out as one prompt, and the next delivery comes at least 10 s later.
 - **Bounded pending events.** A subscription is a cursor into the ring with a filter, not a copy. It holds at most 32 pending events. Past that the oldest are skipped and counted, and the next prompt ends with a line saying how many were dropped. If the ring overwrote events the subscription hadn't delivered, the note says so too: the same `missed` semantics as the bus, telling the agent to re-read state.
-- **Outcomes.** A send that answers is delivered, and the cursor moves past the batch. A refusal before anything was typed (`blocked`, or `status_mismatch` for the interim `idle` guard) keeps the batch until the status changes. Text pasted but not submitted, because the program turned `blocked` (with herdr-core's fix), counts as delivered and isn't retried: it stays in the program's input until someone submits or clears it. `not_found` or `finished` ends the subscription. A timeout or a lost connection has an unknown outcome: herdr-core may have typed it. So the batch is dropped, not retried, and the next prompt says some events may not have arrived. Delivery stays at most once.
+- **Outcomes.** A send that answers is delivered, and the cursor moves past the batch. A refusal before anything was typed (`blocked`) keeps the batch until the status leaves `blocked`. Text pasted but not submitted, because the program turned `blocked`, counts as delivered and isn't retried: it stays in the program's input until someone submits or clears it. `not_found` or `finished` ends the subscription. A timeout or a lost connection has an unknown outcome: herdr-core may have typed it. So the batch is dropped, not retried, and the next prompt says some events may not have arrived. Delivery stays at most once.
 - **Never to itself.** A subscription never receives an event its own terminal emitted, or an `agent.*` or `terminal.*` event about its own terminal. Otherwise each delivery would change the agent's own status and feed the next.
-- **In-flight sends.** A terminal has at most one send in flight. When the subscription ends by `unsubscribe_events`, by its MCP channel closing, or by a new subscription replacing it, Combine closes that send's connection. herdr-core cancels a send only before it starts typing, so a send already typing finishes, paste and submit, and its result is ignored. A delivery can therefore land just after the subscription ended, at most one batch. A replacing subscription starts with its own cursor, at the head.
+- **In-flight sends.** A terminal has at most one send in flight, across subscriptions. When the subscription ends by `unsubscribe_events`, by its MCP channel closing, or by a new subscription replacing it, Combine closes that send's connection. herdr-core cancels a send only before it starts typing, so a send already typing finishes, still under the submit guard, and its result is ignored. Closing the connection isn't proof the send finished, so the terminal's slot stays taken until the send's outcome or its 90 s timeout; a replacing subscription's first delivery waits for it. A delivery can therefore land just after the subscription ended, at most the one batch already typing. A replacing subscription starts with its own cursor, at the head.
 - **Status cleared.** A subscription needs a current status, since without one nothing knows the program is blocked. If the terminal's status goes to none while it stays live, the subscription ends, as if the agent had unsubscribed. The agent subscribes again once it reports status.
 
 **Framing.** Every delivery is plainly marked, and its payloads are delimited, size-capped data:
@@ -470,7 +472,7 @@ The rest is the subscribing agent's own policy, as with any text it reads.
 - **Untrusted payloads.** A payload is always data. Bound strings stay text and can never become an action or markup (The action dispatcher). The client trims daemon text for display as it already does (Handshake). CustomHtml never receives raw events, only its loader's validated output.
 - **Typing into terminals.** Event delivery is the first time the daemon types into a terminal on its own initiative (M1's rule is that it starts terminals only on a user's click). It is bounded:
   - only into a terminal whose own agent subscribed, from that terminal; a send starts only while that MCP channel is open, and one already typing when the subscription ends finishes (section 6, In-flight sends);
-  - never while it reports `blocked`: herdr-core refuses a blocked program before the paste, and Combine never sends `force`, so never into a permission dialog. A program that turns `blocked` during the paste still gets Enter on herdr-core 0.1.22, so delivery goes only into `idle` agents until herdr-core checks again before the submit key (section 6); after that a working agent's TUI queues the prompt;
+  - never while it reports `blocked`, and never into one that turns `blocked` during the delivery: delivery runs only on a backend with `submit_guard`, and Combine never sends `force`, so never into a permission dialog; a working agent's TUI queues the prompt;
   - framed, escaped and size-capped (section 6);
   - rate-limited per subscription, with the ping-pong cool-down;
   - never after a restart without a fresh `subscribe_events`;
@@ -481,7 +483,7 @@ The rest is the subscribing agent's own policy, as with any text it reads.
   - Memory is bounded per space and per host by the rings; subscriptions are cursors, not copies.
   - Slow consumers fall behind into `missed` instead of growing a queue.
   - `OnEvent` admission keeps a flood from turning into loader runs.
-- **Loops.** Loader chains are cut at 4 hops and logged with their chain. A loader never re-runs on its own emits. Agent chains are cut by the delivery rate and the cool-down.
+- **Loops.** Loader chains are cut at 4 hops and logged with their chain. A loader never re-runs on its own emits. Agent chains are slowed, not stopped, by the delivery rate and the pair cool-down: a loop through three or more terminals keeps going at one prompt per 10 s per hop.
 - **No leakage between spaces.**
   - Each bus is keyed by `SpaceId`.
   - An MCP channel's space is fixed at `mcp_open`, and so is a subscription's.
@@ -514,7 +516,7 @@ The rest is the subscribing agent's own policy, as with any text it reads.
 Since rev 36 any wire change bumps the version, a new optional field included, and there is no compatibility before the first release (Wire protocol, Version). So both fields are required, `null` when there is nothing to say, and every host's daemon and the app upgrade together. Two details:
 
 - **The state set is closed.** `state` holds `idle`, `working`, `done`, `blocked`, `error` and `unknown`, with the raw word in `word`, so a new herdr-core word never needs a new enum value.
-- **The frame stays big enough.** The snapshot must still fit one frame (`the terminal list is larger than one frame`). The text caps are on each field's JSON encoding (section 3, Bounds), so `msg`, `title`, `app` and `word` add at most 1,408 bytes per terminal however many characters need escaping. With the other `agent` fields that is under 2 KiB per terminal, which keeps hundreds of terminals within 1 MiB. A test builds the worst case: every terminal with every text field full of control characters.
+- **The frame stays big enough, or fails as today.** The text caps are on each field's JSON encoding (section 3, Bounds), so the new text adds at most 1,664 bytes per terminal however much needs escaping: 1,408 for `msg`, the status `title`, `app` and `word` inside `agent`, and 256 for the top-level `title`. With keys and the other `agent` fields that is under 2 KiB per terminal on top of today's entry, which keeps hundreds of terminals within 1 MiB. A snapshot that still can't fit falls under the existing rule, `the terminal list is larger than one frame`. A test builds the worst case: every text field, both titles included, full of control characters.
 
 The dock badge needs nothing on the wire: the app counts from the same snapshots.
 
@@ -544,7 +546,7 @@ The dock badge needs nothing on the wire: the app counts from the same snapshots
 - **`end_subscription`** is the palette's "Stop events: <terminal>". It ends an agent's subscription from the client, as `unsubscribe_events` does.
 - **Bundle the bump.** If M3 has other wire changes, they share one bump.
 
-**E4, view emits, bumps it again.** It adds `emit_event { request, space, panel, topic, payload, provenance }`, answered by `event_emitted { request, space, cursor }` or `error` (`unknown_space`, `unknown_panel`, `unknown_topic`, `forbidden_topic`, `invalid_payload`, `payload_too_large`, `rate_limited`), and those five new error codes. A connection may have 16 unanswered `emit_event` requests, a payload larger than 16 KiB is refused whole, and the daemon refuses a `to: "space"` topic whose `provenance` isn't `gesture` with `forbidden_topic`. Group-local events don't use it: they never enter the ring (section 5).
+**E4, view emits, bumps it again.** It adds `emit_event { request, space, panel, topic, payload, provenance }`, answered by `event_emitted { request, space, cursor }` or `error` (`unknown_space`, `unknown_panel`, `unknown_topic`, `forbidden_topic`, `invalid_payload`, `payload_too_large`, `rate_limited`), and those five new error codes. A connection may have 16 unanswered `emit_event` requests, a payload larger than 16 KiB is refused whole, and the daemon refuses a `to: "space"` topic whose `provenance` isn't `gesture` with `forbidden_topic`. Group-local events don't use it: they travel with M4's group-state message and never enter the ring (section 5).
 
 **Supporting changes:**
 
@@ -553,7 +555,7 @@ The dock badge needs nothing on the wire: the app counts from the same snapshots
   - Read the same fields from snapshots, so `diff` covers them.
   - Set `agent_state: true`.
   - Payload shapes come only from a capture (How the herdr-core adapter talks to the core, "Where payload shapes come from"). The committed capture saw no `status`, `turn` or `title` event (`fixtures/meta.json`, `steps`), so the capture must first be extended with a test program that writes OSC 7501 reports. The parser follows that capture, not the schema text.
-  - In E2, `send_prompt` as `terminal.send` (`if: "idle"` for the `Idle` guard, never `force` or `wait`) on its own connection, `prompt_delivery` when `hello` lists `terminal.send`, and `submit_guard` false on 0.1.22.
+  - In E2, `send_prompt` as `terminal.send` (never `if`, `force` or `wait`) on its own connection, `prompt_delivery` when `hello` lists `terminal.send`, and `submit_guard` only when `hello` names the no-submit-into-blocked feature (false on 0.1.22).
 - **Fake backend.** It gains `agent_state` and `prompt_delivery` as options, scripted status, turn and title changes, and a record of every `send_prompt` with scripted answers (`blocked`, a timeout).
 - **MCP server.** Four tools, `ResolvedCaller.terminal`, the audit lines, and tool descriptions that state the limits, the framing and that delivered payloads are untrusted data.
 
@@ -564,7 +566,7 @@ Each piece goes in an existing layer (`.trellis/rules.toml`; SPEC, Repository la
 | Piece | Path | Layer |
 | --- | --- | --- |
 | `AgentStatus`, `AgentState`, `AgentKind`; `TermInfo.agent`, `TermInfo.title`; `BusEvent`, `EventCursor`, `EventSource`, `Provenance`, `EventCause` | `crates/combined/src/model/` (new `agent.rs`, `events.rs`) | `daemon-ports` (shared) |
-| `send_prompt`, `PromptGuard`, `PromptOutcome`, `Capabilities.prompt_delivery` and `submit_guard` | `crates/combined/src/ports/backend.rs` | `daemon-ports` |
+| `send_prompt`, `PromptOutcome`, `Capabilities.prompt_delivery` and `submit_guard` | `crates/combined/src/ports/backend.rs` | `daemon-ports` |
 | `PayloadCheck` port (M3, for `agent/` trigger schemas; M4, for declared topics) | `crates/combined/src/ports/payload_check.rs` | `daemon-ports` |
 | The bus: rings, cursors, epochs, topic grammar, reserved namespaces, token buckets, coalescing, cause chains and the hop limit | `crates/combined/src/core/event_bus.rs` | `daemon-core` |
 | Agent subscriptions: filters, cursors, pending bounds, self-exclusion, the delivery rate, the ping-pong cool-down, framing and escaping | `crates/combined/src/core/event_delivery.rs` | `daemon-core` |
@@ -605,36 +607,37 @@ Each piece goes in an existing layer (`.trellis/rules.toml`; SPEC, Repository la
   - `to: "group"` delivery limited to one connection and group instance;
   - two spaces that never see each other's events;
   - cause chains: inheritance, the largest `hops` of a coalesced run, a drop at hop 5 with its log line, and no re-run on a loader's own emit;
-  - delivery: held while `blocked`; sent as one batch while `idle`, and, with the backend's no-submit-into-blocked capability, also while `working`, `done`, `error` or `unknown`; a refusal before typing keeps the batch, and typed-not-submitted counts as delivered; ending or replacing a subscription with a send in flight; a status cleared while the terminal stays live ends the subscription; the 10 s rate; 32 pending and the dropped note; the ring-overwrite note; self-exclusion of the subscriber's own events and of `agent.*` about itself; the ping-pong cool-down and its end;
+  - delivery: on a backend with `submit_guard`, held while `blocked` and sent as one batch otherwise; a refusal before typing keeps the batch, and typed-not-submitted counts as delivered; `not_supported` from `subscribe_events` on a backend without `submit_guard` or for an `app` not on the verified list; one send in flight per terminal across a replacing subscription; a status cleared while the terminal stays live ends the subscription;
   - framing: newline, ESC, DEL, C1, U+2028, a bidirectional control, and `[combine` inside a payload, and the same in a space path and a terminal ID; provenance and epoch outside the payload; a 4 KiB line cut on a character boundary after escaping; the 16 KiB prompt cap;
-  - sizes: a `terminals` snapshot of terminals whose text fields are all control characters still fits one frame; a `list_event_topics` result at its cap, as encoded MCP text, stays under 768 KiB;
+  - sizes: a `terminals` snapshot of terminals whose text fields, both titles included, are all control characters fits one frame up to the count the bound allows, and past it gets the existing oversize error; a `list_event_topics` result at its cap, as encoded MCP text, stays under 768 KiB;
   - `resolve_caller` keeps the `TermId` for a terminal match and `None` for a cwd match.
 - **Adapter unit tests on the captured fixtures:**
   - `status`, `turn` and `title` lines parse to `TermEvent::Changed`, with the right `AgentStatus`;
   - an unknown state word becomes `unknown` with its `word`;
   - remote (`work/t2`) status lines are dropped;
   - a `missed` diff and a reconnect diff carry status;
-  - `send_prompt` builds `terminal.send` with `text`, `if: "idle"` for an `Idle` guard and none for `NotBlocked`, and never `force` or `wait`, and maps `blocked`, `status_mismatch`, `not_found`, `finished` and a timeout.
+  - `send_prompt` builds `terminal.send` with `text`, and never `if`, `force` or `wait`, and maps `blocked`, `not_found`, `finished` and a timeout; `submit_guard` is false on 0.1.22.
 
   They extend `events.rs`'s existing tests. The `ignored` loop over `["keep", "status", "turn", "title", "doc"]` shrinks to `keep` and `doc`.
 - **Fake-backend daemon tests:**
   - a scripted `working`, then `blocked` with `permission`, then `done` reaches a `watch_terminals` client as `agent` on the snapshot, within the 250 ms snapshot bound;
   - a backend with `agent_state: false` never produces `agent.*`;
-  - delivery with the fake's send and status: an event emitted while the subscriber is `working` waits for `idle` on a backend without the no-submit-into-blocked capability, and is sent at once on one with it, as one prompt; a `blocked` subscriber is never sent to, and its batch goes out once it leaves `blocked`; the fake's typed-not-submitted answer counts as delivered; a timeout drops it with the note.
+  - delivery with the fake's send and status, the fake reporting `submit_guard`: an event emitted while the subscriber is `working` is sent at once, as one prompt; a `blocked` subscriber is never sent to, and its batch goes out once it leaves `blocked`; the fake's typed-not-submitted answer counts as delivered; a timeout drops it with the note. With `submit_guard` off, `subscribe_events` answers `not_supported`.
 - **MCP end to end,** with an in-process daemon on the fake backend and the real `combine mcp` binary over stdio, as M2-S4's tests do:
   - `emit_event` of an `agent/` topic, and of a declared topic with and without `agent` in `emitters` (M4);
   - `list_event_topics` with listeners from a panel, a loader and a subscribed agent, and with `typescript: true`;
   - `subscribe_events` from a terminal caller, then a delivery; `caller_not_terminal` for a cwd caller; `no_agent_status` and `not_supported`;
-  - a subscription that ends on `unsubscribe_events`, on the terminal's exit and loss, on closing the shim, and on a daemon restart, with no send afterwards;
+  - a subscription that ends on `unsubscribe_events`, on the terminal's exit and loss, on closing the shim, and on a daemon restart: no send starts afterwards, and at most the one send already typing completes;
   - `forbidden_topic` for `agent.status` and `rate_limited` past the burst;
   - two shims in two spaces, each seeing only its own events;
   - terminal output still flowing during a delivery.
 - **The herdr-core run (the lane).**
   - **Capture.** `sh tools/verify-herdr-core --capture` gains a step: a test program writes OSC 7501 reports. The committed fixtures then hold real `status`, `turn` and `title` lines.
   - **Watch test.** `watch_reports_real_core_changes` also checks a status change from the real core.
-  - **Delivery test.** A new audited test runs a small program in a terminal of the isolated core that reports `blocked`, then `idle`, through OSC 7501 and records each line it reads. A `combined serve` on the lane core delivers an event to it: nothing is typed while it reports `blocked`, and the event arrives once, framed and submitted with Enter, after `idle`. Once herdr-core's fix ships, it also checks delivery while `working`.
-  - **The acceptance gate.** A second audited test: the program reports `working`, reads the paste, and reports `blocked` before the submit key. It must not receive Enter, and Combine must record typed-not-submitted, not a refusal before typing. On herdr-core 0.1.22 it fails, which is why delivery stays `idle`-only until the fix.
-  - **Audit.** The audit count goes from 48 to 49 with the delivery test, if the watch test absorbs the status case. SPEC's "The herdr-core run" must be updated with it.
+  - **Delivery test.** A new audited test, `event_delivery_skips_blocked_on_herdr_core`, runs a small program in a terminal of the isolated core that reports `blocked`, then `working`, through OSC 7501 and records each line it reads. A `combined serve` on the lane core delivers an event to it: nothing is typed while it reports `blocked`, and the event arrives once, framed and submitted with Enter, while it reports `working`.
+  - **The acceptance gate.** A second audited test, `event_delivery_never_submits_into_blocked_on_herdr_core`, starts the program once in `idle` and once in `working`; each time it reads the paste and reports `blocked` before the submit key. It must not receive Enter, and Combine must record typed-not-submitted, not a refusal before typing.
+  - **On a core without the guarantee** both delivery tests are capability skips, `result=skip`, as the lane already does for missing capabilities: herdr-core 0.1.22 has no such feature, and the probe in opencode-135 shows it would fail the gate.
+  - **Audit.** The audit count goes from 48 to 50: the watch test absorbs the status case, and the two delivery tests are new. On 0.1.22 both are `result=skip`. SPEC's "The herdr-core run" is updated with it (section 13).
   - **Isolation.** The run keeps its rules: an isolated core under `/tmp/chc.*`, a pinned core id, and nothing pointed at the default core. The delivery test types only into a terminal it started in that core.
 - **Client tests:**
   - **Web unit tests** for the badge model: no status, each state, `unknown`, and a `done` cleared on view. Also notice de-duplication per transition, the subscription mark, and the `Events` store's cursor and `missed` handling.
@@ -669,7 +672,7 @@ Each phase is usable on its own, and its SPEC changes land with it (section 13).
    - `emit_event` (`agent/` topics), `list_event_topics`, `subscribe_events` and `unsubscribe_events`;
    - `ResolvedCaller.terminal`, and the audit lines;
    - `core/event_delivery.rs`, `send_prompt` and `prompt_delivery` on the trait, the herdr-core `terminal.send` mapping, the fake's send, the `subscribed` mark, and the lane's delivery test;
-   - the acceptance gate: no submit into a program that became `blocked` during delivery. It depends on a herdr-core change (section 6); until it ships, delivery goes only into `idle` agents.
+   - the acceptance gate: no submit into a program that became `blocked` during delivery, from `idle` or `working`. Delivery depends on a herdr-core change (section 6): until a core passes the gate, E2 ships with delivery off (`not_supported`).
 
    It meets stories 4 (with an agent-emitted or built-in event; panel approvals need E4), 5 and 6. It needs no new message (`subscribed` is a field change, section 8), and depends on E1 for agent status.
 
@@ -730,16 +733,16 @@ The owner decided every open question on 2026-11-26, and revised delivery and to
 14. **Secondary 7501 `records` aren't shown yet:** the root record only.
 15. **E1 goes first.** Decided 2026-11-28: it is the first M3 slice, after the #105/#72 server-loop factory run.
 16. **CustomHtml never claims `gesture`** until a WKWebView check shows the host can see a user activation inside the `sandbox="allow-scripts"` iframe. Until then CustomHtml events are `automatic`, so a CustomHtml panel emits only group-local events.
-17. **Agents subscribe; they never wait or poll** (new with the owner's review). `wait_event` is removed, and there is no read tool. `subscribe_events` is the opt-in to delivery as prompts through herdr-core's `terminal.send`, batched, bounded, framed as untrusted data, from the exact terminal only, rate-limited with a ping-pong cool-down, and gone after a restart until the agent subscribes again. Delivery is in E2. Revised 2026-11-28: delivery happens whenever the agent isn't blocked, working included, since its TUI queues the prompt, and it never forces. herdr-core 0.1.22 checks `blocked` only before the paste, so until it also checks before the submit key, delivery goes only into `idle` agents (see To check). Subscribing still needs agent status (`no_agent_status`), since without it nothing knows the program is blocked.
+17. **Agents subscribe; they never wait or poll** (new with the owner's review). `wait_event` is removed, and there is no read tool. `subscribe_events` is the opt-in to delivery as prompts through herdr-core's `terminal.send`, batched, bounded, framed as untrusted data, from the exact terminal only, rate-limited with a ping-pong cool-down, and gone after a restart until the agent subscribes again. Delivery is in E2. Revised 2026-11-28: delivery happens whenever the agent isn't blocked, working included, since its TUI queues the prompt, and it never forces. herdr-core 0.1.22 checks `blocked` only before the paste, from `idle` as well as `working`, so delivery in every state needs the backend's no-submit-into-blocked guarantee (`submit_guard`); until a herdr-core with it ships, E2 types nothing and `subscribe_events` answers `not_supported`. Subscribing still needs agent status (`no_agent_status`), since without it nothing knows the program is blocked.
 18. **Scope stays per space.**
 19. **Custom topics follow plugins and panel groups** (2026-11-28, with #107): `plugin/<plugin>/<name>` for topics a plugin declares in its manifest, approved by installing the plugin; `group/<group>/<name>` for a panel group's own, group-local, view-only topics, which need no approval; `agent/<name>` unchanged.
 
 **To check in practice.** These came up while applying the decisions. None blocks E1:
 
-- **Owner to confirm: delivery until herdr-core's fix.** The proposal picks `idle`-only delivery, with `if: "idle"`, until herdr-core checks `blocked` again before the submit key. The alternative is shipping E2's delivery behind a setting that is off by default.
-- **A herdr-core request.** Check `blocked` again immediately before the submit key, or add an atomic "not blocked" guard over paste and submit, and report typed-but-not-submitted distinctly. E2's delivery while working depends on it.
+- **Owner decision only to relax the gate.** Delivery stays off without `submit_guard`. Turning it on for a backend without the guarantee, accepting that a program which turns `blocked` while receiving a paste gets Enter, would need the owner's explicit decision.
+- **A herdr-core request (prerequisite for delivery).** Check `blocked` again immediately before the submit key, or add an atomic "not blocked" guard over paste and submit, and report typed-but-not-submitted distinctly. The owner decides whether to file it.
 - **Owner to confirm: can panel groups run code?** This proposal reads #107 as "groups run nothing", so group topics stay local and need no approval. If a group can carry a custom panel with its own loader, groups need approval too, and group-declared topics could then reach the space.
-- **One submit per prompt.** With bracketed paste off, herdr-core writes the text as-is, newlines included, then sends the submit key. Check on each supported TUI that a multi-line prompt submits once; if one doesn't, deliver to it as one line.
+- **One submit per prompt, a precondition per TUI.** With bracketed paste off, herdr-core writes the text as-is, newlines included, then sends the submit key. Before delivery is enabled for a TUI, verify that it submits a multi-line prompt once; only verified `app` names are delivered to.
 
 - **How agents' TUIs take a prompt mid-turn.** Delivery now types while an agent works and relies on its TUI to queue the message, as Claude Code and opencode do for a person's typing. Check each agent Combine is used with, against the capture.
 - **Drafts older than 60 s.** herdr-core waits for a person's draft only 60 s after their last key. A Combine-side hold, while a Combine client has typed into the terminal since its last status change, may be worth adding if this bites.
@@ -753,7 +756,7 @@ These are the exact edits, grouped by the phase they land with, each in the same
 
 **A new change-log paragraph, at the top of the "Changes from rev" paragraphs (newest first).** Each later phase adds its own in the same way; only E1's is written out here:
 
-> **Changes from rev N−1 (agent status):** the herdr-core adapter reads each program's self-reported OSC 7501 status (`status`, `turn` and `title` events and the same `Terminal` fields), and `agent_state` is true. `TermInfo` gains `title` and `agent`: an `AgentStatus` `{ state, word, kind, progress, msg, title, app, turn, changed_ms }` with Combine's own names, or `None` when the program never reported, has exited, or the backend lacks `agent_state`. Each `terminals` entry gains `title` and `agent`, required and nullable, and the protocol version goes up. A change of agent status alone pushes `terminals` at most every 250 ms. The navigator and rail show agent badges, a client shows one in-app notice when a terminal turns `blocked` or `error`, the palette lists blocked terminals, and the dock icon shows how many agents are blocked on every connected host. A terminal with no status shows no badge. The bounds are starting values, to be revisited after real use.
+> **Changes from rev R−1 (agent status):** the herdr-core adapter reads each program's self-reported OSC 7501 status (`status`, `turn` and `title` events and the same `Terminal` fields), and `agent_state` is true. `TermInfo` gains `title` and `agent`: an `AgentStatus` `{ state, word, kind, progress, msg, title, app, turn, changed_ms }` with Combine's own names, or `None` when the program never reported, has exited, or the backend lacks `agent_state`. Each `terminals` entry gains `title` and `agent`, required and nullable, and the protocol version goes up. A change of agent status alone pushes `terminals` at most every 250 ms. The navigator and rail show agent badges, a client shows one in-app notice when a terminal turns `blocked` or `error`, the palette lists blocked terminals, and the dock icon shows how many agents are blocked on every connected host. A terminal with no status shows no badge. The bounds are starting values, to be revisited after real use.
 
 **Terminal backends, the `Capabilities` block.** Replace:
 
@@ -769,7 +772,7 @@ with:
 
 with:
 
-> `TermInfo { id, cwd, argv, state: Running | Exited { exit_code }, labels, cols, rows, title, agent }`, where `title` is the program's terminal title or `None`, and `agent` is `None` or an `AgentStatus { state: Idle | Working | Done | Blocked | Error | Unknown, word, kind: Permission | Question | Auth | None, progress, msg, title, app, turn, changed_ms }` (`word` holds the program's own word when `state` is `Unknown`; `msg` is cut to 1,024 bytes, `title` to 256 and `app` and `word` to 64, on a character boundary); `SpawnSpec { argv, cwd, env, labels, cols, rows }`; `TermEvent` is `Created`, `Changed`, `Exited`, `Lost` or `Restarted`,
+> `TermInfo { id, cwd, argv, state: Running | Exited { exit_code }, labels, cols, rows, title, agent }`, where `title` is the program's terminal title, cut to 256 bytes of its JSON encoding, or `None`, and `agent` is `None` or an `AgentStatus { state: Idle | Working | Done | Blocked | Error | Unknown, word, kind: Permission | Question | Auth | None, progress, msg, title, app, turn, changed_ms }` (`word` holds the program's own word when `state` is `Unknown`; `msg` is cut to 1,024 bytes, `title` to 256 and `app` and `word` to 64, each measured as its JSON encoding and cut on a character boundary); `SpawnSpec { argv, cwd, env, labels, cols, rows }`; `TermEvent` is `Created`, `Changed`, `Exited`, `Lost` or `Restarted`,
 
 **Terminal backends, after the bullet "Spaces aren't a backend concept".** Add:
 
@@ -856,16 +859,16 @@ with:
 with:
 
 > `    async fn kill(&self, id: &TermId) -> Result<()>;`
-> `    async fn send_prompt(&self, id: &TermId, text: &str, guard: PromptGuard) -> Result<PromptOutcome>; // paste and submit; never into a blocked program; only with prompt_delivery`
+> `    async fn send_prompt(&self, id: &TermId, text: &str) -> Result<PromptOutcome>; // paste and submit; never into a blocked program; only with prompt_delivery`
 
 and add to the `Capabilities` block, after `agent_state`:
 
 > `    pub prompt_delivery: bool,  // send_prompt pastes text and submits it; false: Err(InvalidRequest)`
-> `    pub submit_guard: bool,     // send_prompt withholds the submit key if the program turned blocked after the paste; false: Idle guard only`
+> `    pub submit_guard: bool,     // never sends the submit key to a program blocked at that moment; false: no event delivery`
 
 **Terminal backends, after the "Agent status is the program's own report" bullet (E1).** Add:
 
-> - **Prompt delivery.** `send_prompt` pastes `text` into the terminal's program and submits it, as a person sending a message would; a working program's TUI queues it. A backend never types into a program that reports `blocked`. `PromptOutcome` is `Sent { turn }`, `Held(Blocked | StatusChanged)` when nothing was typed, or `Unsubmitted` when the program turned `blocked` after the paste and the backend withheld the submit key. A backend that can't withhold it (herdr-core 0.1.22) is called only with an `idle` guard. The daemon calls it only for event delivery (see Space events), never with input from a client.
+> - **Prompt delivery.** `send_prompt` pastes `text` into the terminal's program and submits it, as a person sending a message would; a working program's TUI queues it. A backend never types into a program that reports `blocked`. `PromptOutcome` is `Sent { turn }`, `Held(Blocked)` when nothing was typed, or `Unsubmitted` when the program turned `blocked` after the paste and the backend withheld the submit key. The daemon calls it only for event delivery (see Space events), only on a backend with `submit_guard`, never with input from a client.
 
 **How the herdr-core adapter talks to the core, "Constructor and handshake".** In E1's text, replace "`agent_state`, and no `resync_signal`." with:
 
@@ -873,7 +876,7 @@ and add to the `Capabilities` block, after `agent_state`:
 
 **The same section, a new bullet after "`list`, `spawn`, `kill`, `watch`":**
 
-> - **`send_prompt`.** It is `terminal.send` with `text`, `if: "idle"` for an `Idle` guard and no `if` for `NotBlocked`, and never `force` or `wait`, on its own connection, with a 90 s timeout: herdr-core refuses a blocked program, pastes only after a person's unsent draft is sent or cleared (at most 60 s after their last key), else after about 3 s of quiet, and holds keys typed meanwhile. `blocked` is `Held(Blocked)`, `status_mismatch` is `Held(StatusChanged)`, `not_found` is `UnknownTerminal`, `finished` is `InvalidRequest`, and a timeout is `Failed`. It doesn't take Combine's input ownership or change the PTY size.
+> - **`send_prompt`.** It is `terminal.send` with `text`, and never `if`, `force` or `wait`, on its own connection, with a 90 s timeout: herdr-core refuses a blocked program, pastes only after a person's unsent draft is sent or cleared (at most 60 s after their last key), else after about 3 s of quiet, and holds keys typed meanwhile. `blocked` is `Held(Blocked)`, `not_found` is `UnknownTerminal`, `finished` is `InvalidRequest`, and a timeout is `Failed`. It doesn't take Combine's input ownership or change the PTY size. `submit_guard` is false until `hello` names the herdr-core feature that withholds the submit key from a program blocked at that moment; herdr-core 0.1.22 has none.
 
 **New section `## Space events`, between "Agent integration" and "Architecture":**
 
@@ -904,15 +907,15 @@ and add to the `Capabilities` block, after `agent_state`:
 > | `panel.closed`, `panel.removed`, `panel.pinned` | Close, remove or expiry, pin | `{ panel, revision }` |
 > | `layout.changed` | The layout revision went up | `{ layout_revision }` |
 >
-> Only a backend with `agent_state` produces `agent.*`. `agent.status` keeps the latest status: a change of `state` or `kind` is always appended, and changes of `progress`, `msg` or `title` alone are coalesced to one per 250 ms per terminal.
+> Only a backend with `agent_state` produces `agent.*`. `agent.status` keeps the latest status: a change of `state` or `kind` is appended even when the space's append bucket is empty, up to 20 a second per terminal, past which those are coalesced too; changes of `progress`, `msg` or `title` alone are coalesced to one per 250 ms per terminal; the latest is always kept.
 >
 > **Agents:** `emit_event`, `list_event_topics`, `subscribe_events` and `unsubscribe_events` (see Agent integration) reach the caller's space only. Agents never wait on or poll the bus; they subscribe.
 >
 > **Delivery to agents.** A subscription is an agent's opt-in to having its events typed into its own terminal as prompts.
-> - **Who.** Only a caller resolved by its terminal (`HC_TERMINAL_ID` and the daemon's own backend socket) may subscribe; a caller matched by `cwd` gets `caller_not_terminal`. The terminal must report agent status, and the backend must have `agent_state` and `prompt_delivery`. One subscription per terminal; a new one replaces it.
+> - **Who.** Only a caller resolved by its terminal (`HC_TERMINAL_ID` and the daemon's own backend socket) may subscribe; a caller matched by `cwd` gets `caller_not_terminal`. The terminal must report agent status, its reported `app` must be on the list verified to submit a multi-line paste once, and the backend must have `agent_state`, `prompt_delivery` and `submit_guard`; otherwise `not_supported` (herdr-core 0.1.22 lacks `submit_guard`, so no delivery yet). One subscription per terminal; a new one replaces it.
 > - **How long.** It ends on `unsubscribe_events`, when the terminal exits or is lost, when the MCP channel that made it closes, when a client ends it, and when the daemon stops. Nothing restores it after a restart: the agent subscribes again.
-> - **When.** Whenever the subscription has pending events and its terminal isn't `blocked`, every pending event goes out as one prompt through `send_prompt`. Until the backend checks `blocked` again before submitting, that is only while the status is `idle`; after, working included, and a working agent's TUI queues the prompt. A refusal before anything was typed keeps the batch until the status changes; text pasted but not submitted counts as delivered. The next delivery comes at least 10 s later.
-> - **In flight.** A terminal has at most one send in flight. Ending or replacing the subscription closes it; a send that has already started typing finishes, and at most that one batch lands afterwards.
+> - **When.** Whenever the subscription has pending events and its terminal isn't `blocked`, working included, every pending event goes out as one prompt through `send_prompt`; a working agent's TUI queues it. A refusal before anything was typed keeps the batch until the status leaves `blocked`; text pasted but not submitted counts as delivered. The next delivery comes at least 10 s later.
+> - **In flight.** A terminal has at most one send in flight, across subscriptions. Ending or replacing the subscription closes its connection; a send that has already started typing finishes under the submit guard, and its slot stays taken until its outcome or timeout, so at most that one batch lands afterwards.
 > - **No status.** If the terminal's status goes to none while it stays live, the subscription ends.
 > - **How much.** A subscription is a cursor with a filter, holding at most 32 pending events; past that the oldest are skipped, and the next prompt says how many were dropped, or that the ring overwrote some. A prompt is at most 16 KiB, and each event's line at most 4 KiB, its payload cut on a character boundary and marked. A send with an unknown outcome (a timeout) isn't retried; the next prompt says some events may not have arrived.
 > - **Never to itself.** A subscription never receives events its own terminal emitted, nor `agent.*` or `terminal.*` events about its own terminal.
@@ -944,7 +947,7 @@ with:
 **Agent integration, "Tool inputs and results".** Add four bullets after `remove_panel`:
 
 > - **`emit_event`** `{ topic, payload }`: `topic` is `agent/<name>`, or (from M4) a `plugin/` topic whose declaration lists `agent` in `emitters`; `payload` is a JSON object of at most 16,384 bytes of JSON text, checked against the declared schema when there is one. It answers `{ space, cursor }`. Errors: `invalid_arguments`, `unknown_topic`, `forbidden_topic` (a reserved namespace, or a declared topic that doesn't list `agent`), `invalid_payload`, `payload_too_large`, `rate_limited` (more than 10 a second, burst 20, per channel, or the space's own limit).
-> - **`list_event_topics`** `{ typescript? }`: answers `{ space, topics, truncated }`, one entry per built-in topic, per topic the space's installed plugins and panel groups declare, and per `agent/` topic something listens to, each `{ topic, owner, description, schema, to, emitters, listeners: { panels, loaders, agents } }` (`schema` `null` for an `agent/` topic). With `typescript: true` it adds `types`, a `.d.ts` text for `@combine/loader`. The reply stays under 768 KiB and sets `truncated` past it.
+> - **`list_event_topics`** `{ typescript? }`: answers `{ space, topics, truncated }`, one entry per built-in topic, per topic the space's installed plugins and panel groups declare, and per `agent/` topic something listens to, each `{ topic, owner, description, schema, to, emitters, listeners: { panels, loaders, agents } }` (`schema` `null` for an `agent/` topic). With `typescript: true` it adds `types`, a `.d.ts` text for `@combine/loader`. The encoded tool result, its MCP text wrapper included, stays under 768 KiB, and sets `truncated` past it.
 > - **`subscribe_events`** `{ topics }`: `topics` is 1 to 16 patterns, each an exact topic or a prefix ending in `.*` or `/*`. It starts or replaces the caller's subscription (see Space events, Delivery to agents) and answers `{ space, terminal, topics, cursor }`. Errors: `invalid_arguments`, `caller_not_terminal` (the caller was resolved by `cwd`, or has no terminal), `no_agent_status` (its terminal reports no agent status) and `not_supported` (the backend lacks `agent_state` or `prompt_delivery`).
 > - **`unsubscribe_events`** `{}`: ends the caller's subscription, and answers `{ ended }`, false when there was none.
 
@@ -970,17 +973,17 @@ with:
 **Security model, Rules.** Add after "Audit":
 
 > - **Space events:** only the daemon appends built-in topics; any other emitter of a reserved namespace gets `forbidden_topic`. `source`, `provenance` and `cause` are stamped by the daemon, or by the client's host code for a panel, never taken from a payload, so a panel can't produce `agent.status` or claim a gesture. A bus is keyed by its space; an MCP channel reaches only the space resolved at `mcp_open`, and a client subscription only the space it names. Payloads, `msg` and `title` are never logged or persisted. Each `emit_event`, `subscribe_events` and `unsubscribe_events` writes one audit line, `combined: mcp <tool> space=<space> slot=<slot> topic=<topic> seq=<n>` (or `terminal=<id> topics=<patterns>`), or `… error=<code>`, without the payload.
-> - **Event delivery** is the only way the daemon types into a terminal on its own: only into the terminal of an agent that subscribed from it, starting only while its MCP channel is open, never into a program that reports `blocked` (the backend refuses it, and the daemon never forces), only into `idle` programs until the backend also checks before submitting, framed and capped as in Space events, rate-limited, and never after a restart without a new subscription. Each delivery writes `combined: event delivery space=<space> terminal=<id> events=<n> dropped=<n> result=<ok|code>`; a cool-down writes `combined: event delivery paused …`.
+> - **Event delivery** is the only way the daemon types into a terminal on its own: only into the terminal of an agent that subscribed from it, starting only while its MCP channel is open, only on a backend that never sends the submit key to a program blocked at that moment (`submit_guard`), never with `force`, framed and capped as in Space events, rate-limited, and never after a restart without a new subscription. Each delivery writes `combined: event delivery space=<space> terminal=<id> events=<n> dropped=<n> result=<ok|code>`; a cool-down writes `combined: event delivery paused …`.
 
 **Security model, Limits.** Add rows:
 
 > | Space event ring | 1,024 events and 1 MiB of payload per space; 16 MiB across a host's spaces, the oldest events of the space with the oldest going first |
 > | Event payload | 16 KiB (16,384 bytes) of JSON text; a larger one is refused whole |
 > | Event appends | 200 a second per space, burst 400; `emit_event` 10 a second per MCP channel, burst 20 |
-> | Agent status coalescing | `progress`, `msg` and `title` changes once per 250 ms per terminal; `terminals` pushes from agent status once per 250 ms per connection |
+> | Agent status coalescing | `state` and `kind` changes bypass the space's append bucket up to 20 a second per terminal; `progress`, `msg` and `title` changes once per 250 ms per terminal; `terminals` pushes from agent status once per 250 ms per connection |
 > | Agent subscriptions | One per terminal, held by one MCP channel; 16 topic patterns |
 > | Event delivery | 32 pending events per subscription; at most one prompt per 10 s; 16 KiB per prompt and 4 KiB per event line; a 10-minute pause when two terminals each deliver 6 to the other within 5 minutes |
-> | `list_event_topics` | A reply under 768 KiB |
+> | `list_event_topics` | An encoded tool result, MCP text wrapper included, under 768 KiB |
 
 **Repository layout.** Replace:
 
@@ -1004,12 +1007,12 @@ with:
 
 **The herdr-core run, the audit.** Replace "exactly 48 `target=herdr-core-<version>` result lines (45 cases, the watch test and the two daemon tests)" with:
 
-> exactly 50 `target=herdr-core-<version>` result lines (45 cases, the watch test, the two daemon tests and the two delivery tests)
+> exactly 50 `target=herdr-core-<version>` result lines (45 cases, the watch test, the two daemon tests and the two delivery tests), and `result=skip` also for the two delivery tests while the core lacks the no-submit-into-blocked feature (herdr-core 0.1.22 does)
 
 and add after "The daemon tests":
 
-> - **The delivery test.** `event_delivery_skips_blocked_on_herdr_core` (audited) runs a test program in a lane terminal that reports `blocked`, then `idle`, through OSC 7501 and records the lines it reads, and a `combined serve` on the lane core with an agent subscription for that terminal. Nothing is typed while it reports `blocked`; an event pending then arrives once, framed and submitted, after `idle`. It types only into the terminal it started.
-> - **The no-submit gate.** `event_delivery_never_submits_into_blocked_on_herdr_core` (audited) has the program report `blocked` after reading the paste and before the submit key; it must not receive Enter, and the daemon records typed-but-not-submitted. Delivery while `working` is enabled only with a herdr-core that passes it.
+> - **The delivery test.** `event_delivery_skips_blocked_on_herdr_core` (audited) runs a test program in a lane terminal that reports `blocked`, then `working`, through OSC 7501 and records the lines it reads, and a `combined serve` on the lane core with an agent subscription for that terminal. Nothing is typed while it reports `blocked`; an event pending then arrives once, framed and submitted, while it reports `working`. It types only into the terminal it started. A capability skip on a core without the no-submit-into-blocked feature.
+> - **The no-submit gate.** `event_delivery_never_submits_into_blocked_on_herdr_core` (audited) starts the program in `idle` and then in `working`; each time it reports `blocked` after reading the paste and before the submit key, and must not receive Enter, while the daemon records typed-but-not-submitted. A capability skip on a core without the feature; a core that offers it must pass.
 
 ### With E3 (clients and loaders on the bus, a protocol bump)
 
@@ -1120,7 +1123,7 @@ and add those five codes to Errors, the `code` list.
 
 with:
 
-> - `emit { event, value }`: `event` is a full topic or a bare name, resolved to the panel's group declaration, else its plugin's (a bare name both declare is a validation error), with `value` as its payload. A `to: "group"` event (the default) reaches `OnEvent` triggers of other panels in the same group instance on this client and never enters the space's ring; a `to: "space"` event, which only a plugin declares, reaches the space (see Space events), and only from a direct user gesture. An `event` with no declaration is a group event as before: group-local, unchecked. A declared one whose `emitters` doesn't list `view` is a validation error.
+> - `emit { event, value }`: `event` is a full topic or a bare name, resolved to the panel's group declaration, else its plugin's (a bare name both declare is a validation error), with `value` as its payload. A `to: "group"` event (the default) reaches `OnEvent` triggers of other panels in the same group instance on this client and never enters the space's ring; a `to: "space"` event, which only a plugin declares, reaches the space (see Space events), and only from a direct user gesture. A bare name with no declaration is a group event as before: group-local, unchecked; a full topic with no declaration is a validation error. A group-local event travels with the group-state message, schema-checked when declared, to that connection's scheduler for that group instance, never as `emit_event`. A declared one whose `emitters` doesn't list `view` is a validation error.
 
 **The view language, the gesture table.** Replace:
 
@@ -1147,4 +1150,4 @@ and add to M4's list, after "and the starter issue and PR kinds":
 
 > , and custom event topics declared by plugins and panel groups, emitted by views, loaders and agents
 
-**Open questions, new block "New in rev N (space events)".** Add the "To check in practice" items of section 12, unticked, and the decisions as ticked entries, each with its answer.
+**Open questions, new block "New in rev R (space events)".** Add the "To check in practice" items of section 12, unticked, and the decisions as ticked entries, each with its answer.
