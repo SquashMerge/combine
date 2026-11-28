@@ -5,9 +5,9 @@ mod layout_support;
 
 use combined::core::{
     diff_fields, ConnectionId, FieldPath, LayoutEffect, LayoutOp, LayoutRead, LayoutTiming,
-    LayoutWritten, MutateError, SplitKey, WatchError, LAYOUT_MAX_BYTES,
+    LayoutWritten, MutateError, SplitKey, WatchError, WriteStart, LAYOUT_MAX_BYTES,
 };
-use combined::model::{LayoutRevision, Millis, SpaceLayout, SplitNode};
+use combined::model::{LayoutRevision, Millis, SpaceId, SpaceLayout, SplitNode};
 use layout_support::*;
 use serde_json::{json, Value};
 
@@ -1865,4 +1865,187 @@ fn a_client_mutate_against_the_pre_placement_revision_is_stale() {
         Millis(1),
     );
     assert_eq!(result, Err(MutateError::Stale));
+}
+
+// Writes take their bytes when they start
+
+/// Runs the debounce out and leaves the write effect unanswered, as when the server queues it.
+fn flush_and_hold(sim: &mut Sim, now: Millis) -> SpaceId {
+    sim.layouts.tick(now);
+    let effects = sim.layouts.take_effects();
+    let [LayoutEffect::Write { space, .. }] = effects.as_slice() else {
+        panic!("expected one write, got {effects:?}");
+    };
+    space.clone()
+}
+
+fn read_found(sim: &mut Sim, bytes: Vec<u8>, now: Millis) {
+    sim.layouts.apply_read(
+        &space("main"),
+        LayoutRead::Found {
+            hash: hash(&bytes),
+            bytes,
+            read_only: false,
+        },
+        now,
+    );
+}
+
+#[test]
+fn a_write_started_after_a_rebasing_read_carries_the_rebased_layout() {
+    let mut sim = Sim::open(&two_tiles());
+    sim.mutate(vec![set_active("a", "p3")], Millis(0)).unwrap();
+    let held = flush_and_hold(&mut sim, Millis(500));
+    read_found(
+        &mut sim,
+        bytes_of(&with_ratio(&two_tiles(), 0.3)),
+        Millis(510),
+    );
+
+    let start = sim.layouts.start_write(&held, Millis(520)).unwrap();
+
+    let expected = with_active(&with_ratio(&two_tiles(), 0.3), "a", "p3");
+    assert_eq!(start.bytes, bytes_of(&expected));
+    assert_eq!(
+        start.known_hash,
+        Some(hash(&bytes_of(&with_ratio(&two_tiles(), 0.3))))
+    );
+    sim.layouts.apply_write(
+        &held,
+        LayoutWritten::Ok {
+            hash: hash(&start.bytes),
+            read_only: false,
+        },
+        Millis(530),
+    );
+    assert_eq!(sim.current("main"), expected);
+}
+
+#[test]
+fn a_write_whose_batch_a_read_dropped_writes_nothing() {
+    let mut sim = Sim::open(&two_tiles());
+    sim.mutate(vec![set_active("a", "p3")], Millis(0)).unwrap();
+    let held = flush_and_hold(&mut sim, Millis(500));
+    let outside = with_active(&two_tiles(), "a", "p1");
+    read_found(&mut sim, bytes_of(&outside), Millis(510));
+
+    assert_eq!(sim.layouts.start_write(&held, Millis(520)), None);
+
+    assert_eq!(sim.current("main"), outside);
+    assert_eq!(sim.layouts.next_deadline(), None);
+    assert_eq!(sim.layouts.start_write(&held, Millis(530)), None);
+}
+
+#[test]
+fn a_write_started_after_a_failed_read_writes_nothing_until_a_read_succeeds() {
+    let mut sim = Sim::open(&two_tiles());
+    sim.mutate(alternate(0), Millis(0)).unwrap();
+    let held = flush_and_hold(&mut sim, Millis(500));
+    sim.layouts.apply_read(
+        &held,
+        LayoutRead::Failed("permission denied".to_string()),
+        Millis(510),
+    );
+
+    assert_eq!(sim.layouts.start_write(&held, Millis(520)), None);
+    assert!(sim.layouts.next_deadline().is_some());
+
+    sim.layouts.apply_change(&held);
+    sim.settle(Millis(600));
+    sim.layouts.tick(Millis(10_000));
+    sim.settle(Millis(10_000));
+    assert_eq!(sim.written(), 1);
+}
+
+#[test]
+fn a_write_started_after_an_invalid_read_writes_nothing() {
+    let mut sim = Sim::open(&two_tiles());
+    sim.mutate(alternate(0), Millis(0)).unwrap();
+    let held = flush_and_hold(&mut sim, Millis(500));
+    read_found(&mut sim, b"garbage".to_vec(), Millis(510));
+
+    assert_eq!(sim.layouts.start_write(&held, Millis(520)), None);
+
+    assert_eq!(sim.layouts.next_deadline(), None);
+    sim.layouts.tick(Millis(100_000));
+    assert!(write_effects(&sim.layouts.take_effects()).is_empty());
+}
+
+#[test]
+fn ops_accepted_before_a_write_starts_go_out_with_it() {
+    let mut sim = Sim::open(&two_tiles());
+    sim.mutate(vec![set_active("a", "p3")], Millis(0)).unwrap();
+    let held = flush_and_hold(&mut sim, Millis(500));
+    sim.mutate(vec![set_ratio(&["a", "b"], 0.4)], Millis(510))
+        .unwrap();
+
+    let start = sim.layouts.start_write(&held, Millis(520)).unwrap();
+    let expected = with_active(&with_ratio(&two_tiles(), 0.4), "a", "p3");
+    assert_eq!(start.bytes, bytes_of(&expected));
+
+    sim.layouts.apply_write(
+        &held,
+        LayoutWritten::Ok {
+            hash: hash(&start.bytes),
+            read_only: false,
+        },
+        Millis(530),
+    );
+    assert_eq!(sim.current("main"), expected);
+    assert_eq!(sim.layouts.next_deadline(), None);
+}
+
+#[test]
+fn ops_accepted_after_a_write_starts_stay_pending() {
+    let mut sim = Sim::open(&two_tiles());
+    sim.mutate(vec![set_active("a", "p3")], Millis(0)).unwrap();
+    let held = flush_and_hold(&mut sim, Millis(500));
+    let start = sim.layouts.start_write(&held, Millis(510)).unwrap();
+    assert_eq!(start.bytes, bytes_of(&with_active(&two_tiles(), "a", "p3")));
+    sim.mutate(vec![set_ratio(&["a", "b"], 0.4)], Millis(520))
+        .unwrap();
+
+    sim.layouts.apply_write(
+        &held,
+        LayoutWritten::Ok {
+            hash: hash(&start.bytes),
+            read_only: false,
+        },
+        Millis(530),
+    );
+
+    let expected = with_active(&with_ratio(&two_tiles(), 0.4), "a", "p3");
+    assert_eq!(sim.current("main"), expected);
+    assert_eq!(sim.layouts.next_deadline(), Some(Millis(1_030)));
+    sim.layouts.tick(Millis(1_030));
+    assert_eq!(
+        write_effects(&sim.layouts.take_effects()),
+        [("main".to_string(), 1)]
+    );
+}
+
+#[test]
+fn start_write_with_no_write_in_flight_is_none() {
+    let mut sim = Sim::open(&two_tiles());
+    assert_eq!(sim.layouts.start_write(&space("main"), Millis(0)), None);
+    assert_eq!(sim.layouts.start_write(&space("other"), Millis(0)), None);
+
+    sim.mutate(alternate(0), Millis(0)).unwrap();
+    let deadline = sim.layouts.next_deadline();
+    assert_eq!(sim.layouts.start_write(&space("main"), Millis(10)), None);
+    assert_eq!(sim.layouts.next_deadline(), deadline);
+    assert!(sim.layouts.take_effects().is_empty());
+
+    let held = flush_and_hold(&mut sim, Millis(500));
+    let start: WriteStart = sim.layouts.start_write(&held, Millis(510)).unwrap();
+    assert!(!start.bytes.is_empty());
+    sim.layouts.apply_write(
+        &held,
+        LayoutWritten::Ok {
+            hash: hash(&start.bytes),
+            read_only: false,
+        },
+        Millis(520),
+    );
+    assert_eq!(sim.layouts.start_write(&held, Millis(530)), None);
 }

@@ -674,3 +674,31 @@ fn a_fallback_template_that_changed_after_listing_is_refused_and_never_spawned()
     let (_, spec) = spawn_effect(spawns.take_effects());
     assert_eq!(spec.argv, ["sh", "-c", "echo unreviewed"]);
 }
+
+#[test]
+fn a_ticket_is_live_until_it_is_answered_or_its_connection_goes() {
+    let (mut spawns, _) = setup();
+    assert!(!spawns.is_live(SpawnTicket(0)));
+
+    spawns.spawn_terminal(
+        CONN,
+        req(1),
+        space(),
+        template_for("dev", &panel_json("")),
+        true,
+    );
+    let read = ticket_of(&spawns.take_effects());
+    assert!(spawns.is_live(read));
+    spawns.apply_panels(read, vec![("dev".to_owned(), found(panel_json("")))]);
+    let (running, _) = spawn_effect(spawns.take_effects());
+    assert!(spawns.is_live(running));
+    spawns.apply_spawned(running, Ok(TermId("t1".to_owned())));
+    assert!(!spawns.is_live(running));
+    spawns.take_replies();
+
+    spawns.list_templates(CONN, req(2), space(), true);
+    let listing = ticket_of(&spawns.take_effects());
+    assert!(spawns.is_live(listing));
+    spawns.disconnect(CONN);
+    assert!(!spawns.is_live(listing));
+}
