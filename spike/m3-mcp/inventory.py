@@ -2,9 +2,13 @@
 """Lists the MCP server definitions agent configs hold for one project, read-only.
 
 Prints the source, server name, transport, the executable's basename and its argument
-count, or a URL reduced to scheme://host[:port]/path. Arguments, URL userinfo and query,
-and the values under env, headers, environment and oauth are never printed: they can hold
-credentials. Only the presence of the secret-bearing keys is shown.
+count, or a URL reduced to its origin (scheme://host[:port]). Arguments, URL userinfo,
+path and query, and the values under env, headers, environment and oauth are never
+printed: they can hold credentials. Only the presence of the secret-bearing keys is shown.
+
+The names, transports and executable basenames that are printed are display metadata
+copied from the configs. They are not checked, so this is no guarantee that an arbitrary
+config string is free of secrets; review the output before sharing it.
 Usage: python3 -I inventory.py <project-dir>
 """
 import json
@@ -21,7 +25,7 @@ def reduce_url(url):
         u = urlsplit(url)
         host = u.hostname or ""
         port = f":{u.port}" if u.port else ""
-        return f"{u.scheme}://{host}{port}{u.path}"
+        return f"{u.scheme}://{host}{port}"
     except ValueError:
         return "<unparseable url>"
 

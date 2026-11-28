@@ -16,17 +16,21 @@ Most of what this implies is already in SPEC's "The agents' MCP servers" section
   - the source and the server name;
   - the transport;
   - for stdio, the executable's basename and how many arguments follow it;
-  - for HTTP, the URL reduced to `scheme://host[:port]/path`;
+  - for HTTP, the URL reduced to its origin, `scheme://host[:port]`;
   - whether any `env`, `headers`, `environment` or `oauth` keys are present.
 
-  It never prints argument values, URL userinfo or query strings, or the values under those keys. A synthetic config with `--token=…`, URL userinfo, a query key and an `Authorization` header produced no secret in the output.
+  It never prints argument values, URL userinfo, paths or query strings, or the values under those keys. A synthetic config produced no secret in the output; it had `--token=…`, URL userinfo, a secret path segment, a query key and an `Authorization` header.
+
+  The config names, transports and executable basenames it does print are display metadata, copied unchecked. They are no guarantee that an arbitrary config string is free of secrets.
 - **`probe.py`** is a stdio client limited to reviewed servers and calls. Anything else is refused, whatever the server's annotations say.
-  - **Launch.** It starts the server with a minimal child environment, `PATH` and `HOME` only. It sends `initialize`, `notifications/initialized` and `tools/list`, makes at most one allowlisted read call, and times each step.
-  - **Output.** It prints:
-    - the timings and the negotiated protocol version;
-    - tool names and their annotation flags;
-    - result content types and sizes, and `structuredContent`'s top-level keys;
-    - JSON-RPC error codes, not their messages.
+  - **Launch.** The servers are pinned to absolute paths, `~/.cargo/bin/trellis` and `/opt/homebrew/bin/combine`, checked on the mini on 2026-11-28. They aren't resolved through `PATH`, and the probe assumes those installations are the trusted ones. The child gets a minimal environment: a fixed system `PATH` and `HOME`. It sends `initialize`, `notifications/initialized` and `tools/list`, makes at most one allowlisted read call, and times each step.
+  - **Output.** Server output is untrusted, so the probe prints only counts, timings and fixed names:
+    - tool names compared against the expected list: the names that match, plus a count of any others;
+    - `readOnlyHint` only when it's a real boolean, otherwise `absent` or `invalid`;
+    - the protocol version only when the probe knows it;
+    - content types only from MCP's fixed set, with sizes;
+    - `structuredContent` as a count of its top-level keys;
+    - a JSON-RPC error code only when it's an integer.
 
     It prints no arguments, URLs, server strings, error messages or result text.
 
@@ -54,15 +58,15 @@ Most of what this implies is already in SPEC's "The agents' MCP servers" section
 
 | Server | initialize | tools/list | Read call |
 | --- | --- | --- | --- |
-| `trellis mcp` 0.2.2, cwd = repo | 10–20 ms | 5–14 ms; 13 tools, each `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false` | `trellis_workspace_describe`: 1.6 s on the first run, then 0.25 s. `trellis_search_symbols`: 0.36 s on the first run, then 46–77 ms |
-| `combine mcp` to the live `combined`, cwd = demo project | 20–35 ms | 17–18 ms; 6 tools, no annotations | `list_panels`: 16–18 ms. `panel_status`: 17 ms |
+| `trellis mcp` 0.2.2, cwd = repo | 10–23 ms | 5–17 ms; all 13 expected tools, each `readOnlyHint: true`, none unexpected | `trellis_workspace_describe`: 0.25–1.6 s across runs. `trellis_search_symbols`: 46–360 ms |
+| `combine mcp` to the live `combined`, cwd = demo project | 20–35 ms | 17–18 ms; all 6 expected tools, no `readOnlyHint`, none unexpected | `list_panels`: 16–18 ms. `panel_status`: 17–18 ms |
 
-- **First runs were slower.** The first trellis runs came before the probe was reworked, inheriting the caller's environment. The reruns used the minimal environment. Why the reruns were faster isn't known; an index cache warmed by the first runs is a guess.
+- **trellis's read calls vary.** `trellis_workspace_describe` took 1.6 s on the first run of the day, 0.25 s on a later one, 1.6 s again on the final pinned-path run, then 0.48–0.50 s. The cause isn't known; trellis's index state, or load from other jobs on the mini, are guesses. Start-up and tool listing stayed in the tens of milliseconds every time.
 - **Results.**
-  - trellis answers with one short text item, about 100 bytes, and its real result in `structuredContent`. Its top-level keys are `data`, `workspace`, `partial`, `truncated`, `truncationReason`, `warnings`, `catchingUp`, `evidenceBasis`, `requestId` and `schemaVersion`. Loaders need `structuredContent`.
+  - trellis answers with one short text item, about 100 bytes, and its real result in `structuredContent`, an object with 10 top-level keys. Loaders need `structuredContent`.
   - Combine's tools answer JSON as text, about 400–500 bytes, with no `structuredContent`.
 - **Version negotiation.** Asked for `2025-06-18`, trellis answered `2025-11-25`, and Combine answered `2025-06-18`. A client must check the negotiated version against the versions it knows.
-- **Environment.** Both servers ran with `PATH` and `HOME` only, so neither needs the caller's wider environment.
+- **Environment.** Both servers ran with a fixed system `PATH` and `HOME` only, launched by absolute path, so neither needs the caller's wider environment.
 - **Exit.** Both exit 0 when stdin closes.
 - **Lifecycle.**
   - Start-up costs 10–35 ms. trellis's first call can be slow.
