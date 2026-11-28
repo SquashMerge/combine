@@ -225,11 +225,6 @@ impl TauriTerminalSink {
         self.channels().remove(&stream.0);
     }
 
-    /// Drops every channel: the webview that held them reloaded or closed.
-    pub fn clear(&self) {
-        self.channels().clear();
-    }
-
     /// Drops the channels of `streams`, which the router closed, and no other.
     pub fn release(&self, streams: &[StreamId]) {
         let mut channels = self.channels();
@@ -763,7 +758,9 @@ mod tests {
             json_of(received),
             json!({"type": "connection", "connected": true, "instance": "core-a"})
         );
-        sink.clear();
+        // Releasing a closed stream drops its channel, and only its.
+        sink.channels().insert(7, Channel::new(|_| Ok(())));
+        sink.release(&[StreamId(5)]);
         sink.deliver(
             StreamId(5),
             StreamDelivery::Connection {
@@ -772,6 +769,7 @@ mod tests {
             },
         );
         assert!(rx.try_recv().is_err());
+        assert_eq!(sink.channels().keys().copied().collect::<Vec<_>>(), [7]);
     }
 
     const MAX: &str = "18446744073709551615";
