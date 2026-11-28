@@ -202,6 +202,20 @@ fn attached(
     })
 }
 
+/// The page this test's document registers; every stream opens under it.
+const PAGE: &str = "0123456789abcdef0123456789abcdef";
+
+/// Registers the page, as the document does first thing, and opens the stream under it.
+fn open(service: &HostsService, host: &HostId) {
+    let attachments = service.attachments();
+    attachments
+        .register_page(&service.outbound(), PAGE.to_string(), 1.0)
+        .expect("the page registers");
+    attachments
+        .open_stream(STREAM, host.clone(), PAGE)
+        .expect("the stream opens");
+}
+
 fn connected_to(service: &HostsService, host: &HostId) -> bool {
     service.snapshot().hosts.iter().any(|view| {
         view.connection == ConnectionState::Connected && view.host_id.as_ref() == Some(host)
@@ -223,7 +237,7 @@ fn attach_output_ack_and_detach_go_through_the_router_to_the_real_daemon() {
     let term = daemon.term.clone();
     wait_until("the host to connect", || connected_to(&service, &host));
 
-    service.attachments().open_stream(STREAM, host.clone());
+    open(&service, &host);
     connection(&seen, true);
 
     // Attach: the reply, then the first epoch.
@@ -313,7 +327,7 @@ fn a_mid_stream_ack_advances_the_daemons_cursor() {
     let host = daemon.host_id.clone();
     let term = daemon.term.clone();
     wait_until("the host to connect", || connected_to(&service, &host));
-    service.attachments().open_stream(STREAM, host.clone());
+    open(&service, &host);
     connection(&seen, true);
     let attachment = attached(&service, &seen, &term);
     let started: Cursor = next(&seen, "started", |event| match event {
@@ -355,7 +369,7 @@ fn terminal_commands_get_not_connected_while_the_host_is_down_and_work_once_it_r
     let term = daemon.term.clone();
 
     // Down from the start: nothing is serving the socket.
-    service.attachments().open_stream(STREAM, host.clone());
+    open(&service, &host);
     connection(&seen, false);
     assert_eq!(attach(&service, &term), Err(ForwardError::NotConnected));
 

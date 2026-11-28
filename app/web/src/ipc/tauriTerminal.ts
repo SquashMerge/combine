@@ -10,6 +10,7 @@ import {
   TERMINAL_FOCUS_COMMAND,
   TERMINAL_INPUT_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
+  TERMINAL_REGISTER_PAGE_COMMAND,
   TERMINAL_REQUEST_OWNERSHIP_COMMAND,
   TERMINAL_RESIZE_COMMAND,
   TERMINAL_RESUME_COMMAND,
@@ -101,7 +102,40 @@ function createStream(stream: string): TerminalStream {
   };
 }
 
-export function createTauriTerminalPort(): TerminalPort {
+/** This document's page: the ID it picked for itself, and its registration with Rust. */
+export interface TerminalPage {
+  readonly id: string;
+  readonly registered: Promise<void>;
+}
+
+/** 128 random bits as 32 lowercase hex digits. */
+function pageId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Picks this document's page ID and registers it with `performance.timeOrigin`, the moment this
+ * document's navigation started. `main.ts` calls this first, before anything waits (SPEC,
+ * terminal panels, pages). Nothing else names the document an IPC request came from, and IPC
+ * requests can be handled out of order, so Rust orders registrations by that time: it accepts a
+ * page only if it started later than every page before it, and refuses an open naming any page
+ * but the current one. A document that has begun to reload can't open a stream that outlives it.
+ */
+export function startTerminalPage(): TerminalPage {
+  const id = pageId();
+  const registered = invoke<void>(TERMINAL_REGISTER_PAGE_COMMAND, {
+    page: id,
+    origin: performance.timeOrigin,
+  });
+  // Awaited by every open; a failure is reported there, not as an unhandled rejection.
+  registered.catch(() => undefined);
+  return { id, registered };
+}
+
+/** The port for `page`'s document. Every open waits for the page's registration and names it. */
+export function createTauriTerminalPort(page: TerminalPage): TerminalPort {
   return {
     async openStream(hostId, listener: TerminalStreamListener) {
       const channel = new Channel<unknown>();
@@ -125,7 +159,12 @@ export function createTauriTerminalPort(): TerminalPort {
       };
       let stream: string;
       try {
-        stream = await invoke<string>(TERMINAL_OPEN_STREAM_COMMAND, { hostId, channel });
+        await page.registered;
+        stream = await invoke<string>(TERMINAL_OPEN_STREAM_COMMAND, {
+          hostId,
+          page: page.id,
+          channel,
+        });
       } catch (error) {
         releaseChannel(channel);
         throw error;

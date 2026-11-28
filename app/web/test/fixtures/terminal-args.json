@@ -1,8 +1,11 @@
 {
-  "note": "The arguments the webview sends to each terminal_* command: JSON args by their camelCase names, or the raw-body commands' headers. tauriTerminal.test.ts checks the web sends exactly these names; app/src-tauri's terminal_arguments test invokes each command with them through Tauri's mock runtime. `optional` names args the command reads as an Option, which Tauri lets go missing, so the Rust test also sends each with the wrong type to prove the command reads that name. Stream 9 is never opened.",
+  "note": "The arguments the webview sends to each terminal_* command: JSON args by their camelCase names, or the raw-body commands' headers. tauriTerminal.test.ts checks the web sends exactly these names; app/src-tauri's terminal_arguments test invokes each command with them through Tauri's mock runtime. `optional` names args the command reads as an Option, which Tauri lets go missing, so the Rust test also sends each with the wrong type to prove the command reads that name. Stream 9 is never opened. The Rust test registers terminal_register_page's page first, so the open names the current page.",
   "commands": {
+    "terminal_register_page": {
+      "args": { "page": "0123456789abcdef0123456789abcdef", "origin": 1764340000000.25 }
+    },
     "terminal_open_stream": {
-      "args": { "hostId": "host-1", "channel": "__CHANNEL__:1" }
+      "args": { "hostId": "host-1", "page": "0123456789abcdef0123456789abcdef", "channel": "__CHANNEL__:1" }
     },
     "terminal_close_stream": {
       "args": { "stream": "9" }
