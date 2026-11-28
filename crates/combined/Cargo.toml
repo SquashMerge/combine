@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-# For tests: compiles the in-memory fakes (src/testing/: the TerminalBackend, the file store, the scratch store, the wall clock, the diagram check, the caller identity, and the scratch directories and wire client the test crates share), the `fake` backend in daemon.json, fake panel parts for a server nobody configured, and the herdr-core adapter's test control handle.
+# For tests: compiles the in-memory fakes (src/testing/: the TerminalBackend, the file store, the scratch store, the wall clock, the diagram check, the caller identity, and the scratch directories, wire client and in-process daemon the test crates share), the `fake` backend in daemon.json, fake panel parts for a server nobody configured, and the herdr-core adapter's test control handle.
 test-support = []
 
 [dependencies]

@@ -629,6 +629,103 @@ mod tests {
         assert!(joins_within(handle, WAIT));
     }
 
+    /// Every event of one kind or another, in the order the supervisor's thread made them.
+    #[derive(Default)]
+    struct OrderLog(Mutex<Vec<&'static str>>);
+
+    impl OrderLog {
+        fn push(&self, entry: &'static str) {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(entry);
+        }
+
+        fn entries(&self) -> Vec<&'static str> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl HostEvents for OrderLog {
+        fn connection(&self, _name: &str, state: ConnectionState) {
+            self.push(match state {
+                ConnectionState::Connecting => "connecting",
+                ConnectionState::Connected => "connected",
+                ConnectionState::Dropped { .. } => "dropped",
+                ConnectionState::Reconnecting { .. } => "reconnecting",
+                ConnectionState::Failed { .. } => "failed",
+            });
+        }
+
+        fn host_id(&self, _name: &str, _host_id: &HostId) {}
+
+        fn spaces(&self, _host_id: &HostId, _spaces: Vec<SpaceView>, _backend: BackendView) {}
+
+        fn layout_disconnected(&self, _host_id: &HostId) {
+            self.push("layout disconnected");
+        }
+
+        fn panel_reply(&self, _host_id: &HostId, reply: PanelReply) {
+            if matches!(reply, PanelReply::Disconnected) {
+                self.push("panel disconnected");
+            }
+        }
+    }
+
+    /// The app re-reports panel render status after a reconnect, which relies on a session's end
+    /// events reaching the sink before the supervisor publishes the host's next state: the
+    /// `Dropped` and `Reconnecting` that become the hosts snapshot. One sink sees both kinds.
+    #[test]
+    fn a_session_ends_disconnected_before_the_drop_and_the_reconnect_are_published() {
+        use super::super::attachments::Attachments;
+        use super::super::session::LivePhase;
+        use super::super::testing::RecordingTerminalSink;
+
+        // Welcomes, then ends: the session reads EOF at once.
+        let ending = || {
+            Step::Link(Link::new(
+                Box::new(std::io::Cursor::new(welcome_frame(&a()))),
+                Box::new(std::io::sink()),
+                Arc::new(|| {}),
+                Box::new(NoExit),
+            ))
+        };
+        let mut rig = rig_with(
+            vec![ending(), ending()],
+            MemoryHostIdStore::new(),
+            FakeClock::stop_after(2),
+        );
+        let log = Arc::new(OrderLog::default());
+        rig.deps.events = log.clone();
+        let outbound = Arc::clone(&rig.deps.outbound);
+        let attachments = Arc::new(Attachments::new(RecordingTerminalSink::new()));
+        rig.deps.phase = Arc::new(move || {
+            Box::new(LivePhase::new(
+                Arc::clone(&outbound),
+                Arc::clone(&attachments),
+            )) as Box<dyn SessionPhase>
+        });
+        run_deps_to_end(rig.deps, Some(a()), None);
+        assert_eq!(
+            log.entries(),
+            [
+                "connecting",
+                "connected",
+                "layout disconnected",
+                "panel disconnected",
+                "dropped",
+                "reconnecting",
+                "connected",
+                "layout disconnected",
+                "panel disconnected",
+                "dropped",
+            ]
+        );
+    }
+
     #[test]
     fn mismatch_on_later_connection_is_refused_and_closed() {
         let (first, second) = (Double::welcome(a()), Double::welcome(host_id(HOST_B)));
