@@ -111,6 +111,100 @@ describe('App Add terminal', () => {
     expect(spaceWrites(clientStatePort)).toEqual(['t9']);
   });
 
+  async function runPaletteAddTerminal() {
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    await screen.findByRole('dialog', { name: 'Command palette' });
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'add terminal' } });
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Enter' });
+    });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+  }
+
+  const shell = () => screen.getByRole('menuitem', { name: /^Shell/ });
+
+  it('the_palette_entry_opens_the_menu_and_a_mouse_click_spawns_once', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    await runPaletteAddTerminal();
+    expect(document.activeElement).toBe(shell());
+    expect(spawn.spawnCalls()).toHaveLength(0);
+    await act(async () => {
+      fireEvent.click(shell(), { detail: 1 });
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+  });
+
+  it('the_held_palette_key_cannot_pick_shell_and_a_fresh_press_can', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    await runPaletteAddTerminal();
+    // The Enter that ran the entry is still down: its auto-repeat reaches the focused Shell, and
+    // a keyboard-made click (detail 0) follows it, as a browser's native activation does.
+    await act(async () => {
+      fireEvent.keyDown(shell(), { key: 'Enter', repeat: true });
+      fireEvent.click(shell());
+      fireEvent.keyDown(shell(), { key: 'Enter', repeat: true });
+      fireEvent.click(shell());
+    });
+    expect(spawn.spawnCalls()).toHaveLength(0);
+    // Released, then pressed again: that press is the pick.
+    await act(async () => {
+      fireEvent.keyUp(shell(), { key: 'Enter' });
+      fireEvent.keyDown(shell(), { key: 'Enter' });
+      fireEvent.click(shell());
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+  });
+
+  it('releasing_another_key_does_not_end_the_hold_on_the_palette_key', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    await screen.findByRole('dialog', { name: 'Command palette' });
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'add terminal' } });
+    // Shift down, then Enter runs the entry while Shift is held.
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Shift' });
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Enter', shiftKey: true });
+    });
+    expect(document.activeElement).toBe(shell());
+    await act(async () => {
+      fireEvent.keyUp(shell(), { key: 'Shift' });
+      // The still-held Enter repeats: the item refuses the repeat, and a keyboard click that a
+      // browser made anyway is ignored.
+      expect(fireEvent.keyDown(shell(), { key: 'Enter', repeat: true })).toBe(false);
+      fireEvent.click(shell());
+    });
+    expect(spawn.spawnCalls()).toHaveLength(0);
+    await act(async () => {
+      fireEvent.keyUp(shell(), { key: 'Enter' });
+      expect(fireEvent.keyDown(shell(), { key: 'Enter' })).toBe(true);
+      fireEvent.click(shell());
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+  });
+
+  it('a_fresh_key_press_without_a_release_also_ends_the_hold', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    await runPaletteAddTerminal();
+    await act(async () => {
+      fireEvent.keyDown(shell(), { key: 'Enter' });
+      fireEvent.click(shell());
+    });
+    expect(spawn.spawnCalls()).toHaveLength(1);
+  });
+
+  it('the_palette_entry_with_the_menu_open_focuses_shell_without_listing_again', async () => {
+    const { spawn } = await mount([terminal('t1', 'first')]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add terminal' }));
+    });
+    expect(spawn.listCalls()).toHaveLength(1);
+    await runPaletteAddTerminal();
+    expect(screen.getByRole('menu', { name: 'Add terminal' })).not.toBeNull();
+    expect(document.activeElement).toBe(shell());
+    expect(spawn.listCalls()).toHaveLength(1);
+    expect(spawn.spawnCalls()).toHaveLength(0);
+  });
+
   it('activation_adds_no_spawn', async () => {
     const { spawn, hostsPort } = await mount([terminal('t1', 'first')]);
     await addShell();

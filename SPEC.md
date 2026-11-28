@@ -1,10 +1,14 @@
-# Combine — Spec (rev 42)
+# Combine — Spec (rev 43)
 
 Updated 2026-11-28
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 42 (#122, Add terminal in the palette):**
+
+- **Palette.** ⌘K has an "Add terminal" entry (group: panel actions; detail `in <folder>`), shown exactly when the navigator's Add terminal button is enabled: a space is selected and its host is connected. Running it opens the Add terminal menu, as a click on the button does, and focuses the menu's first item. It lists the templates and starts nothing: picking an item in the menu, with its command line shown, stays the approval (see Security model, Repo-origin trust). The Enter that ran the entry, still held, can't pick the item it focused: a keyboard-made click counts only after Enter is released or an activation key is pressed afresh, other keys don't end the hold, and an item refuses an auto-repeated Enter or Space. With the menu already open, the entry only moves the focus. It doesn't edit the layout, so a held or read-only layout doesn't hide it, and the palette's "no panel actions" rules for held and read-only layouts now name the actions that edit the layout.
 
 **Changes from rev 1:** workspaces follow herdr/Rex spaces; one window; a daemon per host with remote clients; terminal streaming from the first milestone; panels can run JS loaders on the agent's host; panel groups; state stays in files, no database.
 
@@ -664,7 +668,7 @@ A rail of spaces grouped by host swaps the whole screen; a terminal navigator sw
 
 | Shortcut | Action |
 | --- | --- |
-| Cmd+K | Command palette: spaces, terminals, panels, groups, actions, fuzzy matched (spaces, terminals, the watched space's panels, Close panel, Pin panel, Show the active terminal here and failed hosts; see Command palette) |
+| Cmd+K | Command palette: spaces, terminals, panels, groups, actions, fuzzy matched (spaces, terminals, the watched space's panels, Close panel, Pin panel, Show the active terminal here, Add terminal and failed hosts; see Command palette) |
 | Cmd+P | Switch space |
 | Cmd+T | Switch terminal in the focused panel |
 | Cmd+1 to Cmd+9 | Go to space 1 to 9 on the rail |
@@ -678,11 +682,12 @@ A rail of spaces grouped by host swaps the whole screen; a terminal navigator sw
 - **Entries:** in this order of kind:
   - **Panel actions** for the focused tab of the focused tile: "Close panel", and "Pin panel" only when that panel's `lifetime` is `scratch`. The detail is `<title or ID> in <folder>`. They act as the tab's × and Pin do; Close panel on a terminal tab acts as its ×, with the tab's label as its detail.
   - **Show the active terminal here** (group: panel actions; detail `in <folder>`): shown while the palette is editable and the focused tile's shown tab isn't `.active-terminal`. If no tile holds the follow-active tab it sends `add_panel { panel, tile: <focused tile> }`; if another tile holds it, `move_panel { panel, to_tile: <focused tile>, index: <that tile's panel count> }`. The client also makes it the focused tile's shown tab.
+  - **Add terminal** (group: panel actions; detail `in <folder>`): shown exactly when the navigator's Add terminal button is enabled, so while a space is selected and its host is connected. It doesn't edit the layout, so a held or read-only layout doesn't hide it. Running it opens the Add terminal menu for the selected space, as a click on the button does, and focuses the menu's first item. It lists the templates and starts nothing: picking an item in the menu stays the approval. The Enter that ran the entry may still be down when the menu takes focus, so until Enter is released or an activation key (Enter or Space) is pressed afresh, not as an auto-repeat, a keyboard-made click on a menu item (one with no pointer, `detail` 0) is ignored. Other keys, such as a modifier let go, don't end that hold. A menu item also refuses an auto-repeated Enter or Space. A mouse click, or a fresh press, picks. Running the entry while the menu is already open only moves the focus to its first item: it doesn't list again or disturb a pending pick.
   - **Spaces:** every space on every host (running it switches to that space).
   - **Terminals:** every terminal (running one on a terminal in the selected space acts as a navigator click on it; in another space it selects that space and the terminal).
   - **Panels:** every panel of the watched space that isn't `removed`, from the `panels` list the client already has, while the host is connected and that list is loaded (so only the watched space; other spaces' panels aren't searched, and searching them is a follow-up, #78). The label is the title, or the ID; the detail is `<host> <folder> <renderer> <state>` (`_` in the state shown as a space), with `, not in a tile` for a panel no tile holds. Running one makes its tab the tile's active tab and focuses the tile. For a panel in no tile it sends the layout op `add_panel` with no `tile`, so the daemon applies the stored `placement` or the first tile, and the client focuses the tile once it holds the panel.
   - **Hosts:** "Retry <host>" for each host whose connection failed.
-  - While the layout is held or read-only, there are no panel actions, and no panel that sits in no tile. There is no new-terminal or open-folder entry yet, and groups and other actions come with their milestones.
+  - While the layout is held or read-only, there are none of the panel actions that edit the layout (Close panel, Pin panel, Show the active terminal here), and no panel that sits in no tile. Add terminal stays, since it edits no layout. There is no open-folder entry yet, and groups and other actions come with their milestones.
 - **Matching:** a case-insensitive subsequence match over the entry's label and detail text. A match scores +16 at the first character, +8 after a separator and +4 for each consecutive character, and loses 1 for each skipped character between two matched characters. The time to score an entry is proportional to the query's length times the text's length. Ties sort by kind (panel actions, spaces, terminals, panels, hosts), then label. An empty query lists entries in registry order. At most 50 results show.
 - A space that is read-only shows a `read-only` mark in the rail. The client learns this only from the space's `layout`, so a space it no longer watches keeps the last mark it saw until it is watched again.
 
@@ -692,7 +697,7 @@ A rail of spaces grouped by host swaps the whole screen; a terminal navigator sw
 - × on a persistent panel sends `close_panel` at once. × on a scratch panel first asks: "Close scratch panel?" with "Closing <label> deletes its content, and it can't be restored. Pin it first to keep it in the project." and the buttons Cancel and "Close and delete". Escape, a click outside and Cancel cancel it, Cmd+K doesn't open the palette over it, and Tab moves between its two buttons. It is dropped, as a Cancel, when the space changes, the tree becomes held or the layout becomes read-only, and "Close and delete" checks again that the layout is live and writable before it sends. × on a missing or skipped panel sends the layout op `remove_panel` and no `close_panel`, since the daemon holds no panel to close.
 - Pin sends `pin_panel` with no question.
 - A terminal tab has a × too, sending the layout op `remove_panel`, never `close_panel`. A loading panel list never disables it, but it is disabled while the tab waits for the host's terminal list. It has no Pin. Labels: `Active: <name>` (or `Active terminal`), the terminal's name, or the `TermId` when the tab is gone or waiting.
-- While the layout is read-only, every tab's × and Pin are disabled, titled "This layout is read-only", as the palette has no panel actions then. A held tree's own title wins.
+- While the layout is read-only, every tab's × and Pin are disabled, titled "This layout is read-only", as the palette has no layout-editing panel actions then. A held tree's own title wins.
 - The client makes no local edit: it waits for the reply, and the tab changes when the daemon's `layout` and `panels` pushes arrive. While a call for a panel is out, its × and Pin are disabled. A failed call shows `Couldn't close <label>: <error text>` or `Couldn't pin <label>: <error text>` in the layout area until the next call or a space change.
 
 **Held layout**
@@ -701,7 +706,7 @@ A rail of spaces grouped by host swaps the whole screen; a terminal navigator sw
   - `disconnected`: title "Host disconnected"; notice "Host disconnected. This is the last layout Combine saw; it can't be changed until the host reconnects."
   - `reconnecting`: title "Reconnecting"; notice "Reconnecting. This is the last layout Combine saw; it can't be changed until it loads again."
   - `failed`: title "Layout unavailable"; notice "Couldn't load the layout. This is the last layout Combine saw, and it may be out of date; it can't be changed until it loads."
-- Switching tabs still works. The palette has no panel actions and no panel that sits in no tile, and a navigator click opens no tab. A space whose layout was read-only keeps its `read-only` mark in the rail while the tree is held, until a read-write layout arrives. The held tree itself counts as read-only until the watch answers again.
+- Switching tabs still works. The palette has none of the panel actions that edit the layout and no panel that sits in no tile, and a navigator click opens no tab. A space whose layout was read-only keeps its `read-only` mark in the rail while the tree is held, until a read-write layout arrives. The held tree itself counts as read-only until the watch answers again.
 
 **Switching rules**
 

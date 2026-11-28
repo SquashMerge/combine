@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { HostsSnapshot } from '../model/hosts';
+import type { SpaceKey } from '../model/space';
 import { MarkedTextView } from '../panels/MarkedTextView';
 import { fuzzyFilter } from './fuzzy';
 import {
@@ -14,6 +15,8 @@ import { useGlobalShortcut } from './useGlobalShortcut';
 interface CommandPaletteProps extends PaletteHandlers {
   snapshot: HostsSnapshot;
   panels?: PalettePanels | null;
+  /** The space Add terminal can open for (selected, host connected), or null. */
+  addTerminal?: SpaceKey | null;
   /** Another modal dialog is open: Cmd+K doesn't open the palette over it. */
   blocked?: boolean;
 }
@@ -22,11 +25,20 @@ interface PaletteDialogProps extends Omit<CommandPaletteProps, 'blocked'> {
   onClose: () => void;
 }
 
-function PaletteDialog({ snapshot, panels = null, onClose, ...handlers }: PaletteDialogProps) {
+function PaletteDialog({
+  snapshot,
+  panels = null,
+  addTerminal = null,
+  onClose,
+  ...handlers
+}: PaletteDialogProps) {
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const input = useRef<HTMLInputElement>(null);
-  const entries = useMemo(() => buildPaletteEntries(snapshot, panels), [snapshot, panels]);
+  const entries = useMemo(
+    () => buildPaletteEntries(snapshot, panels, addTerminal),
+    [snapshot, panels, addTerminal],
+  );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
   const active = Math.min(index, Math.max(results.length - 1, 0));
 
