@@ -125,6 +125,14 @@ pub(super) fn store_error_detail(error: StoreError) -> String {
     }
 }
 
+/// What a write that is starting carries: the bytes of the layout at that moment, and the hash
+/// of the file's content the write replaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteStart {
+    pub bytes: Vec<u8>,
+    pub known_hash: Option<ContentHash>,
+}
+
 /// Work for the server to do and report back with [`Layouts::apply_read`] or
 /// [`Layouts::apply_write`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +143,9 @@ pub enum LayoutEffect {
     Read {
         space: SpaceId,
     },
+    /// `bytes` are the batch as it was at flush time. The write itself takes its bytes when it
+    /// starts, from [`Layouts::start_write`], because reads applied in between can rebase or
+    /// drop the batch.
     Write {
         space: SpaceId,
         bytes: Vec<u8>,
@@ -968,6 +979,20 @@ impl Layouts {
         }
     }
 
+    /// How many answers to `conn`'s watches wait for its space's first read.
+    pub fn waiting_for(&self, conn: ConnectionId) -> usize {
+        self.watching
+            .get(&conn)
+            .and_then(|space| self.spaces.get(space))
+            .map_or(0, |state| {
+                state
+                    .waiting
+                    .iter()
+                    .filter(|(waiting, _)| *waiting == conn)
+                    .count()
+            })
+    }
+
     /// Ends `conn`'s watch, also on disconnect, and writes the space's pending ops now.
     pub fn unwatch(&mut self, conn: ConnectionId, now: Millis) {
         let Some(space) = self.watching.remove(&conn) else {
@@ -1127,7 +1152,8 @@ impl Layouts {
 
     /// Writes `space`'s pending ops now. Nothing happens while the file is invalid, while its
     /// last read failed (its content is unknown), while a write is in flight, or when nothing is
-    /// pending. Held ops stay pending in every case.
+    /// pending. Held ops stay pending in every case. The write effect's bytes are the batch at
+    /// flush time; the server writes what [`Layouts::start_write`] returns when the write starts.
     pub fn flush(&mut self, space: &SpaceId, now: Millis) {
         let Some(state) = self.spaces.get_mut(space) else {
             return;
@@ -1158,6 +1184,41 @@ impl Layouts {
             }
             Err(why) => {
                 self.apply_write(space, LayoutWritten::Failed(why.to_string()), now);
+            }
+        }
+    }
+
+    /// Takes the bytes for the write of `space` that is about to start, after every earlier
+    /// outcome has been applied. Returns `None`, and writes nothing, when no write is in flight
+    /// for `space` or when the batch is gone or must not be written any more (the file is
+    /// invalid, its last read failed, or a read dropped the batch).
+    pub fn start_write(&mut self, space: &SpaceId, now: Millis) -> Option<WriteStart> {
+        let timing = self.timing;
+        let state = self.spaces.get_mut(space)?;
+        state.writing.as_ref()?;
+        let op_count = match &state.pending {
+            Some(pending) if !state.blocked() => pending.ops.len(),
+            _ => {
+                state.writing = None;
+                state.arm_deadline(now, timing);
+                return None;
+            }
+        };
+        match encode_layout(&state.current) {
+            Ok(bytes) => {
+                state.writing = Some(Writing {
+                    layout: state.current.clone(),
+                    op_count,
+                    cut_off: false,
+                });
+                Some(WriteStart {
+                    bytes,
+                    known_hash: state.known_hash,
+                })
+            }
+            Err(why) => {
+                self.apply_write(space, LayoutWritten::Failed(why.to_string()), now);
+                None
             }
         }
     }

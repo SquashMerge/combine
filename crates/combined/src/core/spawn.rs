@@ -434,6 +434,12 @@ impl Spawns {
         }
     }
 
+    /// Whether `ticket` is still waiting for an answer: it hasn't been answered and its
+    /// connection hasn't gone.
+    pub fn is_live(&self, ticket: SpawnTicket) -> bool {
+        self.tickets.contains_key(&ticket)
+    }
+
     /// Forgets the connection's requests: their tickets get no reply and take no further step.
     pub fn disconnect(&mut self, conn: ConnectionId) {
         self.in_flight.remove(&conn);
