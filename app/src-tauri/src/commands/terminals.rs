@@ -416,22 +416,32 @@ pub fn terminal_ack(
     send(&service, stream_id(&stream)?, message)
 }
 
+/// `cols` and `rows` are read here, not by the IPC layer, so a bad size gets `malformed`.
 #[tauri::command]
 pub fn terminal_resize(
     service: State<'_, HostsService>,
     stream: String,
     attachment: String,
-    cols: u16,
-    rows: u16,
+    cols: Value,
+    rows: Value,
     ownership_generation: String,
 ) -> Result<(), String> {
-    let message = ClientMessage::Resize(Resize {
-        attachment: AttachmentId(parse_decimal(&attachment)?),
-        cols,
-        rows,
-        ownership_generation: OwnershipGeneration(parse_decimal(&ownership_generation)?),
-    });
+    let message = resize_message(&attachment, cols, rows, &ownership_generation)?;
     send(&service, stream_id(&stream)?, message)
+}
+
+fn resize_message(
+    attachment: &str,
+    cols: Value,
+    rows: Value,
+    ownership_generation: &str,
+) -> Result<ClientMessage, String> {
+    Ok(ClientMessage::Resize(Resize {
+        attachment: AttachmentId(parse_decimal(attachment)?),
+        cols: structured::<u16>(cols)?,
+        rows: structured::<u16>(rows)?,
+        ownership_generation: OwnershipGeneration(parse_decimal(ownership_generation)?),
+    }))
 }
 
 #[tauri::command]
@@ -807,6 +817,38 @@ mod tests {
                 bytes: b"\x1b[0n".to_vec(),
             })
         );
+    }
+
+    #[test]
+    fn a_bad_resize_size_gets_malformed() {
+        assert_eq!(
+            resize_message("7", json!(100), json!(20), "3"),
+            Ok(ClientMessage::Resize(Resize {
+                attachment: AttachmentId(7),
+                cols: 100,
+                rows: 20,
+                ownership_generation: OwnershipGeneration(3),
+            }))
+        );
+        for bad in [
+            json!(-1),
+            json!(65_536),
+            json!(1.5),
+            json!("80"),
+            Value::Null,
+            json!([80]),
+        ] {
+            assert_eq!(
+                resize_message("7", bad.clone(), json!(20), "3"),
+                Err("malformed".to_string()),
+                "cols {bad}"
+            );
+            assert_eq!(
+                resize_message("7", json!(80), bad.clone(), "3"),
+                Err("malformed".to_string()),
+                "rows {bad}"
+            );
+        }
     }
 
     #[test]
