@@ -209,6 +209,36 @@ describe('sanitize with the html profile', () => {
   });
 });
 
+describe('a link the sanitizer leaves unmarked', () => {
+  it.each([
+    ['a javascript: link', 'javascript:alert(1)'],
+    ['a relative link', '/elsewhere'],
+    ['a link with no href', null],
+  ])('keeps no role or tabindex from the input: %s', (_name, href) => {
+    const attribute = href === null ? '' : ` href="${href}"`;
+    const fragment = sanitize(
+      `<svg xmlns="http://www.w3.org/2000/svg"><a${attribute} role="link" tabindex="0"><text>x</text></a></svg>`,
+      'svg',
+    );
+    const anchor = fragment.querySelector('a');
+    expect(anchor).not.toBeNull();
+    expect(anchor?.hasAttribute(OPEN_URL_ATTRIBUTE)).toBe(false);
+    expect(anchor?.hasAttribute('role')).toBe(false);
+    expect(anchor?.hasAttribute('tabindex')).toBe(false);
+  });
+
+  it('a marked link still gets its role and tabindex', () => {
+    const fragment = sanitize(
+      '<svg xmlns="http://www.w3.org/2000/svg"><a href="https://example.com/"><text>x</text></a></svg>',
+      'svg',
+    );
+    const anchor = fragment.querySelector('a');
+    expect(anchor?.getAttribute(OPEN_URL_ATTRIBUTE)).toBe('https://example.com/');
+    expect(anchor?.getAttribute('role')).toBe('link');
+    expect(anchor?.getAttribute('tabindex')).toBe('0');
+  });
+});
+
 describe('sanitize availability', () => {
   it('does not touch the default DOMPurify instance', async () => {
     const { default: DOMPurify } = await import('dompurify');

@@ -36,6 +36,11 @@ const URL_ATTRIBUTES = new Set([
   'icon',
 ]);
 
+/** Text a browser shows or announces and never loads or runs, so a script URL in it is inert. */
+function isTextAttribute(attr: string): boolean {
+  return attr === 'title' || attr === 'alt' || attr.startsWith('aria-');
+}
+
 const MARKER = 'data-combine-open-url';
 const ALLOWED_DATA_IMAGE = /^data:image\/(png|jpeg|gif|webp)[;,]/;
 const WHITESPACE_AND_C0 = /[\s\u0000-\u001f]/g;
@@ -73,7 +78,10 @@ function elementViolations(element: Element): string[] {
     if (attr === 'style' && /@import|image-set\(|image\(|cross-fade\(|element\(|\\/i.test(value)) {
       found.push(`style resource ${label}`);
     }
-    if (/^(javascript|vbscript):/i.test(value.replace(WHITESPACE_AND_C0, ''))) {
+    if (
+      !isTextAttribute(attr) &&
+      /^(javascript|vbscript):/i.test(value.replace(WHITESPACE_AND_C0, ''))
+    ) {
       found.push(`script URL ${label}`);
     }
   }

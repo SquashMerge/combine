@@ -14,8 +14,8 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 const fixtureDir = resolve(import.meta.dirname, '../fixtures/renderers');
 const cssPath = resolve(import.meta.dirname, '../../src/renderers/mermaid/mermaid.css');
 
-const classSource = readFileSync(join(fixtureDir, 'class.mmd'), 'utf8');
-const brokenSource = readFileSync(join(fixtureDir, 'broken-syntax.mmd'), 'utf8');
+const classSource = readFileSync(join(fixtureDir, 'render-class.mmd'), 'utf8');
+const brokenSource = readFileSync(join(fixtureDir, 'render-broken-syntax.mmd'), 'utf8');
 
 beforeEach(() => {
   stubCanvas();
@@ -66,7 +66,7 @@ describe('renderMermaid', () => {
     }
 
     it.each([
-      ['class.mmd', () => classSource],
+      ['render-class.mmd', () => classSource],
       ['M-link', () => fixture('M-link')],
     ])('%s: sanitizing drops only the expected attributes', async (_name, source) => {
       const raw = (

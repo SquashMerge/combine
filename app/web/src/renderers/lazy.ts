@@ -1,9 +1,9 @@
-import type { RenderOutcome, Renderer, RendererName } from "../model/render";
-import { failure, failureFrom } from "./outcome";
+import type { RenderOutcome, Renderer, RendererName } from '../model/render';
+import { failure, failureFrom } from './outcome';
 
 const NOT_AVAILABLE: Record<RendererName, string> = {
-  mermaid: "The mermaid renderer is not available.",
-  markdown: "The markdown renderer is not available.",
+  mermaid: 'The mermaid renderer is not available.',
+  markdown: 'The markdown renderer is not available.',
 };
 
 /**
@@ -17,9 +17,9 @@ export async function renderSource(
   let render: Renderer;
   try {
     render =
-      renderer === "mermaid"
-        ? (await import("./mermaid/render")).renderMermaid
-        : (await import("./markdown/render")).renderMarkdown;
+      renderer === 'mermaid'
+        ? (await import('./mermaid/render')).renderMermaid
+        : (await import('./markdown/render')).renderMarkdown;
   } catch {
     return failure(NOT_AVAILABLE[renderer]);
   }
