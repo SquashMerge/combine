@@ -62,6 +62,49 @@ describe('App Add terminal', () => {
     vi.useRealTimers();
   });
 
+  it('a late reply from the space left behind never replaces the newer pick', async () => {
+    const twoSpaces = (zed: ReturnType<typeof terminal>[], revision: string) =>
+      snapshot(
+        [
+          host('mac', HOST_A, connected, [
+            space(HOST_A, PATH, [terminal('t1', 'first')]),
+            space(HOST_A, '/src/zed', zed),
+          ]),
+        ],
+        revision,
+      );
+    const spawn = new MemorySpawnPort();
+    spawn.deferSpawn();
+    const hostsPort = new MemoryHostsPort(twoSpaces([terminal('t3', 'last')], '1'));
+    render(
+      <App
+        port={hostsPort}
+        clientStatePort={new MemoryClientStatePort()}
+        layoutPort={new MemoryLayoutPort()}
+        spawnPort={spawn}
+        terminalPort={new MemoryTerminalPort()}
+        createAdapter={fakeXtermFactory().factory}
+      />,
+    );
+    await screen.findByRole('button', { name: 'alpha' });
+    await act(async () => {});
+    fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+    await addShell();
+    fireEvent.click(screen.getByRole('button', { name: 'zed' }));
+    await waitFor(() => expect(active()).toEqual(['t3']));
+    await addShell();
+    expect(spawn.spawnCalls().map((call) => call.space)).toEqual([PATH, '/src/zed']);
+    // zed's pick answers first, before the roster lists its terminal; alpha's answers after.
+    await act(async () => {
+      spawn.resolveSpawn('t8' as TermId, 1);
+    });
+    await act(async () => {
+      spawn.resolveSpawn('t7' as TermId, 0);
+    });
+    act(() => hostsPort.push(twoSpaces([terminal('t3', 'last'), terminal('t8', 'new')], '2')));
+    await waitFor(() => expect(active()).toEqual(['t8']));
+  });
+
   it('pending_activation_expires_after_ten_seconds', async () => {
     const { spawn, hostsPort, clientStatePort } = await mount([terminal('t1', 'first')]);
     await waitFor(() => expect(active()).toEqual(['t1']));

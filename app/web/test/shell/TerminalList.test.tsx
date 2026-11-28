@@ -172,6 +172,51 @@ describe('the rail’s nested terminals', () => {
       ),
     );
     expect(shownIds()).toEqual([]);
+    expect(within(rail()).getByText('Select a space to see its terminals.')).toBeTruthy();
+    fireEvent.click(spaceButton('mac', 'zed'));
+    expect(within(rail()).queryByText('Select a space to see its terminals.')).toBeNull();
+  });
+
+  it('says No terminals in this space for every open space when All spaces finds none', async () => {
+    await mount(
+      new MemoryHostsPort(
+        snapshot([host('a', HOST_A, connected, [space(HOST_A, '/x'), space(HOST_A, '/y')])]),
+      ),
+    );
+    fireEvent.click(allSpaces());
+    expect(within(rail()).getAllByText('No terminals in this space.')).toHaveLength(2);
+    expect(shownIds()).toEqual([]);
+  });
+
+  it('keeps a 60-character unbroken folder name to its own button, beside the +', async () => {
+    const long = 'a'.repeat(30) + 'B'.repeat(30);
+    await mount(
+      new MemoryHostsPort(snapshot([host('a', HOST_A, connected, [space(HOST_A, `/src/${long}`)])])),
+      new MemorySpawnPort(),
+    );
+    fireEvent.click(spaceButton('a', long));
+    const button = spaceButton('a', long);
+    // The full name stays the accessible name and the hover title shows the path.
+    expect(button.getAttribute('title')).toBe(`/src/${long}`);
+    const name = button.querySelector('.space-name');
+    expect(name?.textContent).toBe(long);
+    expect(button.firstElementChild).toBe(name);
+    // The + is the row's own item after the space button, never inside the text's box.
+    const row = button.closest('.space-row') as HTMLElement;
+    const add = within(row).getByRole('button', { name: 'Add terminal' });
+    expect(button.contains(add)).toBe(false);
+    expect([...row.children].map((child) => child.className)).toEqual([
+      'space-disclosure',
+      'space-button',
+      'add-terminal',
+    ]);
+    await act(async () => {
+      fireEvent.click(add);
+    });
+    const shell = within(screen.getByRole('menu', { name: 'Add terminal' })).getByRole('menuitem', {
+      name: /^Shell/,
+    });
+    expect(shell.querySelector('.detail code')?.textContent).toBe(long);
   });
 
   it('puts the + Add terminal on the selected space’s row only, and it opens the menu', async () => {
@@ -179,7 +224,8 @@ describe('the rail’s nested terminals', () => {
     expect(within(rail()).queryByRole('button', { name: 'Add terminal' })).toBeNull();
     fireEvent.click(spaceButton('mac', 'alpha'));
     const add = within(rail()).getByRole('button', { name: 'Add terminal' });
-    expect(add.textContent).toBe('+');
+    expect(add.textContent).toBe('');
+    expect(add.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
     expect(add.classList.contains('button-primary')).toBe(true);
     expect(add.closest('li[data-space-id]')?.querySelector('.space-button')?.textContent).toBe('alpha');
     await act(async () => {

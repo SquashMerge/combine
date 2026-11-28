@@ -179,6 +179,48 @@ describe('rail', () => {
     });
   });
 
+  // jsdom does no layout, so these pin the rules that keep a long unbroken folder name inside the
+  // 280 px rail: the name is cut on one line, the + never shrinks under it, and the menu and its
+  // folder detail stay within the row while template commands wrap rather than being cut.
+  it('cuts a long space name on one line and keeps the + beside it', () => {
+    expect(declarations('.space-button')).toMatchObject({ flex: '1 1 0', 'min-width': '0', overflow: 'hidden' });
+    expect(declarations('.space-name')).toMatchObject({
+      'min-width': '0',
+      overflow: 'hidden',
+      'text-overflow': 'ellipsis',
+      'white-space': 'nowrap',
+    });
+    expect(declarations('.add-terminal .add-terminal__trigger')).toEqual({
+      flex: 'none',
+      width: '24px',
+      height: '24px',
+      'min-height': '24px',
+      padding: '0',
+    });
+    expect(declarations('.shell > nav')).toMatchObject({ width: '280px', 'overflow-y': 'auto' });
+  });
+
+  it('keeps the Add terminal menu within the row and wraps its folder detail', () => {
+    expect(declarations('.space-row .add-terminal [role="menu"]')).toMatchObject({
+      flex: '1 1 100%',
+      'box-sizing': 'border-box',
+      'min-width': '0',
+      'max-width': '100%',
+    });
+    expect(declarations('.add-terminal [role="menu"] button')).toMatchObject({
+      'box-sizing': 'border-box',
+      'min-width': '0',
+      'max-width': '100%',
+    });
+    expect(declarations('.add-terminal [role="menu"] button > *')).toEqual({ 'max-width': '100%' });
+    expect(declarations('.add-terminal [role="menu"] .detail')).toEqual({ 'overflow-wrap': 'anywhere' });
+    expect(declarations('.add-terminal .command')).toMatchObject({
+      'white-space': 'pre-wrap',
+      'overflow-wrap': 'anywhere',
+    });
+    expect(declarations('.add-terminal .command')).not.toHaveProperty('text-overflow');
+  });
+
   it('borders the active terminal entry in purple', () => {
     expect(declarations('li[aria-current="true"] > .terminal-entry')).toEqual({
       background: 'var(--raised)',

@@ -126,7 +126,7 @@ function HostSection({
                   aria-current={isSelected ? 'true' : undefined}
                   onClick={() => onSelect(space.key)}
                 >
-                  {folder}
+                  <span className="space-name">{folder}</span>
                   {readOnly && <span className="read-only">read-only</span>}
                 </button>
                 {isSelected && addTerminal}
@@ -150,6 +150,12 @@ function HostSection({
 
 const NO_SPACES: ReadonlySet<string> = new Set();
 const NO_ACTIVE: ActiveTerminals = new Map();
+
+/** The app keeps a selected key whose space has left the snapshot; the rail can't show it. */
+function isListed(snapshot: HostsSnapshot, selected: SpaceKey | null): boolean {
+  if (selected === null) return false;
+  return snapshot.hosts.some((host) => host.spaces.some((space) => sameSpace(space.key, selected)));
+}
 
 /**
  * The left column: hosts, their spaces, and each space's terminals nested under it. The
@@ -226,7 +232,10 @@ export function SpaceRail({
           />
         ))
       )}
-      {onSelectTerminal !== undefined && selected === null && !allSpaces && hosts.length > 0 && (
+      {onSelectTerminal !== undefined &&
+        !allSpaces &&
+        hosts.length > 0 &&
+        !isListed(snapshot, selected) && (
         <p className="rail-hint">Select a space to see its terminals.</p>
       )}
     </nav>

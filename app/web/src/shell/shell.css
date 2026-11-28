@@ -218,6 +218,7 @@ nav[aria-label="Spaces"] > section > button {
 .space-button {
   flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
   min-height: 36px;
   padding: 0 12px;
   border: 0;
@@ -225,6 +226,19 @@ nav[aria-label="Spaces"] > section > button {
   text-align: left;
   font-size: 14px;
   line-height: 20px;
+}
+
+/* One line, cut with an ellipsis: the full folder stays the button's name and its title. */
+.space-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.space-button .read-only {
+  flex: none;
 }
 
 .space-terminals {

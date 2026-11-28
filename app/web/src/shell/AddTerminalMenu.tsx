@@ -84,6 +84,17 @@ export function AddTerminalMenu({
     setListing({ kind: 'loading' });
   }, [selectedId]);
 
+  // The menu sits on the selected space's row, so a change of space unmounts it rather than
+  // changing `selected`. Its pending listing and pick are dropped then too: a late reply must not
+  // reach `onSpawned` and replace the activation a newer pick asked for.
+  useEffect(
+    () => () => {
+      generation.current += 1;
+      busy.current = false;
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!showMenu) return;
     function onKeyDown(event: globalThis.KeyboardEvent) {
@@ -287,7 +298,9 @@ export function AddTerminalMenu({
         title={title ?? 'Add terminal'}
         onClick={toggle}
       >
-        <span aria-hidden="true">+</span>
+        <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12">
+          <path d="M6 1.5v9M1.5 6h9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+        </svg>
       </button>
       {showMenu && selected !== null && (
         <div role="menu" aria-label="Add terminal">
