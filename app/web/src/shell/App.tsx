@@ -36,6 +36,7 @@ import {
   terminalTabLabel,
 } from '../model/terminalTabs';
 import { AddTerminalMenu } from './AddTerminalMenu';
+import { type CloseQuestion, questionStillMatches } from './closeQuestion';
 import { busyKey, busyPanelsOf } from './busyPanels';
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
@@ -75,12 +76,7 @@ function findHostName(snapshot: HostsSnapshot | null, hostId: HostId): string {
   return (snapshot?.hosts ?? []).find((host) => host.hostId === hostId)?.name ?? hostId;
 }
 
-interface ConfirmClose {
-  space: SpaceKey;
-  panel: string;
-  label: string;
-  lifetime: 'scratch' | 'persistent';
-}
+type ConfirmClose = CloseQuestion;
 
 interface PendingSelection {
   space: SpaceKey;
@@ -391,6 +387,18 @@ export function App({
     if (!layoutEditable) setConfirmClose(null);
   }, [layoutEditable]);
 
+  // It is also dropped once its panel leaves the list or comes back as the other kind. The render
+  // checks the same thing, so a stale question is never drawn while the effect is pending.
+  const shownQuestion =
+    confirmClose !== null && layoutEditable && questionStillMatches(panelList, confirmClose)
+      ? confirmClose
+      : null;
+  useEffect(() => {
+    setConfirmClose((question) =>
+      question !== null && !questionStillMatches(panelList, question) ? null : question,
+    );
+  }, [panelList]);
+
   // A panel the daemon put in front of a tile replaces whatever tab the user had chosen there, and a
   // panel placed from the palette takes focus once a tile holds it.
   useEffect(() => {
@@ -670,17 +678,21 @@ export function App({
         onClosePanel={closePanel}
         onPinPanel={pinPanel}
         onShowActiveTerminal={showActiveTerminalHere}
-        blocked={confirmClose !== null}
+        blocked={shownQuestion !== null}
       />
-      {confirmClose !== null && (
+      {shownQuestion !== null && (
         <ConfirmClosePanel
-          label={confirmClose.label}
-          lifetime={confirmClose.lifetime}
+          label={shownQuestion.label}
+          lifetime={shownQuestion.lifetime}
           onCancel={() => setConfirmClose(null)}
           onConfirm={() => {
-            // Checked again here: the layout may have changed since the question opened.
-            if (layoutEditable && selectedId === spaceKeyId(confirmClose.space)) {
-              sendPanelAction('close', confirmClose.space, confirmClose.panel, confirmClose.label);
+            // Checked again here: the layout or the panel may have changed since the question opened.
+            if (
+              layoutEditable &&
+              selectedId === spaceKeyId(shownQuestion.space) &&
+              questionStillMatches(panelList, shownQuestion)
+            ) {
+              sendPanelAction('close', shownQuestion.space, shownQuestion.panel, shownQuestion.label);
             }
             setConfirmClose(null);
           }}

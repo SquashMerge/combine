@@ -291,6 +291,71 @@ describe('App panel placement and close', () => {
     expect(panelPort.actions).toEqual([]);
   });
 
+  const relist = (panelPort: MemoryPanelPort, p2: PanelSummary['lifetime'] | null) =>
+    panelPort.emit({
+      kind: 'list',
+      hostId: HOST_A,
+      request: null,
+      list: {
+        space: PATH,
+        panels: [
+          lived('p1', 'scratch'),
+          ...(p2 === null ? [] : [lived('p2', p2)]),
+          lived('p3', 'persistent'),
+          lived('p4', 'persistent'),
+          lived('p5', 'scratch'),
+          lived('p6', 'scratch'),
+        ],
+        skipped: [],
+        error: null,
+      },
+    });
+
+  it('the persistent question is dropped when its ID comes back as a scratch panel', async () => {
+    const { panelPort } = await setup();
+    fireEvent.click(button('Close panel p2'));
+    expect(screen.getByRole('alertdialog').textContent).toContain('Close panel?');
+    act(() => relist(panelPort, 'scratch'));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(panelPort.actions).toEqual([]);
+  });
+
+  it('the persistent question is dropped when its panel leaves the list', async () => {
+    const { panelPort } = await setup();
+    fireEvent.click(button('Close panel p2'));
+    act(() => relist(panelPort, null));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(panelPort.actions).toEqual([]);
+  });
+
+  it('the scratch question is dropped when its ID comes back as a persistent panel', async () => {
+    const { panelPort } = await setup();
+    fireEvent.click(button('Close panel p1'));
+    expect(screen.getByRole('alertdialog').textContent).toContain('Close scratch panel?');
+    act(() =>
+      panelPort.emit({
+        kind: 'list',
+        hostId: HOST_A,
+        request: null,
+        list: {
+          space: PATH,
+          panels: [
+            lived('p1', 'persistent'),
+            lived('p2', 'persistent'),
+            lived('p3', 'persistent'),
+            lived('p4', 'persistent'),
+            lived('p5', 'scratch'),
+            lived('p6', 'scratch'),
+          ],
+          skipped: [],
+          error: null,
+        },
+      }),
+    );
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(panelPort.actions).toEqual([]);
+  });
+
   it('a failed close shows its error text', async () => {
     const { panelPort } = await setup();
     fireEvent.click(button('Close panel p2'));
