@@ -16,8 +16,8 @@
 //!
 //! A read takes only a regular file. A FIFO, device, socket or directory at the file's path,
 //! in the project or as the fallback copy, is refused with "is not a regular file" and never
-//! read: the daemon reads on its one server loop, and a blocking open or read of a FIFO would
-//! stall every client. The file is opened with `O_NONBLOCK`, so even a FIFO swapped in after
+//! read: the daemon's file work runs on lane threads, and a blocking open or read of a FIFO would
+//! hold its lane, and every client waiting on it, forever. The file is opened with `O_NONBLOCK`, so even a FIFO swapped in after
 //! the type check doesn't block the open, and `O_NOFOLLOW`; its type is then checked again on
 //! the opened handle, before any byte is read.
 //!
@@ -30,6 +30,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Read as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "test-support")]
+use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -45,10 +47,17 @@ use crate::ports::{
     StoreRevision, StoredFile, WriteOutcome,
 };
 
+/// Called by `read` with the space and path, right after the revision is taken.
+#[cfg(feature = "test-support")]
+type ReadHook = Arc<dyn Fn(&SpaceId, &str) + Send + Sync>;
+
 /// Files under each space's `.workspace/` folder. Revisions are kept in memory: each space's
-/// starts at 0 and goes up by 1 on every successful write by this store.
+/// starts at 0 and goes up by 1 on every successful write by this store. The revisions lock
+/// guards only the counter and is never held across file I/O, so a slow call holds no other.
 pub struct FsFileStore {
     revisions: Mutex<BTreeMap<SpaceId, u64>>,
+    #[cfg(feature = "test-support")]
+    read_hook: Mutex<Option<ReadHook>>,
     fallback: Option<PathBuf>,
     watcher: Mutex<Option<SpaceWatcher>>,
     changes_tx: mpsc::UnboundedSender<FileChange>,
@@ -60,6 +69,8 @@ impl Default for FsFileStore {
         let (changes_tx, changes_rx) = mpsc::unbounded_channel();
         FsFileStore {
             revisions: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "test-support")]
+            read_hook: Mutex::new(None),
             fallback: None,
             watcher: Mutex::new(None),
             changes_tx,
@@ -81,6 +92,36 @@ impl FsFileStore {
             fallback: Some(root.into()),
             ..Self::default()
         }
+    }
+
+    /// Sets a hook that `read` calls with its space and path once it has taken the revision, and
+    /// before any file work.
+    #[cfg(feature = "test-support")]
+    pub fn on_read(&self, hook: impl Fn(&SpaceId, &str) + Send + Sync + 'static) {
+        *self
+            .read_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
+    }
+
+    /// The space's counter now. The lock is held only to copy it.
+    fn revision_of(&self, space: &SpaceId) -> StoreRevision {
+        let revisions = self
+            .revisions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        StoreRevision(revisions.get(space).copied().unwrap_or(0))
+    }
+
+    /// Adds 1 to the space's counter after a successful write, and gives the new value.
+    fn bump_revision(&self, space: &SpaceId) -> StoreRevision {
+        let mut revisions = self
+            .revisions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let revision = revisions.entry(space.clone()).or_insert(0);
+        *revision += 1;
+        StoreRevision(*revision)
     }
 
     fn fallback_file(&self, space: &SpaceId, path: &str) -> Option<PathBuf> {
@@ -309,11 +350,18 @@ impl FileStore for FsFileStore {
         path: &str,
         max_bytes: usize,
     ) -> Result<Option<StoredFile>, StoreError> {
-        let revisions = self
-            .revisions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let revision = StoreRevision(revisions.get(space).copied().unwrap_or(0));
+        let revision = self.revision_of(space);
+        #[cfg(feature = "test-support")]
+        {
+            let hook = self
+                .read_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook(space, path);
+            }
+        }
         file_path(space, path)?;
         if let Some(copy) = self.fallback_file(space, path) {
             match read_bounded(&copy, max_bytes) {
@@ -343,10 +391,6 @@ impl FileStore for FsFileStore {
         path: &str,
         bytes: Vec<u8>,
     ) -> Result<WriteOutcome, StoreError> {
-        let mut revisions = self
-            .revisions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         file_path(space, path)?;
         let copy = self.fallback_file(space, path);
         let mut aside = copy
@@ -378,10 +422,8 @@ impl FileStore for FsFileStore {
             }
             write_atomic(&copy, &bytes, 0o644).map_err(unavailable)?;
         }
-        let revision = revisions.entry(space.clone()).or_insert(0);
-        *revision += 1;
         Ok(WriteOutcome {
-            revision: StoreRevision(*revision),
+            revision: self.bump_revision(space),
             hash: content_hash(&bytes),
             read_only: aside.is_some(),
         })
@@ -393,10 +435,6 @@ impl FileStore for FsFileStore {
         path: &str,
         bytes: Vec<u8>,
     ) -> Result<WriteOutcome, StoreError> {
-        let mut revisions = self
-            .revisions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         file_path(space, path)?;
         match checked_file(space, path, true) {
             Ok(Some(file)) => match write_atomic(&file, &bytes, 0o644) {
@@ -414,10 +452,8 @@ impl FileStore for FsFileStore {
             Err(Checked::Denied(error)) => return Err(StoreError::ReadOnly(error.to_string())),
             Err(Checked::Refused(error)) => return Err(error),
         }
-        let revision = revisions.entry(space.clone()).or_insert(0);
-        *revision += 1;
         Ok(WriteOutcome {
-            revision: StoreRevision(*revision),
+            revision: self.bump_revision(space),
             hash: content_hash(&bytes),
             read_only: false,
         })
@@ -478,11 +514,7 @@ impl FileStore for FsFileStore {
     }
 
     async fn revision(&self, space: &SpaceId) -> Result<StoreRevision, StoreError> {
-        let revisions = self
-            .revisions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Ok(StoreRevision(revisions.get(space).copied().unwrap_or(0)))
+        Ok(self.revision_of(space))
     }
 
     async fn watch(&self, space: &SpaceId) -> Result<(), StoreError> {
