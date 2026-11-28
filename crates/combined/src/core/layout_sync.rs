@@ -979,6 +979,20 @@ impl Layouts {
         }
     }
 
+    /// How many answers to `conn`'s watches wait for its space's first read.
+    pub fn waiting_for(&self, conn: ConnectionId) -> usize {
+        self.watching
+            .get(&conn)
+            .and_then(|space| self.spaces.get(space))
+            .map_or(0, |state| {
+                state
+                    .waiting
+                    .iter()
+                    .filter(|(waiting, _)| *waiting == conn)
+                    .count()
+            })
+    }
+
     /// Ends `conn`'s watch, also on disconnect, and writes the space's pending ops now.
     pub fn unwatch(&mut self, conn: ConnectionId, now: Millis) {
         let Some(space) = self.watching.remove(&conn) else {

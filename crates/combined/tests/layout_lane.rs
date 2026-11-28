@@ -596,6 +596,107 @@ fn shutdown_finishes_held_lane_work_and_the_write_queued_behind_it() {
     assert_eq!(side_panels(&layout), ["notes"]);
 }
 
+/// A write still running at shutdown doesn't use up the final flush's retry. The split's bytes
+/// land and its outcome is held; a ratio change is accepted meanwhile, and an outside edit to
+/// the side tile's panels replaces the file before any echo is delivered. The final flush's
+/// comparing read finds that edit, the conflict rebases the ratio onto it, and the retry
+/// writes both.
+#[test]
+fn shutdown_after_a_running_write_writes_ops_rebased_by_a_conflict() {
+    let (mut rig, store, _term) = rig_with(PROMPT);
+    let mut client = rig.client();
+    watched_layout(&rig, &mut client);
+
+    store.mute_changes();
+    let stall = store.stall_after_write(&rig.space, LAYOUT_FILE);
+    assert_eq!(
+        mutate(&rig, &mut client, 2, 0, split_main())
+            .layout
+            .layout_revision,
+        1
+    );
+    assert!(
+        wait_until(WAIT, || store.entered()),
+        "the split's write never started"
+    );
+    assert_eq!(
+        stored(&rig)["root"]["ratio"],
+        0.5,
+        "the split's bytes landed"
+    );
+    mutate(&rig, &mut client, 3, 1, set_ratio(0.7));
+    rig.store
+        .write_quiet(&rig.space, LAYOUT_FILE, EDIT.as_bytes().to_vec());
+    thread::sleep(QUIET);
+    assert_eq!(
+        rig.write_count(LAYOUT_FILE),
+        1,
+        "a write started while one ran"
+    );
+
+    let released = Arc::new(AtomicBool::new(false));
+    let releaser = release_later(&store, stall, &released);
+    assert!(rig.server.shutdown().is_none());
+    assert!(
+        released.load(Ordering::SeqCst),
+        "shutdown finished before the held write was released"
+    );
+    releaser.join().unwrap();
+
+    let layout = stored(&rig);
+    assert_eq!(
+        layout["root"]["ratio"], 0.7,
+        "the rebased ratio was never written"
+    );
+    assert_eq!(side_panels(&layout), ["notes"], "the outside edit was lost");
+}
+
+/// While a space's first read is held, each `watch_layout` of it waits for that read. Those
+/// answers count toward the connection's 16 layout replies: the 17th disconnects it before
+/// the read lands, and another connection is answered once it does.
+#[test]
+fn watches_waiting_for_a_held_first_read_count_toward_the_reply_limit() {
+    let (rig, store, _term) = rig_with(PROMPT);
+    let mut other = rig.client();
+    let mut greedy = rig.client();
+    assert!(wait_until(WAIT, || rig.connections() == 2));
+    let stall = store.stall(&rig.space, LAYOUT_FILE);
+    let watch = |client: &mut WireClient, request: u64| {
+        client.send(&ClientMessage::WatchLayout(combine_protocol::WatchLayout {
+            request: RequestId(request),
+            space: rig.space.0.clone(),
+        }));
+    };
+    watch(&mut other, 100);
+    assert!(
+        wait_until(WAIT, || store.entered()),
+        "the first read never started"
+    );
+    for request in 1..=16 {
+        watch(&mut greedy, request);
+    }
+    thread::sleep(QUIET);
+    assert_eq!(
+        rig.connections(),
+        2,
+        "16 waiting answers are within the bound"
+    );
+    watch(&mut greedy, 17);
+    assert!(
+        wait_until(WAIT, || rig.connections() == 1),
+        "the connection was not disconnected while the first read was held"
+    );
+
+    stall.release();
+    loop {
+        match other.recv() {
+            DaemonMessage::Layout(layout) if layout.request == Some(RequestId(100)) => break,
+            DaemonMessage::Layout(_) | DaemonMessage::Panels(_) => {}
+            message => panic!("expected the layout, got {message:?}"),
+        }
+    }
+}
+
 #[test]
 fn a_stalled_watch_setup_leaves_terminal_frames_flowing() {
     let (rig, store, term) = rig_with(PROMPT);

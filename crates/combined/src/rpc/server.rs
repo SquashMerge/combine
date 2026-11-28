@@ -983,7 +983,7 @@ impl Server {
             state.watch_unanswered = Some(request);
         }
         match self.layouts.watch(conn, space, request.0, known, now) {
-            Ok(()) => {}
+            Ok(()) => self.check_layout_backlog(conn),
             Err(WatchError::UnknownSpace) => {
                 if let Some(state) = self.conns.get_mut(&conn) {
                     state.watch_unanswered = None;
@@ -1072,7 +1072,17 @@ impl Server {
             return;
         };
         state.layout_out.push_back(item);
-        if state.layout_out.len() > self.options.watch_answer_limit {
+        self.check_layout_backlog(conn);
+    }
+
+    /// Disconnects `conn` when its layout replies pass `watch_answer_limit`: those unread, and
+    /// the answers to its watches still waiting for the space's first read.
+    fn check_layout_backlog(&mut self, conn: ConnectionId) {
+        let Some(state) = self.conns.get(&conn).filter(|state| !state.closing) else {
+            return;
+        };
+        let backlog = state.layout_out.len() + self.layouts.waiting_for(conn);
+        if backlog > self.options.watch_answer_limit {
             eprintln!(
                 "combined: connection {} left more than {} layout replies unread; disconnecting",
                 conn.0, self.options.watch_answer_limit
@@ -1476,12 +1486,15 @@ impl Server {
         }
     }
 
-    /// Runs the layouts' last flush at shutdown: queued template work is dropped, then two
-    /// passes flush the pending ops and run the lane dry. A write that found an outside edit is
-    /// rebased by the conflict and written by the second pass.
+    /// Runs the layouts' last flush at shutdown: queued template work is dropped, and the lane's
+    /// running and queued reads and writes are run dry first, so a write still in flight
+    /// doesn't hold its space out of the flush. Then two passes flush the pending ops and run
+    /// the lane dry: a write that found an outside edit is rebased by the conflict and written
+    /// by the second pass.
     async fn finish_layouts(&mut self) -> Result<(), ServeError> {
         self.layout_queue
             .retain(|queued| matches!(queued, LayoutQueued::Read(_) | LayoutQueued::Write(_)));
+        self.drain_layout_lane().await?;
         for _ in 0..2 {
             self.layouts.flush_all(self.clock.now());
             self.drain_layout_lane().await?;

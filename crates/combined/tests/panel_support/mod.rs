@@ -25,7 +25,7 @@ use combined::ports::{
 };
 use combined::rpc::ServeOptions;
 use combined::testing::MemoryFileStore;
-use futures::stream::BoxStream;
+use futures::stream::{BoxStream, StreamExt};
 
 #[allow(unused_imports)]
 pub use combined::testing::{
@@ -205,6 +205,7 @@ enum StallKind {
     Read,
     List,
     Write,
+    Landed,
     Watch,
 }
 
@@ -233,6 +234,7 @@ pub struct StallingStore {
     slots: Mutex<Vec<StallSlot>>,
     entered: AtomicBool,
     log: Mutex<Vec<StoreOp>>,
+    muted: Arc<AtomicBool>,
 }
 
 impl StallingStore {
@@ -242,6 +244,7 @@ impl StallingStore {
             slots: Mutex::new(Vec::new()),
             entered: AtomicBool::new(false),
             log: Mutex::new(Vec::new()),
+            muted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -259,6 +262,18 @@ impl StallingStore {
     /// As [`StallingStore::stall`], for the next `write`. `write_project` is never stalled.
     pub fn stall_write(&self, space: &SpaceId, path: &str) -> Stall {
         self.arm_stall(StallKind::Write, space, path)
+    }
+
+    /// As [`StallingStore::stall_write`], but the write lands first: the file holds the new
+    /// bytes while the call is held, and its outcome comes back on release.
+    pub fn stall_after_write(&self, space: &SpaceId, path: &str) -> Stall {
+        self.arm_stall(StallKind::Landed, space, path)
+    }
+
+    /// From now on, the changes the store reports are dropped, as if the watcher hadn't
+    /// delivered them yet. A daemon write's own echo is dropped too.
+    pub fn mute_changes(&self) {
+        self.muted.store(true, Ordering::SeqCst);
     }
 
     /// As [`StallingStore::stall`], for the next `watch` of `space`. The held watch hasn't reached
@@ -340,7 +355,9 @@ impl FileStore for StallingStore {
     ) -> Result<WriteOutcome, StoreError> {
         self.record(StoreOp::Write(path.to_string(), bytes.clone()));
         self.block_if_stalled(StallKind::Write, space, path);
-        self.inner.write(space, path, bytes).await
+        let outcome = self.inner.write(space, path, bytes).await;
+        self.block_if_stalled(StallKind::Landed, space, path);
+        outcome
     }
 
     async fn write_project(
@@ -384,7 +401,11 @@ impl FileStore for StallingStore {
     }
 
     fn changes(&self) -> BoxStream<'static, FileChange> {
-        self.inner.changes()
+        let muted = Arc::clone(&self.muted);
+        self.inner
+            .changes()
+            .filter(move |_| std::future::ready(!muted.load(Ordering::SeqCst)))
+            .boxed()
     }
 }
 
