@@ -1981,8 +1981,6 @@ impl Server {
     }
 }
 
-/// The space's layout as a message, answering `request` or pushed when it is `None`. Nothing
-/// before the space's first read.
 /// Whether a `panels` push is due: the watched space's panels changed, the connection's watch
 /// has been answered, and that answer did not already carry the list. A push never precedes
 /// the `layout` that answers the connection's watch.
@@ -2033,6 +2031,8 @@ fn panels_body(panels: &PanelStore, space: &SpaceId) -> (Panels, bool) {
     }
 }
 
+/// The space's layout as a message, answering `request` or pushed when it is `None`. Nothing
+/// before the space's first read.
 fn layout_message(
     layouts: &Layouts,
     space: &SpaceId,

@@ -122,6 +122,31 @@ fn spaces_without_an_absolute_root_never_match_a_cwd() {
 }
 
 #[test]
+fn a_terminal_in_a_space_without_an_absolute_root_falls_to_the_cwd() {
+    let identity = FakeCallerIdentity::new(Some(SOCKET));
+    let mut list = TerminalList::new(Box::new(FakeGitProbe::default()), fake_backend_info());
+    list.apply_list(&[
+        info("t1", "/work/a"),
+        info("t2", ""),
+        info("t3", "relative/dir"),
+    ]);
+    for term in ["t2", "t3"] {
+        let alone = caller(Some(term), Some(SOCKET), None);
+        assert_eq!(
+            resolve_caller(&alone, Some(&identity), &list),
+            None,
+            "{term}"
+        );
+        let with_cwd = caller(Some(term), Some(SOCKET), Some("/work/a/src"));
+        assert_eq!(
+            resolve_caller(&with_cwd, Some(&identity), &list),
+            resolved("/work/a", CallerMatch::Cwd),
+            "{term}"
+        );
+    }
+}
+
+#[test]
 fn no_identity_resolves_by_the_cwd_only() {
     let caller = caller(Some("t3"), Some(SOCKET), Some("/work/a"));
     assert_eq!(

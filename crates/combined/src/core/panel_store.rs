@@ -383,7 +383,8 @@ struct Record {
     /// A pin was accepted while the scratch folder might lack some of the panel: the rollback
     /// of that pin saves all of it again.
     scratch_unsaved: bool,
-    /// The scratch Save error the pin accept set aside, shown again by the rollback.
+    /// The scratch Save error, as it was first shown, while it stands: a pin accept clears
+    /// `file_error` and a rollback shows this again.
     scratch_failure: Option<String>,
     before_remove: Option<(PanelState, Option<PanelError>)>,
 }
@@ -1308,6 +1309,9 @@ impl SpaceState {
         }
     }
 
+    /// A Save ended. Every file it wrote leaves `pending`, so an update made while the Save was
+    /// in flight would never be written. None can be: the server takes a panel call only while
+    /// the panel lane is idle (`rpc/server.rs`, `panel_call`). Revisit if that changes.
     fn saved(&mut self, out: &mut Out, id: &str, report: SaveReport, now: Millis) {
         let Some(rec) = self.records.get_mut(id) else {
             return;
@@ -2039,6 +2043,8 @@ fn unread_refusal(id: &str, unread: &UnreadInfo) -> PanelApiError {
 pub struct PanelStore {
     timing: PanelTiming,
     spaces: BTreeMap<SpaceId, SpaceState>,
+    /// The spaces without an absolute root that were refused, so each is logged once.
+    refused: BTreeSet<SpaceId>,
     out: Out,
     scratch_retry_at: Option<Millis>,
     next_sweep: Millis,
@@ -2049,6 +2055,7 @@ impl PanelStore {
         PanelStore {
             timing,
             spaces: BTreeMap::new(),
+            refused: BTreeSet::new(),
             out: Out::default(),
             scratch_retry_at: None,
             next_sweep: Millis(0),
@@ -2060,9 +2067,13 @@ impl PanelStore {
         self.out.effects.push(PanelEffect::ListScratch);
     }
 
-    /// Starts watching and listing a space, once.
+    /// Starts watching and listing a space, once. A space without an absolute root is refused,
+    /// and logged the first time only.
     pub fn add_space(&mut self, space: &SpaceId, _now: Millis) {
         if !space.0.starts_with('/') {
+            if !self.refused.insert(space.clone()) {
+                return;
+            }
             self.out.effects.push(PanelEffect::Log {
                 text: format!(
                     "the space {} is not an absolute folder; its panels are ignored",

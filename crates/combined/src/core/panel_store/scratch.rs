@@ -45,18 +45,6 @@ fn skipped_dir(dir: &ScratchDir, reason: &str) -> PanelEffect {
     }
 }
 
-/// The scratch-save failure inside a file error, without a `Couldn't pin: ` reason before it.
-fn raw_save_failure(error: &str) -> Option<String> {
-    const RAW: &str = "Couldn't save the scratch panel ";
-    if !error.starts_with("Couldn't pin: ") {
-        return Some(error.to_owned());
-    }
-    error
-        .find(RAW)
-        .and_then(|at| error.get(at..))
-        .map(str::to_owned)
-}
-
 impl SpaceState {
     pub(super) fn scratch_dir(&self, id: &str) -> ScratchDir {
         ScratchDir {
@@ -311,6 +299,7 @@ impl SpaceState {
                 if rec.save_failed {
                     rec.save_failed = false;
                     rec.file_error = None;
+                    rec.scratch_failure = None;
                     self.changed(out, id);
                 }
                 self.service(out, id);
@@ -319,9 +308,9 @@ impl SpaceState {
             SaveEnd::Conflict { file } => format!("{file} changed"),
             SaveEnd::Failed { error, .. } => store_error_detail(error),
         };
-        rec.file_error = Some(format!(
-            "Couldn't save the scratch panel {id} ({detail}); retrying."
-        ));
+        let failure = format!("Couldn't save the scratch panel {id} ({detail}); retrying.");
+        rec.file_error = Some(failure.clone());
+        rec.scratch_failure = Some(failure);
         rec.save_failed = true;
         rec.save_retry_at = Some(now.saturating_add(Millis(self.timing.retry_ms)));
         self.changed(out, id);
@@ -370,13 +359,9 @@ impl SpaceState {
             rec.lifetime = Lifetime::Persistent;
             rec.pinning = true;
             rec.scratch_unsaved = rec.save_failed || rec.busy.is_some() || !rec.pending.is_empty();
-            rec.scratch_failure = if rec.save_failed {
-                rec.file_error
-                    .take()
-                    .and_then(|error| raw_save_failure(&error))
-            } else {
-                None
-            };
+            if !rec.save_failed {
+                rec.scratch_failure = None;
+            }
             rec.pending.clear();
             rec.save_retry_at = None;
             if rec.save_failed {
@@ -424,6 +409,7 @@ impl SpaceState {
         if let Some(rec) = self.records.get_mut(id) {
             rec.pinning = false;
             rec.file_error = None;
+            rec.scratch_failure = None;
         }
         self.changed(out, id);
         out.scratch.stamped.remove(&dir);
@@ -465,7 +451,7 @@ impl SpaceState {
                 rec.pinning = false;
                 rec.known = (FileMark::Missing, FileMark::Missing);
                 let unsaved = std::mem::take(&mut rec.scratch_unsaved);
-                let failure = rec.scratch_failure.take();
+                let failure = rec.scratch_failure.clone();
                 rec.file_error = Some(match &failure {
                     Some(failure) => format!("Couldn't pin: {reason}. {failure}"),
                     None => format!("Couldn't pin: {reason}"),

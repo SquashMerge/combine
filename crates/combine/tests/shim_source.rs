@@ -1,4 +1,5 @@
-//! The shim only connects: it starts no process and listens on nothing.
+//! The shim's source: it only connects (it starts no process and listens on nothing), and the
+//! limits it repeats are the daemon's.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -61,4 +62,32 @@ fn the_shim_spawns_nothing_and_listens_on_nothing() {
         all.extend(found);
     }
     assert!(all.contains("UnixStream"), "the shim never uses UnixStream");
+}
+
+/// The value of `const <name>: usize = <n>;` in `text`.
+fn usize_const(text: &str, name: &str) -> usize {
+    let prefix = format!("const {name}: usize = ");
+    let line = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(prefix.as_str()))
+        .unwrap_or_else(|| panic!("no `{prefix}` in relay.rs"));
+    let digits: String = line.trim_end_matches(';').replace('_', "");
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("`{name}` isn't a plain number: {line}"))
+}
+
+/// The shim answers some lines itself, so it repeats the daemon's message and `id` limits.
+#[test]
+fn the_shims_limits_are_the_daemons() {
+    let relay = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/relay.rs");
+    let text = std::fs::read_to_string(&relay).unwrap();
+    assert_eq!(
+        usize_const(&text, "MAX_LINE"),
+        combined::mcp_server::MCP_MESSAGE_MAX_BYTES
+    );
+    assert_eq!(
+        usize_const(&text, "MAX_ID_BYTES"),
+        combined::mcp_server::MCP_ID_MAX_BYTES
+    );
 }

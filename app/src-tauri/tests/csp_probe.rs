@@ -352,6 +352,11 @@ fn packaged_app_reports_a_planted_violation() {
     let (outcome, result) = probe(true);
     assert!(outcome.status.success(), "exit status {}", outcome.status);
     assert!(
+        outcome.both_rendered,
+        "the daemon never showed both panels rendered: {:?}",
+        outcome.render_lines
+    );
+    assert!(
         result["violationCount"].as_u64().expect("violationCount") >= 1,
         "no violation was reported: {result}"
     );
