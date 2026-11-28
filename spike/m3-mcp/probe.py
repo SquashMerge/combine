@@ -10,12 +10,17 @@ The servers are pinned to absolute paths checked on the mini on 2026-11-28
 assumes those installations are the trusted ones. The child gets a minimal environment:
 a fixed system PATH and HOME.
 
-Server output is untrusted. Only counts, timings and fixed names are printed: tool names
-are compared against the expected list (matched names plus a count of the rest),
-readOnlyHint only when it is a real boolean, the protocol version only when it is one the
-probe knows, content types only from MCP's fixed set, structuredContent as a key count,
-and a JSON-RPC error code only when it is an integer. No arguments, URLs, server strings,
-error messages or result text are printed.
+Server output is untrusted. Stdout is read as bytes; a frame must be newline-terminated
+and at most MAX_FRAME bytes before it is decoded, or the step ends as "frame too large"
+or "truncated". Every printed value is a timing, a count, a fixed label from this script,
+or a server value whose type was checked and which then matched a known set:
+- tool names: a str in the server's expected list, printed as matched (others counted);
+- readOnlyHint: a bool, else "absent" or "invalid";
+- protocolVersion: a str in KNOWN_VERSIONS, else "unknown";
+- content item type: a str in CONTENT_TYPES, else "other";
+- error codes: an int in ERROR_CODES, printed by name, else "other";
+- isError: a bool, else "invalid".
+No arguments, URLs, server strings, error messages or result text are printed.
 
 Usage:
   python3 -I probe.py --server trellis --cwd <repo> [--call workspace_describe|search_symbols]
@@ -64,11 +69,60 @@ CALLS = {
 
 KNOWN_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 CONTENT_TYPES = {"text", "image", "audio", "resource", "resource_link"}
-MAX_LINE = 4 * 1024 * 1024
+# JSON-RPC 2.0's codes, and MCP's resource-not-found code.
+ERROR_CODES = {
+    -32700: "parse_error",
+    -32600: "invalid_request",
+    -32601: "method_not_found",
+    -32602: "invalid_params",
+    -32603: "internal_error",
+    -32002: "resource_not_found",
+}
+MAX_FRAME = 4 * 1024 * 1024
+MAX_CONTENT_ITEMS = 16
+
+
+class FrameError(Exception):
+    pass
+
+
+def is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 def child_env():
     return {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": HOME}
+
+
+class Frames:
+    """Newline-delimited frames from a binary pipe, each at most MAX_FRAME bytes."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.buf = b""
+
+    def next(self, deadline):
+        while True:
+            nl = self.buf.find(b"\n")
+            if nl != -1:
+                if nl > MAX_FRAME:
+                    raise FrameError("frame too large")
+                frame, self.buf = self.buf[:nl], self.buf[nl + 1:]
+                return frame
+            if len(self.buf) > MAX_FRAME:
+                raise FrameError("frame too large")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            r, _, _ = select.select([self.fd], [], [], left)
+            if not r:
+                return None
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                if self.buf:
+                    raise FrameError("truncated")
+                return None
+            self.buf += chunk
 
 
 def main():
@@ -85,33 +139,35 @@ def main():
     t0 = time.monotonic()
     proc = subprocess.Popen(
         SERVERS[a.server], cwd=a.cwd, env=child_env(), stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
+    frames = Frames(proc.stdout.fileno())
 
     def send(msg):
-        proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.write(json.dumps(msg).encode() + b"\n")
         proc.stdin.flush()
 
     def recv(want, deadline):
-        while time.monotonic() < deadline:
-            r, _, _ = select.select([proc.stdout], [], [], max(0.0, deadline - time.monotonic()))
-            if not r:
-                break
-            line = proc.stdout.readline(MAX_LINE)
-            if not line:
+        while True:
+            frame = frames.next(deadline)
+            if frame is None:
                 return None
             try:
-                m = json.loads(line)
+                m = json.loads(frame)
             except ValueError:
                 continue
             if isinstance(m, dict) and m.get("id") == want:
                 return m
-        return None
 
     def step(name, msg_id, msg):
         start = time.monotonic()
         send(msg)
-        reply = recv(msg_id, start + a.timeout)
+        try:
+            reply = recv(msg_id, start + a.timeout)
+        except FrameError as e:
+            out[name + "_ms"] = round((time.monotonic() - start) * 1000)
+            out[name] = "frame too large" if str(e) == "frame too large" else "truncated"
+            return None
         out[name + "_ms"] = round((time.monotonic() - start) * 1000)
         if reply is None:
             out[name] = "no reply"
@@ -119,7 +175,7 @@ def main():
         if "error" in reply:
             err = reply.get("error")
             code = err.get("code") if isinstance(err, dict) else None
-            out[name] = {"error_code": code if isinstance(code, int) and not isinstance(code, bool) else "invalid"}
+            out[name] = {"error": ERROR_CODES.get(code, "other") if is_int(code) else "other"}
             return None
         result = reply.get("result")
         return result if isinstance(result, dict) else {}
@@ -130,19 +186,23 @@ def main():
             "clientInfo": {"name": "combine-m3-probe", "version": "0"}}})
         if init is not None:
             v = init.get("protocolVersion")
-            out["protocolVersion"] = v if v in KNOWN_VERSIONS else "unknown"
+            out["protocolVersion"] = v if isinstance(v, str) and v in KNOWN_VERSIONS else "unknown"
             send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             tools = step("tools_list", 2, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             if tools is not None:
-                listed = tools.get("tools") if isinstance(tools.get("tools"), list) else []
+                listed = tools.get("tools")
+                listed = listed if isinstance(listed, list) else []
                 expected = EXPECTED_TOOLS[a.server]
                 matched, others = {}, 0
                 for t in listed:
                     name = t.get("name") if isinstance(t, dict) else None
-                    if name in expected and name not in matched:
-                        ann = t.get("annotations") if isinstance(t.get("annotations"), dict) else {}
-                        ro = ann.get("readOnlyHint")
-                        matched[name] = ro if isinstance(ro, bool) else ("absent" if ro is None else "invalid")
+                    if isinstance(name, str) and name in expected and name not in matched:
+                        ann = t.get("annotations")
+                        ro = ann.get("readOnlyHint") if isinstance(ann, dict) else None
+                        if isinstance(ro, bool):
+                            matched[name] = ro
+                        else:
+                            matched[name] = "absent" if ro is None else "invalid"
                     else:
                         others += 1
                 out["tools_matched"] = {n: matched[n] for n in expected if n in matched}
@@ -156,15 +216,19 @@ def main():
                         out["tool"] = tool
                         is_err = res.get("isError", False)
                         out["tool_isError"] = is_err if isinstance(is_err, bool) else "invalid"
-                        content = res.get("content") if isinstance(res.get("content"), list) else []
-                        out["content"] = [
-                            {"type": c.get("type") if isinstance(c, dict) and c.get("type") in CONTENT_TYPES else "other",
-                             "bytes": len(json.dumps(c).encode())}
-                            for c in content[:16]
-                        ]
+                        content = res.get("content")
+                        content = content if isinstance(content, list) else []
+                        items = []
+                        for c in content[:MAX_CONTENT_ITEMS]:
+                            ctype = c.get("type") if isinstance(c, dict) else None
+                            items.append({
+                                "type": ctype if isinstance(ctype, str) and ctype in CONTENT_TYPES else "other",
+                                "bytes": len(json.dumps(c).encode()),
+                            })
+                        out["content"] = items
                         out["content_items"] = len(content)
                         sc = res.get("structuredContent")
-                        out["structuredContent_key_count"] = len(sc) if isinstance(sc, dict) else None
+                        out["structuredContent_key_count"] = len(sc) if isinstance(sc, dict) else "absent"
     finally:
         out["total_ms"] = round((time.monotonic() - t0) * 1000)
         try:

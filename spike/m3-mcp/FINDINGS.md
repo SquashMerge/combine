@@ -12,25 +12,28 @@ Most of what this implies is already in SPEC's "The agents' MCP servers" section
 
 `spike/m3-mcp/` holds two throwaway scripts, outside the Cargo workspace, with nothing depending on them:
 
-- **`inventory.py <project-dir>`** lists the server definitions the agent configs hold for a project. It is read-only. For each server it prints:
-  - the source and the server name;
-  - the transport;
-  - for stdio, the executable's basename and how many arguments follow it;
-  - for HTTP, the URL reduced to its origin, `scheme://host[:port]`;
-  - whether any `env`, `headers`, `environment` or `oauth` keys are present.
+- **`inventory.py <project-dir>`** lists the server definitions the agent configs hold for a project. It is read-only. Every value it prints is a fixed label, a count, or a config value whose type was checked against a known set or shape:
+  - the source, a fixed label;
+  - the server name and the executable's basename, only when each is a short plain identifier (letters, digits, `_`, `-`, `.`; at most 64 characters), else `<other>`;
+  - the transport, from a fixed set, else `other`;
+  - for stdio, the number of arguments;
+  - for HTTP, the URL's origin only: scheme `http` or `https`, a well-formed host and an integer port, else `<other url>`;
+  - which of `env`, `headers`, `environment` and `oauth` are present.
 
-  It never prints argument values, URL userinfo, paths or query strings, or the values under those keys. A synthetic config produced no secret in the output; it had `--token=…`, URL userinfo, a secret path segment, a query key and an `Authorization` header.
+  It never prints argument values, URL userinfo, paths or query strings, or the values under those keys. A hostile synthetic config leaked nothing into the output: it had `--token=…`, URL credentials, a secret path and query, an `Authorization` header, a server name with spaces, a non-string `type`, an executable name with spaces, a `javascript:` URL and a non-object entry.
 
-  The config names, transports and executable basenames it does print are display metadata, copied unchecked. They are no guarantee that an arbitrary config string is free of secrets.
+  A plain identifier could still be a secret in principle, so the output is display metadata, not a guarantee.
 - **`probe.py`** is a stdio client limited to reviewed servers and calls. Anything else is refused, whatever the server's annotations say.
   - **Launch.** The servers are pinned to absolute paths, `~/.cargo/bin/trellis` and `/opt/homebrew/bin/combine`, checked on the mini on 2026-11-28. They aren't resolved through `PATH`, and the probe assumes those installations are the trusted ones. The child gets a minimal environment: a fixed system `PATH` and `HOME`. It sends `initialize`, `notifications/initialized` and `tools/list`, makes at most one allowlisted read call, and times each step.
-  - **Output.** Server output is untrusted, so the probe prints only counts, timings and fixed names:
-    - tool names compared against the expected list: the names that match, plus a count of any others;
-    - `readOnlyHint` only when it's a real boolean, otherwise `absent` or `invalid`;
-    - the protocol version only when the probe knows it;
-    - content types only from MCP's fixed set, with sizes;
+  - **Reading.** Server output is untrusted. Stdout is read as bytes, and each frame must end in a newline within 4 MiB before it is decoded. A longer frame ends the step as `frame too large`, and an unterminated one as `truncated`. A unit check of the frame reader covered both cases.
+  - **Output.** Every printed value is a timing, a count, a fixed label, or a server value whose type was checked before it was matched against a known set:
+    - tool names that are strings in the expected list, plus a count of everything else;
+    - `readOnlyHint` when it's a boolean, otherwise `absent` or `invalid`;
+    - `protocolVersion` when it's a string in the known set, otherwise `unknown`;
+    - content item types when they're strings in MCP's fixed set, otherwise `other`, with sizes;
     - `structuredContent` as a count of its top-level keys;
-    - a JSON-RPC error code only when it's an integer.
+    - `isError` when it's a boolean, otherwise `invalid`;
+    - error codes when they're integers in a fixed table, printed by name: JSON-RPC's `parse_error`, `invalid_request`, `method_not_found`, `invalid_params` and `internal_error`, and MCP's `resource_not_found`. Anything else prints as `other`.
 
     It prints no arguments, URLs, server strings, error messages or result text.
 
