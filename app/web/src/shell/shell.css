@@ -148,6 +148,69 @@ button:disabled {
   gap: 8px;
 }
 
+.agent-notices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-notices:empty {
+  display: none;
+}
+
+.agent-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 4px;
+  background: var(--raised);
+  border: 1px solid var(--amber);
+  border-radius: 8px;
+}
+
+.agent-notice[data-state="error"] {
+  border-color: var(--danger);
+}
+
+.agent-notice-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
+  border: 0;
+  text-align: left;
+  padding: 4px 8px;
+}
+
+.agent-notice-title {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.agent-notice-detail {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.agent-notice-dismiss {
+  flex: none;
+  width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  color: var(--text-muted);
+}
+
 .rail-brand {
   display: flex;
   align-items: center;
@@ -213,6 +276,23 @@ nav[aria-label="Spaces"] > section > button {
   padding: 0;
   border: 0;
   color: var(--text-muted);
+}
+
+.space-attention {
+  flex: none;
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  padding: 0 4px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text);
+}
+
+.space-attention > span {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
 }
 
 .space-button {
@@ -515,7 +595,7 @@ button[aria-current="true"] .read-only {
   font-size: 14px;
 }
 
-.terminal-entry .state-glyph {
+.terminal-entry > .state-glyph {
   grid-column: 1;
   grid-row: 1 / span 2;
 }
@@ -550,6 +630,33 @@ button[aria-current="true"] .read-only {
   font-size: 12px;
   line-height: 18px;
   color: var(--text-muted);
+}
+
+.terminal-entry[data-agent] .state {
+  grid-row: 1;
+}
+
+.agent-badge {
+  grid-column: 3;
+  grid-row: 2;
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 120px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.agent-word {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agent-badge[data-attention="true"] {
+  color: var(--text);
 }
 
 li[aria-current="true"] > .terminal-entry {

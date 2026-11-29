@@ -31,6 +31,7 @@ Ratios come from the colours in `app/web/src/model/tokens.ts` and are checked by
 | ui | `--amber` | `--surface` | 9.53 | 3 |
 | ui | `--amber` | `--raised` | 8.66 | 3 |
 | ui | `--success` | `--surface` | 10.06 | 3 |
+| ui | `--success` | `--raised` | 9.13 | 3 |
 
 ## Pairs never used
 

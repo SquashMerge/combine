@@ -3,6 +3,7 @@
 pub mod attachments;
 pub mod backoff;
 pub mod config;
+pub mod dock;
 pub mod failure;
 pub mod handshake;
 pub mod identity;

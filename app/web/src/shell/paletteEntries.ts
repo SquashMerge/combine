@@ -1,3 +1,4 @@
+import { blockedTerminals } from '../model/agent';
 import type { HostsSnapshot } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
@@ -181,6 +182,19 @@ export function buildPaletteEntries(
         action: { kind: 'switch-space', space: space.key },
       });
     }
+  }
+  for (const { host, space, terminal, kind } of blockedTerminals(snapshot, sortSpaces)) {
+    entries.push({
+      id: `blocked:${spaceKeyId(space.key)}:${terminal.id}`,
+      group: GROUP_TERMINAL,
+      label: `Blocked: ${terminal.name}`,
+      ...described([
+        `${host.name} `,
+        { code: folderName(space.key.path) },
+        kind === null ? '' : ` ${kind}`,
+      ]),
+      action: { kind: 'focus-terminal', space: space.key, terminalId: terminal.id },
+    });
   }
   for (const host of snapshot.hosts) {
     for (const space of sortSpaces(host.spaces)) {

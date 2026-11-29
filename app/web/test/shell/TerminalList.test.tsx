@@ -6,7 +6,7 @@ import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
-import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
+import { HOST_A, HOST_B, agent, host, snapshot, space, terminal } from '../support/snapshots';
 
 const connected = { kind: 'connected' } as const;
 
@@ -270,5 +270,65 @@ describe('the rail’s nested terminals', () => {
     const add = within(rail()).getByRole('button', { name: 'Add terminal' }) as HTMLButtonElement;
     expect(add.disabled).toBe(true);
     expect(add.title).toBe("mini isn't connected");
+  });
+});
+
+describe('the rail’s agent badges', () => {
+  const agentSnapshot = (agentView: ReturnType<typeof agent> | null, over: Record<string, unknown> = {}) =>
+    snapshot([
+      {
+        ...host('mac', HOST_A, connected, [
+          space(HOST_A, '/src/alpha', [terminal('t1', 'first', 'cmd one', 'running', agentView)]),
+        ]),
+        ...over,
+      },
+    ]);
+  const entry = () => terminalsOf('alpha')?.querySelector('button.terminal-entry') as HTMLElement;
+
+  async function open(snap = agentSnapshot(agent('blocked', { kind: 'permission', progress: 40, msg: 'Allow Bash?' }))) {
+    await mount(new MemoryHostsPort(snap));
+    fireEvent.click(spaceButton('mac', 'alpha'));
+  }
+
+  it('a row shows its agent state, the kind when blocked, and progress and msg as its tooltip', async () => {
+    await open();
+    const badge = entry().querySelector('.agent-badge');
+    expect(entry().getAttribute('data-agent')).toBe('blocked');
+    expect(badge?.querySelector('.agent-word')?.textContent).toBe('blocked (permission)');
+    expect(badge?.firstElementChild?.getAttribute('data-glyph')).toBe('bang');
+    expect(badge?.getAttribute('title')).toBe('40% · Allow Bash?');
+    expect(badge?.getAttribute('data-attention')).toBe('true');
+    expect(entry().getAttribute('aria-label')).toBe('first, cmd one, running, agent blocked (permission)');
+  });
+
+  it('agent null shows no badge', async () => {
+    await open(agentSnapshot(null));
+    expect(entry().querySelector('.agent-badge')).toBeNull();
+    expect(entry().hasAttribute('data-agent')).toBe(false);
+    expect(entry().getAttribute('aria-label')).toBe('first, cmd one, running');
+  });
+
+  it('unknown shows the program’s word with a dashed ring', async () => {
+    await open(agentSnapshot(agent('unknown', { word: 'thinking' })));
+    const badge = entry().querySelector('.agent-badge');
+    expect(badge?.firstElementChild?.getAttribute('data-glyph')).toBe('dashed-ring');
+    expect(badge?.textContent).toBe('thinking');
+    expect(badge?.getAttribute('title')).toBeNull();
+  });
+
+  it('a host that isn’t live shows no agent badge', async () => {
+    await open(agentSnapshot(agent('blocked'), { spacesLive: false }));
+    expect(entry().querySelector('.agent-badge')).toBeNull();
+    expect(entry().hasAttribute('data-agent')).toBe(false);
+  });
+
+  it('agent text renders as text only', async () => {
+    await open(
+      agentSnapshot(agent('unknown', { word: '<b>x</b>', msg: '<img src=x onerror=alert(1)>' })),
+    );
+    expect(entry().querySelector('img')).toBeNull();
+    expect(entry().querySelector('b')).toBeNull();
+    expect(entry().querySelector('.agent-word')?.textContent).toBe('<b>x</b>');
+    expect(entry().querySelector('.agent-badge')?.getAttribute('title')).toBe('<img src=x onerror=alert(1)>');
   });
 });

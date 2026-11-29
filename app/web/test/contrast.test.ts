@@ -40,6 +40,7 @@ const IN_USE: readonly Pair[] = [
   { kind: 'ui', fg: '--amber', bg: '--surface' },
   { kind: 'ui', fg: '--amber', bg: '--raised' },
   { kind: 'ui', fg: '--success', bg: '--surface' },
+  { kind: 'ui', fg: '--success', bg: '--raised' },
 ];
 
 const NEVER_USED: readonly Pair[] = [

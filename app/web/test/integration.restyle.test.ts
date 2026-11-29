@@ -10,7 +10,7 @@ const rules: (CssRule & { file: string })[] = cssFiles().flatMap((path) =>
 );
 const selectorList = (rule: CssRule): string[] => rule.selector.split(',').map((part) => part.trim());
 
-const SHAPES = ['filled-dot', 'half-ring', 'ring', 'square', 'dashed-ring', 'cross', 'check'];
+const SHAPES = ['filled-dot', 'half-ring', 'ring', 'square', 'dashed-ring', 'cross', 'check', 'bang'];
 
 function luminance(hex: string): number {
   const n = Number.parseInt(hex.slice(1, 7), 16);
