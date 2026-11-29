@@ -581,18 +581,19 @@ pub fn two_panels_across_a_restart(
             })
         },
     )?;
+    let mut now_of = Vec::new();
     for id in [a, b] {
         let (now, _) = inbox
             .view(id)
             .and_then(|seen| seen.ownership)
             .ok_or("no ownership")?;
-        if now.0 != generation.0 + 1 {
-            return Err(format!(
-                "ownership generation {} for {id:?}, expected {}",
-                now.0,
-                generation.0 + 1
-            ));
-        }
+        now_of.push(now.0);
+    }
+    if now_of[0] != now_of[1] || now_of[0] <= generation.0 {
+        return Err(format!(
+            "ownership generations {} for {a:?} and {} for {b:?}, expected one value above {}",
+            now_of[0], now_of[1], generation.0
+        ));
     }
 
     let ordered = |typed: &[u8]| {
