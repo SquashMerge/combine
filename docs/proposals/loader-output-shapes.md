@@ -81,7 +81,7 @@ export default async function load(ctx) {
 
 **The trace: calls observed, not claims verified.**
 
-- **What it is.** The daemon records the `ctx` calls the run actually made: `trace: [{ kind, id, outcome }]`.
+- **What it is.** The daemon records the `ctx` calls the run actually made: `trace: [{ kind, label, outcome }]`.
 - **Each entry carries a label the daemon chose, never anything the loader asked for.** So no arguments, paths, terminal text, event payloads or error text appear:
 
   | `kind` | `label` |
@@ -272,14 +272,19 @@ The client draws a panel from its record type and the panel type's **descriptor*
 
 - **One result.** At most 8 MiB encoded. A bigger one is `invalid_output`, with the size.
 - **One record.** At most 16 KiB encoded.
+- **Every table result sent.** A `row`, `issue`, `pull_request` or `check` result sent to a client holds at most 10,000 records (SPEC's "Table rows sent to a client"). That applies whether the panel pages or not.
+  - An unpaged or snapshot result over 10,000 records is `invalid_output`, even when it is under 8 MiB.
 - **Appended source pages.** For one panel the daemon keeps at most 10,000 records and at most 8 MiB, summed over every appended page.
   - **Where the cut happens.** The daemon cuts at whole records, at the end, when it appends a page: it keeps the earlier records and drops whatever of the new page doesn't fit.
   - The panel then shows "showing the first <n>" and stops offering more.
   - So two pages of 10,000 rows, or of 8 MiB, can never both be kept, though each page fits on its own.
-- **Kept and sent are the same.** What the daemon keeps for a panel is exactly what it sends, so SPEC's "Table rows sent to a client" (10,000) and the daemon's retention are one limit.
-- **Across a host.**
-  - The daemon's in-memory results are at most 256 MiB, and its source cache at most 128 MiB.
-  - Past either, it drops the least recently shown panels' last good results first. A panel whose result was dropped shows "Loading…" and reloads the next time it's shown.
+- **Kept and sent are the same.** What the daemon keeps for an appended panel is exactly what it sends.
+- **Across a host.** Each store has its own budget and its own rule:
+  - **Results.** In-memory results are at most 256 MiB. Past that, the daemon drops the least recently shown panels' last good results first.
+  - **Source cache.** The shared source cache is at most 128 MiB, with its own rule. Past that, it evicts the least recently used entries that no in-flight run is waiting on. An entry bigger than 16 MiB, an eighth of the budget, isn't cached at all: the run that fetched it uses it, and the next run fetches again.
+  - **Recovery after eviction.**
+    - A panel not shown anywhere whose result was dropped shows "Loading…" and reloads when it's next shown.
+    - A panel a client is showing whose current result is evicted is never left waiting: the daemon re-runs it at once, admitted like a manual refresh, whatever its refresh policy, `Manual` included. It then announces the new result.
   - A client keeps complete results for at most 64 MiB of panels per host. It drops results of panels it isn't showing, and pulls them again when they're shown.
   - These are starting values.
 - **Field caps** (starting values), measured on the JSON-escaped form, as E1 does for agent text:
@@ -299,7 +304,7 @@ The client draws a panel from its record type and the panel type's **descriptor*
   - **up to** 20 records and 5 errors, as many as fit, with the whole encoded reply at most 64 KiB (four maximum-size records already fill it);
   - never the whole result.
 
-  The reply also carries the result's audience (section 8), so an agent sees only what its connection may see.
+  The daemon checks the audience (section 8) **before** it picks the sample. It only ever samples results its caller may see.
 
 ## 6. Freshness
 
@@ -310,7 +315,8 @@ This is SPEC's model, applied to results:
   - Any panel whose last run failed is marked stale.
 - **`as_of`.**
   - **Default:** the oldest fetch time among the sources the run used. A run answered from a source cache entry fetched earlier therefore never looks newly sourced just because the run finished now.
-  - **No source fetch.** A pure result, from params only, or an event-only result has `as_of` equal to the run's finish time. For an event-only result that is the time of the newest event it read.
+  - **A pure result** (from params only, with no source and no event) has `as_of` equal to the run's finish time.
+  - **An event-only result** (it read events and no source) has `as_of` equal to the time of the newest event it read. That can be earlier than the run's finish.
   - **Override:** a loader may set an older `as_of`, never a newer one.
   - **Display:** the header shows "updated <n> ago" from `as_of`.
 
@@ -336,6 +342,7 @@ This is SPEC's model, applied to results:
 
 - **The redaction boundary: daemon codes and safe summaries, not source text.** SPEC has no loader-diagnostic redactor, and a CLI's stderr or an MCP error can hold a credential. So:
   - **Source failures.** A failed source call reaches the client and agents only as a daemon-owned code plus a summary the daemon writes from facts it controls, such as `gh exited with status 1` or `jira.search timed out after 10 s`. Never the source's stderr, error text or stack.
+  - **This starts at `ctx`.** The error that `ctx.cli.run` or `ctx.mcp.call` rejects with already holds only that code and summary. The raw CLI or MCP diagnostic never reaches the loader, so a loader that rethrows it, or copies it into `errors`, can't route around the summaries.
   - **Loader `errors[].message`.** The loader wrote this text, so it is the loader's claim. It is capped at 1 KiB, shown as text and never logged. A loader author is responsible for not copying source diagnostics into it.
   - **Exceptions.** A loader exception shows its message and the loader's own stack line, capped at 1 KiB, as `run_loader` already does. It is never logged.
 
@@ -346,11 +353,13 @@ This is SPEC's model, applied to results:
   - After a daemon restart, panels come back with their config (`panel.json`, parameters, space settings) and show "Loading…" while their loaders run again.
 - **What "survives a daemon restart" means.** The M3 done criterion becomes: the panels and their config return, and reload by themselves.
 - **One initial load after a start.** Every panel gets one load when the daemon starts, whatever its refresh policy. Otherwise a `Manual` or `OnEvent` panel would sit at "Loading…" until a click or an event.
-  - The load runs only if the panel's manifest is approved on this host and its inputs resolve and validate. A panel that fails either shows that state instead.
+  - The load runs only if the panel's manifest is approved on this host and its effective inputs are available, resolve and validate. A panel that fails any of these shows that state instead.
+  - In M4, a client-dependent panel waits for its client's input, or an agent's explicit input, as SPEC's Background refresh says.
   - It is admitted like a background refresh, last in the queue.
-- **Audience is kept in memory, not only on disk.** A result in memory carries its audience, and every way out checks it: the in-memory result store, the chunk pull (section 9) and MCP summaries (section 5).
-  - **Space:** a result is only ever served to connections watching that space.
-  - **E4 group-local events:** a result derived from one is served only to the connection and group instance that event belonged to (`space-event-bus.md`).
+- **Audience is kept in memory, not only on disk.** A result in memory carries its audience, and every way out checks it before serving anything. There are two checks, one for each kind of caller:
+  - **An app connection** gets a result, through announcements and the chunk pull (section 9), only while it watches the result's space.
+  - **An MCP caller** doesn't watch a layout: `mcp_open` fixes its space. `panel_status` and `run_loader` may sample a result only for their resolved caller space and the explicit input the caller is allowed to pass (SPEC Background refresh).
+  - **For both:** a result derived from another client's E4 group-local event is never served. A group-local event's result goes only to the connection and group instance the event belonged to (`space-event-bus.md`).
 - **E3's cursors stay in the effective input.** The triggering event's cursor and the `ctx.events.recent` read-through cursor are part of the run's effective input, as E3 says. Runs from different events therefore never share a result.
 - **No E3 event text is persisted.** That includes agent payloads, `msg` and titles.
   - A run that read an event holds whatever it copied from the event only in memory, like any result.
@@ -372,13 +381,13 @@ A result is cached whole in the daemon, up to 8 MiB. The client pulls it in chun
 - **A result ID isn't a bearer key.**
   - The daemon keeps, for each (connection, panel), the one `result_id` that connection is currently authorized to see.
   - A chunk request naming any other ID, even a valid one held for another connection, gets `result_gone`.
-- **Pull.** The client asks for `get_result_chunk { panel, result_id, index }`. The reply carries `{ result_id, index, chunks, bytes }` and one chunk of at most 256 KiB of the encoded result.
-  - The whole frame, metadata included, fits one frame.
+- **Pull.** The client asks for `get_result_chunk { panel, result_id, index }`. The reply carries `{ result_id, index, chunks, bytes }` and one slice of the encoded result.
+  - **The 256 KiB cap is on the frame.** It covers the whole encoded reply, including the frame header, the metadata and the escaping added by carrying the slice inside a JSON string. The daemon sizes each slice so the finished frame fits before it reaches the writer.
   - SPEC's 32 MiB decoded-frame bound still holds.
 - **Terminal output isn't queued behind chunks.** Request counts alone don't bound the bytes ahead of terminal output on the shared writer, so the writer gets an explicit rule:
   - Chunk replies go in their own low-priority queue on the connection's writer, never in the batch that terminal output follows.
-  - On each flush the writer sends the terminal output and control messages first. Only then does it send at most one chunk frame.
-  - An in-progress frame can't be preempted. So terminal output waits at most one chunk frame, which is 256 KiB, not four 1 MiB replies.
+  - On each flush the writer first sends everything else, in SPEC's usual order: control messages, then terminal output. Only then does it send at most one chunk frame.
+  - An in-progress frame can't be preempted. So terminal output waits at most one whole chunk frame of at most 256 KiB, not four 1 MiB replies.
   - Each connection also has at most 4 chunk requests in flight, and each panel at most one. The focused tile goes first.
 - **Completion.**
   - The client reassembles chunks in index order and draws only when `index = chunks − 1` has arrived and the bytes match.
@@ -391,6 +400,7 @@ A result is cached whole in the daemon, up to 8 MiB. The client pulls it in chun
   - or not this connection's current result.
 
   The client then abandons the partial result and waits for the next announcement.
+  - A panel the client is showing always gets one, because an evicted visible result is re-run at once (section 5).
 - **Cancel and reconnect.**
   - Cancelling is just not pulling.
   - After a reconnect the client starts again from chunk 0 of the current `result_id`.
@@ -533,7 +543,8 @@ A space has one settings file of plain, non-secret, shareable values that its pa
 - This is the owner's choice over admitting the refresh through the refresh policy. It is a deliberate **new admission path** in SPEC's scheduler, beside manual refreshes and agent calls.
   - It jumps the queue like a manual refresh.
   - It still runs within the run-time and memory caps, the per-host and per-space concurrency limits and the queue bound.
-  - Each panel gets one refresh for each approved settings snapshot, so a burst of saves causes at most one queued refresh per panel.
+  - **Rapid saves.** The latest approved snapshot replaces any older one still queued for a panel, so a burst of saves causes at most one queued refresh per panel. There is no obligation to run each intermediate snapshot.
+  - **Inputs first.** The refresh runs once the panel's effective inputs are available. In M4, a client-dependent panel waits for its client's input, as at startup (section 8).
   - It doesn't reset a source's backoff.
 
 **Writing it.**
@@ -603,8 +614,10 @@ A space has one settings file of plain, non-secret, shareable values that its pa
 
     For `agent.status` the projection is the state word, then `progress` as a percentage when present, then `msg`. For example, `working 40% — Building Z`. The terminal's title and other fields are left out.
   - A topic with no defined projection shows only its name.
-  - `keep` is bounded by the ring and by section 3's 5,000-line retention.
-  - The projection lives only in memory, follows section 8's no-persistence rule, and carries the events' audience, so an E4 group-local event is never shown outside its connection and group.
+  - **`keep`.** It keeps E3's own cap of **256 matching events**, even when the ring holds more.
+  - **Ring only.** The projection reads only the space's ring.
+  - **E4 group-local events never enter that ring,** so they never appear in `Events`. The connection and group restriction applies to the loader results such events trigger (section 8), not to this view.
+  - **Memory only.** The projection lives only in memory and follows section 8's no-persistence rule.
   - The exact list of projections is part of E3's brief.
   - E4's custom topic declarations and emits stay behind plugin approval and outside this contract.
 
