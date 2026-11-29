@@ -3,7 +3,7 @@
 
 use combine_protocol::{Display, Fidelity, TermId};
 
-use crate::model::SpawnSpec;
+use crate::model::{AgentStatus, SpawnSpec};
 use crate::ports::{BackendError, Half};
 
 use super::world::{lock, Shared};
@@ -34,6 +34,21 @@ impl FakeControl {
 
     pub fn set_cwd(&self, term: &TermId, cwd: &str) {
         lock(&self.world).set_cwd(term, cwd);
+    }
+
+    /// Sets the terminal's agent status. Does nothing unless the fake's
+    /// `capabilities.agent_state` is on and the terminal runs.
+    pub fn set_agent(&self, term: &TermId, agent: Option<AgentStatus>) {
+        lock(&self.world).set_agent(term, agent);
+    }
+
+    /// Sets the turn of the terminal's agent status, with the same gate as `set_agent`.
+    pub fn set_turn(&self, term: &TermId, turn: u64) {
+        lock(&self.world).set_turn(term, turn);
+    }
+
+    pub fn set_title(&self, term: &TermId, title: Option<String>) {
+        lock(&self.world).set_title(term, title);
     }
 
     pub fn set_fidelity(&self, term: &TermId, fidelity: Fidelity) {

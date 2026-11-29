@@ -3,20 +3,36 @@
 use std::path::{Component, Path, PathBuf};
 
 use combine_protocol::{
-    BackendInfo, RequestId, SpaceInfo, SpaceKind, TermId, TerminalInfo, TerminalState, Terminals,
+    AgentInfo, AgentKind as WireKind, AgentState as WireState, BackendInfo, RequestId, SpaceInfo,
+    SpaceKind, TermId, TerminalInfo, TerminalState, Terminals,
 };
 
 use super::spaces::Spaces;
-use crate::model::{RootKind, Space, SpaceId, TermEvent, TermInfo, TermState};
+use crate::model::{
+    AgentKind, AgentState, AgentStatus, RootKind, Space, SpaceId, TermEvent, TermInfo, TermState,
+};
 use crate::ports::GitProbe;
 
+/// What changed in the list since [`take_change`](TerminalList::take_change) last said so.
+/// The variants are ordered by how much a client must be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ListChange {
+    /// Nothing.
+    None,
+    /// Only `agent` or `title` of listed terminals changed.
+    StatusOnly,
+    /// Anything else: terminals came, went or exited, or another field changed.
+    Terminals,
+}
+
 /// What the backend last told the daemon about its terminals, and whether that
-/// changed since [`take_changed`](Self::take_changed) last said so.
+/// changed since [`take_change`](Self::take_change) last said so.
 pub struct TerminalList {
     spaces: Spaces,
     terminals: Vec<TermInfo>,
     backend: BackendInfo,
-    changed: bool,
+    changed: ListChange,
+    agent_state: bool,
 }
 
 impl TerminalList {
@@ -26,8 +42,34 @@ impl TerminalList {
             spaces: Spaces::new(probe),
             terminals: Vec::new(),
             backend,
-            changed: false,
+            changed: ListChange::None,
+            agent_state: true,
         }
+    }
+
+    /// With `false`, every listed terminal's `agent` is `None`, whatever the backend says.
+    pub fn set_agent_state(&mut self, enabled: bool) {
+        self.agent_state = enabled;
+        if !enabled {
+            for known in &mut self.terminals {
+                known.agent = None;
+            }
+        }
+    }
+
+    /// What the list keeps of `info`: the program's text cut to its caps, no agent for an
+    /// exited terminal or a backend without agent status.
+    fn stored(&self, info: &TermInfo) -> TermInfo {
+        let mut stored = info.clone();
+        stored.normalize();
+        if !self.agent_state {
+            stored.agent = None;
+        }
+        stored
+    }
+
+    fn mark(&mut self, change: ListChange) {
+        self.changed = self.changed.max(change);
     }
 
     /// Replaces the table with the backend's list, in its order. The first of any duplicate IDs wins.
@@ -36,22 +78,42 @@ impl TerminalList {
         self.terminals.clear();
         for info in list {
             if !self.terminals.iter().any(|known| known.id == info.id) {
-                self.terminals.push(info.clone());
+                let stored = self.stored(info);
+                self.terminals.push(stored);
             }
         }
-        self.changed = true;
+        self.mark(ListChange::Terminals);
     }
 
     /// `Created` and `Changed` replace a known terminal in place and append an unknown one,
-    /// `Exited` keeps it with its exit code and `Lost` removes it, whether it ran or had exited
-    /// (the backend removed it, so a pinned tab reads as gone). `Restarted` changes nothing.
+    /// `Exited` keeps it with its exit code and no agent status and `Lost` removes it, whether
+    /// it ran or had exited (the backend removed it, so a pinned tab reads as gone).
+    /// `Restarted` changes nothing. A `Changed` that touches only `agent` or `title` of a
+    /// known terminal is [`ListChange::StatusOnly`]; everything else is
+    /// [`ListChange::Terminals`].
     pub fn apply_event(&mut self, event: &TermEvent) {
         self.spaces.apply_event(event);
-        match event {
-            TermEvent::Created(info) | TermEvent::Changed(info) => {
+        let change = match event {
+            TermEvent::Created(info) => {
+                self.replace_or_push(info);
+                ListChange::Terminals
+            }
+            TermEvent::Changed(info) => {
+                let stored = self.stored(info);
                 match self.terminals.iter_mut().find(|known| known.id == info.id) {
-                    Some(known) => *known = info.clone(),
-                    None => self.terminals.push(info.clone()),
+                    Some(known) => {
+                        let change = if status_only(known, &stored) {
+                            ListChange::StatusOnly
+                        } else {
+                            ListChange::Terminals
+                        };
+                        *known = stored;
+                        change
+                    }
+                    None => {
+                        self.terminals.push(stored);
+                        ListChange::Terminals
+                    }
                 }
             }
             TermEvent::Exited { id, exit_code } => {
@@ -59,19 +121,35 @@ impl TerminalList {
                     info.state = TermState::Exited {
                         exit_code: *exit_code,
                     };
+                    info.agent = None;
                 }
+                ListChange::Terminals
             }
             TermEvent::Lost { id } => {
                 self.terminals.retain(|known| known.id != *id);
+                ListChange::Terminals
             }
             TermEvent::Restarted { .. } => return,
+        };
+        self.mark(change);
+    }
+
+    fn replace_or_push(&mut self, info: &TermInfo) {
+        let stored = self.stored(info);
+        match self.terminals.iter_mut().find(|known| known.id == info.id) {
+            Some(known) => *known = stored,
+            None => self.terminals.push(stored),
         }
-        self.changed = true;
+    }
+
+    /// What changed since the last call.
+    pub fn take_change(&mut self) -> ListChange {
+        std::mem::replace(&mut self.changed, ListChange::None)
     }
 
     /// Whether anything changed since the last call.
     pub fn take_changed(&mut self) -> bool {
-        std::mem::take(&mut self.changed)
+        self.take_change() != ListChange::None
     }
 
     /// Whether any listed terminal is in `space`.
@@ -135,7 +213,57 @@ fn terminal_info(info: &TermInfo) -> TerminalInfo {
         labels: info.labels.clone(),
         cols: info.cols,
         rows: info.rows,
+        title: info.title.clone(),
+        agent: info.agent.as_ref().map(agent_info),
     }
+}
+
+fn agent_info(status: &AgentStatus) -> AgentInfo {
+    AgentInfo {
+        state: match status.state {
+            AgentState::Idle => WireState::Idle,
+            AgentState::Working => WireState::Working,
+            AgentState::Done => WireState::Done,
+            AgentState::Blocked => WireState::Blocked,
+            AgentState::Error => WireState::Error,
+            AgentState::Unknown => WireState::Unknown,
+        },
+        word: status.word.clone(),
+        kind: status.kind.map(|kind| match kind {
+            AgentKind::Permission => WireKind::Permission,
+            AgentKind::Question => WireKind::Question,
+            AgentKind::Auth => WireKind::Auth,
+        }),
+        progress: status.progress,
+        msg: status.msg.clone(),
+        title: status.title.clone(),
+        app: status.app.clone(),
+        turn: status.turn,
+        changed_ms: status.changed_ms,
+    }
+}
+
+/// Whether `old` and `new` differ in nothing but `title` and `agent`. Each field is named, so a
+/// field added to `TermInfo` fails to compile here until it is placed.
+fn status_only(old: &TermInfo, new: &TermInfo) -> bool {
+    let TermInfo {
+        id,
+        cwd,
+        argv,
+        state,
+        labels,
+        cols,
+        rows,
+        title: _,
+        agent: _,
+    } = old;
+    *id == new.id
+        && *cwd == new.cwd
+        && *argv == new.argv
+        && *state == new.state
+        && *labels == new.labels
+        && *cols == new.cols
+        && *rows == new.rows
 }
 
 fn space_info(space: Space) -> SpaceInfo {

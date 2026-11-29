@@ -16,6 +16,8 @@ fn info(id: &str, cwd: &str) -> TermInfo {
         labels: Default::default(),
         cols: 80,
         rows: 24,
+        title: None,
+        agent: None,
     }
 }
 

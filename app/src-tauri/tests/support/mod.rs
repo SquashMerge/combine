@@ -56,11 +56,21 @@ pub struct PanelDaemon {
 impl PanelDaemon {
     /// Seeds the terminal and the project. The daemon is not serving until [`start`](Self::start).
     pub fn new(scratch: &ScratchDir, name: &str, host_id: &str) -> PanelDaemon {
+        PanelDaemon::with_config(scratch, name, host_id, FakeConfig::default())
+    }
+
+    /// As [`new`](Self::new), on a fake backend with `config`.
+    pub fn with_config(
+        scratch: &ScratchDir,
+        name: &str,
+        host_id: &str,
+        config: FakeConfig,
+    ) -> PanelDaemon {
         let root = scratch.path.join(name);
         let data_dir = root.join("data");
         let work = root.join("work");
         fs::create_dir_all(work.join(".git")).expect("create the project");
-        let (backend, control) = FakeBackend::new(FakeConfig::default());
+        let (backend, control) = FakeBackend::new(config);
         let spec = SpawnSpec {
             argv: vec!["sh".to_string()],
             cwd: work.to_string_lossy().into_owned(),

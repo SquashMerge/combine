@@ -19,11 +19,26 @@ export type ConnectionState =
   | { kind: 'reconnecting'; attempt: number }
   | { kind: 'failed'; message: string; detail: string | null };
 
+export type AgentState = 'idle' | 'working' | 'done' | 'blocked' | 'error' | 'unknown';
+export type AgentKind = 'permission' | 'question' | 'auth';
+
+/** A terminal program's own status report. `word` is the program's word for `unknown`. */
+export interface AgentView {
+  state: AgentState;
+  word: string | null;
+  kind: AgentKind | null;
+  progress: number | null;
+  msg: string | null;
+  turn: DecimalU64;
+}
+
 export interface TerminalSummary {
   id: TermId;
   name: string;
   command: string;
   state: TerminalState;
+  /** `null` when the program has made no report, so the row shows no agent badge. */
+  agent: AgentView | null;
 }
 
 export interface SpaceView {
@@ -42,6 +57,10 @@ export interface HostView {
   hostId: HostId | null;
   connection: ConnectionState;
   spaces: SpaceView[];
+  /** The spaces came from a `terminals` snapshot of the current connection. */
+  spacesLive: boolean;
+  /** How many times the connection has become connected since the app started. */
+  connectionNumber: DecimalU64;
   /** `null` until the host's first terminal list has arrived. */
   backend: BackendView | null;
 }
@@ -58,6 +77,8 @@ export interface HostsSnapshot {
 }
 
 const TERMINAL_STATES: readonly string[] = ['running', 'waiting', 'idle', 'exited', 'unknown'];
+const AGENT_STATES: readonly string[] = ['idle', 'working', 'done', 'blocked', 'error', 'unknown'];
+const AGENT_KINDS: readonly string[] = ['permission', 'question', 'auth'];
 const U32_MAX = 4294967295;
 
 function str(value: unknown, what: string): string {
@@ -73,6 +94,11 @@ function u32(value: unknown, what: string): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > U32_MAX) {
     throw new ModelError(`${what} must be an unsigned 32-bit integer`);
   }
+  return value;
+}
+
+function bool(value: unknown, what: string): boolean {
+  if (typeof value !== 'boolean') throw new ModelError(`${what} must be a boolean`);
   return value;
 }
 
@@ -108,6 +134,34 @@ function parseConnection(value: unknown, what: string): ConnectionState {
   }
 }
 
+function parseAgent(value: unknown, what: string): AgentView | null {
+  if (value === null) return null;
+  const r = asRecord(value, what);
+  const state = str(r['state'], `${what}.state`);
+  if (!AGENT_STATES.includes(state)) {
+    throw new ModelError(`${what}.state is not a known agent state`);
+  }
+  const kind = nullableStr(r['kind'], `${what}.kind`);
+  if (kind !== null && !AGENT_KINDS.includes(kind)) {
+    throw new ModelError(`${what}.kind is not a known agent kind`);
+  }
+  const progress = r['progress'];
+  if (
+    progress !== null &&
+    (typeof progress !== 'number' || !Number.isInteger(progress) || progress < 0 || progress > 100)
+  ) {
+    throw new ModelError(`${what}.progress must be an integer from 0 to 100 or null`);
+  }
+  return {
+    state: state as AgentState,
+    word: nullableStr(r['word'], `${what}.word`),
+    kind: kind as AgentKind | null,
+    progress,
+    msg: nullableStr(r['msg'], `${what}.msg`),
+    turn: parseDecimalU64(r['turn']),
+  };
+}
+
 function parseTerminal(value: unknown, what: string): TerminalSummary {
   const r = asRecord(value, what);
   const state = str(r['state'], `${what}.state`);
@@ -119,6 +173,7 @@ function parseTerminal(value: unknown, what: string): TerminalSummary {
     name: str(r['name'], `${what}.name`),
     command: str(r['command'], `${what}.command`),
     state: state as TerminalState,
+    agent: parseAgent(r['agent'], `${what}.agent`),
   };
 }
 
@@ -153,6 +208,8 @@ function parseHost(value: unknown, what: string): HostView {
     hostId,
     connection: parseConnection(r['connection'], `${what}.connection`),
     spaces: array(r['spaces'], `${what}.spaces`).map((s, i) => parseSpace(s, `${what}.spaces[${i}]`)),
+    spacesLive: bool(r['spacesLive'], `${what}.spacesLive`),
+    connectionNumber: parseDecimalU64(r['connectionNumber']),
     backend: parseBackend(r['backend'], `${what}.backend`),
   };
   if (host.hostId === null && host.spaces.length > 0) {
@@ -190,4 +247,9 @@ export function parseHostsSnapshot(json: unknown): HostsSnapshot {
 
 export function isConnected(host: HostView): boolean {
   return host.connection.kind === 'connected';
+}
+
+/** Connected and has sent its terminal list on this connection: the spaces can be trusted. */
+export function isLive(host: HostView): boolean {
+  return isConnected(host) && host.spacesLive;
 }

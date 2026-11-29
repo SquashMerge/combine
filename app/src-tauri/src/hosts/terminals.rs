@@ -5,7 +5,9 @@ use std::path::Path;
 
 use combine_protocol::{HostId, TermId, TerminalInfo, TerminalState as WireState, Terminals};
 
-use super::model::{BackendView, SpaceKey, SpaceView, TerminalState, TerminalSummary};
+use super::model::{
+    AgentView, BackendView, DecimalU64, SpaceKey, SpaceView, TerminalState, TerminalSummary,
+};
 use super::text::is_blank;
 
 /// One view per space, in the daemon's order, including a space with no terminals.
@@ -46,6 +48,14 @@ fn summary(info: &TerminalInfo) -> TerminalSummary {
             WireState::Running => TerminalState::Running,
             WireState::Exited => TerminalState::Exited,
         },
+        agent: info.agent.as_ref().map(|a| AgentView {
+            state: a.state,
+            word: a.word.clone(),
+            kind: a.kind,
+            progress: a.progress,
+            msg: a.msg.clone(),
+            turn: DecimalU64(a.turn),
+        }),
     }
 }
 
@@ -66,7 +76,7 @@ fn name_of(info: &TerminalInfo) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use combine_protocol::{BackendInfo, SpaceInfo, SpaceKind};
+    use combine_protocol::{AgentInfo, AgentKind, AgentState, BackendInfo, SpaceInfo, SpaceKind};
 
     use super::super::testing::{host_id, HOST_A};
     use super::*;
@@ -84,6 +94,8 @@ mod tests {
                 .collect::<BTreeMap<_, _>>(),
             cols: 80,
             rows: 24,
+            title: None,
+            agent: None,
         }
     }
 
@@ -169,12 +181,14 @@ mod tests {
                         name: "claude".to_string(),
                         command: "/usr/bin/claude --resume".to_string(),
                         state: TerminalState::Running,
+                        agent: None,
                     },
                     TerminalSummary {
                         id: TermId("t2".to_string()),
                         name: "zsh".to_string(),
                         command: "zsh".to_string(),
                         state: TerminalState::Exited,
+                        agent: None,
                     },
                 ],
             }]
@@ -213,6 +227,45 @@ mod tests {
         assert_eq!(blank.name, "zsh");
         let bare = one(info("t9", &[], &[], WireState::Running));
         assert_eq!(bare.name, "t9");
+    }
+
+    fn reported(state: AgentState) -> AgentInfo {
+        AgentInfo {
+            state,
+            word: Some("thinking".to_string()),
+            kind: Some(AgentKind::Permission),
+            progress: Some(40),
+            msg: Some("Allow Bash?".to_string()),
+            title: Some("a title".to_string()),
+            app: Some("claude".to_string()),
+            turn: 4,
+            changed_ms: Some(1_795_705_183_200),
+        }
+    }
+
+    #[test]
+    fn summary_carries_agent_status() {
+        let mut terminal = info("t1", &["claude"], &[], WireState::Running);
+        terminal.agent = Some(reported(AgentState::Blocked));
+        assert_eq!(
+            one(terminal).agent,
+            Some(AgentView {
+                state: AgentState::Blocked,
+                word: Some("thinking".to_string()),
+                kind: Some(AgentKind::Permission),
+                progress: Some(40),
+                msg: Some("Allow Bash?".to_string()),
+                turn: DecimalU64(4),
+            })
+        );
+    }
+
+    #[test]
+    fn summary_without_status_has_no_agent() {
+        assert_eq!(
+            one(info("t1", &["zsh"], &[], WireState::Running)).agent,
+            None
+        );
     }
 
     #[test]

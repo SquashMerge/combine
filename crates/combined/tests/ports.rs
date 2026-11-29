@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 
 use combine_protocol::{AttachRequestOptions, TermId};
 use combined::model::{
-    ContentHash, Millis, RootKind, Space, SpaceId, SpawnSpec, TermEvent, TermInfo, TermState,
+    cut_json, json_len, AgentKind, AgentState, AgentStatus, ContentHash, Millis, RootKind, Space,
+    SpaceId, SpawnSpec, TermEvent, TermInfo, TermState, APP_MAX_BYTES, MSG_MAX_BYTES,
+    STATUS_TITLE_MAX_BYTES, TERMINAL_TITLE_MAX_BYTES, WORD_MAX_BYTES,
 };
 use combined::ports::{
     AttachOptions, Attachment, BackendError, CallerIdentity, DiagramCheck, FileMark, FileStore,
@@ -467,7 +469,40 @@ fn model_types_construct() {
         labels: Default::default(),
         cols: 80,
         rows: 24,
+        title: Some("claude".to_string()),
+        agent: None,
     };
+    for state in [
+        AgentState::Idle,
+        AgentState::Working,
+        AgentState::Done,
+        AgentState::Blocked,
+        AgentState::Error,
+        AgentState::Unknown,
+    ] {
+        let agent = AgentStatus::new(state);
+        assert_eq!(agent.state, state);
+        assert_eq!(
+            (
+                agent.word,
+                agent.kind,
+                agent.progress,
+                agent.msg,
+                agent.turn
+            ),
+            (None, None, None, None, 0)
+        );
+    }
+    for kind in [AgentKind::Permission, AgentKind::Question, AgentKind::Auth] {
+        let mut agent = AgentStatus::new(AgentState::Blocked);
+        agent.kind = Some(kind);
+        let reporting = TermInfo {
+            agent: Some(agent.clone()),
+            ..info.clone()
+        };
+        assert_eq!(reporting.agent, Some(agent));
+        assert_eq!(reporting.title.as_deref(), Some("claude"));
+    }
     let events = [
         TermEvent::Created(info.clone()),
         TermEvent::Changed(info.clone()),
@@ -520,4 +555,155 @@ fn fake_git_probe_answers_three_ways_by_exact_string() {
     assert_eq!(probe.git_entry("/work/plain"), GitEntry::Absent);
     assert_eq!(probe.git_entry("/work/repo/"), GitEntry::Absent);
     assert_eq!(probe.git_entry("/work"), GitEntry::Absent);
+}
+
+fn full_status(state: AgentState) -> AgentStatus {
+    AgentStatus {
+        state,
+        word: Some("thinking".to_string()),
+        kind: Some(AgentKind::Question),
+        progress: Some(40),
+        msg: Some("m".to_string()),
+        title: Some("t".to_string()),
+        app: Some("a".to_string()),
+        turn: 3,
+        changed_ms: Some(9),
+    }
+}
+
+fn info_with(agent: Option<AgentStatus>) -> TermInfo {
+    TermInfo {
+        id: TermId("fake:1".to_string()),
+        cwd: "/work".to_string(),
+        argv: Vec::new(),
+        state: TermState::Running,
+        labels: Default::default(),
+        cols: 80,
+        rows: 24,
+        title: None,
+        agent,
+    }
+}
+
+#[test]
+fn normalize_keeps_word_only_for_unknown() {
+    for state in [
+        AgentState::Idle,
+        AgentState::Working,
+        AgentState::Done,
+        AgentState::Blocked,
+        AgentState::Error,
+    ] {
+        let mut agent = full_status(state);
+        agent.normalize();
+        assert_eq!(agent.word, None, "{state:?}");
+    }
+    let mut unknown = full_status(AgentState::Unknown);
+    unknown.normalize();
+    assert_eq!(unknown.word.as_deref(), Some("thinking"));
+}
+
+#[test]
+fn normalize_drops_agent_of_an_exited_terminal() {
+    let mut running = info_with(Some(full_status(AgentState::Working)));
+    running.normalize();
+    assert!(running.agent.is_some());
+    let mut exited = info_with(Some(full_status(AgentState::Working)));
+    exited.state = TermState::Exited { exit_code: Some(0) };
+    exited.normalize();
+    assert_eq!(exited.agent, None);
+}
+
+#[test]
+fn json_len_counts_each_escape() {
+    assert_eq!(json_len(""), 0);
+    assert_eq!(json_len("abc"), 3);
+    assert_eq!(json_len("\u{0}"), 6);
+    assert_eq!(json_len("\u{1f}"), 6);
+    assert_eq!(json_len("\u{20}"), 1);
+    assert_eq!(json_len("\""), 2);
+    assert_eq!(json_len("\\"), 2);
+    assert_eq!(json_len("\n"), 6);
+    assert_eq!(json_len("\u{e9}"), 2);
+    assert_eq!(json_len("\u{20ac}"), 3);
+    assert_eq!(json_len("\u{1f600}"), 4);
+    for text in ["a\"b\\c\u{1}\n\u{e9}", "\u{7f}\u{1f600}"] {
+        let encoded = serde_json::to_string(text).expect("json");
+        assert!(json_len(text) >= encoded.len() - 2, "{text:?}");
+    }
+}
+
+#[test]
+fn cut_json_never_splits_a_character() {
+    assert_eq!(cut_json("abc", 3), "abc");
+    assert_eq!(cut_json("abc", 2), "ab");
+    assert_eq!(cut_json("abc", 0), "");
+    assert_eq!(
+        cut_json("a\u{e9}b", 2),
+        "a",
+        "two bytes of e-acute don't fit in one"
+    );
+    assert_eq!(cut_json("a\u{e9}b", 3), "a\u{e9}");
+    assert_eq!(cut_json("\u{1}\u{1}", 11), "\u{1}");
+    assert_eq!(cut_json("\u{1}\u{1}", 12), "\u{1}\u{1}");
+    assert_eq!(cut_json("a\"b", 2), "a");
+    for max in 0..40 {
+        let text = "a\u{e9}\u{20ac}\u{1f600}\"\\\u{1}x".repeat(3);
+        let cut = cut_json(&text, max);
+        assert!(json_len(&cut) <= max);
+        assert!(text.starts_with(&cut));
+    }
+}
+
+#[test]
+fn normalize_cuts_each_field_to_its_cap() {
+    let long = |max: usize| "x".repeat(max + 10);
+    let mut agent = AgentStatus::new(AgentState::Unknown);
+    agent.word = Some(long(WORD_MAX_BYTES));
+    agent.msg = Some(long(MSG_MAX_BYTES));
+    agent.title = Some(long(STATUS_TITLE_MAX_BYTES));
+    agent.app = Some(long(APP_MAX_BYTES));
+    agent.normalize();
+    assert_eq!(agent.word.map(|text| text.len()), Some(WORD_MAX_BYTES));
+    assert_eq!(agent.msg.map(|text| text.len()), Some(MSG_MAX_BYTES));
+    assert_eq!(
+        agent.title.map(|text| text.len()),
+        Some(STATUS_TITLE_MAX_BYTES)
+    );
+    assert_eq!(agent.app.map(|text| text.len()), Some(APP_MAX_BYTES));
+
+    let mut escaped = AgentStatus::new(AgentState::Working);
+    escaped.msg = Some("\u{1}".repeat(2_048));
+    escaped.normalize();
+    let msg = escaped.msg.expect("a cut message");
+    assert_eq!(json_len(&msg), MSG_MAX_BYTES - MSG_MAX_BYTES % 6);
+
+    let mut empty = AgentStatus::new(AgentState::Working);
+    empty.msg = Some(String::new());
+    empty.title = Some(String::new());
+    empty.app = Some(String::new());
+    empty.normalize();
+    assert_eq!((empty.msg, empty.title, empty.app), (None, None, None));
+
+    let mut info = info_with(None);
+    info.title = Some(long(TERMINAL_TITLE_MAX_BYTES));
+    info.normalize();
+    assert_eq!(
+        info.title.map(|text| text.len()),
+        Some(TERMINAL_TITLE_MAX_BYTES)
+    );
+    let mut blank = info_with(None);
+    blank.title = Some(String::new());
+    blank.normalize();
+    assert_eq!(blank.title, None);
+}
+
+#[test]
+fn normalize_drops_progress_above_100() {
+    for (progress, kept) in [(0, Some(0)), (100, Some(100)), (101, None), (255, None)] {
+        let mut agent = AgentStatus::new(AgentState::Working);
+        agent.progress = Some(progress);
+        agent.normalize();
+        assert_eq!(agent.progress, kept, "{progress}");
+    }
 }

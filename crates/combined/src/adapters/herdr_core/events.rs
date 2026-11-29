@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::jsonrpc::{is_remote, term_id, WireTerminal};
+use super::status::{agent_from, status_event, title_event, turn_event};
 use crate::model::{TermEvent, TermInfo, TermState};
 
 /// What one line of the subscription is.
@@ -68,6 +69,8 @@ pub(super) struct Snapshot {
     pub seq: u64,
     pub channel: Option<u32>,
     pub terminals: BTreeMap<String, TermInfo>,
+    /// The core's turn count per local terminal.
+    pub turns: BTreeMap<String, u64>,
 }
 
 /// The local terminals of a `SubscribeResult`.
@@ -78,15 +81,18 @@ pub(super) fn parse_snapshot(result: &Value) -> Option<Snapshot> {
         .and_then(Value::as_u64)
         .and_then(|channel| u32::try_from(channel).ok());
     let wire: Vec<WireTerminal> = serde_json::from_value(result.get("terminals")?.clone()).ok()?;
-    let terminals = wire
-        .iter()
-        .filter(|terminal| !is_remote(&terminal.address))
+    let local = || wire.iter().filter(|terminal| !is_remote(&terminal.address));
+    let terminals = local()
         .map(|terminal| (terminal.address.clone(), terminal.to_info()))
+        .collect();
+    let turns = local()
+        .map(|terminal| (terminal.address.clone(), terminal.turn_count()))
         .collect();
     Some(Snapshot {
         seq,
         channel,
         terminals,
+        turns,
     })
 }
 
@@ -104,6 +110,8 @@ pub(super) enum DiffMode {
 pub(super) struct WatchState {
     pub last_seq: u64,
     pub cache: BTreeMap<String, TermInfo>,
+    /// The core's turn per cached address, kept while `agent` is `None`.
+    pub turns: BTreeMap<String, u64>,
 }
 
 /// The result of one line.
@@ -118,6 +126,7 @@ impl WatchState {
     pub(super) fn seed(&mut self, snapshot: &Snapshot) {
         self.last_seq = snapshot.seq;
         self.cache = snapshot.terminals.clone();
+        self.turns = snapshot.turns.clone();
     }
 
     /// Adopts a fresh snapshot and returns what changed since the cache.
@@ -138,6 +147,7 @@ impl WatchState {
             })
             .collect();
         self.cache.clear();
+        self.turns.clear();
         events
     }
 
@@ -177,6 +187,7 @@ impl WatchState {
                     return Vec::new();
                 }
                 let info = wire.to_info();
+                self.turns.insert(address.to_string(), wire.turn_count());
                 self.cache.insert(address.to_string(), info.clone());
                 vec![TermEvent::Created(info)]
             }
@@ -187,20 +198,25 @@ impl WatchState {
                     .and_then(|code| i32::try_from(code).ok());
                 if let Some(info) = self.cache.get_mut(address) {
                     info.state = TermState::Exited { exit_code };
+                    info.agent = None;
                 }
                 vec![TermEvent::Exited { id, exit_code }]
             }
             "lost" => {
                 self.cache.remove(address);
+                self.turns.remove(address);
                 vec![TermEvent::Lost { id }]
             }
             "restarted" => vec![TermEvent::Restarted { id }],
             // The core no longer has the terminal, running or exited: an exited one leaves the
             // list too, so a pinned tab reads as gone rather than exited forever.
-            "removed" => match self.cache.remove(address) {
-                Some(_) => vec![TermEvent::Lost { id }],
-                None => Vec::new(),
-            },
+            "removed" => {
+                self.turns.remove(address);
+                match self.cache.remove(address) {
+                    Some(_) => vec![TermEvent::Lost { id }],
+                    None => Vec::new(),
+                }
+            }
             "labels" => self.change(address, |info| {
                 let labels = data.get("labels").unwrap_or(data);
                 if let Some(map) = labels.as_object() {
@@ -221,7 +237,61 @@ impl WatchState {
                     info.rows = rows;
                 }
             }),
+            "status" => {
+                let Some(record) = status_event(data) else {
+                    return Vec::new();
+                };
+                let turn = self.turns.get(address).copied().unwrap_or(0);
+                self.change_if(address, |info| {
+                    if matches!(info.state, TermState::Exited { .. }) {
+                        return;
+                    }
+                    info.agent = record.and_then(|record| {
+                        let mut agent = agent_from(record, turn, None)?;
+                        if let Some(old) = &info.agent {
+                            if (old.state, &old.word) == (agent.state, &agent.word) {
+                                agent.changed_ms = old.changed_ms;
+                            }
+                        }
+                        Some(agent)
+                    });
+                })
+            }
+            "turn" => {
+                let Some(turn) = turn_event(data) else {
+                    return Vec::new();
+                };
+                self.turns.insert(address.to_string(), turn);
+                self.change_if(address, |info| {
+                    if let Some(agent) = &mut info.agent {
+                        agent.turn = turn;
+                    }
+                })
+            }
+            "title" => {
+                let Some(title) = title_event(data) else {
+                    return Vec::new();
+                };
+                self.change_if(address, |info| info.title = title)
+            }
             _ => Vec::new(),
+        }
+    }
+
+    /// Applies `update` to a cached terminal and reports it only when it differs afterwards.
+    fn change_if(&mut self, address: &str, update: impl FnOnce(&mut TermInfo)) -> Vec<TermEvent> {
+        match self.cache.get_mut(address) {
+            Some(info) => {
+                let before = info.clone();
+                update(info);
+                info.normalize();
+                if *info == before {
+                    Vec::new()
+                } else {
+                    vec![TermEvent::Changed(info.clone())]
+                }
+            }
+            None => Vec::new(),
         }
     }
 
@@ -249,6 +319,20 @@ pub(super) fn diff(
             None => events.push(TermEvent::Lost { id: old.id.clone() }),
             Some(new) => match (&old.state, &new.state) {
                 (TermState::Running, TermState::Exited { exit_code }) => {
+                    // What else changed during the gap (its title, labels or size) is reported
+                    // first, while it is still listed running; `Exited` then ends it.
+                    let last = TermInfo {
+                        state: TermState::Running,
+                        agent: None,
+                        ..new.clone()
+                    };
+                    let was = TermInfo {
+                        agent: None,
+                        ..old.clone()
+                    };
+                    if last != was {
+                        events.push(TermEvent::Changed(last));
+                    }
                     events.push(TermEvent::Exited {
                         id: new.id.clone(),
                         exit_code: *exit_code,
@@ -280,6 +364,7 @@ mod tests {
 
     use super::*;
     use crate::core::TerminalList;
+    use crate::model::{AgentKind, AgentState, AgentStatus};
     use crate::ports::{GitEntry, GitProbe};
 
     fn core_a() -> BackendInfo {
@@ -333,6 +418,8 @@ mod tests {
             labels: BTreeMap::new(),
             cols: 80,
             rows: 24,
+            title: None,
+            agent: None,
         }
     }
 
@@ -342,9 +429,57 @@ mod tests {
         state
     }
 
+    const META: &str = include_str!("fixtures/meta.json");
+
+    /// The captured `kind` lines of `t2`, in order.
+    fn captured(kind: &str) -> Vec<&'static str> {
+        EVENTS
+            .lines()
+            .filter(|line| {
+                line.contains(&format!("\"type\":\"{kind}\""))
+                    && line.contains("\"terminal\":\"t2\"")
+            })
+            .collect()
+    }
+
+    /// `line` with another sequence number.
+    fn reseq(line: &str, seq: u64) -> String {
+        let mut value: Value = serde_json::from_str(line).expect("json");
+        value["params"]["seq"] = seq.into();
+        value.to_string()
+    }
+
+    /// An event line of `address`.
+    fn event_line(kind: &str, seq: u64, address: &str, data: Value) -> String {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {"type": kind, "seq": seq, "terminal": address, "data": data},
+        })
+        .to_string()
+    }
+
+    /// A watch holding the captured `t2`, as its `created` line left it.
+    fn with_t2() -> WatchState {
+        let mut state = state_of(SUBSCRIBE_1);
+        let created = subscriptions()[0][0];
+        assert_eq!(state.apply_line(created).events.len(), 1);
+        state
+    }
+
+    fn agent_of<'a>(state: &'a WatchState, address: &str) -> Option<&'a AgentStatus> {
+        state.cache[address].agent.as_ref()
+    }
+
     #[test]
     fn every_captured_line_parses_or_is_ignored() {
         assert!(EVENTS.lines().count() > 8);
+        for kind in ["status", "turn", "title"] {
+            assert!(
+                !captured(kind).is_empty(),
+                "the capture has no {kind} line for t2"
+            );
+        }
         let mut state = state_of(SUBSCRIBE_1);
         for line in EVENTS.lines() {
             let parsed = parse_line(line);
@@ -382,18 +517,56 @@ mod tests {
             .iter()
             .flat_map(|line| state.apply_line(line).events)
             .collect();
-        let [created, labelled, grown, restored, exited, removed, created_b] = events.as_slice()
-        else {
-            panic!("expected seven events, got {events:?}");
+        let [created, labelled, middle @ .., exited, removed, created_b] = events.as_slice() else {
+            panic!("expected at least five events, got {events:?}");
         };
         assert!(matches!(created, TermEvent::Created(info)
             if info.id == term_id("t2") && info.state == TermState::Running));
         assert!(matches!(labelled, TermEvent::Changed(info)
             if info.labels.get("captured").map(String::as_str) == Some("yes")));
-        assert!(matches!(grown, TermEvent::Changed(info) if (info.cols, info.rows) == (100, 30)));
-        assert!(
-            matches!(restored, TermEvent::Changed(info) if (info.cols, info.rows) == (200, 120))
-        );
+        let changed: Vec<&TermInfo> = middle
+            .iter()
+            .map(|event| match event {
+                TermEvent::Changed(info) if info.id == term_id("t2") => info,
+                other => panic!("expected Changed(t2), got {other:?}"),
+            })
+            .collect();
+        assert!(changed
+            .iter()
+            .any(|info| (info.cols, info.rows) == (100, 30)));
+        assert!(changed
+            .iter()
+            .any(|info| (info.cols, info.rows) == (200, 120)));
+        let mut states: Vec<AgentState> = Vec::new();
+        for agent in changed.iter().filter_map(|info| info.agent.as_ref()) {
+            if states.last() != Some(&agent.state) {
+                states.push(agent.state);
+            }
+        }
+        let unknown_passed = META.contains("the core passed it on");
+        let mut expected = vec![AgentState::Working, AgentState::Blocked, AgentState::Done];
+        if unknown_passed {
+            expected.push(AgentState::Unknown);
+        }
+        assert_eq!(states, expected);
+        let first_of = |state: AgentState| {
+            changed
+                .iter()
+                .filter_map(|info| info.agent.as_ref())
+                .find(|agent| agent.state == state)
+                .expect("the state is captured")
+        };
+        let working = first_of(AgentState::Working);
+        assert_eq!(working.progress, Some(10));
+        assert_eq!(working.msg.as_deref(), Some("reading"));
+        let blocked = first_of(AgentState::Blocked);
+        assert_eq!(blocked.kind, Some(AgentKind::Permission));
+        assert_eq!(blocked.msg.as_deref(), Some("Allow Bash?"));
+        let done = first_of(AgentState::Done);
+        assert!(done.turn > working.turn, "{done:?} after {working:?}");
+        let last = changed.last().expect("a last middle event");
+        assert_eq!(last.title.as_deref(), Some("capture-a"));
+        assert_eq!(last.agent, None, "the core's null status clears it");
         assert!(matches!(exited, TermEvent::Exited { id, .. } if *id == term_id("t2")));
         assert_eq!(
             *removed,
@@ -405,6 +578,192 @@ mod tests {
             !state.cache.contains_key("t2"),
             "a removed terminal leaves the cache"
         );
+        assert!(!state.turns.contains_key("t2"));
+    }
+
+    #[test]
+    fn snapshot_reads_agent_status_and_title() {
+        let first = snapshot(SUBSCRIBE_1);
+        let info = &first.terminals["t1"];
+        let agent = info.agent.as_ref().expect("Z reported");
+        assert_eq!(agent.state, AgentState::Working);
+        assert_eq!(agent.progress, Some(40));
+        assert_eq!(agent.msg.as_deref(), Some("building Z"));
+        assert_eq!(agent.app.as_deref(), Some("claude"));
+        assert_eq!(agent.turn, 0);
+        assert!(agent.changed_ms.is_some());
+        assert_eq!(info.title.as_deref(), Some("capture-z"));
+        let blank = SUBSCRIBE_1.replace("\"title\":\"capture-z\"", "\"title\":\"\"");
+        assert_ne!(blank, SUBSCRIBE_1);
+        assert_eq!(snapshot(&blank).terminals["t1"].title, None);
+        let silent = &snapshot(SUBSCRIBE_2).terminals["t3"];
+        assert_eq!((&silent.title, &silent.agent), (&None, &None));
+    }
+
+    #[test]
+    fn an_unknown_state_word_maps_to_unknown_with_its_word() {
+        let working = captured("status")[0];
+        for (word, expected) in [
+            ("  thinking  ", Some("thinking")),
+            ("   ", None),
+            (&"x".repeat(100), Some(&*"x".repeat(64))),
+        ] {
+            let mut state = with_t2();
+            let line = working.replace("\"state\":\"working\"", &format!("\"state\":\"{word}\""));
+            assert_eq!(state.apply_line(&line).events.len(), 1, "{word:?}");
+            let agent = agent_of(&state, "t2").expect("an agent");
+            assert_eq!(agent.state, AgentState::Unknown);
+            assert_eq!(agent.word.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn unparsable_status_turn_and_title_lines_are_ignored() {
+        let mut state = with_t2();
+        let before = state.cache.clone();
+        let cases = [
+            ("status", serde_json::json!({})),
+            ("status", serde_json::json!({"status": 3})),
+            ("status", serde_json::json!({"status": "working"})),
+            ("status", serde_json::json!({"status": {"progress": 1}})),
+            ("status", serde_json::json!({"status": {"state": 7}})),
+            ("turn", serde_json::json!({})),
+            ("turn", serde_json::json!({"turn": "1"})),
+            ("turn", serde_json::json!({"turn": -1})),
+            ("title", serde_json::json!({})),
+            ("title", serde_json::json!({"title": 3})),
+            ("title", Value::Null),
+        ];
+        for (n, (kind, data)) in cases.into_iter().enumerate() {
+            let line = event_line(kind, 1_000 + n as u64, "t2", data.clone());
+            assert_eq!(state.apply_line(&line), Applied::default(), "{kind} {data}");
+        }
+        assert_eq!(state.cache, before);
+    }
+
+    #[test]
+    fn status_lines_that_change_nothing_report_nothing() {
+        let mut state = with_t2();
+        let status = captured("status")[0];
+        assert_eq!(state.apply_line(status).events.len(), 1);
+        let title = captured("title")[0];
+        assert_eq!(state.apply_line(title).events.len(), 1);
+        assert_eq!(state.apply_line(&reseq(status, 2_000)), Applied::default());
+        assert_eq!(state.apply_line(&reseq(title, 2_001)), Applied::default());
+        let turn = event_line("turn", 2_002, "t2", serde_json::json!({"turn": 0}));
+        assert_eq!(
+            state.apply_line(&turn),
+            Applied::default(),
+            "the turn was 0"
+        );
+        let changed = event_line("turn", 2_003, "t2", serde_json::json!({"turn": 5}));
+        assert_eq!(state.apply_line(&changed).events.len(), 1);
+        assert_eq!(
+            state.apply_line(&reseq(&changed, 2_004)),
+            Applied::default()
+        );
+        let nothing = event_line("title", 2_005, "t9", serde_json::json!({"title": "x"}));
+        assert_eq!(
+            state.apply_line(&nothing),
+            Applied::default(),
+            "an unknown terminal"
+        );
+    }
+
+    #[test]
+    fn a_turn_keeps_its_count_while_the_terminal_has_no_agent() {
+        let mut state = with_t2();
+        let turn = event_line("turn", 3_000, "t2", serde_json::json!({"turn": 2}));
+        assert_eq!(
+            state.apply_line(&turn),
+            Applied::default(),
+            "no agent to carry it"
+        );
+        assert_eq!(state.turns["t2"], 2);
+        let status = reseq(captured("status")[0], 3_001);
+        state.apply_line(&status);
+        assert_eq!(agent_of(&state, "t2").map(|agent| agent.turn), Some(2));
+    }
+
+    #[test]
+    fn an_exited_terminal_has_no_agent_status() {
+        let mut state = with_t2();
+        state.apply_line(captured("status")[0]);
+        assert!(agent_of(&state, "t2").is_some());
+        let finished = reseq(captured("finished")[0], 4_000);
+        state.apply_line(&finished);
+        assert!(matches!(state.cache["t2"].state, TermState::Exited { .. }));
+        assert_eq!(agent_of(&state, "t2"), None);
+        let status = reseq(captured("status")[0], 4_001);
+        assert_eq!(state.apply_line(&status), Applied::default());
+        let turn = event_line("turn", 4_002, "t2", serde_json::json!({"turn": 9}));
+        assert_eq!(state.apply_line(&turn), Applied::default());
+        assert_eq!(agent_of(&state, "t2"), None);
+
+        let finished_snapshot = SUBSCRIBE_1.replace("\"state\":\"live\"", "\"state\":\"finished\"");
+        assert_ne!(finished_snapshot, SUBSCRIBE_1);
+        let info = &snapshot(&finished_snapshot).terminals["t1"];
+        assert!(matches!(info.state, TermState::Exited { .. }));
+        assert_eq!(info.agent, None);
+    }
+
+    #[test]
+    fn secondary_records_are_ignored() {
+        let mut state = with_t2();
+        let status = captured("status")[0];
+        state.apply_line(status);
+        let before = state.cache.clone();
+        let mut value: Value = serde_json::from_str(&reseq(status, 5_000)).expect("json");
+        value["params"]["data"]["records"] =
+            serde_json::json!({"other": {"state": "error", "msg": "x"}});
+        assert_eq!(
+            state.apply_line(&value.to_string()),
+            Applied::default(),
+            "only the root record counts"
+        );
+        assert_eq!(state.cache, before);
+        let snapshot_with_records = SUBSCRIBE_1.replace(
+            "\"reported\":",
+            "\"records\":{\"other\":{\"state\":\"error\"}},\"reported\":",
+        );
+        let info = &snapshot(&snapshot_with_records).terminals["t1"];
+        assert_eq!(
+            info.agent.as_ref().map(|agent| agent.state),
+            Some(AgentState::Working)
+        );
+    }
+
+    #[test]
+    fn missed_and_reconnect_diffs_carry_status() {
+        let blocked = SUBSCRIBE_1.replace(
+            "\"state\":\"working\"",
+            "\"state\":\"blocked\",\"kind\":\"permission\"",
+        );
+        assert_ne!(blocked, SUBSCRIBE_1);
+        for mode in [DiffMode::Missed, DiffMode::Reconnect] {
+            let mut state = state_of(SUBSCRIBE_1);
+            let events = state.reseed(&snapshot(&blocked), mode);
+            let Some(TermEvent::Changed(info)) = events.first() else {
+                panic!("{mode:?}: {events:?}");
+            };
+            let agent = info.agent.as_ref().expect("an agent");
+            assert_eq!(
+                (agent.state, agent.kind),
+                (AgentState::Blocked, Some(AgentKind::Permission))
+            );
+            let restarted = events
+                .iter()
+                .any(|event| matches!(event, TermEvent::Restarted { .. }));
+            assert_eq!(restarted, mode == DiffMode::Reconnect, "{mode:?}");
+
+            let same = state.reseed(&snapshot(&blocked), mode);
+            assert!(
+                !same
+                    .iter()
+                    .any(|event| matches!(event, TermEvent::Changed(_))),
+                "{mode:?}: {same:?}"
+            );
+        }
     }
 
     #[test]
@@ -452,10 +811,49 @@ mod tests {
         assert!(applied.missed && applied.events.is_empty());
         let fresh = snapshot(SUBSCRIBE_2);
         let events = state.reseed(&fresh, DiffMode::Missed);
-        assert_eq!(events.len(), 1);
-        assert!(matches!(&events[0], TermEvent::Created(info) if info.id == term_id("t3")));
+        let created_t3 = TermEvent::Created(fresh.terminals["t3"].clone());
+        if META.contains("the restart kept Z's status, status_ms, turn and title") {
+            assert_eq!(events, vec![created_t3]);
+        } else {
+            assert_eq!(
+                events,
+                vec![
+                    TermEvent::Changed(fresh.terminals["t1"].clone()),
+                    created_t3
+                ]
+            );
+        }
         assert_eq!(state.last_seq, fresh.seq);
         assert_eq!(state.cache.len(), 2);
+    }
+
+    /// A resubscribe that finds a running terminal exited and retitled: the daemon's snapshot
+    /// lists it exited with the fresh title (and no agent), not the title from before the gap.
+    #[test]
+    fn a_missed_exit_carries_the_fresh_title_to_the_daemon_snapshot() {
+        let exited = SUBSCRIBE_1
+            .replace("\"state\":\"live\"", "\"state\":\"finished\"")
+            .replace("\"exit_code\":null", "\"exit_code\":0")
+            .replace("\"title\":\"capture-z\"", "\"title\":\"after the gap\"");
+        assert_ne!(exited, SUBSCRIBE_1);
+        assert!(exited.contains("after the gap") && exited.contains("\"finished\""));
+        for mode in [DiffMode::Missed, DiffMode::Reconnect] {
+            let mut state = state_of(SUBSCRIBE_1);
+            let mut list = TerminalList::new(Box::new(NoGit), core_a());
+            list.apply_list(&state.cache.values().cloned().collect::<Vec<_>>());
+            for event in state.reseed(&snapshot(&exited), mode) {
+                list.apply_event(&event);
+            }
+            let z = list
+                .snapshot(None)
+                .terminals
+                .into_iter()
+                .find(|terminal| terminal.id == term_id("t1"))
+                .expect("Z is listed");
+            assert_eq!(z.state, TerminalState::Exited, "{mode:?}");
+            assert_eq!(z.title.as_deref(), Some("after the gap"), "{mode:?}");
+            assert!(z.agent.is_none(), "{mode:?}");
+        }
     }
 
     /// The captured `created` → `finished` → `removed` of one terminal, through the daemon's
@@ -542,6 +940,7 @@ mod tests {
         let mut state = WatchState {
             last_seq: 0,
             cache: before,
+            turns: BTreeMap::new(),
         };
         let mut list = TerminalList::new(Box::new(NoGit), core_a());
         list.apply_list(&state.cache.values().cloned().collect::<Vec<_>>());
@@ -550,6 +949,7 @@ mod tests {
                 seq: 0,
                 channel: None,
                 terminals: after,
+                turns: BTreeMap::new(),
             },
             DiffMode::Reconnect,
         ) {
@@ -576,6 +976,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            turns: [("t1".to_string(), 2)].into_iter().collect(),
         };
         assert_eq!(
             state.lose_all(),
@@ -585,6 +986,7 @@ mod tests {
             ]
         );
         assert!(state.cache.is_empty());
+        assert!(state.turns.is_empty());
     }
 
     struct NoGit;
@@ -657,7 +1059,7 @@ mod tests {
         let lost = state
             .apply_line(&line("lost", 13).replace("\"terminal\":\"t1\"", "\"terminal\":\"t3\""));
         assert_eq!(lost.events, vec![TermEvent::Lost { id: term_id("t3") }]);
-        for ignored in ["keep", "status", "turn", "title", "doc"] {
+        for ignored in ["keep", "doc", "foreground"] {
             assert!(
                 state.apply_line(&line(ignored, 20)).events.is_empty(),
                 "{ignored}"
@@ -699,13 +1101,16 @@ mod tests {
     #[test]
     fn remote_events_are_dropped() {
         let mut state = state_of(SUBSCRIBE_1);
+        let mut status_lines = 0;
         for line in subscriptions()[0].iter() {
             let remote = line.replace("\"terminal\":\"t2\"", "\"terminal\":\"work/t2\"");
             let applied = state.apply_line(&remote);
             if remote != *line {
                 assert_eq!(applied, Applied::default(), "{remote}");
+                status_lines += usize::from(line.contains("\"type\":\"status\""));
             }
         }
+        assert!(status_lines > 0, "a status line was rewritten");
         let kept: Vec<&String> = state.cache.keys().collect();
         assert_eq!(kept, vec!["t1", "t3"], "t2 never appears; B does");
     }

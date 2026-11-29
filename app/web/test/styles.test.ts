@@ -301,6 +301,15 @@ describe('palette and panel header', () => {
       border: '1px solid var(--danger)',
     });
   });
+
+  it('lets a notice title shrink to its ellipsis instead of widening the rail', () => {
+    expect(declarations('.agent-notice-open')['min-width']).toBe('0');
+    expect(declarations('.agent-notice-text')['min-width']).toBe('0');
+    for (const part of ['.agent-notice-title', '.agent-notice-detail']) {
+      expect(declarations(part)).toMatchObject({ overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' });
+    }
+    expect(declarations('.agent-notice-dismiss').flex).toBe('none');
+  });
 });
 
 describe('focus and opacity', () => {

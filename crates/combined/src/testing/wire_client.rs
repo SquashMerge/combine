@@ -20,7 +20,7 @@ pub const RECV_TIMEOUT: Duration = Duration::from_secs(5);
 /// A client of the daemon's socket. A thread decodes the daemon's frames as they arrive.
 pub struct WireClient {
     stream: UnixStream,
-    frames: mpsc::Receiver<DaemonMessage>,
+    frames: mpsc::Receiver<(Instant, DaemonMessage)>,
 }
 
 impl WireClient {
@@ -31,7 +31,7 @@ impl WireClient {
         let (sender, frames) = mpsc::channel();
         thread::spawn(move || {
             while let Ok(Some(message)) = read_message::<DaemonMessage, _>(&mut reader) {
-                if sender.send(message).is_err() {
+                if sender.send((Instant::now(), message)).is_err() {
                     break;
                 }
             }
@@ -82,7 +82,7 @@ impl WireClient {
     /// [`RECV_TIMEOUT`] to come.
     pub fn recv_waiting(&self, wait: Duration) -> DaemonMessage {
         match self.frames.recv_timeout(wait) {
-            Ok(message) => message,
+            Ok((_, message)) => message,
             Err(RecvTimeoutError::Timeout) => panic!("no message within {wait:?}"),
             Err(RecvTimeoutError::Disconnected) => panic!("the daemon closed the connection"),
         }
@@ -90,6 +90,11 @@ impl WireClient {
 
     /// The next message, or `None` if none arrives within `wait` or the daemon closed.
     pub fn recv_within(&self, wait: Duration) -> Option<DaemonMessage> {
+        self.recv_timed(wait).map(|(_, message)| message)
+    }
+
+    /// The next message with the instant the decoder thread read it, or `None`.
+    pub fn recv_timed(&self, wait: Duration) -> Option<(Instant, DaemonMessage)> {
         self.frames.recv_timeout(wait).ok()
     }
 
@@ -99,7 +104,7 @@ impl WireClient {
         match self.frames.recv_timeout(RECV_TIMEOUT) {
             Err(RecvTimeoutError::Disconnected) => {}
             Err(RecvTimeoutError::Timeout) => panic!("the daemon did not close the connection"),
-            Ok(message) => panic!("expected the close, got {message:?}"),
+            Ok((_, message)) => panic!("expected the close, got {message:?}"),
         }
     }
 

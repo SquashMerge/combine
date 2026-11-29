@@ -1,0 +1,246 @@
+import type {
+  AgentKind,
+  AgentState,
+  AgentView,
+  HostView,
+  HostsSnapshot,
+  SpaceView,
+  TerminalSummary,
+} from './hosts';
+import { isLive } from './hosts';
+import type { DecimalU64, HostId, TermId } from './ids';
+import type { SpaceKey } from './space';
+
+/** How many notices stack in the rail (a starting value). */
+export const NOTICE_CAP = 3;
+
+/** A terminal's identity across hosts. */
+export function terminalKey(hostId: HostId, id: TermId): string {
+  return `${hostId} ${id}`;
+}
+
+/** The turn at which this client last saw each terminal's `done`, by terminal key. */
+export type Seen = ReadonlyMap<string, DecimalU64>;
+
+export const NO_SEEN: Seen = new Map();
+
+/** A `done` agent whose turn this client hasn't viewed. */
+export function isDoneUnseen(agent: AgentView, seenTurn: DecimalU64 | undefined): boolean {
+  return agent.state === 'done' && seenTurn !== agent.turn;
+}
+
+function findTerminal(snapshot: HostsSnapshot, key: string): TerminalSummary | null {
+  for (const host of snapshot.hosts) {
+    if (!isLive(host) || host.hostId === null) continue;
+    for (const space of host.spaces) {
+      for (const terminal of space.terminals) {
+        if (terminalKey(host.hostId, terminal.id) === key) return terminal;
+      }
+    }
+  }
+  return null;
+}
+
+/** Marks a `done` terminal as viewed at its current turn. Any other terminal changes nothing. */
+export function markSeen(seen: Seen, snapshot: HostsSnapshot, key: string): Seen {
+  const agent = findTerminal(snapshot, key)?.agent ?? null;
+  if (agent === null || agent.state !== 'done' || seen.get(key) === agent.turn) return seen;
+  return new Map(seen).set(key, agent.turn);
+}
+
+/** Drops each mark whose terminal isn't `done` at that turn on a live host any more. */
+export function pruneSeen(seen: Seen, snapshot: HostsSnapshot): Seen {
+  let kept: Map<string, DecimalU64> | null = null;
+  for (const [key, turn] of seen) {
+    const agent = findTerminal(snapshot, key)?.agent ?? null;
+    if (agent !== null && agent.state === 'done' && agent.turn === turn) continue;
+    kept ??= new Map(seen);
+    kept.delete(key);
+  }
+  return kept ?? seen;
+}
+
+export interface AgentBadge {
+  state: AgentState;
+  text: string;
+  tooltip: string | null;
+  /** Blocked, error, or a `done` this client hasn't viewed. */
+  attention: boolean;
+}
+
+/** What a terminal row shows for its agent, or `null` when the program has made no report. */
+export function agentBadge(agent: AgentView | null, seenTurn: DecimalU64 | undefined): AgentBadge | null {
+  if (agent === null) return null;
+  let text: string = agent.state;
+  if (agent.state === 'unknown') text = agent.word ?? 'unknown';
+  if (agent.state === 'blocked' && agent.kind !== null) text = `blocked (${agent.kind})`;
+  const tooltip = [agent.progress !== null ? `${agent.progress}%` : null, agent.msg]
+    .filter((part): part is string => part !== null && part !== '')
+    .join(' · ');
+  return {
+    state: agent.state,
+    text,
+    tooltip: tooltip === '' ? null : tooltip,
+    attention:
+      agent.state === 'blocked' || agent.state === 'error' || isDoneUnseen(agent, seenTurn),
+  };
+}
+
+export interface SpaceAttention {
+  blocked: number;
+  error: number;
+  done: number;
+}
+
+/** A space's blocked and errored agents, and its `done` ones this client hasn't viewed. */
+export function spaceAttention(space: SpaceView, seen: Seen, hostId: HostId): SpaceAttention {
+  const counts: SpaceAttention = { blocked: 0, error: 0, done: 0 };
+  for (const terminal of space.terminals) {
+    const { agent } = terminal;
+    if (agent === null) continue;
+    if (agent.state === 'blocked') counts.blocked += 1;
+    else if (agent.state === 'error') counts.error += 1;
+    else if (isDoneUnseen(agent, seen.get(terminalKey(hostId, terminal.id)))) counts.done += 1;
+  }
+  return counts;
+}
+
+export interface AttentionPart {
+  state: 'blocked' | 'error' | 'done';
+  text: string;
+}
+
+/** The parts of a space badge that aren't zero, in the order blocked, error, done. */
+export function attentionParts(attention: SpaceAttention): AttentionPart[] {
+  const parts: AttentionPart[] = [];
+  if (attention.blocked > 0) parts.push({ state: 'blocked', text: `${attention.blocked} blocked` });
+  if (attention.error > 0) {
+    parts.push({
+      state: 'error',
+      text: `${attention.error} ${attention.error === 1 ? 'error' : 'errors'}`,
+    });
+  }
+  if (attention.done > 0) parts.push({ state: 'done', text: `${attention.done} done` });
+  return parts;
+}
+
+export interface AgentNotice {
+  key: string;
+  hostId: HostId;
+  /** The host connection the notice was raised in; a new connection expires it. */
+  connection: DecimalU64;
+  hostName: string;
+  space: SpaceKey;
+  terminalId: TermId;
+  name: string;
+  state: 'blocked' | 'error';
+  kind: AgentKind | null;
+}
+
+/** What each live host's terminals were doing in the last snapshot of its current connection. */
+export type NoticeBaseline = ReadonlyMap<
+  HostId,
+  { number: DecimalU64; states: ReadonlyMap<TermId, AgentState | null> }
+>;
+
+export const NO_BASELINE: NoticeBaseline = new Map();
+
+function* liveTerminals(
+  host: HostView,
+  orderSpaces: (spaces: readonly SpaceView[]) => readonly SpaceView[] = (spaces) => spaces,
+): Generator<{ hostId: HostId; space: SpaceView; terminal: TerminalSummary }> {
+  if (!isLive(host) || host.hostId === null) return;
+  for (const space of orderSpaces(host.spaces)) {
+    for (const terminal of space.terminals) yield { hostId: host.hostId, space, terminal };
+  }
+}
+
+/**
+ * Compares a snapshot with the last one of the same connection and returns a notice for each
+ * terminal that turned blocked or error. A host's first live snapshot, or the first of a new
+ * connection, only sets what later snapshots are compared with. `skip` names terminals the
+ * viewer is already looking at: they raise nothing, but their state is still recorded.
+ */
+export function observeAgents(
+  baseline: NoticeBaseline,
+  snapshot: HostsSnapshot,
+  skip: (key: string) => boolean,
+): { baseline: NoticeBaseline; fired: AgentNotice[] } {
+  const next = new Map<HostId, { number: DecimalU64; states: Map<TermId, AgentState | null> }>();
+  const fired: AgentNotice[] = [];
+  for (const host of snapshot.hosts) {
+    if (!isLive(host) || host.hostId === null) continue;
+    const before = baseline.get(host.hostId);
+    const known = before !== undefined && before.number === host.connectionNumber;
+    const states = new Map<TermId, AgentState | null>();
+    for (const { hostId, space, terminal } of liveTerminals(host)) {
+      const state = terminal.agent?.state ?? null;
+      states.set(terminal.id, state);
+      if (!known || (state !== 'blocked' && state !== 'error')) continue;
+      if ((before.states.get(terminal.id) ?? null) === state) continue;
+      const key = terminalKey(hostId, terminal.id);
+      if (skip(key)) continue;
+      fired.push({
+        key,
+        hostId,
+        connection: host.connectionNumber,
+        hostName: host.name,
+        space: space.key,
+        terminalId: terminal.id,
+        name: terminal.name,
+        state,
+        kind: terminal.agent?.kind ?? null,
+      });
+    }
+    next.set(host.hostId, { number: host.connectionNumber, states });
+  }
+  return { baseline: next, fired };
+}
+
+/** Keeps the notices whose terminal is still in that state on a live host, in the connection that raised them. */
+export function keepLiveNotices(
+  notices: readonly AgentNotice[],
+  snapshot: HostsSnapshot,
+): AgentNotice[] {
+  return notices.filter((notice) => {
+    const host = snapshot.hosts.find((h) => h.hostId === notice.hostId);
+    if (host === undefined || host.connectionNumber !== notice.connection) return false;
+    for (const { terminal } of liveTerminals(host)) {
+      if (terminal.id === notice.terminalId) return terminal.agent?.state === notice.state;
+    }
+    return false;
+  });
+}
+
+/** Newest first, one per terminal, at most [`NOTICE_CAP`]. */
+export function addNotices(
+  current: readonly AgentNotice[],
+  fired: readonly AgentNotice[],
+): AgentNotice[] {
+  const newest = [...fired].reverse();
+  const replaced = new Set(newest.map((notice) => notice.key));
+  return [...newest, ...current.filter((notice) => !replaced.has(notice.key))].slice(0, NOTICE_CAP);
+}
+
+export interface BlockedTerminal {
+  host: HostView;
+  space: SpaceView;
+  terminal: TerminalSummary;
+  kind: AgentKind | null;
+}
+
+/** Blocked terminals of live hosts, hosts in snapshot order and spaces in `orderSpaces` order. */
+export function blockedTerminals(
+  snapshot: HostsSnapshot,
+  orderSpaces?: (spaces: readonly SpaceView[]) => readonly SpaceView[],
+): BlockedTerminal[] {
+  const blocked: BlockedTerminal[] = [];
+  for (const host of snapshot.hosts) {
+    for (const { space, terminal } of liveTerminals(host, orderSpaces)) {
+      if (terminal.agent?.state === 'blocked') {
+        blocked.push({ host, space, terminal, kind: terminal.agent.kind });
+      }
+    }
+  }
+  return blocked;
+}

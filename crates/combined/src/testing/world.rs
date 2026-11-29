@@ -15,7 +15,7 @@ use super::{
     FakeAttachmentRef, FakeCall, FakeConfig, Mutation, ResyncMode, FAKE_PAINT_END,
     FAKE_PAINT_START, LATE_DATA, LATE_RESIZED,
 };
-use crate::model::{SpawnSpec, TermEvent, TermInfo, TermState};
+use crate::model::{AgentStatus, SpawnSpec, TermEvent, TermInfo, TermState};
 use crate::ports::{AttachEvent, AttachOptions, BackendError, BackendResult, Capabilities, Half};
 
 pub(crate) const ID_PREFIX: &str = "fake";
@@ -52,6 +52,8 @@ struct Terminal {
     labels: BTreeMap<String, String>,
     cols: u16,
     rows: u16,
+    title: Option<String>,
+    agent: Option<AgentStatus>,
     running: bool,
     fidelity: Fidelity,
     output_bytes: u64,
@@ -78,6 +80,8 @@ impl Terminal {
             labels: self.labels.clone(),
             cols: self.cols,
             rows: self.rows,
+            title: self.title.clone(),
+            agent: self.agent.clone(),
         }
     }
 }
@@ -320,6 +324,8 @@ impl World {
             labels: spec.labels,
             cols: spec.cols,
             rows: spec.rows,
+            title: None,
+            agent: None,
             running: true,
             fidelity: if self.crashed {
                 Fidelity::Inexact
@@ -356,6 +362,8 @@ impl World {
             labels: local.labels.clone(),
             cols: local.cols,
             rows: local.rows,
+            title: None,
+            agent: None,
             running: true,
             fidelity: local.fidelity,
             output_bytes: 0,
@@ -394,6 +402,7 @@ impl World {
         let address = self.terminals[index].address.clone();
         self.terminals[index].running = false;
         self.terminals[index].active = None;
+        self.terminals[index].agent = None;
         for id in self.attachment_ids(&address) {
             let att = self.attachments.get_mut(&id).expect("attachment");
             if matches!(att.state, State::Closed | State::Draining) {
@@ -419,6 +428,47 @@ impl World {
     pub(crate) fn set_cwd(&mut self, term: &TermId, cwd: &str) {
         let index = self.index_of(term);
         self.terminals[index].cwd = cwd.to_string();
+        let info = self.terminals[index].info();
+        let address = self.terminals[index].address.clone();
+        self.raise(&address, TermEvent::Changed(info));
+    }
+
+    /// Sets the program's agent status. Does nothing unless the fake reports agent status
+    /// (`capabilities.agent_state`) and the terminal runs.
+    pub(crate) fn set_agent(&mut self, term: &TermId, agent: Option<AgentStatus>) {
+        if !self.config.capabilities.agent_state {
+            return;
+        }
+        let index = self.index_of(term);
+        if !self.terminals[index].running {
+            return;
+        }
+        self.terminals[index].agent = agent;
+        self.raise_changed(index);
+    }
+
+    /// Sets the turn of the current agent status, like [`World::set_agent`]; does nothing
+    /// without one.
+    pub(crate) fn set_turn(&mut self, term: &TermId, turn: u64) {
+        if !self.config.capabilities.agent_state {
+            return;
+        }
+        let index = self.index_of(term);
+        let terminal = &mut self.terminals[index];
+        let Some(agent) = terminal.agent.as_mut().filter(|_| terminal.running) else {
+            return;
+        };
+        agent.turn = turn;
+        self.raise_changed(index);
+    }
+
+    pub(crate) fn set_title(&mut self, term: &TermId, title: Option<String>) {
+        let index = self.index_of(term);
+        self.terminals[index].title = title;
+        self.raise_changed(index);
+    }
+
+    fn raise_changed(&mut self, index: usize) {
         let info = self.terminals[index].info();
         let address = self.terminals[index].address.clone();
         self.raise(&address, TermEvent::Changed(info));

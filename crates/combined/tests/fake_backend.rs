@@ -12,7 +12,7 @@ use std::task::Context;
 use combine_protocol::{
     BackendGeneration, CloseReason, Display, Fidelity, OwnershipGeneration, TermId,
 };
-use combined::model::{SpaceId, TermEvent};
+use combined::model::{AgentKind, AgentState, AgentStatus, SpaceId, TermEvent};
 use combined::ports::{
     AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError, Capabilities, FileChange,
     FileStore, Half, StoreError, StoreRevision, TerminalBackend, WriteOutcome,
@@ -195,6 +195,110 @@ fn watch_only_has_no_input_half() {
         "set_display on a watch-only attachment yields no Facts"
     );
     block_on(att.credit(10)).unwrap();
+}
+
+fn agent_config() -> FakeConfig {
+    let mut config = FakeConfig::default();
+    config.capabilities.agent_state = true;
+    config
+}
+
+fn blocked() -> AgentStatus {
+    let mut agent = AgentStatus::new(AgentState::Blocked);
+    agent.kind = Some(AgentKind::Permission);
+    agent.progress = Some(40);
+    agent.msg = Some("Allow Bash?".to_string());
+    agent
+}
+
+fn watched(watch: &mut futures::stream::BoxStream<'static, TermEvent>) -> Vec<TermEvent> {
+    let mut events = Vec::new();
+    while let Some(Some(event)) = watch.next().now_or_never() {
+        events.push(event);
+    }
+    events
+}
+
+#[test]
+fn scripted_agent_status_turn_and_title_reach_the_watch() {
+    let (backend, control) = fake(agent_config());
+    let mut watch = block_on(backend.watch()).unwrap();
+    let term = spawn(&backend);
+    assert!(
+        matches!(&watched(&mut watch)[..], [TermEvent::Created(info)]
+        if info.title.is_none() && info.agent.is_none())
+    );
+
+    control.set_agent(&term, Some(blocked()));
+    control.set_turn(&term, 3);
+    control.set_title(&term, Some("claude".to_string()));
+    let events = watched(&mut watch);
+    let [TermEvent::Changed(agent), TermEvent::Changed(turn), TermEvent::Changed(title)] =
+        &events[..]
+    else {
+        panic!("{events:?}");
+    };
+    assert_eq!(agent.agent, Some(blocked()));
+    assert_eq!(turn.agent.as_ref().map(|status| status.turn), Some(3));
+    assert_eq!(title.title.as_deref(), Some("claude"));
+
+    let listed = block_on(backend.list()).unwrap();
+    assert_eq!(listed[0].title.as_deref(), Some("claude"));
+    assert_eq!(
+        listed[0].agent.as_ref().map(|s| (s.state, s.turn)),
+        Some((AgentState::Blocked, 3))
+    );
+
+    control.set_agent(&term, None);
+    let events = watched(&mut watch);
+    assert!(matches!(&events[..], [TermEvent::Changed(info)] if info.agent.is_none()));
+    control.set_turn(&term, 4);
+    assert!(
+        watched(&mut watch).is_empty(),
+        "a turn without an agent changes nothing"
+    );
+}
+
+#[test]
+fn without_agent_state_the_fake_never_reports_agent_status() {
+    let (backend, control) = fake(FakeConfig::default());
+    let mut watch = block_on(backend.watch()).unwrap();
+    let term = spawn(&backend);
+    watched(&mut watch);
+    control.set_agent(&term, Some(blocked()));
+    control.set_turn(&term, 3);
+    assert!(watched(&mut watch).is_empty());
+    assert_eq!(block_on(backend.list()).unwrap()[0].agent, None);
+    control.set_title(&term, Some("claude".to_string()));
+    assert!(
+        matches!(&watched(&mut watch)[..], [TermEvent::Changed(info)] if info.title.is_some()),
+        "a title is not an agent status"
+    );
+}
+
+#[test]
+fn an_exited_fake_terminal_has_no_agent_status() {
+    let (backend, control) = fake(agent_config());
+    let mut watch = block_on(backend.watch()).unwrap();
+    let term = spawn(&backend);
+    control.set_agent(&term, Some(blocked()));
+    watched(&mut watch);
+    control.exit(&term, Some(0));
+    assert!(matches!(
+        &watched(&mut watch)[..],
+        [TermEvent::Exited { .. }]
+    ));
+    assert!(
+        block_on(backend.list()).unwrap().is_empty(),
+        "the fake lists running terminals only"
+    );
+    control.set_agent(&term, Some(blocked()));
+    control.set_turn(&term, 2);
+    control.set_agent(&term, None);
+    assert!(
+        watched(&mut watch).is_empty(),
+        "an exited terminal takes no status"
+    );
 }
 
 #[test]

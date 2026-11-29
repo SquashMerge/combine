@@ -1,3 +1,4 @@
+import type { AgentState } from '../model/hosts';
 import type { PanelStatus } from './attachmentMachine';
 import './stateGlyph.css';
 
@@ -8,7 +9,8 @@ export type GlyphShape =
   | 'square'
   | 'dashed-ring'
   | 'cross'
-  | 'check';
+  | 'check'
+  | 'bang';
 
 /** Shape for a terminal's state word; `null` for a state with no glyph. */
 export function terminalStateShape(state: string): GlyphShape | null {
@@ -27,6 +29,24 @@ export function terminalStateShape(state: string): GlyphShape | null {
       return 'cross';
     default:
       return null;
+  }
+}
+
+/** Shape for an agent's state; `null` for a `done` that has been viewed. */
+export function agentStateShape(state: AgentState, attention: boolean): GlyphShape | null {
+  switch (state) {
+    case 'idle':
+      return 'ring';
+    case 'working':
+      return 'half-ring';
+    case 'done':
+      return attention ? 'check' : null;
+    case 'blocked':
+      return 'bang';
+    case 'error':
+      return 'cross';
+    case 'unknown':
+      return 'dashed-ring';
   }
 }
 
@@ -74,6 +94,13 @@ function Drawing({ shape }: { shape: GlyphShape }) {
           strokeWidth="2"
           strokeLinecap="round"
         />
+      );
+    case 'bang':
+      return (
+        <>
+          <path d="M6 2v5" fill="none" strokeWidth="2" strokeLinecap="round" />
+          <circle cx="6" cy="9.75" r="1.25" stroke="none" />
+        </>
       );
     case 'check':
       return (

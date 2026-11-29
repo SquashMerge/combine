@@ -11,7 +11,7 @@ use std::time::Duration;
 use combine_protocol::HostId;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::core::{Driver, LayoutTiming, PanelTiming, TerminalList};
+use crate::core::{Driver, LayoutTiming, PanelTiming, TerminalList, STATUS_PUSH_INTERVAL};
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{CallerIdentity, DiagramCheck, FileStore, ProjectDirs, ScratchStore, WallClock};
@@ -72,6 +72,9 @@ pub struct ServeOptions {
     /// The most `watch_terminals` answers one connection may leave unflushed. It also bounds the
     /// requests an MCP channel may queue and the replies it may leave unflushed.
     pub watch_answer_limit: usize,
+    /// The shortest time between a connection's `terminals` messages when only agent status or
+    /// titles changed (a starting value; SPEC, Wire protocol, `terminals`).
+    pub status_push_interval: Duration,
 }
 
 impl Default for ServeOptions {
@@ -88,6 +91,7 @@ impl Default for ServeOptions {
             mcp_wait: Duration::from_secs(5),
             mcp_poll: Duration::from_millis(50),
             watch_answer_limit: 16,
+            status_push_interval: STATUS_PUSH_INTERVAL,
         }
     }
 }

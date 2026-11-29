@@ -28,3 +28,7 @@
 .state-glyph[data-glyph="check"] {
   color: var(--success);
 }
+
+.state-glyph[data-glyph="bang"] {
+  color: var(--amber);
+}

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
+  type AgentView,
   type BackendView,
   type ConnectionState,
   type HostView,
@@ -19,8 +20,18 @@ export function loadFixtureSnapshot(): HostsSnapshot {
   return parseHostsSnapshot(JSON.parse(readFileSync(file, 'utf8')));
 }
 
-export function terminal(id: string, name: string, command = name, state: TerminalSummary['state'] = 'idle'): TerminalSummary {
-  return { id: id as TermId, name, command, state };
+export function terminal(
+  id: string,
+  name: string,
+  command = name,
+  state: TerminalSummary['state'] = 'idle',
+  agent: AgentView | null = null,
+): TerminalSummary {
+  return { id: id as TermId, name, command, state, agent };
+}
+
+export function agent(state: AgentView['state'], over: Partial<AgentView> = {}): AgentView {
+  return { state, word: null, kind: null, progress: null, msg: null, turn: '1' as DecimalU64, ...over };
 }
 
 export function space(hostId: HostId, path: string, terminals: TerminalSummary[] = []): SpaceView {
@@ -34,7 +45,15 @@ export function host(
   spaces: SpaceView[] = [],
   backend: BackendView | null = null,
 ): HostView {
-  return { name, hostId, connection, spaces, backend };
+  return {
+    name,
+    hostId,
+    connection,
+    spaces,
+    spacesLive: connection.kind === 'connected',
+    connectionNumber: '1' as DecimalU64,
+    backend,
+  };
 }
 
 export function snapshot(hosts: HostView[], revision = '1', error: string | null = null): HostsSnapshot {

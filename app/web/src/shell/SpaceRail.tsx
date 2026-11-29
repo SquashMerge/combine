@@ -1,9 +1,10 @@
 import { type ReactNode, useState } from 'react';
-import { type HostView, type HostsSnapshot, isConnected } from '../model/hosts';
+import { NO_SEEN, type Seen, attentionParts, spaceAttention } from '../model/agent';
+import { type HostView, type HostsSnapshot, isConnected, isLive } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { HostsPort } from '../ipc/port';
-import { StateGlyph } from '../panels/StateGlyph';
+import { StateGlyph, type GlyphShape } from '../panels/StateGlyph';
 import { connectionShape, describeConnection } from './connectionText';
 import { sortSpaces } from './order';
 import { type ActiveTerminals, TerminalList } from './TerminalList';
@@ -23,7 +24,17 @@ interface SpaceRailProps {
   onToggleAllSpaces?: () => void;
   /** The Add terminal control, shown on the selected space's row. */
   addTerminal?: ReactNode;
+  /** The `done` turns this client has viewed. */
+  seen?: Seen;
+  /** The in-app notices, shown under the header. */
+  notices?: ReactNode;
 }
+
+const ATTENTION_SHAPES: Record<'blocked' | 'error' | 'done', GlyphShape> = {
+  blocked: 'bang',
+  error: 'cross',
+  done: 'check',
+};
 
 /** The viewer's own disclosure choices: spaces opened, and spaces closed that would be open. */
 interface Disclosure {
@@ -43,6 +54,7 @@ interface HostSectionProps {
   disclosure: Disclosure;
   onToggleSpace: (id: string, expanded: boolean) => void;
   addTerminal: ReactNode;
+  seen: Seen;
 }
 
 function HostSection({
@@ -57,10 +69,12 @@ function HostSection({
   disclosure,
   onToggleSpace,
   addTerminal,
+  seen,
 }: HostSectionProps) {
   const { connection } = host;
   const [retryError, setRetryError] = useState<string | null>(null);
   const connected = isConnected(host);
+  const live = isLive(host);
   const dimmed = connected ? 'false' : 'true';
   const retry = (): void => {
     setRetryError(null);
@@ -96,6 +110,10 @@ function HostSection({
           const folder = folderName(space.key.path);
           const isSelected = selected !== null && sameSpace(selected, space.key);
           const readOnly = readOnlySpaces.has(id);
+          const parts =
+            live && host.hostId !== null
+              ? attentionParts(spaceAttention(space, seen, host.hostId))
+              : [];
           const expanded =
             onSelectTerminal !== undefined &&
             (allSpaces ||
@@ -129,6 +147,16 @@ function HostSection({
                   <span className="space-name">{folder}</span>
                   {readOnly && <span className="read-only">read-only</span>}
                 </button>
+                {parts.length > 0 && (
+                  <span className="space-attention">
+                    {parts.map((part) => (
+                      <span key={part.state} data-state={part.state}>
+                        <StateGlyph shape={ATTENTION_SHAPES[part.state]} />
+                        {part.text}
+                      </span>
+                    ))}
+                  </span>
+                )}
                 {isSelected && addTerminal}
               </div>
               {expanded && onSelectTerminal !== undefined && (
@@ -136,6 +164,7 @@ function HostSection({
                   host={host}
                   space={space}
                   active={active}
+                  seen={seen}
                   onSelectTerminal={onSelectTerminal}
                 />
               )}
@@ -172,6 +201,8 @@ export function SpaceRail({
   allSpaces = false,
   onToggleAllSpaces,
   addTerminal,
+  seen = NO_SEEN,
+  notices,
 }: SpaceRailProps) {
   const { config, hosts } = snapshot;
   const [disclosure, setDisclosure] = useState<Disclosure>({
@@ -205,6 +236,7 @@ export function SpaceRail({
           </button>
         )}
       </div>
+      {notices}
       {config.error !== null ? (
         <>
           <p role="alert">{config.error}</p>
@@ -229,6 +261,7 @@ export function SpaceRail({
             disclosure={disclosure}
             onToggleSpace={toggleSpace}
             addTerminal={addTerminal}
+            seen={seen}
           />
         ))
       )}

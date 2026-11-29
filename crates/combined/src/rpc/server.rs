@@ -35,11 +35,11 @@ use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     dropped_notice, layout_snapshot, ops_from_wire, panel_error_code, panel_folder_refusal,
-    panel_reply, panels_loading, panels_message, pin_answer, resolve_caller, ClientRender,
-    ConnectionId, DeleteFailure, Driver, LayoutEffect, LayoutOp, Layouts, MutateError,
-    PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView,
-    RenderStatuses, SpawnEffect, SpawnTicket, Spawns, TerminalList, WatchError, LAYOUT_FILE,
-    PANELS_DIR,
+    panel_reply, panels_loading, panels_message, pin_answer, resolve_caller, status_push,
+    ClientRender, ConnectionId, DeleteFailure, Driver, LayoutEffect, LayoutOp, Layouts, ListChange,
+    MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
+    PanelView, RenderStatuses, SpawnEffect, SpawnTicket, Spawns, StatusPush, TerminalList,
+    WatchError, LAYOUT_FILE, PANELS_DIR,
 };
 use crate::mcp_server::{McpAudit, McpOptions};
 use crate::model::{
@@ -97,6 +97,11 @@ struct ConnState {
     watching: bool,
     answers: VecDeque<RequestId>,
     stale: bool,
+    /// Agent status or titles changed since the connection's last `terminals` message, and
+    /// nothing else did.
+    status_stale: bool,
+    /// When the connection's last `terminals` message was queued.
+    terminals_sent: Option<Millis>,
     /// Layout replies and errors owed to the connection, in the order they arose.
     layout_out: VecDeque<LayoutOut>,
     /// The space the connection watches changed since its last layout message.
@@ -153,6 +158,7 @@ enum Wake {
     File(Option<FileChange>),
     Flush,
     Layout,
+    StatusPush,
     Spawned(SpawnTicket, BackendResult<TermId>),
     Checked(CheckDone),
     Panel,
@@ -301,6 +307,9 @@ struct Server {
     flush_armed: bool,
     layout_timer: Pin<Box<Sleep>>,
     layout_armed: bool,
+    /// Wakes the server when the earliest status-only `terminals` push is due.
+    status_timer: Pin<Box<Sleep>>,
+    status_armed: bool,
     spawns: Spawns,
     spawning: Spawning,
     panels: PanelStore,
@@ -467,6 +476,8 @@ pub async fn serve_watched(
         flush_armed: false,
         layout_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         layout_armed: false,
+        status_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        status_armed: false,
         spawns: Spawns::new(project_dirs),
         spawning: FuturesUnordered::new(),
         panels: PanelStore::new(panel_timing),
@@ -570,6 +581,7 @@ impl Server {
                 item = next_item(&mut self.changes), if self.changes.is_some() => Wake::File(item),
                 () = &mut self.flush_timer, if self.flush_armed => Wake::Flush,
                 () = &mut self.layout_timer, if self.layout_armed => Wake::Layout,
+                () = &mut self.status_timer, if self.status_armed => Wake::StatusPush,
                 Some((ticket, result)) = self.spawning.next(), if !self.spawning.is_empty() => Wake::Spawned(ticket, result),
                 Some(done) = self.checking.next(), if !self.checking.is_empty() => Wake::Checked(done),
                 () = &mut self.panel_timer, if self.panel_armed && self.panel_lane_idle() => Wake::Panel,
@@ -591,19 +603,27 @@ impl Server {
                 Wake::Driver => {}
                 Wake::Watch(Some(event)) => {
                     self.terminals.apply_event(&event);
-                    if self.terminals.take_changed() {
-                        for state in self.conns.values_mut().filter(|state| state.watching) {
-                            state.stale = true;
+                    match self.terminals.take_change() {
+                        ListChange::Terminals => {
+                            for state in self.conns.values_mut().filter(|state| state.watching) {
+                                state.stale = true;
+                            }
+                            if self.panel_lane_idle() {
+                                self.add_terminal_spaces(self.clock.now());
+                            } else if !self
+                                .panel_deferred
+                                .iter()
+                                .any(|item| matches!(item, Deferred::AddSpaces))
+                            {
+                                self.panel_deferred.push_back(Deferred::AddSpaces);
+                            }
                         }
-                        if self.panel_lane_idle() {
-                            self.add_terminal_spaces(self.clock.now());
-                        } else if !self
-                            .panel_deferred
-                            .iter()
-                            .any(|item| matches!(item, Deferred::AddSpaces))
-                        {
-                            self.panel_deferred.push_back(Deferred::AddSpaces);
+                        ListChange::StatusOnly => {
+                            for state in self.conns.values_mut().filter(|state| state.watching) {
+                                state.status_stale = true;
+                            }
                         }
+                        ListChange::None => {}
                     }
                 }
                 Wake::Watch(None) => {
@@ -623,6 +643,7 @@ impl Server {
                     self.layout_armed = false;
                     self.layouts.tick(self.clock.now());
                 }
+                Wake::StatusPush => self.status_armed = false,
                 Wake::Flush => {
                     self.flush_armed = false;
                     let now = self.clock.now();
@@ -714,6 +735,8 @@ impl Server {
                 watching: false,
                 answers: VecDeque::new(),
                 stale: false,
+                status_stale: false,
+                terminals_sent: None,
                 layout_out: VecDeque::new(),
                 layout_stale: false,
                 spawn_out: VecDeque::new(),
@@ -832,6 +855,7 @@ impl Server {
                 state.watching = false;
                 state.answers.clear();
                 state.stale = false;
+                state.status_stale = false;
                 state.layout_out.clear();
                 state.layout_stale = false;
                 state.spawn_out.clear();
@@ -1314,12 +1338,13 @@ impl Server {
         self.flush_armed = true;
     }
 
-    fn has_pending(&self) -> bool {
+    fn has_pending(&self, now: Millis) -> bool {
         let core = self.driver.core();
         self.conns.iter().any(|(conn, state)| {
             core.has_output(*conn)
                 || !state.answers.is_empty()
                 || state.stale
+                || self.status_due(state, now)
                 || !state.layout_out.is_empty()
                 || state.layout_stale
                 || !state.spawn_out.is_empty()
@@ -1327,6 +1352,38 @@ impl Server {
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
         })
+    }
+
+    /// Whether `state` owes a status-only `terminals` push that may go out at `now`.
+    fn status_due(&self, state: &ConnState, now: Millis) -> bool {
+        state.status_stale
+            && status_push(state.terminals_sent, self.options.status_push_interval, now)
+                == StatusPush::Now
+    }
+
+    /// Arms the status timer for the earliest status-only push that is owed but not yet due.
+    fn arm_status_push(&mut self, now: Millis) {
+        let earliest = self
+            .conns
+            .values()
+            .filter(|state| {
+                state.status_stale && !state.stale && state.answers.is_empty() && !state.closing
+            })
+            .filter_map(|state| {
+                match status_push(state.terminals_sent, self.options.status_push_interval, now) {
+                    StatusPush::At(at) => Some(at),
+                    StatusPush::Now => None,
+                }
+            })
+            .min();
+        match earliest {
+            Some(at) => {
+                let deadline = Instant::from_std(self.clock.instant_at(at));
+                self.status_timer.as_mut().reset(deadline);
+                self.status_armed = true;
+            }
+            None => self.status_armed = false,
+        }
     }
 
     /// What the file store answered when asked to watch `space`. A refusal is remembered and
@@ -2051,10 +2108,11 @@ impl Server {
                 .map_err(|error| {
                     ServeError::State(format!("cannot extend the ID reservation: {error}"))
                 })?;
-            if self.flush_armed || !self.has_pending() {
+            let now = self.clock.now();
+            self.arm_status_push(now);
+            if self.flush_armed || !self.has_pending(now) {
                 return Ok(());
             }
-            let now = self.clock.now();
             match self.schedule.request(now) {
                 FlushAt::Now => self.flush(now),
                 FlushAt::At(at) => {
@@ -2090,8 +2148,15 @@ impl Server {
                 .iter()
                 .map(|request| DaemonMessage::Terminals(self.terminals.snapshot(Some(*request))))
                 .collect();
-            if state.stale && batch.is_empty() {
+            let status_due = state.status_stale
+                && status_push(state.terminals_sent, self.options.status_push_interval, now)
+                    == StatusPush::Now;
+            if (state.stale || status_due) && batch.is_empty() {
                 batch.push(DaemonMessage::Terminals(self.terminals.snapshot(None)));
+            }
+            if !batch.is_empty() {
+                state.status_stale = false;
+                state.terminals_sent = Some(now);
             }
             state.answers.clear();
             state.stale = false;
