@@ -7,6 +7,7 @@ import { type SpaceKey, folderName, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
 import { describeConnection } from './connectionText';
 import { sortSpaces } from './order';
+import type { CloseOpener } from './closeQuestion';
 
 export type PaletteAction =
   | { kind: 'switch-space'; space: SpaceKey }
@@ -33,7 +34,7 @@ export interface PaletteHandlers {
   onSelectTerminal: (space: SpaceKey, terminalId: TermId) => void;
   onRetryHost: (hostName: string) => void;
   onShowPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
-  onClosePanel?: (space: SpaceKey, panel: string) => void;
+  onClosePanel?: (space: SpaceKey, panel: string, opener: CloseOpener) => void;
   onPinPanel?: (space: SpaceKey, panel: string) => void;
   onReopenPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
@@ -208,7 +209,12 @@ export function buildPaletteEntries(
   return entries;
 }
 
-export function runPaletteAction(action: PaletteAction, handlers: PaletteHandlers): void {
+/** Runs an entry; `opener` says whether Enter ran it or the pointer did. */
+export function runPaletteAction(
+  action: PaletteAction,
+  handlers: PaletteHandlers,
+  opener: CloseOpener = 'pointer',
+): void {
   switch (action.kind) {
     case 'switch-space':
       handlers.onSelectSpace(action.space);
@@ -223,7 +229,7 @@ export function runPaletteAction(action: PaletteAction, handlers: PaletteHandler
       handlers.onShowPanel?.(action.space, action.panel, action.tile);
       return;
     case 'close-panel':
-      handlers.onClosePanel?.(action.space, action.panel);
+      handlers.onClosePanel?.(action.space, action.panel, opener);
       return;
     case 'pin-panel':
       handlers.onPinPanel?.(action.space, action.panel);

@@ -402,6 +402,53 @@ describe('App panel placement and close', () => {
     expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['close', 'p2']]);
   });
 
+  it('a pointer click on × while Enter is down elsewhere opens a question with no hold', async () => {
+    const { panelPort } = await setup();
+    // Enter is down on the page, but the × is clicked with the mouse: that Enter didn't open it.
+    fireEvent.keyDown(document.body, { key: 'Enter' });
+    fireEvent.click(button('Close panel p2'), { detail: 1 });
+    fireEvent.click(button('Cancel'), { detail: 0 });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    fireEvent.click(button('Close panel p2'), { detail: 1 });
+    fireEvent.click(button('Close'), { detail: 0 });
+    expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['close', 'p2']]);
+    fireEvent.keyUp(document.body, { key: 'Enter' });
+  });
+
+  it('Enter on a focused × opens a question its held Enter cannot answer', async () => {
+    const { panelPort } = await setup();
+    const close = button('Close panel p2');
+    close.focus();
+    fireEvent.keyDown(close, { key: 'Enter' });
+    fireEvent.click(close, { detail: 0 });
+    fireEvent.click(button('Close'), { detail: 0 });
+    expect(screen.getByRole('alertdialog')).toBeTruthy();
+    expect(panelPort.actions).toEqual([]);
+    fireEvent.keyUp(document.body, { key: 'Enter' });
+    fireEvent.click(button('Close'), { detail: 0 });
+    expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['close', 'p2']]);
+  });
+
+  it("a key-opened question's hold ends when the window loses focus", async () => {
+    await setup({
+      type: 'split',
+      dir: 'h',
+      ratio: 0.5,
+      a: { type: 'tile', id: 't1', panels: ['p2'], active: 'p2' },
+      b: { type: 'tile', id: 't2', panels: ['p1'], active: 'p1' },
+    });
+    openPalette();
+    const input = screen.getByRole('combobox');
+    fireEvent.change(input, { target: { value: 'Close panel' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.click(button('Cancel'), { detail: 0 });
+    expect(screen.getByRole('alertdialog')).toBeTruthy();
+    // The window loses focus before Enter is let go, so its keyup never comes.
+    fireEvent.blur(window);
+    fireEvent.click(button('Cancel'), { detail: 0 });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
   it('a stored tab choice decides which panel the palette actions act on', async () => {
     const { panelPort } = await setup({
       type: 'split',

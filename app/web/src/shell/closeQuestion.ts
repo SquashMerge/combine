@@ -2,6 +2,12 @@ import type { DecimalU64 } from '../model/ids';
 import { type PanelLifetime, type PanelList, panelEntry } from '../model/panels';
 import type { SpaceKey } from '../model/space';
 
+/**
+ * How a close was asked for: by a key (the palette's Enter, or a keyboard activation of a ×, a click
+ * with no pointer) or by the pointer. Only a key's question can open with that key still held.
+ */
+export type CloseOpener = 'key' | 'pointer';
+
 /** The "Close panel?" question, as it was asked: about the panel at the revision the list showed. */
 export interface CloseQuestion {
   space: SpaceKey;

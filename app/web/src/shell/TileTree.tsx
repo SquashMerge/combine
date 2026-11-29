@@ -22,6 +22,12 @@ import { goneMarked } from '../panels/panelText';
 import { TerminalPanel } from '../panels/TerminalPanel';
 import { ViewPanel } from '../panels/ViewPanel';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
+import type { CloseOpener } from './closeQuestion';
+
+/** A click with no pointer (`detail` 0) came from a key on the focused ×, or from assistive tech. */
+function closeOpener(detail: number): CloseOpener {
+  return detail === 0 ? 'key' : 'pointer';
+}
 
 const NO_ACTIVE_TERMINAL = 'No active terminal. Pick one in the rail.';
 const PENDING_TERMINALS = "Waiting for the host's terminal list…";
@@ -51,7 +57,7 @@ interface TileTreeProps {
   panels?: SpacePanelsView | null;
   panelPort?: PanelPort;
   openUrlPort?: OpenUrlPort;
-  onCloseTab?: (tile: string, panel: string) => void;
+  onCloseTab?: (tile: string, panel: string, opener?: CloseOpener) => void;
   onPinPanel?: (panel: string) => void;
   /** Panels with a close or pin in flight. */
   busyPanels?: ReadonlySet<string>;
@@ -81,7 +87,7 @@ interface TerminalTabBodyProps {
   offline: OfflineReason | null;
   openTabs: ReadonlySet<string>;
   terminalPort: TerminalPort;
-  onCloseTab?: ((tile: string, panel: string) => void) | undefined;
+  onCloseTab?: ((tile: string, panel: string, opener?: CloseOpener) => void) | undefined;
   onSelectActiveTerminal?: ((terminal: string) => void) | undefined;
   onRepinTerminal?: ((previous: string, terminal: string, tile: string) => void) | undefined;
   createAdapter?: XtermAdapterFactory;
@@ -273,7 +279,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                       aria-label={`Close panel ${label}`}
                       title={tabLockTitle ?? (pending ? 'Loading…' : 'Close panel')}
                       disabled={tabLocked || pending}
-                      onClick={() => onCloseTab(node.id, panel)}
+                      onClick={(event) => onCloseTab(node.id, panel, closeOpener(event.detail))}
                     >
                       ×
                     </button>
@@ -307,7 +313,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                     aria-label={`Close panel ${label}`}
                     title={controlTitle ?? 'Close panel'}
                     disabled={blocked}
-                    onClick={() => onCloseTab(node.id, panel)}
+                    onClick={(event) => onCloseTab(node.id, panel, closeOpener(event.detail))}
                   >
                     ×
                   </button>

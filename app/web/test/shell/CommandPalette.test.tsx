@@ -258,6 +258,6 @@ describe('CommandPalette', () => {
     fireEvent.change(search(), { target: { value: 'close panel' } });
     expect(options()[0]?.getAttribute('data-palette-entry')).toBe('close-panel');
     fireEvent.keyDown(search(), { key: 'Enter' });
-    expect(onClosePanel).toHaveBeenCalledExactlyOnceWith(space, 'notes');
+    expect(onClosePanel).toHaveBeenCalledExactlyOnceWith(space, 'notes', 'key');
   });
 });

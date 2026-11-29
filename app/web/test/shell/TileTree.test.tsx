@@ -221,9 +221,12 @@ describe('TileTree panel controls', () => {
     expect(screen.queryByRole('button', { name: 'Pin panel p2' })).toBeNull();
     expect(control('Close panel p1').title).toBe('Close panel');
     expect(control('Pin panel p1').title).toBe('Keep it in the project');
-    fireEvent.click(control('Close panel p2'));
+    fireEvent.click(control('Close panel p2'), { detail: 1 });
     fireEvent.click(control('Pin panel p1'));
-    expect(onCloseTab).toHaveBeenCalledWith('t1', 'p2');
+    expect(onCloseTab).toHaveBeenCalledWith('t1', 'p2', 'pointer');
+    // A click with no pointer came from a key on the focused ×.
+    fireEvent.click(control('Close panel p2'), { detail: 0 });
+    expect(onCloseTab).toHaveBeenLastCalledWith('t1', 'p2', 'key');
     expect(onPinPanel).toHaveBeenCalledWith('p1');
   });
 

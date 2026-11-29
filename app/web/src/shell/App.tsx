@@ -37,7 +37,7 @@ import {
 } from '../model/terminalTabs';
 import { AddTerminalMenu } from './AddTerminalMenu';
 import { busyKey, busyPanelsOf } from './busyPanels';
-import { type CloseQuestion, questionStillMatches } from './closeQuestion';
+import { type CloseOpener, type CloseQuestion, questionStillMatches } from './closeQuestion';
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
 import { offlineReason } from './offlineLayout';
@@ -76,7 +76,10 @@ function findHostName(snapshot: HostsSnapshot | null, hostId: HostId): string {
   return (snapshot?.hosts ?? []).find((host) => host.hostId === hostId)?.name ?? hostId;
 }
 
-/** A close question, and whether Enter was down when it opened (the palette's Enter, or Enter on a ×). */
+/**
+ * A close question, and whether the Enter that asked for it may still be held: the palette's Enter,
+ * or Enter on a focused ×. A pointer click, or a click with no key down, holds nothing.
+ */
 type ConfirmClose = CloseQuestion & { keyHeld: boolean };
 
 interface PendingSelection {
@@ -115,8 +118,8 @@ export function App({
   const pendingFocus = useRef<{ space: string; panel: string } | null>(null);
   const previousRoot = useRef<{ space: string; root: LayoutNode } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
-  // Whether Enter is down now, so a question opened by Enter knows its key may still be held. A
-  // question opened by the pointer, or by a click with no key, has nothing to wait for.
+  // Whether Enter is down now. A question asked for by a key (not the pointer) while Enter is down
+  // was opened by that Enter, which may still be held.
   const enterDown = useRef(false);
 
   snapshotRef.current = snapshot;
@@ -483,7 +486,7 @@ export function App({
   );
 
   const closePanel = useCallback(
-    (space: SpaceKey, panel: string) => {
+    (space: SpaceKey, panel: string, opener: CloseOpener = 'pointer') => {
       if (!layoutEditable) return;
       if (isTerminalTab(panel)) {
         // A terminal tab is only ever taken out of the layout; the terminal itself is never closed.
@@ -506,7 +509,7 @@ export function App({
         label,
         lifetime: entry.summary.lifetime,
         revision: entry.summary.revision,
-        keyHeld: enterDown.current,
+        keyHeld: opener === 'key' && enterDown.current,
       });
     },
     [layout, layoutEditable, panelList, terminalTabs],
@@ -759,7 +762,7 @@ export function App({
           offline={offline}
           actionError={panelActionError}
           busyPanels={busyPanels}
-          onCloseTab={(_tile, panel) => selected !== null && closePanel(selected, panel)}
+          onCloseTab={(_tile, panel, opener) => selected !== null && closePanel(selected, panel, opener)}
           onPinPanel={(panel) => selected !== null && pinPanel(selected, panel)}
           {...(panelPort === undefined ? {} : { panelPort })}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}

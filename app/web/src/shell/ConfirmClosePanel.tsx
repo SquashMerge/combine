@@ -75,9 +75,12 @@ export function ConfirmClosePanel({
     function onKeyUp(event: globalThis.KeyboardEvent) {
       if (event.key === 'Enter') release();
     }
+    // A window that loses focus never hears the release, so the key no longer counts as held.
+    window.addEventListener('blur', release);
     document.addEventListener('keydown', onKeyDown, true);
     document.addEventListener('keyup', onKeyUp, true);
     return () => {
+      window.removeEventListener('blur', release);
       document.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('keyup', onKeyUp, true);
     };
