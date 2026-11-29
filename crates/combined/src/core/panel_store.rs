@@ -15,6 +15,7 @@ use std::mem::take;
 
 use combine_protocol::{CreatedBy, PanelError, PanelState, Renderer, SkippedPanel, MAX_FRAME_LEN};
 
+use crate::core::event_bus::{BuiltIn, BuiltInNote};
 use crate::core::layout_sync::store_error_detail;
 use crate::core::machine::Core;
 use crate::core::panel_file::{
@@ -580,10 +581,42 @@ struct SaveOp {
     kind: OpKind,
 }
 
+/// What a panel looked like when a `Changed` event was pushed, for the notes derived from it.
+#[derive(Debug, Clone)]
+struct PanelMark {
+    revision: u64,
+    state: PanelState,
+    error: Option<PanelError>,
+    persistent: bool,
+    renderer: Renderer,
+    created_by: Option<CreatedBy>,
+}
+
+/// The events `[from, to)` pushed during one close of a panel.
+struct CloseSpan {
+    from: usize,
+    to: usize,
+    space: SpaceId,
+    panel: String,
+}
+
+/// What the notes last said about a panel.
+struct Noted {
+    revision: u64,
+    state: PanelState,
+    error: Option<PanelError>,
+    persistent: bool,
+    /// Found while its space first loaded: its state changes at the same revision are silent.
+    quiet: bool,
+}
+
 #[derive(Default)]
 struct Out {
     effects: Vec<PanelEffect>,
     events: Vec<PanelEvent>,
+    marks: Vec<(usize, PanelMark)>,
+    closes: Vec<CloseSpan>,
+    loaded_at: BTreeMap<SpaceId, usize>,
     queue: VecDeque<(SpaceId, String)>,
     queued: BTreeSet<(SpaceId, String)>,
     in_flight: BTreeMap<(SpaceId, String), u64>,
@@ -912,6 +945,17 @@ impl SpaceState {
 
     fn changed(&self, out: &mut Out, id: &str) {
         if let Some(rec) = self.records.get(id) {
+            out.marks.push((
+                out.events.len(),
+                PanelMark {
+                    revision: rec.revision,
+                    state: rec.state,
+                    error: if rec.live() { rec.error.clone() } else { None },
+                    persistent: rec.lifetime == Lifetime::Persistent && !rec.pinning,
+                    renderer: rec.file.renderer,
+                    created_by: rec.file.created_by.clone(),
+                },
+            ));
             out.events.push(PanelEvent::Changed {
                 space: self.id.clone(),
                 panel: id.to_owned(),
@@ -2269,6 +2313,8 @@ pub struct PanelStore {
     out: Out,
     scratch_retry_at: Option<Millis>,
     next_sweep: Millis,
+    noted: BTreeMap<(SpaceId, String), Noted>,
+    baselined: BTreeSet<SpaceId>,
 }
 
 impl PanelStore {
@@ -2280,6 +2326,8 @@ impl PanelStore {
             out: Out::default(),
             scratch_retry_at: None,
             next_sweep: Millis(0),
+            noted: BTreeMap::new(),
+            baselined: BTreeSet::new(),
         }
     }
 
@@ -2400,7 +2448,17 @@ impl PanelStore {
         _now: Millis,
     ) -> Result<PanelView, PanelApiError> {
         let result = self
-            .in_space(space, |state, out| state.close(out, id, None))
+            .in_space(space, |state, out| {
+                let from = out.events.len();
+                let result = state.close(out, id, None);
+                out.closes.push(CloseSpan {
+                    from,
+                    to: out.events.len(),
+                    space: state.id.clone(),
+                    panel: id.to_owned(),
+                });
+                result
+            })
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
         result
@@ -2416,7 +2474,17 @@ impl PanelStore {
         _now: Millis,
     ) -> Result<PanelView, PanelApiError> {
         let result = self
-            .in_space(space, |state, out| state.close(out, id, Some(revision)))
+            .in_space(space, |state, out| {
+                let from = out.events.len();
+                let result = state.close(out, id, Some(revision));
+                out.closes.push(CloseSpan {
+                    from,
+                    to: out.events.len(),
+                    space: state.id.clone(),
+                    panel: id.to_owned(),
+                });
+                result
+            })
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
         result
@@ -2676,7 +2744,141 @@ impl PanelStore {
     }
 
     pub fn take_events(&mut self) -> Vec<PanelEvent> {
-        std::mem::take(&mut self.out.events)
+        self.take_events_and_notes().0
+    }
+
+    /// The events since the last call, and the built-in notes they mean: `panel.created`,
+    /// `panel.state`, `panel.closed`, `panel.removed` and `panel.pinned`. A space's first load
+    /// of the run notes nothing: what it finds is the baseline, and a panel found then stays
+    /// quiet about state changes at the revision it was found at.
+    pub fn take_events_and_notes(&mut self) -> (Vec<PanelEvent>, Vec<BuiltInNote>) {
+        let events = std::mem::take(&mut self.out.events);
+        let marks = std::mem::take(&mut self.out.marks);
+        let closes = std::mem::take(&mut self.out.closes);
+        let loaded_at = std::mem::take(&mut self.out.loaded_at);
+        let mut notes = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            let PanelEvent::Changed {
+                space,
+                panel,
+                revision,
+                state,
+            } = event
+            else {
+                continue;
+            };
+            let baseline = !self.baselined.contains(space)
+                && loaded_at.get(space).is_none_or(|at| index < *at);
+            let closing = closes
+                .iter()
+                .any(|c| c.from <= index && index < c.to && c.space == *space && c.panel == *panel);
+            let key = (space.clone(), panel.clone());
+            if *state == PanelState::Removed {
+                if self.noted.remove(&key).is_some() && !baseline {
+                    let (panel, revision) = (panel.clone(), *revision);
+                    let event = if closing {
+                        BuiltIn::PanelClosed { panel, revision }
+                    } else {
+                        BuiltIn::PanelRemoved { panel, revision }
+                    };
+                    notes.push(BuiltInNote {
+                        space: space.clone(),
+                        event,
+                    });
+                }
+                continue;
+            }
+            let mark = match marks.iter().find(|(at, _)| *at == index) {
+                Some((_, mark)) => mark.clone(),
+                None => match self.get(space, panel) {
+                    Ok((view, _)) => PanelMark {
+                        revision: *revision,
+                        state: *state,
+                        error: if view.revision == *revision && view.state == *state {
+                            view.error.clone()
+                        } else {
+                            None
+                        },
+                        persistent: self.noted.get(&key).is_some_and(|n| n.persistent),
+                        renderer: view.file.renderer,
+                        created_by: view.file.created_by.clone(),
+                    },
+                    Err(_) => continue,
+                },
+            };
+            match self.noted.get_mut(&key) {
+                None => {
+                    self.noted.insert(
+                        key,
+                        Noted {
+                            revision: mark.revision,
+                            state: mark.state,
+                            error: mark.error.clone(),
+                            persistent: mark.persistent,
+                            quiet: baseline,
+                        },
+                    );
+                    if !baseline {
+                        notes.push(BuiltInNote {
+                            space: space.clone(),
+                            event: BuiltIn::PanelCreated {
+                                panel: panel.clone(),
+                                revision: mark.revision,
+                                renderer: mark.renderer,
+                                created_by: mark.created_by.clone(),
+                            },
+                        });
+                        notes.push(BuiltInNote {
+                            space: space.clone(),
+                            event: BuiltIn::PanelStateChanged {
+                                panel: panel.clone(),
+                                revision: mark.revision,
+                                state: mark.state,
+                                error: mark.error,
+                            },
+                        });
+                    }
+                }
+                Some(entry) => {
+                    let pinned = mark.persistent && !entry.persistent;
+                    let same_quiet = entry.quiet && entry.revision == mark.revision;
+                    let differs = entry.revision != mark.revision
+                        || entry.state != mark.state
+                        || entry.error != mark.error;
+                    let stateful = differs && !same_quiet && !baseline;
+                    let pin_note = pinned && !baseline;
+                    entry.revision = mark.revision;
+                    entry.state = mark.state;
+                    entry.error = mark.error.clone();
+                    entry.persistent = mark.persistent;
+                    if !same_quiet || pinned {
+                        entry.quiet = baseline && entry.quiet;
+                    }
+                    if stateful {
+                        notes.push(BuiltInNote {
+                            space: space.clone(),
+                            event: BuiltIn::PanelStateChanged {
+                                panel: panel.clone(),
+                                revision: mark.revision,
+                                state: mark.state,
+                                error: mark.error,
+                            },
+                        });
+                    }
+                    if pin_note {
+                        notes.push(BuiltInNote {
+                            space: space.clone(),
+                            event: BuiltIn::PanelPinned {
+                                panel: panel.clone(),
+                                revision: mark.revision,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        self.baselined.extend(loaded_at.into_keys());
+        (events, notes)
     }
 
     pub fn next_deadline(&self) -> Option<Millis> {
@@ -2700,7 +2902,14 @@ impl PanelStore {
             if state.listed && !state.waiting_scratch.is_empty() {
                 state.admit_waiting(&mut self.out);
             }
+            let was = state.loaded;
             state.update_loaded(&self.out.scratch);
+            if !was && state.loaded {
+                self.out
+                    .loaded_at
+                    .entry(state.id.clone())
+                    .or_insert(self.out.events.len());
+            }
         }
         self.pump();
     }

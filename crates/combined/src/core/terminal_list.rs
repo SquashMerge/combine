@@ -7,6 +7,7 @@ use combine_protocol::{
     SpaceKind, TermId, TerminalInfo, TerminalState, Terminals,
 };
 
+use super::event_bus::{BuiltIn, BuiltInNote, StatusChange};
 use super::spaces::Spaces;
 use crate::model::{
     AgentKind, AgentState, AgentStatus, RootKind, Space, SpaceId, TermEvent, TermInfo, TermState,
@@ -33,6 +34,7 @@ pub struct TerminalList {
     backend: BackendInfo,
     changed: ListChange,
     agent_state: bool,
+    notes: Vec<BuiltInNote>,
 }
 
 impl TerminalList {
@@ -44,6 +46,7 @@ impl TerminalList {
             backend,
             changed: ListChange::None,
             agent_state: true,
+            notes: Vec::new(),
         }
     }
 
@@ -73,6 +76,7 @@ impl TerminalList {
     }
 
     /// Replaces the table with the backend's list, in its order. The first of any duplicate IDs wins.
+    /// It notes nothing: what the list held at start is not an event.
     pub fn apply_list(&mut self, list: &[TermInfo]) {
         self.spaces.apply_list(list);
         self.terminals.clear();
@@ -91,7 +95,17 @@ impl TerminalList {
     /// `Restarted` changes nothing. A `Changed` that touches only `agent` or `title` of a
     /// known terminal is [`ListChange::StatusOnly`]; everything else is
     /// [`ListChange::Terminals`].
+    ///
+    /// Each event also notes what it means for the space the terminal was placed in (see
+    /// [`take_notes`](Self::take_notes)).
     pub fn apply_event(&mut self, event: &TermEvent) {
+        let id = event_terminal(event);
+        let before_space = self.spaces.space_of(id).cloned();
+        let before = self
+            .terminals
+            .iter()
+            .find(|known| known.id == *id)
+            .map(|known| (known.state.clone(), known.agent.clone()));
         self.spaces.apply_event(event);
         let change = match event {
             TermEvent::Created(info) => {
@@ -129,9 +143,95 @@ impl TerminalList {
                 self.terminals.retain(|known| known.id != *id);
                 ListChange::Terminals
             }
-            TermEvent::Restarted { .. } => return,
+            TermEvent::Restarted { id } => {
+                if before.is_some() {
+                    let space = self.spaces.space_of(id).cloned().or(before_space);
+                    if let Some(space) = space {
+                        self.notes.push(BuiltInNote {
+                            space,
+                            event: BuiltIn::TerminalRestarted {
+                                terminal: id.clone(),
+                            },
+                        });
+                    }
+                }
+                return;
+            }
         };
+        let space = self.spaces.space_of(id).cloned().or(before_space);
+        if let Some(space) = space {
+            let lost = matches!(event, TermEvent::Lost { .. });
+            self.note_changes(&space, id, before, lost);
+        }
         self.mark(change);
+    }
+
+    /// Notes what the event changed about terminal `id`, in the order created, status, turn,
+    /// finished, lost.
+    fn note_changes(
+        &mut self,
+        space: &SpaceId,
+        id: &TermId,
+        before: Option<(TermState, Option<AgentStatus>)>,
+        lost: bool,
+    ) {
+        let after = self.terminals.iter().find(|known| known.id == *id);
+        let mut events = Vec::new();
+        if before.is_none() {
+            if let Some(info) = after {
+                events.push(BuiltIn::TerminalCreated {
+                    terminal: id.clone(),
+                    argv: info.argv.clone(),
+                    cwd: info.cwd.clone(),
+                });
+            }
+        }
+        let old_agent = before.as_ref().and_then(|(_, agent)| agent.clone());
+        let new_agent = after.and_then(|info| info.agent.clone());
+        let was_running = matches!(&before, Some((TermState::Running, _)));
+        let exited = match after.map(|info| &info.state) {
+            Some(TermState::Exited { exit_code }) if was_running => Some(*exit_code),
+            _ => None,
+        };
+        if old_agent != new_agent {
+            events.push(BuiltIn::AgentStatusChanged(Box::new(StatusChange {
+                terminal: id.clone(),
+                previous: old_agent.clone(),
+                status: new_agent.clone(),
+                ending: lost || exited.is_some(),
+            })));
+        }
+        if let (Some(old), Some(new)) = (&old_agent, &new_agent) {
+            if new.turn > old.turn {
+                events.push(BuiltIn::AgentTurn {
+                    terminal: id.clone(),
+                    turn: new.turn,
+                    state: new.state,
+                });
+            }
+        }
+        if let Some(exit_code) = exited {
+            events.push(BuiltIn::TerminalFinished {
+                terminal: id.clone(),
+                exit_code,
+            });
+        }
+        if before.is_some() && after.is_none() {
+            events.push(BuiltIn::TerminalLost {
+                terminal: id.clone(),
+            });
+        }
+        self.notes
+            .extend(events.into_iter().map(|event| BuiltInNote {
+                space: space.clone(),
+                event,
+            }));
+    }
+
+    /// The built-in notes the events since the last call produced, in order. Each names the
+    /// space its terminal was placed in; a terminal with no space gives none.
+    pub fn take_notes(&mut self) -> Vec<BuiltInNote> {
+        std::mem::take(&mut self.notes)
     }
 
     fn replace_or_push(&mut self, info: &TermInfo) {
@@ -199,6 +299,13 @@ impl TerminalList {
     }
 }
 
+fn event_terminal(event: &TermEvent) -> &TermId {
+    match event {
+        TermEvent::Created(info) | TermEvent::Changed(info) => &info.id,
+        TermEvent::Exited { id, .. } | TermEvent::Lost { id } | TermEvent::Restarted { id } => id,
+    }
+}
+
 fn terminal_info(info: &TermInfo) -> TerminalInfo {
     let (state, exit_code) = match info.state {
         TermState::Running => (TerminalState::Running, None),
@@ -218,7 +325,7 @@ fn terminal_info(info: &TermInfo) -> TerminalInfo {
     }
 }
 
-fn agent_info(status: &AgentStatus) -> AgentInfo {
+pub(super) fn agent_info(status: &AgentStatus) -> AgentInfo {
     AgentInfo {
         state: match status.state {
             AgentState::Idle => WireState::Idle,
