@@ -22,6 +22,15 @@ pub const TOPIC_NAME_MAX_BYTES: usize = 64;
 /// The first segments only the daemon uses.
 pub const RESERVED_NAMESPACES: [&str; 5] = ["agent", "terminal", "panel", "layout", "space"];
 
+/// The most bytes of a built-in event's payload JSON text. Only `terminal.created` carries
+/// text that can grow past it (the program's `argv` and `cwd`), and it is cut to fit.
+pub const BUILT_IN_PAYLOAD_MAX: usize = 16_384;
+/// The most bytes of the JSON text of one `argv` entry or the `cwd` of a cut
+/// `terminal.created`, the cut marker included.
+pub const BUILT_IN_TEXT_MAX: usize = 1_024;
+/// What ends a cut string, and what a cut `argv` gains in place of the entries left out.
+pub const CUT_MARK: &str = "\u{2026}";
+
 /// The bounds and rates of the bus. Starting values (SPEC, Space events and Limits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventLimits {
@@ -359,6 +368,76 @@ fn json_text<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned())
 }
 
+/// The bytes `text` takes as a JSON string, quotes included.
+fn json_len(text: &str) -> usize {
+    json_text(&text).len()
+}
+
+/// `text`, cut on a character boundary so that it and [`CUT_MARK`] take at most `max` bytes as
+/// a JSON string. Text that already fits is kept whole.
+fn cut_text(text: &str, max: usize) -> String {
+    if json_len(text) <= max {
+        return text.to_owned();
+    }
+    let room = max.saturating_sub(json_len(CUT_MARK));
+    let mut used = 2;
+    let mut end = 0;
+    for (at, c) in text.char_indices() {
+        let mut one = [0u8; 4];
+        let width = json_len(c.encode_utf8(&mut one)) - 2;
+        if used + width > room {
+            break;
+        }
+        used += width;
+        end = at + c.len_utf8();
+    }
+    let mut cut = text[..end].to_owned();
+    cut.push_str(CUT_MARK);
+    cut
+}
+
+/// The `terminal.created` payload. One whose JSON text would pass [`BUILT_IN_PAYLOAD_MAX`]
+/// has `cwd` and each `argv` entry cut to [`BUILT_IN_TEXT_MAX`], keeps the `argv` entries that
+/// still fit, in order, and ends `argv` with [`CUT_MARK`] when any were left out.
+fn created_text(terminal: &str, argv: &[String], cwd: &str) -> String {
+    let whole = json_text(&TerminalCreatedPayload {
+        terminal,
+        argv,
+        cwd,
+    });
+    if whole.len() <= BUILT_IN_PAYLOAD_MAX {
+        return whole;
+    }
+    let cwd = cut_text(cwd, BUILT_IN_TEXT_MAX);
+    let fixed = json_text(&TerminalCreatedPayload {
+        terminal,
+        argv: &[CUT_MARK.to_owned()],
+        cwd: &cwd,
+    })
+    .len();
+    let mut room = BUILT_IN_PAYLOAD_MAX.saturating_sub(fixed);
+    let mut kept: Vec<String> = Vec::new();
+    let mut left_out = false;
+    for arg in argv {
+        let arg = cut_text(arg, BUILT_IN_TEXT_MAX);
+        let width = json_len(&arg) + 1;
+        if width > room {
+            left_out = true;
+            break;
+        }
+        room -= width;
+        kept.push(arg);
+    }
+    if left_out {
+        kept.push(CUT_MARK.to_owned());
+    }
+    json_text(&TerminalCreatedPayload {
+        terminal,
+        argv: &kept,
+        cwd: &cwd,
+    })
+}
+
 fn wire_state(state: AgentState) -> WireState {
     agent_info(&AgentStatus::new(state)).state
 }
@@ -431,11 +510,7 @@ impl BuiltIn {
                 terminal,
                 argv,
                 cwd,
-            } => json_text(&TerminalCreatedPayload {
-                terminal: &terminal.0,
-                argv,
-                cwd,
-            }),
+            } => created_text(&terminal.0, argv, cwd),
             BuiltIn::TerminalFinished {
                 terminal,
                 exit_code,
@@ -593,7 +668,19 @@ impl EventBus {
                 self.layout_seen.insert(space.clone(), layout_revision);
                 self.append_built_in(&space, &BuiltIn::LayoutChanged { layout_revision }, at, ids);
             }
+            BuiltIn::TerminalFinished {
+                terminal,
+                exit_code,
+            } => {
+                self.end_status(&space, &terminal, at);
+                let finished = BuiltIn::TerminalFinished {
+                    terminal,
+                    exit_code,
+                };
+                self.append_built_in(&space, &finished, at, ids);
+            }
             BuiltIn::TerminalLost { terminal } => {
+                self.end_status(&space, &terminal, at);
                 let lost = BuiltIn::TerminalLost {
                     terminal: terminal.clone(),
                 };
@@ -905,6 +992,25 @@ impl EventBus {
             self.append_status(space, &terminal, status, at);
         } else {
             slot.pending = Some(status);
+        }
+    }
+
+    /// The terminal's program ended or the terminal left the list: whatever status waits is
+    /// dropped, and when the last status appended isn't null, a null one is appended at once,
+    /// past both buckets, so it comes before `terminal.finished` or `terminal.lost`. Core may
+    /// already hold no status for the terminal (a clear that arrived just before the end and
+    /// is still waiting), so this goes by what the bus appended, not by what core saw.
+    fn end_status(&mut self, space: &SpaceId, terminal: &TermId, at: AppendTime) {
+        let Some(slot) = self
+            .spaces
+            .get_mut(space)
+            .and_then(|bus| bus.status.get_mut(&terminal.0))
+        else {
+            return;
+        };
+        slot.pending = None;
+        if slot.appended.is_some() {
+            self.append_status(space, terminal, None, at);
         }
     }
 

@@ -3,11 +3,15 @@
 
 mod common;
 
+use combine_protocol::HostId;
 use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorCode, RequestId, SpaceInfo, SpaceKind, TermId,
     TerminalState, WatchTerminals,
 };
-use combined::core::{BuiltIn, BuiltInNote, Core, CoreConfig, TerminalList};
+use combined::core::{
+    AppendTime, BuiltIn, BuiltInNote, Core, CoreConfig, EventBus, EventLimits, IdSource,
+    TerminalList,
+};
 use combined::model::{AgentState, AgentStatus, Millis, SpaceId, TermEvent, TermInfo, TermState};
 use combined::ports::Capabilities;
 use common::{fake_backend_info, FakeGitProbe};
@@ -464,5 +468,152 @@ fn a_list_without_agent_state_notes_no_agent_events() {
     assert_eq!(
         kinds(&list.take_notes()),
         ["terminal.created", "terminal.finished"]
+    );
+}
+
+struct Counter(u64);
+
+impl IdSource for Counter {
+    fn take_id(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+}
+
+fn new_bus() -> EventBus {
+    EventBus::new(HostId("host".to_string()), EventLimits::default())
+}
+
+/// Feeds the list's notes into a bus at time `t`.
+fn feed(list: &mut TerminalList, bus: &mut EventBus, ids: &mut Counter, t: u64) {
+    for note in list.take_notes() {
+        bus.publish(
+            note,
+            AppendTime {
+                now: Millis(t),
+                time_ms: t,
+            },
+            ids,
+        );
+    }
+}
+
+fn bus_events(bus: &EventBus) -> Vec<String> {
+    bus.read(&repo(), None)
+        .events
+        .into_iter()
+        .map(|event| format!("{}:{}", event.topic, event.payload))
+        .collect()
+}
+
+/// A running terminal that spends its status bucket with 20 state changes, then has its
+/// status cleared (herdr-core's `status: null`, or the `Changed` of a missed watch's diff).
+/// The clear waits, so the list holds no status when the terminal ends.
+fn spend_then_clear(list: &mut TerminalList) {
+    list.apply_event(&TermEvent::Created(info("fake:1", "/work/repo")));
+    for n in 0..20 {
+        let state = if n % 2 == 0 {
+            AgentState::Working
+        } else {
+            AgentState::Blocked
+        };
+        list.apply_event(&TermEvent::Changed(with_agent(
+            info("fake:1", "/work/repo"),
+            status(state, 0),
+        )));
+    }
+    list.apply_event(&TermEvent::Changed(info("fake:1", "/work/repo")));
+}
+
+/// herdr-core sends `status: null` just before `finished` (fixture seq 15, 16). The bus
+/// appends that clear before `terminal.finished`, though the list noted no status change at
+/// the exit.
+#[test]
+fn a_clear_that_waits_lands_before_finished_through_the_list() {
+    let mut list = list();
+    let mut bus = new_bus();
+    let mut ids = Counter(0);
+    spend_then_clear(&mut list);
+    list.apply_event(&TermEvent::Exited {
+        id: id("fake:1"),
+        exit_code: Some(0),
+    });
+    feed(&mut list, &mut bus, &mut ids, 0);
+    bus.flush(AppendTime {
+        now: Millis(50),
+        time_ms: 50,
+    });
+    let got = bus_events(&bus);
+    assert_eq!(
+        got[got.len() - 2..],
+        [
+            r#"agent.status:{"terminal":"fake:1","status":null}"#.to_owned(),
+            r#"terminal.finished:{"terminal":"fake:1","exit_code":0}"#.to_owned()
+        ],
+        "{got:?}"
+    );
+    assert_eq!(bus.next_deadline(Millis(50)), None);
+}
+
+/// The same for a terminal the backend removes before the clear's turn comes.
+#[test]
+fn a_clear_that_waits_lands_before_lost_through_the_list() {
+    let mut list = list();
+    let mut bus = new_bus();
+    let mut ids = Counter(0);
+    spend_then_clear(&mut list);
+    list.apply_event(&TermEvent::Lost { id: id("fake:1") });
+    feed(&mut list, &mut bus, &mut ids, 0);
+    let got = bus_events(&bus);
+    assert_eq!(
+        got[got.len() - 2..],
+        [
+            r#"agent.status:{"terminal":"fake:1","status":null}"#.to_owned(),
+            r#"terminal.lost:{"terminal":"fake:1"}"#.to_owned()
+        ],
+        "{got:?}"
+    );
+    assert_eq!(bus.next_deadline(Millis(0)), None);
+}
+
+/// A terminal listed at start (the baseline) ends with no status ever appended: no clear is
+/// added. A backend without `agent_state` gives the bus no status either.
+#[test]
+fn a_terminal_with_no_status_ends_with_no_clear() {
+    let mut start = list();
+    let mut bus = new_bus();
+    let mut ids = Counter(0);
+    start.apply_list(&[info("fake:1", "/work/repo")]);
+    start.apply_event(&TermEvent::Exited {
+        id: id("fake:1"),
+        exit_code: None,
+    });
+    start.apply_event(&TermEvent::Lost { id: id("fake:1") });
+    feed(&mut start, &mut bus, &mut ids, 0);
+    assert_eq!(
+        bus_events(&bus),
+        [
+            r#"terminal.finished:{"terminal":"fake:1","exit_code":null}"#.to_owned(),
+            r#"terminal.lost:{"terminal":"fake:1"}"#.to_owned()
+        ]
+    );
+    let mut off = list();
+    off.set_agent_state(false);
+    let mut quiet = new_bus();
+    off.apply_event(&TermEvent::Created(with_agent(
+        info("fake:2", "/work/repo"),
+        status(AgentState::Working, 0),
+    )));
+    off.apply_event(&TermEvent::Exited {
+        id: id("fake:2"),
+        exit_code: Some(0),
+    });
+    feed(&mut off, &mut quiet, &mut ids, 0);
+    assert_eq!(
+        bus_events(&quiet),
+        [
+            r#"terminal.created:{"terminal":"fake:2","argv":["sh"],"cwd":"/work/repo"}"#.to_owned(),
+            r#"terminal.finished:{"terminal":"fake:2","exit_code":0}"#.to_owned()
+        ]
     );
 }

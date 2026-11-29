@@ -27,8 +27,8 @@ pub use driver::{Driver, MAX_QUEUED_COMMANDS};
 pub use effects::{BackendCommand, ConnectionId, Effect, RefusedCommand};
 pub use event_bus::{
     check_emit, classify_topic, AppendTime, BuiltIn, BuiltInNote, EmitRefusal, EventBus,
-    EventLimits, EventRead, StatusChange, TokenBucket, TopicRefusal, RESERVED_NAMESPACES,
-    TOPIC_MAX_BYTES, TOPIC_NAME_MAX_BYTES,
+    EventLimits, EventRead, StatusChange, TokenBucket, TopicRefusal, BUILT_IN_PAYLOAD_MAX,
+    BUILT_IN_TEXT_MAX, CUT_MARK, RESERVED_NAMESPACES, TOPIC_MAX_BYTES, TOPIC_NAME_MAX_BYTES,
 };
 pub use event_topics::{
     topic_list, topics_dts, BuiltInTopic, ListenedTopic, Listeners, TopicInfo, TopicList,

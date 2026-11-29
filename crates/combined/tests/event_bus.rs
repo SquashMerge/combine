@@ -4,7 +4,8 @@
 use combine_protocol::{CreatedBy, HostId, PanelError, PanelState, Renderer, TermId};
 use combined::core::{
     check_emit, classify_topic, AppendTime, BuiltIn, BuiltInNote, EmitRefusal, EventBus,
-    EventLimits, IdSource, StatusChange, TokenBucket, TopicRefusal, TOPIC_MAX_BYTES,
+    EventLimits, IdSource, StatusChange, TokenBucket, TopicRefusal, BUILT_IN_PAYLOAD_MAX,
+    BUILT_IN_TEXT_MAX, CUT_MARK, TOPIC_MAX_BYTES,
 };
 use combined::model::{
     AgentKind, AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Millis, Provenance,
@@ -526,21 +527,92 @@ fn the_host_cap_takes_from_the_space_with_the_oldest_event() {
     assert_eq!(bus.host_bytes(), 120);
 }
 
+/// Every payload fits its cap (16 KiB for an emit or a built-in) and the caps are far above
+/// it, so evicting the older events always brings a ring back under its byte cap: the newest
+/// event is never evicted, and no ring holds more than its cap.
 #[test]
 fn the_newest_event_is_never_evicted() {
     let mut ids = Ids::new();
     let mut bus = bus(EventLimits {
-        ring_bytes: 10,
-        host_bytes: 10,
+        ring_bytes: 60,
+        host_bytes: 60,
         ..EventLimits::default()
     });
     emit(&mut bus, &mut ids, "a", &payload(40), 0);
     assert_eq!(seqs(&bus, "a"), [1]);
     emit(&mut bus, &mut ids, "a", &payload(40), 1);
     assert_eq!(seqs(&bus, "a"), [2]);
+    assert_eq!(bus.ring_bytes(&space("a")), 40);
     emit(&mut bus, &mut ids, "b", &payload(40), 2);
     assert_eq!(seqs(&bus, "b"), [1]);
     assert_eq!(bus.ring_len(&space("a")), 0);
+    assert_eq!(bus.host_bytes(), 40);
+}
+
+fn created(terminal: &str, argv: Vec<String>, cwd: String) -> BuiltIn {
+    BuiltIn::TerminalCreated {
+        terminal: term(terminal),
+        argv,
+        cwd,
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CreatedBack {
+    argv: Vec<String>,
+    cwd: String,
+}
+
+#[test]
+fn a_terminal_created_with_a_huge_argv_is_cut_to_fit_and_the_ring_stays_under_its_cap() {
+    let mut ids = Ids::new();
+    let mut bus = bus(EventLimits::default());
+    let huge = "\u{1}".repeat(180_000);
+    let event = created(
+        "1",
+        vec!["echo".to_owned(), huge.clone()],
+        format!("/w{huge}"),
+    );
+    let text = event.payload_text();
+    assert!(text.len() <= BUILT_IN_PAYLOAD_MAX, "{} bytes", text.len());
+    let back: CreatedBack = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(back.argv[0], "echo");
+    assert!(back.argv[1].ends_with(CUT_MARK));
+    assert!(back.argv[1].starts_with('\u{1}'));
+    assert!(back.cwd.starts_with("/w") && back.cwd.ends_with(CUT_MARK));
+    assert!(serde_json::to_string(&back.argv[1]).unwrap().len() <= BUILT_IN_TEXT_MAX);
+    for t in 0..8 {
+        bus.publish(
+            BuiltInNote {
+                space: space("a"),
+                event: event.clone(),
+            },
+            at(t),
+            &mut ids,
+        );
+        assert!(bus.ring_bytes(&space("a")) <= EventLimits::default().ring_bytes);
+    }
+}
+
+#[test]
+fn a_terminal_created_with_many_args_keeps_those_that_fit_and_marks_the_rest() {
+    let args: Vec<String> = (0..10_000).map(|n| format!("arg-{n}")).collect();
+    let text = created("1", args.clone(), "/w".to_owned()).payload_text();
+    assert!(text.len() <= BUILT_IN_PAYLOAD_MAX);
+    let back: CreatedBack = serde_json::from_str(&text).expect("valid JSON");
+    let kept = back.argv.len() - 1;
+    assert!(kept > 100);
+    assert_eq!(back.argv[..kept], args[..kept]);
+    assert_eq!(back.argv[kept], CUT_MARK);
+    assert_eq!(back.cwd, "/w");
+}
+
+#[test]
+fn a_terminal_created_that_fits_is_kept_whole() {
+    let args = vec!["sh".to_owned(), "-c".to_owned(), "x".repeat(2_000)];
+    let event = created("1", args.clone(), "/w".to_owned());
+    let back: CreatedBack = serde_json::from_str(&event.payload_text()).expect("valid JSON");
+    assert_eq!(back.argv, args);
 }
 
 #[test]
@@ -1091,4 +1163,132 @@ fn each_pending_text_change_takes_its_own_space_token() {
         (2000, want("2"))
     );
     assert_eq!(bus.next_deadline(Millis(2000)), None);
+}
+
+fn note(event: BuiltIn) -> BuiltInNote {
+    BuiltInNote {
+        space: space("a"),
+        event,
+    }
+}
+
+/// Spends the terminal's status bucket with 20 state changes at `t`, then reports a clear at
+/// `t` that has to wait, as herdr-core's capture does (`status: null` just before `finished`).
+fn clear_waits(bus: &mut EventBus, ids: &mut Ids, t: u64) {
+    let mut current: Option<AgentStatus> = None;
+    for n in 0..20 {
+        let state = if n % 2 == 0 {
+            AgentState::Working
+        } else {
+            AgentState::Blocked
+        };
+        let next = Some(status(state, "", None));
+        bus.publish(status_note(current, next.clone(), false), at(t), ids);
+        current = next;
+    }
+    bus.publish(status_note(current, None, false), at(t), ids);
+    assert!(bus.next_deadline(Millis(t)).is_some(), "the clear waits");
+}
+
+fn topics(bus: &EventBus) -> Vec<String> {
+    bus.read(&space("a"), None)
+        .events
+        .into_iter()
+        .map(|event| event.topic)
+        .collect()
+}
+
+#[test]
+fn a_waiting_clear_is_appended_before_finished() {
+    let mut ids = Ids::new();
+    let mut bus = bus(EventLimits::default());
+    clear_waits(&mut bus, &mut ids, 0);
+    bus.publish(
+        note(BuiltIn::TerminalFinished {
+            terminal: term("1"),
+            exit_code: Some(0),
+        }),
+        at(0),
+        &mut ids,
+    );
+    let topics = topics(&bus);
+    assert_eq!(
+        topics[topics.len() - 2..],
+        ["agent.status", "terminal.finished"]
+    );
+    assert_eq!(
+        appended(&bus).last().map(|(_, p)| p.clone()),
+        Some(payload_of(None))
+    );
+    assert_eq!(bus.next_deadline(Millis(0)), None);
+    bus.flush(at(5_000));
+    assert_eq!(topics.len(), bus.ring_len(&space("a")));
+}
+
+#[test]
+fn a_waiting_clear_is_appended_before_lost() {
+    let mut ids = Ids::new();
+    let mut bus = bus(EventLimits::default());
+    clear_waits(&mut bus, &mut ids, 0);
+    bus.publish(
+        note(BuiltIn::TerminalLost {
+            terminal: term("1"),
+        }),
+        at(0),
+        &mut ids,
+    );
+    let topics = topics(&bus);
+    assert_eq!(
+        topics[topics.len() - 2..],
+        ["agent.status", "terminal.lost"]
+    );
+    assert_eq!(
+        appended(&bus).last().map(|(_, p)| p.clone()),
+        Some(payload_of(None))
+    );
+    assert_eq!(bus.next_deadline(Millis(0)), None);
+}
+
+#[test]
+fn a_finish_or_loss_with_no_status_appended_adds_no_clear() {
+    let mut ids = Ids::new();
+    let mut bus = bus(EventLimits::default());
+    // A terminal the bus never saw a status for (baseline at start, or no agent_state).
+    bus.publish(
+        note(BuiltIn::TerminalFinished {
+            terminal: term("1"),
+            exit_code: None,
+        }),
+        at(0),
+        &mut ids,
+    );
+    bus.publish(
+        note(BuiltIn::TerminalLost {
+            terminal: term("1"),
+        }),
+        at(1),
+        &mut ids,
+    );
+    // A terminal whose clear was already appended.
+    let working = Some(status(AgentState::Working, "", None));
+    bus.publish(status_note(None, working.clone(), false), at(2), &mut ids);
+    bus.publish(status_note(working, None, true), at(3), &mut ids);
+    bus.publish(
+        note(BuiltIn::TerminalFinished {
+            terminal: term("1"),
+            exit_code: Some(0),
+        }),
+        at(4),
+        &mut ids,
+    );
+    assert_eq!(
+        topics(&bus),
+        [
+            "terminal.finished",
+            "terminal.lost",
+            "agent.status",
+            "agent.status",
+            "terminal.finished"
+        ]
+    );
 }
