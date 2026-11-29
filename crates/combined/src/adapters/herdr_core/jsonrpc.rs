@@ -201,6 +201,14 @@ pub(super) struct WireTerminal {
     pub created_ms: u64,
     #[serde(default)]
     pub screen: String,
+    #[serde(default)]
+    pub status: Option<Value>,
+    #[serde(default)]
+    pub status_ms: Option<Value>,
+    #[serde(default)]
+    pub turn: Option<Value>,
+    #[serde(default)]
+    pub title: Option<Value>,
 }
 
 /// `hc:<address>`.
@@ -221,8 +229,22 @@ pub(super) fn is_remote(address: &str) -> bool {
 }
 
 impl WireTerminal {
+    /// The core's count of turns, 0 when it says none.
+    pub(super) fn turn_count(&self) -> u64 {
+        self.turn.as_ref().and_then(Value::as_u64).unwrap_or(0)
+    }
+
     pub(super) fn to_info(&self) -> TermInfo {
-        TermInfo {
+        let finished = self.state == "finished";
+        let agent = match &self.status {
+            Some(status) if !finished => super::status::agent_from(
+                status,
+                self.turn_count(),
+                self.status_ms.as_ref().and_then(Value::as_u64),
+            ),
+            _ => None,
+        };
+        let mut info = TermInfo {
             id: term_id(&self.address),
             cwd: self.cwd.clone(),
             argv: self.argv.clone(),
@@ -236,7 +258,16 @@ impl WireTerminal {
             labels: self.labels.clone(),
             cols: self.cols,
             rows: self.rows,
-        }
+            title: self
+                .title
+                .as_ref()
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+                .map(str::to_string),
+            agent,
+        };
+        info.normalize();
+        info
     }
 }
 

@@ -15,6 +15,7 @@ mod fencing;
 mod frame;
 mod jsonrpc;
 mod pair;
+mod status;
 mod watch;
 
 use std::collections::HashMap;
@@ -227,7 +228,7 @@ fn capabilities(automatic: bool) -> Capabilities {
         display_queries: true,
         automatic_replies: automatic,
         resync_signal: false,
-        agent_state: false,
+        agent_state: true,
     }
 }
 
@@ -348,8 +349,10 @@ mod tests {
         assert!(with.automatic_replies);
         assert!(with.ordered_attach && with.byte_credit && with.display_queries);
         assert_eq!(with.initial_credit, 262_144);
-        assert!(!with.resync_signal && !with.agent_state);
-        assert!(!backend(&["framed"]).capabilities().automatic_replies);
+        assert!(with.agent_state && !with.resync_signal);
+        let without = backend(&["framed"]).capabilities();
+        assert!(!without.automatic_replies);
+        assert!(without.agent_state && !without.resync_signal);
     }
 
     #[test]
