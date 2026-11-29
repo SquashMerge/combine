@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { type ReactNode, useState } from 'react';
 import { type HostView, type HostsSnapshot, isConnected } from '../model/hosts';
+import type { TermId } from '../model/ids';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { HostsPort } from '../ipc/port';
 import { StateGlyph } from '../panels/StateGlyph';
 import { connectionShape, describeConnection } from './connectionText';
 import { sortSpaces } from './order';
+import { type ActiveTerminals, TerminalList } from './TerminalList';
 import logoUrl from './combine-icon-small.svg';
 
 interface SpaceRailProps {
@@ -13,6 +15,20 @@ interface SpaceRailProps {
   port: HostsPort;
   readOnlySpaces?: ReadonlySet<string>;
   onSelect: (key: SpaceKey) => void;
+  /** Each space's active terminal, keyed by space ID. */
+  active?: ActiveTerminals;
+  onSelectTerminal?: (space: SpaceKey, id: TermId) => void;
+  /** "All spaces": every space's terminals are shown. */
+  allSpaces?: boolean;
+  onToggleAllSpaces?: () => void;
+  /** The Add terminal control, shown on the selected space's row. */
+  addTerminal?: ReactNode;
+}
+
+/** The viewer's own disclosure choices: spaces opened, and spaces closed that would be open. */
+interface Disclosure {
+  opened: ReadonlySet<string>;
+  closed: ReadonlySet<string>;
 }
 
 interface HostSectionProps {
@@ -21,9 +37,27 @@ interface HostSectionProps {
   port: HostsPort;
   readOnlySpaces: ReadonlySet<string>;
   onSelect: (key: SpaceKey) => void;
+  active: ActiveTerminals;
+  onSelectTerminal: ((space: SpaceKey, id: TermId) => void) | undefined;
+  allSpaces: boolean;
+  disclosure: Disclosure;
+  onToggleSpace: (id: string, expanded: boolean) => void;
+  addTerminal: ReactNode;
 }
 
-function HostSection({ host, selected, port, readOnlySpaces, onSelect }: HostSectionProps) {
+function HostSection({
+  host,
+  selected,
+  port,
+  readOnlySpaces,
+  onSelect,
+  active,
+  onSelectTerminal,
+  allSpaces,
+  disclosure,
+  onToggleSpace,
+  addTerminal,
+}: HostSectionProps) {
   const { connection } = host;
   const [retryError, setRetryError] = useState<string | null>(null);
   const connected = isConnected(host);
@@ -58,21 +92,53 @@ function HostSection({ host, selected, port, readOnlySpaces, onSelect }: HostSec
       )}
       <ul>
         {sortSpaces(host.spaces).map((space) => {
+          const id = spaceKeyId(space.key);
+          const folder = folderName(space.key.path);
           const isSelected = selected !== null && sameSpace(selected, space.key);
-          const readOnly = readOnlySpaces.has(spaceKeyId(space.key));
+          const readOnly = readOnlySpaces.has(id);
+          const expanded =
+            onSelectTerminal !== undefined &&
+            (allSpaces ||
+              disclosure.opened.has(id) ||
+              (isSelected && !disclosure.closed.has(id)));
           return (
-            <li key={spaceKeyId(space.key)}>
-              <button
-                type="button"
-                title={space.key.path}
-                data-dimmed={dimmed}
-                data-read-only={readOnly ? 'true' : undefined}
-                aria-current={isSelected ? 'true' : undefined}
-                onClick={() => onSelect(space.key)}
-              >
-                {folderName(space.key.path)}
-                {readOnly && <span className="read-only">read-only</span>}
-              </button>
+            <li key={id} data-space-id={id}>
+              <div className="space-row">
+                {onSelectTerminal !== undefined && (
+                  <button
+                    type="button"
+                    className="space-disclosure"
+                    aria-label={`Terminals in ${folder}`}
+                    aria-expanded={expanded}
+                    disabled={allSpaces}
+                    title={allSpaces ? 'All spaces is on' : undefined}
+                    onClick={() => onToggleSpace(id, expanded)}
+                  >
+                    <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="space-button"
+                  title={space.key.path}
+                  data-dimmed={dimmed}
+                  data-read-only={readOnly ? 'true' : undefined}
+                  aria-current={isSelected ? 'true' : undefined}
+                  onClick={() => onSelect(space.key)}
+                >
+                  <span className="space-name">{folder}</span>
+                  {readOnly && <span className="read-only">read-only</span>}
+                </button>
+                {isSelected && addTerminal}
+              </div>
+              {expanded && onSelectTerminal !== undefined && (
+                <TerminalList
+                  host={host}
+                  space={space}
+                  active={active}
+                  onSelectTerminal={onSelectTerminal}
+                />
+              )}
             </li>
           );
         })}
@@ -83,20 +149,61 @@ function HostSection({ host, selected, port, readOnlySpaces, onSelect }: HostSec
 }
 
 const NO_SPACES: ReadonlySet<string> = new Set();
+const NO_ACTIVE: ActiveTerminals = new Map();
 
+/** The app keeps a selected key whose space has left the snapshot; the rail can't show it. */
+function isListed(snapshot: HostsSnapshot, selected: SpaceKey | null): boolean {
+  if (selected === null) return false;
+  return snapshot.hosts.some((host) => host.spaces.some((space) => sameSpace(space.key, selected)));
+}
+
+/**
+ * The left column: hosts, their spaces, and each space's terminals nested under it. The
+ * selected space is open; the viewer can open others, or all of them with "All spaces".
+ */
 export function SpaceRail({
   snapshot,
   selected,
   port,
   readOnlySpaces = NO_SPACES,
   onSelect,
+  active = NO_ACTIVE,
+  onSelectTerminal,
+  allSpaces = false,
+  onToggleAllSpaces,
+  addTerminal,
 }: SpaceRailProps) {
   const { config, hosts } = snapshot;
+  const [disclosure, setDisclosure] = useState<Disclosure>({
+    opened: new Set(),
+    closed: new Set(),
+  });
+  const toggleSpace = (id: string, expanded: boolean): void => {
+    setDisclosure((current) => {
+      const opened = new Set(current.opened);
+      const closed = new Set(current.closed);
+      if (expanded) {
+        opened.delete(id);
+        closed.add(id);
+      } else {
+        closed.delete(id);
+        opened.add(id);
+      }
+      return { opened, closed };
+    });
+  };
   return (
     <nav aria-label="Spaces">
-      <div className="rail-brand">
-        <img src={logoUrl} alt="" width={29} height={28} />
-        <span className="rail-brand__name">Combine</span>
+      <div className="rail-header">
+        <div className="rail-brand">
+          <img src={logoUrl} alt="" width={29} height={28} />
+          <span className="rail-brand__name">Combine</span>
+        </div>
+        {onToggleAllSpaces !== undefined && (
+          <button type="button" aria-pressed={allSpaces} onClick={onToggleAllSpaces}>
+            All spaces
+          </button>
+        )}
       </div>
       {config.error !== null ? (
         <>
@@ -116,8 +223,20 @@ export function SpaceRail({
             port={port}
             readOnlySpaces={readOnlySpaces}
             onSelect={onSelect}
+            active={active}
+            onSelectTerminal={onSelectTerminal}
+            allSpaces={allSpaces}
+            disclosure={disclosure}
+            onToggleSpace={toggleSpace}
+            addTerminal={addTerminal}
           />
         ))
+      )}
+      {onSelectTerminal !== undefined &&
+        !allSpaces &&
+        hosts.length > 0 &&
+        !isListed(snapshot, selected) && (
+        <p className="rail-hint">Select a space to see its terminals.</p>
       )}
     </nav>
   );

@@ -199,7 +199,7 @@ describe('TileTree terminal tabs', () => {
     render(tree(port, fakeXtermFactory(), layout(tile('t1', [ACTIVE_TERMINAL_TAB])), {}, { ctx: context({ activeTerminal: null }) }));
     await flush();
     expect(tabButton(ACTIVE_TERMINAL_TAB).textContent).toBe('Active terminal');
-    expect(bodyOf('t1').textContent).toBe('No active terminal. Pick one in the navigator.');
+    expect(bodyOf('t1').textContent).toBe('No active terminal. Pick one in the rail.');
     expect(port.streams).toHaveLength(0);
   });
 

@@ -559,3 +559,36 @@ describe('AddTerminalMenu', () => {
     expect(port.listCalls().map((c) => c.space)).toEqual(['/src/alpha', '/src/beta']);
   });
 });
+
+describe('long unbroken template labels', () => {
+  afterEach(cleanup);
+
+  it("puts a long title and a long slot in the menu's wrapping label, whole", async () => {
+    const title = 'ProductionDatabaseMigrationWorkerStatusDashboard';
+    const slot = 'production-database-migration-worker-status-dashboard-slot';
+    const port = new MemorySpawnPort();
+    port.setList(
+      list({
+        templates: [
+          template({ panel: 'long-title', title }),
+          template({ panel: 'long-slot', title: null, slot, hash: HASH_2 }),
+        ],
+      }),
+    );
+    mount(port);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Add terminal' }));
+    });
+    const menu = screen.getByRole('menu', { name: 'Add terminal' });
+    const labels = [...menu.querySelectorAll('[role="menuitem"] > .label')].map((l) => l.textContent);
+    expect(labels).toEqual(['Shell', title, slot]);
+    // Every label is a plain child of the menu, which carries the wrapping (see styles.test.ts):
+    // nothing between them sets its own white-space or cuts it.
+    for (const label of menu.querySelectorAll('.label')) {
+      expect(label.closest('[role="menu"]')).toBe(menu);
+      expect(label.getAttribute('style')).toBeNull();
+    }
+    expect(within(menu).getByRole('menuitem', { name: new RegExp(`^${title}`) })).toBeTruthy();
+    expect(within(menu).getByRole('menuitem', { name: new RegExp(`^${slot}`) })).toBeTruthy();
+  });
+});

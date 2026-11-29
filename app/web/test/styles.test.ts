@@ -164,7 +164,6 @@ describe('buttons', () => {
 describe('rail', () => {
   it('sits on the surface with the selected space in purple and 600', () => {
     expect(declarations('.shell > nav').background).toBe('var(--surface)');
-    expect(declarations('.shell > section').background).toBe('var(--surface)');
     expect(declarations('nav[aria-label="Spaces"] button[aria-current="true"]')).toEqual({
       background: 'var(--purple)',
       color: 'var(--ink)',
@@ -173,11 +172,61 @@ describe('rail', () => {
   });
 
   it('raises the pressed All spaces toggle with a lavender border and 600', () => {
-    expect(declarations('section[aria-label="Terminals"] > button[aria-pressed="true"]')).toEqual({
+    expect(declarations('.rail-header > button[aria-pressed="true"]')).toEqual({
       background: 'var(--raised)',
       'border-color': 'var(--lavender)',
       'font-weight': '600',
     });
+  });
+
+  // jsdom does no layout, so these pin the rules that keep a long unbroken folder name inside the
+  // 280 px rail: the name is cut on one line, the + never shrinks under it, and the menu and its
+  // folder detail stay within the row while template commands wrap rather than being cut.
+  it('cuts a long space name on one line and keeps the + beside it', () => {
+    expect(declarations('.space-button')).toMatchObject({ flex: '1 1 0', 'min-width': '0', overflow: 'hidden' });
+    expect(declarations('.space-name')).toMatchObject({
+      'min-width': '0',
+      overflow: 'hidden',
+      'text-overflow': 'ellipsis',
+      'white-space': 'nowrap',
+    });
+    expect(declarations('.add-terminal .add-terminal__trigger')).toEqual({
+      flex: 'none',
+      width: '24px',
+      height: '24px',
+      'min-height': '24px',
+      padding: '0',
+    });
+    expect(declarations('.shell > nav')).toMatchObject({ width: '280px', 'overflow-y': 'auto' });
+  });
+
+  it('keeps the Add terminal menu within the row and wraps its folder detail', () => {
+    expect(declarations('.space-row .add-terminal [role="menu"]')).toMatchObject({
+      flex: '1 1 100%',
+      'box-sizing': 'border-box',
+      'min-width': '0',
+      'max-width': '100%',
+    });
+    expect(declarations('.add-terminal [role="menu"] button')).toMatchObject({
+      'box-sizing': 'border-box',
+      'min-width': '0',
+      'max-width': '100%',
+    });
+    expect(declarations('.add-terminal [role="menu"] button > *')).toEqual({ 'max-width': '100%' });
+    // All of the menu's text wraps anywhere: labels, slots, folders, panel IDs, reasons, errors.
+    expect(declarations('.add-terminal [role="menu"]')['overflow-wrap']).toBe('anywhere');
+    const menuRules = rules.filter((r) => selectorList(r).some((s) => s.startsWith('.add-terminal')));
+    for (const r of menuRules) {
+      expect(r.declarations['overflow-wrap'] ?? 'anywhere', r.selector).toBe('anywhere');
+      expect(r.declarations['white-space'] ?? 'pre-wrap', r.selector).toMatch(/^(pre-wrap|normal)$/);
+      expect(r.declarations['word-break'], r.selector).toBeUndefined();
+      expect(r.declarations['text-overflow'], r.selector).toBeUndefined();
+    }
+    expect(declarations('.add-terminal .command')).toMatchObject({
+      'white-space': 'pre-wrap',
+      'overflow-wrap': 'anywhere',
+    });
+    expect(declarations('.add-terminal .command')).not.toHaveProperty('text-overflow');
   });
 
   it('borders the active terminal entry in purple', () => {

@@ -84,6 +84,17 @@ export function AddTerminalMenu({
     setListing({ kind: 'loading' });
   }, [selectedId]);
 
+  // The menu sits on the selected space's row, so a change of space unmounts it rather than
+  // changing `selected`. Its pending listing and pick are dropped then too: a late reply must not
+  // reach `onSpawned` and replace the activation a newer pick asked for.
+  useEffect(
+    () => () => {
+      generation.current += 1;
+      busy.current = false;
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!showMenu) return;
     function onKeyDown(event: globalThis.KeyboardEvent) {
@@ -279,14 +290,17 @@ export function AddTerminalMenu({
     <div className="add-terminal" ref={root}>
       <button
         type="button"
-        className="button-primary"
+        className="button-primary add-terminal__trigger"
+        aria-label="Add terminal"
         aria-haspopup="menu"
         aria-expanded={showMenu}
         disabled={disabled}
-        title={title}
+        title={title ?? 'Add terminal'}
         onClick={toggle}
       >
-        Add terminal
+        <svg aria-hidden="true" width="12" height="12" viewBox="0 0 12 12">
+          <path d="M6 1.5v9M1.5 6h9" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+        </svg>
       </button>
       {showMenu && selected !== null && (
         <div role="menu" aria-label="Add terminal">
@@ -301,7 +315,7 @@ export function AddTerminalMenu({
               choose(SHELL_KEY, { kind: 'shell' });
             }}
           >
-            <span>{itemLabel(SHELL_KEY, 'Shell')}</span>
+            <span className="label">{itemLabel(SHELL_KEY, 'Shell')}</span>
             <span className="detail"> Shell in <code>{folderName(selected.path)}</code></span>
           </button>
           {listing.kind === 'loading' && <p role="status">Loading templates…</p>}
@@ -319,7 +333,7 @@ export function AddTerminalMenu({
                   choose(key, { kind: 'template', panel: template.panel, hash: template.hash });
                 }}
               >
-                <span>{itemLabel(key, template.title ?? template.slot)}</span>
+                <span className="label">{itemLabel(key, template.title ?? template.slot)}</span>
                 <code className="command">{formatCommandLine(template)}</code>
                 {template.cwd !== '' && (
                   <span className="detail">

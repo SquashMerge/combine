@@ -1,0 +1,274 @@
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { App } from '../../src/shell/App';
+import { MemoryHostsPort } from '../support/memoryHostsPort';
+import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemorySpawnPort } from '../support/memorySpawnPort';
+import { MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { MemoryClientStatePort } from '../support/memoryClientStatePort';
+import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
+
+const connected = { kind: 'connected' } as const;
+
+function sample() {
+  return snapshot([
+    host('mac', HOST_A, connected, [
+      space(HOST_A, '/src/zed', [terminal('t3', 'last')]),
+      space(HOST_A, '/src/alpha', [
+        terminal('t2', 'second', 'cmd two', 'running'),
+        terminal('t1', 'first', 'cmd one', 'waiting'),
+      ]),
+      space(HOST_A, '/src/empty'),
+    ]),
+    host('mini', HOST_B, { kind: 'reconnecting', attempt: 1 }, [
+      space(HOST_B, '/src/mimir', [terminal('t4', 'remote')]),
+    ]),
+    host('bare', null, { kind: 'connecting' }),
+  ]);
+}
+
+async function mount(port = new MemoryHostsPort(sample()), spawnPort?: MemorySpawnPort) {
+  render(
+    <App
+      terminalPort={new MemoryTerminalPort()}
+      layoutPort={new MemoryLayoutPort()}
+      port={port}
+      clientStatePort={new MemoryClientStatePort()}
+      {...(spawnPort === undefined ? {} : { spawnPort })}
+    />,
+  );
+  await screen.findByRole('navigation', { name: 'Spaces' });
+  await act(async () => {});
+}
+
+const rail = () => screen.getByRole('navigation', { name: 'Spaces' });
+const spaceButton = (host: string, name: string) =>
+  within(screen.getByRole('region', { name: host })).getByRole('button', { name });
+const disclosure = (folder: string) =>
+  within(rail()).getByRole('button', { name: `Terminals in ${folder}` });
+const terminalsOf = (folder: string) => screen.queryByRole('list', { name: `Terminals in ${folder}` });
+const shownIds = () =>
+  [...rail().querySelectorAll('li[data-term-id]')].map((row) => row.getAttribute('data-term-id'));
+const allSpaces = () => within(rail()).getByRole('button', { name: 'All spaces' });
+
+describe('the rail’s nested terminals', () => {
+  it('leads each entry with the glyph of its state and keeps its accessible name', async () => {
+    await mount();
+    fireEvent.click(spaceButton('mac', 'alpha'));
+    const entries = [...(terminalsOf('alpha')?.querySelectorAll('button.terminal-entry') ?? [])];
+    expect(entries.map((entry) => entry.firstElementChild?.getAttribute('data-glyph'))).toEqual([
+      'filled-dot',
+      'half-ring',
+    ]);
+    expect(entries.map((entry) => entry.getAttribute('aria-label'))).toEqual([
+      'second, cmd two, running',
+      'first, cmd one, waiting',
+    ]);
+    expect([...(entries[0]?.children ?? [])].map((child) => child.getAttribute('class'))).toEqual([
+      'state-glyph',
+      'name',
+      'command',
+      'state',
+    ]);
+  });
+
+  it('is one column: the header holds the brand and All spaces, and there is no second column', async () => {
+    await mount();
+    const header = rail().querySelector('.rail-header');
+    expect(header?.querySelector('.rail-brand')?.textContent).toBe('Combine');
+    expect(within(header as HTMLElement).getByRole('button', { name: 'All spaces' })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Terminals' })).toBeNull();
+    expect(document.querySelectorAll('.shell > nav, .shell > section')).toHaveLength(1);
+  });
+
+  it('prompts to select a space, with every space closed', async () => {
+    await mount();
+    expect(within(rail()).getByText('Select a space to see its terminals.')).toBeTruthy();
+    expect(shownIds()).toEqual([]);
+    expect(disclosure('alpha').getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it("opens the selected space's terminals under its row, with name, command, state", async () => {
+    await mount();
+    fireEvent.click(spaceButton('mac', 'alpha'));
+    expect(disclosure('alpha').getAttribute('aria-expanded')).toBe('true');
+    expect(within(rail()).queryByText('Select a space to see its terminals.')).toBeNull();
+    const list = terminalsOf('alpha');
+    expect(list?.closest('li[data-space-id]')?.querySelector('.space-button')?.textContent).toBe('alpha');
+    const rows = [...(list?.querySelectorAll('li') ?? [])];
+    expect(rows.map((r) => r.getAttribute('data-term-id'))).toEqual(['t2', 't1']);
+    expect(rows[0]?.querySelector('.name')?.textContent).toBe('second');
+    expect(rows[0]?.querySelector('.command')?.textContent).toBe('cmd two');
+    expect(rows[0]?.querySelector('.state')?.textContent).toBe('running');
+    expect(shownIds()).toEqual(['t2', 't1']);
+    fireEvent.click(spaceButton('mac', 'empty'));
+    expect(within(rail()).getByText('No terminals in this space.')).toBeTruthy();
+    expect(shownIds()).toEqual([]);
+  });
+
+  it('opens a space that is not selected without selecting it', async () => {
+    await mount();
+    fireEvent.click(spaceButton('mac', 'alpha'));
+    fireEvent.click(disclosure('zed'));
+    expect(disclosure('zed').getAttribute('aria-expanded')).toBe('true');
+    expect(shownIds()).toEqual(['t2', 't1', 't3']);
+    expect(spaceButton('mac', 'alpha').getAttribute('aria-current')).toBe('true');
+    expect(spaceButton('mac', 'zed').getAttribute('aria-current')).toBeNull();
+    fireEvent.click(disclosure('zed'));
+    expect(shownIds()).toEqual(['t2', 't1']);
+  });
+
+  it('picking a terminal in another space selects that space and marks the terminal', async () => {
+    await mount();
+    fireEvent.click(spaceButton('mac', 'alpha'));
+    fireEvent.click(disclosure('zed'));
+    fireEvent.click(within(terminalsOf('zed') as HTMLElement).getByRole('button', { name: /^last/ }));
+    expect(spaceButton('mac', 'zed').getAttribute('aria-current')).toBe('true');
+    expect(spaceButton('mac', 'alpha').getAttribute('aria-current')).toBeNull();
+    expect(rail().querySelector('[data-term-id="t3"]')?.getAttribute('aria-current')).toBe('true');
+  });
+
+  it('closes the selected space when asked, and it stays closed until opened again', async () => {
+    await mount();
+    fireEvent.click(spaceButton('mac', 'alpha'));
+    fireEvent.click(disclosure('alpha'));
+    expect(disclosure('alpha').getAttribute('aria-expanded')).toBe('false');
+    expect(shownIds()).toEqual([]);
+    fireEvent.click(spaceButton('mac', 'alpha'));
+    expect(shownIds()).toEqual([]);
+    fireEvent.click(disclosure('alpha'));
+    expect(shownIds()).toEqual(['t2', 't1']);
+  });
+
+  it('All spaces opens every space, by host then space, and turning it off restores the choice', async () => {
+    await mount();
+    fireEvent.click(spaceButton('mac', 'zed'));
+    fireEvent.click(allSpaces());
+    expect(allSpaces().getAttribute('aria-pressed')).toBe('true');
+    expect(shownIds()).toEqual(['t2', 't1', 't3', 't4']);
+    expect(within(rail()).getByText('No terminals in this space.')).toBeTruthy();
+    expect((disclosure('alpha') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(allSpaces());
+    expect(allSpaces().getAttribute('aria-pressed')).toBe('false');
+    expect(shownIds()).toEqual(['t3']);
+  });
+
+  it('dims rows of a host that is not connected', async () => {
+    await mount();
+    fireEvent.click(allSpaces());
+    const dim = (id: string) => rail().querySelector(`[data-term-id="${id}"]`)?.getAttribute('data-dimmed');
+    expect(dim('t1')).toBe('false');
+    expect(dim('t4')).toBe('true');
+  });
+
+  it('prompts again when the selected space disappears', async () => {
+    const port = new MemoryHostsPort(sample());
+    await mount(port);
+    fireEvent.click(spaceButton('mac', 'alpha'));
+    expect(shownIds()).toEqual(['t2', 't1']);
+    act(() =>
+      port.push(
+        snapshot([host('mac', HOST_A, connected, [space(HOST_A, '/src/zed', [terminal('t3', 'last')])])], '2'),
+      ),
+    );
+    expect(shownIds()).toEqual([]);
+    expect(within(rail()).getByText('Select a space to see its terminals.')).toBeTruthy();
+    fireEvent.click(spaceButton('mac', 'zed'));
+    expect(within(rail()).queryByText('Select a space to see its terminals.')).toBeNull();
+  });
+
+  it('says No terminals in this space for every open space when All spaces finds none', async () => {
+    await mount(
+      new MemoryHostsPort(
+        snapshot([host('a', HOST_A, connected, [space(HOST_A, '/x'), space(HOST_A, '/y')])]),
+      ),
+    );
+    fireEvent.click(allSpaces());
+    expect(within(rail()).getAllByText('No terminals in this space.')).toHaveLength(2);
+    expect(shownIds()).toEqual([]);
+  });
+
+  it('keeps a 60-character unbroken folder name to its own button, beside the +', async () => {
+    const long = 'a'.repeat(30) + 'B'.repeat(30);
+    await mount(
+      new MemoryHostsPort(snapshot([host('a', HOST_A, connected, [space(HOST_A, `/src/${long}`)])])),
+      new MemorySpawnPort(),
+    );
+    fireEvent.click(spaceButton('a', long));
+    const button = spaceButton('a', long);
+    // The full name stays the accessible name and the hover title shows the path.
+    expect(button.getAttribute('title')).toBe(`/src/${long}`);
+    const name = button.querySelector('.space-name');
+    expect(name?.textContent).toBe(long);
+    expect(button.firstElementChild).toBe(name);
+    // The + is the row's own item after the space button, never inside the text's box.
+    const row = button.closest('.space-row') as HTMLElement;
+    const add = within(row).getByRole('button', { name: 'Add terminal' });
+    expect(button.contains(add)).toBe(false);
+    expect([...row.children].map((child) => child.className)).toEqual([
+      'space-disclosure',
+      'space-button',
+      'add-terminal',
+    ]);
+    await act(async () => {
+      fireEvent.click(add);
+    });
+    const shell = within(screen.getByRole('menu', { name: 'Add terminal' })).getByRole('menuitem', {
+      name: /^Shell/,
+    });
+    expect(shell.querySelector('.detail code')?.textContent).toBe(long);
+  });
+
+  it('puts the + Add terminal on the selected space’s row only, and it opens the menu', async () => {
+    await mount(new MemoryHostsPort(sample()), new MemorySpawnPort());
+    expect(within(rail()).queryByRole('button', { name: 'Add terminal' })).toBeNull();
+    fireEvent.click(spaceButton('mac', 'alpha'));
+    const add = within(rail()).getByRole('button', { name: 'Add terminal' });
+    expect(add.textContent).toBe('');
+    expect(add.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
+    expect(add.classList.contains('button-primary')).toBe(true);
+    expect(add.closest('li[data-space-id]')?.querySelector('.space-button')?.textContent).toBe('alpha');
+    await act(async () => {
+      fireEvent.click(add);
+    });
+    expect(add.getAttribute('aria-expanded')).toBe('true');
+    const menu = screen.getByRole('menu', { name: 'Add terminal' });
+    expect(menu.closest('li[data-space-id]')).toBe(add.closest('li[data-space-id]'));
+    expect(within(menu).getByRole('menuitem', { name: /^Shell/ })).toBeTruthy();
+    fireEvent.click(spaceButton('mac', 'zed'));
+    expect(within(rail()).getAllByRole('button', { name: 'Add terminal' })).toHaveLength(1);
+    expect(
+      within(rail()).getByRole('button', { name: 'Add terminal' }).closest('li[data-space-id]')
+        ?.querySelector('.space-button')?.textContent,
+    ).toBe('zed');
+    expect(screen.queryByRole('menu', { name: 'Add terminal' })).toBeNull();
+  });
+
+  it('drops the + and the palette entry when the selected space leaves the rail', async () => {
+    const port = new MemoryHostsPort(sample());
+    await mount(port, new MemorySpawnPort());
+    fireEvent.click(spaceButton('mac', 'alpha'));
+    expect(within(rail()).getByRole('button', { name: 'Add terminal' })).toBeTruthy();
+    act(() =>
+      port.push(
+        snapshot([host('mac', HOST_A, connected, [space(HOST_A, '/src/zed', [terminal('t3', 'last')])])], '2'),
+      ),
+    );
+    expect(within(rail()).queryByRole('button', { name: 'Add terminal' })).toBeNull();
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    await screen.findByRole('dialog', { name: 'Command palette' });
+    const entries = [...document.querySelectorAll('[data-palette-entry]')].map((option) =>
+      option.getAttribute('data-palette-entry'),
+    );
+    expect(entries).not.toContain('add-terminal');
+    expect(entries.length).toBeGreaterThan(0);
+  });
+
+  it('disables the + on a space whose host is not connected', async () => {
+    await mount(new MemoryHostsPort(sample()), new MemorySpawnPort());
+    fireEvent.click(spaceButton('mini', 'mimir'));
+    const add = within(rail()).getByRole('button', { name: 'Add terminal' }) as HTMLButtonElement;
+    expect(add.disabled).toBe(true);
+    expect(add.title).toBe("mini isn't connected");
+  });
+});

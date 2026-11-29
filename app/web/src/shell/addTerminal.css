@@ -3,14 +3,23 @@
   display: inline-block;
 }
 
-.add-terminal .button-primary {
-  width: 100%;
+/* A compact icon button that fits inside the 36 px space row, not a full-size primary button. */
+.add-terminal .add-terminal__trigger {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0;
 }
 
+/* Everything in the menu comes from the host or the repo (labels, slots, folders, panel IDs,
+   reasons, errors), so any of it may be one unbroken word: all of it wraps anywhere, and a long
+   one never widens the menu or the rail. Commands keep their own whitespace handling below. */
 .add-terminal [role="menu"] {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-wrap: anywhere;
   margin-top: 8px;
   padding: 4px;
   background: var(--raised);
@@ -18,16 +27,37 @@
   border-radius: 8px;
 }
 
+/* On a space row, the + sits beside the space and its menu opens on its own line below it,
+   border and padding included in the row's width. */
+.space-row .add-terminal {
+  display: contents;
+}
+
+.space-row .add-terminal [role="menu"] {
+  flex: 1 1 100%;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 4px;
+}
+
 .add-terminal [role="menu"] button {
   flex-direction: column;
   align-items: flex-start;
+  box-sizing: border-box;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 40px;
   padding: 8px 12px;
   border: 0;
   text-align: left;
   font-size: 14px;
   line-height: 20px;
+}
+
+.add-terminal [role="menu"] button > * {
+  max-width: 100%;
 }
 
 .add-terminal [role="menu"] button:hover:not(:disabled) {

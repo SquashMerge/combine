@@ -106,11 +106,11 @@ describe('CommandPalette', () => {
     expect(item?.getAttribute('aria-current')).toBe('true');
   });
 
-  it('navigator click marks the active terminal', async () => {
+  it('a terminal click on the rail marks the active terminal', async () => {
     await mount();
     fireEvent.click(within(screen.getByRole('region', { name: 'mac' })).getByRole('button', { name: 'alpha' }));
-    const nav = screen.getByRole('region', { name: 'Terminals' });
-    fireEvent.click(within(nav).getByRole('button', { name: /first/ }));
+    const list = screen.getByRole('list', { name: 'Terminals in alpha' });
+    fireEvent.click(within(list).getByRole('button', { name: /first/ }));
     expect(document.querySelector('[data-term-id="t1"]')?.getAttribute('aria-current')).toBe('true');
   });
 
