@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::mem::take;
 
 use combine_protocol::{CreatedBy, PanelError, PanelState, Renderer, SkippedPanel, MAX_FRAME_LEN};
 
@@ -124,10 +125,13 @@ pub struct PanelView {
     pub read_only: bool,
 }
 
-/// A space's panels, the folders that offer none, and why the listing is incomplete.
+/// A space's panels, its closed panels, the folders that offer none, and why the listing is
+/// incomplete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelList {
     pub panels: Vec<PanelView>,
+    /// The closed persistent panels, in ID order: each is also a `Removed` entry of `panels`.
+    pub closed: Vec<PanelView>,
     pub skipped: Vec<SkippedPanel>,
     pub error: Option<String>,
 }
@@ -219,8 +223,8 @@ pub enum PanelEffect {
 /// What changed, for the caller to tell its clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelEvent {
-    /// A panel's revision, state, error, file, lifetime, file error, read-only flag, or its
-    /// removal changed.
+    /// A panel's revision, state, error, file, lifetime, file error, read-only flag, closed mark,
+    /// or its removal changed.
     Changed {
         space: SpaceId,
         panel: String,
@@ -236,20 +240,60 @@ pub enum PanelEvent {
 pub enum PanelApiError {
     UnknownSpace,
     SpaceLoading,
-    UnknownPanel { id: String },
-    Removed { id: String },
+    UnknownPanel {
+        id: String,
+    },
+    Removed {
+        id: String,
+    },
     ReadOnly,
-    InvalidId { why: String },
-    IdTaken { id: String },
-    InvalidField { field: &'static str, rule: String },
-    PanelLimit { count: usize, limit: usize },
-    TooLarge { encoded: usize },
-    NotScratch { id: String },
-    ListingFailed { detail: String },
-    ScratchListingFailed { detail: String },
-    PanelFileInvalid { reason: String },
-    Unreadable { path: String, detail: String },
-    DeleteFailed { id: String, detail: String },
+    InvalidId {
+        why: String,
+    },
+    /// A close made against a revision the panel no longer has.
+    StalePanel {
+        id: String,
+        revision: u64,
+    },
+    /// A reopen that didn't show the panel.
+    NotReopened {
+        id: String,
+        why: ReopenRefusal,
+    },
+    IdTaken {
+        id: String,
+    },
+    InvalidField {
+        field: &'static str,
+        rule: String,
+    },
+    PanelLimit {
+        count: usize,
+        limit: usize,
+    },
+    TooLarge {
+        encoded: usize,
+    },
+    NotScratch {
+        id: String,
+    },
+    ListingFailed {
+        detail: String,
+    },
+    ScratchListingFailed {
+        detail: String,
+    },
+    PanelFileInvalid {
+        reason: String,
+    },
+    Unreadable {
+        path: String,
+        detail: String,
+    },
+    DeleteFailed {
+        id: String,
+        detail: String,
+    },
     Stopped,
 }
 
@@ -266,6 +310,11 @@ impl fmt::Display for PanelApiError {
                 f.write_str("the panel's folder is read-only; its files can't be changed")
             }
             PanelApiError::InvalidId { why } => write!(f, "the panel ID isn't valid: {why}"),
+            PanelApiError::StalePanel { id, revision } => write!(
+                f,
+                "the panel {id} has changed since revision {revision}, so it wasn't closed"
+            ),
+            PanelApiError::NotReopened { id, why } => f.write_str(&why.text(id)),
             PanelApiError::IdTaken { id } => {
                 write!(f, "the space already has a panel folder {id}")
             }
@@ -304,6 +353,45 @@ impl fmt::Display for PanelApiError {
 }
 
 impl std::error::Error for PanelApiError {}
+
+/// Why a reopen didn't show the panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReopenRefusal {
+    /// The panel is live already.
+    Open,
+    /// `panel.json` is gone.
+    Missing,
+    /// `panel.json` can't be used.
+    Unusable { reason: String },
+    /// A file couldn't be read.
+    Unreadable { file: &'static str, detail: String },
+    /// The content fails a check a load makes before showing a panel.
+    Content { file: &'static str, message: String },
+    /// The reopen's reads didn't answer; defensive only.
+    NotRead,
+}
+
+impl ReopenRefusal {
+    /// The refusal as the request's error shows it.
+    pub fn text(&self, id: &str) -> String {
+        match self {
+            ReopenRefusal::Open => format!("the panel {id} is already open"),
+            ReopenRefusal::Missing => format!("{} is missing", file_path(id, "panel.json")),
+            ReopenRefusal::Unusable { reason } => {
+                format!("{} can't be used: {reason}", file_path(id, "panel.json"))
+            }
+            ReopenRefusal::Unreadable { file, detail } => {
+                format!("couldn't read {} ({detail})", file_path(id, file))
+            }
+            ReopenRefusal::Content { file, message } => {
+                format!("{} can't be shown: {message}", file_path(id, file))
+            }
+            ReopenRefusal::NotRead => {
+                format!("the panel {id}'s files weren't read; try again")
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FolderState {
@@ -387,6 +475,13 @@ struct Record {
     /// `file_error` and a rollback shows this again.
     scratch_failure: Option<String>,
     before_remove: Option<(PanelState, Option<PanelError>)>,
+    /// Closed by a close of a live persistent record, with its files kept: `Removed`, listed in
+    /// `PanelList.closed`, and reopenable. Never set on a scratch record or by a remove.
+    closed: bool,
+    /// The next read is a reopen's.
+    reopen_wanted: bool,
+    /// Why that read didn't show the panel.
+    reopen_refused: Option<ReopenRefusal>,
 }
 
 impl Record {
@@ -419,6 +514,9 @@ impl Record {
             scratch_unsaved: false,
             scratch_failure: None,
             before_remove: None,
+            closed: false,
+            reopen_wanted: false,
+            reopen_refused: None,
         }
     }
 
@@ -880,6 +978,9 @@ impl SpaceState {
             rec.wants_check = false;
             rec.retries_done = 0;
             rec.check_retry_at = None;
+            rec.closed = false;
+            rec.reopen_wanted = false;
+            rec.reopen_refused = None;
             rec.file.renderer
         };
         self.changed(out, id);
@@ -1108,10 +1209,30 @@ impl SpaceState {
         self.view_now(id)
     }
 
-    fn close(&mut self, out: &mut Out, id: &str) -> Result<PanelView, PanelApiError> {
+    /// Closes the panel. With `expected`, a panel at any other revision is refused first, before
+    /// anything is changed or deleted.
+    fn close(
+        &mut self,
+        out: &mut Out,
+        id: &str,
+        expected: Option<u64>,
+    ) -> Result<PanelView, PanelApiError> {
         let Some(rec) = self.records.get_mut(id) else {
-            return self.missing(&out.scratch, id, Missing::Close);
+            let view = self.missing(&out.scratch, id, Missing::Close)?;
+            return match expected {
+                Some(revision) if revision != view.revision => Err(PanelApiError::StalePanel {
+                    id: id.to_owned(),
+                    revision,
+                }),
+                _ => Ok(view),
+            };
         };
+        if let Some(revision) = expected.filter(|revision| *revision != rec.revision) {
+            return Err(PanelApiError::StalePanel {
+                id: id.to_owned(),
+                revision,
+            });
+        }
         if !rec.live() {
             return self.view_now(id);
         }
@@ -1119,12 +1240,58 @@ impl SpaceState {
             return self.end_scratch(out, id);
         }
         rec.state = PanelState::Removed;
+        rec.closed = true;
         rec.pending.clear();
         rec.save_retry_at = None;
         rec.wants_check = false;
         rec.check_retry_at = None;
         self.changed(out, id);
         self.view_now(id)
+    }
+
+    /// Asks for a closed panel's files to be read again, as a load does. The panel is shown
+    /// again, or the refusal is kept for [`SpaceState::reopen_refusal`], once the reads are
+    /// applied.
+    fn reopen(&mut self, out: &mut Out, id: &str) -> Result<(), PanelApiError> {
+        let Some(rec) = self.records.get_mut(id) else {
+            return self.missing(&out.scratch, id, Missing::Refuse).map(drop);
+        };
+        if rec.live() {
+            return Err(PanelApiError::NotReopened {
+                id: id.to_owned(),
+                why: ReopenRefusal::Open,
+            });
+        }
+        if !rec.closed {
+            return Err(PanelApiError::Removed { id: id.to_owned() });
+        }
+        rec.reopen_wanted = true;
+        rec.reopen_refused = None;
+        self.request_read(out, id);
+        Ok(())
+    }
+
+    /// How a reopen ended, once its reads were applied.
+    fn reopen_outcome(&mut self, id: &str) -> Result<PanelView, PanelApiError> {
+        let Some(rec) = self.records.get_mut(id) else {
+            return if self.remembered(id).is_some() {
+                Err(PanelApiError::NotReopened {
+                    id: id.to_owned(),
+                    why: ReopenRefusal::Missing,
+                })
+            } else {
+                Err(PanelApiError::UnknownPanel { id: id.to_owned() })
+            };
+        };
+        rec.reopen_wanted = false;
+        let refused = rec.reopen_refused.take();
+        if rec.live() {
+            return self.view_now(id);
+        }
+        Err(PanelApiError::NotReopened {
+            id: id.to_owned(),
+            why: refused.unwrap_or(ReopenRefusal::NotRead),
+        })
     }
 
     fn remove(&mut self, out: &mut Out, id: &str) -> Result<PanelView, PanelApiError> {
@@ -1151,6 +1318,7 @@ impl SpaceState {
             rec.save_retry_at = None;
             rec.wants_check = false;
             rec.check_retry_at = None;
+            rec.closed = false;
             rec.delete_wanted = true;
         }
         self.remember(id, Lifetime::Persistent, file, revision);
@@ -1535,9 +1703,9 @@ impl SpaceState {
         self.skipped.remove(id);
         match self.records.remove(id) {
             Some(rec) => {
-                let live = rec.live();
+                let listed = rec.live() || rec.closed;
                 self.remember(id, rec.lifetime, rec.file, rec.revision);
-                if live {
+                if listed {
                     out.events.push(PanelEvent::Changed {
                         space: self.id.clone(),
                         panel: id.to_owned(),
@@ -1567,6 +1735,11 @@ impl SpaceState {
                 let unchanged = rec.invalid.as_deref() == Some(reason.as_str())
                     && rec.known.0 == mark
                     && rec.unread.is_none();
+                if take(&mut rec.reopen_wanted) {
+                    rec.reopen_refused = Some(ReopenRefusal::Unusable {
+                        reason: reason.clone(),
+                    });
+                }
                 rec.invalid = Some(reason);
                 rec.file_error = Some(file_error);
                 rec.save_failed = false;
@@ -1603,6 +1776,10 @@ impl SpaceState {
         self.reading.remove(id);
         match self.records.get_mut(id) {
             Some(rec) => {
+                if take(&mut rec.reopen_wanted) {
+                    rec.reopen_refused = Some(ReopenRefusal::Unreadable { file, detail });
+                    return;
+                }
                 rec.file_error = Some(format!(
                     "Couldn't read {} ({detail}). Showing the last good revision. Changes can't be saved until it can be read.",
                     file_path(id, file)
@@ -1671,11 +1848,17 @@ impl SpaceState {
                 let unread = rec.unread.take().is_some();
                 let read_only_changed = rec.read_only != fallback;
                 rec.read_only = fallback;
-                let ignored = pair == rec.known
-                    && !unread
-                    && rec.known.0 != FileMark::TooLarge
-                    && rec.known.1 != FileMark::TooLarge;
+                let ignored = !rec.reopen_wanted
+                    && pair == rec.known
+                    && (rec.closed
+                        || (!unread
+                            && rec.known.0 != FileMark::TooLarge
+                            && rec.known.1 != FileMark::TooLarge));
                 if ignored {
+                    if rec.closed && unread {
+                        self.reread_at.remove(id);
+                        rec.file_error = None;
+                    }
                     let retry_later = rec.conflict_read && !rec.pending.is_empty();
                     if retry_later {
                         rec.save_retry_at = Some(now.saturating_add(Millis(self.timing.retry_ms)));
@@ -1688,6 +1871,24 @@ impl SpaceState {
                         self.service(out, id);
                     }
                     return;
+                }
+                if rec.reopen_wanted {
+                    if let Some(error) = &core_error {
+                        rec.reopen_wanted = false;
+                        rec.reopen_refused = Some(ReopenRefusal::Content {
+                            file: content_file(renderer),
+                            message: error.message.clone(),
+                        });
+                        rec.known = pair;
+                        self.reread_at.remove(id);
+                        if unread {
+                            rec.file_error = None;
+                        }
+                        if read_only_changed {
+                            self.changed(out, id);
+                        }
+                        return;
+                    }
                 }
                 let old_revision = rec.revision;
                 rec.conflict_read = false;
@@ -2179,10 +2380,48 @@ impl PanelStore {
         _now: Millis,
     ) -> Result<PanelView, PanelApiError> {
         let result = self
-            .in_space(space, |state, out| state.close(out, id))
+            .in_space(space, |state, out| state.close(out, id, None))
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
         result
+    }
+
+    /// Closes the panel only if it is at `revision`; any other is refused with
+    /// [`PanelApiError::StalePanel`] before anything is changed or deleted.
+    pub fn close_at_revision(
+        &mut self,
+        space: &SpaceId,
+        id: &str,
+        revision: u64,
+        _now: Millis,
+    ) -> Result<PanelView, PanelApiError> {
+        let result = self
+            .in_space(space, |state, out| state.close(out, id, Some(revision)))
+            .unwrap_or(Err(PanelApiError::UnknownSpace));
+        self.finish();
+        result
+    }
+
+    /// Asks for a closed panel's files to be read again. The panel is shown, or the reopen is
+    /// refused, once the reads are applied: [`PanelStore::reopen_outcome`] says which.
+    pub fn reopen(&mut self, space: &SpaceId, id: &str, _now: Millis) -> Result<(), PanelApiError> {
+        let result = self
+            .in_space(space, |state, out| state.reopen(out, id))
+            .unwrap_or(Err(PanelApiError::UnknownSpace));
+        self.finish();
+        result
+    }
+
+    /// How a reopen ended: the live panel, or why it wasn't shown.
+    pub fn reopen_outcome(
+        &mut self,
+        space: &SpaceId,
+        id: &str,
+    ) -> Result<PanelView, PanelApiError> {
+        self.spaces
+            .get_mut(space)
+            .ok_or(PanelApiError::UnknownSpace)?
+            .reopen_outcome(id)
     }
 
     pub fn pin(
@@ -2214,6 +2453,12 @@ impl PanelStore {
             panels: state
                 .records
                 .iter()
+                .map(|(id, rec)| state.view_of(id, rec))
+                .collect(),
+            closed: state
+                .records
+                .iter()
+                .filter(|(_, rec)| rec.closed)
                 .map(|(id, rec)| state.view_of(id, rec))
                 .collect(),
             skipped: state

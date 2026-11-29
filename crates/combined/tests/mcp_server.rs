@@ -47,6 +47,7 @@ impl Fake {
             status: Box::new(|| Ok(view("p", 1, PanelState::Validated, Lifetime::Persistent))),
             list: Ok(PanelList {
                 panels: Vec::new(),
+                closed: Vec::new(),
                 skipped: Vec::new(),
                 error: None,
             }),
@@ -464,6 +465,7 @@ fn panel_status_ends_with_render_status() {
 
     api.list = Ok(PanelList {
         panels: vec![view("p", 1, PanelState::Validated, Lifetime::Persistent)],
+        closed: Vec::new(),
         skipped: Vec::new(),
         error: None,
     });
@@ -528,6 +530,7 @@ fn list_panels_sorts_by_id_and_counts() {
             view("b", 1, PanelState::Validated, Lifetime::Persistent),
             view("a", 1, PanelState::Failed, Lifetime::Scratch),
         ],
+        closed: Vec::new(),
         skipped: vec![SkippedPanel {
             panel: "x".to_owned(),
             reason: "empty".to_owned(),
@@ -722,6 +725,7 @@ fn a_reply_too_big_for_one_frame_is_32603_with_the_id() {
     let mut api = Fake::new();
     api.list = Ok(PanelList {
         panels: Vec::new(),
+        closed: Vec::new(),
         skipped: (0..5_000)
             .map(|n| SkippedPanel {
                 panel: format!("folder-{n}"),
@@ -759,6 +763,7 @@ fn list_panels_truncates_to_fit_one_frame() {
                 panel
             })
             .collect(),
+        closed: Vec::new(),
         skipped: Vec::new(),
         error: None,
     });
@@ -805,6 +810,7 @@ fn list_panels_keeps_dropped_when_it_trims_to_one_frame() {
                 panel
             })
             .collect(),
+        closed: Vec::new(),
         skipped: Vec::new(),
         error: None,
     });

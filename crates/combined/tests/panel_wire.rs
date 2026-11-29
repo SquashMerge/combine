@@ -6,8 +6,9 @@ use combine_protocol::{
     RequestId, SkippedPanel, WireMessage,
 };
 use combined::core::{
-    panel_reply, panel_summary, panels_loading, panels_message, pin_answer, PanelApiError,
-    PanelList, PanelView, PANELS_LOADING, PIN_UNDONE, SKIPPED_TRIMMED, TRIMMED_REASON,
+    closed_summary, panel_reply, panel_summary, panels_loading, panels_message, pin_answer,
+    PanelApiError, PanelList, PanelView, CLOSED_TRIMMED, PANELS_LOADING, PIN_UNDONE,
+    SKIPPED_TRIMMED, TRIMMED_REASON,
 };
 use combined::model::{Lifetime, SpaceId, ViewPanelFile};
 
@@ -86,6 +87,7 @@ fn worst_case() -> (SpaceId, PanelList) {
         space,
         PanelList {
             panels,
+            closed: Vec::new(),
             skipped,
             error: None,
         },
@@ -101,6 +103,7 @@ fn a_worst_case_list_is_trimmed_to_one_frame() {
         request: Some(RequestId(u64::MAX)),
         space: space.0.clone(),
         panels: list.panels.iter().map(panel_summary).collect(),
+        closed: Vec::new(),
         skipped: list.skipped.clone(),
         error: None,
     };
@@ -168,6 +171,7 @@ fn skipped_entries_are_dropped_only_when_needed() {
     // 256 skipped entries and a few small panels fit one frame untouched.
     let small = PanelList {
         panels: vec![view(&space, "b", PanelState::Validated)],
+        closed: Vec::new(),
         skipped: (0..256).map(skipped).collect(),
         error: Some("some folders were unreadable".to_owned()),
     };
@@ -185,6 +189,7 @@ fn skipped_entries_are_dropped_only_when_needed() {
         .collect();
     let list = PanelList {
         panels: Vec::new(),
+        closed: Vec::new(),
         skipped: huge.clone(),
         error: Some("first".to_owned()),
     };
@@ -200,6 +205,7 @@ fn skipped_entries_are_dropped_only_when_needed() {
 
     let list = PanelList {
         panels: Vec::new(),
+        closed: Vec::new(),
         skipped: huge,
         error: None,
     };
@@ -237,6 +243,7 @@ fn removed_panels_are_not_listed_and_the_rest_are_sorted() {
             view(&space, "gone", PanelState::Removed),
             view(&space, "a", PanelState::Failed),
         ],
+        closed: Vec::new(),
         skipped: Vec::new(),
         error: None,
     };
@@ -246,6 +253,120 @@ fn removed_panels_are_not_listed_and_the_rest_are_sorted() {
     assert_eq!(message.request, Some(RequestId(7)));
     assert!(message.panels[0].error.is_some());
     assert!(message.panels[1].error.is_none());
+}
+
+#[test]
+fn panels_lists_closed_panels_sorted_by_id_and_not_in_panels() {
+    let space = SpaceId("/work/app".to_owned());
+    let mut untitled = view(&space, "b", PanelState::Removed);
+    untitled.file.title = None;
+    untitled.file.renderer = Renderer::Mermaid;
+    let list = PanelList {
+        panels: vec![
+            view(&space, "z", PanelState::Validated),
+            view(&space, "c", PanelState::Removed),
+            untitled.clone(),
+        ],
+        closed: vec![view(&space, "c", PanelState::Removed), untitled],
+        skipped: Vec::new(),
+        error: None,
+    };
+    let message = panels_message(Some(RequestId(7)), &space, list.clone());
+    let panels: Vec<&str> = message.panels.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(panels, ["z"]);
+    let closed: Vec<(&str, Option<&str>, Renderer)> = message
+        .closed
+        .iter()
+        .map(|p| (p.id.as_str(), p.title.as_deref(), p.renderer))
+        .collect();
+    assert_eq!(
+        closed,
+        [
+            ("b", None, Renderer::Mermaid),
+            ("c", Some("Title"), Renderer::Markdown)
+        ]
+    );
+    assert_eq!(message.closed[1], closed_summary(&list.closed[0]));
+    assert_eq!(message.error, None);
+    assert!(panels_loading(None, &space).closed.is_empty());
+}
+
+fn closed_view(space: &SpaceId, n: usize) -> PanelView {
+    let mut closed = view(
+        space,
+        &format!("{n:04}{}", "a".repeat(250)),
+        PanelState::Removed,
+    );
+    closed.file.title = Some("\"".repeat(1_024));
+    closed
+}
+
+#[test]
+fn a_list_too_large_for_one_frame_cuts_closed_panels_first() {
+    let space = SpaceId("/work/app".to_owned());
+    let panels: Vec<PanelView> = (0..3)
+        .map(|n| view(&space, &format!("p{n}"), PanelState::Validated))
+        .collect();
+    let closed: Vec<PanelView> = (0..600).map(|n| closed_view(&space, n)).collect();
+    for error in [None, Some("first".to_owned())] {
+        let list = PanelList {
+            panels: panels.clone(),
+            closed: closed.clone(),
+            skipped: Vec::new(),
+            error: error.clone(),
+        };
+        let message = panels_message(None, &space, list);
+
+        assert!(fits(&message));
+        assert_eq!(message.panels.len(), 3);
+        assert!(message.skipped.is_empty());
+        let kept = message.closed.len();
+        assert!(kept > 0 && kept < closed.len(), "kept {kept}");
+        for (shown, view) in message.closed.iter().zip(&closed) {
+            assert_eq!(*shown, closed_summary(view));
+        }
+        let expected = match error {
+            Some(error) => format!("{error}; {CLOSED_TRIMMED}"),
+            None => CLOSED_TRIMMED.to_owned(),
+        };
+        assert_eq!(message.error, Some(expected));
+        let mut one_more = message.clone();
+        one_more.closed.push(closed_summary(&closed[kept]));
+        assert!(!fits(&one_more));
+    }
+}
+
+#[test]
+fn when_no_closed_panel_fits_the_panel_trim_keeps_both_notes() {
+    let (space, mut list) = worst_case();
+    list.closed = vec![closed_view(&space, 1)];
+    let message = panels_message(None, &space, list.clone());
+    assert!(fits(&message));
+    assert!(message.closed.is_empty());
+    assert!(!message.panels.is_empty() && message.panels.len() < 100);
+    assert_eq!(message.error, Some(CLOSED_TRIMMED.to_owned()));
+
+    let space = SpaceId("/work/app".to_owned());
+    let list = PanelList {
+        panels: vec![view(&space, "p", PanelState::Validated)],
+        closed: vec![view(&space, "c", PanelState::Removed)],
+        skipped: (0..2_000)
+            .map(|n| SkippedPanel {
+                panel: format!("{n:04}{}", "a".repeat(250)),
+                reason: "\u{1}".repeat(256),
+            })
+            .collect(),
+        error: None,
+    };
+    let message = panels_message(None, &space, list);
+    assert!(fits(&message));
+    assert!(message.closed.is_empty());
+    assert!(message.panels.is_empty());
+    assert!(!message.skipped.is_empty());
+    assert_eq!(
+        message.error,
+        Some(format!("{CLOSED_TRIMMED}; {SKIPPED_TRIMMED}"))
+    );
 }
 
 #[test]

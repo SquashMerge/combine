@@ -340,6 +340,16 @@ fn pin_panel_round_trips() {
 }
 
 #[test]
+fn reopen_panel_round_trips() {
+    round_trip!(
+        client_goldens(),
+        "reopen_panel",
+        "reopen_panel",
+        ClientMessage
+    );
+}
+
+#[test]
 fn mutate_layout_with_panel_ops_round_trips() {
     round_trip!(
         client_goldens(),
@@ -410,6 +420,16 @@ fn panel_pinned_round_trips() {
 }
 
 #[test]
+fn panel_reopened_round_trips() {
+    round_trip!(
+        daemon_goldens(),
+        "panel_reopened",
+        "panel_reopened",
+        DaemonMessage
+    );
+}
+
+#[test]
 fn mcp_opened_round_trips() {
     round_trip!(daemon_goldens(), "mcp_opened", "mcp_opened", DaemonMessage);
 }
@@ -460,6 +480,7 @@ fn error_codes_encode_as_snake_case() {
         (ErrorCode::StaleGeneration, "stale_generation"),
         (ErrorCode::WatchOnly, "watch_only"),
         (ErrorCode::InvalidRequest, "invalid_request"),
+        (ErrorCode::StalePanel, "stale_panel"),
         (ErrorCode::UnknownPanel, "unknown_panel"),
         (ErrorCode::UnknownCaller, "unknown_caller"),
         (ErrorCode::PanelLimit, "panel_limit"),
@@ -547,9 +568,11 @@ fn cursor_helper_names_each_event_cursor() {
         ("panel", None),
         ("panel_closed", None),
         ("panel_pinned", None),
+        ("panel_reopened", None),
         ("mcp_opened", None),
         ("mcp_daemon", None),
         ("error_unknown_panel", None),
+        ("stale_panel_error", None),
         ("error_unknown_caller", None),
         ("error_panel_limit", None),
     ];

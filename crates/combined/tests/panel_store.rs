@@ -6,7 +6,7 @@ use combined::core::PanelRead;
 use combined::core::{
     encode_scratch_meta, panel_reply_len, Core, CoreConfig, FileWrite, IdSource, PanelApiError,
     PanelCreate, PanelEffect, PanelEvent, PanelFolder, PanelStore, PanelTiming, PanelUpdate,
-    PanelView, SaveEnd, SaveReport, SaveTicket, SCRATCH_ID_OPEN, SCRATCH_TTL_MS,
+    PanelView, ReopenRefusal, SaveEnd, SaveReport, SaveTicket, SCRATCH_ID_OPEN, SCRATCH_TTL_MS,
 };
 use combined::model::{ContentHash, Lifetime, Millis, SpaceId};
 use combined::ports::{
@@ -1701,6 +1701,7 @@ fn outside_edit_revives_a_closed_persistent_panel() {
         (PanelState::Validated, "back")
     );
     assert!(view.revision > closed);
+    assert!(rig.store.list(&space()).unwrap().closed.is_empty());
 }
 
 #[test]
@@ -3755,4 +3756,465 @@ fn a_saved_scratch_panel_whose_meta_arrives_while_reads_are_out_still_loads() {
         rig.create("late", Renderer::Markdown, "x"),
         Err(PanelApiError::PanelLimit { .. })
     ));
+}
+
+// ---- closed panels and reopen
+
+/// The IDs of the closed panels, in the order the store lists them.
+fn closed_ids(rig: &Rig) -> Vec<String> {
+    let list = rig.store.list(&space()).unwrap();
+    list.closed.into_iter().map(|view| view.id).collect()
+}
+
+/// A space holding Markdown `p`, closed, with the closing's effects and events taken.
+fn closed_p() -> Rig {
+    let mut rig = Rig::with_folders(&[("p", "one")]);
+    rig.store.close(&space(), "p", rig.t()).unwrap();
+    rig.fx();
+    rig.ev();
+    rig
+}
+
+fn refusal_of(error: PanelApiError) -> ReopenRefusal {
+    match error {
+        PanelApiError::NotReopened { why, .. } => why,
+        other => panic!("expected a refused reopen, got {other:?}"),
+    }
+}
+
+#[test]
+fn close_marks_a_persistent_panel_closed_and_lists_it() {
+    let mut rig = Rig::with_folders(&[("p", "one"), ("q", "two")]);
+    let revision = rig.get("p").0.revision;
+    assert!(closed_ids(&rig).is_empty());
+
+    rig.store.close(&space(), "p", rig.t()).unwrap();
+
+    assert_eq!(
+        changed(&rig.ev()),
+        [("p".to_owned(), revision, PanelState::Removed)]
+    );
+    let list = rig.store.list(&space()).unwrap();
+    assert_eq!(
+        list.closed
+            .iter()
+            .map(|view| view.id.as_str())
+            .collect::<Vec<_>>(),
+        ["p"]
+    );
+    assert_eq!(list.closed[0].state, PanelState::Removed);
+    assert_eq!(list.closed[0].revision, revision);
+    assert!(list
+        .panels
+        .iter()
+        .any(|view| view.id == "p" && view.state == PanelState::Removed));
+    assert_eq!(rig.get("q").0.state, PanelState::Validated);
+}
+
+#[test]
+fn reopen_reads_both_files_and_revives_unchanged_files_with_a_new_revision() {
+    let mut rig = closed_p();
+    let closed = rig.get("p").0.revision;
+
+    rig.store.reopen(&space(), "p", rig.t()).unwrap();
+    assert_eq!(reads(&rig.fx()), [("p".to_owned(), "panel.json")]);
+    rig.pair("p", found(md_json()), found(b"one"));
+
+    let view = rig.store.reopen_outcome(&space(), "p").unwrap();
+    assert_eq!(view.state, PanelState::Validated);
+    assert!(view.revision > closed);
+    assert_eq!(rig.get("p").1, "one");
+    assert!(closed_ids(&rig).is_empty());
+    assert_eq!(
+        changed(&rig.ev()).last(),
+        Some(&("p".to_owned(), view.revision, PanelState::Validated))
+    );
+    assert!(rig.fx().is_empty());
+}
+
+#[test]
+fn a_reopen_of_a_live_removed_or_unknown_panel_is_refused() {
+    let mut rig = Rig::with_folders(&[("p", "one"), ("q", "two")]);
+    let error = rig.store.reopen(&space(), "p", rig.t()).unwrap_err();
+    assert_eq!(refusal_of(error.clone()), ReopenRefusal::Open);
+    assert_eq!(error.to_string(), "the panel p is already open");
+    assert!(reads(&rig.fx()).is_empty());
+
+    assert_eq!(
+        rig.store.reopen(&space(), "nobody", rig.t()).unwrap_err(),
+        PanelApiError::UnknownPanel {
+            id: "nobody".to_owned()
+        }
+    );
+
+    rig.store.remove(&space(), "q", rig.t()).unwrap();
+    let (ticket, _) = deletes(&rig.fx()).remove(0);
+    rig.store.apply_deleted(ticket, done(&[]), rig.t());
+    assert_eq!(
+        rig.store.reopen(&space(), "q", rig.t()).unwrap_err(),
+        PanelApiError::Removed { id: "q".to_owned() }
+    );
+}
+
+#[test]
+fn a_reopened_diagram_is_shown_validating_and_its_check_can_fail_it() {
+    let mut rig = Rig::new();
+    let first = rig.mm("d", "graph TD; a-->b").revision;
+    rig.finish_save();
+    rig.verdict("d", first, Ok(DiagramVerdict::Validated));
+    rig.store.close(&space(), "d", rig.t()).unwrap();
+    rig.fx();
+    rig.ev();
+
+    rig.store.reopen(&space(), "d", rig.t()).unwrap();
+    rig.fx();
+    rig.pair("d", found(mm_json()), found(b"graph TD; a-->b"));
+
+    let view = rig.store.reopen_outcome(&space(), "d").unwrap();
+    assert_eq!(view.state, PanelState::Validating);
+    assert!(view.revision > first);
+    assert_eq!(rig.store.in_flight(), 1);
+    assert!(closed_ids(&rig).is_empty());
+    rig.verdict(
+        "d",
+        view.revision,
+        Ok(DiagramVerdict::Failed(failure(FailureCode::Syntax))),
+    );
+    let (view, _) = rig.get("d");
+    assert_eq!(view.state, PanelState::Failed);
+    assert!(view.error.is_some());
+}
+
+#[test]
+fn a_reopen_of_content_that_fails_its_checks_is_refused_and_stays_closed() {
+    let mut rig = closed_p();
+    let closed = rig.get("p").0.revision;
+
+    rig.store.reopen(&space(), "p", rig.t()).unwrap();
+    rig.fx();
+    rig.pair(
+        "p",
+        found(md_json()),
+        PanelRead::TooLarge { size: 2_000_000 },
+    );
+    let error = rig.store.reopen_outcome(&space(), "p").unwrap_err();
+    assert_eq!(
+        refusal_of(error.clone()),
+        ReopenRefusal::Content {
+            file: "content.md",
+            message: "the source is 2000000 bytes; the limit is 204800".to_owned()
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        ".workspace/panels/p/content.md can't be shown: the source is 2000000 bytes; the limit is 204800"
+    );
+
+    rig.store.reopen(&space(), "p", rig.t()).unwrap();
+    rig.fx();
+    rig.pair("p", found(md_json()), found(&[0x66, 0xff]));
+    let error = rig.store.reopen_outcome(&space(), "p").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        ".workspace/panels/p/content.md can't be shown: the content is not valid UTF-8"
+    );
+
+    let (view, source) = rig.get("p");
+    assert_eq!(
+        (view.state, view.revision, source.as_str()),
+        (PanelState::Removed, closed, "")
+    );
+    assert_eq!(closed_ids(&rig), ["p"]);
+    assert!(rig.ev().is_empty());
+    assert!(saves(&rig.fx()).is_empty());
+}
+
+#[test]
+fn a_refused_content_reopen_keeps_the_panel_closed_until_its_content_changes() {
+    let mut rig = closed_p();
+    let closed = rig.get("p").0.revision;
+    rig.store.reopen(&space(), "p", rig.t()).unwrap();
+    rig.fx();
+    rig.pair("p", found(md_json()), found(&[0x66, 0xff]));
+    rig.store.reopen_outcome(&space(), "p").unwrap_err();
+
+    rig.outside("panels");
+    rig.pair("p", found(md_json()), found(&[0x66, 0xff]));
+    rig.tick(rig.timing.retry_ms + 1);
+    assert!(reads(&rig.fx()).is_empty());
+    assert_eq!(rig.get("p").0.state, PanelState::Removed);
+    assert_eq!(closed_ids(&rig), ["p"]);
+
+    rig.outside("panels/p/content.md");
+    rig.pair("p", found(md_json()), found(b"fixed"));
+    let (view, source) = rig.get("p");
+    assert_eq!(
+        (view.state, source.as_str()),
+        (PanelState::Validated, "fixed")
+    );
+    assert!(view.revision > closed);
+    assert!(closed_ids(&rig).is_empty());
+}
+
+#[test]
+fn a_reopen_whose_read_fails_is_refused_and_schedules_no_retry() {
+    let mut rig = closed_p();
+    let closed = rig.get("p").0.revision;
+    rig.store.reopen(&space(), "p", rig.t()).unwrap();
+    rig.fx();
+
+    rig.store.apply_read(
+        &at("p"),
+        "panel.json",
+        PanelRead::Failed("denied".to_owned()),
+        rig.t(),
+        &mut rig.ids,
+    );
+
+    let error = rig.store.reopen_outcome(&space(), "p").unwrap_err();
+    assert_eq!(
+        refusal_of(error.clone()),
+        ReopenRefusal::Unreadable {
+            file: "panel.json",
+            detail: "denied".to_owned()
+        }
+    );
+    assert_eq!(
+        error.to_string(),
+        "couldn't read .workspace/panels/p/panel.json (denied)"
+    );
+    rig.tick(rig.timing.retry_ms + 1);
+    assert!(reads(&rig.fx()).is_empty());
+    let (view, _) = rig.get("p");
+    assert_eq!(
+        (view.state, view.revision, view.file_error),
+        (PanelState::Removed, closed, None)
+    );
+    assert_eq!(closed_ids(&rig), ["p"]);
+    assert!(rig.ev().is_empty());
+}
+
+#[test]
+fn a_reopen_whose_panel_json_is_unusable_or_gone_is_refused() {
+    let mut rig = closed_p();
+    rig.store.reopen(&space(), "p", rig.t()).unwrap();
+    rig.fx();
+    rig.store.apply_read(
+        &at("p"),
+        "panel.json",
+        found(b"{ not json"),
+        rig.t(),
+        &mut rig.ids,
+    );
+    let error = rig.store.reopen_outcome(&space(), "p").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with(".workspace/panels/p/panel.json can't be used: "),
+        "{error}"
+    );
+    assert_eq!(closed_ids(&rig), ["p"]);
+
+    rig.store.reopen(&space(), "p", rig.t()).unwrap();
+    rig.fx();
+    rig.store.apply_read(
+        &at("p"),
+        "panel.json",
+        PanelRead::Missing,
+        rig.t(),
+        &mut rig.ids,
+    );
+    let error = rig.store.reopen_outcome(&space(), "p").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        ".workspace/panels/p/panel.json is missing"
+    );
+    assert!(closed_ids(&rig).is_empty());
+}
+
+#[test]
+fn a_closed_panel_with_oversized_content_stays_closed_on_a_relist() {
+    let mut rig = Rig::with_folders(&[("p", "one")]);
+    rig.outside("panels/p/content.md");
+    rig.pair(
+        "p",
+        found(md_json()),
+        PanelRead::TooLarge { size: 2_000_000 },
+    );
+    assert_eq!(rig.get("p").0.state, PanelState::Failed);
+    rig.store.close(&space(), "p", rig.t()).unwrap();
+    let closed = rig.get("p").0.revision;
+    rig.fx();
+    rig.ev();
+
+    rig.outside("panels");
+    rig.store.apply_listing(&space(), listing(&["p"]), rig.t());
+    rig.fx();
+    rig.pair(
+        "p",
+        found(md_json()),
+        PanelRead::TooLarge { size: 2_000_000 },
+    );
+
+    let (view, _) = rig.get("p");
+    assert_eq!((view.state, view.revision), (PanelState::Removed, closed));
+    assert_eq!(closed_ids(&rig), ["p"]);
+    assert!(rig.ev().is_empty());
+}
+
+#[test]
+fn a_closed_panel_whose_read_fails_stays_closed_when_the_retry_finds_it_unchanged() {
+    let mut rig = closed_p();
+    let closed = rig.get("p").0.revision;
+    rig.outside("panels/p/panel.json");
+    rig.store.apply_read(
+        &at("p"),
+        "panel.json",
+        PanelRead::Failed("denied".to_owned()),
+        rig.t(),
+        &mut rig.ids,
+    );
+    rig.fx();
+    rig.tick(rig.timing.retry_ms);
+    assert_eq!(reads(&rig.fx()), [("p".to_owned(), "panel.json")]);
+
+    rig.pair("p", found(md_json()), found(b"one"));
+
+    let (view, source) = rig.get("p");
+    assert_eq!(
+        (view.state, view.revision, source.as_str()),
+        (PanelState::Removed, closed, "")
+    );
+    assert_eq!(view.file_error, None);
+    assert_eq!(closed_ids(&rig), ["p"]);
+    rig.tick(rig.timing.retry_ms + 1);
+    assert!(reads(&rig.fx()).is_empty());
+}
+
+#[test]
+fn a_failed_or_pending_remove_is_never_closed() {
+    for end in [
+        SaveEnd::Done,
+        SaveEnd::Conflict { file: "content.md" },
+        SaveEnd::Failed {
+            file: "content.md",
+            error: StoreError::Unavailable("busy".to_owned()),
+        },
+    ] {
+        let mut rig = Rig::with_folders(&[("p", "one")]);
+        rig.store.remove(&space(), "p", rig.t()).unwrap();
+        assert!(closed_ids(&rig).is_empty());
+        let (ticket, _) = deletes(&rig.fx()).remove(0);
+        assert!(closed_ids(&rig).is_empty());
+
+        rig.store.apply_deleted(
+            ticket,
+            SaveReport {
+                written: Vec::new(),
+                end,
+            },
+            rig.t(),
+        );
+        rig.fx();
+
+        assert!(closed_ids(&rig).is_empty());
+        let removed = rig.get("p").0.state == PanelState::Removed;
+        if removed {
+            assert_eq!(
+                rig.store.reopen(&space(), "p", rig.t()).unwrap_err(),
+                PanelApiError::Removed { id: "p".to_owned() }
+            );
+        }
+    }
+}
+
+#[test]
+fn a_closed_panel_whose_folder_goes_leaves_the_closed_list_with_an_event() {
+    let mut rig = closed_p();
+    let closed = rig.get("p").0.revision;
+    rig.outside("panels/p/panel.json");
+
+    rig.store.apply_read(
+        &at("p"),
+        "panel.json",
+        PanelRead::Missing,
+        rig.t(),
+        &mut rig.ids,
+    );
+
+    assert!(closed_ids(&rig).is_empty());
+    assert_eq!(
+        changed(&rig.ev()),
+        [("p".to_owned(), closed, PanelState::Removed)]
+    );
+    assert_eq!(rig.get("p").0.state, PanelState::Removed);
+}
+
+#[test]
+fn close_at_revision_refuses_a_stale_revision_before_anything_changes() {
+    let mut rig = Rig::new();
+    let persistent = rig.saved("p", "one").revision;
+    rig.screate("s", "two", 5_000).unwrap();
+    rig.fx();
+    rig.ev();
+    let scratch = rig.get("s").0.revision;
+
+    for (id, revision) in [("p", persistent + 1), ("s", scratch - 1)] {
+        assert_eq!(
+            rig.store
+                .close_at_revision(&space(), id, revision, rig.t())
+                .unwrap_err(),
+            PanelApiError::StalePanel {
+                id: id.to_owned(),
+                revision
+            }
+        );
+        assert!(rig.fx().is_empty());
+        assert!(rig.ev().is_empty());
+        let (view, _) = rig.get(id);
+        assert_ne!(view.state, PanelState::Removed);
+    }
+    assert!(closed_ids(&rig).is_empty());
+    assert_eq!(
+        rig.store
+            .close_at_revision(&space(), "p", persistent, rig.t())
+            .unwrap()
+            .state,
+        PanelState::Removed
+    );
+    assert_eq!(closed_ids(&rig), ["p"]);
+}
+
+#[test]
+fn close_at_revision_checks_a_remembered_ids_revision() {
+    let mut rig = Rig::new();
+    let revision = rig.saved("p", "one").revision;
+    rig.store.remove(&space(), "p", rig.t()).unwrap();
+    let (ticket, _) = deletes(&rig.fx()).remove(0);
+    rig.store.apply_deleted(ticket, done(&[]), rig.t());
+    rig.fx();
+
+    assert_eq!(
+        rig.store
+            .close_at_revision(&space(), "p", revision + 1, rig.t())
+            .unwrap_err(),
+        PanelApiError::StalePanel {
+            id: "p".to_owned(),
+            revision: revision + 1
+        }
+    );
+    let view = rig
+        .store
+        .close_at_revision(&space(), "p", revision, rig.t())
+        .unwrap();
+    assert_eq!(view.state, PanelState::Removed);
+    assert!(closed_ids(&rig).is_empty());
+    assert_eq!(
+        rig.store
+            .close_at_revision(&space(), "nobody", 1, rig.t())
+            .unwrap_err(),
+        PanelApiError::UnknownPanel {
+            id: "nobody".to_owned()
+        }
+    );
 }

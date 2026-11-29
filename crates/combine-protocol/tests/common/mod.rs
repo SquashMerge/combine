@@ -278,9 +278,22 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
                 request: RequestId(13),
                 space: s(SPACE),
                 panel: s("scratch-1"),
+                revision: 9,
             }),
             control_frame(
-                r#"{"type":"close_panel","request":13,"space":"/Users/me/src/trellis","panel":"scratch-1"}"#,
+                r#"{"type":"close_panel","request":13,"space":"/Users/me/src/trellis","panel":"scratch-1","revision":9}"#,
+            ),
+        ),
+        (
+            "reopen_panel",
+            ClientMessage::ReopenPanel(ReopenPanel {
+                request: RequestId(16),
+                space: s(SPACE),
+                panel: s("notes"),
+                tile: Some(s("main")),
+            }),
+            control_frame(
+                r#"{"type":"reopen_panel","request":16,"space":"/Users/me/src/trellis","panel":"notes","tile":"main"}"#,
             ),
         ),
         (
@@ -551,11 +564,16 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         lifetime: PanelLifetime::Scratch,
                     },
                 ],
+                closed: vec![ClosedPanel {
+                    id: s("notes"),
+                    title: Some(s("Notes")),
+                    renderer: Renderer::Markdown,
+                }],
                 skipped: vec![],
                 error: None,
             }),
             control_frame(
-                r#"{"type":"panels","request":5,"space":"/Users/me/src/trellis","panels":[{"id":"classes","title":"Class diagram","renderer":"mermaid","revision":7,"state":"validated","error":null,"created_by":{"type":"agent","slot":"claude"},"lifetime":"persistent"},{"id":"flow","title":null,"renderer":"mermaid","revision":9,"state":"failed","error":{"code":"parse_error","message":"unexpected token","line":2,"column":11,"snippet":"  A -> B"},"created_by":{"type":"user"},"lifetime":"scratch"}],"skipped":[],"error":null}"#,
+                r#"{"type":"panels","request":5,"space":"/Users/me/src/trellis","panels":[{"id":"classes","title":"Class diagram","renderer":"mermaid","revision":7,"state":"validated","error":null,"created_by":{"type":"agent","slot":"claude"},"lifetime":"persistent"},{"id":"flow","title":null,"renderer":"mermaid","revision":9,"state":"failed","error":{"code":"parse_error","message":"unexpected token","line":2,"column":11,"snippet":"  A -> B"},"created_by":{"type":"user"},"lifetime":"scratch"}],"closed":[{"id":"notes","title":"Notes","renderer":"markdown"}],"skipped":[],"error":null}"#,
             ),
         ),
         (
@@ -601,6 +619,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     created_by: None,
                     lifetime: PanelLifetime::Scratch,
                 }],
+                closed: vec![],
                 skipped: vec![SkippedPanel {
                     panel: s("build"),
                     reason: s("not a view panel"),
@@ -608,7 +627,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 error: None,
             }),
             control_frame(
-                r#"{"type":"panels","request":null,"space":"/Users/me/src/trellis","panels":[{"id":"notes","title":"Notes","renderer":"markdown","revision":3,"state":"validating","error":null,"created_by":null,"lifetime":"scratch"}],"skipped":[{"panel":"build","reason":"not a view panel"}],"error":null}"#,
+                r#"{"type":"panels","request":null,"space":"/Users/me/src/trellis","panels":[{"id":"notes","title":"Notes","renderer":"markdown","revision":3,"state":"validating","error":null,"created_by":null,"lifetime":"scratch"}],"closed":[],"skipped":[{"panel":"build","reason":"not a view panel"}],"error":null}"#,
             ),
         ),
         (
@@ -650,6 +669,17 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             ),
         ),
         (
+            "panel_reopened",
+            DaemonMessage::PanelReopened(PanelReopened {
+                request: RequestId(16),
+                space: s(SPACE),
+                panel: s("notes"),
+            }),
+            control_frame(
+                r#"{"type":"panel_reopened","request":16,"space":"/Users/me/src/trellis","panel":"notes"}"#,
+            ),
+        ),
+        (
             "mcp_opened",
             DaemonMessage::McpOpened(McpOpened {
                 request: RequestId(1),
@@ -676,6 +706,18 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"error","code":"unknown_panel","message":"the space has no panel classes","request":12,"attachment":null}"#,
+            ),
+        ),
+        (
+            "stale_panel_error",
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::StalePanel,
+                message: s("the panel scratch-1 has changed since revision 9, so it wasn't closed"),
+                request: Some(RequestId(13)),
+                attachment: None,
+            }),
+            control_frame(
+                r#"{"type":"error","code":"stale_panel","message":"the panel scratch-1 has changed since revision 9, so it wasn't closed","request":13,"attachment":null}"#,
             ),
         ),
         (

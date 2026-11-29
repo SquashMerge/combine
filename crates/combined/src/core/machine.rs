@@ -513,6 +513,13 @@ impl Core {
                 Some(pin.request),
                 None,
             ),
+            ClientMessage::ReopenPanel(reopen) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(reopen.request),
+                None,
+            ),
             // The server answers mcp_open and mcp, and records report_render itself (rpc/server.rs); they never reach core.
             ClientMessage::McpOpen(_) | ClientMessage::ReportRender(_) | ClientMessage::Mcp(_) => {}
             ClientMessage::UnwatchLayout(_) => self.send_error(

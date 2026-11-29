@@ -1,7 +1,9 @@
 #![cfg(feature = "test-support")]
-//! A client's `close_panel` and `pin_panel` over the wire: a close takes the panel's tab out of the
-//! layout and its files stay when it is persistent; a pin keeps the tab and moves a scratch
-//! panel into the project, or says why it didn't. Over the running server with in-memory stores.
+//! A client's `close_panel`, `pin_panel` and `reopen_panel` over the wire: a close takes the
+//! panel's tab out of the layout and its files stay when it is persistent, and the panel is then
+//! listed as closed; a reopen reads its files again and places it; a pin keeps the tab and moves
+//! a scratch panel into the project, or says why it didn't. Over the running server with
+//! in-memory stores.
 
 mod common;
 mod daemon_support;
@@ -11,17 +13,19 @@ mod panel_support;
 use std::time::Duration;
 
 use combine_protocol::{
-    ClientMessage, ClosePanel, DaemonMessage, ErrorCode, ErrorMessage, Layout, PanelLifetime,
-    PanelState, PinPanel, RequestId, WatchTerminals,
+    ClientMessage, ClosePanel, DaemonMessage, ErrorCode, ErrorMessage, Layout, LayoutOp,
+    MutateLayout, PanelLifetime, PanelState, Panels, PinPanel, Ratio, ReopenPanel, RequestId,
+    SplitDirection, WatchTerminals,
 };
-use combined::core::{LayoutTiming, LAYOUT_FILE, PIN_UNDONE, SCRATCH_TTL_MS};
+use combined::core::{LayoutTiming, PanelUpdate, LAYOUT_FILE, PIN_UNDONE, SCRATCH_TTL_MS};
 use combined::model::{Lifetime, ACTIVE_TERMINAL_TAB};
 use combined::ports::StoreError;
 use combined::rpc::ServeOptions;
 use daemon_support::{wait_until, WireClient};
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{
-    markdown, mermaid, named, scratch, watch_panels, PanelRig, PanelServerConfig, StoreOp, WAIT,
+    markdown, mermaid, named, scratch, settled_read_count, watch_panels, PanelRig,
+    PanelServerConfig, StoreOp, WAIT,
 };
 use serde_json::{json, Value};
 
@@ -147,12 +151,27 @@ fn wait_stored(rig: &PanelRig, expected: &[&str]) {
     );
 }
 
-fn close(client: &mut WireClient, rig: &PanelRig, request: u64, panel: &str) {
+fn close(client: &mut WireClient, rig: &PanelRig, request: u64, panel: &str, revision: u64) {
     client.send(&ClientMessage::ClosePanel(ClosePanel {
         request: RequestId(request),
         space: rig.space.0.clone(),
         panel: panel.to_string(),
+        revision,
     }));
+}
+
+fn reopen(client: &mut WireClient, rig: &PanelRig, request: u64, panel: &str, tile: Option<&str>) {
+    client.send(&ClientMessage::ReopenPanel(ReopenPanel {
+        request: RequestId(request),
+        space: rig.space.0.clone(),
+        panel: panel.to_string(),
+        tile: tile.map(str::to_string),
+    }));
+}
+
+/// The revision the daemon holds for `panel` now.
+fn revision(rig: &PanelRig, panel: &str) -> u64 {
+    rig.get(panel).unwrap().0.revision
 }
 
 fn pin(client: &mut WireClient, rig: &PanelRig, request: u64, panel: &str) {
@@ -167,6 +186,7 @@ fn answers(message: &DaemonMessage, request: u64) -> bool {
     match message {
         DaemonMessage::PanelClosed(closed) => closed.request == RequestId(request),
         DaemonMessage::PanelPinned(pinned) => pinned.request == RequestId(request),
+        DaemonMessage::PanelReopened(reopened) => reopened.request == RequestId(request),
         DaemonMessage::Error(error) => error.request == Some(RequestId(request)),
         _ => false,
     }
@@ -201,6 +221,14 @@ fn refusal(seen: &[DaemonMessage], request: u64) -> &ErrorMessage {
         DaemonMessage::Error(error) => error,
         other => panic!("expected an error, got {other:?}"),
     }
+}
+
+fn closed_ids(panels: &Panels) -> Vec<&str> {
+    panels
+        .closed
+        .iter()
+        .map(|panel| panel.id.as_str())
+        .collect()
 }
 
 fn kinds(seen: &[DaemonMessage]) -> Vec<&'static str> {
@@ -259,7 +287,7 @@ fn closing_a_scratch_panel_deletes_it_and_its_layout_id() {
     let (mut closer, _) = watcher(&rig);
     let (second, _) = watcher(&rig);
 
-    close(&mut closer, &rig, 2, "s");
+    close(&mut closer, &rig, 2, "s", revision(&rig, "s"));
     let seen = until_answered(&closer, 2);
 
     assert!(
@@ -301,7 +329,7 @@ fn a_close_flushes_layout_then_panels_then_its_reply() {
     wait_stored(&rig, &["p"]);
     let (mut client, _) = watcher(&rig);
 
-    close(&mut client, &rig, 2, "p");
+    close(&mut client, &rig, 2, "p", revision(&rig, "p"));
     let seen = until_answered(&client, 2);
 
     assert_eq!(
@@ -318,7 +346,7 @@ fn one_close_makes_one_layout_push_and_settle_returns() {
     wait_stored(&rig, &["p"]);
     let (mut client, before) = watcher(&rig);
 
-    close(&mut client, &rig, 2, "p");
+    close(&mut client, &rig, 2, "p", revision(&rig, "p"));
     let seen = until_answered(&client, 2);
 
     assert_eq!(
@@ -355,7 +383,7 @@ fn closing_a_persistent_panel_removes_its_tab_and_keeps_its_files() {
     wait_stored(&rig, &["p"]);
     let (mut client, _) = watcher(&rig);
 
-    close(&mut client, &rig, 2, "p");
+    close(&mut client, &rig, 2, "p", revision(&rig, "p"));
     let seen = until_answered(&client, 2);
 
     assert!(
@@ -376,7 +404,7 @@ fn after_a_restart_a_closed_persistent_panel_is_listed_and_not_placed() {
     wait_stored(&rig, &["p"]);
     {
         let (mut client, _) = watcher(&rig);
-        close(&mut client, &rig, 2, "p");
+        close(&mut client, &rig, 2, "p", revision(&rig, "p"));
         until_answered(&client, 2);
     }
     wait_stored(&rig, &[]);
@@ -399,7 +427,7 @@ fn close_answers_unknown_panel_invalid_request_and_unknown_space() {
     let rig = rig();
     let (mut client, _) = watcher(&rig);
 
-    close(&mut client, &rig, 2, "nobody");
+    close(&mut client, &rig, 2, "nobody", 0);
     let seen = until_answered(&client, 2);
     assert_eq!(refusal(&seen, 2).code, ErrorCode::UnknownPanel);
 
@@ -407,7 +435,7 @@ fn close_answers_unknown_panel_invalid_request_and_unknown_space() {
     let seen = until_answered(&client, 3);
     assert_eq!(refusal(&seen, 3).code, ErrorCode::UnknownPanel);
 
-    close(&mut client, &rig, 4, "../up");
+    close(&mut client, &rig, 4, "../up", 0);
     let seen = until_answered(&client, 4);
     let error = refusal(&seen, 4);
     assert_eq!(error.code, ErrorCode::InvalidRequest);
@@ -417,6 +445,7 @@ fn close_answers_unknown_panel_invalid_request_and_unknown_space() {
         request: RequestId(5),
         space: "/no/such/space".to_string(),
         panel: "p".to_string(),
+        revision: 0,
     }));
     let seen = until_answered(&client, 5);
     assert_eq!(refusal(&seen, 5).code, ErrorCode::UnknownSpace);
@@ -432,7 +461,7 @@ fn a_close_whose_scratch_delete_fails_is_refused_and_keeps_the_panel() {
     rig.scratch
         .fail_next_remove(StoreError::Unavailable("disk full".to_string()));
 
-    close(&mut client, &rig, 2, "s");
+    close(&mut client, &rig, 2, "s", revision(&rig, "s"));
     let seen = until_answered(&client, 2);
 
     let error = refusal(&seen, 2);
@@ -459,7 +488,7 @@ fn a_close_whose_scratch_delete_fails_is_refused_and_keeps_the_panel() {
     assert_eq!(rig.write_count(LAYOUT_FILE), writes);
     assert_eq!(rig.get("s").unwrap().1, "one");
 
-    close(&mut client, &rig, 4, "s");
+    close(&mut client, &rig, 4, "s", revision(&rig, "s"));
     let seen = until_answered(&client, 4);
     assert!(
         matches!(answer_of(&seen, 4), DaemonMessage::PanelClosed(_)),
@@ -476,7 +505,7 @@ fn a_closed_panel_leaves_the_next_panels_list() {
     wait_stored(&rig, &["p", "q"]);
     let (mut client, _) = watcher(&rig);
 
-    close(&mut client, &rig, 2, "p");
+    close(&mut client, &rig, 2, "p", revision(&rig, "p"));
     until_answered(&client, 2);
 
     let (layout, panels) = watch_panels(&mut client, &rig.space, 3);
@@ -486,6 +515,7 @@ fn a_closed_panel_leaves_the_next_panels_list() {
         .map(|panel| panel.id.as_str())
         .collect();
     assert_eq!(listed, ["q"]);
+    assert_eq!(closed_ids(&panels), ["p"]);
     assert_eq!(names(&layout), ["q"]);
 }
 
@@ -503,7 +533,7 @@ fn close_during_validation_then_recreate_runs_one_check_per_id() {
     );
     let (mut client, _) = watcher(&rig);
 
-    close(&mut client, &rig, 2, "d");
+    close(&mut client, &rig, 2, "d", revision(&rig, "d"));
     until_answered(&client, 2);
     let ended = wire.recv();
     assert_eq!(ended["id"], first);
@@ -691,4 +721,599 @@ fn pinning_a_persistent_panel_is_invalid_request() {
         .to_string()
     );
     assert_eq!(rig.get("p").unwrap().0.lifetime, Lifetime::Persistent);
+}
+
+const NOTES_JSON: &str = "panels/notes/panel.json";
+const NOTES_CONTENT: &str = "panels/notes/content.md";
+
+/// The last `layout` and the last `panels` among the messages before the answer to `request`,
+/// which must be there.
+fn pushed_before_answer(
+    seen: &[DaemonMessage],
+    request: u64,
+) -> (Option<&Layout>, Option<&Panels>) {
+    let answer = seen
+        .iter()
+        .position(|message| answers(message, request))
+        .expect("no answer");
+    let before = &seen[..answer];
+    (
+        before.iter().rev().find_map(|message| match message {
+            DaemonMessage::Layout(layout) => Some(layout),
+            _ => None,
+        }),
+        before.iter().rev().find_map(|message| match message {
+            DaemonMessage::Panels(panels) => Some(panels),
+            _ => None,
+        }),
+    )
+}
+
+/// A project with Markdown `notes` placed in `main`, closed by a client whose watch is answered.
+fn closed_notes(rig: &PanelRig) -> (WireClient, u64) {
+    rig.create(named("notes", markdown("one"))).unwrap();
+    rig.wait_state("notes", PanelState::Validated);
+    wait_stored(rig, &["notes"]);
+    let (mut client, _) = watcher(rig);
+    let revision = revision(rig, "notes");
+    close(&mut client, rig, 2, "notes", revision);
+    let seen = until_answered(&client, 2);
+    assert!(
+        matches!(answer_of(&seen, 2), DaemonMessage::PanelClosed(_)),
+        "{seen:?}"
+    );
+    (client, revision)
+}
+
+#[test]
+fn a_closed_persistent_panel_is_listed_in_closed_and_reopens_from_its_folder() {
+    let rig = rig();
+    let (mut client, before) = closed_notes(&rig);
+    wait_stored(&rig, &[]);
+
+    let (layout, panels) = watch_panels(&mut client, &rig.space, 3);
+    assert_eq!(closed_ids(&panels), ["notes"]);
+    assert!(panels.panels.iter().all(|panel| panel.id != "notes"));
+    assert!(names(&layout).is_empty());
+    let json_reads = settled_read_count(&rig.store, &rig.space, NOTES_JSON, 0);
+    let content_reads = settled_read_count(&rig.store, &rig.space, NOTES_CONTENT, 0);
+    rig.store
+        .write_quiet(&rig.space, NOTES_CONTENT, b"two".to_vec());
+
+    reopen(&mut client, &rig, 4, "notes", Some("main"));
+    let seen = until_answered(&client, 4);
+
+    assert!(
+        matches!(answer_of(&seen, 4), DaemonMessage::PanelReopened(reopened) if reopened.panel == "notes"),
+        "{seen:?}"
+    );
+    let (layout, panels) = pushed_before_answer(&seen, 4);
+    let layout = layout.expect("no layout before the answer");
+    assert_eq!(names(layout), ["notes"]);
+    assert_eq!(active_of(layout), ["notes"]);
+    let panels = panels.expect("no panels before the answer");
+    let listed = panels.panels.iter().find(|panel| panel.id == "notes");
+    let listed = listed.expect("notes isn't listed");
+    assert_eq!(listed.state, PanelState::Validated);
+    assert!(listed.revision > before);
+    assert!(panels.closed.is_empty(), "{panels:?}");
+    assert_eq!(
+        settled_read_count(&rig.store, &rig.space, NOTES_JSON, json_reads),
+        json_reads + 1
+    );
+    assert_eq!(
+        settled_read_count(&rig.store, &rig.space, NOTES_CONTENT, content_reads),
+        content_reads + 1
+    );
+    let (view, source) = rig.get("notes").unwrap();
+    assert_eq!(source, "two");
+    assert_eq!(view.state, PanelState::Validated);
+    let mut other = rig.client();
+    other.send(&ClientMessage::GetPanel(combine_protocol::GetPanel {
+        request: RequestId(5),
+        space: rig.space.0.clone(),
+        panel: "notes".to_string(),
+    }));
+    match other.recv() {
+        DaemonMessage::Panel(panel) => assert_eq!(panel.source, "two"),
+        message => panic!("expected the panel, got {message:?}"),
+    }
+}
+
+#[test]
+fn a_reopen_of_unchanged_files_reads_them_again_and_takes_a_new_revision() {
+    let rig = rig();
+    rig.create(named("d", mermaid(MERMAID))).unwrap();
+    rig.wait_state("d", PanelState::Validated);
+    wait_stored(&rig, &["d"]);
+    let (mut client, _) = watcher(&rig);
+    let before = revision(&rig, "d");
+    close(&mut client, &rig, 2, "d", before);
+    until_answered(&client, 2);
+    let reads = settled_read_count(&rig.store, &rig.space, "panels/d/diagram.mmd", 0);
+
+    reopen(&mut client, &rig, 3, "d", None);
+    let seen = until_answered(&client, 3);
+
+    assert!(
+        matches!(answer_of(&seen, 3), DaemonMessage::PanelReopened(_)),
+        "{seen:?}"
+    );
+    let (view, source) = rig.wait_state("d", PanelState::Validated);
+    assert!(view.revision > before);
+    assert_eq!(source, MERMAID);
+    assert_eq!(
+        settled_read_count(&rig.store, &rig.space, "panels/d/diagram.mmd", reads),
+        reads + 1
+    );
+}
+
+fn split_main(client: &mut WireClient, rig: &PanelRig, request: u64, base: u64) {
+    client.send(&ClientMessage::MutateLayout(MutateLayout {
+        request: RequestId(request),
+        space: rig.space.0.clone(),
+        base_layout_revision: base,
+        ops: vec![LayoutOp::SplitTile {
+            tile: "main".to_string(),
+            dir: SplitDirection::H,
+            new_tile: "side".to_string(),
+            ratio: Ratio::new(0.5).unwrap(),
+            panel: None,
+        }],
+    }));
+}
+
+/// The IDs of one tile of `layout`.
+fn tile_names(layout: &Layout, tile: &str) -> Vec<String> {
+    fn walk(node: &Value, tile: &str) -> Option<Vec<String>> {
+        if node["type"] == "tile" {
+            return (node["id"] == tile).then(|| {
+                node["panels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|panel| panel.as_str().unwrap().to_string())
+                    .filter(|panel| panel != ACTIVE_TERMINAL_TAB)
+                    .collect()
+            });
+        }
+        walk(&node["a"], tile).or_else(|| walk(&node["b"], tile))
+    }
+    walk(&serde_json::to_value(&layout.layout.root).unwrap(), tile).unwrap_or_default()
+}
+
+/// The last `layout` among `seen`.
+fn last_layout(seen: &[DaemonMessage]) -> &Layout {
+    seen.iter()
+        .rev()
+        .find_map(|message| match message {
+            DaemonMessage::Layout(layout) => Some(layout),
+            _ => None,
+        })
+        .expect("no layout")
+}
+
+#[test]
+fn a_reopen_places_the_panel_in_the_named_tile_and_falls_back_to_the_first() {
+    let rig = rig();
+    rig.create(named("a", markdown("one"))).unwrap();
+    rig.create(named("b", markdown("two"))).unwrap();
+    wait_stored(&rig, &["a", "b"]);
+    let (mut client, layout) = watcher(&rig);
+    split_main(&mut client, &rig, 2, layout.layout.layout_revision);
+    let seen = until_layout_answer(&client, 2);
+    assert_eq!(
+        last_layout(&seen).layout.layout_revision,
+        layout.layout.layout_revision + 1
+    );
+    let (a, b) = (revision(&rig, "a"), revision(&rig, "b"));
+    close(&mut client, &rig, 3, "a", a);
+    until_answered(&client, 3);
+    close(&mut client, &rig, 4, "b", b);
+    until_answered(&client, 4);
+
+    reopen(&mut client, &rig, 5, "a", Some("side"));
+    let seen = until_answered(&client, 5);
+    assert!(
+        matches!(answer_of(&seen, 5), DaemonMessage::PanelReopened(_)),
+        "{seen:?}"
+    );
+    let layout = last_layout(&seen);
+    assert_eq!(tile_names(layout, "side"), ["a"]);
+    assert!(tile_names(layout, "main").is_empty());
+
+    reopen(&mut client, &rig, 6, "b", Some("nowhere"));
+    let seen = until_answered(&client, 6);
+    assert!(
+        matches!(answer_of(&seen, 6), DaemonMessage::PanelReopened(_)),
+        "{seen:?}"
+    );
+    let layout = last_layout(&seen);
+    assert_eq!(tile_names(layout, "main"), ["b"]);
+    assert_eq!(tile_names(layout, "side"), ["a"]);
+}
+
+#[test]
+fn a_reopen_of_a_panel_already_in_a_tile_leaves_it_there() {
+    let rig = rig();
+    rig.create(named("p", markdown("one"))).unwrap();
+    wait_stored(&rig, &["p"]);
+    let (mut client, layout) = watcher(&rig);
+    split_main(&mut client, &rig, 2, layout.layout.layout_revision);
+    until_layout_answer(&client, 2);
+    let held = revision(&rig, "p");
+    close(&mut client, &rig, 3, "p", held);
+    let seen = until_answered(&client, 3);
+    let base = last_layout(&seen).layout.layout_revision;
+    client.send(&ClientMessage::MutateLayout(MutateLayout {
+        request: RequestId(4),
+        space: rig.space.0.clone(),
+        base_layout_revision: base,
+        ops: vec![LayoutOp::AddPanel {
+            panel: "p".to_string(),
+            tile: Some("side".to_string()),
+        }],
+    }));
+    let seen = until_layout_answer(&client, 4);
+    assert_eq!(tile_names(last_layout(&seen), "side"), ["p"]);
+
+    reopen(&mut client, &rig, 5, "p", Some("main"));
+    let seen = until_answered(&client, 5);
+
+    assert!(
+        matches!(answer_of(&seen, 5), DaemonMessage::PanelReopened(_)),
+        "{seen:?}"
+    );
+    let (layout, _) = watch_panels(&mut client, &rig.space, 6);
+    assert_eq!(tile_names(&layout, "side"), ["p"]);
+    assert!(tile_names(&layout, "main").is_empty());
+}
+
+/// Every message up to and including the `layout` answering `request`.
+fn until_layout_answer(client: &WireClient, request: u64) -> Vec<DaemonMessage> {
+    let mut seen = Vec::new();
+    loop {
+        let message = client.recv();
+        let done = matches!(&message, DaemonMessage::Layout(layout) if layout.request == Some(RequestId(request)));
+        seen.push(message);
+        if done {
+            break;
+        }
+    }
+    seen
+}
+
+#[test]
+fn a_close_from_before_a_reopen_is_refused_and_one_after_it_closes() {
+    let rig = rig();
+    let (mut client, before) = closed_notes(&rig);
+
+    reopen(&mut client, &rig, 3, "notes", Some("main"));
+    let seen = until_answered(&client, 3);
+    assert!(
+        matches!(answer_of(&seen, 3), DaemonMessage::PanelReopened(_)),
+        "{seen:?}"
+    );
+
+    close(&mut client, &rig, 4, "notes", before);
+    let seen = until_answered(&client, 4);
+    let error = refusal(&seen, 4);
+    assert_eq!(error.code, ErrorCode::StalePanel);
+    assert_eq!(
+        error.message,
+        format!("the panel notes has changed since revision {before}, so it wasn't closed")
+    );
+    assert_eq!(rig.get("notes").unwrap().0.state, PanelState::Validated);
+
+    close(&mut client, &rig, 5, "notes", revision(&rig, "notes"));
+    let seen = until_answered(&client, 5);
+    assert!(
+        matches!(answer_of(&seen, 5), DaemonMessage::PanelClosed(_)),
+        "{seen:?}"
+    );
+    assert_eq!(rig.get("notes").unwrap().0.state, PanelState::Removed);
+}
+
+/// A reopen refused: the panel stays closed and out of `panels`, and no layout names it.
+fn assert_still_closed(rig: &PanelRig, client: &mut WireClient, request: u64) {
+    let (layout, panels) = watch_panels(client, &rig.space, request);
+    assert_eq!(closed_ids(&panels), ["notes"], "{panels:?}");
+    assert!(panels.panels.iter().all(|panel| panel.id != "notes"));
+    assert!(names(&layout).is_empty());
+}
+
+#[test]
+fn a_reopen_whose_panel_json_is_invalid_is_refused_and_stays_closed() {
+    let rig = rig();
+    let (mut client, before) = closed_notes(&rig);
+    rig.store
+        .write_quiet(&rig.space, NOTES_JSON, b"{ not json".to_vec());
+
+    reopen(&mut client, &rig, 3, "notes", Some("main"));
+    let seen = until_answered(&client, 3);
+
+    let error = refusal(&seen, 3);
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(
+        error
+            .message
+            .starts_with(".workspace/panels/notes/panel.json can't be used: "),
+        "{error:?}"
+    );
+    assert_still_closed(&rig, &mut client, 4);
+    let (view, _) = rig.get("notes").unwrap();
+    assert_eq!((view.state, view.revision), (PanelState::Removed, before));
+}
+
+#[test]
+fn a_reopen_whose_folder_is_gone_is_refused_and_leaves_the_closed_list() {
+    let rig = rig();
+    let (mut client, _) = closed_notes(&rig);
+    rig.store.remove_quiet(&rig.space, NOTES_JSON);
+    rig.store.remove_quiet(&rig.space, NOTES_CONTENT);
+
+    reopen(&mut client, &rig, 3, "notes", Some("main"));
+    let seen = until_answered(&client, 3);
+
+    let error = refusal(&seen, 3);
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        ".workspace/panels/notes/panel.json is missing"
+    );
+    let (layout, panels) = watch_panels(&mut client, &rig.space, 4);
+    assert!(panels.closed.is_empty(), "{panels:?}");
+    assert!(names(&layout).is_empty());
+}
+
+#[test]
+fn a_reopen_of_content_that_fails_its_checks_is_refused_and_nothing_is_placed() {
+    let rig = rig();
+    let (mut client, before) = closed_notes(&rig);
+    wait_stored(&rig, &[]);
+    let writes = rig.write_count(LAYOUT_FILE);
+    rig.store
+        .write_quiet(&rig.space, NOTES_CONTENT, vec![0xff, 0xfe]);
+
+    reopen(&mut client, &rig, 3, "notes", Some("main"));
+    let seen = until_answered(&client, 3);
+
+    let error = refusal(&seen, 3);
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        ".workspace/panels/notes/content.md can't be shown: the content is not valid UTF-8"
+    );
+    for message in &seen {
+        if let DaemonMessage::Layout(layout) = message {
+            assert!(names(layout).is_empty(), "a layout names notes: {seen:?}");
+        }
+    }
+    assert_still_closed(&rig, &mut client, 4);
+    let (view, _) = rig.get("notes").unwrap();
+    assert_eq!((view.state, view.revision), (PanelState::Removed, before));
+    assert_eq!(rig.write_count(LAYOUT_FILE), writes);
+
+    rig.store.notify_outside(&rig.space, "panels");
+    std::thread::sleep(QUIET);
+    assert_still_closed(&rig, &mut client, 5);
+
+    rig.store
+        .write_outside(&rig.space, NOTES_CONTENT, b"good".to_vec());
+    rig.wait_state("notes", PanelState::Validated);
+    std::thread::sleep(QUIET);
+    let (layout, panels) = watch_panels(&mut rig.client(), &rig.space, 6);
+    assert!(panels.closed.is_empty(), "{panels:?}");
+    assert!(panels.panels.iter().any(|panel| panel.id == "notes"));
+    assert!(names(&layout).is_empty());
+}
+
+#[test]
+fn reopen_answers_open_unknown_and_removed_panels_with_their_errors() {
+    let rig = rig();
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    wire.wait_loaded();
+    rig.create(named("open", markdown("one"))).unwrap();
+    rig.create(named("gone", markdown("two"))).unwrap();
+    rig.wait_state("open", PanelState::Validated);
+    rig.wait_state("gone", PanelState::Validated);
+    let removed = wire.tool("remove_panel", json!({"panel": "gone"}));
+    assert!(!removed.is_error, "{removed:?}");
+    let (mut client, _) = watcher(&rig);
+
+    reopen(&mut client, &rig, 2, "open", None);
+    let seen = until_answered(&client, 2);
+    let error = refusal(&seen, 2);
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the panel open is already open");
+
+    reopen(&mut client, &rig, 3, "nobody", None);
+    let seen = until_answered(&client, 3);
+    assert_eq!(refusal(&seen, 3).code, ErrorCode::UnknownPanel);
+
+    reopen(&mut client, &rig, 4, "gone", None);
+    let seen = until_answered(&client, 4);
+    let error = refusal(&seen, 4);
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the panel gone was removed");
+}
+
+#[test]
+fn scratch_and_mcp_removed_panels_are_never_listed_as_closed() {
+    let rig = rig();
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    wire.wait_loaded();
+    rig.create(named("s", scratch(markdown("one")))).unwrap();
+    rig.create(named("p", markdown("two"))).unwrap();
+    rig.wait_state("p", PanelState::Validated);
+    wait_stored(&rig, &["s", "p"]);
+    let (mut client, _) = watcher(&rig);
+    close(&mut client, &rig, 2, "s", revision(&rig, "s"));
+    until_answered(&client, 2);
+    let removed = wire.tool("remove_panel", json!({"panel": "p"}));
+    assert!(!removed.is_error, "{removed:?}");
+    assert!(wait_until(WAIT, || rig
+        .bytes("panels/p/panel.json")
+        .is_none()));
+
+    let (_, panels) = watch_panels(&mut rig.client(), &rig.space, 3);
+    assert!(panels.closed.is_empty(), "{panels:?}");
+
+    reopen(&mut client, &rig, 4, "p", None);
+    let seen = until_answered(&client, 4);
+    assert_eq!(refusal(&seen, 4).message, "the panel p was removed");
+}
+
+#[test]
+fn mcp_remove_of_a_closed_panel_answers_removed_and_keeps_it_closed() {
+    let rig = rig();
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    wire.wait_loaded();
+    let (mut client, _) = closed_notes(&rig);
+
+    let removed = wire.tool("remove_panel", json!({"panel": "notes"}));
+
+    assert!(!removed.is_error, "{removed:?}");
+    assert_eq!(removed.body["state"], "removed");
+    assert_eq!(rig.remove_count(NOTES_JSON), 0);
+    assert_eq!(rig.remove_count(NOTES_CONTENT), 0);
+    assert_eq!(rig.bytes(NOTES_CONTENT).unwrap(), b"one");
+    let (_, panels) = watch_panels(&mut client, &rig.space, 3);
+    assert_eq!(closed_ids(&panels), ["notes"]);
+
+    reopen(&mut client, &rig, 4, "notes", Some("main"));
+    let seen = until_answered(&client, 4);
+    assert!(
+        matches!(answer_of(&seen, 4), DaemonMessage::PanelReopened(_)),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_close_with_an_old_revision_is_refused_and_keeps_the_panel() {
+    let rig = rig();
+    rig.create(named("p", markdown("one"))).unwrap();
+    rig.wait_state("p", PanelState::Validated);
+    wait_stored(&rig, &["p"]);
+    let (mut client, _) = watcher(&rig);
+    let old = revision(&rig, "p");
+    rig.panels
+        .update(
+            &rig.space,
+            "p",
+            PanelUpdate {
+                content: Some("two".to_string()),
+                title: None,
+            },
+        )
+        .unwrap();
+    let writes = rig.write_count(LAYOUT_FILE);
+    std::thread::sleep(QUIET);
+
+    close(&mut client, &rig, 2, "p", old);
+    let seen = until_answered(&client, 2);
+
+    let error = refusal(&seen, 2);
+    assert_eq!(error.code, ErrorCode::StalePanel);
+    assert_eq!(
+        error.message,
+        format!("the panel p has changed since revision {old}, so it wasn't closed")
+    );
+    let (layout, panels) = watch_panels(&mut client, &rig.space, 3);
+    assert_eq!(names(&layout), ["p"]);
+    assert!(panels.panels.iter().any(|panel| panel.id == "p"));
+    assert!(panels.closed.is_empty());
+    assert_eq!(rig.write_count(LAYOUT_FILE), writes);
+    assert_eq!(rig.get("p").unwrap().1, "two");
+}
+
+#[test]
+fn a_close_of_a_closed_panel_with_its_revision_is_answered_closed() {
+    let rig = rig();
+    let (mut client, revision) = closed_notes(&rig);
+
+    close(&mut client, &rig, 3, "notes", revision);
+    let seen = until_answered(&client, 3);
+    assert!(
+        matches!(answer_of(&seen, 3), DaemonMessage::PanelClosed(_)),
+        "{seen:?}"
+    );
+
+    close(&mut client, &rig, 4, "notes", revision + 1);
+    let seen = until_answered(&client, 4);
+    assert_eq!(refusal(&seen, 4).code, ErrorCode::StalePanel);
+    assert_still_closed(&rig, &mut client, 5);
+}
+
+#[test]
+fn an_old_close_never_deletes_a_scratch_panel_that_replaced_a_removed_persistent_one() {
+    let rig = rig();
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    wire.wait_loaded();
+    rig.create(named("x", markdown("old"))).unwrap();
+    rig.wait_state("x", PanelState::Validated);
+    wait_stored(&rig, &["x"]);
+    let old = revision(&rig, "x");
+    let removed = wire.tool("remove_panel", json!({"panel": "x"}));
+    assert!(!removed.is_error, "{removed:?}");
+    assert!(wait_until(WAIT, || rig
+        .bytes("panels/x/panel.json")
+        .is_none()));
+    rig.create(named("x", scratch(markdown("new")))).unwrap();
+    wait_stored(&rig, &["x"]);
+    let (mut client, _) = watcher(&rig);
+
+    close(&mut client, &rig, 2, "x", old);
+    let seen = until_answered(&client, 2);
+
+    assert_eq!(refusal(&seen, 2).code, ErrorCode::StalePanel);
+    let (view, source) = rig.get("x").unwrap();
+    assert_eq!(view.lifetime, Lifetime::Scratch);
+    assert_ne!(view.state, PanelState::Removed);
+    assert_eq!(source, "new");
+    assert_eq!(rig.scratch.dirs().len(), 1);
+    let (layout, _) = watch_panels(&mut client, &rig.space, 3);
+    assert_eq!(names(&layout), ["x"]);
+}
+
+#[test]
+fn an_old_close_is_refused_after_the_same_id_is_made_again() {
+    let rig = rig();
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    wire.wait_loaded();
+    rig.create(named("x", markdown("old"))).unwrap();
+    rig.create(named("y", scratch(markdown("old")))).unwrap();
+    rig.wait_state("x", PanelState::Validated);
+    wait_stored(&rig, &["x", "y"]);
+    let (old_x, old_y) = (revision(&rig, "x"), revision(&rig, "y"));
+    for id in ["x", "y"] {
+        let removed = wire.tool("remove_panel", json!({"panel": id}));
+        assert!(!removed.is_error, "{removed:?}");
+    }
+    assert!(wait_until(WAIT, || rig
+        .bytes("panels/x/panel.json")
+        .is_none()));
+    assert!(wait_until(WAIT, || rig.scratch.dirs().is_empty()));
+    rig.create(named("x", markdown("new"))).unwrap();
+    rig.create(named("y", scratch(markdown("new")))).unwrap();
+    rig.wait_state("x", PanelState::Validated);
+    let (mut client, _) = watcher(&rig);
+
+    close(&mut client, &rig, 2, "x", old_x);
+    let seen = until_answered(&client, 2);
+    assert_eq!(refusal(&seen, 2).code, ErrorCode::StalePanel);
+    close(&mut client, &rig, 3, "y", old_y);
+    let seen = until_answered(&client, 3);
+    assert_eq!(refusal(&seen, 3).code, ErrorCode::StalePanel);
+
+    let (x, source) = rig.get("x").unwrap();
+    assert_eq!((x.state, source.as_str()), (PanelState::Validated, "new"));
+    assert_eq!(rig.bytes("panels/x/content.md").unwrap(), b"new");
+    assert!(rig.bytes("panels/x/panel.json").is_some());
+    let (y, source) = rig.get("y").unwrap();
+    assert_eq!(
+        (y.lifetime, y.state, source.as_str()),
+        (Lifetime::Scratch, PanelState::Validated, "new")
+    );
+    assert_eq!(rig.scratch.dirs().len(), 1);
 }

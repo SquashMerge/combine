@@ -6,13 +6,13 @@ use serde::Deserialize;
 
 use crate::client::{
     Ack, Attach, AutomaticReply, ClientMessage, ClosePanel, Detach, Focus, GetPanel, Hello, Input,
-    ListTemplates, McpOpen, MutateLayout, PinPanel, ReportRender, RequestOwnership, Resize, Resume,
-    SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    ListTemplates, McpOpen, MutateLayout, PinPanel, ReopenPanel, ReportRender, RequestOwnership,
+    Resize, Resume, SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 use crate::daemon::{
     Attached, Closed, DaemonMessage, Data, ErrorMessage, Facts, Gap, Layout, Lost, McpOpened,
-    Ownership, Panel, PanelClosed, PanelPinned, Panels, Resized, Resumed, Resynced, Spawned,
-    Started, Templates, Terminals, Welcome,
+    Ownership, Panel, PanelClosed, PanelPinned, PanelReopened, Panels, Resized, Resumed, Resynced,
+    Spawned, Started, Templates, Terminals, Welcome,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
@@ -213,6 +213,7 @@ impl sealed::Sealed for ClientMessage {
                     "report_render" => Self::ReportRender(parse::<ReportRender>(text)?),
                     "close_panel" => Self::ClosePanel(parse::<ClosePanel>(text)?),
                     "pin_panel" => Self::PinPanel(parse::<PinPanel>(text)?),
+                    "reopen_panel" => Self::ReopenPanel(parse::<ReopenPanel>(text)?),
                     "mcp_open" => Self::McpOpen(parse::<McpOpen>(text)?),
                     "mcp" => Self::Mcp(parse::<Mcp>(text)?),
                     other => return Err(unknown_message_type(other)),
@@ -271,6 +272,7 @@ impl sealed::Sealed for DaemonMessage {
                     "panel" => Self::Panel(parse::<Panel>(text)?),
                     "panel_closed" => Self::PanelClosed(parse::<PanelClosed>(text)?),
                     "panel_pinned" => Self::PanelPinned(parse::<PanelPinned>(text)?),
+                    "panel_reopened" => Self::PanelReopened(parse::<PanelReopened>(text)?),
                     "mcp_opened" => Self::McpOpened(parse::<McpOpened>(text)?),
                     "mcp" => Self::Mcp(parse::<Mcp>(text)?),
                     "started" => Self::Started(parse::<Started>(text)?),
