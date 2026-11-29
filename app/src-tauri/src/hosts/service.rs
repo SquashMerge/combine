@@ -594,6 +594,7 @@ mod tests {
             request: None,
             space: "/work".to_string(),
             panels: Vec::new(),
+            closed: Vec::new(),
             skipped: Vec::new(),
             error: None,
         };

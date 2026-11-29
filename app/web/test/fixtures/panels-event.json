@@ -38,6 +38,13 @@
           "lifetime": "scratch"
         }
       ],
+      "closedPanels": [
+        {
+          "id": "old",
+          "title": "Old diagram",
+          "renderer": "mermaid"
+        }
+      ],
       "skipped": [
         {
           "panel": "broken",
@@ -86,6 +93,13 @@
           "lifetime": "scratch"
         }
       ],
+      "closedPanels": [
+        {
+          "id": "old",
+          "title": "Old diagram",
+          "renderer": "mermaid"
+        }
+      ],
       "skipped": [
         {
           "panel": "broken",
@@ -102,6 +116,7 @@
     "list": {
       "space": "/work",
       "panels": [],
+      "closedPanels": [],
       "skipped": [],
       "error": "the space's panels are loading"
     }
@@ -140,6 +155,13 @@
     "request": "12",
     "space": "/work",
     "panel": "notes"
+  },
+  "reopened": {
+    "kind": "reopened",
+    "hostId": "host-1",
+    "request": "13",
+    "space": "/work",
+    "panel": "old"
   },
   "disconnected": {
     "kind": "disconnected",

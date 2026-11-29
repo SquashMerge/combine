@@ -42,6 +42,7 @@ macro_rules! with_commands {
             panels::get_panel,
             panels::close_panel,
             panels::pin_panel,
+            panels::reopen_panel,
             panels::report_render
             $($extra)*
         )

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { plainText } from '../../src/model/markedText';
+import { spaceKeyId } from '../../src/model/space';
 import type { PanelState, PanelSummary } from '../../src/model/panels';
 import {
   type PalettePanels,
@@ -26,6 +27,7 @@ function samplePanels(): PalettePanels {
     space: { hostId: HOST_A, path: '/src/alpha' },
     hostName: 'mac',
     panels: [summary],
+    closedPanels: [],
     tiles: new Map([['notes', 'tile-1']]),
     focused: { tile: 'tile-1', panel: 'notes' },
     editable: true,
@@ -148,6 +150,7 @@ describe('paletteEntries', () => {
       return {
         space: alpha,
         hostName: 'mac',
+        closedPanels: [],
         panels: [summary('notes', 'Notes'), summary('plain', null, 'validated'), summary('wip', 'Wip', 'validated_parser_only', 'scratch')],
         tiles: new Map([
           ['notes', 'tile-1'],
@@ -224,6 +227,66 @@ describe('paletteEntries', () => {
       expect(kinds).not.toContain('close-panel');
       expect(kinds).not.toContain('pin-panel');
       expect(entries.filter((e) => e.action.kind === 'show-panel').map((e) => e.label)).toEqual(['Notes', 'Wip']);
+    });
+
+    const closedEntries = (p: PalettePanels) =>
+      buildPaletteEntries(sample(), p).filter((e) => e.action.kind === 'reopen-panel');
+
+    it('closed panels are listed with closed in their detail', () => {
+      const entries = closedEntries(
+        panels({
+          closedPanels: [
+            { id: 'old', title: 'Old diagram', renderer: 'mermaid' },
+            { id: 'plain', title: null, renderer: 'markdown' },
+          ],
+        }),
+      );
+      expect(entries.map((e) => e.label)).toEqual(['Old diagram', 'plain']);
+      expect(entries.map((e) => e.detail)).toEqual(['mac alpha mermaid closed', 'mac alpha markdown closed']);
+      expect(entries.map((e) => e.id)).toEqual([`closed-panel:${spaceKeyId(alpha)}:old`, `closed-panel:${spaceKeyId(alpha)}:plain`]);
+      expect(entries[1]?.labelMarked).toEqual([{ code: 'plain' }]);
+      expect(entries[0]?.action).toEqual({ kind: 'reopen-panel', space: alpha, panel: 'old', tile: 'tile-1' });
+    });
+
+    it('closed panels follow the live panels by ID', () => {
+      const entries = buildPaletteEntries(
+        sample(),
+        panels({
+          closedPanels: [
+            { id: 'a-closed', title: null, renderer: 'markdown' },
+            { id: 'b-closed', title: null, renderer: 'markdown' },
+          ],
+        }),
+      );
+      const kinds = entries.map((e) => e.action.kind);
+      const firstClosed = kinds.indexOf('reopen-panel');
+      expect(kinds.slice(firstClosed - 3, firstClosed)).toEqual(['show-panel', 'show-panel', 'show-panel']);
+      expect(entries.filter((e) => e.action.kind === 'reopen-panel').map((e) => e.label)).toEqual(['a-closed', 'b-closed']);
+      expect(kinds.slice(firstClosed)).toEqual(['reopen-panel', 'reopen-panel', 'retry-host']);
+    });
+
+    it("closed panels aren't offered while the layout can't be edited", () => {
+      expect(closedEntries(panels({ editable: false, closedPanels: [{ id: 'old', title: null, renderer: 'markdown' }] }))).toEqual([]);
+    });
+
+    it('running a closed panel entry reopens it in the focused tile', () => {
+      const calls: [string, string | null][] = [];
+      const base = { onSelectSpace: () => {}, onSelectTerminal: () => {}, onRetryHost: () => {} };
+      const closedPanels = [{ id: 'old', title: null, renderer: 'markdown' as const }];
+      const run = (p: PalettePanels) => {
+        const entry = closedEntries(p)[0];
+        if (entry === undefined) throw new Error('no entry');
+        runPaletteAction(entry.action, { ...base, onReopenPanel: (_space, panel, tile) => calls.push([panel, tile]) });
+        runPaletteAction(entry.action, base);
+      };
+      run(panels({ closedPanels }));
+      run(panels({ closedPanels, focused: null, focusedTile: 'tile-2' }));
+      run(panels({ closedPanels, focused: null, focusedTile: null }));
+      expect(calls).toEqual([
+        ['old', 'tile-1'],
+        ['old', 'tile-2'],
+        ['old', null],
+      ]);
     });
 
     it('show_the_active_terminal_here', () => {

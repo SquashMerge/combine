@@ -13,6 +13,7 @@ import {
   OPEN_URL_COMMAND,
   PANELS_EVENT,
   PIN_PANEL_COMMAND,
+  REOPEN_PANEL_COMMAND,
   REPORT_RENDER_COMMAND,
   RETRY_HOST_COMMAND,
   SET_CLIENT_SPACE_STATE_COMMAND,
@@ -67,6 +68,7 @@ const contract = JSON.parse(
     reportRender: string;
     closePanel: string;
     pinPanel: string;
+    reopenPanel: string;
     cspProbeReport: string;
   };
 };
@@ -101,5 +103,6 @@ it('matches the shared ipc contract fixture', () => {
   expect(REPORT_RENDER_COMMAND).toBe(contract.commands.reportRender);
   expect(CLOSE_PANEL_COMMAND).toBe(contract.commands.closePanel);
   expect(PIN_PANEL_COMMAND).toBe(contract.commands.pinPanel);
+  expect(REOPEN_PANEL_COMMAND).toBe(contract.commands.reopenPanel);
   expect(CSP_PROBE_REPORT_COMMAND).toBe(contract.commands.cspProbeReport);
 });

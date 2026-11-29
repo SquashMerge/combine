@@ -297,7 +297,7 @@ fn close_and_pin_reach_the_client() {
     wait_until("the space's panels to be read", || {
         daemon.panels().list(&space).is_ok()
     });
-    daemon
+    let doc = daemon
         .panels()
         .create(&space, markdown_create("doc", Lifetime::Persistent))
         .expect("create doc");
@@ -312,6 +312,7 @@ fn close_and_pin_reach_the_client() {
                 request,
                 space: space.0.clone(),
                 panel: "doc".to_string(),
+                revision: doc.revision,
             })
         })
         .expect("send the close");
