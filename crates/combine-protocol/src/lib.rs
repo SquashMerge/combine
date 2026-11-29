@@ -65,4 +65,7 @@ pub use panels::{
 };
 pub use spawn::{SkippedPanel, SpawnSource, TemplateInfo};
 pub use stream::{read_message, write_message};
-pub use terminals::{BackendInfo, SpaceInfo, SpaceKind, TerminalInfo, TerminalState};
+pub use terminals::{
+    AgentInfo, AgentKind, AgentState, BackendInfo, SpaceInfo, SpaceKind, TerminalInfo,
+    TerminalState,
+};
