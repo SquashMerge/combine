@@ -189,13 +189,30 @@ pub struct ReportRender {
     pub error: Option<PanelError>,
 }
 
-/// Closes a panel. The daemon answers `panel_closed` carrying this `request`,
-/// or an `error` with `unknown_space`, `unknown_panel` or `invalid_request`.
+/// Closes a panel. `revision` is the one the client's question showed: the
+/// daemon refuses a close of any other with `stale_panel`. The daemon answers
+/// `panel_closed` carrying this `request`, or an `error` with `unknown_space`,
+/// `unknown_panel`, `stale_panel` or `invalid_request`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClosePanel {
     pub request: RequestId,
     pub space: String,
     pub panel: String,
+    pub revision: u64,
+}
+
+/// Shows a closed panel again. `tile` is the tile to place it in: with
+/// `None` the daemon uses the panel's stored placement, then the first tile.
+/// Senders always write `tile`; a missing one reads as `None`. The daemon
+/// answers `panel_reopened` carrying this `request`, or an `error` with
+/// `unknown_space`, `unknown_panel` or `invalid_request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReopenPanel {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    #[serde(default)]
+    pub tile: Option<String>,
 }
 
 /// Keeps a scratch panel in the project. The daemon answers `panel_pinned`
@@ -266,6 +283,7 @@ pub enum ClientMessage {
     ReportRender(ReportRender),
     ClosePanel(ClosePanel),
     PinPanel(PinPanel),
+    ReopenPanel(ReopenPanel),
     McpOpen(McpOpen),
     /// One JSON-RPC message for the daemon's MCP server, after `mcp_opened`.
     Mcp(Mcp),
@@ -299,6 +317,7 @@ impl ClientMessage {
             Self::ReportRender(_) => "report_render",
             Self::ClosePanel(_) => "close_panel",
             Self::PinPanel(_) => "pin_panel",
+            Self::ReopenPanel(_) => "reopen_panel",
             Self::McpOpen(_) => "mcp_open",
             Self::Mcp(_) => "mcp",
             Self::Input(_) => "input",

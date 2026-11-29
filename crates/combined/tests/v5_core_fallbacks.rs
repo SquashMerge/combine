@@ -1,6 +1,6 @@
 //! Core's fallbacks for messages the server handles: `list_templates` and `spawn_terminal`, and
 //! the version 5 messages `mcp_open` and `mcp`, `get_panel`, `close_panel`, `pin_panel` and
-//! `report_render`. A real connection never reaches them.
+//! `report_render`, and version 8's `reopen_panel`. A real connection never reaches them.
 
 use combine_protocol as wire;
 use combined::core::{Core, CoreConfig};
@@ -44,6 +44,7 @@ fn panel_request(request: u64) -> (wire::GetPanel, wire::ClosePanel, wire::PinPa
             request: wire::RequestId(request + 1),
             space: space.clone(),
             panel: panel.clone(),
+            revision: 7,
         },
         wire::PinPanel {
             request: wire::RequestId(request + 2),
@@ -83,6 +84,24 @@ fn v5_requests_get_invalid_request_and_v5_frames_get_nothing() {
         assert!(core.pull(connection, usize::MAX, Millis(0)).is_empty());
         assert!(core.take_effects().is_empty());
     }
+}
+
+#[test]
+fn reopen_panel_reaching_core_gets_invalid_request_and_does_nothing() {
+    let reopen = wire::ClientMessage::ReopenPanel(wire::ReopenPanel {
+        request: wire::RequestId(15),
+        space: "/work/repo".to_string(),
+        panel: "classes".to_string(),
+        tile: Some("main".to_string()),
+    });
+    let mut core = core();
+    let connection = core.connect();
+    core.client_message(connection, reopen, Millis(0));
+    assert_eq!(
+        core.pull(connection, usize::MAX, Millis(0)),
+        vec![error(PANEL, 15)]
+    );
+    assert!(core.take_effects().is_empty());
 }
 
 #[test]

@@ -272,6 +272,7 @@ mod tests {
             request: Some(RequestId(8)),
             space: "/s".to_string(),
             panels: Vec::new(),
+            closed: Vec::new(),
             skipped: vec![SkippedPanel {
                 panel: "p".to_string(),
                 reason: "\u{1}".repeat(300_000),

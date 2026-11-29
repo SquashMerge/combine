@@ -885,7 +885,7 @@ impl Layouts {
         Ok(())
     }
 
-    /// Places an MCP-created panel of this run. `space` is one the panel store holds, so there
+    /// Places an MCP-created or reopened panel of this run. `space` is one the panel store holds, so there
     /// is no `known` check. Holds the space's layout if it isn't held. A panel already waiting
     /// isn't added twice. On a usable layout the panel is in the held tree when this returns;
     /// before the first read, and while the layout is invalid or unreadable, the placement waits

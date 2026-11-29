@@ -34,15 +34,15 @@ mod terminals;
 
 pub use client::{
     Ack, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel, Detach, Focus,
-    GetPanel, Hello, Input, ListTemplates, McpOpen, MutateLayout, PinPanel, ReportRender,
-    RequestOwnership, Resize, Resume, SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout,
-    WatchTerminals,
+    GetPanel, Hello, Input, ListTemplates, McpOpen, MutateLayout, PinPanel, ReopenPanel,
+    ReportRender, RequestOwnership, Resize, Resume, SetDisplay, SpawnTerminal, UnwatchLayout,
+    WatchLayout, WatchTerminals,
 };
 pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, Facts, Fidelity,
-    Gap, Layout, Lost, McpOpened, Ownership, Panel, PanelClosed, PanelPinned, Panels, Resized,
-    Resumed, Resynced, Spawned, Started, Templates, Terminals, Welcome,
+    Gap, Layout, Lost, McpOpened, Ownership, Panel, PanelClosed, PanelPinned, PanelReopened,
+    Panels, Resized, Resumed, Resynced, Spawned, Started, Templates, Terminals, Welcome,
 };
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
@@ -60,7 +60,8 @@ pub use ids::{
 pub use layout::{DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, Ratio, SplitDirection};
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
 pub use panels::{
-    CreatedBy, PanelError, PanelLifetime, PanelState, PanelSummary, RenderStatus, Renderer,
+    ClosedPanel, CreatedBy, PanelError, PanelLifetime, PanelState, PanelSummary, RenderStatus,
+    Renderer,
 };
 pub use spawn::{SkippedPanel, SpawnSource, TemplateInfo};
 pub use stream::{read_message, write_message};

@@ -15,7 +15,8 @@ use std::thread;
 use std::time::Duration;
 
 use combine_protocol::{
-    ClientMessage, ClosePanel, DaemonMessage, GetPanel, Panel, PanelState, RequestId, TermId,
+    ClientMessage, ClosePanel, DaemonMessage, ErrorCode, GetPanel, Panel, PanelState, RequestId,
+    TermId,
 };
 use combined::core::{PanelApiError, PanelUpdate, PanelView};
 use combined::model::SpaceId;
@@ -129,11 +130,14 @@ fn a_stalled_panel_read_leaves_terminal_frames_flowing() {
     );
 }
 
+/// A close sent while the lane reads an outside edit waits for it, and is checked against the
+/// revision that edit made.
 #[test]
-fn a_client_close_waits_for_lane_work_and_terminal_output_flows() {
+fn a_close_waiting_for_lane_work_is_refused_when_that_work_changes_the_revision() {
     let (rig, store, term) = rig_with_p();
     let mut client = rig.client();
     let attachment = attach(&mut client, &term);
+    let (before, _) = rig.get("p").unwrap();
     let stall = store.stall(&rig.space, CONTENT);
     rig.store
         .write_outside(&rig.space, CONTENT, b"outside".to_vec());
@@ -146,8 +150,28 @@ fn a_client_close_waits_for_lane_work_and_terminal_output_flows() {
         request: RequestId(30),
         space: rig.space.0.clone(),
         panel: "p".to_string(),
+        revision: before.revision,
     }));
     thread::sleep(QUIET);
+    while let Some(message) = client.recv_within(Duration::ZERO) {
+        match message {
+            DaemonMessage::PanelClosed(closed) => {
+                assert_ne!(
+                    closed.request,
+                    RequestId(30),
+                    "the close ran while the lane was busy"
+                )
+            }
+            DaemonMessage::Error(error) => {
+                assert_ne!(
+                    error.request,
+                    Some(RequestId(30)),
+                    "the close was answered early"
+                )
+            }
+            _ => {}
+        }
+    }
 
     let mut reader = rig.client();
     assert_ne!(
@@ -170,22 +194,52 @@ fn a_client_close_waits_for_lane_work_and_terminal_output_flows() {
     stall.release();
     loop {
         match client.recv() {
-            DaemonMessage::PanelClosed(closed) => {
-                assert_eq!(closed.request, RequestId(30));
+            DaemonMessage::PanelClosed(closed) if closed.request == RequestId(30) => {
+                panic!("the close ran against a panel that had changed")
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(30)) => {
+                assert_eq!(error.code, ErrorCode::StalePanel);
+                assert_eq!(
+                    error.message,
+                    format!(
+                        "the panel p has changed since revision {}, so it wasn't closed",
+                        before.revision
+                    )
+                );
                 break;
             }
-            DaemonMessage::Error(error) => panic!("the close was refused: {error:?}"),
+            _ => {}
+        }
+    }
+    let (view, source) = rig.get("p").unwrap();
+    assert_eq!(view.state, PanelState::Validated);
+    assert!(view.revision > before.revision);
+    assert_eq!(source, "outside");
+
+    client.send(&ClientMessage::ClosePanel(ClosePanel {
+        request: RequestId(32),
+        space: rig.space.0.clone(),
+        panel: "p".to_string(),
+        revision: view.revision,
+    }));
+    loop {
+        match client.recv() {
+            DaemonMessage::PanelClosed(closed) if closed.request == RequestId(32) => break,
+            DaemonMessage::Error(error) if error.request == Some(RequestId(32)) => {
+                panic!("the close at the new revision was refused: {error:?}")
+            }
             _ => {}
         }
     }
     assert_eq!(rig.get("p").unwrap().0.state, PanelState::Removed);
 }
 
-fn close_of(client: &mut WireClient, rig: &PanelRig, request: u64, panel: &str) {
+fn close_of(client: &mut WireClient, rig: &PanelRig, request: u64, panel: &str, revision: u64) {
     client.send(&ClientMessage::ClosePanel(ClosePanel {
         request: RequestId(request),
         space: rig.space.0.clone(),
         panel: panel.to_string(),
+        revision,
     }));
 }
 
@@ -198,6 +252,8 @@ fn a_connection_with_too_many_panel_calls_waiting_is_disconnected_when_it_sends_
     rig.create(panel_support::named("q", markdown("other")))
         .unwrap();
     rig.wait_state("q", PanelState::Validated);
+    let p_revision = rig.get("p").unwrap().0.revision;
+    let q_revision = rig.get("q").unwrap().0.revision;
     let mut greedy = rig.client();
     let mut other = rig.client();
     assert!(wait_until(WAIT, || rig.connections() == 2));
@@ -209,10 +265,10 @@ fn a_connection_with_too_many_panel_calls_waiting_is_disconnected_when_it_sends_
         "the stalled read never started"
     );
 
-    close_of(&mut other, &rig, 100, "q");
-    close_of(&mut greedy, &rig, 1, "p");
+    close_of(&mut other, &rig, 100, "q", q_revision);
+    close_of(&mut greedy, &rig, 1, "p", p_revision);
     for request in 2..=16 {
-        close_of(&mut greedy, &rig, request, "missing");
+        close_of(&mut greedy, &rig, request, "missing", 0);
     }
     thread::sleep(QUIET);
     assert_eq!(
@@ -220,7 +276,7 @@ fn a_connection_with_too_many_panel_calls_waiting_is_disconnected_when_it_sends_
         2,
         "16 waiting calls are within the bound"
     );
-    close_of(&mut greedy, &rig, 17, "missing");
+    close_of(&mut greedy, &rig, 17, "missing", 0);
 
     assert!(
         wait_until(WAIT, || rig.connections() == 1),

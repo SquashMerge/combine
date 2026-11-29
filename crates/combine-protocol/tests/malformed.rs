@@ -249,6 +249,7 @@ fn v5_message_types_keep_their_direction() {
         "report_render",
         "close_panel",
         "pin_panel",
+        "reopen_panel",
         "mcp_open",
     ] {
         let frame = client_goldens()
@@ -267,6 +268,7 @@ fn v5_message_types_keep_their_direction() {
         "panel",
         "panel_closed",
         "panel_pinned",
+        "panel_reopened",
         "mcp_opened",
     ] {
         let frame = daemon_goldens()

@@ -240,6 +240,9 @@ fn panels_messages_without_a_required_field_are_malformed() {
     for pointer in [
         "/space",
         "/panels",
+        "/closed",
+        "/closed/0/id",
+        "/closed/0/renderer",
         "/skipped",
         "/panels/0/renderer",
         "/panels/0/id",
@@ -260,6 +263,7 @@ fn panels_messages_with_mistyped_fields_are_malformed() {
     for (pointer, value) in [
         ("/request", json!("5")),
         ("/panels", json!({})),
+        ("/closed", json!({})),
         ("/panels/0/state", json!("pending")),
         ("/panels/0/renderer", json!("svg")),
         ("/panels/0/lifetime", json!(null)),
@@ -386,10 +390,11 @@ fn panel_requests_without_a_required_field_are_malformed() {
     }
 
     let close = golden_json("close_panel");
-    for field in ["request", "space", "panel"] {
+    for field in ["request", "space", "panel", "revision"] {
         client_detail(&patched(&close, &format!("/{field}"), None));
     }
     client_detail(&patched(&close, "/request", Some(json!("13"))));
+    client_detail(&patched(&close, "/revision", Some(json!("9"))));
     client_detail(&patched(&close, "/panel", Some(json!(7))));
 
     let pin = golden_json("pin_panel");
@@ -408,6 +413,7 @@ fn every_v5_panel_message_rejects_bad_json() {
         "report_render_failed",
         "close_panel",
         "pin_panel",
+        "reopen_panel",
     ] {
         let text = golden_json(key);
         client_detail(&text[..text.len() - 1]);
@@ -419,6 +425,7 @@ fn every_v5_panel_message_rejects_bad_json() {
         "panel",
         "panel_closed",
         "panel_pinned",
+        "panel_reopened",
         "mcp_opened",
     ] {
         let text = golden_json(key);
