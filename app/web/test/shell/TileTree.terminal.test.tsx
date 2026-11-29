@@ -59,7 +59,7 @@ function layout(a: LayoutNode, b: LayoutNode | null = null): LayoutSnapshot {
 interface Options {
   focused?: string;
   ctx?: TerminalTabsContext | null;
-  held?: 'disconnected' | null;
+  offline?: 'disconnected' | null;
   panels?: boolean;
 }
 
@@ -74,7 +74,7 @@ function tree(
   fake: ReturnType<typeof fakeXtermFactory>,
   snapshot: LayoutSnapshot,
   handlers: Handlers = {},
-  { focused = 't1', ctx = context(), held = null, panels = false }: Options = {},
+  { focused = 't1', ctx = context(), offline = null, panels = false }: Options = {},
 ) {
   return (
     <TileTree
@@ -89,7 +89,7 @@ function tree(
       onClose={vi.fn()}
       terminalPort={port}
       terminalTabs={ctx}
-      held={held}
+      offline={offline}
       createAdapter={fake.factory}
       space={{ hostId: HOST_ID, path: '/work' }}
       {...(panels
@@ -307,10 +307,10 @@ describe('TileTree terminal tabs', () => {
     expect(within(screen.getByTestId('terminal-panel')).queryByRole('button', { name: 'Close' })).toBeNull();
   });
 
-  it('terminal_tab_controls_are_disabled_while_held', async () => {
+  it('terminal_tab_controls_are_disabled_while_offline', async () => {
     const port = new MemoryTerminalPort();
     render(
-      tree(port, fakeXtermFactory(), layout(tile('t1', [PIN_3, '.terminal/core-a/term-9'], PIN_3), tile('t2', ['.terminal/core-a/term-9'])), { onCloseTab: vi.fn() }, { held: 'disconnected' }),
+      tree(port, fakeXtermFactory(), layout(tile('t1', [PIN_3, '.terminal/core-a/term-9'], PIN_3), tile('t2', ['.terminal/core-a/term-9'])), { onCloseTab: vi.fn() }, { offline: 'disconnected' }),
     );
     await flush();
     for (const button of screen.getAllByRole('button', { name: /^Close panel / })) {
@@ -331,7 +331,7 @@ describe('TileTree terminal tabs', () => {
   it('the follow-active dropdown lists the space terminals and picks without a layout change', async () => {
     const onSelectActiveTerminal = vi.fn();
     render(
-      tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [ACTIVE_TERMINAL_TAB])), { onSelectActiveTerminal }, { held: 'disconnected' }),
+      tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [ACTIVE_TERMINAL_TAB])), { onSelectActiveTerminal }, { offline: 'disconnected' }),
     );
     await flush();
     const select = screen.getByTestId('terminal-switcher') as HTMLSelectElement;

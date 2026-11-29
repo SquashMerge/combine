@@ -12,7 +12,7 @@ interface Pair {
   bg: string;
 }
 
-const HELD_OPACITY = 0.85;
+const OFFLINE_OPACITY = 0.85;
 
 const IN_USE: readonly Pair[] = [
   { kind: 'text', fg: '--text', bg: '--ink' },
@@ -132,9 +132,9 @@ describe.each([
   );
 });
 
-describe('held layout', () => {
-  it('composites at the held tile opacity the stylesheet uses', () => {
+describe('offline layout', () => {
+  it('composites at the offline tile opacity the stylesheet uses', () => {
     const css = readFileSync(resolve(dirname(docPath), '../../app/web/src/shell/shell.css'), 'utf8');
-    expect(css).toMatch(new RegExp(`\\.layout\\[data-held\\] \\.tile \\{[^}]*opacity: ${HELD_OPACITY}`));
+    expect(css).toMatch(new RegExp(`\\.layout\\[data-offline\\] \\.tile \\{[^}]*opacity: ${OFFLINE_OPACITY}`));
   });
 });

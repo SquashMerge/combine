@@ -298,7 +298,7 @@ describe('App panel placement and close', () => {
     b: { type: 'tile', id: 't2', panels: ['p4'], active: 'p4' },
   };
 
-  it('the confirm dialog closes as a Cancel when the tree becomes held', async () => {
+  it('the confirm dialog closes as a Cancel when the layout goes offline', async () => {
     const { panelPort, layoutPort } = await setup(twoTiles);
     fireEvent.click(button('Close panel p1'));
     expect(screen.getByRole('alertdialog')).not.toBeNull();
@@ -312,9 +312,9 @@ describe('App panel placement and close', () => {
     fireEvent.click(button('Close panel p1'));
     expect(screen.getByRole('alertdialog')).not.toBeNull();
     act(() => layoutPort.push(HOST_A, { ...layoutOf(twoTiles), layoutRevision: '2' as DecimalU64, readOnly: true }));
-    const stale = screen.queryByRole('button', { name: 'Close and delete' });
-    if (stale !== null) fireEvent.click(stale);
+    // The dialog goes away on its own: nothing is clicked.
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(screen.queryByRole('button', { name: 'Close and delete' })).toBeNull();
     expect(panelPort.actions).toEqual([]);
   });
 

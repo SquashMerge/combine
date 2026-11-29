@@ -218,7 +218,7 @@ describe('paletteEntries', () => {
       expect(entries[0]).toMatchObject({ label: 'Close panel', detail: 'ghost in alpha' });
     });
 
-    it('a held layout offers no close, pin or place entries', () => {
+    it('an offline layout offers no close, pin or place entries', () => {
       const entries = buildPaletteEntries(sample(), panels({ editable: false }));
       const kinds = entries.map((e) => e.action.kind);
       expect(kinds).not.toContain('close-panel');

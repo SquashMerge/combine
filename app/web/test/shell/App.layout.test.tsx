@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { type ClientState, defaultClientState, parseClientState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import { HELD_NOTICE, HELD_TITLE } from '../../src/shell/heldLayout';
+import { OFFLINE_NOTICE, OFFLINE_TITLE } from '../../src/shell/offlineLayout';
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -164,8 +164,8 @@ describe('App with a layout', () => {
   });
 });
 
-describe('App with a held layout', () => {
-  async function held() {
+describe('App with an offline layout', () => {
+  async function offline() {
     const mounted = await mount(saved(null, { t1: 'p2' }));
     const { layoutPort, hostsPort } = mounted;
     await waitFor(() => expect(layoutPort.listenerCount()).toBe(1));
@@ -180,33 +180,33 @@ describe('App with a held layout', () => {
     screen.getAllByRole('button', { name: /^(Split right|Split down|Close tile)$/ }) as HTMLButtonElement[];
 
   it('disconnect holds the tree with disabled controls and the reason', async () => {
-    await held();
+    await offline();
     expect(document.querySelector('[data-tile-id="t1"]')).not.toBeNull();
-    expect(document.querySelector('main')?.getAttribute('data-held')).toBe('disconnected');
-    expect(screen.getByText(HELD_NOTICE.disconnected).getAttribute('role')).toBe('status');
+    expect(document.querySelector('main')?.getAttribute('data-offline')).toBe('disconnected');
+    expect(screen.getByText(OFFLINE_NOTICE.disconnected).getAttribute('role')).toBe('status');
     expect(editControls()).toHaveLength(6);
     for (const control of editControls()) {
       expect(control.disabled).toBe(true);
-      expect(control.title).toBe(HELD_TITLE.disconnected);
+      expect(control.title).toBe(OFFLINE_TITLE.disconnected);
     }
     fireEvent.click(editControls()[0] as HTMLElement);
     expect(screen.getByRole('tab', { name: 'p2' }).getAttribute('aria-selected')).toBe('true');
   });
 
-  it('a failed rewatch marks the held tree stale', async () => {
-    const { layoutPort, hostsPort } = await held();
+  it('a failed rewatch marks the offline layout stale', async () => {
+    const { layoutPort, hostsPort } = await offline();
     act(() => hostsPort.setConnection('mac', { kind: 'connected' }));
     await waitFor(() => expect(layoutPort.calls.filter((c) => c.kind === 'watch')).toHaveLength(2));
-    await waitFor(() => expect(document.querySelector('main')?.getAttribute('data-held')).toBe('reconnecting'));
+    await waitFor(() => expect(document.querySelector('main')?.getAttribute('data-offline')).toBe('reconnecting'));
     act(() =>
       layoutPort.emit({ kind: 'error', hostId: HOST_A, request: '2' as DecimalU64, code: 'unknown_space', message: 'gone' }),
     );
-    await waitFor(() => expect(document.querySelector('main')?.getAttribute('data-held')).toBe('failed'));
-    expect(screen.getByText(HELD_NOTICE.failed)).not.toBeNull();
-    for (const control of editControls()) expect(control.title).toBe(HELD_TITLE.failed);
+    await waitFor(() => expect(document.querySelector('main')?.getAttribute('data-offline')).toBe('failed'));
+    expect(screen.getByText(OFFLINE_NOTICE.failed)).not.toBeNull();
+    for (const control of editControls()) expect(control.title).toBe(OFFLINE_TITLE.failed);
   });
 
-  it("the rail keeps a held space's read-only mark", async () => {
+  it("the rail keeps an offline space's read-only mark", async () => {
     const { layoutPort, hostsPort } = await mount(saved(null, {}));
     await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
     act(() => layoutPort.push(HOST_A, layout(true)));
@@ -214,7 +214,7 @@ describe('App with a held layout', () => {
     expect(rail().getAttribute('data-read-only')).toBe('true');
     // The hook handles the event while the host still reads as connected.
     act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
-    await waitFor(() => expect(document.querySelector('main')?.getAttribute('data-held')).toBe('reconnecting'));
+    await waitFor(() => expect(document.querySelector('main')?.getAttribute('data-offline')).toBe('reconnecting'));
     expect(rail().getAttribute('data-read-only')).toBe('true');
     act(() => hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 }));
     expect(rail().getAttribute('data-read-only')).toBe('true');

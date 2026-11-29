@@ -189,24 +189,24 @@ describe('App terminal tabs', () => {
     expect(stream.commands('close')).toHaveLength(0);
   });
 
-  it('during a host drop, selecting the same path on another host shows no held tree and no panel', async () => {
+  it('during a host drop, selecting the same path on another host shows no offline layout and no panel', async () => {
     const hosts = snapshot([
       host('mac', HOST_A, connected, [space(HOST_A, PATH, TERMINALS)], BACKEND),
       host('box', HOST_B, connected, [space(HOST_B, PATH, [])], BACKEND),
     ]);
     const { hostsPort, layoutPort } = await mountApp({
       hosts,
-      layout: layoutOf(tile('held-tile', [ACTIVE_TERMINAL_TAB])),
+      layout: layoutOf(tile('offline-tile', [ACTIVE_TERMINAL_TAB])),
     });
     await screen.findByTestId('terminal-panel');
     act(() => hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 }));
     act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
     await act(async () => {});
-    expect(document.querySelector('[data-tile-id="held-tile"]')).not.toBeNull();
+    expect(document.querySelector('[data-tile-id="offline-tile"]')).not.toBeNull();
     const boxSection = screen.getByRole('region', { name: 'box' });
     fireEvent.click(within(boxSection).getByRole('button', { name: /^alpha/ }));
     await act(async () => {});
-    expect(document.querySelector('[data-tile-id="held-tile"]')).toBeNull();
+    expect(document.querySelector('[data-tile-id="offline-tile"]')).toBeNull();
     expect(screen.queryByTestId('terminal-panel')).toBeNull();
   });
 
@@ -467,7 +467,7 @@ describe('App terminal tabs', () => {
     expect(within(bodyOf('t2')).getByTestId('terminal-panel').textContent).toContain('deploy');
   });
 
-  it('navigator_opens_no_tab_while_held', async () => {
+  it('navigator_opens_no_tab_while_offline', async () => {
     const { hostsPort, layoutPort, clientStatePort } = await mountApp({ layout: layoutOf(tile('t1', [PIN_1])) });
     act(() => hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 }));
     act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
