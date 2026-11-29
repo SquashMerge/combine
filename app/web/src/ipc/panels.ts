@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { type HostId, parseDecimalU64 } from '../model/ids';
+import { type DecimalU64, type HostId, parseDecimalU64 } from '../model/ids';
 import {
   PanelRequestError,
   PanelFetchQueue,
@@ -13,6 +13,7 @@ import {
   GET_PANEL_COMMAND,
   PANELS_EVENT,
   PIN_PANEL_COMMAND,
+  REOPEN_PANEL_COMMAND,
   REPORT_RENDER_COMMAND,
 } from './names';
 import type { PanelPort } from './port';
@@ -43,17 +44,12 @@ export function createTauriPanelPort(): PanelPort {
     return replies.wait(hostId, id);
   });
 
-  async function act(
-    command: string,
-    hostId: HostId,
-    space: string,
-    panel: string,
-  ): Promise<void> {
+  async function act(command: string, hostId: HostId, args: Record<string, unknown>): Promise<void> {
     await ensureListening();
     const started = generation(hostId);
     let id;
     try {
-      id = parseDecimalU64(await invoke(command, { hostId, space, panel }));
+      id = parseDecimalU64(await invoke(command, args));
     } catch (error) {
       throw new PanelRequestError(null, failureText(error));
     }
@@ -91,8 +87,11 @@ export function createTauriPanelPort(): PanelPort {
       };
     },
     fetchPanel: (hostId, space, panel, urgent) => queue.fetch(hostId, space, panel, urgent),
-    closePanel: (hostId, space, panel) => act(CLOSE_PANEL_COMMAND, hostId, space, panel),
-    pinPanel: (hostId, space, panel) => act(PIN_PANEL_COMMAND, hostId, space, panel),
+    closePanel: (hostId, space, panel, revision: DecimalU64) =>
+      act(CLOSE_PANEL_COMMAND, hostId, { hostId, space, panel, revision }),
+    pinPanel: (hostId, space, panel) => act(PIN_PANEL_COMMAND, hostId, { hostId, space, panel }),
+    reopenPanel: (hostId, space, panel, tile) =>
+      act(REOPEN_PANEL_COMMAND, hostId, { hostId, space, panel, tile }),
     async reportRender(hostId, report) {
       try {
         await invoke(REPORT_RENDER_COMMAND, { hostId, report });

@@ -198,6 +198,7 @@ describe('TileTree panel controls', () => {
           list: {
             space: '/work',
             panels: [summary('p1', 'scratch'), summary('p2', 'persistent')],
+            closedPanels: [],
             skipped: [],
             error: null,
           },

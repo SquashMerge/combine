@@ -1,7 +1,7 @@
 import type { HostsSnapshot } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
-import type { PanelSummary } from '../model/panels';
+import type { ClosedPanel, PanelSummary } from '../model/panels';
 import { ACTIVE_TERMINAL_TAB } from '../model/terminalTabs';
 import { type SpaceKey, folderName, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
@@ -15,6 +15,7 @@ export type PaletteAction =
   | { kind: 'show-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'close-panel'; space: SpaceKey; panel: string }
   | { kind: 'pin-panel'; space: SpaceKey; panel: string }
+  | { kind: 'reopen-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
   | { kind: 'add-terminal'; space: SpaceKey };
 
@@ -34,6 +35,7 @@ export interface PaletteHandlers {
   onShowPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onClosePanel?: (space: SpaceKey, panel: string) => void;
   onPinPanel?: (space: SpaceKey, panel: string) => void;
+  onReopenPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
   onAddTerminal?: (space: SpaceKey) => void;
 }
@@ -43,6 +45,8 @@ export interface PalettePanels {
   space: SpaceKey;
   hostName: string;
   panels: readonly PanelSummary[];
+  /** The persistent panels closed this run, in ID order. */
+  closedPanels: readonly ClosedPanel[];
   /** Panel ID to the ID of the tile holding it. */
   tiles: ReadonlyMap<string, string>;
   /** The focused tile's shown tab; `label` is the tab's name when it isn't a listed panel's title. */
@@ -127,6 +131,26 @@ function panelEntries(panels: PalettePanels): PaletteEntry[] {
   return entries;
 }
 
+/** One entry per closed panel, offered only while the layout can be changed: a reopen places it. */
+function closedPanelEntries(panels: PalettePanels): PaletteEntry[] {
+  if (!panels.editable) return [];
+  const { space } = panels;
+  const key = spaceKeyId(space);
+  const tile = panels.focusedTile ?? panels.focused?.tile ?? null;
+  return panels.closedPanels.map((closed) => ({
+    id: `closed-panel:${key}:${closed.id}`,
+    group: GROUP_PANEL,
+    label: closed.title ?? closed.id,
+    labelMarked: closed.title ?? [{ code: closed.id }],
+    ...described([
+      `${panels.hostName} `,
+      { code: folderName(space.path) },
+      ` ${closed.renderer} closed`,
+    ]),
+    action: { kind: 'reopen-panel', space, panel: closed.id, tile },
+  }));
+}
+
 /**
  * `addTerminal` is the space whose Add terminal button is enabled (selected, its host
  * connected), or null. The entry opens that menu; the menu's click stays the approval.
@@ -170,7 +194,7 @@ export function buildPaletteEntries(
       }
     }
   }
-  if (panels !== null) entries.push(...panelEntries(panels));
+  if (panels !== null) entries.push(...panelEntries(panels), ...closedPanelEntries(panels));
   for (const host of snapshot.hosts) {
     if (host.connection.kind !== 'failed') continue;
     entries.push({
@@ -203,6 +227,9 @@ export function runPaletteAction(action: PaletteAction, handlers: PaletteHandler
       return;
     case 'pin-panel':
       handlers.onPinPanel?.(action.space, action.panel);
+      return;
+    case 'reopen-panel':
+      handlers.onReopenPanel?.(action.space, action.panel, action.tile);
       return;
     case 'show-active-terminal':
       handlers.onShowActiveTerminal?.(action.space, action.tile);

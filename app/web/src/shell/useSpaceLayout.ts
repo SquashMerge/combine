@@ -30,6 +30,13 @@ export interface SpaceLayoutView {
   replacePanel: (previous: string, next: string, tile: string) => void;
   /** Moves the panel to the tile at the index. */
   movePanelTo: (panel: string, toTile: string, index: number) => void;
+  /**
+   * The newest panel list received for the space, even one that arrived since the last render, or
+   * null while the space isn't the watched one, the host isn't connected or no list has come.
+   */
+  currentPanels: (space: SpaceKey) => PanelList | null;
+  /** The newest layout received for the space, under the same conditions as `currentPanels`. */
+  currentSnapshot: (space: SpaceKey) => LayoutSnapshot | null;
 }
 
 interface Held {
@@ -65,6 +72,10 @@ export function useSpaceLayout(
   panelPort?: PanelPort,
 ): SpaceLayoutView {
   const [held, setHeld] = useState<Held | null>(null);
+  // Mirrors of `held` and `panelsHeld`, written in the event handlers before the state is set, so a
+  // click handler sees what has been received even before React renders it.
+  const heldRef = useRef<Held | null>(null);
+  const panelsHeldRef = useRef<PanelsHeld | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [readOnly, setReadOnly] = useState<ReadonlySet<string>>(new Set());
@@ -73,6 +84,14 @@ export function useSpaceLayout(
   const [listening, setListening] = useState<LayoutPort | null>(null);
   const [panelsListening, setPanelsListening] = useState<PanelPort | null>(null);
   const [panelsHeld, setPanelsHeld] = useState<PanelsHeld | null>(null);
+  const updateHeld = useCallback((change: (current: Held | null) => Held | null) => {
+    heldRef.current = change(heldRef.current);
+    setHeld(heldRef.current);
+  }, []);
+  const updatePanelsHeld = useCallback((change: (current: PanelsHeld | null) => PanelsHeld | null) => {
+    panelsHeldRef.current = change(panelsHeldRef.current);
+    setPanelsHeld(panelsHeldRef.current);
+  }, []);
   // Goes up each time the watched host's connection ends; the view panel hosts report again on it.
   const [panelsSession, setPanelsSession] = useState(0);
   const panelsSessionRef = useRef(0);
@@ -103,7 +122,7 @@ export function useSpaceLayout(
     watched.current = next;
     if (next !== null && (prev === null || prev.hostId !== next.hostId || prev.path !== next.path)) {
       queue.current?.onDisconnected();
-      setPanelsHeld((current) =>
+      updatePanelsHeld((current) =>
         current !== null && current.hostId === next.hostId && current.space === next.path
           ? current.connected
             ? { ...current, connected: false }
@@ -117,7 +136,7 @@ export function useSpaceLayout(
       });
       watchRequest.current = null;
       earlyErrors.current.clear();
-      setHeld(null);
+      updateHeld(() => null);
       setNotice(null);
       setError(null);
       watchGeneration.current += 1;
@@ -139,12 +158,12 @@ export function useSpaceLayout(
       watchGeneration.current += 1;
       queue.current?.onDisconnected();
       queue.current = null;
-      setHeld(null);
-      setPanelsHeld((current) =>
+      updateHeld(() => null);
+      updatePanelsHeld((current) =>
         current === null || !current.connected ? current : { ...current, connected: false },
       );
     }
-  }, [port, watchHost, watchPath, newTileId]);
+  }, [port, watchHost, watchPath, newTileId, updateHeld, updatePanelsHeld]);
 
   useEffect(
     () => () => {
@@ -167,7 +186,7 @@ export function useSpaceLayout(
         case 'snapshot': {
           const { snapshot } = event;
           if (snapshot.space !== target.path) return;
-          setHeld((current) =>
+          updateHeld((current) =>
             current === null ||
             compareDecimalU64(snapshot.layoutRevision, current.snapshot.layoutRevision) >= 0
               ? { hostId: target.hostId, snapshot }
@@ -191,7 +210,7 @@ export function useSpaceLayout(
           return;
         case 'disconnected':
           queue.current?.onDisconnected();
-          setHeld(null);
+          updateHeld(() => null);
       }
     };
 
@@ -212,7 +231,7 @@ export function useSpaceLayout(
       active = false;
       unsubscribe?.();
     };
-  }, [port]);
+  }, [port, updateHeld]);
 
   useEffect(() => {
     if (panelPort === undefined) return undefined;
@@ -225,7 +244,7 @@ export function useSpaceLayout(
       if (event.kind === 'disconnected') {
         panelsSessionRef.current += 1;
         setPanelsSession(panelsSessionRef.current);
-        setPanelsHeld((current) =>
+        updatePanelsHeld((current) =>
           current !== null && current.hostId === target.hostId && current.connected
             ? { ...current, connected: false }
             : current,
@@ -234,7 +253,7 @@ export function useSpaceLayout(
       }
       if (event.list.space !== target.path) return;
       const list = isLoadingList(event.list) ? null : event.list;
-      setPanelsHeld({ hostId: target.hostId, space: target.path, list, connected: true });
+      updatePanelsHeld(() => ({ hostId: target.hostId, space: target.path, list, connected: true }));
     };
 
     panelPort.onPanelsEvent(handle).then(
@@ -254,7 +273,7 @@ export function useSpaceLayout(
       active = false;
       unsubscribe?.();
     };
-  }, [panelPort]);
+  }, [panelPort, updatePanelsHeld]);
 
   const split = useCallback(
     (tile: string, dir: SplitDirection) => queue.current?.split(tile, dir),
@@ -279,6 +298,29 @@ export function useSpaceLayout(
     (panel: string, toTile: string, index: number) => queue.current?.movePanelTo(panel, toTile, index),
     [],
   );
+
+  const currentSnapshot = useCallback((space: SpaceKey): LayoutSnapshot | null => {
+    const current = heldRef.current;
+    const target = watched.current;
+    return current !== null &&
+      target !== null &&
+      current.hostId === space.hostId &&
+      target.hostId === space.hostId &&
+      target.path === space.path &&
+      current.snapshot.space === space.path
+      ? current.snapshot
+      : null;
+  }, []);
+
+  const currentPanels = useCallback((space: SpaceKey): PanelList | null => {
+    const current = panelsHeldRef.current;
+    return current !== null &&
+      current.connected &&
+      current.hostId === space.hostId &&
+      current.space === space.path
+      ? current.list
+      : null;
+  }, []);
 
   const snapshot =
     held !== null && selected !== null && held.hostId === selected.hostId && held.snapshot.space === selected.path
@@ -309,6 +351,8 @@ export function useSpaceLayout(
       openBeside,
       replacePanel,
       movePanelTo,
+      currentPanels,
+      currentSnapshot,
     }),
     [
       snapshot,
@@ -324,6 +368,8 @@ export function useSpaceLayout(
       openBeside,
       replacePanel,
       movePanelTo,
+      currentPanels,
+      currentSnapshot,
     ],
   );
 }

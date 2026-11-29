@@ -73,7 +73,7 @@ describe('PanelReplies', () => {
       kind: 'list',
       hostId: 'h1',
       request: req(1),
-      list: { space: '/work', panels: [], skipped: [], error: null },
+      list: { space: '/work', panels: [], closedPanels: [], skipped: [], error: null },
     });
     replies.onEvent(panel(1));
     await expect(wait).resolves.toBe(content);

@@ -3,7 +3,14 @@ import { describe, expect, it } from 'vitest';
 import { type ClientState, defaultClientState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
-import { type PanelContent, PanelRequestError, type PanelSummary, parsePanelsChanged } from '../../src/model/panels';
+import {
+  type ClosedPanel,
+  type PanelContent,
+  PanelRequestError,
+  type PanelSummary,
+  type PanelsEvent,
+  parsePanelsChanged,
+} from '../../src/model/panels';
 import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
@@ -55,7 +62,7 @@ async function mount(panelPort: MemoryPanelPort) {
   render(
     <App
       terminalPort={new MemoryTerminalPort()}
-      port={new MemoryHostsPort(snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH)])]))}
+      port={new MemoryHostsPort(snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH), space(HOST_A, '/src/beta')])]))}
       clientStatePort={new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, saved()]]))}
       layoutPort={layoutPort}
       panelPort={panelPort}
@@ -111,7 +118,7 @@ describe('App with panels', () => {
         kind: 'list',
         hostId: HOST_A,
         request: null,
-        list: { space: PATH, panels: ids.map((id) => summary(id)), skipped: [], error: null },
+        list: { space: PATH, panels: ids.map((id) => summary(id)), closedPanels: [], skipped: [], error: null },
       }),
     );
     await waitFor(() => expect(states()).toEqual(Array(24).fill('rendered')), { timeout: 10_000 });
@@ -129,7 +136,7 @@ describe('App with panels', () => {
       kind: 'list' as const,
       hostId: HOST_A,
       request: null,
-      list: { space: PATH, panels: [summary('p0')], skipped: [], error: null },
+      list: { space: PATH, panels: [summary('p0')], closedPanels: [], skipped: [], error: null },
     };
     act(() => panelPort.emit(list));
     await waitFor(() => expect(panelPort.reports).toHaveLength(1));
@@ -177,6 +184,7 @@ describe('App panel placement and close', () => {
             lived('p5', 'scratch'),
             lived('p6', 'scratch'),
           ],
+          closedPanels: [],
           skipped: [],
           error: null,
         },
@@ -188,6 +196,29 @@ describe('App panel placement and close', () => {
 
   const mutates = (layoutPort: MemoryLayoutPort) => layoutPort.calls.filter((call) => call.kind === 'mutate');
   const button = (name: string) => screen.getByRole('button', { name });
+  // A pointer click, as opposed to the keyboard-made one (`detail` 0) a held palette key can cause.
+  const press = (name: string) => fireEvent.click(button(name), { detail: 1 });
+  const listOf = (panels: PanelSummary[], closedPanels: ClosedPanel[] = []): PanelsEvent => ({
+    kind: 'list',
+    hostId: HOST_A,
+    request: null,
+    list: { space: PATH, panels, closedPanels, skipped: [], error: null },
+  });
+  const all = (revision = '1'): PanelSummary[] =>
+    ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((id) => ({
+      ...lived(id, id === 'p1' || id === 'p5' || id === 'p6' ? 'scratch' : 'persistent'),
+      revision: revision as DecimalU64,
+    }));
+  // Delivers an event the way the host does between renders: React is not told to flush it.
+  const outsideAct = (deliver: () => void) => {
+    const environment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    environment.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      deliver();
+    } finally {
+      environment.IS_REACT_ACT_ENVIRONMENT = true;
+    }
+  };
   const openPalette = () => fireEvent.keyDown(window, { key: 'k', metaKey: true });
   const choose = (label: string | RegExp, detail?: string) => {
     const option = screen
@@ -200,9 +231,21 @@ describe('App panel placement and close', () => {
   const selectedTab = (tile: string) =>
     document.querySelector(`[data-tile-id="${tile}"] [role="tab"][aria-selected="true"]`)?.getAttribute('data-panel-id');
 
-  it('closing a persistent tab sends close_panel without asking and leaves the layout to the daemon', async () => {
+  it('× on a persistent panel asks Close panel? before closing', async () => {
     const { panelPort, layoutPort } = await setup();
     fireEvent.click(button('Close panel p2'));
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog.textContent).toContain('Close panel?');
+    expect(dialog.textContent).toContain(
+      'Closing p2 takes it off the screen. Its files stay in the project, and you can reopen it from ⌘K.',
+    );
+    expect(button('Close').className).not.toContain('button-danger');
+    expect(document.activeElement).toBe(button('Cancel'));
+    expect(panelPort.actions).toEqual([]);
+    press('Cancel');
+    expect(panelPort.actions).toEqual([]);
+    fireEvent.click(button('Close panel p2'));
+    press('Close');
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(panelPort.actions.map((a) => [a.kind, a.hostId, a.space, a.panel])).toEqual([['close', HOST_A, PATH, 'p2']]);
     expect((button('Close panel p2') as HTMLButtonElement).disabled).toBe(true);
@@ -219,7 +262,7 @@ describe('App panel placement and close', () => {
     expect(dialog.textContent).toContain('Close scratch panel?');
     expect(dialog.textContent).toContain("Closing p1 deletes its content, and it can't be restored. Pin it first to keep it in the project.");
     expect(document.activeElement).toBe(button('Cancel'));
-    fireEvent.click(button('Cancel'));
+    press('Cancel');
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(panelPort.actions).toEqual([]);
     fireEvent.click(button('Close panel p1'));
@@ -227,16 +270,48 @@ describe('App panel placement and close', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(panelPort.actions).toEqual([]);
     fireEvent.click(button('Close panel p1'));
-    fireEvent.click(button('Close and delete'));
+    press('Close and delete');
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['close', 'p1']]);
+  });
+
+  it('the scratch question keeps its wording and danger button', async () => {
+    await setup();
+    fireEvent.click(button('Close panel p1'));
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog.textContent).toContain('Close scratch panel?');
+    expect(button('Close and delete').className).toContain('button-danger');
+    expect(screen.queryByRole('button', { name: 'Close' })).toBeNull();
+  });
+
+  it('confirming sends close_panel with the revision the question showed', async () => {
+    const { panelPort } = await setup();
+    act(() => panelPort.emit(listOf(all('7'))));
+    fireEvent.click(button('Close panel p2'));
+    // The panel changes again while the question is open: the question goes, and a new one has the new revision.
+    act(() => panelPort.emit(listOf(all('8'))));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    fireEvent.click(button('Close panel p2'));
+    press('Close');
+    expect(panelPort.actions.map((a) => [a.kind, a.panel, a.revision])).toEqual([['close', 'p2', '8']]);
   });
 
   it('a failed close shows its error text', async () => {
     const { panelPort } = await setup();
     fireEvent.click(button('Close panel p2'));
+    press('Close');
     await act(async () => panelPort.actions[0]?.reject(new PanelRequestError('panel_busy', 'it is busy')));
     expect((await screen.findByText("Couldn't close p2: it is busy")).getAttribute('role')).toBe('alert');
+  });
+
+  it("a stale close shows Couldn't close <label>: <text>", async () => {
+    const { panelPort } = await setup();
+    fireEvent.click(button('Close panel p2'));
+    press('Close');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    const text = "the panel p2 has changed since revision 1, so it wasn't closed";
+    await act(async () => panelPort.actions[0]?.reject(new PanelRequestError('stale_panel', text)));
+    expect((await screen.findByText(`Couldn't close p2: ${text}`)).getAttribute('role')).toBe('alert');
   });
 
   it('a failed pin shows its error text', async () => {
@@ -272,8 +347,26 @@ describe('App panel placement and close', () => {
     openPalette();
     choose('Close panel');
     expect(screen.getByRole('alertdialog').textContent).toContain('Closing p5');
-    fireEvent.click(button('Close and delete'));
+    press('Close and delete');
     expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['pin', 'p5'], ['close', 'p5']]);
+  });
+
+  it("the palette's Close panel asks for a persistent panel", async () => {
+    const { panelPort } = await setup({
+      type: 'split',
+      dir: 'h',
+      ratio: 0.5,
+      a: { type: 'tile', id: 't1', panels: ['p2'], active: 'p2' },
+      b: { type: 'tile', id: 't2', panels: ['p1'], active: 'p1' },
+    });
+    openPalette();
+    choose('Close panel');
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog.textContent).toContain('Close panel?');
+    expect(dialog.textContent).toContain('Closing p2');
+    expect(panelPort.actions).toEqual([]);
+    press('Close');
+    expect(panelPort.actions.map((a) => [a.kind, a.panel, a.revision])).toEqual([['close', 'p2', '1']]);
   });
 
   it('a stored tab choice decides which panel the palette actions act on', async () => {
@@ -324,7 +417,7 @@ describe('App panel placement and close', () => {
     expect(screen.getByRole('alertdialog')).not.toBeNull();
     openPalette();
     expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
-    fireEvent.click(button('Cancel'));
+    press('Cancel');
     openPalette();
     expect(screen.getByRole('dialog', { name: 'Command palette' })).not.toBeNull();
   });
@@ -395,5 +488,193 @@ describe('App panel placement and close', () => {
     );
     await waitFor(() => expect(focused()).toBe('t2'));
     expect(selectedTab('t2')).toBe('p3');
+  });
+
+  describe('the close question follows its panel', () => {
+    const asking = async (id: string) => {
+      const rig = await setup();
+      fireEvent.click(button(`Close panel ${id}`));
+      expect(screen.getByRole('alertdialog')).not.toBeNull();
+      return rig;
+    };
+    const without = (id: string, extra: PanelSummary[] = []) => [...all().filter((p) => p.id !== id), ...extra];
+    const gone = () => expect(screen.queryByRole('alertdialog')).toBeNull();
+
+    it('the persistent question is dropped when its panel goes', async () => {
+      const { panelPort } = await asking('p2');
+      act(() => panelPort.emit(listOf(without('p2'))));
+      gone();
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('the persistent question is dropped when its panel becomes scratch', async () => {
+      const { panelPort } = await asking('p2');
+      act(() => panelPort.emit(listOf(without('p2', [lived('p2', 'scratch')]))));
+      gone();
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('the scratch question is dropped when its panel becomes persistent', async () => {
+      const { panelPort } = await asking('p1');
+      act(() => panelPort.emit(listOf(without('p1', [lived('p1', 'persistent')]))));
+      gone();
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('a removal and a same-ID scratch replacement in one batch drop the question', async () => {
+      const { panelPort } = await asking('p1');
+      act(() => {
+        panelPort.emit(listOf(without('p1')));
+        panelPort.emit(listOf(without('p1', [{ ...lived('p1', 'scratch'), revision: '2' as DecimalU64 }])));
+      });
+      gone();
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('a persistent-to-scratch replacement in one batch drops the question', async () => {
+      const { panelPort } = await asking('p2');
+      act(() => {
+        panelPort.emit(listOf(without('p2')));
+        panelPort.emit(listOf(without('p2', [{ ...lived('p2', 'scratch'), revision: '2' as DecimalU64 }])));
+      });
+      gone();
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('a same-lifetime replacement in one batch drops the question', async () => {
+      const { panelPort } = await asking('p2');
+      act(() => {
+        panelPort.emit(listOf(without('p2')));
+        panelPort.emit(listOf(without('p2', [{ ...lived('p2', 'persistent'), revision: '2' as DecimalU64 }])));
+      });
+      gone();
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('a replacement received before the next render is not closed', async () => {
+      const { panelPort } = await asking('p2');
+      const confirm = button('Close');
+      outsideAct(() => panelPort.emit(listOf(without('p2', [{ ...lived('p2', 'scratch'), revision: '2' as DecimalU64 }]))));
+      fireEvent.click(confirm, { detail: 1 });
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('a same-ID scratch replacement received before the next render is not closed', async () => {
+      const { panelPort } = await asking('p1');
+      const confirm = button('Close and delete');
+      outsideAct(() => panelPort.emit(listOf(without('p1', [{ ...lived('p1', 'scratch'), revision: '2' as DecimalU64 }]))));
+      fireEvent.click(confirm, { detail: 1 });
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('a layout that turned read-only before the next render is not closed to', async () => {
+      const { panelPort, layoutPort } = await asking('p2');
+      const confirm = button('Close');
+      outsideAct(() => layoutPort.push(HOST_A, { ...layoutOf(tiles(2)), layoutRevision: '2' as DecimalU64, readOnly: true }));
+      fireEvent.click(confirm, { detail: 1 });
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('the persistent question is dropped when the layout goes offline', async () => {
+      const { panelPort, layoutPort } = await asking('p2');
+      act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+      await waitFor(gone);
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('the persistent question is dropped when the layout turns read-only', async () => {
+      const { panelPort, layoutPort } = await asking('p2');
+      act(() => layoutPort.push(HOST_A, { ...layoutOf(tiles(2)), layoutRevision: '2' as DecimalU64, readOnly: true }));
+      await waitFor(gone);
+      expect(panelPort.actions).toEqual([]);
+    });
+
+    it('the persistent question is dropped when another space is selected', async () => {
+      const { panelPort } = await asking('p2');
+      fireEvent.click(screen.getByRole('button', { name: /^beta/ }));
+      await waitFor(gone);
+      expect(panelPort.actions).toEqual([]);
+    });
+  });
+
+  describe('reopening a closed panel', () => {
+    const closed: ClosedPanel[] = [{ id: 'old', title: 'Old diagram', renderer: 'mermaid' }];
+    const withClosed = (panelPort: MemoryPanelPort) => act(() => panelPort.emit(listOf(all(), closed)));
+    // The daemon appends a placed panel and makes it the tile's active one.
+    const inT2 = (active: string, ...panels: string[]): LayoutNode => ({
+      type: 'split',
+      dir: 'h',
+      ratio: 0.5,
+      a: { type: 'tile', id: 't1', panels: ['p1', 'p2', 'ghost'], active: 'p1' },
+      b: { type: 'tile', id: 't2', panels: ['p4', ...panels], active },
+    });
+    const reopen = async () => {
+      openPalette();
+      choose('Old diagram', 'closed');
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull());
+    };
+
+    it('a closed panel entry sends reopen_panel with the focused tile', async () => {
+      const { panelPort } = await setup();
+      withClosed(panelPort);
+      fireEvent.click(document.querySelector('[data-tile-id="t2"] .tile-body') as HTMLElement);
+      await reopen();
+      expect(panelPort.actions.map((a) => [a.kind, a.hostId, a.space, a.panel, a.tile])).toEqual([
+        ['reopen', HOST_A, PATH, 'old', 't2'],
+      ]);
+    });
+
+    it("a closed panel isn't offered while the layout is read-only", async () => {
+      const { panelPort, layoutPort } = await setup(twoTiles);
+      withClosed(panelPort);
+      act(() => layoutPort.push(HOST_A, { ...layoutOf(twoTiles), layoutRevision: '2' as DecimalU64, readOnly: true }));
+      await waitFor(() => expect((button('Close panel p4') as HTMLButtonElement).disabled).toBe(true));
+      openPalette();
+      expect(screen.queryByRole('option', { name: /Old diagram/ })).toBeNull();
+    });
+
+    it("a refused reopen shows Couldn't reopen <label>", async () => {
+      const { panelPort } = await setup();
+      withClosed(panelPort);
+      await reopen();
+      await act(async () =>
+        panelPort.actions[0]?.reject(new PanelRequestError('invalid_request', '.workspace/panels/old/panel.json is missing')),
+      );
+      expect((await screen.findByText("Couldn't reopen Old diagram: .workspace/panels/old/panel.json is missing")).getAttribute('role')).toBe('alert');
+    });
+
+    it("a reopened panel's tile takes the focus", async () => {
+      const { panelPort, layoutPort } = await setup();
+      withClosed(panelPort);
+      expect(focused()).toBe('t1');
+      await reopen();
+      await act(async () => panelPort.actions[0]?.resolve());
+      expect(focused()).toBe('t1');
+      act(() => layoutPort.push(HOST_A, { ...layoutOf(inT2('old', 'old')), layoutRevision: '2' as DecimalU64 }, '2' as DecimalU64));
+      await waitFor(() => expect(focused()).toBe('t2'));
+      expect(selectedTab('t2')).toBe('old');
+    });
+
+    it("a reopened panel's tile takes the focus when the layout arrived before the reply", async () => {
+      const { panelPort, layoutPort } = await setup();
+      withClosed(panelPort);
+      await reopen();
+      act(() => layoutPort.push(HOST_A, { ...layoutOf(inT2('old', 'old')), layoutRevision: '2' as DecimalU64 }, '2' as DecimalU64));
+      await waitFor(() => expect(focused()).toBe('t2'));
+      await act(async () => panelPort.actions[0]?.resolve());
+      expect(focused()).toBe('t2');
+      expect(selectedTab('t2')).toBe('old');
+    });
+
+    it('a reopened panel already in a tile is shown and focused', async () => {
+      const { panelPort } = await setup(inT2('p4', 'old'));
+      withClosed(panelPort);
+      expect(focused()).toBe('t1');
+      expect(selectedTab('t2')).toBe('p4');
+      await reopen();
+      await act(async () => panelPort.actions[0]?.resolve());
+      await waitFor(() => expect(focused()).toBe('t2'));
+      expect(selectedTab('t2')).toBe('old');
+    });
   });
 });

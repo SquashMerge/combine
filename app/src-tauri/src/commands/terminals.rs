@@ -159,6 +159,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::Panel(_)
             | DaemonMessage::PanelClosed(_)
             | DaemonMessage::PanelPinned(_)
+            | DaemonMessage::PanelReopened(_)
             | DaemonMessage::McpOpened(_)
             | DaemonMessage::Mcp(_)
             | DaemonMessage::Data(_) => return None,
@@ -1154,7 +1155,7 @@ mod tests {
                     "created_by": { "type": "agent", "slot": "claude" },
                     "lifetime": "persistent"
                 }],
-                "skipped": [], "error": null
+                "closed": [], "skipped": [], "error": null
             }),
             json!({
                 "type": "panel", "request": 12, "space": space, "id": "classes",
@@ -1164,6 +1165,7 @@ mod tests {
             }),
             json!({ "type": "panel_closed", "request": 13, "space": space, "panel": "scratch-1" }),
             json!({ "type": "panel_pinned", "request": 14, "space": space, "panel": "classes" }),
+            json!({ "type": "panel_reopened", "request": 15, "space": space, "panel": "classes" }),
             json!({ "type": "mcp_opened", "request": 1, "space": space }),
             json!({
                 "type": "mcp",

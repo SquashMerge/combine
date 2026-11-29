@@ -112,6 +112,7 @@ function tree(
                     lifetime: 'persistent',
                   },
                 ],
+                closedPanels: [],
                 skipped: [],
                 error: null,
               },

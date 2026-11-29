@@ -156,6 +156,9 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::PanelPinned(pinned) => {
                             events.panel_reply(host_id, PanelReply::Pinned(pinned));
                         }
+                        DaemonMessage::PanelReopened(reopened) => {
+                            events.panel_reply(host_id, PanelReply::Reopened(reopened));
+                        }
                         DaemonMessage::Templates(templates) => {
                             events.spawn_reply(host_id, SpawnReply::Templates(templates));
                         }
@@ -234,8 +237,8 @@ mod tests {
         WatchLayout,
     };
     use combine_protocol::{
-        CreatedBy, GetPanel, Panel, PanelClosed, PanelLifetime, PanelPinned, PanelState,
-        PanelSummary, Renderer,
+        CreatedBy, GetPanel, Panel, PanelClosed, PanelLifetime, PanelPinned, PanelReopened,
+        PanelState, PanelSummary, Renderer,
     };
 
     use super::super::attachments::StreamId;
@@ -869,6 +872,7 @@ mod tests {
                 created_by: Some(CreatedBy::User),
                 lifetime: PanelLifetime::Scratch,
             }],
+            closed: Vec::new(),
             skipped: Vec::new(),
             error: None,
         };
@@ -942,6 +946,26 @@ mod tests {
         assert_eq!(
             recv(&received),
             LayoutEvent::PanelReply(host, PanelReply::Pinned(pinned))
+        );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    #[test]
+    fn panel_reopened_reaches_the_panel_sink() {
+        let (mut rig, received) = layout_rig();
+        let reopened = PanelReopened {
+            request: RequestId(13),
+            space: "/work".to_string(),
+            panel: "notes".to_string(),
+        };
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::PanelReopened(reopened.clone()),
+        )
+        .expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host_id(HOST_A), PanelReply::Reopened(reopened))
         );
         assert_eq!(end_session(rig), SessionEnd::Closed);
     }

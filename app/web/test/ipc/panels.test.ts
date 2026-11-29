@@ -10,6 +10,7 @@ vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 const fixture = loadPanelsEventFixture();
 const host = 'host-1' as HostId;
+const REVISION = '9007199254740993' as DecimalU64;
 
 type Handler = (event: { payload: unknown }) => void;
 let handler: Handler | null;
@@ -109,9 +110,56 @@ describe('createTauriPanelPort', () => {
       return '11';
     });
     const port = createTauriPanelPort();
-    await expect(port.closePanel(host, '/work', 'notes')).resolves.toBeUndefined();
+    await expect(port.closePanel(host, '/work', 'notes', REVISION)).resolves.toBeUndefined();
     expect(order).toEqual(['listen:panels-changed', 'listen-resolved', 'invoke:close_panel']);
-    expect(invoke).toHaveBeenCalledWith('close_panel', { hostId: host, space: '/work', panel: 'notes' });
+    expect(invoke).toHaveBeenCalledWith('close_panel', {
+      hostId: host,
+      space: '/work',
+      panel: 'notes',
+      revision: REVISION,
+    });
+  });
+
+  it('closePanel sends the revision', async () => {
+    invoke.mockImplementation(async () => {
+      queueMicrotask(() => emit(fixture.closed));
+      return '11';
+    });
+    const port = createTauriPanelPort();
+    await port.closePanel(host, '/work', 'notes', '12' as DecimalU64);
+    expect(invoke).toHaveBeenCalledWith(
+      'close_panel',
+      expect.objectContaining({ revision: '12' }),
+    );
+  });
+
+  it('reopenPanel invokes reopen_panel and waits for reopened', async () => {
+    let answered = false;
+    invoke.mockImplementation(async (cmd: string) => {
+      order.push(`invoke:${cmd}`);
+      queueMicrotask(() => {
+        answered = true;
+        emit(fixture.reopened);
+      });
+      return '13';
+    });
+    const port = createTauriPanelPort();
+    await expect(port.reopenPanel(host, '/work', 'old', 'main')).resolves.toBeUndefined();
+    expect(answered).toBe(true);
+    expect(order).toEqual(['listen:panels-changed', 'listen-resolved', 'invoke:reopen_panel']);
+    expect(invoke).toHaveBeenCalledWith('reopen_panel', {
+      hostId: host,
+      space: '/work',
+      panel: 'old',
+      tile: 'main',
+    });
+    await port.reopenPanel(host, '/work', 'old', null);
+    expect(invoke).toHaveBeenLastCalledWith('reopen_panel', {
+      hostId: host,
+      space: '/work',
+      panel: 'old',
+      tile: null,
+    });
   });
 
   it('pinPanel invokes pin_panel and resolves on pinned', async () => {
@@ -135,7 +183,7 @@ describe('createTauriPanelPort', () => {
       message: 'the space has no panel gone',
     });
     invoke.mockRejectedValueOnce('not connected');
-    await expect(port.closePanel(host, '/work', 'x')).rejects.toMatchObject({
+    await expect(port.closePanel(host, '/work', 'x', REVISION)).rejects.toMatchObject({
       code: null,
       message: 'not connected',
     });
@@ -144,7 +192,7 @@ describe('createTauriPanelPort', () => {
   it('a disconnect between invoke and reply rejects', async () => {
     invoke.mockResolvedValue('11');
     const port = createTauriPanelPort();
-    const closing = port.closePanel(host, '/work', 'notes');
+    const closing = port.closePanel(host, '/work', 'notes', REVISION);
     await vi.waitFor(() => expect(invoke).toHaveBeenCalled());
     await Promise.resolve();
     emit(fixture.disconnected);
@@ -160,7 +208,7 @@ describe('createTauriPanelPort', () => {
         }),
     );
     const port = createTauriPanelPort();
-    const closing = port.closePanel(host, '/work', 'notes');
+    const closing = port.closePanel(host, '/work', 'notes', REVISION);
     await vi.waitFor(() => expect(invoke).toHaveBeenCalled());
     emit(fixture.disconnected);
     answer('11');

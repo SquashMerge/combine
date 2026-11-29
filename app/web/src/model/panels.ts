@@ -36,9 +36,17 @@ export interface PanelSummary {
   lifetime: PanelLifetime;
 }
 
+/** A persistent panel closed this run, its files kept; ⌘K can reopen it. */
+export interface ClosedPanel {
+  id: string;
+  title: string | null;
+  renderer: RendererName;
+}
+
 export interface PanelList {
   space: string;
   panels: PanelSummary[];
+  closedPanels: ClosedPanel[];
   skipped: SkippedPanel[];
   error: string | null;
 }
@@ -66,7 +74,7 @@ export interface RenderReport {
 export type PanelsChanged =
   | { kind: 'list'; hostId: string; request: DecimalU64 | null; list: PanelList }
   | { kind: 'panel'; hostId: string; request: DecimalU64; panel: PanelContent }
-  | { kind: 'closed' | 'pinned'; hostId: string; request: DecimalU64; space: string; panel: string }
+  | { kind: 'closed' | 'pinned' | 'reopened'; hostId: string; request: DecimalU64; space: string; panel: string }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | { kind: 'disconnected'; hostId: string };
 
@@ -166,6 +174,15 @@ function parseSummary(value: unknown, what: string): PanelSummary {
   };
 }
 
+function parseClosed(value: unknown, what: string): ClosedPanel {
+  const r = asRecord(value, what);
+  return {
+    id: str(r['id'], `${what}.id`),
+    title: nullableStr(r['title'], `${what}.title`),
+    renderer: renderer(r['renderer'], `${what}.renderer`),
+  };
+}
+
 function parseSkipped(value: unknown, what: string): SkippedPanel {
   const r = asRecord(value, what);
   return { panel: str(r['panel'], `${what}.panel`), reason: str(r['reason'], `${what}.reason`) };
@@ -177,6 +194,9 @@ function parseList(value: unknown): PanelList {
     space: str(r['space'], 'panel list.space'),
     panels: array(r['panels'], 'panel list.panels').map((p, i) =>
       parseSummary(p, `panel list.panels[${i}]`),
+    ),
+    closedPanels: array(r['closedPanels'], 'panel list.closedPanels').map((c, i) =>
+      parseClosed(c, `panel list.closedPanels[${i}]`),
     ),
     skipped: array(r['skipped'], 'panel list.skipped').map((s, i) =>
       parseSkipped(s, `panel list.skipped[${i}]`),
@@ -218,6 +238,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       };
     case 'closed':
     case 'pinned':
+    case 'reopened':
       return {
         kind: r['kind'],
         hostId,
@@ -236,7 +257,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
     case 'disconnected':
       return { kind: 'disconnected', hostId };
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "closed", "pinned", "error" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "closed", "pinned", "reopened", "error" or "disconnected"');
   }
 }
 
@@ -258,6 +279,11 @@ export function panelEntry(list: PanelList | null, id: string): PanelEntry {
   const skipped = list.skipped.find((entry) => entry.panel === id);
   if (skipped !== undefined) return { kind: 'skipped', reason: skipped.reason };
   return { kind: 'missing' };
+}
+
+/** The closed panel's title, or else its ID. */
+export function closedPanelLabel(list: PanelList | null, id: string): string {
+  return list?.closedPanels.find((panel) => panel.id === id)?.title ?? id;
 }
 
 /** The listed panel's title, or the ID when it has none or is not listed. */
@@ -283,7 +309,7 @@ export interface SpacePanelsView {
   list: PanelList | null;
 }
 
-/** A failed panel call: a fetch, a close or a pin. `code` is the daemon's error code, if it sent one. */
+/** A failed panel call: a fetch, a close, a pin or a reopen. `code` is the daemon's error code, if it sent one. */
 export class PanelRequestError extends Error {
   readonly code: string | null;
 
@@ -311,7 +337,7 @@ function replyKey(hostId: string, request: DecimalU64): string {
 }
 
 /**
- * Matches each reply to a `get_panel`, `close_panel` or `pin_panel` request to the call that
+ * Matches each reply to a `get_panel`, `close_panel`, `pin_panel` or `reopen_panel` request to the call that
  * waits for it, whichever of the two comes first.
  */
 export class PanelReplies {
@@ -325,10 +351,10 @@ export class PanelReplies {
     throw unexpectedReply();
   }
 
-  /** Resolves when a `close_panel` or `pin_panel` request is answered. */
+  /** Resolves when a `close_panel`, `pin_panel` or `reopen_panel` request is answered. */
   async waitDone(hostId: HostId | string, request: DecimalU64): Promise<void> {
     const event = await this.waitEvent(hostId, request);
-    if (event.kind === 'closed' || event.kind === 'pinned') return;
+    if (event.kind === 'closed' || event.kind === 'pinned' || event.kind === 'reopened') return;
     throw unexpectedReply();
   }
 

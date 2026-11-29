@@ -403,7 +403,7 @@ describe('App terminal tabs', () => {
       lifetime: 'persistent',
     };
     await act(async () => {
-      panelPort.emit({ kind: 'list', hostId: HOST_A, request: null, list: { space: PATH, panels: [lookalike], skipped: [], error: null } });
+      panelPort.emit({ kind: 'list', hostId: HOST_A, request: null, list: { space: PATH, panels: [lookalike], closedPanels: [], skipped: [], error: null } });
     });
     fireEvent.click(screen.getByRole('button', { name: 'Close panel term-9' }));
     await act(async () => {});
@@ -504,7 +504,7 @@ describe('App terminal tabs', () => {
       const panelPort = new MemoryPanelPort();
       const rig = await mountApp({ layout, panelPort, state });
       await act(async () => {
-        panelPort.emit({ kind: 'list', hostId: HOST_A, request: null, list: { space: PATH, panels: [], skipped: [], error: null } });
+        panelPort.emit({ kind: 'list', hostId: HOST_A, request: null, list: { space: PATH, panels: [], closedPanels: [], skipped: [], error: null } });
       });
       return rig;
     }

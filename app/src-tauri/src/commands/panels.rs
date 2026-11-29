@@ -1,15 +1,15 @@
 //! Tauri commands and the event for a space's panels: the list that rides the layout watch,
-//! fetched panel sources, closing and pinning a panel, and the render status the webview reports back. Request IDs and
-//! revisions cross as `DecimalU64`.
+//! fetched panel sources, closing, pinning and reopening a panel, and the render status the webview
+//! reports back. Request IDs and revisions cross as `DecimalU64`.
 //!
 //! Panel IDs, space IDs and panel sources cross unchanged, because the webview names them back
 //! to the daemon and draws the source as written. An error's snippet is a piece of that source,
 //! so it keeps its indentation too. Every other text from a daemon is trimmed.
 
 use combine_protocol::{
-    ClientMessage, ClosePanel, CreatedBy, ErrorCode, GetPanel, HostId, Panel, PanelError,
-    PanelLifetime, PanelState, PanelSummary, Panels, PinPanel, RenderStatus, Renderer,
-    ReportRender, SkippedPanel,
+    ClientMessage, ClosePanel, ClosedPanel, CreatedBy, ErrorCode, GetPanel, HostId, Panel,
+    PanelError, PanelLifetime, PanelState, PanelSummary, Panels, PinPanel, RenderStatus, Renderer,
+    ReopenPanel, ReportRender, SkippedPanel,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -100,6 +100,29 @@ impl From<PanelSummary> for IpcPanelSummary {
     }
 }
 
+/// A closed panel: its title is trimmed like a live panel's, and its ID is kept as the daemon wrote
+/// it, because the webview names it back in `reopen_panel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcClosedPanel {
+    pub id: String,
+    pub title: Option<String>,
+    pub renderer: Renderer,
+}
+
+impl From<ClosedPanel> for IpcClosedPanel {
+    fn from(closed: ClosedPanel) -> Self {
+        IpcClosedPanel {
+            id: closed.id,
+            title: closed
+                .title
+                .filter(|title| !is_blank(title))
+                .map(|title| display_text(&title)),
+            renderer: closed.renderer,
+        }
+    }
+}
+
 /// A skipped panel keeps its ID as the daemon wrote it, unlike the spawn list's copy.
 fn skipped_raw(skipped: SkippedPanel) -> IpcSkippedPanel {
     IpcSkippedPanel {
@@ -113,6 +136,7 @@ fn skipped_raw(skipped: SkippedPanel) -> IpcSkippedPanel {
 pub struct IpcPanelList {
     pub space: String,
     pub panels: Vec<IpcPanelSummary>,
+    pub closed_panels: Vec<IpcClosedPanel>,
     pub skipped: Vec<IpcSkippedPanel>,
     pub error: Option<String>,
 }
@@ -122,6 +146,7 @@ impl From<Panels> for IpcPanelList {
         IpcPanelList {
             space: panels.space,
             panels: panels.panels.into_iter().map(Into::into).collect(),
+            closed_panels: panels.closed.into_iter().map(Into::into).collect(),
             skipped: panels.skipped.into_iter().map(skipped_raw).collect(),
             error: panels.error.map(|error| display_text(&error)),
         }
@@ -184,6 +209,12 @@ pub enum IpcPanelsEvent {
         space: String,
         panel: String,
     },
+    Reopened {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        panel: String,
+    },
     Error {
         host_id: String,
         request: DecimalU64,
@@ -222,6 +253,12 @@ pub fn reply_event(host_id: &HostId, reply: PanelReply) -> IpcPanelsEvent {
             request: pinned.request.into(),
             space: pinned.space,
             panel: pinned.panel,
+        },
+        PanelReply::Reopened(reopened) => IpcPanelsEvent::Reopened {
+            host_id,
+            request: reopened.request.into(),
+            space: reopened.space,
+            panel: reopened.panel,
         },
         PanelReply::Error {
             request,
@@ -302,6 +339,7 @@ fn close(
     host_id: String,
     space: String,
     panel: String,
+    revision: DecimalU64,
 ) -> Result<DecimalU64, String> {
     outbound
         .send(&HostId(host_id), RequestKind::Panel, |request| {
@@ -309,6 +347,7 @@ fn close(
                 request,
                 space,
                 panel,
+                revision: revision.0,
             })
         })
         .map(Into::into)
@@ -327,6 +366,26 @@ fn pin(
                 request,
                 space,
                 panel,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn reopen(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    tile: Option<String>,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::ReopenPanel(ReopenPanel {
+                request,
+                space,
+                panel,
+                tile,
             })
         })
         .map(Into::into)
@@ -364,16 +423,18 @@ pub fn get_panel(
     get(&service.outbound(), host_id, space, panel)
 }
 
-/// Asks a host to close a panel. The answer arrives as a `panels-changed` event; the result is
-/// the request ID it carries.
+/// Asks a host to close a panel, as it was when the user was asked: the daemon refuses the close
+/// if the panel has changed since `revision`. The answer arrives as a `panels-changed` event; the
+/// result is the request ID it carries.
 #[tauri::command]
 pub fn close_panel(
     service: State<'_, HostsService>,
     host_id: String,
     space: String,
     panel: String,
+    revision: DecimalU64,
 ) -> Result<DecimalU64, String> {
-    close(&service.outbound(), host_id, space, panel)
+    close(&service.outbound(), host_id, space, panel, revision)
 }
 
 /// Asks a host to keep a scratch panel in the project. The answer arrives as a `panels-changed`
@@ -386,6 +447,19 @@ pub fn pin_panel(
     panel: String,
 ) -> Result<DecimalU64, String> {
     pin(&service.outbound(), host_id, space, panel)
+}
+
+/// Asks a host to show a closed panel again, in `tile` when the webview names one. The answer
+/// arrives as a `panels-changed` event; the result is the request ID it carries.
+#[tauri::command]
+pub fn reopen_panel(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    tile: Option<String>,
+) -> Result<DecimalU64, String> {
+    reopen(&service.outbound(), host_id, space, panel, tile)
 }
 
 /// Tells the host whether this client drew a panel's revision. The daemon doesn't answer.
@@ -403,7 +477,7 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::Arc;
 
-    use combine_protocol::{PanelClosed, PanelPinned, RequestId};
+    use combine_protocol::{PanelClosed, PanelPinned, PanelReopened, RequestId};
     use serde_json::{json, Value};
 
     use super::*;
@@ -453,6 +527,11 @@ mod tests {
             request: request.map(RequestId),
             space: "/work".to_string(),
             panels: summaries(),
+            closed: vec![ClosedPanel {
+                id: "old".to_string(),
+                title: Some("Old diagram".to_string()),
+                renderer: Renderer::Mermaid,
+            }],
             skipped: vec![SkippedPanel {
                 panel: "broken".to_string(),
                 reason: "panel.json can't be used".to_string(),
@@ -485,6 +564,10 @@ mod tests {
         );
         assert_eq!(contract["commands"]["closePanel"], stringify!(close_panel));
         assert_eq!(contract["commands"]["pinPanel"], stringify!(pin_panel));
+        assert_eq!(
+            contract["commands"]["reopenPanel"],
+            stringify!(reopen_panel)
+        );
     }
 
     #[test]
@@ -495,6 +578,7 @@ mod tests {
             request: Some(RequestId(8)),
             space: "/work".to_string(),
             panels: Vec::new(),
+            closed: Vec::new(),
             skipped: Vec::new(),
             error: Some("the space's panels are loading".to_string()),
         };
@@ -536,6 +620,17 @@ mod tests {
                     }),
                 ),
             ),
+            (
+                "reopened",
+                reply_event(
+                    &host,
+                    PanelReply::Reopened(PanelReopened {
+                        request: RequestId(13),
+                        space: "/work".to_string(),
+                        panel: "old".to_string(),
+                    }),
+                ),
+            ),
             ("disconnected", reply_event(&host, PanelReply::Disconnected)),
         ];
         for (name, event) in events {
@@ -557,7 +652,8 @@ mod tests {
                 "loading",
                 "panel",
                 "pinned",
-                "push"
+                "push",
+                "reopened"
             ]
         );
     }
@@ -591,6 +687,11 @@ mod tests {
                 summary(Some(" \n ")),
                 summary(None),
             ],
+            closed: vec![ClosedPanel {
+                id: " o\nld".to_string(),
+                title: Some("O\nld".to_string()),
+                renderer: Renderer::Mermaid,
+            }],
             skipped: vec![SkippedPanel {
                 panel: " bro\nken ".to_string(),
                 reason: "bad\nreason".to_string(),
@@ -616,6 +717,8 @@ mod tests {
                 slot: Some("sl ot".to_string())
             })
         );
+        assert_eq!(panels.closed_panels[0].id, " o\nld");
+        assert_eq!(panels.closed_panels[0].title.as_deref(), Some("O ld"));
         assert_eq!(panels.skipped[0].panel, " bro\nken ");
         assert_eq!(panels.skipped[0].reason, "bad reason");
         assert_eq!(panels.error.as_deref(), Some("broke it"));
@@ -698,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn close_and_pin_send_their_requests() {
+    fn close_pin_and_reopen_send_their_requests() {
         let outbound = Arc::new(Outbound::default());
         let (rx, _registration) = registered(&outbound);
         let closed = close(
@@ -706,6 +809,7 @@ mod tests {
             "h".to_string(),
             "/work".to_string(),
             "notes".to_string(),
+            DecimalU64(9_007_199_254_740_993),
         )
         .expect("sent");
         let pinned = pin(
@@ -715,13 +819,33 @@ mod tests {
             "notes".to_string(),
         )
         .expect("sent");
-        assert_eq!((closed, pinned), (DecimalU64(1), DecimalU64(2)));
+        let reopened = reopen(
+            &outbound,
+            "h".to_string(),
+            "/work".to_string(),
+            "old".to_string(),
+            Some("main".to_string()),
+        )
+        .expect("sent");
+        let reopened_untiled = reopen(
+            &outbound,
+            "h".to_string(),
+            "/work".to_string(),
+            "old".to_string(),
+            None,
+        )
+        .expect("sent");
+        assert_eq!(
+            (closed, pinned, reopened, reopened_untiled),
+            (DecimalU64(1), DecimalU64(2), DecimalU64(3), DecimalU64(4))
+        );
         assert_eq!(
             rx.try_recv().ok(),
             Some(Outgoing::Message(ClientMessage::ClosePanel(ClosePanel {
                 request: RequestId(1),
                 space: "/work".to_string(),
                 panel: "notes".to_string(),
+                revision: 9_007_199_254_740_993,
             })))
         );
         assert_eq!(
@@ -732,7 +856,25 @@ mod tests {
                 panel: "notes".to_string(),
             })))
         );
-        for request in [RequestId(1), RequestId(2)] {
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::ReopenPanel(ReopenPanel {
+                request: RequestId(3),
+                space: "/work".to_string(),
+                panel: "old".to_string(),
+                tile: Some("main".to_string()),
+            })))
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::ReopenPanel(ReopenPanel {
+                request: RequestId(4),
+                space: "/work".to_string(),
+                panel: "old".to_string(),
+                tile: None,
+            })))
+        );
+        for request in [RequestId(1), RequestId(2), RequestId(3), RequestId(4)] {
             assert_eq!(
                 outbound.kind_of(&HostId("h".to_string()), request),
                 Some(RequestKind::Panel)
