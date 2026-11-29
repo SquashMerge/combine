@@ -1,6 +1,6 @@
 # Proposal: loader output and standard record types
 
-Status: **draft for the owner's review** (#107). No code. Based on SPEC rev 48 (main 5cfc914). Every shape, field and cap below is a proposal to react to, not a decision.
+Status: **draft, revised with the owner's decisions of 2026-11-29** (#107, section 8). No code. Based on SPEC rev 48 (main 5cfc914). The decisions in section 8 are settled. The shapes, fields and caps elsewhere are starting values, still open to the owner's reaction before they go into SPEC.
 
 #107 left one thing open: the concrete shape of what a loader returns for the common record types, including the envelope, the fields each type requires, paging, freshness and errors. This draft proposes those, together with the config parameters a plugin panel type declares (#141).
 
@@ -33,7 +33,9 @@ The short version:
 - **Identity and correlation use one `Ref` shape,** `{ backend, scope, id }`. It is SPEC's `IssueRef` generalised. Records link to records in other services through `links: [{ rel, ref, label, url }]`. Correlating is the loader's job, and the M3 done criterion (a `gh` PR linked to its Jira issue) is a `pull_request` with an `implements` link.
 - **Auto-rendering is a fixed mapping:** `row`, `issue`, `pull_request` and `check` become a Table with default columns per type, `log` becomes the Log renderer, and `series` becomes a Chart.
 - **Plugin-specific fields go under `ext.<plugin>`.** They are never at the top level, so two providers of one type stay interchangeable.
-- **A panel type's config parameters are a small JSON Schema subset:** a flat object of scalar fields with a title, a default and a constraint. The app draws a form from it, and the loader reads the values as `ctx.params`.
+- **A panel type's config parameters are a small JSON Schema subset:** a flat object of scalar fields with a title, a default and a constraint. The app draws a form from it, and the loader reads the values as `ctx.params`. Parameters cover only what the space doesn't imply, since loaders run their CLIs in the space's directory.
+- **A space has its own settings file,** `.workspace/settings.json`, holding plain, non-secret, shareable values such as `jira.project`. Parameters default from it, so the app asks for a value once per space. Applying a group resolves parameters the same way.
+- **Results over 1 MiB are paged over the wire.**
 
 ## 1. The envelope
 
@@ -94,6 +96,9 @@ export default async function load(ctx) {
 | `checks` | Its CI runs | a PR's `check` records |
 
 - **A link may carry a short summary** of what it points to, so a table can show the linked issue's state without a second panel: `{ rel, ref, label: "PROJ-45 Fix login", url, state: "InProgress" }`. That summary is all the "correlation" the client sees.
+- **Links are data in the loader's result, not events.**
+  - A relationship such as "this PR implements PROJ-45" lives in the record that holds it. It is cached with the rest of the result, so it is there again after a daemon restart without anything being re-sent.
+  - Events (`space-event-bus.md`) say that something happened. One can trigger a loader to refresh, through E3's `OnEvent`, and the refreshed result then carries the new links. An event never holds a relationship.
 - **The loader does the joining.** The daemon joins nothing. `@combine/loader` provides small pure helpers for the common cases:
   - `issueKeys(text, patterns)`, which finds `PROJ-45` style keys in a branch, title or body;
   - `ref(backend, scope, id)`;
@@ -172,7 +177,7 @@ These are SPEC's `IssueRow` fields, kept unchanged except that `extra` becomes `
 - **Required:** `at` and `text`, where `text` is at most one line of 4 KiB.
 - **Optional:** `level` (`error`, `warn`, `info` or `debug`), `source` (a short label) and `ext`.
 - **Rendering:** these feed the Log renderer, which keeps 5,000 lines (SPEC Limits).
-- **Paging:** a log panel normally uses `paging.mode: "append"` keyed by a loader-chosen `/id`, which the type then requires. It is an open question below.
+- **No id; order is the identity (owner, 2026-11-29).** A log result lists lines in the order the source gave them. A refresh replaces the panel's lines with the new result, up to the 5,000-line retention. A log panel type declares no `paging`.
 
 ### `combine/series@1`: one data point
 
@@ -214,7 +219,7 @@ The client draws a panel from its record type alone. Nothing in the panel descri
 - **URLs** open through `open_url`, exactly as rendered links do today: `https` and `http` only, from a click or Enter.
 - **Text is text.** Every string from a record is drawn as text, never as markup. Markdown fields exist only in M4's detail types.
 - **The Table renderer's existing promises apply:** sort, filter, copy, keyboard navigation, virtualisation, and at most 10,000 rows sent to a client (SPEC Limits).
-- **Row clicks** open the record's `url` in M3. Setting group state from a row is M4's selection.
+- **Row clicks open the record's `url` in M3 (owner, 2026-11-29).** Setting group state from a row is M4's selection.
 
 ## 5. Freshness, errors and partial results
 
@@ -237,26 +242,28 @@ The client draws a panel from its record type alone. Nothing in the panel descri
 
 ## 6. Config parameters of a panel type (#141)
 
+**What a parameter is for.** Loaders run their CLIs in the space's own directory (SPEC Data sources: a fixed cwd, the project). `gh` therefore picks up the repository from the git remote itself, and a GitHub panel needs no `repo` parameter for the space's own repo. Parameters are only for what the space doesn't imply: a Jira project key, a search query, a different repo, a limit.
+
 A plugin's manifest declares each panel type it provides:
 
 ```json
 {
-  "name": "github",
-  "version": "1.4.0",
+  "name": "jira",
+  "version": "1.0.0",
   "panels": {
-    "pr-list": {
-      "title": "Pull requests",
-      "produces": "combine/pull_request@1",
-      "loader": "panels/pr-list/loader.js",
-      "refresh": { "interval_secs": 60 },
+    "issue-list": {
+      "title": "Issues",
+      "produces": "combine/issue@1",
+      "loader": "panels/issue-list/loader.js",
+      "refresh": { "interval_secs": 120 },
       "paging": { "mode": "snapshot", "key": "/ref" },
       "params": {
         "type": "object",
-        "required": ["repo"],
+        "required": ["project"],
         "properties": {
-          "repo":  { "type": "string", "title": "Repository", "description": "owner/name", "pattern": "^[^/\\s]+/[^/\\s]+$" },
-          "state": { "type": "string", "title": "State", "enum": ["open", "closed", "all"], "default": "open" },
-          "limit": { "type": "integer", "title": "How many", "minimum": 1, "maximum": 500, "default": 100 }
+          "project": { "type": "string", "title": "Jira project", "description": "The project key, for example PROJ", "pattern": "^[A-Z][A-Z0-9_]{0,31}$", "x-combine-setting": "jira.project" },
+          "jql":     { "type": "string", "title": "Filter (JQL)", "maxLength": 1024, "default": "statusCategory != Done" },
+          "limit":   { "type": "integer", "title": "How many", "minimum": 1, "maximum": 500, "default": 100 }
         }
       }
     }
@@ -264,20 +271,75 @@ A plugin's manifest declares each panel type it provides:
 }
 ```
 
+The GitHub plugin's `pr-list` would declare only `state` and `limit`, and perhaps an optional `repo` for a repository other than the space's own.
+
 - **The parameter schema is a JSON Schema subset** that a form can always render:
   - The root is an object.
   - Properties may be `string` (with `enum`, `pattern`, `minLength` and `maxLength`), `integer` and `number` (with `minimum` and `maximum`), or `boolean`.
-  - Each property has a `title`, plus an optional `description` and `default`.
+  - Each property has a `title`, plus an optional `description`, `default` and `x-combine-setting` (section 7).
   - `required` lists the properties that must be set.
   - Nothing is nested and there are no arrays in M3. A plugin that needs a list takes a comma-separated string, which the loader splits.
   - The daemon refuses anything outside the subset when the plugin is installed, so the app never meets a schema it can't draw.
-- **The app draws the form from the schema** when a panel of that type is added (#141's picker). It pre-fills defaults and validates as the user types.
-- **The daemon validates the values again** when it stores the panel instance, and before every run. Invalid values are `invalid_params`, and the panel shows which field failed.
-- **The loader reads the values as `ctx.params`.** They are part of the run's effective input, as SPEC's params already are.
-- **Where the values live:** in the panel instance, in `panel.json` `params`, the SPEC field that already exists.
-- **No secrets.** Parameters are not secrets: they are stored in plain files that can be committed. A token belongs to the CLI's own sign-in (`gh auth`, `acli`), never to a parameter. The install review shows the parameter schema, so a plugin asking for a "token" parameter stands out.
+- **Resolving a value.** When a panel of that type is added (#141's picker), each parameter takes, in order:
+  1. a value the panel itself sets;
+  2. the space setting its `x-combine-setting` names, when the space has one (section 7);
+  3. the schema's `default`.
 
-## 7. Versioning, validation and caps
+  The app draws a form only for required parameters still unresolved, plus any the user opens to override. When nothing is missing it adds the panel without a form.
+- **The daemon validates the values again** when it stores the panel instance, and before every run. Invalid values are `invalid_params`, and the panel shows which field failed.
+- **The loader reads the resolved values as `ctx.params`.** They are part of the run's effective input, as SPEC's params already are. So a change to a space setting re-runs the panels that read it.
+- **Where the values live:** a panel's own values are stored in the panel instance, in `panel.json` `params`, the SPEC field that already exists. A value that comes from a space setting isn't copied into the panel. It is read at run time, so changing the setting changes every panel that uses it.
+- **No secrets.** Parameters are not secrets. A token belongs to the CLI's own sign-in (`gh auth`, `acli`) or to the approved MCP server, never to a parameter. The install review shows the parameter schema, so a plugin asking for a "token" parameter stands out.
+
+## 7. Space settings (owner, 2026-11-29)
+
+A space has a small settings file of plain, non-secret values that its panels default from. For example, `jira.project = "PROJ"` is set once for the space instead of once per Jira panel.
+
+**The file.** It is `.workspace/settings.json`, next to `layout.json` and the panel folders:
+
+```json
+{ "version": 1, "settings": { "jira.project": "PROJ", "linear.team": "ENG" } }
+```
+
+- **Keys** are `<plugin>.<name>`, lower-case, at most 128 bytes, and owned by the plugin they name.
+- **Values** are strings, integers, numbers or booleans: the same scalars parameters allow.
+- **Size:** the file is capped at 16 KiB.
+- **Malformed files:** unknown top-level keys, another `version` or bad JSON make the whole file unusable. Then every panel that defaults from it shows `the space settings can't be used: <reason>`, and the daemon never overwrites the file.
+
+**How it's used.**
+- **Naming a setting.** A parameter names its setting with `x-combine-setting`.
+- **Prefill.** If the space has that setting, the add-panel form is prefilled with it, or skipped entirely when nothing else is missing.
+- **Asking once.** If the space doesn't have it, the app asks once and offers "Save for this space". Accepting writes the setting through the daemon, and the next panel of any type that reads that key won't ask.
+- **Overrides.** A panel can still override with its own value. The override is stored in its `params` and wins over the setting.
+
+**Who writes it.**
+- **The daemon writes it,** through a new client request in M3's protocol bump, with the same self-write detection and conflict rules as `layout.json`: hash before write, and an outside edit wins.
+- **Agents and editors may edit it directly,** like any `.workspace/` file. The daemon watches it, and a change re-runs the panels whose resolved parameters it changes.
+
+**Where it fits with SPEC's state files.**
+- **Not the host's `settings.json`.** It is distinct from `<daemon config>/settings.json`, which holds the CLI allowlist, the approved MCP servers and tools, and the limits.
+  - Those are host decisions, and SPEC says the allowlist "never lives in the repo, so a repo can't widen its own allowlist".
+  - The space file holds none of them, and the daemon refuses an allowlist, approval or limit key in it.
+  - So a space setting can choose a value for an approved loader (which Jira project to read). It can never make a new command or server runnable.
+- **Shareable, unlike the rest of `.workspace/`.**
+  - SPEC says `.workspace/` "isn't meant to be committed" because `layout.json` names one host's terminals.
+  - The settings file holds nothing host-specific, so a team can commit and share it like plugin panels and group layouts. This is the first `.workspace/` file designed to be committed.
+  - Whether to ask projects to commit `.workspace/settings.json` while ignoring `layout.json` is a SPEC detail for the M3 slice. Combine writes no `.gitignore`, so a project chooses.
+- **Repo-origin trust still decides whether a loader runs.** A settings file that arrives with a clone is data, like a cloned `panel.json` with `params`.
+  - It can't run anything: a loader runs only from an installed, approved plugin, and only through its allowlisted, typed sources.
+  - What it can change is which approved query runs. The parameter schema's `pattern` and `enum` bound that, as they bound panel values.
+- **Never secrets.** Credentials stay with the CLI's own sign-in, or with the approved MCP server's own sign-in. The file is plain text, and a plugin should never name a secret as a setting.
+
+## 8. Applying a panel group (owner, 2026-11-29)
+
+Applying a group means opening its saved layout of terminals and plugin panels in a space.
+
+- **Each panel's parameters resolve as in section 6:** the group's own values, then the space's settings, then the defaults.
+- **A group may fix some values.** For example, a "Release" group could fix `jql` to `fixVersion = next`, while the project comes from the space.
+- **The app asks only for what's still missing,** in one form for the whole group, and offers to save new answers as space settings.
+- **Groups still run nothing and need no approval (#107).** A group that references a plugin that isn't installed shows that panel as unavailable.
+
+## 9. Versioning, validation and caps
 
 - **Type names** are `combine/<name>@<major>`.
   - Within a major, a schema may only gain optional fields or new enum values that old clients can show as text.
@@ -302,15 +364,25 @@ A plugin's manifest declares each panel type it provides:
   | `errors` | 32 entries |
 
   Text caps are measured on the JSON-escaped form, as E1 does for agent text. A string over its cap is `invalid_output`, not silently cut, so a loader learns about it during development.
-- **Getting a result to the client.** An 8 MiB result can't fit one 1 MiB frame, so it has to be split. The wire shape for that belongs to M3's protocol bump, and is an open question below.
+- **Results over 1 MiB are paged over the wire (owner, 2026-11-29).**
+  - A result is cached whole in the daemon, up to 8 MiB.
+  - It reaches a client in pages of at most one frame each. The client shows the panel once every page of that result has arrived. A page from an older generation or revision is dropped, as whole results are today.
+  - The message shapes land with M3's protocol bump. They are a SPEC detail for that slice, not part of this proposal.
+  - This is separate from a panel type's `paging`, which pages the source through `ctx.page.cursor`.
 
-## 8. Open questions for the owner
+## 10. Decided (owner, 2026-11-29)
 
-1. **The set of standard types.** Is `row`, `issue`, `pull_request`, `check`, `log`, `series` the right starting set for M3? Does `commit` or `deployment` need to come earlier than M4?
-2. **`ext` replacing SPEC's `extra`.** Fields are keyed by plugin name. Is that the trade you want, given that it makes columns from `ext` reference `ext.github.mergeable` rather than `extra.mergeable`?
-3. **Links carrying a summary.** A link may carry a short summary of its target (label, state). Is that enough for the M3 done criterion's "correlating" panel, or do you want a second record type in one panel (a PR with its issue as a nested record)? This draft keeps one type per panel.
-4. **Row clicks in M3.** They open the URL. Should a click instead set group state ahead of M4's selection, or should that wait?
-5. **Log identity.** Should `combine/log@1` require an `id` so append paging can dedup, or should log panels be snapshot-only in M3?
-6. **Parameter defaults that come from the space.** Should a panel type be able to say "default `repo` to this space's git remote" (a small fixed set of `x-combine-default` sources), or must the user always type it?
-7. **Groups and parameters (from #141).** When a group is applied, are its panels' parameters fixed by the group, asked for, or a mix? The draft's suggestion is a mix: a group stores the values it has, and the app asks only for required parameters left blank.
-8. **Chunking large results.** M3's protocol bump either sends results over 1 MiB in pages keyed by `ref`, or caps what a client receives at 1 MiB and shows "showing the first N". Which do you prefer?
+1. **The M3 types** are `row`, `issue`, `pull_request`, `check`, `log` and `series`. Detail types wait for M4's kinds.
+2. **Plugin fields** go under `ext.<plugin>`, replacing SPEC's untyped `extra`.
+3. **Links carry a short summary only,** with no nested records. Links are data in the loader's cached result, so they survive a daemon restart. Events say that something happened and can trigger a refresh (E3's `OnEvent`). They never hold relationships.
+4. **A row click opens the record's URL in M3.** Selection from a row is M4's.
+5. **Log records have no id;** their order is enough.
+6. **No git-remote default.** Loaders run their CLIs in the space's directory, so `gh` finds the repo itself. Parameters are only for what the space doesn't imply.
+7. **Space settings:** `.workspace/settings.json` holds plain, non-secret, shareable values that parameters default from, through `x-combine-setting` (section 7). The app asks once for a missing setting and offers to save it, and a panel can override it.
+8. **Applying a group resolves parameters through the space settings.** The group may fix some values, and the app asks only for what's still missing (section 8).
+9. **Results over 1 MiB are paged over the wire** (section 9).
+
+**Still open:**
+- **The exact shapes and caps.** The field lists, the state enums, the default columns and the cap values are starting values. They need the owner's reaction before they go into SPEC with the M3 slices.
+- **The new client messages.** These are the request that saves a space setting and the paged result delivery. They are specified with M3's protocol bump.
+- **Committing the settings file.** Should SPEC recommend committing `.workspace/settings.json` while leaving `layout.json` uncommitted?
