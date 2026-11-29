@@ -3995,6 +3995,56 @@ fn a_reopen_whose_read_fails_is_refused_and_schedules_no_retry() {
 }
 
 #[test]
+fn a_reopen_whose_content_file_is_missing_is_refused_and_stays_closed() {
+    let mut rig = closed_p();
+    let closed = rig.get("p").0.revision;
+    rig.store.reopen(&space(), "p", rig.t()).unwrap();
+    rig.fx();
+
+    rig.pair("p", found(md_json()), PanelRead::Missing);
+
+    let error = rig.store.reopen_outcome(&space(), "p").unwrap_err();
+    assert_eq!(
+        refusal_of(error.clone()),
+        ReopenRefusal::ContentMissing { file: "content.md" }
+    );
+    assert_eq!(
+        error.to_string(),
+        ".workspace/panels/p/content.md is missing"
+    );
+    let (view, _) = rig.get("p");
+    assert_eq!((view.state, view.revision), (PanelState::Removed, closed));
+    assert_eq!(closed_ids(&rig), ["p"]);
+    assert!(rig.ev().is_empty());
+    assert!(saves(&rig.fx()).is_empty());
+}
+
+#[test]
+fn a_refused_content_read_counts_the_panel_json_it_read_as_seen() {
+    let titled: &[u8] = br#"{"version":1,"renderer":"markdown","title":"New"}"#;
+    let mut rig = closed_p();
+    let closed = rig.get("p").0.revision;
+    rig.store.reopen(&space(), "p", rig.t()).unwrap();
+    rig.fx();
+    rig.pair("p", found(titled), PanelRead::Failed("denied".to_owned()));
+    assert_eq!(
+        rig.store
+            .reopen_outcome(&space(), "p")
+            .unwrap_err()
+            .to_string(),
+        "couldn't read .workspace/panels/p/content.md (denied)"
+    );
+
+    // A rescan finds the panel.json the reopen read and the content it last saw.
+    rig.outside("panels");
+    rig.pair("p", found(titled), found(b"one"));
+
+    let (view, _) = rig.get("p");
+    assert_eq!((view.state, view.revision), (PanelState::Removed, closed));
+    assert_eq!(closed_ids(&rig), ["p"]);
+}
+
+#[test]
 fn a_reopen_whose_panel_json_is_unusable_or_gone_is_refused() {
     let mut rig = closed_p();
     rig.store.reopen(&space(), "p", rig.t()).unwrap();

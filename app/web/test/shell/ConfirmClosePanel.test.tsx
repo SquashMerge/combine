@@ -2,10 +2,18 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ConfirmClosePanel } from '../../src/shell/ConfirmClosePanel';
 
-function mount(lifetime: 'persistent' | 'scratch' = 'persistent') {
+function mount(lifetime: 'persistent' | 'scratch' = 'persistent', keyHeld = true) {
   const onConfirm = vi.fn();
   const onCancel = vi.fn();
-  render(<ConfirmClosePanel label="notes" lifetime={lifetime} onConfirm={onConfirm} onCancel={onCancel} />);
+  render(
+    <ConfirmClosePanel
+      label="notes"
+      lifetime={lifetime}
+      keyHeld={keyHeld}
+      onConfirm={onConfirm}
+      onCancel={onCancel}
+    />,
+  );
   return { onConfirm, onCancel, close: screen.getByRole('button', { name: lifetime === 'persistent' ? 'Close' : 'Close and delete' }), cancel: screen.getByRole('button', { name: 'Cancel' }) };
 }
 
@@ -45,6 +53,25 @@ describe('ConfirmClosePanel', () => {
     fireEvent.keyDown(document.body, { key: 'Enter' });
     fireEvent.click(close, { detail: 0 });
     expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it('a question opened with no key held takes a click with no pointer at once', () => {
+    // Opened by the pointer: there is no key to wait for, so a click-only activation (detail 0,
+    // with no key events) answers.
+    const cancelled = mount('persistent', false);
+    fireEvent.click(cancelled.cancel, { detail: 0 });
+    expect(cancelled.onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('a question opened with no key held confirms on a click with no pointer', () => {
+    const { close, onConfirm } = mount('scratch', false);
+    fireEvent.click(close, { detail: 0 });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it('a question opened with no key held still refuses an auto-repeated key', () => {
+    const { cancel } = mount('persistent', false);
+    expect(fireEvent.keyDown(cancel, { key: 'Enter', repeat: true })).toBe(false);
   });
 
   it('a mouse click confirms at once', () => {

@@ -369,6 +369,39 @@ describe('App panel placement and close', () => {
     expect(panelPort.actions.map((a) => [a.kind, a.panel, a.revision])).toEqual([['close', 'p2', '1']]);
   });
 
+  it("the palette's Enter is still held when its question opens, and can't answer it until released", async () => {
+    const { panelPort } = await setup({
+      type: 'split',
+      dir: 'h',
+      ratio: 0.5,
+      a: { type: 'tile', id: 't1', panels: ['p2'], active: 'p2' },
+      b: { type: 'tile', id: 't2', panels: ['p1'], active: 'p1' },
+    });
+    openPalette();
+    const input = screen.getByRole('combobox');
+    fireEvent.change(input, { target: { value: 'Close panel' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    screen.getByRole('alertdialog');
+    // The held Enter turns into a click with no pointer: it is not an answer.
+    fireEvent.click(button('Close'), { detail: 0 });
+    fireEvent.click(button('Cancel'), { detail: 0 });
+    expect(screen.getByRole('alertdialog')).toBeTruthy();
+    expect(panelPort.actions).toEqual([]);
+    fireEvent.keyUp(document.body, { key: 'Enter' });
+    fireEvent.click(button('Close'), { detail: 0 });
+    expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['close', 'p2']]);
+  });
+
+  it('a question opened by the pointer takes a click with no key behind it', async () => {
+    const { panelPort } = await setup();
+    fireEvent.click(button('Close panel p2'), { detail: 1 });
+    fireEvent.click(button('Cancel'), { detail: 0 });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    fireEvent.click(button('Close panel p2'), { detail: 1 });
+    fireEvent.click(button('Close'), { detail: 0 });
+    expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['close', 'p2']]);
+  });
+
   it('a stored tab choice decides which panel the palette actions act on', async () => {
     const { panelPort } = await setup({
       type: 'split',

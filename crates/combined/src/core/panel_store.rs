@@ -361,6 +361,8 @@ pub enum ReopenRefusal {
     Open,
     /// `panel.json` is gone.
     Missing,
+    /// The content file is gone while `panel.json` is there.
+    ContentMissing { file: &'static str },
     /// `panel.json` can't be used.
     Unusable { reason: String },
     /// A file couldn't be read.
@@ -377,6 +379,7 @@ impl ReopenRefusal {
         match self {
             ReopenRefusal::Open => format!("the panel {id} is already open"),
             ReopenRefusal::Missing => format!("{} is missing", file_path(id, "panel.json")),
+            ReopenRefusal::ContentMissing { file } => format!("{} is missing", file_path(id, file)),
             ReopenRefusal::Unusable { reason } => {
                 format!("{} can't be used: {reason}", file_path(id, "panel.json"))
             }
@@ -1821,8 +1824,16 @@ impl SpaceState {
         let Some(parsed) = self.reading.remove(id) else {
             return;
         };
+        let reopening = self.records.get(id).is_some_and(|rec| rec.reopen_wanted);
         let (mark, source, core_error) = match got {
             Got::Failed(detail) => {
+                if reopening {
+                    // The reopen read panel.json: it counts as seen. The content
+                    // wasn't read, so its last known mark stays.
+                    if let Some(rec) = self.records.get_mut(id) {
+                        rec.known.0 = parsed.json_mark;
+                    }
+                }
                 self.read_failed(out, id, content_file(renderer), detail, now);
                 return;
             }
@@ -1873,12 +1884,21 @@ impl SpaceState {
                     return;
                 }
                 if rec.reopen_wanted {
-                    if let Some(error) = &core_error {
-                        rec.reopen_wanted = false;
-                        rec.reopen_refused = Some(ReopenRefusal::Content {
+                    // A reopen shows a panel only when a load would: missing
+                    // content is refused here, though discovery reads it as empty.
+                    let refusal = match (&core_error, &pair.1) {
+                        (Some(error), _) => Some(ReopenRefusal::Content {
                             file: content_file(renderer),
                             message: error.message.clone(),
-                        });
+                        }),
+                        (None, FileMark::Missing) => Some(ReopenRefusal::ContentMissing {
+                            file: content_file(renderer),
+                        }),
+                        (None, _) => None,
+                    };
+                    if let Some(refusal) = refusal {
+                        rec.reopen_wanted = false;
+                        rec.reopen_refused = Some(refusal);
                         rec.known = pair;
                         self.reread_at.remove(id);
                         if unread {

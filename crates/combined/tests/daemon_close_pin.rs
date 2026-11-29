@@ -1067,6 +1067,34 @@ fn a_reopen_whose_folder_is_gone_is_refused_and_leaves_the_closed_list() {
 }
 
 #[test]
+fn a_reopen_whose_content_file_is_gone_is_refused_and_stays_closed() {
+    let rig = rig();
+    let (mut client, before) = closed_notes(&rig);
+    wait_stored(&rig, &[]);
+    let writes = rig.write_count(LAYOUT_FILE);
+    rig.store.remove_quiet(&rig.space, NOTES_CONTENT);
+
+    reopen(&mut client, &rig, 3, "notes", Some("main"));
+    let seen = until_answered(&client, 3);
+
+    let error = refusal(&seen, 3);
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        ".workspace/panels/notes/content.md is missing"
+    );
+    for message in &seen {
+        if let DaemonMessage::Layout(layout) = message {
+            assert!(names(layout).is_empty(), "a layout names notes: {seen:?}");
+        }
+    }
+    assert_still_closed(&rig, &mut client, 4);
+    let (view, _) = rig.get("notes").unwrap();
+    assert_eq!((view.state, view.revision), (PanelState::Removed, before));
+    assert_eq!(rig.write_count(LAYOUT_FILE), writes);
+}
+
+#[test]
 fn a_reopen_of_content_that_fails_its_checks_is_refused_and_nothing_is_placed() {
     let rig = rig();
     let (mut client, before) = closed_notes(&rig);

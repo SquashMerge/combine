@@ -1,9 +1,13 @@
 //! Closing, reopening and the revision-checked close, across the client and the daemon: the real
 //! hosts service and Tauri-side wiring against an in-process daemon on the fake backend. A close
-//! lists the panel as closed in what the client receives, a reopen sent the way the Tauri command
-//! sends it brings the panel back live in the named tile, and a close that carries a revision the
-//! panel no longer has is refused with `stale_panel` while the replacement keeps its folder. No
-//! ssh, no network listener and no herdr-core.
+//! lists the panel as closed in what the client receives, a `reopen_panel` built as the Tauri
+//! command builds it brings the panel back live in the named tile with a new revision, and a close
+//! that carries a revision the panel no longer has is refused with `stale_panel` while the
+//! replacement keeps its folder. No ssh, no network listener and no herdr-core.
+//!
+//! The reopen runs on unchanged files: an edit made here would race the real file watcher, which
+//! may revive the panel (unplaced) before the reopen arrives. That a reopen re-reads changed files
+//! is proven in `crates/combined/tests/daemon_close_pin.rs`, whose store writes without an event.
 
 mod support;
 
@@ -262,8 +266,6 @@ fn a_closed_persistent_panel_reopens_live_in_the_named_tile_through_the_client()
         fs::read(folder(&rig.daemon, "doc").join("content.md")).unwrap(),
         b"# one\n"
     );
-    // Edit the file while it is closed: a reopen re-reads it from the folder.
-    fs::write(folder(&rig.daemon, "doc").join("content.md"), b"# two\n").unwrap();
 
     let reopening = rig.reopen("doc", Some("right"));
     let reply = rig.answer(reopening, "the reopen");
@@ -302,7 +304,7 @@ fn a_closed_persistent_panel_reopens_live_in_the_named_tile_through_the_client()
         "a reopen takes a new revision"
     );
     let (_, source) = rig.daemon.panels().get(&space, "doc").expect("get doc");
-    assert_eq!(source, "# two\n", "the reopen re-read the folder");
+    assert_eq!(source, "# one\n");
 
     // A second reopen of a live panel is refused, not duplicated.
     let again = rig.reopen("doc", Some("right"));

@@ -6,6 +6,12 @@ interface ConfirmClosePanelProps {
   label: string;
   /** A scratch close deletes the panel; a persistent close keeps its files. */
   lifetime: PanelLifetime;
+  /**
+   * Whether Enter was down when the question opened: the palette runs its entry on Enter, and Enter
+   * on a focused × clicks it, so the key may still be held. Then a keyboard-made click waits for the
+   * hold to end. A question opened by the pointer starts with no hold.
+   */
+  keyHeld?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -33,13 +39,18 @@ function isActivationKey(key: string): boolean {
 }
 
 /** Asks before a panel is closed: a scratch close deletes its content, a persistent one hides it. */
-export function ConfirmClosePanel({ label, lifetime, onConfirm, onCancel }: ConfirmClosePanelProps) {
+export function ConfirmClosePanel({
+  label,
+  lifetime,
+  keyHeld = false,
+  onConfirm,
+  onCancel,
+}: ConfirmClosePanelProps) {
   const wording = WORDING[lifetime];
   const cancel = useRef<HTMLButtonElement>(null);
   const confirm = useRef<HTMLButtonElement>(null);
-  // The palette runs its entry on Enter, so Enter may still be held when the question opens.
-  const heldKey = useRef(true);
-  const [holding, setHolding] = useState(true);
+  const heldKey = useRef(keyHeld);
+  const [holding, setHolding] = useState(keyHeld);
 
   useEffect(() => {
     const previous = document.activeElement;
@@ -72,7 +83,7 @@ export function ConfirmClosePanel({ label, lifetime, onConfirm, onCancel }: Conf
     };
   }, [holding]);
 
-  /** A click the keyboard made (`detail` 0) while the palette's key is still held is not an answer. */
+  /** A click the keyboard made (`detail` 0) while the opening key is still held is not an answer. */
   function heldKeyClick(event: MouseEvent<HTMLButtonElement>): boolean {
     return heldKey.current && event.detail === 0;
   }

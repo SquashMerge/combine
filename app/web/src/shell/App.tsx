@@ -76,7 +76,8 @@ function findHostName(snapshot: HostsSnapshot | null, hostId: HostId): string {
   return (snapshot?.hosts ?? []).find((host) => host.hostId === hostId)?.name ?? hostId;
 }
 
-type ConfirmClose = CloseQuestion;
+/** A close question, and whether Enter was down when it opened (the palette's Enter, or Enter on a ×). */
+type ConfirmClose = CloseQuestion & { keyHeld: boolean };
 
 interface PendingSelection {
   space: SpaceKey;
@@ -114,8 +115,31 @@ export function App({
   const pendingFocus = useRef<{ space: string; panel: string } | null>(null);
   const previousRoot = useRef<{ space: string; root: LayoutNode } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
+  // Whether Enter is down now, so a question opened by Enter knows its key may still be held. A
+  // question opened by the pointer, or by a click with no key, has nothing to wait for.
+  const enterDown = useRef(false);
 
   snapshotRef.current = snapshot;
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Enter') enterDown.current = true;
+    }
+    function onKeyUp(event: KeyboardEvent) {
+      if (event.key === 'Enter') enterDown.current = false;
+    }
+    function onBlur() {
+      enterDown.current = false;
+    }
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
@@ -482,6 +506,7 @@ export function App({
         label,
         lifetime: entry.summary.lifetime,
         revision: entry.summary.revision,
+        keyHeld: enterDown.current,
       });
     },
     [layout, layoutEditable, panelList, terminalTabs],
@@ -760,6 +785,7 @@ export function App({
         <ConfirmClosePanel
           label={shownQuestion.label}
           lifetime={shownQuestion.lifetime}
+          keyHeld={shownQuestion.keyHeld}
           onCancel={() => setConfirmClose(null)}
           onConfirm={() => {
             setConfirmClose(null);
