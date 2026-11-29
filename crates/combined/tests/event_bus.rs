@@ -874,7 +874,22 @@ fn a_steady_twenty_state_changes_a_second_are_never_coalesced() {
             (i * 50, Some(status(state, &format!("s{i}"), None)))
         })
         .collect();
-    drive(&mut bus, &mut ids, &script);
+    let mut current = None;
+    for (t, next) in &script {
+        let before = bus.ring_len(&space("a"));
+        bus.publish(
+            status_note(current.clone(), next.clone(), false),
+            at(*t),
+            &mut ids,
+        );
+        assert_eq!(
+            bus.ring_len(&space("a")),
+            before + 1,
+            "appended at once at {t}"
+        );
+        assert_eq!(bus.next_deadline(Millis(*t)), None);
+        current = next.clone();
+    }
     let expected: Vec<_> = script
         .iter()
         .map(|(t, s)| (*t, payload_of(s.clone())))
@@ -1012,4 +1027,68 @@ fn a_change_back_to_the_last_appended_status_drops_pending() {
     );
     assert_eq!(bus.next_deadline(Millis(20)), None);
     assert_eq!(appended(&bus).len(), 1);
+}
+
+#[test]
+fn each_pending_text_change_takes_its_own_space_token() {
+    let mut ids = Ids::new();
+    let mut bus = bus(EventLimits {
+        appends_per_sec: 1,
+        append_burst: 2,
+        ..EventLimits::default()
+    });
+    let note = |terminal: &str, previous: Option<AgentStatus>, status: AgentStatus| BuiltInNote {
+        space: space("a"),
+        event: BuiltIn::AgentStatusChanged(Box::new(StatusChange {
+            terminal: term(terminal),
+            previous,
+            status: Some(status),
+            ending: false,
+        })),
+    };
+    let base = status(AgentState::Working, "", None);
+    let first = status(AgentState::Working, "", Some(5));
+    let latest = status(AgentState::Working, "", Some(6));
+    for name in ["1", "2"] {
+        bus.publish(note(name, None, base.clone()), at(0), &mut ids);
+    }
+    assert_eq!(bus.ring_len(&space("a")), 2);
+    for name in ["1", "2"] {
+        bus.publish(
+            note(name, Some(base.clone()), first.clone()),
+            at(300),
+            &mut ids,
+        );
+        bus.publish(
+            note(name, Some(first.clone()), latest.clone()),
+            at(310),
+            &mut ids,
+        );
+    }
+    assert_eq!(bus.ring_len(&space("a")), 2);
+    assert_eq!(bus.next_deadline(Millis(310)), Some(Millis(1000)));
+    bus.flush(at(1000));
+    assert_eq!(bus.ring_len(&space("a")), 3);
+    assert_eq!(bus.next_deadline(Millis(1000)), Some(Millis(2000)));
+    bus.flush(at(2000));
+    let events = bus.read(&space("a"), None).events;
+    assert_eq!(events.len(), 4);
+    let want = |terminal: &str| {
+        BuiltIn::AgentStatusChanged(Box::new(StatusChange {
+            terminal: term(terminal),
+            previous: None,
+            status: Some(latest.clone()),
+            ending: false,
+        }))
+        .payload_text()
+    };
+    assert_eq!(
+        (events[2].time_ms, events[2].payload.clone()),
+        (1000, want("1"))
+    );
+    assert_eq!(
+        (events[3].time_ms, events[3].payload.clone()),
+        (2000, want("2"))
+    );
+    assert_eq!(bus.next_deadline(Millis(2000)), None);
 }

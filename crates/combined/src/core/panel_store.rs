@@ -2841,6 +2841,7 @@ impl PanelStore {
                 }
                 Some(entry) => {
                     let pinned = mark.persistent && !entry.persistent;
+                    let persistence_changed = mark.persistent != entry.persistent;
                     let same_quiet = entry.quiet && entry.revision == mark.revision;
                     let differs = entry.revision != mark.revision
                         || entry.state != mark.state
@@ -2851,7 +2852,7 @@ impl PanelStore {
                     entry.state = mark.state;
                     entry.error = mark.error.clone();
                     entry.persistent = mark.persistent;
-                    if !same_quiet || pinned {
+                    if !same_quiet || persistence_changed {
                         entry.quiet = baseline && entry.quiet;
                     }
                     if stateful {

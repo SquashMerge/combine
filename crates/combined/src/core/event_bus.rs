@@ -639,24 +639,34 @@ impl EventBus {
 
     /// Appends each pending `agent.status` that is due at `at.now`.
     pub fn flush(&mut self, at: AppendTime) {
-        let mut due: Vec<(SpaceId, String)> = Vec::new();
+        let mut waiting: Vec<(SpaceId, String)> = Vec::new();
         for (space, bus) in &self.spaces {
             for (terminal, slot) in &bus.status {
-                if self.pending_due(bus, slot, at.now) {
-                    due.push((space.clone(), terminal.clone()));
+                if slot.pending.is_some() {
+                    waiting.push((space.clone(), terminal.clone()));
                 }
             }
         }
-        for (space, terminal) in due {
-            let Some(status) = self
+        for (space, terminal) in waiting {
+            let due = self.spaces.get(&space).is_some_and(|bus| {
+                bus.status
+                    .get(&terminal)
+                    .is_some_and(|slot| self.pending_due(bus, slot, at.now))
+            });
+            let Some(slot) = self
                 .spaces
                 .get_mut(&space)
                 .and_then(|bus| bus.status.get_mut(&terminal))
-                .and_then(|slot| slot.pending.take())
             else {
                 continue;
             };
-            self.append_status(&space, &TermId(terminal), status, at);
+            if slot.pending.as_ref() == Some(&slot.appended) {
+                slot.pending = None;
+            } else if due {
+                if let Some(status) = slot.pending.take() {
+                    self.append_status(&space, &TermId(terminal), status, at);
+                }
+            }
         }
     }
 
@@ -904,7 +914,7 @@ impl EventBus {
             return false;
         };
         if *pending == slot.appended {
-            return true;
+            return false;
         }
         if state_change(&slot.appended, pending) {
             slot.bucket.available(now)
@@ -923,7 +933,7 @@ impl EventBus {
     fn pending_deadline(&self, bus: &SpaceBus, slot: &StatusSlot, now: Millis) -> Option<Millis> {
         let pending = slot.pending.as_ref()?;
         if *pending == slot.appended {
-            return Some(now);
+            return None;
         }
         if state_change(&slot.appended, pending) {
             return slot.bucket.ready_at(now);
