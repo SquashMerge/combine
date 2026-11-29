@@ -4,6 +4,7 @@ import {
   type PanelList,
   type PanelSummary,
   PANELS_LOADING,
+  closedPanelLabel,
   isLoadingList,
   panelEntry,
   parsePanelsChanged,
@@ -28,12 +29,12 @@ function summary(overrides: Partial<PanelSummary> = {}): PanelSummary {
 }
 
 function list(panels: PanelSummary[], skipped: PanelList['skipped'] = []): PanelList {
-  return { space: '/work', panels, skipped, error: null };
+  return { space: '/work', panels, closedPanels: [], skipped, error: null };
 }
 
 describe('parsePanelsChanged', () => {
   it('parses_every_kind_of_the_shared_fixture', () => {
-    expect(Object.keys(fixture)).toEqual(['list', 'push', 'loading', 'panel', 'error', 'closed', 'pinned', 'disconnected']);
+    expect(Object.keys(fixture)).toEqual(['list', 'push', 'loading', 'panel', 'error', 'closed', 'pinned', 'reopened', 'disconnected']);
     const listed = parsePanelsChanged(fixture.list);
     expect(listed).toMatchObject({ kind: 'list', hostId: 'host-1', request: '7' });
     if (listed.kind !== 'list') throw new Error('a list');
@@ -67,6 +68,13 @@ describe('parsePanelsChanged', () => {
       code: 'unknown_panel',
       message: 'the space has no panel gone',
     });
+    expect(parsePanelsChanged(fixture.reopened)).toEqual({
+      kind: 'reopened',
+      hostId: 'host-1',
+      request: '13',
+      space: '/work',
+      panel: 'old',
+    });
     expect(parsePanelsChanged(fixture.disconnected)).toEqual({ kind: 'disconnected', hostId: 'host-1' });
   });
 
@@ -98,6 +106,27 @@ describe('parsePanelsChanged', () => {
     expect(() => parsePanelsChanged(withLifetime(undefined))).toThrow('lifetime');
     expect(() => parsePanelsChanged({ ...fixture.closed, space: 3 })).toThrow('space');
     expect(() => parsePanelsChanged({ ...fixture.pinned, request: 12 })).toThrow();
+  });
+
+  it('a list parses its closed panels', () => {
+    const listed = parsePanelsChanged(fixture.list);
+    if (listed.kind !== 'list') throw new Error('a list');
+    expect(listed.list.closedPanels).toEqual([{ id: 'old', title: 'Old diagram', renderer: 'mermaid' }]);
+    const untitled = {
+      ...fixture.list,
+      list: { ...(fixture.list['list'] as object), closedPanels: [{ id: 'bare', title: null, renderer: 'markdown' }] },
+    };
+    const parsed = parsePanelsChanged(untitled);
+    if (parsed.kind !== 'list') throw new Error('a list');
+    expect(parsed.list.closedPanels).toEqual([{ id: 'bare', title: null, renderer: 'markdown' }]);
+    expect(closedPanelLabel(listed.list, 'old')).toBe('Old diagram');
+    expect(closedPanelLabel(parsed.list, 'bare')).toBe('bare');
+    expect(closedPanelLabel(null, 'old')).toBe('old');
+  });
+
+  it('a list without closedPanels is refused', () => {
+    const { closedPanels: _dropped, ...without } = fixture.list['list'] as Record<string, unknown>;
+    expect(() => parsePanelsChanged({ ...fixture.list, list: without })).toThrow('closedPanels');
   });
 
   it('keeps a revision above 2^53 exact', () => {

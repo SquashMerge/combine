@@ -26,7 +26,7 @@ import {
   shownTab,
   tileHolding,
 } from '../model/layout';
-import { panelEntry, tabLabel } from '../model/panels';
+import { closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
 import {
   ACTIVE_TERMINAL_TAB,
   type TerminalTabsContext,
@@ -37,6 +37,7 @@ import {
 } from '../model/terminalTabs';
 import { AddTerminalMenu } from './AddTerminalMenu';
 import { busyKey, busyPanelsOf } from './busyPanels';
+import { type CloseOpener, type CloseQuestion, questionStillMatches } from './closeQuestion';
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
 import { offlineReason } from './offlineLayout';
@@ -75,11 +76,11 @@ function findHostName(snapshot: HostsSnapshot | null, hostId: HostId): string {
   return (snapshot?.hosts ?? []).find((host) => host.hostId === hostId)?.name ?? hostId;
 }
 
-interface ConfirmClose {
-  space: SpaceKey;
-  panel: string;
-  label: string;
-}
+/**
+ * A close question, and whether the Enter that asked for it may still be held: the palette's Enter,
+ * or Enter on a focused ×. A pointer click, or a click with no key down, holds nothing.
+ */
+type ConfirmClose = CloseQuestion & { keyHeld: boolean };
 
 interface PendingSelection {
   space: SpaceKey;
@@ -117,8 +118,31 @@ export function App({
   const pendingFocus = useRef<{ space: string; panel: string } | null>(null);
   const previousRoot = useRef<{ space: string; root: LayoutNode } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
+  // Whether Enter is down now. A question asked for by a key (not the pointer) while Enter is down
+  // was opened by that Enter, which may still be held.
+  const enterDown = useRef(false);
 
   snapshotRef.current = snapshot;
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Enter') enterDown.current = true;
+    }
+    function onKeyUp(event: KeyboardEvent) {
+      if (event.key === 'Enter') enterDown.current = false;
+    }
+    function onBlur() {
+      enterDown.current = false;
+    }
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
@@ -390,6 +414,19 @@ export function App({
     if (!layoutEditable) setConfirmClose(null);
   }, [layoutEditable]);
 
+  // It is also dropped once the list no longer shows its panel with the same lifetime and revision:
+  // the panel went, or its ID came back as another panel. The render checks the same thing, so a
+  // stale question is never drawn while the effect is pending.
+  const shownQuestion =
+    confirmClose !== null && layoutEditable && questionStillMatches(panelList, confirmClose)
+      ? confirmClose
+      : null;
+  useEffect(() => {
+    setConfirmClose((question) =>
+      question !== null && !questionStillMatches(panelList, question) ? null : question,
+    );
+  }, [panelList]);
+
   // A panel the daemon put in front of a tile replaces whatever tab the user had chosen there, and a
   // panel placed from the palette takes focus once a tile holds it.
   useEffect(() => {
@@ -415,20 +452,25 @@ export function App({
   }, [layout.snapshot, selected, selectedId, changeSpaceState]);
 
   const sendPanelAction = useCallback(
-    (kind: 'close' | 'pin', space: SpaceKey, panel: string, label: string) => {
+    (
+      action: { kind: 'close'; revision: DecimalU64 } | { kind: 'pin' },
+      space: SpaceKey,
+      panel: string,
+      label: string,
+    ) => {
       if (panelPort === undefined) return;
       const spaceId = spaceKeyId(space);
       const key = busyKey(spaceId, panel);
       setPanelActionError(null);
       setBusyActions((current) => new Set(current).add(key));
       const request =
-        kind === 'close'
-          ? panelPort.closePanel(space.hostId, space.path, panel)
+        action.kind === 'close'
+          ? panelPort.closePanel(space.hostId, space.path, panel, action.revision)
           : panelPort.pinPanel(space.hostId, space.path, panel);
       request
         .catch((cause: unknown) => {
           if (!mounted.current || selectedIdRef.current !== spaceId) return;
-          const verb = kind === 'close' ? 'close' : 'pin';
+          const verb = action.kind === 'close' ? 'close' : 'pin';
           setPanelActionError(`Couldn't ${verb} ${label}: ${errorText(cause)}`);
         })
         .finally(() => {
@@ -444,7 +486,7 @@ export function App({
   );
 
   const closePanel = useCallback(
-    (space: SpaceKey, panel: string) => {
+    (space: SpaceKey, panel: string, opener: CloseOpener = 'pointer') => {
       if (!layoutEditable) return;
       if (isTerminalTab(panel)) {
         // A terminal tab is only ever taken out of the layout; the terminal itself is never closed.
@@ -459,18 +501,71 @@ export function App({
         return;
       }
       if (entry.kind === 'loading') return;
-      if (entry.summary.lifetime === 'persistent') sendPanelAction('close', space, panel, label);
-      else setConfirmClose({ space, panel, label });
+      // Both kinds ask first: a scratch close deletes, and a persistent one takes the panel off the
+      // screen. The question is about this revision of the panel.
+      setConfirmClose({
+        space,
+        panel,
+        label,
+        lifetime: entry.summary.lifetime,
+        revision: entry.summary.revision,
+        keyHeld: opener === 'key' && enterDown.current,
+      });
     },
-    [layout, layoutEditable, panelList, sendPanelAction, terminalTabs],
+    [layout, layoutEditable, panelList, terminalTabs],
   );
 
   const pinPanel = useCallback(
     (space: SpaceKey, panel: string) => {
       if (!layoutEditable) return;
-      sendPanelAction('pin', space, panel, tabLabel(panelList, panel));
+      sendPanelAction({ kind: 'pin' }, space, panel, tabLabel(panelList, panel));
     },
     [layoutEditable, panelList, sendPanelAction],
+  );
+
+  const reopenPanel = useCallback(
+    (space: SpaceKey, panel: string, tile: string | null) => {
+      if (panelPort === undefined || !layoutEditable) return;
+      if (selectedId === null || spaceKeyId(space) !== selectedId) return;
+      const label = closedPanelLabel(panelList, panel);
+      const key = busyKey(selectedId, panel);
+      const wanted = { space: selectedId, panel };
+      pendingFocus.current = wanted;
+      setPanelActionError(null);
+      setBusyActions((current) => new Set(current).add(key));
+      panelPort
+        .reopenPanel(space.hostId, space.path, panel, tile)
+        .then(
+          () => {
+            if (!mounted.current || selectedIdRef.current !== wanted.space) return;
+            // The layout the daemon sent before its answer may not have rendered yet. A panel it
+            // already holds is shown and focused at once; otherwise the focus follows the layout.
+            const current = layout.currentSnapshot(space);
+            const holder = current === null ? null : tileHolding(current.root, panel);
+            if (holder === null) return;
+            if (pendingFocus.current === wanted) pendingFocus.current = null;
+            changeSpaceState(space, (state) => ({
+              ...state,
+              focusedTile: holder,
+              activeTabs: dictWith(state.activeTabs, holder, panel),
+            }));
+          },
+          (cause: unknown) => {
+            if (pendingFocus.current === wanted) pendingFocus.current = null;
+            if (!mounted.current || selectedIdRef.current !== wanted.space) return;
+            setPanelActionError(`Couldn't reopen ${label}: ${errorText(cause)}`);
+          },
+        )
+        .finally(() => {
+          if (!mounted.current) return;
+          setBusyActions((current) => {
+            const next = new Set(current);
+            next.delete(key);
+            return next;
+          });
+        });
+    },
+    [changeSpaceState, layout, layoutEditable, panelList, panelPort, selectedId],
   );
 
   const showPanel = useCallback(
@@ -592,6 +687,7 @@ export function App({
       space: selected,
       hostName: findHostName(snapshot, selected.hostId),
       panels: panelList.panels,
+      closedPanels: panelList.closedPanels,
       tiles,
       focused:
         focusedId === null || panel === null
@@ -666,7 +762,7 @@ export function App({
           offline={offline}
           actionError={panelActionError}
           busyPanels={busyPanels}
-          onCloseTab={(_tile, panel) => selected !== null && closePanel(selected, panel)}
+          onCloseTab={(_tile, panel, opener) => selected !== null && closePanel(selected, panel, opener)}
           onPinPanel={(panel) => selected !== null && pinPanel(selected, panel)}
           {...(panelPort === undefined ? {} : { panelPort })}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
@@ -682,21 +778,28 @@ export function App({
         onShowPanel={showPanel}
         onClosePanel={closePanel}
         onPinPanel={pinPanel}
+        onReopenPanel={reopenPanel}
         onShowActiveTerminal={showActiveTerminalHere}
         addTerminal={addTerminalSpace}
         onAddTerminal={openAddTerminal}
-        blocked={confirmClose !== null}
+        blocked={shownQuestion !== null}
       />
-      {confirmClose !== null && (
+      {shownQuestion !== null && (
         <ConfirmClosePanel
-          label={confirmClose.label}
+          label={shownQuestion.label}
+          lifetime={shownQuestion.lifetime}
+          keyHeld={shownQuestion.keyHeld}
           onCancel={() => setConfirmClose(null)}
           onConfirm={() => {
-            // Checked again here: the layout may have changed since the question opened.
-            if (layoutEditable && selectedId === spaceKeyId(confirmClose.space)) {
-              sendPanelAction('close', confirmClose.space, confirmClose.panel, confirmClose.label);
-            }
             setConfirmClose(null);
+            // Checked against the newest state received, which may be newer than this render: the
+            // space, the layout and the panel may have changed since the question opened.
+            const { space, panel, label, revision } = shownQuestion;
+            if (selectedIdRef.current !== spaceKeyId(space)) return;
+            const current = layout.currentSnapshot(space);
+            if (current === null || current.readOnly) return;
+            if (!questionStillMatches(layout.currentPanels(space), shownQuestion)) return;
+            sendPanelAction({ kind: 'close', revision }, space, panel, label);
           }}
         />
       )}

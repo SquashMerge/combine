@@ -55,8 +55,9 @@ export function withCspProbe(port: PanelPort, win: Window = window): PanelPort {
   return {
     onPanelsEvent: (listener) => port.onPanelsEvent(listener),
     fetchPanel: (hostId, space, panel, urgent) => port.fetchPanel(hostId, space, panel, urgent),
-    closePanel: (hostId, space, panel) => port.closePanel(hostId, space, panel),
+    closePanel: (hostId, space, panel, revision) => port.closePanel(hostId, space, panel, revision),
     pinPanel: (hostId, space, panel) => port.pinPanel(hostId, space, panel),
+    reopenPanel: (hostId, space, panel, tile) => port.reopenPanel(hostId, space, panel, tile),
     reportRender(hostId, report) {
       renders.push({
         space: report.space,

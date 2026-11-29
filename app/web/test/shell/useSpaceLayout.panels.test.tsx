@@ -33,6 +33,7 @@ function list(path: string, error: string | null = null, ids: string[] = ['a']):
   return {
     space: path,
     panels: error === null ? ids.map((id) => ({ id, title: null, renderer: 'markdown', revision: '1' as DecimalU64, state: 'validated', error: null, createdBy: null, lifetime: 'persistent' })) : [],
+    closedPanels: [],
     skipped: [],
     error,
   };
@@ -136,5 +137,44 @@ describe('useSpaceLayout panels', () => {
     expect(view.result.current.panels).toEqual({ session: 0, connected: false, list: null });
     view.rerender({ hosts: hosts(), selected: null });
     expect(view.result.current.panels).toBeNull();
+  });
+
+  it('currentPanels returns a list delivered before the next render', async () => {
+    const layoutPort = new MemoryLayoutPort();
+    const panelPort = new MemoryPanelPort();
+    const view = mount(layoutPort, panelPort);
+    await settle();
+    act(() => layoutPort.push(HOST_A, layout('/src/one')));
+    act(() => panelPort.emit(listEvent('/src/one')));
+    const rendered = view.result.current;
+    expect(rendered.currentPanels(ONE)?.panels.map((panel) => panel.id)).toEqual(['a']);
+    expect(rendered.currentSnapshot(ONE)?.space).toBe('/src/one');
+    // Delivered outside act, so React has not rendered it when the getters are read.
+    const reactEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    reactEnvironment.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a', 'b'])));
+      layoutPort.push(HOST_A, { ...layout('/src/one'), layoutRevision: '2' as DecimalU64, readOnly: true });
+    } finally {
+      reactEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
+    }
+    expect(view.result.current.panels?.list?.panels).toHaveLength(1);
+    expect(rendered.currentPanels(ONE)?.panels.map((panel) => panel.id)).toEqual(['a', 'b']);
+    expect(rendered.currentSnapshot(ONE)?.readOnly).toBe(true);
+    expect(rendered.currentPanels({ hostId: HOST_A, path: '/src/two' })).toBeNull();
+    expect(rendered.currentSnapshot({ hostId: HOST_A, path: '/src/two' })).toBeNull();
+  });
+
+  it('currentPanels and currentSnapshot are null after a disconnect', async () => {
+    const layoutPort = new MemoryLayoutPort();
+    const panelPort = new MemoryPanelPort();
+    const view = mount(layoutPort, panelPort);
+    await settle();
+    act(() => layoutPort.push(HOST_A, layout('/src/one')));
+    act(() => panelPort.emit(listEvent('/src/one')));
+    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    expect(view.result.current.currentPanels(ONE)).toBeNull();
+    expect(view.result.current.currentSnapshot(ONE)).toBeNull();
   });
 });

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { PanelPort, Unsubscribe } from '../../src/ipc/port';
-import type { HostId } from '../../src/model/ids';
+import type { DecimalU64, HostId } from '../../src/model/ids';
 import {
   type PanelContent,
   PanelRequestError,
@@ -21,12 +21,16 @@ export interface RawSend {
   reject: (error: PanelRequestError) => void;
 }
 
-/** One `close_panel` or `pin_panel` call, left unanswered until the test settles it. */
+/** One `close_panel`, `pin_panel` or `reopen_panel` call, left unanswered until the test settles it. */
 export interface PanelAction {
-  kind: 'close' | 'pin';
+  kind: 'close' | 'pin' | 'reopen';
   hostId: HostId;
   space: string;
   panel: string;
+  /** The revision a close carried. */
+  revision?: DecimalU64;
+  /** The tile a reopen named; null when it named none. */
+  tile?: string | null;
   resolve: () => void;
   reject: (error: PanelRequestError) => void;
 }
@@ -70,12 +74,16 @@ export class MemoryPanelPort implements PanelPort {
     return this.queue.fetch(hostId, space, panel, urgent);
   }
 
-  closePanel(hostId: HostId, space: string, panel: string): Promise<void> {
-    return this.act('close', hostId, space, panel);
+  closePanel(hostId: HostId, space: string, panel: string, revision: DecimalU64): Promise<void> {
+    return this.act({ kind: 'close', hostId, space, panel, revision });
   }
 
   pinPanel(hostId: HostId, space: string, panel: string): Promise<void> {
-    return this.act('pin', hostId, space, panel);
+    return this.act({ kind: 'pin', hostId, space, panel });
+  }
+
+  reopenPanel(hostId: HostId, space: string, panel: string, tile: string | null): Promise<void> {
+    return this.act({ kind: 'reopen', hostId, space, panel, tile });
   }
 
   reportRender(hostId: HostId, report: RenderReport): Promise<boolean> {
@@ -97,9 +105,9 @@ export class MemoryPanelPort implements PanelPort {
     return this.listeners.size;
   }
 
-  private act(kind: PanelAction['kind'], hostId: HostId, space: string, panel: string): Promise<void> {
+  private act(call: Pick<PanelAction, 'kind' | 'hostId' | 'space' | 'panel' | 'revision' | 'tile'>): Promise<void> {
     return new Promise<void>((resolve, reject) => {
-      this.actions.push({ kind, hostId, space, panel, resolve, reject });
+      this.actions.push({ ...call, resolve, reject });
     });
   }
 
@@ -137,7 +145,7 @@ export class MemoryPanelPort implements PanelPort {
   }
 }
 
-export type PanelsFixture = Record<'list' | 'push' | 'loading' | 'panel' | 'closed' | 'pinned' | 'error' | 'disconnected', Record<string, unknown>>;
+export type PanelsFixture = Record<'list' | 'push' | 'loading' | 'panel' | 'closed' | 'pinned' | 'reopened' | 'error' | 'disconnected', Record<string, unknown>>;
 
 export function loadPanelsEventFixture(): PanelsFixture {
   const file = resolve(import.meta.dirname, '..', 'fixtures', 'panels-event.json');

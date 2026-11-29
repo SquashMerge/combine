@@ -2,8 +2,8 @@
 //! whether a list fits one frame.
 
 use combine_protocol::{
-    DaemonMessage, ErrorCode, ErrorMessage, Panel, PanelLifetime, PanelPinned, PanelState,
-    PanelSummary, Panels, RequestId, SkippedPanel, WireMessage,
+    ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, Panel, PanelLifetime, PanelPinned,
+    PanelState, PanelSummary, Panels, RequestId, SkippedPanel, WireMessage,
 };
 
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
@@ -13,6 +13,9 @@ use crate::model::{Lifetime, SpaceId};
 pub const PANELS_LOADING: &str = "the space's panels are loading";
 /// The `reason` of a panel left out of a `panels` message so it fits one frame.
 pub const TRIMMED_REASON: &str = "the panel list is larger than one frame; this panel isn't listed";
+/// What a `panels` message's `error` says when closed panels were left out to fit one frame.
+pub const CLOSED_TRIMMED: &str =
+    "the panel list is larger than one frame; some closed panels aren't listed";
 /// What a `panels` message's `error` says when skipped folders were left out to fit one frame.
 pub const SKIPPED_TRIMMED: &str =
     "the panel list is larger than one frame; some skipped folders aren't listed";
@@ -35,9 +38,22 @@ pub fn panel_summary(view: &PanelView) -> PanelSummary {
     }
 }
 
-/// The `panels` message for `list`: every panel that isn't `removed`, sorted by ID. A list too large for
-/// one frame is trimmed, deterministically, to the largest ID-order prefix of panels that fits; the
-/// panels left out move to `skipped` with [`TRIMMED_REASON`].
+/// The entry `panels` lists under `closed` for `view`.
+pub fn closed_summary(view: &PanelView) -> ClosedPanel {
+    ClosedPanel {
+        id: view.id.clone(),
+        title: view.file.title.clone(),
+        renderer: view.file.renderer,
+    }
+}
+
+/// The `panels` message for `list`: every panel that isn't `removed`, sorted by ID, and the closed
+/// panels, sorted by ID. A list too large for one frame is trimmed, deterministically:
+/// - first the closed panels, to the largest ID-order prefix that fits with every panel and
+///   skipped folder, adding [`CLOSED_TRIMMED`] to `error`;
+/// - then, if that isn't enough, the closed panels all go, keeping that text, and the panels are
+///   trimmed to the largest ID-order prefix that fits; the panels left out move to `skipped` with
+///   [`TRIMMED_REASON`].
 pub fn panels_message(request: Option<RequestId>, space: &SpaceId, list: PanelList) -> Panels {
     let mut views: Vec<&PanelView> = list
         .panels
@@ -46,23 +62,62 @@ pub fn panels_message(request: Option<RequestId>, space: &SpaceId, list: PanelLi
         .collect();
     views.sort_by(|a, b| a.id.cmp(&b.id));
     let panels: Vec<PanelSummary> = views.into_iter().map(panel_summary).collect();
+    let mut closed_views: Vec<&PanelView> = list.closed.iter().collect();
+    closed_views.sort_by(|a, b| a.id.cmp(&b.id));
+    let closed: Vec<ClosedPanel> = closed_views.into_iter().map(closed_summary).collect();
     let space = space.0.clone();
-    let body =
-        |panels: Vec<PanelSummary>, skipped: Vec<SkippedPanel>, error: Option<String>| Panels {
-            request: Some(RequestId(u64::MAX)),
-            space: space.clone(),
-            panels,
-            skipped,
-            error,
-        };
+    let body = |panels: Vec<PanelSummary>,
+                closed: Vec<ClosedPanel>,
+                skipped: Vec<SkippedPanel>,
+                error: Option<String>| Panels {
+        request: Some(RequestId(u64::MAX)),
+        space: space.clone(),
+        panels,
+        closed,
+        skipped,
+        error,
+    };
 
-    let whole = body(panels.clone(), list.skipped.clone(), list.error.clone());
+    let whole = body(
+        panels.clone(),
+        closed.clone(),
+        list.skipped.clone(),
+        list.error.clone(),
+    );
     if fits(&whole) {
         return Panels { request, ..whole };
     }
 
+    let closed_error = join_error(&list.error, CLOSED_TRIMMED);
+    let with_closed = |k: usize| {
+        body(
+            panels.clone(),
+            closed[..k].to_vec(),
+            list.skipped.clone(),
+            closed_error.clone(),
+        )
+    };
+    if let Some(k) = largest_fitting(closed.len(), |k| fits(&with_closed(k))) {
+        return Panels {
+            request,
+            ..with_closed(k)
+        };
+    }
+
+    let base_error = if closed.is_empty() {
+        list.error.clone()
+    } else {
+        closed_error
+    };
     let merged = |k: usize| merge_skipped(&list.skipped, &panels[k..]);
-    let with_k = |k: usize| body(panels[..k].to_vec(), merged(k), list.error.clone());
+    let with_k = |k: usize| {
+        body(
+            panels[..k].to_vec(),
+            Vec::new(),
+            merged(k),
+            base_error.clone(),
+        )
+    };
     if let Some(k) = largest_fitting(panels.len(), |k| fits(&with_k(k))) {
         return Panels {
             request,
@@ -71,11 +126,8 @@ pub fn panels_message(request: Option<RequestId>, space: &SpaceId, list: PanelLi
     }
 
     let all = merged(0);
-    let error = Some(match &list.error {
-        Some(error) => format!("{error}; {SKIPPED_TRIMMED}"),
-        None => SKIPPED_TRIMMED.to_owned(),
-    });
-    let with_m = |m: usize| body(Vec::new(), all[..m].to_vec(), error.clone());
+    let error = join_error(&base_error, SKIPPED_TRIMMED);
+    let with_m = |m: usize| body(Vec::new(), Vec::new(), all[..m].to_vec(), error.clone());
     if let Some(m) = largest_fitting(all.len(), |m| fits(&with_m(m))) {
         return Panels {
             request,
@@ -85,7 +137,12 @@ pub fn panels_message(request: Option<RequestId>, space: &SpaceId, list: PanelLi
 
     Panels {
         request,
-        ..body(Vec::new(), Vec::new(), Some(SKIPPED_TRIMMED.to_owned()))
+        ..body(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Some(SKIPPED_TRIMMED.to_owned()),
+        )
     }
 }
 
@@ -95,6 +152,7 @@ pub fn panels_loading(request: Option<RequestId>, space: &SpaceId) -> Panels {
         request,
         space: space.0.clone(),
         panels: Vec::new(),
+        closed: Vec::new(),
         skipped: Vec::new(),
         error: Some(PANELS_LOADING.to_owned()),
     }
@@ -120,6 +178,8 @@ pub fn panel_error_code(error: &PanelApiError) -> ErrorCode {
     match error {
         PanelApiError::UnknownSpace => ErrorCode::UnknownSpace,
         PanelApiError::UnknownPanel { .. } => ErrorCode::UnknownPanel,
+        PanelApiError::StalePanel { .. } => ErrorCode::StalePanel,
+        PanelApiError::NotReopened { .. } => ErrorCode::InvalidRequest,
         PanelApiError::SpaceLoading
         | PanelApiError::Removed { .. }
         | PanelApiError::ReadOnly
@@ -177,6 +237,14 @@ pub fn pin_answer(
         ),
         Err(error) => refused(panel_error_code(&error), error.to_string()),
     }
+}
+
+/// `error` followed by `note`, after `; ` when `error` already holds text.
+fn join_error(error: &Option<String>, note: &str) -> Option<String> {
+    Some(match error {
+        Some(error) => format!("{error}; {note}"),
+        None => note.to_owned(),
+    })
 }
 
 fn failed_error(view: &PanelView) -> Option<combine_protocol::PanelError> {

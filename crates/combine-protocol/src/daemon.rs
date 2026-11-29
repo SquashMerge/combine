@@ -11,7 +11,7 @@ use crate::ids::{
 };
 use crate::layout::LayoutSnapshot;
 use crate::mcp::Mcp;
-use crate::panels::{PanelError, PanelState, PanelSummary, Renderer};
+use crate::panels::{ClosedPanel, PanelError, PanelState, PanelSummary, Renderer};
 use crate::spawn::{SkippedPanel, TemplateInfo};
 use crate::terminals::{BackendInfo, SpaceInfo, TerminalInfo};
 
@@ -90,6 +90,9 @@ pub enum ErrorCode {
     /// A `mutate_layout` made against a layout revision that is no longer
     /// current.
     StaleLayout,
+    /// A `close_panel` made against a panel revision that is no longer
+    /// current; nothing was closed.
+    StalePanel,
     /// The named panel has no usable terminal template.
     UnknownTemplate,
     /// The panel's file changed since the client listed it: its hash no
@@ -178,7 +181,9 @@ pub struct Spawned {
 /// A space's panels, for a connection watching its layout. With
 /// `request: Some(..)` it follows the `layout` that answers a `watch_layout`
 /// with that request; with `request: None` it is a push after a change, at
-/// most once per flush. `panels` is sorted by `id`; `skipped` names the panel
+/// most once per flush. `panels` is sorted by `id`; `closed` lists the
+/// space's closed persistent panels, sorted by `id`, and is cut before any
+/// panel when the list doesn't fit one frame; `skipped` names the panel
 /// folders that offer no panel, sorted by `panel`. `error` is set when the
 /// panels couldn't be listed. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +191,7 @@ pub struct Panels {
     pub request: Option<RequestId>,
     pub space: String,
     pub panels: Vec<PanelSummary>,
+    pub closed: Vec<ClosedPanel>,
     pub skipped: Vec<SkippedPanel>,
     pub error: Option<String>,
 }
@@ -218,6 +224,15 @@ pub struct PanelClosed {
 /// `request`. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelPinned {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+}
+
+/// The panel is shown again, answering a `reopen_panel` with that `request`.
+/// It is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelReopened {
     pub request: RequestId,
     pub space: String,
     pub panel: String,
@@ -346,6 +361,7 @@ pub enum DaemonMessage {
     Panel(Panel),
     PanelClosed(PanelClosed),
     PanelPinned(PanelPinned),
+    PanelReopened(PanelReopened),
     McpOpened(McpOpened),
     /// One JSON-RPC message from the daemon's MCP server.
     Mcp(Mcp),
@@ -377,6 +393,7 @@ impl DaemonMessage {
             Self::Panel(_) => "panel",
             Self::PanelClosed(_) => "panel_closed",
             Self::PanelPinned(_) => "panel_pinned",
+            Self::PanelReopened(_) => "panel_reopened",
             Self::McpOpened(_) => "mcp_opened",
             Self::Mcp(_) => "mcp",
             Self::Started(_) => "started",
@@ -416,8 +433,8 @@ impl DaemonMessage {
     /// in-order `gap { request: None }` after the last of them. Control
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
-    /// `panels`, `panel`, `panel_closed`, `panel_pinned`, `mcp_opened` and
-    /// `mcp`) is queued ahead of output.
+    /// `panels`, `panel`, `panel_closed`, `panel_pinned`, `panel_reopened`,
+    /// `mcp_opened` and `mcp`) is queued ahead of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {
         match self {
             Self::Gap(gap) if gap.request.is_none() => Some(gap.attachment),

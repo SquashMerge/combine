@@ -108,6 +108,7 @@ fn code_name(code: ErrorCode) -> &'static str {
         ErrorCode::UnknownCaller => "unknown_caller",
         ErrorCode::PanelLimit => "panel_limit",
         ErrorCode::BackendMismatch => "backend_mismatch",
+        ErrorCode::StalePanel => "stale_panel",
         ErrorCode::Internal => "internal",
     }
 }
@@ -230,6 +231,7 @@ mod tests {
             (ErrorCode::UnknownCaller, "unknown_caller"),
             (ErrorCode::PanelLimit, "panel_limit"),
             (ErrorCode::BackendMismatch, "backend_mismatch"),
+            (ErrorCode::StalePanel, "stale_panel"),
             (ErrorCode::Internal, "internal"),
         ];
         for (code, name) in codes {

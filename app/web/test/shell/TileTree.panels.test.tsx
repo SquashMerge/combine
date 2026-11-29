@@ -34,7 +34,7 @@ function summary(id: string, title: string | null = null, state: PanelState = 'v
 }
 
 function view(panels: PanelSummary[], skipped: PanelList['skipped'] = [], listError: string | null = null): SpacePanelsView {
-  return { session: 1, connected: true, list: { space: '/work', panels, skipped, error: listError } };
+  return { session: 1, connected: true, list: { space: '/work', panels, closedPanels: [], skipped, error: listError } };
 }
 
 function mount(

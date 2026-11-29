@@ -72,7 +72,7 @@ function PaletteDialog({
         event.preventDefault();
         const entry = results[active];
         if (entry === undefined) return;
-        runPaletteAction(entry.action, handlers);
+        runPaletteAction(entry.action, handlers, 'key');
         onClose();
         return;
       }
@@ -116,7 +116,7 @@ function PaletteDialog({
               data-palette-entry={entry.action.kind}
               onMouseMove={() => setIndex(position)}
               onClick={() => {
-                runPaletteAction(entry.action, handlers);
+                runPaletteAction(entry.action, handlers, 'pointer');
                 onClose();
               }}
             >

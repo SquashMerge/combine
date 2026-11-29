@@ -213,6 +213,7 @@ describe('CommandPalette', () => {
               lifetime: 'persistent',
             },
           ],
+          closedPanels: [],
           tiles: new Map([['panel-7', 't']]),
           focused: { tile: 't', panel: 'panel-7' },
           editable: true,
@@ -242,6 +243,7 @@ describe('CommandPalette', () => {
           space,
           hostName: 'mac',
           panels: [],
+          closedPanels: [],
           tiles: new Map(),
           focused: { tile: 't', panel: 'notes' },
           editable: true,
@@ -256,6 +258,6 @@ describe('CommandPalette', () => {
     fireEvent.change(search(), { target: { value: 'close panel' } });
     expect(options()[0]?.getAttribute('data-palette-entry')).toBe('close-panel');
     fireEvent.keyDown(search(), { key: 'Enter' });
-    expect(onClosePanel).toHaveBeenCalledExactlyOnceWith(space, 'notes');
+    expect(onClosePanel).toHaveBeenCalledExactlyOnceWith(space, 'notes', 'key');
   });
 });

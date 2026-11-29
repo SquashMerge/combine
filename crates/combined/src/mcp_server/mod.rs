@@ -238,6 +238,8 @@ pub fn tool_error_code(error: &PanelApiError) -> &'static str {
         PanelApiError::SpaceLoading => "space_loading",
         PanelApiError::UnknownPanel { .. } => "unknown_panel",
         PanelApiError::Removed { .. } => "removed",
+        PanelApiError::StalePanel { .. } => "stale_panel",
+        PanelApiError::NotReopened { .. } => "not_reopened",
         PanelApiError::ReadOnly => "read_only",
         PanelApiError::InvalidId { .. } => "invalid_id",
         PanelApiError::IdTaken { .. } => "id_taken",

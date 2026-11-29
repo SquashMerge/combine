@@ -102,10 +102,10 @@ describe('withCspProbe', () => {
   it('forwards_close_and_pin_to_the_wrapped_port', async () => {
     const inner = new MemoryPanelPort();
     const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
-    const closed = port.closePanel(host, '/work', 'a');
+    const closed = port.closePanel(host, '/work', 'a', '7' as DecimalU64);
     const pinned = port.pinPanel(host, '/work', 'b');
-    expect(inner.actions.map(({ kind, hostId, space, panel }) => ({ kind, hostId, space, panel }))).toEqual([
-      { kind: 'close', hostId: host, space: '/work', panel: 'a' },
+    expect(inner.actions.map(({ kind, hostId, space, panel, revision }) => ({ kind, hostId, space, panel, revision }))).toEqual([
+      { kind: 'close', hostId: host, space: '/work', panel: 'a', revision: '7' },
       { kind: 'pin', hostId: host, space: '/work', panel: 'b' },
     ]);
     inner.actions.forEach((action) => action.resolve());

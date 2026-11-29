@@ -87,6 +87,15 @@ pub enum PanelLifetime {
     Scratch,
 }
 
+/// A persistent panel closed this run with its files kept, as `panels` lists
+/// it under `closed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedPanel {
+    pub id: String,
+    pub title: Option<String>,
+    pub renderer: Renderer,
+}
+
 /// One panel of a space, as `panels` lists it: its current revision, and that
 /// revision's state. `error` is set while `state` is `failed`. `lifetime` says
 /// where the panel lives.

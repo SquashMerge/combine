@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use combine_protocol::{
     ClientMessage, ClosePanel, DaemonMessage, DroppedNotice, ErrorCode, ErrorMessage, GetPanel,
-    HostId, JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelClosed, PanelState, Panels,
-    PinPanel, ReportRender, RequestId, TermId,
+    HostId, JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelClosed, PanelReopened,
+    PanelState, Panels, PinPanel, ReopenPanel, ReportRender, RequestId, TermId,
 };
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -180,13 +180,20 @@ enum Deferred {
     Client(ClientPanelCall),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum ClientPanelKind {
-    Close,
+    /// Closes the panel if it is still at `revision`.
+    Close {
+        revision: u64,
+    },
     Pin,
+    /// Shows a closed panel again, in `tile` when it names one.
+    Reopen {
+        tile: Option<String>,
+    },
 }
 
-/// A `close_panel` or `pin_panel` a client sent.
+/// A `close_panel`, `pin_panel` or `reopen_panel` a client sent.
 struct ClientPanelCall {
     conn: ConnectionId,
     request: RequestId,
@@ -773,12 +780,13 @@ impl Server {
                         request,
                         space,
                         panel,
+                        revision,
                     }) => self.client_panel_call(ClientPanelCall {
                         conn,
                         request,
                         space: SpaceId(space),
                         panel,
-                        kind: ClientPanelKind::Close,
+                        kind: ClientPanelKind::Close { revision },
                     }),
                     ClientMessage::PinPanel(PinPanel {
                         request,
@@ -790,6 +798,18 @@ impl Server {
                         space: SpaceId(space),
                         panel,
                         kind: ClientPanelKind::Pin,
+                    }),
+                    ClientMessage::ReopenPanel(ReopenPanel {
+                        request,
+                        space,
+                        panel,
+                        tile,
+                    }) => self.client_panel_call(ClientPanelCall {
+                        conn,
+                        request,
+                        space: SpaceId(space),
+                        panel,
+                        kind: ClientPanelKind::Reopen { tile },
                     }),
                     ClientMessage::ReportRender(report) => self.report_render(conn, report),
                     ClientMessage::McpOpen(open) => self.mcp_open(conn, open),
@@ -1201,17 +1221,22 @@ impl Server {
 
     fn run_client_panel_call(&mut self, call: ClientPanelCall) {
         let now = self.clock.now();
-        let result = match call.kind {
-            ClientPanelKind::Close => self.panels.close(&call.space, &call.panel, now),
-            ClientPanelKind::Pin => self.panels.pin(&call.space, &call.panel, now),
+        let refused = match call.kind {
+            ClientPanelKind::Close { revision } => {
+                let result = self
+                    .panels
+                    .close_at_revision(&call.space, &call.panel, revision, now);
+                if result.is_ok() {
+                    self.removals.push((call.space.clone(), call.panel.clone()));
+                }
+                result.err()
+            }
+            ClientPanelKind::Pin => self.panels.pin(&call.space, &call.panel, now).err(),
+            ClientPanelKind::Reopen { .. } => {
+                self.panels.reopen(&call.space, &call.panel, now).err()
+            }
         };
-        if call.kind == ClientPanelKind::Close && result.is_ok() {
-            self.removals.push((call.space.clone(), call.panel.clone()));
-        }
-        self.client_answers.push(ClientAnswer {
-            call,
-            refused: result.err(),
-        });
+        self.client_answers.push(ClientAnswer { call, refused });
         self.pump_panels();
     }
 
@@ -1668,7 +1693,8 @@ impl Server {
         PanelAnswer::View(reply, result.map(|outcome| outcome.view))
     }
 
-    /// Adds a panel the store just made to its space's layout, in the tile its placement names.
+    /// Adds an MCP-created panel the store just made to its space's layout, in the tile its
+    /// placement names.
     fn place(&mut self, space: &SpaceId, view: &PanelView, now: Millis) {
         let Ok(panel) = PanelId::new(view.id.as_str()) else {
             return;
@@ -1679,6 +1705,23 @@ impl Server {
             .clone()
             .and_then(|tile| TileId::new(tile).ok());
         self.layouts.place(space, panel, hint, now);
+    }
+
+    /// Adds a reopened panel to its space's layout, in `tile` when the client named one, else in
+    /// the tile its placement names. A panel already in a tile stays there.
+    fn place_reopened(&mut self, space: &SpaceId, view: &PanelView, tile: Option<String>) {
+        let Ok(panel) = PanelId::new(view.id.as_str()) else {
+            return;
+        };
+        let hint = match tile {
+            Some(tile) => TileId::new(tile).ok(),
+            None => view
+                .file
+                .placement
+                .clone()
+                .and_then(|tile| TileId::new(tile).ok()),
+        };
+        self.layouts.place(space, panel, hint, self.clock.now());
     }
 
     /// Takes a panel out of its space's layout.
@@ -1702,10 +1745,10 @@ impl Server {
         }
         for ClientAnswer { call, refused } in std::mem::take(&mut self.client_answers) {
             let refused = refused.or_else(|| match call.kind {
-                ClientPanelKind::Close => {
+                ClientPanelKind::Close { .. } => {
                     delete_failure(&self.delete_failures, &call.space, &call.panel)
                 }
-                ClientPanelKind::Pin => None,
+                ClientPanelKind::Pin | ClientPanelKind::Reopen { .. } => None,
             });
             let ClientPanelCall {
                 conn,
@@ -1721,7 +1764,7 @@ impl Server {
                     request: Some(request),
                     attachment: None,
                 }),
-                (None, ClientPanelKind::Close) => {
+                (None, ClientPanelKind::Close { .. }) => {
                     PanelOut::Answer(DaemonMessage::PanelClosed(PanelClosed {
                         request,
                         space: space.0,
@@ -1734,6 +1777,24 @@ impl Server {
                     &panel,
                     self.panels.get(&space, &panel).map(|(view, _)| view),
                 )),
+                (None, ClientPanelKind::Reopen { tile }) => {
+                    match self.panels.reopen_outcome(&space, &panel) {
+                        Ok(view) => {
+                            self.place_reopened(&space, &view, tile);
+                            PanelOut::Answer(DaemonMessage::PanelReopened(PanelReopened {
+                                request,
+                                space: space.0,
+                                panel,
+                            }))
+                        }
+                        Err(error) => PanelOut::Error(ErrorMessage {
+                            code: panel_error_code(&error),
+                            message: error.to_string(),
+                            request: Some(request),
+                            attachment: None,
+                        }),
+                    }
+                }
             };
             self.queue_panel_out(conn, out);
         }
@@ -2164,6 +2225,7 @@ fn panels_body(panels: &PanelStore, space: &SpaceId) -> (Panels, bool) {
                 request: None,
                 space: space.0.clone(),
                 panels: Vec::new(),
+                closed: Vec::new(),
                 skipped: Vec::new(),
                 error: Some(error.to_string()),
             },

@@ -414,7 +414,7 @@ fn decoding_stays_within_its_allocation_bounds() {
     // A JSON tree of an `mcp` message would hold far more than its text.
     let entry = r#"{"id":"p","title":null,"renderer":"mermaid","revision":1,"state":"validated","error":null,"created_by":{"type":"agent","slot":null},"lifetime":"persistent"}"#;
     let panels = full_control_frame(
-        r#"{"type":"panels","request":null,"space":"s","skipped":[],"error":null,"panels":["#,
+        r#"{"type":"panels","request":null,"space":"s","closed":[],"skipped":[],"error":null,"panels":["#,
         |_| format!("{entry},"),
         &format!("{entry}]"),
     );
@@ -424,6 +424,18 @@ fn decoding_stays_within_its_allocation_bounds() {
     }
     // measured: largest 1441792, live 2166792
     bounded::<DaemonMessage>("panels", &panels, 2 * frame_cap, 32 * frame_cap);
+
+    let closed_entry = r#"{"id":"p","title":null,"renderer":"mermaid"}"#;
+    let closed = full_control_frame(
+        r#"{"type":"panels","request":null,"space":"s","panels":[],"skipped":[],"error":null,"closed":["#,
+        |_| format!("{closed_entry},"),
+        &format!("{closed_entry}]"),
+    );
+    match DaemonMessage::decode(&closed) {
+        Ok((DaemonMessage::Panels(list), _)) => assert!(list.closed.len() > 5_000),
+        other => panic!("expected panels, got {other:?}"),
+    }
+    bounded::<DaemonMessage>("panels closed", &closed, 2 * frame_cap, 32 * frame_cap);
 
     // An `mcp` message is kept as its text, so its frame costs about one copy of itself in either
     // direction.
@@ -452,7 +464,7 @@ fn decoding_stays_within_its_allocation_bounds() {
 
     // Unknown keys are skipped, never stored.
     let created_by_keys = full_control_frame(
-        r#"{"type":"panels","request":null,"space":"s","skipped":[],"error":null,"panels":[{"id":"p","renderer":"mermaid","revision":1,"state":"validated","lifetime":"persistent","created_by":{"type":"user","#,
+        r#"{"type":"panels","request":null,"space":"s","closed":[],"skipped":[],"error":null,"panels":[{"id":"p","renderer":"mermaid","revision":1,"state":"validated","lifetime":"persistent","created_by":{"type":"user","#,
         |i| format!(r#""u{i}":0,"#),
         r#""last":0}}]"#,
     );
@@ -585,7 +597,11 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
         ),
         (
             "close_panel",
-            r#"{"type":"close_panel","request":1,"space":"s","panel":""#,
+            r#"{"type":"close_panel","request":1,"space":"s","revision":1,"panel":""#,
+        ),
+        (
+            "reopen_panel",
+            r#"{"type":"reopen_panel","request":1,"space":"s","tile":null,"panel":""#,
         ),
         (
             "pin_panel",
@@ -607,6 +623,10 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
         (
             "panel_pinned",
             r#"{"type":"panel_pinned","request":1,"space":"s","panel":""#,
+        ),
+        (
+            "panel_reopened",
+            r#"{"type":"panel_reopened","request":1,"space":"s","panel":""#,
         ),
         (
             "mcp_opened",

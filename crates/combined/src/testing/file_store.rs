@@ -179,6 +179,13 @@ impl MemoryFileStore {
         state.notify(space, path);
     }
 
+    /// Deletes a file as someone else would, and queues no change.
+    pub fn remove_quiet(&self, space: &SpaceId, path: &str) {
+        if let Some(entry) = self.state().spaces.get_mut(space) {
+            entry.files.remove(path);
+        }
+    }
+
     /// The project's copy of a file.
     pub fn bytes(&self, space: &SpaceId, path: &str) -> Option<Vec<u8>> {
         let state = self.state();
