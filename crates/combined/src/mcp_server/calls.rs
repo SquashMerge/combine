@@ -1,5 +1,5 @@
-//! The six tools: their arguments, the wait for a verdict, the remove read-back, the results
-//! and the audit line.
+//! The eight tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! checks, the results and the audit lines.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -12,7 +12,9 @@ use super::api::PanelApi;
 use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
 use super::{tool_error_code, McpServer};
 use crate::core::{
-    ClientRender, PanelApiError, PanelCreate, PanelUpdate, PanelView, PANEL_ID_MAX_BYTES,
+    check_emit, topics_dts, ClientRender, EmitRefusal, EventLimits, PanelApiError, PanelCreate,
+    PanelUpdate, PanelView, TopicInfo, TopicRefusal, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES,
+    TOPIC_MAX_BYTES,
 };
 use crate::model::Lifetime;
 
@@ -27,6 +29,8 @@ pub(super) enum Tool {
     Status,
     List,
     Remove,
+    Emit,
+    ListTopics,
 }
 
 impl Tool {
@@ -38,6 +42,8 @@ impl Tool {
             "panel_status" => Some(Tool::Status),
             "list_panels" => Some(Tool::List),
             "remove_panel" => Some(Tool::Remove),
+            "emit_event" => Some(Tool::Emit),
+            "list_event_topics" => Some(Tool::ListTopics),
             _ => None,
         }
     }
@@ -50,6 +56,8 @@ impl Tool {
             Tool::Status => "panel_status",
             Tool::List => "list_panels",
             Tool::Remove => "remove_panel",
+            Tool::Emit => "emit_event",
+            Tool::ListTopics => "list_event_topics",
         }
     }
 }
@@ -113,6 +121,20 @@ struct RemoveArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmitArgs<'a> {
+    topic: Option<String>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    payload: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListTopicsArgs {
+    typescript: Option<bool>,
+}
 
 /// A panel as a tool result shows it. The field order is part of the contract.
 #[derive(Serialize)]
@@ -401,6 +423,8 @@ impl McpServer {
             Tool::Remove => self.remove(arguments, api, closed),
             Tool::Status => return Some(self.status(arguments, api).result()),
             Tool::List => return Some(self.list(arguments, api, id)),
+            Tool::Emit => return Some(self.emit_event(arguments, api)),
+            Tool::ListTopics => return Some(self.list_event_topics(arguments, api, id)),
         };
         self.audit_call(tool, &entry);
         reply.map(|reply| reply.result())
@@ -713,4 +737,195 @@ impl McpServer {
         }
         result_of(fitting)
     }
+
+    /// Writes the one audit line of an `emit_event` call: its topic cut to `TOPIC_MAX_BYTES`
+    /// and quoted, then the seq it got or the code it was refused with. Never the payload.
+    fn audit_emit(&self, topic: Option<&str>, end: Result<u64, &'static str>) {
+        let slot = self
+            .caller
+            .slot
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), |slot| format!("{slot:?}"));
+        let topic = topic.map_or_else(
+            || "null".to_owned(),
+            |topic| format!("{:?}", clip(topic, TOPIC_MAX_BYTES)),
+        );
+        let end = match end {
+            Ok(seq) => format!("seq={seq}"),
+            Err(code) => format!("error={code}"),
+        };
+        self.audit.record(&format!(
+            "mcp emit_event space={:?} slot={slot} topic={topic} {end}",
+            self.caller.space.0
+        ));
+    }
+
+    /// The result JSON of `emit_event`, with its audit line written.
+    fn emit_event(&self, arguments: Option<&RawValue>, api: &dyn PanelApi) -> String {
+        let text = arguments.map_or("{}", |raw| raw.get());
+        let parsed: Result<EmitArgs<'_>, ToolError> = if text.trim_start().starts_with('{') {
+            serde_json::from_str(text).map_err(|_| ToolError::invalid(EMIT_ARGUMENTS))
+        } else {
+            Err(ToolError::invalid("arguments must be an object"))
+        };
+        let args = match parsed {
+            Ok(args) => args,
+            Err(error) => return self.emit_refused(None, error),
+        };
+        let topic = args.topic.as_deref();
+        let Some(named) = topic else {
+            return self.emit_refused(None, ToolError::required("topic"));
+        };
+        let Some(raw) = args.payload else {
+            return self.emit_refused(topic, ToolError::required("payload"));
+        };
+        let payload = raw.get();
+        if let Err(refusal) = check_emit(named, payload, &self.events) {
+            return self.emit_refused(topic, emit_refusal(refusal, &self.events));
+        }
+        if !self.take_emit_token() {
+            let error = ToolError::new(
+                "rate_limited",
+                format!(
+                    "more than {} emit_event calls a second (burst {}) on this connection; try again later",
+                    self.events.emit_per_sec, self.events.emit_burst
+                ),
+            );
+            return self.emit_refused(topic, error);
+        }
+        match api.emit(named, payload, self.caller.terminal.as_ref()) {
+            Ok(Ok(cursor)) => {
+                self.audit_emit(topic, Ok(cursor.seq));
+                Reply {
+                    text: format!(
+                        r#"{{"space":{},"cursor":{{"epoch":{},"seq":{}}}}}"#,
+                        quoted(&self.caller.space.0),
+                        cursor.epoch,
+                        cursor.seq
+                    ),
+                    is_error: false,
+                }
+                .result()
+            }
+            Ok(Err(refusal)) => self.emit_refused(topic, emit_refusal(refusal, &self.events)),
+            Err(error) => self.emit_refused(topic, ToolError::api(&error)),
+        }
+    }
+
+    fn emit_refused(&self, topic: Option<&str>, error: ToolError) -> String {
+        self.audit_emit(topic, Err(error.code));
+        error.reply().result()
+    }
+
+    /// The result JSON of `list_event_topics`: the built-in topics and the largest prefix of the
+    /// listened `agent/` topics whose encoded result stays under the cap and fits one frame.
+    fn list_event_topics(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        id: &str,
+    ) -> String {
+        let args: ListTopicsArgs = match parse_args(arguments) {
+            Ok(args) => args,
+            Err(error) => return error.reply().result(),
+        };
+        let list = match api.list_topics() {
+            Ok(list) => list,
+            Err(error) => return ToolError::api(&error).reply().result(),
+        };
+        let typescript = args.typescript == Some(true);
+        let entries: Vec<String> = list.topics.iter().map(topic_json).collect();
+        let count = entries.len();
+        let result_of = |kept: usize| {
+            let mut text = format!(
+                r#"{{"space":{},"topics":[{}],"truncated":{}"#,
+                quoted(&list.space.0),
+                entries[..kept].join(","),
+                kept < count
+            );
+            if typescript {
+                text.push_str(&format!(
+                    r#","types":{}"#,
+                    quoted(&topics_dts(&list.topics[..kept]))
+                ));
+            }
+            text.push('}');
+            Reply {
+                text,
+                is_error: false,
+            }
+            .result()
+        };
+        let ok =
+            |result: &str| result.len() < self.events.list_topics_max && fits(Some(id), result);
+        let full = result_of(count);
+        if ok(&full) {
+            return full;
+        }
+        let (mut fitting, mut over) = (BUILT_IN_TOPICS.len().min(count), count);
+        while over - fitting > 1 {
+            let middle = fitting + (over - fitting) / 2;
+            if ok(&result_of(middle)) {
+                fitting = middle;
+            } else {
+                over = middle;
+            }
+        }
+        result_of(fitting)
+    }
+}
+
+const EMIT_ARGUMENTS: &str = "emit_event takes {topic, payload}: topic a string and payload a JSON object, and no other field";
+
+/// The tool error of a refused event. The text is fixed and holds numbers only: never the topic
+/// or any payload byte.
+fn emit_refusal(refusal: EmitRefusal, events: &EventLimits) -> ToolError {
+    match refusal {
+        EmitRefusal::TooLarge { bytes, max } => ToolError::new(
+            "payload_too_large",
+            format!("the payload is {bytes} bytes of JSON text; the limit is {max}"),
+        ),
+        EmitRefusal::NotJson => ToolError::new("invalid_payload", "the payload isn't valid JSON"),
+        EmitRefusal::NotAnObject => {
+            ToolError::new("invalid_payload", "the payload must be a JSON object")
+        }
+        EmitRefusal::Topic(TopicRefusal::Invalid) => ToolError::invalid(
+            "a topic is agent/<name>, where <name> is 1 to 64 bytes of a-z, 0-9, _, . and -",
+        ),
+        EmitRefusal::Topic(TopicRefusal::Forbidden) => ToolError::new(
+            "forbidden_topic",
+            "agent, terminal, panel, layout and space topics are built in: only the daemon emits them",
+        ),
+        EmitRefusal::Topic(TopicRefusal::Unknown) => ToolError::new(
+            "unknown_topic",
+            "an agent emits agent/<name> topics; plugin topics come with milestone M4",
+        ),
+        EmitRefusal::RateLimited => ToolError::new(
+            "rate_limited",
+            format!(
+                "the space's events went past {} a second (burst {}); try again later",
+                events.appends_per_sec, events.append_burst
+            ),
+        ),
+    }
+}
+
+/// One topic of `list_event_topics`. The schema is the topic's own JSON text.
+fn topic_json(info: &TopicInfo) -> String {
+    let names = |names: &[String]| {
+        let items: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+        format!("[{}]", items.join(","))
+    };
+    format!(
+        r#"{{"topic":{},"owner":{},"description":{},"schema":{},"to":{},"emitters":{},"listeners":{{"panels":{},"loaders":{},"agents":{}}}}}"#,
+        quoted(&info.topic),
+        quoted(&info.owner),
+        quoted(&info.description),
+        info.schema.as_deref().unwrap_or("null"),
+        quoted(&info.to),
+        names(&info.emitters),
+        names(&info.listeners.panels),
+        names(&info.listeners.loaders),
+        names(&info.listeners.agents),
+    )
 }

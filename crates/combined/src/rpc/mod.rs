@@ -11,7 +11,9 @@ use std::time::Duration;
 use combine_protocol::HostId;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::core::{Driver, LayoutTiming, PanelTiming, TerminalList, STATUS_PUSH_INTERVAL};
+use crate::core::{
+    Driver, EventLimits, LayoutTiming, PanelTiming, TerminalList, STATUS_PUSH_INTERVAL,
+};
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{CallerIdentity, DiagramCheck, FileStore, ProjectDirs, ScratchStore, WallClock};
@@ -75,6 +77,8 @@ pub struct ServeOptions {
     /// The shortest time between a connection's `terminals` messages when only agent status or
     /// titles changed (a starting value; SPEC, Wire protocol, `terminals`).
     pub status_push_interval: Duration,
+    /// The space event bus's bounds and rates: starting values (SPEC, Space events).
+    pub events: EventLimits,
 }
 
 impl Default for ServeOptions {
@@ -92,6 +96,7 @@ impl Default for ServeOptions {
             mcp_poll: Duration::from_millis(50),
             watch_answer_limit: 16,
             status_push_interval: STATUS_PUSH_INTERVAL,
+            events: EventLimits::default(),
         }
     }
 }

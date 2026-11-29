@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-//! The MCP server's JSON-RPC bounds, its six tools, the wait, the remove read-back and the
+//! The MCP server's JSON-RPC bounds, its eight tools, the wait, the remove read-back and the
 //! audit line, over a fake panel API and a recording audit.
 
 use std::fs;
@@ -141,6 +141,7 @@ fn server_with(wait_ms: u64) -> (McpServer, Arc<Recorder>) {
         space: SpaceId("/work".to_owned()),
         slot: None,
         by: CallerMatch::Terminal,
+        terminal: None,
     };
     let options = McpOptions {
         wait: Duration::from_millis(wait_ms),
@@ -203,11 +204,24 @@ fn fits_one_frame(reply: &str) -> bool {
 }
 
 #[test]
-fn tools_list_is_the_six_tools_in_order_with_closed_schemas() {
+fn tools_list_is_the_eight_tools_in_order_with_closed_schemas() {
     let (server, _) = server();
     let reply = send(&server, &Fake::new(), &request("1", "tools/list", "{}")).unwrap();
     let tools = json(&reply)["result"]["tools"].as_array().unwrap().clone();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        names,
+        [
+            "create_panel",
+            "update_panel",
+            "show_diagram",
+            "panel_status",
+            "list_panels",
+            "remove_panel",
+            "emit_event",
+            "list_event_topics",
+        ]
+    );
     assert_eq!(names, TOOL_NAMES);
     for tool in &tools {
         let mut keys: Vec<&String> = tool.as_object().unwrap().keys().collect();
