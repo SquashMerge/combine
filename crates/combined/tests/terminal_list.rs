@@ -617,3 +617,31 @@ fn a_terminal_with_no_status_ends_with_no_clear() {
         ]
     );
 }
+
+/// A terminal listed at start with a status: the bus appended none for it (the baseline
+/// appends nothing), so its exit or loss adds no clear either.
+#[test]
+fn a_status_at_start_ends_with_no_clear() {
+    for lost in [false, true] {
+        let mut start = list();
+        let mut bus = new_bus();
+        let mut ids = Counter(0);
+        start.apply_list(&[with_agent(
+            info("fake:1", "/work/repo"),
+            status(AgentState::Working, 0),
+        )]);
+        assert!(start.take_notes().is_empty());
+        let end = if lost {
+            start.apply_event(&TermEvent::Lost { id: id("fake:1") });
+            r#"terminal.lost:{"terminal":"fake:1"}"#
+        } else {
+            start.apply_event(&TermEvent::Exited {
+                id: id("fake:1"),
+                exit_code: Some(0),
+            });
+            r#"terminal.finished:{"terminal":"fake:1","exit_code":0}"#
+        };
+        feed(&mut start, &mut bus, &mut ids, 0);
+        assert_eq!(bus_events(&bus), [end.to_owned()], "lost: {lost}");
+    }
+}

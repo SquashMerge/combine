@@ -615,6 +615,45 @@ fn a_terminal_created_that_fits_is_kept_whole() {
     assert_eq!(back.argv, args);
 }
 
+/// opencode-164's boundary: the first argument is cut to 1 KiB, and then every entry fits in
+/// exactly 16,384 bytes. All are kept; the marker's room is taken only when entries are left
+/// out.
+fn exact_fit_args(last: usize) -> Vec<String> {
+    let mut args = vec!["a".repeat(2_048)];
+    args.extend((0..14).map(|_| "a".repeat(1_022)));
+    args.push("b".repeat(last));
+    args
+}
+
+fn exact_fit_text(last: usize) -> String {
+    BuiltIn::TerminalCreated {
+        terminal: TermId("hc:t1".to_owned()),
+        argv: exact_fit_args(last),
+        cwd: "/work".to_owned(),
+    }
+    .payload_text()
+}
+
+#[test]
+fn a_cut_terminal_created_that_fits_exactly_keeps_every_entry() {
+    let text = exact_fit_text(963);
+    assert_eq!(text.len(), BUILT_IN_PAYLOAD_MAX);
+    let back: CreatedBack = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(back.argv.len(), 16);
+    assert!(back.argv[0].ends_with(CUT_MARK));
+    assert_eq!(back.argv[15], "b".repeat(963));
+}
+
+#[test]
+fn a_cut_terminal_created_one_byte_over_leaves_out_the_last_entry() {
+    let text = exact_fit_text(964);
+    assert!(text.len() <= BUILT_IN_PAYLOAD_MAX);
+    let back: CreatedBack = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(back.argv.len(), 16);
+    assert_eq!(back.argv[14], "a".repeat(1_022));
+    assert_eq!(back.argv[15], CUT_MARK);
+}
+
 #[test]
 fn emits_past_the_space_bucket_are_rate_limited_and_built_ins_are_not() {
     let mut ids = Ids::new();

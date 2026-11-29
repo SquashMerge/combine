@@ -379,7 +379,8 @@ fn cut_text(text: &str, max: usize) -> String {
     if json_len(text) <= max {
         return text.to_owned();
     }
-    let room = max.saturating_sub(json_len(CUT_MARK));
+    // The mark's own bytes, without the quotes `used` already counts.
+    let room = max.saturating_sub(json_len(CUT_MARK) - 2);
     let mut used = 2;
     let mut end = 0;
     for (at, c) in text.char_indices() {
@@ -397,8 +398,9 @@ fn cut_text(text: &str, max: usize) -> String {
 }
 
 /// The `terminal.created` payload. One whose JSON text would pass [`BUILT_IN_PAYLOAD_MAX`]
-/// has `cwd` and each `argv` entry cut to [`BUILT_IN_TEXT_MAX`], keeps the `argv` entries that
-/// still fit, in order, and ends `argv` with [`CUT_MARK`] when any were left out.
+/// has `cwd` and each `argv` entry cut to [`BUILT_IN_TEXT_MAX`]. When all the cut entries fit,
+/// all are kept; otherwise `argv` keeps the entries that still fit with room for a final
+/// [`CUT_MARK`] entry, in order, and ends with that entry.
 fn created_text(terminal: &str, argv: &[String], cwd: &str) -> String {
     let whole = json_text(&TerminalCreatedPayload {
         terminal,
@@ -409,6 +411,18 @@ fn created_text(terminal: &str, argv: &[String], cwd: &str) -> String {
         return whole;
     }
     let cwd = cut_text(cwd, BUILT_IN_TEXT_MAX);
+    let cut: Vec<String> = argv
+        .iter()
+        .map(|arg| cut_text(arg, BUILT_IN_TEXT_MAX))
+        .collect();
+    let all = json_text(&TerminalCreatedPayload {
+        terminal,
+        argv: &cut,
+        cwd: &cwd,
+    });
+    if all.len() <= BUILT_IN_PAYLOAD_MAX {
+        return all;
+    }
     let fixed = json_text(&TerminalCreatedPayload {
         terminal,
         argv: &[CUT_MARK.to_owned()],
@@ -418,8 +432,7 @@ fn created_text(terminal: &str, argv: &[String], cwd: &str) -> String {
     let mut room = BUILT_IN_PAYLOAD_MAX.saturating_sub(fixed);
     let mut kept: Vec<String> = Vec::new();
     let mut left_out = false;
-    for arg in argv {
-        let arg = cut_text(arg, BUILT_IN_TEXT_MAX);
+    for arg in cut {
         let width = json_len(&arg) + 1;
         if width > room {
             left_out = true;
@@ -593,6 +606,9 @@ pub struct EventRead {
 struct StatusSlot {
     /// The last status appended, `None` for none (or one the slot was seeded without).
     appended: Option<AgentStatus>,
+    /// Whether the bus appended an `agent.status` for the terminal. A slot seeded from core's
+    /// previous status (one the bus never appended, such as a status at start) has none.
+    recorded: bool,
     last_at: Option<Millis>,
     bucket: TokenBucket,
     /// The latest status not yet appended.
@@ -960,6 +976,7 @@ impl EventBus {
             .entry(terminal.0.clone())
             .or_insert_with(|| StatusSlot {
                 appended: previous,
+                recorded: false,
                 last_at: None,
                 bucket: TokenBucket::full(
                     limits.status_changes_per_sec,
@@ -970,7 +987,7 @@ impl EventBus {
             });
         if ending {
             slot.pending = None;
-            if slot.appended.is_some() {
+            if slot.recorded && slot.appended.is_some() {
                 self.append_status(space, &terminal, None, at);
             }
             return;
@@ -996,7 +1013,7 @@ impl EventBus {
     }
 
     /// The terminal's program ended or the terminal left the list: whatever status waits is
-    /// dropped, and when the last status appended isn't null, a null one is appended at once,
+    /// dropped, and when the last status the bus appended isn't null, a null one is appended at once,
     /// past both buckets, so it comes before `terminal.finished` or `terminal.lost`. Core may
     /// already hold no status for the terminal (a clear that arrived just before the end and
     /// is still waiting), so this goes by what the bus appended, not by what core saw.
@@ -1009,7 +1026,7 @@ impl EventBus {
             return;
         };
         slot.pending = None;
-        if slot.appended.is_some() {
+        if slot.recorded && slot.appended.is_some() {
             self.append_status(space, terminal, None, at);
         }
     }
@@ -1071,6 +1088,7 @@ impl EventBus {
             slot.bucket.take(at.now);
         }
         let previous = std::mem::replace(&mut slot.appended, status.clone());
+        slot.recorded = true;
         slot.last_at = Some(at.now);
         let event = BuiltIn::AgentStatusChanged(Box::new(StatusChange {
             terminal: terminal.clone(),
