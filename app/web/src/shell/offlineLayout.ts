@@ -1,18 +1,18 @@
-export type HeldReason = 'disconnected' | 'reconnecting' | 'failed';
+export type OfflineReason = 'disconnected' | 'reconnecting' | 'failed';
 
 /** Why the tree on screen is the last layout seen and not a live one. A failed load wins over the host's state. */
-export function heldReason(hostConnected: boolean, error: string | null): HeldReason {
+export function offlineReason(hostConnected: boolean, error: string | null): OfflineReason {
   if (error !== null) return 'failed';
   return hostConnected ? 'reconnecting' : 'disconnected';
 }
 
-export const HELD_TITLE: Record<HeldReason, string> = {
+export const OFFLINE_TITLE: Record<OfflineReason, string> = {
   disconnected: 'Host disconnected',
   reconnecting: 'Reconnecting',
   failed: 'Layout unavailable',
 };
 
-export const HELD_NOTICE: Record<HeldReason, string> = {
+export const OFFLINE_NOTICE: Record<OfflineReason, string> = {
   disconnected:
     "Host disconnected. This is the last layout Combine saw; it can't be changed until the host reconnects.",
   reconnecting:

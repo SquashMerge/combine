@@ -284,11 +284,11 @@ describe('TerminalPanel', () => {
     await mount(true, {
       onClose: vi.fn(),
       label: { ...label, state: 'exited' },
-      closeDisabledTitle: 'Layout is held',
+      closeDisabledTitle: 'Layout is offline',
     });
     const button = screen.getByRole('button', { name: 'Close' }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
-    expect(button.title).toBe('Layout is held');
+    expect(button.title).toBe('Layout is offline');
   });
 
   it('a lost terminal shows no Close', async () => {
@@ -332,10 +332,10 @@ describe('GoneTerminal', () => {
   });
 
   it('disables Close with its title', () => {
-    render(<GoneTerminal message="x" onClose={vi.fn()} disabledTitle="Layout is held" />);
+    render(<GoneTerminal message="x" onClose={vi.fn()} disabledTitle="Layout is offline" />);
     const button = screen.getByRole('button', { name: 'Close' }) as HTMLButtonElement;
     expect(button.disabled).toBe(true);
-    expect(button.title).toBe('Layout is held');
+    expect(button.title).toBe('Layout is offline');
   });
 
   it('has the three exact texts', () => {

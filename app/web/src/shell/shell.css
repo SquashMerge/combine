@@ -383,7 +383,7 @@ button[aria-current="true"] .read-only {
 
 .layout-error,
 .layout-notice,
-.layout-held,
+.layout-offline,
 .panel-action-error,
 .panels-error {
   margin: 0;
@@ -393,7 +393,7 @@ button[aria-current="true"] .read-only {
 }
 
 .layout-notice,
-.layout-held {
+.layout-offline {
   color: var(--text-muted);
 }
 
@@ -586,11 +586,11 @@ li[data-dimmed="true"] > .terminal-entry .name {
   background: var(--raised);
 }
 
-.layout-held {
+.layout-offline {
   border-bottom: 1px solid var(--raised);
 }
 
-.layout[data-held] .tile {
+.layout[data-offline] .tile {
   opacity: 0.85;
 }
 

@@ -15,7 +15,7 @@ import {
   terminalTabKind,
   terminalTabLabel,
 } from '../model/terminalTabs';
-import { HELD_NOTICE, HELD_TITLE, type HeldReason } from './heldLayout';
+import { OFFLINE_NOTICE, OFFLINE_TITLE, type OfflineReason } from './offlineLayout';
 import { GoneTerminal } from '../panels/GoneTerminal';
 import { MarkedTextView } from '../panels/MarkedTextView';
 import { goneMarked } from '../panels/panelText';
@@ -56,7 +56,7 @@ interface TileTreeProps {
   /** Panels with a close or pin in flight. */
   busyPanels?: ReadonlySet<string>;
   /** Why the tree is the last layout seen, if it is; its edit controls are disabled. */
-  held?: HeldReason | null;
+  offline?: OfflineReason | null;
   actionError?: string | null;
 }
 
@@ -78,7 +78,7 @@ interface TerminalTabBodyProps {
   entry: TerminalTabEntry;
   ctx: TerminalTabsContext;
   focused: boolean;
-  held: HeldReason | null;
+  offline: OfflineReason | null;
   openTabs: ReadonlySet<string>;
   terminalPort: TerminalPort;
   onCloseTab?: ((tile: string, panel: string) => void) | undefined;
@@ -93,7 +93,7 @@ function TerminalTabBody({
   entry,
   ctx,
   focused,
-  held,
+  offline,
   openTabs,
   terminalPort,
   onCloseTab,
@@ -101,7 +101,7 @@ function TerminalTabBody({
   onRepinTerminal,
   createAdapter,
 }: TerminalTabBodyProps) {
-  const heldTitle = held === null ? undefined : HELD_TITLE[held];
+  const offlineTitle = offline === null ? undefined : OFFLINE_TITLE[offline];
   switch (entry.kind) {
     case 'unknown':
       return (
@@ -120,7 +120,7 @@ function TerminalTabBody({
         <GoneTerminal
           message={goneMarked(entry.why, entry.terminal)}
           onClose={() => onCloseTab?.(tile, tabId)}
-          {...(heldTitle === undefined ? {} : { disabledTitle: heldTitle })}
+          {...(offlineTitle === undefined ? {} : { disabledTitle: offlineTitle })}
         />
       );
     case 'follow-active':
@@ -147,12 +147,12 @@ function TerminalTabBody({
     if (!pinned) return { id: candidate.id, label, disabled: false };
     const candidateTab = backendInstance === null ? null : terminalTabId(backendInstance, candidate.id);
     const open = candidateTab !== null && candidate.id !== terminal.id && openTabs.has(candidateTab);
-    // A held layout disables every option, and its reason comes first.
-    const title = heldTitle ?? (candidateTab === null ? UNPINNABLE_TITLE : open ? ALREADY_OPEN_TITLE : undefined);
+    // An offline layout disables every option, and its reason comes first.
+    const title = offlineTitle ?? (candidateTab === null ? UNPINNABLE_TITLE : open ? ALREADY_OPEN_TITLE : undefined);
     return {
       id: candidate.id,
       label: open ? `${candidate.name} (already open)` : candidateTab === null ? `${candidate.name} (can't be pinned)` : label,
-      disabled: held !== null || open || candidateTab === null,
+      disabled: offline !== null || open || candidateTab === null,
       ...(title === undefined ? {} : { title }),
     };
   });
@@ -182,7 +182,7 @@ function TerminalTabBody({
       {...(pinned
         ? {
             onClose: () => onCloseTab?.(tile, tabId),
-            ...(heldTitle === undefined ? {} : { closeDisabledTitle: heldTitle }),
+            ...(offlineTitle === undefined ? {} : { closeDisabledTitle: offlineTitle }),
           }
         : {})}
       {...(createAdapter === undefined ? {} : { createAdapter })}
@@ -222,13 +222,13 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onCloseTab,
     onPinPanel,
     busyPanels,
-    held = null,
+    offline = null,
     readOnly,
   } = rest;
-  const heldTitle = held === null ? undefined : HELD_TITLE[held];
-  // A held tree disables the tab controls with its reason; a read-only layout disables × and Pin.
-  const tabLocked = held !== null || readOnly;
-  const tabLockTitle = heldTitle ?? (readOnly ? READ_ONLY_TITLE : undefined);
+  const offlineTitle = offline === null ? undefined : OFFLINE_TITLE[offline];
+  // An offline layout disables the tab controls with its reason; a read-only layout disables × and Pin.
+  const tabLocked = offline !== null || readOnly;
+  const tabLockTitle = offlineTitle ?? (readOnly ? READ_ONLY_TITLE : undefined);
   const active = shownTab(node, activeTabs);
   const focused = focusedTile === node.id;
   const list = panels?.list ?? null;
@@ -331,16 +331,16 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
             );
           })}
         </div>
-        <button type="button" disabled={held !== null} title={heldTitle} onClick={() => onSplit(node.id, 'h')}>
+        <button type="button" disabled={offline !== null} title={offlineTitle} onClick={() => onSplit(node.id, 'h')}>
           Split right
         </button>
-        <button type="button" disabled={held !== null} title={heldTitle} onClick={() => onSplit(node.id, 'v')}>
+        <button type="button" disabled={offline !== null} title={offlineTitle} onClick={() => onSplit(node.id, 'v')}>
           Split down
         </button>
         <button
           type="button"
-          disabled={!closable || held !== null}
-          title={heldTitle}
+          disabled={!closable || offline !== null}
+          title={offlineTitle}
           onClick={() => onClose(node.id)}
         >
           Close tile
@@ -356,7 +356,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
             entry={activeEntry}
             ctx={terminalTabs}
             focused={focused}
-            held={held}
+            offline={offline}
             openTabs={openTabs}
             terminalPort={terminalPort}
             onCloseTab={onCloseTab}
@@ -391,7 +391,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
 
 export function TileTree({ layout, notice, error, actionError = null, ...rest }: TileTreeProps) {
   const dropped = layout.dropped?.message ?? null;
-  const held = rest.held ?? null;
+  const offline = rest.offline ?? null;
   const openTabs = useMemo(
     () => new Set([...layoutTiles(layout.root).values()].flatMap((tile) => tile.panels)),
     [layout.root],
@@ -401,7 +401,7 @@ export function TileTree({ layout, notice, error, actionError = null, ...rest }:
       className="layout"
       aria-label="Layout"
       data-read-only={layout.readOnly ? 'true' : undefined}
-      data-held={held ?? undefined}
+      data-offline={offline ?? undefined}
     >
       {layout.error !== null && (
         <p className="layout-error" role="alert">
@@ -414,9 +414,9 @@ export function TileTree({ layout, notice, error, actionError = null, ...rest }:
           {rest.panels.list.error}
         </p>
       )}
-      {held !== null && (
-        <p className="layout-held" role="status">
-          {HELD_NOTICE[held]}
+      {offline !== null && (
+        <p className="layout-offline" role="status">
+          {OFFLINE_NOTICE[offline]}
         </p>
       )}
       {actionError !== null && (

@@ -38,7 +38,7 @@ export interface PaletteHandlers {
   onAddTerminal?: (space: SpaceKey) => void;
 }
 
-/** The watched space's panels, as the shell knows them; `editable` is false while the layout is held. */
+/** The watched space's panels, as the shell knows them; `editable` is false while the layout is offline. */
 export interface PalettePanels {
   space: SpaceKey;
   hostName: string;

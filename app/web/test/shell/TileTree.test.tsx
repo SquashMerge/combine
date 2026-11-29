@@ -6,7 +6,7 @@ import { dictWith, emptyDict } from '../../src/model/dict';
 import { type LayoutNode, type LayoutSnapshot, parseLayoutEvent } from '../../src/model/layout';
 import type { DecimalU64 } from '../../src/model/ids';
 import type { PanelSummary } from '../../src/model/panels';
-import { HELD_NOTICE, HELD_TITLE, type HeldReason } from '../../src/shell/heldLayout';
+import { OFFLINE_NOTICE, OFFLINE_TITLE, type OfflineReason } from '../../src/shell/offlineLayout';
 import { TileTree } from '../../src/shell/TileTree';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { loadLayoutEventFixture } from '../support/memoryLayoutPort';
@@ -173,7 +173,7 @@ describe('TileTree panel controls', () => {
   });
 
   function mountPanels(
-    options: { held?: HeldReason | null; actionError?: string | null; busy?: string[]; readOnly?: boolean } = {},
+    options: { offline?: OfflineReason | null; actionError?: string | null; busy?: string[]; readOnly?: boolean } = {},
   ) {
     const handlers = { onCloseTab: vi.fn(), onPinPanel: vi.fn() };
     const onSplit = vi.fn();
@@ -202,7 +202,7 @@ describe('TileTree panel controls', () => {
             error: null,
           },
         }}
-        held={options.held ?? null}
+        offline={options.offline ?? null}
         actionError={options.actionError ?? null}
         busyPanels={new Set(options.busy ?? [])}
         {...handlers}
@@ -234,14 +234,14 @@ describe('TileTree panel controls', () => {
     expect(control('Close panel p2').disabled).toBe(false);
   });
 
-  it('a read-only layout disables every × and Pin with its own title, and a held title wins', () => {
+  it('a read-only layout disables every × and Pin with its own title, and an offline title wins', () => {
     mountPanels({ readOnly: true });
     for (const name of ['Close panel p1', 'Close panel p2', 'Pin panel p1']) {
       expect(control(name).disabled, name).toBe(true);
       expect(control(name).title, name).toBe('This layout is read-only');
     }
     cleanup();
-    mountPanels({ readOnly: true, held: 'disconnected' });
+    mountPanels({ readOnly: true, offline: 'disconnected' });
     expect(control('Close panel p1').title).toBe('Host disconnected');
     expect(control('Pin panel p1').title).toBe('Host disconnected');
   });
@@ -253,29 +253,29 @@ describe('TileTree panel controls', () => {
   });
 
   it.each(['disconnected', 'reconnecting', 'failed'] as const)(
-    'a held tree disables every edit control with its reason (%s)',
+    'an offline layout disables every edit control with its reason (%s)',
     (reason) => {
-      const { onSplit } = mountPanels({ held: reason });
+      const { onSplit } = mountPanels({ offline: reason });
       for (const name of ['Close panel p1', 'Close panel p2', 'Pin panel p1']) {
         expect(control(name).disabled).toBe(true);
-        expect(control(name).title).toBe(HELD_TITLE[reason]);
+        expect(control(name).title).toBe(OFFLINE_TITLE[reason]);
       }
       for (const button of screen.getAllByRole('button', { name: /^(Split right|Split down|Close tile)$/ })) {
         expect((button as HTMLButtonElement).disabled).toBe(true);
-        expect(button.title).toBe(HELD_TITLE[reason]);
+        expect(button.title).toBe(OFFLINE_TITLE[reason]);
       }
       fireEvent.click(screen.getAllByRole('button', { name: 'Split right' })[0] as HTMLElement);
       expect(onSplit).not.toHaveBeenCalled();
-      expect(document.querySelector('main')?.getAttribute('data-held')).toBe(reason);
-      expect(document.querySelector('.layout-held')?.textContent).toBe(HELD_NOTICE[reason]);
+      expect(document.querySelector('main')?.getAttribute('data-offline')).toBe(reason);
+      expect(document.querySelector('.layout-offline')?.textContent).toBe(OFFLINE_NOTICE[reason]);
       expect(tile('t1').getByRole('tab', { name: 'p2' }).hasAttribute('disabled')).toBe(false);
     },
   );
 
-  it('a live tree has no held mark or banner', () => {
+  it('a live tree has no offline mark or banner', () => {
     mountPanels();
-    expect(document.querySelector('main')?.hasAttribute('data-held')).toBe(false);
-    expect(document.querySelector('.layout-held')).toBeNull();
+    expect(document.querySelector('main')?.hasAttribute('data-offline')).toBe(false);
+    expect(document.querySelector('.layout-offline')).toBeNull();
     expect(control('Close panel p1').disabled).toBe(false);
   });
 });

@@ -39,7 +39,7 @@ import { AddTerminalMenu } from './AddTerminalMenu';
 import { busyKey, busyPanelsOf } from './busyPanels';
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
-import { heldReason } from './heldLayout';
+import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
 import { SpaceRail } from './SpaceRail';
 import { TileTree } from './TileTree';
@@ -277,8 +277,8 @@ export function App({
 
   // useSpaceLayout drops its layout on any disconnect. Rendering the tree from the last layout of the
   // selected space keeps the terminal panel mounted through a host drop, so its controller reconnects
-  // and resumes instead of being stopped and re-attached. The held copy is read-only until the watch
-  // replies again.
+  // and resumes instead of being stopped and re-attached. The offline layout is read-only until the
+  // watch replies again.
   const lastLayout = useRef<{ space: string; snapshot: LayoutSnapshot } | null>(null);
   const selectedId = selected === null ? null : spaceKeyId(selected);
   if (layout.snapshot !== null && selectedId !== null) {
@@ -286,8 +286,8 @@ export function App({
   }
   const shownLayout = useMemo<LayoutSnapshot | null>(() => {
     if (layout.snapshot !== null) return layout.snapshot;
-    const held = lastLayout.current;
-    return held !== null && held.space === selectedId ? { ...held.snapshot, readOnly: true } : null;
+    const last = lastLayout.current;
+    return last !== null && last.space === selectedId ? { ...last.snapshot, readOnly: true } : null;
   }, [layout.snapshot, selectedId]);
 
   const restoredTiles = useMemo(() => {
@@ -370,9 +370,9 @@ export function App({
     snapshot?.hosts.some(
       (host) => host.hostId === selected.hostId && isConnected(host),
     ) === true;
-  const held =
-    shownLayout !== null && layout.snapshot === null ? heldReason(hostConnected, layout.error) : null;
-  // Panel actions need a live layout the user may change: not a held tree, not a read-only one.
+  const offline =
+    shownLayout !== null && layout.snapshot === null ? offlineReason(hostConnected, layout.error) : null;
+  // Panel actions need a live layout the user may change: not an offline layout, not a read-only one.
   // The controls are disabled in both cases too; this check doesn't rely on them.
   const layoutEditable = layout.snapshot !== null && !layout.snapshot.readOnly;
   const panelList = layout.panels?.list ?? null;
@@ -384,7 +384,7 @@ export function App({
     setConfirmClose(null);
   }, [selectedId]);
 
-  // The question is dropped, as a Cancel, once the layout stops being live and writable: held, or
+  // The question is dropped, as a Cancel, once the layout stops being live and writable: offline, or
   // a newer layout for the same space that is read-only.
   useEffect(() => {
     if (!layoutEditable) setConfirmClose(null);
@@ -499,7 +499,7 @@ export function App({
       recordSelection(space, id);
       const live = layout.snapshot;
       if (selected === null || !sameSpace(space, selected) || live === null || live.readOnly) return;
-      if (held !== null || restoredTiles === null) return;
+      if (offline !== null || restoredTiles === null) return;
       const instance = terminalTabs?.backend?.instance ?? null;
       const tab = instance === null ? null : terminalTabId(instance, id);
       if (tab === null) return;
@@ -521,7 +521,7 @@ export function App({
       if (focusedData.panels.length === 0) layout.addPanelTo(tab, focusedId);
       else layout.openBeside(focusedId, tab);
     },
-    [changeSpaceState, held, layout, recordSelection, restoredTiles, selected, terminalTabs],
+    [changeSpaceState, layout, offline, recordSelection, restoredTiles, selected, terminalTabs],
   );
 
   const repinTerminal = useCallback(
@@ -663,7 +663,7 @@ export function App({
           onRepinTerminal={repinTerminal}
           space={selected}
           panels={layout.panels}
-          held={held}
+          offline={offline}
           actionError={panelActionError}
           busyPanels={busyPanels}
           onCloseTab={(_tile, panel) => selected !== null && closePanel(selected, panel)}

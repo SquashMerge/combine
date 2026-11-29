@@ -1,6 +1,6 @@
 # Contrast (WCAG 2.x AA)
 
-Ratios come from the colours in `app/web/src/model/tokens.ts` and are checked by `app/web/test/contrast.test.ts`; "at 0.85" means the colour composited at 0.85 opacity over `--ink` (the held layout).
+Ratios come from the colours in `app/web/src/model/tokens.ts` and are checked by `app/web/test/contrast.test.ts`; "at 0.85" means the colour composited at 0.85 opacity over `--ink` (the offline layout).
 
 ## Pairs in use
 
