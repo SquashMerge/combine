@@ -4,12 +4,16 @@
   "missed_observed": false,
   "steps": [
     "spawned Z, which runs through the capture",
+    "Z reported working with progress, msg and app, and set its window title",
     "subscribed: subscribe-1.json",
     "labelled A",
+    "A reported working (progress 10), blocked (permission), then done, and set its window title",
+    "A reported the unknown word thinking: the core refused it",
     "attached A, focused it and resized it to 100x30",
     "killed and removed A",
     "spawned B and restarted the core: subscribe-2.json",
     "waited 16 s for a heartbeat",
-    "stalled the watcher's credit, flooded size events, released"
+    "stalled the watcher's credit, flooded size events, released",
+    "the restart kept Z's status, status_ms, turn and title"
   ]
 }

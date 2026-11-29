@@ -109,6 +109,19 @@ const FIXTURES: &str = concat!(
     "/src/adapters/herdr_core/fixtures"
 );
 
+/// What the test program writes to report its status: OSC 7501 with `key=value` pairs
+/// separated by `:`, ended by BEL. `msg` and `title` are base64 (`building Z`, `reading`,
+/// `Allow Bash?` and `finished`); the core drops a report that is not in this shape.
+const REPORT_Z: &[u8] = b"\x1b]7501;state=working:progress=40:msg=YnVpbGRpbmcgWg==:app=claude\x07";
+const REPORT_WORKING: &[u8] = b"\x1b]7501;state=working:progress=10:msg=cmVhZGluZw==\x07";
+const REPORT_BLOCKED: &[u8] = b"\x1b]7501;state=blocked:kind=permission:msg=QWxsb3cgQmFzaD8=\x07";
+const REPORT_DONE: &[u8] = b"\x1b]7501;state=done:msg=ZmluaXNoZWQ=\x07";
+/// A state word outside the five: the core refuses it, so no event follows.
+const REPORT_UNKNOWN: &[u8] = b"\x1b]7501;state=thinking\x07";
+/// Window titles, OSC 2 and BEL.
+const TITLE_Z: &[u8] = b"\x1b]2;capture-z\x07";
+const TITLE_A: &[u8] = b"\x1b]2;capture-a\x07";
+
 async fn next_event(events: &mut BoxStream<'static, TermEvent>, seconds: u64) -> Option<TermEvent> {
     tokio::time::timeout(Duration::from_secs(seconds), events.next())
         .await
@@ -316,6 +329,52 @@ fn watch_reports_real_core_changes() {
     }
 }
 
+/// How many lines of `events.jsonl` are `kind` events of `address`.
+fn recorded(path: &std::path::Path, address: &str, kind: &str) -> usize {
+    let terminal = format!("\"terminal\":\"{address}\"");
+    let kind = format!("\"type\":\"{kind}\"");
+    std::fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .filter(|line| line.contains(&terminal) && line.contains(&kind))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Waits until `events.jsonl` holds more than `before` `kind` events of `address`.
+async fn recorded_after(
+    path: &std::path::Path,
+    address: &str,
+    kind: &str,
+    before: usize,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while recorded(path, address, kind) <= before {
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "no {kind} event of {address} within 5 s: stop and report"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+/// The `status`, `status_ms`, `turn` and `title` of `address` in a subscribe fixture.
+fn reported_fields(file: &str, address: &str) -> Result<Vec<serde_json::Value>, String> {
+    let text = std::fs::read_to_string(format!("{FIXTURES}/{file}")).map_err(|e| e.to_string())?;
+    let snapshot: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let terminal = snapshot["terminals"]
+        .as_array()
+        .and_then(|all| all.iter().find(|t| t["address"] == address))
+        .ok_or_else(|| format!("{file} lists no {address}"))?;
+    Ok(["status", "status_ms", "turn", "title"]
+        .iter()
+        .map(|key| terminal[*key].clone())
+        .collect())
+}
+
 async fn capture_scenario(target: &mut HerdrCoreTarget) -> Result<serde_json::Value, String> {
     let dir = std::path::Path::new(FIXTURES);
     let backend = target.backend();
@@ -326,6 +385,30 @@ async fn capture_scenario(target: &mut HerdrCoreTarget) -> Result<serde_json::Va
 
     let z = spawn_one(target, backend.as_ref(), "z").await;
     steps.push("spawned Z, which runs through the capture");
+    let z_address = z.0.trim_start_matches("hc:").to_string();
+    target
+        .emit(&z, REPORT_Z)
+        .await
+        .map_err(|e| e.0.to_string())?;
+    target
+        .emit(&z, TITLE_Z)
+        .await
+        .map_err(|e| e.0.to_string())?;
+    let reported = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = probe
+            .call("terminal.get", json!({"terminal": z_address}))
+            .map_err(|e| e.to_string())?;
+        if got["status"]["state"] == "working" && got["title"] == "capture-z" {
+            break;
+        }
+        if std::time::Instant::now() >= reported {
+            return Err("Z's report never reached the core: stop and report".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    steps.push("Z reported working with progress, msg and app, and set its window title");
     let mut events = backend.watch().await.map_err(|e| e.to_string())?;
     steps.push("subscribed: subscribe-1.json");
 
@@ -345,6 +428,32 @@ async fn capture_scenario(target: &mut HerdrCoreTarget) -> Result<serde_json::Va
         )
         .map_err(|e| e.to_string())?;
     steps.push("labelled A");
+    let events_path = dir.join("events.jsonl");
+    for report in [REPORT_WORKING, REPORT_BLOCKED, REPORT_DONE] {
+        let before = recorded(&events_path, &address, "status");
+        target.emit(&a, report).await.map_err(|e| e.0.to_string())?;
+        recorded_after(&events_path, &address, "status", before).await?;
+    }
+    let before = recorded(&events_path, &address, "title");
+    target
+        .emit(&a, TITLE_A)
+        .await
+        .map_err(|e| e.0.to_string())?;
+    recorded_after(&events_path, &address, "title", before).await?;
+    steps.push("A reported working (progress 10), blocked (permission), then done, and set its window title");
+    target
+        .emit(&a, REPORT_UNKNOWN)
+        .await
+        .map_err(|e| e.0.to_string())?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let thinking = std::fs::read_to_string(&events_path)
+        .map(|text| text.lines().any(|line| line.contains("thinking")))
+        .unwrap_or(false);
+    steps.push(if thinking {
+        "A reported the unknown word thinking: the core passed it on"
+    } else {
+        "A reported the unknown word thinking: the core refused it"
+    });
     let mut attachment = backend
         .attach(&a, attach_options())
         .await
@@ -416,7 +525,6 @@ async fn capture_scenario(target: &mut HerdrCoreTarget) -> Result<serde_json::Va
         .await
         .map_err(|e| e.to_string())?;
     let started = std::time::Instant::now();
-    let events_path = dir.join("events.jsonl");
     let missed_seen = || {
         std::fs::read_to_string(&events_path)
             .map(|text| text.lines().any(|line| line.contains("\"missed\"")))
@@ -448,10 +556,35 @@ async fn capture_scenario(target: &mut HerdrCoreTarget) -> Result<serde_json::Va
     }
     steps.push("stalled the watcher's credit, flooded size events, released");
     attachment.detach().await.map_err(|e| e.to_string())?;
-    let _ = z;
+
+    let first = reported_fields("subscribe-1.json", &z_address)?;
+    let second = reported_fields("subscribe-2.json", &z_address)?;
+    let differing: Vec<&str> = ["status", "status_ms", "turn", "title"]
+        .into_iter()
+        .zip(first.iter().zip(&second))
+        .filter(|(_, (before, after))| before != after)
+        .map(|(key, _)| key)
+        .collect();
+    let restart_step = if differing.is_empty() {
+        "the restart kept Z's status, status_ms, turn and title".to_string()
+    } else {
+        format!("the restart changed Z's {}", differing.join(", "))
+    };
 
     let lines = std::fs::read_to_string(&events_path).map_err(|e| e.to_string())?;
     let has = |needle: &str| lines.lines().any(|line| line.contains(needle));
+    let a_created = lines.lines().next().is_some_and(|line| {
+        line.contains(&format!("\"terminal\":\"{address}\""))
+            && line.contains("\"type\":\"created\"")
+    });
+    if !a_created {
+        return Err("events.jsonl does not start with A's created: stop and report".to_string());
+    }
+    for kind in ["status", "turn", "title"] {
+        if !has(&format!("\"type\":\"{kind}\"")) {
+            return Err(format!("the capture saw no {kind} event: stop and report"));
+        }
+    }
     if !has("\"type\":\"size\"") {
         return Err("the capture saw no size event: stop and report".to_string());
     }
@@ -460,7 +593,7 @@ async fn capture_scenario(target: &mut HerdrCoreTarget) -> Result<serde_json::Va
     }
     Ok(json!({
         "herdr_core_version": target.version(),
-        "steps": steps,
+        "steps": steps.iter().map(|s| s.to_string()).chain([restart_step]).collect::<Vec<_>>(),
         "heartbeat_observed": true,
         "missed_observed": missed_seen(),
     }))
