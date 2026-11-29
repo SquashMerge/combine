@@ -181,6 +181,12 @@ button:disabled {
   padding: 4px 8px;
 }
 
+.agent-notice-text {
+  /* A flex item defaults to its content's width; without this the title's ellipsis never applies and a long name widens the rail. */
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .agent-notice-title {
   display: block;
   overflow: hidden;

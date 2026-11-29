@@ -319,6 +319,20 @@ pub(super) fn diff(
             None => events.push(TermEvent::Lost { id: old.id.clone() }),
             Some(new) => match (&old.state, &new.state) {
                 (TermState::Running, TermState::Exited { exit_code }) => {
+                    // What else changed during the gap (its title, labels or size) is reported
+                    // first, while it is still listed running; `Exited` then ends it.
+                    let last = TermInfo {
+                        state: TermState::Running,
+                        agent: None,
+                        ..new.clone()
+                    };
+                    let was = TermInfo {
+                        agent: None,
+                        ..old.clone()
+                    };
+                    if last != was {
+                        events.push(TermEvent::Changed(last));
+                    }
                     events.push(TermEvent::Exited {
                         id: new.id.clone(),
                         exit_code: *exit_code,
@@ -811,6 +825,35 @@ mod tests {
         }
         assert_eq!(state.last_seq, fresh.seq);
         assert_eq!(state.cache.len(), 2);
+    }
+
+    /// A resubscribe that finds a running terminal exited and retitled: the daemon's snapshot
+    /// lists it exited with the fresh title (and no agent), not the title from before the gap.
+    #[test]
+    fn a_missed_exit_carries_the_fresh_title_to_the_daemon_snapshot() {
+        let exited = SUBSCRIBE_1
+            .replace("\"state\":\"live\"", "\"state\":\"finished\"")
+            .replace("\"exit_code\":null", "\"exit_code\":0")
+            .replace("\"title\":\"capture-z\"", "\"title\":\"after the gap\"");
+        assert_ne!(exited, SUBSCRIBE_1);
+        assert!(exited.contains("after the gap") && exited.contains("\"finished\""));
+        for mode in [DiffMode::Missed, DiffMode::Reconnect] {
+            let mut state = state_of(SUBSCRIBE_1);
+            let mut list = TerminalList::new(Box::new(NoGit), core_a());
+            list.apply_list(&state.cache.values().cloned().collect::<Vec<_>>());
+            for event in state.reseed(&snapshot(&exited), mode) {
+                list.apply_event(&event);
+            }
+            let z = list
+                .snapshot(None)
+                .terminals
+                .into_iter()
+                .find(|terminal| terminal.id == term_id("t1"))
+                .expect("Z is listed");
+            assert_eq!(z.state, TerminalState::Exited, "{mode:?}");
+            assert_eq!(z.title.as_deref(), Some("after the gap"), "{mode:?}");
+            assert!(z.agent.is_none(), "{mode:?}");
+        }
     }
 
     /// The captured `created` → `finished` → `removed` of one terminal, through the daemon's

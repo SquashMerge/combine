@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentNotice } from '../../src/model/agent';
-import type { TermId } from '../../src/model/ids';
+import type { DecimalU64, TermId } from '../../src/model/ids';
 import { Notices } from '../../src/shell/Notices';
 import { HOST_A } from '../support/snapshots';
 
@@ -9,6 +9,7 @@ function notice(over: Partial<AgentNotice> = {}): AgentNotice {
   return {
     key: `${HOST_A} t1`,
     hostId: HOST_A,
+    connection: '1' as DecimalU64,
     hostName: 'mac',
     space: { hostId: HOST_A, path: '/src/alpha' },
     terminalId: 't1' as TermId,

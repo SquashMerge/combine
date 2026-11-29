@@ -146,6 +146,26 @@ describe('App agent status', () => {
     expect(noticeTitles()).toEqual(['Error: build']);
   });
 
+  it('a notice already showing goes when a new connection arrives, even when the drop was never rendered', async () => {
+    const { hostsPort } = await mountApp(hostsOf({ agents: { t1: agent('working') } }));
+    await push(hostsPort, hostsOf({ agents: { t1: agent('blocked') }, revision: 2 }));
+    expect(noticeTitles()).toEqual(['Blocked: build']);
+    // The new core reuses t1, now in beta and still blocked; the drop and the reconnect land together.
+    const reused = host(
+      'mac',
+      HOST_A,
+      connected,
+      [space(HOST_A, ALPHA, []), space(HOST_A, BETA, [terminal('t1', 'other', 'other', 'running', agent('blocked'))])],
+      { id: 'herdr-core', instance: 'core-b' },
+    );
+    act(() => {
+      hostsPort.push(hostsOf({ agents: { t1: agent('blocked') }, number: '1', revision: 3 }));
+      hostsPort.push(snapshot([{ ...reused, connectionNumber: '2' as DecimalU64 }], '4'));
+    });
+    await act(async () => {});
+    expect(noticeTitles()).toEqual([]);
+  });
+
   it('clicking a notice selects the space and makes the terminal active', async () => {
     const { hostsPort } = await mountApp(hostsOf({ agents: { t3: agent('working') } }));
     expect(spaceButton('alpha').getAttribute('aria-current')).toBe('true');

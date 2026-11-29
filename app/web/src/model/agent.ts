@@ -127,6 +127,8 @@ export function attentionParts(attention: SpaceAttention): AttentionPart[] {
 export interface AgentNotice {
   key: string;
   hostId: HostId;
+  /** The host connection the notice was raised in; a new connection expires it. */
+  connection: DecimalU64;
   hostName: string;
   space: SpaceKey;
   terminalId: TermId;
@@ -181,6 +183,7 @@ export function observeAgents(
       fired.push({
         key,
         hostId,
+        connection: host.connectionNumber,
         hostName: host.name,
         space: space.key,
         terminalId: terminal.id,
@@ -194,14 +197,14 @@ export function observeAgents(
   return { baseline: next, fired };
 }
 
-/** Keeps the notices whose terminal is still in that state on a live host. */
+/** Keeps the notices whose terminal is still in that state on a live host, in the connection that raised them. */
 export function keepLiveNotices(
   notices: readonly AgentNotice[],
   snapshot: HostsSnapshot,
 ): AgentNotice[] {
   return notices.filter((notice) => {
     const host = snapshot.hosts.find((h) => h.hostId === notice.hostId);
-    if (host === undefined) return false;
+    if (host === undefined || host.connectionNumber !== notice.connection) return false;
     for (const { terminal } of liveTerminals(host)) {
       if (terminal.id === notice.terminalId) return terminal.agent?.state === notice.state;
     }

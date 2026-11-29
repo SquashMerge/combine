@@ -5,7 +5,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 use crate::hosts::dock::{blocked_count, DockBadge, DockStep};
 use crate::hosts::model::HostsSnapshot;
@@ -70,6 +70,7 @@ fn dock_loop(app: AppHandle, counts: mpsc::Receiver<u32>) {
 
 #[cfg(target_os = "macos")]
 fn set_badge(app: &AppHandle, count: Option<i64>) {
+    use tauri::Manager;
     static FAILED: AtomicBool = AtomicBool::new(false);
     let Some(window) = app.get_webview_window("main") else {
         return;

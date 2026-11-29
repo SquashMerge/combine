@@ -19,7 +19,7 @@ export function Notices({ notices, onOpen, onDismiss }: NoticesProps) {
           <div key={notice.key} className="agent-notice" data-state={notice.state}>
             <button type="button" className="agent-notice-open" onClick={() => onOpen(notice)}>
               <StateGlyph shape={notice.state === 'blocked' ? 'bang' : 'cross'} />
-              <span>
+              <span className="agent-notice-text">
                 <span className="agent-notice-title">{title}</span>
                 <span className="agent-notice-detail">{detail}</span>
               </span>

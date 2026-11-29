@@ -180,6 +180,11 @@ describe('notices', () => {
     expect(keepLiveNotices(notices, mac({ t1: 'blocked' }, '1', { spacesLive: false }))).toEqual([]);
     expect(keepLiveNotices(notices, snapshot([]))).toEqual([]);
   });
+
+  it('a notice leaves when its host starts a new connection', () => {
+    const notices = fire(['t1']);
+    expect(keepLiveNotices(notices, mac({ t1: 'blocked' }, '2'))).toEqual([]);
+  });
 });
 
 describe('space counts', () => {
