@@ -7,8 +7,8 @@ use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorCode, RequestId, SpaceInfo, SpaceKind, TermId,
     TerminalState, WatchTerminals,
 };
-use combined::core::{Core, CoreConfig, TerminalList};
-use combined::model::{Millis, SpaceId, TermEvent, TermInfo, TermState};
+use combined::core::{BuiltIn, BuiltInNote, Core, CoreConfig, TerminalList};
+use combined::model::{AgentState, AgentStatus, Millis, SpaceId, TermEvent, TermInfo, TermState};
 use combined::ports::Capabilities;
 use common::{fake_backend_info, FakeGitProbe};
 
@@ -294,4 +294,175 @@ fn core_answers_watch_terminals_with_invalid_request() {
         }
         other => panic!("not an error: {other:?}"),
     }
+}
+
+fn status(state: AgentState, turn: u64) -> AgentStatus {
+    AgentStatus {
+        turn,
+        ..AgentStatus::new(state)
+    }
+}
+
+fn with_agent(mut info: TermInfo, agent: AgentStatus) -> TermInfo {
+    info.agent = Some(agent);
+    info
+}
+
+fn kinds(notes: &[BuiltInNote]) -> Vec<&'static str> {
+    notes.iter().map(|note| note.event.topic()).collect()
+}
+
+fn repo() -> SpaceId {
+    SpaceId("/work/repo".to_string())
+}
+
+#[test]
+fn changes_note_created_status_turn_finished_and_lost() {
+    let mut list = list();
+    list.apply_event(&TermEvent::Created(with_agent(
+        info("fake:1", "/work/repo"),
+        status(AgentState::Working, 0),
+    )));
+    let notes = list.take_notes();
+    assert_eq!(kinds(&notes), ["terminal.created", "agent.status"]);
+    assert!(notes.iter().all(|note| note.space == repo()));
+    assert_eq!(
+        notes[0].event.payload_text(),
+        r#"{"terminal":"fake:1","argv":["sh"],"cwd":"/work/repo"}"#
+    );
+    list.apply_event(&TermEvent::Changed(with_agent(
+        info("fake:1", "/work/repo"),
+        status(AgentState::Done, 1),
+    )));
+    assert_eq!(kinds(&list.take_notes()), ["agent.status", "agent.turn"]);
+    list.apply_event(&TermEvent::Exited {
+        id: id("fake:1"),
+        exit_code: Some(3),
+    });
+    list.apply_event(&TermEvent::Lost { id: id("fake:1") });
+    assert_eq!(
+        kinds(&list.take_notes()),
+        ["agent.status", "terminal.finished", "terminal.lost"]
+    );
+}
+
+#[test]
+fn exit_notes_a_null_status_before_finished() {
+    let mut list = list();
+    list.apply_list(&[with_agent(
+        info("fake:1", "/work/repo"),
+        status(AgentState::Working, 0),
+    )]);
+    list.apply_event(&TermEvent::Exited {
+        id: id("fake:1"),
+        exit_code: None,
+    });
+    let notes = list.take_notes();
+    assert_eq!(kinds(&notes), ["agent.status", "terminal.finished"]);
+    match &notes[0].event {
+        BuiltIn::AgentStatusChanged(change) => {
+            assert!(change.ending);
+            assert_eq!(change.status, None);
+            assert_eq!(change.previous, Some(status(AgentState::Working, 0)));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        notes[1].event.payload_text(),
+        r#"{"terminal":"fake:1","exit_code":null}"#
+    );
+}
+
+#[test]
+fn restarted_is_noted_before_the_early_return() {
+    let mut list = list();
+    list.apply_list(&[info("fake:1", "/work/repo")]);
+    list.apply_event(&TermEvent::Restarted { id: id("fake:1") });
+    assert_eq!(kinds(&list.take_notes()), ["terminal.restarted"]);
+    list.apply_event(&TermEvent::Restarted { id: id("fake:9") });
+    assert!(list.take_notes().is_empty());
+}
+
+#[test]
+fn a_changed_size_alone_notes_nothing() {
+    let mut list = list();
+    list.apply_list(&[info("fake:1", "/work/repo")]);
+    let mut resized = info("fake:1", "/work/repo");
+    resized.cols = 120;
+    list.apply_event(&TermEvent::Changed(resized));
+    assert!(list.take_notes().is_empty());
+}
+
+#[test]
+fn lost_reads_the_space_before_the_placement_goes() {
+    let mut list = list();
+    list.apply_list(&[info("fake:1", "/work/repo")]);
+    list.apply_event(&TermEvent::Lost { id: id("fake:1") });
+    let notes = list.take_notes();
+    assert_eq!(kinds(&notes), ["terminal.lost"]);
+    assert_eq!(notes[0].space, repo());
+    list.apply_event(&TermEvent::Lost { id: id("fake:1") });
+    assert!(list.take_notes().is_empty());
+}
+
+#[test]
+fn a_repeated_created_is_not_a_new_terminal() {
+    let mut list = list();
+    list.apply_event(&TermEvent::Created(info("fake:1", "/work/repo")));
+    list.apply_event(&TermEvent::Created(info("fake:1", "/work/repo")));
+    assert_eq!(kinds(&list.take_notes()), ["terminal.created"]);
+    list.apply_event(&TermEvent::Changed(info("fake:2", "/work/repo")));
+    assert_eq!(kinds(&list.take_notes()), ["terminal.created"]);
+}
+
+#[test]
+fn apply_list_notes_nothing() {
+    let mut list = list();
+    list.apply_list(&[with_agent(
+        info("fake:1", "/work/repo"),
+        status(AgentState::Working, 2),
+    )]);
+    list.apply_list(&[]);
+    assert!(list.take_notes().is_empty());
+}
+
+#[test]
+fn a_turn_jump_gives_one_turn_note_with_the_new_count() {
+    let mut list = list();
+    list.apply_list(&[with_agent(
+        info("fake:1", "/work/repo"),
+        status(AgentState::Working, 3),
+    )]);
+    list.apply_event(&TermEvent::Changed(with_agent(
+        info("fake:1", "/work/repo"),
+        status(AgentState::Done, 7),
+    )));
+    let notes = list.take_notes();
+    assert_eq!(kinds(&notes), ["agent.status", "agent.turn"]);
+    assert_eq!(
+        notes[1].event.payload_text(),
+        r#"{"terminal":"fake:1","turn":7,"state":"done"}"#
+    );
+}
+
+#[test]
+fn a_list_without_agent_state_notes_no_agent_events() {
+    let mut list = list();
+    list.set_agent_state(false);
+    list.apply_event(&TermEvent::Created(with_agent(
+        info("fake:1", "/work/repo"),
+        status(AgentState::Working, 0),
+    )));
+    list.apply_event(&TermEvent::Changed(with_agent(
+        info("fake:1", "/work/repo"),
+        status(AgentState::Done, 4),
+    )));
+    list.apply_event(&TermEvent::Exited {
+        id: id("fake:1"),
+        exit_code: Some(0),
+    });
+    assert_eq!(
+        kinds(&list.take_notes()),
+        ["terminal.created", "terminal.finished"]
+    );
 }
