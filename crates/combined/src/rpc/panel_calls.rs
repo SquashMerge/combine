@@ -1,10 +1,15 @@
 //! The panel API's seam: calls queued to the server loop, answered from it.
 
-use combine_protocol::DroppedNotice;
+use combine_protocol::{DroppedNotice, TermId};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::core::{ClientRender, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView};
-use crate::model::SpaceId;
+#[cfg(feature = "test-support")]
+use crate::core::EventRead;
+use crate::core::{
+    ClientRender, EmitRefusal, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    TopicList,
+};
+use crate::model::{EventCursor, SpaceId};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
 /// and sends the answer after the call's file work has run.
@@ -63,6 +68,27 @@ pub enum PanelCall {
     LayoutDropped {
         space: SpaceId,
         reply: oneshot::Sender<Result<Option<DroppedNotice>, PanelApiError>>,
+    },
+    /// Appends an agent event to the space's bus. The outer error is the call failing, the inner
+    /// one the bus refusing the event.
+    Emit {
+        space: SpaceId,
+        terminal: Option<TermId>,
+        topic: String,
+        payload: String,
+        reply: oneshot::Sender<Result<Result<EventCursor, EmitRefusal>, PanelApiError>>,
+    },
+    /// Answers with the space's event topics.
+    ListTopics {
+        space: SpaceId,
+        reply: oneshot::Sender<Result<TopicList, PanelApiError>>,
+    },
+    /// Answers with the space's ring after `after`: the way tests read the bus.
+    #[cfg(feature = "test-support")]
+    ReadEvents {
+        space: SpaceId,
+        after: Option<EventCursor>,
+        reply: oneshot::Sender<Result<EventRead, PanelApiError>>,
     },
 }
 
@@ -189,6 +215,45 @@ impl PanelHandle {
         })
     }
 
+    /// Appends an agent event to the space's bus.
+    pub fn emit(
+        &self,
+        space: &SpaceId,
+        topic: &str,
+        payload: &str,
+        terminal: Option<TermId>,
+    ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
+        self.call(|reply| PanelCall::Emit {
+            space: space.clone(),
+            terminal,
+            topic: topic.to_owned(),
+            payload: payload.to_owned(),
+            reply,
+        })
+    }
+
+    /// The space's event topics.
+    pub fn list_topics(&self, space: &SpaceId) -> Result<TopicList, PanelApiError> {
+        self.call(|reply| PanelCall::ListTopics {
+            space: space.clone(),
+            reply,
+        })
+    }
+
+    /// The space's ring after `after`, for tests.
+    #[cfg(feature = "test-support")]
+    pub fn read_events(
+        &self,
+        space: &SpaceId,
+        after: Option<EventCursor>,
+    ) -> Result<EventRead, PanelApiError> {
+        self.call(|reply| PanelCall::ReadEvents {
+            space: space.clone(),
+            after,
+            reply,
+        })
+    }
+
     pub async fn create_async(
         &self,
         space: &SpaceId,
@@ -300,6 +365,31 @@ impl PanelHandle {
         space: &SpaceId,
     ) -> Result<Option<DroppedNotice>, PanelApiError> {
         self.call_async(|reply| PanelCall::LayoutDropped {
+            space: space.clone(),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn emit_async(
+        &self,
+        space: &SpaceId,
+        topic: &str,
+        payload: &str,
+        terminal: Option<TermId>,
+    ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
+        self.call_async(|reply| PanelCall::Emit {
+            space: space.clone(),
+            terminal,
+            topic: topic.to_owned(),
+            payload: payload.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_topics_async(&self, space: &SpaceId) -> Result<TopicList, PanelApiError> {
+        self.call_async(|reply| PanelCall::ListTopics {
             space: space.clone(),
             reply,
         })

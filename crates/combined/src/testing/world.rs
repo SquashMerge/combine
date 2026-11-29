@@ -1069,6 +1069,20 @@ impl World {
         }
     }
 
+    /// As the backend removing the terminal: it is lost to every watcher and leaves the list.
+    /// Lose only a terminal no test attached.
+    pub(crate) fn lose(&mut self, term: &TermId) {
+        let index = self.index_of(term);
+        let address = self.terminals[index].address.clone();
+        self.raise(
+            &address,
+            TermEvent::Lost {
+                id: term_id(&address),
+            },
+        );
+        self.terminals.remove(index);
+    }
+
     pub(crate) fn restart_backend(&mut self) {
         self.restart_all();
     }

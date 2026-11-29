@@ -49,6 +49,14 @@ fn resolved(space: &str, by: CallerMatch) -> Option<ResolvedCaller> {
         space: SpaceId(space.to_owned()),
         slot: None,
         by,
+        terminal: None,
+    })
+}
+
+fn resolved_terminal(space: &str, term: &str) -> Option<ResolvedCaller> {
+    Some(ResolvedCaller {
+        terminal: Some(combine_protocol::TermId(format!("fake:{term}"))),
+        ..resolved(space, CallerMatch::Terminal)?
     })
 }
 
@@ -58,8 +66,24 @@ fn an_accepted_terminal_gives_its_space() {
     let caller = caller(Some("t3"), Some(SOCKET), Some("/work/a"));
     assert_eq!(
         resolve_caller(&caller, Some(&identity), &terminals()),
-        resolved("/other", CallerMatch::Terminal)
+        resolved_terminal("/other", "t3")
     );
+}
+
+#[test]
+fn a_terminal_match_keeps_its_term_id_and_a_cwd_match_has_none() {
+    let identity = FakeCallerIdentity::new(Some(SOCKET));
+    let by_terminal = caller(Some("t1"), Some(SOCKET), Some("/other"));
+    let found = resolve_caller(&by_terminal, Some(&identity), &terminals()).unwrap();
+    assert_eq!(found.by, CallerMatch::Terminal);
+    assert_eq!(
+        found.terminal,
+        Some(combine_protocol::TermId("fake:t1".to_owned()))
+    );
+    let by_cwd = caller(None, None, Some("/work/a"));
+    let found = resolve_caller(&by_cwd, Some(&identity), &terminals()).unwrap();
+    assert_eq!(found.by, CallerMatch::Cwd);
+    assert_eq!(found.terminal, None);
 }
 
 #[test]
