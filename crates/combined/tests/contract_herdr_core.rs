@@ -38,7 +38,7 @@ mod two_attachments;
 use std::time::Duration;
 
 use combine_protocol::{OwnershipGeneration, TermId};
-use combined::model::{TermEvent, TermState};
+use combined::model::{AgentKind, AgentState, TermEvent, TermState};
 use combined::ports::{AttachOptions, TerminalBackend};
 use contract::report::{record, Verdict};
 use contract::target::Target;
@@ -210,6 +210,18 @@ async fn watch_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
         "Changed(A) at 100x30",
         |e| matches!(e, TermEvent::Changed(i) if i.id == a && (i.cols, i.rows) == (100, 30)),
     )
+    .await?;
+
+    target
+        .emit(&a, REPORT_BLOCKED)
+        .await
+        .map_err(|e| e.0.to_string())?;
+    wait_for(&mut events, 10, "Changed(A) blocked (permission)", |e| {
+        matches!(e, TermEvent::Changed(i) if i.id == a
+        && i.agent.as_ref().is_some_and(|s| {
+            s.state == AgentState::Blocked && s.kind == Some(AgentKind::Permission)
+        }))
+    })
     .await?;
 
     backend.kill(&a).await.map_err(|e| e.to_string())?;

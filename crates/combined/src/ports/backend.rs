@@ -60,7 +60,8 @@ pub struct Capabilities {
     pub automatic_replies: bool,
     /// The backend emits `Resynced` when it drops output.
     pub resync_signal: bool,
-    /// The backend reports agent status (unused until later).
+    /// `TermInfo.agent` carries the program's self-reported status; with `false` it is always
+    /// `None`.
     pub agent_state: bool,
 }
 

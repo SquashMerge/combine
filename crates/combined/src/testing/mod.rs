@@ -78,6 +78,7 @@ pub struct FakeAttachmentRef(pub u64);
 #[derive(Debug, Clone)]
 pub struct FakeConfig {
     /// All true except `agent_state`. `resync_signal` follows `resync`, not this field.
+    /// `capabilities.agent_state` turns on scripted agent status (`FakeControl::set_agent`).
     pub capabilities: Capabilities,
     /// The largest `Data` event the fake emits.
     pub chunk_size: usize,

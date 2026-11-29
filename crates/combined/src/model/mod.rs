@@ -1,5 +1,6 @@
 //! Plain data shared by core, ports and adapters. No I/O.
 
+mod agent;
 mod content_hash;
 mod layout;
 mod panel;
@@ -7,6 +8,10 @@ mod space;
 mod terminal;
 mod time;
 
+pub use agent::{
+    cut_json, json_len, AgentKind, AgentState, AgentStatus, APP_MAX_BYTES, MSG_MAX_BYTES,
+    STATUS_TITLE_MAX_BYTES, TERMINAL_TITLE_MAX_BYTES, WORD_MAX_BYTES,
+};
 pub use content_hash::ContentHash;
 pub use layout::{
     InvalidId, LayoutRevision, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId,
