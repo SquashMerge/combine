@@ -7,7 +7,7 @@ import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
-import { HOST_A, HOST_B, host, loadFixtureSnapshot, snapshot, space } from '../support/snapshots';
+import { HOST_A, HOST_B, agent, host, loadFixtureSnapshot, snapshot, space, terminal } from '../support/snapshots';
 
 async function mount(port: MemoryHostsPort) {
   const view = render(<App terminalPort={new MemoryTerminalPort()} layoutPort={new MemoryLayoutPort()} port={port} clientStatePort={new MemoryClientStatePort()} />);
@@ -222,5 +222,57 @@ describe('SpaceRail', () => {
     act(() => port.push(mk('renamed', '2')));
     await waitFor(() => expect(button('renamed').getAttribute('aria-current')).toBe('true'));
     expect(button('one').getAttribute('aria-current')).toBeNull();
+  });
+
+  describe('attention badges', () => {
+    const terminals = () => [
+      terminal('t1', 'a', 'a', 'running', agent('blocked')),
+      terminal('t2', 'b', 'b', 'running', agent('blocked')),
+      terminal('t3', 'c', 'c', 'running', agent('error')),
+      terminal('t4', 'd', 'd', 'running', agent('done')),
+      terminal('t5', 'e', 'e', 'running', agent('unknown')),
+      terminal('t6', 'f', 'f', 'running'),
+    ];
+    const badgeOf = (container: HTMLElement) => container.querySelector('.space-attention');
+
+    it('a space row counts blocked, error and unviewed done', () => {
+      const hosts = snapshot([host('a', HOST_A, connected, [space(HOST_A, '/src/alpha', terminals())])]);
+      const view = render(
+        <SpaceRail snapshot={hosts} selected={null} port={new MemoryHostsPort(hosts)} onSelect={() => undefined} />,
+      );
+      const badge = badgeOf(view.container);
+      expect([...(badge?.children ?? [])].map((part) => [part.getAttribute('data-state'), part.textContent])).toEqual([
+        ['blocked', '2 blocked'],
+        ['error', '1 error'],
+        ['done', '1 done'],
+      ]);
+      expect([...(badge?.querySelectorAll('.state-glyph') ?? [])].map((g) => g.getAttribute('data-glyph'))).toEqual([
+        'bang',
+        'cross',
+        'check',
+      ]);
+      expect(badge?.previousElementSibling?.className).toBe('space-button');
+    });
+
+    it('no badge without attention or on a host that isn’t live', () => {
+      const quiet = snapshot([
+        host('a', HOST_A, connected, [
+          space(HOST_A, '/src/alpha', [terminal('t1', 'a', 'a', 'running', agent('working')), terminal('t2', 'b')]),
+        ]),
+      ]);
+      const stale = snapshot([
+        { ...host('a', HOST_A, connected, [space(HOST_A, '/src/alpha', terminals())]), spacesLive: false },
+        host('b', HOST_B, { kind: 'dropped', reason: 'gone', detail: null, retryInMs: 1 }, [
+          space(HOST_B, '/src/beta', terminals()),
+        ]),
+      ]);
+      for (const hosts of [quiet, stale]) {
+        const view = render(
+          <SpaceRail snapshot={hosts} selected={null} port={new MemoryHostsPort(hosts)} onSelect={() => undefined} />,
+        );
+        expect(badgeOf(view.container)).toBeNull();
+        view.unmount();
+      }
+    });
   });
 });

@@ -7,7 +7,7 @@ import {
   buildPaletteEntries,
   runPaletteAction,
 } from '../../src/shell/paletteEntries';
-import { HOST_A, HOST_B, host, snapshot, space, terminal } from '../support/snapshots';
+import { HOST_A, HOST_B, agent, host, snapshot, space, terminal } from '../support/snapshots';
 
 const connected = { kind: 'connected' } as const;
 const failed = { kind: 'failed', message: 'boom', detail: null } as const;
@@ -57,6 +57,42 @@ describe('paletteEntries', () => {
       space: { hostId: HOST_B, path: '/src/mimir' },
       terminalId: 't2',
     });
+  });
+
+  it('blocked terminals of live hosts get Blocked: entries that focus them', () => {
+    const blocked = snapshot([
+      host('mac', HOST_A, connected, [
+        space(HOST_A, '/src/zed', [terminal('t9', 'late', 'late', 'running', agent('blocked'))]),
+        space(HOST_A, '/src/alpha', [
+          terminal('t1', 'first', 'cmd', 'running', agent('blocked', { kind: 'permission' })),
+          terminal('t2', 'second', 'cmd', 'running', agent('error')),
+        ]),
+      ]),
+    ]);
+    const entries = buildPaletteEntries(blocked);
+    const mine = entries.filter((entry) => entry.id.startsWith('blocked:'));
+    expect(mine.map((entry) => [entry.id, entry.label, entry.detail])).toEqual([
+      [`blocked:${spaceKeyId({ hostId: HOST_A, path: '/src/alpha' })}:t1`, 'Blocked: first', 'mac alpha permission'],
+      [`blocked:${spaceKeyId({ hostId: HOST_A, path: '/src/zed' })}:t9`, 'Blocked: late', 'mac zed'],
+    ]);
+    expect(mine[0]?.group).toBe(entries.find((entry) => entry.id.startsWith('terminal:'))?.group);
+    expect(mine[0]?.action).toEqual({
+      kind: 'focus-terminal',
+      space: { hostId: HOST_A, path: '/src/alpha' },
+      terminalId: 't1',
+    });
+    const order = entries.map((entry) => entry.id.split(':')[0]);
+    expect(order.indexOf('blocked')).toBeGreaterThan(order.lastIndexOf('space'));
+    expect(order.lastIndexOf('blocked')).toBeLessThan(order.indexOf('terminal'));
+  });
+
+  it('a dropped host’s blocked terminals get none', () => {
+    const dropped = { kind: 'dropped', reason: 'gone', detail: null, retryInMs: 1 } as const;
+    const stale = snapshot([
+      host('mac', HOST_A, dropped, [space(HOST_A, '/src/alpha', [terminal('t1', 'first', 'cmd', 'running', agent('blocked'))])]),
+      { ...host('mini', HOST_B, connected, [space(HOST_B, '/src/mimir', [terminal('t2', 'r', 'r', 'running', agent('blocked'))])]), spacesLive: false },
+    ]);
+    expect(buildPaletteEntries(stale).filter((entry) => entry.id.startsWith('blocked:'))).toEqual([]);
   });
 
   it('every entry marks its detail and the marks flatten to detail', () => {

@@ -1,0 +1,209 @@
+import { describe, expect, it } from 'vitest';
+import {
+  NOTICE_CAP,
+  NO_BASELINE,
+  NO_SEEN,
+  addNotices,
+  agentBadge,
+  attentionParts,
+  blockedTerminals,
+  keepLiveNotices,
+  markSeen,
+  observeAgents,
+  pruneSeen,
+  spaceAttention,
+  terminalKey,
+} from '../../src/model/agent';
+import type { AgentState, HostView, HostsSnapshot } from '../../src/model/hosts';
+import type { DecimalU64, TermId } from '../../src/model/ids';
+import { agentStateShape } from '../../src/panels/StateGlyph';
+import { HOST_A, HOST_B, agent, host, snapshot, space, terminal } from '../support/snapshots';
+
+const connected = { kind: 'connected' } as const;
+const dropped = { kind: 'dropped', reason: 'gone', detail: null, retryInMs: 1000 } as const;
+const PATH = '/src/alpha';
+const nobody = () => false;
+
+function mac(states: Record<string, AgentState | null>, number = '1', extra: Partial<HostView> = {}): HostsSnapshot {
+  const terminals = Object.entries(states).map(([id, state]) =>
+    terminal(id, `name-${id}`, id, 'running', state === null ? null : agent(state, { kind: state === 'blocked' ? 'permission' : null })),
+  );
+  return snapshot([
+    { ...host('mac', HOST_A, connected, [space(HOST_A, PATH, terminals)]), connectionNumber: number as DecimalU64, ...extra },
+  ]);
+}
+
+const keyOf = (id: string) => terminalKey(HOST_A, id as TermId);
+
+describe('agentBadge', () => {
+  it('no status has no badge', () => {
+    expect(agentBadge(null, undefined)).toBeNull();
+  });
+
+  it("each state's word, glyph state and attention", () => {
+    const rows = [
+      ['idle', 'idle', 'ring', false],
+      ['working', 'working', 'half-ring', false],
+      ['done', 'done', 'check', true],
+      ['blocked', 'blocked', 'bang', true],
+      ['error', 'error', 'cross', true],
+      ['unknown', 'unknown', 'dashed-ring', false],
+    ] as const;
+    for (const [state, text, shape, attention] of rows) {
+      const badge = agentBadge(agent(state), undefined);
+      expect(badge?.text, state).toBe(text);
+      expect(badge?.attention, state).toBe(attention);
+      expect(agentStateShape(state, attention), state).toBe(shape);
+    }
+  });
+
+  it('shows the kind when blocked and the program’s word for unknown', () => {
+    expect(agentBadge(agent('blocked', { kind: 'question' }), undefined)?.text).toBe('blocked (question)');
+    expect(agentBadge(agent('unknown', { word: 'thinking' }), undefined)?.text).toBe('thinking');
+    expect(agentBadge(agent('unknown'), undefined)?.text).toBe('unknown');
+  });
+
+  it('builds the tooltip from progress and msg', () => {
+    expect(agentBadge(agent('working', { progress: 40, msg: 'Building' }), undefined)?.tooltip).toBe('40% · Building');
+    expect(agentBadge(agent('working', { progress: 0 }), undefined)?.tooltip).toBe('0%');
+    expect(agentBadge(agent('working', { msg: 'Building' }), undefined)?.tooltip).toBe('Building');
+    expect(agentBadge(agent('working'), undefined)?.tooltip).toBeNull();
+  });
+
+  it('done is marked until viewed and again at a new turn', () => {
+    const done = (turn: string) => agent('done', { turn: turn as DecimalU64 });
+    const snap = (turn: string) => snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH, [terminal('t1', 'n', 'n', 'running', done(turn))])])]);
+    const key = keyOf('t1');
+    let seen = NO_SEEN;
+    expect(agentBadge(done('3'), seen.get(key))?.attention).toBe(true);
+    seen = markSeen(seen, snap('3'), key);
+    expect(agentBadge(done('3'), seen.get(key))?.attention).toBe(false);
+    expect(agentStateShape('done', false)).toBeNull();
+    expect(agentBadge(done('4'), seen.get(key))?.attention).toBe(true);
+    expect(pruneSeen(seen, snap('4')).size).toBe(0);
+    expect(pruneSeen(seen, snap('3'))).toBe(seen);
+    expect(pruneSeen(seen, mac({ t1: 'working' })).size).toBe(0);
+    expect(pruneSeen(seen, mac({})).size).toBe(0);
+  });
+
+  it('marks only a done terminal', () => {
+    expect(markSeen(NO_SEEN, mac({ t1: 'blocked' }), keyOf('t1'))).toBe(NO_SEEN);
+    expect(markSeen(NO_SEEN, mac({ t1: 'done' }), keyOf('nope'))).toBe(NO_SEEN);
+  });
+});
+
+describe('observeAgents', () => {
+  it('the first live snapshot of a host sets the baseline and fires nothing, even for a blocked terminal', () => {
+    const result = observeAgents(NO_BASELINE, mac({ t1: 'blocked' }), nobody);
+    expect(result.fired).toEqual([]);
+    expect(result.baseline.get(HOST_A)?.states.get('t1' as TermId)).toBe('blocked');
+  });
+
+  it('a transition into blocked or error fires once', () => {
+    const base = observeAgents(NO_BASELINE, mac({ t1: 'working', t2: 'idle' }), nobody).baseline;
+    const first = observeAgents(base, mac({ t1: 'blocked', t2: 'error' }), nobody);
+    expect(first.fired.map((n) => [n.terminalId, n.state, n.kind, n.name, n.hostName])).toEqual([
+      ['t1', 'blocked', 'permission', 'name-t1', 'mac'],
+      ['t2', 'error', null, 'name-t2', 'mac'],
+    ]);
+    const again = observeAgents(first.baseline, mac({ t1: 'blocked', t2: 'error' }), nobody);
+    expect(again.fired).toEqual([]);
+  });
+
+  it('blocked to error fires again', () => {
+    const base = observeAgents(NO_BASELINE, mac({ t1: 'blocked' }), nobody).baseline;
+    expect(observeAgents(base, mac({ t1: 'error' }), nobody).fired.map((n) => n.state)).toEqual(['error']);
+  });
+
+  it('a new terminal that appears blocked fires', () => {
+    const base = observeAgents(NO_BASELINE, mac({ t1: 'idle' }), nobody).baseline;
+    expect(observeAgents(base, mac({ t1: 'idle', t2: 'blocked' }), nobody).fired.map((n) => n.terminalId)).toEqual(['t2']);
+  });
+
+  it('a new connectionNumber baselines again without an intervening not-live snapshot', () => {
+    const base = observeAgents(NO_BASELINE, mac({ t1: 'working' }, '1'), nobody).baseline;
+    const next = observeAgents(base, mac({ t1: 'blocked' }, '2'), nobody);
+    expect(next.fired).toEqual([]);
+    expect(next.baseline.get(HOST_A)?.number).toBe('2');
+    expect(observeAgents(next.baseline, mac({ t1: 'working' }, '2'), nobody).fired).toEqual([]);
+    expect(observeAgents(next.baseline, mac({ t1: 'error' }, '2'), nobody).fired).toHaveLength(1);
+  });
+
+  it('a connected host without its list is not live', () => {
+    const waiting = mac({ t1: 'blocked' }, '1', { spacesLive: false });
+    const result = observeAgents(NO_BASELINE, waiting, nobody);
+    expect(result.baseline.size).toBe(0);
+    const base = observeAgents(NO_BASELINE, mac({ t1: 'working' }), nobody).baseline;
+    expect(observeAgents(base, waiting, nobody).baseline.size).toBe(0);
+    const dropHost = snapshot([host('mac', HOST_A, dropped, [space(HOST_A, PATH, [terminal('t1', 'n', 'n', 'running', agent('blocked'))])])]);
+    expect(observeAgents(base, dropHost, nobody).baseline.size).toBe(0);
+  });
+
+  it('the skipped terminal fires nothing', () => {
+    const base = observeAgents(NO_BASELINE, mac({ t1: 'working', t2: 'working' }), nobody).baseline;
+    const result = observeAgents(base, mac({ t1: 'blocked', t2: 'blocked' }), (key) => key === keyOf('t1'));
+    expect(result.fired.map((n) => n.terminalId)).toEqual(['t2']);
+    expect(result.baseline.get(HOST_A)?.states.get('t1' as TermId)).toBe('blocked');
+  });
+
+  it('unknown, idle, working and done never fire', () => {
+    const base = observeAgents(NO_BASELINE, mac({ t1: null }), nobody).baseline;
+    for (const state of ['unknown', 'idle', 'working', 'done'] as const) {
+      expect(observeAgents(base, mac({ t1: state }), nobody).fired, state).toEqual([]);
+    }
+  });
+});
+
+describe('notices', () => {
+  function fire(ids: string[]) {
+    const base = observeAgents(NO_BASELINE, mac(Object.fromEntries(ids.map((id) => [id, 'working' as const]))), nobody).baseline;
+    return observeAgents(base, mac(Object.fromEntries(ids.map((id) => [id, 'blocked' as const]))), nobody).fired;
+  }
+
+  it('stack newest first, one per terminal, at most 3', () => {
+    let notices = addNotices([], fire(['t1']));
+    notices = addNotices(notices, fire(['t2']));
+    expect(notices.map((n) => n.terminalId)).toEqual(['t2', 't1']);
+    notices = addNotices(notices, fire(['t1']));
+    expect(notices.map((n) => n.terminalId)).toEqual(['t1', 't2']);
+    notices = addNotices(notices, fire(['t3', 't4']));
+    expect(notices).toHaveLength(NOTICE_CAP);
+    expect(notices.map((n) => n.terminalId)).toEqual(['t4', 't3', 't1']);
+  });
+
+  it('a notice leaves when its terminal leaves the state, is gone, or its host isn’t live', () => {
+    const notices = fire(['t1']);
+    expect(keepLiveNotices(notices, mac({ t1: 'blocked' }))).toHaveLength(1);
+    expect(keepLiveNotices(notices, mac({ t1: 'working' }))).toEqual([]);
+    expect(keepLiveNotices(notices, mac({ t1: 'error' }))).toEqual([]);
+    expect(keepLiveNotices(notices, mac({}))).toEqual([]);
+    expect(keepLiveNotices(notices, mac({ t1: 'blocked' }, '1', { spacesLive: false }))).toEqual([]);
+    expect(keepLiveNotices(notices, snapshot([]))).toEqual([]);
+  });
+});
+
+describe('space counts', () => {
+  it('count blocked, error and unviewed done, in that order', () => {
+    const snap = mac({ t1: 'blocked', t2: 'blocked', t3: 'error', t4: 'done', t5: 'done', t6: 'working', t7: 'unknown', t8: null });
+    const view = snap.hosts[0]?.spaces[0];
+    if (view === undefined) throw new Error('no space');
+    const seen = markSeen(NO_SEEN, snap, keyOf('t4'));
+    const counts = spaceAttention(view, seen, HOST_A);
+    expect(counts).toEqual({ blocked: 2, error: 1, done: 1 });
+    expect(attentionParts(counts)).toEqual([
+      { state: 'blocked', text: '2 blocked' },
+      { state: 'error', text: '1 error' },
+      { state: 'done', text: '1 done' },
+    ]);
+    expect(attentionParts({ blocked: 0, error: 2, done: 0 })).toEqual([{ state: 'error', text: '2 errors' }]);
+    expect(attentionParts({ blocked: 0, error: 0, done: 0 })).toEqual([]);
+  });
+
+  it('blockedTerminals lists blocked terminals of live hosts only', () => {
+    const snap = snapshot([
+      host('mac', HOST_A, connected, [space(HOST_A, PATH, [terminal('t1', 'a', 'a', 'running', agent('blocked', { kind: 'auth' })), terminal('t2', 'b', 'b', 'running', agent('error'))])]),
+      host('mini', HOST_B, dropped, [space(HOST_B, '/x', [terminal('t3', 'c', 'c', 'running', agent('blocked'))])]),
+    ]);
+    expect(blockedTerminals(snap).map((b) => [b.host.name, b.terminal.id, b.kind])).toEqual([['mac', 't1', 'auth']]);
+  });
+});

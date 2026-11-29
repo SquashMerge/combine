@@ -242,7 +242,9 @@ mod tests {
     };
 
     use super::super::attachments::StreamId;
-    use super::super::model::{BackendView, ConfigStatus, ConnectionState, HostView, SpaceView};
+    use super::super::model::{
+        BackendView, ConfigStatus, ConnectionState, DecimalU64, HostView, SpaceView,
+    };
     use super::super::outbound::SendError;
     use super::super::registry::HostRegistry;
     use super::super::spawn::SpawnSink;
@@ -252,6 +254,7 @@ mod tests {
         RecordingSpawnSink, RecordingTerminalSink, HOST_A, WAIT,
     };
     use super::*;
+    use combine_protocol::{AgentInfo, AgentKind, AgentState, TerminalInfo, TerminalState};
 
     struct Rig {
         outbound: Arc<Outbound>,
@@ -419,13 +422,46 @@ mod tests {
                 host_id: Some(host_id(HOST_A)),
                 connection: ConnectionState::Connected,
                 spaces: Vec::new(),
+                spaces_live: false,
+                connection_number: DecimalU64(1),
                 backend: None,
             }],
         );
         let events = Arc::new(RegistryEvents(Mutex::new(registry)));
         let mut rig = start(events.clone());
         read_client(&mut rig.daemon);
-        write_message(&mut rig.daemon, &DaemonMessage::Terminals(list())).expect("write");
+        let blocked = TerminalInfo {
+            id: TermId("t1".to_string()),
+            cwd: "/work".to_string(),
+            argv: vec!["claude".to_string()],
+            state: TerminalState::Running,
+            exit_code: None,
+            labels: Default::default(),
+            cols: 80,
+            rows: 24,
+            title: None,
+            agent: Some(AgentInfo {
+                state: AgentState::Blocked,
+                word: None,
+                kind: Some(AgentKind::Permission),
+                progress: None,
+                msg: None,
+                title: None,
+                app: None,
+                turn: 1,
+                changed_ms: None,
+            }),
+        };
+        let terminals = Terminals {
+            terminals: vec![blocked],
+            spaces: vec![SpaceInfo {
+                id: "/work".to_string(),
+                kind: SpaceKind::Folder,
+                terminals: vec![TermId("t1".to_string())],
+            }],
+            ..list()
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::Terminals(terminals)).expect("write");
         let deadline = Instant::now() + WAIT;
         let spaces = loop {
             let spaces = events.0.lock().expect("registry").snapshot().hosts[0]
@@ -438,6 +474,10 @@ mod tests {
         };
         assert_eq!(spaces.len(), 1);
         assert_eq!(spaces[0].key.path, "/work");
+        let agent = spaces[0].terminals[0].agent.as_ref().expect("agent");
+        assert_eq!(agent.state, AgentState::Blocked);
+        assert_eq!(agent.kind, Some(AgentKind::Permission));
+        assert!(events.0.lock().expect("registry").snapshot().hosts[0].spaces_live);
         assert_eq!(end_session(rig), SessionEnd::Closed);
     }
 

@@ -9,7 +9,7 @@ use combine_protocol::HostId;
 use super::model::{
     BackendView, ConfigStatus, ConnectionState, DecimalU64, HostView, HostsSnapshot, SpaceView,
 };
-use super::text::display_text;
+use super::text::{display_text, is_blank};
 
 pub struct HostRegistry {
     revision: u64,
@@ -40,6 +40,12 @@ impl HostRegistry {
     pub fn set_connection(&mut self, name: &str, state: ConnectionState) {
         let state = state.for_display();
         if let Some(host) = self.host_mut(name) {
+            if host.connection != state {
+                host.spaces_live = false;
+                if state == ConnectionState::Connected {
+                    host.connection_number = DecimalU64(host.connection_number.0 + 1);
+                }
+            }
             host.connection = state;
             self.revision += 1;
         }
@@ -75,6 +81,14 @@ impl HostRegistry {
                 for terminal in &mut space.terminals {
                     terminal.name = display_text(&terminal.name);
                     terminal.command = display_text(&terminal.command);
+                    if let Some(agent) = &mut terminal.agent {
+                        for text in [&mut agent.msg, &mut agent.word] {
+                            *text = text
+                                .take()
+                                .filter(|t| !is_blank(t))
+                                .map(|t| display_text(&t));
+                        }
+                    }
                 }
                 space
             })
@@ -85,6 +99,7 @@ impl HostRegistry {
             .find(|h| h.host_id.as_ref() == Some(host_id))
         {
             host.spaces = spaces;
+            host.spaces_live = true;
             host.backend = Some(BackendView {
                 id: display_text(&backend.id),
                 instance: backend.instance,
@@ -106,13 +121,13 @@ impl HostRegistry {
 mod tests {
     use std::path::PathBuf;
 
-    use combine_protocol::TermId;
+    use combine_protocol::{AgentState, TermId};
 
     use super::super::config::StoreError;
     use super::super::failure::SshFailure;
     use super::super::identity::{duplicate_message, mismatch_message};
     use super::super::local::{herdr_core_socket_refusal, SocketGuardEnv};
-    use super::super::model::{SpaceKey, TerminalState, TerminalSummary};
+    use super::super::model::{AgentView, SpaceKey, TerminalState, TerminalSummary};
     use super::super::supervisor::store_failure_message;
     use super::super::testing::{host_id, HOST_A, HOST_B};
     use super::*;
@@ -130,6 +145,8 @@ mod tests {
             host_id: id.map(host_id),
             connection: ConnectionState::Connecting,
             spaces: Vec::new(),
+            spaces_live: false,
+            connection_number: DecimalU64(0),
             backend: None,
         }
     }
@@ -157,6 +174,7 @@ mod tests {
             name: name.to_string(),
             command: command.to_string(),
             state: TerminalState::Running,
+            agent: None,
         }
     }
 
@@ -306,6 +324,71 @@ mod tests {
         let terminals = &registry.snapshot().hosts[0].spaces[0].terminals;
         assert_eq!(terminals[0].name, "a [0m b");
         assert_eq!(terminals[0].command, format!("{}…", "c".repeat(256)));
+    }
+
+    #[test]
+    fn replace_spaces_trims_agent_text() {
+        let mut registry = HostRegistry::new(config(None), vec![host("mini", Some(HOST_A))]);
+        let mut noisy = terminal("t1", "a", "a");
+        noisy.agent = Some(AgentView {
+            state: AgentState::Unknown,
+            word: Some("  think\u{1b}[0m\ning ".to_string()),
+            kind: None,
+            progress: None,
+            msg: Some("m".repeat(400)),
+            turn: DecimalU64(1),
+        });
+        let mut blank = terminal("t2", "b", "b");
+        blank.agent = Some(AgentView {
+            state: AgentState::Working,
+            word: Some(" \n ".to_string()),
+            kind: None,
+            progress: None,
+            msg: Some("\u{1b}".to_string()),
+            turn: DecimalU64(2),
+        });
+        registry.replace_spaces(
+            &host_id(HOST_A),
+            vec![space(HOST_A, "/work", vec![noisy, blank])],
+            backend(),
+        );
+        let terminals = &registry.snapshot().hosts[0].spaces[0].terminals;
+        let first = terminals[0].agent.as_ref().expect("agent");
+        assert_eq!(first.word.as_deref(), Some("think [0m ing"));
+        assert_eq!(first.msg, Some(format!("{}…", "m".repeat(256))));
+        let second = terminals[1].agent.as_ref().expect("agent");
+        assert_eq!(
+            (second.word.as_deref(), second.msg.as_deref()),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_connection_change_clears_spaces_live_and_connected_counts_up() {
+        let mut registry = HostRegistry::new(config(None), vec![host("mini", Some(HOST_A))]);
+        let view = |r: &HostRegistry| {
+            let host = &r.snapshot().hosts[0];
+            (host.spaces_live, host.connection_number)
+        };
+        assert_eq!(view(&registry), (false, DecimalU64(0)));
+        registry.set_connection("mini", ConnectionState::Connected);
+        assert_eq!(view(&registry), (false, DecimalU64(1)));
+        registry.replace_spaces(&host_id(HOST_A), Vec::new(), backend());
+        assert_eq!(view(&registry), (true, DecimalU64(1)));
+        registry.set_connection("mini", ConnectionState::Connected);
+        assert_eq!(view(&registry), (true, DecimalU64(1)));
+        registry.set_connection(
+            "mini",
+            ConnectionState::Dropped {
+                reason: "connection closed".to_string(),
+                detail: None,
+                retry_in_ms: 1000,
+            },
+        );
+        assert_eq!(view(&registry), (false, DecimalU64(1)));
+        registry.set_connection("mini", ConnectionState::Reconnecting { attempt: 1 });
+        registry.set_connection("mini", ConnectionState::Connected);
+        assert_eq!(view(&registry), (false, DecimalU64(2)));
     }
 
     #[test]

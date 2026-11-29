@@ -13,7 +13,7 @@ use super::config::{HostConfig, HostsStore, Transport};
 use super::link::Connector;
 use super::local::{LocalSocketConnector, SocketGuardEnv};
 use super::model::{
-    BackendView, ConfigStatus, ConnectionState, HostView, HostsSnapshot, SpaceView,
+    BackendView, ConfigStatus, ConnectionState, DecimalU64, HostView, HostsSnapshot, SpaceView,
 };
 use super::outbound::Outbound;
 use super::panels::PanelReply;
@@ -188,6 +188,8 @@ impl HostsService {
                 host_id: h.host_id.clone(),
                 connection: ConnectionState::Connecting,
                 spaces: Vec::new(),
+                spaces_live: false,
+                connection_number: DecimalU64(0),
                 backend: None,
             })
             .collect();

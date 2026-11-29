@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { isConnected, parseHostsSnapshot } from '../../src/model/hosts';
+import { isConnected, isLive, parseHostsSnapshot } from '../../src/model/hosts';
 import { ModelError } from '../../src/model/ids';
 
 const fixture: unknown = JSON.parse(
@@ -74,6 +74,19 @@ describe('parseHostsSnapshot', () => {
     ['non-string backend instance', (j: any) => (j.hosts[0].backend.instance = 7)],
     ['non-u32 retryInMs', (j: any) => (j.hosts[1].connection.retryInMs = 4294967296)],
     ['negative attempt', (j: any) => (j.hosts[3].connection.attempt = -1)],
+    ['missing agent', (j: any) => delete j.hosts[0].spaces[0].terminals[0].agent],
+    ['agent without its msg', (j: any) => delete j.hosts[0].spaces[0].terminals[0].agent.msg],
+    ['agent without its turn', (j: any) => delete j.hosts[0].spaces[0].terminals[0].agent.turn],
+    ['agent without its kind', (j: any) => delete j.hosts[0].spaces[0].terminals[0].agent.kind],
+    ['a numeric agent turn', (j: any) => (j.hosts[0].spaces[0].terminals[0].agent.turn = 3)],
+    ['a bad agent state', (j: any) => (j.hosts[0].spaces[0].terminals[0].agent.state = 'busy')],
+    ['a bad agent kind', (j: any) => (j.hosts[0].spaces[0].terminals[0].agent.kind = 'rude')],
+    ['progress 101', (j: any) => (j.hosts[0].spaces[0].terminals[0].agent.progress = 101)],
+    ['fractional progress', (j: any) => (j.hosts[0].spaces[0].terminals[0].agent.progress = 1.5)],
+    ['missing spacesLive', (j: any) => delete j.hosts[0].spacesLive],
+    ['non-boolean spacesLive', (j: any) => (j.hosts[0].spacesLive = 'yes')],
+    ['missing connectionNumber', (j: any) => delete j.hosts[0].connectionNumber],
+    ['numeric connectionNumber', (j: any) => (j.hosts[0].connectionNumber = 1)],
   ])('rejects %s', (_name, mutate) => {
     const json = clone();
     mutate(json);
@@ -96,6 +109,37 @@ describe('parseHostsSnapshot', () => {
     expect(() => parseHostsSnapshot(key)).toThrow(
       'snapshot.hosts[0].spaces[0].key.hostId must be a lowercase UUID: 7',
     );
+  });
+
+  it('reads the agent, spacesLive and connectionNumber', () => {
+    const [mac, mini] = parseHostsSnapshot(fixture).hosts;
+    expect(mac?.spaces[0]?.terminals[0]?.agent).toEqual({
+      state: 'blocked',
+      word: null,
+      kind: 'permission',
+      progress: 40,
+      msg: 'Allow Bash?',
+      turn: '3',
+    });
+    expect(mac?.spaces[0]?.terminals[1]?.agent).toBeNull();
+    expect([mac?.spacesLive, mac?.connectionNumber]).toEqual([true, '1']);
+    expect([mini?.spacesLive, mini?.connectionNumber]).toEqual([false, '0']);
+    expect(parseHostsSnapshot(fixture).hosts.map(isLive)).toEqual([true, false, false, false, false]);
+  });
+
+  it('a bad agent state is refused without quoting it', () => {
+    const json = clone();
+    json.hosts[0].spaces[0].terminals[0].agent.state = '<img src=x onerror=alert(1)>';
+    let message = '';
+    try {
+      parseHostsSnapshot(json);
+    } catch (cause) {
+      message = (cause as Error).message;
+    }
+    expect(message).toBe('snapshot.hosts[0].spaces[0].terminals[0].agent.state is not a known agent state');
+    json.hosts[0].spaces[0].terminals[0].agent.state = 'blocked';
+    json.hosts[0].spaces[0].terminals[0].agent.kind = '<b>x</b>';
+    expect(() => parseHostsSnapshot(json)).toThrow(/agent\.kind is not a known agent kind$/);
   });
 
   it('rejects two hosts sharing a host id', () => {

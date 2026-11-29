@@ -6,8 +6,8 @@
 use std::fmt;
 
 use combine_protocol::{
-    AttachmentId, BackendGeneration, Cursor, Epoch, HostId, OwnershipGeneration, RequestId, Seq,
-    TermId,
+    AgentKind, AgentState, AttachmentId, BackendGeneration, Cursor, Epoch, HostId,
+    OwnershipGeneration, RequestId, Seq, TermId,
 };
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -128,6 +128,10 @@ pub struct HostView {
     pub host_id: Option<HostId>,
     pub connection: ConnectionState,
     pub spaces: Vec<SpaceView>,
+    /// The spaces came from a `terminals` snapshot of the current connection.
+    pub spaces_live: bool,
+    /// How many times the connection has become `Connected` since the app started.
+    pub connection_number: DecimalU64,
     /// The backend that owns the host's terminals, once the daemon has said. Always serialized,
     /// `null` until then.
     pub backend: Option<BackendView>,
@@ -213,6 +217,21 @@ pub struct TerminalSummary {
     pub name: String,
     pub command: String,
     pub state: TerminalState,
+    /// The program's own status report, `null` when it has made none. Always serialized.
+    pub agent: Option<AgentView>,
+}
+
+/// A terminal program's self-reported status. The titles, `app` and `changed_ms` of the wire's
+/// `AgentInfo` are not carried. `msg` and `word` are program text, trimmed for display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentView {
+    pub state: AgentState,
+    pub word: Option<String>,
+    pub kind: Option<AgentKind>,
+    pub progress: Option<u8>,
+    pub msg: Option<String>,
+    pub turn: DecimalU64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +416,8 @@ mod tests {
         host_id: Option<&str>,
         connection: ConnectionState,
         spaces: Vec<SpaceView>,
+        spaces_live: bool,
+        connection_number: u64,
         backend: Option<BackendView>,
     ) -> HostView {
         HostView {
@@ -404,16 +425,25 @@ mod tests {
             host_id: host_id.map(id),
             connection,
             spaces,
+            spaces_live,
+            connection_number: DecimalU64(connection_number),
             backend,
         }
     }
 
-    fn terminal(id: &str, name: &str, command: &str, state: TerminalState) -> TerminalSummary {
+    fn terminal(
+        id: &str,
+        name: &str,
+        command: &str,
+        state: TerminalState,
+        agent: Option<AgentView>,
+    ) -> TerminalSummary {
         TerminalSummary {
             id: TermId(id.to_string()),
             name: name.to_string(),
             command: command.to_string(),
             state,
+            agent,
         }
     }
 
@@ -435,10 +465,19 @@ mod tests {
                     vec![SpaceView {
                         key: SpaceKey { host_id: id(this_mac), path: "/Users/example/src/trellis".to_string() },
                         terminals: vec![
-                            terminal("hc:t8", "claude", "claude", TerminalState::Waiting),
-                            terminal("hc:t9", "prime-1", "prime-agent run", TerminalState::Running),
+                            terminal("hc:t8", "claude", "claude", TerminalState::Waiting, Some(AgentView {
+                                state: AgentState::Blocked,
+                                word: None,
+                                kind: Some(AgentKind::Permission),
+                                progress: Some(40),
+                                msg: Some("Allow Bash?".to_string()),
+                                turn: DecimalU64(3),
+                            })),
+                            terminal("hc:t9", "prime-1", "prime-agent run", TerminalState::Running, None),
                         ],
                     }],
+                    true,
+                    1,
                     Some(BackendView {
                         id: "herdr-core".to_string(),
                         instance: Some("4bcff4a58f4d97d505396e5a43a807e6".to_string()),
@@ -456,6 +495,8 @@ mod tests {
                         key: SpaceKey { host_id: id(mini), path: "/Users/example/src/mimir".to_string() },
                         terminals: Vec::new(),
                     }],
+                    false,
+                    0,
                     None,
                 ),
                 view(
@@ -466,10 +507,12 @@ mod tests {
                         detail: Some("example@work-mbp.local: Permission denied (publickey).".to_string()),
                     },
                     Vec::new(),
+                    false,
+                    0,
                     None,
                 ),
-                view("spare", None, ConnectionState::Reconnecting { attempt: 2 }, Vec::new(), None),
-                view("new", None, ConnectionState::Connecting, Vec::new(), None),
+                view("spare", None, ConnectionState::Reconnecting { attempt: 2 }, Vec::new(), false, 0, None),
+                view("new", None, ConnectionState::Connecting, Vec::new(), false, 0, None),
             ],
         };
         let file = fixture("hosts-snapshot.json");

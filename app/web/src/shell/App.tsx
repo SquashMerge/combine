@@ -16,6 +16,7 @@ import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
 import type { ClientStatePort, HostsPort, LayoutPort, OpenUrlPort, PanelPort, SpawnPort } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
+import { terminalKey } from '../model/agent';
 import { type HostsSnapshot, type TerminalSummary, isConnected } from '../model/hosts';
 import {
   type LayoutNode,
@@ -42,10 +43,12 @@ import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
 import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
+import { Notices } from './Notices';
 import { SpaceRail } from './SpaceRail';
 import { TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
+import { useAgentStatus } from './useAgentStatus';
 import { useAutoOpenTerminal } from './useAutoOpenTerminal';
 import { useHostsSnapshot } from './useHostsSnapshot';
 import './shell.css';
@@ -349,6 +352,19 @@ export function App({
     };
   }, [activeTerminals, selected, snapshot]);
 
+  const shownKey = useMemo(() => {
+    if (shownLayout === null || restoredTiles === null || selected === null || terminalTabs === null) {
+      return null;
+    }
+    const tile = layoutTiles(shownLayout.root).get(restoredTiles.focusedTile);
+    if (tile === undefined) return null;
+    const panel = shownTab({ id: restoredTiles.focusedTile, ...tile }, restoredTiles.activeTabs);
+    const entry = panel === null ? null : terminalTabEntry(panel, terminalTabs);
+    if (entry === null || (entry.kind !== 'follow-active' && entry.kind !== 'pinned')) return null;
+    return entry.terminal === null ? null : terminalKey(selected.hostId, entry.terminal.id);
+  }, [shownLayout, restoredTiles, selected, terminalTabs]);
+  const agent = useAgentStatus(snapshot, shownKey);
+
   const changeSpaceState = useCallback(
     (space: SpaceKey, change: (state: ClientSpaceState) => ClientSpaceState) => {
       const { hostId, path } = space;
@@ -619,6 +635,15 @@ export function App({
     [changeSpaceState, layout, offline, recordSelection, restoredTiles, selected, terminalTabs],
   );
 
+  const { viewed } = agent;
+  const openAndView = useCallback(
+    (space: SpaceKey, id: TermId) => {
+      viewed(terminalKey(space.hostId, id));
+      openTerminal(space, id);
+    },
+    [openTerminal, viewed],
+  );
+
   const repinTerminal = useCallback(
     (previous: string, next: string, tile: string) => layout.replacePanel(previous, next, tile),
     [layout],
@@ -722,9 +747,17 @@ export function App({
         readOnlySpaces={layout.readOnlySpaces}
         onSelect={selectSpace}
         active={activeTerminals}
-        onSelectTerminal={openTerminal}
+        onSelectTerminal={openAndView}
         allSpaces={allSpaces}
         onToggleAllSpaces={() => setAllSpaces((on) => !on)}
+        seen={agent.seen}
+        notices={
+          <Notices
+            notices={agent.notices}
+            onOpen={(notice) => openAndView(notice.space, notice.terminalId)}
+            onDismiss={agent.dismiss}
+          />
+        }
         addTerminal={
           spawnPort === undefined ? undefined : (
             <AddTerminalMenu
@@ -772,7 +805,7 @@ export function App({
       <CommandPalette
         snapshot={snapshot}
         onSelectSpace={selectSpace}
-        onSelectTerminal={openTerminal}
+        onSelectTerminal={openAndView}
         onRetryHost={retry}
         panels={palettePanels}
         onShowPanel={showPanel}
