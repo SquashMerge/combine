@@ -16,6 +16,7 @@ mod panels;
 mod render_status;
 mod spaces;
 mod spawn;
+mod status_push;
 mod terminal_list;
 
 pub use caller::{resolve_caller, CallerMatch, ResolvedCaller};
@@ -63,4 +64,5 @@ pub use render_status::{
 };
 pub use spaces::Spaces;
 pub use spawn::{PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT};
-pub use terminal_list::TerminalList;
+pub use status_push::{status_push, StatusPush, STATUS_PUSH_INTERVAL};
+pub use terminal_list::{ListChange, TerminalList};

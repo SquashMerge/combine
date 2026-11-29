@@ -26,6 +26,66 @@ pub struct TerminalInfo {
     pub labels: BTreeMap<String, String>,
     pub cols: u16,
     pub rows: u16,
+    /// The program's terminal title, `null` when it set none. Always present on the wire.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub title: Option<String>,
+    /// `null` when the terminal never reported, exited, or the backend lacks agent status.
+    /// Always present on the wire.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub agent: Option<AgentInfo>,
+}
+
+/// What an agent program says it is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+    Unknown,
+}
+
+/// Why a blocked program waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+/// A terminal program's self-reported status. Every field is present on the wire. `word` is
+/// the program's own word for `unknown`, else `null`; `progress` is 0 to 100; `changed_ms` is
+/// when the state word last changed, or `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub state: AgentState,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub word: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub kind: Option<AgentKind>,
+    #[serde(deserialize_with = "progress")]
+    pub progress: Option<u8>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub msg: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub title: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub app: Option<String>,
+    pub turn: u64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub changed_ms: Option<u64>,
+}
+
+/// A required, nullable progress of 0 to 100; a larger value is malformed.
+fn progress<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u8>, D::Error> {
+    let value = Option::<u8>::deserialize(deserializer)?;
+    match value {
+        Some(over) if over > 100 => Err(serde::de::Error::custom("progress above 100")),
+        other => Ok(other),
+    }
 }
 
 /// What a space's folder is.

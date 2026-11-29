@@ -13,12 +13,19 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use combine_protocol::{
-    AttachmentId, ClientMessage, Cursor, DaemonMessage, ErrorCode, Hello, HostId, RequestId,
-    TermId, TerminalState, Terminals, WatchTerminals, MAX_FRAME_LEN, PROTOCOL_VERSION,
+    AgentKind, AgentState as WireState, AttachmentId, ClientMessage, Cursor, DaemonMessage,
+    ErrorCode, Hello, HostId, RequestId, TermId, TerminalInfo, TerminalState, Terminals,
+    WatchTerminals, MAX_FRAME_LEN, PROTOCOL_VERSION,
 };
 use combined::adapters::fs::data_dir::DataDir;
-use combined::model::Millis;
+use combined::model::{
+    json_len, AgentKind as ModelKind, AgentState, AgentStatus, Millis, SpawnSpec, TermEvent,
+    TermInfo, APP_MAX_BYTES, MSG_MAX_BYTES, STATUS_TITLE_MAX_BYTES, TERMINAL_TITLE_MAX_BYTES,
+    WORD_MAX_BYTES,
+};
+use combined::ports::{AttachOptions, Attachment, BackendResult, Capabilities, TerminalBackend};
 use combined::rpc::connect::relay_input;
 use combined::rpc::flush::{FlushAt, FlushSchedule};
 use combined::rpc::socket::{bind, BindError};
@@ -30,6 +37,7 @@ use daemon_support::{
     WireClient,
 };
 use futures::executor::block_on;
+use futures::stream::BoxStream;
 
 const HOST: &str = "5b0c1f3e-6a3d-4c52-9d0e-2f7a1b8c4d90";
 const WAIT: Duration = Duration::from_secs(5);
@@ -222,8 +230,12 @@ impl Env {
     }
 
     fn with(options: ServeOptions) -> Env {
+        Env::with_config(FakeConfig::default(), options)
+    }
+
+    fn with_config(config: FakeConfig, options: ServeOptions) -> Env {
         let scratch = ShortTempDir::new();
-        let (backend, control) = FakeBackend::new(FakeConfig::default());
+        let (backend, control) = FakeBackend::new(config);
         let server = fake_server(&scratch, "d", Arc::clone(&backend), HOST, options);
         Env {
             server,
@@ -859,5 +871,363 @@ fn oversized_snapshot_becomes_an_internal_error() {
             assert_eq!(error.request, Some(RequestId(3)));
         }
         other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+// ---- agent status on the wire ----
+
+/// A latency allowance for "arrives within the bound": the 250 ms bound plus scheduling.
+const ARRIVES: Duration = Duration::from_millis(750);
+
+fn agent_config() -> FakeConfig {
+    let mut config = FakeConfig::default();
+    config.capabilities.agent_state = true;
+    config
+}
+
+fn status(state: AgentState) -> AgentStatus {
+    AgentStatus::new(state)
+}
+
+fn progress(value: u8) -> AgentStatus {
+    AgentStatus {
+        progress: Some(value),
+        ..status(AgentState::Working)
+    }
+}
+
+fn watch(client: &mut WireClient, request: u64) {
+    client.send(&ClientMessage::WatchTerminals(WatchTerminals {
+        request: RequestId(request),
+    }));
+}
+
+/// The next `terminals` message and the instant it arrived, within `wait`.
+fn terminals_timed(client: &WireClient, wait: Duration) -> Option<(Instant, Terminals)> {
+    let end = Instant::now() + wait;
+    loop {
+        let left = end.checked_duration_since(Instant::now())?;
+        if let (at, DaemonMessage::Terminals(terminals)) = client.recv_timed(left)? {
+            return Some((at, terminals));
+        }
+    }
+}
+
+fn first_agent(terminals: &Terminals) -> Option<&combine_protocol::AgentInfo> {
+    terminals.terminals[0].agent.as_ref()
+}
+
+#[test]
+fn scripted_agent_states_reach_a_watching_client_within_the_bound() {
+    let env = Env::with_config(agent_config(), ServeOptions::default());
+    let term = env.spawn_terminal();
+    let mut client = env.client();
+    watch(&mut client, 7);
+    assert!(first_agent(&next_terminals(&client)).is_none());
+
+    let blocked = AgentStatus {
+        kind: Some(ModelKind::Permission),
+        ..status(AgentState::Blocked)
+    };
+    let script = [
+        (status(AgentState::Working), WireState::Working, None),
+        (blocked, WireState::Blocked, Some(AgentKind::Permission)),
+        (status(AgentState::Done), WireState::Done, None),
+    ];
+    for (agent, state, kind) in script {
+        let scripted = Instant::now();
+        env.control.set_agent(&term, Some(agent));
+        let (arrived, terminals) =
+            terminals_timed(&client, WAIT).expect("no terminals message arrived");
+        let info = first_agent(&terminals).expect("no agent listed");
+        assert_eq!(info.state, state);
+        assert_eq!(info.kind, kind);
+        assert_eq!(terminals.request, None);
+        let late = arrived.saturating_duration_since(scripted);
+        assert!(
+            late <= ARRIVES,
+            "{state:?} arrived {late:?} after it was scripted"
+        );
+    }
+}
+
+#[test]
+fn status_only_changes_push_at_most_once_per_250_ms() {
+    let env = Env::with_config(agent_config(), ServeOptions::default());
+    let term = env.spawn_terminal();
+    let mut client = env.client();
+    watch(&mut client, 7);
+    next_terminals(&client);
+
+    let first = Instant::now();
+    for value in 1..=60 {
+        env.control.set_agent(&term, Some(progress(value)));
+        thread::sleep(Duration::from_millis(10));
+    }
+    let last = Instant::now();
+
+    let mut count = 0u128;
+    let mut final_value = None;
+    while final_value != Some(60) {
+        let (_, terminals) =
+            terminals_timed(&client, Duration::from_secs(2)).expect("progress 60 never arrived");
+        count += 1;
+        final_value = first_agent(&terminals).and_then(|agent| agent.progress);
+    }
+    let span = last.duration_since(first).as_millis();
+    let bound = span.div_ceil(250) + 2;
+    assert!(
+        count <= bound,
+        "{count} pushes for a span of {span} ms; at most {bound} are allowed"
+    );
+    assert!(
+        client.recv_within(Duration::from_millis(600)).is_none(),
+        "a push followed the one carrying the final value"
+    );
+
+    let scripted = Instant::now();
+    let blocked = AgentStatus {
+        kind: Some(ModelKind::Permission),
+        ..status(AgentState::Blocked)
+    };
+    env.control.set_agent(&term, Some(blocked));
+    let (arrived, terminals) = terminals_timed(&client, WAIT).expect("no push for blocked");
+    assert_eq!(first_agent(&terminals).unwrap().state, WireState::Blocked);
+    let late = arrived.saturating_duration_since(scripted);
+    assert!(
+        late <= ARRIVES,
+        "blocked arrived {late:?} after it was scripted"
+    );
+}
+
+#[test]
+fn status_only_changes_wait_and_other_pushes_go_at_once() {
+    let env = Env::with_config(
+        agent_config(),
+        ServeOptions {
+            status_push_interval: Duration::from_secs(2),
+            ..ServeOptions::default()
+        },
+    );
+    let term = env.spawn_terminal();
+    let mut client = env.client();
+    watch(&mut client, 7);
+    next_terminals(&client);
+
+    env.control
+        .set_agent(&term, Some(status(AgentState::Working)));
+    assert!(
+        terminals_timed(&client, Duration::from_millis(1000)).is_none(),
+        "a status-only change was pushed inside the window"
+    );
+    let (_, terminals) =
+        terminals_timed(&client, Duration::from_millis(2000)).expect("no push after the window");
+    assert_eq!(first_agent(&terminals).unwrap().state, WireState::Working);
+
+    let moved = env.scratch.path().join("elsewhere");
+    let scripted = Instant::now();
+    env.control.set_agent(
+        &term,
+        Some(AgentStatus {
+            kind: Some(ModelKind::Question),
+            ..status(AgentState::Blocked)
+        }),
+    );
+    env.control.set_cwd(&term, moved.to_str().unwrap());
+    let (arrived, terminals) = terminals_timed(&client, WAIT).expect("no push for the cwd");
+    assert!(arrived.saturating_duration_since(scripted) <= ARRIVES);
+    assert_eq!(terminals.terminals[0].cwd, moved.to_str().unwrap());
+    assert_eq!(first_agent(&terminals).unwrap().state, WireState::Blocked);
+
+    env.control
+        .set_agent(&term, Some(status(AgentState::Error)));
+    let asked = Instant::now();
+    watch(&mut client, 9);
+    let (arrived, terminals) = terminals_timed(&client, WAIT).expect("no answer");
+    assert_eq!(terminals.request, Some(RequestId(9)));
+    assert!(arrived.saturating_duration_since(asked) <= ARRIVES);
+    assert_eq!(first_agent(&terminals).unwrap().state, WireState::Error);
+}
+
+/// The fake behind a backend that says it has no agent status. The fake itself still reports it.
+struct NoAgentState(Arc<FakeBackend>);
+
+#[async_trait]
+impl TerminalBackend for NoAgentState {
+    fn id(&self) -> &'static str {
+        self.0.id()
+    }
+
+    fn instance(&self) -> Option<String> {
+        self.0.instance()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            agent_state: false,
+            ..self.0.capabilities()
+        }
+    }
+
+    async fn list(&self) -> BackendResult<Vec<TermInfo>> {
+        self.0.list().await
+    }
+
+    async fn watch(&self) -> BackendResult<BoxStream<'static, TermEvent>> {
+        self.0.watch().await
+    }
+
+    async fn spawn(&self, spec: SpawnSpec) -> BackendResult<TermId> {
+        self.0.spawn(spec).await
+    }
+
+    async fn attach(&self, id: &TermId, opts: AttachOptions) -> BackendResult<Box<dyn Attachment>> {
+        self.0.attach(id, opts).await
+    }
+
+    async fn kill(&self, id: &TermId) -> BackendResult<()> {
+        self.0.kill(id).await
+    }
+}
+
+#[test]
+fn a_backend_without_agent_state_always_lists_agent_null() {
+    let scratch = ShortTempDir::new();
+    let (fake, control) = FakeBackend::new(agent_config());
+    let work = work_dir(&scratch);
+    let term = block_on(TerminalBackend::spawn(
+        &*fake,
+        spawn_spec(work.to_str().unwrap(), 80, 24),
+    ))
+    .unwrap();
+    control.set_agent(&term, Some(status(AgentState::Blocked)));
+    let _server = daemon_support::server_with_backend(
+        &scratch,
+        "d",
+        Arc::new(NoAgentState(Arc::clone(&fake))),
+        HOST,
+        ServeOptions::default(),
+    );
+    let mut client = WireClient::open(&DaemonPaths::in_scratch(&scratch, "d").socket).0;
+    watch(&mut client, 7);
+    assert!(first_agent(&next_terminals(&client)).is_none());
+
+    control.set_agent(&term, Some(status(AgentState::Working)));
+    control.set_title(&term, Some("renamed".to_string()));
+    let (_, terminals) = terminals_timed(&client, WAIT).expect("no push for the title");
+    assert_eq!(terminals.terminals[0].title.as_deref(), Some("renamed"));
+    assert!(first_agent(&terminals).is_none());
+}
+
+#[test]
+fn worst_case_agent_text_fits_one_frame_up_to_the_bound() {
+    let env = Env::with_config(agent_config(), ServeOptions::default());
+    let control_text = "\u{1}".repeat(2048);
+    let fill = |term: &TermId| {
+        env.control.set_title(term, Some(control_text.clone()));
+        env.control.set_agent(
+            term,
+            Some(AgentStatus {
+                word: Some(control_text.clone()),
+                kind: Some(ModelKind::Permission),
+                progress: Some(100),
+                msg: Some(control_text.clone()),
+                title: Some(control_text.clone()),
+                app: Some(control_text.clone()),
+                turn: u64::MAX,
+                changed_ms: Some(u64::MAX),
+                ..status(AgentState::Unknown)
+            }),
+        );
+    };
+    let first = env.spawn_terminal();
+    fill(&first);
+
+    let mut probe = env.client();
+    watch(&mut probe, 1);
+    let entry = next_terminals(&probe).terminals[0].clone();
+    drop(probe);
+    let agent = entry.agent.clone().expect("the filled agent is listed");
+    let text = |field: &Option<String>| field.as_deref().map(json_len).unwrap_or(0);
+    assert!(text(&entry.title) <= TERMINAL_TITLE_MAX_BYTES);
+    assert!(text(&agent.word) <= WORD_MAX_BYTES);
+    assert!(text(&agent.msg) <= MSG_MAX_BYTES);
+    assert!(text(&agent.title) <= STATUS_TITLE_MAX_BYTES);
+    assert!(text(&agent.app) <= APP_MAX_BYTES);
+    assert!(text(&agent.msg) > 0 && text(&entry.title) > 0);
+
+    let encoded = |info: &TerminalInfo| serde_json::to_string(info).unwrap().len();
+    let base_entry = TerminalInfo {
+        title: None,
+        agent: None,
+        ..entry.clone()
+    };
+    let base = encoded(&base_entry);
+    let delta = encoded(&entry) - base;
+    assert!(delta <= 2048, "an entry grew by {delta} bytes");
+
+    let id = entry.id.0.len();
+    let fits = (MAX_FRAME_LEN as usize - 4096) / (base + 2048 + id + 3);
+    for _ in 1..fits {
+        let term = env.spawn_terminal();
+        fill(&term);
+    }
+    // The daemon learns of each change from the backend's watch, so ask until it has caught up.
+    let mut client = env.client();
+    let mut request = 10;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let answer = loop {
+        request += 1;
+        match answer_to(&mut client, request) {
+            Ok(answer)
+                if answer.terminals.len() == fits
+                    && answer.terminals.iter().all(|info| info.agent.is_some()) =>
+            {
+                break answer
+            }
+            other => assert!(
+                Instant::now() < deadline,
+                "the list never filled: {other:?}"
+            ),
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(answer.request, Some(RequestId(request)));
+
+    let over = MAX_FRAME_LEN as usize / (encoded(&entry) + 1) + 10;
+    for _ in fits..over {
+        let term = env.spawn_terminal();
+        fill(&term);
+    }
+    let message = loop {
+        request += 1;
+        match answer_to(&mut client, request) {
+            Err(message) => break message,
+            Ok(_) => assert!(
+                Instant::now() < deadline,
+                "the list never grew past a frame"
+            ),
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(message, "the terminal list is larger than one frame");
+}
+
+/// Asks to watch and reads until the answer to `request`: the list, or the error text.
+fn answer_to(client: &mut WireClient, request: u64) -> Result<Terminals, String> {
+    watch(client, request);
+    loop {
+        match client.recv() {
+            DaemonMessage::Terminals(terminals)
+                if terminals.request == Some(RequestId(request)) =>
+            {
+                return Ok(terminals)
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                assert_eq!(error.code, ErrorCode::Internal);
+                return Err(error.message);
+            }
+            _ => {}
+        }
     }
 }
