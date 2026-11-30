@@ -13,8 +13,9 @@ use combined::model::{
 };
 use combined::ports::{
     AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck, FileMark,
-    FileStore, GitEntry, GitProbe, LoaderEngine, Monotonic, RunningCommand, ScratchStore,
-    SettingsWatch, SourceRunner, StoreError, StoreRevision, StoredFile, TerminalBackend, WallClock,
+    FileStore, GitEntry, GitProbe, HostTrust, LoaderEngine, Monotonic, RunningCommand,
+    ScratchStore, SettingsWatch, SourceRunner, StoreError, StoreRevision, StoredFile,
+    TerminalBackend, WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -349,6 +350,7 @@ fn traits_are_object_safe() {
     fn _runner(_: &dyn SourceRunner) {}
     fn _running(_: &dyn RunningCommand) {}
     fn _settings(_: &dyn SettingsWatch) {}
+    fn _trust(_: &dyn HostTrust) {}
     fn _monotonic(_: &dyn Monotonic) {}
 }
 

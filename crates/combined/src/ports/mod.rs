@@ -1,4 +1,4 @@
-//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram check, the loader engine, the CLI sources, the source runner, the settings watch and the monotonic clock.
+//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram check, the loader engine, the CLI sources, the source runner, the settings watch, the host trust and the monotonic clock.
 
 mod backend;
 mod caller_identity;
@@ -6,6 +6,7 @@ mod cli_sources;
 mod diagram_check;
 mod file_store;
 mod git_probe;
+mod host_trust;
 mod loader_engine;
 mod monotonic;
 mod project_dirs;
@@ -33,6 +34,9 @@ pub use file_store::{
     StoreError, StoreRevision, StoredFile, WriteOutcome,
 };
 pub use git_probe::{GitEntry, GitProbe};
+pub use host_trust::{
+    HostTrust, HostTrustSnapshot, LoadedPlugin, NoHostTrust, TrustState, TrustWriteError,
+};
 pub use loader_engine::{
     LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun,
     RunErrorCode, Trace, TraceEntry, TraceKind, TraceOutcome, LOADER_MESSAGE_MAX_BYTES,
