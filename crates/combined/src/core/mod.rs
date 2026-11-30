@@ -39,7 +39,7 @@ pub use event_delivery::{
     unverified_app_message, DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport,
     DeliveryView, EventDelivery, PatternRefusal, SendTicket, SlotView, SubscribeRefusal,
     SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX, PATTERN_MAX_BYTES,
-    SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, VERIFIED_APPS,
+    SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD, VERIFIED_APPS,
 };
 pub use event_topics::{
     topic_list, topics_dts, BuiltInTopic, ListenedTopic, Listeners, TopicInfo, TopicList,

@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use combine_protocol::TermId;
 use serde::Deserialize;
-use serde_json::Value;
 
 use super::effects::ConnectionId;
 use super::event_bus::{classify_topic, AppendTime, EventBus, CUT_MARK, TOPIC_MAX_BYTES};
@@ -210,8 +209,14 @@ fn is_prefix_pattern(pattern: &str) -> bool {
     pattern.ends_with(".*") || pattern.ends_with("/*")
 }
 
+/// Whether `pattern` is in the grammar. An exact pattern that an agent may emit as a topic
+/// (`classify_topic`) always is, so every emittable topic, `agent/build.` included, can be named
+/// exactly; prefix patterns follow the grammar alone.
 fn pattern_grammar(pattern: &str) -> bool {
     let prefix = is_prefix_pattern(pattern);
+    if !prefix && classify_topic(pattern).is_ok() {
+        return true;
+    }
     let body = if prefix {
         &pattern[..pattern.len() - 1]
     } else {
@@ -328,50 +333,102 @@ pub fn escape_text(text: &str, max_bytes: usize) -> String {
     out
 }
 
-fn quoted(text: &str) -> String {
-    format!("\"{}\"", escape_text(text, usize::MAX))
+/// What an event line shows for a payload that isn't JSON text. The bus holds only payloads
+/// that are, so no event line shows it; it can't pass for a payload, which starts with `{`.
+pub const UNREADABLE_PAYLOAD: &str = "(payload not shown: not JSON text)";
+
+/// The code unit of the four hex digits at `at`.
+fn hex4(text: &str, at: usize) -> Option<u32> {
+    let digits = text.get(at..at + 4)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
 }
 
-fn write_value(out: &mut String, value: &Value) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-        Value::Number(number) => out.push_str(&number.to_string()),
-        Value::String(text) => out.push_str(&quoted(text)),
-        Value::Array(items) => {
-            out.push('[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                write_value(out, item);
+/// Copies the JSON string whose text starts after its opening quote at `at`, decoded and
+/// escaped again by [`escape_text`]'s rules, and returns where its closing quote ends. An
+/// escaped surrogate pair is one character; a lone surrogate stays a `\uXXXX` escape.
+fn copy_string(text: &str, mut at: usize, out: &mut String) -> Option<usize> {
+    out.push('"');
+    loop {
+        let c = text.get(at..)?.chars().next()?;
+        match c {
+            '"' => {
+                out.push('"');
+                return Some(at + 1);
             }
-            out.push(']');
-        }
-        Value::Object(map) => {
-            out.push('{');
-            for (index, (key, item)) in map.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&quoted(key));
-                out.push(':');
-                write_value(out, item);
+            '\\' => {
+                let kind = *text.as_bytes().get(at + 1)?;
+                at += 2;
+                let decoded = match kind {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\u{8}',
+                    b'f' => '\u{c}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    b'u' => {
+                        let unit = hex4(text, at)?;
+                        at += 4;
+                        let pair =
+                            (0xD800..0xDC00).contains(&unit) && text.get(at..at + 2) == Some("\\u");
+                        let low = if pair {
+                            hex4(text, at + 2).filter(|low| (0xDC00..0xE000).contains(low))
+                        } else {
+                            None
+                        };
+                        if let Some(low) = low {
+                            at += 6;
+                            char::from_u32(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00))?
+                        } else if let Some(c) = char::from_u32(unit) {
+                            c
+                        } else {
+                            out.push_str(&format!("\\u{unit:04x}"));
+                            continue;
+                        }
+                    }
+                    _ => return None,
+                };
+                push_escaped(out, decoded);
             }
-            out.push('}');
+            c => {
+                push_escaped(out, c);
+                at += c.len_utf8();
+            }
         }
     }
 }
 
-/// `payload` as one line of compact JSON with every string escaped by [`escape_text`]. Numbers
-/// keep serde_json's reading: an integer that fits 64 bits is exact, any other number is the
-/// nearest f64. Text that isn't JSON gives `{}`.
+/// `payload` as one line of compact JSON, made from its own text: the whitespace between
+/// tokens goes, every number, `true`, `false` and `null` is kept exactly as written, keys keep
+/// their order (repeated ones included), and every string is written again with
+/// [`escape_text`]'s escapes. Text that isn't JSON gives [`UNREADABLE_PAYLOAD`].
 pub fn one_line_json(payload: &str) -> String {
-    let Ok(value) = serde_json::from_str::<Value>(payload) else {
-        return "{}".to_owned();
-    };
-    let mut out = String::new();
-    write_value(&mut out, &value);
+    if serde_json::from_str::<serde::de::IgnoredAny>(payload).is_err() {
+        return UNREADABLE_PAYLOAD.to_owned();
+    }
+    let bytes = payload.as_bytes();
+    let mut out = String::with_capacity(payload.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b' ' | b'\t' | b'\n' | b'\r' => at += 1,
+            b'"' => match copy_string(payload, at + 1, &mut out) {
+                Some(end) => at = end,
+                None => return UNREADABLE_PAYLOAD.to_owned(),
+            },
+            _ => {
+                let Some(c) = payload[at..].chars().next() else {
+                    return UNREADABLE_PAYLOAD.to_owned();
+                };
+                out.push(c);
+                at += c.len_utf8();
+            }
+        }
+    }
     out
 }
 
@@ -480,7 +537,8 @@ impl Notes {
     }
 }
 
-fn note_lines(notes: &Notes, dropped: u64, limits: &DeliveryLimits) -> Vec<String> {
+/// The notes besides the paused partners: dropped, overwritten, unsure.
+fn note_lines(notes: &Notes, dropped: u64) -> Vec<String> {
     let mut lines = Vec::new();
     if dropped > 0 {
         let (noun, verb) = if dropped == 1 {
@@ -501,16 +559,27 @@ fn note_lines(notes: &Notes, dropped: u64, limits: &DeliveryLimits) -> Vec<Strin
                 .to_owned(),
         );
     }
-    for partner in &notes.paused {
-        lines.push(format!(
-            "[combine] Delivery between you and agent \"{}\" is paused for {}: each of you received {} prompts with the other's events within {}. Events between you are dropped until then.",
-            escape_text(partner, TERMINAL_SHOWN_MAX_BYTES),
-            duration_text(limits.pair_pause_ms),
-            limits.pair_deliveries,
-            duration_text(limits.pair_window_ms)
-        ));
-    }
     lines
+}
+
+/// The note for one partner with which delivery is paused.
+fn paused_line(partner: &str, limits: &DeliveryLimits) -> String {
+    format!(
+        "[combine] Delivery between you and agent \"{}\" is paused for {}: each of you received {} prompts with the other's events within {}. Events between you are dropped until then.",
+        escape_text(partner, TERMINAL_SHOWN_MAX_BYTES),
+        duration_text(limits.pair_pause_ms),
+        limits.pair_deliveries,
+        duration_text(limits.pair_window_ms)
+    )
+}
+
+/// The note that stands for the `more` paused partners a prompt has no room to name.
+fn paused_more_line(more: u64, limits: &DeliveryLimits) -> String {
+    let agents = if more == 1 { "agent" } else { "agents" };
+    format!(
+        "[combine] Delivery between you and {more} more {agents} is paused for {} for the same reason. Events between you are dropped until then.",
+        duration_text(limits.pair_pause_ms)
+    )
 }
 
 /// A prompt, how many of the events it holds, and how many past the size cap it left out.
@@ -520,6 +589,12 @@ struct Rendered {
     cut: u64,
 }
 
+/// Renders a prompt within `prompt_max_bytes`, everything counted: the header, the event
+/// lines, the notes and the line feeds between them. Room is taken in this order: the header
+/// and the dropped, overwritten and unsure notes (each at its longest); the first event, its
+/// payload cut further when the line would not fit; one note per paused partner while they
+/// fit, the rest in one `… more agents` note; then the other events while they fit, the rest
+/// counted as dropped.
 fn render_prompt(
     space: &SpaceId,
     epoch: u64,
@@ -527,14 +602,48 @@ fn render_prompt(
     notes: &Notes,
     limits: &DeliveryLimits,
 ) -> Rendered {
-    let mut used = prompt_header(space, epoch, HEADER_WIDTH_EVENTS).len();
-    for line in note_lines(notes, u64::MAX, limits) {
+    let cap = limits.prompt_max_bytes;
+    let mut used = prompt_header(space, epoch, events.len().max(HEADER_WIDTH_EVENTS)).len();
+    for line in note_lines(notes, u64::MAX) {
         used += 1 + line.len();
     }
+    let partners: Vec<String> = notes
+        .paused
+        .iter()
+        .map(|partner| paused_line(partner, limits))
+        .collect();
+    let more_room = if partners.is_empty() {
+        0
+    } else {
+        1 + paused_more_line(u64::MAX, limits).len()
+    };
     let mut lines: Vec<String> = Vec::new();
-    for event in events {
+    if let Some(first) = events.first() {
+        let room = cap.saturating_sub(used + 1 + more_room);
+        let line = event_line(first, limits.line_max_bytes.min(room));
+        used += 1 + line.len();
+        lines.push(line);
+    }
+    let all_partners: usize = partners.iter().map(|line| 1 + line.len()).sum();
+    let mut paused = Vec::new();
+    if used + all_partners <= cap {
+        used += all_partners;
+        paused = partners;
+    } else {
+        used += more_room;
+        let named = partners.len();
+        for line in partners {
+            if used + 1 + line.len() > cap {
+                break;
+            }
+            used += 1 + line.len();
+            paused.push(line);
+        }
+        paused.push(paused_more_line((named - paused.len()) as u64, limits));
+    }
+    for event in events.iter().skip(1) {
         let line = event_line(event, limits.line_max_bytes);
-        if !lines.is_empty() && used + 1 + line.len() > limits.prompt_max_bytes {
+        if used + 1 + line.len() > cap {
             break;
         }
         used += 1 + line.len();
@@ -544,7 +653,8 @@ fn render_prompt(
     let cut = (events.len() - included) as u64;
     let mut all = vec![prompt_header(space, epoch, included)];
     all.extend(lines);
-    all.extend(note_lines(notes, notes.dropped.saturating_add(cut), limits));
+    all.extend(note_lines(notes, notes.dropped.saturating_add(cut)));
+    all.extend(paused);
     Rendered {
         text: all.join("\n"),
         included,
@@ -574,6 +684,12 @@ fn event_from(event: &BusEvent) -> Option<String> {
     None
 }
 
+/// Whether a terminal whose agent reports `app` may be delivered to: an app on
+/// [`VERIFIED_APPS`] or one of `extra`.
+fn app_allowed(extra: &[String], app: Option<&str>) -> bool {
+    app.is_some_and(|app| VERIFIED_APPS.contains(&app) || extra.iter().any(|item| item == app))
+}
+
 fn pair_key(a: &str, b: &str) -> (String, String) {
     if a <= b {
         (a.to_owned(), b.to_owned())
@@ -588,7 +704,11 @@ struct Batch {
     seqs: Vec<u64>,
     notes: Notes,
     from: BTreeSet<String>,
+    /// The terminal's status when the send started.
     status: AgentStatus,
+    /// Whether a pump saw another status while the send was out, so a refusal that arrives
+    /// later can't hide a change, a return from `blocked` included, that came before it.
+    changed: bool,
     events: usize,
 }
 
@@ -657,9 +777,7 @@ impl EventDelivery {
     }
 
     fn app_allowed(&self, app: Option<&str>) -> bool {
-        app.is_some_and(|app| {
-            VERIFIED_APPS.contains(&app) || self.extra_apps.iter().any(|extra| extra == app)
-        })
+        app_allowed(&self.extra_apps, app)
     }
 
     /// Subscribes the request's terminal, replacing any subscription it has. The new one starts
@@ -773,6 +891,7 @@ impl EventDelivery {
     pub fn pump(&mut self, bus: &EventBus, terminals: &TerminalList, at: AppendTime) {
         self.expire_slots(at);
         self.end_gone_terminals(terminals);
+        self.watch_in_flight(terminals);
         let limits = self.limits;
         for sub in self.subs.values_mut() {
             Self::scan(sub, bus, &self.pauses, &limits, at.now);
@@ -823,6 +942,9 @@ impl EventDelivery {
         }
     }
 
+    /// Ends the subscriptions whose terminal is gone or exited, reports no status, or reports an
+    /// agent that isn't a verified one: the live `app` is checked on every pump, not only at
+    /// subscribe. Ending cancels a send not yet typing; one already typing may finish.
     fn end_gone_terminals(&mut self, terminals: &TerminalList) {
         let gone: Vec<String> = self
             .subs
@@ -831,12 +953,31 @@ impl EventDelivery {
                 matches!(
                     terminals.terminal_state(&sub.terminal),
                     None | Some(TermState::Exited { .. })
-                ) || terminals.terminal_agent(&sub.terminal).is_none()
+                ) || !terminals
+                    .terminal_agent(&sub.terminal)
+                    .is_some_and(|status| self.app_allowed(status.app.as_deref()))
             })
             .map(|(key, _)| key.clone())
             .collect();
         for key in gone {
             self.end_sub(&key);
+        }
+    }
+
+    /// Notes, for each send out, whether the terminal's status differs from the one it started
+    /// with. The daemon pumps after every status it takes in, so a `blocked` that came and went
+    /// while the send was out is seen here.
+    fn watch_in_flight(&mut self, terminals: &TerminalList) {
+        for sub in self.subs.values_mut() {
+            let Some(batch) = sub.in_flight.as_mut() else {
+                continue;
+            };
+            if terminals
+                .terminal_agent(&sub.terminal)
+                .is_some_and(|status| *status != batch.status)
+            {
+                batch.changed = true;
+            }
         }
     }
 
@@ -910,6 +1051,9 @@ impl EventDelivery {
         let Some(status) = terminals.terminal_agent(&sub.terminal) else {
             return;
         };
+        if !app_allowed(&self.extra_apps, status.app.as_deref()) {
+            return;
+        }
         if status.state == AgentState::Blocked {
             sub.held_status = None;
             return;
@@ -939,6 +1083,7 @@ impl EventDelivery {
                 .filter_map(|event| event_from(event))
                 .collect(),
             status: status.clone(),
+            changed: false,
             events: rendered.included,
         });
         self.slots.insert(
@@ -1037,7 +1182,9 @@ impl EventDelivery {
                     sub.notes.dropped = sub.notes.dropped.saturating_add(1);
                 }
                 sub.notes.merge(batch.notes);
-                sub.held_status = Some(batch.status);
+                // Held against the status the send started with, unless the daemon saw another
+                // while it was out: then the change the hold waits for has already come.
+                sub.held_status = (!batch.changed).then_some(batch.status);
                 self.subs.insert(key, sub);
             }
             "failed" => {

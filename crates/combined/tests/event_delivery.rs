@@ -8,11 +8,11 @@ use std::collections::BTreeMap;
 
 use combine_protocol::{HostId, TermId};
 use combined::core::{
-    check_patterns, escape_text, event_line, one_line_json, pattern_matches, prompt_header,
-    unverified_app_message, AppendTime, BuiltIn, BuiltInNote, ConnectionId, DeliveryEffect,
-    DeliveryFacts, DeliveryLimits, DeliveryReport, EventBus, EventDelivery, EventLimits, IdSource,
-    PatternRefusal, SendTicket, StatusChange, SubscribeRefusal, SubscribeRequest, TerminalList,
-    VERIFIED_APPS,
+    check_emit, check_patterns, classify_topic, escape_text, event_line, one_line_json,
+    pattern_matches, prompt_header, unverified_app_message, AppendTime, BuiltIn, BuiltInNote,
+    ConnectionId, DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport, EventBus,
+    EventDelivery, EventLimits, IdSource, PatternRefusal, SendTicket, StatusChange,
+    SubscribeRefusal, SubscribeRequest, TerminalList, UNREADABLE_PAYLOAD, VERIFIED_APPS,
 };
 use combined::model::{
     AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Millis, Provenance, SpaceId,
@@ -72,6 +72,8 @@ struct Rig {
     d: EventDelivery,
     space: SpaceId,
     states: BTreeMap<String, Option<AgentState>>,
+    /// The `app` a terminal reports instead of `combinetest`.
+    apps: BTreeMap<String, Option<String>>,
 }
 
 impl Rig {
@@ -92,6 +94,7 @@ impl Rig {
             d,
             space: SpaceId(SPACE.to_owned()),
             states: BTreeMap::new(),
+            apps: BTreeMap::new(),
         }
     }
 
@@ -109,7 +112,11 @@ impl Rig {
                 rows: 24,
                 title: None,
                 agent: state.map(|state| AgentStatus {
-                    app: Some("combinetest".to_owned()),
+                    app: self
+                        .apps
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| Some("combinetest".to_owned())),
                     ..AgentStatus::new(state)
                 }),
             })
@@ -119,6 +126,12 @@ impl Rig {
 
     fn status(&mut self, name: &str, state: Option<AgentState>) {
         self.states.insert(name.to_owned(), state);
+        self.refresh();
+    }
+
+    /// Makes the terminal's status report `app`, keeping its state.
+    fn app(&mut self, name: &str, app: Option<&str>) {
+        self.apps.insert(name.to_owned(), app.map(str::to_owned));
         self.refresh();
     }
 
@@ -578,6 +591,125 @@ fn a_refusal_before_typing_keeps_the_batch_until_the_status_changes() {
     rig.status("a", Some(AgentState::Working));
     let (_, second) = one_send(&rig.pump(200_000));
     assert_eq!(second, first);
+}
+
+#[test]
+fn a_refusal_after_the_daemon_saw_the_terminal_leave_blocked_retries_the_batch() {
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Idle));
+    rig.sub("a", &["agent/x"]);
+    rig.emit("agent/x", "{}", 0);
+    let (ticket, first) = one_send(&rig.pump(0));
+    rig.status("a", Some(AgentState::Blocked));
+    assert!(rig.pump(1).is_empty());
+    rig.status("a", Some(AgentState::Idle));
+    assert!(rig.pump(2).is_empty());
+    rig.d
+        .outcome(ticket, Ok(PromptOutcome::Held(Blocked)), at(3));
+    assert_eq!(results(&mut rig), ["blocked"]);
+    assert_eq!(rig.pending(), 1);
+    let (again, second) = one_send(&rig.pump(4));
+    assert_eq!(second, first);
+
+    // The retry is refused against a status that stays the same: it holds again.
+    rig.d
+        .outcome(again, Ok(PromptOutcome::Held(Blocked)), at(5));
+    for t in [6, 50_000, 100_000] {
+        assert!(rig.pump(t).is_empty());
+    }
+    assert_eq!(rig.pending(), 1);
+}
+
+#[test]
+fn a_refusal_while_the_daemon_still_sees_blocked_waits_for_it_to_end() {
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Idle));
+    rig.sub("a", &["agent/x"]);
+    rig.emit("agent/x", "{}", 0);
+    let (ticket, first) = one_send(&rig.pump(0));
+    rig.status("a", Some(AgentState::Blocked));
+    assert!(rig.pump(1).is_empty());
+    rig.d
+        .outcome(ticket, Ok(PromptOutcome::Held(Blocked)), at(2));
+    for t in [3, 50_000] {
+        assert!(rig.pump(t).is_empty());
+    }
+    rig.status("a", Some(AgentState::Idle));
+    let (_, second) = one_send(&rig.pump(50_001));
+    assert_eq!(second, first);
+}
+
+/// A terminal whose status keeps the state but reports another agent.
+fn other_app(rig: &mut Rig, app: Option<&str>) {
+    rig.app("a", app);
+    assert_eq!(
+        rig.list.terminal_agent(&term("a")).unwrap().app.as_deref(),
+        app
+    );
+}
+
+#[test]
+fn an_app_that_leaves_the_verified_list_ends_the_subscription() {
+    for app in [Some("unverified"), None] {
+        let mut rig = Rig::new();
+        rig.status("a", Some(AgentState::Idle));
+        rig.sub("a", &["agent/x"]);
+        other_app(&mut rig, app);
+        rig.emit("agent/x", "{}", 0);
+        assert!(sends(&rig.pump(0)).is_empty(), "{app:?}");
+        assert_eq!(rig.d.view().sends_started, 0);
+        assert!(rig.d.view().subscriptions.is_empty(), "{app:?}");
+
+        // Nothing revives it: a verified app again starts nothing until a new subscribe.
+        rig.app("a", Some("combinetest"));
+        rig.emit("agent/x", "{}", 1);
+        assert!(rig.pump(2).is_empty());
+        assert_eq!(rig.d.view().sends_started, 0);
+    }
+}
+
+#[test]
+fn an_app_that_leaves_the_verified_list_cancels_the_send_out() {
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Working));
+    rig.sub("a", &["agent/x"]);
+    rig.emit("agent/x", "{}", 0);
+    let (ticket, _) = one_send(&rig.pump(0));
+    other_app(&mut rig, Some("unverified"));
+    rig.emit("agent/x", "{}", 1);
+    assert_eq!(rig.pump(1), [DeliveryEffect::Cancel { ticket }]);
+    assert_eq!(results(&mut rig), ["cancelled"]);
+    let view = rig.d.view();
+    assert!(view.subscriptions.is_empty());
+    assert_eq!(view.slots.len(), 1);
+    assert!(view.slots[0].cancelled);
+    assert_eq!(view.sends_started, 1);
+    // A send that was already typing may finish; its outcome is ignored.
+    rig.d.outcome(ticket, sent(), at(2));
+    assert!(rig.d.take_reports().is_empty());
+    assert_eq!(
+        rig.try_sub("a", 1, &["agent/x"], 3),
+        Err(SubscribeRefusal::UnverifiedApp)
+    );
+}
+
+#[test]
+fn a_held_batch_never_goes_out_once_the_app_is_unverified() {
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Working));
+    rig.sub("a", &["agent/x"]);
+    rig.emit("agent/x", "{}", 0);
+    let (ticket, _) = one_send(&rig.pump(0));
+    rig.d
+        .outcome(ticket, Ok(PromptOutcome::Held(Blocked)), at(1));
+    assert_eq!(rig.pending(), 1);
+    rig.status("a", Some(AgentState::Blocked));
+    rig.pump(2);
+    rig.app("a", Some("unverified"));
+    rig.status("a", Some(AgentState::Idle));
+    assert!(rig.pump(3).is_empty());
+    assert_eq!(rig.d.view().sends_started, 1);
+    assert!(rig.d.view().subscriptions.is_empty());
 }
 
 #[test]
@@ -1059,14 +1191,96 @@ fn one_line_json_keeps_numbers_and_structure() {
     let same = r#"{"a":[1,-2,18446744073709551615],"b":1.5,"c":null,"d":true,"e":{}}"#;
     assert_eq!(one_line_json(same), same);
     let big = r#"{"n":123456789012345678901234567890}"#;
-    let out = one_line_json(big);
-    assert_ne!(out, big);
-    let number = |text: &str| -> f64 {
-        let value: serde_json::Value = serde_json::from_str(text).unwrap();
-        value["n"].as_f64().unwrap()
-    };
-    assert_eq!(number(&out), number(big));
-    assert_eq!(one_line_json("not json"), "{}");
+    assert_eq!(one_line_json(big), big);
+    assert_eq!(one_line_json("not json"), UNREADABLE_PAYLOAD);
+    assert!(!UNREADABLE_PAYLOAD.starts_with('{'));
+}
+
+#[test]
+fn one_line_json_keeps_every_literal_and_the_key_order_as_written() {
+    for (payload, line) in [
+        (
+            r#"{"marker":"keep-me","n":1e400}"#,
+            r#"{"marker":"keep-me","n":1e400}"#,
+        ),
+        (
+            "{ \"z\" : -0.000e-0 ,\n\t\"a\" : [ 1E+2 , 1.50 , -0 ] ,\r\n \"z\" : 2 }",
+            r#"{"z":-0.000e-0,"a":[1E+2,1.50,-0],"z":2}"#,
+        ),
+        (
+            r#"{"n":123456789012345678901234567890.123456789e-999}"#,
+            r#"{"n":123456789012345678901234567890.123456789e-999}"#,
+        ),
+        (
+            r#"{"t":true,"f":false,"z":null,"o":{"in":[{}, []]}}"#,
+            r#"{"t":true,"f":false,"z":null,"o":{"in":[{},[]]}}"#,
+        ),
+    ] {
+        assert_eq!(one_line_json(payload), line, "{payload}");
+    }
+}
+
+#[test]
+fn one_line_json_escapes_strings_by_the_formatters_rules() {
+    let cases = [
+        (r#"{"s":"a\/b"}"#.to_owned(), r#"{"s":"a/b"}"#.to_owned()),
+        (
+            r#"{"s":"\"\\\b\f\n\r\t"}"#.to_owned(),
+            r#"{"s":"\"\\\b\f\n\r\t"}"#.to_owned(),
+        ),
+        (
+            format!(r#"{{"s":"{}"}}"#, u("005b")),
+            format!(r#"{{"s":"{}"}}"#, u("005b")),
+        ),
+        (
+            "{\"s\":\"[x]\"}".to_owned(),
+            format!(r#"{{"s":"{}x{}"}}"#, u("005b"), u("005d")),
+        ),
+        (
+            format!(r#"{{"s":"{}{}"}}"#, u("d83d"), u("de00")),
+            "{\"s\":\"\u{1f600}\"}".to_owned(),
+        ),
+        (
+            format!(r#"{{"s":"{}x{}"}}"#, u("D800"), u("dc00")),
+            format!(r#"{{"s":"{}x{}"}}"#, u("d800"), u("dc00")),
+        ),
+        (
+            format!(r#"{{"s":"{}","{}":1}}"#, u("001B"), u("0041")),
+            format!(r#"{{"s":"{}","A":1}}"#, u("001b")),
+        ),
+        (
+            format!("{{\"s\":\"{}{}{}\"}}", ch(0x7f), ch(0x2028), ch(0x202e)),
+            format!(r#"{{"s":"{}{}{}"}}"#, u("007f"), u("2028"), u("202e")),
+        ),
+        (
+            "{\"s\":\"caf\u{e9} \u{1f600}\"}".to_owned(),
+            "{\"s\":\"caf\u{e9} \u{1f600}\"}".to_owned(),
+        ),
+    ];
+    for (payload, line) in cases {
+        assert_eq!(one_line_json(&payload), line, "{payload}");
+    }
+}
+
+#[test]
+fn accepted_payloads_serde_json_cannot_hold_as_a_value_arrive_whole() {
+    let lone = format!(r#"{{"marker":"keep-me","s":"{}"}}"#, u("d800"));
+    for payload in [r#"{"marker":"keep-me","n":1e400}"#, lone.as_str()] {
+        assert!(serde_json::from_str::<serde_json::Value>(payload).is_err());
+        assert_eq!(
+            check_emit("agent/x", payload, &EventLimits::default()),
+            Ok(())
+        );
+        let mut rig = Rig::new();
+        rig.status("a", Some(AgentState::Idle));
+        rig.sub("a", &["agent/x"]);
+        rig.emit("agent/x", payload, 0);
+        let (_, text) = one_send(&rig.pump(0));
+        assert!(
+            text.ends_with(&format!(": {payload}")),
+            "the payload was not kept: {text}"
+        );
+    }
 }
 
 fn two_way_rig() -> Rig {
@@ -1166,4 +1380,156 @@ fn six_one_way_deliveries_never_pause() {
         .take_reports()
         .iter()
         .all(|report| matches!(report, DeliveryReport::Delivered { .. })));
+}
+
+/// Pauses delivery between `hub` and each of `partners`: each partner's events reach the hub in
+/// six prompts, then the hub's reach each partner in six, 10 s apart. Returns a later time.
+fn pause_hub_with(rig: &mut Rig, partners: &[String]) -> u64 {
+    rig.status("hub", Some(AgentState::Idle));
+    rig.sub("hub", &["agent/tohub"]);
+    for partner in partners {
+        rig.status(partner, Some(AgentState::Idle));
+        rig.sub(partner, &["agent/fromhub"]);
+    }
+    let mut t = 0;
+    let mut round = 0;
+    // In groups of 24, within the 32 events a subscription holds.
+    for group in partners.chunks(24) {
+        for _ in 0..6 {
+            t = round * 10_001;
+            round += 1;
+            for partner in group {
+                rig.emit_from(Some(partner), "agent/tohub", "{}", t);
+            }
+            let (ticket, text) = one_send(&rig.pump(t));
+            assert_eq!(text.matches("[combine event]").count(), group.len());
+            rig.d.outcome(ticket, sent(), at(t));
+        }
+    }
+    for _ in 0..6 {
+        t = round * 10_001;
+        round += 1;
+        rig.emit_from(Some("hub"), "agent/fromhub", "{}", t);
+        let found = sends(&rig.pump(t));
+        assert_eq!(found.len(), partners.len());
+        for (ticket, _, _) in found {
+            rig.d.outcome(ticket, sent(), at(t));
+        }
+    }
+    t + 10_001
+}
+
+#[test]
+fn cool_down_notes_for_many_partners_stay_within_the_prompt_cap() {
+    let mut rig = Rig::new();
+    let partners: Vec<String> = (0..72)
+        .map(|i| format!("p{i:02}-{}", "x".repeat(55)))
+        .collect();
+    let t = pause_hub_with(&mut rig, &partners);
+    let body = format!("{{\"k\":\"{}\"}}", "y".repeat(3_000));
+    for n in 0..4 {
+        rig.emit("agent/tohub", &body, t + n);
+    }
+    let (_, text) = one_send(&rig.pump(t + 10));
+    assert!(text.len() <= 16_384, "{}-byte prompt", text.len());
+    let named = text.matches("\" is paused for 10 minutes").count();
+    assert!(named > 0 && named < partners.len(), "{named}");
+    let more = partners.len() - named;
+    assert!(
+        text.ends_with(&format!(
+            "[combine] Delivery between you and {more} more agents is paused for 10 minutes for the same reason. Events between you are dropped until then."
+        )),
+        "{text}"
+    );
+    let events = text.matches("[combine event] ").count();
+    assert!((1..4).contains(&events), "{text}");
+    let dropped = 4 - events;
+    let noun = if dropped == 1 {
+        "event was"
+    } else {
+        "events were"
+    };
+    assert!(
+        text.contains(&format!(
+            "[combine] {dropped} {noun} dropped before reaching you."
+        )),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_few_paused_partners_are_each_named() {
+    let mut rig = Rig::new();
+    let partners: Vec<String> = (0..3).map(|i| format!("p{i}")).collect();
+    let t = pause_hub_with(&mut rig, &partners);
+    rig.emit("agent/tohub", "{}", t);
+    let (_, text) = one_send(&rig.pump(t));
+    for partner in &partners {
+        assert!(
+            text.contains(&format!(
+                "agent \"fake:{partner}\" is paused for 10 minutes"
+            )),
+            "{text}"
+        );
+    }
+    assert!(!text.contains(" more agent"), "{text}");
+}
+
+#[test]
+fn every_emittable_agent_topic_can_be_named_exactly() {
+    let names = [
+        "build.".to_owned(),
+        ".".to_owned(),
+        "..".to_owned(),
+        "-".to_owned(),
+        "_x".to_owned(),
+        "a.-_".to_owned(),
+        "x".repeat(64),
+        format!("{}.", "y".repeat(63)),
+    ];
+    for name in &names {
+        let topic = format!("agent/{name}");
+        assert_eq!(classify_topic(&topic), Ok(()), "{topic}");
+        assert_eq!(check_patterns(&pats(&[&topic])), Ok(()), "{topic}");
+        assert!(pattern_matches(&topic, &topic), "{topic}");
+    }
+
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Working));
+    rig.sub("a", &["agent/build."]);
+    rig.emit("agent/build", "{}", 0);
+    rig.emit("agent/build.", "{\"n\":1}", 1);
+    rig.emit("agent/build.x", "{}", 2);
+    let (_, text) = one_send(&rig.pump(3));
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("[combine event]"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(lines[0].contains(" agent/build. from "), "{text}");
+    let listened = rig.d.listened(&rig.space);
+    assert!(listened.iter().any(|topic| topic.topic == "agent/build."));
+}
+
+#[test]
+fn the_grammar_still_refuses_what_no_agent_can_emit() {
+    for bad in [
+        "agent/",
+        "agent/build./",
+        "agent/Build",
+        "agent/a b",
+        "agent.",
+        "panel.",
+        "other/x.",
+        "agent/x/",
+    ] {
+        assert_eq!(
+            check_patterns(&pats(&[bad])),
+            Err(PatternRefusal::Grammar),
+            "{bad}"
+        );
+    }
+    for ok in ["agent.*", "agent/*", "agent/build.*", "plugin/p/*"] {
+        assert_eq!(check_patterns(&pats(&[ok])), Ok(()), "{ok}");
+    }
 }

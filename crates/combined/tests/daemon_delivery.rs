@@ -238,6 +238,69 @@ fn held_by_the_backend_keeps_the_batch_until_the_status_changes() {
 // AC16
 
 #[test]
+fn a_refusal_that_comes_after_the_terminal_left_blocked_is_retried() {
+    let server = start();
+    let term = agent(&server, AgentState::Working);
+    let mut sub = subscriber(&server, &term);
+    subscribe(&mut sub, json!(["agent/*"]));
+    server.control.answer_next_send(FakeSendAnswer::Blocked);
+    let hold = server.control.hold_sends();
+    let mut emit_wire = emitter(&server);
+    emit(&mut emit_wire, "agent/note", json!({"n": 1}));
+    server.wait_prompts(1);
+
+    // The daemon sees blocked come and go while the send is out; the refusal comes after.
+    set_state(&server, &term, AgentState::Blocked);
+    set_state(&server, &term, AgentState::Working);
+    drop(hold);
+    server.wait_audit(result_of("blocked"));
+    let prompts = server.wait_prompts(2);
+    assert_eq!(prompts[1].text, prompts[0].text);
+    server.wait_audit(result_of("ok"));
+}
+
+// AC20
+
+#[test]
+fn an_agent_that_stops_being_a_verified_one_ends_the_subscription_and_its_send() {
+    let server = start();
+    let term = agent(&server, AgentState::Working);
+    let hold = server.control.hold_sends();
+    let mut sub = subscriber(&server, &term);
+    subscribe(&mut sub, json!(["agent/*"]));
+    let mut emit_wire = emitter(&server);
+    emit(&mut emit_wire, "agent/one", json!({"n": 1}));
+    server.wait_prompts(1);
+
+    server.control.set_agent(
+        &term,
+        Some(AgentStatus {
+            app: Some("not-verified".to_owned()),
+            ..AgentStatus::new(AgentState::Working)
+        }),
+    );
+    server.wait_delivery(|view| view.subscriptions.is_empty());
+    server.wait_audit(|line| {
+        result_of("cancelled")(line) && line.contains(&format!("terminal={:?}", term.0))
+    });
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            server.control.prompts()[0].end == FakePromptEnd::Cancelled
+        }),
+        "the send was never cancelled"
+    );
+
+    // Back on a verified agent, nothing restarts without a new subscribe.
+    set_state(&server, &term, AgentState::Working);
+    emit(&mut emit_wire, "agent/two", json!({"n": 2}));
+    assert_eq!(server.delivery().sends_started, 1);
+    assert_eq!(server.control.prompts().len(), 1);
+    drop(hold);
+}
+
+// AC16
+
+#[test]
 fn a_timeout_drops_the_batch_and_the_next_prompt_says_so() {
     let server = start();
     let term = agent(&server, AgentState::Working);
