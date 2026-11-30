@@ -91,6 +91,7 @@ fn request(body: &str) -> LoaderRequest {
     LoaderRequest {
         source: format!("export default async function load(ctx) {{ {body} }}"),
         params: "{}".to_owned(),
+        allowed_cli: None,
     }
 }
 
@@ -387,4 +388,76 @@ return [];"#,
         )
     );
     assert_eq!(run.trace.sources_as_of_ms(), Some(1_700_000_000_200));
+}
+
+fn request_allowing(body: &str, labels: &[&str]) -> LoaderRequest {
+    LoaderRequest {
+        allowed_cli: Some(labels.iter().map(|label| (*label).to_owned()).collect()),
+        ..request(body)
+    }
+}
+
+async fn run_allowing(sources: &Arc<Scripted>, body: &str, labels: &[&str]) -> LoaderRun {
+    engine_with(LoaderLimits::default(), sources)
+        .run_in(SpaceId("/work".to_owned()), request_allowing(body, labels))
+        .await
+        .expect("the engine answers")
+}
+
+#[tokio::test]
+async fn an_undeclared_label_is_not_approved_like_an_unknown_one() {
+    let sources = Scripted::answering(vec![text("t", "hi", 1, TraceOutcome::Ok)]);
+    let run = run_allowing(
+        &sources,
+        r#"try { await ctx.cli.run("other"); return "returned"; }
+catch (e) { return [e.name, e.code, e.message]; }"#,
+        &["t"],
+    )
+    .await;
+    let denied = CliAnswer::denied();
+    let error = denied.result.expect_err("a denial");
+    assert_eq!(
+        value(run.output),
+        json!(["SourceError", "not_approved", error.message])
+    );
+    assert!(sources.calls().is_empty(), "the sources never heard of it");
+    assert_eq!(
+        run.trace.to_json(),
+        r#"{"entries":[{"kind":"cli","label":"not approved","outcome":"denied"}],"dropped":0}"#
+    );
+}
+
+#[tokio::test]
+async fn an_uncaught_undeclared_label_fails_the_run_as_not_approved() {
+    let sources = Scripted::answering(vec![]);
+    let run = run_allowing(&sources, r#"return await ctx.cli.run("other");"#, &[]).await;
+    assert_eq!(failure(run.output).code, RunErrorCode::NotApproved);
+    assert!(sources.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_declared_label_still_needs_its_cli_approval() {
+    let sources = Scripted::answering(vec![
+        text("t", "ok", 1, TraceOutcome::Ok),
+        CliAnswer::denied(),
+    ]);
+    let run = run_allowing(
+        &sources,
+        r#"const a = await ctx.cli.run("t");
+let b;
+try { await ctx.cli.run("t"); } catch (e) { b = e.code; }
+return [a, b];"#,
+        &["t"],
+    )
+    .await;
+    assert_eq!(value(run.output), json!([{"text": "ok"}, "not_approved"]));
+    assert_eq!(sources.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn no_capability_filter_is_l2_behaviour() {
+    let sources = Scripted::answering(vec![text("anything", "ok", 1, TraceOutcome::Ok)]);
+    let run = run_in_work(&sources, r#"return await ctx.cli.run("anything");"#).await;
+    assert_eq!(value(run.output), json!({"text": "ok"}));
+    assert_eq!(sources.calls()[0].label, "anything");
 }

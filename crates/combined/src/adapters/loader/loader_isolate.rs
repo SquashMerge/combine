@@ -3,6 +3,7 @@
 //! name the JS engine.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -19,8 +20,8 @@ use super::engine::{JS_STACK_LIMIT, OOM_MARGIN};
 use super::loader_engine::{classify, Caught, Ending, LoaderLimits, Raw, Settled, Stage};
 use crate::model::SpaceId;
 use crate::ports::{
-    CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError, LoaderOutput,
-    LoaderRequest, Trace, RUN_MARGIN_MS,
+    CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError,
+    LoaderOutput, LoaderRequest, Trace, RUN_MARGIN_MS,
 };
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
@@ -350,6 +351,8 @@ struct CliRecord {
 struct CliHost {
     sources: Arc<dyn CliSources>,
     space: Option<SpaceId>,
+    /// The labels the run may call; `None` filters nothing.
+    allowed: Option<Arc<BTreeSet<String>>>,
     /// The run's deadline, in nanoseconds after `origin`.
     due: u64,
     origin: Instant,
@@ -363,12 +366,20 @@ impl CliHost {
     fn call(&self, label: String, args: String) -> String {
         let used = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let left_ms = self.due.saturating_sub(used) / 1_000_000;
-        let answer = self.sources.run(CliCall {
-            space: self.space.clone(),
-            label,
-            args: (!args.is_empty()).then_some(args),
-            budget_ms: left_ms.saturating_sub(RUN_MARGIN_MS),
-        });
+        let answer = if self
+            .allowed
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(&label))
+        {
+            CliAnswer::denied()
+        } else {
+            self.sources.run(CliCall {
+                space: self.space.clone(),
+                label,
+                args: (!args.is_empty()).then_some(args),
+                budget_ms: left_ms.saturating_sub(RUN_MARGIN_MS),
+            })
+        };
         let mut record = self.record.borrow_mut();
         record.trace.record(answer.trace);
         if let Some(fetched) = answer.fetched_unix_ms {
@@ -519,6 +530,10 @@ impl IsolateState {
         let host = CliHost {
             sources: Arc::clone(sources),
             space,
+            allowed: request
+                .allowed_cli
+                .as_ref()
+                .map(|labels| Arc::new(labels.iter().cloned().collect())),
             due,
             origin: runtime.origin,
             record: Rc::clone(&record),
@@ -561,6 +576,7 @@ mod tests {
         LoaderRequest {
             source: source.to_owned(),
             params: "{}".to_owned(),
+            allowed_cli: None,
         }
     }
 
