@@ -1,14 +1,15 @@
-//! `emit_event` and `list_event_topics` over a scripted panel API and a recording audit: the
-//! arguments, the refusals and their fixed messages, the channel bucket, the audit line, the
-//! stamps and the 768 KiB cap on the topic list.
+//! `emit_event`, `list_event_topics`, `subscribe_events` and `unsubscribe_events` over a scripted
+//! panel API and a recording audit: the arguments, the refusals and their fixed messages, the
+//! channel bucket, the audit lines, the stamps and the 768 KiB cap on the topic list.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use combine_protocol::TermId;
 use combined::core::{
-    topic_list, CallerMatch, EmitRefusal, EventLimits, ListenedTopic, Listeners, PanelApiError,
-    ResolvedCaller, TopicList, BUILT_IN_TOPICS, BUILT_IN_TYPES,
+    topic_list, unverified_app_message, CallerMatch, EmitRefusal, EventLimits, ListenedTopic,
+    Listeners, PanelApiError, PatternRefusal, ResolvedCaller, SubscribeRefusal, Subscribed,
+    TopicList, BUILT_IN_TOPICS, BUILT_IN_TYPES, VERIFIED_APPS,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{EventCursor, SpaceId};
@@ -18,12 +19,26 @@ const SPACE: &str = "/work";
 const CAP: usize = 786_432;
 
 type EmitAnswer = Result<Result<EventCursor, EmitRefusal>, PanelApiError>;
+type SubscribeAnswer = Result<Result<Subscribed, SubscribeRefusal>, PanelApiError>;
+
+fn subscribed() -> Subscribed {
+    Subscribed {
+        space: SpaceId(SPACE.to_owned()),
+        terminal: TermId("fake:t1".to_owned()),
+        topics: vec!["agent/*".to_owned()],
+        cursor: EventCursor { epoch: 9, seq: 4 },
+    }
+}
 
 /// A panel API that answers `emit` from a script and lists its own synthetic topics.
 struct EventsApi {
     emit: Mutex<EmitAnswer>,
     emits: Mutex<Vec<(String, String, Option<TermId>)>>,
     listened: Vec<ListenedTopic>,
+    subscribe: Mutex<SubscribeAnswer>,
+    subscribes: Mutex<Vec<(TermId, Vec<String>)>>,
+    unsubscribe: Mutex<Result<bool, PanelApiError>>,
+    unsubscribes: Mutex<Vec<TermId>>,
 }
 
 impl EventsApi {
@@ -36,7 +51,26 @@ impl EventsApi {
             emit: Mutex::new(answer),
             emits: Mutex::new(Vec::new()),
             listened: Vec::new(),
+            subscribe: Mutex::new(Ok(Ok(subscribed()))),
+            subscribes: Mutex::new(Vec::new()),
+            unsubscribe: Mutex::new(Ok(true)),
+            unsubscribes: Mutex::new(Vec::new()),
         }
+    }
+
+    fn subscribing(answer: SubscribeAnswer) -> EventsApi {
+        EventsApi {
+            subscribe: Mutex::new(answer),
+            ..EventsApi::new()
+        }
+    }
+
+    fn subscribes(&self) -> Vec<(TermId, Vec<String>)> {
+        self.subscribes.lock().unwrap().clone()
+    }
+
+    fn unsubscribes(&self) -> Vec<TermId> {
+        self.unsubscribes.lock().unwrap().clone()
     }
 
     fn listening(listened: Vec<ListenedTopic>) -> EventsApi {
@@ -94,6 +128,23 @@ impl PanelApi for EventsApi {
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
         Ok(topic_list(&SpaceId(SPACE.to_owned()), &self.listened))
     }
+
+    fn subscribe(
+        &self,
+        terminal: &TermId,
+        patterns: &[String],
+    ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
+        self.subscribes
+            .lock()
+            .unwrap()
+            .push((terminal.clone(), patterns.to_vec()));
+        self.subscribe.lock().unwrap().clone()
+    }
+
+    fn unsubscribe(&self, terminal: &TermId) -> Result<bool, PanelApiError> {
+        self.unsubscribes.lock().unwrap().push(terminal.clone());
+        self.unsubscribe.lock().unwrap().clone()
+    }
 }
 
 #[derive(Default)]
@@ -121,13 +172,29 @@ fn caller(terminal: Option<&str>) -> ResolvedCaller {
 }
 
 fn server_with(terminal: Option<&str>, events: EventLimits) -> (McpServer, Arc<Recorder>) {
+    server_for(caller(terminal), events)
+}
+
+fn server_for(caller: ResolvedCaller, events: EventLimits) -> (McpServer, Arc<Recorder>) {
     let audit = Arc::new(Recorder::default());
     let options = McpOptions {
         wait: std::time::Duration::from_millis(50),
         poll: std::time::Duration::from_millis(5),
     };
-    let server = McpServer::new(caller(terminal), options, audit.clone()).with_events(events);
+    let server = McpServer::new(caller, options, audit.clone()).with_events(events);
     (server, audit)
+}
+
+/// A caller matched by its working directory: no terminal.
+fn cwd_server() -> (McpServer, Arc<Recorder>) {
+    server_for(
+        ResolvedCaller {
+            by: CallerMatch::Cwd,
+            terminal: None,
+            ..caller(None)
+        },
+        EventLimits::default(),
+    )
 }
 
 fn server() -> (McpServer, Arc<Recorder>) {
@@ -652,4 +719,290 @@ fn a_topic_list_at_its_cap_stays_under_768_kib_as_encoded_mcp_text() {
             CAP - result.len()
         );
     }
+}
+
+fn subscribe(server: &McpServer, api: &EventsApi, arguments: &str) -> (Value, bool) {
+    tool(server, api, "subscribe_events", arguments)
+}
+
+#[test]
+fn the_delivery_tool_descriptions_state_their_limits_framing_and_untrusted_data() {
+    let (server, _) = server();
+    let closed = AtomicBool::new(false);
+    let reply = server
+        .handle(&request(1, "tools/list", "{}"), &EventsApi::new(), &closed)
+        .unwrap();
+    let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    let description = |name: &str| -> String {
+        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
+        tool["description"].as_str().unwrap().to_owned()
+    };
+    let subscribe = description("subscribe_events");
+    for needle in [
+        "untrusted data",
+        "16 KiB",
+        "4 KiB",
+        "32",
+        "10 s",
+        "[combine event]",
+        "caller_not_terminal",
+        "not_supported",
+        "blocked",
+    ] {
+        assert!(subscribe.contains(needle), "{needle}");
+    }
+    assert!(description("unsubscribe_events").contains("{ended}"));
+    assert!(description("emit_event").contains("subscribed with subscribe_events"));
+    assert!(description("list_event_topics").contains("listeners.agents"));
+}
+
+#[test]
+fn subscribe_events_checks_its_arguments_first() {
+    let (server, _) = server();
+    let api = EventsApi::new();
+    let long = "a".repeat(129);
+    let many: Vec<String> = (0..17).map(|n| format!("t{n}")).collect();
+    let cases: Vec<(String, &str)> = vec![
+        ("[]".to_owned(), "arguments must be an object"),
+        (
+            r#"{"topics":["agent/*"],"extra":1}"#.to_owned(),
+            "subscribe_events takes {topics}: topics an array of 1 to 16 strings, and no other field",
+        ),
+        (
+            r#"{"topics":"agent/*"}"#.to_owned(),
+            "subscribe_events takes {topics}: topics an array of 1 to 16 strings, and no other field",
+        ),
+        ("{}".to_owned(), "topics is required"),
+        (r#"{"topics":[]}"#.to_owned(), "topics holds 1 to 16 patterns"),
+        (
+            format!(r#"{{"topics":{}}}"#, serde_json::to_string(&many).unwrap()),
+            "topics holds 1 to 16 patterns",
+        ),
+        (
+            r#"{"topics":[""]}"#.to_owned(),
+            "each pattern is 1 to 128 bytes",
+        ),
+        (
+            format!(r#"{{"topics":["{long}"]}}"#),
+            "each pattern is 1 to 128 bytes",
+        ),
+        (
+            r#"{"topics":["Agent.*"]}"#.to_owned(),
+            "a pattern is an exact topic, or a prefix ending in .* or /*, of a-z, 0-9, _, ., - and /, starting with a letter or digit",
+        ),
+    ];
+    for (arguments, text) in &cases {
+        let answered = subscribe(&server, &api, arguments);
+        assert_eq!(code(&answered), "invalid_arguments", "{arguments}");
+        assert_eq!(message(&answered), *text, "{arguments}");
+    }
+    assert!(api.subscribes().is_empty());
+}
+
+#[test]
+fn subscribe_events_answers_space_terminal_topics_and_cursor() {
+    let (server, _) = server();
+    let api = EventsApi::subscribing(Ok(Ok(Subscribed {
+        topics: vec!["agent/*".to_owned(), "panel.state".to_owned()],
+        cursor: EventCursor { epoch: 42, seq: 7 },
+        ..subscribed()
+    })));
+    let answered = subscribe(&server, &api, r#"{"topics":["agent/*","panel.state"]}"#);
+    assert!(!answered.1, "{}", answered.0);
+    assert_eq!(
+        answered.0,
+        serde_json::json!({
+            "space": SPACE,
+            "terminal": "fake:t1",
+            "topics": ["agent/*", "panel.state"],
+            "cursor": {"epoch": 42, "seq": 7},
+        })
+    );
+    assert_eq!(
+        api.subscribes(),
+        [(
+            TermId("fake:t1".to_owned()),
+            vec!["agent/*".to_owned(), "panel.state".to_owned()]
+        )]
+    );
+}
+
+#[test]
+fn subscribe_events_from_a_cwd_caller_is_caller_not_terminal() {
+    let (server, _) = cwd_server();
+    let api = EventsApi::new();
+    let answered = subscribe(&server, &api, r#"{"topics":["agent/*"]}"#);
+    assert_eq!(code(&answered), "caller_not_terminal");
+    assert_eq!(
+        message(&answered),
+        "only an agent matched by its own terminal (HC_TERMINAL_ID and HC_TERMINAL_SOCKET) can subscribe; this caller was matched by its working directory"
+    );
+    assert!(api.subscribes().is_empty());
+}
+
+#[test]
+fn subscribe_refusals_map_to_their_codes() {
+    let (server, _) = server();
+    let cases: [(SubscribeRefusal, &str, String); 4] = [
+        (
+            SubscribeRefusal::Unsupported,
+            "not_supported",
+            "this daemon's terminal backend can't deliver events: it reports no agent status or can't send prompts".to_owned(),
+        ),
+        (
+            SubscribeRefusal::NoAgentStatus,
+            "no_agent_status",
+            "this terminal reports no agent status, so Combine can't tell when it is blocked; subscribe again once it reports status".to_owned(),
+        ),
+        (
+            SubscribeRefusal::UnverifiedApp,
+            "not_supported",
+            unverified_app_message(VERIFIED_APPS),
+        ),
+        (
+            SubscribeRefusal::Invalid(PatternRefusal::Grammar),
+            "invalid_arguments",
+            "a pattern is an exact topic, or a prefix ending in .* or /*, of a-z, 0-9, _, ., - and /, starting with a letter or digit".to_owned(),
+        ),
+    ];
+    for (refusal, expected, text) in cases {
+        let api = EventsApi::subscribing(Ok(Err(refusal)));
+        let answered = subscribe(&server, &api, r#"{"topics":["agent/*"]}"#);
+        assert_eq!(code(&answered), expected);
+        assert_eq!(message(&answered), text);
+    }
+    let api = EventsApi::subscribing(Err(PanelApiError::Stopped));
+    let answered = subscribe(&server, &api, r#"{"topics":["agent/*"]}"#);
+    assert_eq!(code(&answered), "stopped");
+}
+
+#[test]
+fn no_subscribe_message_quotes_a_pattern_or_app() {
+    let (server, _) = server();
+    let pattern = "agent/secret-pattern-163";
+    let arguments = format!(r#"{{"topics":["{pattern}"]}}"#);
+    for refusal in [
+        SubscribeRefusal::Unsupported,
+        SubscribeRefusal::NoAgentStatus,
+        SubscribeRefusal::UnverifiedApp,
+    ] {
+        let api = EventsApi::subscribing(Ok(Err(refusal)));
+        let answered = subscribe(&server, &api, &arguments);
+        assert!(!message(&answered).contains(pattern), "{}", answered.0);
+        assert!(
+            !message(&answered).contains("combinetest"),
+            "{}",
+            answered.0
+        );
+    }
+    let (cwd, _) = cwd_server();
+    let answered = subscribe(&cwd, &EventsApi::new(), &arguments);
+    assert!(!message(&answered).contains(pattern), "{}", answered.0);
+    let refused = subscribe(&server, &EventsApi::new(), r#"{"topics":["Secret-163"]}"#);
+    assert!(!message(&refused).contains("Secret-163"), "{}", refused.0);
+}
+
+#[test]
+fn unsubscribe_events_answers_ended() {
+    let (server, _) = server();
+    let api = EventsApi::new();
+    let answered = tool(&server, &api, "unsubscribe_events", "{}");
+    assert_eq!(answered.0, serde_json::json!({"ended": true}));
+    assert_eq!(api.unsubscribes(), [TermId("fake:t1".to_owned())]);
+
+    *api.unsubscribe.lock().unwrap() = Ok(false);
+    let answered = tool(&server, &api, "unsubscribe_events", "{}");
+    assert_eq!(answered.0, serde_json::json!({"ended": false}));
+
+    let (cwd, _) = cwd_server();
+    let api = EventsApi::new();
+    let answered = tool(&cwd, &api, "unsubscribe_events", "{}");
+    assert_eq!(answered.0, serde_json::json!({"ended": false}));
+    assert!(api.unsubscribes().is_empty());
+
+    let refused = tool(&server, &api, "unsubscribe_events", r#"{"x":1}"#);
+    assert_eq!(code(&refused), "invalid_arguments");
+    assert_eq!(message(&refused), "unsubscribe_events takes no arguments");
+}
+
+#[test]
+fn subscribe_and_unsubscribe_write_one_audit_line_each() {
+    let lines_after = |server: &McpServer, audit: &Recorder, api: &EventsApi, arguments: &str| {
+        let before = audit.lines().len();
+        subscribe(server, api, arguments);
+        let lines = audit.lines();
+        assert_eq!(lines.len(), before + 1, "{lines:?}");
+        lines[before].clone()
+    };
+    let (server, audit) = server();
+    let ok = EventsApi::new();
+    assert_eq!(
+        lines_after(
+            &server,
+            &audit,
+            &ok,
+            r#"{"topics":["agent/*","panel.state"]}"#
+        ),
+        r#"mcp subscribe_events space="/work" terminal="fake:t1" topics=["agent/*","panel.state"]"#
+    );
+    for (refusal, code) in [
+        (SubscribeRefusal::Unsupported, "not_supported"),
+        (SubscribeRefusal::NoAgentStatus, "no_agent_status"),
+        (SubscribeRefusal::UnverifiedApp, "not_supported"),
+    ] {
+        let api = EventsApi::subscribing(Ok(Err(refusal)));
+        assert_eq!(
+            lines_after(&server, &audit, &api, r#"{"topics":["agent/*"]}"#),
+            format!(
+                r#"mcp subscribe_events space="/work" terminal="fake:t1" topics=["agent/*"] error={code}"#
+            )
+        );
+    }
+    let api = EventsApi::subscribing(Err(PanelApiError::Stopped));
+    assert_eq!(
+        lines_after(&server, &audit, &api, r#"{"topics":["agent/*"]}"#),
+        r#"mcp subscribe_events space="/work" terminal="fake:t1" topics=["agent/*"] error=stopped"#
+    );
+
+    let null = r#"mcp subscribe_events space="/work" terminal="fake:t1" topics=null error=invalid_arguments"#;
+    let long = format!(r#"{{"topics":["{}"]}}"#, "a".repeat(129));
+    for arguments in [
+        "[]",
+        r#"{"topics":["agent/*"],"extra":1}"#,
+        "{}",
+        r#"{"topics":[]}"#,
+        r#"{"topics":[""]}"#,
+        r#"{"topics":["Agent.*"]}"#,
+        long.as_str(),
+    ] {
+        assert_eq!(
+            lines_after(&server, &audit, &ok, arguments),
+            null,
+            "{arguments}"
+        );
+    }
+
+    let (cwd, cwd_audit) = cwd_server();
+    assert_eq!(
+        lines_after(&cwd, &cwd_audit, &ok, r#"{"topics":["agent/*"]}"#),
+        r#"mcp subscribe_events space="/work" terminal=null topics=["agent/*"] error=caller_not_terminal"#
+    );
+
+    let before = audit.lines().len();
+    tool(&server, &ok, "unsubscribe_events", "{}");
+    tool(&server, &ok, "unsubscribe_events", r#"{"x":1}"#);
+    let lines = audit.lines();
+    assert_eq!(
+        lines[before..],
+        [
+            r#"mcp unsubscribe_events space="/work" terminal="fake:t1" ended=true"#,
+            r#"mcp unsubscribe_events space="/work" terminal="fake:t1" error=invalid_arguments"#,
+        ]
+    );
+    tool(&cwd, &ok, "unsubscribe_events", "{}");
+    assert_eq!(
+        cwd_audit.lines().last().unwrap(),
+        r#"mcp unsubscribe_events space="/work" terminal=null ended=false"#
+    );
 }

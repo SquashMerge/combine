@@ -77,3 +77,30 @@ fn shipped_daemon_refuses_the_fake_backend() {
     );
     assert!(!socket.exists());
 }
+
+#[test]
+fn shipped_daemon_ignores_the_test_app_variable() {
+    let scratch = Scratch::new();
+    let config = scratch.0.join("daemon.json");
+    let text = serde_json::json!({
+        "version": 1,
+        "backend": "herdr-core",
+        "herdr_core_socket": scratch.0.join("no-hc.sock"),
+        "data_dir": scratch.0.join("data"),
+        "socket": scratch.0.join("combined.sock"),
+    });
+    fs::write(&config, serde_json::to_vec(&text).unwrap()).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_combined"))
+        .env_clear()
+        .env("HOME", scratch.0.join("home"))
+        .env("COMBINE_TEST_VERIFIED_APP", "combinetest")
+        .args(["serve", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(3));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("COMBINE_TEST_VERIFIED_APP"), "{stderr}");
+}

@@ -264,8 +264,19 @@ pub enum Served {
 pub async fn serve_after_build<S: Future<Output = ()>>(
     parts: ServerParts,
     socket_path: &Path,
+    shutdown: Pin<&mut S>,
+    stats: Arc<ServerStats>,
+) -> Result<Served, StartError> {
+    serve_after_build_with(parts, socket_path, shutdown, stats, ServeOptions::default()).await
+}
+
+/// [`serve_after_build`] with the server's `options`.
+pub async fn serve_after_build_with<S: Future<Output = ()>>(
+    parts: ServerParts,
+    socket_path: &Path,
     mut shutdown: Pin<&mut S>,
     stats: Arc<ServerStats>,
+    options: ServeOptions,
 ) -> Result<Served, StartError> {
     let backend = Arc::clone(parts.driver.backend());
     let Some(watched) = rpc::until_shutdown(shutdown.as_mut(), rpc::watch_backend(&*backend)).await
@@ -274,17 +285,40 @@ pub async fn serve_after_build<S: Future<Output = ()>>(
     };
     let watched = watched.map_err(StartError::from)?;
     let bound = socket::bind(socket_path)?;
-    rpc::serve_watched(
-        bound,
-        parts,
-        watched,
-        ServeOptions::default(),
-        shutdown,
-        stats,
-    )
-    .await
-    .map_err(StartError::from)?;
+    rpc::serve_watched(bound, parts, watched, options, shutdown, stats)
+        .await
+        .map_err(StartError::from)?;
     Ok(Served::Stopped)
+}
+
+/// The variable a test build reads for one more agent `app` that event delivery accepts.
+#[cfg(feature = "test-support")]
+pub const TEST_VERIFIED_APP_VAR: &str = "COMBINE_TEST_VERIFIED_APP";
+
+/// The server's options. A test build also reads [`TEST_VERIFIED_APP_VAR`]; a shipped build
+/// never does.
+#[cfg(feature = "test-support")]
+fn serve_options() -> ServeOptions {
+    let mut options = ServeOptions::default();
+    if let Some(value) = std::env::var_os(TEST_VERIFIED_APP_VAR) {
+        match value.into_string() {
+            Ok(app) if (1..=64).contains(&app.len()) && !app.chars().any(char::is_control) => {
+                eprintln!(
+                    "combined: test build: subscriptions also accept the agent app {app:?} ({TEST_VERIFIED_APP_VAR})"
+                );
+                options.extra_verified_apps.push(app);
+            }
+            _ => eprintln!(
+                "combined: test build: {TEST_VERIFIED_APP_VAR} ignored: not 1 to 64 bytes without control characters"
+            ),
+        }
+    }
+    options
+}
+
+#[cfg(not(feature = "test-support"))]
+fn serve_options() -> ServeOptions {
+    ServeOptions::default()
 }
 
 /// Runs the daemon until it fails or gets SIGTERM or SIGINT, which write every pending layout
@@ -304,6 +338,7 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
             backend::BackendChoice::Fake => "fake".to_string(),
         }
     );
+    let options = serve_options();
 
     // Held until this function returns: it is the data directory's lock.
     let data_dir =
@@ -357,11 +392,12 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
             },
         )?;
         parts.caller_identity = backend::caller_identity(&resolved.backend);
-        serve_after_build(
+        serve_after_build_with(
             parts,
             &resolved.socket,
             shutdown.as_mut(),
             Arc::new(ServerStats::new()),
+            options,
         )
         .await
     });

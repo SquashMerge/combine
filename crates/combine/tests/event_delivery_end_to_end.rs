@@ -1,0 +1,368 @@
+//! Event delivery across the daemon and the real `combine mcp` shim: an agent's shim subscribes,
+//! another caller emits, and the prompt lands in the agent's terminal on the fake backend
+//! (M3-E2b AC4 to AC8, AC18, AC23, AC28). Every wait is a poll with a deadline, and an absence is
+//! read through the delivery view after a tool reply.
+
+mod shim_support;
+
+use std::path::Path;
+use std::time::Duration;
+
+use combine_protocol::TermId;
+use combined::core::{prompt_header, DeliveryLimits};
+use combined::model::{AgentState, AgentStatus, BusEvent, SpaceId};
+use combined::rpc::ServeOptions;
+use combined::testing::{
+    attach, read_until_tail, wait_until, FakeConfig, FakePromptEnd, WireClient,
+};
+use serde_json::{json, Value};
+use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck};
+
+const APP: &str = "combinetest";
+
+fn backend(agent_state: bool, prompt_delivery: bool) -> FakeConfig {
+    let mut config = FakeConfig::default();
+    config.capabilities.agent_state = agent_state;
+    config.capabilities.prompt_delivery = prompt_delivery;
+    config
+}
+
+fn start_with(config: FakeConfig) -> PanelServer {
+    let server = PanelServer::start_with_backend(
+        PanelServerConfig {
+            options: ServeOptions {
+                mcp_wait: Duration::from_millis(200),
+                mcp_poll: Duration::from_millis(10),
+                delivery: DeliveryLimits {
+                    spacing_ms: 0,
+                    send_timeout_ms: 600_000,
+                    ..DeliveryLimits::default()
+                },
+                extra_verified_apps: vec![APP.to_owned()],
+                ..ServeOptions::default()
+            },
+            diagram: TestDiagramCheck::Fake,
+            ..PanelServerConfig::default()
+        },
+        config,
+    );
+    drop(WireClient::open(&server.socket));
+    server
+}
+
+fn start() -> PanelServer {
+    start_with(backend(true, true))
+}
+
+fn payload(event: &BusEvent) -> Value {
+    serde_json::from_str(&event.payload).unwrap()
+}
+
+/// Reports `app` in `state` for the terminal and waits until the daemon has taken it.
+fn set_status(server: &PanelServer, space: &SpaceId, term: &TermId, app: &str, state: &str) {
+    let state_value = match state {
+        "working" => AgentState::Working,
+        "blocked" => AgentState::Blocked,
+        other => panic!("no state {other}"),
+    };
+    server.control.set_agent(
+        term,
+        Some(AgentStatus {
+            app: Some(app.to_owned()),
+            ..AgentStatus::new(state_value)
+        }),
+    );
+    server.wait_events(space, |events| {
+        events
+            .iter()
+            .rev()
+            .find(|event| event.topic == "agent.status" && payload(event)["terminal"] == term.0)
+            .is_some_and(|event| payload(event)["status"]["state"] == state)
+    });
+}
+
+/// A terminal in `cwd`, listed, and reporting the test app as working.
+fn agent_in(server: &PanelServer, cwd: &Path) -> TermId {
+    let term = server.spawn_terminal_in(cwd);
+    server.wait_listed(cwd);
+    set_status(
+        server,
+        &SpaceId(cwd.to_str().unwrap().to_owned()),
+        &term,
+        APP,
+        "working",
+    );
+    term
+}
+
+fn agent(server: &PanelServer) -> TermId {
+    agent_in(server, Path::new(&server.space.0))
+}
+
+fn terminal_shim(server: &PanelServer, term: &TermId, cwd: &Path) -> Shim {
+    let socket = server.socket.to_str().unwrap().to_owned();
+    server.callers.set_socket(Some(&socket));
+    let mut shim = Shim::spawn(
+        server,
+        ShimEnv {
+            cwd: cwd.to_path_buf(),
+            terminal_id: Some(term.0.strip_prefix("fake:").unwrap().to_owned()),
+            terminal_socket: Some(socket),
+            ..ShimEnv::new(server)
+        },
+    );
+    shim.wait_loaded();
+    shim
+}
+
+fn cwd_shim(server: &PanelServer, cwd: &Path) -> Shim {
+    let mut shim = Shim::spawn(
+        server,
+        ShimEnv {
+            cwd: cwd.to_path_buf(),
+            ..ShimEnv::new(server)
+        },
+    );
+    shim.wait_loaded();
+    shim
+}
+
+fn subscribe(shim: &mut Shim, topics: Value) -> Value {
+    let answered = shim.call_tool("subscribe_events", json!({ "topics": topics }));
+    assert!(!answered.is_error, "{answered:?}");
+    answered.body
+}
+
+fn emit(shim: &mut Shim, topic: &str, payload: Value) {
+    let answered = shim.call_tool("emit_event", json!({"topic": topic, "payload": payload}));
+    assert!(!answered.is_error, "{answered:?}");
+}
+
+/// An emit and its reply, then the barrier: no send began and no prompt was recorded.
+fn assert_nothing_sent(server: &PanelServer, emitter: &mut Shim, started: u64) {
+    emit(emitter, "agent/after", json!({"n": 0}));
+    assert_eq!(server.delivery().sends_started, started);
+    assert!(server.control.prompts().is_empty());
+}
+
+// AC28
+
+#[test]
+fn subscribe_events_then_an_event_is_delivered_as_one_framed_prompt() {
+    let server = start();
+    let space = SpaceId(server.space.0.clone());
+    let term = agent(&server);
+    let mut sub = terminal_shim(&server, &term, Path::new(&server.space.0));
+    let subscribed = subscribe(&mut sub, json!(["agent/*"]));
+    assert_eq!(subscribed["terminal"], term.0);
+    assert_eq!(subscribed["space"], space.0);
+    let epoch = subscribed["cursor"]["epoch"].as_u64().unwrap();
+    let seq = subscribed["cursor"]["seq"].as_u64().unwrap();
+
+    let mut emitter = cwd_shim(&server, Path::new(&server.space.0));
+    emit(&mut emitter, "agent/handoff", json!({"task": "review"}));
+    let prompts = server.wait_prompts(1);
+    assert_eq!(prompts[0].term, term);
+    let lines: Vec<&str> = prompts[0].text.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            prompt_header(&space, epoch, 1).as_str(),
+            format!(
+                "[combine event] #{} agent/handoff from agent (no terminal), provenance agent: {{\"task\":\"review\"}}",
+                seq + 1
+            )
+            .as_str(),
+        ]
+    );
+    let line = server.wait_audit(|line| line.starts_with("event delivery "));
+    assert_eq!(
+        line,
+        format!(
+            "event delivery space={:?} terminal={:?} events=1 dropped=0 result=ok",
+            space.0, term.0
+        )
+    );
+}
+
+// AC4, AC5, AC6
+
+#[test]
+fn caller_not_terminal_no_agent_status_and_not_supported() {
+    let server = start();
+    let work = Path::new(&server.space.0).to_path_buf();
+    let _ = agent(&server);
+    let mut cwd = cwd_shim(&server, &work);
+    let refused = cwd.call_tool("subscribe_events", json!({"topics": ["agent/*"]}));
+    assert_eq!(refused.code(), "caller_not_terminal");
+
+    let silent = server.spawn_terminal();
+    server.wait_listed(&work);
+    let mut no_status = terminal_shim(&server, &silent, &work);
+    let refused = no_status.call_tool("subscribe_events", json!({"topics": ["agent/*"]}));
+    assert_eq!(refused.code(), "no_agent_status");
+
+    let space = SpaceId(server.space.0.clone());
+    set_status(&server, &space, &silent, "other-agent", "working");
+    let refused = no_status.call_tool("subscribe_events", json!({"topics": ["agent/*"]}));
+    assert_eq!(refused.code(), "not_supported");
+    assert!(server.delivery().subscriptions.is_empty());
+
+    for config in [backend(true, false), backend(false, true)] {
+        let server = start_with(config);
+        let work = Path::new(&server.space.0).to_path_buf();
+        let term = server.spawn_terminal();
+        server.wait_listed(&work);
+        let mut shim = terminal_shim(&server, &term, &work);
+        let refused = shim.call_tool("subscribe_events", json!({"topics": ["agent/*"]}));
+        assert_eq!(refused.code(), "not_supported");
+    }
+}
+
+// AC7
+
+#[test]
+fn unsubscribe_events_ends_it_and_nothing_is_sent_after() {
+    let server = start();
+    let work = Path::new(&server.space.0).to_path_buf();
+    let term = agent(&server);
+    let mut sub = terminal_shim(&server, &term, &work);
+    subscribe(&mut sub, json!(["agent/*"]));
+    assert_eq!(
+        sub.call_tool("unsubscribe_events", json!({})).body,
+        json!({"ended": true})
+    );
+    assert_eq!(
+        sub.call_tool("unsubscribe_events", json!({})).body,
+        json!({"ended": false})
+    );
+    let mut emitter = cwd_shim(&server, &work);
+    assert!(server.delivery().subscriptions.is_empty());
+    assert_nothing_sent(&server, &mut emitter, 0);
+}
+
+// AC8
+
+#[test]
+fn terminal_exit_and_loss_end_it() {
+    let server = start();
+    let work = Path::new(&server.space.0).to_path_buf();
+    let exits = agent(&server);
+    let lost = agent(&server);
+    let mut first = terminal_shim(&server, &exits, &work);
+    let mut second = terminal_shim(&server, &lost, &work);
+    subscribe(&mut first, json!(["agent/*"]));
+    subscribe(&mut second, json!(["agent/*"]));
+    assert_eq!(server.delivery().subscriptions.len(), 2);
+
+    server.control.exit(&exits, Some(0));
+    server.control.lose(&lost);
+    server.wait_delivery(|view| view.subscriptions.is_empty());
+    let mut emitter = cwd_shim(&server, &work);
+    assert_nothing_sent(&server, &mut emitter, 0);
+}
+
+// AC8
+
+#[test]
+fn closing_the_shim_ends_it() {
+    let server = start();
+    let work = Path::new(&server.space.0).to_path_buf();
+    let term = agent(&server);
+    let mut sub = terminal_shim(&server, &term, &work);
+    subscribe(&mut sub, json!(["agent/*"]));
+    sub.close_stdin();
+    sub.wait_exit(Duration::from_secs(10));
+    server.wait_delivery(|view| view.subscriptions.is_empty());
+    let mut emitter = cwd_shim(&server, &work);
+    assert_nothing_sent(&server, &mut emitter, 0);
+}
+
+// AC8
+
+#[test]
+fn a_daemon_restart_ends_it() {
+    let mut server = start();
+    let work = Path::new(&server.space.0).to_path_buf();
+    let term = agent(&server);
+    let mut sub = terminal_shim(&server, &term, &work);
+    subscribe(&mut sub, json!(["agent/*"]));
+    assert_eq!(server.delivery().subscriptions.len(), 1);
+
+    server.restart();
+    drop(WireClient::open(&server.socket));
+    server.wait_listed(&work);
+    assert!(server.delivery().subscriptions.is_empty());
+    let mut emitter = cwd_shim(&server, &work);
+    assert_nothing_sent(&server, &mut emitter, 0);
+}
+
+// AC28
+
+#[test]
+fn two_spaces_see_only_their_own_events() {
+    let server = start();
+    let work = Path::new(&server.space.0).to_path_buf();
+    let other = server.dir.path().join("w2");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    let in_a = agent(&server);
+    let in_b = agent_in(&server, &other);
+    let mut sub_a = terminal_shim(&server, &in_a, &work);
+    let mut sub_b = terminal_shim(&server, &in_b, &other);
+    subscribe(&mut sub_a, json!(["agent/*"]));
+    subscribe(&mut sub_b, json!(["agent/*"]));
+    let mut emit_a = cwd_shim(&server, &work);
+    let mut emit_b = cwd_shim(&server, &other);
+
+    emit(&mut emit_a, "agent/in-a", json!({"n": 1}));
+    server.wait_prompts(1);
+    emit(&mut emit_b, "agent/in-b", json!({"n": 2}));
+    let prompts = server.wait_prompts(2);
+    assert_eq!(prompts.len(), 2);
+    assert_eq!(prompts[0].term, in_a);
+    assert!(prompts[0]
+        .text
+        .contains(&format!("in {:?}", server.space.0)));
+    assert!(prompts[0].text.contains(" agent/in-a "));
+    assert!(!prompts[0].text.contains("agent/in-b"));
+    assert_eq!(prompts[1].term, in_b);
+    assert!(prompts[1]
+        .text
+        .contains(&format!("in {:?}", other.to_str().unwrap())));
+    assert!(prompts[1].text.contains(" agent/in-b "));
+    assert!(!prompts[1].text.contains("agent/in-a"));
+}
+
+// AC23
+
+#[test]
+fn terminal_output_flows_while_a_send_is_held() {
+    let server = start();
+    let work = Path::new(&server.space.0).to_path_buf();
+    let term = agent(&server);
+    let hold = server.control.hold_sends();
+    let mut sub = terminal_shim(&server, &term, &work);
+    subscribe(&mut sub, json!(["agent/*"]));
+    let mut emitter = cwd_shim(&server, &work);
+    emit(&mut emitter, "agent/held", json!({"n": 1}));
+    let prompts = server.wait_prompts(1);
+    assert_eq!(prompts[0].end, FakePromptEnd::Waiting);
+
+    let (mut viewer, _) = WireClient::open(&server.socket);
+    let attachment = attach(&mut viewer, &term);
+    server.control.emit(&term, b"marker-delivery");
+    let read = read_until_tail(
+        &mut viewer,
+        attachment,
+        b"marker-delivery",
+        Duration::from_secs(5),
+    );
+    assert!(read.is_some(), "the marker didn't reach the viewer in 5 s");
+
+    hold.release();
+    server.wait_audit(|line| line.starts_with("event delivery ") && line.ends_with("result=ok"));
+    assert!(wait_until(Duration::from_secs(5), || server
+        .delivery()
+        .slots
+        .is_empty()));
+}
