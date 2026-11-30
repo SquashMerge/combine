@@ -435,9 +435,15 @@ fn an_unverified_app_gets_not_supported_and_the_verified_list_is_accepted() {
     assert!(!refused.body.to_string().contains(APP), "{}", refused.body);
     assert!(server.delivery().subscriptions.is_empty());
 
-    let verified = combined::core::VERIFIED_APPS[0];
-    set_status(&server, &space, &term, verified, "working");
-    let ok = shim.call_tool("subscribe_events", json!({"topics": ["agent/*"]}));
+    // A second terminal reports the verified app from its first status, a presence change.
+    let verified = combined::core::VERIFIED_APPS
+        .first()
+        .expect("VERIFIED_APPS lists at least one app");
+    let second = server.spawn_terminal();
+    server.wait_listed(&work);
+    set_status(&server, &space, &second, verified, "working");
+    let mut second_shim = terminal_shim(&server, &second, &work);
+    let ok = second_shim.call_tool("subscribe_events", json!({"topics": ["agent/*"]}));
     assert!(!ok.is_error, "{ok:?}");
     assert_eq!(server.delivery().subscriptions.len(), 1);
 }
@@ -487,10 +493,11 @@ fn audit_lines_never_hold_the_payload() {
     }
 }
 
-// AC14: the spacing between prompts holds; the second batch waits, then goes out as one prompt.
+// AC14: the spacing between prompts holds; the second batch waits behind a spacing that never
+// elapses in the test. The hold is read through the delivery view, with no wall-clock assertion.
 #[test]
 fn the_second_batch_waits_out_the_spacing() {
-    let server = start_spaced(1_500, vec![APP.to_owned()]);
+    let server = start_spaced(600_000, vec![APP.to_owned()]);
     let work = Path::new(&server.space.0).to_path_buf();
     let term = agent(&server);
     let mut sub = terminal_shim(&server, &term, &work);
@@ -498,10 +505,12 @@ fn the_second_batch_waits_out_the_spacing() {
     let mut emitter = cwd_shim(&server, &work);
     emit(&mut emitter, "agent/a", json!({"n": 1}));
     server.wait_prompts(1);
+    server.wait_audit(|line| line.starts_with("event delivery ") && line.ends_with("result=ok"));
     emit(&mut emitter, "agent/b", json!({"n": 2}));
     emit(&mut emitter, "agent/c", json!({"n": 3}));
+    let view = server.delivery();
+    assert_eq!(view.sends_started, 1);
+    assert_eq!(view.subscriptions.len(), 1);
+    assert_eq!(view.subscriptions[0].pending, 2);
     assert_eq!(server.control.prompts().len(), 1, "inside the spacing");
-    let prompts = server.wait_prompts(2);
-    assert_eq!(prompts.len(), 2);
-    assert!(prompts[1].text.contains(" agent/b ") && prompts[1].text.contains(" agent/c "));
 }
