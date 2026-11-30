@@ -845,6 +845,23 @@ fn an_installed_plugin_whose_store_copy_is_a_symlink_is_written_again() {
     assert_repaired(&scene, &outcome);
 }
 
+/// A repair changes no install record, so it removes no other store folder: a folder no record
+/// names when the repair read trust.json may be one a newer trust.json names.
+#[test]
+fn a_repair_leaves_other_store_folders_alone() {
+    let other = "d".repeat(64);
+    let (scene, outcome) = reinstall_after(|folder| {
+        fs::remove_dir_all(folder).unwrap();
+        let other = folder.with_file_name("d".repeat(64));
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("plugin.json"), "{}").unwrap();
+    });
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert_real_copy(&scene);
+    assert_eq!(daemon_verdict(&scene), Ok(()));
+    assert_eq!(scene.store(), BTreeSet::from([scene.hash(), other]));
+}
+
 #[test]
 fn a_sixty_fifth_install_is_refused() {
     let scene = Scene::new();

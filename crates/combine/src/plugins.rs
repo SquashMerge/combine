@@ -878,7 +878,9 @@ fn commit(
 
 /// Writes the store folder of an install whose record already names this plugin hash, when the
 /// folder can't be used: the bytes are the ones that hash was approved for. trust.json is
-/// unchanged.
+/// unchanged, so the repair orphans no other folder and collects none: a folder the trust.json
+/// it read doesn't name may be one a newer trust.json does. `write_store` removes its own temp
+/// and moved-aside folders.
 fn repair(trust_dir: &Path, install: &PluginInstall, tree: &Tree) -> Step<()> {
     let path = trust_dir.join(TRUST_FILE);
     let lock = lock_trust(trust_dir, &path)?;
@@ -891,7 +893,6 @@ fn repair(trust_dir: &Path, install: &PluginInstall, tree: &Tree) -> Step<()> {
     }
     let store = Store::open(trust_dir)?;
     write_store(&store, install, tree)?;
-    clean_store(&store, &current);
     drop(lock);
     Ok(())
 }
