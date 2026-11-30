@@ -5,7 +5,8 @@ use std::fmt;
 
 use async_trait::async_trait;
 
-use crate::model::json_len;
+use crate::model::{json_len, SpaceId};
+use crate::ports::cli_sources::SourceCatalog;
 
 /// The most bytes of loader source a run takes.
 pub const LOADER_SOURCE_MAX_BYTES: usize = 204_800;
@@ -75,7 +76,7 @@ impl fmt::Display for RunErrorCode {
 
 /// A run that did not finish.
 ///
-/// The engine sets only loader_error, time_limit and memory_limit; summary is the daemon's text
+/// The engine sets only loader_error, time_limit, memory_limit and not_approved; summary is the daemon's text
 /// and loader_message the loader's own, untrusted, at most 1 KiB. A reply's `error.message` is
 /// the summary, never this.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +170,15 @@ impl TraceEntry {
         }
     }
 
+    /// A call of the CLI source `label`.
+    pub fn cli(label: &str, outcome: TraceOutcome) -> TraceEntry {
+        TraceEntry {
+            kind: TraceKind::Cli,
+            label: label.to_owned(),
+            outcome,
+        }
+    }
+
     /// A project file read.
     pub fn project_file(outcome: TraceOutcome) -> TraceEntry {
         TraceEntry {
@@ -211,6 +221,8 @@ pub struct Trace {
     /// read through [`Trace::entries_len`].
     entries_len: usize,
     dropped: u64,
+    /// The oldest fetch time, in Unix milliseconds, of the source results the run used.
+    oldest_fetch_ms: Option<u64>,
 }
 
 impl Trace {
@@ -233,6 +245,16 @@ impl Trace {
         } else {
             self.dropped = self.dropped.saturating_add(1);
         }
+    }
+
+    /// Notes that the run used a source result fetched at `unix_ms`; the oldest is kept.
+    pub fn note_fetch(&mut self, unix_ms: u64) {
+        self.oldest_fetch_ms = Some(self.oldest_fetch_ms.map_or(unix_ms, |old| old.min(unix_ms)));
+    }
+
+    /// The oldest fetch time noted, in Unix milliseconds.
+    pub fn sources_as_of_ms(&self) -> Option<u64> {
+        self.oldest_fetch_ms
     }
 
     pub fn entries(&self) -> &[TraceEntry] {
@@ -304,4 +326,18 @@ impl std::error::Error for LoaderEngineError {}
 #[async_trait]
 pub trait LoaderEngine: Send + Sync {
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError>;
+
+    /// A run whose CLI sources run in `space`'s folder.
+    async fn run_in(
+        &self,
+        _space: SpaceId,
+        request: LoaderRequest,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.run(request).await
+    }
+
+    /// The CLI sources this engine's loaders may call.
+    fn list_sources(&self) -> SourceCatalog {
+        SourceCatalog::default()
+    }
 }

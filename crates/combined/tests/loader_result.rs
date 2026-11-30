@@ -1584,3 +1584,55 @@ fn a_long_pointer_is_cut_at_a_whole_segment() {
     ));
     assert_eq!(failed.pointer.as_deref(), Some("/cells"));
 }
+
+fn run_with_fetch(output: &str, fetch: Option<u64>) -> LoaderRun {
+    let mut trace = Trace::new();
+    if let Some(unix_ms) = fetch {
+        trace.note_fetch(unix_ms);
+    }
+    LoaderRun {
+        output: LoaderOutput::Returned(output.to_owned()),
+        trace,
+        finished_ms: NOW,
+    }
+}
+
+fn finished_as_of(run: &LoaderRun) -> String {
+    match finish_run(registry(), &plain("combine/log@1"), run) {
+        RunReport::Valid(valid) => valid.as_of,
+        RunReport::Failed(failed) => panic!("{failed:?}"),
+    }
+}
+
+#[test]
+fn as_of_defaults_to_the_oldest_source_fetch() {
+    let oldest = NOW - 60_000;
+    let mut run = run_with_fetch("[]", Some(NOW - 1_000));
+    run.trace.note_fetch(oldest);
+    assert_eq!(finished_as_of(&run), format_rfc3339_ms(oldest));
+    let bare = run_with_fetch("{\"type\":\"combine/log@1\",\"records\":[]}", Some(oldest));
+    assert_eq!(finished_as_of(&bare), format_rfc3339_ms(oldest));
+    assert_eq!(
+        finished_as_of(&run_with_fetch("[]", None)),
+        format_rfc3339_ms(NOW)
+    );
+}
+
+#[test]
+fn a_fetch_after_the_finish_defaults_to_the_finish() {
+    let run = run_with_fetch("[]", Some(NOW + 5_000));
+    assert_eq!(finished_as_of(&run), format_rfc3339_ms(NOW));
+}
+
+#[test]
+fn a_loader_as_of_may_still_be_any_time_up_to_the_finish() {
+    let oldest = NOW - 60_000;
+    let newer = format_rfc3339_ms(NOW - 1_000);
+    let text = json!({"type": "combine/log@1", "records": [], "as_of": newer}).to_string();
+    assert_eq!(finished_as_of(&run_with_fetch(&text, Some(oldest))), newer);
+    let later = format_rfc3339_ms(NOW + 1_000);
+    let text = json!({"type": "combine/log@1", "records": [], "as_of": later}).to_string();
+    let run = run_with_fetch(&text, Some(oldest));
+    let failed = failure(finish_run(registry(), &plain("combine/log@1"), &run));
+    assert_eq!(failed.pointer.as_deref(), Some("/as_of"));
+}

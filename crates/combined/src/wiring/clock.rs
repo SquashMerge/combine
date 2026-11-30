@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::model::Millis;
-use crate::ports::WallClock;
+use crate::ports::{Monotonic, WallClock};
 
 #[derive(Debug, Clone, Copy)]
 pub struct MonotonicClock {
@@ -31,6 +31,12 @@ impl MonotonicClock {
 impl Default for MonotonicClock {
     fn default() -> Self {
         MonotonicClock::new()
+    }
+}
+
+impl Monotonic for MonotonicClock {
+    fn now(&self) -> Millis {
+        MonotonicClock::now(self)
     }
 }
 

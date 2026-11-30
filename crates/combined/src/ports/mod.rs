@@ -1,13 +1,17 @@
-//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram check and the loader engine.
+//! Traits core needs from the outside world: the terminal backend, the git probe, the caller identity, the file store, the scratch store, the wall clock, the project folder check, the diagram check, the loader engine, the CLI sources, the source runner, the settings watch and the monotonic clock.
 
 mod backend;
 mod caller_identity;
+mod cli_sources;
 mod diagram_check;
 mod file_store;
 mod git_probe;
 mod loader_engine;
+mod monotonic;
 mod project_dirs;
 mod scratch_store;
+mod settings_watch;
+mod source_runner;
 mod wall_clock;
 
 #[cfg(feature = "test-support")]
@@ -17,6 +21,10 @@ pub use backend::{
     Capabilities, TerminalBackend,
 };
 pub use caller_identity::CallerIdentity;
+pub use cli_sources::{
+    CacheState, CatalogEntry, CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue,
+    NoCliSources, SourceCatalog, NOT_APPROVED, RUN_MARGIN_MS,
+};
 pub use diagram_check::{
     DiagramCheck, DiagramCheckError, DiagramFailure, DiagramVerdict, FailureCode,
 };
@@ -30,6 +38,12 @@ pub use loader_engine::{
     RunErrorCode, Trace, TraceEntry, TraceKind, TraceOutcome, LOADER_MESSAGE_MAX_BYTES,
     LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES, TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
 };
+pub use monotonic::Monotonic;
 pub use project_dirs::{DirRefusal, ProjectDirs};
 pub use scratch_store::{ScratchDir, ScratchListing, ScratchStore};
+pub use settings_watch::{NoSettings, SettingsSnapshot, SettingsState, SettingsWatch};
+pub use source_runner::{
+    CliCommand, CommandDone, CommandEnd, CommandFailure, RunningCommand, SourceRunner,
+    CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES,
+};
 pub use wall_clock::WallClock;

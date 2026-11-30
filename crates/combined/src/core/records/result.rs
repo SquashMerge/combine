@@ -114,7 +114,11 @@ pub fn finish_run(
              without end"
         )),
         LoaderOutput::Returned(text) => {
-            match check_result(registry, descriptor, text, run.finished_ms) {
+            let default_ms = run
+                .trace
+                .sources_as_of_ms()
+                .map_or(run.finished_ms, |oldest| oldest.min(run.finished_ms));
+            match check_result_as_of(registry, descriptor, text, run.finished_ms, default_ms) {
                 Ok(valid) => RunReport::Valid(valid),
                 Err(refused) => RunReport::Failed(RunFailure {
                     code: RunErrorCode::InvalidOutput,
@@ -330,6 +334,19 @@ pub fn check_result(
     text: &str,
     finished_ms: u64,
 ) -> Result<ValidResult, InvalidOutput> {
+    check_result_as_of(registry, descriptor, text, finished_ms, finished_ms)
+}
+
+/// [`check_result`] with the `as_of` a result gets when the loader names none: `default_ms`,
+/// the oldest source fetch or the finish. A loader's own `as_of` is still bounded by
+/// `finished_ms`.
+fn check_result_as_of(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    text: &str,
+    finished_ms: u64,
+    default_ms: u64,
+) -> Result<ValidResult, InvalidOutput> {
     if text.len() > RESULT_MAX_BYTES {
         return Err(root(format!(
             "the result is {} bytes of JSON; the limit is {RESULT_MAX_BYTES}",
@@ -345,7 +362,7 @@ pub fn check_result(
         lone_surrogate(text).unwrap_or_else(|| root("the result isn't valid JSON".to_owned()))
     })?;
 
-    let default_as_of = format_rfc3339_ms(finished_ms);
+    let default_as_of = format_rfc3339_ms(default_ms);
     let (records, page, as_of, errors) = match value {
         Value::Array(records) => {
             if descriptor.paging.is_some() {
