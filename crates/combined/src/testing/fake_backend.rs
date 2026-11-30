@@ -12,10 +12,11 @@ use futures::stream::{BoxStream, Stream, StreamExt};
 
 use super::fake_attachment::FakeAttachment;
 use super::world::{address_of, is_remote, lock, Shared, World, ID_PREFIX};
-use super::{FakeConfig, FakeControl};
+use super::{FakeConfig, FakeControl, FakePromptEnd, FakeSendAnswer};
 use crate::model::{SpawnSpec, TermEvent, TermInfo};
 use crate::ports::{
-    AttachOptions, Attachment, BackendError, BackendResult, Capabilities, TerminalBackend,
+    AttachOptions, Attachment, BackendError, BackendResult, Blocked, Capabilities, PromptOutcome,
+    TerminalBackend,
 };
 
 /// An in-memory [`TerminalBackend`]; see [`FakeConfig`] for what it simulates.
@@ -43,6 +44,21 @@ impl FakeBackend {
             return Err(BackendError::UnknownTerminal(id.clone()));
         }
         Ok(address.to_string())
+    }
+}
+
+/// Marks a send `Cancelled` if its future is dropped before it answers.
+struct PromptEnd {
+    world: Shared,
+    index: usize,
+    answered: bool,
+}
+
+impl Drop for PromptEnd {
+    fn drop(&mut self) {
+        if !self.answered {
+            lock(&self.world).end_prompt(self.index, FakePromptEnd::Cancelled);
+        }
     }
 }
 
@@ -120,5 +136,50 @@ impl TerminalBackend for FakeBackend {
             return Err(BackendError::RemoteTerminal(id.clone()));
         }
         lock(&self.world).remove(address)
+    }
+
+    async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome> {
+        let (index, answer, hold, delivery) = {
+            let mut world = lock(&self.world);
+            let (index, answer, hold) = world.start_prompt(id, text);
+            (index, answer, hold, world.capabilities().prompt_delivery)
+        };
+        let mut end = PromptEnd {
+            world: Arc::clone(&self.world),
+            index,
+            answered: false,
+        };
+        if !delivery {
+            end.answered = true;
+            lock(&self.world).end_prompt(index, FakePromptEnd::Answered);
+            return Err(BackendError::InvalidRequest(
+                "the fake has prompt_delivery off".to_string(),
+            ));
+        }
+        if let Some(mut released) = hold {
+            // `Err` means the hold was dropped, which releases the send too.
+            match released.wait_for(|released| *released).await {
+                Ok(_) | Err(_) => {}
+            }
+        }
+        let result = match answer {
+            Some(FakeSendAnswer::Sent { turn }) => Ok(PromptOutcome::Sent { turn }),
+            Some(FakeSendAnswer::Blocked) => Ok(PromptOutcome::Held(Blocked)),
+            Some(FakeSendAnswer::NotFound) => Err(BackendError::UnknownTerminal(id.clone())),
+            Some(FakeSendAnswer::Finished) => {
+                Err(BackendError::InvalidRequest("finished".to_string()))
+            }
+            Some(FakeSendAnswer::Timeout) => {
+                Err(BackendError::Failed("terminal.send timed out".to_string()))
+            }
+            Some(FakeSendAnswer::Lost) => Err(BackendError::Failed(
+                "the connection closed before the reply".to_string(),
+            )),
+            Some(FakeSendAnswer::Unsubmitted) => Ok(PromptOutcome::Unsubmitted),
+            None => self.resolve(id).map(|_| PromptOutcome::Sent { turn: 0 }),
+        };
+        end.answered = true;
+        lock(&self.world).end_prompt(index, FakePromptEnd::Answered);
+        result
     }
 }

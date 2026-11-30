@@ -13,8 +13,8 @@ mod wall_clock;
 #[cfg(feature = "test-support")]
 pub use backend::Half;
 pub use backend::{
-    AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError, BackendResult,
-    Capabilities, TerminalBackend,
+    AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError, BackendResult, Blocked,
+    Capabilities, PromptOutcome, TerminalBackend,
 };
 pub use caller_identity::CallerIdentity;
 pub use diagram_check::{

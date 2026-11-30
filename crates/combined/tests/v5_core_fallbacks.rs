@@ -20,6 +20,8 @@ fn core() -> Core {
         automatic_replies: true,
         resync_signal: true,
         agent_state: false,
+        prompt_delivery: false,
+        submit_guard: false,
     };
     Core::new(CoreConfig::default(), capabilities).unwrap()
 }

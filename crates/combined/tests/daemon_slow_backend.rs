@@ -24,7 +24,8 @@ use combine_protocol::{
 use combined::adapters::fs::data_dir::DataDir;
 use combined::model::{SpawnSpec, TermEvent, TermInfo};
 use combined::ports::{
-    AttachEvents, AttachOptions, Attachment, BackendResult, Capabilities, TerminalBackend,
+    AttachEvents, AttachOptions, Attachment, BackendResult, Capabilities, PromptOutcome,
+    TerminalBackend,
 };
 use combined::rpc::{ServeOptions, ServerHandle, ServerStats};
 use combined::testing::{FakeBackend, FakeConfig, FakeControl};
@@ -138,6 +139,10 @@ impl TerminalBackend for StallingBackend {
 
     async fn remove(&self, id: &TermId) -> BackendResult<()> {
         self.inner.remove(id).await
+    }
+
+    async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome> {
+        self.inner.send_prompt(id, text).await
     }
 }
 

@@ -15,6 +15,7 @@ mod fencing;
 mod frame;
 mod jsonrpc;
 mod pair;
+mod send;
 mod status;
 mod watch;
 
@@ -34,7 +35,8 @@ use self::jsonrpc::{address_of, is_remote, term_id, Hello};
 use self::pair::{OpenError, OpenParams};
 use crate::model::{SpawnSpec, TermEvent, TermInfo};
 use crate::ports::{
-    AttachOptions, Attachment, BackendError, BackendResult, Capabilities, TerminalBackend,
+    AttachOptions, Attachment, BackendError, BackendResult, Capabilities, PromptOutcome,
+    TerminalBackend,
 };
 
 pub use self::caller::HerdrCoreCallerIdentity;
@@ -59,16 +61,19 @@ pub struct HerdrCoreConfig {
     pub reopen_interval: Duration,
     /// How long a control call keeps retrying to connect.
     pub control_connect_window: Duration,
+    /// How long `send_prompt` waits for the core's reply.
+    pub send_timeout: Duration,
 }
 
 impl HerdrCoreConfig {
-    /// 40 attempts 250 ms apart, and control calls retry to connect for 2 s.
+    /// 40 attempts 250 ms apart, control calls retry to connect for 2 s, and a send waits 90 s.
     pub fn new(socket: PathBuf) -> Self {
         HerdrCoreConfig {
             socket,
             reopen_attempts: 40,
             reopen_interval: Duration::from_millis(250),
             control_connect_window: Duration::from_secs(2),
+            send_timeout: send::SEND_TIMEOUT,
         }
     }
 }
@@ -81,6 +86,10 @@ struct Env {
     pub(super) fidelities: Mutex<Fidelities>,
     /// The core lists `automatic_input` among its features.
     pub(super) automatic_feature: bool,
+    /// The core lists `terminal.send` among its methods.
+    pub(super) prompt_delivery: bool,
+    /// The core lists the submit guard among its features.
+    pub(super) submit_guard: bool,
     /// The core's id when the backend started, if `hello` carried a usable one.
     pub(super) core_id: Option<String>,
     #[cfg(feature = "test-support")]
@@ -175,6 +184,8 @@ impl HerdrCoreBackend {
                 highest_ownership: Mutex::new(HashMap::new()),
                 fidelities: Mutex::new(Fidelities::default()),
                 automatic_feature: hello.has_feature("automatic_input"),
+                prompt_delivery: hello.has_method("terminal.send"),
+                submit_guard: hello.has_feature(send::SUBMIT_GUARD_FEATURE),
                 core_id: hello.core_id,
                 #[cfg(feature = "test-support")]
                 control: Arc::new(control::Shared::default()),
@@ -200,6 +211,17 @@ impl HerdrCoreBackend {
     /// One call on its own connection. Connecting is retried for the configured window, so a
     /// call made while the core restarts waits for it.
     async fn call(&self, method: &str, params: Value) -> Result<Value, CallError> {
+        self.call_within(method, params, connection::CALL_TIMEOUT)
+            .await
+    }
+
+    /// `call` with its own limit on the wait for the reply.
+    async fn call_within(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
         let config = &self.env.config;
         let started = tokio::time::Instant::now();
         let (connection, _frames) = loop {
@@ -216,19 +238,21 @@ impl HerdrCoreBackend {
                 }
             }
         };
-        connection.call(method, params).await
+        connection.call_within(method, params, timeout).await
     }
 }
 
-fn capabilities(automatic: bool) -> Capabilities {
+fn capabilities(env: &Env) -> Capabilities {
     Capabilities {
         ordered_attach: true,
         byte_credit: true,
         initial_credit: INITIAL_CREDIT,
         display_queries: true,
-        automatic_replies: automatic,
+        automatic_replies: env.automatic_feature,
         resync_signal: false,
         agent_state: true,
+        prompt_delivery: env.prompt_delivery,
+        submit_guard: env.submit_guard,
     }
 }
 
@@ -267,7 +291,7 @@ impl TerminalBackend for HerdrCoreBackend {
     }
 
     fn capabilities(&self) -> Capabilities {
-        capabilities(self.env.automatic_feature)
+        capabilities(&self.env)
     }
 
     async fn list(&self) -> BackendResult<Vec<TermInfo>> {
@@ -339,11 +363,29 @@ impl TerminalBackend for HerdrCoreBackend {
             id,
         )
     }
+
+    async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome> {
+        if !self.env.prompt_delivery {
+            return Err(BackendError::InvalidRequest(
+                "this herdr-core has no terminal.send".to_string(),
+            ));
+        }
+        let address = self.resolve(id)?;
+        send::outcome(
+            self.call_within(
+                "terminal.send",
+                send::params(&address, text),
+                self.env.config.send_timeout,
+            )
+            .await,
+            id,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Instant;
 
     use combine_protocol::Display;
@@ -355,9 +397,14 @@ mod tests {
     use super::*;
 
     fn backend(features: &[&str]) -> HerdrCoreBackend {
+        backend_with(features, &[])
+    }
+
+    fn backend_with(features: &[&str], methods: &[&str]) -> HerdrCoreBackend {
         let hello = Hello {
             version: "0.1.21".to_string(),
             features: features.iter().map(|f| f.to_string()).collect(),
+            methods: methods.iter().map(|m| m.to_string()).collect(),
             core_id: Some("core-a".to_string()),
         };
         HerdrCoreBackend::with_hello(HerdrCoreConfig::new("/nonexistent.sock".into()), hello)
@@ -381,6 +428,15 @@ mod tests {
         let without = backend(&["framed"]).capabilities();
         assert!(!without.automatic_replies);
         assert!(without.agent_state && !without.resync_signal);
+
+        let bare = backend_with(&[], &[]).capabilities();
+        assert!(!bare.prompt_delivery && !bare.submit_guard);
+        let sends = backend_with(&["automatic_input"], &["terminal.send"]).capabilities();
+        assert!(sends.prompt_delivery && !sends.submit_guard);
+        let other = backend_with(&["submit_guard"], &["terminal.list"]).capabilities();
+        assert!(!other.prompt_delivery && other.submit_guard);
+        let both = backend_with(&["submit_guard"], &["terminal.send"]).capabilities();
+        assert!(both.prompt_delivery && both.submit_guard);
     }
 
     #[test]
@@ -500,6 +556,10 @@ mod tests {
         core_id: Arc<Mutex<String>>,
         connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
         accept: JoinHandle<()>,
+        /// Every request body the core was sent, in arrival order.
+        requests: Arc<Mutex<Vec<Value>>>,
+        /// `terminal.send` is never answered.
+        silent_send: Arc<AtomicBool>,
     }
 
     impl ScriptedCore {
@@ -509,13 +569,22 @@ mod tests {
             let listener = UnixListener::bind(&socket).expect("bind");
             let core_id = Arc::new(Mutex::new(core_id.to_string()));
             let connections = Arc::new(Mutex::new(Vec::new()));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let silent_send = Arc::new(AtomicBool::new(false));
             let accept = tokio::spawn({
                 let core_id = Arc::clone(&core_id);
                 let connections = Arc::clone(&connections);
+                let requests = Arc::clone(&requests);
+                let silent_send = Arc::clone(&silent_send);
                 async move {
                     while let Ok((stream, _)) = listener.accept().await {
                         let id = core_id.lock().expect("core id").clone();
-                        let connection = tokio::spawn(serve(stream, id));
+                        let connection = tokio::spawn(serve(
+                            stream,
+                            id,
+                            Arc::clone(&requests),
+                            Arc::clone(&silent_send),
+                        ));
                         connections.lock().expect("connections").push(connection);
                     }
                 }
@@ -526,6 +595,8 @@ mod tests {
                 core_id,
                 connections,
                 accept,
+                requests,
+                silent_send,
             }
         }
 
@@ -554,7 +625,12 @@ mod tests {
         }
     }
 
-    async fn serve(mut stream: UnixStream, core_id: String) {
+    async fn serve(
+        mut stream: UnixStream,
+        core_id: String,
+        requests: Arc<Mutex<Vec<Value>>>,
+        silent_send: Arc<AtomicBool>,
+    ) {
         let mut byte = [0u8; 1];
         while stream.read_exact(&mut byte).await.is_ok() && byte[0] != b'\n' {}
         let hello = json!({
@@ -567,7 +643,7 @@ mod tests {
                 "core": {"id": core_id, "name": "scripted"},
                 "methods": [
                     "terminal.attach", "terminal.list", "terminal.run", "terminal.kill",
-                    "events.subscribe"
+                    "events.subscribe", "terminal.send"
                 ],
                 "features": [],
             }
@@ -590,7 +666,10 @@ mod tests {
             let Ok(request) = serde_json::from_slice::<Value>(&body) else {
                 return;
             };
+            requests.lock().expect("requests").push(request.clone());
             let result = match request["method"].as_str() {
+                Some("terminal.send") if silent_send.load(Ordering::SeqCst) => continue,
+                Some("terminal.send") => json!({"turn": 4, "status": "idle", "started": true}),
                 Some("terminal.list") => json!({"terminals": []}),
                 _ => json!({"seq": 0, "terminals": []}),
             };
@@ -627,6 +706,7 @@ mod tests {
         let hello = Hello {
             version: "0.1.21".to_string(),
             features: Vec::new(),
+            methods: Vec::new(),
             core_id: Some("core-a".to_string()),
         };
         let backend = HerdrCoreBackend::with_hello(core.config(), hello);
@@ -651,6 +731,91 @@ mod tests {
         assert!(core.connections.lock().expect("connections").is_empty());
         assert_eq!(backend.remove(&TermId("hc:t7".to_string())).await, Ok(()));
         assert_eq!(core.connections.lock().expect("connections").len(), 1);
+    }
+
+    fn sending_backend(core: &ScriptedCore) -> HerdrCoreBackend {
+        let hello = Hello {
+            version: "0.1.21".to_string(),
+            features: Vec::new(),
+            methods: vec!["terminal.send".to_string()],
+            core_id: Some("core-a".to_string()),
+        };
+        HerdrCoreBackend::with_hello(core.config(), hello)
+    }
+
+    #[tokio::test]
+    async fn send_prompt_sends_terminal_send_with_text_only_on_its_own_connection() {
+        let core = ScriptedCore::start("core-a");
+        let backend = sending_backend(&core);
+        let id = TermId("hc:t7".to_string());
+        assert_eq!(
+            backend.send_prompt(&id, "one\ntwo").await,
+            Ok(PromptOutcome::Sent { turn: 4 })
+        );
+        assert_eq!(core.connections.lock().expect("connections").len(), 1);
+        let requests = core.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["method"], "terminal.send");
+        assert_eq!(
+            requests[0]["params"],
+            json!({"terminal": "t7", "text": "one\ntwo"})
+        );
+    }
+
+    #[tokio::test]
+    async fn send_prompt_rejects_remote_and_foreign_ids_before_any_call() {
+        let core = ScriptedCore::start("core-a");
+        let backend = sending_backend(&core);
+        let remote = TermId("hc:work/t7".to_string());
+        let foreign = TermId("fake:t7".to_string());
+        assert_eq!(
+            backend.send_prompt(&remote, "hi").await,
+            Err(BackendError::RemoteTerminal(remote.clone()))
+        );
+        assert_eq!(
+            backend.send_prompt(&foreign, "hi").await,
+            Err(BackendError::UnknownTerminal(foreign.clone()))
+        );
+        assert!(core.connections.lock().expect("connections").is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_prompt_without_terminal_send_is_invalid_request_and_calls_nothing() {
+        let core = ScriptedCore::start("core-a");
+        let hello = Hello {
+            version: "0.1.21".to_string(),
+            features: Vec::new(),
+            methods: Vec::new(),
+            core_id: Some("core-a".to_string()),
+        };
+        let backend = HerdrCoreBackend::with_hello(core.config(), hello);
+        let result = backend
+            .send_prompt(&TermId("hc:t7".to_string()), "hi")
+            .await;
+        assert!(
+            matches!(result, Err(BackendError::InvalidRequest(_))),
+            "{result:?}"
+        );
+        assert!(core.connections.lock().expect("connections").is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_prompt_times_out_as_failed() {
+        let core = ScriptedCore::start("core-a");
+        core.silent_send.store(true, Ordering::SeqCst);
+        let mut config = core.config();
+        config.send_timeout = Duration::from_millis(200);
+        let hello = Hello {
+            version: "0.1.21".to_string(),
+            features: Vec::new(),
+            methods: vec!["terminal.send".to_string()],
+            core_id: Some("core-a".to_string()),
+        };
+        let backend = HerdrCoreBackend::with_hello(config, hello);
+        let result = backend
+            .send_prompt(&TermId("hc:t7".to_string()), "hi")
+            .await;
+        assert!(matches!(result, Err(BackendError::Failed(_))), "{result:?}");
     }
 
     #[tokio::test]
