@@ -9,6 +9,7 @@ use crate::rpc::socket::MAX_SOCKET_PATH;
 
 const DATA_DIR_UNDER_HOME: &str = "Library/Application Support/com.squashmerge.combined";
 const SOCKET_NAME: &str = "combined.sock";
+const SETTINGS_FILE: &str = "settings.json";
 
 /// The environment variables the daemon reads. An empty value counts as unset.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -125,6 +126,19 @@ pub fn default_config_path(env: &DaemonEnv) -> Option<PathBuf> {
     env.home
         .as_ref()
         .map(|home| home.join(".config/combine/daemon.json"))
+}
+
+/// Where settings.json is: beside the daemon.json in use, which is `flag`, else the default.
+/// `None` without a flag and without `HOME`.
+pub fn settings_path(flag: Option<&Path>, env: &DaemonEnv) -> Option<PathBuf> {
+    let config = match flag {
+        Some(flag) => flag.to_path_buf(),
+        None => default_config_path(env)?,
+    };
+    Some(match config.parent() {
+        Some(parent) => parent.join(SETTINGS_FILE),
+        None => PathBuf::from(SETTINGS_FILE),
+    })
 }
 
 fn absolute(what: &'static str, path: PathBuf) -> Result<PathBuf, DaemonConfigError> {

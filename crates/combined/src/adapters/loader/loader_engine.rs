@@ -11,11 +11,12 @@ use async_trait::async_trait;
 use tokio::sync::oneshot;
 
 use super::diagram_check::{ENGINE_STACK_BYTES, MEMORY_LIMIT, TIME_LIMIT};
-use super::loader_isolate;
-use crate::model::cut_json;
+use super::loader_isolate::{self, WorkerOutput, WorkerRequest};
+use crate::model::{cut_json, SpaceId};
 use crate::ports::{
-    LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun,
-    RunErrorCode, Trace, WallClock, LOADER_MESSAGE_MAX_BYTES,
+    CliSources, LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest,
+    LoaderRun, NoCliSources, RunErrorCode, SourceCatalog, Trace, WallClock,
+    LOADER_MESSAGE_MAX_BYTES,
 };
 
 /// How many runs may wait behind the one in flight.
@@ -70,6 +71,8 @@ impl Drop for Ticket {
 /// One run, as the engine thread receives it.
 pub(super) struct Job {
     pub(super) request: LoaderRequest,
+    /// The space the run's CLI sources run in.
+    pub(super) space: Option<SpaceId>,
     pub(super) reply: oneshot::Sender<Result<LoaderRun, LoaderEngineError>>,
     pub(super) ticket: Ticket,
 }
@@ -81,6 +84,7 @@ pub struct QuickJsLoaderEngine {
     jobs: mpsc::Sender<Job>,
     admitted: Arc<AtomicUsize>,
     refused: Option<String>,
+    sources: Arc<dyn CliSources>,
 }
 
 fn stopped() -> LoaderEngineError {
@@ -92,13 +96,23 @@ impl QuickJsLoaderEngine {
     /// serves runs in order. Returns at once. Zero limits, or a thread that won't start, leave
     /// an engine that answers every run with `Unavailable`.
     pub fn start(limits: LoaderLimits, wall: Arc<dyn WallClock>) -> QuickJsLoaderEngine {
+        QuickJsLoaderEngine::start_with_sources(limits, wall, Arc::new(NoCliSources))
+    }
+
+    /// [`QuickJsLoaderEngine::start`] for an engine whose loaders may call `sources`.
+    pub fn start_with_sources(
+        limits: LoaderLimits,
+        wall: Arc<dyn WallClock>,
+        sources: Arc<dyn CliSources>,
+    ) -> QuickJsLoaderEngine {
         let (jobs, inbox) = mpsc::channel();
+        let served = Arc::clone(&sources);
         let refused = if limits.time_limit.is_zero() || limits.memory_limit == 0 {
             Some("the loader engine's limits must be non-zero".to_owned())
         } else {
             std::thread::Builder::new()
                 .name("combined-loader".into())
-                .spawn(move || supervise(limits, &inbox, wall.as_ref()))
+                .spawn(move || supervise(limits, &served, &inbox, wall.as_ref()))
                 .err()
                 .map(|error| format!("cannot start the loader thread: {error}"))
         };
@@ -107,6 +121,7 @@ impl QuickJsLoaderEngine {
             jobs,
             admitted: Arc::new(AtomicUsize::new(0)),
             refused,
+            sources,
         }
     }
 
@@ -124,6 +139,7 @@ impl QuickJsLoaderEngine {
             jobs,
             admitted: Arc::new(AtomicUsize::new(0)),
             refused: None,
+            sources: Arc::new(NoCliSources),
         };
         (engine, inbox)
     }
@@ -139,11 +155,12 @@ impl QuickJsLoaderEngine {
         }
         Ok(ticket)
     }
-}
 
-#[async_trait]
-impl LoaderEngine for QuickJsLoaderEngine {
-    async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+    async fn submit(
+        &self,
+        space: Option<SpaceId>,
+        request: LoaderRequest,
+    ) -> Result<LoaderRun, LoaderEngineError> {
         if let Some(reason) = &self.refused {
             return Err(LoaderEngineError::Unavailable(reason.clone()));
         }
@@ -152,6 +169,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
         self.jobs
             .send(Job {
                 request,
+                space,
                 reply,
                 ticket,
             })
@@ -160,10 +178,29 @@ impl LoaderEngine for QuickJsLoaderEngine {
     }
 }
 
+#[async_trait]
+impl LoaderEngine for QuickJsLoaderEngine {
+    async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        self.submit(None, request).await
+    }
+
+    async fn run_in(
+        &self,
+        space: SpaceId,
+        request: LoaderRequest,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.submit(Some(space), request).await
+    }
+
+    fn list_sources(&self) -> SourceCatalog {
+        self.sources.list_sources()
+    }
+}
+
 /// A worker thread and its runtime, serving one run at a time.
 struct Worker {
-    requests: mpsc::Sender<LoaderRequest>,
-    outputs: Receiver<Result<LoaderOutput, LoaderEngineError>>,
+    requests: mpsc::Sender<WorkerRequest>,
+    outputs: Receiver<WorkerOutput>,
     /// Set when the worker's thread ends, however it ends.
     ended: Arc<AtomicBool>,
 }
@@ -177,7 +214,7 @@ impl Drop for EndMark {
     }
 }
 
-fn spawn_worker(limits: LoaderLimits) -> Result<Worker, String> {
+fn spawn_worker(limits: LoaderLimits, sources: Arc<dyn CliSources>) -> Result<Worker, String> {
     let (requests, inbox) = mpsc::channel();
     let (answers, outputs) = mpsc::channel();
     let ended = Arc::new(AtomicBool::new(false));
@@ -187,7 +224,7 @@ fn spawn_worker(limits: LoaderLimits) -> Result<Worker, String> {
         .stack_size(ENGINE_STACK_BYTES)
         .spawn(move || {
             let _marker = marker;
-            loader_isolate::work(limits, &inbox, &answers);
+            loader_isolate::work(limits, &sources, &inbox, &answers);
         })
         .map_err(|error| format!("cannot start a loader worker: {error}"))?;
     Ok(Worker {
@@ -204,13 +241,19 @@ fn spawn_worker(limits: LoaderLimits) -> Result<Worker, String> {
 /// again) and a fresh worker serves the next run. While more than [`ABANDONED_WORKERS_MAX`]
 /// given-up workers are still running, runs are answered `Unavailable`. A job's ticket is
 /// dropped before its reply is sent, so a caller that hears back finds its place free.
-fn supervise(limits: LoaderLimits, jobs: &Receiver<Job>, wall: &dyn WallClock) {
+fn supervise(
+    limits: LoaderLimits,
+    sources: &Arc<dyn CliSources>,
+    jobs: &Receiver<Job>,
+    wall: &dyn WallClock,
+) {
     let wait = limits.time_limit.saturating_add(limits.grace);
     let mut live: Option<Worker> = None;
     let mut given_up: Vec<Arc<AtomicBool>> = Vec::new();
     while let Ok(job) = jobs.recv() {
         let Job {
             request,
+            space,
             reply,
             ticket,
         } = job;
@@ -218,12 +261,16 @@ fn supervise(limits: LoaderLimits, jobs: &Receiver<Job>, wall: &dyn WallClock) {
         let worker = match live.take() {
             Some(worker) => Ok(worker),
             None if given_up.len() > ABANDONED_WORKERS_MAX => Err(STUCK.to_owned()),
-            None => spawn_worker(limits),
+            None => spawn_worker(limits, Arc::clone(sources)),
         };
         let answer = match worker {
             Err(reason) => Err(LoaderEngineError::Unavailable(reason)),
             Ok(worker) => {
-                if worker.requests.send(request).is_err() {
+                if worker
+                    .requests
+                    .send(WorkerRequest { request, space })
+                    .is_err()
+                {
                     Err(stopped())
                 } else {
                     match worker.outputs.recv_timeout(wait) {
@@ -233,10 +280,9 @@ fn supervise(limits: LoaderLimits, jobs: &Receiver<Job>, wall: &dyn WallClock) {
                         }
                         Err(RecvTimeoutError::Timeout) => {
                             given_up.push(Arc::clone(&worker.ended));
-                            Ok(failed(
-                                RunErrorCode::TimeLimit,
-                                abandoned_summary(&limits),
-                                None,
+                            Ok((
+                                failed(RunErrorCode::TimeLimit, abandoned_summary(&limits), None),
+                                Trace::new(),
                             ))
                         }
                         Err(RecvTimeoutError::Disconnected) => Err(stopped()),
@@ -244,9 +290,9 @@ fn supervise(limits: LoaderLimits, jobs: &Receiver<Job>, wall: &dyn WallClock) {
                 }
             }
         };
-        let answer = answer.map(|output| LoaderRun {
+        let answer = answer.map(|(output, trace)| LoaderRun {
             output,
-            trace: Trace::new(),
+            trace,
             finished_ms: wall.now_unix_ms(),
         });
         drop(ticket);
@@ -273,6 +319,8 @@ pub(super) struct Caught {
     /// The first stack line that names `loader.js`, trimmed.
     pub(super) frame: Option<String>,
     pub(super) thrown_null: bool,
+    /// The `code` of a thrown `SourceError`, as the loader set it.
+    pub(super) source_code: Option<String>,
 }
 
 /// What a settled run's promise held.
@@ -400,6 +448,15 @@ pub(super) fn classify(
                 Ending::Discard,
             )
         }
+        Raw::Threw(_, caught) if caught.source_code.as_deref() == Some("not_approved") => (
+            failed(
+                RunErrorCode::NotApproved,
+                "the loader called a CLI source that isn't approved on this host and didn't catch the refusal"
+                    .to_owned(),
+                Some(loader_message(&caught)),
+            ),
+            Ending::Keep,
+        ),
         Raw::Threw(stage, caught) => (
             failed(
                 RunErrorCode::LoaderError,
@@ -674,6 +731,57 @@ mod tests {
             assert_eq!(failure.loader_message, None);
             assert_eq!(ending, Ending::Discard);
         }
+    }
+
+    fn source_error(code: &str) -> Caught {
+        Caught {
+            source_code: Some(code.to_owned()),
+            ..caught(Some("SourceError"), Some("refused"))
+        }
+    }
+
+    #[test]
+    fn classify_an_uncaught_not_approved_is_not_approved() {
+        let raw = Raw::Threw(Stage::Run, source_error("not_approved"));
+        let (output, ending) = classify(raw, false, false, &limits());
+        let failure = failure(output);
+        assert_eq!(failure.code, RunErrorCode::NotApproved);
+        assert_eq!(
+            failure.summary,
+            "the loader called a CLI source that isn't approved on this host and didn't catch the refusal"
+        );
+        assert_eq!(
+            failure.loader_message.as_deref(),
+            Some("SourceError: refused")
+        );
+        assert_eq!(ending, Ending::Keep);
+    }
+
+    #[test]
+    fn classify_other_source_codes_stay_loader_error() {
+        for code in [
+            "bad_args",
+            "source_failed",
+            "source_timeout",
+            "rate_limited",
+            "x",
+        ] {
+            let raw = Raw::Threw(Stage::Run, source_error(code));
+            let (output, ending) = classify(raw, false, false, &limits());
+            let failure = failure(output);
+            assert_eq!(failure.code, RunErrorCode::LoaderError, "{code}");
+            assert_eq!(failure.summary, "the loader threw");
+            assert_eq!(ending, Ending::Keep);
+        }
+    }
+
+    #[test]
+    fn classify_time_and_memory_win_over_not_approved() {
+        let raw = Raw::Threw(Stage::Run, source_error("not_approved"));
+        let (output, _) = classify(raw.clone(), true, false, &limits());
+        assert_eq!(failure(output).code, RunErrorCode::TimeLimit);
+        let (output, _) = classify(raw, false, true, &limits());
+        assert_eq!(failure(output).code, RunErrorCode::MemoryLimit);
     }
 
     #[test]

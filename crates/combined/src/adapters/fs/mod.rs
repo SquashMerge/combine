@@ -1,6 +1,6 @@
 //! The filesystem adapter: the daemon's data directory, its identity and ID files, the start-up
 //! config, the git probe, project folder checks, the on-disk file store and its watcher, and the
-//! scratch panel store.
+//! scratch panel store, and the host settings.
 
 pub mod config;
 pub mod data_dir;
@@ -11,4 +11,5 @@ pub mod ids_file;
 pub mod project_dirs;
 pub mod safe_write;
 pub mod scratch_store;
+pub mod settings;
 pub mod watcher;

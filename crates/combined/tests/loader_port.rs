@@ -172,3 +172,31 @@ fn fixed_labels_are_the_daemons() {
     assert_eq!(terminal.label, "terminal");
     assert_eq!(terminal.outcome, TraceOutcome::Cached);
 }
+
+#[test]
+fn a_cli_entry_carries_the_entrys_label() {
+    let entry = TraceEntry::cli("git-log", TraceOutcome::Cached);
+    assert_eq!(entry.kind, TraceKind::Cli);
+    assert_eq!(entry.label, "git-log");
+    assert_eq!(entry.outcome, TraceOutcome::Cached);
+    let mut trace = Trace::new();
+    trace.record(entry);
+    assert_eq!(
+        trace.to_json(),
+        r#"{"entries":[{"kind":"cli","label":"git-log","outcome":"cached"}],"dropped":0}"#
+    );
+}
+
+#[test]
+fn note_fetch_keeps_the_oldest_and_leaves_the_json_alone() {
+    let mut trace = Trace::new();
+    assert_eq!(trace.sources_as_of_ms(), None);
+    let before = trace.to_json();
+    trace.note_fetch(500);
+    trace.note_fetch(900);
+    trace.note_fetch(200);
+    trace.note_fetch(300);
+    assert_eq!(trace.sources_as_of_ms(), Some(200));
+    assert_eq!(trace.to_json(), before);
+    assert!(trace.entries().is_empty());
+}

@@ -179,7 +179,8 @@ fn subscribe_and_unsubscribe_events_are_listed_tools() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 11, "{names:?}");
+    assert_eq!(names.len(), 12, "{names:?}");
+    assert!(names.contains(&"list_sources"));
     assert!(names.contains(&"subscribe_events"));
     assert!(names.contains(&"unsubscribe_events"));
 

@@ -1,8 +1,9 @@
-//! The daemon's MCP server: JSON-RPC over the MCP channel, and the eleven tools: the six that make
-//! Mermaid and Markdown panels, the four that emit, list and subscribe to space events, and
-//! run_loader, which runs a loader once in the isolate. It is a hand-written protocol subset, bounded in what it
-//! reads and in what it answers. It never listens and never blocks the server loop: one tool thread
-//! per channel calls `McpServer::handle`.
+//! The daemon's MCP server: JSON-RPC over the MCP channel, and the twelve tools: the six that make
+//! Mermaid and Markdown panels, the four that emit, list and subscribe to space events, run_loader,
+//! which runs a loader once in the isolate, and list_sources, which lists the CLI sources a loader
+//! may call. It is a hand-written protocol subset, bounded in what it reads and in what it answers.
+//! It never listens and never blocks the server loop: one tool thread per channel calls
+//! `McpServer::handle`.
 
 mod api;
 mod audit;
@@ -34,7 +35,7 @@ pub const MCP_MESSAGE_MAX_BYTES: usize = 1 << 20;
 pub const MCP_MAX_DEPTH: usize = 64;
 /// The most id text a reply echoes.
 pub const MCP_ID_MAX_BYTES: usize = 1_024;
-pub const TOOL_NAMES: [&str; 11] = [
+pub const TOOL_NAMES: [&str; 12] = [
     "create_panel",
     "update_panel",
     "show_diagram",
@@ -44,6 +45,7 @@ pub const TOOL_NAMES: [&str; 11] = [
     "emit_event",
     "list_event_topics",
     "run_loader",
+    "list_sources",
     "subscribe_events",
     "unsubscribe_events",
 ];

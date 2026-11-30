@@ -186,9 +186,9 @@ fn a_loader_that_never_settles_or_spins_fails_within_its_caps_and_the_next_run_w
     assert_no_panel(&mut shim);
 }
 
-// AC1, AC2: no I/O globals, and a ctx member beyond params fails the run with a clear error.
+// AC1, AC2: no I/O globals, and ctx holds params and cli; an unapproved cli call fails the run.
 #[test]
-fn a_loader_sees_no_io_and_only_params_through_the_shim() {
+fn a_loader_sees_no_io_and_params_and_cli_through_the_shim() {
     let server = server_with(LoaderLimits::default());
     let mut shim = shim_for(&server);
     let probe = r#"import { ok } from "@combine/loader";
@@ -204,22 +204,22 @@ export default async function load(ctx) {
     assert_eq!(run.body["outcome"], "ok", "{}", run.body);
     assert_eq!(
         run.body["records"][0]["text"],
-        "undefined,undefined,undefined,undefined,undefined,undefined:params:true"
+        "undefined,undefined,undefined,undefined,undefined,undefined:params,cli:true"
     );
     let cli = shim.call_tool(
         "run_loader",
         json!({
-            "source": "export default async function load(ctx) { return ctx.cli.run('git', []); }",
+            "source": "export default async function load(ctx) { return ctx.cli.run('git'); }",
             "type": "combine/log@1",
         }),
     );
     assert_eq!(cli.body["outcome"], "failed", "{}", cli.body);
-    assert_eq!(cli.body["error"]["code"], "loader_error");
+    assert_eq!(cli.body["error"]["code"], "not_approved");
     assert!(
         cli.body["error"]["loader_message"]
             .as_str()
             .unwrap()
-            .contains("ctx.cli"),
+            .contains("SourceError"),
         "{}",
         cli.body
     );

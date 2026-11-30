@@ -1,0 +1,226 @@
+//! Runs an allowlisted command with `std::process`: the arguments are passed as an argv array
+//! and never interpolated by a shell, with a cleared environment, the space's folder as the
+//! working directory, and its own process group so a timeout or a cancel stops the whole tree.
+//! The approved program may itself be a script, run by its interpreter, or by /bin/sh when it
+//! has no `#!` line (the platform's spawn does that); either way its argv reaches it as literal
+//! words. It logs nothing: stderr is sent to the null device and never read, and no output,
+//! argument or environment value is written anywhere.
+
+use std::io::Read;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::ports::{
+    CliCommand, CommandDone, CommandEnd, CommandFailure, RunningCommand, SourceRunner,
+    CLI_OUTPUT_MAX_BYTES,
+};
+
+/// The PATH every command gets.
+pub const CLI_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+/// The LANG every command gets.
+pub const CLI_LANG: &str = "en_US.UTF-8";
+
+/// The longest the runner waits to reap a killed command before reporting, so the report lands
+/// inside the kill grace.
+const REAP_WAIT: Duration = Duration::from_millis(250);
+
+/// What the helper threads and `cancel` tell the supervising thread.
+enum Event {
+    Output(Vec<u8>),
+    Overflow,
+    ReadError,
+    /// The child was reaped: its exit code, or none when a signal ended it.
+    Exited(Option<i32>),
+    Cancel,
+}
+
+/// The CLI runner. `home` is the daemon's own HOME, passed to each command when it has one.
+pub struct CliRunner {
+    home: Option<PathBuf>,
+}
+
+impl CliRunner {
+    pub fn new(home: Option<PathBuf>) -> CliRunner {
+        CliRunner { home }
+    }
+}
+
+struct Handle {
+    events: Option<mpsc::Sender<Event>>,
+}
+
+impl RunningCommand for Handle {
+    fn cancel(&self) {
+        if let Some(events) = &self.events {
+            let _ = events.send(Event::Cancel);
+        }
+    }
+}
+
+impl SourceRunner for CliRunner {
+    fn start(&self, command: CliCommand, done: CommandDone) -> Box<dyn RunningCommand> {
+        let (events_tx, events_rx) = mpsc::channel();
+        let done = Arc::new(Mutex::new(Some(done)));
+        let home = self.home.clone();
+        let supervisor = {
+            let done = Arc::clone(&done);
+            let events_tx = events_tx.clone();
+            thread::Builder::new()
+                .name("combined-cli".to_string())
+                .spawn(move || {
+                    let end = supervise(command, home, events_tx, &events_rx);
+                    finish(&done, end);
+                })
+        };
+        if supervisor.is_err() {
+            finish(&done, CommandEnd::Failed(CommandFailure::Spawn));
+            return Box::new(Handle { events: None });
+        }
+        Box::new(Handle {
+            events: Some(events_tx),
+        })
+    }
+}
+
+fn finish(done: &Mutex<Option<CommandDone>>, end: CommandEnd) {
+    let done = done.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(done) = done {
+        done(end);
+    }
+}
+
+fn supervise(
+    command: CliCommand,
+    home: Option<PathBuf>,
+    events_tx: mpsc::Sender<Event>,
+    events: &mpsc::Receiver<Event>,
+) -> CommandEnd {
+    if !Path::new(&command.cwd).is_dir() {
+        return CommandEnd::Failed(CommandFailure::Spawn);
+    }
+    let mut process = Command::new(&command.program);
+    process
+        .args(&command.args)
+        .env_clear()
+        .env("PATH", CLI_PATH)
+        .env("LANG", CLI_LANG);
+    if let Some(home) = &home {
+        process.env("HOME", home);
+    }
+    process
+        .envs(&command.env)
+        .current_dir(&command.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let started = Instant::now();
+    let mut child = match process.spawn() {
+        Ok(child) => child,
+        Err(_) => return CommandEnd::Failed(CommandFailure::Spawn),
+    };
+    let pid = child.id();
+    let deadline = started + Duration::from_millis(command.timeout_ms);
+
+    let stdout = child.stdout.take();
+    let reader_tx = events_tx.clone();
+    let reader = thread::Builder::new()
+        .name("combined-cli-out".to_string())
+        .spawn(move || {
+            let Some(stdout) = stdout else {
+                let _ = reader_tx.send(Event::ReadError);
+                return;
+            };
+            let mut bytes = Vec::new();
+            let event = match stdout
+                .take(CLI_OUTPUT_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+            {
+                Ok(_) if bytes.len() > CLI_OUTPUT_MAX_BYTES => Event::Overflow,
+                Ok(_) => Event::Output(bytes),
+                Err(_) => Event::ReadError,
+            };
+            let _ = reader_tx.send(event);
+        });
+    let waiter = thread::Builder::new()
+        .name("combined-cli-wait".to_string())
+        .spawn(move || {
+            let code = child.wait().ok().and_then(|status| status.code());
+            let _ = events_tx.send(Event::Exited(code));
+        });
+    if reader.is_err() || waiter.is_err() {
+        kill_group(pid);
+        return CommandEnd::Failed(CommandFailure::Io);
+    }
+
+    let mut output: Option<Vec<u8>> = None;
+    let mut exit: Option<Option<i32>> = None;
+    loop {
+        if output.is_some() {
+            if let Some(code) = exit {
+                return match (code, output) {
+                    (Some(0), Some(stdout)) => CommandEnd::Exited { stdout },
+                    (Some(code), _) => CommandEnd::Failed(CommandFailure::Status(code)),
+                    (None, _) => CommandEnd::Failed(CommandFailure::Signal),
+                };
+            }
+        }
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match events.recv_timeout(wait) {
+            Ok(Event::Output(bytes)) => output = Some(bytes),
+            Ok(Event::Exited(code)) => exit = Some(code),
+            Ok(Event::Overflow) => {
+                return stop(
+                    pid,
+                    exit.is_some(),
+                    events,
+                    CommandEnd::Failed(CommandFailure::TooLarge),
+                )
+            }
+            Ok(Event::ReadError) => {
+                return stop(
+                    pid,
+                    exit.is_some(),
+                    events,
+                    CommandEnd::Failed(CommandFailure::Io),
+                )
+            }
+            Ok(Event::Cancel) => return stop(pid, exit.is_some(), events, CommandEnd::Cancelled),
+            Err(RecvTimeoutError::Timeout) => {
+                return stop(pid, exit.is_some(), events, CommandEnd::TimedOut)
+            }
+            Err(RecvTimeoutError::Disconnected) => return CommandEnd::Failed(CommandFailure::Io),
+        }
+    }
+}
+
+/// Kills the group, waits at most [`REAP_WAIT`] for the child to be reaped, and gives `end`.
+fn stop(pid: u32, reaped: bool, events: &mpsc::Receiver<Event>, end: CommandEnd) -> CommandEnd {
+    kill_group(pid);
+    if !reaped {
+        let give_up = Instant::now() + REAP_WAIT;
+        loop {
+            let wait = give_up.saturating_duration_since(Instant::now());
+            match events.recv_timeout(wait) {
+                Ok(Event::Exited(_)) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+    end
+}
+
+/// Sends SIGKILL to the command's process group with `/bin/kill`, ignoring its status.
+fn kill_group(pid: u32) {
+    let _ = Command::new("/bin/kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
