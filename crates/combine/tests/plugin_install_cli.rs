@@ -685,23 +685,164 @@ fn an_invalid_trust_file_exits_2_and_is_left_alone() {
     assert_eq!(scene.trust().unwrap(), bad.as_bytes());
 }
 
+/// What the daemon makes of the one install in the scene's trust.json.
+fn daemon_verdict(scene: &Scene) -> Result<(), String> {
+    let trust = FsHostTrust::unwatched(scene.cfg(), Arc::new(|_: &str| {}));
+    let snapshot = trust.current();
+    assert_eq!(snapshot.plugins.len(), 1);
+    snapshot.plugins[0]
+        .approved
+        .as_ref()
+        .map(|_| ())
+        .map_err(String::clone)
+}
+
+/// The scene's store folder holds exactly the plugin's files, as a real folder.
+fn assert_real_copy(scene: &Scene) {
+    let folder = scene.cfg().join("plugins").join(scene.hash());
+    assert!(fs::symlink_metadata(&folder).unwrap().is_dir());
+    assert_eq!(
+        fs::read_to_string(folder.join("panels/issue-list/loader.js")).unwrap(),
+        LOADER
+    );
+}
+
 #[test]
-fn a_wrong_store_folder_is_not_reused() {
+fn a_wrong_store_folder_is_replaced() {
     let scene = Scene::new();
     let folder = scene.cfg().join("plugins").join(scene.hash());
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("plugin.json"), "{}").unwrap();
     let outcome = scene.install(None, &mut Scripted::answering(true));
-    assert_eq!(outcome.code, 2);
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert_real_copy(&scene);
+    assert_eq!(daemon_verdict(&scene), Ok(()));
+    assert_eq!(scene.store(), BTreeSet::from([scene.hash()]));
+}
+
+#[test]
+fn a_symlinked_store_folder_is_replaced_by_a_real_copy() {
+    let scene = Scene::new();
+    let store = scene.cfg().join("plugins");
+    fs::create_dir_all(&store).unwrap();
+    // The folder holds the right files, but only through a symlink the daemon refuses.
+    symlink(scene.plugin(), store.join(scene.hash())).unwrap();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert_real_copy(&scene);
+    assert_eq!(daemon_verdict(&scene), Ok(()));
+    assert_eq!(scene.store(), BTreeSet::from([scene.hash()]));
+    assert!(
+        scene.plugin().join("plugin.json").is_file(),
+        "the symlink's target is left alone"
+    );
+}
+
+#[test]
+fn a_symlinked_store_is_refused_and_nothing_is_removed() {
+    let scene = Scene::new();
+    fs::create_dir_all(scene.cfg()).unwrap();
+    let elsewhere = scene.dir.path().join("elsewhere");
+    let unrelated = elsewhere.join("b".repeat(64));
+    fs::create_dir_all(&unrelated).unwrap();
+    fs::write(unrelated.join("marker"), "keep").unwrap();
+    symlink(&elsewhere, scene.cfg().join("plugins")).unwrap();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 2, "{}", outcome.out);
     assert_eq!(
         outcome.err,
         format!(
-            "combine: {} exists but doesn't hold plugin {}; remove it and install again\n",
-            folder.display(),
+            "combine: {} is a symlink or isn't a folder; the plugin store must be a real folder\n",
+            scene.cfg().join("plugins").display()
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(unrelated.join("marker")).unwrap(),
+        "keep"
+    );
+    assert_eq!(
+        fs::read_dir(&elsewhere).unwrap().count(),
+        1,
+        "nothing was written through the symlink"
+    );
+    assert!(scene.trust().is_none());
+}
+
+#[test]
+fn a_store_that_is_a_file_is_refused() {
+    let scene = Scene::new();
+    fs::create_dir_all(scene.cfg()).unwrap();
+    fs::write(scene.cfg().join("plugins"), "not a folder").unwrap();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 2);
+    assert!(
+        outcome
+            .err
+            .ends_with("is a symlink or isn't a folder; the plugin store must be a real folder\n"),
+        "{}",
+        outcome.err
+    );
+    assert!(scene.trust().is_none());
+}
+
+/// Installs the scene's plugin, then breaks its store copy with `break_it`, and installs the
+/// same plugin again with no terminal to ask on.
+fn reinstall_after(break_it: impl FnOnce(&Path)) -> (Scene, Outcome) {
+    let scene = Scene::new();
+    assert_eq!(scene.install(None, &mut Scripted::answering(true)).code, 0);
+    let trust = scene.trust();
+    break_it(&scene.cfg().join("plugins").join(scene.hash()));
+    assert!(daemon_verdict(&scene).is_err());
+    let mut never = Scripted {
+        answer: Err(ConfirmError::NoTerminal),
+        during: None,
+        shown: Vec::new(),
+    };
+    let outcome = scene.install(None, &mut never);
+    assert!(
+        never.shown.is_empty(),
+        "the same plugin hash needs no prompt"
+    );
+    assert_eq!(scene.trust(), trust, "trust.json is unchanged");
+    (scene, outcome)
+}
+
+fn assert_repaired(scene: &Scene, outcome: &Outcome) {
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert_eq!(
+        outcome.out,
+        format!(
+            "jira 1.2.0 is already installed for this host; its store copy couldn't be used, so it was written again (plugin hash {})\n",
             scene.hash()
         )
     );
-    assert!(scene.trust().is_none());
+    assert_real_copy(scene);
+    assert_eq!(daemon_verdict(scene), Ok(()));
+    assert_eq!(scene.store(), BTreeSet::from([scene.hash()]));
+}
+
+#[test]
+fn an_installed_plugin_whose_store_copy_is_gone_is_written_again() {
+    let (scene, outcome) = reinstall_after(|folder| fs::remove_dir_all(folder).unwrap());
+    assert_repaired(&scene, &outcome);
+}
+
+#[test]
+fn an_installed_plugin_whose_loader_changed_is_written_again() {
+    let (scene, outcome) = reinstall_after(|folder| {
+        fs::write(folder.join("panels/issue-list/loader.js"), "changed").unwrap();
+    });
+    assert_repaired(&scene, &outcome);
+}
+
+#[test]
+fn an_installed_plugin_whose_store_copy_is_a_symlink_is_written_again() {
+    let (scene, outcome) = reinstall_after(|folder| {
+        let aside = folder.parent().unwrap().with_file_name("aside");
+        fs::rename(folder, &aside).unwrap();
+        symlink(&aside, folder).unwrap();
+    });
+    assert_repaired(&scene, &outcome);
 }
 
 #[test]
@@ -791,4 +932,33 @@ fn an_install_waits_for_the_lock_and_keeps_a_record_written_meanwhile() {
     assert_eq!(install_of(&file, "jira").hash, scene.hash());
     assert_eq!(file.approval(&agent.hash).map(|a| a.at_ms), Some(5));
     assert_eq!(scene.store(), BTreeSet::from([scene.hash()]));
+}
+
+#[test]
+fn a_trust_file_that_is_a_fifo_fails_without_blocking() {
+    let scene = Scene::new();
+    fs::create_dir_all(scene.cfg()).unwrap();
+    let fifo = scene.cfg().join("trust.json");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let (plugin, cfg) = (scene.plugin(), scene.cfg());
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut confirm = Scripted::answering(true);
+        let code = run(&plugin, None, &cfg, &mut confirm, &mut out, &mut err);
+        let _ = tx.send((code, String::from_utf8(err).unwrap()));
+    });
+    let answer = rx.recv_timeout(Duration::from_secs(5));
+    assert_eq!(
+        answer,
+        Ok((
+            2,
+            format!(
+                "combine: cannot read {}: it isn't a regular file\n",
+                fifo.display()
+            )
+        )),
+        "the install waited on a FIFO with no writer"
+    );
 }

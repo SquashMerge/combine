@@ -1,7 +1,7 @@
 //! The files `combine` writes beside `daemon.json` (settings.json, trust.json): where they are,
-//! the lock that serializes their writers, a whole-file read and an atomic 0600 write. Each
-//! writer holds the lock, re-reads the file, compares it with what it was shown, and only then
-//! writes.
+//! the lock that serializes their writers, a bounded read and an atomic 0600 write. Each
+//! writer holds the lock, writes and syncs the new file beside the old, then re-reads the old,
+//! compares it with what it was shown, and only then renames the new one over it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -54,36 +54,85 @@ pub fn lock_beside(path: &Path, lock_name: &str) -> io::Result<File> {
     Ok(lock)
 }
 
-/// The whole file, or `None` when there is none.
-pub fn read_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match File::open(path) {
-        Ok(mut file) => {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(Some(bytes))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+/// At most `max_bytes` + 1 bytes of the file, so a caller's size check still sees a file that is
+/// too large, or `None` when there is none. Only a regular file is read: the open doesn't wait
+/// on a FIFO (`O_NONBLOCK`), and the opened file's type is checked before anything is read, as
+/// the daemon reads trust.json.
+pub fn read_bytes(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    let file = match open_for_read(path, true) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "it isn't a regular file",
+        ));
     }
+    let cap = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(cap).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
-/// Writes `bytes` to a temp file beside `path` (mode 0600), syncs it, renames it over `path`
-/// and syncs the folder. A failure leaves no temp file.
-pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = parent_dir(path);
+/// Opens `path` for reading with `O_NONBLOCK`, so opening a FIFO never waits for a writer, and
+/// with `follow` false also `O_NOFOLLOW`, so a symlink fails (`ELOOP`) rather than being
+/// followed. The caller checks the opened file's type before reading.
+pub fn open_for_read(path: &Path, follow: bool) -> io::Result<File> {
+    let flags = if follow {
+        libc::O_NONBLOCK
+    } else {
+        libc::O_NONBLOCK | libc::O_NOFOLLOW
+    };
+    OpenOptions::new().read(true).custom_flags(flags).open(path)
+}
+
+/// A new file written and synced beside its target, not yet renamed over it. Dropping it
+/// removes the temp file.
+pub struct Staged {
+    temp: PathBuf,
+    target: PathBuf,
+    done: bool,
+}
+
+/// Writes `bytes` to a temp file beside `path` (mode 0600) and syncs it. The caller compares
+/// the target with what it was shown, then calls [`Staged::commit`], so an edit made while the
+/// temp file was written and synced is still seen.
+pub fn stage_0600(path: &Path, bytes: &[u8]) -> io::Result<Staged> {
     let name = path
         .file_name()
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let written = write_temp(&temp, bytes).and_then(|()| std::fs::rename(&temp, path));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temp);
-        return written;
+    let temp = parent_dir(path).join(format!(".{name}.{}.tmp", std::process::id()));
+    let staged = Staged {
+        temp,
+        target: path.to_path_buf(),
+        done: false,
+    };
+    write_temp(&staged.temp, bytes)?;
+    Ok(staged)
+}
+
+impl Staged {
+    /// Renames the temp file over the target and syncs the folder.
+    pub fn commit(mut self) -> io::Result<()> {
+        std::fs::rename(&self.temp, &self.target)?;
+        self.done = true;
+        if let Ok(dir) = File::open(parent_dir(&self.target)) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
     }
-    if let Ok(dir) = File::open(dir) {
-        let _ = dir.sync_all();
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.temp);
+        }
     }
-    Ok(())
 }
 
 fn write_temp(temp: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -93,5 +142,28 @@ fn write_temp(temp: &Path, bytes: &[u8]) -> io::Result<()> {
         .mode(0o600)
         .open(temp)?;
     file.write_all(bytes)?;
+    #[cfg(test)]
+    staging::run();
     file.sync_all()
+}
+
+/// A test's stand-in for another program editing the file while the new one is staged.
+#[cfg(test)]
+pub(crate) mod staging {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DURING: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    /// Runs `edit` once, on this thread, while the next temp file is being written.
+    pub(crate) fn during(edit: impl FnOnce() + 'static) {
+        DURING.with(|during| *during.borrow_mut() = Some(Box::new(edit)));
+    }
+
+    pub(super) fn run() {
+        if let Some(edit) = DURING.with(|during| during.borrow_mut().take()) {
+            edit();
+        }
+    }
 }

@@ -2,6 +2,8 @@
 //! holds, and on a yes writes the store folder `plugins/<plugin hash>/` and then the install
 //! record in trust.json. The user approves in their own terminal. The trust.json write is the
 //! commit point: a store folder no install names is garbage, and is removed under the lock.
+//! A store folder is reused, and a plugin reported as already installed, only when the daemon
+//! would run it (`plugin_store`); otherwise it is written again from the bytes just read.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -21,11 +23,11 @@ use crate::plugin_manifest::{
     RefreshPolicy, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
     PLUGIN_PATH_MAX_BYTES,
 };
+use crate::plugin_store::{self, PLUGINS_DIR};
 use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
 
 const TRUST_FILE: &str = "trust.json";
 const TRUST_LOCK: &str = ".trust.json.lock";
-const PLUGINS_DIR: &str = "plugins";
 const MANIFEST_FILE: &str = "plugin.json";
 
 /// Why a command stopped: a refusal exits 1, anything else exits 2.
@@ -137,7 +139,8 @@ impl Walker {
         Ok(())
     }
 
-    /// Reads the file once. The opened file must be the regular file the walk saw.
+    /// Reads the file once. The open neither follows a symlink nor waits on a FIFO put there
+    /// after the walk, and the opened file must be the regular file the walk saw.
     fn read_file(&mut self, path: &Path, relative: &str, seen: &fs::Metadata) -> Step<()> {
         if self.files.len() >= PLUGIN_FILES_MAX {
             return refused(format!(
@@ -145,7 +148,10 @@ impl Walker {
             ));
         }
         let io_error = |e: io::Error| Stop::Failed(format!("cannot read {}: {e}", path.display()));
-        let file = File::open(path).map_err(io_error)?;
+        let file = host_files::open_for_read(path, false).map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => symlink_refusal(relative),
+            _ => io_error(e),
+        })?;
         let opened = file.metadata().map_err(io_error)?;
         if !opened.is_file() || opened.dev() != seen.dev() || opened.ino() != seen.ino() {
             return Err(symlink_refusal(relative));
@@ -241,20 +247,16 @@ struct Installed {
     manifest: PluginManifest,
 }
 
+/// The installed plugin's store folder, read by the daemon's rules, when it still holds it.
 fn read_installed(trust_dir: &Path, install: &PluginInstall) -> Option<Installed> {
-    let tree = walk(&trust_dir.join(PLUGINS_DIR).join(&install.hash)).ok()?;
-    if !tree.skipped.is_empty() || plugin_hash(&tree.refs()) != install.hash {
-        return None;
-    }
-    let manifest_bytes = tree
-        .files
-        .iter()
-        .find(|(path, _)| path == MANIFEST_FILE)
-        .map(|(_, bytes)| bytes)?;
-    let manifest = parse_plugin_manifest(manifest_bytes).ok()?;
+    let stored = plugin_store::load(trust_dir, install).ok()?;
     Some(Installed {
-        files: tree.hashes(),
-        manifest,
+        files: stored
+            .files
+            .iter()
+            .map(|(path, bytes)| (path.clone(), sha256_hex(bytes)))
+            .collect(),
+        manifest: stored.manifest,
     })
 }
 
@@ -602,7 +604,7 @@ fn trust_problem(path: &Path, kind: &str, detail: &str) -> Stop {
 }
 
 fn read_trust(path: &Path) -> Step<(Option<Vec<u8>>, TrustFile)> {
-    let bytes = host_files::read_bytes(path)
+    let bytes = host_files::read_bytes(path, TRUST_MAX_BYTES)
         .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", path.display())))?;
     let file = match &bytes {
         None => TrustFile::empty(),
@@ -619,51 +621,146 @@ fn find_install<'a>(file: &'a TrustFile, scope: &Scope, name: &str) -> Option<&'
         .find(|install| install.scope == *scope && install.name == name)
 }
 
+fn store_refusal(path: &Path) -> Stop {
+    Stop::Failed(format!(
+        "{} is a symlink or isn't a folder; the plugin store must be a real folder",
+        path.display()
+    ))
+}
+
+/// `<trust dir>/plugins`, checked to be a real folder (not a symlink), and its identity then.
+/// Every rename into it and every removal from it first checks that it is still that folder,
+/// so nothing is written or removed through a symlink put in its place.
+struct Store {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl Store {
+    /// The store folder, made (mode 0700) when there is none.
+    fn open(trust_dir: &Path) -> Step<Store> {
+        let path = trust_dir.join(PLUGINS_DIR);
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return failed(format!("cannot write {}: {e}", path.display())),
+        }
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", path.display())))?;
+        if !meta.is_dir() {
+            return Err(store_refusal(&path));
+        }
+        Ok(Store {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            path,
+        })
+    }
+
+    /// Whether the store path still names the folder that was checked.
+    fn still_checked(&self) -> io::Result<()> {
+        let meta = fs::symlink_metadata(&self.path)?;
+        if meta.is_dir() && meta.dev() == self.dev && meta.ino() == self.ino {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "the plugin store folder was replaced while this ran",
+            ))
+        }
+    }
+
+    /// A name `.tmp-<pid>-<n>` in the store that nothing holds yet.
+    fn free_temp(&self) -> io::Result<PathBuf> {
+        (0u32..)
+            .map(|n| self.path.join(format!(".tmp-{}-{n}", std::process::id())))
+            .find(|path| {
+                matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+            })
+            .ok_or_else(|| io::Error::other("no free temp name"))
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.still_checked()?;
+        fs::rename(from, to)
+    }
+
+    /// Removes the store entry `path`: a folder with what it holds, or a symlink or file.
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.still_checked()?;
+        if fs::symlink_metadata(path)?.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        }
+    }
+}
+
+/// Before asking: a store path that is there but isn't a real folder can't be installed into.
+fn check_store_root(trust_dir: &Path) -> Step<()> {
+    let path = trust_dir.join(PLUGINS_DIR);
+    match plugin_store::check_root(&path) {
+        Ok(()) | Err(plugin_store::StoreRefusal::Missing) => Ok(()),
+        Err(plugin_store::StoreRefusal::Store) => Err(store_refusal(&path)),
+        Err(_) => failed(format!("cannot read {}", path.display())),
+    }
+}
+
 /// Writes exactly the bytes the walk kept to `plugins/.tmp-<pid>-<n>/` and renames it to
-/// `plugins/<hash>`. A folder already there is reused when it holds exactly this plugin.
-/// Returns whether this call created it.
-fn write_store(trust_dir: &Path, hash: &str, tree: &Tree) -> Step<bool> {
-    let store = trust_dir.join(PLUGINS_DIR);
-    let target = store.join(hash);
+/// `plugins/<hash>`. A folder already there is reused when the daemon would run it as
+/// `install`; anything else there (a symlink, missing or changed files) is moved aside and
+/// replaced by the new copy. Returns whether this call created a folder where there was none.
+fn write_store(store: &Store, install: &PluginInstall, tree: &Tree) -> Step<bool> {
+    let target = store.path.join(&install.hash);
     let io_error =
         |path: &Path, e: io::Error| Stop::Failed(format!("cannot write {}: {e}", path.display()));
-    if fs::symlink_metadata(&target).is_ok() {
-        let holds = walk(&target)
-            .map(|held| held.skipped.is_empty() && plugin_hash(&held.refs()) == hash)
-            .unwrap_or(false);
-        return if holds {
-            Ok(false)
-        } else {
-            failed(format!(
-                "{} exists but doesn't hold plugin {hash}; remove it and install again",
-                target.display()
-            ))
-        };
-    }
-    let mut folders = fs::DirBuilder::new();
-    folders.recursive(true).mode(0o700);
-    folders.create(&store).map_err(|e| io_error(&store, e))?;
-    let temp = (0u32..)
-        .map(|n| store.join(format!(".tmp-{}-{n}", std::process::id())))
-        .find_map(
-            |path| match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => Some(Ok(path)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
-                Err(e) => Some(Err(e)),
-            },
-        )
-        .unwrap_or_else(|| Err(io::Error::other("no free temp folder")))
-        .map_err(|e| io_error(&store, e))?;
-    let renamed = write_files(&temp, tree).and_then(|()| fs::rename(&temp, &target));
+    let aside = match fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return failed(format!("cannot read {}: {e}", target.display())),
+        Ok(_) => {
+            if plugin_store::load_folder(&target, install).is_ok() {
+                return Ok(false);
+            }
+            let aside = store.free_temp().map_err(|e| io_error(&target, e))?;
+            store
+                .rename(&target, &aside)
+                .map_err(|e| io_error(&target, e))?;
+            Some(aside)
+        }
+    };
+    let put_back = |aside: &Option<PathBuf>| {
+        if let Some(aside) = aside {
+            let _ = store.rename(aside, &target);
+        }
+    };
+    let temp = store.free_temp().and_then(|path| {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map(|()| path)
+    });
+    let temp = match temp {
+        Ok(temp) => temp,
+        Err(e) => {
+            put_back(&aside);
+            return Err(io_error(&store.path, e));
+        }
+    };
+    let renamed = write_files(&temp, tree).and_then(|()| store.rename(&temp, &target));
     if let Err(e) = renamed {
-        let _ = fs::remove_dir_all(&temp);
+        let _ = store.remove(&temp);
+        put_back(&aside);
         return Err(io_error(&target, e));
     }
-    if let Err(e) = File::open(&store).and_then(|dir| dir.sync_all()) {
-        let _ = fs::remove_dir_all(&target);
+    if let Err(e) = File::open(&store.path).and_then(|dir| dir.sync_all()) {
+        let _ = store.remove(&target);
+        put_back(&aside);
         return Err(io_error(&target, e));
     }
-    Ok(true)
+    if let Some(aside) = &aside {
+        let _ = store.remove(aside);
+    }
+    Ok(aside.is_none())
 }
 
 fn write_files(folder: &Path, tree: &Tree) -> io::Result<()> {
@@ -691,14 +788,17 @@ fn is_hash(name: &str) -> bool {
 
 /// Removes every `plugins/<64 hex>` folder no install names, and this process's temp folders.
 /// Errors are ignored: a folder left behind is removed by the next install.
-fn clean_store(trust_dir: &Path, file: &TrustFile) {
+fn clean_store(store: &Store, file: &TrustFile) {
     let named: BTreeSet<&str> = file
         .plugins()
         .iter()
         .map(|install| install.hash.as_str())
         .collect();
     let temp_prefix = format!(".tmp-{}-", std::process::id());
-    let Ok(entries) = fs::read_dir(trust_dir.join(PLUGINS_DIR)) else {
+    if store.still_checked().is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&store.path) else {
         return;
     };
     for entry in entries.flatten() {
@@ -709,7 +809,7 @@ fn clean_store(trust_dir: &Path, file: &TrustFile) {
             (is_hash(&name) && !named.contains(name.as_str())) || name.starts_with(&temp_prefix);
         let is_folder = fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.is_dir());
         if garbage && is_folder {
-            let _ = fs::remove_dir_all(entry.path());
+            let _ = store.remove(&entry.path());
         }
     }
 }
@@ -736,6 +836,17 @@ fn shown_of(install: Option<&PluginInstall>) -> Option<Shown> {
     })
 }
 
+/// Takes the trust lock, creating the folder that holds trust.json if needed.
+fn lock_trust(trust_dir: &Path, path: &Path) -> Step<File> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(trust_dir)
+        .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", trust_dir.display())))?;
+    host_files::lock_beside(path, TRUST_LOCK)
+        .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", path.display())))
+}
+
 /// Step 8: under the trust lock, the store and then the install record.
 fn commit(
     trust_dir: &Path,
@@ -744,13 +855,7 @@ fn commit(
     shown: Option<Shown>,
 ) -> Step<TrustFile> {
     let path = trust_dir.join(TRUST_FILE);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(trust_dir)
-        .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", trust_dir.display())))?;
-    let lock = host_files::lock_beside(&path, TRUST_LOCK)
-        .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", path.display())))?;
+    let lock = lock_trust(trust_dir, &path)?;
     let (first, current) = read_trust(&path)?;
     if shown_of(find_install(&current, &install.scope, &install.name)) != shown {
         return refused(format!(
@@ -758,16 +863,37 @@ fn commit(
             install.name
         ));
     }
+    let store = Store::open(trust_dir)?;
     let hash = install.hash.clone();
-    let created = write_store(trust_dir, &hash, tree)?;
+    let created = write_store(&store, &install, tree)?;
     let outcome = write_record(&path, &current, first.as_deref(), install);
     if outcome.is_err() && created {
-        let _ = fs::remove_dir_all(trust_dir.join(PLUGINS_DIR).join(&hash));
+        let _ = store.remove(&store.path.join(&hash));
     }
     let next = outcome?;
-    clean_store(trust_dir, &next);
+    clean_store(&store, &next);
     drop(lock);
     Ok(next)
+}
+
+/// Writes the store folder of an install whose record already names this plugin hash, when the
+/// folder can't be used: the bytes are the ones that hash was approved for. trust.json is
+/// unchanged.
+fn repair(trust_dir: &Path, install: &PluginInstall, tree: &Tree) -> Step<()> {
+    let path = trust_dir.join(TRUST_FILE);
+    let lock = lock_trust(trust_dir, &path)?;
+    let (_, current) = read_trust(&path)?;
+    if shown_of(find_install(&current, &install.scope, &install.name)) != shown_of(Some(install)) {
+        return refused(format!(
+            "the installed {} changed while this ran; run install again",
+            install.name
+        ));
+    }
+    let store = Store::open(trust_dir)?;
+    write_store(&store, install, tree)?;
+    clean_store(&store, &current);
+    drop(lock);
+    Ok(())
 }
 
 fn write_record(
@@ -787,13 +913,14 @@ fn write_record(
     }
     parse_trust_file(encoded.as_bytes())
         .map_err(|e| trust_problem(path, e.kind.as_str(), &e.detail))?;
-    let now = host_files::read_bytes(path)
+    let write_error = |e: io::Error| Stop::Failed(format!("cannot write {}: {e}", path.display()));
+    let staged = host_files::stage_0600(path, encoded.as_bytes()).map_err(write_error)?;
+    let now = host_files::read_bytes(path, TRUST_MAX_BYTES)
         .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", path.display())))?;
     if now.as_deref() != first {
         return refused("trust.json changed; run install again");
     }
-    host_files::write_atomic_0600(path, encoded.as_bytes())
-        .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", path.display())))?;
+    staged.commit().map_err(write_error)?;
     Ok(next)
 }
 
@@ -818,15 +945,28 @@ fn install(
     let checked = check_tree(dir, &tree)?;
     let manifest = &checked.manifest;
     let (_, current) = read_trust(&trust_dir.join(TRUST_FILE))?;
+    check_store_root(trust_dir)?;
     let existing = find_install(&current, &scope, &manifest.name);
     if let Some(existing) = existing {
-        if existing.hash == checked.hash {
+        if existing.hash == checked.hash && existing.release == manifest.release {
+            if plugin_store::load(trust_dir, existing).is_ok() {
+                let _ = writeln!(
+                    out,
+                    "{} {} is already installed for {} with this plugin hash",
+                    manifest.name,
+                    existing.release,
+                    scope_text(&scope)
+                );
+                return Ok(());
+            }
+            repair(trust_dir, existing, &tree)?;
             let _ = writeln!(
                 out,
-                "{} {} is already installed for {} with this plugin hash",
+                "{} {} is already installed for {}; its store copy couldn't be used, so it was written again (plugin hash {})",
                 manifest.name,
                 existing.release,
-                scope_text(&scope)
+                scope_text(&scope),
+                checked.hash
             );
             return Ok(());
         }
@@ -930,6 +1070,70 @@ mod tests {
             matches!(outcome, Err(Stop::Refused(m)) if m == "trust.json changed; run install again")
         );
         assert_eq!(fs::read(&path).unwrap(), b"changed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn jira_install() -> PluginInstall {
+        PluginInstall {
+            scope: Scope::Host,
+            name: "jira".to_owned(),
+            release: crate::plugin_manifest::Release::parse("1.0.0").unwrap(),
+            hash: "a".repeat(64),
+            at_ms: 1,
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cpl-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_edit_while_the_new_record_is_staged_is_not_overwritten() {
+        let dir = scratch("stage");
+        let path = dir.join(TRUST_FILE);
+        fs::write(&path, "read").unwrap();
+        let outside = path.clone();
+        host_files::staging::during(move || fs::write(&outside, "edited").unwrap());
+        let outcome = write_record(&path, &TrustFile::empty(), Some(b"read"), jira_install());
+        assert!(
+            matches!(outcome, Err(Stop::Refused(m)) if m == "trust.json changed; run install again")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"edited");
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![std::ffi::OsString::from(TRUST_FILE)],
+            "no temp is left"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_source_file_swapped_for_a_symlink_after_the_walk_is_refused() {
+        let dir = scratch("swap");
+        let real = dir.join("real.js");
+        fs::write(&real, "x").unwrap();
+        let seen = fs::symlink_metadata(&real).unwrap();
+        let link = dir.join("l.js");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut walker = Walker {
+            root_name: "p".to_owned(),
+            files: Vec::new(),
+            skipped: Vec::new(),
+            total: 0,
+        };
+        let outcome = walker.read_file(&link, "l.js", &seen);
+        assert!(
+            matches!(&outcome, Err(Stop::Refused(m)) if m.contains("symlink or special file")),
+            "the open followed the symlink"
+        );
+        assert!(walker.files.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

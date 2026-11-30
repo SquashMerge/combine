@@ -223,6 +223,57 @@ fn a_symlinked_store_folder_is_refused() {
     );
 }
 
+#[test]
+fn a_symlinked_plugin_store_is_refused() {
+    let dir = ShortTempDir::new();
+    let config = dir.path().join("cfg");
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir_all(&config).unwrap();
+    // A valid store, reached only through a symlink at `<config>/plugins`.
+    let hash = store(&elsewhere, &files("jira", "1.2.0"));
+    symlink(elsewhere.join("plugins"), config.join("plugins")).unwrap();
+    let file = TrustFile::empty()
+        .with_install(install("jira", "1.2.0", &hash))
+        .unwrap();
+    write_trust(&config, &file);
+    let (trust, _) = open(&config);
+    assert_eq!(
+        reason(&trust),
+        "its plugin store folder is a symlink or isn't a folder"
+    );
+}
+
+#[test]
+fn a_same_size_change_with_its_mtime_restored_is_noticed() {
+    let dir = ShortTempDir::new();
+    let (hash, _) = installed(dir.path(), "jira", "1.2.0");
+    let (trust, _) = open(dir.path());
+    assert!(trust.current().plugins[0].approved.is_ok());
+
+    let loader = dir.path().join("plugins").join(&hash).join("l.js");
+    let before = fs::metadata(&loader).unwrap();
+    let changed = LOADER.replace("[]", "[1]").replace("async ", "async");
+    assert_eq!(changed.len(), LOADER.len());
+    fs::write(&loader, &changed).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&loader)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    let after = fs::metadata(&loader).unwrap();
+    assert_eq!(
+        (after.len(), after.modified().unwrap()),
+        (before.len(), before.modified().unwrap())
+    );
+
+    trust.reread();
+    assert_eq!(
+        reason(&trust),
+        "its installed files no longer match the approved plugin hash; reinstall it"
+    );
+}
+
 /// A store whose hash matches, with `plugin.json` replaced by `manifest`.
 fn broken_manifest(manifest: &str) -> String {
     let dir = ShortTempDir::new();

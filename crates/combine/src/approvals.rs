@@ -170,7 +170,7 @@ enum Loaded {
 }
 
 fn read(path: &Path) -> io::Result<Loaded> {
-    match host_files::read_bytes(path)? {
+    match host_files::read_bytes(path, SETTINGS_MAX_BYTES)? {
         Some(bytes) => String::from_utf8(bytes).map(Loaded::Text).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -190,8 +190,9 @@ fn same(a: &Loaded, b: &Loaded) -> bool {
 }
 
 /// Replaces `approvals` in the original text and writes the file through a temp file and a
-/// rename, once `original` is confirmed to still be what the file holds. The settings lock is
-/// held from that check through the rename, so another `combine approvals` can't replace the
+/// rename: the temp file is written and synced first, then `original` is confirmed to still be
+/// what the file holds, then it is renamed over it. The settings lock is held from the temp
+/// write through the rename, so another `combine approvals` can't replace the
 /// file in between; an editor that doesn't take the lock still can.
 fn write_approvals(
     path: &Path,
@@ -215,9 +216,10 @@ fn write_approvals(
         return Err(WriteFailure::TooLarge);
     }
     let lock = host_files::lock_beside(path, SETTINGS_LOCK).map_err(WriteFailure::Io)?;
+    let staged = host_files::stage_0600(path, bytes.as_bytes()).map_err(WriteFailure::Io)?;
     let now = read(path).map_err(WriteFailure::Io)?;
     let result = if same(original, &now) {
-        host_files::write_atomic_0600(path, bytes.as_bytes()).map_err(WriteFailure::Io)
+        staged.commit().map_err(WriteFailure::Io)
     } else {
         Err(WriteFailure::Changed)
     };
@@ -459,5 +461,27 @@ mod tests {
             assert_eq!(got, approved, "{typed:?}");
             assert_eq!(shown, b"def\nApprove? [y/N] ");
         }
+    }
+
+    #[test]
+    fn an_edit_while_the_new_settings_are_staged_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("capr-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let original = "{\"version\":1}\n";
+        std::fs::write(&path, original).unwrap();
+        let outside = path.clone();
+        host_files::staging::during(move || std::fs::write(&outside, "{\"edited\":1}").unwrap());
+        let approvals = std::collections::BTreeMap::from([("gh".to_string(), "a".repeat(64))]);
+        let outcome = write_approvals(&path, &Loaded::Text(original.to_string()), &approvals);
+        assert!(matches!(outcome, Err(WriteFailure::Changed)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"edited\":1}");
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

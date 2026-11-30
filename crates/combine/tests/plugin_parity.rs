@@ -1,6 +1,7 @@
-//! The `combine` CLI repeats `combined`'s strict JSON parse, plugin.json checks, plugin hash and
-//! trust.json parse and encoding. Each test here runs one input through both crates and requires
-//! the same answer, and pins what that answer is.
+//! The `combine` CLI repeats `combined`'s strict JSON parse, plugin.json checks, plugin hash,
+//! trust.json parse and encoding, and the rules by which a plugin store folder can be run. Each
+//! test here runs one input through both crates and requires the same answer, and pins what that
+//! answer is.
 
 use std::collections::BTreeMap;
 
@@ -1240,4 +1241,195 @@ fn both_encode_trust_json_alike() {
     assert_eq!(cli_after.manifests().len(), 4_096);
     assert!(cli_after.approval(&h(100)).is_none());
     assert!(cli_after.approval(&h(1)).is_some());
+}
+
+// --- The plugin store: `combine_cli::plugin_store` and `FsHostTrust` accept the same folders.
+
+const STORE_LOADER: &str = "export default async () => [];";
+
+fn store_manifest(release: &str) -> String {
+    json!({ "version": 1, "name": "jira", "release": release, "panels": {
+        "issue-list": { "title": "Issues", "produces": "combine/issue@1", "loader": "l.js",
+            "paging": { "mode": "snapshot", "key": "/ref" } } } })
+    .to_string()
+}
+
+/// A plugin's files, as an install writes them.
+fn store_files() -> Vec<(String, Vec<u8>)> {
+    vec![
+        (
+            "plugin.json".to_owned(),
+            store_manifest("1.2.0").into_bytes(),
+        ),
+        ("l.js".to_owned(), STORE_LOADER.as_bytes().to_vec()),
+    ]
+}
+
+fn files_hash(files: &[(String, Vec<u8>)]) -> String {
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    cli::plugin_hash(&refs)
+}
+
+/// One store layout: the files written to `plugins/<hash>/` (with the hash of `files` unless
+/// `hash` overrides it), the install's release, and a change made to the folder afterwards.
+struct StoreCase {
+    what: &'static str,
+    files: Vec<(String, Vec<u8>)>,
+    hash: Option<String>,
+    release: &'static str,
+    after: fn(cfg: &std::path::Path, folder: &std::path::Path),
+    reason: Option<&'static str>,
+}
+
+fn store_case(
+    what: &'static str,
+    files: Vec<(String, Vec<u8>)>,
+    after: fn(&std::path::Path, &std::path::Path),
+    reason: Option<&'static str>,
+) -> StoreCase {
+    StoreCase {
+        what,
+        files,
+        hash: None,
+        release: "1.2.0",
+        after,
+        reason,
+    }
+}
+
+fn with_file(path: &str, bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut files = store_files();
+    files.retain(|(p, _)| p != path);
+    files.push((path.to_owned(), bytes.to_vec()));
+    files
+}
+
+fn mkfifo(path: &std::path::Path) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+const FOREIGN: &str = "its store folder holds a file the installer didn't write";
+const MISMATCH: &str = "its installed files no longer match the approved plugin hash; reinstall it";
+const MISSING: &str = "its installed files are missing; reinstall it";
+const STORE: &str = "its plugin store folder is a symlink or isn't a folder";
+
+fn store_cases() -> Vec<StoreCase> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let none = |_: &std::path::Path, _: &std::path::Path| {};
+    let deep: String = (0..8).map(|i| format!("d{i}/")).collect::<String>() + "x.js";
+    vec![
+        store_case("an intact copy", store_files(), none, None),
+        store_case("no store folder", store_files(), |cfg, _| fs::remove_dir_all(cfg.join("plugins")).unwrap(), Some(MISSING)),
+        store_case("a symlinked store", store_files(), |cfg, _| {
+            let elsewhere = cfg.with_file_name("elsewhere");
+            fs::rename(cfg.join("plugins"), &elsewhere).unwrap();
+            symlink(&elsewhere, cfg.join("plugins")).unwrap();
+        }, Some(STORE)),
+        store_case("a store that is a file", store_files(), |cfg, _| {
+            fs::remove_dir_all(cfg.join("plugins")).unwrap();
+            fs::write(cfg.join("plugins"), "x").unwrap();
+        }, Some(STORE)),
+        store_case("no hash folder", store_files(), |_, folder| fs::remove_dir_all(folder).unwrap(), Some(MISSING)),
+        store_case("a symlinked hash folder", store_files(), |cfg, folder| {
+            let elsewhere = cfg.with_file_name("elsewhere");
+            fs::rename(folder, &elsewhere).unwrap();
+            symlink(&elsewhere, folder).unwrap();
+        }, Some(FOREIGN)),
+        store_case("a hash folder that is a file", store_files(), |_, folder| {
+            fs::remove_dir_all(folder).unwrap();
+            fs::write(folder, "x").unwrap();
+        }, Some(FOREIGN)),
+        store_case("a symlinked file", store_files(), |cfg, folder| {
+            let elsewhere = cfg.with_file_name("elsewhere.js");
+            fs::rename(folder.join("l.js"), &elsewhere).unwrap();
+            symlink(&elsewhere, folder.join("l.js")).unwrap();
+        }, Some(FOREIGN)),
+        store_case("a dot file", store_files(), |_, folder| fs::write(folder.join(".DS_Store"), "x").unwrap(), Some(FOREIGN)),
+        store_case("a FIFO", store_files(), |_, folder| mkfifo(&folder.join("p.js")), Some(FOREIGN)),
+        store_case("a name the installer wouldn't write", with_file("bad name.js", b"x"), none, Some(FOREIGN)),
+        store_case("nesting past the limit", with_file(&deep, b"x"), none, Some(FOREIGN)),
+        store_case("a file over the size limit", with_file("big.js", &vec![b'x'; 204_801]), none, Some(FOREIGN)),
+        store_case("a changed loader", store_files(), |_, folder| fs::write(folder.join("l.js"), "changed").unwrap(), Some(MISMATCH)),
+        store_case("an added file", store_files(), |_, folder| fs::write(folder.join("extra.js"), "x").unwrap(), Some(MISMATCH)),
+        store_case("a removed loader", store_files(), |_, folder| fs::remove_file(folder.join("l.js")).unwrap(), Some(MISMATCH)),
+        store_case("no plugin.json", vec![("l.js".to_owned(), STORE_LOADER.as_bytes().to_vec())], none, Some(MISSING)),
+        store_case("a plugin.json that fails its checks", with_file("plugin.json", b"{}"), none, Some("its plugin.json can't be used (version): plugin.json must be an object whose version is 1")),
+        store_case("a loader that isn't UTF-8", with_file("l.js", &[0xff, 0xfe]), none, Some("its plugin.json can't be used (files): panels.issue-list.loader isn't UTF-8 text")),
+        StoreCase {
+            what: "a plugin.json naming another release",
+            files: store_files(),
+            hash: None,
+            release: "1.3.0",
+            after: none,
+            reason: Some("its plugin.json names jira 1.2.0, not the installed jira 1.3.0"),
+        },
+        StoreCase {
+            what: "the files of another plugin hash",
+            files: store_files(),
+            hash: Some("c".repeat(64)),
+            release: "1.2.0",
+            after: none,
+            reason: Some(MISMATCH),
+        },
+    ]
+}
+
+#[test]
+fn both_accept_and_refuse_the_same_store_folders() {
+    use std::fs;
+    use std::sync::Arc;
+
+    use combine_cli::plugin_store;
+    use combined::adapters::fs::host_trust::FsHostTrust;
+    use combined::ports::HostTrust;
+
+    for case in store_cases() {
+        let dir = combined::testing::ShortTempDir::new();
+        let cfg = dir.path().join("cfg");
+        let hash = case.hash.clone().unwrap_or_else(|| files_hash(&case.files));
+        let folder = cfg.join("plugins").join(&hash);
+        for (path, bytes) in &case.files {
+            let target = folder.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, bytes).unwrap();
+        }
+        let install = cli_trust::PluginInstall {
+            scope: cli_trust::Scope::Host,
+            name: "jira".to_owned(),
+            release: cli::Release::parse(case.release).unwrap(),
+            hash,
+            at_ms: 1,
+        };
+        let file = cli_trust::TrustFile::empty()
+            .with_install(install.clone())
+            .unwrap();
+        fs::write(cfg.join("trust.json"), file.encode()).unwrap();
+        (case.after)(&cfg, &folder);
+
+        let trust = FsHostTrust::unwatched(&cfg, Arc::new(|_: &str| {}));
+        let daemon = trust.current().plugins[0]
+            .approved
+            .as_ref()
+            .map(|_| ())
+            .map_err(String::clone);
+        let cli = plugin_store::load(&cfg, &install)
+            .map(|_| ())
+            .map_err(|refusal| refusal.reason(&install));
+        assert_eq!(cli, daemon, "{}", case.what);
+        match case.reason {
+            None => assert_eq!(daemon, Ok(()), "{}", case.what),
+            Some(reason) => {
+                let got = daemon.clone().unwrap_err();
+                assert_eq!(got, reason, "{}", case.what);
+            }
+        }
+    }
 }

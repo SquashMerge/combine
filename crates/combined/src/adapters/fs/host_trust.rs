@@ -1,17 +1,20 @@
 //! Reads the host's trust.json and the plugin store, and keeps them current (SPEC.md, plugins).
 //!
 //! `<config>/trust.json` is read whole, strictly, through [`parse_trust_file`]. A notify watch on
-//! `<config>` and a re-read every [`TRUST_REREAD_MS`] notice a change, including a rename over
-//! the file. A file that is invalid or can't be read keeps the last good installs and
-//! approvals; a missing one empties them.
+//! `<config>` (creations, removals and modifications; never access events, which the re-read's
+//! own open would cause) and a re-read every [`TRUST_REREAD_MS`] on its own deadline notice a
+//! change, including a rename over the file. A file that is invalid or can't be read keeps the
+//! last good installs and approvals; a missing one empties them.
 //!
 //! Each install's files are in `<config>/plugins/<plugin hash>/`. The daemon runs only the bytes
 //! it approved, so each file there is opened once (`O_NOFOLLOW`, `O_NONBLOCK`, and a type check
 //! on the opened file), fingerprinted from that open file's `fstat` before a bounded read, and
 //! hashed from the buffer it read. The approved copy is built from those same buffers, never
 //! from a second read. Every re-read compares each loaded plugin's files with their fingerprint
-//! and loads again when anything differs, so a store file changed after the install makes the
-//! plugin unavailable.
+//! (length, mtime, ctime, device and inode) and loads and hashes again when anything differs,
+//! so a store file changed after the install makes the plugin unavailable. The ctime catches a
+//! same-size write whose mtime was set back. `<config>/plugins` must be a real folder: a
+//! symlink there makes every install unavailable.
 //!
 //! A log line holds paths, names, error kinds and counts, and never any of a file's text.
 
@@ -23,11 +26,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
-use super::safe_write::write_atomic;
+use super::safe_write;
 use crate::core::check_plugin;
 use crate::model::{
     check_loader_files, parse_plugin_manifest, parse_trust_file, plugin_hash, valid_plugin_path,
@@ -56,12 +59,17 @@ enum Found {
     Bytes(Vec<u8>),
 }
 
-/// A store file's identity: length, modification time, device and inode.
+/// A store file's identity: length, modification time, status-change time, device and inode.
+/// The status-change time (ctime) is set by the system on every write and every change of the
+/// modification time, and a program can't set it, so a same-size write whose mtime was
+/// restored still changes the stamp.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp {
     len: u64,
     mtime: i64,
     mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
     dev: u64,
     ino: u64,
 }
@@ -72,6 +80,8 @@ impl Stamp {
             len: meta.len(),
             mtime: meta.mtime(),
             mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
             dev: meta.dev(),
             ino: meta.ino(),
         }
@@ -82,18 +92,28 @@ impl Stamp {
 type Fingerprint = Vec<(String, Stamp)>;
 
 /// Why a store folder can't be used.
+#[derive(Clone)]
 enum Refusal {
+    /// `<config>/plugins` is a symlink or isn't a folder.
+    Store,
     Missing,
     Foreign,
     Mismatch,
-    Manifest { kind: &'static str, detail: String },
-    Names { name: String, release: String },
+    Manifest {
+        kind: &'static str,
+        detail: String,
+    },
+    Names {
+        name: String,
+        release: String,
+    },
     Io(io::ErrorKind),
 }
 
 impl Refusal {
     fn reason(&self, install: &PluginInstall) -> String {
         match self {
+            Refusal::Store => "its plugin store folder is a symlink or isn't a folder".to_string(),
             Refusal::Missing => "its installed files are missing; reinstall it".to_string(),
             Refusal::Foreign => {
                 "its store folder holds a file the installer didn't write".to_string()
@@ -338,6 +358,7 @@ impl Inner {
     /// install record and files are unchanged is kept.
     fn load_plugins(&self, work: &mut Work, file: &TrustFile) -> Vec<LoadedPlugin> {
         let store = self.dir.join(PLUGINS_DIR);
+        let root = check_store_root(&store);
         let old = std::mem::take(&mut work.cache);
         let mut plugins = Vec::new();
         for install in file.plugins() {
@@ -345,11 +366,12 @@ impl Inner {
             let kept = old
                 .iter()
                 .find(|cached| same_record(&cached.install, install));
-            let approved = match kept {
-                Some(cached) if still_matches(&folder, &cached.fingerprint) => {
+            let approved = match (&root, kept) {
+                (Err(refusal), _) => Err(refusal.clone()),
+                (Ok(()), Some(cached)) if still_matches(&folder, &cached.fingerprint) => {
                     Ok(cached.clone_parts())
                 }
-                _ => load_plugin(&folder, install),
+                (Ok(()), _) => load_plugin(&folder, install),
             };
             plugins.push(match approved {
                 Ok((fingerprint, approved)) => {
@@ -403,10 +425,12 @@ impl Inner {
         }
         // Never write what the parser would refuse.
         parse_trust_file(encoded.as_bytes()).map_err(TrustWriteError::Invalid)?;
+        // Stage and sync first, then compare, so an edit made meanwhile isn't overwritten.
+        let staged = safe_write::stage(&path, encoded.as_bytes(), 0o600).map_err(io_error)?;
         if read_trust(&path) != first {
             return Err(TrustWriteError::Changed);
         }
-        write_atomic(&path, encoded.as_bytes(), 0o600).map_err(io_error)
+        staged.commit().map_err(io_error)
     }
 }
 
@@ -505,6 +529,20 @@ fn walk(root: &Path) -> Result<Fingerprint, Refusal> {
     Ok(out)
 }
 
+/// Whether the store root `<config>/plugins` is a real folder. Every install is read through
+/// it, so a symlink there would make the daemon run files from somewhere else.
+fn check_store_root(store: &Path) -> Result<(), Refusal> {
+    let meta = fs::symlink_metadata(store).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => Refusal::Missing,
+        kind => Refusal::Io(kind),
+    })?;
+    if meta.is_dir() {
+        Ok(())
+    } else {
+        Err(Refusal::Store)
+    }
+}
+
 /// Whether the folder's files are exactly those fingerprinted when the copy was loaded.
 fn still_matches(folder: &Path, fingerprint: &Fingerprint) -> bool {
     matches!(walk(folder), Ok(now) if now == *fingerprint)
@@ -588,20 +626,56 @@ fn load_plugin(
     Ok((fingerprint, approved))
 }
 
-/// Arms a non-recursive watch on the config folder, sending a unit for each event.
-fn arm(folder: &Path, events: &mpsc::Sender<()>) -> Option<RecommendedWatcher> {
+/// The events the watch asks for: creations, removals and modifications (renames included).
+/// Access events (a file opened, read or closed) are left out: the re-read itself opens
+/// trust.json, and on Linux notify reports that open by default, so it would wake the next
+/// re-read.
+const WATCHED: EventKindMask = EventKindMask::CORE;
+
+/// Turns the watch's events into wakes of the watch loop: an event outside [`WATCHED`] wakes
+/// nothing, and wakes coalesce, at most one waiting.
+#[derive(Clone)]
+struct Wakes {
+    tx: mpsc::SyncSender<()>,
+}
+
+fn wakes() -> (Wakes, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    (Wakes { tx }, rx)
+}
+
+impl Wakes {
+    /// A watcher error (events lost) wakes the loop, as a change does.
+    fn notice(&self, event: &notify::Result<notify::Event>) {
+        let wanted = match event {
+            Ok(event) => WATCHED.matches(&event.kind),
+            Err(_) => true,
+        };
+        if wanted {
+            // Full means a wake is already waiting.
+            let _ = self.tx.try_send(());
+        }
+    }
+}
+
+/// Arms a non-recursive watch on the config folder, asking only for [`WATCHED`] events.
+fn arm(folder: &Path, events: &Wakes) -> Option<RecommendedWatcher> {
     let events = events.clone();
-    let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
-        let _ = events.send(());
-    })
+    let mut watcher = RecommendedWatcher::new(
+        move |event: notify::Result<notify::Event>| events.notice(&event),
+        Config::default().with_event_kinds(WATCHED),
+    )
     .ok()?;
     watcher.watch(folder, RecursiveMode::NonRecursive).ok()?;
     Some(watcher)
 }
 
+/// Re-reads on each wake, and on its own deadline every `reread` whatever the wakes, so a
+/// steady stream of events neither starves nor postpones the timed re-read.
 fn watch_loop(inner: Weak<Inner>, reread: Duration) {
-    let (events_tx, events_rx) = mpsc::channel();
+    let (events_tx, events_rx) = wakes();
     let mut watcher: Option<RecommendedWatcher> = None;
+    let mut deadline = Instant::now() + reread;
     loop {
         if watcher.is_none() {
             let Some(dir) = inner.upgrade().map(|inner| inner.dir.clone()) else {
@@ -615,8 +689,10 @@ fn watch_loop(inner: Weak<Inner>, reread: Duration) {
                 }
             }
         }
-        match events_rx.recv_timeout(reread) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match events_rx.recv_timeout(wait) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Timeout) => deadline = Instant::now() + reread,
             Err(RecvTimeoutError::Disconnected) => return,
         }
         let Some(inner) = inner.upgrade() else {
@@ -629,6 +705,84 @@ fn watch_loop(inner: Weak<Inner>, reread: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn approval(hash: &str) -> ManifestApproval {
+        ManifestApproval {
+            hash: hash.to_string(),
+            space: "/work/p".to_string(),
+            panel: "issues".to_string(),
+            origin: crate::model::Origin::Agent,
+            at_ms: 5,
+            settings: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn an_edit_while_the_new_trust_file_is_staged_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("cht-stage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(TRUST_FILE);
+        fs::write(&path, TrustFile::empty().encode()).unwrap();
+        let trust = FsHostTrust::unwatched(&dir, Arc::new(|_: &str| {}));
+        let edited = TrustFile::empty()
+            .with_approval(approval(&"b".repeat(64)))
+            .encode();
+        let (outside, bytes) = (path.clone(), edited.clone());
+        super::super::safe_write::staging::during(move || fs::write(&outside, bytes).unwrap());
+        let outcome = trust.record(approval(&"a".repeat(64)));
+        assert_eq!(outcome, Err(TrustWriteError::Changed));
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(names.is_empty(), "{names:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_watch_ignores_access_events_and_coalesces_its_wakes() {
+        use notify::event::{
+            AccessKind, AccessMode, CreateKind, DataChange, EventKind, ModifyKind, RenameMode,
+        };
+        let event = |kind| Ok(notify::Event::new(kind));
+        let (wakes, rx) = wakes();
+        for access in [
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Open(AccessMode::Read),
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Close(AccessMode::Write),
+            AccessKind::Read,
+            AccessKind::Any,
+        ] {
+            wakes.notice(&event(EventKind::Access(access)));
+        }
+        assert!(rx.try_recv().is_err(), "an access event woke the watch");
+
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            EventKind::Remove(notify::event::RemoveKind::File),
+            EventKind::Any,
+        ] {
+            wakes.notice(&event(kind));
+            assert!(rx.try_recv().is_ok(), "{kind:?} didn't wake the watch");
+        }
+        wakes.notice(&Err(notify::Error::generic("lost events")));
+        assert!(rx.try_recv().is_ok(), "an error didn't wake the watch");
+
+        for _ in 0..5 {
+            wakes.notice(&event(EventKind::Modify(ModifyKind::Data(DataChange::Any))));
+        }
+        assert!(rx.try_recv().is_ok());
+        assert!(
+            rx.try_recv().is_err(),
+            "five changes left more than one wake"
+        );
+    }
 
     #[test]
     fn a_walk_of_a_missing_folder_is_missing() {
