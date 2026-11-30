@@ -1,10 +1,20 @@
-# Combine — Spec (rev 52)
+# Combine — Spec (rev 53)
 
-Updated 2026-11-29
+Updated 2026-11-30
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 52 (#154, M3-L1: loader runtime, result envelope and record types):**
+
+- **Loader engine.** Loaders run in a QuickJS runtime of their own on the `combined-loader` thread, apart from the diagram check's runtime, with its caps (10 s from a run's start, a 64 MiB heap) and its rebuild after a cap. Each run gets a fresh context; promise jobs run until none is left, and a promise still pending then fails the run. One run at a time per host and 4 waiting; past that, `busy`. New port `LoaderEngine`.
+- **`ctx` and `@combine/loader`.** A loader is an ES module whose default export is `async function load(ctx)`. In this release `ctx` holds only `params`, a deep-frozen JSON copy; reading any other member SPEC names throws. The built-in, pure `@combine/loader` exports `ok`, `ref`, `link` and `issueKeys`, and is the only import a loader may make.
+- **Loader output.** A result is the envelope `{ type, records, page, as_of, errors }` (a bare array without paging) of one of six record types Combine ships as JSON Schemas in a closed subset, `combine/row@1`, `issue@1`, `pull_request@1`, `check@1`, `log@1` and `series@1`, looked up by name in a registry. The daemon checks every result in Rust against its type, then runs the Combine checks (`Ref`, links, `ext`, row columns, series, URLs, caps): "Rust stays opaque" now reads "Rust reads only Combine's own record schemas". Run codes: `loader_error`, `time_limit`, `memory_limit`, `invalid_output`, `not_approved` and the new `empty_with_errors`. The trace's shape, caps and labels are fixed; with `params` alone it is empty.
+- **Issue records.** `IssueRef { backend, scope, id }` becomes `Ref { backend, site, scope, id }`, and `IssueRow` with its untyped `extra` becomes `combine/issue@1` with `ext.<plugin>`; the starter kinds name the registry types.
+- **MCP.** `tools/list` lists nine tools. `run_loader` runs a loader once, makes no panel, and answers its outcome, counts, `page`, `as_of`, trace and up to 20 records and 5 errors within 64 KiB. New tool error codes: `busy` and `loader_unavailable`. Its audit line names the record type and the outcome, never the source, params or result text.
+- **No wire change.** The protocol version stays 9.
+- **Starting values.** Every cap and limit is a starting value, revisited after real use.
 
 **Changes from rev 51 (#123, the plain shell on a real core):**
 
@@ -1065,18 +1075,63 @@ A panel is a loader (optional JS, run in the daemon) that produces data, plus a 
 
 ```js
 // .workspace/panels/open-prs/loader.js
+import { ok, ref, link, issueKeys } from "@combine/loader";
+
 export default async function load(ctx) {
   const prs = await ctx.cli.run("gh-prs", { repo: ctx.params.repo });
-  const checks = await ctx.cli.run("gh-checks", { repo: ctx.params.repo });
-  const issues = await ctx.mcp.call("jira", "search", { jql: `key in (${keysFrom(prs)})` });
-  return prs.map(pr => ({ ...pr, ci: checks[pr.number]?.state, jira: issues[pr.headRefName] }));
+  return ok("combine/pull_request@1", prs.map(pr => ({
+    ref: ref("github", "github.com", ctx.params.repo, pr.number),
+    title: pr.title,
+    state: pr.state,
+    author: pr.author,
+    url: pr.url,
+    head: pr.headRefName,
+    base: pr.baseRefName,
+    updated_at: pr.updatedAt,
+    links: issueKeys(pr.headRefName, ["PROJ"]).map(key =>
+      link("implements", { type: "issue", ref: ref("jira", "acme.atlassian.net", "PROJ", key), label: key })),
+  })));
 }
 ```
 
-- The loader's only I/O is `ctx`: `cli.run(id, args)`, `mcp.call(server, tool, args)`, `files.read(path)` inside the project, `terminal.read(terminal)`, `params`, and the group's `state` and `lib`.
-- It runs in an embedded JS isolate in the daemon with no filesystem, network or process access, a time limit and a memory cap. The engine is QuickJS, through `rquickjs` pinned exactly, in `adapters/loader/`; headless Mermaid validation (see Feedback) runs in it too.
-- Its return value goes through the validation pipeline (see Panel kinds) before it reaches a client.
+- A loader is an ES module whose default export is `async function load(ctx)`. Its only import is `@combine/loader`. A static import of anything else fails when the module compiles, and a dynamic `import()` when it runs; both fail the run with `loader_error`.
+- **`ctx`** is the loader's only I/O: `cli.run(id, args)`, `mcp.call(server, tool, args)`, `files.read(path)` inside the project, `terminal.read(terminal)`, `params`, `page` (Paging), `event` (events) and the group's `state` and `lib`, each arriving with the issue that adds it. In M3-L1 `ctx` holds only `params`, a deep-frozen copy of the run's parameters made from their JSON: `"cli" in ctx` is false, and reading `cli`, `mcp`, `files`, `terminal`, `state`, `lib`, `page`, `event` or `events` throws a `TypeError` naming the member, so the run fails with `loader_error`.
+- **`@combine/loader`** is built into the daemon and pure. `ok(type, records, { page, as_of, errors })` makes the envelope. `ref(backend, site, scope, id)` makes a `Ref` with `backend` and `site` lower-cased, and case normalized for the known backends: `github` lower-cases `scope`; `jira` upper-cases `scope` and `id`; `linear` upper-cases `id`, lower-cases `scope`'s workspace and upper-cases its team; any other backend is left as given. `link(rel, { type, ref, url, label, state })` makes a link. `issueKeys(text, patterns)` returns the keys of the given prefixes (`PROJ` finds `PROJ-45`) in `text`, upper-cased, once each, in order.
+- **The isolate.** QuickJS through `rquickjs` pinned exactly, in `adapters/loader/`, with no filesystem, network, process, timer or module loader. Loaders run on the loader engine's own thread and runtime, apart from the diagram check's, so a loader can't hold a diagram check up. Each run gets a fresh context. The caps are the diagram check's: 10 s from the run's start, covering the module's evaluation, `load` and every promise job, and a 64 MiB heap. Promise jobs run until none is left; a promise still pending then can never settle, and the run fails with `loader_error`. A run that hits a cap, or leaves a job pending, has its runtime rebuilt before the next run. One run at a time per host and 4 more may wait; past that, `run_loader` is refused with `busy`.
+- Its result goes through the validation pipeline (see Panel kinds) before it reaches a client.
 - A panel with no loader uses a single declared source or static content.
+
+**Loader output**
+
+Starting values (M3-L1), revisited after real use.
+
+- **The envelope.** A loader returns `{ type, records, page, as_of, errors }`, or a bare array of records as shorthand for it when the panel has no paging.
+  - `type` and `records` are required, and `type` must equal the declared record type. Unknown top-level fields are refused.
+  - `page` is `{ next_cursor: <string or null>, truncated: <bool> }`: required when the panel declares paging, refused otherwise, and a bare array is invalid when it does.
+  - `as_of` is an RFC 3339 time, at or before the finish of the run; it defaults to the finish time.
+  - `errors` is at most 32 of `{ source, code, message }`, with `code` one of `source_failed`, `source_timeout`, `auth_required`, `rate_limited` and `not_found`.
+- **The trace.** `{ entries, dropped }`: the calls a run made through `ctx`, each `{ kind, label, outcome }` with `kind` `cli`, `mcp`, `file`, `terminal` or `event` and `outcome` `ok`, `failed`, `denied`, `timeout`, `cancelled`, `cached` or `shared`. It keeps 64 entries and 8 KiB of entries text; the rest are counted in `dropped`. A label is the daemon's own fixed text, never the loader's; a denied call names nothing the loader chose; a trace records calls made, not proof of anything. In M3-L1 only `params` exists, so the trace is always empty.
+- **The record types.** Combine ships them as JSON Schemas, named `combine/<name>@<major>`, looked up in the registry.
+
+  | Type | Required | Optional | Enums |
+  | --- | --- | --- | --- |
+  | `combine/row@1` | `key`, `cells` | `url` | none |
+  | `combine/issue@1` | `ref`, `title`, `state`, `native_state`, `url`, `assignees`, `labels`, `updated_at` | `priority`, `native_priority`, `links`, `ext` | `state`: `Open`, `InProgress`, `Closed`; `priority`: `Urgent`, `High`, `Medium`, `Low`, `None` |
+  | `combine/pull_request@1` | `ref`, `title`, `state`, `author`, `url`, `head`, `base`, `updated_at` | `checks`, `review`, `additions`, `deletions`, `links`, `ext` | `state`: `Open`, `Draft`, `Merged`, `Closed`; `checks.state`: `Passing`, `Failing`, `Pending`, `None`; `review.state`: `Approved`, `ChangesRequested`, `ReviewRequired`, `None` |
+  | `combine/check@1` | `ref`, `name`, `state`, `native_state`, `url` | `subject`, `started_at`, `finished_at`, `ext` | `state`: `Queued`, `Running`, `Passed`, `Failed`, `Cancelled`, `Skipped`; `subject.type`: `pull_request`, `commit` |
+  | `combine/log@1` | `at`, `text` | `level`, `source`, `ext` | `level`: `error`, `warn`, `info`, `debug` |
+  | `combine/series@1` | `series`, `x`, `y` | `unit`, `ext` | none |
+
+  - A `Ref` is unique within one record type and a row's `key` within a result. A link has `rel` and `label`, and `ref` or `url`; with `ref` it needs `type` (`issue`, `pull_request` or `check`), and its `state` is a word of that type's states. A record holds at most 32 links. `ext` is refused unless `run_loader` names a `plugin`, and then may hold only that key, at most 4 KiB.
+  - The declared descriptor follows the manifest rules: `combine/row@1` needs 1 to 32 `columns` `{ id, label, type }` (`text`, `number`, `time`, `url`, `state`, `user`, `tags`) and its cells name only declared columns and fit them (an object fits no column); `combine/series@1` needs an `x_axis` (`time` or `category`), each `x` matches it, and a series has one `unit` and no two points share a series and `x`; paging is for tables only, with key `/key` for rows and `/ref` for issues, pull requests and checks.
+- **Caps.**
+  - A result: 8 MiB of the `JSON.stringify` text, and at most 32 levels of nesting (`RESULT_MAX_DEPTH`).
+  - A record: 16 KiB. A table result: 10,000 records.
+  - `title` and a link's `label`: 512 bytes; other strings: 4 KiB. `labels` and `assignees`: 64 entries. `ext`: 4 KiB.
+  - `errors`: 32 entries with messages of at most 1 KiB.
+  - String lengths count the bytes between the quotes of the JSON encoding.
+- **The schema subset.** The 18 keywords the six schemas use, no `$ref`; `pattern` runs through Rust's linear-time `regex`; `format` is `date-time` and `uri` (`https` and `http` only, enforced); `minLength` and `maxLength` count bytes as the caps do; any other keyword is refused when a schema loads. The Combine checks run after the schema and report with the same error.
+- **Errors.** A run's outcome is `ok`, `partial` (records with source errors) or `failed`. The run codes are `loader_error`, `time_limit`, `memory_limit`, `invalid_output`, `not_approved` (nothing produces it yet) and `empty_with_errors` (no records and a non-empty `errors`: a failure, which a panel shows while keeping its last good result). `invalid_output` carries the record's index and an RFC 6901 pointer of at most 1 KiB, cut at a whole segment. A failure carries the daemon's own summary and the loader's message, at most 1 KiB, shown as text and never logged. No record, error message or exception text is logged, and no daemon message quotes a record's key or value.
 
 **Loader runs**
 
@@ -1103,13 +1158,14 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 **Kinds are data, not code.**
 - A kind lives in the host's kind library as `kinds/<kind-id>/kind.json`. It holds:
   - `version`;
-  - `record`, a JSON Schema (draft 2020-12) for each record;
+  - `record`, a registry record type's name (`combine/issue@1`, see Loader output) or the kind's own record schema in the same subset;
   - `selection` (below);
   - optional `paging` (below);
   - `view`, written in the view language.
 - No Rust and no TypeScript names a kind or its fields:
   - The daemon treats a `KindId` as an opaque string. It carries `kind.json` and results as JSON.
   - The client's view renderer interprets the view language, the kind metamodel, and nothing kind-specific.
+  - A kind's `record` may name one of Combine's registry record types (`combine/issue@1`). The daemon's Rust then checks records against that Combine-owned schema (see Loader output): it names the record type's fields, never the kind's.
 - Adding, changing or removing a kind means editing files.
 
 **Selection contract.** `selection` says what a click stores and what a panel reads.
@@ -1119,7 +1175,7 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 - Values are compared, and enter cache keys, as canonical JSON: keys sorted, no insignificant whitespace, numbers in shortest form. So `{"id":"7","backend":"linear"}` equals `{"backend":"linear","id":"7"}`.
 - Kinds set or read only the keys they declare. Group state is per client and per group instance, as before.
 
-**Paging.** `paging: { "mode": "append" | "snapshot", "key": <pointer> }` makes the loader receive `ctx.page.cursor`, which is `null` for the first page. The loader returns `{ "records": [...], "next_cursor": <string or null>, "truncated": <bool> }` instead of a bare array.
+**Paging.** `paging: { "mode": "append" | "snapshot", "key": <pointer> }` makes the loader receive `ctx.page.cursor`, which is `null` for the first page. The loader returns the envelope with `page: { "next_cursor": <string or null>, "truncated": <bool> }` (see Loader output) instead of a bare array.
 - **Append mode:** each page holds new records only, and the client appends them in order.
 - **Snapshot mode:** each result is the whole list so far, and the client replaces what it shows. This is for sources that can only return "the first N", like `gh issue list --limit`.
 - **Record identity:** in both modes, records are identified by `key`, a pointer to a stable identity such as `/ref`, compared as canonical JSON.
@@ -1134,13 +1190,13 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 2. Bind the view: resolve its JSON pointers against the records.
 3. Check each node's input against that renderer's input contract.
 
-- **Kind is optional.** Step 1 runs only when the panel declares a kind. A panel that names a single renderer, such as a Mermaid diagram, has no record schema and starts at step 3.
+- **Kind is optional.** Step 1 runs only when the panel declares a kind or its loader a record type. A panel that names a single renderer, such as a Mermaid diagram, has no record schema and starts at step 3.
 - **Errors.** A failure at any step is an error on the panel, with the step and the JSON pointer. It is never a broken view.
-- **Where each step runs.** All three steps run in the daemon's isolate, so validation works with no client attached. The client runs step 2 again to draw.
+- **Where each step runs.** All three run in the daemon, so validation works with no client attached. Step 1 for Combine's six record types runs in the daemon's Rust (see Loader output); steps 2 and 3, and step 1 for any other schema, run in the daemon's isolate. The client runs step 2 again to draw.
 - **One binder.** The isolate and the client run the same binder: one pure, generic implementation of pointer resolution, item contexts, defaults and formatters. It ships as a single TypeScript module, compiled for the isolate and imported by the client.
   - A set of conformance fixtures pins its behaviour, so the two sides can't drift. Each fixture gives a view, records and the expected bound tree, and includes nested lists such as an issue's comments.
 - **Checking the view itself.** A kind's `view` (nodes, actions, bindings) is validated against the view-language schema in the isolate when the kind loads. An unknown node or action is a kind error.
-- **Rust stays opaque.** The daemon's Rust code carries schemas, views and results only as opaque JSON.
+- **Rust reads only Combine's own record schemas.** The daemon's Rust checks loader results against the record types Combine ships and interprets no other schema: views, kinds, a kind's or plugin's own record or `ext` schema, parameter schemas and event payload schemas stay opaque JSON to it, checked in the isolate where SPEC says so. The six schemas are part of the daemon, ship with it, and use a closed subset whose `pattern` needs a linear-time engine (Rust's `regex`); checking them in Rust keeps the check out of the runtime the untrusted loader just ran in.
 
 **Kind changes.**
 - Editing a `kind.json` changes its content hash. Every panel using it re-validates its cached results and re-runs with the new hash in its effective input. The client receives the kind definition and the results together, tagged with that hash, so it never draws a result against a different definition.
@@ -1153,24 +1209,25 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 
 | Kind | Record | View | Selection |
 | --- | --- | --- | --- |
-| `issue-list` | `IssueRow` | Table with ID, title, state, assignees and updated columns; paged | Sets `selected_issue` = `/ref` |
+| `issue-list` | `combine/issue@1` | Table with ID, title, state, assignees and updated columns; paged | Sets `selected_issue` = `/ref` |
 | `issue-detail` | `IssueDetail` | Fields, then the body as Markdown, then a list of comments and links | Reads `selected_issue` |
-| `pr-list` | `PrRow` | Table; paged | Sets `selected_pr` = `/ref` |
+| `pr-list` | `combine/pull_request@1` | Table; paged | Sets `selected_pr` = `/ref` |
 | `pr-detail`, `checks`, `diff` | One record for `selected_pr` | Fields with Markdown, Table, Diff | Read `selected_pr` |
 
 **Issue records.** These are the normative shapes. Their JSON Schemas ship in the kind files.
-- `IssueRef { backend: string, scope: string, id: string }`.
-  - `backend` is the service (`github`, `jira`, `linear`, ...).
-  - `scope` is the group instance's identity for it: `owner/name` for GitHub, the site and project for Jira, the workspace and team for Linear.
-  - `id` is the service's own key (`123`, `PROJ-45`, `LIN-7`).
-  - The three together are globally unique.
-- `IssueRow` has these fields:
+- `Ref { backend, site, scope, id }` is the identity of a record, made general from `IssueRef` and given a site:
+  - `backend` is the service (`github`, `jira`, `linear`, `gitlab`, ...), lower-case, 1 to 32 bytes.
+  - `site` is the instance's host name, lower-case, 1 to 253 bytes (`github.com`, `acme.atlassian.net`, `linear.app`), so two GitHub instances can't collide.
+  - `scope` is that service's namespace, 1 to 256 bytes: `owner/name` for GitHub, the project key for Jira, the workspace and team (`acme/ENG`) for Linear.
+  - `id` is the service's own key (`123`, `PROJ-45`, `ENG-7`), 1 to 128 bytes.
+  - The four fields are unique within one record type, compared as given. `ref()` in `@combine/loader` normalizes case for the known backends; other backends are compared exactly as written.
+- `combine/issue@1` has these fields:
   - `ref`, `title`, `state`, `native_state` and `url`, all required;
   - `assignees` and `labels`, both string lists, required (an empty list is allowed);
   - `updated_at`, an RFC 3339 time, required;
-  - `extra`, an optional object.
-- `IssueDetail { row: IssueRow, body_markdown: string, comments: [{ author, created_at, body_markdown }], links: [{ kind: "pr" | "issue" | "url", label, url }] }`. `comments` and `links` are required (empty allowed).
-- Unknown top-level fields are refused. Anything backend-specific goes in `extra`, which the view can show as optional columns. A column bound to an absent `extra` field shows blank.
+  - `priority` (`Urgent`, `High`, `Medium`, `Low` or `None`), `native_priority` (independent of `priority`), `links` and `ext`, optional.
+- `IssueDetail { row: <a combine/issue@1 record>, body_markdown: string, comments: [{ author, created_at, body_markdown }], links: [{ kind: "pr" | "issue" | "url", label, url }] }`. `comments` and `links` are required (empty allowed). IssueDetail is M4's. Its `links` are the detail view's plain references `{ kind, label, url }`, not the record `links` of Loader output; M4 reshapes it as a registry detail type (`issue_detail`) whose cross-references are record `links`.
+- Unknown top-level fields are refused. Anything backend-specific goes in `ext.<plugin>`, the producing plugin's own block, which the view can show as optional columns. A column bound to an absent `ext` field shows blank.
 - The loader converts rich text to Markdown. Jira's format, for example, never reaches the client.
 
 **State normalization.** The loader maps each service's state into `Open`, `InProgress` or `Closed`, and keeps the original in `native_state`.
@@ -1181,7 +1238,7 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 | Jira | status category To Do | status category In Progress | status category Done |
 | Linear | backlog, unstarted, triage | started | completed, canceled |
 
-A cancelled, duplicate or won't-do outcome stays in `native_state` (and `extra` if needed). The three normalized states don't grow.
+A cancelled, duplicate or won't-do outcome stays in `native_state` (and `ext` if needed). The three normalized states don't grow.
 
 - A space may hold issue lists from several backends. Each is its own group instance with its own selection. Merging them into one list is a later feature.
 
@@ -1198,7 +1255,7 @@ A view is a JSON tree of built-in nodes, rendered by the client's React componen
 | Pieces | `text`, `badge` (value → tone mapping), `chips` (a string list), `time` (absolute or relative), `link`, `avatar`, `image` (`data:` URLs only; see the action dispatcher) |
 
 *Bindings*
-- Values are JSON pointers into the record (`/title`, `/ref/id`), or small templates (`"{/ref/id} · {/native_state}"`). There is no expression language beyond pointer substitution, defaults (`{/extra/priority|none}`) and the formatters `time`, `relative`, `number`, `bytes`, `join` and `truncate`.
+- Values are JSON pointers into the record (`/title`, `/ref/id`), or small templates (`"{/ref/id} · {/native_state}"`). There is no expression language beyond pointer substitution, defaults (`{/native_priority|none}`) and the formatters `time`, `relative`, `number`, `bytes`, `join` and `truncate`.
 - A list or table iterates records. Inside an item template, pointers are relative to that item.
 
 *Actions* (`on: { click, double_click, context_menu, key: { "Enter": ... } }`)
@@ -1425,8 +1482,8 @@ The coding agent already running in the space builds panels through the local da
 
 The server is a hand-written subset of MCP, not `rmcp` (D7): `rmcp`'s transports carry byte streams, not whole-message frames, and its parsing has no bound. It answers `initialize` (it needn't come first; it offers the requested protocol version if it is `2025-11-25`, `2025-06-18`, `2025-03-26` or `2024-11-05`, else `2025-11-25`, and advertises only `tools`), `ping`, `tools/list` and `tools/call`; takes notifications without a reply; ignores a client's responses; and answers any other method with `-32601`.
 
-- **One at a time.** A channel runs one request at a time, in the order they arrived, on a thread of its own, and nothing cancels a running call. The thread never blocks the server loop: every panel call it makes is run by the loop, between its other work.
-- **Closed connections.** When a connection closes, its queued requests are dropped unrun and the call in flight stops waiting; see Audit for what is logged. The connection's MCP slot is free again within one 50 ms check of the close, plus the one panel call that may be in flight.
+- **One at a time.** A channel runs one request at a time, in the order they arrived, on a thread of its own, and nothing cancels a running call. The thread never blocks the server loop: every panel call it makes is run by the loop, between its other work. A `run_loader` waits on the loader engine's thread, never on the loop.
+- **Closed connections.** When a connection closes, its queued requests are dropped unrun and the call in flight stops waiting; see Audit for what is logged. The connection's MCP slot is free again within one 50 ms check of the close, plus the one call that may be in flight; a `run_loader` holds it until its run ends, at most 10 s after waiting behind at most 4 others.
 - **Bounds.** A message is read only up to 1 MiB (1,048,576 bytes) and 64 levels of nesting (the message's own object counts as 1), into fixed types and never a JSON tree, so memory per message stays within its own length. A request `id` must be a string or a number of at most 1,024 bytes of JSON text; the server echoes it only then.
 - **JSON-RPC errors.** `-32600` for a message that is too large or too deep, or isn't a valid request (`jsonrpc` isn't `"2.0"`, or no method; these echo the `id`), or an `id` that is `null`, a bool, an object or an array, or longer than 1,024 bytes (`id: null`); `-32601` for an unknown method; `-32602` for `tools/call` params that aren't an object with a `name`, or an unknown tool; `-32603` for a reply that wouldn't fit one frame (`Internal error: the reply is larger than one frame (1048576 bytes)`), which carries the request's `id`, or `null` if even that wouldn't fit. A well-formed notification never gets a reply. A message that nests too deep or can't be read gets `-32600` even when it has no `id`: the reply carries the message's `id` when one can be read and passes the id rule, else `id: null` (for example `{"method":5}`). Error replies echo at most 128 bytes of a method or tool name and 256 of a parse error's text, so they always fit.
 
@@ -1441,14 +1498,14 @@ The server is a hand-written subset of MCP, not `rmcp` (D7): `rmcp`'s transports
 | `panel_status` | State of a panel at a revision | State + errors |
 | `remove_panel` | Remove a panel: delete its files, or its scratch folder, and take its ID out of the layout (not the layout op of the same name) | OK |
 | `show_diagram` | Shortcut for a scratch Mermaid panel | Panel ID + revision + state |
-| `run_loader` | Run a loader once without saving it | Output sample or error with stack |
+| `run_loader` | Run a loader once in the isolate and check its result, without saving it or making a panel | Outcome, counts and up to 20 records and 5 errors, or the run's error |
 | `list_sources` | Approved CLIs, MCP servers and tools a loader may call | Source catalog |
 | `list_groups` / `create_group` | Read or add group definitions in the host's library | Group list / group ID |
 | `push_panel_data` | Send data the daemon can't fetch itself | OK |
 | `emit_event` | Emit an `agent/<name>` event into the caller's space | Space + cursor |
 | `list_event_topics` | The space's topics: built-in and listened-to `agent/` topics, with schemas, descriptions and listeners | Topic list (+ TypeScript types) |
 
-M2 exposes six of these (D15): `create_panel`, `update_panel`, `show_diagram`, `panel_status`, `list_panels` and `remove_panel`; M3-E2a adds `emit_event` and `list_event_topics`. `tools/list` lists exactly the exposed tools, in this order, each as `{ name, description, inputSchema }`, and the others stay hidden until their milestones.
+M2 exposes six of these (D15): `create_panel`, `update_panel`, `show_diagram`, `panel_status`, `list_panels` and `remove_panel`; M3-E2a adds `emit_event` and `list_event_topics`, and M3-L1 adds `run_loader`. `tools/list` lists exactly the exposed tools, in this order, each as `{ name, description, inputSchema }`, and the others stay hidden until their milestones.
 
 **Tool inputs and results**
 
@@ -1462,6 +1519,7 @@ A `tools/call` result is `{ "content": [{ "type": "text", "text": <compact JSON 
 - **`remove_panel`** `{ panel }`.
 - **`emit_event`** `{ topic, payload }`: `topic` is `agent/<name>`; a malformed one is `invalid_arguments`, a dotted topic of a reserved namespace is `forbidden_topic`, and any other topic with a `/`, `plugin/` included until M4, is `unknown_topic`. `payload` is a JSON object of at most 16,384 bytes of JSON text as sent, never cut. It answers `{ space, cursor }`, `cursor` being `{ epoch, seq }`. The event's `source` is `{ "type": "agent", "terminal" }` with the caller's `TermId` (`null` for a `cwd` caller), its provenance `agent` and its `cause` `null`; the arguments can't set them. The checks run in this order: the arguments (`invalid_arguments`), the payload's size (`payload_too_large`), that it is valid JSON and an object (`invalid_payload`), the topic, then the connection's rate and the space's (`rate_limited`). A refused event enters no ring, and no error message quotes the payload.
 - **`list_event_topics`** `{ typescript? }`: answers `{ space, topics, truncated }`. `topics` holds the 14 built-in topics in a fixed order (`agent.status`, `agent.turn`, `terminal.created`, `terminal.finished`, `terminal.lost`, `terminal.restarted`, `panel.created`, `panel.state`, `panel.rendered`, `panel.render_failed`, `panel.closed`, `panel.removed`, `panel.pinned`, `layout.changed`), then each `agent/` topic something listens to, by name, each as `{ topic, owner, description, schema, to, emitters, listeners: { panels, loaders, agents } }`. A built-in topic has `owner` `daemon`, its payload's JSON Schema, `to` `space` and `emitters` `[]`; an `agent/` topic has `owner` `agent`, `schema` `null`, `to` `space` and `emitters` `["agent"]`. Nothing listens yet, so `listeners` are empty lists and no `agent/` topic is listed. With `typescript: true`, `types` follows `truncated`: a fixed `.d.ts` text, written to no file, whose `export interface Topics` maps each built-in topic to its payload type and each listed `agent/` topic to `unknown`. The daemon interprets no JSON Schema for it; generated types for declared schemas come with the loader isolate. The encoded tool result, its MCP text wrapper included, stays under 768 KiB (786,432 bytes): past it, the last `agent/` topics are left out and `truncated` is true.
+- **`run_loader`** `{ source, type, params?, paging?, columns?, x_axis?, plugin? }`: runs a loader once and makes no panel; it changes nothing. `source` is the loader, at most 204,800 bytes; `type` is a registry record type; `params` is a JSON object of at most 16,384 bytes of JSON text (`{}` when absent); `paging` is `{ mode, key }`, `columns` `[{ id, label, type }]`, `x_axis` and `plugin` are checked as a panel type's manifest declares them. The checks run in this order: the arguments, `source` then `type` present, the source's and params' sizes and that `params` is an object, the declaration (each refusal `invalid_arguments`), the record types loading (`loader_unavailable`), then the run (`busy` when one loader runs and 4 wait, `loader_unavailable` when the engine can't run). A run that reached the engine answers `isError: false`, a failed one too, like a panel that failed validation: `{ outcome, type, error, counts, page, as_of, trace, shown, records, errors }`, in that order. `outcome` is `ok`, `partial` or `failed`; `error` is `null` or `{ code, message, loader_message, index, pointer }`; `counts` is `{ records, errors }` and `page` and `as_of` are the result's, all three `null` for a run that failed before it had a result. `records` and `errors` are the first 20 and 5, then fewer whole records and then fewer errors while the encoded tool result, its MCP text wrapper included, passes 64 KiB; `shown` says how many are in the reply. Records, errors and `loader_message` are the loader's text: untrusted data.
 
 `create_panel` refuses a field that belongs to a later milestone, each with `not_supported`: `kind` and `group` name M4 (panel kinds and the view language), and `loader`, `sources`, `refresh` and `params` name M3 (loaders and data panels). `renderer: "terminal"` is `not_supported` too: terminals can't be created through MCP, and the user starts them from Add terminal.
 
@@ -1491,6 +1549,8 @@ A tool error has `isError: true` and the text `{ "error": { "code", "message" } 
 | `forbidden_topic`, `unknown_topic` | `emit_event` named a reserved built-in topic, or a topic with a `/` that no one declares (any but `agent/<name>` until M4) |
 | `invalid_payload`, `payload_too_large` | `emit_event`'s payload isn't a JSON object, or is over 16,384 bytes of JSON text |
 | `rate_limited` | `emit_event` went past its connection's rate or the space's |
+| `busy` | `run_loader` found one loader running and 4 waiting |
+| `loader_unavailable` | the loader engine isn't running: it couldn't start or rebuild |
 | `stopped` | the daemon is stopping |
 
 **Waiting**
@@ -1522,11 +1582,11 @@ An `update_panel` that loses to an outside edit answers the outside revision wit
 2. Every create or update gets a revision number. A result for an older revision never overwrites a newer one. One check per panel runs at a time, queued checks coalesce to the newest revision, and stale results are dropped.
 3. Daemon states: `validating`, `fetching`, `validated`, `validated (parser only)`, `failed`, `removed`, `untrusted` (waiting for the user's trust approval).
 4. Client render status is separate: `rendered` or `render_failed`, reported per client against the revision. `validated` means the spec, loader output and diagram source passed the daemon's checks; it does not prove a client drew it.
-5. Mermaid is validated in the daemon, with no client, by the same Pele release the client uses: the daemon runs Pele's full `render()` headless in the loader isolate, with Pele's built-in text metrics and no DOM, and the result is `validated` or `failed` with Pele's code, message, line, column and snippet. Where Pele gives no position for an unknown diagram type or a front-matter error, the daemon points at the diagram's first line or at the opening `---`. If a Pele release couldn't render headless, the daemon would call Pele's `parse()` instead and report `validated (parser only)`.
+5. Mermaid is validated in the daemon, with no client, by the same Pele release the client uses: the daemon runs Pele's full `render()` headless in the diagram check's own QuickJS runtime in the loader adapter, apart from the loader engine's, with Pele's built-in text metrics and no DOM, and the result is `validated` or `failed` with Pele's code, message, line, column and snippet. Where Pele gives no position for an unknown diagram type or a front-matter error, the daemon points at the diagram's first line or at the opening `---`. If a Pele release couldn't render headless, the daemon would call Pele's `parse()` instead and report `validated (parser only)`.
 6. `create_panel`, `update_panel` and `show_diagram` read the panel again as soon as the store answers, then every 50 ms for up to about 5 s (`ServeOptions.mcp_wait`), and answer the first state that isn't `validating`, or `validating` when the time is up; the agent then polls `panel_status`. If the panel has moved on to a newer revision, the answer is that revision with `superseded: true`. The wait runs on the channel's thread; every panel call still runs in the server loop. `panel_status` carries client render status (`render_status`); the waiting tools don't.
 7. Closing a panel while it's pending cancels its work: its queued checks and retries are dropped, and a running check's result is ignored. Later calls for it return `removed`.
 
-M2's tool descriptions state the rules, and M3-E2a's add the event limits and that event payloads are untrusted data from other programs: Mermaid 12.1.0 syntax, the two renderers, the limits, idempotency, placement, the wait and `remove_conflict`; the row formats, the loader `ctx` API and CustomHtml as a last resort join with the milestones that add them.
+M2's tool descriptions state the rules, M3-E2a's add the event limits and that event payloads are untrusted data from other programs, and M3-L1's `run_loader` states this release's `ctx`, `@combine/loader`, the record types, the caps and that records and loader messages are untrusted data: Mermaid 12.1.0 syntax, the two renderers, the limits, idempotency, placement, the wait and `remove_conflict`; the row formats and CustomHtml as a last resort join with the milestones that add them.
 
 ## Space events
 
@@ -1618,7 +1678,7 @@ Agents call their own host's daemon through the MCP shim; the client sees their 
 - Only visible terminal panels are attached. Hidden ones detach and `attach` again on show.
 - The client renders Mermaid with Pele and draws xterm.js; daemons send Mermaid source, loader output and raw bytes, never rendered output.
 
-**Suggested stack:** daemon in Rust with `tokio` (one task owns core; each client connection has a blocking reader and writer thread over `combine-protocol`'s codec), `serde_json`, a hand-written MCP subset for the agents' server (see Agent integration), `notify`, and `rquickjs` (QuickJS) for loaders and headless Mermaid validation. Client: Tauri 2, TypeScript with React (as in mimir and trellis), xterm.js (WebGL and Unicode 11 addons), Pele 1.13.0, DOMPurify 3.5.0, markdown-it 15.0.3, highlight.js 11.12.0 (core, nine languages), and uPlot or ECharts. Remote transport: the system `ssh` binary.
+**Suggested stack:** daemon in Rust with `tokio` (one task owns core; each client connection has a blocking reader and writer thread over `combine-protocol`'s codec), `serde_json`, a hand-written MCP subset for the agents' server (see Agent integration), `notify`, and `rquickjs` (QuickJS) for loaders and headless Mermaid validation, and `regex` for the record schemas' patterns. Client: Tauri 2, TypeScript with React (as in mimir and trellis), xterm.js (WebGL and Unicode 11 addons), Pele 1.13.0, DOMPurify 3.5.0, markdown-it 15.0.3, highlight.js 11.12.0 (core, nine languages), and uPlot or ECharts. Remote transport: the system `ssh` binary.
 
 ## Security model
 
@@ -1634,8 +1694,8 @@ Agent-made panels and anything that arrives from a repo are untrusted content: t
 
 - **Network:** the daemon opens no network port; its one listener is a Unix socket, mode 0600 in a 0700 directory. `tools/arch-guard` checks the code, a test runs `lsof` where it exists, and `docs/daemon.md` has the manual check. Remote clients come in through SSH, which handles authentication, encryption and server identity. There is no WebSocket or HTTP endpoint for a browser page to reach. Never start Rex's TCP listener with `--allow-anonymous`.
 - **Host identity:** the client stores each host's ID and refuses a connection whose daemon reports a different one, on top of SSH's `known_hosts` check.
-- **MCP server (for agents):** served on the daemon's one Unix socket (user-only permissions) after `mcp_open`; there is no second listener. Its tools change panels and run loaders in the sandbox. Through loaders and `run_loader` they can cause approved CLIs and MCP tools to run, never anything else.
-- **Loaders:** an isolate with no filesystem, network or process access. All I/O goes through `ctx`, which enforces the CLI allowlist, approved MCP servers and tools, and file containment. Time and memory limits apply. Headless Mermaid validation runs Pele in the same isolate under the same caps; the diagram source is data passed to Pele, never evaluated.
+- **MCP server (for agents):** served on the daemon's one Unix socket (user-only permissions) after `mcp_open`; there is no second listener. Its tools change panels and run loaders in the sandbox. Through loaders and `run_loader` they can cause approved CLIs and MCP tools to run, never anything else. In M3-L1 a loader has `ctx.params` alone, so `run_loader` runs nothing outside the isolate and needs no approval; sources bring the approvals.
+- **Loaders:** an isolate with no filesystem, network or process access. All I/O goes through `ctx`, which enforces the CLI allowlist, approved MCP servers and tools, and file containment. Time and memory limits apply. Loaders run in the loader engine's runtime on a thread of its own; headless Mermaid validation runs Pele in the diagram check's own runtime on another thread, under the same caps; the diagram source is data passed to Pele, never evaluated.
 - **Authorization per source:** every CLI entry, MCP server launch definition and MCP tool is approved individually in `settings.json`, with typed args, a fixed cwd and env. Avoiding shell interpolation prevents injection; approval is what keeps commands safe.
 - **Repo-origin trust:** nothing from a repo runs until the user approves it. In M1 the only repo content that can start a program is a terminal template, and the approval is the user's click: the daemon starts one only in answer to the `spawn_terminal` the client sends when the user picks it from Add terminal, which shows its env, argv and cwd exactly, with invisible characters escaped. The click carries the hash of the definition the menu showed, and the daemon runs only those exact bytes: if the file changed after it was listed, even to another valid template, the daemon refuses with `template_changed`, starts nothing, and the user must review it and choose again. Nothing from a repo spawns on its own: not opening a space, a terminal tab in a layout (live, exited, gone or waiting), reading or watching `.workspace/`, a layout or panel file change, or a daemon start. Static Mermaid and Markdown run no code, so whether agent-made or repo-origin they render sanitized with no approval and are never `untrusted` (D21). Automatic spawning from repo content arrives with the work that needs it, and with it the approval records and the execution manifest below. The daemon builds a normalized **execution manifest** per panel. Approval is a hash of that manifest, which contains:
   - its spawn spec and declared sources;
@@ -1660,7 +1720,7 @@ Agent-made panels and anything that arrives from a repo are untrusted content: t
   Templates are sanitized with DOMPurify, with remote resources removed, and their `data-action` arguments are checked at dispatch.
 - **CustomHtml:** `<iframe sandbox="allow-scripts">` without `allow-same-origin`, a strict CSP with no network, data only via `postMessage`, and trust approval as repo-origin code.
 - **SVG and Markdown:** always sanitized with DOMPurify before insertion, whatever Pele escapes itself (profiles and hooks in the Renderer contract); the renderers also refuse a source over 204,800 bytes.
-- **Audit:** every panel records who created it in `created_by`: the user, or an agent whose `slot` is `null`, since terminals have no slot (rev 34); the panel header shows the creator type. Each mutating MCP call (`create_panel`, `update_panel`, `show_diagram`, `remove_panel`) also writes one line to the daemon's log (stderr; `~/Library/Logs/combined.log` under launchd): `combined: mcp <tool> space=<space> slot=<slot> panel=<id> revision=<n> state=<state>`, or `… error=<code>` when it is refused (`error=remove_conflict` for a remove the outside edit stopped), with strings quoted and escaped and `null` for an unknown one. `emit_event` writes `combined: mcp emit_event space=<space> slot=<slot> topic=<topic> seq=<n>`, or `… error=<code>` when it is refused (`topic=null` when the arguments named none), its topic cut to 128 bytes on a character boundary before it is quoted; `list_event_topics` writes none. A refused call's `panel` argument is cut to 255 bytes, on a character boundary, before it is quoted. A call cut short by its connection closing still writes its line (a remove that was cut short before its read-back writes `state=removed`, since the delete had already run); a queued request dropped unrun writes none. The line never holds the source, an event payload or any other argument, except that an `emit_event` line holds its topic. There is no separate audit log.
+- **Audit:** every panel records who created it in `created_by`: the user, or an agent whose `slot` is `null`, since terminals have no slot (rev 34); the panel header shows the creator type. Each mutating MCP call (`create_panel`, `update_panel`, `show_diagram`, `remove_panel`) also writes one line to the daemon's log (stderr; `~/Library/Logs/combined.log` under launchd): `combined: mcp <tool> space=<space> slot=<slot> panel=<id> revision=<n> state=<state>`, or `… error=<code>` when it is refused (`error=remove_conflict` for a remove the outside edit stopped), with strings quoted and escaped and `null` for an unknown one. `emit_event` writes `combined: mcp emit_event space=<space> slot=<slot> topic=<topic> seq=<n>`, or `… error=<code>` when it is refused (`topic=null` when the arguments named none), its topic cut to 128 bytes on a character boundary before it is quoted; `run_loader` writes `combined: mcp run_loader space=<space> slot=<slot> type=<type> outcome=<ok|partial> records=<n> errors=<m>`, `... outcome=failed error=<code>` for a failed run, or `... error=<code>` when the call is refused (`type=null` before it named a shipped type); `list_event_topics` writes none. A refused call's `panel` argument is cut to 255 bytes, on a character boundary, before it is quoted. A call cut short by its connection closing still writes its line (a remove that was cut short before its read-back writes `state=removed`, since the delete had already run); a queued request dropped unrun writes none. The line never holds the source, an event payload, params, a record, an error or any other argument, except that an `emit_event` line holds its topic and a `run_loader` line its record type. There is no separate audit log.
 - **Space events:** only the daemon appends built-in topics; an `emit_event` of a reserved namespace gets `forbidden_topic`. `source`, `provenance` and `cause` are stamped by the daemon, never taken from the emitter's arguments or payload, so an agent can't produce `agent.status` or claim another source. A bus is keyed by its host and space, and an MCP channel reaches only the space resolved at `mcp_open`. Payloads, `msg` and `title` are never logged or persisted: the `emit_event` audit line, which also records `rate_limited` refusals, is the bus's only log line, and the ring's evictions and status coalescing log nothing.
 
 **Limits** (defaults, set in `settings.json`)
@@ -1668,10 +1728,11 @@ Agent-made panels and anything that arrives from a repo are untrusted content: t
 | What | Default |
 | --- | --- |
 | Panels per space | 100; counts folders holding a `panel.json` of either kind, plus scratch panels (a folder without one isn't counted); a closed panel's folder still counts |
-| Loader run time / memory | 10 s / 64 MiB |
+| Loader run time / memory | 10 s / 64 MiB of engine heap per run, in the loader engine's own runtime |
 | Concurrent loader runs per host | 8 |
 | Concurrent source executions (CLI, MCP) per host | 8, a separate pool |
 | Concurrent loader runs per space | 3, so one busy space can't starve others |
+| Loader engine (M3-L1) | One run at a time per host and 4 waiting; another `run_loader` is refused with `busy`. The concurrent-run and queue rows above apply when the scheduler lands |
 | Queued runs per host | 64; beyond that, the oldest queued refresh is dropped |
 | Backoff after a timeout or failure | Doubles per failure, up to 10 min |
 | CLI output cap | 10 MB |
@@ -1695,8 +1756,13 @@ Agent-made panels and anything that arrives from a repo are untrusted content: t
 | Event appends | 200 a second per space, burst 400; `emit_event` 10 a second per MCP connection, burst 20 |
 | Agent status coalescing | `state` and `kind` changes bypass the space's append bucket up to 20 a second per terminal; other changes once per 250 ms per terminal; `terminals` pushes from agent status once per 250 ms per connection |
 | `list_event_topics` | An encoded tool result, MCP text wrapper included, under 768 KiB |
+| Loader source (`run_loader`) | 204,800 bytes of UTF-8 |
+| Loader params (`run_loader`) | A JSON object of at most 16,384 bytes of JSON text |
+| Loader result | 8 MiB of JSON text and at most 32 levels of nesting; 16 KiB per record; 10,000 records in a table result; field caps under Loader output |
+| Loader trace | 64 entries and 8 KiB of JSON text; past either, entries are counted, not kept |
+| `run_loader` reply | An encoded tool result, MCP text wrapper included, of at most 64 KiB (65,536 bytes) |
 
-- For headless Mermaid validation, the 10 s cap applies to each validation and starts when a check runs, so queue time doesn't count, and the memory cap is the engine heap (QuickJS `set_memory_limit`), Pele included, not the process. A validation that hits either is stopped and its runtime rebuilt before the next one; the daemon keeps running. M3 confirms how loader runs apply the same caps.
+- For headless Mermaid validation, the 10 s cap applies to each validation and starts when a check runs, so queue time doesn't count, and the memory cap is the engine heap (QuickJS `set_memory_limit`), Pele included, not the process. A validation that hits either is stopped and its runtime rebuilt before the next one; the daemon keeps running. Loader runs apply the same caps the same way in the loader engine's own runtime (see Loaders).
 - Scheduling is round-robin across spaces. Manual refreshes and agent calls jump the queue; interval refreshes of hidden panels go last.
 - A loader waiting on `ctx.cli.run` or `ctx.mcp.call` holds only its loader permit; the call takes a permit from the separate source pool, so loaders can't deadlock waiting on their own children.
 - Cancelled runs (removed panel, superseded generation, timeout) free their loader permit immediately. A source fetch they started stops only when no other run still waits on it.
@@ -1715,9 +1781,9 @@ crates/
     src/mcp_server/                 entry: the agents' MCP server (a hand-written subset) and its tools
     src/adapters/herdr_core/        TerminalBackend for herdr-core
     src/adapters/sources/           CLI runner, MCP client
-    src/adapters/loader/            JS isolate: QuickJS (rquickjs), the vendored Pele, the DiagramCheck adapter
+    src/adapters/loader/            JS runtimes: QuickJS (rquickjs); the vendored Pele and the DiagramCheck adapter; the LoaderEngine adapter (the loader isolate) and `@combine/loader`
     src/adapters/fs/                file store, git probe, project folder checks, scratch store, daemon config, host ID, ID reservation, safe writes, watcher
-    src/core/                       spaces, attachment logs, ownership, panels, layout, space events, trust, scheduler, cache, generations
+    src/core/                       spaces, attachment logs, ownership, panels, layout, space events, loader output (record types, registry, checks), trust, scheduler, cache, generations
     src/ports/                      traits core needs: TerminalBackend, GitProbe, SourceRunner, LoaderEngine, DiagramCheck, FileStore, ProjectDirs, ScratchStore, WallClock, CallerIdentity
     src/model/                      plain data shared by core, ports and adapters
     src/testing/                    in-memory fakes (backend, file store, diagram check, scratch store, wall clock, caller identity), test helpers (wire client, short temp directories) and the in-process test daemon (`PanelServer`) that composes the server for the daemon's and the shim's tests (test-support feature)

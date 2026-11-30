@@ -1,6 +1,6 @@
 #![cfg(feature = "test-support")]
 //! An in-process daemon for tests: a server on the fake backend with in-memory stores, a fake
-//! diagram check, a fake wall clock and a fake caller identity, on a socket in a scratch dir.
+//! diagram check, a fake wall clock, a fake caller identity and the real loader engine, on a socket in a scratch dir.
 //! `combined`'s panel and MCP tests and the `combine mcp` shim's tests share it.
 
 use std::collections::BTreeMap;
@@ -18,6 +18,7 @@ use super::{
     FakeDiagramCheck, FakeWallClock, MemoryFileStore, MemoryScratchStore, ShortTempDir, WireClient,
 };
 use crate::adapters::fs::data_dir::DataDir;
+use crate::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
 use crate::core::{EventRead, LayoutTiming, PanelTiming};
 use crate::mcp_server::McpAudit;
 use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
@@ -59,6 +60,8 @@ pub struct PanelServerConfig {
     /// The file store the server uses, when it isn't the memory store itself.
     pub served: Option<Arc<dyn FileStore>>,
     pub diagram: TestDiagramCheck,
+    /// The caps of the loader engine `run_loader` runs in.
+    pub loader: LoaderLimits,
 }
 
 impl Default for PanelServerConfig {
@@ -69,6 +72,7 @@ impl Default for PanelServerConfig {
             options: ServeOptions::default(),
             served: None,
             diagram: TestDiagramCheck::Fake,
+            loader: LoaderLimits::default(),
         }
     }
 }
@@ -325,6 +329,7 @@ fn launch_server(
     let served = Arc::clone(served);
     let fake_check: Arc<dyn DiagramCheck> = fixtures.check.clone();
     let diagram = config.diagram;
+    let loader_limits = config.loader;
     let wall = fixtures.wall.clone();
     let scratch = fixtures.scratch.clone();
     let timing = config.timing;
@@ -349,9 +354,10 @@ fn launch_server(
                 layout_timing,
                 PanelParts {
                     diagram_check,
-                    wall_clock: wall,
+                    wall_clock: wall.clone(),
                     scratch,
                     timing,
+                    loader: Arc::new(QuickJsLoaderEngine::start(loader_limits, wall)),
                 },
             )
             .unwrap();

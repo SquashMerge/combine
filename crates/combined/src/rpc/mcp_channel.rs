@@ -19,6 +19,7 @@ use crate::core::{
 };
 use crate::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use crate::model::{EventCursor, SpaceId};
+use crate::ports::{LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun};
 
 /// The server loop's end of a channel. Dropping it closes the channel.
 pub(super) struct McpLink {
@@ -64,6 +65,7 @@ pub(super) struct ChannelStart {
     pub panels: PanelHandle,
     pub inbox: Sender<ConnEvent>,
     pub audit: Arc<dyn McpAudit>,
+    pub loader: Arc<dyn LoaderEngine>,
     pub options: McpOptions,
     /// The space event bounds the channel's limiter follows.
     pub events: EventLimits,
@@ -79,6 +81,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         panels,
         inbox,
         audit,
+        loader,
         options,
         events,
         queue,
@@ -96,6 +99,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
             let api = SpacePanels {
                 space: caller.space.clone(),
                 handle: panels,
+                loader,
             };
             let server = McpServer::new(caller, options, audit).with_events(events);
             serve(&queued, &flag, &server, &api, |reply| {
@@ -154,6 +158,7 @@ impl Drop for Ended {
 struct SpacePanels {
     space: SpaceId,
     handle: PanelHandle,
+    loader: Arc<dyn LoaderEngine>,
 }
 
 impl PanelApi for SpacePanels {
@@ -197,6 +202,11 @@ impl PanelApi for SpacePanels {
 
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
         self.handle.list_topics(&self.space)
+    }
+
+    /// Blocks the tool thread, never the server loop.
+    fn run_loader(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        futures::executor::block_on(self.loader.run(request))
     }
 }
 

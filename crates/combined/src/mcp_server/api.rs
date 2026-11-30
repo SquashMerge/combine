@@ -7,6 +7,7 @@ use crate::core::{
     TopicList,
 };
 use crate::model::EventCursor;
+use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun};
 
 /// One space's panel API as the tools call it. Each call blocks until the server loop answers.
 pub trait PanelApi {
@@ -34,5 +35,11 @@ pub trait PanelApi {
     /// The space's event topics.
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
         Err(PanelApiError::Stopped)
+    }
+    /// Runs one loader in the loader engine and waits for it; makes no panel.
+    fn run_loader(&self, _request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        Err(LoaderEngineError::Unavailable(
+            "this panel API runs no loader engine".to_owned(),
+        ))
     }
 }
