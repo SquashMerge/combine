@@ -14,6 +14,7 @@ use combined::ports::LoadedPlugin;
 use serde_json::{json, Value};
 
 type Edit = Box<dyn Fn(&mut ExecutionManifest)>;
+type InputEdit = Box<dyn Fn(&mut Inputs)>;
 
 fn manifest() -> ExecutionManifest {
     ExecutionManifest {
@@ -249,7 +250,7 @@ fn the_manifest_built_from_the_real_pipeline_is_canonical_and_pinned() {
 #[test]
 fn every_pipeline_input_changes_the_hash_and_title_placement_and_id_dont() {
     let base = inputs();
-    let edits: Vec<(&str, Box<dyn Fn(&mut Inputs)>)> = vec![
+    let edits: Vec<(&str, InputEdit)> = vec![
         (
             "the loader file",
             Box::new(|i| i.loader = "export default async () => [1];"),
