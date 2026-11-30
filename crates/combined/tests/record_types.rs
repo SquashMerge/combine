@@ -1,0 +1,788 @@
+//! The record-type registry, the schema subset it is checked with, and the descriptor rules
+//! (SPEC.md, Loader output).
+
+use combined::core::{
+    format_rfc3339_ms, parse_rfc3339_ms, valid_url, ColumnSpec, Descriptor, DescriptorRefusal,
+    DescriptorSpec, PagingMode, RecordType, RecordTypeRegistry, Schema, SchemaRefusal, XAxis,
+    CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES, SCHEMA_KEYWORDS,
+};
+use serde_json::{json, Value};
+
+const SHIPPED: [(&str, &str); 7] = [
+    ("row", include_str!("../src/core/records/schemas/row.json")),
+    (
+        "issue",
+        include_str!("../src/core/records/schemas/issue.json"),
+    ),
+    (
+        "pull_request",
+        include_str!("../src/core/records/schemas/pull_request.json"),
+    ),
+    (
+        "check",
+        include_str!("../src/core/records/schemas/check.json"),
+    ),
+    ("log", include_str!("../src/core/records/schemas/log.json")),
+    (
+        "series",
+        include_str!("../src/core/records/schemas/series.json"),
+    ),
+    (
+        "envelope",
+        include_str!("../src/core/records/schemas/envelope.json"),
+    ),
+];
+
+fn registry() -> &'static RecordTypeRegistry {
+    RecordTypeRegistry::shipped().expect("the shipped schemas load")
+}
+
+fn schema(text: &str) -> Schema {
+    Schema::load(text).expect("a schema in the subset")
+}
+
+/// The pointer and message of the first violation of `value`, or `None` when it passes.
+fn violation(schema: &Schema, value: Value) -> Option<(String, String)> {
+    schema
+        .validate(&value)
+        .err()
+        .map(|violation| (violation.pointer, violation.message))
+}
+
+fn texts(value: &Value) -> Vec<&str> {
+    value
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|item| item.as_str().expect("a string"))
+        .collect()
+}
+
+#[test]
+fn the_registry_holds_the_six_types_by_name() {
+    let registry = registry();
+    let names = [
+        "combine/row@1",
+        "combine/issue@1",
+        "combine/pull_request@1",
+        "combine/check@1",
+        "combine/log@1",
+        "combine/series@1",
+    ];
+    let shorts = ["row", "issue", "pull_request", "check", "log", "series"];
+    assert_eq!(RecordType::ALL.len(), 6);
+    for (at, record_type) in RecordType::ALL.into_iter().enumerate() {
+        assert_eq!(record_type.name(), names[at]);
+        assert_eq!(record_type.short(), shorts[at]);
+        assert_eq!(registry.lookup(names[at]), Some(record_type));
+        assert_eq!(RecordType::from_name(names[at]), Some(record_type));
+        assert_eq!(registry.schema(record_type).json()["type"], "object");
+    }
+    let flags: Vec<(bool, bool, bool)> = RecordType::ALL
+        .into_iter()
+        .map(|t| (t.is_table(), t.has_ref(), t.has_links()))
+        .collect();
+    assert_eq!(
+        flags,
+        [
+            (true, false, false),
+            (true, true, true),
+            (true, true, true),
+            (true, true, false),
+            (false, false, false),
+            (false, false, false),
+        ]
+    );
+    assert_eq!(
+        registry.envelope().json()["required"],
+        json!(["type", "records"])
+    );
+}
+
+#[test]
+fn an_unknown_name_is_not_a_type() {
+    for name in [
+        "",
+        "row",
+        "combine/row",
+        "combine/row@2",
+        "Combine/row@1",
+        "combine/row@1 ",
+        "combine/envelope@1",
+    ] {
+        assert_eq!(registry().lookup(name), None, "{name:?}");
+        assert_eq!(RecordType::from_name(name), None, "{name:?}");
+    }
+}
+
+#[test]
+fn every_shipped_schema_loads_in_the_subset() {
+    assert_eq!(SHIPPED.len(), 7);
+    for (name, text) in SHIPPED {
+        let loaded = Schema::load(text).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(loaded.json()["type"], "object", "{name}");
+        assert!(!text.contains("$ref"), "{name}");
+    }
+    assert_eq!(SCHEMA_KEYWORDS.len(), 18);
+}
+
+#[test]
+fn the_subset_refuses_ref_and_unknown_keywords() {
+    let table: [(&str, &str, SchemaRefusal); 14] = [
+        ("{", "", SchemaRefusal::NotJson),
+        ("true", "", SchemaRefusal::NotAnObject),
+        ("[]", "", SchemaRefusal::NotAnObject),
+        (r##"{"$ref":"#/x"}"##, "", SchemaRefusal::Ref),
+        (
+            r##"{"type":"object","properties":{"a":{"type":"array","items":{"$ref":"#/x"}}}}"##,
+            "/properties/a/items",
+            SchemaRefusal::Ref,
+        ),
+        (
+            r#"{"oneOf":[{"type":"string"}]}"#,
+            "",
+            SchemaRefusal::Keyword("oneOf".to_owned()),
+        ),
+        (
+            r#"{"x-combine-setting":true}"#,
+            "",
+            SchemaRefusal::Keyword("x-combine-setting".to_owned()),
+        ),
+        (
+            r#"{"type":"object","additionalProperties":true}"#,
+            "",
+            SchemaRefusal::BadValue("additionalProperties"),
+        ),
+        (
+            r#"{"type":"object","additionalProperties":{}}"#,
+            "",
+            SchemaRefusal::BadValue("additionalProperties"),
+        ),
+        (
+            r#"{"type":"array","items":[{"type":"string"}]}"#,
+            "",
+            SchemaRefusal::BadValue("items"),
+        ),
+        (
+            r#"{"type":"string","format":"email"}"#,
+            "",
+            SchemaRefusal::BadValue("format"),
+        ),
+        (r#"{"type":"date"}"#, "", SchemaRefusal::BadValue("type")),
+        (
+            r#"{"type":"string","minLength":-1}"#,
+            "",
+            SchemaRefusal::BadValue("minLength"),
+        ),
+        (
+            r#"{"type":"object","required":[1]}"#,
+            "",
+            SchemaRefusal::BadValue("required"),
+        ),
+    ];
+    for (text, pointer, refusal) in table {
+        let error = Schema::load(text).expect_err(text);
+        assert_eq!(error.pointer, pointer, "{text}");
+        assert_eq!(error.refusal, refusal, "{text}");
+        assert!(error.to_string().starts_with(pointer), "{text}");
+    }
+    let error = Schema::load(r#"{"type":"string","pattern":"(?=a)"}"#).expect_err("look-around");
+    assert!(matches!(error.refusal, SchemaRefusal::Pattern(_)));
+    assert_eq!(error.pointer, "");
+    let error = Schema::load(r#"{"type":"object","properties":{"a":true}}"#).expect_err("true");
+    assert_eq!(error.pointer, "/properties/a");
+    assert_eq!(error.refusal, SchemaRefusal::NotAnObject);
+    for keyword in SCHEMA_KEYWORDS {
+        assert_ne!(keyword, "$ref");
+    }
+    for ok in [
+        r#"{"type":["string","null"],"maxLength":4}"#,
+        r#"{"type":"object","additionalProperties":false,"properties":{}}"#,
+        r#"{"type":"string","format":"uri"}"#,
+        r#"{"const":1,"default":2,"title":"t","description":"d"}"#,
+    ] {
+        Schema::load(ok).expect(ok);
+    }
+}
+
+#[test]
+fn the_shipped_enums_and_required_fields_are_the_proposals() {
+    let registry = registry();
+    let json = |t: RecordType| registry.schema(t).json().clone();
+    let required = |t: RecordType| texts(&json(t)["required"]).join(",");
+    assert_eq!(required(RecordType::Row), "key,cells");
+    assert_eq!(
+        required(RecordType::Issue),
+        "ref,title,state,native_state,url,assignees,labels,updated_at"
+    );
+    assert_eq!(
+        required(RecordType::PullRequest),
+        "ref,title,state,author,url,head,base,updated_at"
+    );
+    assert_eq!(
+        required(RecordType::Check),
+        "ref,name,state,native_state,url"
+    );
+    assert_eq!(required(RecordType::Log), "at,text");
+    assert_eq!(required(RecordType::Series), "series,x,y");
+
+    let enum_of = |value: &Value| texts(&value["enum"]).join(",");
+    let issue = json(RecordType::Issue);
+    assert_eq!(
+        enum_of(&issue["properties"]["state"]),
+        "Open,InProgress,Closed"
+    );
+    assert_eq!(
+        enum_of(&issue["properties"]["priority"]),
+        "Urgent,High,Medium,Low,None"
+    );
+    let pr = json(RecordType::PullRequest);
+    assert_eq!(
+        enum_of(&pr["properties"]["state"]),
+        "Open,Draft,Merged,Closed"
+    );
+    assert_eq!(
+        enum_of(&pr["properties"]["checks"]["properties"]["state"]),
+        "Passing,Failing,Pending,None"
+    );
+    assert_eq!(
+        enum_of(&pr["properties"]["review"]["properties"]["state"]),
+        "Approved,ChangesRequested,ReviewRequired,None"
+    );
+    let check = json(RecordType::Check);
+    assert_eq!(
+        enum_of(&check["properties"]["state"]),
+        "Queued,Running,Passed,Failed,Cancelled,Skipped"
+    );
+    assert_eq!(
+        enum_of(&check["properties"]["subject"]["properties"]["type"]),
+        "pull_request,commit"
+    );
+    let log = json(RecordType::Log);
+    assert_eq!(
+        enum_of(&log["properties"]["level"]),
+        "error,warn,info,debug"
+    );
+    let link = &issue["properties"]["links"]["items"];
+    assert_eq!(
+        enum_of(&link["properties"]["rel"]),
+        "implements,fixes,relates,blocks,blocked_by,parent,checks"
+    );
+    assert_eq!(
+        enum_of(&link["properties"]["type"]),
+        "issue,pull_request,check"
+    );
+    assert_eq!(link["required"], json!(["rel", "label"]));
+    assert_eq!(issue["properties"]["links"]["maxItems"], 32);
+    let errors = &registry.envelope().json()["properties"]["errors"]["items"];
+    assert_eq!(
+        enum_of(&errors["properties"]["code"]),
+        "source_failed,source_timeout,auth_required,rate_limited,not_found"
+    );
+    assert!(json(RecordType::Row)["properties"].get("ext").is_none());
+}
+
+#[test]
+fn link_states_match_the_schemas() {
+    let registry = registry();
+    let states = |t: RecordType| texts(&registry.schema(t).json()["properties"]["state"]["enum"]);
+    assert_eq!(states(RecordType::Issue), ISSUE_STATES);
+    assert_eq!(states(RecordType::PullRequest), PULL_REQUEST_STATES);
+    assert_eq!(states(RecordType::Check), CHECK_STATES);
+}
+
+#[test]
+fn string_lengths_count_json_text_bytes() {
+    let s = schema(r#"{"type":"string","minLength":2,"maxLength":4}"#);
+    assert_eq!(violation(&s, json!("ab")), None);
+    assert_eq!(violation(&s, json!("abcd")), None);
+    // Two bytes of UTF-8 each.
+    assert_eq!(violation(&s, json!("\u{e9}\u{e9}")), None);
+    assert_eq!(
+        violation(&s, json!("\u{e9}\u{e9}a")).map(|v| v.1),
+        Some("is 5 bytes of JSON text; the limit is 4".to_owned())
+    );
+    // A quote and a backslash cost 2 each.
+    assert_eq!(violation(&s, json!("\"\"")), None);
+    assert!(violation(&s, json!("\"\"\"")).is_some());
+    assert!(violation(&s, json!("\\\\\\")).is_some());
+    // A control character costs 6.
+    assert_eq!(
+        violation(&s, json!("\n")).map(|v| v.1),
+        Some("is 6 bytes of JSON text; the limit is 4".to_owned())
+    );
+    assert_eq!(
+        violation(&s, json!("a")).map(|v| v.1),
+        Some("is 1 bytes of JSON text; the least is 2".to_owned())
+    );
+}
+
+#[test]
+fn keywords_apply_only_to_their_instance_types() {
+    let s = schema(
+        r#"{"maxLength":1,"minLength":5,"pattern":"^x$","format":"uri","minimum":10,"maximum":0,"minItems":3,"maxItems":0,"items":{"type":"string"},"required":["a"],"additionalProperties":false,"properties":{"a":{"type":"string"}}}"#,
+    );
+    for value in [json!(true), json!(null), json!({"a": "x"})] {
+        assert_eq!(violation(&s, value.clone()), None, "{value}");
+    }
+    assert_eq!(
+        violation(&s, json!(7)).map(|v| v.1),
+        Some("must be at least 10".to_owned())
+    );
+    assert!(violation(&s, json!([])).is_some());
+    assert_eq!(violation(&schema(r#"{"maxLength":1}"#), json!(12345)), None);
+    assert_eq!(violation(&schema(r#"{"minimum":5}"#), json!("a")), None);
+    assert_eq!(
+        violation(&schema(r#"{"maxItems":0}"#), json!({"a":1})),
+        None
+    );
+    assert_eq!(
+        violation(&schema(r#"{"required":["a"]}"#), json!([1])),
+        None
+    );
+}
+
+#[test]
+fn the_first_violation_follows_the_fixed_order() {
+    let node = schema(r#"{"type":"string","const":"abc","enum":["abc"],"minLength":9}"#);
+    assert_eq!(
+        violation(&node, json!(1)).map(|v| v.1),
+        Some("must be a string".to_owned())
+    );
+    assert_eq!(
+        violation(&node, json!("zz")).map(|v| v.1),
+        Some("must be \"abc\"".to_owned())
+    );
+    let node = schema(r#"{"enum":["a","b"],"minLength":9}"#);
+    assert_eq!(
+        violation(&node, json!("c")).map(|v| v.1),
+        Some("must be one of a, b".to_owned())
+    );
+    let node = schema(
+        r#"{"type":"string","minLength":3,"maxLength":1,"pattern":"^a$","format":"date-time"}"#,
+    );
+    assert_eq!(
+        violation(&node, json!("b")).map(|v| v.1),
+        Some("is 1 bytes of JSON text; the least is 3".to_owned())
+    );
+    let node = schema(r#"{"type":"string","pattern":"^a$","format":"date-time"}"#);
+    assert_eq!(
+        violation(&node, json!("b")).map(|v| v.1),
+        Some("doesn't match the pattern ^a$".to_owned())
+    );
+    assert_eq!(
+        violation(&schema(r#"{"format":"date-time"}"#), json!("b")).map(|v| v.1),
+        Some("must be an RFC 3339 time".to_owned())
+    );
+    let node = schema(r#"{"type":"array","minItems":2,"maxItems":1,"items":{"type":"string"}}"#);
+    assert_eq!(
+        violation(&node, json!([1])).map(|v| v.1),
+        Some("holds 1 entries; the least is 2".to_owned())
+    );
+    let node = schema(r#"{"type":"array","maxItems":3,"items":{"type":"string"}}"#);
+    assert_eq!(
+        violation(&node, json!(["a", 2, 3])),
+        Some(("/1".to_owned(), "must be a string".to_owned()))
+    );
+    // required, then additionalProperties, then properties, with keys in byte order.
+    let node = schema(
+        r#"{"type":"object","required":["z","y"],"additionalProperties":false,"properties":{"a":{"type":"string"},"b":{"type":"string"},"y":{"type":"string"},"z":{"type":"string"}}}"#,
+    );
+    assert_eq!(
+        violation(&node, json!({"a":1,"b":2,"q":1,"y":"","z":""})),
+        Some(("/q".to_owned(), "isn't an allowed field".to_owned()))
+    );
+    assert_eq!(
+        violation(&node, json!({"a":1,"b":2,"q":1})),
+        Some(("/z".to_owned(), "is required".to_owned()))
+    );
+    assert_eq!(
+        violation(&node, json!({"b":2,"a":1,"y":"","z":""})),
+        Some(("/a".to_owned(), "must be a string".to_owned()))
+    );
+    assert_eq!(
+        violation(&node, json!({"y":"","z":"","b/c":1,"a~":2})).map(|v| v.0),
+        Some("/a~0".to_owned())
+    );
+}
+
+#[test]
+fn integers_and_numbers() {
+    let integer = schema(r#"{"type":"integer","minimum":0,"maximum":10}"#);
+    assert_eq!(violation(&integer, json!(3)), None);
+    assert_eq!(violation(&integer, json!(3.0)), None);
+    assert_eq!(violation(&integer, json!(10)), None);
+    assert_eq!(violation(&integer, json!(0)), None);
+    assert_eq!(
+        violation(&integer, json!(2.5)).map(|v| v.1),
+        Some("must be an integer".to_owned())
+    );
+    assert_eq!(
+        violation(&integer, json!(-1)).map(|v| v.1),
+        Some("must be at least 0".to_owned())
+    );
+    assert_eq!(
+        violation(&integer, json!(11)).map(|v| v.1),
+        Some("must be at most 10".to_owned())
+    );
+    assert!(violation(&integer, json!("3")).is_some());
+    let number = schema(r#"{"type":"number","minimum":0.5}"#);
+    assert_eq!(violation(&number, json!(1)), None);
+    assert_eq!(violation(&number, json!(0.5)), None);
+    assert_eq!(
+        violation(&number, json!(0.25)).map(|v| v.1),
+        Some("must be at least 0.5".to_owned())
+    );
+    let either = schema(r#"{"type":["string","null"]}"#);
+    assert_eq!(violation(&either, json!(null)), None);
+    assert_eq!(
+        violation(&either, json!(1)).map(|v| v.1),
+        Some("must be a string or null".to_owned())
+    );
+}
+
+#[test]
+fn pattern_is_unanchored_unless_the_schema_anchors_it() {
+    let loose = schema(r#"{"type":"string","pattern":"b+"}"#);
+    assert_eq!(violation(&loose, json!("aabbcc")), None);
+    assert!(violation(&loose, json!("aacc")).is_some());
+    let anchored = schema(r#"{"type":"string","pattern":"^b+$"}"#);
+    assert_eq!(violation(&anchored, json!("bbb")), None);
+    assert!(violation(&anchored, json!("abbb")).is_some());
+    let one_line = registry().schema(RecordType::Log);
+    let record = |text: &str| json!({"at":"2023-11-14T22:13:20Z","text":text});
+    assert_eq!(violation(one_line, record("one line")), None);
+    assert!(violation(one_line, record("two\nlines")).is_some());
+    assert!(violation(one_line, record("cr\rhere")).is_some());
+}
+
+#[test]
+fn urls_follow_the_url_rule() {
+    for good in [
+        "https://example.com",
+        "http://example.com/a?b=c#d",
+        "HTTPS://Example.com",
+        "https://host:8080",
+        "https://a?x",
+    ] {
+        assert!(valid_url(good), "{good}");
+    }
+    for bad in [
+        "",
+        "example.com",
+        "ftp://example.com",
+        "javascript:alert(1)",
+        "https://",
+        "https:///path",
+        "https://?q",
+        " https://example.com",
+        "https://example.com ",
+        "https://exa mple.com",
+        "https://example.com/a\nb",
+        "https://example.com/\u{7f}",
+        "https://example.com/\u{0}",
+        "\u{a0}https://example.com",
+        "http:/example.com",
+    ] {
+        assert!(!valid_url(bad), "{bad:?}");
+    }
+    let uri = schema(r#"{"type":"string","format":"uri"}"#);
+    assert_eq!(violation(&uri, json!("https://example.com")), None);
+    assert!(violation(&uri, json!("mailto:a@b")).is_some());
+}
+
+#[test]
+fn rfc3339_times_parse_and_format() {
+    let parsed = [
+        ("2023-11-14T22:13:20Z", Some(1_700_000_000_000)),
+        ("2023-11-14t22:13:20z", Some(1_700_000_000_000)),
+        ("2023-11-14T22:13:20.5Z", Some(1_700_000_000_500)),
+        ("2023-11-14T22:13:20.123456Z", Some(1_700_000_000_123)),
+        ("2023-11-14T23:13:20+01:00", Some(1_700_000_000_000)),
+        ("2023-11-14T21:13:20-01:00", Some(1_700_000_000_000)),
+        ("1970-01-01T00:00:00Z", Some(0)),
+        ("2024-02-29T00:00:00Z", Some(1_709_164_800_000)),
+        ("2023-12-31T23:59:60Z", Some(1_704_067_200_000)),
+        ("2023-02-29T00:00:00Z", None),
+        ("2100-02-29T00:00:00Z", None),
+        ("2000-02-29T00:00:00Z", Some(951_782_400_000)),
+        ("2023-13-01T00:00:00Z", None),
+        ("2023-00-01T00:00:00Z", None),
+        ("2023-04-31T00:00:00Z", None),
+        ("2023-11-14T24:00:00Z", None),
+        ("2023-11-14T22:60:00Z", None),
+        ("2023-11-14T22:13:61Z", None),
+        ("2023-11-14 22:13:20Z", None),
+        ("2023-11-14T22:13:20", None),
+        ("2023-11-14T22:13:20.Z", None),
+        ("2023-11-14T22:13:20+24:00", None),
+        ("2023-11-14T22:13:20+01:60", None),
+        ("2023-11-14T22:13:20+0100", None),
+        ("2023-11-14T22:13:20Z ", None),
+        ("2023-11-14", None),
+        ("", None),
+    ];
+    for (text, expected) in parsed {
+        assert_eq!(parse_rfc3339_ms(text), expected, "{text}");
+    }
+    assert_eq!(
+        format_rfc3339_ms(1_700_000_000_000),
+        "2023-11-14T22:13:20.000Z"
+    );
+    assert_eq!(format_rfc3339_ms(0), "1970-01-01T00:00:00.000Z");
+    assert_eq!(
+        format_rfc3339_ms(1_709_164_800_007),
+        "2024-02-29T00:00:00.007Z"
+    );
+    for ms in [
+        0u64,
+        1,
+        86_399_999,
+        951_782_400_000,
+        1_700_000_000_123,
+        4_102_444_800_000,
+    ] {
+        assert_eq!(
+            parse_rfc3339_ms(&format_rfc3339_ms(ms)),
+            i64::try_from(ms).ok()
+        );
+    }
+}
+
+fn spec(record_type: &str) -> DescriptorSpec<'_> {
+    DescriptorSpec {
+        record_type,
+        paging: None,
+        columns: None,
+        x_axis: None,
+        plugin: None,
+    }
+}
+
+fn column<'a>(id: &'a str, label: &'a str, column_type: &'a str) -> ColumnSpec<'a> {
+    ColumnSpec {
+        id,
+        label,
+        column_type,
+    }
+}
+
+fn refused(spec: &DescriptorSpec<'_>) -> DescriptorRefusal {
+    Descriptor::check(spec).expect_err("a refusal")
+}
+
+#[test]
+fn descriptor_checks_follow_the_manifest_rules() {
+    assert_eq!(
+        refused(&spec("combine/nope@1")),
+        DescriptorRefusal::UnknownType
+    );
+    assert!(DescriptorRefusal::UnknownType
+        .message()
+        .starts_with("type must be one of combine/row@1, combine/issue@1"));
+
+    let row = |columns| DescriptorSpec {
+        columns: Some(columns),
+        ..spec("combine/row@1")
+    };
+    assert_eq!(
+        refused(&spec("combine/row@1")),
+        DescriptorRefusal::ColumnsMissing
+    );
+    assert_eq!(
+        DescriptorRefusal::ColumnsMissing.message(),
+        "combine/row@1 needs columns: 1 to 32 of {id, label, type}"
+    );
+    assert_eq!(
+        refused(&DescriptorSpec {
+            columns: Some(vec![column("a", "A", "text")]),
+            ..spec("combine/log@1")
+        }),
+        DescriptorRefusal::ColumnsNotRow
+    );
+    assert_eq!(
+        DescriptorRefusal::ColumnsNotRow.message(),
+        "columns are only for combine/row@1"
+    );
+    assert_eq!(refused(&row(vec![])), DescriptorRefusal::ColumnCount(0));
+    let ids: Vec<String> = (0..33).map(|n| format!("c{n}")).collect();
+    let many: Vec<ColumnSpec<'_>> = ids.iter().map(|id| column(id, "L", "text")).collect();
+    let err = refused(&row(many.clone()));
+    assert_eq!(err, DescriptorRefusal::ColumnCount(33));
+    assert_eq!(
+        err.message(),
+        "columns holds 33 entries; combine/row@1 takes 1 to 32"
+    );
+    Descriptor::check(&row(many[..32].to_vec())).expect("32 columns");
+
+    let long_id = "a".repeat(65);
+    for bad in ["", "A", "1a", "a-b", "a b", &long_id] {
+        assert_eq!(
+            refused(&row(vec![column(bad, "L", "text")])),
+            DescriptorRefusal::ColumnId,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        DescriptorRefusal::ColumnId.message(),
+        "a column id is 1 to 64 bytes of a-z, 0-9 and _, starting with a letter"
+    );
+    let id_64 = "a".repeat(64);
+    Descriptor::check(&row(vec![
+        column(&id_64, "L", "text"),
+        column("a_1", "L", "tags"),
+    ]))
+    .expect("a 64 byte id");
+    assert_eq!(
+        refused(&row(vec![
+            column("a", "A", "text"),
+            column("a", "B", "text")
+        ])),
+        DescriptorRefusal::ColumnIdTaken
+    );
+    assert_eq!(
+        DescriptorRefusal::ColumnIdTaken.message(),
+        "two columns share an id"
+    );
+    let long_label = "l".repeat(513);
+    for bad in ["", &long_label] {
+        assert_eq!(
+            refused(&row(vec![column("a", bad, "text")])),
+            DescriptorRefusal::ColumnLabel
+        );
+    }
+    let label_512 = "l".repeat(512);
+    Descriptor::check(&row(vec![column("a", &label_512, "text")])).expect("512 bytes");
+    assert_eq!(
+        DescriptorRefusal::ColumnLabel.message(),
+        "a column label is 1 to 512 bytes"
+    );
+    assert_eq!(
+        refused(&row(vec![column("a", "A", "date")])),
+        DescriptorRefusal::ColumnType
+    );
+    assert_eq!(
+        DescriptorRefusal::ColumnType.message(),
+        "a column type is text, number, time, url, state, user or tags"
+    );
+    for kind in ["text", "number", "time", "url", "state", "user", "tags"] {
+        let descriptor = Descriptor::check(&row(vec![column("a", "A", kind)])).expect(kind);
+        assert_eq!(descriptor.columns[0].column_type.as_str(), kind);
+    }
+
+    assert_eq!(
+        refused(&spec("combine/series@1")),
+        DescriptorRefusal::XAxisMissing
+    );
+    assert_eq!(
+        DescriptorRefusal::XAxisMissing.message(),
+        "combine/series@1 needs x_axis: time or category"
+    );
+    assert_eq!(
+        refused(&DescriptorSpec {
+            x_axis: Some("time"),
+            ..spec("combine/log@1")
+        }),
+        DescriptorRefusal::XAxisNotSeries
+    );
+    assert_eq!(
+        DescriptorRefusal::XAxisNotSeries.message(),
+        "x_axis is only for combine/series@1"
+    );
+    assert_eq!(
+        refused(&DescriptorSpec {
+            x_axis: Some("linear"),
+            ..spec("combine/series@1")
+        }),
+        DescriptorRefusal::XAxisValue
+    );
+    assert_eq!(
+        DescriptorRefusal::XAxisValue.message(),
+        "x_axis is time or category"
+    );
+    let series = Descriptor::check(&DescriptorSpec {
+        x_axis: Some("category"),
+        ..spec("combine/series@1")
+    })
+    .expect("a category axis");
+    assert_eq!(series.x_axis, Some(XAxis::Category));
+
+    for name in ["combine/log@1", "combine/series@1"] {
+        let paged = DescriptorSpec {
+            paging: Some(("append", "/ref")),
+            x_axis: (name == "combine/series@1").then_some("time"),
+            ..spec(name)
+        };
+        assert_eq!(refused(&paged), DescriptorRefusal::PagingNotAllowed);
+    }
+    assert_eq!(
+        DescriptorRefusal::PagingNotAllowed.message(),
+        "combine/log@1 and combine/series@1 take no paging"
+    );
+    assert_eq!(
+        refused(&DescriptorSpec {
+            paging: Some(("stream", "/ref")),
+            ..spec("combine/issue@1")
+        }),
+        DescriptorRefusal::PagingMode
+    );
+    assert_eq!(
+        DescriptorRefusal::PagingMode.message(),
+        "paging mode is append or snapshot"
+    );
+    for (name, key) in [
+        ("combine/issue@1", "/key"),
+        ("combine/pull_request@1", "/id"),
+        ("combine/check@1", "/key"),
+    ] {
+        assert_eq!(
+            refused(&DescriptorSpec {
+                paging: Some(("append", key)),
+                ..spec(name)
+            }),
+            DescriptorRefusal::PagingKey
+        );
+    }
+    assert_eq!(
+        refused(&DescriptorSpec {
+            paging: Some(("append", "/ref")),
+            columns: Some(vec![column("a", "A", "text")]),
+            ..spec("combine/row@1")
+        }),
+        DescriptorRefusal::PagingKey
+    );
+    assert_eq!(
+        DescriptorRefusal::PagingKey.message(),
+        "paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1"
+    );
+    let paged = Descriptor::check(&DescriptorSpec {
+        paging: Some(("snapshot", "/key")),
+        columns: Some(vec![column("a", "A", "text")]),
+        ..spec("combine/row@1")
+    })
+    .expect("row paging");
+    assert_eq!(paged.paging.expect("paging").mode, PagingMode::Snapshot);
+
+    let long_plugin = "p".repeat(65);
+    for bad in ["", "Plug", "a b", "a/b", &long_plugin] {
+        assert_eq!(
+            refused(&DescriptorSpec {
+                plugin: Some(bad),
+                ..spec("combine/log@1")
+            }),
+            DescriptorRefusal::Plugin,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        DescriptorRefusal::Plugin.message(),
+        "plugin is 1 to 64 bytes of a-z, 0-9, _, . and -"
+    );
+    let ok = Descriptor::check(&DescriptorSpec {
+        plugin: Some("my-plugin_1.x"),
+        ..spec("combine/log@1")
+    })
+    .expect("a plugin");
+    assert_eq!(ok.plugin.as_deref(), Some("my-plugin_1.x"));
+    assert_eq!(ok.record_type, RecordType::Log);
+}

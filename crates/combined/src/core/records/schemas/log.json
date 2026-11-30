@@ -1,0 +1,1 @@
+{"type":"object","additionalProperties":false,"required":["at","text"],"properties":{"at":{"type":"string","maxLength":4096,"format":"date-time"},"text":{"type":"string","maxLength":4096,"pattern":"^[^\\r\\n]*$"},"level":{"type":"string","enum":["error","warn","info","debug"]},"source":{"type":"string","maxLength":4096},"ext":{"type":"object"}}}

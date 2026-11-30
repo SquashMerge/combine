@@ -414,6 +414,7 @@ dependencies = [
  "futures",
  "libc",
  "notify",
+ "regex",
  "rquickjs",
  "serde",
  "serde_json",

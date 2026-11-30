@@ -1,0 +1,1 @@
+{"type":"object","additionalProperties":false,"required":["series","x","y"],"properties":{"series":{"type":"string","maxLength":4096},"x":{"type":"string","maxLength":4096},"y":{"type":"number"},"unit":{"type":"string","maxLength":32},"ext":{"type":"object"}}}
