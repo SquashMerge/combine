@@ -178,6 +178,10 @@ lane_up() {
   mkdir -m 700 "$LANE_ROOT/state" "$LANE_ROOT/config" "$LANE_ROOT/run"
   mkdir -m 700 "$LANE_ROOT/config/herdr-core"
   printf 'headless = "200x120"\nnotes = false\n' >"$LANE_ROOT/config/herdr-core/config.toml"
+  # The plain shell's startup files (SHELL=/bin/zsh, ZDOTDIR in lane_hc): a fixed prompt and a
+  # ready marker, so the plain-shell test never depends on the user's own shell setup.
+  mkdir -m 700 "$LANE_ROOT/zdot"
+  printf '%s\n' "PS1='%# '" "print -r -- combine-shell-ready" >"$LANE_ROOT/zdot/.zshrc"
   started=1
   lane_hc server start --json >/dev/null
   lane_check_kind "$LANE_SOCKET" socket

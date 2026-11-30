@@ -341,9 +341,17 @@ fn watch_reports_real_core_changes() {
     }
 }
 
-/// The plain shell on the real core: `argv: []`, what the daemon sends for `spawn_terminal`
-/// with `{ "type": "shell" }`, is herdr-core's default for `terminal.run` and starts that
-/// machine's own login shell. Only the fake covered this before.
+/// The shell the lane pins for the core (`SHELL` in `tools/herdr-core-lane.sh`), with startup
+/// files only in the lane's own `ZDOTDIR`, whose `.zshrc` prints [`SHELL_READY`].
+const LANE_SHELL: &str = "/bin/zsh";
+const SHELL_READY: &str = "combine-shell-ready";
+
+/// The plain shell on the real core: the adapter sends `argv: []` and an empty `env`, what the
+/// daemon sends for `spawn_terminal` with `{ "type": "shell" }`. The contract this covers is
+/// herdr-core's own choice for that request: the shell named by the core's `SHELL`, started as
+/// a login shell. The lane pins that to `/bin/zsh` with a `ZDOTDIR` of its own, so the test
+/// never depends on the user's shell or startup files; a user's real shell is the same
+/// choice with their own `SHELL`. Only the fake covered the plain shell before.
 async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
     let backend = target.backend();
     let mut events = backend.watch().await.map_err(|e| e.to_string())?;
@@ -378,17 +386,14 @@ async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String
     if listed.state != TermState::Running {
         return Err(format!("list() shows the shell {:?}", listed.state));
     }
-    // The backend chooses the program: an absolute path to a shell, never the empty argv
-    // the daemon sent.
-    let Some(program) = listed.argv.first().filter(|p| p.starts_with('/')) else {
+    // The backend chose the program for the empty argv: the lane's pinned shell.
+    if listed.argv.first().map(String::as_str) != Some(LANE_SHELL) {
         return Err(format!(
-            "the shell runs {:?}, expected an absolute program",
+            "the shell runs {:?}, expected the lane's {LANE_SHELL}",
             listed.argv
         ));
-    };
-    let program = program.rsplit('/').next().unwrap_or(program).to_string();
+    }
 
-    // A shell answers: arithmetic only a shell expands, then the name it runs as.
     let address = term.0.trim_start_matches("hc:").to_string();
     let probe = target.probe().clone();
     let screen = |probe: &herdr_core_target::CoreProbe| -> Result<String, String> {
@@ -399,32 +404,64 @@ async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String
             .unwrap_or("")
             .to_string())
     };
+    // Ready only once the lane's `.zshrc` has run: startup is over and the next read is the
+    // prompt's. A slow startup only delays the marker.
     let started = tokio::time::Instant::now();
-    while screen(&probe)?.trim().is_empty() {
-        if started.elapsed() > Duration::from_secs(20) {
-            return Err("the shell printed nothing within 20 s".to_string());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    // `terminal.send` types after about 3 s of quiet; let the prompt settle first so the
-    // call returns inside the probe's 5 s reply wait.
-    tokio::time::sleep(Duration::from_millis(3_500)).await;
-    probe.call(
-        "terminal.send",
-        json!({"terminal": address, "text": "echo combine-$((40+2))-ok shell=$0"}),
-    )?;
-    let started = tokio::time::Instant::now();
-    let answer = loop {
-        let text = screen(&probe)?;
-        if let Some(line) = text.lines().find(|l| l.contains("combine-42-ok")) {
-            break line.to_string();
-        }
-        if started.elapsed() > Duration::from_secs(20) {
+    while !screen(&probe)?.contains(SHELL_READY) {
+        if started.elapsed() > Duration::from_secs(30) {
             return Err(format!(
-                "the shell never answered combine-42-ok; its screen:\n{text}"
+                "the shell never printed {SHELL_READY} within 30 s; its screen:\n{}",
+                screen(&probe)?
             ));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // `terminal.send` types after about 3 s of quiet. Wait for that quiet here, so the call
+    // returns inside the probe's 5 s reply wait.
+    let mut last = screen(&probe)?;
+    let mut quiet_since = tokio::time::Instant::now();
+    while quiet_since.elapsed() < Duration::from_millis(3_500) {
+        if started.elapsed() > Duration::from_secs(45) {
+            return Err("the shell never went quiet after its ready marker".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = screen(&probe)?;
+        if now != last {
+            last = now;
+            quiet_since = tokio::time::Instant::now();
+        }
+    }
+
+    // A shell answers: arithmetic only a shell expands, then the name it runs as. Each try
+    // asks for a fresh number, so an answer always belongs to the try that sent it.
+    let mut answer = None;
+    let mut tried = Vec::new();
+    for attempt in 0..3u32 {
+        let expected = format!("combine-{}-ok", 42 + attempt);
+        let text = format!("echo combine-$((40+{}))-ok shell=$0", 2 + attempt);
+        if let Err(error) = probe.call("terminal.send", json!({"terminal": address, "text": text}))
+        {
+            tried.push(format!("try {attempt}: send: {error}"));
+        }
+        let sent = tokio::time::Instant::now();
+        while sent.elapsed() < Duration::from_secs(10) {
+            if let Some(line) = screen(&probe)?.lines().find(|l| l.contains(&expected)) {
+                answer = Some(line.to_string());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if answer.is_some() {
+            break;
+        }
+        tried.push(format!("try {attempt}: no {expected} within 10 s"));
+    }
+    let Some(answer) = answer else {
+        return Err(format!(
+            "the shell never answered: {}; its screen:\n{}",
+            tried.join("; "),
+            screen(&probe)?
+        ));
     };
     let shell = answer
         .split_once("shell=")
@@ -432,10 +469,9 @@ async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String
         .unwrap_or("");
     let shell = shell.trim_start_matches('-');
     let shell = shell.rsplit('/').next().unwrap_or(shell);
+    let program = LANE_SHELL.rsplit('/').next().unwrap_or(LANE_SHELL);
     if shell != program {
-        return Err(format!(
-            "the shell runs as {shell:?}, but the core lists {program:?}"
-        ));
+        return Err(format!("the shell runs as {shell:?}, expected {program:?}"));
     }
 
     backend.kill(&term).await.map_err(|e| e.to_string())?;

@@ -94,11 +94,14 @@ lane_check_own_child() {
   [ "$4" = "$2" ] || [ "$4" = "${2##*/}" ]
 }
 
-# Every `hc` the lane runs gets exactly this environment and nothing else.
+# Every `hc` the lane runs gets exactly this environment and nothing else. `SHELL` and
+# `ZDOTDIR` pin the plain shell the core starts: /bin/zsh, reading only the lane's own
+# startup files (see the plain-shell test).
 lane_hc() {
   env -i PATH="$(lane_path)" HOME="${HOME:-}" USER="${USER:-}" LOGNAME="${LOGNAME:-}" \
     TMPDIR="${TMPDIR:-/tmp}" HC_SESSION="$LANE_SESSION" XDG_STATE_HOME="$LANE_ROOT/state" \
-    XDG_CONFIG_HOME="$LANE_ROOT/config" XDG_RUNTIME_DIR="$LANE_ROOT/run" "$LANE_HC" "$@"
+    XDG_CONFIG_HOME="$LANE_ROOT/config" XDG_RUNTIME_DIR="$LANE_ROOT/run" \
+    SHELL=/bin/zsh ZDOTDIR="$LANE_ROOT/zdot" "$LANE_HC" "$@"
 }
 
 # The same, with the socket named, for status and stop.
@@ -106,5 +109,5 @@ lane_hc_socket() {
   env -i PATH="$(lane_path)" HOME="${HOME:-}" USER="${USER:-}" LOGNAME="${LOGNAME:-}" \
     TMPDIR="${TMPDIR:-/tmp}" HC_SESSION="$LANE_SESSION" XDG_STATE_HOME="$LANE_ROOT/state" \
     XDG_CONFIG_HOME="$LANE_ROOT/config" XDG_RUNTIME_DIR="$LANE_ROOT/run" \
-    HC_SOCKET="$LANE_SOCKET" "$LANE_HC" "$@"
+    SHELL=/bin/zsh ZDOTDIR="$LANE_ROOT/zdot" HC_SOCKET="$LANE_SOCKET" "$LANE_HC" "$@"
 }
