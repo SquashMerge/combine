@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::link::{Closer, ConnectError, Connector, ExitInfo, ExitReport, FailureText, Link};
+use super::link::{
+    Closer, ConnectError, Connector, ExitInfo, ExitReport, FailureText, Link, WriteEnd,
+};
 
 /// The macOS system ssh. It is not looked up on `PATH`, because a GUI app's `PATH` is minimal.
 pub const SYSTEM_SSH: &str = "/usr/bin/ssh";
@@ -101,29 +103,28 @@ struct SshExit {
     stderr_done: Receiver<()>,
 }
 
-impl SshExit {
-    /// Polls for the child's exit, then kills it if it is still running after the wait.
-    fn wait_for_exit(&self) -> Option<std::process::ExitStatus> {
-        let deadline = Instant::now() + EXIT_WAIT;
-        loop {
-            let polled = lock(&self.child).try_wait();
-            match polled {
-                Ok(Some(status)) => return Some(status),
-                Ok(None) if Instant::now() < deadline => thread::sleep(EXIT_POLL),
-                Ok(None) => {
-                    let mut child = lock(&self.child);
-                    let _ = child.kill();
-                    return child.wait().ok();
-                }
-                Err(_) => return None,
+/// Polls for the child's exit, then kills it if it is still running after [`EXIT_WAIT`]. A child
+/// already reaped answers its status again, so calling this twice is harmless.
+fn exit_or_kill(child: &Mutex<Child>) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + EXIT_WAIT;
+    loop {
+        let polled = lock(child).try_wait();
+        match polled {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => thread::sleep(EXIT_POLL),
+            Ok(None) => {
+                let mut child = lock(child);
+                let _ = child.kill();
+                return child.wait().ok();
             }
+            Err(_) => return None,
         }
     }
 }
 
 impl ExitReport for SshExit {
     fn finish(self: Box<Self>) -> Option<ExitInfo> {
-        let status = self.wait_for_exit();
+        let status = exit_or_kill(&self.child);
         let _ = self.stderr_done.recv_timeout(STDERR_JOIN_WAIT);
         let stderr = String::from_utf8_lossy(&lock(&self.tail)).into_owned();
         Some(ExitInfo {
@@ -155,6 +156,19 @@ impl Connector for SshConnector {
         let closer: Closer = Arc::new(move || {
             let _ = lock(&killer).kill();
         });
+        // A write to the child's stdin returns only once the child reads it or exits. The reads
+        // can end with the child still alive, holding stdin open and unread: its stdout closed,
+        // or it sent a frame that doesn't decode (#142). So ending the writes lets the child
+        // exit by itself within the usual wait, as it does at the end of a session, and kills it
+        // after that. This runs on its own thread: the session goes on to join its writer, which
+        // returns as soon as the pipe has no reader.
+        let reaper = Arc::clone(&child);
+        let end_writes: WriteEnd = Arc::new(move || {
+            let child = Arc::clone(&reaper);
+            thread::spawn(move || {
+                let _ = exit_or_kill(&child);
+            });
+        });
         Ok(Link::new(
             Box::new(stdout),
             Box::new(stdin),
@@ -164,7 +178,8 @@ impl Connector for SshConnector {
                 tail,
                 stderr_done,
             }),
-        ))
+        )
+        .with_end_writes(end_writes))
     }
 }
 

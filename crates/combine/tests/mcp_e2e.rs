@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{ClientMessage, CreatedBy, DaemonMessage, McpCaller, McpOpen, RequestId};
 use combined::adapters::loader::DiagramLimits;
-use combined::core::parse_view_panel;
+use combined::core::{parse_view_panel, EventLimits, BUILT_IN_TYPES};
+use combined::model::{BusEvent, EventSource, Provenance, SpaceId};
 use combined::ports::{DiagramCheck, DiagramFailure, DiagramVerdict, FailureCode, ScratchDir};
 use combined::rpc::ServeOptions;
-use combined::testing::{attach, read_until_tail, wait_until, WireClient};
+use combined::testing::{attach, read_until_tail, wait_until, FakeConfig, WireClient};
 use serde_json::{json, Value};
 use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck};
 
@@ -86,7 +87,7 @@ fn status_of(shim: &mut Shim, panel: &str) -> Value {
 // AC1
 
 #[test]
-fn tools_list_through_the_shim_is_exactly_six() {
+fn tools_list_through_the_shim_is_exactly_eight() {
     let server = server();
     let mut shim = shim_for(&server);
     let reply = shim.request("tools/list", json!({}));
@@ -104,9 +105,14 @@ fn tools_list_through_the_shim_is_exactly_six() {
             "show_diagram",
             "panel_status",
             "list_panels",
-            "remove_panel"
+            "remove_panel",
+            "emit_event",
+            "list_event_topics"
         ]
     );
+    for tool in reply["result"]["tools"].as_array().unwrap().iter().skip(6) {
+        assert!(!tool["description"].as_str().unwrap().is_empty());
+    }
 }
 
 // AC2
@@ -577,4 +583,292 @@ fn the_shim_exits_0_when_stdin_closes() {
     assert_eq!(status.code(), Some(0), "stderr: {}", shim.stderr());
     assert_eq!(shim.stderr(), "");
     assert!(shim.unread().is_empty());
+}
+
+// Space events (M3-E2a)
+
+fn agent_events(server: &PanelServer, space: &SpaceId) -> Vec<BusEvent> {
+    server
+        .events(space, None)
+        .events
+        .into_iter()
+        .filter(|event| event.topic.starts_with("agent/"))
+        .collect()
+}
+
+/// A shim whose terminal the daemon vouches for, in the server's project space.
+fn terminal_shim(server: &PanelServer, term: &combine_protocol::TermId) -> Shim {
+    let socket = server.socket.to_str().unwrap().to_string();
+    server.callers.set_socket(Some(&socket));
+    let id = term.0.split_once(':').unwrap().1.to_string();
+    let mut shim = Shim::spawn(
+        server,
+        ShimEnv {
+            terminal_id: Some(id),
+            terminal_socket: Some(socket),
+            ..ShimEnv::new(server)
+        },
+    );
+    shim.wait_loaded();
+    shim
+}
+
+#[test]
+fn emit_event_answers_its_space_and_cursor_and_stamps_the_agent() {
+    let server = server();
+    let term = server.spawn_terminal();
+    server.wait_listed(std::path::Path::new(&server.space.0));
+    let mut by_terminal = terminal_shim(&server, &term);
+    let payload = json!({"to": "review", "n": [1, true]});
+    let answered = by_terminal.call_tool(
+        "emit_event",
+        json!({"topic": "agent/handoff", "payload": payload}),
+    );
+    assert!(!answered.is_error, "{answered:?}");
+    assert_eq!(answered.body["space"], server.space.0.as_str());
+    let events = agent_events(&server, &server.space);
+    assert_eq!(events.len(), 1);
+    let read = server.events(&server.space, None);
+    assert_eq!(answered.body["cursor"]["epoch"], read.epoch.unwrap());
+    assert_eq!(answered.body["cursor"]["seq"], events[0].seq);
+    assert_eq!(events[0].payload, payload.to_string());
+    assert_eq!(events[0].provenance, Provenance::Agent);
+    assert_eq!(
+        events[0].source,
+        EventSource::Agent {
+            terminal: Some(term.clone())
+        }
+    );
+
+    let mut by_cwd = shim_for(&server);
+    let answered = by_cwd.call_tool("emit_event", json!({"topic": "agent/again", "payload": {}}));
+    assert!(!answered.is_error, "{answered:?}");
+    let events = agent_events(&server, &server.space);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1].source, EventSource::Agent { terminal: None });
+    assert_eq!(events[1].payload, "{}");
+}
+
+#[test]
+fn list_event_topics_lists_the_built_ins_with_their_listeners_and_types() {
+    let server = server();
+    let mut shim = shim_for(&server);
+    let emitted = shim.call_tool(
+        "emit_event",
+        json!({"topic": "agent/handoff", "payload": {}}),
+    );
+    assert!(!emitted.is_error, "{emitted:?}");
+    let listed = shim.call_tool("list_event_topics", json!({"typescript": true}));
+    assert!(!listed.is_error, "{listed:?}");
+    assert_eq!(listed.body["space"], server.space.0.as_str());
+    assert_eq!(listed.body["truncated"], false);
+    let names: Vec<&str> = listed.body["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|topic| topic["topic"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "agent.status",
+            "agent.turn",
+            "terminal.created",
+            "terminal.finished",
+            "terminal.lost",
+            "terminal.restarted",
+            "panel.created",
+            "panel.state",
+            "panel.rendered",
+            "panel.render_failed",
+            "panel.closed",
+            "panel.removed",
+            "panel.pinned",
+            "layout.changed",
+        ]
+    );
+    for topic in listed.body["topics"].as_array().unwrap() {
+        assert_eq!(
+            topic["listeners"],
+            json!({"panels": [], "loaders": [], "agents": []})
+        );
+    }
+    assert!(listed.body["types"]
+        .as_str()
+        .unwrap()
+        .starts_with(BUILT_IN_TYPES));
+    let lines = server.audit.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].starts_with("mcp emit_event "), "{lines:?}");
+}
+
+#[test]
+fn reserved_topics_are_forbidden_and_the_burst_is_rate_limited() {
+    let server = server_ready(server_with(ServeOptions {
+        events: EventLimits {
+            emit_per_sec: 0,
+            ..EventLimits::default()
+        },
+        ..options(Duration::from_millis(200))
+    }));
+    let mut shim = shim_for(&server);
+    let reserved = shim.call_tool(
+        "emit_event",
+        json!({"topic": "agent.status", "payload": {}}),
+    );
+    assert_eq!(reserved.code(), "forbidden_topic");
+    for call in 1..=20 {
+        let answered = shim.call_tool("emit_event", json!({"topic": "agent/x", "payload": {}}));
+        assert!(!answered.is_error, "call {call}: {answered:?}");
+    }
+    for call in [21, 22] {
+        let refused = shim.call_tool("emit_event", json!({"topic": "agent/x", "payload": {}}));
+        assert_eq!(refused.code(), "rate_limited", "call {call}");
+    }
+    let lines = server.audit.lines();
+    assert_eq!(lines.len(), 23, "{lines:?}");
+    assert!(lines[0].ends_with(r#"topic="agent.status" error=forbidden_topic"#));
+    assert_eq!(
+        lines.iter().filter(|line| line.contains(" seq=")).count(),
+        20
+    );
+    assert!(lines[21].ends_with(" error=rate_limited"));
+    assert!(lines[22].ends_with(" error=rate_limited"));
+    assert_eq!(agent_events(&server, &server.space).len(), 20);
+}
+
+#[test]
+fn two_shims_in_two_spaces_see_only_their_own_events() {
+    let server = server();
+    let other_dir = server.dir.path().join("w2");
+    std::fs::create_dir_all(other_dir.join(".git")).unwrap();
+    server.spawn_terminal_in(&other_dir);
+    server.wait_listed(&other_dir);
+    let other = SpaceId(other_dir.to_str().unwrap().to_owned());
+    let mut first = shim_for(&server);
+    let mut second = Shim::spawn(
+        &server,
+        ShimEnv {
+            cwd: other_dir.clone(),
+            ..ShimEnv::new(&server)
+        },
+    );
+    second.wait_loaded();
+    let a = first.call_tool(
+        "emit_event",
+        json!({"topic": "agent/one", "payload": {"a": 1}}),
+    );
+    let b = second.call_tool(
+        "emit_event",
+        json!({"topic": "agent/two", "payload": {"b": 2}}),
+    );
+    assert_eq!(a.body["space"], server.space.0.as_str());
+    assert_eq!(b.body["space"], other.0.as_str());
+    let in_first = agent_events(&server, &server.space);
+    let in_second = agent_events(&server, &other);
+    assert_eq!(in_first.len(), 1);
+    assert_eq!(in_first[0].topic, "agent/one");
+    assert_eq!(in_second.len(), 1);
+    assert_eq!(in_second[0].topic, "agent/two");
+    assert_eq!(
+        first.call_tool("list_event_topics", json!({})).body["space"],
+        server.space.0.as_str()
+    );
+    assert_eq!(
+        second.call_tool("list_event_topics", json!({})).body["space"],
+        other.0.as_str()
+    );
+}
+
+#[test]
+fn no_log_line_holds_an_event_payload_or_status_text() {
+    let mut backend = FakeConfig::default();
+    backend.capabilities.agent_state = true;
+    let server = PanelServer::start_with_backend(
+        PanelServerConfig {
+            options: ServeOptions {
+                events: EventLimits {
+                    emit_per_sec: 0,
+                    emit_burst: 3,
+                    ..EventLimits::default()
+                },
+                ..options(Duration::from_millis(200))
+            },
+            ..PanelServerConfig::default()
+        },
+        backend,
+    );
+    drop(WireClient::open(&server.socket));
+    let term = server.spawn_terminal();
+    server.wait_listed(std::path::Path::new(&server.space.0));
+    server.control.set_agent(
+        &term,
+        Some(combined::model::AgentStatus {
+            msg: Some("SECRET-MSG-7f3a".to_owned()),
+            title: Some("SECRET-TITLE-7f3a".to_owned()),
+            ..combined::model::AgentStatus::new(combined::model::AgentState::Working)
+        }),
+    );
+    server.wait_events(&server.space, |events| {
+        events
+            .iter()
+            .any(|event| event.topic == "agent.status" && event.payload.contains("SECRET-MSG"))
+    });
+    let mut shim = shim_for(&server);
+    let secret = json!({"x": "SECRET-PAYLOAD-7f3a"});
+    let big = json!({"x": format!("SECRET-PAYLOAD-7f3a{}", "a".repeat(17_000))});
+    let calls = [
+        ("agent/x", secret.clone(), None),
+        ("agent.status", secret.clone(), Some("forbidden_topic")),
+        ("agent/x", big, Some("payload_too_large")),
+        (
+            "agent/x",
+            json!("SECRET-PAYLOAD-7f3a"),
+            Some("invalid_payload"),
+        ),
+        ("agent/x", secret.clone(), None),
+        ("agent/x", secret.clone(), None),
+        ("agent/x", secret, Some("rate_limited")),
+    ];
+    let mut replies = String::new();
+    for (topic, payload, refusal) in calls {
+        let reply = shim.call_tool("emit_event", json!({"topic": topic, "payload": payload}));
+        replies.push_str(&reply.body.to_string());
+        match refusal {
+            Some(code) => assert_eq!(reply.code(), code),
+            None => assert!(!reply.is_error, "{reply:?}"),
+        }
+    }
+    assert!(!replies.contains("SECRET-"), "{replies}");
+    for line in server.audit.lines() {
+        assert!(!line.contains("SECRET-"), "{line}");
+    }
+    assert!(!shim.stderr().contains("SECRET-"), "{}", shim.stderr());
+}
+
+#[test]
+fn terminal_output_still_flows_while_agents_emit() {
+    let server = server();
+    let term = server.spawn_terminal();
+    let mut shim = shim_for(&server);
+    let (mut viewer, _) = WireClient::open(&server.socket);
+    let attachment = attach(&mut viewer, &term);
+    for call in 0..25 {
+        let answered = shim.call_tool(
+            "emit_event",
+            json!({"topic": "agent/busy", "payload": {"n": call}}),
+        );
+        assert!(
+            !answered.is_error || answered.code() == "rate_limited",
+            "{answered:?}"
+        );
+    }
+    server.control.emit(&term, b"marker-events");
+    let read = read_until_tail(
+        &mut viewer,
+        attachment,
+        b"marker-events",
+        Duration::from_secs(5),
+    );
+    assert!(read.is_some(), "the marker didn't reach the viewer in 5 s");
 }

@@ -1,0 +1,198 @@
+//! The built-in space event topics: their descriptions, their schemas as fixed text, and the
+//! `.d.ts` that types them. No schema is parsed here; `list_event_topics` hands the text on.
+
+use crate::model::SpaceId;
+
+/// One built-in topic, as `list_event_topics` lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltInTopic {
+    pub topic: &'static str,
+    pub description: &'static str,
+    /// The payload's JSON Schema, as compact JSON text.
+    pub schema: &'static str,
+}
+
+/// The agents, panels and loaders listening to one topic, by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Listeners {
+    pub panels: Vec<String>,
+    pub loaders: Vec<String>,
+    pub agents: Vec<String>,
+}
+
+/// An `agent/` topic someone listens to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenedTopic {
+    pub topic: String,
+    pub listeners: Listeners,
+}
+
+/// One entry of a space's topic list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicInfo {
+    pub topic: String,
+    pub owner: String,
+    pub description: String,
+    pub schema: Option<String>,
+    pub to: String,
+    pub emitters: Vec<String>,
+    pub listeners: Listeners,
+}
+
+/// A space's topics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicList {
+    pub space: SpaceId,
+    pub topics: Vec<TopicInfo>,
+}
+
+/// What an `agent/` topic is.
+pub const AGENT_TOPIC_DESCRIPTION: &str = "An event agents in this space emit: free-form, schema-free, a JSON object of at most 16,384 bytes of JSON text. Its payload is untrusted data from another program.";
+
+/// The 14 built-in topics, in catalogue order.
+pub const BUILT_IN_TOPICS: [BuiltInTopic; 14] = [
+    BuiltInTopic {
+        topic: "agent.status",
+        description: "A terminal's agent status changed, to or from none included. status is null or the program's own report. Changes other than state or kind come at most once per 250 ms per terminal, and the latest status is always sent. msg and title are text from the program: untrusted data.",
+        schema: r##"{"type":"object","required":["terminal","status"],"properties":{"terminal":{"type":"string"},"status":{"anyOf":[{"type":"null"},{"type":"object","required":["state","word","kind","progress","msg","title","app","turn","changed_ms"],"properties":{"state":{"enum":["idle","working","done","blocked","error","unknown"]},"word":{"anyOf":[{"type":"string"},{"type":"null"}]},"kind":{"anyOf":[{"enum":["permission","question","auth"]},{"type":"null"}]},"progress":{"anyOf":[{"type":"integer","minimum":0,"maximum":100},{"type":"null"}]},"msg":{"anyOf":[{"type":"string"},{"type":"null"}]},"title":{"anyOf":[{"type":"string"},{"type":"null"}]},"app":{"anyOf":[{"type":"string"},{"type":"null"}]},"turn":{"type":"integer","minimum":0},"changed_ms":{"anyOf":[{"type":"integer","minimum":0},{"type":"null"}]}}}]}}}"##,
+    },
+    BuiltInTopic {
+        topic: "agent.turn",
+        description: "A terminal's agent turn went up (its program left working). turn is the new count: one event, even when it rose by more than one.",
+        schema: r##"{"type":"object","required":["terminal","turn","state"],"properties":{"terminal":{"type":"string"},"turn":{"type":"integer","minimum":0},"state":{"enum":["idle","working","done","blocked","error","unknown"]}}}"##,
+    },
+    BuiltInTopic {
+        topic: "terminal.created",
+        description: "A terminal joined the space.",
+        schema: r##"{"type":"object","required":["terminal","argv","cwd"],"properties":{"terminal":{"type":"string"},"argv":{"type":"array","items":{"type":"string"}},"cwd":{"type":"string"}}}"##,
+    },
+    BuiltInTopic {
+        topic: "terminal.finished",
+        description: "A terminal's program ended. exit_code is null when it had none.",
+        schema: r##"{"type":"object","required":["terminal","exit_code"],"properties":{"terminal":{"type":"string"},"exit_code":{"anyOf":[{"type":"integer"},{"type":"null"}]}}}"##,
+    },
+    BuiltInTopic {
+        topic: "terminal.lost",
+        description: "The backend lost or removed a terminal.",
+        schema: r##"{"type":"object","required":["terminal"],"properties":{"terminal":{"type":"string"}}}"##,
+    },
+    BuiltInTopic {
+        topic: "terminal.restarted",
+        description: "The backend recovered a terminal after it restarted.",
+        schema: r##"{"type":"object","required":["terminal"],"properties":{"terminal":{"type":"string"}}}"##,
+    },
+    BuiltInTopic {
+        topic: "panel.created",
+        description: "A panel joined the space: a create, a panel folder appearing, a reopen, or a closed panel shown again.",
+        schema: r##"{"type":"object","required":["panel","revision","renderer","created_by"],"properties":{"panel":{"type":"string"},"revision":{"type":"integer","minimum":0},"renderer":{"type":"string"},"created_by":{"anyOf":[{"type":"null"},{"type":"object","required":["type"],"properties":{"type":{"type":"string"}}}]}}}"##,
+    },
+    BuiltInTopic {
+        topic: "panel.state",
+        description: "A panel's daemon state, revision or error changed: validating, validated, validated_parser_only, failed and so on.",
+        schema: r##"{"type":"object","required":["panel","revision","state","error"],"properties":{"panel":{"type":"string"},"revision":{"type":"integer","minimum":0},"state":{"enum":["validating","fetching","validated","validated_parser_only","failed","untrusted"]},"error":{"anyOf":[{"type":"null"},{"$ref":"#/$defs/error"}]}},"$defs":{"error":{"type":"object","required":["code","message"],"properties":{"code":{"type":"string"},"message":{"type":"string"},"line":{"anyOf":[{"type":"integer"},{"type":"null"}]},"column":{"anyOf":[{"type":"integer"},{"type":"null"}]},"snippet":{"anyOf":[{"type":"string"},{"type":"null"}]}}}}}"##,
+    },
+    BuiltInTopic {
+        topic: "panel.rendered",
+        description: "A client's report changed its render status for a panel to rendered. A client repeats its reports after it reconnects, so treat a repeat as a no-op.",
+        schema: r##"{"type":"object","required":["panel","revision"],"properties":{"panel":{"type":"string"},"revision":{"type":"integer","minimum":0}}}"##,
+    },
+    BuiltInTopic {
+        topic: "panel.render_failed",
+        description: "A client's report changed its render status for a panel to render_failed, with the client's error: untrusted data.",
+        schema: r##"{"type":"object","required":["panel","revision","error"],"properties":{"panel":{"type":"string"},"revision":{"type":"integer","minimum":0},"error":{"anyOf":[{"type":"null"},{"$ref":"#/$defs/error"}]}},"$defs":{"error":{"type":"object","required":["code","message"],"properties":{"code":{"type":"string"},"message":{"type":"string"},"line":{"anyOf":[{"type":"integer"},{"type":"null"}]},"column":{"anyOf":[{"type":"integer"},{"type":"null"}]},"snippet":{"anyOf":[{"type":"string"},{"type":"null"}]}}}}}"##,
+    },
+    BuiltInTopic {
+        topic: "panel.closed",
+        description: "A panel was closed: a persistent one keeps its files, a scratch one is deleted.",
+        schema: r##"{"type":"object","required":["panel","revision"],"properties":{"panel":{"type":"string"},"revision":{"type":"integer","minimum":0}}}"##,
+    },
+    BuiltInTopic {
+        topic: "panel.removed",
+        description: "A panel was removed (remove_panel, or its files deleted outside Combine) or a scratch panel expired.",
+        schema: r##"{"type":"object","required":["panel","revision"],"properties":{"panel":{"type":"string"},"revision":{"type":"integer","minimum":0}}}"##,
+    },
+    BuiltInTopic {
+        topic: "panel.pinned",
+        description: "A scratch panel was pinned into the project and is persistent from now on.",
+        schema: r##"{"type":"object","required":["panel","revision"],"properties":{"panel":{"type":"string"},"revision":{"type":"integer","minimum":0}}}"##,
+    },
+    BuiltInTopic {
+        topic: "layout.changed",
+        description: "The space's layout revision went up. Changes the daemon applies together are one event with the latest revision.",
+        schema: r##"{"type":"object","required":["layout_revision"],"properties":{"layout_revision":{"type":"integer","minimum":0}}}"##,
+    },
+];
+
+/// The first lines of the `.d.ts`: the shared types, and `Topics` up to its last built-in entry.
+/// Written by hand to match [`BUILT_IN_TOPICS`]; `tests/event_topics.rs` checks that they agree.
+pub const BUILT_IN_TYPES: &str = r##"// Space event payload types, from Combine's list_event_topics.
+export type AgentState = "idle" | "working" | "done" | "blocked" | "error" | "unknown";
+export type AgentKind = "permission" | "question" | "auth";
+export interface AgentStatus { state: AgentState; word: string | null; kind: AgentKind | null; progress: number | null; msg: string | null; title: string | null; app: string | null; turn: number; changed_ms: number | null }
+export type PanelState = "validating" | "fetching" | "validated" | "validated_parser_only" | "failed" | "untrusted";
+export interface PanelError { code: string; message: string; line?: number | null; column?: number | null; snippet?: string | null }
+export interface Topics {
+  "agent.status": { terminal: string; status: AgentStatus | null };
+  "agent.turn": { terminal: string; turn: number; state: AgentState };
+  "terminal.created": { terminal: string; argv: string[]; cwd: string };
+  "terminal.finished": { terminal: string; exit_code: number | null };
+  "terminal.lost": { terminal: string };
+  "terminal.restarted": { terminal: string };
+  "panel.created": { panel: string; revision: number; renderer: string; created_by: { type: string; [key: string]: unknown } | null };
+  "panel.state": { panel: string; revision: number; state: PanelState; error: PanelError | null };
+  "panel.rendered": { panel: string; revision: number };
+  "panel.render_failed": { panel: string; revision: number; error: PanelError | null };
+  "panel.closed": { panel: string; revision: number };
+  "panel.removed": { panel: string; revision: number };
+  "panel.pinned": { panel: string; revision: number };
+  "layout.changed": { layout_revision: number };
+"##;
+
+/// The last lines of the `.d.ts`.
+pub const TYPES_END: &str = "}\nexport type Topic = keyof Topics;\n";
+
+/// The space's topics: the built-ins in catalogue order, then each listened `agent/` topic,
+/// sorted by name in byte order.
+pub fn topic_list(space: &SpaceId, listened: &[ListenedTopic]) -> TopicList {
+    let mut topics: Vec<TopicInfo> = BUILT_IN_TOPICS
+        .iter()
+        .map(|built_in| TopicInfo {
+            topic: built_in.topic.to_owned(),
+            owner: "daemon".to_owned(),
+            description: built_in.description.to_owned(),
+            schema: Some(built_in.schema.to_owned()),
+            to: "space".to_owned(),
+            emitters: Vec::new(),
+            listeners: Listeners::default(),
+        })
+        .collect();
+    let mut agents: Vec<&ListenedTopic> = listened.iter().collect();
+    agents.sort_by(|a, b| a.topic.as_bytes().cmp(b.topic.as_bytes()));
+    topics.extend(agents.into_iter().map(|agent| TopicInfo {
+        topic: agent.topic.clone(),
+        owner: "agent".to_owned(),
+        description: AGENT_TOPIC_DESCRIPTION.to_owned(),
+        schema: None,
+        to: "space".to_owned(),
+        emitters: vec!["agent".to_owned()],
+        listeners: agent.listeners.clone(),
+    }));
+    TopicList {
+        space: space.clone(),
+        topics,
+    }
+}
+
+/// The `.d.ts` for `topics`: the fixed built-in types, a line typing each topic that isn't the
+/// daemon's as `unknown`, and the closing lines. It reads no schema.
+pub fn topics_dts(topics: &[TopicInfo]) -> String {
+    let mut text = BUILT_IN_TYPES.to_owned();
+    for topic in topics.iter().filter(|topic| topic.owner != "daemon") {
+        let name = serde_json::to_string(&topic.topic).unwrap_or_else(|_| "\"\"".to_owned());
+        text.push_str("  ");
+        text.push_str(&name);
+        text.push_str(": unknown;\n");
+    }
+    text.push_str(TYPES_END);
+    text
+}

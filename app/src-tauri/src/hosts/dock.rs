@@ -1,6 +1,9 @@
 //! The dock badge: how many blocked agents there are, and when to show a new count.
 //!
-//! Pure logic. The Tauri call that sets the badge is in `commands/hosts.rs`.
+//! No Tauri here: the call that sets the badge is passed in from `commands/hosts.rs`.
+
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use combine_protocol::AgentState;
 
@@ -68,6 +71,41 @@ impl DockBadge {
         self.shown = self.wanted;
         self.last_set_ms = Some(now_ms);
         DockStep::Set((self.shown > 0).then_some(i64::from(self.shown)))
+    }
+}
+
+/// The dock thread: takes counts from `counts` and calls `set` at most once per
+/// [`DOCK_INTERVAL_MS`], always ending on the latest count. `set` returns `false` when the badge
+/// can no longer be set (the app's main thread is gone); the loop then stops. It also stops when
+/// every sender is dropped.
+pub fn run_dock(counts: &mpsc::Receiver<u32>, mut set: impl FnMut(Option<i64>) -> bool) {
+    let start = Instant::now();
+    let now_ms = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut badge = DockBadge::default();
+    let mut wait_until: Option<u64> = None;
+    loop {
+        let received = match wait_until {
+            None => counts.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(at) => counts.recv_timeout(Duration::from_millis(at.saturating_sub(now_ms()))),
+        };
+        match received {
+            Ok(count) => badge.want(count),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        while let Ok(count) = counts.try_recv() {
+            badge.want(count);
+        }
+        wait_until = match badge.step(now_ms()) {
+            DockStep::Set(count) => {
+                if !set(count) {
+                    return;
+                }
+                None
+            }
+            DockStep::WaitUntil(at) => Some(at),
+            DockStep::Idle => None,
+        };
     }
 }
 
@@ -222,5 +260,72 @@ mod tests {
         let mut badge = DockBadge::default();
         badge.want(0);
         assert_eq!(badge.step(0), DockStep::Idle);
+    }
+
+    /// Each set the loop made, with the time it happened.
+    type Calls = std::sync::Arc<std::sync::Mutex<Vec<(Instant, Option<i64>)>>>;
+
+    /// Runs the dock loop on its own thread, recording each set with the time it happened.
+    fn spawn_dock(answer: bool) -> (mpsc::Sender<u32>, std::thread::JoinHandle<()>, Calls) {
+        let (tx, rx) = mpsc::channel();
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&calls);
+        let handle = std::thread::spawn(move || {
+            run_dock(&rx, |count| {
+                seen.lock().expect("calls").push((Instant::now(), count));
+                answer
+            });
+        });
+        (tx, handle, calls)
+    }
+
+    #[test]
+    fn the_loop_sets_at_once_then_ends_on_the_latest_after_the_interval() {
+        let (tx, handle, calls) = spawn_dock(true);
+        tx.send(1).expect("send");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.lock().expect("calls").is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        tx.send(2).expect("send");
+        tx.send(3).expect("send");
+        wait_for_calls(&calls, 2);
+        drop(tx);
+        handle
+            .join()
+            .expect("the loop ends when the sender is dropped");
+        let calls = calls.lock().expect("calls");
+        let counts: Vec<Option<i64>> = calls.iter().map(|(_, count)| *count).collect();
+        assert_eq!(counts, [Some(1), Some(3)], "the middle count is skipped");
+        let gap = calls[1].0.saturating_duration_since(calls[0].0);
+        assert!(
+            gap >= Duration::from_millis(DOCK_INTERVAL_MS - 10),
+            "the second set came after {gap:?}"
+        );
+    }
+
+    /// Waits until `calls` holds `n` entries, or 5 s.
+    fn wait_for_calls(calls: &Calls, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.lock().expect("calls").len() < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_loop_stops_once_the_badge_can_no_longer_be_set() {
+        let (tx, handle, calls) = spawn_dock(false);
+        tx.send(1).expect("send");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            handle.is_finished(),
+            "the loop kept running after a failed set, with its sender still alive"
+        );
+        assert_eq!(calls.lock().expect("calls").len(), 1);
+        drop(tx);
+        handle.join().expect("the loop thread didn't panic");
     }
 }

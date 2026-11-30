@@ -8,17 +8,17 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread;
 
-use combine_protocol::{DroppedNotice, JsonRpcMessage};
+use combine_protocol::{DroppedNotice, JsonRpcMessage, TermId};
 use tokio::sync::mpsc::Sender;
 
 use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
-    ClientRender, ConnectionId, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    ResolvedCaller,
+    ClientRender, ConnectionId, EmitRefusal, EventLimits, PanelApiError, PanelCreate, PanelList,
+    PanelUpdate, PanelView, ResolvedCaller, TopicList,
 };
 use crate::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
-use crate::model::SpaceId;
+use crate::model::{EventCursor, SpaceId};
 
 /// The server loop's end of a channel. Dropping it closes the channel.
 pub(super) struct McpLink {
@@ -65,6 +65,8 @@ pub(super) struct ChannelStart {
     pub inbox: Sender<ConnEvent>,
     pub audit: Arc<dyn McpAudit>,
     pub options: McpOptions,
+    /// The space event bounds the channel's limiter follows.
+    pub events: EventLimits,
     /// How many requests may wait for the thread.
     pub queue: usize,
 }
@@ -78,6 +80,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         inbox,
         audit,
         options,
+        events,
         queue,
     } = start;
     let (requests, queued) = mpsc::sync_channel(queue);
@@ -94,7 +97,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
                 space: caller.space.clone(),
                 handle: panels,
             };
-            let server = McpServer::new(caller, options, audit);
+            let server = McpServer::new(caller, options, audit).with_events(events);
             serve(&queued, &flag, &server, &api, |reply| {
                 inbox
                     .blocking_send(ConnEvent::McpReply(conn, reply))
@@ -181,6 +184,20 @@ impl PanelApi for SpacePanels {
     fn layout_dropped(&self) -> Result<Option<DroppedNotice>, PanelApiError> {
         self.handle.layout_dropped(&self.space)
     }
+
+    fn emit(
+        &self,
+        topic: &str,
+        payload: &str,
+        terminal: Option<&TermId>,
+    ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
+        self.handle
+            .emit(&self.space, topic, payload, terminal.cloned())
+    }
+
+    fn list_topics(&self) -> Result<TopicList, PanelApiError> {
+        self.handle.list_topics(&self.space)
+    }
 }
 
 #[cfg(test)]
@@ -245,6 +262,7 @@ mod tests {
                 space: SpaceId("/work".to_string()),
                 slot: None,
                 by: CallerMatch::Cwd,
+                terminal: None,
             },
             McpOptions {
                 wait: Duration::from_millis(50),

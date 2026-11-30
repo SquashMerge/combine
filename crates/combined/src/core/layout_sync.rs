@@ -408,6 +408,8 @@ struct SpaceState {
     placements: Vec<Placement>,
     /// IDs to take out of the tree at the next read that finds a usable layout.
     unplacing: Vec<PanelId>,
+    /// The revision the space's first read left: what the layout was before this run saw it.
+    baseline: Option<LayoutRevision>,
 }
 
 /// A panel waiting to be put in a tile.
@@ -440,6 +442,7 @@ impl SpaceState {
             waiting: Vec::new(),
             placements: Vec::new(),
             unplacing: Vec::new(),
+            baseline: None,
         }
     }
 
@@ -1032,6 +1035,9 @@ impl Layouts {
         if publish || reconciled {
             self.publish(space);
         }
+        if let Some(state) = self.spaces.get_mut(space) {
+            state.baseline.get_or_insert(state.revision);
+        }
     }
 
     /// The hash of the layout file as the daemon last read or wrote it, `None` when the file was
@@ -1281,6 +1287,16 @@ impl Layouts {
     /// The space `conn` is watching.
     pub fn watched(&self, conn: ConnectionId) -> Option<&SpaceId> {
         self.watching.get(&conn)
+    }
+
+    /// The space's layout revision, once it is above what its first read left: `None` until
+    /// that read has run, and while the revision is still the one it left.
+    pub fn event_revision(&self, space: &SpaceId) -> Option<LayoutRevision> {
+        let state = self.spaces.get(space)?;
+        state
+            .baseline
+            .filter(|baseline| state.revision > *baseline)
+            .map(|_| state.revision)
     }
 
     /// The space's layout and state, once it has been read.
