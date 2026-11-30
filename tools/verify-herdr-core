@@ -1,7 +1,7 @@
 #!/bin/sh
 # The herdr-core contract suite against an isolated core of its own.
 #
-#   sh tools/verify-herdr-core              the whole lane, with the 48-line audit
+#   sh tools/verify-herdr-core              the whole lane, with the 49-line audit
 #   sh tools/verify-herdr-core FILTER       only the tests whose names contain FILTER
 #   sh tools/verify-herdr-core --capture    refresh crates/combined/src/adapters/herdr_core/fixtures
 #
@@ -178,6 +178,10 @@ lane_up() {
   mkdir -m 700 "$LANE_ROOT/state" "$LANE_ROOT/config" "$LANE_ROOT/run"
   mkdir -m 700 "$LANE_ROOT/config/herdr-core"
   printf 'headless = "200x120"\nnotes = false\n' >"$LANE_ROOT/config/herdr-core/config.toml"
+  # The plain shell's startup files (SHELL=/bin/zsh, ZDOTDIR in lane_hc): a fixed prompt and a
+  # ready marker, so the plain-shell test never depends on the user's own shell setup.
+  mkdir -m 700 "$LANE_ROOT/zdot"
+  printf '%s\n' "PS1='%# '" "print -r -- combine-shell-ready" >"$LANE_ROOT/zdot/.zshrc"
   started=1
   lane_hc server start --json >/dev/null
   lane_check_kind "$LANE_SOCKET" socket
@@ -292,8 +296,8 @@ SKIPS = {
 }
 lines = [l for l in open(sys.argv[1]).read().splitlines() if re.search(r"target=herdr-core-[0-9]", l)]
 problems = []
-if len(lines) != 48:
-    problems.append("expected 48 result lines, found %d" % len(lines))
+if len(lines) != 49:
+    problems.append("expected 49 result lines, found %d" % len(lines))
 seen = set()
 for line in lines:
     case = re.search(r"case=(\S+)", line).group(1)
@@ -314,7 +318,7 @@ if problems:
     for problem in problems:
         print("  " + problem)
     sys.exit(1)
-print("audit ok: 48 lines, 4 recorded skips, the rest pass")
+print("audit ok: 49 lines, 4 recorded skips, the rest pass")
 PY
 rm -f "$audit_log"
 if [ "$audit" -ne 0 ]; then

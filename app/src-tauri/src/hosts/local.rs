@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use super::link::{
     ticking_reader, Closer, ConnectError, Connector, ExitInfo, ExitReport, FailureText, Link,
+    WriteEnd,
 };
 
 const HERDR_CORE_DIR: &str = "herdr-core";
@@ -117,12 +118,14 @@ impl Connector for LocalSocketConnector {
         let closer: Closer = Arc::new(move || {
             let _ = shutter.shutdown(Shutdown::Both);
         });
-        Ok(Link::new(
-            reader,
-            Box::new(stream),
-            closer,
-            Box::new(NoExit),
-        ))
+        let write_half = stream.try_clone().map_err(|e| self.cannot_connect(e))?;
+        let end_writes: WriteEnd = Arc::new(move || {
+            let _ = write_half.shutdown(Shutdown::Write);
+        });
+        Ok(
+            Link::new(reader, Box::new(stream), closer, Box::new(NoExit))
+                .with_end_writes(end_writes),
+        )
     }
 }
 

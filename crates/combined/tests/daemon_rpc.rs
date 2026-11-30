@@ -1049,6 +1049,36 @@ fn status_only_changes_wait_and_other_pushes_go_at_once() {
     assert_eq!(first_agent(&terminals).unwrap().state, WireState::Error);
 }
 
+/// The status-only push has its own timer: with housekeeping far off, the trailing push still
+/// arrives on its deadline, not at the next housekeeping tick.
+#[test]
+fn a_status_only_push_arrives_on_its_own_deadline_without_housekeeping() {
+    let env = Env::with_config(
+        agent_config(),
+        ServeOptions {
+            status_push_interval: Duration::from_millis(300),
+            housekeeping: Duration::from_secs(60),
+            ..ServeOptions::default()
+        },
+    );
+    let term = env.spawn_terminal();
+    let mut client = env.client();
+    watch(&mut client, 7);
+    next_terminals(&client);
+
+    let scripted = Instant::now();
+    env.control
+        .set_agent(&term, Some(status(AgentState::Working)));
+    let (arrived, terminals) = terminals_timed(&client, Duration::from_secs(10))
+        .expect("no status-only push without a housekeeping tick");
+    assert!(
+        arrived.saturating_duration_since(scripted) < Duration::from_secs(5),
+        "the push waited for something other than its own deadline: {:?}",
+        arrived.saturating_duration_since(scripted)
+    );
+    assert_eq!(first_agent(&terminals).unwrap().state, WireState::Working);
+}
+
 /// The fake behind a backend that says it has no agent status. The fake itself still reports it.
 struct NoAgentState(Arc<FakeBackend>);
 

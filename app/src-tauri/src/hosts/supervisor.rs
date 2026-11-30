@@ -162,6 +162,10 @@ pub struct SessionIo<'a> {
     pub host_id: &'a HostId,
     pub reader: &'a mut (dyn Read + Send),
     pub writer: &'a mut (dyn Write + Send),
+    /// Ends the link's writes. A phase that writes from another thread calls it once its reads
+    /// have ended, before it waits for that thread: a write the peer will never drain then fails
+    /// instead of blocking the session's end (#142).
+    pub end_writes: &'a (dyn Fn() + Send + Sync),
     pub events: &'a dyn HostEvents,
 }
 
@@ -430,10 +434,12 @@ impl Supervisor {
         self.deps
             .events
             .connection(&self.name, ConnectionState::Connected);
+        let end_writes = link.end_writes();
         let end = phase.run(SessionIo {
             host_id: id,
             reader: &mut *link.reader,
             writer: &mut *link.writer,
+            end_writes: &*end_writes,
             events: &*self.deps.events,
         });
         self.stop.clear_closer();

@@ -1,4 +1,4 @@
-import { type Seen, agentBadge, terminalKey } from '../model/agent';
+import { type Seen, agentBadge, seenTurn, terminalKey } from '../model/agent';
 import {
   type HostView,
   type SpaceView,
@@ -58,7 +58,7 @@ export function TerminalList({
         const badge = live
           ? agentBadge(
               terminal.agent,
-              host.hostId === null ? undefined : seen.get(terminalKey(host.hostId, terminal.id)),
+              host.hostId === null ? undefined : seenTurn(seen, terminalKey(host.hostId, terminal.id)),
             )
           : null;
         const isActive = active.get(spaceKeyId(space.key)) === terminal.id;
