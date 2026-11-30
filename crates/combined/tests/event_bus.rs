@@ -4,8 +4,8 @@
 use combine_protocol::{CreatedBy, HostId, PanelError, PanelState, Renderer, TermId};
 use combined::core::{
     check_emit, classify_topic, AppendTime, BuiltIn, BuiltInNote, EmitRefusal, EventBus,
-    EventLimits, IdSource, StatusChange, TokenBucket, TopicRefusal, BUILT_IN_PAYLOAD_MAX,
-    BUILT_IN_TEXT_MAX, CUT_MARK, TOPIC_MAX_BYTES,
+    EventLimits, IdSource, ListenedTopic, Listeners, StatusChange, TokenBucket, TopicRefusal,
+    BUILT_IN_PAYLOAD_MAX, BUILT_IN_TEXT_MAX, CUT_MARK, TOPIC_MAX_BYTES,
 };
 use combined::model::{
     AgentKind, AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Millis, Provenance,
@@ -1330,4 +1330,82 @@ fn a_finish_or_loss_with_no_status_appended_adds_no_clear() {
             "terminal.finished"
         ]
     );
+}
+
+#[test]
+fn head_and_events_after_follow_the_ring() {
+    let mut ids = Ids::new();
+    let mut bus = bus(EventLimits {
+        ring_events: 3,
+        ..EventLimits::default()
+    });
+    let s = space("a");
+    assert_eq!(bus.head(&s), None);
+    assert_eq!(bus.oldest_seq(&s), None);
+    assert_eq!(bus.events_after(&s, 0).count(), 0);
+    for t in 1..=5 {
+        emit(&mut bus, &mut ids, "a", "{}", t);
+    }
+    let head = bus.head(&s).unwrap();
+    assert_eq!(head.seq, 5);
+    assert_eq!(bus.oldest_seq(&s), Some(3));
+    let after = |seq: u64| -> Vec<u64> { bus.events_after(&s, seq).map(|e| e.seq).collect() };
+    assert_eq!(after(0), [3, 4, 5]);
+    assert_eq!(after(2), [3, 4, 5]);
+    assert_eq!(after(3), [4, 5]);
+    assert_eq!(after(5), Vec::<u64>::new());
+    assert_eq!(after(99), Vec::<u64>::new());
+    assert_eq!(bus.event(&s, 4).map(|e| e.seq), Some(4));
+    assert!(bus.event(&s, 2).is_none());
+    assert!(bus.event(&s, 6).is_none());
+}
+
+#[test]
+fn head_cursor_creates_the_bus_once() {
+    let mut ids = Ids::new();
+    let mut bus = bus(EventLimits::default());
+    let s = space("a");
+    let first = bus.head_cursor(&s, at(1), &mut ids);
+    assert_eq!(first, EventCursor { epoch: 101, seq: 0 });
+    assert_eq!(bus.head_cursor(&s, at(2), &mut ids), first);
+    assert_eq!(ids.drawn, 1);
+    emit(&mut bus, &mut ids, "a", "{}", 3);
+    assert_eq!(bus.head_cursor(&s, at(4), &mut ids).seq, 1);
+    assert_eq!(ids.drawn, 1);
+}
+
+#[test]
+fn topics_with_merges_built_in_listeners() {
+    let bus = bus(EventLimits::default());
+    let s = space("a");
+    assert_eq!(bus.topics(&s), bus.topics_with(&s, &[]));
+    let listened = [
+        ListenedTopic {
+            topic: "panel.state".to_owned(),
+            listeners: Listeners {
+                agents: vec!["fake:a".to_owned()],
+                ..Listeners::default()
+            },
+        },
+        ListenedTopic {
+            topic: "agent/x".to_owned(),
+            listeners: Listeners::default(),
+        },
+    ];
+    let list = bus.topics_with(&s, &listened);
+    assert_eq!(list.topics.len(), 15);
+    let state = list
+        .topics
+        .iter()
+        .find(|t| t.topic == "panel.state")
+        .unwrap();
+    assert_eq!(state.listeners.agents, ["fake:a"]);
+    assert_eq!(
+        list.topics
+            .iter()
+            .filter(|t| t.topic == "panel.state")
+            .count(),
+        1
+    );
+    assert_eq!(list.topics[14].topic, "agent/x");
 }

@@ -8,7 +8,7 @@ use combine_protocol::{
 };
 use serde::Serialize;
 
-use super::event_topics::{topic_list, TopicList};
+use super::event_topics::{topic_list, ListenedTopic, TopicList};
 use super::panel_store::IdSource;
 use super::terminal_list::agent_info;
 use crate::model::{
@@ -825,9 +825,71 @@ impl EventBus {
         }
     }
 
-    /// The topics of `space`. Nothing listens to an `agent/` topic yet, so none is listed.
+    /// The topics of `space`, with no one listening.
     pub fn topics(&self, space: &SpaceId) -> TopicList {
-        topic_list(space, &[])
+        self.topics_with(space, &[])
+    }
+
+    /// The topics of `space`, with `listened` naming who listens to which.
+    pub fn topics_with(&self, space: &SpaceId, listened: &[ListenedTopic]) -> TopicList {
+        topic_list(space, listened)
+    }
+
+    /// The cursor of the newest event the space's ring has taken, or of its start while empty.
+    /// `None` while the space has no bus.
+    pub fn head(&self, space: &SpaceId) -> Option<EventCursor> {
+        self.spaces.get(space).map(|bus| EventCursor {
+            epoch: bus.epoch,
+            seq: bus.next_seq - 1,
+        })
+    }
+
+    /// The space's head, creating its bus first, and drawing its epoch from `ids`, when it has
+    /// none. A new bus's head is `{epoch, 0}`.
+    pub fn head_cursor(
+        &mut self,
+        space: &SpaceId,
+        at: AppendTime,
+        ids: &mut dyn IdSource,
+    ) -> EventCursor {
+        self.ensure_bus(space, at, ids);
+        match self.spaces.get(space) {
+            Some(bus) => EventCursor {
+                epoch: bus.epoch,
+                seq: bus.next_seq - 1,
+            },
+            None => EventCursor { epoch: 0, seq: 0 },
+        }
+    }
+
+    /// The `seq` of the ring's oldest event, or the next `seq` while the ring is empty. `None`
+    /// while the space has no bus.
+    pub fn oldest_seq(&self, space: &SpaceId) -> Option<u64> {
+        self.spaces
+            .get(space)
+            .map(|bus| bus.ring.front().map_or(bus.next_seq, |(seq, _)| *seq))
+    }
+
+    /// The ring's events with a `seq` above `seq`, oldest first. The ring's `seq`s are contiguous
+    /// from its front, so the first one is found by position.
+    pub fn events_after(&self, space: &SpaceId, seq: u64) -> impl Iterator<Item = &BusEvent> + '_ {
+        let ring = self.spaces.get(space).map(|bus| {
+            let front = bus.ring.front().map_or(0, |(front, _)| *front);
+            let start = usize::try_from((seq + 1).saturating_sub(front)).unwrap_or(usize::MAX);
+            bus.ring.range(start.min(bus.ring.len())..)
+        });
+        ring.into_iter().flatten().map(|(_, event)| event)
+    }
+
+    /// The ring's event with `seq`, or `None` when the ring no longer holds it.
+    pub fn event(&self, space: &SpaceId, seq: u64) -> Option<&BusEvent> {
+        let bus = self.spaces.get(space)?;
+        let front = bus.ring.front().map(|(front, _)| *front)?;
+        let index = usize::try_from(seq.checked_sub(front)?).ok()?;
+        bus.ring
+            .get(index)
+            .map(|(_, event)| event)
+            .filter(|event| event.seq == seq)
     }
 
     /// The space's epoch, or `None` while it has no bus.
