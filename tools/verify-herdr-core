@@ -1,7 +1,7 @@
 #!/bin/sh
 # The herdr-core contract suite against an isolated core of its own.
 #
-#   sh tools/verify-herdr-core              the whole lane, with the 48-line audit
+#   sh tools/verify-herdr-core              the whole lane, with the 49-line audit
 #   sh tools/verify-herdr-core FILTER       only the tests whose names contain FILTER
 #   sh tools/verify-herdr-core --capture    refresh crates/combined/src/adapters/herdr_core/fixtures
 #
@@ -292,8 +292,8 @@ SKIPS = {
 }
 lines = [l for l in open(sys.argv[1]).read().splitlines() if re.search(r"target=herdr-core-[0-9]", l)]
 problems = []
-if len(lines) != 48:
-    problems.append("expected 48 result lines, found %d" % len(lines))
+if len(lines) != 49:
+    problems.append("expected 49 result lines, found %d" % len(lines))
 seen = set()
 for line in lines:
     case = re.search(r"case=(\S+)", line).group(1)
@@ -314,7 +314,7 @@ if problems:
     for problem in problems:
         print("  " + problem)
     sys.exit(1)
-print("audit ok: 48 lines, 4 recorded skips, the rest pass")
+print("audit ok: 49 lines, 4 recorded skips, the rest pass")
 PY
 rm -f "$audit_log"
 if [ "$audit" -ne 0 ]; then

@@ -341,6 +341,135 @@ fn watch_reports_real_core_changes() {
     }
 }
 
+/// The plain shell on the real core: `argv: []`, what the daemon sends for `spawn_terminal`
+/// with `{ "type": "shell" }`, is herdr-core's default for `terminal.run` and starts that
+/// machine's own login shell. Only the fake covered this before.
+async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
+    let backend = target.backend();
+    let mut events = backend.watch().await.map_err(|e| e.to_string())?;
+    let cwd = target.scratch_dir("shell");
+    let mut spec = target.spawn_spec(&cwd, 80, 24);
+    spec.argv = Vec::new();
+    spec.env.clear();
+    let term = backend
+        .spawn(spec)
+        .await
+        .map_err(|e| format!("spawning the plain shell: {e}"))?;
+    let created = wait_for(
+        &mut events,
+        10,
+        "Created(shell)",
+        |e| matches!(e, TermEvent::Created(i) if i.id == term),
+    )
+    .await?;
+    let TermEvent::Created(info) = created else {
+        unreachable!()
+    };
+    if info.state != TermState::Running || info.cwd != cwd {
+        return Err(format!(
+            "the shell was created {:?} in {:?}, expected Running in {cwd:?}",
+            info.state, info.cwd
+        ));
+    }
+    let listed = backend.list().await.map_err(|e| e.to_string())?;
+    let Some(listed) = listed.iter().find(|i| i.id == term) else {
+        return Err(format!("list() is missing the shell {}", term.0));
+    };
+    if listed.state != TermState::Running {
+        return Err(format!("list() shows the shell {:?}", listed.state));
+    }
+    // The backend chooses the program: an absolute path to a shell, never the empty argv
+    // the daemon sent.
+    let Some(program) = listed.argv.first().filter(|p| p.starts_with('/')) else {
+        return Err(format!(
+            "the shell runs {:?}, expected an absolute program",
+            listed.argv
+        ));
+    };
+    let program = program.rsplit('/').next().unwrap_or(program).to_string();
+
+    // A shell answers: arithmetic only a shell expands, then the name it runs as.
+    let address = term.0.trim_start_matches("hc:").to_string();
+    let probe = target.probe().clone();
+    let screen = |probe: &herdr_core_target::CoreProbe| -> Result<String, String> {
+        let read = probe.call("terminal.read", json!({"terminal": address, "lines": 200}))?;
+        Ok(read
+            .get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string())
+    };
+    let started = tokio::time::Instant::now();
+    while screen(&probe)?.trim().is_empty() {
+        if started.elapsed() > Duration::from_secs(20) {
+            return Err("the shell printed nothing within 20 s".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // `terminal.send` types after about 3 s of quiet; let the prompt settle first so the
+    // call returns inside the probe's 5 s reply wait.
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    probe.call(
+        "terminal.send",
+        json!({"terminal": address, "text": "echo combine-$((40+2))-ok shell=$0"}),
+    )?;
+    let started = tokio::time::Instant::now();
+    let answer = loop {
+        let text = screen(&probe)?;
+        if let Some(line) = text.lines().find(|l| l.contains("combine-42-ok")) {
+            break line.to_string();
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            return Err(format!(
+                "the shell never answered combine-42-ok; its screen:\n{text}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let shell = answer
+        .split_once("shell=")
+        .map(|(_, name)| name.split_whitespace().next().unwrap_or(""))
+        .unwrap_or("");
+    let shell = shell.trim_start_matches('-');
+    let shell = shell.rsplit('/').next().unwrap_or(shell);
+    if shell != program {
+        return Err(format!(
+            "the shell runs as {shell:?}, but the core lists {program:?}"
+        ));
+    }
+
+    backend.kill(&term).await.map_err(|e| e.to_string())?;
+    wait_for(
+        &mut events,
+        10,
+        "Exited(shell)",
+        |e| matches!(e, TermEvent::Exited { id, .. } if *id == term),
+    )
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn plain_shell_spawns_on_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    let mut target = HerdrCoreTarget::from_lane();
+    let outcome = HerdrCoreTarget::block_on(plain_shell_scenario(&mut target));
+    let verdict = match &outcome {
+        Ok(()) => Verdict::Pass,
+        Err(reason) => Verdict::Fail(contract::Failure::new("shell", reason.clone())),
+    };
+    let line = record(
+        "plain_shell_spawns_on_herdr_core",
+        &target.describe(),
+        &verdict,
+    );
+    if let Err(reason) = outcome {
+        panic!("{line}\n{reason}");
+    }
+}
+
 /// How many lines of `events.jsonl` are `kind` events of `address`.
 fn recorded(path: &std::path::Path, address: &str, kind: &str) -> usize {
     let terminal = format!("\"terminal\":\"{address}\"");
