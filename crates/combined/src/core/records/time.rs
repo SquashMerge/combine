@@ -2,28 +2,40 @@
 
 const MS_PER_DAY: i64 = 86_400_000;
 
-/// An RFC 3339 `date-time` as Unix milliseconds, plus whether its fraction goes on past them.
+/// An RFC 3339 `date-time` as Unix milliseconds, plus what ordering it needs beyond them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rfc3339 {
-    /// The time, its fraction cut to milliseconds.
+    /// The time, its fraction cut to milliseconds. A leap second counts as written, so
+    /// 23:59:60.5 is half a second into the next day.
     pub unix_ms: i64,
     /// Whether a nonzero digit follows the milliseconds, so the time is later than `unix_ms`.
     pub past_ms: bool,
+    /// Whether the seconds are `60`.
+    pub leap: bool,
 }
 
 impl Rfc3339 {
-    /// Whether this time is later than `unix_ms`, counting the fraction past milliseconds.
+    /// Whether this time is later than `unix_ms`, counting the fraction past milliseconds. A
+    /// leap second orders before the midnight that follows it, as the last millisecond of its
+    /// day: Unix time has no place of its own for it.
     pub fn is_later_than(&self, unix_ms: u64) -> bool {
-        let at = i128::from(self.unix_ms);
+        let (at, past_ms) = if self.leap {
+            let fraction = self.unix_ms.rem_euclid(1_000);
+            (self.unix_ms - fraction - 1, false)
+        } else {
+            (self.unix_ms, self.past_ms)
+        };
+        let at = i128::from(at);
         let other = i128::from(unix_ms);
-        at > other || (at == other && self.past_ms)
+        at > other || (at == other && past_ms)
     }
 }
 
 /// Parses an RFC 3339 `date-time` to Unix milliseconds. Fractions beyond milliseconds are
-/// dropped, and the offset is applied. A leap second (`:60`) is accepted only where RFC 3339
-/// allows one, at 23:59:60 UTC on the last day of a month, and counts as written: it is the
-/// first instant of the next day.
+/// dropped, and the offset is applied. A leap second (`:60`) is accepted only at 23:59:60 UTC on
+/// the last day of a month, where RFC 3339 allows one: a structural check, not a list of the
+/// leap seconds that were announced. It counts as written: 23:59:60 is the first instant of
+/// the next day.
 pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
     parse_rfc3339(text).map(|time| time.unix_ms)
 }
@@ -135,6 +147,7 @@ pub fn parse_rfc3339(text: &str) -> Option<Rfc3339> {
     Some(Rfc3339 {
         unix_ms: minute_start + second * 1_000 + millis,
         past_ms,
+        leap: second == 60,
     })
 }
 

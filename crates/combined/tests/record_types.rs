@@ -477,6 +477,17 @@ fn urls_follow_the_url_rule() {
         "https://my_host.internal./a",
         "https://b\u{fc}cher.example/",
         "https://example.com/a%20b?q=a+b#frag",
+        // The app's WHATWG parser (`url` 2.5.9, as `open_url` uses) accepts these, so a record
+        // may hold them: an empty port, `@` in the userinfo, lax host labels, and IPv4 forms.
+        "https://example.test:/",
+        "https://a@b@example.com/",
+        "https://exa_mple..com/",
+        "https://.example.com/",
+        "https://-example.com/",
+        "https://example-.com/",
+        "https://exa%41mple.com/",
+        "https://01.2.3.4/",
+        "https://1.2.3/",
     ] {
         assert!(valid_url(good), "{good}");
     }
@@ -497,19 +508,12 @@ fn urls_follow_the_url_rule() {
         "\u{a0}https://example.com",
         "http:/example.com",
         "https://example.test:bad/",
-        "https://example.test:/",
         "https://example.test:65536/",
         "https://example.test:123456/",
         "https://example.test:-1/",
         "https://example.test:1:2/",
         "https://:8080/",
-        "https://a@b@example.com/",
         "https://us er@example.com/",
-        "https://exa_mple..com/",
-        "https://.example.com/",
-        "https://-example.com/",
-        "https://example-.com/",
-        "https://exa%41mple.com/",
         "https://example.com:8080:/",
         "https://[::1/",
         "https://[not-v6]/",
@@ -520,11 +524,9 @@ fn urls_follow_the_url_rule() {
         "https://[::1.2.3]/",
         "https://[1.2.3.4::]/",
         "https://[1:2:3:4:5:6:7::8]/",
-        "https://01.2.3.4/",
         "https://1.2.3.256/",
         "https://[::1]x/",
         "https://999.1.1.1/",
-        "https://1.2.3/",
         "https://example.com/a b",
         "https://example.com/a\tb",
         "https://example.com\\@evil.test/",
@@ -533,6 +535,13 @@ fn urls_follow_the_url_rule() {
         "data:text/html,hi",
         "ws://example.com/",
         "https:example.com",
+        // The app's parser refuses an out-of-range IPv4 number.
+        "https://0x100000000/",
+        // Every `%` must start an escape of two hex digits.
+        "https://us%zzer@example.com/",
+        "https://example.com/%zz",
+        "https://example.com/%4",
+        "https://exa<mple.com/",
     ] {
         assert!(!valid_url(bad), "{bad:?}");
     }

@@ -161,20 +161,41 @@ fn build(limits: &LoaderLimits) -> Result<LoaderRuntime, String> {
 /// interrupt handler, as QuickJS's uninterruptible builtins do, until a test opens the gate.
 #[cfg(test)]
 pub(super) mod native_stall {
-    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-    static OPEN: Mutex<bool> = Mutex::new(true);
+    /// Whether the gate is open, and how many calls have reached it since it was closed.
+    static GATE: Mutex<(bool, usize)> = Mutex::new((true, 0));
     static CHANGED: Condvar = Condvar::new();
 
-    pub(in super::super) fn set_open(open: bool) {
-        *OPEN.lock().unwrap_or_else(PoisonError::into_inner) = open;
+    fn gate() -> MutexGuard<'static, (bool, usize)> {
+        GATE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the gate: calls block until it opens.
+    pub(in super::super) fn close() {
+        *gate() = (false, 0);
         CHANGED.notify_all();
     }
 
+    pub(in super::super) fn open() {
+        gate().0 = true;
+        CHANGED.notify_all();
+    }
+
+    /// Waits until `calls` calls have reached the closed gate.
+    pub(in super::super) fn wait_for(calls: usize) {
+        let mut state = gate();
+        while state.1 < calls {
+            state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     pub(super) fn wait() {
-        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*open {
-            open = CHANGED.wait(open).unwrap_or_else(PoisonError::into_inner);
+        let mut state = gate();
+        state.1 += 1;
+        CHANGED.notify_all();
+        while !state.0 {
+            state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -377,12 +398,15 @@ impl IsolateState {
             }
         };
         let raw = context.with(|ctx| run_in(&ctx, request));
+        // The deadline holds for a run that finished, too: native code that never let the
+        // interrupt handler run can return after it, and its result is not taken.
+        let late = u64::try_from(runtime.origin.elapsed().as_nanos()).unwrap_or(u64::MAX) >= due;
         runtime.deadline.store(0, Ordering::Relaxed);
         let malloc = usize::try_from(runtime.rt.memory_usage().malloc_size).unwrap_or(0);
         let heap_near_limit = malloc + OOM_MARGIN >= self.limits.memory_limit;
         drop(context);
         runtime.rt.run_gc();
-        let interrupted = runtime.interrupted.load(Ordering::Relaxed);
+        let interrupted = late || runtime.interrupted.load(Ordering::Relaxed);
         let (output, ending) = classify(raw, interrupted, heap_near_limit, &self.limits);
         if ending == Ending::Keep && !runtime.rt.is_job_pending() {
             self.runtime = Some(runtime);
@@ -528,6 +552,30 @@ mod tests {
             r#"{"leak":"undefined","freeze":"function"}"#
         );
         assert_eq!(state.builds, 1);
+    }
+
+    #[test]
+    fn a_run_finishing_past_its_deadline_is_a_time_limit_and_the_runtime_is_rebuilt() {
+        let _serial = serial();
+        native_stall::close();
+        let mut state = IsolateState::new(LoaderLimits {
+            time_limit: Duration::from_millis(75),
+            ..low()
+        });
+        let opener = std::thread::spawn(|| {
+            native_stall::wait_for(1);
+            std::thread::sleep(Duration::from_millis(250));
+            native_stall::open();
+        });
+        let output = run(
+            &mut state,
+            "export default async function load(ctx) { __nativeStall(); return []; }",
+        );
+        opener.join().expect("the opener ends");
+        assert_eq!(failure(output).code, RunErrorCode::TimeLimit);
+        assert!(state.runtime.is_none());
+        assert_eq!(returned(run(&mut state, GOOD)), "[]");
+        assert_eq!(state.builds, 2);
     }
 
     #[test]

@@ -285,13 +285,11 @@ impl Schema {
     }
 }
 
-/// Whether `text` is an absolute http or https URL: the scheme, `//` and an authority of an
-/// optional userinfo, a well-formed host and an optional port, then any path, query and
-/// fragment. Nowhere a whitespace or control character, or a backslash, which a browser reads as
-/// `/` in these schemes. The host is a bracketed IPv6 address, a dotted IPv4 address, or a name
-/// of dot-separated labels of letters, digits, `-` and `_` (1 to 63 bytes, no `-` at either
-/// end, 253 bytes in all, one final dot allowed); a name whose last label is all digits must be
-/// an IPv4 address. A port is 1 to 5 digits, at most 65535.
+/// Whether `text` is an absolute http or https URL. It must parse with the WHATWG parser of the
+/// `url` crate, the same version the app's `open_url` pins, so a record holds no link the app
+/// can't open. On top of that: the scheme is followed by `//` and a non-empty authority; there is no whitespace, control
+/// character or backslash anywhere (a browser reads `\\` as `/` in these schemes); and every `%`
+/// starts an escape of two hex digits, which the parser would otherwise pass through.
 pub fn valid_url(text: &str) -> bool {
     if text
         .chars()
@@ -310,120 +308,20 @@ pub fn valid_url(text: &str) -> bool {
     } else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    valid_authority(authority)
-}
-
-/// `[userinfo@]host[:port]`, as `valid_url` describes.
-fn valid_authority(authority: &str) -> bool {
-    let host_port = match authority.rsplit_once('@') {
-        Some((userinfo, host_port)) => {
-            let allowed = |c: char| c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=:%".contains(c);
-            if !userinfo.chars().all(allowed) {
-                return false;
-            }
-            host_port
-        }
-        None => authority,
-    };
-    let (host, port) = if let Some(bracketed) = host_port.strip_prefix('[') {
-        let Some((inside, after)) = bracketed.split_once(']') else {
-            return false;
-        };
-        if !valid_ipv6(inside) {
-            return false;
-        }
-        match after {
-            "" => return true,
-            _ => match after.strip_prefix(':') {
-                Some(port) => ("[]", Some(port)),
-                None => return false,
-            },
-        }
-    } else {
-        match host_port.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (host_port, None),
-        }
-    };
-    if let Some(port) = port {
-        let in_range = (1..=5).contains(&port.len())
-            && port.bytes().all(|b| b.is_ascii_digit())
-            && port.parse::<u32>().is_ok_and(|n| n <= 65_535);
-        if !in_range {
-            return false;
-        }
-    }
-    host == "[]" || valid_host_name(host)
-}
-
-fn valid_host_name(host: &str) -> bool {
-    let name = host.strip_suffix('.').unwrap_or(host);
-    if name.is_empty() || name.len() > 253 {
+    if rest.split(['/', '?', '#']).next().unwrap_or("").is_empty() {
         return false;
     }
-    let labels_ok = name.split('.').all(|label| {
-        (1..=63).contains(&label.len())
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    let bytes = text.as_bytes();
+    let escapes_ok = bytes.iter().enumerate().all(|(at, byte)| {
+        *byte != b'%'
+            || bytes
+                .get(at + 1..at + 3)
+                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
     });
-    let last_numeric = name
-        .rsplit('.')
-        .next()
-        .is_some_and(|label| label.bytes().all(|b| b.is_ascii_digit()));
-    labels_ok && (!last_numeric || valid_ipv4(name))
-}
-
-/// Four dot-separated decimal numbers up to 255, with no leading zeros.
-fn valid_ipv4(text: &str) -> bool {
-    let parts: Vec<&str> = text.split('.').collect();
-    parts.len() == 4
-        && parts.iter().all(|part| {
-            (1..=3).contains(&part.len())
-                && part.bytes().all(|b| b.is_ascii_digit())
-                && (part.len() == 1 || !part.starts_with('0'))
-                && part.parse::<u16>().is_ok_and(|n| n <= 255)
+    escapes_ok
+        && url::Url::parse(text).is_ok_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
         })
-}
-
-/// RFC 4291 text: eight groups of 1 to 4 hex digits, at most one `::` standing for one or
-/// more zero groups, and an IPv4 address in place of the last two groups.
-fn valid_ipv6(text: &str) -> bool {
-    /// The 16-bit groups `part` holds, if it is well-formed.
-    fn groups(part: &str, ipv4_last: bool) -> Option<usize> {
-        if part.is_empty() {
-            return Some(0);
-        }
-        let pieces: Vec<&str> = part.split(':').collect();
-        let mut count = 0;
-        for (at, piece) in pieces.iter().enumerate() {
-            if ipv4_last && at + 1 == pieces.len() && piece.contains('.') {
-                if !valid_ipv4(piece) {
-                    return None;
-                }
-                count += 2;
-            } else if (1..=4).contains(&piece.len()) && piece.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                count += 1;
-            } else {
-                return None;
-            }
-        }
-        Some(count)
-    }
-    match text.split_once("::") {
-        Some((head, tail)) => {
-            !tail.contains("::")
-                && matches!(
-                    (groups(head, false), groups(tail, true)),
-                    (Some(head), Some(tail)) if head + tail <= 7
-                )
-        }
-        None => groups(text, true) == Some(8),
-    }
 }
 
 /// `pointer` plus one RFC 6901 segment.

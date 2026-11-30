@@ -235,7 +235,7 @@ fn supervise(limits: LoaderLimits, jobs: &Receiver<Job>, wall: &dyn WallClock) {
                             given_up.push(Arc::clone(&worker.ended));
                             Ok(failed(
                                 RunErrorCode::TimeLimit,
-                                time_limit_summary(&limits),
+                                abandoned_summary(&limits),
                                 None,
                             ))
                         }
@@ -341,6 +341,15 @@ fn threw_summary(stage: Stage) -> &'static str {
 fn time_limit_summary(limits: &LoaderLimits) -> String {
     format!(
         "the loader ran past the time limit ({:?}) and was stopped",
+        limits.time_limit
+    )
+}
+
+/// For a run given up on: it wasn't stopped, and may still be running.
+fn abandoned_summary(limits: &LoaderLimits) -> String {
+    format!(
+        "the loader ran past the time limit ({:?}) in native code that can't be interrupted; its \
+         run was abandoned and may still be running until that code returns",
         limits.time_limit
     )
 }
@@ -455,7 +464,7 @@ mod tests {
     #[test]
     fn a_run_stuck_in_native_code_is_a_time_limit_and_the_next_run_proceeds() {
         let _serial = serial();
-        native_stall::set_open(false);
+        native_stall::close();
         let engine = QuickJsLoaderEngine::start(
             LoaderLimits {
                 time_limit: Duration::from_millis(200),
@@ -474,7 +483,8 @@ mod tests {
         assert_eq!(stuck.code, RunErrorCode::TimeLimit);
         assert_eq!(
             stuck.summary,
-            "the loader ran past the time limit (200ms) and was stopped"
+            "the loader ran past the time limit (200ms) in native code that can't be interrupted; \
+             its run was abandoned and may still be running until that code returns"
         );
         assert_eq!(
             next.expect("an answer").output,
@@ -488,7 +498,7 @@ mod tests {
             Err(LoaderEngineError::Unavailable(STUCK.to_owned()))
         );
 
-        native_stall::set_open(true);
+        native_stall::open();
         let mut answer = block_on(engine.run(good.clone()));
         for _ in 0..1_000 {
             if !matches!(answer, Err(LoaderEngineError::Unavailable(_))) {
@@ -501,6 +511,37 @@ mod tests {
             answer.expect("runs resume").output,
             LoaderOutput::Returned("[1]".to_owned())
         );
+    }
+
+    /// A run whose native code returns after the time limit, but inside the grace, never let
+    /// the interrupt handler run: its result is still refused as `time_limit`, its runtime is
+    /// rebuilt, and the worker serves the next run.
+    #[test]
+    fn a_run_that_returns_after_its_time_limit_within_the_grace_is_a_time_limit() {
+        let _serial = serial();
+        native_stall::close();
+        let limits = LoaderLimits {
+            time_limit: Duration::from_millis(75),
+            grace: Duration::from_secs(30),
+            ..limits()
+        };
+        let engine = QuickJsLoaderEngine::start(limits, Arc::new(Clock));
+        let opener = std::thread::spawn(|| {
+            native_stall::wait_for(1);
+            // Past the time limit from the moment the call blocked, so past the run's deadline.
+            std::thread::sleep(Duration::from_millis(250));
+            native_stall::open();
+        });
+        let late = block_on(engine.run(loader("__nativeStall(); return [];"))).expect("an answer");
+        opener.join().expect("the opener ends");
+        let late = failure(late.output);
+        assert_eq!(late.code, RunErrorCode::TimeLimit);
+        assert_eq!(
+            late.summary,
+            "the loader ran past the time limit (75ms) and was stopped"
+        );
+        let next = block_on(engine.run(loader("return [1];"))).expect("an answer");
+        assert_eq!(next.output, LoaderOutput::Returned("[1]".to_owned()));
     }
 
     fn request() -> LoaderRequest {

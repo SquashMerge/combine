@@ -1201,6 +1201,31 @@ fn as_of_may_be_older_never_newer() {
 }
 
 #[test]
+fn a_leap_second_as_of_orders_before_the_next_midnight() {
+    let descriptor = plain("combine/log@1");
+    let envelope = |as_of: &str| json!({"type": "combine/log@1", "records": [], "as_of": as_of});
+    let midnight = 1_483_228_800_000; // 2017-01-01T00:00:00.000Z, after 2016's last leap second.
+    for ok in [
+        "2016-12-31T23:59:60Z",
+        "2016-12-31T23:59:60.5Z",
+        "2016-12-31T23:59:60.999999Z",
+        "2016-12-31T18:59:60.5-05:00",
+    ] {
+        let value = envelope(ok).to_string();
+        let valid = check_result(registry(), &descriptor, &value, midnight).expect(ok);
+        assert_eq!(valid.as_of, ok);
+    }
+    // Before the leap second, it is later than the run's finish.
+    let refused = refusal(check_result(
+        registry(),
+        &descriptor,
+        &envelope("2016-12-31T23:59:60.5Z").to_string(),
+        midnight - 1_001,
+    ));
+    assert_eq!(refused.pointer, "/as_of");
+}
+
+#[test]
 fn as_of_must_be_rfc3339() {
     let envelope = |as_of: Value| json!({"type": "combine/log@1", "records": [], "as_of": as_of});
     for bad in [
