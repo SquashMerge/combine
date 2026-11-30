@@ -135,13 +135,21 @@ pub fn config_dir(flag: Option<&Path>, env: &DaemonEnv) -> Option<PathBuf> {
         Some(flag) => flag.to_path_buf(),
         None => default_config_path(env)?,
     };
-    Some(config.parent().map(Path::to_path_buf).unwrap_or_default())
+    Some(match config.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    })
 }
 
 /// Where settings.json is: beside the daemon.json in use, which is `flag`, else the default.
 /// `None` without a flag and without `HOME`.
 pub fn settings_path(flag: Option<&Path>, env: &DaemonEnv) -> Option<PathBuf> {
-    config_dir(flag, env).map(|dir| dir.join(SETTINGS_FILE))
+    let dir = config_dir(flag, env)?;
+    Some(if dir == Path::new(".") {
+        PathBuf::from(SETTINGS_FILE)
+    } else {
+        dir.join(SETTINGS_FILE)
+    })
 }
 
 fn absolute(what: &'static str, path: PathBuf) -> Result<PathBuf, DaemonConfigError> {
@@ -265,4 +273,30 @@ pub fn connect_socket(
         return short_socket("socket", socket);
     }
     short_socket("socket", data_dir(file, env)?.join(SOCKET_NAME))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_config_dir_is_the_folder_of_the_daemon_json_in_use() {
+        let env = DaemonEnv {
+            home: Some(PathBuf::from("/h")),
+            ..DaemonEnv::default()
+        };
+        assert_eq!(
+            config_dir(None, &env),
+            Some(PathBuf::from("/h/.config/combine"))
+        );
+        assert_eq!(
+            config_dir(Some(Path::new("/etc/c/daemon.json")), &env),
+            Some(PathBuf::from("/etc/c"))
+        );
+        assert_eq!(
+            config_dir(Some(Path::new("daemon.json")), &DaemonEnv::default()),
+            Some(PathBuf::from("."))
+        );
+        assert_eq!(config_dir(None, &DaemonEnv::default()), None);
+    }
 }

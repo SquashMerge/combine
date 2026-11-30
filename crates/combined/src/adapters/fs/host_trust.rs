@@ -86,7 +86,7 @@ enum Refusal {
     Missing,
     Foreign,
     Mismatch,
-    Manifest(String),
+    Manifest { kind: &'static str, detail: String },
     Names { name: String, release: String },
     Io(io::ErrorKind),
 }
@@ -102,7 +102,9 @@ impl Refusal {
                 "its installed files no longer match the approved plugin hash; reinstall it"
                     .to_string()
             }
-            Refusal::Manifest(detail) => format!("its plugin.json can't be used ({detail})"),
+            Refusal::Manifest { kind, detail } => {
+                format!("its plugin.json can't be used ({kind}): {detail}")
+            }
             Refusal::Names { name, release } => format!(
                 "its plugin.json names {name} {release}, not the installed {} {}",
                 install.name, install.release
@@ -155,12 +157,22 @@ impl FsHostTrust {
     /// Reads once, so the installs are loaded before this returns, then watches from the
     /// `combined-trust` thread.
     pub fn start_with_log(config_dir: impl Into<PathBuf>, log: Log) -> Arc<FsHostTrust> {
+        FsHostTrust::start_with_interval(config_dir, log, Duration::from_millis(TRUST_REREAD_MS))
+    }
+
+    /// As [`FsHostTrust::start_with_log`], with the timed re-read every `reread` instead of
+    /// every [`TRUST_REREAD_MS`], so a test can tell the watch from the timer.
+    pub fn start_with_interval(
+        config_dir: impl Into<PathBuf>,
+        log: Log,
+        reread: Duration,
+    ) -> Arc<FsHostTrust> {
         let trust = FsHostTrust::unwatched(config_dir, log);
         let weak = Arc::downgrade(&trust.inner);
         // A thread that won't spawn leaves the trust state as read at start.
         let _ = thread::Builder::new()
             .name("combined-trust".to_string())
-            .spawn(move || watch_loop(weak));
+            .spawn(move || watch_loop(weak, reread));
         trust
     }
 
@@ -480,6 +492,13 @@ fn walk(root: &Path) -> Result<Fingerprint, Refusal> {
         }
         Ok(())
     }
+    let meta = fs::symlink_metadata(root).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => Refusal::Missing,
+        kind => Refusal::Io(kind),
+    })?;
+    if !meta.is_dir() {
+        return Err(Refusal::Foreign);
+    }
     let mut out = Vec::new();
     visit(root, "", 1, &mut out)?;
     out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -540,8 +559,9 @@ fn load_plugin(
         .find(|(path, _)| *path == MANIFEST_FILE)
         .map(|(_, bytes)| *bytes)
         .ok_or(Refusal::Missing)?;
-    let manifest_error = |error: crate::model::ManifestError| {
-        Refusal::Manifest(format!("{}): {}", error.kind.as_str(), error.detail))
+    let manifest_error = |error: crate::model::ManifestError| Refusal::Manifest {
+        kind: error.kind.as_str(),
+        detail: error.detail,
     };
     let manifest = parse_plugin_manifest(manifest_bytes).map_err(manifest_error)?;
     check_plugin(&manifest).map_err(manifest_error)?;
@@ -579,7 +599,7 @@ fn arm(folder: &Path, events: &mpsc::Sender<()>) -> Option<RecommendedWatcher> {
     Some(watcher)
 }
 
-fn watch_loop(inner: Weak<Inner>) {
+fn watch_loop(inner: Weak<Inner>, reread: Duration) {
     let (events_tx, events_rx) = mpsc::channel();
     let mut watcher: Option<RecommendedWatcher> = None;
     loop {
@@ -595,7 +615,7 @@ fn watch_loop(inner: Weak<Inner>) {
                 }
             }
         }
-        match events_rx.recv_timeout(Duration::from_millis(TRUST_REREAD_MS)) {
+        match events_rx.recv_timeout(reread) {
             Ok(()) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
