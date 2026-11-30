@@ -147,6 +147,12 @@ impl FakeControl {
         lock(&self.world).fail_next_remove(error);
     }
 
+    /// The backend removes the terminal: a `Lost` event, and it leaves the list. Lose only a
+    /// terminal no test attached.
+    pub fn lose(&self, term: &TermId) {
+        lock(&self.world).lose(term);
+    }
+
     pub fn restart_backend(&self) {
         lock(&self.world).restart_backend();
     }

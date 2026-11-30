@@ -161,3 +161,48 @@ fn rendered_keeps_no_error_and_texts_are_clipped() {
     assert_eq!(error.snippet.expect("snippet").len(), PANEL_ERROR_TEXT_MAX);
     assert_eq!((error.line, error.column), (Some(1), None));
 }
+
+#[test]
+fn record_outcome_is_changed_only_when_the_kept_status_differs() {
+    use combined::core::RenderRecorded;
+    let mut statuses = RenderStatuses::new();
+    let conn = ConnectionId(1);
+    assert_eq!(
+        statuses.record_outcome(conn, &space(), "doc", rendered(2), 2),
+        RenderRecorded::Changed(rendered(2))
+    );
+    assert_eq!(
+        statuses.record_outcome(conn, &space(), "doc", rendered(2), 2),
+        RenderRecorded::Unchanged
+    );
+    assert_eq!(
+        statuses.record_outcome(conn, &space(), "doc", failed(2, "x"), 2),
+        RenderRecorded::Changed(failed(2, "x"))
+    );
+    assert_eq!(
+        statuses.record_outcome(conn, &space(), "doc", failed(2, "x"), 2),
+        RenderRecorded::Unchanged
+    );
+    assert_eq!(
+        statuses.record_outcome(conn, &space(), "doc", rendered(3), 2),
+        RenderRecorded::Refused
+    );
+    assert_eq!(
+        statuses.record_outcome(conn, &space(), "doc", rendered(1), 2),
+        RenderRecorded::Refused
+    );
+    assert_eq!(
+        statuses.record_outcome(ConnectionId(2), &space(), "doc", failed(2, "x"), 2),
+        RenderRecorded::Changed(failed(2, "x"))
+    );
+}
+
+#[test]
+fn record_still_returns_whether_it_kept() {
+    let mut statuses = RenderStatuses::new();
+    let conn = ConnectionId(1);
+    assert!(statuses.record(conn, &space(), "doc", rendered(2), 2));
+    assert!(statuses.record(conn, &space(), "doc", rendered(2), 2));
+    assert!(!statuses.record(conn, &space(), "doc", rendered(3), 2));
+    assert!(!statuses.record(conn, &space(), "doc", rendered(1), 2));
+}
