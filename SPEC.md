@@ -1214,7 +1214,7 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 | `pr-list` | `combine/pull_request@1` | Table; paged | Sets `selected_pr` = `/ref` |
 | `pr-detail`, `checks`, `diff` | One record for `selected_pr` | Fields with Markdown, Table, Diff | Read `selected_pr` |
 
-**Issue records.** These are the normative shapes. Their JSON Schemas ship in the kind files.
+**Issue records.** These are the normative shapes. The JSON Schema of `combine/issue@1`, `Ref` included, is compiled into the daemon's record type registry (see Loader output), and a kind names it as its `record`; only `IssueDetail`'s schema (M4) will ship in its kind file.
 - `Ref { backend, site, scope, id }` is the identity of a record, made general from `IssueRef` and given a site:
   - `backend` is the service (`github`, `jira`, `linear`, `gitlab`, ...), lower-case, 1 to 32 bytes.
   - `site` is the instance's host name, lower-case, 1 to 253 bytes (`github.com`, `acme.atlassian.net`, `linear.app`), so two GitHub instances can't collide.

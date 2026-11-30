@@ -115,7 +115,7 @@ fn failed(code: RunErrorCode, summary: &str, message: Option<&str>) -> LoaderOut
     LoaderOutput::Failed(LoaderFailure {
         code,
         summary: summary.to_owned(),
-        message: message.map(str::to_owned),
+        loader_message: message.map(str::to_owned),
     })
 }
 
@@ -439,7 +439,11 @@ fn each_failure_code_maps_to_error_fields() {
     assert_eq!(reply["error"]["index"], 1);
     assert_eq!(reply["error"]["pointer"], "/text");
     assert_eq!(reply["error"]["loader_message"], Value::Null);
-    for output in [LoaderOutput::NoValue, LoaderOutput::NotJson] {
+    for output in [
+        LoaderOutput::NoValue,
+        LoaderOutput::NotJson,
+        LoaderOutput::TooDeep,
+    ] {
         let api = LoaderApi::returning(output);
         let (reply, is_error) = call(&server, &api, &log_args("x"));
         assert!(!is_error);

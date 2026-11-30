@@ -1256,7 +1256,7 @@ fn finish_run_maps_engine_failures() {
         let run = run_of(LoaderOutput::Failed(LoaderFailure {
             code,
             summary: "the loader threw".to_owned(),
-            message: Some("Error: boom".to_owned()),
+            loader_message: Some("Error: boom".to_owned()),
         }));
         let failed = failure(finish_run(registry(), &descriptor, &run));
         assert_eq!(failed.code, code);
@@ -1267,7 +1267,7 @@ fn finish_run_maps_engine_failures() {
     let silent = run_of(LoaderOutput::Failed(LoaderFailure {
         code: RunErrorCode::TimeLimit,
         summary: "s".to_owned(),
-        message: None,
+        loader_message: None,
     }));
     assert_eq!(
         failure(finish_run(registry(), &descriptor, &silent)).loader_message,
@@ -1304,6 +1304,18 @@ fn no_value_and_not_json_are_invalid_output() {
         not_json.summary,
         "the loader's result can't be written as JSON: a cycle, a BigInt, or a toJSON that threw"
     );
+    let too_deep = failure(finish_run(
+        registry(),
+        &descriptor,
+        &run_of(LoaderOutput::TooDeep),
+    ));
+    assert_eq!(too_deep.code, RunErrorCode::InvalidOutput);
+    assert_eq!(
+        too_deep.summary,
+        "the loader's result can't be written as JSON: writing it ran out of stack, so it nests \
+         far deeper than the 32 levels a result may have, or a toJSON recursed without end"
+    );
+    assert_eq!((too_deep.index, too_deep.pointer), (None, None));
 }
 
 #[test]
@@ -1327,6 +1339,73 @@ fn invalid_json_text_is_invalid_output() {
     assert_eq!(failed.code, RunErrorCode::InvalidOutput);
     assert_eq!(failed.index, Some(1));
     assert_eq!(failed.pointer.as_deref(), Some("/x"));
+}
+
+const LONE: &str = "holds a string with a lone UTF-16 surrogate, as when a string is cut inside \
+                    an emoji; JSON text can't carry one";
+
+#[test]
+fn a_lone_surrogate_names_its_record_and_pointer_not_invalid_json() {
+    let descriptor = plain("combine/log@1");
+    // JSON.stringify writes half an emoji as an escape, which serde_json refuses.
+    let cases = [
+        (
+            r#"[{"at":"2023-11-14T22:13:20Z","text":"ok"},{"at":"2023-11-14T22:13:20Z","text":"cut \ud83d"}]"#,
+            Some(1),
+            "/text",
+        ),
+        (
+            r#"{"type":"combine/log@1","records":[{"at":"2023-11-14T22:13:20Z","text":"x","source":"\ude00 low"}]}"#,
+            Some(0),
+            "/source",
+        ),
+        (
+            r#"[{"at":"2023-11-14T22:13:20Z","text":"x","ext":{"a/b~c":{"k\ud83d":1}}}]"#,
+            Some(0),
+            "/ext/a~1b~0c",
+        ),
+        (
+            r#"[{"at":"2023-11-14T22:13:20Z","text":"x","ext":{"l":["a","b\\","\ud800A"]}}]"#,
+            Some(0),
+            "/ext/l/2",
+        ),
+        (
+            r#"{"type":"combine/log@1","records":[],"errors":[{"source":"s","code":"source_failed","message":"\udbff"}]}"#,
+            None,
+            "/errors/0/message",
+        ),
+        (r#""\ud800""#, None, ""),
+    ];
+    for (text, index, pointer) in cases {
+        let refused = refusal(check(&descriptor, text));
+        assert_eq!(refused.index, index, "{text}");
+        assert_eq!(refused.pointer, pointer, "{text}");
+        let expected = match (index, pointer) {
+            (Some(index), _) => format!("record {index}: the value at the pointer {LONE}"),
+            (None, "") => format!("the result {LONE}"),
+            (None, _) => format!("the value at the pointer {LONE}"),
+        };
+        assert_eq!(refused.summary, expected, "{text}");
+    }
+    let failed = failure(finish_run(
+        registry(),
+        &descriptor,
+        &run_of(LoaderOutput::Returned(cases[0].0.to_owned())),
+    ));
+    assert_eq!(failed.code, RunErrorCode::InvalidOutput);
+    assert_eq!(
+        (failed.index, failed.pointer.as_deref()),
+        (Some(1), Some("/text"))
+    );
+
+    // A whole pair is fine, and an escaped backslash before "u" is no escape at all.
+    let paired = r#"[{"at":"2023-11-14T22:13:20Z","text":"😀 \\ud800"}]"#;
+    assert!(check(&descriptor, paired).is_ok());
+    let broken = r#"[{"at":"2023-11-14T22:13:20Z","text":"\\ud800"},"#;
+    assert_eq!(
+        refusal(check(&descriptor, broken)).summary,
+        "the result isn't valid JSON"
+    );
 }
 
 #[test]

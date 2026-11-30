@@ -169,6 +169,8 @@ pub(super) struct Caught {
 pub(super) enum Settled {
     Text(String),
     Undefined,
+    /// `JSON.stringify` hit the stack cap.
+    TooDeep,
     Other,
 }
 
@@ -188,11 +190,11 @@ pub(super) enum Ending {
     Discard,
 }
 
-fn failed(code: RunErrorCode, summary: String, message: Option<String>) -> LoaderOutput {
+fn failed(code: RunErrorCode, summary: String, loader_message: Option<String>) -> LoaderOutput {
     LoaderOutput::Failed(LoaderFailure {
         code,
         summary,
-        message,
+        loader_message,
     })
 }
 
@@ -309,6 +311,8 @@ pub(super) fn classify(
         ),
         Raw::Settled(Settled::Text(text)) => (LoaderOutput::Returned(text), Ending::Keep),
         Raw::Settled(Settled::Undefined) => (LoaderOutput::NoValue, Ending::Keep),
+        // The stack cap was hit, as for a loader that recursed too deeply.
+        Raw::Settled(Settled::TooDeep) => (LoaderOutput::TooDeep, Ending::Discard),
         Raw::Settled(Settled::Other) => (LoaderOutput::NotJson, Ending::Keep),
     }
 }
@@ -421,7 +425,7 @@ mod tests {
             failure.summary,
             "the loader ran past the time limit (10s) and was stopped"
         );
-        assert_eq!(failure.message, None);
+        assert_eq!(failure.loader_message, None);
         assert_eq!(ending, Ending::Discard);
     }
 
@@ -446,7 +450,7 @@ mod tests {
             let failure = failure(output);
             assert_eq!(failure.code, RunErrorCode::MemoryLimit, "{raw:?}");
             assert_eq!(failure.summary, summary);
-            assert_eq!(failure.message, None);
+            assert_eq!(failure.loader_message, None);
             assert_eq!(ending, Ending::Discard);
         }
     }
@@ -465,7 +469,7 @@ mod tests {
             "the loader recursed too deeply and was stopped"
         );
         assert_eq!(
-            failure.message.as_deref(),
+            failure.loader_message.as_deref(),
             Some("RangeError: Maximum call stack size exceeded")
         );
         assert_eq!(ending, Ending::Discard);
@@ -491,7 +495,7 @@ mod tests {
             let failure = failure(output);
             assert_eq!(failure.code, RunErrorCode::LoaderError);
             assert_eq!(failure.summary, summary);
-            assert_eq!(failure.message.as_deref(), Some("Error: boom"));
+            assert_eq!(failure.loader_message.as_deref(), Some("Error: boom"));
             assert_eq!(ending, Ending::Keep);
         }
     }
@@ -517,7 +521,7 @@ mod tests {
             let failure = failure(output);
             assert_eq!(failure.code, RunErrorCode::LoaderError);
             assert_eq!(failure.summary, summary);
-            assert_eq!(failure.message, None);
+            assert_eq!(failure.loader_message, None);
             assert_eq!(ending, Ending::Keep);
         }
     }
@@ -538,6 +542,10 @@ mod tests {
                 (expected, Ending::Keep)
             );
         }
+        assert_eq!(
+            classify(Raw::Settled(Settled::TooDeep), false, false, &limits()),
+            (LoaderOutput::TooDeep, Ending::Discard)
+        );
     }
 
     #[test]
@@ -557,7 +565,7 @@ mod tests {
         ];
         for (caught, expected) in rows {
             let (output, _) = classify(Raw::Threw(Stage::Run, caught), false, false, &limits());
-            assert_eq!(failure(output).message.as_deref(), Some(expected));
+            assert_eq!(failure(output).loader_message.as_deref(), Some(expected));
         }
     }
 
@@ -566,7 +574,7 @@ mod tests {
         let long = "\"".repeat(2_000);
         let raw = Raw::Threw(Stage::Run, caught(None, Some(&long)));
         let (output, _) = classify(raw, false, false, &limits());
-        let message = failure(output).message.expect("a loader message");
+        let message = failure(output).loader_message.expect("a loader message");
         assert_eq!(message, "\"".repeat(512));
     }
 }

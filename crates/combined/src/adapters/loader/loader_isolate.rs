@@ -19,7 +19,8 @@ use crate::ports::{LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, Tr
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
 /// It gives `load` a `ctx` of a frozen copy of `params` only, and answers a promise of the
-/// result's JSON text: `undefined` for no value, `false` for what JSON can't hold.
+/// result's JSON text: `undefined` for no value, `null` when writing it ran out of stack, `false`
+/// for anything else JSON can't hold.
 const RUNNER_SOURCE: &str = r#"(function () {
   "use strict";
   const { parse, stringify } = JSON;
@@ -30,6 +31,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
   const ProxyOf = Proxy;
   const Type = TypeError;
   const Internal = InternalError;
+  const Range = RangeError;
   const hasOwn = Object.prototype.hasOwnProperty;
   const ABSENT = freeze({ cli: true, mcp: true, files: true, terminal: true, state: true, lib: true, page: true, event: true, events: true });
   function deepFreeze(value) {
@@ -56,6 +58,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
         return stringify(result);
       } catch (error) {
         if (error instanceof Internal && error.message === "out of memory") throw error;
+        if (error instanceof Range && error.message === "Maximum call stack size exceeded") return null;
         return false;
       }
     }]);
@@ -196,10 +199,12 @@ fn rejection<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> Caught {
     }
 }
 
-/// What a resolved promise holds: its JSON text, nothing, or something that is not JSON.
+/// What a resolved promise holds: its JSON text, nothing, the runner's mark for a result too
+/// deep to write, or something that is not JSON.
 fn settled<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> Raw {
     match promise.result::<Value>() {
         Some(Ok(value)) if value.is_undefined() => Raw::Settled(Settled::Undefined),
+        Some(Ok(value)) if value.is_null() => Raw::Settled(Settled::TooDeep),
         Some(Ok(value)) => match value.as_string().map(|text| text.to_string()) {
             Some(Ok(text)) => Raw::Settled(Settled::Text(text)),
             Some(Err(Error::Exception)) => {

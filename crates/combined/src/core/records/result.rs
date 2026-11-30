@@ -98,7 +98,7 @@ pub fn finish_run(
         LoaderOutput::Failed(failure) => RunReport::Failed(RunFailure {
             code: failure.code,
             summary: failure.summary.clone(),
-            loader_message: failure.message.clone(),
+            loader_message: failure.loader_message.clone(),
             index: None,
             pointer: None,
         }),
@@ -108,6 +108,11 @@ pub fn finish_run(
         LoaderOutput::NotJson => invalid(
             "the loader's result can't be written as JSON: a cycle, a BigInt, or a toJSON that threw",
         ),
+        LoaderOutput::TooDeep => invalid(&format!(
+            "the loader's result can't be written as JSON: writing it ran out of stack, so it nests \
+             far deeper than the {RESULT_MAX_DEPTH} levels a result may have, or a toJSON recursed \
+             without end"
+        )),
         LoaderOutput::Returned(text) => {
             match check_result(registry, descriptor, text, run.finished_ms) {
                 Ok(valid) => RunReport::Valid(valid),
@@ -202,6 +207,116 @@ fn nests_deeper_than(text: &str, max: usize) -> bool {
     false
 }
 
+/// One segment of the path to a place in JSON text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Segment {
+    Index(usize),
+    /// The object's key before the place, once one has been read.
+    Key(Option<String>),
+}
+
+/// The UTF-16 unit of the `\uXXXX` escape at `at`, if one starts there.
+fn escaped_unit(bytes: &[u8], at: usize) -> Option<u16> {
+    let escape = bytes.get(at..at + 6)?;
+    if escape[..2] != *b"\\u" {
+        return None;
+    }
+    let hex = std::str::from_utf8(&escape[2..]).ok()?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+/// The path to the first string in `text` that holds a lone UTF-16 surrogate escape, if one
+/// does. `JSON.stringify` writes a lone surrogate, such as half an emoji left by `slice`, as
+/// `\udXXX`, which no parser into UTF-8 accepts. A lone surrogate in a key gives the path to
+/// its object. One pass over the bytes, run only on text that didn't parse; `None` when there is
+/// no lone surrogate before the text stops looking like JSON.
+fn lone_surrogate_path(text: &str) -> Option<Vec<Segment>> {
+    let bytes = text.as_bytes();
+    let mut path: Vec<Segment> = Vec::new();
+    let mut key_next = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                let start = at;
+                at += 1;
+                loop {
+                    match *bytes.get(at)? {
+                        b'"' => break,
+                        b'\\' => match escaped_unit(bytes, at) {
+                            Some(0xD800..=0xDBFF)
+                                if matches!(escaped_unit(bytes, at + 6), Some(0xDC00..=0xDFFF)) =>
+                            {
+                                at += 12
+                            }
+                            Some(0xD800..=0xDFFF) => {
+                                if key_next {
+                                    path.pop();
+                                }
+                                return Some(path);
+                            }
+                            Some(_) => at += 6,
+                            None => at += 2,
+                        },
+                        _ => at += 1,
+                    }
+                }
+                at += 1;
+                if key_next {
+                    if let Some(Segment::Key(key)) = path.last_mut() {
+                        *key = Some(serde_json::from_str(&text[start..at]).ok()?);
+                    }
+                }
+                continue;
+            }
+            b'[' => path.push(Segment::Index(0)),
+            b'{' => {
+                path.push(Segment::Key(None));
+                key_next = true;
+            }
+            b']' | b'}' => {
+                path.pop()?;
+                key_next = false;
+            }
+            b',' => match path.last_mut()? {
+                Segment::Index(index) => *index += 1,
+                Segment::Key(_) => key_next = true,
+            },
+            b':' => key_next = false,
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+fn pointer_of(segments: &[Segment]) -> String {
+    segments
+        .iter()
+        .fold(String::new(), |pointer, segment| match segment {
+            Segment::Index(index) => child(&pointer, &index.to_string()),
+            Segment::Key(Some(key)) => child(&pointer, key),
+            Segment::Key(None) => pointer,
+        })
+}
+
+/// Why text that didn't parse was refused, when the cause is a lone surrogate: the record and
+/// pointer it sits at, in the daemon's words.
+fn lone_surrogate(text: &str) -> Option<InvalidOutput> {
+    const HOLDS: &str = "holds a string with a lone UTF-16 surrogate, as when a string is cut \
+                         inside an emoji; JSON text can't carry one";
+    let path = lone_surrogate_path(text)?;
+    Some(match path.as_slice() {
+        [Segment::Index(index), rest @ ..] => {
+            record_violation(*index, at(&pointer_of(rest), HOLDS))
+        }
+        [Segment::Key(Some(key)), Segment::Index(index), rest @ ..] if key == "records" => {
+            record_violation(*index, at(&pointer_of(rest), HOLDS))
+        }
+        whole => envelope_violation(at(&pointer_of(whole), HOLDS)),
+    })
+}
+
 /// Checks the text a loader returned against its declaration.
 pub fn check_result(
     registry: &RecordTypeRegistry,
@@ -220,8 +335,9 @@ pub fn check_result(
             "the result nests deeper than {RESULT_MAX_DEPTH} levels"
         )));
     }
-    let value: Value =
-        serde_json::from_str(text).map_err(|_| root("the result isn't valid JSON".to_owned()))?;
+    let value: Value = serde_json::from_str(text).map_err(|_| {
+        lone_surrogate(text).unwrap_or_else(|| root("the result isn't valid JSON".to_owned()))
+    })?;
 
     let default_as_of = format_rfc3339_ms(finished_ms);
     let (records, page, as_of, errors) = match value {

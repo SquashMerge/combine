@@ -231,7 +231,7 @@ async fn every_absent_member_throws_a_clear_error() {
         let failure = failure(output(&body(&format!("return ctx.{name};"))).await);
         assert_eq!(failure.code, RunErrorCode::LoaderError, "{name}");
         assert_eq!(failure.summary, RUN, "{name}");
-        let message = failure.message.expect("a loader message");
+        let message = failure.loader_message.expect("a loader message");
         assert!(
             message.starts_with(&format!(
                 "TypeError: ctx.{name} isn't available: in this release a loader's ctx has only params"
@@ -246,7 +246,7 @@ async fn ctx_cli_run_fails_with_loader_error() {
     let failure = failure(output(&body(r#"return await ctx.cli.run(["git", "status"]);"#)).await);
     assert_eq!(failure.code, RunErrorCode::LoaderError);
     assert!(failure
-        .message
+        .loader_message
         .expect("a loader message")
         .contains("ctx.cli isn't available"));
 }
@@ -368,7 +368,7 @@ export default async function load(ctx) { return issueKeys("a", [1]); }"#,
     );
     assert_eq!(failure.code, RunErrorCode::LoaderError);
     assert!(failure
-        .message
+        .loader_message
         .expect("a loader message")
         .contains("issueKeys: each pattern is a key prefix such as PROJ"));
 }
@@ -408,7 +408,7 @@ async fn an_import_of_another_module_is_a_loader_error() {
         let failure = failure(output(&source).await);
         assert_eq!(failure.code, RunErrorCode::LoaderError, "{import}");
         assert_eq!(failure.summary, COMPILE, "{import}");
-        let message = failure.message.expect("a loader message");
+        let message = failure.loader_message.expect("a loader message");
         assert!(message.contains("could not load module"), "{message}");
     }
 }
@@ -440,7 +440,7 @@ async fn a_throw_reports_its_message_and_stack_line() {
     );
     assert_eq!(failure.code, RunErrorCode::LoaderError);
     assert_eq!(failure.summary, RUN);
-    let message = failure.message.expect("a loader message");
+    let message = failure.loader_message.expect("a loader message");
     assert!(
         message.starts_with("RangeError: bad thing at "),
         "{message}"
@@ -460,7 +460,7 @@ async fn a_thrown_string_and_object_are_read() {
     for (throw, expected) in cases {
         let failure = failure(output(&body(throw)).await);
         assert_eq!(failure.code, RunErrorCode::LoaderError, "{throw}");
-        assert_eq!(failure.message.as_deref(), Some(expected), "{throw}");
+        assert_eq!(failure.loader_message.as_deref(), Some(expected), "{throw}");
     }
 }
 
@@ -475,14 +475,18 @@ async fn a_throwing_message_getter_reads_as_no_message() {
         let failure = failure(output(&body(throw)).await);
         assert_eq!(failure.code, RunErrorCode::LoaderError, "{throw}");
         assert_eq!(failure.summary, RUN, "{throw}");
-        assert_eq!(failure.message.as_deref(), Some("(no message)"), "{throw}");
+        assert_eq!(
+            failure.loader_message.as_deref(),
+            Some("(no message)"),
+            "{throw}"
+        );
     }
 }
 
 #[tokio::test]
 async fn a_loader_message_is_cut_to_1_kib() {
     let failure = failure(output(&body(r#"throw new Error("x".repeat(5000));"#)).await);
-    let message = failure.message.expect("a loader message");
+    let message = failure.loader_message.expect("a loader message");
     assert_eq!(message.len(), 1_024);
     assert!(message.starts_with("Error: xxx"));
 }
@@ -493,7 +497,7 @@ async fn a_syntax_error_is_a_loader_error() {
     assert_eq!(failure.code, RunErrorCode::LoaderError);
     assert_eq!(failure.summary, COMPILE);
     assert!(failure
-        .message
+        .loader_message
         .expect("a loader message")
         .starts_with("SyntaxError"));
 }
@@ -507,7 +511,7 @@ async fn a_missing_default_export_is_a_loader_error() {
             failure.summary,
             "the loader's default export isn't a function: write export default async function load(ctx)"
         );
-        assert_eq!(failure.message, None);
+        assert_eq!(failure.loader_message, None);
     }
 }
 
@@ -545,6 +549,26 @@ async fn undefined_is_no_value_and_a_cycle_or_bigint_is_not_json() {
         LoaderOutput::NotJson
     );
     assert_eq!(output(&body("return 10n;")).await, LoaderOutput::NotJson);
+}
+
+#[tokio::test]
+async fn a_result_too_deep_to_write_is_too_deep_not_a_cycle() {
+    let deep = "let deep = []; for (let i = 0; i < 200000; i += 1) deep = [deep]; return deep;";
+    assert_eq!(output(&body(deep)).await, LoaderOutput::TooDeep);
+    let endless = "const o = { toJSON() { return { o }; } }; return o;";
+    assert_eq!(output(&body(endless)).await, LoaderOutput::TooDeep);
+    let thrown = r#"return { toJSON() { throw new RangeError("not a stack"); } };"#;
+    assert_eq!(output(&body(thrown)).await, LoaderOutput::NotJson);
+    assert_eq!(
+        output(&body("return [];")).await,
+        LoaderOutput::Returned("[]".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn half_an_emoji_is_written_as_a_lone_surrogate_escape() {
+    let text = text(output(&body(r#"return ["\u{1F600}".slice(0, 1)];"#)).await);
+    assert_eq!(text.to_ascii_lowercase(), r#"["\ud83d"]"#);
 }
 
 #[tokio::test]

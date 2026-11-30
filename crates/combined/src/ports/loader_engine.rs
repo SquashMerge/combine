@@ -76,12 +76,13 @@ impl fmt::Display for RunErrorCode {
 /// A run that did not finish.
 ///
 /// The engine sets only loader_error, time_limit and memory_limit; summary is the daemon's text
-/// and message the loader's, at most 1 KiB.
+/// and loader_message the loader's own, untrusted, at most 1 KiB. A reply's `error.message` is
+/// the summary, never this.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaderFailure {
     pub code: RunErrorCode,
     pub summary: String,
-    pub message: Option<String>,
+    pub loader_message: Option<String>,
 }
 
 /// What a run produced.
@@ -93,6 +94,9 @@ pub enum LoaderOutput {
     NoValue,
     /// `JSON.stringify` threw, or gave something other than a string.
     NotJson,
+    /// `JSON.stringify` ran out of stack: the result nests far too deep, or a `toJSON` recursed
+    /// without end.
+    TooDeep,
     Failed(LoaderFailure),
 }
 
