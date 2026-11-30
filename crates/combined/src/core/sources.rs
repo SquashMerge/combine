@@ -182,7 +182,6 @@ struct Fetch {
     running: Option<Box<dyn RunningCommand>>,
 }
 
-#[cfg_attr(not(feature = "test-support"), allow(dead_code))]
 #[derive(Default)]
 struct State {
     generation: u64,
@@ -193,9 +192,12 @@ struct State {
     dedup: HashMap<Key, u64>,
     fetches: HashMap<u64, Fetch>,
     next_fetch: u64,
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     waiting: usize,
     recheck_epoch: u64,
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     rechecked: usize,
+    #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     recheck_target: usize,
 }
 
@@ -541,13 +543,14 @@ impl Shared {
             (state, now) = self.pause(state, deadline, now, &mut seen);
             paused = true;
         };
-        self.await_fetch(state, id, starter, deadline, now, wait_ms, seen)
+        self.await_fetch(label, state, id, starter, deadline, now, wait_ms, seen)
     }
 
     /// Waits for fetch `id`'s outcome until `deadline`, as one of its waiters.
     #[allow(clippy::too_many_arguments)]
     fn await_fetch(
         &self,
+        call_label: &str,
         mut state: MutexGuard<'_, State>,
         id: u64,
         starter: bool,
@@ -558,10 +561,10 @@ impl Shared {
     ) -> CliAnswer {
         loop {
             let Some(fetch) = state.fetches.get_mut(&id) else {
-                return CliAnswer::refused(
-                    "",
+                return refused(
+                    call_label,
                     CliErrorCode::SourceFailed,
-                    "the command was stopped".to_owned(),
+                    "the command was stopped",
                 );
             };
             let label = fetch.label.clone();

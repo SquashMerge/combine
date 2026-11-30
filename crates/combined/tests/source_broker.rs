@@ -132,10 +132,25 @@ fn outcome_of(answer: &CliAnswer) -> &'static str {
     answer.trace.outcome.as_str()
 }
 
+/// When a test fails inside a scope, moves the fake clock past every deadline so the callers
+/// still blocked leave and the scope can end: a broken behaviour fails the test and never
+/// hangs the binary.
+struct Release<'a>(&'a Rig);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.clock.set(u64::MAX);
+            self.0.broker.recheck();
+        }
+    }
+}
+
 /// Runs `call` on a thread, starts exactly one new command for it and ends that with `end`.
 fn run_one(rig: &Rig, call: CliCall, end: CommandEnd) -> CliAnswer {
     let index = rig.runner.starts();
     thread::scope(|scope| {
+        let _release = Release(rig);
         let handle = scope.spawn(|| rig.broker.run(call));
         assert!(rig.runner.wait_for_starts(index + 1));
         rig.runner.finish(index, end);
@@ -260,8 +275,8 @@ fn an_unknown_and_an_unapproved_label_answer_alike() {
     let rig = rig();
     rig.settings.set_text(&value.to_string()).unwrap();
 
-    let unknown = rig.broker.run(call("SECRET-155-LABEL", None, 60_000));
-    let unapproved = rig.broker.run(call("pending", None, 60_000));
+    let unknown = rig.broker.run(call("SECRET-155-LABEL", None, 0));
+    let unapproved = rig.broker.run(call("pending", None, 0));
     assert_eq!(unknown, CliAnswer::denied());
     assert_eq!(unapproved, unknown);
     assert_summary(&unknown, CliErrorCode::NotApproved, NOT_APPROVED, "denied");
@@ -281,7 +296,7 @@ fn args_are_checked_against_the_slots() {
     assert!(!error.message.contains("SECRET-155"));
     assert_eq!(outcome_of(&answer), "failed");
     assert_eq!(answer.trace.label, "keyed");
-    let missing = rig.broker.run(call("keyed", None, 60_000));
+    let missing = rig.broker.run(call("keyed", None, 0));
     assert_eq!(error_of(&missing).code, CliErrorCode::BadArgs);
     assert_eq!(rig.runner.starts(), 0);
 
@@ -292,7 +307,7 @@ fn args_are_checked_against_the_slots() {
 #[test]
 fn a_run_without_a_space_or_with_an_unusable_folder_runs_nothing() {
     let rig = rig();
-    let mut no_space = call("plain", None, 60_000);
+    let mut no_space = call("plain", None, 0);
     no_space.space = None;
     assert_summary(
         &rig.broker.run(no_space),
@@ -300,7 +315,7 @@ fn a_run_without_a_space_or_with_an_unusable_folder_runs_nothing() {
         "plain: this run has no space folder to run the command in",
         "failed",
     );
-    let mut unusable = call("plain", None, 60_000);
+    let mut unusable = call("plain", None, 0);
     unusable.space = Some(SpaceId("/unusable".to_owned()));
     assert_summary(
         &rig.broker.run(unusable),
@@ -347,6 +362,7 @@ fn hold_eight<'s>(
 fn eight_fetches_run_at_once_and_a_ninth_waits_for_a_permit() {
     let rig = rig();
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let held = hold_eight(&rig, scope, 0);
         let ninth = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":50}"), 60_000)));
         assert!(rig.broker.wait_for_waiting(SOURCE_PERMITS + 1));
@@ -369,6 +385,7 @@ fn eight_fetches_run_at_once_and_a_ninth_waits_for_a_permit() {
 fn a_permit_wait_ends_at_the_calls_deadline() {
     let rig = rig();
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let held = hold_eight(&rig, scope, 0);
         let ninth = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":50}"), 200)));
         assert!(rig.broker.wait_for_waiting(SOURCE_PERMITS + 1));
@@ -396,6 +413,7 @@ fn cached_and_shared_calls_need_no_permit() {
     let rig = rig();
     run_one(&rig, call("gen", Some("{\"n\":0}"), 60_000), ok("cached"));
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let held = hold_eight(&rig, scope, 1);
         assert_eq!(rig.runner.starts(), SOURCE_PERMITS + 1);
 
@@ -528,18 +546,23 @@ fn a_changed_or_removed_entry_drops_its_cache_and_dedup_slots() {
     let fresh = run_one(&rig, call("plain", None, 60_000), ok("new"));
     assert_eq!(text_of(&fresh), "new");
     assert_eq!(rig.runner.command(3).program, "/usr/bin/changed");
-    assert_eq!(
-        rig.broker.run(call("jsonl", None, 60_000)),
-        CliAnswer::denied()
-    );
+    assert_eq!(rig.broker.run(call("jsonl", None, 0)), CliAnswer::denied());
 
     rig.settings.set_text(&settings_text(entries())).unwrap();
+    // Neither the first `plain` result nor the changed one is still cached.
+    assert_summary(
+        &rig.broker.run(call("plain", None, 0)),
+        CliErrorCode::SourceTimeout,
+        "plain: the run had too little time left to run the command",
+        "timeout",
+    );
     let again = run_one(&rig, call("jsonl", None, 60_000), ok("1"));
     assert_eq!(text_of(&again), "1");
 
     // A fetch running when its entry changes still answers its caller, caches nothing, and
     // isn't joined by a call under the new definition.
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let old = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":2}"), 60_000)));
         let started = rig.runner.starts();
         assert!(rig.runner.wait_for_starts(started + 1));
@@ -558,12 +581,22 @@ fn a_changed_or_removed_entry_drops_its_cache_and_dedup_slots() {
         text_of(&rig.broker.run(call("gen", Some("{\"n\":2}"), 0))),
         "new"
     );
+    // The fetch that ran under the old definition cached nothing: with that definition back,
+    // its result isn't served.
+    rig.settings.set_text(&settings_text(entries())).unwrap();
+    assert_summary(
+        &rig.broker.run(call("gen", Some("{\"n\":2}"), 0)),
+        CliErrorCode::SourceTimeout,
+        "gen: the run had too little time left to run the command",
+        "timeout",
+    );
 }
 
 #[test]
 fn concurrent_identical_calls_share_one_fetch() {
     let rig = rig();
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let starter = scope.spawn(|| rig.broker.run(call("plain", None, 60_000)));
         assert!(rig.runner.wait_for_starts(1));
         assert!(rig.broker.wait_for_waiting(1));
@@ -584,6 +617,7 @@ fn concurrent_identical_calls_share_one_fetch() {
 fn a_shared_fetch_is_cancelled_only_when_no_waiter_remains() {
     let rig = rig();
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let short = scope.spawn(|| rig.broker.run(call("slow", None, 300)));
         assert!(rig.runner.wait_for_starts(1));
         assert!(rig.broker.wait_for_waiting(1));
@@ -663,7 +697,7 @@ fn failures_back_off_per_key_doubling_to_ten_minutes() {
         starts += 1;
         assert_eq!(error_of(&answer).code, CliErrorCode::SourceFailed);
         assert_summary(
-            &rig.broker.run(call("plain", None, 60_000)),
+            &rig.broker.run(call("plain", None, 0)),
             CliErrorCode::RateLimited,
             &backing_off("plain", seconds),
             "failed",
@@ -671,7 +705,7 @@ fn failures_back_off_per_key_doubling_to_ten_minutes() {
         let retry_at = failed_at + seconds * 1000;
         rig.clock.set(retry_at - 1);
         assert_summary(
-            &rig.broker.run(call("plain", None, 60_000)),
+            &rig.broker.run(call("plain", None, 0)),
             CliErrorCode::RateLimited,
             &backing_off("plain", 1),
             "failed",
@@ -685,6 +719,7 @@ fn failures_back_off_per_key_doubling_to_ten_minutes() {
 fn a_command_that_runs_past_its_timeout_backs_off() {
     let rig = rig();
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let caller = scope.spawn(|| rig.broker.run(call("slow", None, 60_000)));
         assert!(rig.runner.wait_for_starts(1));
         assert!(rig.broker.wait_for_waiting(1));
@@ -701,7 +736,7 @@ fn a_command_that_runs_past_its_timeout_backs_off() {
         );
     });
     assert_summary(
-        &rig.broker.run(call("slow", None, 60_000)),
+        &rig.broker.run(call("slow", None, 0)),
         CliErrorCode::RateLimited,
         &backing_off("slow", 10),
         "failed",
@@ -713,6 +748,7 @@ fn a_command_that_runs_past_its_timeout_backs_off() {
 fn a_budget_shortened_cancel_neither_caches_nor_backs_off() {
     let rig = rig();
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let caller = scope.spawn(|| rig.broker.run(call("slow", None, 300)));
         assert!(rig.runner.wait_for_starts(1));
         assert!(rig.broker.wait_for_waiting(1));
@@ -740,6 +776,7 @@ fn a_budget_shortened_cancel_neither_caches_nor_backs_off() {
 fn a_cancelled_fetch_never_caches_a_late_success() {
     let rig = rig();
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let caller = scope.spawn(|| rig.broker.run(call("slow", None, 300)));
         assert!(rig.runner.wait_for_starts(1));
         assert!(rig.broker.wait_for_waiting(1));
@@ -761,7 +798,7 @@ fn a_success_resets_the_backoff() {
     rig.clock.set(20_000);
     run_one(&rig, call("plain", None, 60_000), failed());
     assert_summary(
-        &rig.broker.run(call("plain", None, 60_000)),
+        &rig.broker.run(call("plain", None, 0)),
         CliErrorCode::RateLimited,
         &backing_off("plain", 10),
         "failed",
@@ -777,7 +814,7 @@ fn a_backing_off_key_doesnt_delay_other_keys() {
     let other_label = run_one(&rig, call("plain", None, 60_000), ok("fine"));
     assert_eq!(text_of(&other_label), "fine");
     assert_eq!(
-        error_of(&rig.broker.run(call("gen", Some("{\"n\":1}"), 60_000))).code,
+        error_of(&rig.broker.run(call("gen", Some("{\"n\":1}"), 0))).code,
         CliErrorCode::RateLimited
     );
 }
@@ -785,17 +822,18 @@ fn a_backing_off_key_doesnt_delay_other_keys() {
 #[test]
 fn refusals_cancels_and_permit_timeouts_dont_back_off() {
     let rig = rig();
-    let mut no_space = call("gen", Some("{\"n\":1}"), 60_000);
+    let mut no_space = call("gen", Some("{\"n\":1}"), 0);
     no_space.space = None;
     rig.broker.run(no_space);
-    let mut unusable = call("gen", Some("{\"n\":1}"), 60_000);
+    let mut unusable = call("gen", Some("{\"n\":1}"), 0);
     unusable.space = Some(SpaceId("/unusable".to_owned()));
     rig.broker.run(unusable);
-    rig.broker.run(call("gen", Some("{\"n\":\"x\"}"), 60_000));
+    rig.broker.run(call("gen", Some("{\"n\":\"x\"}"), 0));
     rig.broker.run(call("gen", Some("{\"n\":1}"), 0));
-    rig.broker.run(call("nobody", None, 60_000));
+    rig.broker.run(call("nobody", None, 0));
 
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let held = hold_eight(&rig, scope, 10);
         let waiter = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":1}"), 100)));
         assert!(rig.broker.wait_for_waiting(SOURCE_PERMITS + 1));
@@ -826,7 +864,7 @@ fn backoff_is_forgotten_ten_minutes_after_it_ends() {
     rig.clock.set(630_000);
     run_one(&rig, call("plain", None, 60_000), failed());
     assert_summary(
-        &rig.broker.run(call("plain", None, 60_000)),
+        &rig.broker.run(call("plain", None, 0)),
         CliErrorCode::RateLimited,
         &backing_off("plain", 10),
         "failed",
@@ -850,6 +888,7 @@ fn the_catalog_lists_each_entry_with_env_names_and_cache_state() {
     run_one(&rig, call("gen", Some("{\"n\":1}"), 60_000), ok("fresh"));
     run_one(&rig, call("gen", Some("{\"n\":2}"), 60_000), failed());
     thread::scope(|scope| {
+        let _release = Release(&rig);
         let flying = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":3}"), 60_000)));
         assert!(rig.runner.wait_for_starts(3));
         assert!(rig.broker.wait_for_waiting(1));
