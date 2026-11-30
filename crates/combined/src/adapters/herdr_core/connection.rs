@@ -137,6 +137,16 @@ impl Connection {
     }
 
     pub(super) async fn call(&self, method: &str, params: Value) -> Result<Value, CallError> {
+        self.call_within(method, params, CALL_TIMEOUT).await
+    }
+
+    /// `call` with its own time limit for the reply.
+    pub(super) async fn call_within(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
         {
@@ -157,7 +167,7 @@ impl Connection {
             lock(&self.pending).calls.remove(&id);
             return Err(CallError::Failed("the connection is closed".to_string()));
         }
-        match tokio::time::timeout(CALL_TIMEOUT, reply_rx).await {
+        match tokio::time::timeout(timeout, reply_rx).await {
             Ok(Ok(Ok(result))) => Ok(result),
             Ok(Ok(Err(error))) => Err(CallError::Rpc(error)),
             Ok(Err(_)) => Err(CallError::Failed(

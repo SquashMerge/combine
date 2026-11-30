@@ -641,6 +641,8 @@ fn core_take_id_advances_high_water() {
             automatic_replies: true,
             resync_signal: true,
             agent_state: false,
+            prompt_delivery: false,
+            submit_guard: false,
         },
     )
     .unwrap();

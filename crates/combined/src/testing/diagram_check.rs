@@ -74,9 +74,9 @@ impl FakeDiagramCheck {
 
     /// Checks of `source` wait until the returned hold is released or dropped.
     pub fn hold(&self, source: &str) -> FakeHold {
-        let (released, receiver) = watch::channel(false);
+        let (hold, receiver) = FakeHold::pair();
         self.state().holds.insert(source.to_owned(), receiver);
-        FakeHold { released }
+        hold
     }
 
     /// Every source checked so far, in call order.
@@ -95,12 +95,19 @@ impl FakeDiagramCheck {
     }
 }
 
-/// Keeps checks of one source waiting. Releasing or dropping it lets them go.
+/// Keeps checks of one source, or the fake backend's sends, waiting. Releasing or dropping it
+/// lets them go.
 pub struct FakeHold {
     released: watch::Sender<bool>,
 }
 
 impl FakeHold {
+    /// A hold and the receiver that sees its release.
+    pub(crate) fn pair() -> (FakeHold, watch::Receiver<bool>) {
+        let (released, receiver) = watch::channel(false);
+        (FakeHold { released }, receiver)
+    }
+
     /// Lets the held checks answer.
     pub fn release(self) {
         self.released.send_replace(true);

@@ -14,12 +14,14 @@ use combine_protocol::{
 };
 use combined::model::{AgentKind, AgentState, AgentStatus, SpaceId, TermEvent};
 use combined::ports::{
-    AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError, Capabilities, FileChange,
-    FileStore, Half, StoreError, StoreRevision, TerminalBackend, WriteOutcome,
+    AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError, Blocked, Capabilities,
+    FileChange, FileStore, Half, PromptOutcome, StoreError, StoreRevision, TerminalBackend,
+    WriteOutcome,
 };
 use combined::testing::{
-    FakeAttachmentRef, FakeBackend, FakeCall, FakeConfig, FakeControl, MemoryFileStore, Mutation,
-    ResyncMode, FAKE_PAINT_END, FAKE_PAINT_START, LATE_RESIZED,
+    FakeAttachmentRef, FakeBackend, FakeCall, FakeConfig, FakeControl, FakePrompt, FakePromptEnd,
+    FakeSendAnswer, MemoryFileStore, Mutation, ResyncMode, FAKE_PAINT_END, FAKE_PAINT_START,
+    LATE_RESIZED,
 };
 use common::{display, request_options, spawn_spec};
 use futures::executor::block_on;
@@ -274,6 +276,127 @@ fn without_agent_state_the_fake_never_reports_agent_status() {
         matches!(&watched(&mut watch)[..], [TermEvent::Changed(info)] if info.title.is_some()),
         "a title is not an agent status"
     );
+}
+
+#[test]
+fn capabilities_carry_the_prompt_options() {
+    let (backend, _control) = fake(FakeConfig::default());
+    let capabilities = backend.capabilities();
+    assert!(capabilities.prompt_delivery && !capabilities.submit_guard);
+    let mut config = FakeConfig::default();
+    config.capabilities.prompt_delivery = false;
+    config.capabilities.submit_guard = true;
+    let (backend, _control) = fake(config);
+    let capabilities = backend.capabilities();
+    assert!(!capabilities.prompt_delivery && capabilities.submit_guard);
+}
+
+#[test]
+fn send_prompt_is_recorded_and_answers_from_the_script() {
+    let mut config = FakeConfig::default();
+    config.capabilities.submit_guard = true;
+    let (backend, control) = fake(config);
+    let term = spawn(&backend);
+    assert_eq!(
+        block_on(backend.send_prompt(&term, "plain")),
+        Ok(PromptOutcome::Sent { turn: 0 })
+    );
+    let unknown = TermId("fake:nope".to_string());
+    assert_eq!(
+        block_on(backend.send_prompt(&unknown, "x")),
+        Err(BackendError::UnknownTerminal(unknown.clone()))
+    );
+    let scripted = [
+        (
+            FakeSendAnswer::Sent { turn: 5 },
+            Ok(PromptOutcome::Sent { turn: 5 }),
+        ),
+        (FakeSendAnswer::Blocked, Ok(PromptOutcome::Held(Blocked))),
+        (
+            FakeSendAnswer::NotFound,
+            Err(BackendError::UnknownTerminal(term.clone())),
+        ),
+        (
+            FakeSendAnswer::Finished,
+            Err(BackendError::InvalidRequest("finished".to_string())),
+        ),
+        (
+            FakeSendAnswer::Timeout,
+            Err(BackendError::Failed("terminal.send timed out".to_string())),
+        ),
+        (
+            FakeSendAnswer::Lost,
+            Err(BackendError::Failed(
+                "the connection closed before the reply".to_string(),
+            )),
+        ),
+        (FakeSendAnswer::Unsubmitted, Ok(PromptOutcome::Unsubmitted)),
+    ];
+    for (answer, expected) in scripted {
+        control.answer_next_send(answer.clone());
+        assert_eq!(
+            block_on(backend.send_prompt(&term, "scripted")),
+            expected,
+            "{answer:?}"
+        );
+    }
+    let prompts = control.prompts();
+    assert_eq!(prompts.len(), 9);
+    assert_eq!(
+        prompts[0],
+        FakePrompt {
+            term: term.clone(),
+            text: "plain".to_string(),
+            end: FakePromptEnd::Answered,
+        }
+    );
+    assert_eq!(prompts[1].term, unknown);
+    assert!(prompts
+        .iter()
+        .all(|prompt| prompt.end == FakePromptEnd::Answered));
+    assert!(control
+        .calls()
+        .iter()
+        .all(|call| matches!(call, FakeCall::Spawn { .. })));
+}
+
+#[test]
+fn a_held_send_waits_and_a_dropped_one_is_recorded_cancelled() {
+    let (backend, control) = fake(FakeConfig::default());
+    let term = spawn(&backend);
+    let hold = control.hold_sends();
+    let mut dropped = Box::pin(backend.send_prompt(&term, "first"));
+    assert!(dropped.as_mut().now_or_never().is_none());
+    assert_eq!(control.prompts()[0].end, FakePromptEnd::Waiting);
+    drop(dropped);
+    assert_eq!(control.prompts()[0].end, FakePromptEnd::Cancelled);
+    let mut kept = Box::pin(backend.send_prompt(&term, "second"));
+    assert!(kept.as_mut().now_or_never().is_none());
+    hold.release();
+    assert_eq!(block_on(kept), Ok(PromptOutcome::Sent { turn: 0 }));
+    assert_eq!(control.prompts()[1].end, FakePromptEnd::Answered);
+}
+
+#[test]
+fn prompt_delivery_off_refuses_send_prompt() {
+    let mut config = FakeConfig::default();
+    config.capabilities.prompt_delivery = false;
+    let (backend, control) = fake(config);
+    let term = spawn(&backend);
+    assert!(matches!(
+        block_on(backend.send_prompt(&term, "hi")),
+        Err(BackendError::InvalidRequest(_))
+    ));
+    let prompts = control.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts[0].end, FakePromptEnd::Answered);
+}
+
+#[test]
+#[should_panic(expected = "submit_guard")]
+fn unsubmitted_needs_submit_guard() {
+    let (_backend, control) = fake(FakeConfig::default());
+    control.answer_next_send(FakeSendAnswer::Unsubmitted);
 }
 
 #[test]

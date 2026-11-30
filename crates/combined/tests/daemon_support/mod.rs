@@ -445,10 +445,34 @@ impl DaemonProcess {
         DaemonProcess::spawn_with(scratch, paths, &["serve", "--config"], &config)
     }
 
+    /// Like [`DaemonProcess::spawn`], with `COMBINE_TEST_VERIFIED_APP=app` in the daemon's
+    /// environment, which only a test-support build reads.
+    pub fn spawn_with_test_app(
+        scratch: &ShortTempDir,
+        paths: &DaemonPaths,
+        backend: &str,
+        app: &str,
+    ) -> DaemonProcess {
+        let config = write_daemon_config(scratch, paths, backend);
+        let mut command = combined_command(scratch);
+        command.env("COMBINE_TEST_VERIFIED_APP", app);
+        DaemonProcess::spawn_command(scratch, paths, command, &["serve", "--config"], &config)
+    }
+
     /// Starts `combined <args> <config>` and logs under `paths.name`.
     pub fn spawn_with(
         scratch: &ShortTempDir,
         paths: &DaemonPaths,
+        args: &[&str],
+        config: &Path,
+    ) -> DaemonProcess {
+        DaemonProcess::spawn_command(scratch, paths, combined_command(scratch), args, config)
+    }
+
+    fn spawn_command(
+        scratch: &ShortTempDir,
+        paths: &DaemonPaths,
+        mut command: Command,
         args: &[&str],
         config: &Path,
     ) -> DaemonProcess {
@@ -459,7 +483,7 @@ impl DaemonProcess {
             .append(true)
             .open(&log)
             .unwrap();
-        let child = combined_command(scratch)
+        let child = command
             .args(args)
             .arg(config)
             .stdin(Stdio::null())

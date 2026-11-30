@@ -227,3 +227,36 @@ fn agent_topics_are_typed_unknown_with_json_quoted_names() {
     let quoted = topic_list(&space(), &[listened("agent/a\"b")]);
     assert!(topics_dts(&quoted.topics).contains("  \"agent/a\\\"b\": unknown;\n"));
 }
+
+#[test]
+fn a_listened_built_in_is_merged_not_listed_twice() {
+    let listed = [
+        ListenedTopic {
+            topic: "agent.status".to_owned(),
+            listeners: Listeners {
+                agents: vec!["fake:t".to_owned()],
+                ..Listeners::default()
+            },
+        },
+        ListenedTopic {
+            topic: "agent/b".to_owned(),
+            listeners: Listeners::default(),
+        },
+        ListenedTopic {
+            topic: "agent/a".to_owned(),
+            listeners: Listeners::default(),
+        },
+    ];
+    let list = topic_list(&space(), &listed);
+    assert_eq!(list.topics.len(), BUILT_IN_TOPICS.len() + 2);
+    let status: Vec<_> = list
+        .topics
+        .iter()
+        .filter(|t| t.topic == "agent.status")
+        .collect();
+    assert_eq!(status.len(), 1);
+    assert_eq!(status[0].listeners.agents, ["fake:t"]);
+    assert_eq!(status[0].owner, "daemon");
+    assert_eq!(list.topics[14].topic, "agent/a");
+    assert_eq!(list.topics[15].topic, "agent/b");
+}

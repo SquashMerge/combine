@@ -7,7 +7,7 @@ use crate::model::{AgentStatus, SpawnSpec};
 use crate::ports::{BackendError, Half};
 
 use super::world::{lock, Shared};
-use super::{FakeAttachmentRef, FakeCall};
+use super::{FakeAttachmentRef, FakeCall, FakeHold, FakePrompt, FakeSendAnswer};
 
 /// Drives the program in each fake terminal, injects faults and reports what the fake was
 /// asked to do. Clones share one world.
@@ -83,6 +83,11 @@ impl FakeControl {
         lock(&self.world).spawn_specs()
     }
 
+    /// Every `send_prompt` the fake was asked for, in order, with how each ended.
+    pub fn prompts(&self) -> Vec<FakePrompt> {
+        lock(&self.world).prompts()
+    }
+
     /// In attach order, closed ones included.
     pub fn attachments(&self, term: &TermId) -> Vec<FakeAttachmentRef> {
         lock(&self.world).attachments_of(term)
@@ -145,6 +150,17 @@ impl FakeControl {
     /// The next remove fails with `error`: nothing changes and no `FakeCall` is recorded.
     pub fn fail_next_remove(&self, error: BackendError) {
         lock(&self.world).fail_next_remove(error);
+    }
+
+    /// The next `send_prompt` that has no earlier script answers `answer`. `Unsubmitted`
+    /// panics unless the fake's `capabilities.submit_guard` is on.
+    pub fn answer_next_send(&self, answer: FakeSendAnswer) {
+        lock(&self.world).script_send(answer);
+    }
+
+    /// Every later `send_prompt` waits until the hold is released or dropped.
+    pub fn hold_sends(&self) -> FakeHold {
+        lock(&self.world).hold_sends()
     }
 
     /// The backend removes the terminal: a `Lost` event, and it leaves the list. Lose only a

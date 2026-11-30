@@ -31,7 +31,7 @@ pub enum Provenance {
 }
 
 impl Provenance {
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Provenance::Gesture => "gesture",
             Provenance::Automatic => "automatic",

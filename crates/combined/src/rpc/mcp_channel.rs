@@ -15,7 +15,7 @@ use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
     ClientRender, ConnectionId, EmitRefusal, EventLimits, PanelApiError, PanelCreate, PanelList,
-    PanelUpdate, PanelView, ResolvedCaller, TopicList,
+    PanelUpdate, PanelView, ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use crate::model::{EventCursor, SpaceId};
@@ -98,6 +98,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
             };
             let api = SpacePanels {
                 space: caller.space.clone(),
+                conn,
                 handle: panels,
                 loader,
             };
@@ -157,6 +158,8 @@ impl Drop for Ended {
 /// the tool thread.
 struct SpacePanels {
     space: SpaceId,
+    /// The connection whose channel this is: the owner of the subscriptions it makes.
+    conn: ConnectionId,
     handle: PanelHandle,
     loader: Arc<dyn LoaderEngine>,
 }
@@ -202,6 +205,19 @@ impl PanelApi for SpacePanels {
 
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
         self.handle.list_topics(&self.space)
+    }
+
+    fn subscribe(
+        &self,
+        terminal: &TermId,
+        patterns: &[String],
+    ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
+        self.handle
+            .subscribe(&self.space, self.conn, terminal.clone(), patterns.to_vec())
+    }
+
+    fn unsubscribe(&self, terminal: &TermId) -> Result<bool, PanelApiError> {
+        self.handle.unsubscribe(terminal.clone())
     }
 
     /// Blocks the tool thread, never the server loop.

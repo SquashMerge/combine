@@ -167,24 +167,11 @@ fn built_in_events_and_an_agent_emit_land_in_one_space_ring_in_order() {
 }
 
 #[test]
-fn subscribe_and_unsubscribe_events_are_unknown_tools_until_e2b() {
+fn subscribe_and_unsubscribe_events_are_listed_tools() {
     let server = start();
     server.spawn_terminal();
     server.wait_listed(Path::new(&server.space.0));
     let mut shim = shim_in(&server, Path::new(&server.space.0));
-    for tool in ["subscribe_events", "unsubscribe_events"] {
-        let reply = shim.request(
-            "tools/call",
-            json!({"name": tool, "arguments": {"topics": ["agent.status"]}}),
-        );
-        assert_eq!(reply["error"]["code"], -32602, "{reply}");
-        assert_eq!(
-            reply["error"]["message"],
-            format!("Unknown tool: {tool}"),
-            "{reply}"
-        );
-        assert!(reply.get("result").is_none(), "{reply}");
-    }
     let listed = shim.request("tools/list", json!({}));
     let names: Vec<&str> = listed["result"]["tools"]
         .as_array()
@@ -192,7 +179,15 @@ fn subscribe_and_unsubscribe_events_are_unknown_tools_until_e2b() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 10, "{names:?}");
-    assert!(!names.contains(&"subscribe_events"));
-    assert!(!names.contains(&"unsubscribe_events"));
+    assert_eq!(names.len(), 12, "{names:?}");
+    assert!(names.contains(&"list_sources"));
+    assert!(names.contains(&"subscribe_events"));
+    assert!(names.contains(&"unsubscribe_events"));
+
+    // A caller matched by its working directory can't subscribe, and has nothing to end.
+    let subscribed = shim.call_tool("subscribe_events", json!({"topics": ["agent.status"]}));
+    assert_eq!(subscribed.code(), "caller_not_terminal");
+    let ended = shim.call_tool("unsubscribe_events", json!({}));
+    assert!(!ended.is_error, "{ended:?}");
+    assert_eq!(ended.body, json!({"ended": false}));
 }

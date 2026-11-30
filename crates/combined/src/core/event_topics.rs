@@ -151,8 +151,8 @@ export interface Topics {
 /// The last lines of the `.d.ts`.
 pub const TYPES_END: &str = "}\nexport type Topic = keyof Topics;\n";
 
-/// The space's topics: the built-ins in catalogue order, then each listened `agent/` topic,
-/// sorted by name in byte order.
+/// The space's topics: the built-ins in catalogue order, then each listened topic that isn't a
+/// built-in, sorted by name in byte order. A listened built-in is merged into its entry.
 pub fn topic_list(space: &SpaceId, listened: &[ListenedTopic]) -> TopicList {
     let mut topics: Vec<TopicInfo> = BUILT_IN_TOPICS
         .iter()
@@ -163,10 +163,21 @@ pub fn topic_list(space: &SpaceId, listened: &[ListenedTopic]) -> TopicList {
             schema: Some(built_in.schema.to_owned()),
             to: "space".to_owned(),
             emitters: Vec::new(),
-            listeners: Listeners::default(),
+            listeners: listened
+                .iter()
+                .find(|entry| entry.topic == built_in.topic)
+                .map(|entry| entry.listeners.clone())
+                .unwrap_or_default(),
         })
         .collect();
-    let mut agents: Vec<&ListenedTopic> = listened.iter().collect();
+    let mut agents: Vec<&ListenedTopic> = listened
+        .iter()
+        .filter(|entry| {
+            !BUILT_IN_TOPICS
+                .iter()
+                .any(|built_in| built_in.topic == entry.topic)
+        })
+        .collect();
     agents.sort_by(|a, b| a.topic.as_bytes().cmp(b.topic.as_bytes()));
     topics.extend(agents.into_iter().map(|agent| TopicInfo {
         topic: agent.topic.clone(),

@@ -279,6 +279,15 @@ impl TerminalList {
             .map(|known| known.state.clone())
     }
 
+    /// The agent status of a listed terminal, or `None` for one the list doesn't hold or one
+    /// without a status.
+    pub fn terminal_agent(&self, terminal: &TermId) -> Option<&AgentStatus> {
+        self.terminals
+            .iter()
+            .find(|known| known.id == *terminal)
+            .and_then(|known| known.agent.as_ref())
+    }
+
     /// The nearest listed space that is `cwd` or an ancestor of it, compared by path components.
     /// `None` for a relative `cwd`, one with a `..` component, or one under no listed space.
     pub fn space_for_cwd(&self, cwd: &str) -> Option<SpaceId> {
