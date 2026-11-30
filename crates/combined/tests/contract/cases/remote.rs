@@ -87,6 +87,13 @@ pub async fn remote_terminals_never_appear_and_are_rejected<T: Target>(t: &mut T
         "kill of a remote terminal should be RemoteTerminal; got {kill:?}"
     );
 
+    let remove = backend.remove(&twin).await;
+    ensure!(
+        "remote-rejected",
+        matches!(remove, Err(BackendError::RemoteTerminal(_))),
+        "remove of a remote terminal should be RemoteTerminal; got {remove:?}"
+    );
+
     let mut c = h.client();
     let answer = h
         .try_attach(&mut c, &twin, request_options(80, 24, false))

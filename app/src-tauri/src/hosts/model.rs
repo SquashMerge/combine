@@ -137,6 +137,15 @@ pub struct HostView {
     pub backend: Option<BackendView>,
 }
 
+/// The session a webview action was offered from: the connection number and backend instance of
+/// the live list that showed its terminal. A host acts on it only while both are still current.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpectedSession {
+    pub connection_number: DecimalU64,
+    pub instance: Option<String>,
+}
+
 /// The backend behind a host's terminals. `id` is trimmed external text; `instance` is passed
 /// whole because a layout tab ID is built from it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

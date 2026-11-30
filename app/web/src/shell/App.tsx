@@ -13,7 +13,15 @@ import {
 import { dictGet, dictWith, emptyDict } from '../model/dict';
 import { type DecimalU64, type HostId, type TermId, decimalU64FromBigInt } from '../model/ids';
 import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
-import type { ClientStatePort, HostsPort, LayoutPort, OpenUrlPort, PanelPort, SpawnPort } from '../ipc/port';
+import type {
+  ClientStatePort,
+  HostsPort,
+  LayoutPort,
+  OpenUrlPort,
+  PanelPort,
+  SpawnPort,
+  TerminalActionPort,
+} from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
@@ -28,6 +36,7 @@ import {
   tileHolding,
 } from '../model/layout';
 import { closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
+import { type ActionSession, type TerminalActionKind, sameSession } from '../model/terminalActions';
 import {
   ACTIVE_TERMINAL_TAB,
   type TerminalTabsContext,
@@ -41,6 +50,13 @@ import { busyKey, busyPanelsOf } from './busyPanels';
 import { type CloseOpener, type CloseQuestion, questionStillMatches } from './closeQuestion';
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
+import { ConfirmEndTerminal } from './ConfirmEndTerminal';
+import {
+  type ActionableTerminal,
+  type EndQuestion,
+  endQuestionStillMatches,
+  listedTerminal,
+} from './endQuestion';
 import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
 import { Notices } from './Notices';
@@ -59,6 +75,7 @@ interface AppProps {
   layoutPort: LayoutPort;
   spawnPort?: SpawnPort;
   panelPort?: PanelPort;
+  terminalActionPort?: TerminalActionPort;
   openUrlPort?: OpenUrlPort;
   terminalPort: TerminalPort;
   createAdapter?: XtermAdapterFactory;
@@ -85,6 +102,9 @@ function findHostName(snapshot: HostsSnapshot | null, hostId: HostId): string {
  */
 type ConfirmClose = CloseQuestion & { keyHeld: boolean };
 
+/** An end question, with the same hold on the key that asked for it. */
+type ConfirmEnd = EndQuestion & { keyHeld: boolean };
+
 interface PendingSelection {
   space: SpaceKey;
   terminalId: TermId | null;
@@ -97,6 +117,7 @@ export function App({
   layoutPort,
   spawnPort,
   panelPort,
+  terminalActionPort,
   openUrlPort,
   terminalPort,
   createAdapter,
@@ -112,6 +133,8 @@ export function App({
   const [panelActionError, setPanelActionError] = useState<string | null>(null);
   const [busyActions, setBusyActions] = useState<ReadonlySet<string>>(new Set());
   const [confirmClose, setConfirmClose] = useState<ConfirmClose | null>(null);
+  const [confirmEnd, setConfirmEnd] = useState<ConfirmEnd | null>(null);
+  const [busyTerminals, setBusyTerminals] = useState<ReadonlySet<string>>(new Set());
   const statesRef = useRef<ClientStates>(new Map());
   const snapshotRef = useRef<HostsSnapshot | null>(null);
   const requested = useRef(new Set<HostId>());
@@ -121,6 +144,7 @@ export function App({
   const pendingFocus = useRef<{ space: string; panel: string } | null>(null);
   const previousRoot = useRef<{ space: string; root: LayoutNode } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
+  const busyTerminalsRef = useRef<ReadonlySet<string>>(new Set());
   // Whether Enter is down now. A question asked for by a key (not the pointer) while Enter is down
   // was opened by that Enter, which may still be held.
   const enterDown = useRef(false);
@@ -422,6 +446,7 @@ export function App({
     previousRoot.current = null;
     setPanelActionError(null);
     setConfirmClose(null);
+    setConfirmEnd(null);
   }, [selectedId]);
 
   // The question is dropped, as a Cancel, once the layout stops being live and writable: offline, or
@@ -519,6 +544,7 @@ export function App({
       if (entry.kind === 'loading') return;
       // Both kinds ask first: a scratch close deletes, and a persistent one takes the panel off the
       // screen. The question is about this revision of the panel.
+      setConfirmEnd(null);
       setConfirmClose({
         space,
         panel,
@@ -692,6 +718,118 @@ export function App({
     [],
   );
 
+  // The row actions and the palette's entries for ending and removing a terminal follow the same
+  // gate as Add terminal, and need the port: without it no action is offered.
+  const terminalActionSpace =
+    terminalActionPort !== undefined && hostConnected && selectedListed ? selected : null;
+
+  const sendTerminalAction = useCallback(
+    (
+      kind: TerminalActionKind,
+      space: SpaceKey,
+      terminal: TermId,
+      name: string,
+      session: ActionSession,
+    ) => {
+      if (terminalActionPort === undefined) return;
+      const spaceId = spaceKeyId(space);
+      const key = terminalKey(space.hostId, terminal);
+      if (busyTerminalsRef.current.has(key)) return;
+      busyTerminalsRef.current = new Set(busyTerminalsRef.current).add(key);
+      setBusyTerminals(busyTerminalsRef.current);
+      setPanelActionError(null);
+      const request =
+        kind === 'end'
+          ? terminalActionPort.endTerminal(space.hostId, space.path, terminal, session)
+          : terminalActionPort.removeTerminal(space.hostId, space.path, terminal, session);
+      request
+        .catch((cause: unknown) => {
+          if (!mounted.current || selectedIdRef.current !== spaceId) return;
+          const verb = kind === 'end' ? 'end' : 'remove';
+          setPanelActionError(`Couldn't ${verb} ${name}: ${errorText(cause)}`);
+        })
+        .finally(() => {
+          const next = new Set(busyTerminalsRef.current);
+          next.delete(key);
+          busyTerminalsRef.current = next;
+          if (mounted.current) setBusyTerminals(next);
+        });
+    },
+    [terminalActionPort],
+  );
+
+  /**
+   * The listed terminal an action may act on now: in the terminal-action space, in `state`, as the
+   * newest live list shows it, with the session the action is then bound to. `origin` is the
+   * session of the list the user acted on; an activation begun on another session is refused,
+   * never rebound to the newest list, where the same ID may name another program.
+   */
+  const actionableTerminal = useCallback(
+    (
+      space: SpaceKey,
+      id: TermId,
+      state: TerminalSummary['state'],
+      origin: ActionSession,
+    ): ActionableTerminal | null => {
+      if (terminalActionSpace === null || !sameSpace(terminalActionSpace, space)) return null;
+      const listed = listedTerminal(snapshotRef.current, space, id);
+      if (listed === null || listed.terminal.state !== state) return null;
+      return sameSession(listed.session, origin) ? listed : null;
+    },
+    [terminalActionSpace],
+  );
+
+  const askEnd = useCallback(
+    (space: SpaceKey, id: TermId, opener: CloseOpener, origin: ActionSession) => {
+      const listed = actionableTerminal(space, id, 'running', origin);
+      if (listed === null) return;
+      setConfirmClose(null);
+      setConfirmEnd({
+        space,
+        terminal: id,
+        name: listed.terminal.name,
+        session: listed.session,
+        keyHeld: opener === 'key' && enterDown.current,
+      });
+    },
+    [actionableTerminal],
+  );
+
+  const removeTerminal = useCallback(
+    (space: SpaceKey, id: TermId, origin: ActionSession) => {
+      const listed = actionableTerminal(space, id, 'exited', origin);
+      if (listed === null) return;
+      sendTerminalAction('remove', space, id, listed.terminal.name, listed.session);
+    },
+    [actionableTerminal, sendTerminalAction],
+  );
+
+  const onTerminalAction = useCallback(
+    (
+      space: SpaceKey,
+      terminal: TerminalSummary,
+      action: TerminalActionKind,
+      opener: CloseOpener,
+      origin: ActionSession,
+    ) => {
+      if (action === 'end') askEnd(space, terminal.id, opener, origin);
+      else removeTerminal(space, terminal.id, origin);
+    },
+    [askEnd, removeTerminal],
+  );
+
+  // The end question is dropped, as a Cancel, once its terminal stops running or leaves the list,
+  // its host isn't connected, or the list stops being a live one of the session that showed it (a
+  // new connection, even one never rendered offline, or a new backend instance). The render checks
+  // the same thing, so a stale question is never drawn while the effect is pending.
+  const shownEndQuestion =
+    confirmEnd !== null && endQuestionStillMatches(snapshot, confirmEnd) ? confirmEnd : null;
+  useEffect(() => {
+    setConfirmEnd((question) =>
+      question !== null && !endQuestionStillMatches(snapshot, question) ? null : question,
+    );
+  }, [snapshot]);
+
   const palettePanels = useMemo<PalettePanels | null>(() => {
     if (selected === null || shownLayout === null || !hostConnected) return null;
     if (layout.panels === null || !layout.panels.connected || panelList === null) return null;
@@ -751,6 +889,8 @@ export function App({
         allSpaces={allSpaces}
         onToggleAllSpaces={() => setAllSpaces((on) => !on)}
         seen={agent.seen}
+        onTerminalAction={terminalActionSpace === null ? undefined : onTerminalAction}
+        busyTerminals={busyTerminals}
         notices={
           <Notices
             notices={agent.notices}
@@ -815,8 +955,26 @@ export function App({
         onShowActiveTerminal={showActiveTerminalHere}
         addTerminal={addTerminalSpace}
         onAddTerminal={openAddTerminal}
-        blocked={shownQuestion !== null}
+        terminalActions={terminalActionSpace}
+        onEndTerminal={askEnd}
+        onRemoveTerminal={removeTerminal}
+        blocked={shownQuestion !== null || shownEndQuestion !== null}
       />
+      {shownEndQuestion !== null && (
+        <ConfirmEndTerminal
+          keyHeld={shownEndQuestion.keyHeld}
+          onCancel={() => setConfirmEnd(null)}
+          onConfirm={() => {
+            setConfirmEnd(null);
+            // Checked against the newest state received, which may be newer than this render: the
+            // space and the terminal may have changed since the question opened.
+            const { space, terminal, name, session } = shownEndQuestion;
+            if (selectedIdRef.current !== spaceKeyId(space)) return;
+            if (!endQuestionStillMatches(snapshotRef.current, shownEndQuestion)) return;
+            sendTerminalAction('end', space, terminal, name, session);
+          }}
+        />
+      )}
       {shownQuestion !== null && (
         <ConfirmClosePanel
           label={shownQuestion.label}

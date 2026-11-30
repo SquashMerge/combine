@@ -21,6 +21,7 @@ mod sources;
 mod spaces;
 mod spawn;
 mod status_push;
+mod terminal_actions;
 mod terminal_list;
 
 pub use caller::{resolve_caller, CallerMatch, ResolvedCaller};
@@ -92,4 +93,8 @@ pub use sources::{
 pub use spaces::Spaces;
 pub use spawn::{PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT};
 pub use status_push::{status_push, StatusPush, STATUS_PUSH_INTERVAL};
+pub use terminal_actions::{
+    ActionEffect, ActionFacts, ActionTicket, TerminalAction, TerminalActions,
+    MAX_TERMINAL_ACTIONS_IN_FLIGHT,
+};
 pub use terminal_list::{ListChange, TerminalList};

@@ -77,11 +77,12 @@ button {
   cursor: pointer;
 }
 
-button:hover:not(:disabled) {
+button:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--raised);
 }
 
-button:disabled {
+button:disabled,
+button[aria-disabled="true"] {
   opacity: var(--disabled-opacity);
   cursor: default;
 }
@@ -674,6 +675,35 @@ li[data-dimmed="true"] > .terminal-entry .name {
   color: var(--text-muted);
 }
 
+.space-terminals > li[data-actionable="true"] {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.space-terminals > li[data-actionable="true"] > .terminal-entry {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.terminal-action {
+  flex: none;
+  width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  color: transparent;
+}
+
+.space-terminals > li:hover > .terminal-action,
+.space-terminals > li:focus-within > .terminal-action {
+  color: var(--text-muted);
+}
+
+.space-terminals > li > .terminal-action:hover:not(:disabled):not([aria-disabled="true"]) {
+  color: var(--text);
+}
+
 .tab-wrap {
   display: inline-flex;
   align-items: center;
@@ -693,7 +723,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   padding: 0;
 }
 
-.tab-close:hover:not(:disabled),
+.tab-close:hover:not(:disabled):not([aria-disabled="true"]),
 .tab-pin:hover:not(:disabled) {
   color: var(--text);
   background: var(--raised);

@@ -139,6 +139,9 @@ pub enum FakeCall {
     Kill {
         term: TermId,
     },
+    Remove {
+        term: TermId,
+    },
     Attach {
         att: FakeAttachmentRef,
         term: TermId,

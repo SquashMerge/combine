@@ -232,6 +232,30 @@ fn capabilities(automatic: bool) -> Capabilities {
     }
 }
 
+/// The answer to `terminal.kill`: a terminal that already finished is as good as ended.
+fn killed(reply: Result<Value, CallError>, id: &TermId) -> BackendResult<()> {
+    match reply {
+        Ok(_) => Ok(()),
+        Err(CallError::Rpc(error)) if error.kind.as_deref() == Some("finished") => Ok(()),
+        Err(CallError::Rpc(error)) => Err(error.to_backend_error(id)),
+        Err(error) => Err(error.to_failure()),
+    }
+}
+
+/// The answer to `terminal.rm`: a terminal the core no longer has is already gone, and one
+/// whose program still runs (`live`) is refused.
+fn removed(reply: Result<Value, CallError>, id: &TermId) -> BackendResult<()> {
+    match reply {
+        Ok(_) => Ok(()),
+        Err(CallError::Rpc(error)) => match error.kind.as_deref() {
+            Some("not_found") => Ok(()),
+            Some("live") => Err(BackendError::StillRunning(id.clone())),
+            _ => Err(error.to_backend_error(id)),
+        },
+        Err(error) => Err(error.to_failure()),
+    }
+}
+
 #[async_trait]
 impl TerminalBackend for HerdrCoreBackend {
     fn id(&self) -> &'static str {
@@ -301,15 +325,19 @@ impl TerminalBackend for HerdrCoreBackend {
 
     async fn kill(&self, id: &TermId) -> BackendResult<()> {
         let address = self.resolve(id)?;
-        match self
-            .call("terminal.kill", json!({"terminal": address}))
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(CallError::Rpc(error)) if error.kind.as_deref() == Some("finished") => Ok(()),
-            Err(CallError::Rpc(error)) => Err(error.to_backend_error(id)),
-            Err(error) => Err(error.to_failure()),
-        }
+        killed(
+            self.call("terminal.kill", json!({"terminal": address}))
+                .await,
+            id,
+        )
+    }
+
+    async fn remove(&self, id: &TermId) -> BackendResult<()> {
+        let address = self.resolve(id)?;
+        removed(
+            self.call("terminal.rm", json!({"terminal": address})).await,
+            id,
+        )
     }
 }
 
@@ -384,6 +412,64 @@ mod tests {
             backend.resolve(&id),
             Err(BackendError::RemoteTerminal(id.clone()))
         );
+    }
+
+    fn rpc_error(kind: Option<&str>) -> CallError {
+        CallError::Rpc(jsonrpc::RpcError {
+            code: -32000,
+            message: "no".to_string(),
+            kind: kind.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn kill_answers_map_to_backend_results() {
+        let id = TermId("hc:t1".to_string());
+        assert_eq!(killed(Ok(json!({})), &id), Ok(()));
+        assert_eq!(killed(Err(rpc_error(Some("finished"))), &id), Ok(()));
+        assert_eq!(
+            killed(Err(rpc_error(Some("not_found"))), &id),
+            Err(BackendError::UnknownTerminal(id.clone()))
+        );
+        assert_eq!(
+            killed(Err(rpc_error(Some("machine_unknown"))), &id),
+            Err(BackendError::RemoteTerminal(id.clone()))
+        );
+        assert!(matches!(
+            killed(Err(rpc_error(None)), &id),
+            Err(BackendError::Failed(_))
+        ));
+        assert!(matches!(
+            killed(Err(CallError::Failed("gone".to_string())), &id),
+            Err(BackendError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn remove_answers_map_to_backend_results() {
+        let id = TermId("hc:t1".to_string());
+        assert_eq!(removed(Ok(json!({})), &id), Ok(()));
+        assert_eq!(removed(Err(rpc_error(Some("not_found"))), &id), Ok(()));
+        assert_eq!(
+            removed(Err(rpc_error(Some("live"))), &id),
+            Err(BackendError::StillRunning(id.clone()))
+        );
+        assert_eq!(
+            removed(Err(rpc_error(Some("machine_unknown"))), &id),
+            Err(BackendError::RemoteTerminal(id.clone()))
+        );
+        assert!(matches!(
+            removed(Err(rpc_error(Some("unavailable"))), &id),
+            Err(BackendError::Failed(_))
+        ));
+        assert!(matches!(
+            removed(Err(rpc_error(None)), &id),
+            Err(BackendError::Failed(_))
+        ));
+        assert!(matches!(
+            removed(Err(CallError::Failed("gone".to_string())), &id),
+            Err(BackendError::Failed(_))
+        ));
     }
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -533,6 +619,38 @@ mod tests {
         HerdrCoreBackend::connect(core.config())
             .await
             .expect("connect")
+    }
+
+    #[tokio::test]
+    async fn remove_and_kill_reject_remote_and_foreign_ids_before_any_call() {
+        let core = ScriptedCore::start("core-a");
+        let hello = Hello {
+            version: "0.1.21".to_string(),
+            features: Vec::new(),
+            core_id: Some("core-a".to_string()),
+        };
+        let backend = HerdrCoreBackend::with_hello(core.config(), hello);
+        let remote = TermId("hc:work/t7".to_string());
+        let foreign = TermId("fake:t7".to_string());
+        assert_eq!(
+            backend.remove(&remote).await,
+            Err(BackendError::RemoteTerminal(remote.clone()))
+        );
+        assert_eq!(
+            backend.kill(&remote).await,
+            Err(BackendError::RemoteTerminal(remote.clone()))
+        );
+        assert_eq!(
+            backend.remove(&foreign).await,
+            Err(BackendError::UnknownTerminal(foreign.clone()))
+        );
+        assert_eq!(
+            backend.kill(&foreign).await,
+            Err(BackendError::UnknownTerminal(foreign.clone()))
+        );
+        assert!(core.connections.lock().expect("connections").is_empty());
+        assert_eq!(backend.remove(&TermId("hc:t7".to_string())).await, Ok(()));
+        assert_eq!(core.connections.lock().expect("connections").len(), 1);
     }
 
     #[tokio::test]

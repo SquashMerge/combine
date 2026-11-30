@@ -191,6 +191,8 @@ pub(crate) struct World {
     calls: Vec<FakeCall>,
     spawned: Vec<SpawnSpec>,
     next_spawn_error: Option<BackendError>,
+    next_kill_error: Option<BackendError>,
+    next_remove_error: Option<BackendError>,
     filtered_events: usize,
 }
 
@@ -220,6 +222,8 @@ impl World {
             calls: Vec::new(),
             spawned: Vec::new(),
             next_spawn_error: None,
+            next_kill_error: None,
+            next_remove_error: None,
             filtered_events: 0,
         }
     }
@@ -387,6 +391,28 @@ impl World {
         if let Some(index) = self.index(address) {
             self.finish(index, None);
         }
+    }
+
+    /// Takes an exited terminal off the list and raises `Lost`. A running one is refused and
+    /// left as it is; an address the fake doesn't hold is already gone.
+    pub(crate) fn remove(&mut self, address: &str) -> BackendResult<()> {
+        self.calls.push(FakeCall::Remove {
+            term: term_id(address),
+        });
+        let Some(index) = self.index(address) else {
+            return Ok(());
+        };
+        if self.terminals[index].running {
+            return Err(BackendError::StillRunning(term_id(address)));
+        }
+        self.terminals.remove(index);
+        self.raise(
+            address,
+            TermEvent::Lost {
+                id: term_id(address),
+            },
+        );
+        Ok(())
     }
 
     pub(crate) fn exit(&mut self, term: &TermId, exit_code: Option<i32>) {
@@ -1202,6 +1228,22 @@ impl World {
 
     pub(crate) fn fail_next_spawn(&mut self, error: BackendError) {
         self.next_spawn_error = Some(error);
+    }
+
+    pub(crate) fn fail_next_kill(&mut self, error: BackendError) {
+        self.next_kill_error = Some(error);
+    }
+
+    pub(crate) fn fail_next_remove(&mut self, error: BackendError) {
+        self.next_remove_error = Some(error);
+    }
+
+    pub(crate) fn take_kill_error(&mut self) -> Option<BackendError> {
+        self.next_kill_error.take()
+    }
+
+    pub(crate) fn take_remove_error(&mut self) -> Option<BackendError> {
+        self.next_remove_error.take()
     }
 
     pub(crate) fn attachments_of(&self, term: &TermId) -> Vec<FakeAttachmentRef> {

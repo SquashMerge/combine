@@ -10,12 +10,13 @@ use combine_protocol::{
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
-use super::panels;
+use super::{panels, terminal_actions};
 use crate::hosts::model::DecimalU64;
 use crate::hosts::outbound::{Outbound, RequestKind};
 use crate::hosts::panels::PanelReply;
 use crate::hosts::service::HostsService;
 use crate::hosts::session::LayoutSink;
+use crate::hosts::terminal_actions::TerminalActionReply;
 
 /// The event the webview listens on for every layout reply, push, error and disconnect.
 pub const LAYOUT_EVENT: &str = "layout-changed";
@@ -258,6 +259,10 @@ impl LayoutSink for TauriLayoutSink {
 
     fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {
         panels::emit(&self.0, panels::reply_event(host_id, reply));
+    }
+
+    fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
+        terminal_actions::emit(&self.0, terminal_actions::reply_event(host_id, reply));
     }
 }
 

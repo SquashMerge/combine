@@ -16,17 +16,19 @@ use super::outbound::{Outbound, Outgoing, Registration, RequestKind, SendError};
 use super::panels::PanelReply;
 use super::spawn::SpawnReply;
 use super::supervisor::{SessionEnd, SessionIo, SessionPhase};
+use super::terminal_actions::TerminalActionReply;
 use super::terminals::{backend_view, space_views};
 use super::text::display_text;
 
-/// Where a host's layout traffic goes, with the panel list that rides the layout watch. The
-/// methods mirror the layout and panel methods of [`HostEvents`](super::supervisor::HostEvents).
+/// Where a host's layout traffic goes, with the panel list that rides the layout watch and the
+/// replies to the watched space's end and remove. The methods mirror the layout and panel methods of [`HostEvents`](super::supervisor::HostEvents).
 pub trait LayoutSink: Send + Sync {
     fn layout(&self, host_id: &HostId, request: Option<RequestId>, snapshot: LayoutSnapshot);
     fn layout_error(&self, host_id: &HostId, request: RequestId, code: ErrorCode, message: String);
     fn layout_disconnected(&self, host_id: &HostId);
     fn panels(&self, _host_id: &HostId, _panels: Panels) {}
     fn panel_reply(&self, _host_id: &HostId, _reply: PanelReply) {}
+    fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
 }
 
 pub struct LivePhase {
@@ -160,6 +162,16 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::PanelReopened(reopened) => {
                             events.panel_reply(host_id, PanelReply::Reopened(reopened));
                         }
+                        DaemonMessage::TerminalEnded(ended) => {
+                            events
+                                .terminal_action_reply(host_id, TerminalActionReply::Ended(ended));
+                        }
+                        DaemonMessage::TerminalRemoved(removed) => {
+                            events.terminal_action_reply(
+                                host_id,
+                                TerminalActionReply::Removed(removed),
+                            );
+                        }
                         DaemonMessage::Templates(templates) => {
                             events.spawn_reply(host_id, SpawnReply::Templates(templates));
                         }
@@ -183,6 +195,15 @@ impl SessionPhase for LivePhase {
                                             message: display_text(error.trimmed_message()),
                                         },
                                     ),
+                                    Some(RequestKind::TerminalAction) => events
+                                        .terminal_action_reply(
+                                            host_id,
+                                            TerminalActionReply::Error {
+                                                request,
+                                                code: error.code,
+                                                message: display_text(error.trimmed_message()),
+                                            },
+                                        ),
                                     Some(RequestKind::Spawn) => events.spawn_reply(
                                         host_id,
                                         SpawnReply::Error {
@@ -215,6 +236,7 @@ impl SessionPhase for LivePhase {
             events.layout_disconnected(host_id);
             events.panel_reply(host_id, PanelReply::Disconnected);
             events.spawn_reply(host_id, SpawnReply::Disconnected);
+            events.terminal_action_reply(host_id, TerminalActionReply::Disconnected);
             // The reads are over, so nothing the writer still holds will be answered. End the
             // link's writes first: a peer that has shut down but keeps its end open drains
             // nothing, and on macOS a write to it would block the join for ever (#142).
@@ -264,6 +286,7 @@ mod tests {
     };
     use super::*;
     use combine_protocol::{AgentInfo, AgentKind, AgentState, TerminalInfo, TerminalState};
+    use combine_protocol::{EndTerminal, TerminalEnded, TerminalRemoved};
 
     struct Rig {
         outbound: Arc<Outbound>,
@@ -1191,6 +1214,86 @@ mod tests {
             LayoutEvent::PanelReply(host_id(HOST_A), PanelReply::Reopened(reopened))
         );
         assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    struct ActionEvents(Arc<RecordingLayoutSink>);
+
+    impl HostEvents for ActionEvents {
+        fn connection(&self, _name: &str, _state: ConnectionState) {}
+        fn host_id(&self, _name: &str, _host_id: &HostId) {}
+        fn spaces(&self, _host_id: &HostId, _spaces: Vec<SpaceView>, _backend: BackendView) {}
+        fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
+            self.0.terminal_action_reply(host_id, reply);
+        }
+    }
+
+    #[test]
+    fn terminal_action_replies_reach_the_layout_sink() {
+        let (sink, received) = RecordingLayoutSink::new();
+        let mut rig = start(Arc::new(ActionEvents(sink)));
+        read_client(&mut rig.daemon);
+        let host = host_id(HOST_A);
+        let ended = TerminalEnded {
+            request: RequestId(21),
+            space: "/work".to_string(),
+            terminal: TermId("hc:t1".to_string()),
+        };
+        let removed = TerminalRemoved {
+            request: RequestId(22),
+            space: "/work".to_string(),
+            terminal: TermId("hc:t1".to_string()),
+        };
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::TerminalEnded(ended.clone()),
+        )
+        .expect("write");
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::TerminalRemoved(removed.clone()),
+        )
+        .expect("write");
+        let asked = rig
+            .outbound
+            .send(&host, RequestKind::TerminalAction, |request| {
+                ClientMessage::EndTerminal(EndTerminal {
+                    request,
+                    space: "/work".to_string(),
+                    terminal: TermId("hc:t2".to_string()),
+                })
+            })
+            .expect("registered");
+        read_client(&mut rig.daemon);
+        write_message(
+            &mut rig.daemon,
+            &error_for(asked, ErrorCode::StillRunning, "still\nrunning"),
+        )
+        .expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::TerminalAction(host.clone(), TerminalActionReply::Ended(ended))
+        );
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::TerminalAction(host.clone(), TerminalActionReply::Removed(removed))
+        );
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::TerminalAction(
+                host.clone(),
+                TerminalActionReply::Error {
+                    request: asked,
+                    code: ErrorCode::StillRunning,
+                    message: "still running".to_string(),
+                }
+            )
+        );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::TerminalAction(host, TerminalActionReply::Disconnected)
+        );
+        assert!(received.try_recv().is_err());
     }
 
     #[test]

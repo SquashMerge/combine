@@ -135,6 +135,10 @@ impl TerminalBackend for StallingBackend {
     async fn kill(&self, id: &TermId) -> BackendResult<()> {
         self.inner.kill(id).await
     }
+
+    async fn remove(&self, id: &TermId) -> BackendResult<()> {
+        self.inner.remove(id).await
+    }
 }
 
 struct StallingAttachment {

@@ -137,6 +137,16 @@ impl FakeControl {
         lock(&self.world).fail_next_spawn(error);
     }
 
+    /// The next kill fails with `error`: nothing changes and no `FakeCall` is recorded.
+    pub fn fail_next_kill(&self, error: BackendError) {
+        lock(&self.world).fail_next_kill(error);
+    }
+
+    /// The next remove fails with `error`: nothing changes and no `FakeCall` is recorded.
+    pub fn fail_next_remove(&self, error: BackendError) {
+        lock(&self.world).fail_next_remove(error);
+    }
+
     /// The backend removes the terminal: a `Lost` event, and it leaves the list. Lose only a
     /// terminal no test attached.
     pub fn lose(&self, term: &TermId) {

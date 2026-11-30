@@ -4,6 +4,7 @@ import type { DecimalU64, HostId, TermId } from '../model/ids';
 import type { LayoutEvent, LayoutOp } from '../model/layout';
 import type { PanelContent, PanelsEvent, RenderReport } from '../model/panels';
 import type { SpawnSource, TemplateList } from '../model/spawn';
+import type { ActionSession } from '../model/terminalActions';
 
 export type Unsubscribe = () => void;
 
@@ -38,6 +39,22 @@ export interface LayoutPort {
 export interface SpawnPort {
   listTemplates(hostId: HostId, space: string): Promise<TemplateList>;
   spawnTerminal(hostId: HostId, space: string, source: SpawnSource): Promise<TermId>;
+}
+
+export interface TerminalActionPort {
+  /**
+   * Stops a running terminal's program; resolves when the host says it is ended, rejects with
+   * TerminalActionError. `expected` is the session whose live list showed the terminal: the
+   * host refuses the call, sending nothing, once that session has changed.
+   */
+  endTerminal(hostId: HostId, space: string, terminal: TermId, expected: ActionSession): Promise<void>;
+  /** Takes an exited terminal off the host's list, on the same terms as `endTerminal`. */
+  removeTerminal(
+    hostId: HostId,
+    space: string,
+    terminal: TermId,
+    expected: ActionSession,
+  ): Promise<void>;
 }
 
 export interface OpenUrlPort {

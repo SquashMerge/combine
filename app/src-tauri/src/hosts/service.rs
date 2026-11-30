@@ -6,16 +6,17 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-use combine_protocol::{ErrorCode, HostId, LayoutSnapshot, Panels, RequestId};
+use combine_protocol::{ClientMessage, ErrorCode, HostId, LayoutSnapshot, Panels, RequestId};
 
 use super::attachments::{Attachments, TerminalSink};
 use super::config::{HostConfig, HostsStore, Transport};
 use super::link::Connector;
 use super::local::{LocalSocketConnector, SocketGuardEnv};
 use super::model::{
-    BackendView, ConfigStatus, ConnectionState, DecimalU64, HostView, HostsSnapshot, SpaceView,
+    BackendView, ConfigStatus, ConnectionState, DecimalU64, ExpectedSession, HostView,
+    HostsSnapshot, SpaceView,
 };
-use super::outbound::Outbound;
+use super::outbound::{Outbound, RequestKind, SendError};
 use super::panels::PanelReply;
 use super::registry::HostRegistry;
 use super::session::{LayoutSink, LivePhase};
@@ -25,6 +26,7 @@ use super::supervisor::{
     spawn_supervisor, Clock, HostEvents, PhaseFactory, SessionPhase, StopSignal, SupervisorDeps,
     SystemClock,
 };
+use super::terminal_actions::TerminalActionReply;
 
 pub trait SnapshotSink: Send + Sync {
     fn publish(&self, snapshot: &HostsSnapshot);
@@ -98,6 +100,51 @@ impl fmt::Display for RetryError {
 
 impl std::error::Error for RetryError {}
 
+/// Why a send bound to a session wasn't queued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionSendError {
+    /// The host's connection or backend instance isn't the one the request was made for, or its
+    /// list isn't a live one of this connection yet.
+    SessionChanged,
+    Send(SendError),
+}
+
+impl fmt::Display for SessionSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SessionSendError::SessionChanged => f.write_str(
+                "the host's connection changed since the terminal was listed; nothing was sent",
+            ),
+            SessionSendError::Send(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SessionSendError {}
+
+/// Queues a request on the host's session only while that session is the one `expected` names.
+///
+/// The registry stays locked while the request is queued. A session's outbound slot is registered
+/// before its host is published connected and is gone before the host is published dropped, both
+/// from the host's one supervisor thread; so while the registry shows connection `n`, the slot is
+/// that connection's or there is none, and the request can't reach a later session.
+fn send_in_session(
+    registry: &Mutex<HostRegistry>,
+    outbound: &Outbound,
+    host_id: &HostId,
+    expected: &ExpectedSession,
+    kind: RequestKind,
+    build: impl FnOnce(RequestId) -> ClientMessage,
+) -> Result<RequestId, SessionSendError> {
+    let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
+    if !registry.is_current_session(host_id, expected) {
+        return Err(SessionSendError::SessionChanged);
+    }
+    outbound
+        .send(host_id, kind, build)
+        .map_err(SessionSendError::Send)
+}
+
 struct Inner {
     registry: Mutex<HostRegistry>,
     sink: Arc<dyn SnapshotSink>,
@@ -157,6 +204,10 @@ impl HostEvents for Inner {
 
     fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {
         self.deps.layout_sink.panel_reply(host_id, reply);
+    }
+
+    fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
+        self.deps.layout_sink.terminal_action_reply(host_id, reply);
     }
 }
 
@@ -249,6 +300,25 @@ impl HostsService {
     /// The channel that sends to each connected host's daemon.
     pub fn outbound(&self) -> Arc<Outbound> {
         Arc::clone(&self.inner.deps.outbound)
+    }
+
+    /// Sends a request the webview made for one session of a host, only while that session is
+    /// still the host's: see [`send_in_session`].
+    pub fn send_in_session(
+        &self,
+        host_id: &HostId,
+        expected: &ExpectedSession,
+        kind: RequestKind,
+        build: impl FnOnce(RequestId) -> ClientMessage,
+    ) -> Result<RequestId, SessionSendError> {
+        send_in_session(
+            &self.inner.registry,
+            &self.inner.deps.outbound,
+            host_id,
+            expected,
+            kind,
+            build,
+        )
     }
 
     /// The router for panel streams.
@@ -627,6 +697,153 @@ mod tests {
             Ok(LayoutEvent::PanelReply(host, PanelReply::Disconnected))
         );
         stop(&service);
+    }
+
+    #[test]
+    fn terminal_action_replies_reach_the_layout_sink() {
+        use super::super::testing::LayoutEvent;
+        use combine_protocol::{RequestId, TermId, TerminalEnded};
+
+        let dir = ShortTempDir::new();
+        let (sink, snapshots) = RecordingSink::new();
+        let (layout_sink, received) = RecordingLayoutSink::new();
+        let service = Arc::new(HostsService::start(
+            dir.path(),
+            ServiceDeps::system(
+                layout_sink,
+                RecordingSpawnSink::new().0,
+                RecordingTerminalSink::new(),
+            ),
+            sink,
+        ));
+        drop(snapshots);
+        let events: &dyn HostEvents = &*service.inner;
+        let host = host_id(HOST_A);
+        let ended = TerminalEnded {
+            request: RequestId(3),
+            space: "/work".to_string(),
+            terminal: TermId("hc:t1".to_string()),
+        };
+        events.terminal_action_reply(&host, TerminalActionReply::Ended(ended.clone()));
+        events.terminal_action_reply(&host, TerminalActionReply::Disconnected);
+        let recv = |rx: &Receiver<LayoutEvent>| rx.recv_timeout(super::super::testing::WAIT);
+        assert_eq!(
+            recv(&received),
+            Ok(LayoutEvent::TerminalAction(
+                host.clone(),
+                TerminalActionReply::Ended(ended)
+            ))
+        );
+        assert_eq!(
+            recv(&received),
+            Ok(LayoutEvent::TerminalAction(
+                host,
+                TerminalActionReply::Disconnected
+            ))
+        );
+        stop(&service);
+    }
+
+    /// A request bound to a session reaches only that session: not before the connection's list
+    /// is live, not for another backend instance, and not once the host has reconnected, even
+    /// while the next session's slot is already registered and the registry still shows the
+    /// old connection's list.
+    #[test]
+    fn a_session_bound_send_reaches_only_the_session_it_names() {
+        use combine_protocol::WatchTerminals;
+        use std::sync::mpsc;
+
+        let host = host_id(HOST_A);
+        let view = HostView {
+            name: "mini".to_string(),
+            host_id: Some(host.clone()),
+            connection: ConnectionState::Connecting,
+            spaces: Vec::new(),
+            spaces_live: false,
+            connection_number: DecimalU64(0),
+            backend: None,
+        };
+        let registry = Mutex::new(HostRegistry::new(
+            ConfigStatus {
+                path: "/data/hosts.json".to_string(),
+                error: None,
+            },
+            vec![view],
+        ));
+        let change = |f: &dyn Fn(&mut HostRegistry)| {
+            f(&mut registry.lock().unwrap_or_else(PoisonError::into_inner));
+        };
+        let outbound = Arc::new(Outbound::default());
+        let expected = |connection: u64, instance: &str| ExpectedSession {
+            connection_number: DecimalU64(connection),
+            instance: Some(instance.to_string()),
+        };
+        let backend = |instance: &str| BackendView {
+            id: "herdr-core".to_string(),
+            instance: Some(instance.to_string()),
+        };
+        let send = |expected: &ExpectedSession| {
+            send_in_session(
+                &registry,
+                &outbound,
+                &host,
+                expected,
+                RequestKind::TerminalAction,
+                |request| ClientMessage::WatchTerminals(WatchTerminals { request }),
+            )
+        };
+        let changed = Err(SessionSendError::SessionChanged);
+
+        // Connection 1: the slot is registered before the host is published connected.
+        let (tx, first_rx) = mpsc::channel();
+        let first = outbound.register(&host, tx);
+        change(&|r| r.set_connection("mini", ConnectionState::Connected));
+        assert_eq!(send(&expected(1, "core-a")), changed, "no live list yet");
+        change(&|r| r.replace_spaces(&host, Vec::new(), backend("core-a")));
+        assert_eq!(send(&expected(1, "core-a")), Ok(RequestId(1)));
+        assert!(first_rx.try_recv().is_ok(), "queued on connection 1");
+        assert_eq!(send(&expected(1, "core-b")), changed, "another instance");
+        assert_eq!(send(&expected(0, "core-a")), changed, "another connection");
+
+        // The session ends: its slot goes before the host is published dropped.
+        drop(first);
+        assert_eq!(
+            send(&expected(1, "core-a")),
+            Err(SessionSendError::Send(SendError::NotConnected))
+        );
+        change(&|r| {
+            r.set_connection(
+                "mini",
+                ConnectionState::Dropped {
+                    reason: "connection lost".to_string(),
+                    detail: None,
+                    retry_in_ms: 1000,
+                },
+            );
+        });
+        // Connection 2 registers its slot; the old list is still all the registry has.
+        let (tx, second_rx) = mpsc::channel();
+        let _second = outbound.register(&host, tx);
+        assert_eq!(send(&expected(1, "core-a")), changed);
+        change(&|r| r.set_connection("mini", ConnectionState::Connected));
+        assert_eq!(
+            send(&expected(1, "core-a")),
+            changed,
+            "the old connection's"
+        );
+        assert_eq!(send(&expected(2, "core-a")), changed, "the list isn't live");
+        change(&|r| r.replace_spaces(&host, Vec::new(), backend("core-a")));
+        assert_eq!(send(&expected(1, "core-a")), changed);
+        assert!(
+            second_rx.try_recv().is_err(),
+            "nothing reached connection 2"
+        );
+        assert_eq!(send(&expected(2, "core-a")), Ok(RequestId(2)));
+        assert!(second_rx.try_recv().is_ok());
+        assert_eq!(
+            SessionSendError::SessionChanged.to_string(),
+            "the host's connection changed since the terminal was listed; nothing was sent"
+        );
     }
 
     #[test]

@@ -109,6 +109,8 @@ fn code_name(code: ErrorCode) -> &'static str {
         ErrorCode::PanelLimit => "panel_limit",
         ErrorCode::BackendMismatch => "backend_mismatch",
         ErrorCode::StalePanel => "stale_panel",
+        ErrorCode::StillRunning => "still_running",
+        ErrorCode::RemoteTerminal => "remote_terminal",
         ErrorCode::Internal => "internal",
     }
 }
@@ -232,12 +234,24 @@ mod tests {
             (ErrorCode::PanelLimit, "panel_limit"),
             (ErrorCode::BackendMismatch, "backend_mismatch"),
             (ErrorCode::StalePanel, "stale_panel"),
+            (ErrorCode::StillRunning, "still_running"),
+            (ErrorCode::RemoteTerminal, "remote_terminal"),
             (ErrorCode::Internal, "internal"),
         ];
         for (code, name) in codes {
             assert_eq!(code_name(code), name);
             let json = serde_json::to_string(&code).expect("serialize");
             assert_eq!(json, format!("\"{name}\""));
+        }
+    }
+
+    #[test]
+    fn the_v10_codes_have_their_wire_names() {
+        assert_eq!(code_name(ErrorCode::StillRunning), "still_running");
+        assert_eq!(code_name(ErrorCode::RemoteTerminal), "remote_terminal");
+        for name in ["still_running", "remote_terminal"] {
+            let code: ErrorCode = serde_json::from_str(&format!("\"{name}\"")).expect("decode");
+            assert_eq!(code_name(code), name);
         }
     }
 

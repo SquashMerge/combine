@@ -1,8 +1,23 @@
+import { useRef } from 'react';
 import { type Seen, agentBadge, seenTurn, terminalKey } from '../model/agent';
-import { type HostView, type SpaceView, isConnected, isLive } from '../model/hosts';
+import {
+  type HostView,
+  type SpaceView,
+  type TerminalSummary,
+  isConnected,
+  isLive,
+} from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, folderName, spaceKeyId } from '../model/space';
+import {
+  type ActionSession,
+  type TerminalActionKind,
+  actionSessionOf,
+  sessionKey,
+  terminalActionFor,
+} from '../model/terminalActions';
 import { StateGlyph, agentStateShape, terminalStateShape } from '../panels/StateGlyph';
+import type { CloseOpener } from './closeQuestion';
 
 export type ActiveTerminals = ReadonlyMap<string, TermId>;
 
@@ -13,10 +28,44 @@ interface TerminalListProps {
   /** The `done` turns this client has viewed. */
   seen: Seen;
   onSelectTerminal: (space: SpaceKey, id: TermId) => void;
+  /**
+   * Offers End on a running row and Remove on an exited one; without it no row has an action.
+   * `origin` is the session of the list the press began on, which the action must still match.
+   */
+  onTerminalAction?: (
+    terminal: TerminalSummary,
+    action: TerminalActionKind,
+    opener: CloseOpener,
+    origin: ActionSession,
+  ) => void;
+  /** The terminals with an action in flight, by `terminalKey`. */
+  busy?: ReadonlySet<string>;
 }
 
+const ACTION_WORDING = {
+  end: { label: 'End terminal…', glyph: '■' },
+  remove: { label: 'Remove terminal', glyph: '×' },
+} as const;
+
 /** A space's terminals, nested under its row in the left column. */
-export function TerminalList({ host, space, active, seen, onSelectTerminal }: TerminalListProps) {
+export function TerminalList({
+  host,
+  space,
+  active,
+  seen,
+  onSelectTerminal,
+  onTerminalAction,
+  busy,
+}: TerminalListProps) {
+  // The button a press began on, with its action and the session of its list, kept until a click.
+  // A button that outlived a change of either (it shouldn't, being keyed on both) answers for the
+  // session it was pressed in, and does nothing if its action changed under the press.
+  const pressed = useRef<{
+    button: Element;
+    action: TerminalActionKind;
+    session: ActionSession;
+  } | null>(null);
+  const session = onTerminalAction === undefined ? null : actionSessionOf(host);
   const dimmed = isConnected(host) ? 'false' : 'true';
   const folder = folderName(space.key.path);
   const live = isLive(host);
@@ -33,12 +82,19 @@ export function TerminalList({ host, space, active, seen, onSelectTerminal }: Te
             )
           : null;
         const isActive = active.get(spaceKeyId(space.key)) === terminal.id;
+        const action = session === null ? null : terminalActionFor(terminal.state);
+        const wording = action === null ? null : ACTION_WORDING[action];
+        // A busy button stays focusable (aria-disabled, not disabled): the End question returns the
+        // focus to it in the same render that marks it busy, and a disabled button can't take it.
+        const busyNow =
+          host.hostId !== null && busy?.has(terminalKey(host.hostId, terminal.id)) === true;
         return (
           <li
             key={terminal.id}
             data-term-id={terminal.id}
             data-dimmed={dimmed}
             aria-current={isActive ? 'true' : undefined}
+            data-actionable={action === null ? undefined : 'true'}
           >
             <button
               type="button"
@@ -62,6 +118,37 @@ export function TerminalList({ host, space, active, seen, onSelectTerminal }: Te
                 </span>
               )}
             </button>
+            {action !== null && wording !== null && session !== null && (
+              <button
+                // A new session or action (End becoming Remove when the program exits) replaces the
+                // button; while both stay, so does it, for focus and the busy mark.
+                key={`${action}:${sessionKey(session)}`}
+                type="button"
+                className="terminal-action"
+                aria-label={`${wording.label}: ${terminal.name}`}
+                title={`${wording.label}: ${terminal.name}`}
+                aria-disabled={busyNow ? 'true' : undefined}
+                onPointerDown={(event) => {
+                  pressed.current = { button: event.currentTarget, action, session };
+                }}
+                onKeyDown={(event) => {
+                  if (!event.repeat && (event.key === ' ' || event.key === 'Enter')) {
+                    pressed.current = { button: event.currentTarget, action, session };
+                  }
+                }}
+                onClick={(event) => {
+                  const press = pressed.current?.button === event.currentTarget ? pressed.current : null;
+                  pressed.current = null;
+                  if (busyNow) return;
+                  // A press begun on End never finishes as Remove, nor the other way round.
+                  if (press !== null && press.action !== action) return;
+                  const origin = press === null ? session : press.session;
+                  onTerminalAction?.(terminal, action, event.detail === 0 ? 'key' : 'pointer', origin);
+                }}
+              >
+                <span aria-hidden="true">{wording.glyph}</span>
+              </button>
+            )}
           </li>
         );
       })}

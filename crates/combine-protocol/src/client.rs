@@ -225,6 +225,27 @@ pub struct PinPanel {
     pub panel: String,
 }
 
+/// Ends a running terminal's program. The daemon answers `terminal_ended`
+/// carrying this `request`, or an `error` with `unknown_space`,
+/// `invalid_request`, `unknown_terminal`, `remote_terminal` or `internal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndTerminal {
+    pub request: RequestId,
+    pub space: String,
+    pub terminal: TermId,
+}
+
+/// Takes an exited terminal off the host's list. The daemon answers
+/// `terminal_removed` carrying this `request`, or an `error` with
+/// `unknown_space`, `invalid_request`, `unknown_terminal`, `still_running`,
+/// `remote_terminal` or `internal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveTerminal {
+    pub request: RequestId,
+    pub space: String,
+    pub terminal: TermId,
+}
+
 /// Opens the MCP channel on this connection for the agent `caller`
 /// describes. The daemon answers `mcp_opened` carrying this `request`, or an
 /// `error` with `unknown_caller` or `invalid_request`. After `mcp_opened`,
@@ -284,6 +305,8 @@ pub enum ClientMessage {
     ClosePanel(ClosePanel),
     PinPanel(PinPanel),
     ReopenPanel(ReopenPanel),
+    EndTerminal(EndTerminal),
+    RemoveTerminal(RemoveTerminal),
     McpOpen(McpOpen),
     /// One JSON-RPC message for the daemon's MCP server, after `mcp_opened`.
     Mcp(Mcp),
@@ -318,6 +341,8 @@ impl ClientMessage {
             Self::ClosePanel(_) => "close_panel",
             Self::PinPanel(_) => "pin_panel",
             Self::ReopenPanel(_) => "reopen_panel",
+            Self::EndTerminal(_) => "end_terminal",
+            Self::RemoveTerminal(_) => "remove_terminal",
             Self::McpOpen(_) => "mcp_open",
             Self::Mcp(_) => "mcp",
             Self::Input(_) => "input",

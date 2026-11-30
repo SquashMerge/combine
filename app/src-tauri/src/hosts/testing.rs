@@ -34,6 +34,7 @@ use super::service::SnapshotSink;
 use super::session::LayoutSink;
 use super::spawn::{SpawnReply, SpawnSink};
 use super::supervisor::{Clock, HostEvents, StopSignal, Wake};
+use super::terminal_actions::TerminalActionReply;
 
 pub const HOST_A: &str = "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c";
 pub const HOST_B: &str = "0f8c2a6e-4b1d-4c5e-9a7b-3d2e1f0a9b8c";
@@ -600,6 +601,7 @@ pub enum LayoutEvent {
     Disconnected(HostId),
     Panels(HostId, Panels),
     PanelReply(HostId, PanelReply),
+    TerminalAction(HostId, TerminalActionReply),
 }
 
 /// Sends every layout call to a channel.
@@ -637,6 +639,10 @@ impl LayoutSink for RecordingLayoutSink {
 
     fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {
         self.send(LayoutEvent::PanelReply(host_id.clone(), reply));
+    }
+
+    fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
+        self.send(LayoutEvent::TerminalAction(host_id.clone(), reply));
     }
 }
 
