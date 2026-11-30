@@ -4268,3 +4268,227 @@ fn close_at_revision_checks_a_remembered_ids_revision() {
         }
     );
 }
+
+// ---- space event notes
+
+/// The `(topic, payload)` of each built-in note the store has derived since the last call.
+fn notes(rig: &mut Rig) -> Vec<(&'static str, String)> {
+    rig.store
+        .take_events_and_notes()
+        .1
+        .into_iter()
+        .map(|note| {
+            assert_eq!(note.space, space());
+            (note.event.topic(), note.event.payload_text())
+        })
+        .collect()
+}
+
+fn topics(notes: &[(&'static str, String)]) -> Vec<&'static str> {
+    notes.iter().map(|(topic, _)| *topic).collect()
+}
+
+#[test]
+fn panel_notes_follow_create_and_validation() {
+    let mut rig = Rig::new();
+    let revision = rig.md("p", "# hi").revision;
+    let got = notes(&mut rig);
+    assert_eq!(
+        got,
+        [
+            (
+                "panel.created",
+                format!(
+                    r#"{{"panel":"p","revision":{revision},"renderer":"markdown","created_by":null}}"#
+                )
+            ),
+            (
+                "panel.state",
+                format!(
+                    r#"{{"panel":"p","revision":{revision},"state":"validating","error":null}}"#
+                )
+            ),
+            (
+                "panel.state",
+                format!(
+                    r#"{{"panel":"p","revision":{revision},"state":"validated","error":null}}"#
+                )
+            ),
+        ]
+    );
+    assert!(notes(&mut rig).is_empty());
+}
+
+#[test]
+fn a_failed_check_notes_its_error() {
+    let mut rig = Rig::new();
+    let revision = rig.mm("d", "x").revision;
+    rig.fx();
+    assert_eq!(topics(&notes(&mut rig)), ["panel.created", "panel.state"]);
+    rig.verdict(
+        "d",
+        revision,
+        Ok(DiagramVerdict::Failed(failure(FailureCode::Syntax))),
+    );
+    let got = notes(&mut rig);
+    assert_eq!(topics(&got), ["panel.state"]);
+    assert!(got[0].1.contains(r#""state":"failed""#), "{}", got[0].1);
+    assert!(
+        got[0].1.contains(r#""error":{"code":"syntax""#),
+        "{}",
+        got[0].1
+    );
+}
+
+#[test]
+fn a_close_is_panel_closed_for_persistent_and_scratch() {
+    let mut rig = Rig::new();
+    let persistent = rig.saved("p", "one").revision;
+    let scratch = rig.ssaved("x", "a", T).revision;
+    notes(&mut rig);
+    rig.store.close(&space(), "p", rig.t()).unwrap();
+    assert_eq!(
+        notes(&mut rig),
+        [(
+            "panel.closed",
+            format!(r#"{{"panel":"p","revision":{persistent}}}"#)
+        )]
+    );
+    rig.store.close(&space(), "x", rig.t()).unwrap();
+    assert_eq!(
+        notes(&mut rig),
+        [(
+            "panel.closed",
+            format!(r#"{{"panel":"x","revision":{scratch}}}"#)
+        )]
+    );
+}
+
+#[test]
+fn a_remove_and_an_expiry_are_panel_removed() {
+    let mut rig = Rig::new();
+    let persistent = rig.saved("p", "one").revision;
+    let scratch = rig.ssaved("x", "a", T).revision;
+    notes(&mut rig);
+    rig.store.remove(&space(), "p", rig.t()).unwrap();
+    assert_eq!(
+        notes(&mut rig),
+        [(
+            "panel.removed",
+            format!(r#"{{"panel":"p","revision":{persistent}}}"#)
+        )]
+    );
+    rig.sweep(20_000, T + SCRATCH_TTL_MS);
+    assert_eq!(
+        notes(&mut rig),
+        [(
+            "panel.removed",
+            format!(r#"{{"panel":"x","revision":{scratch}}}"#)
+        )]
+    );
+}
+
+#[test]
+fn a_pin_is_panel_pinned_once_its_save_ends_and_an_undone_pin_is_nothing() {
+    let mut rig = Rig::new();
+    rig.ssaved("x", "a", T);
+    notes(&mut rig);
+    rig.store.pin(&space(), "x", rig.t()).unwrap();
+    let (ticket, _) = workspace_saves(&rig.fx()).remove(0);
+    assert!(notes(&mut rig).is_empty());
+    rig.store
+        .apply_saved(ticket, conflict_on_panel_json(), rig.t());
+    rig.fx();
+    assert!(notes(&mut rig).is_empty());
+    rig.store.pin(&space(), "x", rig.t()).unwrap();
+    let (ticket, files) = workspace_saves(&rig.fx()).remove(0);
+    assert!(notes(&mut rig).is_empty());
+    rig.store.apply_saved(ticket, done(&files), rig.t());
+    let revision = rig.get("x").0.revision;
+    assert_eq!(
+        notes(&mut rig),
+        [(
+            "panel.pinned",
+            format!(r#"{{"panel":"x","revision":{revision}}}"#)
+        )]
+    );
+}
+
+#[test]
+fn a_file_error_alone_notes_nothing() {
+    let mut rig = Rig::new();
+    rig.md("p", "one");
+    notes(&mut rig);
+    let (ticket, _) = saves(&rig.fx()).remove(0);
+    fail_save(&mut rig, ticket, "content.md");
+    assert!(rig.get("p").0.file_error.is_some());
+    assert!(rig
+        .store
+        .take_events_and_notes()
+        .0
+        .iter()
+        .any(|event| matches!(event, PanelEvent::Changed { .. })));
+    assert!(notes(&mut rig).is_empty());
+}
+
+#[test]
+fn take_events_still_drains_the_notes() {
+    let mut rig = Rig::new();
+    let revision = rig.md("p", "one").revision;
+    let events = rig.store.take_events();
+    assert_eq!(changed(&events).len(), 2);
+    assert!(notes(&mut rig).is_empty());
+    rig.update("p", content_update("two")).unwrap();
+    rig.ev();
+    assert!(notes(&mut rig).is_empty());
+    assert!(rig.get("p").0.revision > revision);
+}
+
+#[test]
+fn a_spaces_first_load_notes_nothing() {
+    let timing = PanelTiming::default();
+    let mut rig = Rig {
+        store: PanelStore::new(timing),
+        ids: Counter(1_000),
+        now: 10_000,
+        timing,
+    };
+    rig.store.start(rig.t());
+    rig.store.add_space(&space(), rig.t());
+    rig.store.apply_scratch_listing(
+        Ok(ScratchListing {
+            dirs: Vec::new(),
+            truncated: false,
+        }),
+        rig.t(),
+    );
+    rig.store
+        .apply_listing(&space(), listing(&["md", "mm"]), rig.t());
+    rig.pair("md", found(md_json()), found(b"one"));
+    rig.pair("mm", found(mm_json()), found(b"graph TD"));
+    let (panel, revision, _) = checks(&rig.fx()).remove(0);
+    assert_eq!(panel, "mm");
+    assert!(notes(&mut rig).is_empty());
+    rig.verdict("mm", revision, Ok(DiagramVerdict::ValidatedParserOnly));
+    assert!(notes(&mut rig).is_empty());
+    rig.outside("panels/md/content.md");
+    rig.pair("md", found(md_json()), found(b"two"));
+    let got = notes(&mut rig);
+    assert_eq!(topics(&got), ["panel.state", "panel.state"]);
+    assert!(got[0].1.contains(r#""state":"validating""#), "{got:?}");
+    assert!(got[1].1.contains(r#""state":"validated""#), "{got:?}");
+    rig.outside("panels/mm/content.md");
+    rig.fx();
+    rig.pair("mm", found(mm_json()), found(b"graph LR"));
+    let (_, revision, _) = checks(&rig.fx()).remove(0);
+    let got = notes(&mut rig);
+    assert_eq!(topics(&got), ["panel.state"]);
+    assert!(got[0].1.contains(r#""state":"validating""#), "{got:?}");
+    rig.verdict("mm", revision, Ok(DiagramVerdict::ValidatedParserOnly));
+    let got = notes(&mut rig);
+    assert_eq!(topics(&got), ["panel.state"]);
+    assert!(
+        got[0].1.contains(r#""state":"validated_parser_only""#),
+        "{got:?}"
+    );
+}

@@ -4,6 +4,8 @@ mod caller;
 mod config;
 mod driver;
 mod effects;
+mod event_bus;
+mod event_topics;
 mod layout;
 mod layout_sync;
 mod log;
@@ -23,6 +25,15 @@ pub use caller::{resolve_caller, CallerMatch, ResolvedCaller};
 pub use config::{ConfigError, CoreConfig, EVENT_OVERHEAD};
 pub use driver::{Driver, MAX_QUEUED_COMMANDS};
 pub use effects::{BackendCommand, ConnectionId, Effect, RefusedCommand};
+pub use event_bus::{
+    check_emit, classify_topic, AppendTime, BuiltIn, BuiltInNote, EmitRefusal, EventBus,
+    EventLimits, EventRead, StatusChange, TokenBucket, TopicRefusal, BUILT_IN_PAYLOAD_MAX,
+    BUILT_IN_TEXT_MAX, CUT_MARK, RESERVED_NAMESPACES, TOPIC_MAX_BYTES, TOPIC_NAME_MAX_BYTES,
+};
+pub use event_topics::{
+    topic_list, topics_dts, BuiltInTopic, ListenedTopic, Listeners, TopicInfo, TopicList,
+    AGENT_TOPIC_DESCRIPTION, BUILT_IN_TOPICS, BUILT_IN_TYPES, TYPES_END,
+};
 pub use layout::{
     apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,
     parse_layout, target_tile, tile_holding, touched_with_origins, validate_layout, AppliedOps,
@@ -60,7 +71,8 @@ pub use panels::{
     PANEL_MAX_BYTES, REASON_MAX_BYTES,
 };
 pub use render_status::{
-    ClientRender, RenderStatuses, RENDER_ERROR_CODE_MAX, RENDER_STATUS_MAX_PER_CONNECTION,
+    ClientRender, RenderRecorded, RenderStatuses, RENDER_ERROR_CODE_MAX,
+    RENDER_STATUS_MAX_PER_CONNECTION,
 };
 pub use spaces::Spaces;
 pub use spawn::{PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT};

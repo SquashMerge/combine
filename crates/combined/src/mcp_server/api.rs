@@ -1,8 +1,12 @@
 //! The panel API as the tools call it.
 
-use combine_protocol::DroppedNotice;
+use combine_protocol::{DroppedNotice, TermId};
 
-use crate::core::{ClientRender, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView};
+use crate::core::{
+    ClientRender, EmitRefusal, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    TopicList,
+};
+use crate::model::EventCursor;
 
 /// One space's panel API as the tools call it. Each call blocks until the server loop answers.
 pub trait PanelApi {
@@ -16,5 +20,19 @@ pub trait PanelApi {
     /// The space's dropped-changes notice, `None` when nothing was dropped or no layout is held.
     fn layout_dropped(&self) -> Result<Option<DroppedNotice>, PanelApiError> {
         Ok(None)
+    }
+    /// Appends an agent event to the space's bus. The outer error is the call failing, the inner
+    /// one the bus refusing the event.
+    fn emit(
+        &self,
+        _topic: &str,
+        _payload: &str,
+        _terminal: Option<&TermId>,
+    ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// The space's event topics.
+    fn list_topics(&self) -> Result<TopicList, PanelApiError> {
+        Err(PanelApiError::Stopped)
     }
 }

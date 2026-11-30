@@ -1,6 +1,6 @@
 //! Which space an MCP caller belongs to.
 
-use combine_protocol::McpCaller;
+use combine_protocol::{McpCaller, TermId};
 
 use super::terminal_list::TerminalList;
 use crate::model::SpaceId;
@@ -20,6 +20,8 @@ pub struct ResolvedCaller {
     /// The caller's terminal slot: always `None`, since terminals have no slot (SPEC rev 34).
     pub slot: Option<String>,
     pub by: CallerMatch,
+    /// The TermId the CallerIdentity port accepted for a terminal match; None for a cwd match.
+    pub terminal: Option<TermId>,
 }
 
 /// The caller's terminal when the backend's identity accepts it and the terminal is listed in a
@@ -30,11 +32,12 @@ pub fn resolve_caller(
     identity: Option<&dyn CallerIdentity>,
     terminals: &TerminalList,
 ) -> Option<ResolvedCaller> {
-    if let Some(space) = terminal_space(caller, identity, terminals) {
+    if let Some((space, term)) = terminal_space(caller, identity, terminals) {
         return Some(ResolvedCaller {
             space,
             slot: None,
             by: CallerMatch::Terminal,
+            terminal: Some(term),
         });
     }
     let cwd = caller.cwd.as_deref().filter(|cwd| !cwd.is_empty())?;
@@ -42,6 +45,7 @@ pub fn resolve_caller(
         space,
         slot: None,
         by: CallerMatch::Cwd,
+        terminal: None,
     })
 }
 
@@ -49,7 +53,7 @@ fn terminal_space(
     caller: &McpCaller,
     identity: Option<&dyn CallerIdentity>,
     terminals: &TerminalList,
-) -> Option<SpaceId> {
+) -> Option<(SpaceId, TermId)> {
     let id = caller.terminal_id.as_deref().filter(|id| !id.is_empty())?;
     let socket = caller
         .terminal_socket
@@ -61,4 +65,5 @@ fn terminal_space(
     terminals
         .space_of_terminal(&term)
         .filter(|space| space.0.starts_with('/'))
+        .map(|space| (space, term))
 }

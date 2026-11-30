@@ -1,5 +1,5 @@
-//! The daemon's MCP server: JSON-RPC over the MCP channel, and the six tools that make
-//! Mermaid and Markdown panels. It is a hand-written protocol subset, bounded in what it reads
+//! The daemon's MCP server: JSON-RPC over the MCP channel, and the eight tools: the six that make
+//! Mermaid and Markdown panels, and the two that emit and list space events. It is a hand-written protocol subset, bounded in what it reads
 //! and in what it answers. It never listens and never blocks the server loop: one tool thread
 //! per channel calls `McpServer::handle`.
 
@@ -10,14 +10,15 @@ mod jsonrpc;
 mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use combine_protocol::JsonRpcMessage;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use crate::core::{PanelApiError, ResolvedCaller};
+use crate::core::{EventLimits, PanelApiError, ResolvedCaller, TokenBucket};
+use crate::model::Millis;
 use jsonrpc::{
     clip, echoable_id, error_reply, nests_deeper_than, result_reply, salvage_id, Envelope,
     INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, NAME_TEXT_MAX, SERDE_TEXT_MAX,
@@ -32,13 +33,15 @@ pub const MCP_MESSAGE_MAX_BYTES: usize = 1 << 20;
 pub const MCP_MAX_DEPTH: usize = 64;
 /// The most id text a reply echoes.
 pub const MCP_ID_MAX_BYTES: usize = 1_024;
-pub const TOOL_NAMES: [&str; 6] = [
+pub const TOOL_NAMES: [&str; 8] = [
     "create_panel",
     "update_panel",
     "show_diagram",
     "panel_status",
     "list_panels",
     "remove_panel",
+    "emit_event",
+    "list_event_topics",
 ];
 /// The MCP protocol versions the server answers to, newest first.
 pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -57,6 +60,11 @@ pub struct McpServer {
     caller: ResolvedCaller,
     options: McpOptions,
     audit: Arc<dyn McpAudit>,
+    events: EventLimits,
+    /// The channel's `emit_event` rate: one bucket per `McpServer`, which is one per channel.
+    emit_bucket: Mutex<TokenBucket>,
+    /// The bucket's zero: its clock counts from when the channel started.
+    origin: Instant,
 }
 
 #[derive(Deserialize, Default)]
@@ -75,11 +83,32 @@ struct CallParams<'a> {
 
 impl McpServer {
     pub fn new(caller: ResolvedCaller, options: McpOptions, audit: Arc<dyn McpAudit>) -> McpServer {
+        let events = EventLimits::default();
+        let origin = Instant::now();
         McpServer {
             caller,
             options,
             audit,
+            events,
+            emit_bucket: Mutex::new(emit_bucket(&events)),
+            origin,
         }
+    }
+
+    /// Follows `events` instead of the default limits, with a full channel bucket.
+    pub fn with_events(mut self, events: EventLimits) -> McpServer {
+        self.emit_bucket = Mutex::new(emit_bucket(&events));
+        self.events = events;
+        self
+    }
+
+    /// Takes one token of the channel's `emit_event` bucket: `false` when it is empty.
+    fn take_emit_token(&self) -> bool {
+        let now = Millis(u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX));
+        self.emit_bucket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(now)
     }
 
     /// Answers one JSON-RPC message: `None` for a notification, a response, or a call
@@ -215,6 +244,10 @@ impl McpServer {
         let result = self.run_tool(tool, call.arguments, api, closed, id)?;
         Some(result_reply(Some(id), &result))
     }
+}
+
+fn emit_bucket(events: &EventLimits) -> TokenBucket {
+    TokenBucket::full(events.emit_per_sec, events.emit_burst, Millis(0))
 }
 
 fn initialize_result(params: &InitializeParams) -> String {

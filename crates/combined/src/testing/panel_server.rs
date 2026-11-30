@@ -18,9 +18,9 @@ use super::{
     FakeDiagramCheck, FakeWallClock, MemoryFileStore, MemoryScratchStore, ShortTempDir, WireClient,
 };
 use crate::adapters::fs::data_dir::DataDir;
-use crate::core::{LayoutTiming, PanelTiming};
+use crate::core::{EventRead, LayoutTiming, PanelTiming};
 use crate::mcp_server::McpAudit;
-use crate::model::{SpaceId, SpawnSpec};
+use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
 use crate::ports::{DiagramCheck, FileStore, ScratchStore, TerminalBackend};
 use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle};
 use crate::wiring::ids::IdReservation;
@@ -126,13 +126,18 @@ pub struct PanelServer {
 
 impl PanelServer {
     pub fn start(config: PanelServerConfig) -> PanelServer {
+        PanelServer::start_with_backend(config, FakeConfig::default())
+    }
+
+    /// Starts a server on a fake backend built from `backend`.
+    pub fn start_with_backend(config: PanelServerConfig, backend: FakeConfig) -> PanelServer {
         let store = Arc::new(MemoryFileStore::new());
         let served: Arc<dyn FileStore> = match &config.served {
             Some(served) => Arc::clone(served),
             None => store.clone(),
         };
         let dir = ShortTempDir::new();
-        let (backend, control) = FakeBackend::new(FakeConfig::default());
+        let (backend, control) = FakeBackend::new(backend);
         let work = work_dir(&dir);
         fs::create_dir_all(work.join(".git")).unwrap();
         let space = SpaceId(work.to_str().unwrap().to_string());
@@ -191,6 +196,32 @@ impl PanelServer {
         self.panels = server.panels();
         self.server = server;
         self.socket = socket;
+    }
+
+    /// The space's ring after `after`, read through the server loop.
+    pub fn events(&self, space: &SpaceId, after: Option<EventCursor>) -> EventRead {
+        self.panels.read_events(space, after).unwrap()
+    }
+
+    /// Polls the space's ring every 10 ms until `until` holds of its events, which it returns.
+    /// Panics after 10 s, naming the topics it saw.
+    pub fn wait_events(
+        &self,
+        space: &SpaceId,
+        until: impl Fn(&[BusEvent]) -> bool,
+    ) -> Vec<BusEvent> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let events = self.events(space, None).events;
+            if until(&events) {
+                return events;
+            }
+            if Instant::now() >= deadline {
+                let topics: Vec<&str> = events.iter().map(|event| event.topic.as_str()).collect();
+                panic!("the events never matched; saw {topics:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Runs a terminal in the project folder, which makes the project a space.
