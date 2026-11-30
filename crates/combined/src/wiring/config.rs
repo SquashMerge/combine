@@ -128,17 +128,20 @@ pub fn default_config_path(env: &DaemonEnv) -> Option<PathBuf> {
         .map(|home| home.join(".config/combine/daemon.json"))
 }
 
-/// Where settings.json is: beside the daemon.json in use, which is `flag`, else the default.
-/// `None` without a flag and without `HOME`.
-pub fn settings_path(flag: Option<&Path>, env: &DaemonEnv) -> Option<PathBuf> {
+/// The daemon's config folder: the one holding the daemon.json in use, which is `flag`, else the
+/// default. `None` without a flag and without `HOME`.
+pub fn config_dir(flag: Option<&Path>, env: &DaemonEnv) -> Option<PathBuf> {
     let config = match flag {
         Some(flag) => flag.to_path_buf(),
         None => default_config_path(env)?,
     };
-    Some(match config.parent() {
-        Some(parent) => parent.join(SETTINGS_FILE),
-        None => PathBuf::from(SETTINGS_FILE),
-    })
+    Some(config.parent().map(Path::to_path_buf).unwrap_or_default())
+}
+
+/// Where settings.json is: beside the daemon.json in use, which is `flag`, else the default.
+/// `None` without a flag and without `HOME`.
+pub fn settings_path(flag: Option<&Path>, env: &DaemonEnv) -> Option<PathBuf> {
+    config_dir(flag, env).map(|dir| dir.join(SETTINGS_FILE))
 }
 
 fn absolute(what: &'static str, path: PathBuf) -> Result<PathBuf, DaemonConfigError> {

@@ -1,0 +1,187 @@
+#![cfg(feature = "test-support")]
+//! A [`HostTrust`] a test sets by hand: the installs, their approved copies and the approvals.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use serde_json::Value;
+
+use crate::model::{
+    parse_plugin_manifest, plugin_hash, ApprovedPlugin, ManifestApproval, Origin, PluginInstall,
+    Scope, TrustFile,
+};
+use crate::ports::{HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError};
+
+struct State {
+    snapshot: HostTrustSnapshot,
+    recorded: Vec<ManifestApproval>,
+    fail_records: bool,
+    hooks: Vec<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Trust state held in memory. Every change bumps the generation and calls the registered hooks.
+pub struct FixedHostTrust {
+    state: Mutex<State>,
+}
+
+impl Default for FixedHostTrust {
+    fn default() -> Self {
+        FixedHostTrust::new()
+    }
+}
+
+impl FixedHostTrust {
+    /// Nothing installed and nothing approved, state `Missing`.
+    pub fn new() -> FixedHostTrust {
+        FixedHostTrust {
+            state: Mutex::new(State {
+                snapshot: HostTrustSnapshot::missing(),
+                recorded: Vec::new(),
+                fail_records: false,
+                hooks: Vec::new(),
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Applies `change` to the snapshot, bumps the generation and calls the hooks.
+    fn update(&self, change: impl FnOnce(&mut State)) {
+        let hooks = {
+            let mut state = self.state();
+            change(&mut state);
+            state.snapshot.generation += 1;
+            state.hooks.clone()
+        };
+        for hook in hooks {
+            hook();
+        }
+    }
+
+    /// Replaces the file and the plugins, in state `Loaded`.
+    pub fn set(&self, file: TrustFile, plugins: Vec<LoadedPlugin>) {
+        self.update(|state| {
+            state.snapshot.state = TrustState::Loaded;
+            state.snapshot.file = Arc::new(file);
+            state.snapshot.plugins = Arc::new(plugins);
+        });
+    }
+
+    /// Installs a plugin from `files` (path and text), parsing `plugin.json` only as the model
+    /// does. Returns the plugin hash.
+    pub fn install(&self, scope: Scope, files: &[(&str, &str)]) -> String {
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(path, text)| (*path, text.as_bytes()))
+            .collect();
+        let hash = plugin_hash(&refs);
+        let manifest_text = files
+            .iter()
+            .find(|(path, _)| *path == "plugin.json")
+            .map(|(_, text)| *text)
+            .unwrap_or_default();
+        let manifest = parse_plugin_manifest(manifest_text.as_bytes())
+            .unwrap_or_else(|error| panic!("the test plugin.json is refused: {error}"));
+        let loaders = manifest
+            .panels
+            .values()
+            .filter_map(|panel| {
+                files
+                    .iter()
+                    .find(|(path, _)| *path == panel.loader)
+                    .map(|(path, text)| ((*path).to_string(), Arc::<str>::from(*text)))
+            })
+            .collect();
+        let install = PluginInstall {
+            scope,
+            name: manifest.name.clone(),
+            release: manifest.release,
+            hash: hash.clone(),
+            at_ms: 0,
+        };
+        let approved = Arc::new(ApprovedPlugin {
+            manifest,
+            hash: hash.clone(),
+            loaders,
+        });
+        let (file, mut plugins) = {
+            let state = self.state();
+            (
+                (*state.snapshot.file).clone(),
+                (*state.snapshot.plugins).clone(),
+            )
+        };
+        let file = file
+            .with_install(install.clone())
+            .unwrap_or_else(|error| panic!("the test install is refused: {error}"));
+        plugins.retain(|plugin| {
+            plugin.install.scope != install.scope || plugin.install.name != install.name
+        });
+        plugins.push(LoadedPlugin {
+            install,
+            approved: Ok(approved),
+        });
+        self.set(file, plugins);
+        hash
+    }
+
+    /// Makes every install of `hash` unavailable for `reason`.
+    pub fn break_plugin(&self, hash: &str, reason: &str) {
+        self.update(|state| {
+            let mut plugins = (*state.snapshot.plugins).clone();
+            for plugin in plugins.iter_mut().filter(|p| p.install.hash == hash) {
+                plugin.approved = Err(reason.to_string());
+            }
+            state.snapshot.plugins = Arc::new(plugins);
+        });
+    }
+
+    /// Adds a user approval of the manifest `hash`.
+    pub fn approve(&self, hash: &str, space: &str, panel: &str, settings: BTreeMap<String, Value>) {
+        self.update(|state| {
+            state.snapshot.state = TrustState::Loaded;
+            state.snapshot.file = Arc::new(state.snapshot.file.with_approval(ManifestApproval {
+                hash: hash.to_string(),
+                space: space.to_string(),
+                panel: panel.to_string(),
+                origin: Origin::User,
+                at_ms: 0,
+                settings,
+            }));
+        });
+    }
+
+    /// The approvals written through [`HostTrust::record`], in order.
+    pub fn recorded(&self) -> Vec<ManifestApproval> {
+        self.state().recorded.clone()
+    }
+
+    /// While set, [`HostTrust::record`] fails.
+    pub fn fail_records(&self, fail: bool) {
+        self.state().fail_records = fail;
+    }
+}
+
+impl HostTrust for FixedHostTrust {
+    fn current(&self) -> HostTrustSnapshot {
+        self.state().snapshot.clone()
+    }
+
+    fn on_change(&self, wake: Box<dyn Fn() + Send + Sync>) {
+        self.state().hooks.push(Arc::from(wake));
+    }
+
+    fn record(&self, approval: ManifestApproval) -> Result<(), TrustWriteError> {
+        if self.state().fail_records {
+            return Err(TrustWriteError::Io("a scripted failure".to_string()));
+        }
+        self.update(|state| {
+            state.recorded.push(approval.clone());
+            state.snapshot.state = TrustState::Loaded;
+            state.snapshot.file = Arc::new(state.snapshot.file.with_approval(approval));
+        });
+        Ok(())
+    }
+}

@@ -1,4 +1,5 @@
-//! Reports changes to each watched space's `.workspace/layout.json` and to its panel files.
+//! Reports changes to each watched space's `.workspace/layout.json`, its panel files, its
+//! `settings.json` and its `plugins.lock.json`.
 //!
 //! The watcher covers `<space>` non-recursively and `<space>/.workspace/` recursively, so it
 //! sees the file being written, renamed over or removed, panel folders and files below it, and
@@ -28,6 +29,8 @@ use crate::ports::FileChange;
 const LAYOUT_FILE: &str = "layout.json";
 const WORKSPACE: &str = ".workspace";
 const PANELS_DIR: &str = "panels";
+const SETTINGS_FILE: &str = "settings.json";
+const LOCKFILE: &str = "plugins.lock.json";
 const PANEL_FILES: [&str; 3] = ["panel.json", "diagram.mmd", "content.md"];
 
 /// How often the watches are compared with the disk: a `.workspace/` that failed to arm is
@@ -124,14 +127,15 @@ impl WatchRoots {
 /// - `panels` and `panels/<id>` (a panel folder created, removed, renamed or replaced) report
 ///   `panels`;
 /// - `panels/<id>/<file>` for `panel.json`, `diagram.mmd` and `content.md` reports
-///   `panels/<id>/<file>`.
+///   `panels/<id>/<file>`;
+/// - `settings.json` and `plugins.lock.json` report themselves.
 ///
 /// A path with any segment starting with `.` (a temp file, `.DS_Store`, a folder renamed away)
 /// is never reported, and neither is anything else. Every event kind counts (a rename onto the
 /// file and a removal included) except the ones that only observe a read, which the daemon's own
 /// reads would otherwise feed back. An event that asks for a rescan (events were lost) gives
-/// `layout.json` and `panels` for every watched space, since a re-read that finds the same
-/// bytes is ignored.
+/// `layout.json`, `panels`, `settings.json` and `plugins.lock.json` for every watched space, since
+/// a re-read that finds the same bytes is ignored.
 pub fn classify(event: &Event, roots: &WatchRoots) -> Vec<FileChange> {
     if event.need_rescan() {
         return all_changes(roots);
@@ -180,6 +184,8 @@ fn panel_or_layout_change(space: &SpaceId, relative: &Path) -> Option<FileChange
     }
     match segments[..] {
         [LAYOUT_FILE] => Some(layout_change(space)),
+        [SETTINGS_FILE] => Some(settings_change(space)),
+        [LOCKFILE] => Some(lockfile_change(space)),
         [PANELS_DIR] | [PANELS_DIR, _] => Some(panels_change(space)),
         [PANELS_DIR, id, file] if PANEL_FILES.contains(&file) => Some(FileChange {
             space: space.clone(),
@@ -203,9 +209,28 @@ fn panels_change(space: &SpaceId) -> FileChange {
     }
 }
 
-/// `layout.json` then `panels` for one space.
-fn space_changes(space: &SpaceId) -> [FileChange; 2] {
-    [layout_change(space), panels_change(space)]
+fn settings_change(space: &SpaceId) -> FileChange {
+    FileChange {
+        space: space.clone(),
+        path: SETTINGS_FILE.to_string(),
+    }
+}
+
+fn lockfile_change(space: &SpaceId) -> FileChange {
+    FileChange {
+        space: space.clone(),
+        path: LOCKFILE.to_string(),
+    }
+}
+
+/// `layout.json`, `panels`, `settings.json` then `plugins.lock.json` for one space.
+fn space_changes(space: &SpaceId) -> [FileChange; 4] {
+    [
+        layout_change(space),
+        panels_change(space),
+        settings_change(space),
+        lockfile_change(space),
+    ]
 }
 
 fn all_changes(roots: &WatchRoots) -> Vec<FileChange> {
@@ -554,8 +579,8 @@ impl SpaceWatcher {
     }
 }
 
-/// Settles the spaces the handler asked about (see [`settle`]), and reports `layout.json` and
-/// `panels` for each one it arms, since the files may have been written before the watch
+/// Settles the spaces the handler asked about (see [`settle`]), and reports `layout.json`, `panels`,
+/// `settings.json` and `plugins.lock.json` for each one it arms, since the files may have been written before the watch
 /// began. Every `arm_retry` it also settles every space whose watch doesn't match the disk
 /// ([`check`]), on a deadline that requests don't move. A refusal is logged when it starts and
 /// when its text changes. Ends when the watcher that owns the handler's sender is dropped.
@@ -779,7 +804,15 @@ mod tests {
         check(&rig.shared, &rig.cell);
         assert!(armed(&rig));
         assert_eq!(rig.shared.arms.load(Ordering::SeqCst), 1);
-        assert_eq!(sent(&mut rig.changes), ["layout.json", "panels"]);
+        assert_eq!(
+            sent(&mut rig.changes),
+            [
+                "layout.json",
+                "panels",
+                "settings.json",
+                "plugins.lock.json"
+            ]
+        );
         assert!(rig.shared.unsettled().is_empty());
 
         check(&rig.shared, &rig.cell);
@@ -821,7 +854,15 @@ mod tests {
         assert_eq!(requested(&requests), std::slice::from_ref(&rig.space));
         assert!(settle_and_report(&rig.shared, &rig.cell, &rig.space));
         assert_eq!(rig.shared.arms.load(Ordering::SeqCst), 2);
-        assert_eq!(sent(&mut rig.changes), ["layout.json", "panels"]);
+        assert_eq!(
+            sent(&mut rig.changes),
+            [
+                "layout.json",
+                "panels",
+                "settings.json",
+                "plugins.lock.json"
+            ]
+        );
         assert!(rig.shared.unsettled().is_empty());
         assert_eq!(rig.shared.registered().len(), 1, "registered twice");
     }
@@ -839,7 +880,15 @@ mod tests {
         );
         assert_eq!(requested(&requests), std::slice::from_ref(&rig.space));
         assert!(settle_and_report(&rig.shared, &rig.cell, &rig.space));
-        assert_eq!(sent(&mut rig.changes), ["layout.json", "panels"]);
+        assert_eq!(
+            sent(&mut rig.changes),
+            [
+                "layout.json",
+                "panels",
+                "settings.json",
+                "plugins.lock.json"
+            ]
+        );
 
         for kind in [
             EventKind::Create(CreateKind::Folder),
@@ -867,10 +916,26 @@ mod tests {
         let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
         handle(&rig.shared, &tx, Ok(rescan));
         assert_eq!(requested(&requests), std::slice::from_ref(&rig.space));
-        assert_eq!(sent(&mut rig.changes), ["layout.json", "panels"]);
+        assert_eq!(
+            sent(&mut rig.changes),
+            [
+                "layout.json",
+                "panels",
+                "settings.json",
+                "plugins.lock.json"
+            ]
+        );
         handle(&rig.shared, &tx, Err(notify::Error::generic("lost")));
         assert_eq!(requested(&requests), std::slice::from_ref(&rig.space));
-        assert_eq!(sent(&mut rig.changes), ["layout.json", "panels"]);
+        assert_eq!(
+            sent(&mut rig.changes),
+            [
+                "layout.json",
+                "panels",
+                "settings.json",
+                "plugins.lock.json"
+            ]
+        );
 
         // The rescan found the folder that no event reported.
         std::fs::create_dir(&rig.workspace).unwrap();
