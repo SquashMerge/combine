@@ -67,6 +67,10 @@ export function TerminalList({
             ? terminalActionFor(terminal.state)
             : null;
         const wording = action === null ? null : ACTION_WORDING[action];
+        // A busy button stays focusable (aria-disabled, not disabled): the End question returns the
+        // focus to it in the same render that marks it busy, and a disabled button can't take it.
+        const busyNow =
+          host.hostId !== null && busy?.has(terminalKey(host.hostId, terminal.id)) === true;
         return (
           <li
             key={terminal.id}
@@ -103,12 +107,11 @@ export function TerminalList({
                 className="terminal-action"
                 aria-label={`${wording.label}: ${terminal.name}`}
                 title={`${wording.label}: ${terminal.name}`}
-                disabled={
-                  host.hostId !== null && busy?.has(terminalKey(host.hostId, terminal.id)) === true
-                }
-                onClick={(event) =>
-                  onTerminalAction?.(terminal, action, event.detail === 0 ? 'key' : 'pointer')
-                }
+                aria-disabled={busyNow ? 'true' : undefined}
+                onClick={(event) => {
+                  if (busyNow) return;
+                  onTerminalAction?.(terminal, action, event.detail === 0 ? 'key' : 'pointer');
+                }}
               >
                 <span aria-hidden="true">{wording.glyph}</span>
               </button>

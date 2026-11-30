@@ -422,9 +422,13 @@ describe('a terminal row’s action', () => {
     ]);
   });
 
-  it('a busy terminal’s button is disabled', () => {
-    list({ onTerminalAction: () => undefined, busy: new Set([terminalKey(HOST_A, 't2' as TermId)]) });
-    expect(action('t2')?.disabled).toBe(true);
-    expect(action('t1')?.disabled).toBe(false);
+  it('a busy terminal’s button is marked disabled, stays focusable and ignores a click', () => {
+    const onTerminalAction = vi.fn();
+    list({ onTerminalAction, busy: new Set([terminalKey(HOST_A, 't2' as TermId)]) });
+    expect(action('t2')?.getAttribute('aria-disabled')).toBe('true');
+    expect(action('t2')?.disabled).toBe(false);
+    expect(action('t1')?.hasAttribute('aria-disabled')).toBe(false);
+    fireEvent.click(action('t2') as HTMLElement, { detail: 1 });
+    expect(onTerminalAction).not.toHaveBeenCalled();
   });
 });

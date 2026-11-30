@@ -105,7 +105,7 @@ describe('App terminal actions', () => {
     expect(
       await screen.findByText("Couldn't remove done: the terminal is still running; end it first"),
     ).toBeTruthy();
-    expect(rowButton('Remove terminal: done').disabled).toBe(false);
+    expect(rowButton('Remove terminal: done').hasAttribute('aria-disabled')).toBe(false);
   });
 
   it("a refused end shows Couldn't end <name>: <message> and the next action clears it", async () => {
@@ -142,7 +142,7 @@ describe('App terminal actions', () => {
     expect(actions.calls).toEqual([]);
   });
 
-  it('End calls endTerminal once and its button is disabled while the call is out', async () => {
+  it('End calls endTerminal once and its button is marked disabled while the call is out', async () => {
     const { actions } = await mountApp();
     actions.defer();
     press('End terminal…: build');
@@ -150,11 +150,26 @@ describe('App terminal actions', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(callsOf(actions)).toEqual([['endTerminal', HOST_A, PATH, 'term-1']]);
     const button = rowButton('End terminal…: build');
-    expect(button.disabled).toBe(true);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
     fireEvent.click(button, { detail: 1 });
     expect(actions.calls).toHaveLength(1);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
     await act(async () => actions.resolve());
-    expect(rowButton('End terminal…: build').disabled).toBe(false);
+    expect(rowButton('End terminal…: build').hasAttribute('aria-disabled')).toBe(false);
+  });
+
+  it('End confirmed from the keyboard returns the focus to the row’s button while the call is out', async () => {
+    const { actions } = await mountApp();
+    actions.defer();
+    const button = rowButton('End terminal…: build');
+    button.focus();
+    fireEvent.click(button, { detail: 0 });
+    expect(document.activeElement).toBe(rowButton('Cancel'));
+    fireEvent.click(rowButton('End'), { detail: 0 });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(callsOf(actions)).toEqual([['endTerminal', HOST_A, PATH, 'term-1']]);
+    expect(document.activeElement).toBe(rowButton('End terminal…: build'));
+    await act(async () => actions.resolve());
   });
 
   it('the question is dropped when the terminal stops running or leaves the list', async () => {

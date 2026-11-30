@@ -31,18 +31,18 @@ describe('parseTerminalActionEvent', () => {
     expect(parseTerminalActionEvent(fixture['ended'])).toEqual({
       kind: 'ended',
       hostId: 'host-1',
-      request: '14',
+      request: '9007199254740993',
       space: '/work',
       terminal: 'hc:t12',
     });
     expect(parseTerminalActionEvent(fixture['removed'])).toMatchObject({
       kind: 'removed',
-      request: '15',
+      request: '9007199254740995',
     });
     expect(parseTerminalActionEvent(fixture['error'])).toEqual({
       kind: 'error',
       hostId: 'host-1',
-      request: '16',
+      request: '18446744073709551615',
       code: 'still_running',
       message: 'the terminal is still running; end it first',
     });
@@ -50,6 +50,15 @@ describe('parseTerminalActionEvent', () => {
       kind: 'disconnected',
       hostId: 'host-1',
     });
+  });
+
+  it('keeps request IDs above 2^53 exact', () => {
+    const ended = parseTerminalActionEvent(fixture['ended']);
+    expect(ended.kind === 'ended' && ended.request).toBe('9007199254740993');
+    // As a JS number the ID would have read as its neighbour.
+    expect(String(Number('9007199254740993'))).toBe('9007199254740992');
+    const error = parseTerminalActionEvent(fixture['error']);
+    expect(error.kind === 'error' && error.request).toBe('18446744073709551615');
   });
 
   it('refuses a bad kind or a missing key without quoting the value', () => {

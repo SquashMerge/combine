@@ -77,11 +77,12 @@ button {
   cursor: pointer;
 }
 
-button:hover:not(:disabled) {
+button:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--raised);
 }
 
-button:disabled {
+button:disabled,
+button[aria-disabled="true"] {
   opacity: var(--disabled-opacity);
   cursor: default;
 }
@@ -699,7 +700,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   color: var(--text-muted);
 }
 
-.space-terminals > li > .terminal-action:hover:not(:disabled) {
+.space-terminals > li > .terminal-action:hover:not(:disabled):not([aria-disabled="true"]) {
   color: var(--text);
 }
 
@@ -722,7 +723,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   padding: 0;
 }
 
-.tab-close:hover:not(:disabled),
+.tab-close:hover:not(:disabled):not([aria-disabled="true"]),
 .tab-pin:hover:not(:disabled) {
   color: var(--text);
   background: var(--raised);

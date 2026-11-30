@@ -185,7 +185,7 @@ mod tests {
                 reply_event(
                     &host,
                     TerminalActionReply::Ended(TerminalEnded {
-                        request: RequestId(14),
+                        request: RequestId(9_007_199_254_740_993),
                         space: "/work".to_string(),
                         terminal: TermId("hc:t12".to_string()),
                     }),
@@ -196,7 +196,7 @@ mod tests {
                 reply_event(
                     &host,
                     TerminalActionReply::Removed(TerminalRemoved {
-                        request: RequestId(15),
+                        request: RequestId(9_007_199_254_740_995),
                         space: "/work".to_string(),
                         terminal: TermId("hc:t12".to_string()),
                     }),
@@ -207,7 +207,7 @@ mod tests {
                 reply_event(
                     &host,
                     TerminalActionReply::Error {
-                        request: RequestId(16),
+                        request: RequestId(u64::MAX),
                         code: ErrorCode::StillRunning,
                         message: "the terminal is still running; end it first".to_string(),
                     },

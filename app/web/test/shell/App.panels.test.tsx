@@ -248,11 +248,26 @@ describe('App panel placement and close', () => {
     press('Close');
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(panelPort.actions.map((a) => [a.kind, a.hostId, a.space, a.panel])).toEqual([['close', HOST_A, PATH, 'p2']]);
-    expect((button('Close panel p2') as HTMLButtonElement).disabled).toBe(true);
+    expect(button('Close panel p2').getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(button('Close panel p2'), { detail: 1 });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
     await act(async () => panelPort.actions[0]?.resolve());
     expect(mutates(layoutPort)).toEqual([]);
     expect(document.querySelector('[data-panel-id="p2"]')).not.toBeNull();
-    expect((button('Close panel p2') as HTMLButtonElement).disabled).toBe(false);
+    expect(button('Close panel p2').hasAttribute('aria-disabled')).toBe(false);
+  });
+
+  it('Close confirmed from the keyboard returns the focus to the tab’s × while the call is out', async () => {
+    const { panelPort } = await setup();
+    const close = button('Close panel p2');
+    close.focus();
+    fireEvent.click(close, { detail: 0 });
+    expect(document.activeElement).toBe(button('Cancel'));
+    fireEvent.click(button('Close'), { detail: 0 });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['close', 'p2']]);
+    expect(document.activeElement).toBe(button('Close panel p2'));
+    await act(async () => panelPort.actions[0]?.resolve());
   });
 
   it('closing a scratch tab asks first; Cancel sends nothing', async () => {

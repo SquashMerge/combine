@@ -1,8 +1,9 @@
 //! A client with a stream attached to a running terminal (a pinned tab) ends it, sees it exit,
-//! removes it, and then sees the stream close as exited, the terminal leave the list and a reattach refused
-//! as an unknown terminal, the path the web reads as "gone". In-process daemon on the fake backend; no ssh, no listener, no
-//! herdr-core. Ends before removes, as the daemon requires (a running terminal's remove is
-//! refused with `still_running`).
+//! removes it, and then sees the stream close as exited and the terminal leave the host's list.
+//! The web reads "gone" from that absence from the list; the daemon's own check is that a
+//! reattach is then refused as `unknown_terminal`, which this test also covers. In-process daemon
+//! on the fake backend; no ssh, no listener, no herdr-core. Ends before removes, as the daemon
+//! requires (a running terminal's remove is refused with `still_running`).
 
 mod support;
 

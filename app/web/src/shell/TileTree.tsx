@@ -312,8 +312,14 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                     className="tab-close"
                     aria-label={`Close panel ${label}`}
                     title={controlTitle ?? 'Close panel'}
-                    disabled={blocked}
-                    onClick={(event) => onCloseTab(node.id, panel, closeOpener(event.detail))}
+                    // A busy × stays focusable (aria-disabled, not disabled): the Close question
+                    // returns the focus to it in the same render that marks it busy.
+                    disabled={tabLocked || loading}
+                    aria-disabled={busy ? 'true' : undefined}
+                    onClick={(event) => {
+                      if (blocked) return;
+                      onCloseTab(node.id, panel, closeOpener(event.detail));
+                    }}
                   >
                     ×
                   </button>

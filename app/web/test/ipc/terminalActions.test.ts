@@ -50,10 +50,25 @@ describe('createTauriTerminalActionPort', () => {
     expect(listen).toHaveBeenCalledWith('terminal-actions', expect.any(Function));
   });
 
+  it('matches a reply to its call by the exact request ID, above 2^53', async () => {
+    // 9007199254740992 is what 9007199254740993 reads as through a JS number: a refusal for it must
+    // not answer the call.
+    invoke.mockImplementation(async () => {
+      queueMicrotask(() => {
+        reply({ ...fixture['error'], request: '9007199254740992' });
+        reply(fixture['ended']);
+      });
+      return '9007199254740993';
+    });
+    await expect(
+      createTauriTerminalActionPort().endTerminal(hostId, '/work', terminal),
+    ).resolves.toBeUndefined();
+  });
+
   it('an error reply rejects with its code and message', async () => {
     invoke.mockImplementation(async () => {
       reply(fixture['error']);
-      return '16';
+      return '18446744073709551615';
     });
     const error = await createTauriTerminalActionPort()
       .removeTerminal(hostId, '/work', terminal)
