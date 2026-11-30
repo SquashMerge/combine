@@ -189,13 +189,13 @@ fn lost_round_trips() {
 #[test]
 fn frame_header_is_big_endian_length_counting_kind_and_payload() {
     let json = format!(r#"{{"type":"hello","protocol_version":{PROTOCOL_VERSION}}}"#);
-    let mut golden = vec![0x00, 0x00, 0x00, 0x26, 0x01];
+    let mut golden = vec![0x00, 0x00, 0x00, 0x27, 0x01];
     golden.extend_from_slice(json.as_bytes());
     let hello = ClientMessage::Hello(Hello {
         protocol_version: PROTOCOL_VERSION,
     });
     assert_eq!(hello.encode().unwrap(), golden);
-    assert_eq!(json.len() + 1, 0x26);
+    assert_eq!(json.len() + 1, 0x27);
 }
 
 #[test]

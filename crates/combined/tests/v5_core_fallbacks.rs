@@ -1,6 +1,7 @@
 //! Core's fallbacks for messages the server handles: `list_templates` and `spawn_terminal`, and
 //! the version 5 messages `mcp_open` and `mcp`, `get_panel`, `close_panel`, `pin_panel` and
-//! `report_render`, and version 8's `reopen_panel`. A real connection never reaches them.
+//! `report_render`, version 8's `reopen_panel`, and version 10's `end_terminal` and
+//! `remove_terminal`. A real connection never reaches them.
 
 use combine_protocol as wire;
 use combined::core::{Core, CoreConfig};
@@ -8,6 +9,7 @@ use combined::model::Millis;
 use combined::ports::Capabilities;
 
 const PANEL: &str = "panel requests are answered by the server, not by core";
+const TERMINAL_ACTION: &str = "end and remove requests are answered by the server, not by core";
 
 fn core() -> Core {
     let capabilities = Capabilities {
@@ -166,4 +168,27 @@ fn core_leaves_the_mcp_channel_to_the_server() {
         assert!(core.pull(connection, usize::MAX, Millis(0)).is_empty());
         assert!(core.take_effects().is_empty());
     }
+}
+
+#[test]
+fn v10_end_and_remove_get_invalid_request_from_core() {
+    let end = wire::ClientMessage::EndTerminal(wire::EndTerminal {
+        request: wire::RequestId(17),
+        space: "/work/repo".to_string(),
+        terminal: wire::TermId("fake:t1".to_string()),
+    });
+    let remove = wire::ClientMessage::RemoveTerminal(wire::RemoveTerminal {
+        request: wire::RequestId(18),
+        space: "/work/repo".to_string(),
+        terminal: wire::TermId("fake:t1".to_string()),
+    });
+    let mut core = core();
+    let connection = core.connect();
+    core.client_message(connection, end, Millis(0));
+    core.client_message(connection, remove, Millis(0));
+    assert_eq!(
+        core.pull(connection, usize::MAX, Millis(0)),
+        vec![error(TERMINAL_ACTION, 17), error(TERMINAL_ACTION, 18)]
+    );
+    assert!(core.take_effects().is_empty());
 }
