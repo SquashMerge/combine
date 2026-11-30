@@ -1,0 +1,319 @@
+//! Plugins in core: the manifest checks that need the shipped record types, and how a panel's
+//! plugin reference resolves against the installs and the project's lockfile (SPEC.md, Plugins).
+//! Pure: no I/O.
+
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use super::records::{ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry};
+use super::trust::{Problem, ProblemCode};
+use crate::model::{
+    ApprovedPlugin, ManifestError, ManifestErrorKind, PanelType, PluginInstall, PluginLock,
+    PluginManifest, PluginRef, Release, Scope,
+};
+use crate::ports::LoadedPlugin;
+
+const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1";
+
+fn refuse(detail: String) -> ManifestError {
+    ManifestError::new(ManifestErrorKind::Panel, detail)
+}
+
+/// Phase 2 of the manifest checks, for each panel type in byte order: what it `produces` against
+/// the record types this daemon ships, then `min_minor`, then its descriptor.
+pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
+    for (t, panel) in &manifest.panels {
+        let registry = RecordTypeRegistry::shipped()
+            .map_err(|error| refuse(format!("the record types failed to load: {error}")))?;
+        if registry.lookup(&panel.produces).is_none() {
+            return Err(refuse(format!(
+                "panels.{t}.produces must be one of {PRODUCES}"
+            )));
+        }
+        if panel.min_minor != 0 {
+            return Err(refuse(format!(
+                "panels.{t}.min_minor is {}; this daemon ships minor 0 of {}",
+                panel.min_minor, panel.produces
+            )));
+        }
+        panel_descriptor(&manifest.name, t, panel)?;
+    }
+    Ok(())
+}
+
+const COLUMNS_SHAPE: &str = "columns must be a list of objects with a string id, label and type";
+
+/// The checked descriptor of a panel type, built as `run_loader` builds it from its `type`,
+/// `paging`, `columns`, `x_axis` and `plugin` arguments.
+pub fn panel_descriptor(
+    plugin_name: &str,
+    panel_type: &str,
+    panel: &PanelType,
+) -> Result<Descriptor, ManifestError> {
+    let shape = |what: &str| refuse(format!("panels.{panel_type}: {what}"));
+    let paging = match &panel.paging {
+        None => None,
+        Some(value) => {
+            let text = |name: &str| value.get(name).and_then(Value::as_str);
+            let exact = value.as_object().is_some_and(|object| object.len() == 2);
+            match (exact, text("mode"), text("key")) {
+                (true, Some(mode), Some(key)) => Some((mode, key)),
+                _ => return Err(shape("paging must be an object with a string mode and key")),
+            }
+        }
+    };
+    let columns = match &panel.columns {
+        None => None,
+        Some(value) => {
+            let items = value.as_array().ok_or_else(|| shape(COLUMNS_SHAPE))?;
+            let mut specs = Vec::with_capacity(items.len());
+            for item in items {
+                let text = |name: &str| item.get(name).and_then(Value::as_str);
+                let exact = item.as_object().is_some_and(|object| object.len() == 3);
+                match (exact, text("id"), text("label"), text("type")) {
+                    (true, Some(id), Some(label), Some(column_type)) => specs.push(ColumnSpec {
+                        id,
+                        label,
+                        column_type,
+                    }),
+                    _ => return Err(shape(COLUMNS_SHAPE)),
+                }
+            }
+            Some(specs)
+        }
+    };
+    let x_axis = match &panel.x_axis {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| shape("x_axis must be a string"))?,
+        ),
+    };
+    Descriptor::check(&DescriptorSpec {
+        record_type: &panel.produces,
+        paging,
+        columns,
+        x_axis,
+        plugin: Some(plugin_name),
+    })
+    .map_err(|refusal| shape(&refusal.message()))
+}
+
+/// What a plugin reference resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Availability {
+    Installed,
+    Missing,
+    WrongMajor,
+    UnknownPanelType,
+    LockfileMismatch,
+    Unavailable,
+}
+
+impl Availability {
+    /// The stable snake_case spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Availability::Installed => "installed",
+            Availability::Missing => "missing",
+            Availability::WrongMajor => "wrong_major",
+            Availability::UnknownPanelType => "unknown_panel_type",
+            Availability::LockfileMismatch => "lockfile_mismatch",
+            Availability::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// What is known of a panel's plugin, whether or not it resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginFacts {
+    pub reference: String,
+    /// None while the evaluation is pending.
+    pub availability: Option<Availability>,
+    pub scope: Option<Scope>,
+    pub release: Option<Release>,
+    pub hash: Option<String>,
+}
+
+/// What the space's plugins.lock.json offers a resolution.
+#[derive(Debug, Clone, Copy)]
+pub enum LockInput<'a> {
+    /// There is no lockfile: no plugin is pinned.
+    Missing,
+    Loaded(&'a PluginLock),
+    /// The file can't be used, for the reason given.
+    Unusable(&'a str),
+}
+
+/// A reference that resolved to an installed plugin and one of its panel types.
+#[derive(Debug, Clone)]
+pub struct Resolved<'a> {
+    pub install: &'a PluginInstall,
+    pub plugin: Arc<ApprovedPlugin>,
+    pub panel_type: &'a PanelType,
+    /// The panel type's name.
+    pub panel_type_name: String,
+    pub facts: PluginFacts,
+}
+
+fn scope_word(scope: &Scope) -> &'static str {
+    match scope {
+        Scope::Host => "for this host",
+        Scope::Project(_) => "for this project",
+    }
+}
+
+fn short(hash: &str) -> &str {
+    hash.get(..12).unwrap_or(hash)
+}
+
+fn facts_of(
+    reference: &PluginRef,
+    availability: Availability,
+    install: Option<&PluginInstall>,
+) -> PluginFacts {
+    PluginFacts {
+        reference: reference.to_string(),
+        availability: Some(availability),
+        scope: install.map(|install| install.scope.clone()),
+        release: install.map(|install| install.release),
+        hash: install.map(|install| install.hash.clone()),
+    }
+}
+
+/// Resolves `reference` for the space `space`: the project's install if its major matches, else
+/// the host's. Then, in order: the install's files usable, the lockfile agreeing, the panel type
+/// existing. An unusable lockfile stops every reference before that.
+pub fn resolve<'a>(
+    reference: &PluginRef,
+    space: &str,
+    plugins: &'a [LoadedPlugin],
+    lock: &LockInput<'_>,
+) -> Result<Resolved<'a>, Box<(PluginFacts, Problem)>> {
+    let name = reference.plugin.as_str();
+    if let LockInput::Unusable(reason) = lock {
+        return Err(Box::new((
+            facts_of(reference, Availability::Unavailable, None),
+            Problem::new(
+                ProblemCode::LockfileUnusable,
+                format!("the plugin lockfile can't be used: {reason}"),
+            ),
+        )));
+    }
+    let named = |loaded: &&LoadedPlugin| loaded.install.name == name;
+    let project = plugins
+        .iter()
+        .filter(named)
+        .find(|loaded| matches!(&loaded.install.scope, Scope::Project(path) if path == space));
+    let host = plugins
+        .iter()
+        .filter(named)
+        .find(|loaded| loaded.install.scope == Scope::Host);
+    let chosen = [project, host]
+        .into_iter()
+        .flatten()
+        .find(|loaded| loaded.install.release.major == reference.major);
+    let Some(loaded) = chosen else {
+        return Err(Box::new(not_installed(reference, project, host)));
+    };
+    let install = &loaded.install;
+    let word = scope_word(&install.scope);
+    let plugin = match &loaded.approved {
+        Ok(plugin) => plugin,
+        Err(reason) => {
+            return Err(Box::new((
+                facts_of(reference, Availability::Unavailable, Some(install)),
+                Problem::new(
+                    ProblemCode::PluginUnavailable,
+                    format!(
+                        "{name} {} ({word}) can't be used: {reason}",
+                        install.release
+                    ),
+                ),
+            )));
+        }
+    };
+    if let LockInput::Loaded(pinned) = lock {
+        let mismatch = pinned
+            .entries
+            .get(name)
+            .filter(|entry| entry.release != install.release || entry.hash != install.hash);
+        if let Some(entry) = mismatch {
+            return Err(Box::new((
+                facts_of(reference, Availability::LockfileMismatch, Some(install)),
+                Problem::new(
+                    ProblemCode::LockfileMismatch,
+                    format!(
+                        "the project's plugins.lock.json pins {name} {} with plugin hash {}\u{2026}, but the installed {name} is {} with plugin hash {}\u{2026} ({word})",
+                        entry.release,
+                        short(&entry.hash),
+                        install.release,
+                        short(&install.hash),
+                    ),
+                ),
+            )));
+        }
+    }
+    let Some(panel_type) = plugin.manifest.panels.get(&reference.panel_type) else {
+        return Err(Box::new((
+            facts_of(reference, Availability::UnknownPanelType, Some(install)),
+            Problem::new(
+                ProblemCode::UnknownPanelType,
+                format!(
+                    "{name} {} ({word}) has no panel type {}",
+                    install.release, reference.panel_type
+                ),
+            ),
+        )));
+    };
+    Ok(Resolved {
+        install,
+        plugin: Arc::clone(plugin),
+        panel_type,
+        panel_type_name: reference.panel_type.clone(),
+        facts: facts_of(reference, Availability::Installed, Some(install)),
+    })
+}
+
+fn not_installed(
+    reference: &PluginRef,
+    project: Option<&LoadedPlugin>,
+    host: Option<&LoadedPlugin>,
+) -> (PluginFacts, Problem) {
+    let name = &reference.plugin;
+    let has: Vec<String> = [host, project]
+        .into_iter()
+        .flatten()
+        .map(|loaded| {
+            format!(
+                "{} {}",
+                loaded.install.release,
+                scope_word(&loaded.install.scope)
+            )
+        })
+        .collect();
+    if has.is_empty() {
+        return (
+            facts_of(reference, Availability::Missing, None),
+            Problem::new(
+                ProblemCode::PluginMissing,
+                format!(
+                    "the plugin {name} isn't installed on this host; the user installs it with combine plugin install"
+                ),
+            ),
+        );
+    }
+    (
+        facts_of(reference, Availability::WrongMajor, None),
+        Problem::new(
+            ProblemCode::PluginWrongMajor,
+            format!(
+                "{name}@{} isn't installed: this host has {name} {}",
+                reference.major,
+                has.join(" and ")
+            ),
+        ),
+    )
+}

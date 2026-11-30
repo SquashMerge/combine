@@ -1,0 +1,351 @@
+//! trust.json: its parse, its one encoding, and the caps on installs and approvals.
+
+use std::collections::BTreeMap;
+
+use combined::model::{
+    parse_trust_file, ManifestApproval, Origin, PluginInstall, Release, Scope, TrustFile,
+    TrustFileErrorKind, APPROVALS_PER_ORIGIN_MAX, INSTALLS_MAX,
+};
+use serde_json::json;
+
+fn hash(n: u64) -> String {
+    format!("{n:064x}")
+}
+
+fn install(scope: Scope, name: &str, minor: u32, n: u64) -> PluginInstall {
+    PluginInstall {
+        scope,
+        name: name.to_owned(),
+        release: Release {
+            major: 1,
+            minor,
+            patch: 0,
+        },
+        hash: hash(n),
+        at_ms: n,
+    }
+}
+
+fn approval(n: u64, origin: Origin, at_ms: u64) -> ManifestApproval {
+    ManifestApproval {
+        hash: hash(n),
+        space: "/work/p".to_owned(),
+        panel: "issues".to_owned(),
+        origin,
+        at_ms,
+        settings: BTreeMap::new(),
+    }
+}
+
+/// A file holding `records`, built through the parse so that a test needn't add them one by one.
+fn file_of(records: &[ManifestApproval]) -> TrustFile {
+    let manifests: Vec<_> = records
+        .iter()
+        .map(|record| {
+            json!({ "hash": record.hash, "space": record.space, "panel": record.panel,
+                "origin": record.origin.as_str(), "at_ms": record.at_ms, "settings": record.settings })
+        })
+        .collect();
+    let text = json!({ "version": 1, "manifests": manifests }).to_string();
+    parse_trust_file(text.as_bytes()).unwrap()
+}
+
+#[test]
+fn round_trip_and_sorting() {
+    let mut settings = BTreeMap::new();
+    settings.insert("jira.project".to_owned(), json!("PROJ"));
+    let first = ManifestApproval {
+        settings,
+        ..approval(2, Origin::User, 20)
+    };
+    let file = TrustFile::empty()
+        .with_install(install(Scope::Project("/b".into()), "zed", 0, 1))
+        .unwrap()
+        .with_install(install(Scope::Project("/a".into()), "zed", 0, 2))
+        .unwrap()
+        .with_install(install(Scope::Host, "zed", 3, 3))
+        .unwrap()
+        .with_install(install(Scope::Host, "jira", 2, 4))
+        .unwrap()
+        .with_approval(approval(9, Origin::Agent, 10))
+        .with_approval(first);
+    let order: Vec<(&str, &str)> = file
+        .plugins()
+        .iter()
+        .map(|install| (install.scope.as_str(), install.name.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("host", "jira"),
+            ("host", "zed"),
+            ("project", "zed"),
+            ("project", "zed")
+        ]
+    );
+    assert_eq!(file.plugins()[2].scope, Scope::Project("/a".into()));
+    assert_eq!(file.manifests()[0].hash, hash(2));
+
+    let text = file.encode();
+    assert!(text.ends_with("}\n") && !text.ends_with("\n\n"));
+    assert!(text.starts_with("{\n  \"version\": 1,\n  \"plugins\": [\n    {\n      \"scope\": \"host\",\n      \"name\": \"jira\",\n      \"release\": \"1.2.0\","));
+    let project = text.find("\"project\": \"/a\"").unwrap();
+    assert!(text[..project].ends_with("\"scope\": \"project\",\n      "));
+    assert!(text[project..].starts_with("\"project\": \"/a\",\n      \"name\": \"zed\""));
+    assert!(text.contains("\"origin\": \"user\",\n      \"at_ms\": 20,\n      \"settings\": {\n        \"jira.project\": \"PROJ\"\n      }"));
+    assert!(text.contains("\"settings\": {}"));
+    assert_eq!(parse_trust_file(text.as_bytes()).unwrap(), file);
+    assert_eq!(parse_trust_file(text.as_bytes()).unwrap().encode(), text);
+
+    assert_eq!(
+        TrustFile::empty().encode(),
+        "{\n  \"version\": 1,\n  \"plugins\": [],\n  \"manifests\": []\n}\n"
+    );
+    let defaults = parse_trust_file(br#"{"version":1}"#).unwrap();
+    assert_eq!(defaults, TrustFile::empty());
+}
+
+#[test]
+fn an_install_replaces_the_same_scope_and_name() {
+    let file = TrustFile::empty()
+        .with_install(install(Scope::Host, "jira", 1, 1))
+        .unwrap()
+        .with_install(install(Scope::Project("/p".into()), "jira", 1, 2))
+        .unwrap();
+    let replaced = file
+        .with_install(install(Scope::Host, "jira", 5, 3))
+        .unwrap();
+    assert_eq!(replaced.plugins().len(), 2);
+    assert_eq!(replaced.plugins()[0].release.minor, 5);
+    assert_eq!(replaced.plugins()[1].release.minor, 1);
+
+    let mut full = TrustFile::empty();
+    for i in 0..INSTALLS_MAX {
+        full = full
+            .with_install(install(Scope::Host, &format!("p{i}"), 0, i as u64))
+            .unwrap();
+    }
+    let error = full
+        .with_install(install(Scope::Host, "extra", 0, 99))
+        .unwrap_err();
+    assert_eq!(error.kind, TrustFileErrorKind::Install);
+    assert_eq!(
+        error.detail,
+        "trust.json holds 64 plugin installs; the limit is 64"
+    );
+    assert!(full.with_install(install(Scope::Host, "p3", 7, 99)).is_ok());
+}
+
+#[test]
+fn the_oldest_approval_goes_first_past_4096() {
+    let records: Vec<_> = (0..APPROVALS_PER_ORIGIN_MAX as u64)
+        .map(|i| approval(i, Origin::User, 1_000 + i))
+        .collect();
+    let file = file_of(&records);
+    assert_eq!(file.manifests().len(), 4096);
+    let file = file.with_approval(approval(5_000, Origin::User, 9_000));
+    assert_eq!(file.manifests().len(), 4096);
+    assert!(file.approval(&hash(0)).is_none());
+    assert!(file.approval(&hash(1)).is_some());
+    assert!(file.approval(&hash(5_000)).is_some());
+    let again = file.with_approval(approval(5_000, Origin::Agent, 1));
+    assert_eq!(again, file);
+}
+
+#[test]
+fn agent_approvals_never_evict_user_approvals() {
+    let mut records: Vec<_> = (0..100u64)
+        .map(|i| approval(i, Origin::User, 10 + i))
+        .collect();
+    records.extend(
+        (0..APPROVALS_PER_ORIGIN_MAX as u64)
+            .map(|i| approval(10_000 + i, Origin::Agent, 5_000 + i)),
+    );
+    let file = file_of(&records).with_approval(approval(20_000, Origin::Agent, 9_000));
+    let users = file
+        .manifests()
+        .iter()
+        .filter(|r| r.origin == Origin::User)
+        .count();
+    let agents = file
+        .manifests()
+        .iter()
+        .filter(|r| r.origin == Origin::Agent)
+        .count();
+    assert_eq!((users, agents), (100, 4096));
+    assert!(file.approval(&hash(10_000)).is_none());
+
+    // Past 8 MiB of encoding, agent records go before user records, each oldest first.
+    let mut settings = BTreeMap::new();
+    for i in 0..32 {
+        settings.insert(format!("a.k{i}"), json!("v".repeat(4_000)));
+    }
+    let fat = |n: u64, origin, at_ms| ManifestApproval {
+        settings: settings.clone(),
+        ..approval(n, origin, at_ms)
+    };
+    let mut records: Vec<_> = (0..30u64).map(|i| fat(i, Origin::User, 10 + i)).collect();
+    records.extend((0..30u64).map(|i| fat(100 + i, Origin::Agent, 1_000 + i)));
+    let big = file_of(&records);
+    assert!(big.encode().len() <= 8 * 1024 * 1024);
+    let newest = fat(200, Origin::Agent, 9_999);
+    let mut grown = big.clone();
+    for i in 0..8u64 {
+        grown = grown.with_approval(fat(300 + i, Origin::Agent, 2_000 + i));
+    }
+    grown = grown.with_approval(newest);
+    assert!(grown.encode().len() <= 8 * 1024 * 1024);
+    let kept_users = grown
+        .manifests()
+        .iter()
+        .filter(|r| r.origin == Origin::User)
+        .count();
+    assert_eq!(kept_users, 30);
+    assert!(grown.approval(&hash(100)).is_none());
+    assert!(grown.approval(&hash(200)).is_some());
+}
+
+#[test]
+fn duplicate_keys_refuse_the_file() {
+    let error = parse_trust_file(b"{\"version\":1,\n\"plugins\":[],\"plugins\":[]}").unwrap_err();
+    assert_eq!(error.kind, TrustFileErrorKind::DuplicateKey);
+    assert!(
+        error
+            .detail
+            .starts_with("trust.json repeats a key in one object (line 2"),
+        "{error}"
+    );
+    let nested = format!(
+        r#"{{"version":1,"manifests":[{{"hash":"{}","hash":"{}","space":"/a","panel":"p","origin":"user","at_ms":1}}]}}"#,
+        hash(1),
+        hash(1)
+    );
+    assert_eq!(
+        parse_trust_file(nested.as_bytes()).unwrap_err().kind,
+        TrustFileErrorKind::DuplicateKey
+    );
+}
+
+#[test]
+fn each_refusal_has_its_kind() {
+    let h = hash(1);
+    let install = |body: &str| format!(r#"{{"version":1,"plugins":[{body}]}}"#);
+    let approval = |body: &str| format!(r#"{{"version":1,"manifests":[{body}]}}"#);
+    let good_install =
+        format!(r#"{{"scope":"host","name":"a","release":"1.0.0","hash":"{h}","at_ms":1}}"#);
+    let good_approval =
+        format!(r#"{{"hash":"{h}","space":"/s","panel":"p","origin":"user","at_ms":1}}"#);
+    assert!(parse_trust_file(install(&good_install).as_bytes()).is_ok());
+    assert!(parse_trust_file(approval(&good_approval).as_bytes()).is_ok());
+    let cases: Vec<(String, TrustFileErrorKind, &str)> = vec![
+        (
+            "x".repeat(8_388_609),
+            TrustFileErrorKind::TooLarge,
+            "trust.json is 8388609 bytes; the limit is 8388608",
+        ),
+        (
+            "{".into(),
+            TrustFileErrorKind::Json,
+            "trust.json isn't valid JSON (line 1, column 1)",
+        ),
+        (
+            r#"{"version":2}"#.into(),
+            TrustFileErrorKind::Version,
+            "trust.json must be an object whose version is 1",
+        ),
+        (
+            r#"{"version":1,"x":1}"#.into(),
+            TrustFileErrorKind::Schema,
+            "trust.json has a field that isn't part of the file",
+        ),
+        (
+            r#"{"version":1,"plugins":{}}"#.into(),
+            TrustFileErrorKind::Schema,
+            "plugins must be a list",
+        ),
+        (
+            install(&format!(
+                r#"{{"scope":"project","name":"a","release":"1.0.0","hash":"{h}","at_ms":1}}"#
+            )),
+            TrustFileErrorKind::Install,
+            "plugins[0].project is present exactly when scope is project",
+        ),
+        (
+            install(&format!(
+                r#"{{"scope":"host","project":"/p","name":"a","release":"1.0.0","hash":"{h}","at_ms":1}}"#
+            )),
+            TrustFileErrorKind::Install,
+            "plugins[0].project is present exactly when scope is project",
+        ),
+        (
+            install(&format!(
+                r#"{{"scope":"project","project":"rel","name":"a","release":"1.0.0","hash":"{h}","at_ms":1}}"#
+            )),
+            TrustFileErrorKind::Install,
+            "plugins[0].project must be an absolute path of at most 4096 bytes with no NUL",
+        ),
+        (
+            install(&format!(
+                r#"{{"scope":"host","name":"a","release":"1.0.0","hash":"{}","at_ms":1}}"#,
+                "A".repeat(64)
+            )),
+            TrustFileErrorKind::Install,
+            "plugins[0].hash must be 64 lowercase hex digits",
+        ),
+        (
+            install(&format!("{good_install},{good_install}")),
+            TrustFileErrorKind::Install,
+            "plugins[1] repeats plugins[0]",
+        ),
+        (
+            approval(&format!("{good_approval},{good_approval}")),
+            TrustFileErrorKind::Approval,
+            "manifests[1] repeats manifests[0]",
+        ),
+        (
+            approval(&format!(
+                r#"{{"hash":"{h}","space":"/s","panel":"p","origin":"root","at_ms":1}}"#
+            )),
+            TrustFileErrorKind::Approval,
+            "manifests[0].origin must be user or agent",
+        ),
+        (
+            approval(&format!(
+                r#"{{"hash":"{h}","space":"s","panel":"p","origin":"user","at_ms":1}}"#
+            )),
+            TrustFileErrorKind::Approval,
+            "manifests[0].space must be an absolute path",
+        ),
+        (
+            approval(&format!(
+                r#"{{"hash":"{h}","space":"/s","panel":"p","origin":"user","at_ms":1,"settings":{{"a.b":null}}}}"#
+            )),
+            TrustFileErrorKind::Approval,
+            "manifests[0].settings has a value that isn't a string, number or boolean",
+        ),
+        (
+            approval(&format!(
+                r#"{{"hash":"{h}","space":"/s","panel":"p","origin":"user","at_ms":1,"settings":{{"combine.b":1}}}}"#
+            )),
+            TrustFileErrorKind::Approval,
+            "manifests[0].settings has a key that isn't a settings key",
+        ),
+    ];
+    for (text, kind, detail) in cases {
+        let error = parse_trust_file(text.as_bytes()).unwrap_err();
+        assert_eq!(
+            (error.kind, error.detail.as_str()),
+            (kind, detail),
+            "{}",
+            &text[..text.len().min(100)]
+        );
+    }
+    let many = (0..65)
+        .map(|i| {
+            format!(r#"{{"scope":"host","name":"p{i}","release":"1.0.0","hash":"{h}","at_ms":1}}"#)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let error = parse_trust_file(install(&many).as_bytes()).unwrap_err();
+    assert_eq!(error.detail, "plugins holds 65 installs; the limit is 64");
+}
