@@ -432,13 +432,17 @@ async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String
         }
     }
 
-    // A shell answers: arithmetic only a shell expands, then the name it runs as. Each try
-    // asks for a fresh number, so an answer always belongs to the try that sent it.
+    // A shell answers: arithmetic only a shell expands, the name it runs as, and whether
+    // zsh's `login` option is set. Each try asks for a fresh number, so an answer always
+    // belongs to the try that sent it.
     let mut answer = None;
     let mut tried = Vec::new();
     for attempt in 0..3u32 {
         let expected = format!("combine-{}-ok", 42 + attempt);
-        let text = format!("echo combine-$((40+{}))-ok shell=$0", 2 + attempt);
+        let text = format!(
+            "echo combine-$((40+{}))-ok shell=$0 login=$([[ -o login ]] && echo yes || echo no)",
+            2 + attempt
+        );
         if let Err(error) = probe.call("terminal.send", json!({"terminal": address, "text": text}))
         {
             tried.push(format!("try {attempt}: send: {error}"));
@@ -472,6 +476,9 @@ async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String
     let program = LANE_SHELL.rsplit('/').next().unwrap_or(LANE_SHELL);
     if shell != program {
         return Err(format!("the shell runs as {shell:?}, expected {program:?}"));
+    }
+    if !answer.split_whitespace().any(|word| word == "login=yes") {
+        return Err(format!("the shell is not a login shell: {answer:?}"));
     }
 
     backend.kill(&term).await.map_err(|e| e.to_string())?;
