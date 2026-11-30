@@ -13,8 +13,8 @@ use combined::model::{
 };
 use combined::ports::{
     AttachOptions, Attachment, BackendError, CallerIdentity, DiagramCheck, FileMark, FileStore,
-    GitEntry, GitProbe, ScratchStore, StoreError, StoreRevision, StoredFile, TerminalBackend,
-    WallClock,
+    GitEntry, GitProbe, LoaderEngine, ScratchStore, StoreError, StoreRevision, StoredFile,
+    TerminalBackend, WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -344,6 +344,7 @@ fn traits_are_object_safe() {
     fn _scratch(_: &dyn ScratchStore) {}
     fn _clock(_: &dyn WallClock) {}
     fn _diagram(_: &dyn DiagramCheck) {}
+    fn _loader(_: &dyn LoaderEngine) {}
 }
 
 fn read_of(bytes: &[u8], read_only: bool) -> Result<Option<StoredFile>, StoreError> {

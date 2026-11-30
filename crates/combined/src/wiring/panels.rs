@@ -1,10 +1,11 @@
-//! What the panels run on: the diagram check, the wall clock, the scratch area and the timing.
+//! What the panels run on: the diagram check, the wall clock, the scratch area, the timing and the
+//! loader engine.
 
 use std::sync::Arc;
 
 use super::clock::SystemWallClock;
 use crate::core::PanelTiming;
-use crate::ports::{DiagramCheck, ScratchStore, WallClock};
+use crate::ports::{DiagramCheck, LoaderEngine, ScratchStore, WallClock};
 
 /// The panel parts of [`crate::rpc::ServerParts`].
 pub struct PanelParts {
@@ -12,19 +13,23 @@ pub struct PanelParts {
     pub wall_clock: Arc<dyn WallClock>,
     pub scratch: Arc<dyn ScratchStore>,
     pub timing: PanelTiming,
+    pub loader: Arc<dyn LoaderEngine>,
 }
 
 /// The panel parts of a server nobody configured: fakes for the in-process test servers, and
 /// the real check with no scratch area otherwise. `run_serve` passes its own.
 #[cfg(feature = "test-support")]
 pub fn default_parts() -> PanelParts {
+    use crate::adapters::loader::LoaderLimits;
     use crate::testing::{FakeDiagramCheck, MemoryScratchStore};
 
+    let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
     PanelParts {
         diagram_check: Arc::new(FakeDiagramCheck::new()),
-        wall_clock: Arc::new(SystemWallClock),
+        wall_clock: Arc::clone(&wall),
         scratch: Arc::new(MemoryScratchStore::new()),
         timing: PanelTiming::default(),
+        loader: super::loader::build(LoaderLimits::default(), wall),
     }
 }
 
@@ -32,13 +37,15 @@ pub fn default_parts() -> PanelParts {
 /// inside the tokio runtime.
 #[cfg(not(feature = "test-support"))]
 pub fn default_parts() -> PanelParts {
-    use crate::adapters::loader::DiagramLimits;
+    use crate::adapters::loader::{DiagramLimits, LoaderLimits};
 
+    let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
     PanelParts {
         diagram_check: super::diagram::build(DiagramLimits::default()),
-        wall_clock: Arc::new(SystemWallClock),
+        wall_clock: Arc::clone(&wall),
         scratch: Arc::new(NoScratch),
         timing: PanelTiming::default(),
+        loader: super::loader::build(LoaderLimits::default(), wall),
     }
 }
 

@@ -15,6 +15,7 @@ mod panel_file;
 mod panel_store;
 mod panel_wire;
 mod panels;
+mod records;
 mod render_status;
 mod spaces;
 mod spawn;
@@ -69,6 +70,15 @@ pub use panels::{
     template_spec, valid_panel_folder, CwdRefusal, PanelSkip, TerminalTemplate, DEFAULT_COLS,
     DEFAULT_ROWS, MAX_PANELS, PANELS_DIR, PANEL_FILE, PANEL_ID_MAX_BYTES, PANEL_LIST_MAX,
     PANEL_MAX_BYTES, REASON_MAX_BYTES,
+};
+pub use records::{
+    check_result, finish_run, format_rfc3339_ms, parse_rfc3339_ms, valid_url, Column, ColumnSpec,
+    ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode,
+    RecordType, RecordTypeRegistry, ResultOutcome, RunFailure, RunReport, Schema, SchemaError,
+    SchemaRefusal, ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES, CHECK_STATES,
+    EXT_MAX_BYTES, ISSUE_STATES, POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES,
+    RESULT_MAX_BYTES, RESULT_MAX_DEPTH, SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX,
+    TAG_MAX_BYTES,
 };
 pub use render_status::{
     ClientRender, RenderRecorded, RenderStatuses, RENDER_ERROR_CODE_MAX,

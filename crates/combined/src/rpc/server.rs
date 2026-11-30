@@ -48,7 +48,7 @@ use crate::model::{
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, StoreError, TerminalBackend, WallClock,
+    FileMark, LoaderEngine, StoreError, TerminalBackend, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -372,6 +372,7 @@ struct Server {
     watch_retry: Interval,
     callers: Option<Arc<dyn CallerIdentity>>,
     audit: Arc<dyn McpAudit>,
+    loader_engine: Arc<dyn LoaderEngine>,
     /// The server's own panel channel, for the MCP channels' tool threads.
     mcp_panels: PanelHandle,
     /// MCP slots taken, which is what `max_mcp_connections` counts. A slot is taken by an
@@ -450,6 +451,7 @@ pub async fn serve_watched(
         panel_calls,
         caller_identity,
         mcp_audit,
+        loader_engine,
     } = parts;
     let Watched { watch, list } = watched;
     let file_store_for_lane = Arc::clone(&file_store);
@@ -530,6 +532,7 @@ pub async fn serve_watched(
         watch_retry,
         callers: caller_identity,
         audit: mcp_audit,
+        loader_engine,
         mcp_panels: PanelHandle::new(mcp_calls),
         mcp_slots: 0,
         mcp_lingering: HashSet::new(),
@@ -988,6 +991,7 @@ impl Server {
             panels: self.mcp_panels.clone(),
             inbox: self.inbox_tx.clone(),
             audit: Arc::clone(&self.audit),
+            loader: Arc::clone(&self.loader_engine),
             options: McpOptions {
                 wait: self.options.mcp_wait,
                 poll: self.options.mcp_poll,

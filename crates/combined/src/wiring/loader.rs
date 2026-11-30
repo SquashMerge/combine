@@ -1,0 +1,62 @@
+//! Builds the loader engine the daemon runs with (SPEC.md, Loaders).
+
+use std::sync::Arc;
+
+use crate::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
+use crate::ports::{LoaderEngine, WallClock};
+
+/// Starts the loader engine on its own thread. An engine that can't start is logged once and
+/// the daemon starts anyway: every run answers `LoaderEngineError::Unavailable`.
+pub fn build(limits: LoaderLimits, wall: Arc<dyn WallClock>) -> Arc<dyn LoaderEngine> {
+    let engine = QuickJsLoaderEngine::start(limits, wall);
+    if let Some(reason) = engine.refused() {
+        eprintln!("combined: the loader engine can't start: {reason}");
+    }
+    Arc::new(engine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::{LoaderEngineError, LoaderOutput, LoaderRequest};
+    use futures::executor::block_on;
+
+    struct Fixed;
+
+    impl WallClock for Fixed {
+        fn now_unix_ms(&self) -> u64 {
+            1_700_000_000_000
+        }
+    }
+
+    fn request(source: &str) -> LoaderRequest {
+        LoaderRequest {
+            source: source.to_owned(),
+            params: "{}".to_owned(),
+        }
+    }
+
+    #[test]
+    fn build_gives_an_engine_that_runs_a_loader() {
+        let engine = build(LoaderLimits::default(), Arc::new(Fixed));
+        let run = block_on(engine.run(request(
+            "export default async function load(ctx) { return []; }",
+        )))
+        .expect("the engine runs");
+        assert_eq!(run.output, LoaderOutput::Returned("[]".to_owned()));
+        assert_eq!(run.finished_ms, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn zero_limits_answer_unavailable() {
+        let engine = build(
+            LoaderLimits {
+                memory_limit: 0,
+                ..LoaderLimits::default()
+            },
+            Arc::new(Fixed),
+        );
+        let answer = block_on(engine.run(request("export default () => [];")));
+        assert!(matches!(answer, Err(LoaderEngineError::Unavailable(_))));
+    }
+}

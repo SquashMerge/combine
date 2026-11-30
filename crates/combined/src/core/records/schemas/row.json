@@ -1,0 +1,1 @@
+{"type":"object","additionalProperties":false,"required":["key","cells"],"properties":{"key":{"type":"string","maxLength":4096},"url":{"type":"string","maxLength":4096,"format":"uri"},"cells":{"type":"object"}}}

@@ -16,10 +16,10 @@ use crate::adapters::fs::git_probe::FsGitProbe;
 use crate::adapters::fs::host_id;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::scratch_store::FsScratchStore;
-use crate::adapters::loader::DiagramLimits;
+use crate::adapters::loader::{DiagramLimits, LoaderLimits};
 use crate::core::{Core, CoreConfig, Driver, LayoutTiming, PanelTiming, TerminalList};
 use crate::mcp_server::StderrAudit;
-use crate::ports::{FileStore, TerminalBackend};
+use crate::ports::{FileStore, TerminalBackend, WallClock};
 use crate::rpc::socket::{self, BindError};
 use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats};
 use cli::Command;
@@ -38,6 +38,7 @@ pub mod config;
 pub mod diagram;
 pub mod fd_limit;
 pub mod ids;
+pub mod loader;
 pub mod panels;
 
 /// Why the daemon did not start or stopped.
@@ -242,6 +243,7 @@ pub fn server_parts_with_panels(
         panel_calls: None,
         caller_identity: None,
         mcp_audit: Arc::new(StderrAudit),
+        loader_engine: panels.loader,
     })
 }
 
@@ -333,6 +335,7 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
         });
         // Pele's warm runtime builds now, beside the backend, and lives as long as the daemon.
         let diagram_check = diagram::build(DiagramLimits::default());
+        let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
         let Some(backend) =
             rpc::until_shutdown(shutdown.as_mut(), backend::build(&resolved.backend)).await
         else {
@@ -347,9 +350,10 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
             LayoutTiming::default(),
             PanelParts {
                 diagram_check,
-                wall_clock: Arc::new(SystemWallClock),
+                wall_clock: Arc::clone(&wall),
                 scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
                 timing: PanelTiming::default(),
+                loader: loader::build(LoaderLimits::default(), wall),
             },
         )?;
         parts.caller_identity = backend::caller_identity(&resolved.backend);
