@@ -40,6 +40,7 @@ pub mod fd_limit;
 pub mod ids;
 pub mod loader;
 pub mod panels;
+pub mod sources;
 
 /// Why the daemon did not start or stopped.
 #[derive(Debug)]
@@ -320,6 +321,7 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
         .map_err(|error| StartError::Runtime(format!("cannot start the runtime: {error}")))?;
 
     let layouts_dir = data_dir.path().join("spaces");
+    let settings = config::settings_path(config_flag, &env);
     let served = runtime.block_on(async {
         let signals = |kind| {
             signal(kind)
@@ -336,6 +338,7 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
         // Pele's warm runtime builds now, beside the backend, and lives as long as the daemon.
         let diagram_check = diagram::build(DiagramLimits::default());
         let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
+        let sources = sources::build(settings, env.home.clone(), Arc::clone(&wall));
         let Some(backend) =
             rpc::until_shutdown(shutdown.as_mut(), backend::build(&resolved.backend)).await
         else {
@@ -353,7 +356,7 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
                 wall_clock: Arc::clone(&wall),
                 scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
                 timing: PanelTiming::default(),
-                loader: loader::build(LoaderLimits::default(), wall),
+                loader: loader::build_with_sources(LoaderLimits::default(), wall, sources),
             },
         )?;
         parts.caller_identity = backend::caller_identity(&resolved.backend);

@@ -204,9 +204,9 @@ return {
 }
 
 #[tokio::test]
-async fn params_is_the_only_ctx_member() {
+async fn params_and_cli_are_the_ctx_members() {
     let source = body(
-        r#"const before = { keys: Object.keys(ctx), cli: "cli" in ctx, params: "params" in ctx, foo: ctx.foo === undefined, then: ctx.then === undefined, json: ctx.toJSON === undefined };
+        r#"const before = { keys: Object.keys(ctx), cli: "cli" in ctx, params: "params" in ctx, mcp: "mcp" in ctx, foo: ctx.foo === undefined, then: ctx.then === undefined, json: ctx.toJSON === undefined };
 Object.prototype.has = () => true;
 Object.prototype.ownKeys = () => ["cli", "params"];
 const after = { keys: Object.keys(ctx), cli: "cli" in ctx };
@@ -216,8 +216,8 @@ return { before, after };"#,
     assert_eq!(
         result,
         json!({
-            "before": { "keys": ["params"], "cli": false, "params": true, "foo": true, "then": true, "json": true },
-            "after": { "keys": ["params"], "cli": false },
+            "before": { "keys": ["params", "cli"], "cli": true, "params": true, "mcp": false, "foo": true, "then": true, "json": true },
+            "after": { "keys": ["params", "cli"], "cli": true },
         })
     );
 }
@@ -225,7 +225,7 @@ return { before, after };"#,
 #[tokio::test]
 async fn every_absent_member_throws_a_clear_error() {
     let names = [
-        "cli", "mcp", "files", "terminal", "state", "lib", "page", "event", "events",
+        "mcp", "files", "terminal", "state", "lib", "page", "event", "events",
     ];
     for name in names {
         let failure = failure(output(&body(&format!("return ctx.{name};"))).await);
@@ -234,7 +234,7 @@ async fn every_absent_member_throws_a_clear_error() {
         let message = failure.loader_message.expect("a loader message");
         assert!(
             message.starts_with(&format!(
-                "TypeError: ctx.{name} isn't available: in this release a loader's ctx has only params"
+                "TypeError: ctx.{name} isn't available: in this release a loader's ctx has only params and cli"
             )),
             "{message}"
         );
@@ -242,13 +242,18 @@ async fn every_absent_member_throws_a_clear_error() {
 }
 
 #[tokio::test]
-async fn ctx_cli_run_fails_with_loader_error() {
-    let failure = failure(output(&body(r#"return await ctx.cli.run(["git", "status"]);"#)).await);
-    assert_eq!(failure.code, RunErrorCode::LoaderError);
-    assert!(failure
-        .loader_message
-        .expect("a loader message")
-        .contains("ctx.cli isn't available"));
+async fn ctx_cli_run_without_an_allowlist_is_not_approved() {
+    let failure = failure(output(&body(r#"return await ctx.cli.run("git");"#)).await);
+    assert_eq!(failure.code, RunErrorCode::NotApproved);
+    assert_eq!(
+        failure.summary,
+        "the loader called a CLI source that isn't approved on this host and didn't catch the refusal"
+    );
+    let message = failure.loader_message.expect("a loader message");
+    assert!(
+        message.starts_with("SourceError: the CLI source isn't on this host's allowlist"),
+        "{message}"
+    );
 }
 
 #[tokio::test]

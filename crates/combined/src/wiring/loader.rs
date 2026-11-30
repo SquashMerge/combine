@@ -3,12 +3,22 @@
 use std::sync::Arc;
 
 use crate::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
-use crate::ports::{LoaderEngine, WallClock};
+use crate::ports::{CliSources, LoaderEngine, NoCliSources, WallClock};
 
-/// Starts the loader engine on its own thread. An engine that can't start is logged once and
-/// the daemon starts anyway: every run answers `LoaderEngineError::Unavailable`.
+/// Starts the loader engine on its own thread, with no CLI sources.
 pub fn build(limits: LoaderLimits, wall: Arc<dyn WallClock>) -> Arc<dyn LoaderEngine> {
-    let engine = QuickJsLoaderEngine::start(limits, wall);
+    build_with_sources(limits, wall, Arc::new(NoCliSources))
+}
+
+/// Starts the loader engine on its own thread; its loaders may call `sources`. An engine that
+/// can't start is logged once and the daemon starts anyway: every run answers
+/// `LoaderEngineError::Unavailable`.
+pub fn build_with_sources(
+    limits: LoaderLimits,
+    wall: Arc<dyn WallClock>,
+    sources: Arc<dyn CliSources>,
+) -> Arc<dyn LoaderEngine> {
+    let engine = QuickJsLoaderEngine::start_with_sources(limits, wall, sources);
     if let Some(reason) = engine.refused() {
         eprintln!("combined: the loader engine can't start: {reason}");
     }
