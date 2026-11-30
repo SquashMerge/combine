@@ -230,9 +230,10 @@ impl SessionPhase for LivePhase {
 mod tests {
     use std::collections::BTreeMap;
     use std::net::Shutdown;
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     use std::sync::Mutex;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use combine_protocol::{
         Ack, AttachRequestOptions, Attached, AttachmentId, BackendGeneration, BackendInfo,
@@ -247,17 +248,19 @@ mod tests {
     };
 
     use super::super::attachments::StreamId;
-    use super::super::link::ticking_reader;
+    use super::super::link::{ticking_reader, Connector, Link};
+    use super::super::local::{LocalSocketConnector, SocketGuardEnv};
     use super::super::model::{
         BackendView, ConfigStatus, ConnectionState, DecimalU64, HostView, SpaceView,
     };
     use super::super::outbound::SendError;
     use super::super::registry::HostRegistry;
     use super::super::spawn::SpawnSink;
+    use super::super::ssh::SshConnector;
     use super::super::supervisor::HostEvents;
     use super::super::testing::{
-        host_id, recv, Delivered, LayoutEvent, RecordingEvents, RecordingLayoutSink,
-        RecordingSpawnSink, RecordingTerminalSink, HOST_A, WAIT,
+        host_id, recv, write_fake_ssh, Delivered, LayoutEvent, RecordingEvents,
+        RecordingLayoutSink, RecordingSpawnSink, RecordingTerminalSink, ShortTempDir, HOST_A, WAIT,
     };
     use super::*;
     use combine_protocol::{AgentInfo, AgentKind, AgentState, TerminalInfo, TerminalState};
@@ -534,21 +537,69 @@ mod tests {
         assert_eq!(result, Err(SendError::NotConnected));
     }
 
-    /// #142: the daemon shuts its end down but keeps it open while the writer still holds more
-    /// than the socket buffers take. On macOS that write blocks for ever, because the peer
-    /// drains nothing, so the session could never join its writer. Ending the link's writes
-    /// when the reads end fails the write instead.
-    #[test]
-    fn a_session_ends_while_its_writer_is_blocked_on_a_shut_down_peer() {
-        let (events, _rx) = RecordingEvents::new();
-        let mut rig = start(events);
-        read_client(&mut rig.daemon);
-        // About 256 KiB, far more than the two 8 KiB socket buffers: the writer blocks, and the
-        // daemon reads none of it.
+    /// Counts the writes a writer entered and the ones that returned.
+    #[derive(Default)]
+    struct WriteGate {
+        entered: AtomicU64,
+        returned: AtomicU64,
+    }
+
+    impl WriteGate {
+        /// Waits until one write has been in progress, the same one, for a while: the writer
+        /// is blocked in it. Panics if that doesn't happen within [`WAIT`].
+        fn wait_blocked(&self) {
+            let deadline = Instant::now() + WAIT;
+            let mut seen = None;
+            let mut since = Instant::now();
+            while Instant::now() < deadline {
+                let entered = self.entered.load(SeqCst);
+                let in_write = entered == self.returned.load(SeqCst) + 1;
+                if in_write && seen == Some(entered) {
+                    if since.elapsed() >= Duration::from_millis(300) {
+                        return;
+                    }
+                } else {
+                    seen = in_write.then_some(entered);
+                    since = Instant::now();
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            panic!("the writer never blocked in a write");
+        }
+    }
+
+    struct GatedWriter<'a> {
+        inner: &'a mut (dyn Write + Send),
+        gate: Arc<WriteGate>,
+    }
+
+    impl Write for GatedWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.gate.entered.fetch_add(1, SeqCst);
+            let written = self.inner.write(buf);
+            self.gate.returned.fetch_add(1, SeqCst);
+            written
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    /// Runs a live session over a connector's `link`, with far more queued for the writer than
+    /// any socket or pipe buffer holds, so the writer blocks while the peer reads nothing. The
+    /// link's own write ender is the one the session gets.
+    fn run_blocked_session(link: Link) -> (Arc<WriteGate>, mpsc::Receiver<SessionEnd>) {
+        let host = host_id(HOST_A);
+        let outbound = Arc::new(Outbound::default());
+        let attachments = Arc::new(Attachments::new(RecordingTerminalSink::new()));
+        let mut phase = LivePhase::new(Arc::clone(&outbound), attachments);
+        phase.prepare(&host);
+        // 256 KiB, past a 16 KiB socket pair and a 64 KiB pipe.
         let space = "s".repeat(1024);
         for _ in 0..256 {
-            rig.outbound
-                .send(&host_id(HOST_A), RequestKind::Layout, |request| {
+            outbound
+                .send(&host, RequestKind::Layout, |request| {
                     ClientMessage::WatchLayout(WatchLayout {
                         request,
                         space: space.clone(),
@@ -556,8 +607,98 @@ mod tests {
                 })
                 .expect("queued");
         }
-        // `end_session` shuts the daemon's end down and keeps it open until the session ends.
-        assert_eq!(end_session(rig), SessionEnd::Closed);
+        let gate = Arc::new(WriteGate::default());
+        let gated = Arc::clone(&gate);
+        let (done, ended) = mpsc::channel();
+        thread::spawn(move || {
+            let mut link = link;
+            let (events, _published) = RecordingEvents::new();
+            let end_writes = link.end_writes();
+            let end = phase.run(SessionIo {
+                host_id: &host,
+                reader: &mut *link.reader,
+                writer: &mut GatedWriter {
+                    inner: &mut *link.writer,
+                    gate: gated,
+                },
+                end_writes: &*end_writes,
+                events: &*events,
+            });
+            let _ = done.send(end);
+            let _ = link.finish();
+        });
+        (gate, ended)
+    }
+
+    /// #142: the daemon shuts its end down, but keeps it open, while the writer is blocked in a
+    /// write. On macOS that write never returns, since the peer drains nothing, so the session
+    /// could never join its writer. A local socket link's write ender shuts the write half, which
+    /// fails the write.
+    #[test]
+    fn a_local_session_ends_while_its_writer_is_blocked_on_a_shut_down_daemon() {
+        let dir = ShortTempDir::new();
+        let path = dir.path().join("d.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let link = LocalSocketConnector::new(path, SocketGuardEnv::default())
+            .connect()
+            .expect("connect");
+        let (daemon, _) = listener.accept().expect("accept");
+        let (gate, ended) = run_blocked_session(link);
+        gate.wait_blocked();
+        daemon.shutdown(Shutdown::Both).expect("shut down");
+        assert_eq!(
+            ended.recv_timeout(WAIT).expect("the session ends"),
+            SessionEnd::Closed
+        );
+        drop(daemon);
+    }
+
+    /// Writes a fake `ssh` that waits for `go`, then does `then`, keeping its stdin open and
+    /// unread throughout. It ends by becoming `sleep`, so the child the link reaps is the only
+    /// process holding stdin, as with a real `ssh`.
+    fn ssh_link(dir: &ShortTempDir, then: &str) -> (Link, std::path::PathBuf) {
+        let go = dir.path().join("go");
+        let ssh = write_fake_ssh(
+            dir.path(),
+            &format!(
+                "while [ ! -e '{}' ]; do sleep 0.05; done\n{then}\nexec sleep 60",
+                go.display()
+            ),
+        );
+        let link = SshConnector::new(ssh, "h", "combined")
+            .connect()
+            .expect("run the fake ssh");
+        (link, go)
+    }
+
+    /// #142: the `ssh` child closes its stdout but lives on, holding stdin open and unread,
+    /// while the writer is blocked on that pipe. Ending the link's writes reaps the child after
+    /// the usual wait, which frees the write.
+    #[test]
+    fn an_ssh_session_ends_when_the_child_closes_stdout_but_holds_stdin() {
+        let dir = ShortTempDir::new();
+        let (link, go) = ssh_link(&dir, "exec 1>&-");
+        let (gate, ended) = run_blocked_session(link);
+        gate.wait_blocked();
+        std::fs::write(go, b"").expect("go");
+        assert_eq!(
+            ended.recv_timeout(WAIT).expect("the session ends"),
+            SessionEnd::Closed
+        );
+    }
+
+    /// #142: as above, but the child sends a frame that doesn't decode instead of closing its
+    /// stdout.
+    #[test]
+    fn an_ssh_session_ends_on_a_bad_frame_while_the_child_holds_stdin() {
+        let dir = ShortTempDir::new();
+        // A two-byte frame: a text message whose JSON is just `{`.
+        let (link, go) = ssh_link(&dir, r"printf '\000\000\000\002\001{'");
+        let (gate, ended) = run_blocked_session(link);
+        gate.wait_blocked();
+        std::fs::write(go, b"").expect("go");
+        let end = ended.recv_timeout(WAIT).expect("the session ends");
+        assert!(matches!(end, SessionEnd::Protocol(_)), "ended with {end:?}");
     }
 
     #[test]

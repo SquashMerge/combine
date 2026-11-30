@@ -77,8 +77,8 @@ pub type Closer = Arc<dyn Fn() + Send + Sync>;
 /// On macOS a write to a Unix socket whose peer has shut itself down, but still holds its
 /// descriptor, blocks for ever: the peer reads no more, so the buffer never drains. A socket
 /// link's writes end by shutting down the socket's write half, which wakes that write with a
-/// broken pipe. An `ssh` link's writes need nothing: when the child exits, its stdin pipe has no
-/// reader and a write fails at once.
+/// broken pipe. An `ssh` link's writes end when the child exits and its stdin pipe has no
+/// reader: the child gets the usual wait to exit by itself and is killed after it.
 pub type WriteEnd = Arc<dyn Fn() + Send + Sync>;
 
 /// Reports how the other end of a link ended, after the link's streams are dropped.
