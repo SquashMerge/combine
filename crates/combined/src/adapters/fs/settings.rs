@@ -1,0 +1,244 @@
+//! Reads the host's settings.json and keeps it current (SPEC.md, Data sources).
+//!
+//! The file is read whole, strictly, through [`parse_host_settings`]. A notify watch on its
+//! folder and a re-read every 30 s notice a change, including a rename over the file. A file
+//! that is invalid or can't be read keeps the last good settings; a missing one empties them.
+//! One line is logged each time the bytes change, with the path, the error kind and its detail,
+//! and never any of the file's text.
+
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread;
+use std::time::Duration;
+
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::model::{
+    parse_host_settings, EntryState, HostSettings, SettingsError, SettingsErrorKind,
+    SETTINGS_MAX_BYTES,
+};
+use crate::ports::{SettingsSnapshot, SettingsState, SettingsWatch};
+
+/// How often the file is read again even when the watch reported nothing, and a watch that
+/// failed to arm is tried again.
+const REREAD: Duration = Duration::from_secs(30);
+
+/// What one read of the file found, as compared with the read before.
+#[derive(PartialEq, Eq)]
+enum Found {
+    Missing,
+    Unreadable(String),
+    Bytes(Vec<u8>),
+}
+
+struct Current {
+    snapshot: SettingsSnapshot,
+    last: Option<Found>,
+    /// A valid file was loaded at some point.
+    loaded_once: bool,
+}
+
+struct Inner {
+    path: PathBuf,
+    log: Arc<dyn Fn(&str) + Send + Sync>,
+    current: Mutex<Current>,
+}
+
+/// settings.json, read and watched.
+pub struct FsSettingsWatch {
+    inner: Arc<Inner>,
+}
+
+impl FsSettingsWatch {
+    /// Reads `path` and watches it, logging to stderr.
+    pub fn start(path: PathBuf) -> FsSettingsWatch {
+        FsSettingsWatch::start_with_log(path, Arc::new(|line: &str| eprintln!("combined: {line}")))
+    }
+
+    /// Reads `path` once, then watches it from the `combined-settings` thread.
+    pub fn start_with_log(path: PathBuf, log: Arc<dyn Fn(&str) + Send + Sync>) -> FsSettingsWatch {
+        let watch = FsSettingsWatch::unwatched(path, log);
+        let weak = Arc::downgrade(&watch.inner);
+        // A thread that won't spawn leaves the settings as read at start.
+        let _ = thread::Builder::new()
+            .name("combined-settings".to_string())
+            .spawn(move || watch_loop(weak));
+        watch
+    }
+
+    /// Reads `path` once and starts no thread: [`FsSettingsWatch::reread`] is the only way to
+    /// see a change.
+    pub fn unwatched(path: PathBuf, log: Arc<dyn Fn(&str) + Send + Sync>) -> FsSettingsWatch {
+        let watch = FsSettingsWatch {
+            inner: Arc::new(Inner {
+                path,
+                log,
+                current: Mutex::new(Current {
+                    snapshot: SettingsSnapshot::missing(),
+                    last: None,
+                    loaded_once: false,
+                }),
+            }),
+        };
+        watch.reread();
+        watch
+    }
+
+    /// Reads the file again and applies what it holds.
+    pub fn reread(&self) {
+        self.inner.reread();
+    }
+}
+
+impl SettingsWatch for FsSettingsWatch {
+    fn current(&self) -> SettingsSnapshot {
+        self.inner.lock().snapshot.clone()
+    }
+}
+
+impl Inner {
+    fn lock(&self) -> MutexGuard<'_, Current> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reread(&self) {
+        let read = read_file(&self.path);
+        let line = {
+            let mut current = self.lock();
+            if current.last.as_ref() == Some(&read) {
+                return;
+            }
+            let line = self.apply(&mut current, &read);
+            current.last = Some(read);
+            line
+        };
+        if let Some(line) = line {
+            (self.log)(&line);
+        }
+    }
+
+    /// Applies one read to `current` and returns the line to log, if any.
+    fn apply(&self, current: &mut Current, read: &Found) -> Option<String> {
+        let path = self.path.display();
+        let failure = match read {
+            Found::Missing => {
+                let was_loaded = current.loaded_once;
+                let changed = current.snapshot.state != SettingsState::Missing;
+                if changed {
+                    current.snapshot = SettingsSnapshot {
+                        settings: Arc::new(HostSettings::empty()),
+                        state: SettingsState::Missing,
+                        generation: current.snapshot.generation + 1,
+                    };
+                }
+                current.loaded_once = false;
+                return was_loaded
+                    .then(|| format!("{path} is gone; no CLI source runs until it is back"));
+            }
+            Found::Unreadable(detail) => SettingsError {
+                kind: SettingsErrorKind::Unreadable,
+                detail: detail.clone(),
+            },
+            Found::Bytes(bytes) => match std::str::from_utf8(bytes) {
+                Err(_) => SettingsError {
+                    kind: SettingsErrorKind::Json,
+                    detail: "settings.json isn't valid UTF-8".to_string(),
+                },
+                Ok(text) => match parse_host_settings(text) {
+                    Ok(settings) => {
+                        let sources = settings.entries().len();
+                        let approved = settings
+                            .entries()
+                            .iter()
+                            .filter(|entry| settings.state(entry) == EntryState::Approved)
+                            .count();
+                        current.snapshot = SettingsSnapshot {
+                            settings: Arc::new(settings),
+                            state: SettingsState::Loaded,
+                            generation: current.snapshot.generation + 1,
+                        };
+                        current.loaded_once = true;
+                        return Some(format!(
+                            "{path} loaded: {sources} CLI sources, {approved} approved"
+                        ));
+                    }
+                    Err(error) => error,
+                },
+            },
+        };
+        let line = format!(
+            "{path} can't be used ({}): {}; CLI sources keep the last good allowlist",
+            failure.kind.as_str(),
+            failure.detail
+        );
+        current.snapshot.state = SettingsState::Invalid(failure);
+        Some(line)
+    }
+}
+
+/// Reads at most [`SETTINGS_MAX_BYTES`] + 1 bytes of the file at `path`.
+fn read_file(path: &Path) -> Found {
+    let unreadable = |kind: io::ErrorKind| {
+        Found::Unreadable(format!("settings.json couldn't be read ({kind:?})"))
+    };
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Found::Missing,
+        Err(error) => return unreadable(error.kind()),
+    };
+    match file.metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Found::Unreadable("settings.json isn't a regular file".to_string()),
+        Err(error) => return unreadable(error.kind()),
+    }
+    let mut bytes = Vec::new();
+    match file
+        .take(SETTINGS_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) => Found::Bytes(bytes),
+        Err(error) => unreadable(error.kind()),
+    }
+}
+
+/// Arms a non-recursive watch on the file's folder, sending a unit for each event.
+fn arm(path: &Path, events: &mpsc::Sender<()>) -> Option<RecommendedWatcher> {
+    let folder = path.parent()?;
+    let events = events.clone();
+    let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
+        let _ = events.send(());
+    })
+    .ok()?;
+    watcher.watch(folder, RecursiveMode::NonRecursive).ok()?;
+    Some(watcher)
+}
+
+fn watch_loop(inner: Weak<Inner>) {
+    let (events_tx, events_rx) = mpsc::channel();
+    let mut watcher: Option<RecommendedWatcher> = None;
+    loop {
+        if watcher.is_none() {
+            let Some(path) = inner.upgrade().map(|inner| inner.path.clone()) else {
+                return;
+            };
+            watcher = arm(&path, &events_tx);
+            if watcher.is_some() {
+                // Whatever changed before the watch was armed.
+                if let Some(inner) = inner.upgrade() {
+                    inner.reread();
+                }
+            }
+        }
+        match events_rx.recv_timeout(REREAD) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        inner.reread();
+    }
+}
