@@ -229,6 +229,21 @@ describe('rail', () => {
     expect(declarations('.add-terminal .command')).not.toHaveProperty('text-overflow');
   });
 
+  it('keeps the terminal action beside its entry, hidden until the row is hovered or focused', () => {
+    expect(declarations('.terminal-action')).toMatchObject({
+      flex: 'none',
+      width: '24px',
+      color: 'transparent',
+    });
+    expect(declarations('.space-terminals > li[data-actionable="true"] > .terminal-entry')).toMatchObject({
+      flex: '1 1 auto',
+      'min-width': '0',
+    });
+    expect(declarations('.space-terminals > li:hover > .terminal-action').color).toBe('var(--text-muted)');
+    expect(declarations('.space-terminals > li:focus-within > .terminal-action').color).toBe('var(--text-muted)');
+    expect(declarations('.space-terminals > li > .terminal-action:hover:not(:disabled)').color).toBe('var(--text)');
+  });
+
   it('borders the active terminal entry in purple', () => {
     expect(declarations('li[aria-current="true"] > .terminal-entry')).toEqual({
       background: 'var(--raised)',

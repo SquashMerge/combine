@@ -40,6 +40,13 @@ export interface SpawnPort {
   spawnTerminal(hostId: HostId, space: string, source: SpawnSource): Promise<TermId>;
 }
 
+export interface TerminalActionPort {
+  /** Stops a running terminal's program; resolves when the host says it is ended, rejects with TerminalActionError. */
+  endTerminal(hostId: HostId, space: string, terminal: TermId): Promise<void>;
+  /** Takes an exited terminal off the host's list; resolves when the host says it is removed, rejects with TerminalActionError. */
+  removeTerminal(hostId: HostId, space: string, terminal: TermId): Promise<void>;
+}
+
 export interface OpenUrlPort {
   /** Asks the shell to open the URL in the system browser. Never rejects; a refusal is a no-op. */
   openUrl(url: string): Promise<void>;

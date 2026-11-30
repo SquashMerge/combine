@@ -1,6 +1,9 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from '../../src/shell/App';
+import { TerminalList } from '../../src/shell/TerminalList';
+import { terminalKey } from '../../src/model/agent';
+import type { TermId } from '../../src/model/ids';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemorySpawnPort } from '../support/memorySpawnPort';
@@ -330,5 +333,98 @@ describe('the rail’s agent badges', () => {
     expect(entry().querySelector('b')).toBeNull();
     expect(entry().querySelector('.agent-word')?.textContent).toBe('<b>x</b>');
     expect(entry().querySelector('.agent-badge')?.getAttribute('title')).toBe('<img src=x onerror=alert(1)>');
+  });
+});
+
+describe('a terminal row’s action', () => {
+  const rows = [
+    terminal('t1', 'first', 'cmd one', 'running'),
+    terminal('t2', 'second', 'cmd two', 'exited'),
+    terminal('t3', 'third', 'cmd three', 'waiting'),
+    terminal('t4', 'fourth', 'cmd four', 'idle'),
+    terminal('t5', 'fifth', 'cmd five', 'unknown'),
+  ];
+  const alpha = space(HOST_A, '/src/alpha', rows);
+
+  function list(
+    props: Partial<React.ComponentProps<typeof TerminalList>> = {},
+    connection: Parameters<typeof host>[2] = connected,
+  ) {
+    return render(
+      <TerminalList
+        host={host('mac', HOST_A, connection, [alpha])}
+        space={alpha}
+        active={new Map()}
+        seen={new Map()}
+        onSelectTerminal={() => undefined}
+        {...props}
+      />,
+    );
+  }
+
+  const row = (id: string) => document.querySelector(`li[data-term-id="${id}"]`) as HTMLElement;
+  const action = (id: string) => row(id).querySelector('button.terminal-action') as HTMLButtonElement | null;
+
+  it('an exited terminal’s row offers Remove terminal: <name> after its entry', () => {
+    list({ onTerminalAction: () => undefined });
+    const button = action('t2');
+    expect(button?.getAttribute('aria-label')).toBe('Remove terminal: second');
+    expect(button?.getAttribute('title')).toBe('Remove terminal: second');
+    expect(button?.textContent).toBe('×');
+    expect(button?.querySelector('[aria-hidden="true"]')?.textContent).toBe('×');
+    expect(button?.previousElementSibling?.className).toBe('terminal-entry');
+    expect(row('t2').getAttribute('data-actionable')).toBe('true');
+  });
+
+  it('a running row offers End terminal…: <name>', () => {
+    list({ onTerminalAction: () => undefined });
+    const button = action('t1');
+    expect(button?.getAttribute('aria-label')).toBe('End terminal…: first');
+    expect(button?.textContent).toBe('■');
+    expect(button?.previousElementSibling?.className).toBe('terminal-entry');
+  });
+
+  it('waiting, idle and unknown rows offer nothing', () => {
+    list({ onTerminalAction: () => undefined });
+    for (const id of ['t3', 't4', 't5']) {
+      expect(action(id)).toBeNull();
+      expect(row(id).hasAttribute('data-actionable')).toBe(false);
+    }
+  });
+
+  it('no action without a handler or while the host isn’t connected', () => {
+    const bare = list();
+    expect(document.querySelectorAll('button.terminal-action')).toHaveLength(0);
+    bare.unmount();
+    list({ onTerminalAction: () => undefined }, { kind: 'reconnecting', attempt: 1 });
+    expect(document.querySelectorAll('button.terminal-action')).toHaveLength(0);
+  });
+
+  it('the button is focusable and follows the entry', () => {
+    list({ onTerminalAction: () => undefined });
+    const button = action('t1') as HTMLButtonElement;
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    expect(button.hasAttribute('tabindex')).toBe(false);
+    expect([...row('t1').children].map((child) => child.tagName)).toEqual(['BUTTON', 'BUTTON']);
+  });
+
+  it('a keyboard click (detail 0) passes key, a pointer click passes pointer', () => {
+    const onTerminalAction = vi.fn();
+    list({ onTerminalAction });
+    fireEvent.click(action('t1') as HTMLElement, { detail: 0 });
+    fireEvent.click(action('t1') as HTMLElement, { detail: 1 });
+    fireEvent.click(action('t2') as HTMLElement, { detail: 1 });
+    expect(onTerminalAction.mock.calls.map(([t, kind, opener]) => [t.id, kind, opener])).toEqual([
+      ['t1', 'end', 'key'],
+      ['t1', 'end', 'pointer'],
+      ['t2', 'remove', 'pointer'],
+    ]);
+  });
+
+  it('a busy terminal’s button is disabled', () => {
+    list({ onTerminalAction: () => undefined, busy: new Set([terminalKey(HOST_A, 't2' as TermId)]) });
+    expect(action('t2')?.disabled).toBe(true);
+    expect(action('t1')?.disabled).toBe(false);
   });
 });

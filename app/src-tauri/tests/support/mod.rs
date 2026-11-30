@@ -93,6 +93,20 @@ impl PanelDaemon {
         }
     }
 
+    /// Spawns another sh in the project, so it is listed once the daemon starts; call it before start.
+    pub fn seed_terminal(&self) -> TermId {
+        let spec = SpawnSpec {
+            argv: vec!["sh".to_string()],
+            cwd: self.work.to_string_lossy().into_owned(),
+            env: Default::default(),
+            labels: Default::default(),
+            cols: 80,
+            rows: 24,
+        };
+        futures::executor::block_on(TerminalBackend::spawn(&*self.backend, spec))
+            .expect("seed another terminal")
+    }
+
     pub fn work(&self) -> &Path {
         &self.work
     }

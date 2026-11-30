@@ -18,6 +18,7 @@ pub mod session;
 pub mod spawn;
 pub mod ssh;
 pub mod supervisor;
+pub mod terminal_actions;
 pub mod terminals;
 pub mod text;
 

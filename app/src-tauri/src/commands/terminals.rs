@@ -160,6 +160,8 @@ impl IpcTerminalEvent {
             | DaemonMessage::PanelClosed(_)
             | DaemonMessage::PanelPinned(_)
             | DaemonMessage::PanelReopened(_)
+            | DaemonMessage::TerminalEnded(_)
+            | DaemonMessage::TerminalRemoved(_)
             | DaemonMessage::McpOpened(_)
             | DaemonMessage::Mcp(_)
             | DaemonMessage::Data(_) => return None,
@@ -651,6 +653,16 @@ mod tests {
             attachment: AttachmentId(attachment),
             epoch: Epoch(epoch),
             seq: Seq(seq),
+        }
+    }
+
+    #[test]
+    fn terminal_action_replies_are_not_terminal_events() {
+        for message in [
+            json!({"type": "terminal_ended", "request": 1, "space": "/work", "terminal": "hc:t1"}),
+            json!({"type": "terminal_removed", "request": 2, "space": "/work", "terminal": "hc:t1"}),
+        ] {
+            assert_eq!(IpcTerminalEvent::from_message(&decode(&message)), None);
         }
     }
 

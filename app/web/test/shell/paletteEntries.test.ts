@@ -414,4 +414,65 @@ describe('paletteEntries', () => {
       expect(calls).toEqual(['/src/alpha']);
     });
   });
+
+  describe('terminal actions', () => {
+    const alpha = { hostId: HOST_A, path: '/src/alpha' };
+    const listing = (connection: Parameters<typeof host>[2] = connected) =>
+      snapshot([
+        host('mac', HOST_A, connection, [
+          space(HOST_A, '/src/alpha', [
+            terminal('t1', 'first', 'sh', 'running'),
+            terminal('t2', 'second', 'make', 'exited'),
+            terminal('t3', 'third', 'sh', 'waiting'),
+            terminal('t4', 'fourth', 'sh', 'idle'),
+          ]),
+          space(HOST_A, '/src/zed', [terminal('t5', 'other', 'sh', 'running')]),
+        ]),
+      ]);
+    const mine = (entries: ReturnType<typeof buildPaletteEntries>) =>
+      entries.filter((entry) => /^(end|remove)-terminal:/.test(entry.id));
+
+    it('the terminal-action space lists End terminal…: and Remove terminal: entries with host, folder and command', () => {
+      const entries = mine(buildPaletteEntries(listing(), null, null, alpha));
+      expect(entries.map((entry) => [entry.id, entry.label, entry.detail])).toEqual([
+        [`end-terminal:${spaceKeyId(alpha)}:t1`, 'End terminal…: first', 'mac alpha sh'],
+        [`remove-terminal:${spaceKeyId(alpha)}:t2`, 'Remove terminal: second', 'mac alpha make'],
+      ]);
+      expect(entries.map((entry) => entry.action)).toEqual([
+        { kind: 'end-terminal', space: alpha, terminalId: 't1' },
+        { kind: 'remove-terminal', space: alpha, terminalId: 't2' },
+      ]);
+      const focus = buildPaletteEntries(listing(), null, null, alpha).find((entry) => entry.id.startsWith('terminal:'));
+      expect(entries[0]?.group).toBe(focus?.group);
+      expect(entries[0]?.detailMarked).toEqual(['mac ', { code: 'alpha' }, ' ', { code: 'sh' }]);
+    });
+
+    it('no terminal-action entries for a null space, another space or a disconnected host', () => {
+      expect(mine(buildPaletteEntries(listing()))).toEqual([]);
+      expect(mine(buildPaletteEntries(listing(), null, null, null))).toEqual([]);
+      expect(mine(buildPaletteEntries(listing(), null, null, { hostId: HOST_B, path: '/src/alpha' }))).toEqual([]);
+      expect(
+        mine(buildPaletteEntries(listing({ kind: 'reconnecting', attempt: 1 }), null, null, alpha)),
+      ).toEqual([]);
+    });
+
+    it('runPaletteAction passes the opener to onEndTerminal and calls onRemoveTerminal', () => {
+      const calls: unknown[] = [];
+      const handlers = {
+        onSelectSpace: () => undefined,
+        onSelectTerminal: () => undefined,
+        onRetryHost: () => undefined,
+        onEndTerminal: (...args: unknown[]) => calls.push(['end', ...args]),
+        onRemoveTerminal: (...args: unknown[]) => calls.push(['remove', ...args]),
+      };
+      runPaletteAction({ kind: 'end-terminal', space: alpha, terminalId: 't1' as never }, handlers, 'key');
+      runPaletteAction({ kind: 'end-terminal', space: alpha, terminalId: 't1' as never }, handlers);
+      runPaletteAction({ kind: 'remove-terminal', space: alpha, terminalId: 't2' as never }, handlers, 'key');
+      expect(calls).toEqual([
+        ['end', alpha, 't1', 'key'],
+        ['end', alpha, 't1', 'pointer'],
+        ['remove', alpha, 't2'],
+      ]);
+    });
+  });
 });

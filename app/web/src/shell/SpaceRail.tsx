@@ -1,11 +1,19 @@
 import { type ReactNode, useState } from 'react';
 import { NO_SEEN, type Seen, attentionParts, spaceAttention } from '../model/agent';
-import { type HostView, type HostsSnapshot, isConnected, isLive } from '../model/hosts';
+import {
+  type HostView,
+  type HostsSnapshot,
+  type TerminalSummary,
+  isConnected,
+  isLive,
+} from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
+import type { TerminalActionKind } from '../model/terminalActions';
 import type { HostsPort } from '../ipc/port';
 import { StateGlyph, type GlyphShape } from '../panels/StateGlyph';
 import { connectionShape, describeConnection } from './connectionText';
+import type { CloseOpener } from './closeQuestion';
 import { sortSpaces } from './order';
 import { type ActiveTerminals, TerminalList } from './TerminalList';
 import logoUrl from './combine-icon-small.svg';
@@ -28,6 +36,15 @@ interface SpaceRailProps {
   seen?: Seen;
   /** The in-app notices, shown under the header. */
   notices?: ReactNode;
+  /** Ends or removes a terminal; only the selected space's rows offer it. */
+  onTerminalAction?: (
+    space: SpaceKey,
+    terminal: TerminalSummary,
+    action: TerminalActionKind,
+    opener: CloseOpener,
+  ) => void;
+  /** The terminals with an action in flight, by `terminalKey`. */
+  busyTerminals?: ReadonlySet<string>;
 }
 
 const ATTENTION_SHAPES: Record<'blocked' | 'error' | 'done', GlyphShape> = {
@@ -55,6 +72,8 @@ interface HostSectionProps {
   onToggleSpace: (id: string, expanded: boolean) => void;
   addTerminal: ReactNode;
   seen: Seen;
+  onTerminalAction: SpaceRailProps['onTerminalAction'];
+  busyTerminals: ReadonlySet<string> | undefined;
 }
 
 function HostSection({
@@ -70,6 +89,8 @@ function HostSection({
   onToggleSpace,
   addTerminal,
   seen,
+  onTerminalAction,
+  busyTerminals,
 }: HostSectionProps) {
   const { connection } = host;
   const [retryError, setRetryError] = useState<string | null>(null);
@@ -166,6 +187,13 @@ function HostSection({
                   active={active}
                   seen={seen}
                   onSelectTerminal={onSelectTerminal}
+                  onTerminalAction={
+                    isSelected && onTerminalAction !== undefined
+                      ? (terminal, action, opener) =>
+                          onTerminalAction(space.key, terminal, action, opener)
+                      : undefined
+                  }
+                  busy={busyTerminals}
                 />
               )}
             </li>
@@ -203,6 +231,8 @@ export function SpaceRail({
   addTerminal,
   seen = NO_SEEN,
   notices,
+  onTerminalAction,
+  busyTerminals,
 }: SpaceRailProps) {
   const { config, hosts } = snapshot;
   const [disclosure, setDisclosure] = useState<Disclosure>({
@@ -262,6 +292,8 @@ export function SpaceRail({
             onToggleSpace={toggleSpace}
             addTerminal={addTerminal}
             seen={seen}
+            onTerminalAction={onTerminalAction}
+            busyTerminals={busyTerminals}
           />
         ))
       )}

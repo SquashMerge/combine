@@ -23,6 +23,8 @@ pub enum RequestKind {
     Attach,
     Resume,
     Panel,
+    /// `end_terminal` and `remove_terminal`.
+    TerminalAction,
 }
 
 /// What the writer thread receives.

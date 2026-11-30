@@ -1,8 +1,16 @@
 import { type Seen, agentBadge, terminalKey } from '../model/agent';
-import { type HostView, type SpaceView, isConnected, isLive } from '../model/hosts';
+import {
+  type HostView,
+  type SpaceView,
+  type TerminalSummary,
+  isConnected,
+  isLive,
+} from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, folderName, spaceKeyId } from '../model/space';
+import { type TerminalActionKind, terminalActionFor } from '../model/terminalActions';
 import { StateGlyph, agentStateShape, terminalStateShape } from '../panels/StateGlyph';
+import type { CloseOpener } from './closeQuestion';
 
 export type ActiveTerminals = ReadonlyMap<string, TermId>;
 
@@ -13,10 +21,31 @@ interface TerminalListProps {
   /** The `done` turns this client has viewed. */
   seen: Seen;
   onSelectTerminal: (space: SpaceKey, id: TermId) => void;
+  /** Offers End on a running row and Remove on an exited one; without it no row has an action. */
+  onTerminalAction?: (
+    terminal: TerminalSummary,
+    action: TerminalActionKind,
+    opener: CloseOpener,
+  ) => void;
+  /** The terminals with an action in flight, by `terminalKey`. */
+  busy?: ReadonlySet<string>;
 }
 
+const ACTION_WORDING = {
+  end: { label: 'End terminal…', glyph: '■' },
+  remove: { label: 'Remove terminal', glyph: '×' },
+} as const;
+
 /** A space's terminals, nested under its row in the left column. */
-export function TerminalList({ host, space, active, seen, onSelectTerminal }: TerminalListProps) {
+export function TerminalList({
+  host,
+  space,
+  active,
+  seen,
+  onSelectTerminal,
+  onTerminalAction,
+  busy,
+}: TerminalListProps) {
   const dimmed = isConnected(host) ? 'false' : 'true';
   const folder = folderName(space.key.path);
   const live = isLive(host);
@@ -33,12 +62,18 @@ export function TerminalList({ host, space, active, seen, onSelectTerminal }: Te
             )
           : null;
         const isActive = active.get(spaceKeyId(space.key)) === terminal.id;
+        const action =
+          onTerminalAction !== undefined && isConnected(host)
+            ? terminalActionFor(terminal.state)
+            : null;
+        const wording = action === null ? null : ACTION_WORDING[action];
         return (
           <li
             key={terminal.id}
             data-term-id={terminal.id}
             data-dimmed={dimmed}
             aria-current={isActive ? 'true' : undefined}
+            data-actionable={action === null ? undefined : 'true'}
           >
             <button
               type="button"
@@ -62,6 +97,22 @@ export function TerminalList({ host, space, active, seen, onSelectTerminal }: Te
                 </span>
               )}
             </button>
+            {action !== null && wording !== null && (
+              <button
+                type="button"
+                className="terminal-action"
+                aria-label={`${wording.label}: ${terminal.name}`}
+                title={`${wording.label}: ${terminal.name}`}
+                disabled={
+                  host.hostId !== null && busy?.has(terminalKey(host.hostId, terminal.id)) === true
+                }
+                onClick={(event) =>
+                  onTerminalAction?.(terminal, action, event.detail === 0 ? 'key' : 'pointer')
+                }
+              >
+                <span aria-hidden="true">{wording.glyph}</span>
+              </button>
+            )}
           </li>
         );
       })}
