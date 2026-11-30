@@ -73,7 +73,9 @@ pub enum ErrorCode {
     VersionMismatch,
     /// The daemon couldn't decode a client frame. The daemon closes.
     Malformed,
-    /// Sent in place of `attached`, answering that attach's `request`.
+    /// Sent in place of `attached` for a terminal the backend doesn't have, and
+    /// for an `end_terminal` or `remove_terminal` naming a terminal the space
+    /// doesn't list.
     UnknownTerminal,
     /// The backend couldn't attach. Sent in place of `attached`.
     AttachFailed,
@@ -111,6 +113,10 @@ pub enum ErrorCode {
     /// An `attach` or `resume` named a backend instance that isn't the daemon's. Sent in place
     /// of `attached` or `resumed`; nothing was opened.
     BackendMismatch,
+    /// A remove_terminal named a terminal whose program still runs; nothing was removed.
+    StillRunning,
+    /// The backend refused an end_terminal or remove_terminal because the terminal is another machine's.
+    RemoteTerminal,
     /// Anything else.
     Internal,
 }
@@ -238,6 +244,24 @@ pub struct PanelReopened {
     pub panel: String,
 }
 
+/// The terminal's program was ended, answering an `end_terminal` with that
+/// `request`. It is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalEnded {
+    pub request: RequestId,
+    pub space: String,
+    pub terminal: TermId,
+}
+
+/// The terminal was removed, answering a `remove_terminal` with that
+/// `request`. It is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRemoved {
+    pub request: RequestId,
+    pub space: String,
+    pub terminal: TermId,
+}
+
 /// The MCP channel is open, answering an `mcp_open` with that `request`.
 /// `space` is the space the caller's panels go to. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +386,8 @@ pub enum DaemonMessage {
     PanelClosed(PanelClosed),
     PanelPinned(PanelPinned),
     PanelReopened(PanelReopened),
+    TerminalEnded(TerminalEnded),
+    TerminalRemoved(TerminalRemoved),
     McpOpened(McpOpened),
     /// One JSON-RPC message from the daemon's MCP server.
     Mcp(Mcp),
@@ -394,6 +420,8 @@ impl DaemonMessage {
             Self::PanelClosed(_) => "panel_closed",
             Self::PanelPinned(_) => "panel_pinned",
             Self::PanelReopened(_) => "panel_reopened",
+            Self::TerminalEnded(_) => "terminal_ended",
+            Self::TerminalRemoved(_) => "terminal_removed",
             Self::McpOpened(_) => "mcp_opened",
             Self::Mcp(_) => "mcp",
             Self::Started(_) => "started",
@@ -434,6 +462,7 @@ impl DaemonMessage {
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
     /// `panels`, `panel`, `panel_closed`, `panel_pinned`, `panel_reopened`,
+    /// `terminal_ended`, `terminal_removed`,
     /// `mcp_opened` and `mcp`) is queued ahead of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {
         match self {

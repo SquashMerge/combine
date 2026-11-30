@@ -5,6 +5,7 @@ import type { SpaceKey } from '../model/space';
 import { MarkedTextView } from '../panels/MarkedTextView';
 import { fuzzyFilter } from './fuzzy';
 import {
+  type PaletteAction,
   type PaletteHandlers,
   type PalettePanels,
   buildPaletteEntries,
@@ -17,6 +18,8 @@ interface CommandPaletteProps extends PaletteHandlers {
   panels?: PalettePanels | null;
   /** The space Add terminal can open for (selected, host connected), or null. */
   addTerminal?: SpaceKey | null;
+  /** The space whose terminals can be ended or removed (selected, host connected), or null. */
+  terminalActions?: SpaceKey | null;
   /** Another modal dialog is open: Cmd+K doesn't open the palette over it. */
   blocked?: boolean;
 }
@@ -29,15 +32,19 @@ function PaletteDialog({
   snapshot,
   panels = null,
   addTerminal = null,
+  terminalActions = null,
   onClose,
   ...handlers
 }: PaletteDialogProps) {
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const input = useRef<HTMLInputElement>(null);
+  // The option a pointer press began on and its entry, kept until a click: an option that outlived
+  // a change of its entry (keyed on the entry ID, it shouldn't) runs the action it was pressed for.
+  const pressed = useRef<{ option: Element; action: PaletteAction } | null>(null);
   const entries = useMemo(
-    () => buildPaletteEntries(snapshot, panels, addTerminal),
-    [snapshot, panels, addTerminal],
+    () => buildPaletteEntries(snapshot, panels, addTerminal, terminalActions),
+    [snapshot, panels, addTerminal, terminalActions],
   );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
   const active = Math.min(index, Math.max(results.length - 1, 0));
@@ -115,8 +122,14 @@ function PaletteDialog({
               aria-selected={position === active}
               data-palette-entry={entry.action.kind}
               onMouseMove={() => setIndex(position)}
-              onClick={() => {
-                runPaletteAction(entry.action, handlers, 'pointer');
+              onPointerDown={(event) => {
+                pressed.current = { option: event.currentTarget, action: entry.action };
+              }}
+              onClick={(event) => {
+                const press = pressed.current;
+                pressed.current = null;
+                const action = press?.option === event.currentTarget ? press.action : entry.action;
+                runPaletteAction(action, handlers, 'pointer');
                 onClose();
               }}
             >

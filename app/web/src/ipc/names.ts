@@ -31,4 +31,7 @@ export const REPORT_RENDER_COMMAND = 'report_render';
 export const CLOSE_PANEL_COMMAND = 'close_panel';
 export const PIN_PANEL_COMMAND = 'pin_panel';
 export const REOPEN_PANEL_COMMAND = 'reopen_panel';
+export const TERMINAL_ACTIONS_EVENT = 'terminal-actions';
+export const END_TERMINAL_COMMAND = 'end_terminal';
+export const REMOVE_TERMINAL_COMMAND = 'remove_terminal';
 export const CSP_PROBE_REPORT_COMMAND = 'csp_probe_report';

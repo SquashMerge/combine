@@ -26,6 +26,7 @@ use super::model::{BackendView, ConnectionState, SpaceView};
 use super::outbound::Outbound;
 use super::panels::PanelReply;
 use super::spawn::SpawnReply;
+use super::terminal_actions::TerminalActionReply;
 use super::text::is_blank;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +154,8 @@ pub trait HostEvents: Send + Sync {
     fn panels(&self, _host_id: &HostId, _panels: Panels) {}
     /// A reply to a panel fetch, or the end of the session that could still answer one.
     fn panel_reply(&self, _host_id: &HostId, _reply: PanelReply) {}
+    /// A reply to an end or remove request, or the end of the session that could still answer one.
+    fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
 }
 
 pub struct SessionIo<'a> {

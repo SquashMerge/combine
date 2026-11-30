@@ -885,6 +885,112 @@ fn spawn_kill_and_calls_follow_the_rules() {
 }
 
 #[test]
+fn remove_takes_an_exited_terminal_off_the_list_and_reports_lost() {
+    let (backend, control) = fake(FakeConfig::default());
+    let mut watch = block_on(backend.watch()).unwrap();
+    let term = spawn(&backend);
+    control.exit(&term, Some(0));
+    watched(&mut watch);
+
+    assert_eq!(block_on(backend.remove(&term)), Ok(()));
+    assert_eq!(
+        watched(&mut watch),
+        vec![TermEvent::Lost { id: term.clone() }]
+    );
+    assert!(control
+        .calls()
+        .contains(&FakeCall::Remove { term: term.clone() }));
+
+    assert_eq!(block_on(backend.remove(&term)), Ok(()));
+    assert!(watched(&mut watch).is_empty());
+}
+
+#[test]
+fn remove_of_a_running_terminal_is_still_running_and_changes_nothing() {
+    let (backend, control) = fake(FakeConfig::default());
+    let mut watch = block_on(backend.watch()).unwrap();
+    let term = spawn(&backend);
+    watched(&mut watch);
+
+    assert_eq!(
+        block_on(backend.remove(&term)),
+        Err(BackendError::StillRunning(term.clone()))
+    );
+    assert!(watched(&mut watch).is_empty());
+    let listed = block_on(backend.list()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, term);
+    assert!(control
+        .calls()
+        .contains(&FakeCall::Remove { term: term.clone() }));
+    block_on(backend.kill(&term)).unwrap();
+}
+
+#[test]
+fn remove_of_a_remote_or_foreign_id_is_refused_before_the_world() {
+    let (backend, control) = fake(FakeConfig::default());
+    let term = spawn(&backend);
+    let twin = control.remote_twin(&term);
+    for remote in [&twin, &TermId("fake:work/t9".to_string())] {
+        assert!(matches!(
+            block_on(backend.remove(remote)),
+            Err(BackendError::RemoteTerminal(_))
+        ));
+    }
+    for unknown in ["fake:nope", "t1", "other:t1", "fake:"] {
+        let id = TermId(unknown.to_string());
+        let answer = block_on(backend.remove(&id));
+        if unknown == "fake:nope" {
+            assert_eq!(answer, Ok(()));
+        } else {
+            assert!(matches!(answer, Err(BackendError::UnknownTerminal(_))));
+        }
+    }
+    assert!(!control.calls().iter().any(
+        |call| matches!(call, FakeCall::Remove { term } if term != &TermId("fake:nope".to_string()))
+    ));
+}
+
+#[test]
+fn failing_kill_and_remove_hooks_answer_once() {
+    let (backend, control) = fake(FakeConfig::default());
+    let term = spawn(&backend);
+    let before = control.calls();
+
+    control.fail_next_kill(BackendError::Failed("kill".to_string()));
+    assert_eq!(
+        block_on(backend.kill(&term)),
+        Err(BackendError::Failed("kill".to_string()))
+    );
+    control.fail_next_remove(BackendError::RemoteTerminal(term.clone()));
+    assert_eq!(
+        block_on(backend.remove(&term)),
+        Err(BackendError::RemoteTerminal(term.clone()))
+    );
+    assert_eq!(control.calls(), before);
+    assert_eq!(block_on(backend.list()).unwrap().len(), 1);
+
+    assert_eq!(
+        block_on(backend.remove(&term)),
+        Err(BackendError::StillRunning(term.clone()))
+    );
+    assert_eq!(block_on(backend.kill(&term)), Ok(()));
+    assert!(block_on(backend.list()).unwrap().is_empty());
+}
+
+#[test]
+fn a_removed_address_is_never_handed_out_again() {
+    let (backend, control) = fake(FakeConfig::default());
+    let first = spawn(&backend);
+    control.exit(&first, Some(0));
+    block_on(backend.remove(&first)).unwrap();
+    let second = spawn(&backend);
+    assert_ne!(first, second);
+    assert_eq!(block_on(backend.remove(&first)), Ok(()));
+    assert_eq!(block_on(backend.list()).unwrap().len(), 1);
+}
+
+#[test]
 fn capabilities_gate_facts_and_automatic_replies() {
     let mut config = FakeConfig::default();
     config.capabilities = Capabilities {

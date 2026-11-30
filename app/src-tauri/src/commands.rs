@@ -7,6 +7,7 @@ mod open_url;
 mod panels;
 mod spawn;
 mod state;
+mod terminal_actions;
 mod terminals;
 
 pub use app::run;

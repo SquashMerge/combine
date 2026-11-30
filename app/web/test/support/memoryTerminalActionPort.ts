@@ -1,0 +1,80 @@
+import type { TerminalActionPort } from '../../src/ipc/port';
+import type { HostId, TermId } from '../../src/model/ids';
+import { type ActionSession, TerminalActionError } from '../../src/model/terminalActions';
+
+export interface TerminalActionCall {
+  method: 'endTerminal' | 'removeTerminal';
+  hostId: HostId;
+  space: string;
+  terminal: TermId;
+  expected: ActionSession;
+}
+
+interface Deferred {
+  resolve: () => void;
+  reject: (error: Error) => void;
+}
+
+type Script = { kind: 'ok' } | { kind: 'error'; error: Error } | { kind: 'defer' };
+
+export class MemoryTerminalActionPort implements TerminalActionPort {
+  readonly calls: TerminalActionCall[] = [];
+  private script: Script = { kind: 'ok' };
+  private readonly pending: Deferred[] = [];
+
+  /** Every later call rejects with this message, as the host's refusal when `code` is given. */
+  fail(message: string, code: string | null = null): void {
+    this.script = { kind: 'error', error: new TerminalActionError(code, message) };
+  }
+
+  /** Every later call waits for `resolve` or `reject`. */
+  defer(): void {
+    this.script = { kind: 'defer' };
+  }
+
+  pendingCount(): number {
+    return this.pending.length;
+  }
+
+  resolve(index = 0): void {
+    this.take(index).resolve();
+  }
+
+  reject(message: string, index = 0): void {
+    this.take(index).reject(new TerminalActionError(null, message));
+  }
+
+  endTerminal(hostId: HostId, space: string, terminal: TermId, expected: ActionSession): Promise<void> {
+    this.calls.push({ method: 'endTerminal', hostId, space, terminal, expected });
+    return this.answer();
+  }
+
+  removeTerminal(
+    hostId: HostId,
+    space: string,
+    terminal: TermId,
+    expected: ActionSession,
+  ): Promise<void> {
+    this.calls.push({ method: 'removeTerminal', hostId, space, terminal, expected });
+    return this.answer();
+  }
+
+  private answer(): Promise<void> {
+    switch (this.script.kind) {
+      case 'ok':
+        return Promise.resolve();
+      case 'error':
+        return Promise.reject(this.script.error);
+      case 'defer':
+        return new Promise<void>((resolve, reject) => {
+          this.pending.push({ resolve, reject });
+        });
+    }
+  }
+
+  private take(index: number): Deferred {
+    const [entry] = this.pending.splice(index, 1);
+    if (entry === undefined) throw new Error(`no waiting call at index ${index}`);
+    return entry;
+  }
+}

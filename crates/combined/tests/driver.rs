@@ -219,6 +219,10 @@ impl TerminalBackend for Stub {
     async fn kill(&self, _id: &TermId) -> BackendResult<()> {
         Ok(())
     }
+
+    async fn remove(&self, _id: &TermId) -> BackendResult<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]

@@ -639,6 +639,14 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
             r#"{"type":"pin_panel","request":1,"space":"s","panel":""#,
         ),
         (
+            "end_terminal",
+            r#"{"type":"end_terminal","request":1,"space":"s","terminal":""#,
+        ),
+        (
+            "remove_terminal",
+            r#"{"type":"remove_terminal","request":1,"space":"s","terminal":""#,
+        ),
+        (
             "report_render",
             r#"{"type":"report_render","space":"s","revision":1,"status":"render_failed","error":null,"panel":""#,
         ),
@@ -658,6 +666,14 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
         (
             "panel_reopened",
             r#"{"type":"panel_reopened","request":1,"space":"s","panel":""#,
+        ),
+        (
+            "terminal_ended",
+            r#"{"type":"terminal_ended","request":1,"space":"s","terminal":""#,
+        ),
+        (
+            "terminal_removed",
+            r#"{"type":"terminal_removed","request":1,"space":"s","terminal":""#,
         ),
         (
             "mcp_opened",

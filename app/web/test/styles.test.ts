@@ -137,6 +137,7 @@ describe('buttons', () => {
 
   it('dims a disabled button with the shared opacity', () => {
     expect(declarations('button:disabled').opacity).toBe('var(--disabled-opacity)');
+    expect(declarations('button[aria-disabled="true"]').opacity).toBe('var(--disabled-opacity)');
   });
 
   it('puts the primary style on Add terminal alone', () => {
@@ -227,6 +228,21 @@ describe('rail', () => {
       'overflow-wrap': 'anywhere',
     });
     expect(declarations('.add-terminal .command')).not.toHaveProperty('text-overflow');
+  });
+
+  it('keeps the terminal action beside its entry, hidden until the row is hovered or focused', () => {
+    expect(declarations('.terminal-action')).toMatchObject({
+      flex: 'none',
+      width: '24px',
+      color: 'transparent',
+    });
+    expect(declarations('.space-terminals > li[data-actionable="true"] > .terminal-entry')).toMatchObject({
+      flex: '1 1 auto',
+      'min-width': '0',
+    });
+    expect(declarations('.space-terminals > li:hover > .terminal-action').color).toBe('var(--text-muted)');
+    expect(declarations('.space-terminals > li:focus-within > .terminal-action').color).toBe('var(--text-muted)');
+    expect(declarations('.space-terminals > li > .terminal-action:hover:not(:disabled):not([aria-disabled="true"])').color).toBe('var(--text)');
   });
 
   it('borders the active terminal entry in purple', () => {
@@ -336,7 +352,7 @@ describe('focus and opacity', () => {
       [
         '.layout[data-offline] .tile = 0.85',
         '.terminal-view__viewport[data-dimmed="true"] = 0.4',
-        'button:disabled = var(--disabled-opacity)',
+        'button:disabled, button[aria-disabled="true"] = var(--disabled-opacity)',
       ].sort(),
     );
   });

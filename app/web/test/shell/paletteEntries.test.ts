@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { plainText } from '../../src/model/markedText';
+import type { HostView } from '../../src/model/hosts';
 import { spaceKeyId } from '../../src/model/space';
+import type { ActionSession } from '../../src/model/terminalActions';
 import type { PanelState, PanelSummary } from '../../src/model/panels';
 import {
   type PalettePanels,
@@ -412,6 +414,98 @@ describe('paletteEntries', () => {
       runPaletteAction(entry.action, { ...base, onAddTerminal: (space) => calls.push(space.path) });
       runPaletteAction(entry.action, base);
       expect(calls).toEqual(['/src/alpha']);
+    });
+  });
+
+  describe('terminal actions', () => {
+    const alpha = { hostId: HOST_A, path: '/src/alpha' };
+    const listing = (connection: Parameters<typeof host>[2] = connected, spacesLive?: boolean) => {
+      const base = host(
+        'mac',
+        HOST_A,
+        connection,
+        [
+          space(HOST_A, '/src/alpha', [
+            terminal('t1', 'first', 'sh', 'running'),
+            terminal('t2', 'second', 'make', 'exited'),
+            terminal('t3', 'third', 'sh', 'waiting'),
+            terminal('t4', 'fourth', 'sh', 'idle'),
+          ]),
+          space(HOST_A, '/src/zed', [terminal('t5', 'other', 'sh', 'running')]),
+        ],
+        { id: 'herdr-core', instance: 'core-a' },
+      );
+      return snapshot([spacesLive === undefined ? base : { ...base, spacesLive }]);
+    };
+    const SESSION = { connectionNumber: '1', instance: 'core-a' } as never as ActionSession;
+    const at = JSON.stringify(['1', 'core-a']);
+    const mine = (entries: ReturnType<typeof buildPaletteEntries>) =>
+      entries.filter((entry) => /^(end|remove)-terminal:/.test(entry.id));
+
+    it('a list kept from the last connection offers no End or Remove', () => {
+      expect(mine(buildPaletteEntries(listing(connected, false), null, null, alpha))).toEqual([]);
+    });
+
+    it('the terminal-action space lists End terminal…: and Remove terminal: entries with host, folder and command', () => {
+      const entries = mine(buildPaletteEntries(listing(), null, null, alpha));
+      expect(entries.map((entry) => [entry.id, entry.label, entry.detail])).toEqual([
+        [`end-terminal:${spaceKeyId(alpha)}:t1:${at}`, 'End terminal…: first', 'mac alpha sh'],
+        [`remove-terminal:${spaceKeyId(alpha)}:t2:${at}`, 'Remove terminal: second', 'mac alpha make'],
+      ]);
+      expect(entries.map((entry) => entry.action)).toEqual([
+        { kind: 'end-terminal', space: alpha, terminalId: 't1', session: SESSION },
+        { kind: 'remove-terminal', space: alpha, terminalId: 't2', session: SESSION },
+      ]);
+      const focus = buildPaletteEntries(listing(), null, null, alpha).find((entry) => entry.id.startsWith('terminal:'));
+      expect(entries[0]?.group).toBe(focus?.group);
+      expect(entries[0]?.detailMarked).toEqual(['mac ', { code: 'alpha' }, ' ', { code: 'sh' }]);
+    });
+
+    it('no terminal-action entries for a null space, another space or a disconnected host', () => {
+      expect(mine(buildPaletteEntries(listing()))).toEqual([]);
+      expect(mine(buildPaletteEntries(listing(), null, null, null))).toEqual([]);
+      expect(mine(buildPaletteEntries(listing(), null, null, { hostId: HOST_B, path: '/src/alpha' }))).toEqual([]);
+      expect(
+        mine(buildPaletteEntries(listing({ kind: 'reconnecting', attempt: 1 }), null, null, alpha)),
+      ).toEqual([]);
+    });
+
+    it('an entry’s ID, which keys its option, changes with the session', () => {
+      const ids = (change: Partial<HostView>) => {
+        const [base] = listing().hosts;
+        const changed = snapshot([{ ...(base as HostView), ...change }]);
+        return mine(buildPaletteEntries(changed, null, null, alpha)).map((entry) => entry.id);
+      };
+      const now = ids({});
+      expect(ids({ connectionNumber: '2' as never })).not.toEqual(expect.arrayContaining([now[0]]));
+      expect(ids({ backend: { id: 'herdr-core', instance: 'core-b' } })).not.toEqual(
+        expect.arrayContaining([now[0]]),
+      );
+      expect(ids({})).toEqual(now);
+    });
+
+    it('runPaletteAction passes the opener and the entry’s session to onEndTerminal and onRemoveTerminal', () => {
+      const calls: unknown[] = [];
+      const handlers = {
+        onSelectSpace: () => undefined,
+        onSelectTerminal: () => undefined,
+        onRetryHost: () => undefined,
+        onEndTerminal: (...args: unknown[]) => calls.push(['end', ...args]),
+        onRemoveTerminal: (...args: unknown[]) => calls.push(['remove', ...args]),
+      };
+      const session = SESSION;
+      runPaletteAction({ kind: 'end-terminal', space: alpha, terminalId: 't1' as never, session }, handlers, 'key');
+      runPaletteAction({ kind: 'end-terminal', space: alpha, terminalId: 't1' as never, session }, handlers);
+      runPaletteAction(
+        { kind: 'remove-terminal', space: alpha, terminalId: 't2' as never, session },
+        handlers,
+        'key',
+      );
+      expect(calls).toEqual([
+        ['end', alpha, 't1', 'key', SESSION],
+        ['end', alpha, 't1', 'pointer', SESSION],
+        ['remove', alpha, 't2', SESSION],
+      ]);
     });
   });
 });

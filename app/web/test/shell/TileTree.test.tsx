@@ -230,9 +230,12 @@ describe('TileTree panel controls', () => {
     expect(onPinPanel).toHaveBeenCalledWith('p1');
   });
 
-  it('disables a tab control while its panel is busy', () => {
-    mountPanels({ busy: ['p1'] });
-    expect(control('Close panel p1').disabled).toBe(true);
+  it('disables a tab control while its panel is busy, and the × stays focusable', () => {
+    const { onCloseTab } = mountPanels({ busy: ['p1'] });
+    expect(control('Close panel p1').disabled).toBe(false);
+    expect(control('Close panel p1').getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(control('Close panel p1'), { detail: 1 });
+    expect(onCloseTab).not.toHaveBeenCalled();
     expect(control('Close panel p1').title).toBe('Working…');
     expect(control('Pin panel p1').disabled).toBe(true);
     expect(control('Close panel p2').disabled).toBe(false);

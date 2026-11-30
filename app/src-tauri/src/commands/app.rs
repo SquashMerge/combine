@@ -6,7 +6,7 @@ use tauri::webview::PageLoadEvent;
 use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
-use super::{hosts, layout, open_url, panels, spawn, state};
+use super::{hosts, layout, open_url, panels, spawn, state, terminal_actions};
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::state::service::ClientStates;
 
@@ -43,7 +43,9 @@ macro_rules! with_commands {
             panels::close_panel,
             panels::pin_panel,
             panels::reopen_panel,
-            panels::report_render
+            panels::report_render,
+            terminal_actions::end_terminal,
+            terminal_actions::remove_terminal
             $($extra)*
         )
     };

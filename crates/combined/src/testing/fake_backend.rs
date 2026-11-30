@@ -1,6 +1,6 @@
 #![cfg(feature = "test-support")]
 //! The fake [`TerminalBackend`]: the adapter layer over the world. It filters other machines'
-//! terminals out of `list` and `watch` and rejects them in `attach` and `kill`.
+//! terminals out of `list` and `watch` and rejects them in `attach`, `kill` and `remove`.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -103,8 +103,22 @@ impl TerminalBackend for FakeBackend {
     }
 
     async fn kill(&self, id: &TermId) -> BackendResult<()> {
+        if let Some(error) = lock(&self.world).take_kill_error() {
+            return Err(error);
+        }
         let address = self.resolve(id)?;
         lock(&self.world).kill(&address);
         Ok(())
+    }
+
+    async fn remove(&self, id: &TermId) -> BackendResult<()> {
+        if let Some(error) = lock(&self.world).take_remove_error() {
+            return Err(error);
+        }
+        let address = address_of(id).ok_or_else(|| BackendError::UnknownTerminal(id.clone()))?;
+        if is_remote(address) {
+            return Err(BackendError::RemoteTerminal(id.clone()));
+        }
+        lock(&self.world).remove(address)
     }
 }

@@ -7,7 +7,8 @@
 use combine_protocol::HostId;
 
 use super::model::{
-    BackendView, ConfigStatus, ConnectionState, DecimalU64, HostView, HostsSnapshot, SpaceView,
+    BackendView, ConfigStatus, ConnectionState, DecimalU64, ExpectedSession, HostView,
+    HostsSnapshot, SpaceView,
 };
 use super::text::{display_text, is_blank};
 
@@ -106,6 +107,21 @@ impl HostRegistry {
             });
             self.revision += 1;
         }
+    }
+
+    /// Whether the host with this ID is connected, with a live list from the connection and the
+    /// backend instance `expected` names.
+    pub fn is_current_session(&self, host_id: &HostId, expected: &ExpectedSession) -> bool {
+        self.hosts.iter().any(|host| {
+            host.host_id.as_ref() == Some(host_id)
+                && host.connection == ConnectionState::Connected
+                && host.spaces_live
+                && host.connection_number == expected.connection_number
+                && host
+                    .backend
+                    .as_ref()
+                    .is_some_and(|backend| backend.instance == expected.instance)
+        })
     }
 
     pub fn snapshot(&self) -> HostsSnapshot {
