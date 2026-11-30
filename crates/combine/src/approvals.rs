@@ -273,7 +273,7 @@ impl Session<'_> {
         match write_approvals(self.path, original, approvals) {
             Ok(()) => Ok(()),
             Err(WriteFailure::Changed) => {
-                self.complain("settings.json changed; run approve again");
+                self.complain("settings.json changed while this ran, so it was not written; run the command again");
                 Err(1)
             }
             Err(WriteFailure::TooLarge) => {

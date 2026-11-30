@@ -9,16 +9,7 @@ use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::settings::FsSettingsWatch;
 use crate::adapters::sources::CliRunner;
 use crate::core::{SourceBroker, SourceParts};
-use crate::ports::{CliSources, SettingsSnapshot, SettingsWatch, WallClock};
-
-/// What stands in for settings.json when the daemon has no place to look for it.
-struct NoSettings;
-
-impl SettingsWatch for NoSettings {
-    fn current(&self) -> SettingsSnapshot {
-        SettingsSnapshot::missing()
-    }
-}
+use crate::ports::{CliSources, NoSettings, SettingsWatch, WallClock};
 
 /// Starts the settings watch, if `settings` names a file, and builds the broker over it. The
 /// commands run with `home` as their HOME. With no settings path there is no allowlist, and

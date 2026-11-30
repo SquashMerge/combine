@@ -171,7 +171,7 @@ fn combine(config: &Path, args: &[&str]) -> std::process::Output {
         .unwrap()
 }
 
-// AC1, AC2, AC6, AC8, AC16: an approved source runs through the real runner, a repeat is cached.
+// AC1, AC6, AC8, AC16: an approved source runs through the real runner, a repeat is cached.
 #[test]
 fn an_approved_source_runs_once_and_its_second_call_is_cached() {
     let (_server, config, mut shim) = start();
@@ -196,7 +196,7 @@ fn an_approved_source_runs_once_and_its_second_call_is_cached() {
     assert_eq!(runs(&config.approved_runs), 1);
 }
 
-// AC5, AC6, AC13-in-L2 (per-entry approval): unapproved and unknown labels refuse alike; no script runs.
+// AC5, AC6, AC14 (per-entry approval): unapproved and unknown labels refuse alike; no script runs.
 #[test]
 fn an_unapproved_and_an_unknown_label_are_refused_alike_and_nothing_runs() {
     let (_server, config, mut shim) = start();

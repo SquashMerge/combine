@@ -308,7 +308,7 @@ fn a_file_changed_during_the_prompt_is_not_written() {
     assert_eq!(outcome.code, 1);
     assert_eq!(
         outcome.err,
-        "combine: settings.json changed; run approve again\n"
+        "combine: settings.json changed while this ran, so it was not written; run the command again\n"
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), changed);
     assert_eq!(listing(dir.path()), ["settings.json"]);

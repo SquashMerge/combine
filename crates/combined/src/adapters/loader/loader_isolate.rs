@@ -25,8 +25,9 @@ use crate::ports::{
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
 /// It gives `load` a `ctx` of a frozen copy of `params` and a frozen `cli`, whose `run` calls
-/// the host function `cliHost(label, argsText)` and answers a promise of the result's JSON text: `undefined` for no value, `null` when writing it ran out of stack, `false`
-/// for anything else JSON can't hold.
+/// the host function `cliHost(label, argsText)`. The runner answers a promise of the loader's
+/// result as JSON text: `undefined` for no value, `null` when writing it ran out of stack,
+/// `false` for anything else JSON can't hold.
 ///
 /// It first replaces the builtins whose native code QuickJS can't interrupt and that a loader
 /// can do without: `normalize` throws, and `localeCompare` compares code points in JS, which the

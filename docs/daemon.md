@@ -6,7 +6,7 @@
 
 | Name | Path | Holds |
 | --- | --- | --- |
-| `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings |
+| `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings; `settings.json`, the CLI allowlist and approvals |
 | `<daemon data>` | `~/Library/Application Support/com.squashmerge.combined/`, mode 0700 | `host.json`, `ids.json`, `combined.lock`, `combined.sock`, `combined.sock.lock` |
 | `<daemon cache>` | `~/Library/Caches/com.squashmerge.combined/` | cached source data (later milestones) |
 | log | `~/Library/Logs/combined.log` | stdout and stderr when run by launchd |
@@ -34,7 +34,7 @@ Optional. With no file at `~/.config/combine/daemon.json`, every default applies
 | `data_dir` | the `<daemon data>` directory | see Paths |
 | `socket` | the daemon's socket | `<data_dir>/combined.sock` |
 
-`combined serve --config <path>` reads another file; a missing file named that way stops the start. A socket path is at most 103 bytes.
+`combined serve --config <path>` reads another file; a missing file named that way stops the start. The flag also decides where `settings.json`, the CLI allowlist and its approvals, is read: in the same directory as the `daemon.json` in use. `combine approvals list|approve|revoke` takes the same `--config` (SPEC.md, "CLI approvals"). A socket path is at most 103 bytes.
 
 ## Before you install
 

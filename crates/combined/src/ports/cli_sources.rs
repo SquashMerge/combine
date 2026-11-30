@@ -7,7 +7,8 @@ use crate::model::{ArgWord, EntryState, OutputFormat, Slot, SpaceId};
 use crate::ports::loader_engine::{TraceEntry, TraceKind, TraceOutcome};
 use crate::ports::settings_watch::SettingsState;
 
-/// How long past a call's own budget the loader's host call may still run, in milliseconds.
+/// How long before the run's time limit a loader's host call must give up, in milliseconds: a
+/// call's budget is the time the run has left less this margin.
 pub const RUN_MARGIN_MS: u64 = 500;
 
 /// What a refused call says. It is the same for an unknown label and an unapproved one.
