@@ -1,8 +1,10 @@
-//! The loader adapter's [`LoaderEngine`]: loaders run one at a time on the `combined-loader`
-//! thread, in a QuickJS runtime apart from the diagram check's. Names no JS engine.
+//! The loader adapter's [`LoaderEngine`]: loaders run one at a time, in a QuickJS runtime apart
+//! from the diagram check's. The `combined-loader` thread supervises a worker thread that owns
+//! the runtime, and replaces a worker stuck past its deadline. Names no JS engine.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,11 +15,24 @@ use super::loader_isolate;
 use crate::model::cut_json;
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun,
-    RunErrorCode, WallClock, LOADER_MESSAGE_MAX_BYTES,
+    RunErrorCode, Trace, WallClock, LOADER_MESSAGE_MAX_BYTES,
 };
 
 /// How many runs may wait behind the one in flight.
 pub const LOADER_QUEUE: usize = 4;
+
+/// How long past its time limit the engine waits for a run before giving it up as stuck in
+/// native code that the deadline can't interrupt.
+pub const LOADER_GRACE: Duration = Duration::from_secs(1);
+
+/// How many given-up workers may still be running while a fresh worker serves runs. Past that,
+/// with no worker left to serve, runs are answered `Unavailable` until one of them ends, so at
+/// most two worker threads, and two runtimes, exist at once.
+pub const ABANDONED_WORKERS_MAX: usize = 1;
+
+/// Why a run is refused while given-up workers are still stuck.
+const STUCK: &str =
+    "two loader runs are stuck in native code the time limit can't stop; runs resume when one ends";
 
 /// The caps a [`QuickJsLoaderEngine`] enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +43,8 @@ pub struct LoaderLimits {
     pub memory_limit: usize,
     /// How many runs may wait behind the one in flight.
     pub queue: usize,
+    /// How long past `time_limit` the engine waits before it gives a run up as stuck.
+    pub grace: Duration,
 }
 
 impl Default for LoaderLimits {
@@ -36,6 +53,7 @@ impl Default for LoaderLimits {
             time_limit: TIME_LIMIT,
             memory_limit: MEMORY_LIMIT,
             queue: LOADER_QUEUE,
+            grace: LOADER_GRACE,
         }
     }
 }
@@ -56,8 +74,8 @@ pub(super) struct Job {
     pub(super) ticket: Ticket,
 }
 
-/// Loaders in QuickJS on a thread of its own: one run in flight and [`LoaderLimits::queue`]
-/// waiting, shared by every caller of this engine.
+/// Loaders in QuickJS on a worker thread of their own: one run in flight and
+/// [`LoaderLimits::queue`] waiting, shared by every caller of this engine.
 pub struct QuickJsLoaderEngine {
     limits: LoaderLimits,
     jobs: mpsc::Sender<Job>,
@@ -70,7 +88,7 @@ fn stopped() -> LoaderEngineError {
 }
 
 impl QuickJsLoaderEngine {
-    /// Spawns the `combined-loader` thread, which builds its runtime on the first run and then
+    /// Spawns the `combined-loader` thread, which starts a worker on the first run and then
     /// serves runs in order. Returns at once. Zero limits, or a thread that won't start, leave
     /// an engine that answers every run with `Unavailable`.
     pub fn start(limits: LoaderLimits, wall: Arc<dyn WallClock>) -> QuickJsLoaderEngine {
@@ -80,8 +98,7 @@ impl QuickJsLoaderEngine {
         } else {
             std::thread::Builder::new()
                 .name("combined-loader".into())
-                .stack_size(ENGINE_STACK_BYTES)
-                .spawn(move || loader_isolate::serve(limits, inbox, wall))
+                .spawn(move || supervise(limits, &inbox, wall.as_ref()))
                 .err()
                 .map(|error| format!("cannot start the loader thread: {error}"))
         };
@@ -140,6 +157,100 @@ impl LoaderEngine for QuickJsLoaderEngine {
             })
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
+    }
+}
+
+/// A worker thread and its runtime, serving one run at a time.
+struct Worker {
+    requests: mpsc::Sender<LoaderRequest>,
+    outputs: Receiver<Result<LoaderOutput, LoaderEngineError>>,
+    /// Set when the worker's thread ends, however it ends.
+    ended: Arc<AtomicBool>,
+}
+
+/// Marks its worker ended when dropped, so on unwinding too.
+struct EndMark(Arc<AtomicBool>);
+
+impl Drop for EndMark {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn spawn_worker(limits: LoaderLimits) -> Result<Worker, String> {
+    let (requests, inbox) = mpsc::channel();
+    let (answers, outputs) = mpsc::channel();
+    let ended = Arc::new(AtomicBool::new(false));
+    let marker = EndMark(Arc::clone(&ended));
+    std::thread::Builder::new()
+        .name("combined-loader-run".into())
+        .stack_size(ENGINE_STACK_BYTES)
+        .spawn(move || {
+            let _marker = marker;
+            loader_isolate::work(limits, &inbox, &answers);
+        })
+        .map_err(|error| format!("cannot start a loader worker: {error}"))?;
+    Ok(Worker {
+        requests,
+        outputs,
+        ended,
+    })
+}
+
+/// Runs on the `combined-loader` thread: hands each job to the worker in order and waits for it
+/// up to the time limit plus the grace. A worker still busy then is stuck in native code the
+/// deadline can't interrupt: its caller is answered `time_limit`, the worker is given up (no
+/// thread can be stopped safely; it ends when its call returns, and its runtime is never used
+/// again) and a fresh worker serves the next run. While more than [`ABANDONED_WORKERS_MAX`]
+/// given-up workers are still running, runs are answered `Unavailable`. A job's ticket is
+/// dropped before its reply is sent, so a caller that hears back finds its place free.
+fn supervise(limits: LoaderLimits, jobs: &Receiver<Job>, wall: &dyn WallClock) {
+    let wait = limits.time_limit.saturating_add(limits.grace);
+    let mut live: Option<Worker> = None;
+    let mut given_up: Vec<Arc<AtomicBool>> = Vec::new();
+    while let Ok(job) = jobs.recv() {
+        let Job {
+            request,
+            reply,
+            ticket,
+        } = job;
+        given_up.retain(|ended| !ended.load(Ordering::SeqCst));
+        let worker = match live.take() {
+            Some(worker) => Ok(worker),
+            None if given_up.len() > ABANDONED_WORKERS_MAX => Err(STUCK.to_owned()),
+            None => spawn_worker(limits),
+        };
+        let answer = match worker {
+            Err(reason) => Err(LoaderEngineError::Unavailable(reason)),
+            Ok(worker) => {
+                if worker.requests.send(request).is_err() {
+                    Err(stopped())
+                } else {
+                    match worker.outputs.recv_timeout(wait) {
+                        Ok(answer) => {
+                            live = Some(worker);
+                            answer
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            given_up.push(Arc::clone(&worker.ended));
+                            Ok(failed(
+                                RunErrorCode::TimeLimit,
+                                time_limit_summary(&limits),
+                                None,
+                            ))
+                        }
+                        Err(RecvTimeoutError::Disconnected) => Err(stopped()),
+                    }
+                }
+            }
+        };
+        let answer = answer.map(|output| LoaderRun {
+            output,
+            trace: Trace::new(),
+            finished_ms: wall.now_unix_ms(),
+        });
+        drop(ticket);
+        let _ = reply.send(answer);
     }
 }
 
@@ -227,6 +338,13 @@ fn threw_summary(stage: Stage) -> &'static str {
     }
 }
 
+fn time_limit_summary(limits: &LoaderLimits) -> String {
+    format!(
+        "the loader ran past the time limit ({:?}) and was stopped",
+        limits.time_limit
+    )
+}
+
 /// Turns how a run ended into its output and what to do with the runtime. The first rule that
 /// matches wins, and the summaries are the daemon's: the only loader text is the loader message.
 pub(super) fn classify(
@@ -236,12 +354,8 @@ pub(super) fn classify(
     limits: &LoaderLimits,
 ) -> (LoaderOutput, Ending) {
     if interrupted {
-        let summary = format!(
-            "the loader ran past the time limit ({:?}) and was stopped",
-            limits.time_limit
-        );
         return (
-            failed(RunErrorCode::TimeLimit, summary, None),
+            failed(RunErrorCode::TimeLimit, time_limit_summary(limits), None),
             Ending::Discard,
         );
     }
@@ -319,9 +433,75 @@ pub(super) fn classify(
 
 #[cfg(test)]
 mod tests {
+    use futures::executor::block_on;
     use futures::FutureExt;
 
+    use super::super::loader_isolate::native_stall;
+    use super::super::serial;
     use super::*;
+
+    /// The loader `export default async function load(ctx) { <body> }`.
+    fn loader(body: &str) -> LoaderRequest {
+        LoaderRequest {
+            source: format!("export default async function load(ctx) {{ {body} }}"),
+            params: "{}".to_owned(),
+        }
+    }
+
+    /// A run stuck in native code the deadline can't interrupt is answered `time_limit` after
+    /// the grace, the run queued behind it is served by a fresh worker, and the stuck worker's
+    /// late result reaches no one. A second stuck worker leaves none to serve: runs are
+    /// `Unavailable` until the native calls return, and then they run again.
+    #[test]
+    fn a_run_stuck_in_native_code_is_a_time_limit_and_the_next_run_proceeds() {
+        let _serial = serial();
+        native_stall::set_open(false);
+        let engine = QuickJsLoaderEngine::start(
+            LoaderLimits {
+                time_limit: Duration::from_millis(200),
+                grace: Duration::from_millis(100),
+                ..limits()
+            },
+            Arc::new(Clock),
+        );
+        let stall = loader("__nativeStall(); return [];");
+        let good = loader("return [1];");
+        let (stuck, next) = block_on(futures::future::join(
+            engine.run(stall.clone()),
+            engine.run(good.clone()),
+        ));
+        let stuck = failure(stuck.expect("an answer").output);
+        assert_eq!(stuck.code, RunErrorCode::TimeLimit);
+        assert_eq!(
+            stuck.summary,
+            "the loader ran past the time limit (200ms) and was stopped"
+        );
+        assert_eq!(
+            next.expect("an answer").output,
+            LoaderOutput::Returned("[1]".to_owned())
+        );
+
+        let again = block_on(engine.run(stall)).expect("an answer");
+        assert_eq!(failure(again.output).code, RunErrorCode::TimeLimit);
+        assert_eq!(
+            block_on(engine.run(good.clone())),
+            Err(LoaderEngineError::Unavailable(STUCK.to_owned()))
+        );
+
+        native_stall::set_open(true);
+        let mut answer = block_on(engine.run(good.clone()));
+        for _ in 0..1_000 {
+            if !matches!(answer, Err(LoaderEngineError::Unavailable(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            answer = block_on(engine.run(good.clone()));
+        }
+        assert_eq!(
+            answer.expect("runs resume").output,
+            LoaderOutput::Returned("[1]".to_owned())
+        );
+    }
 
     fn request() -> LoaderRequest {
         LoaderRequest {

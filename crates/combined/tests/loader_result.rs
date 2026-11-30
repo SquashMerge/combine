@@ -1176,6 +1176,8 @@ fn as_of_may_be_older_never_newer() {
     for ok in [
         WHEN,
         "2023-11-14T22:13:19.999Z",
+        "2023-11-14T22:13:19.9999999Z",
+        "2023-11-14T22:13:20.000000Z",
         "2023-11-14T23:13:20+01:00",
         "2000-01-01T00:00:00Z",
     ] {
@@ -1183,6 +1185,9 @@ fn as_of_may_be_older_never_newer() {
     }
     for later in [
         "2023-11-14T22:13:20.001Z",
+        "2023-11-14T22:13:20.000001Z",
+        "2023-11-14T22:13:20.0000000000000000001Z",
+        "2023-11-14T23:13:20.0005+01:00",
         "2023-11-14T22:13:21Z",
         "2023-11-14T22:13:20-01:00",
     ] {
@@ -1527,6 +1532,24 @@ fn a_long_pointer_is_cut_at_a_whole_segment() {
     let tilde = "~".repeat(600);
     let refused = refusal(cell(json!({ tilde: 1 })));
     assert_eq!(refused.pointer, "/cells");
+    // The cap counts the pointer as a JSON string: a quotation mark or backslash is two bytes
+    // there, and a control character six.
+    for (key, kept) in [
+        ("\"".repeat(600), false),
+        ("\\".repeat(600), false),
+        ("\u{1}".repeat(200), false),
+        ("\"".repeat(505), true),
+    ] {
+        let refused = refusal(cell(json!({ key.clone(): 1 })));
+        let expected = if kept {
+            format!("/cells/{key}")
+        } else {
+            "/cells".to_owned()
+        };
+        assert_eq!(refused.pointer, expected);
+        let encoded = serde_json::to_string(&refused.pointer).expect("a JSON string");
+        assert!(encoded.len() - 2 <= 1_024, "{}", encoded.len());
+    }
     let failed = failure(finish_run(
         registry(),
         &row_descriptor(),

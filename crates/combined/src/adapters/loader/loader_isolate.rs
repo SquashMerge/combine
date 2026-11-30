@@ -1,9 +1,9 @@
-//! The loader engine's thread: one QuickJS runtime under the caps, a fresh context per run, and
-//! the loop that serves runs in order. With engine.rs, one of the two files that name the JS
-//! engine.
+//! A loader worker: one QuickJS runtime under the caps, a fresh context per run, and the loop
+//! that serves the runs the engine hands it in order. With engine.rs, one of the two files that
+//! name the JS engine.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -14,17 +14,21 @@ use rquickjs::{Context, Ctx, Error, FromJs, Function, Module, Object, Promise, R
 
 use super::combine_loader::{COMBINE_LOADER_NAME, COMBINE_LOADER_SOURCE};
 use super::engine::{JS_STACK_LIMIT, OOM_MARGIN};
-use super::loader_engine::{classify, Caught, Ending, Job, LoaderLimits, Raw, Settled, Stage};
-use crate::ports::{LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, Trace, WallClock};
+use super::loader_engine::{classify, Caught, Ending, LoaderLimits, Raw, Settled, Stage};
+use crate::ports::{LoaderEngineError, LoaderOutput, LoaderRequest};
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
 /// It gives `load` a `ctx` of a frozen copy of `params` only, and answers a promise of the
 /// result's JSON text: `undefined` for no value, `null` when writing it ran out of stack, `false`
 /// for anything else JSON can't hold.
+///
+/// It first replaces the builtins whose native code QuickJS can't interrupt and that a loader
+/// can do without: `normalize` throws, and `localeCompare` compares code points in JS, which the
+/// time limit stops, rather than normalizing both strings first.
 const RUNNER_SOURCE: &str = r#"(function () {
   "use strict";
   const { parse, stringify } = JSON;
-  const { freeze, keys } = Object;
+  const { freeze, keys, defineProperty } = Object;
   const { apply, get } = Reflect;
   const then = Promise.prototype.then;
   const resolve = Promise.resolve.bind(Promise);
@@ -32,7 +36,34 @@ const RUNNER_SOURCE: &str = r#"(function () {
   const Type = TypeError;
   const Internal = InternalError;
   const Range = RangeError;
+  const Text = String;
+  const codePointAt = String.prototype.codePointAt;
   const hasOwn = Object.prototype.hasOwnProperty;
+  function replace(owner, name, value) {
+    defineProperty(owner, name, { value, writable: true, enumerable: false, configurable: true });
+  }
+  replace(String.prototype, "normalize", function normalize() {
+    throw new Type("String.prototype.normalize isn't available to loaders: the time limit can't stop it");
+  });
+  replace(String.prototype, "localeCompare", function localeCompare(that) {
+    if (this === null || this === undefined) {
+      throw new Type("String.prototype.localeCompare called on null or undefined");
+    }
+    const a = Text(this);
+    const b = Text(that);
+    let i = 0;
+    let j = 0;
+    while (i < a.length && j < b.length) {
+      const x = apply(codePointAt, a, [i]);
+      const y = apply(codePointAt, b, [j]);
+      if (x !== y) return x < y ? -1 : 1;
+      i += x > 0xffff ? 2 : 1;
+      j += y > 0xffff ? 2 : 1;
+    }
+    const left = a.length - i;
+    const right = b.length - j;
+    return left === right ? 0 : left < right ? -1 : 1;
+  });
   const ABSENT = freeze({ cli: true, mcp: true, files: true, terminal: true, state: true, lib: true, page: true, event: true, events: true });
   function deepFreeze(value) {
     if (value !== null && typeof value === "object") {
@@ -81,23 +112,19 @@ pub(super) struct IsolateState {
     builds: u64,
 }
 
-/// Runs on the loader thread: serves `jobs` in order until the channel closes. The run's
-/// ticket is dropped before its reply is sent, so a caller that hears back finds its place free.
-pub(super) fn serve(limits: LoaderLimits, jobs: Receiver<Job>, wall: Arc<dyn WallClock>) {
+/// Runs on a loader worker thread with a runtime of its own: answers each request in `requests`
+/// in order, until the channel closes or no one listens on `outputs`. A worker the engine gave
+/// up on finds both gone once its stuck call returns, and ends without touching any later run.
+pub(super) fn work(
+    limits: LoaderLimits,
+    requests: &Receiver<LoaderRequest>,
+    outputs: &Sender<Result<LoaderOutput, LoaderEngineError>>,
+) {
     let mut state = IsolateState::new(limits);
-    while let Ok(job) = jobs.recv() {
-        let Job {
-            request,
-            reply,
-            ticket,
-        } = job;
-        let answer = state.run(&request).map(|output| LoaderRun {
-            output,
-            trace: Trace::new(),
-            finished_ms: wall.now_unix_ms(),
-        });
-        drop(ticket);
-        let _ = reply.send(answer);
+    while let Ok(request) = requests.recv() {
+        if outputs.send(state.run(&request)).is_err() {
+            break;
+        }
     }
 }
 
@@ -128,6 +155,28 @@ fn build(limits: &LoaderLimits) -> Result<LoaderRuntime, String> {
         origin,
         interrupted,
     })
+}
+
+/// A test-only global, `__nativeStall()`, that blocks in native code without ever calling the
+/// interrupt handler, as QuickJS's uninterruptible builtins do, until a test opens the gate.
+#[cfg(test)]
+pub(super) mod native_stall {
+    use std::sync::{Condvar, Mutex, PoisonError};
+
+    static OPEN: Mutex<bool> = Mutex::new(true);
+    static CHANGED: Condvar = Condvar::new();
+
+    pub(in super::super) fn set_open(open: bool) {
+        *OPEN.lock().unwrap_or_else(PoisonError::into_inner) = open;
+        CHANGED.notify_all();
+    }
+
+    pub(super) fn wait() {
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        while !*open {
+            open = CHANGED.wait(open).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 /// A property read as `Option<T>`: undefined, null, a value of another type and a read that
@@ -228,6 +277,14 @@ fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest) -> Raw {
         Ok(runner) => runner,
         Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
     };
+    #[cfg(test)]
+    {
+        let stall = Function::new(ctx.clone(), native_stall::wait)
+            .and_then(|stall| ctx.globals().set("__nativeStall", stall));
+        if let Err(error) = stall {
+            return Raw::Threw(Stage::Setup, caught_from(ctx, error));
+        }
+    }
     let _combine = match Module::declare(ctx.clone(), COMBINE_LOADER_NAME, COMBINE_LOADER_SOURCE) {
         Ok(module) => module,
         Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),

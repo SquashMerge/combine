@@ -9,7 +9,7 @@ use super::registry::{
     RecordType, RecordTypeRegistry, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES,
 };
 use super::schema::{child, valid_url, Violation};
-use super::time::{format_rfc3339_ms, parse_rfc3339_ms};
+use super::time::{format_rfc3339_ms, parse_rfc3339, parse_rfc3339_ms};
 use crate::model::json_len;
 use crate::ports::{LoaderOutput, LoaderRun, RunErrorCode};
 
@@ -164,15 +164,21 @@ fn at(pointer: &str, message: &str) -> Violation {
     Violation::new(pointer, message)
 }
 
-/// The longest prefix of `pointer` within `POINTER_MAX_BYTES` that ends between segments.
+/// The longest prefix of `pointer` that ends between segments and is within
+/// `POINTER_MAX_BYTES` as a JSON string, counted as `json_len` counts it.
 fn cut_pointer(pointer: &str) -> String {
-    if pointer.len() <= POINTER_MAX_BYTES {
+    if json_len(pointer) <= POINTER_MAX_BYTES {
         return pointer.to_owned();
     }
-    let end = pointer.as_bytes()[..=POINTER_MAX_BYTES]
-        .iter()
-        .rposition(|byte| *byte == b'/')
-        .unwrap_or(0);
+    let mut used = 0;
+    let mut end = 0;
+    for segment in pointer.split('/').skip(1) {
+        used += 1 + json_len(segment);
+        if used > POINTER_MAX_BYTES {
+            break;
+        }
+        end += 1 + segment.len();
+    }
     pointer[..end].to_owned()
 }
 
@@ -350,11 +356,14 @@ pub fn check_result(
             }
             (records, None, default_as_of, Vec::new())
         }
-        Value::Object(mut envelope) => {
+        Value::Object(_) => {
             registry
                 .envelope()
-                .validate(&Value::Object(envelope.clone()))
+                .validate(&value)
                 .map_err(envelope_violation)?;
+            let Value::Object(mut envelope) = value else {
+                unreachable!("the arm matched an object")
+            };
             let declared = descriptor.record_type.name();
             if envelope.get("type").and_then(Value::as_str) != Some(declared) {
                 return Err(envelope_violation(at(
@@ -379,8 +388,8 @@ pub fn check_result(
             }
             let as_of = match envelope.remove("as_of") {
                 Some(Value::String(loaders)) => {
-                    let later = parse_rfc3339_ms(&loaders)
-                        .is_some_and(|ms| i128::from(ms) > i128::from(finished_ms));
+                    let later =
+                        parse_rfc3339(&loaders).is_some_and(|at| at.is_later_than(finished_ms));
                     if later {
                         return Err(envelope_violation(at(
                             "/as_of",

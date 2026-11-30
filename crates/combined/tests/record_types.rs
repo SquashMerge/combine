@@ -464,6 +464,19 @@ fn urls_follow_the_url_rule() {
         "HTTPS://Example.com",
         "https://host:8080",
         "https://a?x",
+        "https://example.test:65535/",
+        "https://example.test:1",
+        "https://user:pa%20ss@example.com/",
+        "https://[::1]/",
+        "https://[2001:db8::1]:8443/x",
+        "https://[::]/",
+        "https://[1:2:3:4:5:6:7:8]/",
+        "https://[::ffff:192.0.2.1]/",
+        "https://[64:ff9b::192.0.2.1]/",
+        "http://127.0.0.1:8080/",
+        "https://my_host.internal./a",
+        "https://b\u{fc}cher.example/",
+        "https://example.com/a%20b?q=a+b#frag",
     ] {
         assert!(valid_url(good), "{good}");
     }
@@ -483,6 +496,43 @@ fn urls_follow_the_url_rule() {
         "https://example.com/\u{0}",
         "\u{a0}https://example.com",
         "http:/example.com",
+        "https://example.test:bad/",
+        "https://example.test:/",
+        "https://example.test:65536/",
+        "https://example.test:123456/",
+        "https://example.test:-1/",
+        "https://example.test:1:2/",
+        "https://:8080/",
+        "https://a@b@example.com/",
+        "https://us er@example.com/",
+        "https://exa_mple..com/",
+        "https://.example.com/",
+        "https://-example.com/",
+        "https://example-.com/",
+        "https://exa%41mple.com/",
+        "https://example.com:8080:/",
+        "https://[::1/",
+        "https://[not-v6]/",
+        "https://[1:2:3:4:5:6:7]/",
+        "https://[1:2:3:4:5:6:7:8:9]/",
+        "https://[1::2::3]/",
+        "https://[12345::1]/",
+        "https://[::1.2.3]/",
+        "https://[1.2.3.4::]/",
+        "https://[1:2:3:4:5:6:7::8]/",
+        "https://01.2.3.4/",
+        "https://1.2.3.256/",
+        "https://[::1]x/",
+        "https://999.1.1.1/",
+        "https://1.2.3/",
+        "https://example.com/a b",
+        "https://example.com/a\tb",
+        "https://example.com\\@evil.test/",
+        "https://example.com/\u{2028}",
+        "file:///etc/passwd",
+        "data:text/html,hi",
+        "ws://example.com/",
+        "https:example.com",
     ] {
         assert!(!valid_url(bad), "{bad:?}");
     }
@@ -503,6 +553,16 @@ fn rfc3339_times_parse_and_format() {
         ("1970-01-01T00:00:00Z", Some(0)),
         ("2024-02-29T00:00:00Z", Some(1_709_164_800_000)),
         ("2023-12-31T23:59:60Z", Some(1_704_067_200_000)),
+        ("2016-12-31T23:59:60.5Z", Some(1_483_228_800_500)),
+        ("2015-06-30T23:59:60Z", Some(1_435_708_800_000)),
+        ("2016-12-31T18:59:60-05:00", Some(1_483_228_800_000)),
+        ("2017-01-01T00:59:60+01:00", Some(1_483_228_800_000)),
+        ("2023-11-30T23:59:60Z", Some(1_701_388_800_000)),
+        ("2023-11-14T12:34:60Z", None),
+        ("2023-11-14T23:59:60Z", None),
+        ("2023-12-31T23:58:60Z", None),
+        ("2023-12-31T22:59:60Z", None),
+        ("2016-12-31T23:59:60-05:00", None),
         ("2023-02-29T00:00:00Z", None),
         ("2100-02-29T00:00:00Z", None),
         ("2000-02-29T00:00:00Z", Some(951_782_400_000)),
@@ -525,6 +585,10 @@ fn rfc3339_times_parse_and_format() {
     for (text, expected) in parsed {
         assert_eq!(parse_rfc3339_ms(text), expected, "{text}");
     }
+    let log = registry().schema(RecordType::Log);
+    let at = |at: &str| json!({"at": at, "text": "t"});
+    assert_eq!(violation(log, at("2016-12-31T23:59:60Z")), None);
+    assert!(violation(log, at("2023-11-14T12:34:60Z")).is_some());
     assert_eq!(
         format_rfc3339_ms(1_700_000_000_000),
         "2023-11-14T22:13:20.000Z"

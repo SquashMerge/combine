@@ -566,6 +566,29 @@ async fn a_result_too_deep_to_write_is_too_deep_not_a_cycle() {
 }
 
 #[tokio::test]
+async fn normalize_is_refused_and_locale_compare_compares_code_points() {
+    let refused = failure(output(&body(r#"return ["e\u0301".normalize()];"#)).await);
+    assert_eq!(refused.code, RunErrorCode::LoaderError);
+    assert_eq!(refused.summary, RUN);
+    let message = refused.loader_message.expect("a loader message");
+    assert!(
+        message.starts_with(
+            "TypeError: String.prototype.normalize isn't available to loaders: the time limit can't stop it"
+        ),
+        "{message}"
+    );
+    let compared = value(&body(
+        r#"return [
+  "b".localeCompare("a"), "a".localeCompare("b"), "a".localeCompare("a"),
+  "a".localeCompare("ab"), "ab".localeCompare("a"), "\u{1F600}".localeCompare("\uFFFF"),
+  ["c", "a", "b"].sort((x, y) => x.localeCompare(y)),
+];"#,
+    ))
+    .await;
+    assert_eq!(compared, json!([1, -1, 0, -1, 1, 1, ["a", "b", "c"]]));
+}
+
+#[tokio::test]
 async fn half_an_emoji_is_written_as_a_lone_surrogate_escape() {
     let text = text(output(&body(r#"return ["\u{1F600}".slice(0, 1)];"#)).await);
     assert_eq!(text.to_ascii_lowercase(), r#"["\ud83d"]"#);

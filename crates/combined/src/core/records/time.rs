@@ -2,9 +2,35 @@
 
 const MS_PER_DAY: i64 = 86_400_000;
 
+/// An RFC 3339 `date-time` as Unix milliseconds, plus whether its fraction goes on past them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rfc3339 {
+    /// The time, its fraction cut to milliseconds.
+    pub unix_ms: i64,
+    /// Whether a nonzero digit follows the milliseconds, so the time is later than `unix_ms`.
+    pub past_ms: bool,
+}
+
+impl Rfc3339 {
+    /// Whether this time is later than `unix_ms`, counting the fraction past milliseconds.
+    pub fn is_later_than(&self, unix_ms: u64) -> bool {
+        let at = i128::from(self.unix_ms);
+        let other = i128::from(unix_ms);
+        at > other || (at == other && self.past_ms)
+    }
+}
+
 /// Parses an RFC 3339 `date-time` to Unix milliseconds. Fractions beyond milliseconds are
-/// dropped, a leap second (`:60`) counts as written, and the offset is applied.
+/// dropped, and the offset is applied. A leap second (`:60`) is accepted only where RFC 3339
+/// allows one, at 23:59:60 UTC on the last day of a month, and counts as written: it is the
+/// first instant of the next day.
 pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
+    parse_rfc3339(text).map(|time| time.unix_ms)
+}
+
+/// Parses an RFC 3339 `date-time` as [`parse_rfc3339_ms`] does, keeping whether its fraction
+/// goes on past milliseconds.
+pub fn parse_rfc3339(text: &str) -> Option<Rfc3339> {
     let bytes = text.as_bytes();
     let digits = |from: usize, count: usize| -> Option<i64> {
         let part = bytes.get(from..from + count)?;
@@ -48,6 +74,7 @@ pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
 
     let mut end = 19;
     let mut millis = 0;
+    let mut past_ms = false;
     if at(end, b".") {
         let start = end + 1;
         end = start;
@@ -65,6 +92,9 @@ pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
             };
             millis = millis * 10 + digit;
         }
+        past_ms = bytes
+            .get(start + 3..end)
+            .is_some_and(|rest| rest.iter().any(|d| *d != b'0'));
     }
 
     let offset_ms = if at(end, b"Zz") {
@@ -89,14 +119,23 @@ pub fn parse_rfc3339_ms(text: &str) -> Option<i64> {
         return None;
     }
 
-    Some(
-        days_from_civil(year, month, day) * MS_PER_DAY
-            + hour * 3_600_000
-            + minute * 60_000
-            + second * 1_000
-            + millis
-            - offset_ms,
-    )
+    let minute_start =
+        days_from_civil(year, month, day) * MS_PER_DAY + hour * 3_600_000 + minute * 60_000
+            - offset_ms;
+    if second == 60 {
+        // In UTC the minute must be 23:59 on the last day of its month.
+        let utc_day = minute_start.div_euclid(MS_PER_DAY);
+        let (utc_year, utc_month, utc_date) = civil_from_days(utc_day);
+        if minute_start.rem_euclid(MS_PER_DAY) != MS_PER_DAY - 60_000
+            || utc_date != days_in_month(utc_year, utc_month)
+        {
+            return None;
+        }
+    }
+    Some(Rfc3339 {
+        unix_ms: minute_start + second * 1_000 + millis,
+        past_ms,
+    })
 }
 
 /// Writes Unix milliseconds as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
