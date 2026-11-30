@@ -1,0 +1,554 @@
+//! The loader adapter's `LoaderEngine`, through its public surface: a loader's run, its `ctx`,
+//! `@combine/loader`, and how a failed run is reported. The caps use low limits and assert only
+//! the code; nothing here asserts wall-clock time.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use combined::adapters::loader::{
+    DiagramLimits, LoaderLimits, PeleDiagramCheck, QuickJsLoaderEngine,
+};
+use combined::ports::{
+    DiagramCheck, DiagramVerdict, LoaderEngine, LoaderFailure, LoaderOutput, LoaderRequest,
+    RunErrorCode, WallClock,
+};
+use serde_json::{json, Value};
+
+const CLASS: &str = include_str!("fixtures/diagrams/class.mmd");
+
+/// The cap tests measure time and memory, so they run one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct FixedClock(u64);
+
+impl WallClock for FixedClock {
+    fn now_unix_ms(&self) -> u64 {
+        self.0
+    }
+}
+
+fn engine_with(limits: LoaderLimits) -> QuickJsLoaderEngine {
+    QuickJsLoaderEngine::start(limits, Arc::new(FixedClock(1_700_000_000_000)))
+}
+
+fn engine() -> QuickJsLoaderEngine {
+    engine_with(LoaderLimits::default())
+}
+
+fn low() -> LoaderLimits {
+    LoaderLimits {
+        time_limit: Duration::from_millis(250),
+        memory_limit: 8 * 1024 * 1024,
+        ..LoaderLimits::default()
+    }
+}
+
+fn request(source: &str, params: &str) -> LoaderRequest {
+    LoaderRequest {
+        source: source.to_owned(),
+        params: params.to_owned(),
+    }
+}
+
+async fn output_with(params: &str, source: &str) -> LoaderOutput {
+    engine()
+        .run(request(source, params))
+        .await
+        .expect("the engine answers")
+        .output
+}
+
+async fn output(source: &str) -> LoaderOutput {
+    output_with("{}", source).await
+}
+
+/// The loader `export default async function load(ctx) { <body> }`.
+fn body(body: &str) -> String {
+    format!("export default async function load(ctx) {{ {body} }}")
+}
+
+fn text(output: LoaderOutput) -> String {
+    match output {
+        LoaderOutput::Returned(text) => text,
+        other => panic!("expected a result, got {other:?}"),
+    }
+}
+
+/// What the loader's body returned, parsed.
+async fn value_with(params: &str, source: &str) -> Value {
+    serde_json::from_str(&text(output_with(params, source).await)).expect("the result is JSON")
+}
+
+async fn value(source: &str) -> Value {
+    value_with("{}", source).await
+}
+
+fn failure(output: LoaderOutput) -> LoaderFailure {
+    match output {
+        LoaderOutput::Failed(failure) => failure,
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+const COMPILE: &str =
+    "the loader isn't a valid ES module, or it imports a module other than @combine/loader";
+const LOAD: &str = "the loader module's top-level code threw or rejected";
+const RUN: &str = "the loader threw";
+
+#[tokio::test]
+async fn an_async_loader_resolves_its_envelope() {
+    let source = r#"import { ok } from "@combine/loader";
+export default async function load(ctx) {
+  await null;
+  return ok("combine/log@1", [{ time: "2023-11-14T22:13:20.000Z", text: ctx.params.line }]);
+}"#;
+    let envelope = value_with(r#"{"line":"hello"}"#, source).await;
+    assert_eq!(
+        envelope,
+        json!({
+            "type": "combine/log@1",
+            "records": [{ "time": "2023-11-14T22:13:20.000Z", "text": "hello" }],
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_plain_function_export_runs_too() {
+    let output = output("export default function load(ctx) { return [1, 2]; }").await;
+    assert_eq!(text(output), "[1,2]");
+}
+
+#[tokio::test]
+async fn a_capped_run_is_followed_by_a_good_one() {
+    let _serial = SERIAL.lock().await;
+    let engine = engine_with(low());
+    let good = body("return [];");
+    let capped = [
+        (body("for (;;) {}"), RunErrorCode::TimeLimit),
+        (
+            body("const a = []; for (;;) a.push(new Array(1e5).fill(0));"),
+            RunErrorCode::MemoryLimit,
+        ),
+    ];
+    for (source, code) in capped {
+        for _ in 0..2 {
+            let run = engine.run(request(&source, "{}")).await.expect("a run");
+            assert_eq!(failure(run.output).code, code);
+            let run = engine.run(request(&good, "{}")).await.expect("a run");
+            assert_eq!(text(run.output), "[]");
+        }
+    }
+}
+
+#[tokio::test]
+async fn each_run_finishes_at_the_wall_clocks_time() {
+    let engine = engine();
+    for source in [body("return [];"), body("throw new Error(\"x\");")] {
+        let run = engine.run(request(&source, "{}")).await.expect("a run");
+        assert_eq!(run.finished_ms, 1_700_000_000_000);
+    }
+}
+
+#[tokio::test]
+async fn a_params_only_run_has_an_empty_trace() {
+    let run = engine()
+        .run(request(&body("return ctx.params;"), r#"{"a":1}"#))
+        .await
+        .expect("a run");
+    assert!(run.trace.entries().is_empty());
+    assert_eq!(run.trace.to_json(), r#"{"entries":[],"dropped":0}"#);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_diagram_check_answers_while_a_loader_runs() {
+    let _serial = SERIAL.lock().await;
+    let engine = Arc::new(engine_with(LoaderLimits {
+        time_limit: Duration::from_secs(30),
+        ..LoaderLimits::default()
+    }));
+    let running = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move { engine.run(request(&body("for (;;) {}"), "{}")).await }
+    });
+    let (check, warmup) = PeleDiagramCheck::start(DiagramLimits::default());
+    warmup.finished().await.expect("the diagram engine starts");
+    assert_eq!(check.check(CLASS).await, Ok(DiagramVerdict::Validated));
+    assert!(!running.is_finished());
+    running.abort();
+}
+
+#[tokio::test]
+async fn ctx_params_is_a_deep_frozen_copy() {
+    let source = body(
+        r#"const p = ctx.params;
+let nested = false;
+let added = false;
+try { p.a.b[1].c = 3; } catch (e) { nested = e instanceof TypeError; }
+try { p.extra = 1; } catch (e) { added = e instanceof TypeError; }
+return {
+  frozen: [Object.isFrozen(ctx), Object.isFrozen(p), Object.isFrozen(p.a), Object.isFrozen(p.a.b), Object.isFrozen(p.a.b[1])],
+  nested, added, c: p.a.b[1].c, params: p,
+};"#,
+    );
+    let result = value_with(r#"{"a":{"b":[1,{"c":2}]}}"#, &source).await;
+    assert_eq!(
+        result,
+        json!({
+            "frozen": [true, true, true, true, true],
+            "nested": true,
+            "added": true,
+            "c": 2,
+            "params": { "a": { "b": [1, { "c": 2 }] } },
+        })
+    );
+}
+
+#[tokio::test]
+async fn params_is_the_only_ctx_member() {
+    let source = body(
+        r#"const before = { keys: Object.keys(ctx), cli: "cli" in ctx, params: "params" in ctx, foo: ctx.foo === undefined, then: ctx.then === undefined, json: ctx.toJSON === undefined };
+Object.prototype.has = () => true;
+Object.prototype.ownKeys = () => ["cli", "params"];
+const after = { keys: Object.keys(ctx), cli: "cli" in ctx };
+return { before, after };"#,
+    );
+    let result = value(&source).await;
+    assert_eq!(
+        result,
+        json!({
+            "before": { "keys": ["params"], "cli": false, "params": true, "foo": true, "then": true, "json": true },
+            "after": { "keys": ["params"], "cli": false },
+        })
+    );
+}
+
+#[tokio::test]
+async fn every_absent_member_throws_a_clear_error() {
+    let names = [
+        "cli", "mcp", "files", "terminal", "state", "lib", "page", "event", "events",
+    ];
+    for name in names {
+        let failure = failure(output(&body(&format!("return ctx.{name};"))).await);
+        assert_eq!(failure.code, RunErrorCode::LoaderError, "{name}");
+        assert_eq!(failure.summary, RUN, "{name}");
+        let message = failure.message.expect("a loader message");
+        assert!(
+            message.starts_with(&format!(
+                "TypeError: ctx.{name} isn't available: in this release a loader's ctx has only params"
+            )),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ctx_cli_run_fails_with_loader_error() {
+    let failure = failure(output(&body(r#"return await ctx.cli.run(["git", "status"]);"#)).await);
+    assert_eq!(failure.code, RunErrorCode::LoaderError);
+    assert!(failure
+        .message
+        .expect("a loader message")
+        .contains("ctx.cli isn't available"));
+}
+
+#[tokio::test]
+async fn combine_loader_exports_four_functions() {
+    let source = r#"import * as helpers from "@combine/loader";
+export default async function load(ctx) {
+  return Object.keys(helpers).sort().map((name) => [name, typeof helpers[name]]);
+}"#;
+    assert_eq!(
+        value(source).await,
+        json!([
+            ["issueKeys", "function"],
+            ["link", "function"],
+            ["ok", "function"],
+            ["ref", "function"]
+        ])
+    );
+}
+
+#[tokio::test]
+async fn ok_builds_the_envelope() {
+    let source = r#"import { ok } from "@combine/loader";
+export default async function load(ctx) {
+  const page = { next_cursor: "c", truncated: false };
+  const errors = [{ source: "s", code: "failed", message: "m" }];
+  return [
+    ok("combine/log@1", []),
+    ok("combine/log@1", [1], null),
+    ok("combine/log@1", [1], {}),
+    ok("combine/log@1", [1], { errors, as_of: "2023-11-14T22:13:20.000Z", page }),
+  ].map((envelope) => JSON.stringify(envelope));
+}"#;
+    assert_eq!(
+        value(source).await,
+        json!([
+            r#"{"type":"combine/log@1","records":[]}"#,
+            r#"{"type":"combine/log@1","records":[1]}"#,
+            r#"{"type":"combine/log@1","records":[1]}"#,
+            r#"{"type":"combine/log@1","records":[1],"page":{"next_cursor":"c","truncated":false},"as_of":"2023-11-14T22:13:20.000Z","errors":[{"source":"s","code":"failed","message":"m"}]}"#,
+        ])
+    );
+}
+
+#[tokio::test]
+async fn ref_normalizes_case_for_the_known_backends() {
+    let source = r#"import { ref } from "@combine/loader";
+export default async function load(ctx) {
+  return [
+    ref("GitHub", "GitHub.com", "Acme/Repo", 42),
+    ref("JIRA", "Acme.Atlassian.net", "proj", "proj-45"),
+    ref("Linear", "Linear.app", "Eng/Team", "abc-1"),
+    ref("Linear", "linear.app", "eng", "abc-2"),
+    ref("GitLab", "GitLab.com", "Group/Sub", "7"),
+  ];
+}"#;
+    assert_eq!(
+        value(source).await,
+        json!([
+            { "backend": "github", "site": "github.com", "scope": "acme/repo", "id": "42" },
+            { "backend": "jira", "site": "acme.atlassian.net", "scope": "PROJ", "id": "PROJ-45" },
+            { "backend": "linear", "site": "linear.app", "scope": "eng/TEAM", "id": "ABC-1" },
+            { "backend": "linear", "site": "linear.app", "scope": "ENG", "id": "ABC-2" },
+            { "backend": "gitlab", "site": "gitlab.com", "scope": "Group/Sub", "id": "7" },
+        ])
+    );
+}
+
+#[tokio::test]
+async fn link_builds_a_link() {
+    let source = r#"import { link, ref } from "@combine/loader";
+export default async function load(ctx) {
+  const target = ref("github", "github.com", "acme/repo", "1");
+  return [
+    link("blocks", { type: "issue", ref: target, label: "One", state: "open" }),
+    link("related", { url: "https://example.com/x", label: "X" }),
+    link("none"),
+  ];
+}"#;
+    assert_eq!(
+        value(source).await,
+        json!([
+            {
+                "rel": "blocks",
+                "type": "issue",
+                "ref": { "backend": "github", "site": "github.com", "scope": "acme/repo", "id": "1" },
+                "label": "One",
+                "state": "open",
+            },
+            { "rel": "related", "url": "https://example.com/x", "label": "X" },
+            { "rel": "none" },
+        ])
+    );
+}
+
+#[tokio::test]
+async fn issue_keys_finds_keys_once_in_order() {
+    let source = r#"import { issueKeys } from "@combine/loader";
+export default async function load(ctx) {
+  let bad = null;
+  try { issueKeys("PROJ-1", ["PROJ|x"]); } catch (e) { bad = e instanceof TypeError; }
+  return {
+    found: issueKeys("feature/proj-45_fix PROJ-45 ENG-7 XPROJ-1", ["PROJ", "ENG"]),
+    none: issueKeys("PROJ-1", []),
+    bad,
+  };
+}"#;
+    assert_eq!(
+        value(source).await,
+        json!({ "found": ["PROJ-45", "ENG-7"], "none": [], "bad": true })
+    );
+    let failure = failure(
+        output(
+            r#"import { issueKeys } from "@combine/loader";
+export default async function load(ctx) { return issueKeys("a", [1]); }"#,
+        )
+        .await,
+    );
+    assert_eq!(failure.code, RunErrorCode::LoaderError);
+    assert!(failure
+        .message
+        .expect("a loader message")
+        .contains("issueKeys: each pattern is a key prefix such as PROJ"));
+}
+
+#[tokio::test]
+async fn the_helpers_are_pure() {
+    let source = r#"import { ok, ref, link, issueKeys } from "@combine/loader";
+export default async function load(ctx) {
+  const records = Object.freeze([Object.freeze({ a: 1 })]);
+  const patterns = Object.freeze(["PROJ"]);
+  const target = Object.freeze({ type: "issue", label: "L" });
+  const calls = () => JSON.stringify([
+    ok("combine/log@1", records),
+    ref("GitHub", "GitHub.com", "A/B", "1"),
+    link("r", target),
+    issueKeys("PROJ-1 PROJ-2", patterns),
+  ]);
+  const first = calls();
+  const second = calls();
+  return { same: first === second, records, patterns, target };
+}"#;
+    assert_eq!(
+        value(source).await,
+        json!({
+            "same": true,
+            "records": [{ "a": 1 }],
+            "patterns": ["PROJ"],
+            "target": { "type": "issue", "label": "L" },
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_import_of_another_module_is_a_loader_error() {
+    for import in [r#"import x from "os";"#, r#"import y from "./other.js";"#] {
+        let source = format!("{import}\nexport default async function load(ctx) {{ return []; }}");
+        let failure = failure(output(&source).await);
+        assert_eq!(failure.code, RunErrorCode::LoaderError, "{import}");
+        assert_eq!(failure.summary, COMPILE, "{import}");
+        let message = failure.message.expect("a loader message");
+        assert!(message.contains("could not load module"), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn a_dynamic_import_is_a_loader_error() {
+    let failure = failure(output(&body(r#"await import("os"); return [];"#)).await);
+    assert_eq!(failure.code, RunErrorCode::LoaderError);
+    assert_eq!(failure.summary, RUN);
+}
+
+#[tokio::test]
+async fn a_top_level_throw_or_dynamic_import_is_a_load_failure() {
+    for top in [r#"throw new Error("x");"#, r#"await import("os");"#] {
+        let source = format!("{top}\nexport default async function load(ctx) {{ return []; }}");
+        let failure = failure(output(&source).await);
+        assert_eq!(failure.code, RunErrorCode::LoaderError, "{top}");
+        assert_eq!(failure.summary, LOAD, "{top}");
+    }
+}
+
+#[tokio::test]
+async fn a_throw_reports_its_message_and_stack_line() {
+    let failure = failure(
+        output(
+            "export default async function load(ctx) {\n  throw new RangeError(\"bad thing\");\n}",
+        )
+        .await,
+    );
+    assert_eq!(failure.code, RunErrorCode::LoaderError);
+    assert_eq!(failure.summary, RUN);
+    let message = failure.message.expect("a loader message");
+    assert!(
+        message.starts_with("RangeError: bad thing at "),
+        "{message}"
+    );
+    assert!(message.contains("loader.js:2"), "{message}");
+}
+
+#[tokio::test]
+async fn a_thrown_string_and_object_are_read() {
+    let cases = [
+        (r#"throw "plain";"#, "plain"),
+        (r#"throw { message: "from an object" };"#, "from an object"),
+        (r#"throw { name: "Named" };"#, "(no message)"),
+        ("throw 42;", "42"),
+        ("throw undefined;", "undefined"),
+    ];
+    for (throw, expected) in cases {
+        let failure = failure(output(&body(throw)).await);
+        assert_eq!(failure.code, RunErrorCode::LoaderError, "{throw}");
+        assert_eq!(failure.message.as_deref(), Some(expected), "{throw}");
+    }
+}
+
+#[tokio::test]
+async fn a_throwing_message_getter_reads_as_no_message() {
+    let cases = [
+        r#"throw { get message() { throw new Error("getter"); } };"#,
+        r#"throw { toString() { throw new Error("toString"); } };"#,
+        "throw { message: { toString() { throw 1; } } };",
+    ];
+    for throw in cases {
+        let failure = failure(output(&body(throw)).await);
+        assert_eq!(failure.code, RunErrorCode::LoaderError, "{throw}");
+        assert_eq!(failure.summary, RUN, "{throw}");
+        assert_eq!(failure.message.as_deref(), Some("(no message)"), "{throw}");
+    }
+}
+
+#[tokio::test]
+async fn a_loader_message_is_cut_to_1_kib() {
+    let failure = failure(output(&body(r#"throw new Error("x".repeat(5000));"#)).await);
+    let message = failure.message.expect("a loader message");
+    assert_eq!(message.len(), 1_024);
+    assert!(message.starts_with("Error: xxx"));
+}
+
+#[tokio::test]
+async fn a_syntax_error_is_a_loader_error() {
+    let failure = failure(output("export default async function load(ctx) { return ]; }").await);
+    assert_eq!(failure.code, RunErrorCode::LoaderError);
+    assert_eq!(failure.summary, COMPILE);
+    assert!(failure
+        .message
+        .expect("a loader message")
+        .starts_with("SyntaxError"));
+}
+
+#[tokio::test]
+async fn a_missing_default_export_is_a_loader_error() {
+    for source in ["export const load = () => [];", "export default 5;"] {
+        let failure = failure(output(source).await);
+        assert_eq!(failure.code, RunErrorCode::LoaderError, "{source}");
+        assert_eq!(
+            failure.summary,
+            "the loader's default export isn't a function: write export default async function load(ctx)"
+        );
+        assert_eq!(failure.message, None);
+    }
+}
+
+#[tokio::test]
+async fn a_never_settled_promise_is_a_loader_error() {
+    let failure = failure(output(&body("await new Promise(() => {}); return [];")).await);
+    assert_eq!(failure.code, RunErrorCode::LoaderError);
+    assert_eq!(
+        failure.summary,
+        "the loader's promise never settled: with no timers or I/O, nothing is left that could settle it"
+    );
+}
+
+#[tokio::test]
+async fn a_top_level_await_that_never_settles_is_a_loader_error() {
+    let source =
+        "await new Promise(() => {});\nexport default async function load(ctx) { return []; }";
+    let failure = failure(output(source).await);
+    assert_eq!(failure.code, RunErrorCode::LoaderError);
+    assert_eq!(
+        failure.summary,
+        "the loader module's top-level await never settled"
+    );
+}
+
+#[tokio::test]
+async fn undefined_is_no_value_and_a_cycle_or_bigint_is_not_json() {
+    assert_eq!(output(&body("")).await, LoaderOutput::NoValue);
+    assert_eq!(
+        output(&body("return () => 1;")).await,
+        LoaderOutput::NoValue
+    );
+    assert_eq!(
+        output(&body("const a = {}; a.self = a; return a;")).await,
+        LoaderOutput::NotJson
+    );
+    assert_eq!(output(&body("return 10n;")).await, LoaderOutput::NotJson);
+}
+
+#[tokio::test]
+async fn a_replaced_json_stringify_returns_its_text() {
+    let source = body(r#"JSON.stringify = () => '{"hacked":true}'; return [1];"#);
+    assert_eq!(text(output(&source).await), "[1]");
+}

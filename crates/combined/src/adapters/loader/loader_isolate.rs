@@ -1,0 +1,491 @@
+//! The loader engine's thread: one QuickJS runtime under the caps, a fresh context per run, and
+//! the loop that serves runs in order. With engine.rs, one of the two files that name the JS
+//! engine.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::Instant;
+
+use rquickjs::context::EvalOptions;
+use rquickjs::convert::Coerced;
+use rquickjs::promise::PromiseState;
+use rquickjs::{Context, Ctx, Error, FromJs, Function, Module, Object, Promise, Runtime, Value};
+
+use super::combine_loader::{COMBINE_LOADER_NAME, COMBINE_LOADER_SOURCE};
+use super::engine::{JS_STACK_LIMIT, OOM_MARGIN};
+use super::loader_engine::{classify, Caught, Ending, Job, LoaderLimits, Raw, Settled, Stage};
+use crate::ports::{LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, Trace, WallClock};
+
+/// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
+/// It gives `load` a `ctx` of a frozen copy of `params` only, and answers a promise of the
+/// result's JSON text: `undefined` for no value, `false` for what JSON can't hold.
+const RUNNER_SOURCE: &str = r#"(function () {
+  "use strict";
+  const { parse, stringify } = JSON;
+  const { freeze, keys } = Object;
+  const { apply, get } = Reflect;
+  const then = Promise.prototype.then;
+  const resolve = Promise.resolve.bind(Promise);
+  const ProxyOf = Proxy;
+  const Type = TypeError;
+  const Internal = InternalError;
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const ABSENT = freeze({ cli: true, mcp: true, files: true, terminal: true, state: true, lib: true, page: true, event: true, events: true });
+  function deepFreeze(value) {
+    if (value !== null && typeof value === "object") {
+      const names = keys(value);
+      for (let i = 0; i < names.length; i += 1) deepFreeze(value[names[i]]);
+      freeze(value);
+    }
+    return value;
+  }
+  return function run(load, paramsText) {
+    const ctx = new ProxyOf(freeze({ params: deepFreeze(parse(paramsText)) }), {
+      __proto__: null,
+      get(target, key, receiver) {
+        if (typeof key === "string" && apply(hasOwn, ABSENT, [key])) {
+          throw new Type("ctx." + key + " isn't available: in this release a loader's ctx has only params");
+        }
+        return get(target, key, receiver);
+      },
+    });
+    const started = apply(then, resolve(undefined), [() => load(ctx)]);
+    return apply(then, started, [(result) => {
+      try {
+        return stringify(result);
+      } catch (error) {
+        if (error instanceof Internal && error.message === "out of memory") throw error;
+        return false;
+      }
+    }]);
+  };
+})()
+"#;
+
+struct LoaderRuntime {
+    rt: Runtime,
+    /// Nanoseconds after `origin` at which the running call is stopped; 0 means no deadline.
+    deadline: Arc<AtomicU64>,
+    origin: Instant,
+    interrupted: Arc<AtomicBool>,
+}
+
+pub(super) struct IsolateState {
+    limits: LoaderLimits,
+    runtime: Option<LoaderRuntime>,
+    last_build_error: Option<String>,
+    builds: u64,
+}
+
+/// Runs on the loader thread: serves `jobs` in order until the channel closes. The run's
+/// ticket is dropped before its reply is sent, so a caller that hears back finds its place free.
+pub(super) fn serve(limits: LoaderLimits, jobs: Receiver<Job>, wall: Arc<dyn WallClock>) {
+    let mut state = IsolateState::new(limits);
+    while let Ok(job) = jobs.recv() {
+        let Job {
+            request,
+            reply,
+            ticket,
+        } = job;
+        let answer = state.run(&request).map(|output| LoaderRun {
+            output,
+            trace: Trace::new(),
+            finished_ms: wall.now_unix_ms(),
+        });
+        drop(ticket);
+        let _ = reply.send(answer);
+    }
+}
+
+fn build(limits: &LoaderLimits) -> Result<LoaderRuntime, String> {
+    let rt =
+        Runtime::new().map_err(|error| format!("cannot create the loader runtime: {error}"))?;
+    rt.set_memory_limit(limits.memory_limit);
+    rt.set_max_stack_size(JS_STACK_LIMIT);
+    let deadline = Arc::new(AtomicU64::new(0));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let origin = Instant::now();
+    rt.set_interrupt_handler(Some(Box::new({
+        let deadline = Arc::clone(&deadline);
+        let interrupted = Arc::clone(&interrupted);
+        move || {
+            let due = deadline.load(Ordering::Relaxed);
+            let elapsed = u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let hit = due != 0 && elapsed >= due;
+            if hit {
+                interrupted.store(true, Ordering::Relaxed);
+            }
+            hit
+        }
+    })));
+    Ok(LoaderRuntime {
+        rt,
+        deadline,
+        origin,
+        interrupted,
+    })
+}
+
+/// A property read as `Option<T>`: undefined, null, a value of another type and a read that
+/// throws (cleared here) all give `None`.
+fn read<'js, T: FromJs<'js>>(ctx: &Ctx<'js>, object: &Object<'js>, key: &str) -> Option<T> {
+    match object.get::<_, Option<T>>(key) {
+        Ok(value) => value,
+        Err(Error::Exception) => {
+            let _ = ctx.catch();
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Reads what was thrown, inside the deadline: getters run loader code. An Error object gives
+/// its `message`, `name` and the first `loader.js` line of its `stack`; another object gives its
+/// `message` property and is never itself coerced, so its own `toString` is never called;
+/// anything else is coerced to a string.
+fn thrown_from<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Caught {
+    let mut caught = Caught {
+        thrown_null: value.is_null(),
+        ..Caught::default()
+    };
+    match value.as_object() {
+        Some(object) => {
+            caught.message = read::<Coerced<String>>(ctx, object, "message").map(|text| text.0);
+            if object.is_error() {
+                caught.name = read::<String>(ctx, object, "name");
+                caught.frame = read::<String>(ctx, object, "stack").and_then(|stack| {
+                    stack
+                        .lines()
+                        .find(|line| line.contains("loader.js"))
+                        .map(|line| line.trim().to_owned())
+                });
+            }
+        }
+        None => match value.get::<Coerced<String>>() {
+            Ok(text) => caught.message = Some(text.0),
+            Err(Error::Exception) => {
+                let _ = ctx.catch();
+            }
+            Err(_) => {}
+        },
+    }
+    caught
+}
+
+fn caught_from(ctx: &Ctx<'_>, error: Error) -> Caught {
+    match error {
+        Error::Exception => thrown_from(ctx, ctx.catch()),
+        other => Caught {
+            message: Some(other.to_string()),
+            ..Caught::default()
+        },
+    }
+}
+
+/// Runs every pending promise job, new ones included, until none is left. Nothing here waits:
+/// with no timers or I/O, a promise that is still pending when the queue is empty never settles.
+fn pump(ctx: &Ctx<'_>) {
+    while ctx.execute_pending_job() {}
+}
+
+fn rejection<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> Caught {
+    match promise.result::<Value>() {
+        Some(Err(error)) => caught_from(ctx, error),
+        _ => Caught::default(),
+    }
+}
+
+/// What a resolved promise holds: its JSON text, nothing, or something that is not JSON.
+fn settled<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> Raw {
+    match promise.result::<Value>() {
+        Some(Ok(value)) if value.is_undefined() => Raw::Settled(Settled::Undefined),
+        Some(Ok(value)) => match value.as_string().map(|text| text.to_string()) {
+            Some(Ok(text)) => Raw::Settled(Settled::Text(text)),
+            Some(Err(Error::Exception)) => {
+                let _ = ctx.catch();
+                Raw::Settled(Settled::Other)
+            }
+            _ => Raw::Settled(Settled::Other),
+        },
+        _ => Raw::Settled(Settled::Other),
+    }
+}
+
+/// All the JS work of one run, inside the deadline. Setup evaluates the runner and declares
+/// `@combine/loader`; Compile declares the loader, which resolves its static imports; Load
+/// evaluates its top level; Run calls `load(ctx)`.
+fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest) -> Raw {
+    let mut options = EvalOptions::default();
+    options.global = true;
+    options.strict = true;
+    let runner: Function = match ctx.eval_with_options(RUNNER_SOURCE, options) {
+        Ok(runner) => runner,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+    };
+    let _combine = match Module::declare(ctx.clone(), COMBINE_LOADER_NAME, COMBINE_LOADER_SOURCE) {
+        Ok(module) => module,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+    };
+    let declared = match Module::declare(ctx.clone(), "loader.js", request.source.as_str()) {
+        Ok(module) => module,
+        Err(error) => return Raw::Threw(Stage::Compile, caught_from(ctx, error)),
+    };
+    let (module, loaded) = match declared.eval() {
+        Ok(evaluated) => evaluated,
+        Err(error) => return Raw::Threw(Stage::Load, caught_from(ctx, error)),
+    };
+    pump(ctx);
+    match loaded.state() {
+        PromiseState::Pending => return Raw::NeverSettled(Stage::Load),
+        PromiseState::Rejected => return Raw::Threw(Stage::Load, rejection(ctx, &loaded)),
+        PromiseState::Resolved => {}
+    }
+    let load = match module.get::<_, Value>("default") {
+        Ok(value) => match value.into_function() {
+            Some(load) => load,
+            None => return Raw::NotAFunction,
+        },
+        Err(error) => return Raw::Threw(Stage::Load, caught_from(ctx, error)),
+    };
+    let promise = match runner.call::<_, Promise>((load, request.params.as_str())) {
+        Ok(promise) => promise,
+        Err(error) => return Raw::Threw(Stage::Run, caught_from(ctx, error)),
+    };
+    pump(ctx);
+    match promise.state() {
+        PromiseState::Pending => Raw::NeverSettled(Stage::Run),
+        PromiseState::Rejected => Raw::Threw(Stage::Run, rejection(ctx, &promise)),
+        PromiseState::Resolved => settled(ctx, &promise),
+    }
+}
+
+impl IsolateState {
+    pub(super) fn new(limits: LoaderLimits) -> IsolateState {
+        IsolateState {
+            limits,
+            runtime: None,
+            last_build_error: None,
+            builds: 0,
+        }
+    }
+
+    fn rebuild_if_needed(&mut self) {
+        if self.runtime.is_some() {
+            return;
+        }
+        match build(&self.limits) {
+            Ok(runtime) => {
+                self.runtime = Some(runtime);
+                self.last_build_error = None;
+                self.builds += 1;
+            }
+            Err(error) => self.last_build_error = Some(error),
+        }
+    }
+
+    /// Runs one loader in a fresh context under the time and memory caps. A runtime that ended
+    /// over a cap, or with a job still pending, is dropped; the next run builds anew.
+    pub(super) fn run(
+        &mut self,
+        request: &LoaderRequest,
+    ) -> Result<LoaderOutput, LoaderEngineError> {
+        self.rebuild_if_needed();
+        let Some(runtime) = self.runtime.take() else {
+            return Err(LoaderEngineError::Unavailable(
+                self.last_build_error
+                    .clone()
+                    .unwrap_or_else(|| "the loader runtime is not running".to_owned()),
+            ));
+        };
+        runtime.interrupted.store(false, Ordering::Relaxed);
+        let allowed = u64::try_from(self.limits.time_limit.as_nanos()).unwrap_or(u64::MAX);
+        let due = u64::try_from(runtime.origin.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_add(allowed)
+            .max(1);
+        runtime.deadline.store(due, Ordering::Relaxed);
+        let context = match Context::full(&runtime.rt) {
+            Ok(context) => context,
+            Err(error) => {
+                runtime.deadline.store(0, Ordering::Relaxed);
+                return Err(LoaderEngineError::Unavailable(format!(
+                    "cannot create a loader context: {error}"
+                )));
+            }
+        };
+        let raw = context.with(|ctx| run_in(&ctx, request));
+        runtime.deadline.store(0, Ordering::Relaxed);
+        let malloc = usize::try_from(runtime.rt.memory_usage().malloc_size).unwrap_or(0);
+        let heap_near_limit = malloc + OOM_MARGIN >= self.limits.memory_limit;
+        drop(context);
+        runtime.rt.run_gc();
+        let interrupted = runtime.interrupted.load(Ordering::Relaxed);
+        let (output, ending) = classify(raw, interrupted, heap_near_limit, &self.limits);
+        if ending == Ending::Keep && !runtime.rt.is_job_pending() {
+            self.runtime = Some(runtime);
+        }
+        Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::super::serial;
+    use super::*;
+    use crate::ports::{LoaderFailure, RunErrorCode};
+
+    const GOOD: &str = "export default async function load(ctx) { return []; }";
+
+    fn request(source: &str) -> LoaderRequest {
+        LoaderRequest {
+            source: source.to_owned(),
+            params: "{}".to_owned(),
+        }
+    }
+
+    fn low() -> LoaderLimits {
+        LoaderLimits {
+            time_limit: Duration::from_millis(250),
+            memory_limit: 8 * 1024 * 1024,
+            ..LoaderLimits::default()
+        }
+    }
+
+    fn run(state: &mut IsolateState, source: &str) -> LoaderOutput {
+        state.run(&request(source)).expect("the engine runs")
+    }
+
+    fn failure(output: LoaderOutput) -> LoaderFailure {
+        match output {
+            LoaderOutput::Failed(failure) => failure,
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    fn returned(output: LoaderOutput) -> String {
+        match output {
+            LoaderOutput::Returned(text) => text,
+            other => panic!("expected a result, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_busy_loop_hits_the_time_cap_and_the_runtime_is_rebuilt() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        for _ in 0..3 {
+            let output = run(
+                &mut state,
+                "export default async function load(ctx) { for (;;) {} }",
+            );
+            assert_eq!(failure(output).code, RunErrorCode::TimeLimit);
+            assert!(state.runtime.is_none());
+        }
+        assert_eq!(returned(run(&mut state, GOOD)), "[]");
+        assert_eq!(state.builds, 4);
+    }
+
+    #[test]
+    fn a_job_loop_hits_the_time_cap() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = run(
+            &mut state,
+            "export default async function load(ctx) { for (;;) await null; }",
+        );
+        assert_eq!(failure(output).code, RunErrorCode::TimeLimit);
+        assert!(state.runtime.is_none());
+        assert_eq!(returned(run(&mut state, GOOD)), "[]");
+    }
+
+    #[test]
+    fn an_allocation_loop_hits_the_memory_cap_and_the_runtime_is_rebuilt() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        for _ in 0..3 {
+            let output = run(
+                &mut state,
+                "export default async function load(ctx) { const a = []; for (;;) a.push(new Array(1e5).fill(0)); }",
+            );
+            assert_eq!(failure(output).code, RunErrorCode::MemoryLimit);
+            assert!(state.runtime.is_none());
+        }
+        assert_eq!(returned(run(&mut state, GOOD)), "[]");
+        assert_eq!(state.builds, 4);
+    }
+
+    #[test]
+    fn deep_recursion_fails_the_run_and_the_runtime_is_rebuilt() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = run(
+            &mut state,
+            "function f(n) { return n ? f(n - 1) + 1 : 0; }\nexport default async function load(ctx) { return f(1e6); }",
+        );
+        let failure = failure(output);
+        assert_eq!(failure.code, RunErrorCode::LoaderError);
+        assert_eq!(
+            failure.summary,
+            "the loader recursed too deeply and was stopped"
+        );
+        assert!(state.runtime.is_none());
+        assert_eq!(returned(run(&mut state, GOOD)), "[]");
+    }
+
+    #[test]
+    fn a_stray_promise_chain_is_pumped_inside_the_caps() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = run(
+            &mut state,
+            "export default async function load(ctx) { (async () => { for (;;) await null; })(); return []; }",
+        );
+        assert_eq!(failure(output).code, RunErrorCode::TimeLimit);
+        assert!(state.runtime.is_none());
+        assert_eq!(returned(run(&mut state, GOOD)), "[]");
+    }
+
+    #[test]
+    fn each_run_gets_a_fresh_context() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let first = run(
+            &mut state,
+            "globalThis.leak = 1; Object.freeze = null;\nexport default async function load(ctx) { return 1; }",
+        );
+        assert_eq!(returned(first), "1");
+        let second = run(
+            &mut state,
+            "export default async function load(ctx) { return { leak: typeof globalThis.leak, freeze: typeof Object.freeze }; }",
+        );
+        assert_eq!(
+            returned(second),
+            r#"{"leak":"undefined","freeze":"function"}"#
+        );
+        assert_eq!(state.builds, 1);
+    }
+
+    #[test]
+    fn the_loader_sees_no_io_globals() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = run(
+            &mut state,
+            r#"export default async function load(ctx) {
+  const names = ["std", "os", "require", "fetch", "XMLHttpRequest", "process", "Deno", "setTimeout", "setInterval", "clearTimeout", "console", "WebSocket", "pele"];
+  const kinds = {};
+  for (const name of names) kinds[name] = typeof globalThis[name];
+  return kinds;
+}"#,
+        );
+        let kinds: serde_json::Value = serde_json::from_str(&returned(output)).expect("JSON");
+        let kinds = kinds.as_object().expect("an object");
+        assert_eq!(kinds.len(), 13);
+        for (name, kind) in kinds {
+            assert_eq!(kind, "undefined", "{name}");
+        }
+    }
+}

@@ -1,5 +1,6 @@
 //! The engine thread: one warm QuickJS runtime with Pele evaluated in it, the caps that bound
-//! a check, and the loop that serves requests. The only file that names the JS engine.
+//! a check, and the loop that serves requests. With loader_isolate.rs, one of the two files that name
+//! the JS engine.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
@@ -18,9 +19,9 @@ use super::pele::{
 use crate::ports::{DiagramCheckError, DiagramVerdict};
 
 /// How deep JS may recurse before QuickJS throws a `RangeError`.
-const JS_STACK_LIMIT: usize = 1024 * 1024;
+pub(super) const JS_STACK_LIMIT: usize = 1024 * 1024;
 /// A heap this close to its cap after a call counts as having hit it.
-const OOM_MARGIN: usize = 1024 * 1024;
+pub(super) const OOM_MARGIN: usize = 1024 * 1024;
 
 /// What the engine thread is asked to do.
 pub(super) enum Request {
@@ -297,21 +298,13 @@ impl EngineState {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::Duration;
 
+    use super::super::serial;
     use super::*;
     use crate::ports::FailureCode;
 
     const TINY_CLASS: &str = "classDiagram\n  class Animal\n  class Dog\n  Animal <|-- Dog\n";
-
-    /// The cap tests measure time and memory, so they run one at a time. They are synchronous
-    /// and never `.await` while holding this.
-    static CAP_TESTS: Mutex<()> = Mutex::new(());
-
-    fn serial() -> MutexGuard<'static, ()> {
-        CAP_TESTS.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 
     fn warm(limits: DiagramLimits) -> EngineState {
         let mut state = EngineState::new(limits);
