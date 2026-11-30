@@ -25,6 +25,8 @@ fn caps() -> Capabilities {
         automatic_replies: true,
         resync_signal: true,
         agent_state: false,
+        prompt_delivery: false,
+        submit_guard: false,
     }
 }
 

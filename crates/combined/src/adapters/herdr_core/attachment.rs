@@ -1155,6 +1155,8 @@ mod queue_tests {
             highest_ownership: Mutex::new(HashMap::new()),
             fidelities: Mutex::new(Fidelities::default()),
             automatic_feature: true,
+            prompt_delivery: false,
+            submit_guard: false,
             core_id: None,
             control: Arc::new(control::Shared::default()),
         })

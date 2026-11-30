@@ -277,6 +277,8 @@ fn core_answers_watch_terminals_with_invalid_request() {
         automatic_replies: true,
         resync_signal: true,
         agent_state: false,
+        prompt_delivery: false,
+        submit_guard: false,
     };
     let mut core = Core::new(CoreConfig::default(), capabilities).unwrap();
     let connection = core.connect();

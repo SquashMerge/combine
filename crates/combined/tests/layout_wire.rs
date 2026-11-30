@@ -170,6 +170,8 @@ fn core_refuses_every_layout_message_with_invalid_request() {
         automatic_replies: true,
         resync_signal: true,
         agent_state: false,
+        prompt_delivery: false,
+        submit_guard: false,
     };
     let messages = [
         (
