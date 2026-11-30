@@ -1,0 +1,688 @@
+//! The checks the daemon runs on every loader result, and what a finished run reports.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{Map, Value};
+
+use super::descriptor::{ColumnType, Descriptor, XAxis};
+use super::registry::{
+    RecordType, RecordTypeRegistry, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES,
+};
+use super::schema::{child, valid_url, Violation};
+use super::time::{format_rfc3339_ms, parse_rfc3339, parse_rfc3339_ms};
+use crate::model::json_len;
+use crate::ports::{LoaderOutput, LoaderRun, RunErrorCode};
+
+pub const RESULT_MAX_BYTES: usize = 8_388_608;
+pub const RESULT_MAX_DEPTH: usize = 32;
+pub const RECORD_MAX_BYTES: usize = 16_384;
+pub const TABLE_RECORDS_MAX: usize = 10_000;
+pub const EXT_MAX_BYTES: usize = 4_096;
+pub const CELLS_MAX: usize = 32;
+pub const TAGS_MAX: usize = 16;
+pub const TAG_MAX_BYTES: usize = 64;
+pub const CELL_TEXT_MAX_BYTES: usize = 4_096;
+pub const POINTER_MAX_BYTES: usize = 1_024;
+
+/// Why a result was refused. Nothing in `summary` comes from the loader: keys appear only in
+/// `pointer`, and values nowhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidOutput {
+    /// The record at fault, or `None` for the result as a whole.
+    pub index: Option<usize>,
+    /// An RFC 6901 pointer, relative to the record when `index` is set, else to the envelope.
+    pub pointer: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultOutcome {
+    Complete,
+    Partial,
+    EmptyWithErrors,
+}
+
+/// A result that passed every check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidResult {
+    pub records: Vec<Value>,
+    pub page: Option<Value>,
+    pub as_of: String,
+    pub errors: Vec<Value>,
+}
+
+impl ValidResult {
+    pub fn outcome(&self) -> ResultOutcome {
+        if self.errors.is_empty() {
+            ResultOutcome::Complete
+        } else if self.records.is_empty() {
+            ResultOutcome::EmptyWithErrors
+        } else {
+            ResultOutcome::Partial
+        }
+    }
+}
+
+/// A run that failed, in the daemon's words plus the loader's capped message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunFailure {
+    pub code: RunErrorCode,
+    pub summary: String,
+    pub loader_message: Option<String>,
+    pub index: Option<usize>,
+    pub pointer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunReport {
+    Valid(ValidResult),
+    Failed(RunFailure),
+}
+
+/// Reports what a finished run came to.
+pub fn finish_run(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    run: &LoaderRun,
+) -> RunReport {
+    let invalid = |summary: &str| {
+        RunReport::Failed(RunFailure {
+            code: RunErrorCode::InvalidOutput,
+            summary: summary.to_owned(),
+            loader_message: None,
+            index: None,
+            pointer: None,
+        })
+    };
+    match &run.output {
+        LoaderOutput::Failed(failure) => RunReport::Failed(RunFailure {
+            code: failure.code,
+            summary: failure.summary.clone(),
+            loader_message: failure.loader_message.clone(),
+            index: None,
+            pointer: None,
+        }),
+        LoaderOutput::NoValue => invalid(
+            "the loader returned no value: return ok(type, records) or an array of records",
+        ),
+        LoaderOutput::NotJson => invalid(
+            "the loader's result can't be written as JSON: a cycle, a BigInt, or a toJSON that threw",
+        ),
+        LoaderOutput::TooDeep => invalid(&format!(
+            "the loader's result can't be written as JSON: writing it ran out of stack, so it nests \
+             far deeper than the {RESULT_MAX_DEPTH} levels a result may have, or a toJSON recursed \
+             without end"
+        )),
+        LoaderOutput::Returned(text) => {
+            match check_result(registry, descriptor, text, run.finished_ms) {
+                Ok(valid) => RunReport::Valid(valid),
+                Err(refused) => RunReport::Failed(RunFailure {
+                    code: RunErrorCode::InvalidOutput,
+                    summary: refused.summary,
+                    loader_message: None,
+                    index: refused.index,
+                    pointer: (!refused.pointer.is_empty()).then_some(refused.pointer),
+                }),
+            }
+        }
+    }
+}
+
+fn root(summary: String) -> InvalidOutput {
+    InvalidOutput {
+        index: None,
+        pointer: String::new(),
+        summary,
+    }
+}
+
+fn envelope_violation(violation: Violation) -> InvalidOutput {
+    let summary = if violation.pointer.is_empty() {
+        format!("the result {}", violation.message)
+    } else {
+        format!("the value at the pointer {}", violation.message)
+    };
+    InvalidOutput {
+        index: None,
+        pointer: cut_pointer(&violation.pointer),
+        summary,
+    }
+}
+
+fn record_violation(index: usize, violation: Violation) -> InvalidOutput {
+    InvalidOutput {
+        index: Some(index),
+        pointer: cut_pointer(&violation.pointer),
+        summary: format!(
+            "record {index}: the value at the pointer {}",
+            violation.message
+        ),
+    }
+}
+
+fn at(pointer: &str, message: &str) -> Violation {
+    Violation::new(pointer, message)
+}
+
+/// The longest prefix of `pointer` that ends between segments and is within
+/// `POINTER_MAX_BYTES` as a JSON string, counted as `json_len` counts it.
+fn cut_pointer(pointer: &str) -> String {
+    if json_len(pointer) <= POINTER_MAX_BYTES {
+        return pointer.to_owned();
+    }
+    let mut used = 0;
+    let mut end = 0;
+    for segment in pointer.split('/').skip(1) {
+        used += 1 + json_len(segment);
+        if used > POINTER_MAX_BYTES {
+            break;
+        }
+        end += 1 + segment.len();
+    }
+    pointer[..end].to_owned()
+}
+
+/// Whether the text nests objects and arrays deeper than `max`. One pass over the bytes.
+fn nests_deeper_than(text: &str, max: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in text.as_bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > max {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// One segment of the path to a place in JSON text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Segment {
+    Index(usize),
+    /// The object's key before the place, once one has been read.
+    Key(Option<String>),
+}
+
+/// The UTF-16 unit of the `\uXXXX` escape at `at`, if one starts there.
+fn escaped_unit(bytes: &[u8], at: usize) -> Option<u16> {
+    let escape = bytes.get(at..at + 6)?;
+    if escape[..2] != *b"\\u" {
+        return None;
+    }
+    let hex = std::str::from_utf8(&escape[2..]).ok()?;
+    u16::from_str_radix(hex, 16).ok()
+}
+
+/// The path to the first string in `text` that holds a lone UTF-16 surrogate escape, if one
+/// does. `JSON.stringify` writes a lone surrogate, such as half an emoji left by `slice`, as
+/// `\udXXX`, which no parser into UTF-8 accepts. A lone surrogate in a key gives the path to
+/// its object. One pass over the bytes, run only on text that didn't parse; `None` when there is
+/// no lone surrogate before the text stops looking like JSON.
+fn lone_surrogate_path(text: &str) -> Option<Vec<Segment>> {
+    let bytes = text.as_bytes();
+    let mut path: Vec<Segment> = Vec::new();
+    let mut key_next = false;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                let start = at;
+                at += 1;
+                loop {
+                    match *bytes.get(at)? {
+                        b'"' => break,
+                        b'\\' => match escaped_unit(bytes, at) {
+                            Some(0xD800..=0xDBFF)
+                                if matches!(escaped_unit(bytes, at + 6), Some(0xDC00..=0xDFFF)) =>
+                            {
+                                at += 12
+                            }
+                            Some(0xD800..=0xDFFF) => {
+                                if key_next {
+                                    path.pop();
+                                }
+                                return Some(path);
+                            }
+                            Some(_) => at += 6,
+                            None => at += 2,
+                        },
+                        _ => at += 1,
+                    }
+                }
+                at += 1;
+                if key_next {
+                    if let Some(Segment::Key(key)) = path.last_mut() {
+                        *key = Some(serde_json::from_str(&text[start..at]).ok()?);
+                    }
+                }
+                continue;
+            }
+            b'[' => path.push(Segment::Index(0)),
+            b'{' => {
+                path.push(Segment::Key(None));
+                key_next = true;
+            }
+            b']' | b'}' => {
+                path.pop()?;
+                key_next = false;
+            }
+            b',' => match path.last_mut()? {
+                Segment::Index(index) => *index += 1,
+                Segment::Key(_) => key_next = true,
+            },
+            b':' => key_next = false,
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+fn pointer_of(segments: &[Segment]) -> String {
+    segments
+        .iter()
+        .fold(String::new(), |pointer, segment| match segment {
+            Segment::Index(index) => child(&pointer, &index.to_string()),
+            Segment::Key(Some(key)) => child(&pointer, key),
+            Segment::Key(None) => pointer,
+        })
+}
+
+/// Why text that didn't parse was refused, when the cause is a lone surrogate: the record and
+/// pointer it sits at, in the daemon's words.
+fn lone_surrogate(text: &str) -> Option<InvalidOutput> {
+    const HOLDS: &str = "holds a string with a lone UTF-16 surrogate, as when a string is cut \
+                         inside an emoji; JSON text can't carry one";
+    let path = lone_surrogate_path(text)?;
+    Some(match path.as_slice() {
+        [Segment::Index(index), rest @ ..] => {
+            record_violation(*index, at(&pointer_of(rest), HOLDS))
+        }
+        [Segment::Key(Some(key)), Segment::Index(index), rest @ ..] if key == "records" => {
+            record_violation(*index, at(&pointer_of(rest), HOLDS))
+        }
+        whole => envelope_violation(at(&pointer_of(whole), HOLDS)),
+    })
+}
+
+/// Checks the text a loader returned against its declaration.
+pub fn check_result(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    text: &str,
+    finished_ms: u64,
+) -> Result<ValidResult, InvalidOutput> {
+    if text.len() > RESULT_MAX_BYTES {
+        return Err(root(format!(
+            "the result is {} bytes of JSON; the limit is {RESULT_MAX_BYTES}",
+            text.len()
+        )));
+    }
+    if nests_deeper_than(text, RESULT_MAX_DEPTH) {
+        return Err(root(format!(
+            "the result nests deeper than {RESULT_MAX_DEPTH} levels"
+        )));
+    }
+    let value: Value = serde_json::from_str(text).map_err(|_| {
+        lone_surrogate(text).unwrap_or_else(|| root("the result isn't valid JSON".to_owned()))
+    })?;
+
+    let default_as_of = format_rfc3339_ms(finished_ms);
+    let (records, page, as_of, errors) = match value {
+        Value::Array(records) => {
+            if descriptor.paging.is_some() {
+                return Err(root(
+                    "a bare array of records is allowed only without paging: return {type, records, page}"
+                        .to_owned(),
+                ));
+            }
+            (records, None, default_as_of, Vec::new())
+        }
+        Value::Object(_) => {
+            registry
+                .envelope()
+                .validate(&value)
+                .map_err(envelope_violation)?;
+            let Value::Object(mut envelope) = value else {
+                unreachable!("the arm matched an object")
+            };
+            let declared = descriptor.record_type.name();
+            if envelope.get("type").and_then(Value::as_str) != Some(declared) {
+                return Err(envelope_violation(at(
+                    "/type",
+                    &format!("must be the declared record type, {declared}"),
+                )));
+            }
+            match (descriptor.paging.is_some(), envelope.contains_key("page")) {
+                (true, false) => {
+                    return Err(envelope_violation(at(
+                        "/page",
+                        "is required: the panel type declares paging",
+                    )))
+                }
+                (false, true) => {
+                    return Err(envelope_violation(at(
+                        "/page",
+                        "isn't allowed: the panel type declares no paging",
+                    )))
+                }
+                _ => {}
+            }
+            let as_of = match envelope.remove("as_of") {
+                Some(Value::String(loaders)) => {
+                    let later =
+                        parse_rfc3339(&loaders).is_some_and(|at| at.is_later_than(finished_ms));
+                    if later {
+                        return Err(envelope_violation(at(
+                            "/as_of",
+                            "is later than the run finished",
+                        )));
+                    }
+                    loaders
+                }
+                _ => default_as_of,
+            };
+            let records = match envelope.remove("records") {
+                Some(Value::Array(records)) => records,
+                _ => Vec::new(),
+            };
+            let errors = match envelope.remove("errors") {
+                Some(Value::Array(errors)) => errors,
+                _ => Vec::new(),
+            };
+            (records, envelope.remove("page"), as_of, errors)
+        }
+        _ => {
+            return Err(root(
+                "the result must be an envelope object or an array of records".to_owned(),
+            ))
+        }
+    };
+
+    if descriptor.record_type.is_table() && records.len() > TABLE_RECORDS_MAX {
+        return Err(envelope_violation(at(
+            "/records",
+            &format!(
+                "holds {} records; a table result holds at most {TABLE_RECORDS_MAX}",
+                records.len()
+            ),
+        )));
+    }
+
+    let mut seen = Seen::default();
+    for (index, record) in records.iter().enumerate() {
+        check_record(registry, descriptor, index, record, &mut seen)?;
+    }
+    Ok(ValidResult {
+        records,
+        page,
+        as_of,
+        errors,
+    })
+}
+
+/// What earlier records of the same result already used.
+#[derive(Default)]
+struct Seen {
+    keys: HashSet<String>,
+    refs: HashSet<[String; 4]>,
+    units: HashMap<String, Option<String>>,
+    points: HashSet<(String, String)>,
+}
+
+fn check_record(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    index: usize,
+    record: &Value,
+    seen: &mut Seen,
+) -> Result<(), InvalidOutput> {
+    let size = serde_json::to_string(record).map_or(0, |text| text.len());
+    if size > RECORD_MAX_BYTES {
+        return Err(InvalidOutput {
+            index: Some(index),
+            pointer: String::new(),
+            summary: format!(
+                "record {index} is {size} bytes of JSON; a record holds at most {RECORD_MAX_BYTES}"
+            ),
+        });
+    }
+    let record_type = descriptor.record_type;
+    registry
+        .schema(record_type)
+        .validate(record)
+        .map_err(|violation| record_violation(index, violation))?;
+    let Some(fields) = record.as_object() else {
+        return Ok(());
+    };
+    let fail = |violation: Violation| record_violation(index, violation);
+
+    if record_type.has_links() {
+        check_links(fields).map_err(fail)?;
+    }
+    if let Some(ext) = fields.get("ext") {
+        check_ext(descriptor, ext).map_err(fail)?;
+    }
+    if record_type == RecordType::Row {
+        check_cells(descriptor, fields).map_err(fail)?;
+    }
+    if record_type == RecordType::Series {
+        check_series(descriptor, fields, seen).map_err(fail)?;
+    }
+    if record_type == RecordType::Row {
+        let key = fields.get("key").and_then(Value::as_str).unwrap_or("");
+        if !seen.keys.insert(key.to_owned()) {
+            return Err(fail(at("/key", "repeats the key of an earlier record")));
+        }
+    }
+    if record_type.has_ref() {
+        let part = |name: &str| {
+            fields
+                .get("ref")
+                .and_then(|reference| reference.get(name))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let reference = [part("backend"), part("site"), part("scope"), part("id")];
+        if !seen.refs.insert(reference) {
+            return Err(fail(at("/ref", "repeats the ref of an earlier record")));
+        }
+    }
+    Ok(())
+}
+
+fn check_links(fields: &Map<String, Value>) -> Result<(), Violation> {
+    let Some(Value::Array(links)) = fields.get("links") else {
+        return Ok(());
+    };
+    for (j, link) in links.iter().enumerate() {
+        let base = child("/links", &j.to_string());
+        let has_ref = link.get("ref").is_some();
+        let kind = link.get("type").and_then(Value::as_str);
+        if !has_ref && link.get("url").is_none() {
+            return Err(at(&base, "needs ref or url"));
+        }
+        if has_ref && kind.is_none() {
+            return Err(at(&child(&base, "type"), "is required on a link with ref"));
+        }
+        if let Some(state) = link.get("state").and_then(Value::as_str) {
+            let Some(kind) = kind.filter(|_| has_ref) else {
+                return Err(at(
+                    &child(&base, "state"),
+                    "is allowed only on a link with type and ref",
+                ));
+            };
+            let states: &[&str] = match kind {
+                "issue" => &ISSUE_STATES,
+                "pull_request" => &PULL_REQUEST_STATES,
+                _ => &CHECK_STATES,
+            };
+            if !states.contains(&state) {
+                return Err(at(
+                    &child(&base, "state"),
+                    &format!("must be a state of the link's type: {}", states.join(", ")),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_ext(descriptor: &Descriptor, ext: &Value) -> Result<(), Violation> {
+    let Some(plugin) = descriptor.plugin.as_deref() else {
+        return Err(at("/ext", "isn't allowed: no producing plugin is named"));
+    };
+    if let Some(map) = ext.as_object() {
+        let mut keys: Vec<&String> = map.keys().collect();
+        keys.sort();
+        if let Some(key) = keys.into_iter().find(|key| key.as_str() != plugin) {
+            return Err(at(&child("/ext", key), "isn't the producing plugin's key"));
+        }
+    }
+    let size = serde_json::to_string(ext).map_or(0, |text| text.len());
+    if size > EXT_MAX_BYTES {
+        return Err(at(
+            "/ext",
+            &format!("is {size} bytes of JSON; the limit is {EXT_MAX_BYTES}"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_cells(descriptor: &Descriptor, fields: &Map<String, Value>) -> Result<(), Violation> {
+    let Some(Value::Object(cells)) = fields.get("cells") else {
+        return Ok(());
+    };
+    if cells.len() > CELLS_MAX {
+        return Err(at(
+            "/cells",
+            &format!("holds {} entries; the limit is {CELLS_MAX}", cells.len()),
+        ));
+    }
+    let mut keys: Vec<&String> = cells.keys().collect();
+    keys.sort();
+    for key in keys {
+        let pointer = child("/cells", key);
+        let Some(column) = descriptor.columns.iter().find(|column| column.id == *key) else {
+            return Err(at(&pointer, "isn't a declared column"));
+        };
+        let misfit = || {
+            at(
+                &pointer,
+                &format!(
+                    "doesn't fit its column's type, {}",
+                    column.column_type.as_str()
+                ),
+            )
+        };
+        let value = &cells[key];
+        match value {
+            Value::Object(_) => return Err(misfit()),
+            Value::Array(tags) => {
+                if column.column_type != ColumnType::Tags {
+                    return Err(misfit());
+                }
+                if tags.len() > TAGS_MAX {
+                    return Err(at(
+                        &pointer,
+                        &format!("holds {} tags; the limit is {TAGS_MAX}", tags.len()),
+                    ));
+                }
+                for (t, tag) in tags.iter().enumerate() {
+                    let tag_pointer = child(&pointer, &t.to_string());
+                    let Some(text) = tag.as_str() else {
+                        return Err(at(&tag_pointer, "must be a string"));
+                    };
+                    let length = json_len(text);
+                    if length > TAG_MAX_BYTES {
+                        return Err(at(
+                            &tag_pointer,
+                            &format!(
+                                "is {length} bytes of JSON text; the limit is {TAG_MAX_BYTES}"
+                            ),
+                        ));
+                    }
+                }
+            }
+            Value::Null => {}
+            scalar => {
+                let fits = match column.column_type {
+                    ColumnType::Text => true,
+                    ColumnType::Number => scalar.is_number(),
+                    ColumnType::Time => scalar
+                        .as_str()
+                        .is_some_and(|s| parse_rfc3339_ms(s).is_some()),
+                    ColumnType::Url => scalar.as_str().is_some_and(valid_url),
+                    ColumnType::State | ColumnType::User => scalar.is_string(),
+                    ColumnType::Tags => false,
+                };
+                if !fits {
+                    return Err(misfit());
+                }
+                if let Some(text) = scalar.as_str() {
+                    let length = json_len(text);
+                    if length > CELL_TEXT_MAX_BYTES {
+                        return Err(at(
+                            &pointer,
+                            &format!(
+                                "is {length} bytes of JSON text; the limit is {CELL_TEXT_MAX_BYTES}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_series(
+    descriptor: &Descriptor,
+    fields: &Map<String, Value>,
+    seen: &mut Seen,
+) -> Result<(), Violation> {
+    let x = fields.get("x").and_then(Value::as_str).unwrap_or("");
+    if descriptor.x_axis == Some(XAxis::Time) && parse_rfc3339_ms(x).is_none() {
+        return Err(at("/x", "must be an RFC 3339 time: x_axis is time"));
+    }
+    let series = fields.get("series").and_then(Value::as_str).unwrap_or("");
+    let unit = fields
+        .get("unit")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    match seen.units.get(series) {
+        Some(first) if *first != unit => {
+            return Err(at(
+                "/unit",
+                "differs from an earlier point of the same series",
+            ));
+        }
+        Some(_) => {}
+        None => {
+            seen.units.insert(series.to_owned(), unit);
+        }
+    }
+    if !seen.points.insert((series.to_owned(), x.to_owned())) {
+        return Err(at("/x", "repeats the series and x of an earlier point"));
+    }
+    Ok(())
+}

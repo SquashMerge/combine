@@ -16,7 +16,9 @@ use crate::core::{
 };
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
-use crate::ports::{CallerIdentity, DiagramCheck, FileStore, ProjectDirs, ScratchStore, WallClock};
+use crate::ports::{
+    CallerIdentity, DiagramCheck, FileStore, LoaderEngine, ProjectDirs, ScratchStore, WallClock,
+};
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
 
@@ -128,6 +130,8 @@ pub struct ServerParts {
     pub caller_identity: Option<Arc<dyn CallerIdentity>>,
     /// Where each mutating MCP call's audit line goes.
     pub mcp_audit: Arc<dyn McpAudit>,
+    /// Runs MCP run_loader calls, one loader at a time, beside the server loop.
+    pub loader_engine: Arc<dyn LoaderEngine>,
 }
 
 /// Counters the server keeps for whoever started it.

@@ -1,0 +1,275 @@
+//! What a panel type declares about its loader's output, checked the way a manifest would be.
+
+use super::registry::RecordType;
+use crate::model::json_len;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PagingMode {
+    Append,
+    Snapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paging {
+    pub mode: PagingMode,
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnType {
+    Text,
+    Number,
+    Time,
+    Url,
+    State,
+    User,
+    Tags,
+}
+
+impl ColumnType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ColumnType::Text => "text",
+            ColumnType::Number => "number",
+            ColumnType::Time => "time",
+            ColumnType::Url => "url",
+            ColumnType::State => "state",
+            ColumnType::User => "user",
+            ColumnType::Tags => "tags",
+        }
+    }
+
+    fn parse(text: &str) -> Option<ColumnType> {
+        [
+            ColumnType::Text,
+            ColumnType::Number,
+            ColumnType::Time,
+            ColumnType::Url,
+            ColumnType::State,
+            ColumnType::User,
+            ColumnType::Tags,
+        ]
+        .into_iter()
+        .find(|column_type| column_type.as_str() == text)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Column {
+    pub id: String,
+    pub label: String,
+    pub column_type: ColumnType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XAxis {
+    Time,
+    Category,
+}
+
+/// A checked declaration: the record type, and the paging, columns, x axis and producing
+/// plugin that go with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Descriptor {
+    pub record_type: RecordType,
+    pub paging: Option<Paging>,
+    pub columns: Vec<Column>,
+    pub x_axis: Option<XAxis>,
+    pub plugin: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnSpec<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub column_type: &'a str,
+}
+
+/// A declaration as written, before it is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescriptorSpec<'a> {
+    pub record_type: &'a str,
+    pub paging: Option<(&'a str, &'a str)>,
+    pub columns: Option<Vec<ColumnSpec<'a>>>,
+    pub x_axis: Option<&'a str>,
+    pub plugin: Option<&'a str>,
+}
+
+/// The first rule a declaration breaks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DescriptorRefusal {
+    UnknownType,
+    ColumnsMissing,
+    ColumnsNotRow,
+    ColumnCount(usize),
+    ColumnId,
+    ColumnIdTaken,
+    ColumnLabel,
+    ColumnType,
+    XAxisMissing,
+    XAxisNotSeries,
+    XAxisValue,
+    PagingNotAllowed,
+    PagingMode,
+    PagingKey,
+    Plugin,
+}
+
+impl DescriptorRefusal {
+    pub fn message(&self) -> String {
+        match self {
+            DescriptorRefusal::UnknownType => "type must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1 and combine/series@1".to_owned(),
+            DescriptorRefusal::ColumnsMissing => {
+                "combine/row@1 needs columns: 1 to 32 of {id, label, type}".to_owned()
+            }
+            DescriptorRefusal::ColumnsNotRow => "columns are only for combine/row@1".to_owned(),
+            DescriptorRefusal::ColumnCount(count) => {
+                format!("columns holds {count} entries; combine/row@1 takes 1 to 32")
+            }
+            DescriptorRefusal::ColumnId => {
+                "a column id is 1 to 64 bytes of a-z, 0-9 and _, starting with a letter".to_owned()
+            }
+            DescriptorRefusal::ColumnIdTaken => "two columns share an id".to_owned(),
+            DescriptorRefusal::ColumnLabel => "a column label is 1 to 512 bytes".to_owned(),
+            DescriptorRefusal::ColumnType => {
+                "a column type is text, number, time, url, state, user or tags".to_owned()
+            }
+            DescriptorRefusal::XAxisMissing => {
+                "combine/series@1 needs x_axis: time or category".to_owned()
+            }
+            DescriptorRefusal::XAxisNotSeries => "x_axis is only for combine/series@1".to_owned(),
+            DescriptorRefusal::XAxisValue => "x_axis is time or category".to_owned(),
+            DescriptorRefusal::PagingNotAllowed => {
+                "combine/log@1 and combine/series@1 take no paging".to_owned()
+            }
+            DescriptorRefusal::PagingMode => "paging mode is append or snapshot".to_owned(),
+            DescriptorRefusal::PagingKey => "paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1".to_owned(),
+            DescriptorRefusal::Plugin => {
+                "plugin is 1 to 64 bytes of a-z, 0-9, _, . and -".to_owned()
+            }
+        }
+    }
+}
+
+const COLUMNS_MAX: usize = 32;
+const COLUMN_LABEL_MAX_BYTES: usize = 512;
+const PLUGIN_MAX_BYTES: usize = 64;
+
+impl Descriptor {
+    /// Checks a declaration, in the order the refusals are listed.
+    pub fn check(spec: &DescriptorSpec<'_>) -> Result<Descriptor, DescriptorRefusal> {
+        let record_type =
+            RecordType::from_name(spec.record_type).ok_or(DescriptorRefusal::UnknownType)?;
+        let columns = check_columns(record_type, spec.columns.as_deref())?;
+        let x_axis = check_x_axis(record_type, spec.x_axis)?;
+        let paging = check_paging(record_type, spec.paging)?;
+        let plugin = match spec.plugin {
+            None => None,
+            Some(name) if valid_plugin(name) => Some(name.to_owned()),
+            Some(_) => return Err(DescriptorRefusal::Plugin),
+        };
+        Ok(Descriptor {
+            record_type,
+            paging,
+            columns,
+            x_axis,
+            plugin,
+        })
+    }
+}
+
+fn check_columns(
+    record_type: RecordType,
+    specs: Option<&[ColumnSpec<'_>]>,
+) -> Result<Vec<Column>, DescriptorRefusal> {
+    let is_row = record_type == RecordType::Row;
+    let specs = match (is_row, specs) {
+        (true, None) => return Err(DescriptorRefusal::ColumnsMissing),
+        (false, Some(_)) => return Err(DescriptorRefusal::ColumnsNotRow),
+        (false, None) => return Ok(Vec::new()),
+        (true, Some(specs)) => specs,
+    };
+    if specs.is_empty() || specs.len() > COLUMNS_MAX {
+        return Err(DescriptorRefusal::ColumnCount(specs.len()));
+    }
+    let mut columns: Vec<Column> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        if !valid_column_id(spec.id) {
+            return Err(DescriptorRefusal::ColumnId);
+        }
+        if columns.iter().any(|column| column.id == spec.id) {
+            return Err(DescriptorRefusal::ColumnIdTaken);
+        }
+        let label_len = json_len(spec.label);
+        if label_len == 0 || label_len > COLUMN_LABEL_MAX_BYTES {
+            return Err(DescriptorRefusal::ColumnLabel);
+        }
+        let column_type =
+            ColumnType::parse(spec.column_type).ok_or(DescriptorRefusal::ColumnType)?;
+        columns.push(Column {
+            id: spec.id.to_owned(),
+            label: spec.label.to_owned(),
+            column_type,
+        });
+    }
+    Ok(columns)
+}
+
+fn check_x_axis(
+    record_type: RecordType,
+    x_axis: Option<&str>,
+) -> Result<Option<XAxis>, DescriptorRefusal> {
+    match (record_type == RecordType::Series, x_axis) {
+        (true, None) => Err(DescriptorRefusal::XAxisMissing),
+        (false, Some(_)) => Err(DescriptorRefusal::XAxisNotSeries),
+        (false, None) => Ok(None),
+        (true, Some("time")) => Ok(Some(XAxis::Time)),
+        (true, Some("category")) => Ok(Some(XAxis::Category)),
+        (true, Some(_)) => Err(DescriptorRefusal::XAxisValue),
+    }
+}
+
+fn check_paging(
+    record_type: RecordType,
+    paging: Option<(&str, &str)>,
+) -> Result<Option<Paging>, DescriptorRefusal> {
+    let Some((mode, key)) = paging else {
+        return Ok(None);
+    };
+    if !record_type.is_table() {
+        return Err(DescriptorRefusal::PagingNotAllowed);
+    }
+    let mode = match mode {
+        "append" => PagingMode::Append,
+        "snapshot" => PagingMode::Snapshot,
+        _ => return Err(DescriptorRefusal::PagingMode),
+    };
+    let wanted = if record_type == RecordType::Row {
+        "/key"
+    } else {
+        "/ref"
+    };
+    if key != wanted {
+        return Err(DescriptorRefusal::PagingKey);
+    }
+    Ok(Some(Paging {
+        mode,
+        key: key.to_owned(),
+    }))
+}
+
+fn valid_column_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+fn valid_plugin(name: &str) -> bool {
+    (1..=PLUGIN_MAX_BYTES).contains(&name.len())
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
+}

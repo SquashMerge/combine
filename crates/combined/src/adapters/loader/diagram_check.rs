@@ -17,7 +17,7 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(10);
 /// The engine heap's cap. It is the heap, not the process.
 pub const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
-const ENGINE_STACK_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const ENGINE_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// The caps a [`PeleDiagramCheck`] enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
