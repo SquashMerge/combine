@@ -867,14 +867,14 @@ impl EventBus {
     pub fn oldest_seq(&self, space: &SpaceId) -> Option<u64> {
         self.spaces
             .get(space)
-            .map(|bus| bus.ring.front().map_or(bus.next_seq, |(seq, _)| *seq))
+            .map(|bus| bus.ring.front().map_or(bus.next_seq, |(_, e)| e.seq))
     }
 
     /// The ring's events with a `seq` above `seq`, oldest first. The ring's `seq`s are contiguous
     /// from its front, so the first one is found by position.
     pub fn events_after(&self, space: &SpaceId, seq: u64) -> impl Iterator<Item = &BusEvent> + '_ {
         let ring = self.spaces.get(space).map(|bus| {
-            let front = bus.ring.front().map_or(0, |(front, _)| *front);
+            let front = bus.ring.front().map_or(0, |(_, e)| e.seq);
             let start = usize::try_from((seq + 1).saturating_sub(front)).unwrap_or(usize::MAX);
             bus.ring.range(start.min(bus.ring.len())..)
         });
@@ -884,7 +884,7 @@ impl EventBus {
     /// The ring's event with `seq`, or `None` when the ring no longer holds it.
     pub fn event(&self, space: &SpaceId, seq: u64) -> Option<&BusEvent> {
         let bus = self.spaces.get(space)?;
-        let front = bus.ring.front().map(|(front, _)| *front)?;
+        let front = bus.ring.front().map(|(_, e)| e.seq)?;
         let index = usize::try_from(seq.checked_sub(front)?).ok()?;
         bus.ring
             .get(index)
