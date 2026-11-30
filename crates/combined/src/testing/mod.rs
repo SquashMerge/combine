@@ -7,7 +7,7 @@
 //!
 //! [`FakeBackend::new`] gives the backend and a [`FakeControl`] handle. The control handle
 //! drives the program in each terminal, injects faults and observes what the backend was asked
-//! to do. The fake runs no threads and reads no clock: nothing happens until a test calls into
+//! to do, and each `send_prompt` it was given ([`FakePrompt`]). The fake runs no threads and reads no clock: nothing happens until a test calls into
 //! it, or polls an event stream.
 
 mod caller_identity;
@@ -79,10 +79,43 @@ pub enum Mutation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FakeAttachmentRef(pub u64);
 
+/// How a scripted `send_prompt` answers (`FakeControl::answer_next_send`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeSendAnswer {
+    Sent {
+        turn: u64,
+    },
+    Blocked,
+    NotFound,
+    Finished,
+    Timeout,
+    Lost,
+    /// Only with `capabilities.submit_guard`.
+    Unsubmitted,
+}
+
+/// How a recorded `send_prompt` ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FakePromptEnd {
+    /// Still waiting on a hold.
+    Waiting,
+    Answered,
+    /// The send's future was dropped before it answered: how a closed connection shows.
+    Cancelled,
+}
+
+/// A `send_prompt` the fake received. It is kept apart from [`FakeCall`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakePrompt {
+    pub term: TermId,
+    pub text: String,
+    pub end: FakePromptEnd,
+}
+
 /// What the fake does. `Default` is the faithful backend.
 #[derive(Debug, Clone)]
 pub struct FakeConfig {
-    /// All true except `agent_state`. `resync_signal` follows `resync`, not this field.
+    /// All true except `agent_state` and `submit_guard`. `resync_signal` follows `resync`, not this field.
     /// `capabilities.agent_state` turns on scripted agent status (`FakeControl::set_agent`).
     pub capabilities: Capabilities,
     /// The largest `Data` event the fake emits.
@@ -116,6 +149,8 @@ impl Default for FakeConfig {
                 automatic_replies: true,
                 resync_signal: true,
                 agent_state: false,
+                prompt_delivery: true,
+                submit_guard: false,
             },
             chunk_size: 16_384,
             backend_queue_limit: 4_194_304,

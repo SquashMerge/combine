@@ -19,7 +19,7 @@ use combined::core::{BackendCommand, ConnectionId, Core, CoreConfig, Driver, MAX
 use combined::model::{Millis, SpawnSpec, TermEvent, TermInfo};
 use combined::ports::{
     AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError, BackendResult,
-    Capabilities, TerminalBackend,
+    Capabilities, PromptOutcome, TerminalBackend,
 };
 use common::{display, request_options};
 use futures::channel::{mpsc, oneshot};
@@ -38,6 +38,8 @@ fn caps() -> Capabilities {
         automatic_replies: true,
         resync_signal: true,
         agent_state: false,
+        prompt_delivery: false,
+        submit_guard: false,
     }
 }
 
@@ -222,6 +224,12 @@ impl TerminalBackend for Stub {
 
     async fn remove(&self, _id: &TermId) -> BackendResult<()> {
         Ok(())
+    }
+
+    async fn send_prompt(&self, _id: &TermId, _text: &str) -> BackendResult<PromptOutcome> {
+        Err(BackendError::InvalidRequest(
+            "no prompt delivery".to_string(),
+        ))
     }
 }
 

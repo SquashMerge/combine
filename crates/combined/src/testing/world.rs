@@ -7,13 +7,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Waker;
 
+use tokio::sync::watch;
+
 use combine_protocol::{
     BackendGeneration, CloseReason, Display, Fidelity, OwnershipGeneration, TermId,
 };
 
 use super::{
-    FakeAttachmentRef, FakeCall, FakeConfig, Mutation, ResyncMode, FAKE_PAINT_END,
-    FAKE_PAINT_START, LATE_DATA, LATE_RESIZED,
+    FakeAttachmentRef, FakeCall, FakeConfig, FakeHold, FakePrompt, FakePromptEnd, FakeSendAnswer,
+    Mutation, ResyncMode, FAKE_PAINT_END, FAKE_PAINT_START, LATE_DATA, LATE_RESIZED,
 };
 use crate::model::{AgentStatus, SpawnSpec, TermEvent, TermInfo, TermState};
 use crate::ports::{AttachEvent, AttachOptions, BackendError, BackendResult, Capabilities, Half};
@@ -194,6 +196,9 @@ pub(crate) struct World {
     next_kill_error: Option<BackendError>,
     next_remove_error: Option<BackendError>,
     filtered_events: usize,
+    prompts: Vec<FakePrompt>,
+    send_answers: VecDeque<FakeSendAnswer>,
+    send_hold: Option<watch::Receiver<bool>>,
 }
 
 fn paint_bytes(cols: u16, rows: u16, fidelity: Fidelity, output_bytes: u64) -> Vec<u8> {
@@ -225,6 +230,9 @@ impl World {
             next_kill_error: None,
             next_remove_error: None,
             filtered_events: 0,
+            prompts: Vec::new(),
+            send_answers: VecDeque::new(),
+            send_hold: None,
         }
     }
 
@@ -1244,6 +1252,49 @@ impl World {
 
     pub(crate) fn take_remove_error(&mut self) -> Option<BackendError> {
         self.next_remove_error.take()
+    }
+
+    /// Records a send as waiting, and takes the next scripted answer and the current hold.
+    pub(crate) fn start_prompt(
+        &mut self,
+        term: &TermId,
+        text: &str,
+    ) -> (usize, Option<FakeSendAnswer>, Option<watch::Receiver<bool>>) {
+        self.prompts.push(FakePrompt {
+            term: term.clone(),
+            text: text.to_string(),
+            end: FakePromptEnd::Waiting,
+        });
+        (
+            self.prompts.len() - 1,
+            self.send_answers.pop_front(),
+            self.send_hold.clone(),
+        )
+    }
+
+    pub(crate) fn end_prompt(&mut self, index: usize, end: FakePromptEnd) {
+        if let Some(prompt) = self.prompts.get_mut(index) {
+            prompt.end = end;
+        }
+    }
+
+    pub(crate) fn prompts(&self) -> Vec<FakePrompt> {
+        self.prompts.clone()
+    }
+
+    /// Panics for `Unsubmitted` unless the fake has `submit_guard`: no such backend answers it.
+    pub(crate) fn script_send(&mut self, answer: FakeSendAnswer) {
+        assert!(
+            answer != FakeSendAnswer::Unsubmitted || self.config.capabilities.submit_guard,
+            "Unsubmitted needs capabilities.submit_guard"
+        );
+        self.send_answers.push_back(answer);
+    }
+
+    pub(crate) fn hold_sends(&mut self) -> FakeHold {
+        let (hold, receiver) = FakeHold::pair();
+        self.send_hold = Some(receiver);
+        hold
     }
 
     pub(crate) fn attachments_of(&self, term: &TermId) -> Vec<FakeAttachmentRef> {

@@ -15,11 +15,12 @@ use combine_protocol::{
 
 use super::{
     check_in_scratch, work_dir, FakeBackend, FakeCallerIdentity, FakeConfig, FakeControl,
-    FakeDiagramCheck, FakeWallClock, MemoryFileStore, MemoryScratchStore, ShortTempDir, WireClient,
+    FakeDiagramCheck, FakePrompt, FakeWallClock, MemoryFileStore, MemoryScratchStore, ShortTempDir,
+    WireClient,
 };
 use crate::adapters::fs::data_dir::DataDir;
 use crate::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
-use crate::core::{EventRead, LayoutTiming, PanelTiming};
+use crate::core::{DeliveryView, EventRead, LayoutTiming, PanelTiming};
 use crate::mcp_server::McpAudit;
 use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
 use crate::ports::{CliSources, DiagramCheck, FileStore, ScratchStore, TerminalBackend};
@@ -226,6 +227,60 @@ impl PanelServer {
             if Instant::now() >= deadline {
                 let topics: Vec<&str> = events.iter().map(|event| event.topic.as_str()).collect();
                 panic!("the events never matched; saw {topics:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// What event delivery holds, read through the server loop. A tool's reply is followed by a
+    /// loop pass that has run delivery, so this is a barrier for absence checks.
+    pub fn delivery(&self) -> DeliveryView {
+        self.panels.delivery_view().unwrap()
+    }
+
+    /// Polls delivery's view every 10 ms until `until` holds of it, which it returns. Panics
+    /// after 10 s, with the view it saw.
+    pub fn wait_delivery(&self, until: impl Fn(&DeliveryView) -> bool) -> DeliveryView {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let view = self.delivery();
+            if until(&view) {
+                return view;
+            }
+            if Instant::now() >= deadline {
+                panic!("the delivery view never matched; saw {view:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Polls every 10 ms until the fake has been asked for `count` prompts, which it returns.
+    /// Panics after 10 s, with the prompts it saw.
+    pub fn wait_prompts(&self, count: usize) -> Vec<FakePrompt> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let prompts = self.control.prompts();
+            if prompts.len() >= count {
+                return prompts;
+            }
+            if Instant::now() >= deadline {
+                panic!("expected {count} prompts; saw {prompts:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Polls the audit lines every 10 ms until one satisfies `until`, and returns it as written.
+    /// Panics after 10 s, with the lines it saw.
+    pub fn wait_audit(&self, until: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let lines = self.audit.lines();
+            if let Some(line) = lines.iter().find(|line| until(line)) {
+                return line.clone();
+            }
+            if Instant::now() >= deadline {
+                panic!("no audit line matched; saw {lines:?}");
             }
             std::thread::sleep(Duration::from_millis(10));
         }

@@ -99,6 +99,8 @@ fn parse_error(error: &Value) -> RpcError {
 pub(super) struct Hello {
     pub version: String,
     pub features: Vec<String>,
+    /// The methods the core lists.
+    pub methods: Vec<String>,
     /// The core's permanent id, when `hello` carried a usable one.
     pub core_id: Option<String>,
 }
@@ -106,6 +108,10 @@ pub(super) struct Hello {
 impl Hello {
     pub(super) fn has_feature(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
+    }
+
+    pub(super) fn has_method(&self, method: &str) -> bool {
+        self.methods.iter().any(|m| m == method)
     }
 }
 
@@ -175,6 +181,7 @@ pub(super) fn parse_hello(line: &[u8]) -> Result<Hello, BackendError> {
     Ok(Hello {
         version: hello.version,
         features: hello.features,
+        methods: hello.methods,
         core_id: core_id(&hello.core),
     })
 }

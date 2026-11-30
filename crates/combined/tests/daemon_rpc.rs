@@ -25,7 +25,9 @@ use combined::model::{
     TermInfo, APP_MAX_BYTES, MSG_MAX_BYTES, STATUS_TITLE_MAX_BYTES, TERMINAL_TITLE_MAX_BYTES,
     WORD_MAX_BYTES,
 };
-use combined::ports::{AttachOptions, Attachment, BackendResult, Capabilities, TerminalBackend};
+use combined::ports::{
+    AttachOptions, Attachment, BackendResult, Capabilities, PromptOutcome, TerminalBackend,
+};
 use combined::rpc::connect::relay_input;
 use combined::rpc::flush::{FlushAt, FlushSchedule};
 use combined::rpc::socket::{bind, BindError};
@@ -1121,6 +1123,10 @@ impl TerminalBackend for NoAgentState {
 
     async fn remove(&self, id: &TermId) -> BackendResult<()> {
         self.0.remove(id).await
+    }
+
+    async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome> {
+        self.0.send_prompt(id, text).await
     }
 }
 

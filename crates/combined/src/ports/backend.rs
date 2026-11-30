@@ -66,6 +66,26 @@ pub struct Capabilities {
     /// `TermInfo.agent` carries the program's self-reported status; with `false` it is always
     /// `None`.
     pub agent_state: bool,
+    /// `send_prompt` pastes text and submits it; false: `Err(InvalidRequest)`.
+    pub prompt_delivery: bool,
+    /// The backend rechecks status before the submit key and withholds it from a blocked program.
+    pub submit_guard: bool,
+}
+
+/// Why a backend typed nothing: the program reported blocked at its check just before the paste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Blocked;
+
+/// What became of a prompt handed to `send_prompt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptOutcome {
+    /// Pasted and submitted. `turn` is the backend's turn count then, 0 when it reports none.
+    Sent { turn: u64 },
+    /// Nothing was typed.
+    Held(Blocked),
+    /// Only with `submit_guard`: pasted, and the submit key withheld because the program turned
+    /// blocked.
+    Unsubmitted,
 }
 
 /// One of the two halves behind an attachment: the display half carries its output, the input
@@ -148,6 +168,9 @@ pub trait TerminalBackend: Send + Sync {
     /// Takes an exited terminal off the backend's list; the watch then reports it Lost.
     /// Err(StillRunning) while its program runs; Ok when the backend no longer has it.
     async fn remove(&self, id: &TermId) -> BackendResult<()>;
+    /// Pastes text into the program and submits it, as a person sending a message would. Never
+    /// forces past a blocked program. `Err(InvalidRequest)` without `prompt_delivery`.
+    async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome>;
 }
 
 /// One viewer of one terminal. Two panels on one terminal are two attachments.

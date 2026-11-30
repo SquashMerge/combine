@@ -4,7 +4,7 @@ use combine_protocol::{DroppedNotice, TermId};
 
 use crate::core::{
     ClientRender, EmitRefusal, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    TopicList,
+    SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::model::EventCursor;
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
@@ -34,6 +34,20 @@ pub trait PanelApi {
     }
     /// The space's event topics.
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// Subscribes `terminal` to the space's events as prompts typed into it, replacing any
+    /// subscription it has. The outer error is the call failing, the inner one delivery
+    /// refusing the subscription.
+    fn subscribe(
+        &self,
+        _terminal: &TermId,
+        _patterns: &[String],
+    ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// Ends the subscription of `terminal`, whichever channel made it: whether there was one.
+    fn unsubscribe(&self, _terminal: &TermId) -> Result<bool, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
     /// Runs one loader in the loader engine and waits for it; makes no panel.

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorMessage, JsonRpcMessage, Mcp, McpCaller, McpOpen, RequestId,
+    TermId,
 };
 use combined::rpc::ServeOptions;
 use serde_json::{json, Value};
@@ -29,6 +30,18 @@ pub fn cwd_caller(server: &PanelServer) -> McpCaller {
     McpCaller {
         terminal_id: None,
         terminal_socket: None,
+        cwd: Some(server.space.0.clone()),
+    }
+}
+
+/// A caller that names `term` by its id on the server's own socket, as an agent running in the
+/// terminal does. The server's caller identity accepts that socket from here on.
+pub fn terminal_caller(server: &PanelServer, term: &TermId) -> McpCaller {
+    let socket = server.socket.to_str().unwrap().to_string();
+    server.callers.set_socket(Some(&socket));
+    McpCaller {
+        terminal_id: Some(term.0.strip_prefix("fake:").unwrap().to_string()),
+        terminal_socket: Some(socket),
         cwd: Some(server.space.0.clone()),
     }
 }

@@ -1,6 +1,7 @@
 //! The server loop: one task owns the driver and every connection's state, and waits on the
 //! listener, the connections' inbox, the backend, the terminal watch, the file store's changes,
-//! the panel API's calls, the diagram checks that run beside it, and five timers.
+//! the panel API's calls, the diagram checks that run beside it, the event delivery sends, and
+//! five timers.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
@@ -18,7 +19,7 @@ use combine_protocol::{
     PanelState, Panels, PinPanel, RemoveTerminal, RenderStatus, ReopenPanel, ReportRender,
     RequestId, TermId,
 };
-use futures::future::BoxFuture;
+use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
 use futures::StreamExt;
 use tokio::net::{UnixListener, UnixStream};
@@ -38,11 +39,12 @@ use crate::core::{
     dropped_notice, layout_snapshot, ops_from_wire, panel_error_code, panel_folder_refusal,
     panel_reply, panels_loading, panels_message, pin_answer, resolve_caller, status_push,
     ActionEffect, ActionFacts, ActionTicket, AppendTime, BuiltIn, BuiltInNote, ClientRender,
-    ConnectionId, DeleteFailure, Driver, EmitRefusal, EventBus, LayoutEffect, LayoutOp, Layouts,
-    ListChange, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
-    PanelStore, PanelView, RenderRecorded, RenderStatuses, SpawnEffect, SpawnTicket, Spawns,
-    StatusPush, TerminalAction, TerminalActions, TerminalList, TopicList, WatchError, LAYOUT_FILE,
-    PANELS_DIR,
+    ConnectionId, DeleteFailure, DeliveryEffect, DeliveryFacts, Driver, EmitRefusal, EventBus,
+    EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange, MutateError, PanelApiError,
+    PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, RenderRecorded,
+    RenderStatuses, SendTicket, SpawnEffect, SpawnTicket, Spawns, StatusPush, SubscribeRefusal,
+    SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList,
+    WatchError, LAYOUT_FILE, PANELS_DIR,
 };
 use crate::mcp_server::{McpAudit, McpOptions};
 use crate::model::{
@@ -50,7 +52,7 @@ use crate::model::{
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, LoaderEngine, StoreError, TerminalBackend, WallClock,
+    FileMark, LoaderEngine, PromptOutcome, StoreError, TerminalBackend, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -167,6 +169,8 @@ enum Wake {
     EventFlush,
     Spawned(SpawnTicket, BackendResult<TermId>),
     TerminalAction(ActionTicket, BackendResult<()>),
+    /// A prompt send ended: with its outcome, or `Aborted` when delivery cancelled it.
+    Delivered(SendTicket, Result<BackendResult<PromptOutcome>, Aborted>),
     Checked(CheckDone),
     Panel,
     PanelCall(Option<PanelCall>),
@@ -259,6 +263,14 @@ enum PanelAnswer {
         oneshot::Sender<Result<TopicList, PanelApiError>>,
         Result<TopicList, PanelApiError>,
     ),
+    Subscribed(
+        oneshot::Sender<Result<Result<Subscribed, SubscribeRefusal>, PanelApiError>>,
+        Result<Result<Subscribed, SubscribeRefusal>, PanelApiError>,
+    ),
+    Unsubscribed(
+        oneshot::Sender<Result<bool, PanelApiError>>,
+        Result<bool, PanelApiError>,
+    ),
 }
 
 impl PanelAnswer {
@@ -280,6 +292,8 @@ impl PanelAnswer {
             PanelAnswer::Dropped(reply, result) => drop(reply.send(result)),
             PanelAnswer::Emitted(reply, result) => drop(reply.send(result)),
             PanelAnswer::Topics(reply, result) => drop(reply.send(result)),
+            PanelAnswer::Subscribed(reply, result) => drop(reply.send(result)),
+            PanelAnswer::Unsubscribed(reply, result) => drop(reply.send(result)),
         }
     }
 }
@@ -303,6 +317,9 @@ type Watch = BoxStream<'static, TermEvent>;
 type Changes = BoxStream<'static, FileChange>;
 type Spawning = FuturesUnordered<BoxFuture<'static, (SpawnTicket, BackendResult<TermId>)>>;
 type TerminalCalls = FuturesUnordered<BoxFuture<'static, (ActionTicket, BackendResult<()>)>>;
+type Delivering = FuturesUnordered<
+    BoxFuture<'static, (SendTicket, Result<BackendResult<PromptOutcome>, Aborted>)>,
+>;
 type Checking = FuturesUnordered<BoxFuture<'static, CheckDone>>;
 
 struct Server {
@@ -337,6 +354,12 @@ struct Server {
     spawning: Spawning,
     terminal_actions: TerminalActions,
     terminal_calls: TerminalCalls,
+    /// The agents' event subscriptions: core decides, this loop runs the sends.
+    delivery: EventDelivery,
+    /// The prompt sends running beside the loop, each abortable.
+    delivering: Delivering,
+    /// How to cancel each send in `delivering`.
+    send_aborts: BTreeMap<SendTicket, AbortHandle>,
     panels: PanelStore,
     layout_io: LayoutIo,
     /// The layout or template file work running on a blocking thread, if any.
@@ -477,6 +500,13 @@ pub async fn serve_watched(
         None => internal,
     };
 
+    #[cfg_attr(not(feature = "test-support"), allow(unused_mut))]
+    let mut delivery = EventDelivery::new(options.delivery);
+    #[cfg(feature = "test-support")]
+    for app in &options.extra_verified_apps {
+        delivery.allow_app(app.clone());
+    }
+
     let (inbox_tx, inbox) = mpsc::channel(INBOX);
     let event_host = host_id.clone();
     let event_limits = options.events;
@@ -514,6 +544,9 @@ pub async fn serve_watched(
         spawning: FuturesUnordered::new(),
         terminal_actions: TerminalActions::new(),
         terminal_calls: FuturesUnordered::new(),
+        delivery,
+        delivering: FuturesUnordered::new(),
+        send_aborts: BTreeMap::new(),
         panels: PanelStore::new(panel_timing),
         layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane)),
         layout_running: None,
@@ -620,6 +653,7 @@ impl Server {
                 () = &mut self.event_timer, if self.event_armed => Wake::EventFlush,
                 Some((ticket, result)) = self.spawning.next(), if !self.spawning.is_empty() => Wake::Spawned(ticket, result),
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
+                Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
                 Some(done) = self.checking.next(), if !self.checking.is_empty() => Wake::Checked(done),
                 () = &mut self.panel_timer, if self.panel_armed && self.panel_lane_idle() => Wake::Panel,
                 item = next_item(&mut self.panel_calls), if self.panel_calls.is_some() && self.panel_lane_idle() && self.parked_create.is_none() => Wake::PanelCall(item),
@@ -698,6 +732,13 @@ impl Server {
                 Wake::Spawned(ticket, result) => self.spawns.apply_spawned(ticket, result),
                 Wake::TerminalAction(ticket, result) => {
                     self.terminal_actions.apply_result(ticket, result)
+                }
+                Wake::Delivered(ticket, result) => {
+                    self.send_aborts.remove(&ticket);
+                    if let Ok(result) = result {
+                        let at = self.append_time();
+                        self.delivery.outcome(ticket, result, at);
+                    }
                 }
                 Wake::Checked(done) => {
                     if self.panel_lane_idle() {
@@ -914,6 +955,7 @@ impl Server {
                 self.layouts.unwatch(conn, now);
                 self.spawns.disconnect(conn);
                 self.terminal_actions.disconnect(conn);
+                self.delivery.end_channel(conn);
                 self.render.disconnect(conn);
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
@@ -1439,6 +1481,7 @@ impl Server {
         self.layouts.unwatch(conn, self.clock.now());
         self.spawns.disconnect(conn);
         self.terminal_actions.disconnect(conn);
+        self.delivery.end_channel(conn);
         self.render.disconnect(conn);
         self.panel_deferred
             .retain(|item| !matches!(item, Deferred::Client(call) if call.conn == conn));
@@ -1817,6 +1860,52 @@ impl Server {
         }
     }
 
+    /// Whether `conn` is an open MCP channel: held, with a link, and not closing.
+    fn channel_open(&self, conn: ConnectionId) -> bool {
+        self.conns
+            .get(&conn)
+            .is_some_and(|state| state.mcp.is_some() && !state.closing)
+    }
+
+    /// Runs what event delivery decided, then writes its log lines. Subscriptions whose channel
+    /// isn't open end first, whichever path closed it. A send runs beside the loop, one per
+    /// terminal, and its outcome returns as `Wake::Delivered`; a cancel aborts the send, which
+    /// drops the adapter's connection.
+    fn pump_deliveries(&mut self) {
+        let conns = &self.conns;
+        self.delivery.keep_channels(|conn| {
+            conns
+                .get(&conn)
+                .is_some_and(|state| state.mcp.is_some() && !state.closing)
+        });
+        let at = self.append_time();
+        self.delivery.pump(&self.bus, &self.terminals, at);
+        for effect in self.delivery.take_effects() {
+            match effect {
+                DeliveryEffect::Send {
+                    ticket,
+                    terminal,
+                    text,
+                } => {
+                    let backend = Arc::clone(self.driver.backend());
+                    let (send, abort) =
+                        abortable(async move { backend.send_prompt(&terminal, &text).await });
+                    self.send_aborts.insert(ticket, abort);
+                    self.delivering
+                        .push(Box::pin(async move { (ticket, send.await) }));
+                }
+                DeliveryEffect::Cancel { ticket } => {
+                    if let Some(abort) = self.send_aborts.remove(&ticket) {
+                        abort.abort();
+                    }
+                }
+            }
+        }
+        for report in self.delivery.take_reports() {
+            self.audit.record(&report.line());
+        }
+    }
+
     /// Queues the replies the end and remove requests owe.
     fn queue_terminal_action_replies(&mut self) {
         for (conn, message) in self.terminal_actions.take_replies() {
@@ -1944,7 +2033,47 @@ impl Server {
                 PanelAnswer::Emitted(reply, Ok(result))
             }
             PanelCall::ListTopics { space, reply } => {
-                PanelAnswer::Topics(reply, Ok(self.bus.topics(&space)))
+                let listened = self.delivery.listened(&space);
+                PanelAnswer::Topics(reply, Ok(self.bus.topics_with(&space, &listened)))
+            }
+            PanelCall::Subscribe {
+                space,
+                conn,
+                terminal,
+                patterns,
+                reply,
+            } => {
+                let result = if self.channel_open(conn) {
+                    let at = self.append_time();
+                    let facts = DeliveryFacts {
+                        terminals: &self.terminals,
+                        capabilities: self.driver.backend().capabilities(),
+                    };
+                    let request = SubscribeRequest {
+                        space,
+                        conn,
+                        terminal,
+                        patterns,
+                    };
+                    Ok(self.delivery.subscribe(
+                        request,
+                        facts,
+                        &mut self.bus,
+                        at,
+                        self.driver.core_mut(),
+                    ))
+                } else {
+                    Err(PanelApiError::Stopped)
+                };
+                PanelAnswer::Subscribed(reply, result)
+            }
+            PanelCall::Unsubscribe { terminal, reply } => {
+                PanelAnswer::Unsubscribed(reply, Ok(self.delivery.unsubscribe(&terminal)))
+            }
+            #[cfg(feature = "test-support")]
+            PanelCall::ReadDelivery { reply } => {
+                drop(reply.send(Ok(self.delivery.view())));
+                return;
             }
             #[cfg(feature = "test-support")]
             PanelCall::ReadEvents {
@@ -2329,6 +2458,7 @@ impl Server {
             for conn in self.driver.take_disconnects() {
                 self.remove(conn);
             }
+            self.pump_deliveries();
             // Panel calls and answers place and unplace panels, and an unwatch flushes. Run that
             // layout work in this pass, so it is read and written without waiting for another
             // wake.

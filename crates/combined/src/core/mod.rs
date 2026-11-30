@@ -5,6 +5,7 @@ mod config;
 mod driver;
 mod effects;
 mod event_bus;
+mod event_delivery;
 mod event_topics;
 mod layout;
 mod layout_sync;
@@ -35,6 +36,13 @@ pub use event_bus::{
     check_emit, classify_topic, AppendTime, BuiltIn, BuiltInNote, EmitRefusal, EventBus,
     EventLimits, EventRead, StatusChange, TokenBucket, TopicRefusal, BUILT_IN_PAYLOAD_MAX,
     BUILT_IN_TEXT_MAX, CUT_MARK, RESERVED_NAMESPACES, TOPIC_MAX_BYTES, TOPIC_NAME_MAX_BYTES,
+};
+pub use event_delivery::{
+    check_patterns, escape_text, event_line, one_line_json, pattern_matches, prompt_header,
+    unverified_app_message, DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport,
+    DeliveryView, EventDelivery, PatternRefusal, SendTicket, SlotView, SubscribeRefusal,
+    SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX, PATTERN_MAX_BYTES,
+    SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD, VERIFIED_APPS,
 };
 pub use event_topics::{
     topic_list, topics_dts, BuiltInTopic, ListenedTopic, Listeners, TopicInfo, TopicList,

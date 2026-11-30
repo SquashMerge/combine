@@ -1,5 +1,5 @@
-//! The ten tools: their arguments, the wait for a verdict, the remove read-back, the event
-//! checks, the loader run, the source list, the results and the audit lines.
+//! The twelve tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! checks, the loader run, the source list, the subscriptions, the results and the audit lines.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,10 +13,11 @@ use super::api::PanelApi;
 use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
 use super::{tool_error_code, McpServer};
 use crate::core::{
-    check_emit, finish_run, topics_dts, ClientRender, ColumnSpec, Descriptor, DescriptorSpec,
-    EmitRefusal, EventLimits, PanelApiError, PanelCreate, PanelUpdate, PanelView,
-    RecordTypeRegistry, ResultOutcome, RunFailure, RunReport, TopicInfo, TopicRefusal, ValidResult,
-    BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES,
+    check_emit, check_patterns, finish_run, topics_dts, unverified_app_message, CallerMatch,
+    ClientRender, ColumnSpec, Descriptor, DescriptorSpec, EmitRefusal, EventLimits, PanelApiError,
+    PanelCreate, PanelUpdate, PanelView, PatternRefusal, RecordTypeRegistry, ResultOutcome,
+    RunFailure, RunReport, SubscribeRefusal, TopicInfo, TopicRefusal, ValidResult, BUILT_IN_TOPICS,
+    PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
 };
 use crate::model::{ArgWord, Lifetime, Slot};
 use crate::ports::{
@@ -33,6 +34,9 @@ const RUN_LOADER_RECORDS: usize = 20;
 const RUN_LOADER_ERRORS: usize = 5;
 /// The most bytes of the encoded `list_sources` tool result, MCP text wrapper included.
 const LIST_SOURCES_MAX: usize = 786_432;
+const SUBSCRIBE_ARGUMENTS: &str =
+    "subscribe_events takes {topics}: topics an array of 1 to 16 strings, and no other field";
+const UNSUBSCRIBE_ARGUMENTS: &str = "unsubscribe_events takes no arguments";
 const REMOVE_CONFLICT: &str = "the panel's files changed outside Combine, so it wasn't removed";
 
 #[derive(Clone, Copy)]
@@ -47,6 +51,8 @@ pub(super) enum Tool {
     ListTopics,
     RunLoader,
     ListSources,
+    Subscribe,
+    Unsubscribe,
 }
 
 impl Tool {
@@ -62,6 +68,8 @@ impl Tool {
             "list_event_topics" => Some(Tool::ListTopics),
             "run_loader" => Some(Tool::RunLoader),
             "list_sources" => Some(Tool::ListSources),
+            "subscribe_events" => Some(Tool::Subscribe),
+            "unsubscribe_events" => Some(Tool::Unsubscribe),
             _ => None,
         }
     }
@@ -78,6 +86,8 @@ impl Tool {
             Tool::ListTopics => "list_event_topics",
             Tool::RunLoader => "run_loader",
             Tool::ListSources => "list_sources",
+            Tool::Subscribe => "subscribe_events",
+            Tool::Unsubscribe => "unsubscribe_events",
         }
     }
 }
@@ -141,6 +151,16 @@ struct RemoveArgs {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscribeArgs {
+    topics: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnsubscribeArgs {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -477,6 +497,8 @@ impl McpServer {
             Tool::ListTopics => return Some(self.list_event_topics(arguments, api, id)),
             Tool::RunLoader => return Some(self.run_loader(arguments, api)),
             Tool::ListSources => return Some(self.list_sources(arguments, api, id)),
+            Tool::Subscribe => return Some(self.subscribe_events(arguments, api)),
+            Tool::Unsubscribe => return Some(self.unsubscribe_events(arguments, api)),
         };
         self.audit_call(tool, &entry);
         reply.map(|reply| reply.result())
@@ -869,6 +891,120 @@ impl McpServer {
         error.reply().result()
     }
 
+    /// Writes the one audit line of a `subscribe_events` call: the caller's terminal, then its
+    /// accepted patterns, each quoted and uncut (an accepted pattern is at most 128 bytes), or
+    /// `null` when the arguments or a pattern were refused; then the code of a refusal.
+    fn audit_subscribe(&self, patterns: Option<&[String]>, error: Option<&'static str>) {
+        let topics = patterns.map_or_else(
+            || "null".to_owned(),
+            |patterns| {
+                let quoted: Vec<String> = patterns.iter().map(|p| format!("{p:?}")).collect();
+                format!("[{}]", quoted.join(","))
+            },
+        );
+        let end = error.map_or_else(String::new, |code| format!(" error={code}"));
+        self.audit.record(&format!(
+            "mcp subscribe_events space={:?} terminal={} topics={topics}{end}",
+            self.caller.space.0,
+            self.audit_terminal()
+        ));
+    }
+
+    fn audit_terminal(&self) -> String {
+        self.caller
+            .terminal
+            .as_ref()
+            .map_or_else(|| "null".to_owned(), |terminal| format!("{:?}", terminal.0))
+    }
+
+    /// The result JSON of `subscribe_events`, with its audit line written.
+    fn subscribe_events(&self, arguments: Option<&RawValue>, api: &dyn PanelApi) -> String {
+        let text = arguments.map_or("{}", |raw| raw.get());
+        let parsed: Result<SubscribeArgs, ToolError> = if text.trim_start().starts_with('{') {
+            serde_json::from_str(text).map_err(|_| ToolError::invalid(SUBSCRIBE_ARGUMENTS))
+        } else {
+            Err(ToolError::invalid("arguments must be an object"))
+        };
+        let args = match parsed {
+            Ok(args) => args,
+            Err(error) => return self.subscribe_refused(None, error),
+        };
+        let Some(patterns) = args.topics else {
+            return self.subscribe_refused(None, ToolError::required("topics"));
+        };
+        if let Err(refusal) = check_patterns(&patterns) {
+            return self.subscribe_refused(None, pattern_refusal(refusal));
+        }
+        let terminal = match (&self.caller.terminal, self.caller.by) {
+            (Some(terminal), CallerMatch::Terminal) => terminal,
+            _ => {
+                let error = ToolError::new(
+                    "caller_not_terminal",
+                    "only an agent matched by its own terminal (HC_TERMINAL_ID and HC_TERMINAL_SOCKET) can subscribe; this caller was matched by its working directory",
+                );
+                return self.subscribe_refused(Some(&patterns), error);
+            }
+        };
+        match api.subscribe(terminal, &patterns) {
+            Ok(Ok(subscribed)) => {
+                self.audit_subscribe(Some(&patterns), None);
+                let topics: Vec<String> = subscribed.topics.iter().map(|t| quoted(t)).collect();
+                Reply {
+                    text: format!(
+                        r#"{{"space":{},"terminal":{},"topics":[{}],"cursor":{{"epoch":{},"seq":{}}}}}"#,
+                        quoted(&subscribed.space.0),
+                        quoted(&subscribed.terminal.0),
+                        topics.join(","),
+                        subscribed.cursor.epoch,
+                        subscribed.cursor.seq
+                    ),
+                    is_error: false,
+                }
+                .result()
+            }
+            Ok(Err(refusal)) => self.subscribe_refused(Some(&patterns), subscribe_refusal(refusal)),
+            Err(error) => self.subscribe_refused(Some(&patterns), ToolError::api(&error)),
+        }
+    }
+
+    fn subscribe_refused(&self, patterns: Option<&[String]>, error: ToolError) -> String {
+        self.audit_subscribe(patterns, Some(error.code));
+        error.reply().result()
+    }
+
+    /// The result JSON of `unsubscribe_events`, with its audit line written.
+    fn unsubscribe_events(&self, arguments: Option<&RawValue>, api: &dyn PanelApi) -> String {
+        let text = arguments.map_or("{}", |raw| raw.get());
+        let parsed: Result<UnsubscribeArgs, ToolError> = if text.trim_start().starts_with('{') {
+            serde_json::from_str(text).map_err(|_| ToolError::invalid(UNSUBSCRIBE_ARGUMENTS))
+        } else {
+            Err(ToolError::invalid("arguments must be an object"))
+        };
+        let ended = parsed.and_then(|UnsubscribeArgs {}| match &self.caller.terminal {
+            Some(terminal) => api
+                .unsubscribe(terminal)
+                .map_err(|error| ToolError::api(&error)),
+            None => Ok(false),
+        });
+        let (end, reply) = match ended {
+            Ok(ended) => (
+                format!("ended={ended}"),
+                Reply {
+                    text: format!(r#"{{"ended":{ended}}}"#),
+                    is_error: false,
+                }
+                .result(),
+            ),
+            Err(error) => (format!("error={}", error.code), error.reply().result()),
+        };
+        self.audit.record(&format!(
+            "mcp unsubscribe_events space={:?} terminal={} {end}",
+            self.caller.space.0,
+            self.audit_terminal()
+        ));
+        reply
+    }
+
     /// The result JSON of `run_loader`, with its audit line written.
     fn run_loader(&self, arguments: Option<&RawValue>, api: &dyn PanelApi) -> String {
         let mut record_type = None;
@@ -1137,6 +1273,32 @@ fn emit_refusal(refusal: EmitRefusal, events: &EventLimits) -> ToolError {
                 events.appends_per_sec, events.append_burst
             ),
         ),
+    }
+}
+
+/// The tool error of a refused pattern list. The text is fixed: never a pattern.
+fn pattern_refusal(refusal: PatternRefusal) -> ToolError {
+    ToolError::invalid(match refusal {
+        PatternRefusal::Count => "topics holds 1 to 16 patterns",
+        PatternRefusal::Length => "each pattern is 1 to 128 bytes",
+        PatternRefusal::Grammar => "a pattern is an exact topic, or a prefix ending in .* or /*, of a-z, 0-9, _, ., - and /, starting with a letter or digit",
+    })
+}
+
+/// The tool error of a refused subscription. The text is fixed: never a pattern or an app.
+fn subscribe_refusal(refusal: SubscribeRefusal) -> ToolError {
+    match refusal {
+        SubscribeRefusal::Invalid(refusal) => pattern_refusal(refusal),
+        SubscribeRefusal::Unsupported => ToolError::not_supported(
+            "this daemon's terminal backend can't deliver events: it reports no agent status or can't send prompts",
+        ),
+        SubscribeRefusal::NoAgentStatus => ToolError::new(
+            "no_agent_status",
+            "this terminal reports no agent status, so Combine can't tell when it is blocked; subscribe again once it reports status",
+        ),
+        SubscribeRefusal::UnverifiedApp => {
+            ToolError::not_supported(unverified_app_message(VERIFIED_APPS))
+        }
     }
 }
 
