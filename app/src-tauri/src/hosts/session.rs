@@ -90,6 +90,7 @@ impl SessionPhase for LivePhase {
             host_id,
             reader,
             writer,
+            end_writes,
             events,
         } = io;
         let Opened {
@@ -214,6 +215,10 @@ impl SessionPhase for LivePhase {
             events.layout_disconnected(host_id);
             events.panel_reply(host_id, PanelReply::Disconnected);
             events.spawn_reply(host_id, SpawnReply::Disconnected);
+            // The reads are over, so nothing the writer still holds will be answered. End the
+            // link's writes first: a peer that has shut down but keeps its end open drains
+            // nothing, and on macOS a write to it would block the join for ever (#142).
+            end_writes();
             let _ = tx.send(Outgoing::Stop);
             let _ = writer_thread.join();
             end
@@ -242,6 +247,7 @@ mod tests {
     };
 
     use super::super::attachments::StreamId;
+    use super::super::link::ticking_reader;
     use super::super::model::{
         BackendView, ConfigStatus, ConnectionState, DecimalU64, HostView, SpaceView,
     };
@@ -301,12 +307,18 @@ mod tests {
         let mut phase = LivePhase::new(Arc::clone(&outbound), Arc::clone(&attachments));
         thread::spawn(move || {
             let id = host_id(HOST_A);
-            let mut reader = client.try_clone().expect("clone");
+            // As a local socket link reads: a plain read can miss the wake-up of the daemon's
+            // shutdown on macOS and sleep on (#82, #142).
+            let mut reader = client.try_clone().and_then(ticking_reader).expect("clone");
+            let write_half = client.try_clone().expect("clone");
             let mut writer = client;
             let end = phase.run(SessionIo {
                 host_id: &id,
                 reader: &mut reader,
                 writer: &mut writer,
+                end_writes: &move || {
+                    let _ = write_half.shutdown(Shutdown::Write);
+                },
                 events: &*events,
             });
             let _ = done.send(end);
@@ -377,12 +389,16 @@ mod tests {
         let (events, _published) = RecordingEvents::new();
         let (done, ended) = mpsc::channel();
         thread::spawn(move || {
-            let mut reader = client.try_clone().expect("clone");
+            let mut reader = client.try_clone().and_then(ticking_reader).expect("clone");
+            let write_half = client.try_clone().expect("clone");
             let mut writer = client;
             let end = phase.run(SessionIo {
                 host_id: &host,
                 reader: &mut reader,
                 writer: &mut writer,
+                end_writes: &move || {
+                    let _ = write_half.shutdown(Shutdown::Write);
+                },
                 events: &*events,
             });
             let _ = done.send(end);
@@ -516,6 +532,32 @@ mod tests {
             ClientMessage::WatchTerminals(WatchTerminals { request })
         });
         assert_eq!(result, Err(SendError::NotConnected));
+    }
+
+    /// #142: the daemon shuts its end down but keeps it open while the writer still holds more
+    /// than the socket buffers take. On macOS that write blocks for ever, because the peer
+    /// drains nothing, so the session could never join its writer. Ending the link's writes
+    /// when the reads end fails the write instead.
+    #[test]
+    fn a_session_ends_while_its_writer_is_blocked_on_a_shut_down_peer() {
+        let (events, _rx) = RecordingEvents::new();
+        let mut rig = start(events);
+        read_client(&mut rig.daemon);
+        // About 256 KiB, far more than the two 8 KiB socket buffers: the writer blocks, and the
+        // daemon reads none of it.
+        let space = "s".repeat(1024);
+        for _ in 0..256 {
+            rig.outbound
+                .send(&host_id(HOST_A), RequestKind::Layout, |request| {
+                    ClientMessage::WatchLayout(WatchLayout {
+                        request,
+                        space: space.clone(),
+                    })
+                })
+                .expect("queued");
+        }
+        // `end_session` shuts the daemon's end down and keeps it open until the session ends.
+        assert_eq!(end_session(rig), SessionEnd::Closed);
     }
 
     #[test]

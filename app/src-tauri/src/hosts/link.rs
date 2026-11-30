@@ -72,6 +72,15 @@ pub struct ExitInfo {
 /// Unblocks a blocked read: kills the child, or shuts the socket down.
 pub type Closer = Arc<dyn Fn() + Send + Sync>;
 
+/// Ends a link's writes, so a write blocked on the link returns an error (#142).
+///
+/// On macOS a write to a Unix socket whose peer has shut itself down, but still holds its
+/// descriptor, blocks for ever: the peer reads no more, so the buffer never drains. A socket
+/// link's writes end by shutting down the socket's write half, which wakes that write with a
+/// broken pipe. An `ssh` link's writes need nothing: when the child exits, its stdin pipe has no
+/// reader and a write fails at once.
+pub type WriteEnd = Arc<dyn Fn() + Send + Sync>;
+
 /// Reports how the other end of a link ended, after the link's streams are dropped.
 pub trait ExitReport: Send {
     fn finish(self: Box<Self>) -> Option<ExitInfo>;
@@ -81,6 +90,7 @@ pub struct Link {
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
     closer: Closer,
+    end_writes: WriteEnd,
     exit: Box<dyn ExitReport>,
 }
 
@@ -95,12 +105,23 @@ impl Link {
             reader,
             writer,
             closer,
+            end_writes: Arc::new(|| {}),
             exit,
         }
     }
 
+    /// Sets how the link's writes are ended. A link made without it ends them by doing nothing.
+    pub fn with_end_writes(mut self, end_writes: WriteEnd) -> Link {
+        self.end_writes = end_writes;
+        self
+    }
+
     pub fn closer(&self) -> Closer {
         Arc::clone(&self.closer)
+    }
+
+    pub fn end_writes(&self) -> WriteEnd {
+        Arc::clone(&self.end_writes)
     }
 
     /// Drops the reader and the writer, then asks how the link ended.
@@ -109,6 +130,7 @@ impl Link {
             reader,
             writer,
             closer: _,
+            end_writes: _,
             exit,
         } = self;
         drop(reader);
