@@ -929,7 +929,7 @@ impl McpServer {
             return self.subscribe_refused(None, pattern_refusal(refusal));
         }
         let terminal = match (&self.caller.terminal, self.caller.by) {
-            (Some(terminal), CallerMatch::Terminal) => terminal,
+            (Some(terminal), _) => terminal,
             _ => {
                 let error = ToolError::new(
                     "caller_not_terminal",

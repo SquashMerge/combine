@@ -839,6 +839,18 @@ fn subscribe_events_from_a_cwd_caller_is_caller_not_terminal() {
         "only an agent matched by its own terminal (HC_TERMINAL_ID and HC_TERMINAL_SOCKET) can subscribe; this caller was matched by its working directory"
     );
     assert!(api.subscribes().is_empty());
+
+    // Only a match by terminal counts, whatever else the caller carries.
+    let (matched_by_cwd, _) = server_for(
+        ResolvedCaller {
+            by: CallerMatch::Cwd,
+            ..caller(Some("t1"))
+        },
+        EventLimits::default(),
+    );
+    let answered = subscribe(&matched_by_cwd, &api, r#"{"topics":["agent/*"]}"#);
+    assert_eq!(code(&answered), "caller_not_terminal");
+    assert!(api.subscribes().is_empty());
 }
 
 #[test]
