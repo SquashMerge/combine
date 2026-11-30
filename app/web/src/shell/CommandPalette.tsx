@@ -17,6 +17,8 @@ interface CommandPaletteProps extends PaletteHandlers {
   panels?: PalettePanels | null;
   /** The space Add terminal can open for (selected, host connected), or null. */
   addTerminal?: SpaceKey | null;
+  /** The space whose terminals can be ended or removed (selected, host connected), or null. */
+  terminalActions?: SpaceKey | null;
   /** Another modal dialog is open: Cmd+K doesn't open the palette over it. */
   blocked?: boolean;
 }
@@ -29,6 +31,7 @@ function PaletteDialog({
   snapshot,
   panels = null,
   addTerminal = null,
+  terminalActions = null,
   onClose,
   ...handlers
 }: PaletteDialogProps) {
@@ -36,8 +39,8 @@ function PaletteDialog({
   const [index, setIndex] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const entries = useMemo(
-    () => buildPaletteEntries(snapshot, panels, addTerminal),
-    [snapshot, panels, addTerminal],
+    () => buildPaletteEntries(snapshot, panels, addTerminal, terminalActions),
+    [snapshot, panels, addTerminal, terminalActions],
   );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
   const active = Math.min(index, Math.max(results.length - 1, 0));

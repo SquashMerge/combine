@@ -1,10 +1,10 @@
 import { blockedTerminals } from '../model/agent';
-import type { HostsSnapshot } from '../model/hosts';
+import { type HostsSnapshot, isConnected } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
 import type { ClosedPanel, PanelSummary } from '../model/panels';
 import { ACTIVE_TERMINAL_TAB } from '../model/terminalTabs';
-import { type SpaceKey, folderName, spaceKeyId } from '../model/space';
+import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
 import { describeConnection } from './connectionText';
 import { sortSpaces } from './order';
@@ -19,7 +19,9 @@ export type PaletteAction =
   | { kind: 'pin-panel'; space: SpaceKey; panel: string }
   | { kind: 'reopen-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
-  | { kind: 'add-terminal'; space: SpaceKey };
+  | { kind: 'add-terminal'; space: SpaceKey }
+  | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId }
+  | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId };
 
 export interface PaletteEntry extends Searchable {
   id: string;
@@ -40,6 +42,8 @@ export interface PaletteHandlers {
   onReopenPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
   onAddTerminal?: (space: SpaceKey) => void;
+  onEndTerminal?: (space: SpaceKey, terminalId: TermId, opener: CloseOpener) => void;
+  onRemoveTerminal?: (space: SpaceKey, terminalId: TermId) => void;
 }
 
 /** The watched space's panels, as the shell knows them; `editable` is false while the layout is offline. */
@@ -154,13 +158,51 @@ function closedPanelEntries(panels: PalettePanels): PaletteEntry[] {
 }
 
 /**
+ * One entry per terminal of the space whose terminal actions are on: End terminal… for a running
+ * one, Remove terminal for an exited one. Nothing is offered while its host isn't connected.
+ */
+function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): PaletteEntry[] {
+  const key = spaceKeyId(space);
+  const entries: PaletteEntry[] = [];
+  for (const host of snapshot.hosts) {
+    if (!isConnected(host)) continue;
+    for (const listed of host.spaces) {
+      if (!sameSpace(listed.key, space)) continue;
+      for (const terminal of listed.terminals) {
+        if (terminal.state !== 'running' && terminal.state !== 'exited') continue;
+        const running = terminal.state === 'running';
+        entries.push({
+          id: `${running ? 'end' : 'remove'}-terminal:${key}:${terminal.id}`,
+          group: GROUP_TERMINAL,
+          label: `${running ? 'End terminal…' : 'Remove terminal'}: ${terminal.name}`,
+          ...described([
+            `${host.name} `,
+            { code: folderName(space.path) },
+            ' ',
+            { code: terminal.command },
+          ]),
+          action: {
+            kind: running ? 'end-terminal' : 'remove-terminal',
+            space,
+            terminalId: terminal.id,
+          },
+        });
+      }
+    }
+  }
+  return entries;
+}
+
+/**
  * `addTerminal` is the space whose Add terminal button is enabled (selected, its host
  * connected), or null. The entry opens that menu; the menu's click stays the approval.
+ * `terminalActions` is the space whose terminals may be ended or removed, on the same terms.
  */
 export function buildPaletteEntries(
   snapshot: HostsSnapshot,
   panels: PalettePanels | null = null,
   addTerminal: SpaceKey | null = null,
+  terminalActions: SpaceKey | null = null,
 ): PaletteEntry[] {
   const entries: PaletteEntry[] = panels === null ? [] : panelActionEntries(panels);
   if (addTerminal !== null) {
@@ -209,6 +251,7 @@ export function buildPaletteEntries(
       }
     }
   }
+  if (terminalActions !== null) entries.push(...terminalActionEntries(snapshot, terminalActions));
   if (panels !== null) entries.push(...panelEntries(panels), ...closedPanelEntries(panels));
   for (const host of snapshot.hosts) {
     if (host.connection.kind !== 'failed') continue;
@@ -256,6 +299,12 @@ export function runPaletteAction(
       return;
     case 'add-terminal':
       handlers.onAddTerminal?.(action.space);
+      return;
+    case 'end-terminal':
+      handlers.onEndTerminal?.(action.space, action.terminalId, opener);
+      return;
+    case 'remove-terminal':
+      handlers.onRemoveTerminal?.(action.space, action.terminalId);
       return;
   }
 }

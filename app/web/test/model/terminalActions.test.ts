@@ -1,0 +1,141 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { type DecimalU64, ModelError } from '../../src/model/ids';
+import {
+  TerminalActionError,
+  type TerminalActionEvent,
+  TerminalActionReplies,
+  parseTerminalActionEvent,
+  terminalActionFor,
+} from '../../src/model/terminalActions';
+
+const fixture = JSON.parse(
+  readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'terminal-actions-event.json'), 'utf8'),
+) as Record<string, Record<string, unknown>>;
+
+const req = (value: string) => value as DecimalU64;
+
+describe('terminalActionFor', () => {
+  it('ends a running terminal, removes an exited one, and offers nothing else', () => {
+    expect(terminalActionFor('running')).toBe('end');
+    expect(terminalActionFor('exited')).toBe('remove');
+    expect(terminalActionFor('waiting')).toBeNull();
+    expect(terminalActionFor('idle')).toBeNull();
+    expect(terminalActionFor('unknown')).toBeNull();
+  });
+});
+
+describe('parseTerminalActionEvent', () => {
+  it('reads the fixture events', () => {
+    expect(parseTerminalActionEvent(fixture['ended'])).toEqual({
+      kind: 'ended',
+      hostId: 'host-1',
+      request: '14',
+      space: '/work',
+      terminal: 'hc:t12',
+    });
+    expect(parseTerminalActionEvent(fixture['removed'])).toMatchObject({
+      kind: 'removed',
+      request: '15',
+    });
+    expect(parseTerminalActionEvent(fixture['error'])).toEqual({
+      kind: 'error',
+      hostId: 'host-1',
+      request: '16',
+      code: 'still_running',
+      message: 'the terminal is still running; end it first',
+    });
+    expect(parseTerminalActionEvent(fixture['disconnected'])).toEqual({
+      kind: 'disconnected',
+      hostId: 'host-1',
+    });
+  });
+
+  it('refuses a bad kind or a missing key without quoting the value', () => {
+    const secret = 'secret-value';
+    const bad = [
+      { ...fixture['ended'], kind: secret },
+      { ...fixture['ended'], terminal: undefined },
+      { ...fixture['ended'], space: secret.length },
+      { ...fixture['error'], message: undefined },
+      { kind: 'ended', hostId: 7 },
+    ];
+    for (const event of bad) {
+      let message = '';
+      try {
+        parseTerminalActionEvent(event);
+      } catch (cause) {
+        expect(cause).toBeInstanceOf(ModelError);
+        message = (cause as Error).message;
+      }
+      expect(message).not.toBe('');
+      expect(message).not.toContain(secret);
+    }
+    expect(() => parseTerminalActionEvent({ kind: 'x', hostId: 'h' })).toThrow(
+      'terminal action event.kind must be "ended", "removed", "error" or "disconnected"',
+    );
+  });
+});
+
+describe('TerminalActionReplies', () => {
+  afterEach(() => vi.useRealTimers());
+
+  const ended = (hostId: string, request: string): TerminalActionEvent => ({
+    kind: 'ended',
+    hostId,
+    request: req(request),
+    space: '/w',
+    terminal: 'hc:t1' as never,
+  });
+
+  it('an early reply resolves a later wait, and a reply resolves the wait that is out', async () => {
+    const replies = new TerminalActionReplies();
+    replies.onEvent(ended('h', '1'));
+    await expect(replies.wait('h', req('1'))).resolves.toEqual(ended('h', '1'));
+    const waiting = replies.wait('h', req('2'));
+    replies.onEvent(ended('h', '2'));
+    await expect(waiting).resolves.toEqual(ended('h', '2'));
+  });
+
+  it('keeps 32 early replies and forgets the oldest', async () => {
+    const replies = new TerminalActionReplies();
+    for (let i = 0; i < 33; i += 1) replies.onEvent(ended('h', String(100 + i)));
+    vi.useFakeTimers();
+    const evicted = replies.wait('h', req('100'));
+    const evictedResult = expect(evicted).rejects.toBeInstanceOf(TerminalActionError);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await evictedResult;
+    await expect(replies.wait('h', req('101'))).resolves.toEqual(ended('h', '101'));
+  });
+
+  it('a disconnect rejects only that host’s waits', async () => {
+    const replies = new TerminalActionReplies();
+    const mine = replies.wait('h', req('1'));
+    const other = replies.wait('other', req('1'));
+    replies.onEvent({ kind: 'disconnected', hostId: 'h' });
+    await expect(mine).rejects.toMatchObject({ code: null, message: 'The host disconnected.' });
+    replies.onEvent(ended('other', '1'));
+    await expect(other).resolves.toEqual(ended('other', '1'));
+  });
+
+  it('a malformed reply fails its call as a refusal', async () => {
+    const replies = new TerminalActionReplies();
+    const waiting = replies.wait('h', req('3'));
+    replies.onMalformed('h', req('3'));
+    await expect(waiting).resolves.toMatchObject({ kind: 'error', code: 'malformed' });
+  });
+
+  it('gives up after 30 s', async () => {
+    vi.useFakeTimers();
+    const replies = new TerminalActionReplies();
+    const result = expect(replies.wait('h', req('1'))).rejects.toMatchObject({
+      code: null,
+      message: 'No reply from the host within 30 s.',
+    });
+    await vi.advanceTimersByTimeAsync(29_999);
+    replies.onEvent({ kind: 'disconnected', hostId: 'nobody' });
+    await vi.advanceTimersByTimeAsync(1);
+    await result;
+  });
+});

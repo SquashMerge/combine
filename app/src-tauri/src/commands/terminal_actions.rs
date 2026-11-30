@@ -1,0 +1,302 @@
+//! Tauri commands and the event for ending and removing a terminal: the two requests, and the
+//! `terminal-actions` event that carries their answers, refusals and the end of the session.
+//! Request IDs cross as `DecimalU64`.
+//!
+//! Space and terminal IDs cross unchanged, because the webview names them back to the daemon.
+//! A refusal's text is trimmed.
+
+use combine_protocol::{ClientMessage, EndTerminal, ErrorCode, HostId, RemoveTerminal, TermId};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, State};
+
+use crate::hosts::model::DecimalU64;
+use crate::hosts::outbound::{Outbound, RequestKind};
+use crate::hosts::service::HostsService;
+use crate::hosts::terminal_actions::TerminalActionReply;
+
+/// The event the webview listens on for every answer to an end or remove request, every
+/// refusal and the disconnect.
+pub const TERMINAL_ACTIONS_EVENT: &str = "terminal-actions";
+
+/// What `terminal-actions` carries, tagged by `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcTerminalActionEvent {
+    Ended {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        terminal: String,
+    },
+    Removed {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        terminal: String,
+    },
+    Error {
+        host_id: String,
+        request: DecimalU64,
+        code: ErrorCode,
+        message: String,
+    },
+    Disconnected {
+        host_id: String,
+    },
+}
+
+pub fn reply_event(host_id: &HostId, reply: TerminalActionReply) -> IpcTerminalActionEvent {
+    let host_id = host_id.0.clone();
+    match reply {
+        TerminalActionReply::Ended(ended) => IpcTerminalActionEvent::Ended {
+            host_id,
+            request: ended.request.into(),
+            space: ended.space,
+            terminal: ended.terminal.0,
+        },
+        TerminalActionReply::Removed(removed) => IpcTerminalActionEvent::Removed {
+            host_id,
+            request: removed.request.into(),
+            space: removed.space,
+            terminal: removed.terminal.0,
+        },
+        TerminalActionReply::Error {
+            request,
+            code,
+            message,
+        } => IpcTerminalActionEvent::Error {
+            host_id,
+            request: request.into(),
+            code,
+            message,
+        },
+        TerminalActionReply::Disconnected => IpcTerminalActionEvent::Disconnected { host_id },
+    }
+}
+
+pub(super) fn emit(handle: &AppHandle, event: IpcTerminalActionEvent) {
+    if let Err(err) = handle.emit(TERMINAL_ACTIONS_EVENT, event) {
+        eprintln!("could not emit {TERMINAL_ACTIONS_EVENT}: {err}");
+    }
+}
+
+fn end(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    terminal: String,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::TerminalAction, |request| {
+            ClientMessage::EndTerminal(EndTerminal {
+                request,
+                space,
+                terminal: TermId(terminal),
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn remove(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    terminal: String,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::TerminalAction, |request| {
+            ClientMessage::RemoveTerminal(RemoveTerminal {
+                request,
+                space,
+                terminal: TermId(terminal),
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+/// Asks a host to end a running terminal's program. The answer arrives as a `terminal-actions`
+/// event; the result is the request ID it carries.
+#[tauri::command]
+pub fn end_terminal(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    terminal: String,
+) -> Result<DecimalU64, String> {
+    end(&service.outbound(), host_id, space, terminal)
+}
+
+/// Asks a host to remove an exited terminal from its list. The answer arrives as a
+/// `terminal-actions` event; the result is the request ID it carries.
+#[tauri::command]
+pub fn remove_terminal(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    terminal: String,
+) -> Result<DecimalU64, String> {
+    remove(&service.outbound(), host_id, space, terminal)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::sync::Arc;
+
+    use combine_protocol::{RequestId, TerminalEnded, TerminalRemoved};
+    use serde_json::Value;
+
+    use super::*;
+    use crate::hosts::outbound::Outgoing;
+
+    fn fixture(name: &str) -> Value {
+        let path = format!("{}/../web/test/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(path).expect("fixture is readable");
+        serde_json::from_str(&text).expect("fixture is JSON")
+    }
+
+    #[test]
+    fn ipc_contract_names_match_fixture() {
+        let contract = fixture("ipc-contract.json");
+        assert_eq!(contract["terminalActionsEvent"], TERMINAL_ACTIONS_EVENT);
+        assert_eq!(
+            contract["commands"]["endTerminal"],
+            stringify!(end_terminal)
+        );
+        assert_eq!(
+            contract["commands"]["removeTerminal"],
+            stringify!(remove_terminal)
+        );
+    }
+
+    #[test]
+    fn terminal_actions_event_shapes_match_fixture() {
+        let fixture = fixture("terminal-actions-event.json");
+        let host = HostId("host-1".to_string());
+        let events = [
+            (
+                "ended",
+                reply_event(
+                    &host,
+                    TerminalActionReply::Ended(TerminalEnded {
+                        request: RequestId(14),
+                        space: "/work".to_string(),
+                        terminal: TermId("hc:t12".to_string()),
+                    }),
+                ),
+            ),
+            (
+                "removed",
+                reply_event(
+                    &host,
+                    TerminalActionReply::Removed(TerminalRemoved {
+                        request: RequestId(15),
+                        space: "/work".to_string(),
+                        terminal: TermId("hc:t12".to_string()),
+                    }),
+                ),
+            ),
+            (
+                "error",
+                reply_event(
+                    &host,
+                    TerminalActionReply::Error {
+                        request: RequestId(16),
+                        code: ErrorCode::StillRunning,
+                        message: "the terminal is still running; end it first".to_string(),
+                    },
+                ),
+            ),
+            (
+                "disconnected",
+                reply_event(&host, TerminalActionReply::Disconnected),
+            ),
+        ];
+        for (name, event) in events {
+            assert_eq!(
+                serde_json::to_value(event).expect("json"),
+                fixture[name],
+                "{name}"
+            );
+        }
+        let mut names: Vec<&String> = fixture.as_object().expect("object").keys().collect();
+        names.sort();
+        assert_eq!(names, ["disconnected", "ended", "error", "removed"]);
+    }
+
+    #[test]
+    fn end_and_remove_send_their_requests() {
+        let outbound = Arc::new(Outbound::default());
+        let (tx, rx) = mpsc::channel();
+        let _registration = outbound.register(&HostId("h".to_string()), tx);
+        let ended = end(
+            &outbound,
+            "h".to_string(),
+            "/work".to_string(),
+            "hc:t1".to_string(),
+        )
+        .expect("sent");
+        let removed = remove(
+            &outbound,
+            "h".to_string(),
+            "/work".to_string(),
+            "hc:t2".to_string(),
+        )
+        .expect("sent");
+        assert_eq!((ended, removed), (DecimalU64(1), DecimalU64(2)));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::EndTerminal(EndTerminal {
+                request: RequestId(1),
+                space: "/work".to_string(),
+                terminal: TermId("hc:t1".to_string()),
+            })))
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::RemoveTerminal(
+                RemoveTerminal {
+                    request: RequestId(2),
+                    space: "/work".to_string(),
+                    terminal: TermId("hc:t2".to_string()),
+                }
+            )))
+        );
+        for request in [RequestId(1), RequestId(2)] {
+            assert_eq!(
+                outbound.kind_of(&HostId("h".to_string()), request),
+                Some(RequestKind::TerminalAction)
+            );
+        }
+    }
+
+    #[test]
+    fn commands_without_a_session_are_not_connected() {
+        let outbound = Outbound::default();
+        let not_connected = Err("not connected".to_string());
+        assert_eq!(
+            end(
+                &outbound,
+                "h".to_string(),
+                "/work".to_string(),
+                "hc:t1".to_string()
+            ),
+            not_connected
+        );
+        assert_eq!(
+            remove(
+                &outbound,
+                "h".to_string(),
+                "/work".to_string(),
+                "hc:t1".to_string()
+            ),
+            not_connected
+        );
+    }
+}

@@ -5,6 +5,7 @@ import { createRoot } from 'react-dom/client';
 import { withCspProbe } from './ipc/cspProbe';
 import { createTauriPanelPort } from './ipc/panels';
 import { createTauriSpawnPort } from './ipc/spawn';
+import { createTauriTerminalActionPort } from './ipc/terminalActions';
 import {
   createTauriClientStatePort,
   createTauriHostsPort,
@@ -30,6 +31,7 @@ void renderAfterFonts(document.fonts, () => {
       clientStatePort: createTauriClientStatePort(),
       layoutPort: createTauriLayoutPort(),
       spawnPort: createTauriSpawnPort(),
+      terminalActionPort: createTauriTerminalActionPort(),
       terminalPort: createTauriTerminalPort(terminalPage),
       panelPort,
       openUrlPort: createTauriOpenUrlPort(),

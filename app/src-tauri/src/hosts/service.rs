@@ -25,6 +25,7 @@ use super::supervisor::{
     spawn_supervisor, Clock, HostEvents, PhaseFactory, SessionPhase, StopSignal, SupervisorDeps,
     SystemClock,
 };
+use super::terminal_actions::TerminalActionReply;
 
 pub trait SnapshotSink: Send + Sync {
     fn publish(&self, snapshot: &HostsSnapshot);
@@ -157,6 +158,10 @@ impl HostEvents for Inner {
 
     fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {
         self.deps.layout_sink.panel_reply(host_id, reply);
+    }
+
+    fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
+        self.deps.layout_sink.terminal_action_reply(host_id, reply);
     }
 }
 
@@ -625,6 +630,51 @@ mod tests {
         assert_eq!(
             recv(&received),
             Ok(LayoutEvent::PanelReply(host, PanelReply::Disconnected))
+        );
+        stop(&service);
+    }
+
+    #[test]
+    fn terminal_action_replies_reach_the_layout_sink() {
+        use super::super::testing::LayoutEvent;
+        use combine_protocol::{RequestId, TermId, TerminalEnded};
+
+        let dir = ShortTempDir::new();
+        let (sink, snapshots) = RecordingSink::new();
+        let (layout_sink, received) = RecordingLayoutSink::new();
+        let service = Arc::new(HostsService::start(
+            dir.path(),
+            ServiceDeps::system(
+                layout_sink,
+                RecordingSpawnSink::new().0,
+                RecordingTerminalSink::new(),
+            ),
+            sink,
+        ));
+        drop(snapshots);
+        let events: &dyn HostEvents = &*service.inner;
+        let host = host_id(HOST_A);
+        let ended = TerminalEnded {
+            request: RequestId(3),
+            space: "/work".to_string(),
+            terminal: TermId("hc:t1".to_string()),
+        };
+        events.terminal_action_reply(&host, TerminalActionReply::Ended(ended.clone()));
+        events.terminal_action_reply(&host, TerminalActionReply::Disconnected);
+        let recv = |rx: &Receiver<LayoutEvent>| rx.recv_timeout(super::super::testing::WAIT);
+        assert_eq!(
+            recv(&received),
+            Ok(LayoutEvent::TerminalAction(
+                host.clone(),
+                TerminalActionReply::Ended(ended)
+            ))
+        );
+        assert_eq!(
+            recv(&received),
+            Ok(LayoutEvent::TerminalAction(
+                host,
+                TerminalActionReply::Disconnected
+            ))
         );
         stop(&service);
     }

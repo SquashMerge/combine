@@ -275,4 +275,35 @@ describe('SpaceRail', () => {
       }
     });
   });
+
+  it('only the selected space’s rows get terminal actions, also with All spaces on', () => {
+    const hosts = snapshot([
+      host('a', HOST_A, connected, [
+        space(HOST_A, '/src/alpha', [terminal('t1', 'one', 'sh', 'running')]),
+        space(HOST_A, '/src/beta', [terminal('t2', 'two', 'sh', 'exited')]),
+      ]),
+    ]);
+    const calls: unknown[][] = [];
+    const rail = (allSpaces: boolean) => (
+      <SpaceRail
+        snapshot={hosts}
+        selected={{ hostId: HOST_A, path: '/src/alpha' }}
+        port={new MemoryHostsPort(hosts)}
+        onSelect={() => undefined}
+        onSelectTerminal={() => undefined}
+        allSpaces={allSpaces}
+        onTerminalAction={(key, t, action, opener) => calls.push([key.path, t.id, action, opener])}
+      />
+    );
+    const view = render(rail(false));
+    expect(document.querySelectorAll('button.terminal-action')).toHaveLength(1);
+    fireEvent.click(document.querySelector('li[data-term-id="t1"] button.terminal-action') as Element, { detail: 1 });
+    expect(calls).toEqual([['/src/alpha', 't1', 'end', 'pointer']]);
+    view.unmount();
+    render(rail(true));
+    expect(document.querySelectorAll('li[data-term-id]')).toHaveLength(2);
+    expect([...document.querySelectorAll('button.terminal-action')].map((b) => b.getAttribute('aria-label'))).toEqual([
+      'End terminal…: one',
+    ]);
+  });
 });
