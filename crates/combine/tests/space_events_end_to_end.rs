@@ -192,7 +192,7 @@ fn subscribe_and_unsubscribe_events_are_unknown_tools_until_e2b() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 9, "{names:?}");
+    assert_eq!(names.len(), 10, "{names:?}");
     assert!(!names.contains(&"subscribe_events"));
     assert!(!names.contains(&"unsubscribe_events"));
 }

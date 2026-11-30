@@ -12,9 +12,9 @@ use combined::model::{
     STATUS_TITLE_MAX_BYTES, TERMINAL_TITLE_MAX_BYTES, WORD_MAX_BYTES,
 };
 use combined::ports::{
-    AttachOptions, Attachment, BackendError, CallerIdentity, DiagramCheck, FileMark, FileStore,
-    GitEntry, GitProbe, LoaderEngine, ScratchStore, StoreError, StoreRevision, StoredFile,
-    TerminalBackend, WallClock,
+    AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck, FileMark,
+    FileStore, GitEntry, GitProbe, LoaderEngine, Monotonic, RunningCommand, ScratchStore,
+    SettingsWatch, SourceRunner, StoreError, StoreRevision, StoredFile, TerminalBackend, WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -345,6 +345,11 @@ fn traits_are_object_safe() {
     fn _clock(_: &dyn WallClock) {}
     fn _diagram(_: &dyn DiagramCheck) {}
     fn _loader(_: &dyn LoaderEngine) {}
+    fn _sources(_: &dyn CliSources) {}
+    fn _runner(_: &dyn SourceRunner) {}
+    fn _running(_: &dyn RunningCommand) {}
+    fn _settings(_: &dyn SettingsWatch) {}
+    fn _monotonic(_: &dyn Monotonic) {}
 }
 
 fn read_of(bytes: &[u8], read_only: bool) -> Result<Option<StoredFile>, StoreError> {
@@ -710,5 +715,23 @@ fn normalize_drops_progress_above_100() {
         agent.progress = Some(progress);
         agent.normalize();
         assert_eq!(agent.progress, kept, "{progress}");
+    }
+}
+
+#[test]
+fn the_layer_scans_cover_the_cli_source_files() {
+    let files = layer_sources();
+    for expected in [
+        "model/cli_settings.rs",
+        "ports/cli_sources.rs",
+        "ports/source_runner.rs",
+        "ports/settings_watch.rs",
+        "ports/monotonic.rs",
+        "ports/loader_engine.rs",
+    ] {
+        assert!(
+            files.iter().any(|file| file.ends_with(expected)),
+            "{expected} is not scanned"
+        );
     }
 }

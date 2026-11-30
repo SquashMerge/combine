@@ -6,16 +6,24 @@ use std::process::ExitCode;
 
 use combine_protocol::PROTOCOL_VERSION;
 
-use crate::{relay, socket};
+use crate::approvals::{self, ApprovalsAction, TtyConfirm};
+use crate::{relay, settings, socket};
 
-pub const USAGE: &str =
-    "usage: combine mcp [--socket <path>] [--config <path>]\n       combine --version";
+pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
+       combine approvals list [--config <path>]
+       combine approvals approve <label> [--config <path>]
+       combine approvals revoke <label> [--config <path>]
+       combine --version";
 
 /// What the command line asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
     Mcp {
         socket: Option<PathBuf>,
+        config: Option<PathBuf>,
+    },
+    Approvals {
+        action: ApprovalsAction,
         config: Option<PathBuf>,
     },
     Version,
@@ -32,6 +40,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Invocation, String> {
         Some("--version") => no_more(args, Invocation::Version),
         Some("help" | "--help") => no_more(args, Invocation::Help),
         Some("mcp") => parse_mcp(args),
+        Some("approvals") => parse_approvals(args),
         _ => Err(format!("unknown subcommand {}", first.to_string_lossy())),
     }
 }
@@ -66,6 +75,50 @@ fn parse_mcp(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, Str
     Ok(Invocation::Mcp { socket, config })
 }
 
+fn parse_approvals(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    let Some(action) = args.next() else {
+        return Err("approvals needs list, approve <label> or revoke <label>".to_string());
+    };
+    let action = action.to_string_lossy().into_owned();
+    let takes_label = match action.as_str() {
+        "list" => false,
+        "approve" | "revoke" => true,
+        other => return Err(format!("unknown approvals action {other}")),
+    };
+    let mut label: Option<String> = None;
+    let mut config = None;
+    while let Some(arg) = args.next() {
+        if arg.to_str() == Some("--config") {
+            if config.is_some() {
+                return Err("--config was given twice".to_string());
+            }
+            match args.next() {
+                Some(value) => config = Some(PathBuf::from(value)),
+                None => return Err("--config needs a value".to_string()),
+            }
+        } else if takes_label && label.is_none() && !arg.to_string_lossy().starts_with("--") {
+            let text = arg.to_string_lossy().into_owned();
+            if !settings::valid_label(&text) {
+                return Err(
+                    "a label is 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit"
+                        .to_string(),
+                );
+            }
+            label = Some(text);
+        } else {
+            return Err(format!("unexpected argument {}", arg.to_string_lossy()));
+        }
+    }
+    let action = match (action.as_str(), label) {
+        ("list", _) => ApprovalsAction::List,
+        ("approve", Some(label)) => ApprovalsAction::Approve(label),
+        ("revoke", Some(label)) => ApprovalsAction::Revoke(label),
+        (name, None) => return Err(format!("{name} needs a label")),
+        _ => unreachable!("the action was checked above"),
+    };
+    Ok(Invocation::Approvals { action, config })
+}
+
 fn usage_error(reason: &str) -> ExitCode {
     eprintln!("combine: {reason}");
     eprintln!("{USAGE}");
@@ -95,6 +148,19 @@ pub fn main() -> ExitCode {
         Invocation::Help => {
             println!("{USAGE}");
             ExitCode::SUCCESS
+        }
+        Invocation::Approvals { action, config } => {
+            let path = match approvals::settings_path(config, home().as_deref()) {
+                Ok(path) => path,
+                Err(reason) => return usage_error(&reason),
+            };
+            ExitCode::from(approvals::run(
+                &action,
+                &path,
+                &mut TtyConfirm,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            ))
         }
         Invocation::Mcp {
             socket: flag,
@@ -142,6 +208,13 @@ mod tests {
         })
     }
 
+    fn approvals(action: ApprovalsAction, config: Option<&str>) -> Result<Invocation, String> {
+        Ok(Invocation::Approvals {
+            action,
+            config: config.map(PathBuf::from),
+        })
+    }
+
     #[test]
     fn the_parse_table() {
         let table: Vec<(Vec<&str>, Result<Invocation, String>)> = vec![
@@ -175,6 +248,69 @@ mod tests {
             ),
             (vec!["mcp", "/a"], Err("unknown argument /a".into())),
             (vec!["--version", "x"], Err("unexpected argument x".into())),
+            (
+                vec!["approvals", "list"],
+                approvals(ApprovalsAction::List, None),
+            ),
+            (
+                vec!["approvals", "list", "--config", "/c/daemon.json"],
+                approvals(ApprovalsAction::List, Some("/c/daemon.json")),
+            ),
+            (
+                vec!["approvals", "approve", "gh-prs"],
+                approvals(ApprovalsAction::Approve("gh-prs".into()), None),
+            ),
+            (
+                vec!["approvals", "--config", "/c", "revoke"],
+                Err("unknown approvals action --config".into()),
+            ),
+            (
+                vec!["approvals", "revoke", "--config", "/c", "date"],
+                approvals(ApprovalsAction::Revoke("date".into()), Some("/c")),
+            ),
+            (
+                vec!["approvals"],
+                Err("approvals needs list, approve <label> or revoke <label>".into()),
+            ),
+            (
+                vec!["approvals", "grant", "x"],
+                Err("unknown approvals action grant".into()),
+            ),
+            (
+                vec!["approvals", "approve"],
+                Err("approve needs a label".into()),
+            ),
+            (
+                vec!["approvals", "revoke", "--config", "/c"],
+                Err("revoke needs a label".into()),
+            ),
+            (
+                vec!["approvals", "approve", "Bad_Label"],
+                Err(
+                    "a label is 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit"
+                        .into(),
+                ),
+            ),
+            (
+                vec!["approvals", "list", "extra"],
+                Err("unexpected argument extra".into()),
+            ),
+            (
+                vec!["approvals", "approve", "a", "b"],
+                Err("unexpected argument b".into()),
+            ),
+            (
+                vec!["approvals", "list", "--bogus"],
+                Err("unexpected argument --bogus".into()),
+            ),
+            (
+                vec!["approvals", "list", "--config", "/a", "--config", "/b"],
+                Err("--config was given twice".into()),
+            ),
+            (
+                vec!["approvals", "list", "--config"],
+                Err("--config needs a value".into()),
+            ),
         ];
         for (input, expected) in table {
             assert_eq!(parse(args(&input)), expected, "{input:?}");
@@ -182,8 +318,16 @@ mod tests {
     }
 
     #[test]
-    fn the_usage_names_both_forms() {
-        assert!(USAGE.contains("combine mcp [--socket <path>] [--config <path>]"));
-        assert!(USAGE.contains("combine --version"));
+    fn the_usage_names_every_form() {
+        for form in [
+            "combine mcp [--socket <path>] [--config <path>]",
+            "combine approvals list [--config <path>]",
+            "combine approvals approve <label> [--config <path>]",
+            "combine approvals revoke <label> [--config <path>]",
+            "combine --version",
+        ] {
+            assert!(USAGE.contains(form), "{form}");
+        }
+        assert_eq!(USAGE.lines().count(), 5);
     }
 }

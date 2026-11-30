@@ -71,16 +71,17 @@ fn a_loader_over_its_time_cap_fails_and_the_next_runs() {
 }
 
 #[test]
-fn ctx_cli_fails_with_loader_error_and_a_clear_message() {
+fn ctx_cli_with_an_empty_allowlist_is_not_approved() {
     let (_rig, mut wire) = rig_and_wire(LoaderLimits::default());
-    let source =
-        r#"export default async function load(ctx) { return ctx.cli.run("git", ["status"]); }"#;
+    let source = r#"export default async function load(ctx) { return ctx.cli.run("git"); }"#;
     let run = wire.tool("run_loader", log_arguments(source));
     assert!(!run.is_error, "{:?}", run.body);
     assert_eq!(run.body["outcome"], "failed");
-    assert_eq!(run.body["error"]["code"], "loader_error");
-    let message = run.body["error"]["loader_message"].as_str().unwrap();
-    assert!(message.contains("ctx.cli isn't available"), "{message}");
+    assert_eq!(run.body["error"]["code"], "not_approved");
+    assert_eq!(
+        run.body["trace"],
+        json!({"entries": [{"kind": "cli", "label": "not approved", "outcome": "denied"}], "dropped": 0})
+    );
 }
 
 #[test]

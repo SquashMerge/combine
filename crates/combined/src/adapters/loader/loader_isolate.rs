@@ -2,6 +2,8 @@
 //! that serves the runs the engine hands it in order. With engine.rs, one of the two files that
 //! name the JS engine.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
@@ -15,12 +17,17 @@ use rquickjs::{Context, Ctx, Error, FromJs, Function, Module, Object, Promise, R
 use super::combine_loader::{COMBINE_LOADER_NAME, COMBINE_LOADER_SOURCE};
 use super::engine::{JS_STACK_LIMIT, OOM_MARGIN};
 use super::loader_engine::{classify, Caught, Ending, LoaderLimits, Raw, Settled, Stage};
-use crate::ports::{LoaderEngineError, LoaderOutput, LoaderRequest};
+use crate::model::SpaceId;
+use crate::ports::{
+    CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError, LoaderOutput,
+    LoaderRequest, Trace, RUN_MARGIN_MS,
+};
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
-/// It gives `load` a `ctx` of a frozen copy of `params` only, and answers a promise of the
-/// result's JSON text: `undefined` for no value, `null` when writing it ran out of stack, `false`
-/// for anything else JSON can't hold.
+/// It gives `load` a `ctx` of a frozen copy of `params` and a frozen `cli`, whose `run` calls
+/// the host function `cliHost(label, argsText)`. The runner answers a promise of the loader's
+/// result as JSON text: `undefined` for no value, `null` when writing it ran out of stack,
+/// `false` for anything else JSON can't hold.
 ///
 /// It first replaces the builtins whose native code QuickJS can't interrupt and that a loader
 /// can do without: `normalize` throws, and `localeCompare` compares code points in JS, which the
@@ -64,7 +71,9 @@ const RUNNER_SOURCE: &str = r#"(function () {
     const right = b.length - j;
     return left === right ? 0 : left < right ? -1 : 1;
   });
-  const ABSENT = freeze({ cli: true, mcp: true, files: true, terminal: true, state: true, lib: true, page: true, event: true, events: true });
+  const ErrorOf = Error;
+  const isArray = Array.isArray;
+  const ABSENT = freeze({ mcp: true, files: true, terminal: true, state: true, lib: true, page: true, event: true, events: true });
   function deepFreeze(value) {
     if (value !== null && typeof value === "object") {
       const names = keys(value);
@@ -73,12 +82,40 @@ const RUNNER_SOURCE: &str = r#"(function () {
     }
     return value;
   }
-  return function run(load, paramsText) {
-    const ctx = new ProxyOf(freeze({ params: deepFreeze(parse(paramsText)) }), {
+  const BAD_ARGS = "ctx.cli.run takes a label string and an args object of the source's slots (omit args for a source with none)";
+  function sourceError(code, message) {
+    const error = new ErrorOf(message);
+    defineProperty(error, "name", { value: "SourceError", writable: true, enumerable: false, configurable: true });
+    defineProperty(error, "code", { value: code, writable: true, enumerable: false, configurable: true });
+    return error;
+  }
+  function cliOf(cliHost) {
+    return freeze({
+      run: async function run(label, args) {
+        if (typeof label !== "string") throw sourceError("bad_args", BAD_ARGS);
+        let argsText = "";
+        if (args !== undefined) {
+          if (args === null || typeof args !== "object" || isArray(args)) throw sourceError("bad_args", BAD_ARGS);
+          try {
+            argsText = stringify(args);
+          } catch (error) {
+            if (error instanceof Internal && error.message === "out of memory") throw error;
+            throw sourceError("bad_args", BAD_ARGS);
+          }
+          if (typeof argsText !== "string") throw sourceError("bad_args", BAD_ARGS);
+        }
+        const answer = parse(cliHost(label, argsText));
+        if (answer.ok) return answer.kind === "json" ? answer.value : { text: answer.text };
+        throw sourceError(answer.code, answer.message);
+      },
+    });
+  }
+  return function run(load, paramsText, cliHost) {
+    const ctx = new ProxyOf(freeze({ params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost) }), {
       __proto__: null,
       get(target, key, receiver) {
         if (typeof key === "string" && apply(hasOwn, ABSENT, [key])) {
-          throw new Type("ctx." + key + " isn't available: in this release a loader's ctx has only params");
+          throw new Type("ctx." + key + " isn't available: in this release a loader's ctx has only params and cli");
         }
         return get(target, key, receiver);
       },
@@ -112,17 +149,27 @@ pub(super) struct IsolateState {
     builds: u64,
 }
 
+/// One run as the worker receives it: the loader and the space its CLI sources run in.
+pub(super) struct WorkerRequest {
+    pub(super) request: LoaderRequest,
+    pub(super) space: Option<SpaceId>,
+}
+
+/// What a worker answers: the run's output and the calls it made.
+pub(super) type WorkerOutput = Result<(LoaderOutput, Trace), LoaderEngineError>;
+
 /// Runs on a loader worker thread with a runtime of its own: answers each request in `requests`
 /// in order, until the channel closes or no one listens on `outputs`. A worker the engine gave
 /// up on finds both gone once its stuck call returns, and ends without touching any later run.
 pub(super) fn work(
     limits: LoaderLimits,
-    requests: &Receiver<LoaderRequest>,
-    outputs: &Sender<Result<LoaderOutput, LoaderEngineError>>,
+    sources: &Arc<dyn CliSources>,
+    requests: &Receiver<WorkerRequest>,
+    outputs: &Sender<WorkerOutput>,
 ) {
     let mut state = IsolateState::new(limits);
-    while let Ok(request) = requests.recv() {
-        if outputs.send(state.run(&request)).is_err() {
+    while let Ok(WorkerRequest { request, space }) = requests.recv() {
+        if outputs.send(state.run(&request, sources, space)).is_err() {
             break;
         }
     }
@@ -227,6 +274,9 @@ fn thrown_from<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Caught {
             caught.message = read::<Coerced<String>>(ctx, object, "message").map(|text| text.0);
             if object.is_error() {
                 caught.name = read::<String>(ctx, object, "name");
+                if caught.name.as_deref() == Some("SourceError") {
+                    caught.source_code = read::<String>(ctx, object, "code");
+                }
                 caught.frame = read::<String>(ctx, object, "stack").and_then(|stack| {
                     stack
                         .lines()
@@ -287,15 +337,80 @@ fn settled<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> Raw {
     }
 }
 
+/// What a run's CLI calls left behind.
+#[derive(Default)]
+struct CliRecord {
+    trace: Trace,
+    /// The host refused a call as `not_approved`: only then does a thrown `SourceError` with
+    /// that code count as the host's own.
+    refused_not_approved: bool,
+}
+
+/// The host side of `ctx.cli.run`: one blocking call into the CLI sources.
+struct CliHost {
+    sources: Arc<dyn CliSources>,
+    space: Option<SpaceId>,
+    /// The run's deadline, in nanoseconds after `origin`.
+    due: u64,
+    origin: Instant,
+    record: Rc<RefCell<CliRecord>>,
+}
+
+impl CliHost {
+    /// Runs one call and answers the JSON text the runner reads: `{"ok":true,"kind":"text",
+    /// "text":..}`, `{"ok":true,"kind":"json","value":..}` or `{"ok":false,"code":..,
+    /// "message":..}`. The call waits no longer than the run has left less the margin.
+    fn call(&self, label: String, args: String) -> String {
+        let used = u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let left_ms = self.due.saturating_sub(used) / 1_000_000;
+        let answer = self.sources.run(CliCall {
+            space: self.space.clone(),
+            label,
+            args: (!args.is_empty()).then_some(args),
+            budget_ms: left_ms.saturating_sub(RUN_MARGIN_MS),
+        });
+        let mut record = self.record.borrow_mut();
+        record.trace.record(answer.trace);
+        if let Some(fetched) = answer.fetched_unix_ms {
+            record.trace.note_fetch(fetched);
+        }
+        match answer.result {
+            Ok(CliValue::Text(text)) => format!(
+                r#"{{"ok":true,"kind":"text","text":{}}}"#,
+                json_string(&text)
+            ),
+            Ok(CliValue::Json(value)) => format!(r#"{{"ok":true,"kind":"json","value":{value}}}"#),
+            Err(CliError { code, message }) => {
+                record.refused_not_approved |= code == CliErrorCode::NotApproved;
+                format!(
+                    r#"{{"ok":false,"code":"{}","message":{}}}"#,
+                    code.as_str(),
+                    json_string(&message)
+                )
+            }
+        }
+    }
+}
+
+fn json_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
 /// All the JS work of one run, inside the deadline. Setup evaluates the runner and declares
 /// `@combine/loader`; Compile declares the loader, which resolves its static imports; Load
 /// evaluates its top level; Run calls `load(ctx)`.
-fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest) -> Raw {
+fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest, host: CliHost) -> Raw {
     let mut options = EvalOptions::default();
     options.global = true;
     options.strict = true;
     let runner: Function = match ctx.eval_with_options(RUNNER_SOURCE, options) {
         Ok(runner) => runner,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+    };
+    let cli = match Function::new(ctx.clone(), move |label: String, args: String| -> String {
+        host.call(label, args)
+    }) {
+        Ok(cli) => cli,
         Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
     };
     #[cfg(test)]
@@ -331,7 +446,7 @@ fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest) -> Raw {
         },
         Err(error) => return Raw::Threw(Stage::Load, caught_from(ctx, error)),
     };
-    let promise = match runner.call::<_, Promise>((load, request.params.as_str())) {
+    let promise = match runner.call::<_, Promise>((load, request.params.as_str(), cli)) {
         Ok(promise) => promise,
         Err(error) => return Raw::Threw(Stage::Run, caught_from(ctx, error)),
     };
@@ -367,12 +482,15 @@ impl IsolateState {
         }
     }
 
-    /// Runs one loader in a fresh context under the time and memory caps. A runtime that ended
-    /// over a cap, or with a job still pending, is dropped; the next run builds anew.
+    /// Runs one loader in a fresh context under the time and memory caps, its CLI calls going to
+    /// `sources` in `space`'s folder. A runtime that ended over a cap, or with a job still
+    /// pending, is dropped; the next run builds anew. Answers the output and the calls made.
     pub(super) fn run(
         &mut self,
         request: &LoaderRequest,
-    ) -> Result<LoaderOutput, LoaderEngineError> {
+        sources: &Arc<dyn CliSources>,
+        space: Option<SpaceId>,
+    ) -> Result<(LoaderOutput, Trace), LoaderEngineError> {
         self.rebuild_if_needed();
         let Some(runtime) = self.runtime.take() else {
             return Err(LoaderEngineError::Unavailable(
@@ -397,7 +515,21 @@ impl IsolateState {
                 )));
             }
         };
-        let raw = context.with(|ctx| run_in(&ctx, request));
+        let record = Rc::new(RefCell::new(CliRecord::default()));
+        let host = CliHost {
+            sources: Arc::clone(sources),
+            space,
+            due,
+            origin: runtime.origin,
+            record: Rc::clone(&record),
+        };
+        let mut raw = context.with(|ctx| run_in(&ctx, request, host));
+        let record = std::mem::take(&mut *record.borrow_mut());
+        if let Raw::Threw(_, caught) = &mut raw {
+            if !record.refused_not_approved {
+                caught.source_code = None;
+            }
+        }
         // The deadline holds for a run that finished, too: native code that never let the
         // interrupt handler run can return after it, and its result is not taken.
         let late = u64::try_from(runtime.origin.elapsed().as_nanos()).unwrap_or(u64::MAX) >= due;
@@ -411,7 +543,7 @@ impl IsolateState {
         if ending == Ending::Keep && !runtime.rt.is_job_pending() {
             self.runtime = Some(runtime);
         }
-        Ok(output)
+        Ok((output, record.trace))
     }
 }
 
@@ -421,7 +553,7 @@ mod tests {
 
     use super::super::serial;
     use super::*;
-    use crate::ports::{LoaderFailure, RunErrorCode};
+    use crate::ports::{LoaderFailure, NoCliSources, RunErrorCode};
 
     const GOOD: &str = "export default async function load(ctx) { return []; }";
 
@@ -441,7 +573,11 @@ mod tests {
     }
 
     fn run(state: &mut IsolateState, source: &str) -> LoaderOutput {
-        state.run(&request(source)).expect("the engine runs")
+        let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+        state
+            .run(&request(source), &sources, None)
+            .expect("the engine runs")
+            .0
     }
 
     fn failure(output: LoaderOutput) -> LoaderFailure {
