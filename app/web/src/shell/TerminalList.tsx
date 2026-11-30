@@ -57,9 +57,14 @@ export function TerminalList({
   onTerminalAction,
   busy,
 }: TerminalListProps) {
-  // The button a press began on and the session of its list, kept until a click: a button that
-  // outlived a change of session (it shouldn't, being keyed on it) still answers for the old one.
-  const pressed = useRef<{ button: Element; session: ActionSession } | null>(null);
+  // The button a press began on, with its action and the session of its list, kept until a click.
+  // A button that outlived a change of either (it shouldn't, being keyed on both) answers for the
+  // session it was pressed in, and does nothing if its action changed under the press.
+  const pressed = useRef<{
+    button: Element;
+    action: TerminalActionKind;
+    session: ActionSession;
+  } | null>(null);
   const session = onTerminalAction === undefined ? null : actionSessionOf(host);
   const dimmed = isConnected(host) ? 'false' : 'true';
   const folder = folderName(space.key.path);
@@ -115,26 +120,29 @@ export function TerminalList({
             </button>
             {action !== null && wording !== null && session !== null && (
               <button
-                // A new session replaces the button; within one it stays, for focus and busy.
-                key={sessionKey(session)}
+                // A new session or action (End becoming Remove when the program exits) replaces the
+                // button; while both stay, so does it, for focus and the busy mark.
+                key={`${action}:${sessionKey(session)}`}
                 type="button"
                 className="terminal-action"
                 aria-label={`${wording.label}: ${terminal.name}`}
                 title={`${wording.label}: ${terminal.name}`}
                 aria-disabled={busyNow ? 'true' : undefined}
                 onPointerDown={(event) => {
-                  pressed.current = { button: event.currentTarget, session };
+                  pressed.current = { button: event.currentTarget, action, session };
                 }}
                 onKeyDown={(event) => {
                   if (!event.repeat && (event.key === ' ' || event.key === 'Enter')) {
-                    pressed.current = { button: event.currentTarget, session };
+                    pressed.current = { button: event.currentTarget, action, session };
                   }
                 }}
                 onClick={(event) => {
-                  const press = pressed.current;
+                  const press = pressed.current?.button === event.currentTarget ? pressed.current : null;
                   pressed.current = null;
                   if (busyNow) return;
-                  const origin = press?.button === event.currentTarget ? press.session : session;
+                  // A press begun on End never finishes as Remove, nor the other way round.
+                  if (press !== null && press.action !== action) return;
+                  const origin = press === null ? session : press.session;
                   onTerminalAction?.(terminal, action, event.detail === 0 ? 'key' : 'pointer', origin);
                 }}
               >

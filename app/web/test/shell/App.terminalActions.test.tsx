@@ -335,6 +335,47 @@ describe('App terminal actions', () => {
     });
   });
 
+  describe('an End press whose program exits before release, in the same session', () => {
+    const exit = (hostsPort: MemoryHostsPort) => {
+      act(() => hostsPort.push(hostsOf([terminal('term-1', 'build', 'make', 'exited'), IDLE, EXITED], '2')));
+    };
+    const nothingThenAFreshRemoveWorks = async (actions: MemoryTerminalActionPort) => {
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(actions.calls).toEqual([]);
+      press('Remove terminal: build');
+      await act(async () => {});
+      expect(callsOf(actions)).toEqual([['removeTerminal', HOST_A, PATH, 'term-1']]);
+      expect(actions.calls[0]?.expected).toEqual({ connectionNumber: '1', instance: INSTANCE });
+    };
+
+    it('a pointer press asks nothing and removes nothing', async () => {
+      const { hostsPort, actions } = await mountApp();
+      const button = rowButton('End terminal…: build');
+      fireEvent.pointerDown(button);
+      fireEvent.mouseDown(button);
+      exit(hostsPort);
+      await act(async () => {});
+      fireEvent.pointerUp(button);
+      fireEvent.mouseUp(button);
+      fireEvent.click(button, { detail: 1 });
+      await act(async () => {});
+      await nothingThenAFreshRemoveWorks(actions);
+    });
+
+    it('a held Space asks nothing and removes nothing', async () => {
+      const { hostsPort, actions } = await mountApp();
+      const button = rowButton('End terminal…: build');
+      button.focus();
+      fireEvent.keyDown(button, { key: ' ' });
+      exit(hostsPort);
+      await act(async () => {});
+      fireEvent.keyUp(button, { key: ' ' });
+      fireEvent.click(button, { detail: 0 });
+      await act(async () => {});
+      await nothingThenAFreshRemoveWorks(actions);
+    });
+  });
+
   it('the question is dropped when the host disconnects', async () => {
     const { hostsPort, actions } = await mountApp();
     press('End terminal…: build');
