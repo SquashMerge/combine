@@ -408,8 +408,12 @@ fn classify_maps_a_rescan_to_every_space() {
         [
             layout_change(&a),
             panels_change(&a, "panels"),
+            named(&a, "settings.json"),
+            named(&a, "plugins.lock.json"),
             layout_change(&b),
-            panels_change(&b, "panels")
+            panels_change(&b, "panels"),
+            named(&b, "settings.json"),
+            named(&b, "plugins.lock.json")
         ]
     );
     assert_eq!(classify(&Event::new(EventKind::Other), &roots), []);
@@ -474,4 +478,89 @@ fn real_watcher_reports_panel_file_edits() {
             .unwrap();
     });
     assert!(seen, "a new panel folder was never reported");
+}
+
+fn named(space: &SpaceId, path: &str) -> FileChange {
+    FileChange {
+        space: space.clone(),
+        path: path.to_string(),
+    }
+}
+
+#[test]
+fn space_settings_and_lockfile_changes_are_reported() {
+    let space = SpaceId("/work/project".to_string());
+    let roots = roots(&space);
+    for name in ["settings.json", "plugins.lock.json"] {
+        let path = PathBuf::from("/work/project/.workspace").join(name);
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Remove(RemoveKind::File),
+        ] {
+            assert_eq!(
+                classify(&event(kind, &[&path]), &roots),
+                [named(&space, name)],
+                "{name}"
+            );
+        }
+    }
+    let temp = Path::new("/work/project/.workspace/.settings.json.tmp-1-0");
+    let settings = Path::new("/work/project/.workspace/settings.json");
+    let renamed = event(
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+        &[temp, settings],
+    );
+    assert_eq!(classify(&renamed, &roots), [named(&space, "settings.json")]);
+}
+
+#[test]
+fn a_rescan_reports_them() {
+    let first = SpaceId("/work/one".to_string());
+    let second = SpaceId("/work/two".to_string());
+    let mut roots = roots(&first);
+    assert!(roots.add(&second));
+    let rescan = Event::new(EventKind::Other).set_flag(Flag::Rescan);
+    let mut expected = Vec::new();
+    for space in [&first, &second] {
+        for path in [
+            "layout.json",
+            "panels",
+            "settings.json",
+            "plugins.lock.json",
+        ] {
+            expected.push(named(space, path));
+        }
+    }
+    assert_eq!(classify(&rescan, &roots), expected);
+}
+
+#[test]
+fn dot_temp_files_are_not() {
+    let space = SpaceId("/work/project".to_string());
+    let roots = roots(&space);
+    for name in [
+        ".settings.json.tmp-1-0",
+        ".plugins.lock.json.tmp-1-0",
+        ".settings.json",
+        ".plugins.lock.json",
+    ] {
+        let path = PathBuf::from("/work/project/.workspace").join(name);
+        assert_eq!(
+            classify(
+                &event(EventKind::Create(CreateKind::File), &[&path]),
+                &roots
+            ),
+            [],
+            "{name}"
+        );
+    }
+    let nested = Path::new("/work/project/.workspace/sub/settings.json");
+    assert_eq!(
+        classify(
+            &event(EventKind::Create(CreateKind::File), &[nested]),
+            &roots
+        ),
+        []
+    );
 }
