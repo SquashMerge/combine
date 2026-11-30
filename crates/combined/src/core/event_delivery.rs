@@ -19,7 +19,7 @@ use crate::ports::{BackendError, BackendResult, Capabilities, PromptOutcome};
 
 /// The agent programs verified to submit a multi-line paste exactly once, by the `app` their
 /// status reports.
-pub const VERIFIED_APPS: &[&str] = &["claude-code", "opencode"];
+pub const VERIFIED_APPS: &[&str] = &["claude-code"];
 
 /// The most patterns one subscription holds.
 pub const PATTERNS_MAX: usize = 16;
