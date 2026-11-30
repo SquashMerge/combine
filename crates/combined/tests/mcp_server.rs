@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-//! The MCP server's JSON-RPC bounds, its eight tools, the wait, the remove read-back and the
+//! The MCP server's JSON-RPC bounds, its nine tools, the wait, the remove read-back and the
 //! audit line, over a fake panel API and a recording audit.
 
 use std::fs;
@@ -204,7 +204,7 @@ fn fits_one_frame(reply: &str) -> bool {
 }
 
 #[test]
-fn tools_list_is_the_eight_tools_in_order_with_closed_schemas() {
+fn tools_list_is_the_nine_tools_in_order_with_closed_schemas() {
     let (server, _) = server();
     let reply = send(&server, &Fake::new(), &request("1", "tools/list", "{}")).unwrap();
     let tools = json(&reply)["result"]["tools"].as_array().unwrap().clone();
@@ -220,6 +220,7 @@ fn tools_list_is_the_eight_tools_in_order_with_closed_schemas() {
             "remove_panel",
             "emit_event",
             "list_event_topics",
+            "run_loader",
         ]
     );
     assert_eq!(names, TOOL_NAMES);

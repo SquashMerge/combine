@@ -1,5 +1,5 @@
-//! The eight tools: their arguments, the wait for a verdict, the remove read-back, the event
-//! checks, the results and the audit lines.
+//! The nine tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! checks, the loader run, the results and the audit lines.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -12,13 +12,24 @@ use super::api::PanelApi;
 use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
 use super::{tool_error_code, McpServer};
 use crate::core::{
-    check_emit, topics_dts, ClientRender, EmitRefusal, EventLimits, PanelApiError, PanelCreate,
-    PanelUpdate, PanelView, TopicInfo, TopicRefusal, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES,
-    TOPIC_MAX_BYTES,
+    check_emit, finish_run, topics_dts, ClientRender, ColumnSpec, Descriptor, DescriptorSpec,
+    EmitRefusal, EventLimits, PanelApiError, PanelCreate, PanelUpdate, PanelView,
+    RecordTypeRegistry, ResultOutcome, RunFailure, RunReport, TopicInfo, TopicRefusal, ValidResult,
+    BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES,
 };
 use crate::model::Lifetime;
+use crate::ports::{
+    LoaderEngineError, LoaderRequest, LoaderRun, RunErrorCode, LOADER_PARAMS_MAX_BYTES,
+    LOADER_SOURCE_MAX_BYTES,
+};
 
 const LATER_MILESTONES_SUFFIX: &str = "create_panel makes static Mermaid and Markdown panels";
+const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, plugin}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, and no other field";
+/// The most bytes of the encoded `run_loader` tool result, MCP text wrapper included.
+const RUN_LOADER_REPLY_MAX: usize = 65_536;
+/// The records and errors a `run_loader` reply starts from, before it is cut to fit.
+const RUN_LOADER_RECORDS: usize = 20;
+const RUN_LOADER_ERRORS: usize = 5;
 const REMOVE_CONFLICT: &str = "the panel's files changed outside Combine, so it wasn't removed";
 
 #[derive(Clone, Copy)]
@@ -31,6 +42,7 @@ pub(super) enum Tool {
     Remove,
     Emit,
     ListTopics,
+    RunLoader,
 }
 
 impl Tool {
@@ -44,6 +56,7 @@ impl Tool {
             "remove_panel" => Some(Tool::Remove),
             "emit_event" => Some(Tool::Emit),
             "list_event_topics" => Some(Tool::ListTopics),
+            "run_loader" => Some(Tool::RunLoader),
             _ => None,
         }
     }
@@ -58,6 +71,7 @@ impl Tool {
             Tool::Remove => "remove_panel",
             Tool::Emit => "emit_event",
             Tool::ListTopics => "list_event_topics",
+            Tool::RunLoader => "run_loader",
         }
     }
 }
@@ -134,6 +148,36 @@ struct EmitArgs<'a> {
 #[serde(deny_unknown_fields)]
 struct ListTopicsArgs {
     typescript: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunLoaderArgs<'a> {
+    source: Option<String>,
+    #[serde(rename = "type")]
+    record_type: Option<String>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    params: Option<&'a RawValue>,
+    paging: Option<PagingArgs>,
+    columns: Option<Vec<ColumnArgs>>,
+    x_axis: Option<String>,
+    plugin: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PagingArgs {
+    mode: String,
+    key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ColumnArgs {
+    id: String,
+    label: String,
+    #[serde(rename = "type")]
+    column_type: String,
 }
 
 /// A panel as a tool result shows it. The field order is part of the contract.
@@ -425,6 +469,7 @@ impl McpServer {
             Tool::List => return Some(self.list(arguments, api, id)),
             Tool::Emit => return Some(self.emit_event(arguments, api)),
             Tool::ListTopics => return Some(self.list_event_topics(arguments, api, id)),
+            Tool::RunLoader => return Some(self.run_loader(arguments, api)),
         };
         self.audit_call(tool, &entry);
         reply.map(|reply| reply.result())
@@ -817,6 +862,123 @@ impl McpServer {
         error.reply().result()
     }
 
+    /// The result JSON of `run_loader`, with its audit line written.
+    fn run_loader(&self, arguments: Option<&RawValue>, api: &dyn PanelApi) -> String {
+        let mut record_type = None;
+        let (reply, end) = match self.run_loader_call(arguments, api, &mut record_type) {
+            Ok(done) => done,
+            Err(error) => {
+                let end = LoaderEnd::Refused(error.code);
+                (error.reply(), end)
+            }
+        };
+        self.audit_run_loader(record_type, &end);
+        reply.result()
+    }
+
+    /// Checks the arguments in order, runs the loader and shapes the reply. `record_type` is set
+    /// once the declaration passes.
+    fn run_loader_call(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        record_type: &mut Option<&'static str>,
+    ) -> Result<(Reply, LoaderEnd), ToolError> {
+        let args: RunLoaderArgs<'_> = {
+            let text = arguments.map_or("{}", |raw| raw.get());
+            if !text.trim_start().starts_with('{') {
+                return Err(ToolError::invalid("arguments must be an object"));
+            }
+            serde_json::from_str(text).map_err(|_| ToolError::invalid(RUN_LOADER_ARGUMENTS))?
+        };
+        let source = args.source.ok_or_else(|| ToolError::required("source"))?;
+        let named = args
+            .record_type
+            .ok_or_else(|| ToolError::required("type"))?;
+        if source.len() > LOADER_SOURCE_MAX_BYTES {
+            return Err(ToolError::invalid(format!(
+                "source is {} bytes; the limit is {LOADER_SOURCE_MAX_BYTES}",
+                source.len()
+            )));
+        }
+        let params = args.params.map_or("{}", |raw| raw.get());
+        if params.len() > LOADER_PARAMS_MAX_BYTES {
+            return Err(ToolError::invalid(format!(
+                "params is {} bytes of JSON text; the limit is {LOADER_PARAMS_MAX_BYTES}",
+                params.len()
+            )));
+        }
+        if !params.starts_with('{') {
+            return Err(ToolError::invalid("params must be a JSON object"));
+        }
+        let columns = args.columns.as_ref().map(|columns| {
+            columns
+                .iter()
+                .map(|column| ColumnSpec {
+                    id: &column.id,
+                    label: &column.label,
+                    column_type: &column.column_type,
+                })
+                .collect()
+        });
+        let descriptor = Descriptor::check(&DescriptorSpec {
+            record_type: &named,
+            paging: args
+                .paging
+                .as_ref()
+                .map(|paging| (paging.mode.as_str(), paging.key.as_str())),
+            columns,
+            x_axis: args.x_axis.as_deref(),
+            plugin: args.plugin.as_deref(),
+        })
+        .map_err(|refusal| ToolError::invalid(refusal.message()))?;
+        *record_type = Some(descriptor.record_type.name());
+        let registry = RecordTypeRegistry::shipped().map_err(|error| {
+            ToolError::new(
+                "loader_unavailable",
+                format!("the record types failed to load: {error}"),
+            )
+        })?;
+        let run = api
+            .run_loader(LoaderRequest {
+                source,
+                params: params.to_owned(),
+            })
+            .map_err(|error| loader_engine_error(&error))?;
+        Ok(loader_reply(
+            &finish_run(registry, &descriptor, &run),
+            &run,
+            descriptor.record_type.name(),
+        ))
+    }
+
+    /// Writes the one audit line of a `run_loader` call: its record type once it named a shipped
+    /// one, then the outcome and counts or the code. Never the source, params or result text.
+    fn audit_run_loader(&self, record_type: Option<&str>, end: &LoaderEnd) {
+        let slot = self
+            .caller
+            .slot
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), |slot| format!("{slot:?}"));
+        let record_type = record_type.map_or_else(|| "null".to_owned(), |name| format!("{name:?}"));
+        let end = match end {
+            LoaderEnd::Ran {
+                partial,
+                records,
+                errors,
+            } => format!(
+                "outcome={} records={records} errors={errors}",
+                if *partial { "partial" } else { "ok" }
+            ),
+            LoaderEnd::Failed(code) => format!("outcome=failed error={code}"),
+            LoaderEnd::Refused(code) => format!("error={code}"),
+        };
+        self.audit.record(&format!(
+            "mcp run_loader space={:?} slot={slot} type={record_type} {end}",
+            self.caller.space.0
+        ));
+    }
+
     /// The result JSON of `list_event_topics`: the built-in topics and the largest prefix of the
     /// listened `agent/` topics whose encoded result stays under the cap and fits one frame.
     fn list_event_topics(
@@ -927,5 +1089,142 @@ fn topic_json(info: &TopicInfo) -> String {
         names(&info.listeners.panels),
         names(&info.listeners.loaders),
         names(&info.listeners.agents),
+    )
+}
+
+/// How a `run_loader` call ended, for its audit line.
+enum LoaderEnd {
+    Ran {
+        partial: bool,
+        records: usize,
+        errors: usize,
+    },
+    Failed(&'static str),
+    Refused(&'static str),
+}
+
+fn loader_engine_error(error: &LoaderEngineError) -> ToolError {
+    match error {
+        LoaderEngineError::Busy { .. } => ToolError::new("busy", error.to_string()),
+        LoaderEngineError::Unavailable(_) => {
+            ToolError::new("loader_unavailable", error.to_string())
+        }
+    }
+}
+
+fn quoted_or_null(text: Option<&str>) -> String {
+    text.map_or_else(|| "null".to_owned(), quoted)
+}
+
+/// The reply of a run that reached the engine: a result with `isError: false`, even for a failed
+/// run. The field order is part of the contract.
+fn loader_reply(report: &RunReport, run: &LoaderRun, record_type: &str) -> (Reply, LoaderEnd) {
+    let trace = run.trace.to_json();
+    let (outcome, error, valid, end) = match report {
+        RunReport::Failed(failure) => (
+            "failed",
+            run_error_json(failure),
+            None,
+            LoaderEnd::Failed(failure.code.as_str()),
+        ),
+        RunReport::Valid(valid) => match valid.outcome() {
+            ResultOutcome::Complete => (
+                "ok",
+                "null".to_owned(),
+                Some(valid),
+                LoaderEnd::Ran {
+                    partial: false,
+                    records: valid.records.len(),
+                    errors: valid.errors.len(),
+                },
+            ),
+            ResultOutcome::Partial => (
+                "partial",
+                "null".to_owned(),
+                Some(valid),
+                LoaderEnd::Ran {
+                    partial: true,
+                    records: valid.records.len(),
+                    errors: valid.errors.len(),
+                },
+            ),
+            ResultOutcome::EmptyWithErrors => (
+                "failed",
+                empty_with_errors_json(valid.errors.len()),
+                Some(valid),
+                LoaderEnd::Failed(RunErrorCode::EmptyWithErrors.as_str()),
+            ),
+        },
+    };
+    let (counts, page, as_of) = match valid {
+        Some(valid) => (
+            format!(
+                r#"{{"records":{},"errors":{}}}"#,
+                valid.records.len(),
+                valid.errors.len()
+            ),
+            valid
+                .page
+                .as_ref()
+                .map_or_else(|| "null".to_owned(), to_json),
+            quoted(&valid.as_of),
+        ),
+        None => ("null".to_owned(), "null".to_owned(), "null".to_owned()),
+    };
+    let records = sample(valid, RUN_LOADER_RECORDS, |valid| &valid.records);
+    let errors = sample(valid, RUN_LOADER_ERRORS, |valid| &valid.errors);
+    let head = format!(
+        r#"{{"outcome":"{outcome}","type":{},"error":{error},"counts":{counts},"page":{page},"as_of":{as_of},"trace":{trace},"#,
+        quoted(record_type)
+    );
+    let text_with = |k: usize, j: usize| Reply {
+        text: format!(
+            r#"{head}"shown":{{"records":{k},"errors":{j}}},"records":[{}],"errors":[{}]}}"#,
+            records[..k].join(","),
+            errors[..j].join(",")
+        ),
+        is_error: false,
+    };
+    let mut k = records.len();
+    let mut j = errors.len();
+    while text_with(k, j).result().len() > RUN_LOADER_REPLY_MAX && k > 0 {
+        k -= 1;
+    }
+    while text_with(k, j).result().len() > RUN_LOADER_REPLY_MAX && j > 0 {
+        j -= 1;
+    }
+    (text_with(k, j), end)
+}
+
+/// The encoded text of the first records or errors a reply may carry.
+fn sample<T: Serialize>(
+    valid: Option<&ValidResult>,
+    limit: usize,
+    pick: fn(&ValidResult) -> &Vec<T>,
+) -> Vec<String> {
+    valid
+        .map(|valid| pick(valid).iter().take(limit).map(to_json).collect())
+        .unwrap_or_default()
+}
+
+fn run_error_json(failure: &RunFailure) -> String {
+    format!(
+        r#"{{"code":"{}","message":{},"loader_message":{},"index":{},"pointer":{}}}"#,
+        failure.code.as_str(),
+        quoted(&failure.summary),
+        quoted_or_null(failure.loader_message.as_deref()),
+        failure
+            .index
+            .map_or_else(|| "null".to_owned(), |index| index.to_string()),
+        quoted_or_null(failure.pointer.as_deref())
+    )
+}
+
+fn empty_with_errors_json(errors: usize) -> String {
+    format!(
+        r#"{{"code":"empty_with_errors","message":{},"loader_message":null,"index":null,"pointer":null}}"#,
+        quoted(&format!(
+            "the loader returned no records and {errors} errors: a panel shows this as a failure and keeps its last good result"
+        ))
     )
 }
