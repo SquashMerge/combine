@@ -1,13 +1,12 @@
 //! Tauri commands and the event sink for host state.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, State};
 
-use crate::hosts::dock::{blocked_count, DockBadge, DockStep};
+use crate::hosts::dock::{blocked_count, run_dock};
 use crate::hosts::model::HostsSnapshot;
 use crate::hosts::service::{HostsService, SnapshotSink};
 
@@ -30,42 +29,19 @@ impl SnapshotSink for TauriSink {
     }
 }
 
-/// Sets the dock badge from the counts `publish` sends, at most once per
-/// [`crate::hosts::dock::DOCK_INTERVAL_MS`] and always ending on the latest count. Exits when
-/// the sink is dropped.
+/// Sets the dock badge from the counts `publish` sends, through [`run_dock`]'s limiter, on the
+/// app's main thread. Exits when the sink is dropped, or once the main thread is gone.
 fn dock_loop(app: AppHandle, counts: mpsc::Receiver<u32>) {
-    let start = Instant::now();
-    let now_ms = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let mut badge = DockBadge::default();
-    let mut wait_until: Option<u64> = None;
-    loop {
-        let received = match wait_until {
-            None => counts.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            Some(at) => counts.recv_timeout(Duration::from_millis(at.saturating_sub(now_ms()))),
-        };
-        match received {
-            Ok(count) => badge.want(count),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+    run_dock(&counts, |count| {
+        let main = app.clone();
+        let sent = app
+            .run_on_main_thread(move || set_badge(&main, count))
+            .is_ok();
+        if !sent {
+            eprintln!("combine: the dock badge stopped: the app's main thread is gone");
         }
-        while let Ok(count) = counts.try_recv() {
-            badge.want(count);
-        }
-        wait_until = match badge.step(now_ms()) {
-            DockStep::Set(count) => {
-                let main = app.clone();
-                if app
-                    .run_on_main_thread(move || set_badge(&main, count))
-                    .is_err()
-                {
-                    return;
-                }
-                None
-            }
-            DockStep::WaitUntil(at) => Some(at),
-            DockStep::Idle => None,
-        };
-    }
+        sent
+    });
 }
 
 #[cfg(target_os = "macos")]

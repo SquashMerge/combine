@@ -19,41 +19,85 @@ export function terminalKey(hostId: HostId, id: TermId): string {
   return `${hostId} ${id}`;
 }
 
-/** The turn at which this client last saw each terminal's `done`, by terminal key. */
-export type Seen = ReadonlyMap<string, DecimalU64>;
+/** A viewed `done`: the turn it was viewed at, and the backend instance that reported it. */
+export interface SeenMark {
+  turn: DecimalU64;
+  /** The host's backend instance when the mark was made, `null` when the backend names none. */
+  instance: string | null;
+}
+
+/** The `done` agents this client has viewed, by terminal key. */
+export type Seen = ReadonlyMap<string, SeenMark>;
 
 export const NO_SEEN: Seen = new Map();
+
+/** The turn at which this client viewed a terminal's `done`, if it has. */
+export function seenTurn(seen: Seen, key: string): DecimalU64 | undefined {
+  return seen.get(key)?.turn;
+}
 
 /** A `done` agent whose turn this client hasn't viewed. */
 export function isDoneUnseen(agent: AgentView, seenTurn: DecimalU64 | undefined): boolean {
   return agent.state === 'done' && seenTurn !== agent.turn;
 }
 
-function findTerminal(snapshot: HostsSnapshot, key: string): TerminalSummary | null {
+/** The live host and terminal a key names, or `null`. */
+function findTerminal(
+  snapshot: HostsSnapshot,
+  key: string,
+): { host: HostView; terminal: TerminalSummary } | null {
   for (const host of snapshot.hosts) {
     if (!isLive(host) || host.hostId === null) continue;
     for (const space of host.spaces) {
       for (const terminal of space.terminals) {
-        if (terminalKey(host.hostId, terminal.id) === key) return terminal;
+        if (terminalKey(host.hostId, terminal.id) === key) return { host, terminal };
       }
     }
   }
   return null;
 }
 
-/** Marks a `done` terminal as viewed at its current turn. Any other terminal changes nothing. */
-export function markSeen(seen: Seen, snapshot: HostsSnapshot, key: string): Seen {
-  const agent = findTerminal(snapshot, key)?.agent ?? null;
-  if (agent === null || agent.state !== 'done' || seen.get(key) === agent.turn) return seen;
-  return new Map(seen).set(key, agent.turn);
+function instanceOf(host: HostView): string | null {
+  return host.backend?.instance ?? null;
 }
 
-/** Drops each mark whose terminal isn't `done` at that turn on a live host any more. */
+/** Marks a `done` terminal as viewed at its current turn. Any other terminal changes nothing. */
+export function markSeen(seen: Seen, snapshot: HostsSnapshot, key: string): Seen {
+  const found = findTerminal(snapshot, key);
+  const agent = found?.terminal.agent ?? null;
+  if (found === null || agent === null || agent.state !== 'done') return seen;
+  const instance = instanceOf(found.host);
+  const mark = seen.get(key);
+  if (mark !== undefined && mark.turn === agent.turn && mark.instance === instance) return seen;
+  return new Map(seen).set(key, { turn: agent.turn, instance });
+}
+
+/** The host a terminal key names, if it is in the snapshot. */
+function hostOf(snapshot: HostsSnapshot, key: string): HostView | undefined {
+  return snapshot.hosts.find((host) => host.hostId !== null && key.startsWith(`${host.hostId} `));
+}
+
+/** Drops each mark whose terminal isn't `done` at that turn, under the same backend instance, on
+ * a live host any more. A mark whose host is away (dropped, reconnecting, or connected before its
+ * first terminal list) is kept, so a `done` viewed before a reconnect stays viewed after it if
+ * the terminal and its turn are unchanged on the same core. A host that is no longer configured,
+ * or whose first live list names another backend instance, loses its marks. */
 export function pruneSeen(seen: Seen, snapshot: HostsSnapshot): Seen {
-  let kept: Map<string, DecimalU64> | null = null;
-  for (const [key, turn] of seen) {
-    const agent = findTerminal(snapshot, key)?.agent ?? null;
-    if (agent !== null && agent.state === 'done' && agent.turn === turn) continue;
+  let kept: Map<string, SeenMark> | null = null;
+  for (const [key, mark] of seen) {
+    const host = hostOf(snapshot, key);
+    if (host !== undefined && !isLive(host)) continue;
+    const found = findTerminal(snapshot, key);
+    const agent = found?.terminal.agent ?? null;
+    if (
+      found !== null &&
+      agent !== null &&
+      agent.state === 'done' &&
+      agent.turn === mark.turn &&
+      instanceOf(found.host) === mark.instance
+    ) {
+      continue;
+    }
     kept ??= new Map(seen);
     kept.delete(key);
   }
@@ -100,7 +144,7 @@ export function spaceAttention(space: SpaceView, seen: Seen, hostId: HostId): Sp
     if (agent === null) continue;
     if (agent.state === 'blocked') counts.blocked += 1;
     else if (agent.state === 'error') counts.error += 1;
-    else if (isDoneUnseen(agent, seen.get(terminalKey(hostId, terminal.id)))) counts.done += 1;
+    else if (isDoneUnseen(agent, seenTurn(seen, terminalKey(hostId, terminal.id)))) counts.done += 1;
   }
   return counts;
 }
