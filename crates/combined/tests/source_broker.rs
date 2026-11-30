@@ -1174,3 +1174,116 @@ fn backoff_remembers_at_most_its_key_cap_dropping_the_soonest_to_end() {
     assert_eq!(code(2), CliErrorCode::RateLimited);
     assert_eq!(code(3), CliErrorCode::RateLimited);
 }
+
+/// A folder check that says when it is entered and waits until the test lets it go.
+struct GateDirs {
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ProjectDirs for GateDirs {
+    fn check_dir(&self, _root: &SpaceId, _relative: &str) -> Result<(), DirRefusal> {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self
+            .release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        Ok(())
+    }
+}
+
+#[test]
+fn a_revocation_published_during_the_folder_check_is_seen_at_admission() {
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(GateDirs {
+        entered: Mutex::new(entered_tx),
+        release: Mutex::new(release_rx),
+    });
+    let rig = rig_built(entries(), |_| gate, None, SourceLimits::default());
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let caller = scope.spawn(|| rig.broker.run(call("plain", None, 60_000)));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        // A new generation without the approval, and no other broker call in between.
+        rig.settings.set_text(&revoked(entries(), "plain")).unwrap();
+        release.send(()).unwrap();
+        settle(&rig, &caller, 0);
+        let started = rig.runner.starts();
+        if started > 0 {
+            rig.runner.finish(0, ok("revoked"));
+        }
+        assert_eq!(
+            started, 0,
+            "a command revoked during the folder check was started"
+        );
+        assert_eq!(caller.join().unwrap(), CliAnswer::denied());
+    });
+}
+
+/// The rig's settings, read through a watch that moves the clock on the read after it is armed.
+struct ClockedSettings {
+    inner: Arc<FixedSettings>,
+    clock: Mutex<Option<Arc<FakeMonotonic>>>,
+    armed: std::sync::atomic::AtomicBool,
+    advance_ms: u64,
+}
+
+impl SettingsWatch for ClockedSettings {
+    fn current(&self) -> SettingsSnapshot {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if let Some(clock) = self.clock.lock().unwrap().as_ref() {
+                clock.advance(self.advance_ms);
+            }
+        }
+        self.inner.current()
+    }
+}
+
+#[test]
+fn a_permit_waiter_decides_on_the_clock_read_after_its_settings_read() {
+    let watch = Arc::new(ClockedSettings {
+        inner: Arc::new(FixedSettings::loaded(&settings_text(entries()))),
+        clock: Mutex::new(None),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        advance_ms: 1000,
+    });
+    let rig = rig_built(
+        entries(),
+        |_| Arc::new(Dirs),
+        Some(watch.clone()),
+        SourceLimits::default(),
+    );
+    *watch.clock.lock().unwrap() = Some(rig.clock.clone());
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let held = hold_eight(&rig, scope, 0);
+        let ninth = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":50}"), 100)));
+        assert!(rig.broker.wait_for_waiting(SOURCE_PERMITS + 1));
+        // The ninth's read of the settings after its wake takes 1,000 ms of a 100 ms budget.
+        watch.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        rig.runner.finish(0, ok("first"));
+        settle(&rig, &ninth, SOURCE_PERMITS);
+        let started = rig.runner.starts();
+        if started > SOURCE_PERMITS {
+            rig.runner.finish(SOURCE_PERMITS, ok("late"));
+        }
+        assert_eq!(
+            started, SOURCE_PERMITS,
+            "a command started after the call's deadline"
+        );
+        assert_summary(
+            &ninth.join().unwrap(),
+            CliErrorCode::SourceTimeout,
+            "gen: no source permit came free within the call's 100 ms; 8 commands were running",
+            "timeout",
+        );
+        for i in 1..SOURCE_PERMITS {
+            rig.runner.finish(i, ok("rest"));
+        }
+        for handle in held {
+            handle.join().unwrap();
+        }
+    });
+}

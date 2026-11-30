@@ -506,9 +506,10 @@ impl Shared {
     }
 
     /// One call. Its deadline is fixed when it arrives, so the approval check, the args, the
-    /// folder check and the lock all count against it, and nothing starts or is accepted after
-    /// it. A call starts a command only while the newest settings the broker has seen still
-    /// approve the definition, checked when it is admitted and again after every wait.
+    /// folder check and the lock all count against it. A fresh cached value is answered without
+    /// starting anything; no command starts after the deadline, and an outcome seen only after
+    /// it is a timeout. Each admission decides on the settings read just before it (after the
+    /// checks, and again after every wait) and on the clock read after them.
     fn run(self: &Arc<Self>, call: CliCall) -> CliAnswer {
         let arrived = self.parts.clock.now();
         let snapshot = self.snapshot();
@@ -550,7 +551,11 @@ impl Shared {
             hash: entry.definition_hash.clone(),
         };
 
+        // The settings may have changed while the args and the folder were checked: read them
+        // again, outside the lock, before the first admission.
+        let read = self.parts.settings.current();
         let mut state = self.lock();
+        state.observe(read);
         let mut now = self.parts.clock.now();
         let mut seen = None;
         let mut paused = false;
@@ -640,14 +645,16 @@ impl Shared {
                 now = self.parts.clock.now();
                 break (id, true);
             }
-            (state, now) = self.pause(state, deadline, now, &mut seen);
+            (state, _) = self.pause(state, deadline, now, &mut seen);
             paused = true;
             // A permit may have come free after the settings changed: read them again, outside
-            // the lock, before the next admission.
+            // the lock, then read the clock, so the next admission decides on both as they are
+            // now.
             drop(state);
             let read = self.parts.settings.current();
             state = self.lock();
             state.observe(read);
+            now = self.parts.clock.now();
         };
         self.await_fetch(label, state, id, starter, deadline, now, wait_ms, seen)
     }
