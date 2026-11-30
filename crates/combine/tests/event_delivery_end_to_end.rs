@@ -366,3 +366,142 @@ fn terminal_output_flows_while_a_send_is_held() {
         .slots
         .is_empty()));
 }
+
+// Acceptance tests across the prompt port, the delivery core, the daemon and the shim (#163).
+
+fn start_spaced(spacing_ms: u64, extra_apps: Vec<String>) -> PanelServer {
+    let server = PanelServer::start_with_backend(
+        PanelServerConfig {
+            options: ServeOptions {
+                mcp_wait: Duration::from_millis(200),
+                mcp_poll: Duration::from_millis(10),
+                delivery: DeliveryLimits {
+                    spacing_ms,
+                    send_timeout_ms: 600_000,
+                    ..DeliveryLimits::default()
+                },
+                extra_verified_apps: extra_apps,
+                ..ServeOptions::default()
+            },
+            diagram: TestDiagramCheck::Fake,
+            ..PanelServerConfig::default()
+        },
+        backend(true, true),
+    );
+    drop(WireClient::open(&server.socket));
+    server
+}
+
+// AC15, AC29 (fake backend): nothing is typed while blocked; one prompt once it leaves blocked.
+#[test]
+fn nothing_is_typed_while_blocked_then_one_prompt_when_it_leaves() {
+    let server = start();
+    let space = SpaceId(server.space.0.clone());
+    let work = Path::new(&server.space.0).to_path_buf();
+    let term = agent(&server);
+    let mut sub = terminal_shim(&server, &term, &work);
+    subscribe(&mut sub, json!(["agent/*"]));
+    set_status(&server, &space, &term, APP, "blocked");
+    let mut emitter = cwd_shim(&server, &work);
+    emit(&mut emitter, "agent/one", json!({"n": 1}));
+    emit(&mut emitter, "agent/two", json!({"n": 2}));
+    assert_nothing_sent(&server, &mut emitter, 0);
+
+    set_status(&server, &space, &term, APP, "working");
+    let prompts = server.wait_prompts(1);
+    assert_eq!(prompts[0].term, term);
+    assert!(prompts[0].text.contains(" agent/one "));
+    assert!(prompts[0].text.contains(" agent/two "));
+    assert_eq!(
+        server.control.prompts().len(),
+        1,
+        "one prompt for the batch"
+    );
+}
+
+// AC20, AC6: the shipped verified list gates; an unverified app gets not_supported, without
+// echoing the app name; the verified app is accepted.
+#[test]
+fn an_unverified_app_gets_not_supported_and_the_verified_list_is_accepted() {
+    let server = start_spaced(0, vec![]);
+    let space = SpaceId(server.space.0.clone());
+    let work = Path::new(&server.space.0).to_path_buf();
+    let term = server.spawn_terminal();
+    server.wait_listed(&work);
+    set_status(&server, &space, &term, APP, "working");
+    let mut shim = terminal_shim(&server, &term, &work);
+    let refused = shim.call_tool("subscribe_events", json!({"topics": ["agent/*"]}));
+    assert_eq!(refused.code(), "not_supported");
+    assert!(!refused.body.to_string().contains(APP), "{}", refused.body);
+    assert!(server.delivery().subscriptions.is_empty());
+
+    let verified = combined::core::VERIFIED_APPS[0];
+    set_status(&server, &space, &term, verified, "working");
+    let ok = shim.call_tool("subscribe_events", json!({"topics": ["agent/*"]}));
+    assert!(!ok.is_error, "{ok:?}");
+    assert_eq!(server.delivery().subscriptions.len(), 1);
+}
+
+// AC9, AC22: audit lines for subscribe, unsubscribe, errors and delivery hold no payload.
+#[test]
+fn audit_lines_never_hold_the_payload() {
+    let server = start();
+    let work = Path::new(&server.space.0).to_path_buf();
+    let term = agent(&server);
+    let mut sub = terminal_shim(&server, &term, &work);
+    let mut cwd = cwd_shim(&server, &work);
+    assert_eq!(
+        cwd.call_tool("subscribe_events", json!({"topics": ["agent/*"]}))
+            .code(),
+        "caller_not_terminal"
+    );
+    subscribe(&mut sub, json!(["agent/*"]));
+    emit(
+        &mut cwd,
+        "agent/note",
+        json!({"x": "SECRET-PAYLOAD-163", "msg": "SECRET-MSG-163"}),
+    );
+    let prompts = server.wait_prompts(1);
+    assert!(prompts[0].text.contains("SECRET-PAYLOAD-163"));
+    server.wait_audit(|line| line.starts_with("event delivery ") && line.ends_with("result=ok"));
+    sub.call_tool("unsubscribe_events", json!({}));
+    let lines = server.audit.lines();
+    assert!(
+        lines.iter().any(|l| l.starts_with("mcp subscribe_events ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("mcp unsubscribe_events ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("error=caller_not_terminal")),
+        "{lines:?}"
+    );
+    for line in &lines {
+        assert!(!line.contains("SECRET-"), "{line}");
+    }
+}
+
+// AC14: the spacing between prompts holds; the second batch waits, then goes out as one prompt.
+#[test]
+fn the_second_batch_waits_out_the_spacing() {
+    let server = start_spaced(1_500, vec![APP.to_owned()]);
+    let work = Path::new(&server.space.0).to_path_buf();
+    let term = agent(&server);
+    let mut sub = terminal_shim(&server, &term, &work);
+    subscribe(&mut sub, json!(["agent/*"]));
+    let mut emitter = cwd_shim(&server, &work);
+    emit(&mut emitter, "agent/a", json!({"n": 1}));
+    server.wait_prompts(1);
+    emit(&mut emitter, "agent/b", json!({"n": 2}));
+    emit(&mut emitter, "agent/c", json!({"n": 3}));
+    assert_eq!(server.control.prompts().len(), 1, "inside the spacing");
+    let prompts = server.wait_prompts(2);
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].text.contains(" agent/b ") && prompts[1].text.contains(" agent/c "));
+}
