@@ -19,7 +19,7 @@ use crate::core::{
 };
 use crate::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use crate::model::{EventCursor, SpaceId};
-use crate::ports::{LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun};
+use crate::ports::{LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
 
 /// The server loop's end of a channel. Dropping it closes the channel.
 pub(super) struct McpLink {
@@ -206,7 +206,11 @@ impl PanelApi for SpacePanels {
 
     /// Blocks the tool thread, never the server loop.
     fn run_loader(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
-        futures::executor::block_on(self.loader.run(request))
+        futures::executor::block_on(self.loader.run_in(self.space.clone(), request))
+    }
+
+    fn list_sources(&self) -> SourceCatalog {
+        self.loader.list_sources()
     }
 }
 

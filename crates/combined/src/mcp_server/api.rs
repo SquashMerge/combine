@@ -7,7 +7,7 @@ use crate::core::{
     TopicList,
 };
 use crate::model::EventCursor;
-use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun};
+use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
 
 /// One space's panel API as the tools call it. Each call blocks until the server loop answers.
 pub trait PanelApi {
@@ -41,5 +41,9 @@ pub trait PanelApi {
         Err(LoaderEngineError::Unavailable(
             "this panel API runs no loader engine".to_owned(),
         ))
+    }
+    /// The CLI sources a loader may call; an API with none lists none.
+    fn list_sources(&self) -> SourceCatalog {
+        SourceCatalog::default()
     }
 }
