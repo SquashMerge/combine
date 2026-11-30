@@ -142,6 +142,10 @@ impl Inner {
                 kind: SettingsErrorKind::Unreadable,
                 detail: detail.clone(),
             },
+            Found::Bytes(bytes) if bytes.len() > SETTINGS_MAX_BYTES => SettingsError {
+                kind: SettingsErrorKind::TooLarge,
+                detail: format!("settings.json is over {SETTINGS_MAX_BYTES} bytes; the limit is {SETTINGS_MAX_BYTES}"),
+            },
             Found::Bytes(bytes) => match std::str::from_utf8(bytes) {
                 Err(_) => SettingsError {
                     kind: SettingsErrorKind::Json,
@@ -184,16 +188,17 @@ fn read_file(path: &Path) -> Found {
     let unreadable = |kind: io::ErrorKind| {
         Found::Unreadable(format!("settings.json couldn't be read ({kind:?})"))
     };
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return unreadable(io::ErrorKind::InvalidInput),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Found::Missing,
+        Err(error) => return unreadable(error.kind()),
+    }
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Found::Missing,
         Err(error) => return unreadable(error.kind()),
     };
-    match file.metadata() {
-        Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return Found::Unreadable("settings.json isn't a regular file".to_string()),
-        Err(error) => return unreadable(error.kind()),
-    }
     let mut bytes = Vec::new();
     match file
         .take(SETTINGS_MAX_BYTES as u64 + 1)

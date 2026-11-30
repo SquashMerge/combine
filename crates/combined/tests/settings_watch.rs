@@ -2,7 +2,6 @@
 //! `FsSettingsWatch` on a real settings.json.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,7 +11,8 @@ use combined::model::SettingsErrorKind;
 use combined::ports::{SettingsSnapshot, SettingsState, SettingsWatch};
 use combined::testing::{wait_until, ShortTempDir};
 
-const BOUND: Duration = Duration::from_secs(30);
+/// How long a test waits for the watch to read a change; it only matters when one is missing.
+const BOUND: Duration = Duration::from_secs(10);
 
 const ONE: &str = r#"{"version":1,"cli":[{"label":"one","program":"/bin/date"}]}"#;
 const TWO: &str = r#"{"version":1,"cli":[{"label":"one","program":"/bin/date"},{"label":"two","program":"/bin/ls"}]}"#;
@@ -147,18 +147,27 @@ fn an_unreadable_file_keeps_the_last_good_allowlist() {
     let rig = Rig::new();
     fs::write(&rig.path, ONE).unwrap();
     let watch = rig.unwatched();
-    fs::set_permissions(&rig.path, fs::Permissions::from_mode(0o000)).unwrap();
-    let readable = fs::File::open(&rig.path).is_ok();
+    fs::remove_file(&rig.path).unwrap();
+    fs::create_dir(&rig.path).unwrap();
     watch.reread();
     let snapshot = watch.current();
-    fs::set_permissions(&rig.path, fs::Permissions::from_mode(0o600)).unwrap();
-    if readable {
-        eprintln!("skipped: this user reads a mode 000 file");
-        return;
-    }
     assert_eq!(labels(&snapshot), ["one"]);
     assert_eq!(invalid_kind(&snapshot), SettingsErrorKind::Unreadable);
-    assert!(rig.lines().last().unwrap().contains("PermissionDenied"));
+    assert!(rig.lines().last().unwrap().contains("InvalidInput"));
+}
+
+#[test]
+fn a_file_over_1_mib_that_is_not_utf8_is_too_large() {
+    let rig = Rig::new();
+    fs::write(&rig.path, ONE).unwrap();
+    let watch = rig.unwatched();
+    let mut bytes = " ".repeat(1_048_576).into_bytes();
+    bytes.extend_from_slice("é".as_bytes());
+    fs::write(&rig.path, bytes).unwrap();
+    watch.reread();
+    let snapshot = watch.current();
+    assert_eq!(labels(&snapshot), ["one"]);
+    assert_eq!(invalid_kind(&snapshot), SettingsErrorKind::TooLarge);
 }
 
 #[test]
