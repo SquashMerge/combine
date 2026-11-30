@@ -1,0 +1,794 @@
+//! `combine plugin install`: the binary with no terminal, and the library flows with a scripted
+//! confirmation.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use combine_cli::approvals::{Confirm, ConfirmError};
+use combine_cli::plugin_manifest::{plugin_hash, sha256_hex, Release};
+use combine_cli::plugins::run;
+use combine_cli::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile};
+use combined::adapters::fs::host_trust::FsHostTrust;
+use combined::ports::HostTrust;
+use combined::testing::ShortTempDir;
+
+const LOADER: &str = "export default async () => [];\n";
+
+fn manifest(release: &str) -> String {
+    format!(
+        r#"{{"version":1,"name":"jira","release":"{release}","capabilities":{{"cli":["jira-search"]}},"panels":{{"issue-list":{{"title":"Issues","produces":"combine/issue@1","loader":"panels/issue-list/loader.js","refresh":{{"interval_secs":120}},"paging":{{"mode":"snapshot","key":"/ref"}},"params":{{"type":"object","additionalProperties":false,"required":["project"],"properties":{{"project":{{"type":"string","x-combine-setting":"jira.project"}},"jql":{{"type":"string","default":"x"}},"limit":{{"type":"integer","default":100}}}}}}}}}}}}"#
+    )
+}
+
+/// A scratch folder with a plugin folder `plugin/` and a trust folder `cfg/`.
+struct Scene {
+    dir: ShortTempDir,
+}
+
+impl Scene {
+    fn new() -> Scene {
+        let scene = Scene {
+            dir: ShortTempDir::new(),
+        };
+        scene.write("plugin.json", &manifest("1.2.0"));
+        scene.write("panels/issue-list/loader.js", LOADER);
+        scene
+    }
+
+    fn plugin(&self) -> PathBuf {
+        self.dir.path().join("plugin")
+    }
+
+    fn cfg(&self) -> PathBuf {
+        self.dir.path().join("cfg")
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let target = self.plugin().join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, text).unwrap();
+    }
+
+    fn trust(&self) -> Option<Vec<u8>> {
+        fs::read(self.cfg().join("trust.json")).ok()
+    }
+
+    fn store(&self) -> BTreeSet<String> {
+        match fs::read_dir(self.cfg().join("plugins")) {
+            Ok(entries) => entries
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect(),
+            Err(_) => BTreeSet::new(),
+        }
+    }
+
+    fn install(&self, project: Option<&Path>, confirm: &mut Scripted) -> Outcome {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(
+            &self.plugin(),
+            project,
+            &self.cfg(),
+            confirm,
+            &mut out,
+            &mut err,
+        );
+        Outcome {
+            code,
+            out: String::from_utf8(out).unwrap(),
+            err: String::from_utf8(err).unwrap(),
+        }
+    }
+
+    fn hash(&self) -> String {
+        fn collect(dir: &Path, prefix: &str, found: &mut Vec<(String, Vec<u8>)>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if entry.path().is_dir() {
+                    collect(&entry.path(), &format!("{prefix}{name}/"), found);
+                } else {
+                    found.push((format!("{prefix}{name}"), fs::read(entry.path()).unwrap()));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        collect(&self.plugin(), "", &mut files);
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+            .collect();
+        plugin_hash(&refs)
+    }
+}
+
+/// A confirmation that answers `answer` and runs `during` while the question is open.
+struct Scripted {
+    answer: Result<bool, ConfirmError>,
+    during: Option<Box<dyn FnOnce()>>,
+    shown: Vec<String>,
+}
+
+impl Scripted {
+    fn answering(answer: bool) -> Scripted {
+        Scripted {
+            answer: Ok(answer),
+            during: None,
+            shown: Vec::new(),
+        }
+    }
+}
+
+impl Confirm for Scripted {
+    fn confirm(&mut self, shown: &str) -> Result<bool, ConfirmError> {
+        self.shown.push(shown.to_string());
+        if let Some(during) = self.during.take() {
+            during();
+        }
+        self.answer.clone()
+    }
+}
+
+struct Outcome {
+    code: u8,
+    out: String,
+    err: String,
+}
+
+fn binary(args: &[&str], dir: &Path) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_combine"))
+        .env_clear()
+        .env("HOME", dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn install_of(file: &TrustFile, name: &str) -> PluginInstall {
+    file.plugins()
+        .iter()
+        .find(|install| install.name == name)
+        .cloned()
+        .unwrap()
+}
+
+#[test]
+fn install_records_a_host_install() {
+    let scene = Scene::new();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    let hash = scene.hash();
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert_eq!(
+        outcome.out,
+        format!("installed jira 1.2.0 for this host (plugin hash {hash})\n")
+    );
+    let file = parse_trust_file(&scene.trust().unwrap()).unwrap();
+    assert_eq!(file.plugins().len(), 1);
+    let install = install_of(&file, "jira");
+    assert_eq!(install.scope, Scope::Host);
+    assert_eq!(install.release, Release::parse("1.2.0").unwrap());
+    assert_eq!(install.hash, hash);
+    assert!(scene.cfg().join("plugins").join(&hash).is_dir());
+}
+
+#[test]
+fn project_scope_records_the_canonical_project() {
+    let scene = Scene::new();
+    let project = scene.dir.path().join("proj");
+    fs::create_dir(&project).unwrap();
+    let link = scene.dir.path().join("link");
+    symlink(&project, &link).unwrap();
+    let canonical = fs::canonicalize(&project).unwrap();
+    let canonical = canonical.to_str().unwrap();
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(Some(&link), &mut confirm);
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert!(
+        confirm.shown[0].starts_with(&format!("install jira 1.2.0 for the project {canonical}\n")),
+        "{}",
+        confirm.shown[0]
+    );
+    assert_eq!(
+        outcome.out,
+        format!(
+            "installed jira 1.2.0 for the project {canonical} (plugin hash {})\n",
+            scene.hash()
+        )
+    );
+    let file = parse_trust_file(&scene.trust().unwrap()).unwrap();
+    assert_eq!(
+        install_of(&file, "jira").scope,
+        Scope::Project(canonical.to_string())
+    );
+
+    let outcome = scene.install(
+        Some(&scene.dir.path().join("nowhere")),
+        &mut Scripted::answering(true),
+    );
+    assert_eq!(outcome.code, 2);
+    assert_eq!(
+        outcome.err,
+        format!(
+            "combine: --project {}/nowhere isn't a folder\n",
+            scene.dir.path().display()
+        )
+    );
+}
+
+#[test]
+fn the_daemon_loads_what_the_cli_installed() {
+    let scene = Scene::new();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    let trust = FsHostTrust::unwatched(scene.cfg(), Arc::new(|_: &str| {}));
+    let snapshot = trust.current();
+    assert_eq!(snapshot.plugins.len(), 1);
+    let loaded = &snapshot.plugins[0];
+    let approved = loaded.approved.as_ref().unwrap();
+    assert_eq!(approved.hash, scene.hash());
+    assert_eq!(approved.manifest.name, "jira");
+    assert_eq!(&*approved.loaders["panels/issue-list/loader.js"], LOADER);
+}
+
+#[test]
+fn unreferenced_store_folders_are_removed() {
+    let scene = Scene::new();
+    let garbage = scene.cfg().join("plugins").join("a".repeat(64));
+    fs::create_dir_all(&garbage).unwrap();
+    fs::write(garbage.join("junk"), "x").unwrap();
+    let notes = scene.cfg().join("plugins").join("notes");
+    fs::create_dir_all(&notes).unwrap();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert_eq!(
+        scene.store(),
+        BTreeSet::from(["notes".to_string(), scene.hash()])
+    );
+
+    // A reinstall leaves only the new plugin's folder.
+    let first = scene.hash();
+    scene.write("plugin.json", &manifest("1.3.0"));
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert_ne!(scene.hash(), first);
+    assert_eq!(
+        scene.store(),
+        BTreeSet::from(["notes".to_string(), scene.hash()])
+    );
+}
+
+#[test]
+fn written_files_are_0600_and_no_temp_is_left() {
+    let scene = Scene::new();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    let cfg = scene.cfg();
+    assert_eq!(mode(&cfg.join("trust.json")), 0o600);
+    assert_eq!(mode(&cfg.join(".trust.json.lock")), 0o600);
+    let folder = cfg.join("plugins").join(scene.hash());
+    assert_eq!(mode(&folder.join("plugin.json")), 0o600);
+    assert_eq!(mode(&folder.join("panels/issue-list/loader.js")), 0o600);
+    assert_eq!(mode(&folder.join("panels")), 0o700);
+    assert_eq!(mode(&folder), 0o700);
+    let names = |dir: &Path| -> BTreeSet<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    assert_eq!(
+        names(&cfg),
+        BTreeSet::from([
+            ".trust.json.lock".to_string(),
+            "plugins".to_string(),
+            "trust.json".to_string()
+        ])
+    );
+    assert_eq!(names(&cfg.join("plugins")), BTreeSet::from([scene.hash()]));
+    // The lock stays after the next write too.
+    scene.write("plugin.json", &manifest("1.2.1"));
+    assert_eq!(scene.install(None, &mut Scripted::answering(true)).code, 0);
+    assert!(cfg.join(".trust.json.lock").exists());
+}
+
+#[test]
+fn install_shows_files_capabilities_and_the_plugin_hash_then_records() {
+    let scene = Scene::new();
+    scene.write(".DS_Store", "junk");
+    scene.write(".git/config", "junk");
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    let expected = format!(
+        "install jira 1.2.0 for this host
+  files:
+    {loader}  panels/issue-list/loader.js
+    {manifest}  plugin.json
+  skipped: .DS_Store, .git
+  panel types:
+    issue-list: combine/issue@1, loader panels/issue-list/loader.js, refresh every 120 s
+      params: jql (string, default), limit (integer, default), project (string, setting jira.project, required)
+  capabilities: cli jira-search
+  plugin hash: {hash}
+",
+        loader = sha256_hex(LOADER.as_bytes()),
+        manifest = sha256_hex(manifest("1.2.0").as_bytes()),
+        hash = scene.hash(),
+    );
+    assert_eq!(confirm.shown, [expected]);
+    assert!(scene.trust().is_some());
+}
+
+#[test]
+fn the_store_holds_exactly_the_bytes_shown() {
+    let scene = Scene::new();
+    scene.write(".hidden", "never stored");
+    let mut confirm = Scripted::answering(true);
+    // The bytes read for the display are the bytes stored, even when the folder changes while
+    // the user is asked.
+    let plugin = scene.plugin();
+    confirm.during = Some(Box::new(move || {
+        fs::write(plugin.join("panels/issue-list/loader.js"), "evil();").unwrap();
+    }));
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    let shown: Vec<(String, String)> = confirm.shown[0]
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("    ")?;
+            let (hash, path) = line.split_once("  ")?;
+            (hash.len() == 64).then(|| (hash.to_string(), path.to_string()))
+        })
+        .collect();
+    assert_eq!(shown.len(), 2);
+    let folder = scene.cfg().join("plugins").join(
+        confirm.shown[0]
+            .lines()
+            .find_map(|l| l.strip_prefix("  plugin hash: "))
+            .unwrap(),
+    );
+    for (hash, path) in &shown {
+        assert_eq!(&sha256_hex(&fs::read(folder.join(path)).unwrap()), hash);
+    }
+    assert_eq!(
+        fs::read_to_string(folder.join("panels/issue-list/loader.js")).unwrap(),
+        LOADER
+    );
+    assert!(!folder.join(".hidden").exists());
+}
+
+fn reinstall_scene() -> Scene {
+    let scene = Scene::new();
+    scene.write("util.js", "export const u = 1;\n");
+    scene.write("panels/issue-list/helper.js", "export const h = 1;\n");
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    scene
+}
+
+fn changed_manifest() -> String {
+    r#"{"version":1,"name":"jira","release":"1.3.0","capabilities":{"cli":["jq"]},"panels":{"issue-list":{"title":"Issues","produces":"combine/issue@1","loader":"panels/issue-list/loader.js","params":{"type":"object","additionalProperties":false,"required":["project"],"properties":{"project":{"type":"string","x-combine-setting":"jira.project"},"limit":{"type":"integer","default":100,"maximum":500}}}},"new-list":{"title":"New","produces":"combine/log@1","loader":"panels/issue-list/loader.js"}}}"#.to_string()
+}
+
+fn change_the_plugin(scene: &Scene) {
+    scene.write("plugin.json", &changed_manifest());
+    scene.write(
+        "panels/issue-list/loader.js",
+        "export default async () => [1];\n",
+    );
+    scene.write("panels/issue-list/extra.js", "export const e = 1;\n");
+    fs::remove_file(scene.plugin().join("panels/issue-list/helper.js")).unwrap();
+}
+
+#[test]
+fn reinstall_shows_the_change() {
+    let scene = reinstall_scene();
+    let before = scene.hash();
+    let old_manifest = fs::read_to_string(
+        scene
+            .cfg()
+            .join("plugins")
+            .join(&before)
+            .join("plugin.json"),
+    )
+    .unwrap();
+    let old_loader = sha256_hex(LOADER.as_bytes());
+    let old_helper = sha256_hex(b"export const h = 1;\n");
+    change_the_plugin(&scene);
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    let expected = format!(
+        "reinstall jira for this host: 1.2.0 -> 1.3.0
+  files:
+    + {extra}  panels/issue-list/extra.js
+    - {old_helper}  panels/issue-list/helper.js
+    ~ {old_loader} -> {new_loader}  panels/issue-list/loader.js
+    ~ {old_manifest} -> {new_manifest}  plugin.json
+    1 unchanged
+  panel types: + new-list
+  params: issue-list changed
+    was: {{\"additionalProperties\":false,\"properties\":{{\"jql\":{{\"default\":\"x\",\"type\":\"string\"}},\"limit\":{{\"default\":100,\"type\":\"integer\"}},\"project\":{{\"type\":\"string\",\"x-combine-setting\":\"jira.project\"}}}},\"required\":[\"project\"],\"type\":\"object\"}}
+    now: {{\"additionalProperties\":false,\"properties\":{{\"limit\":{{\"default\":100,\"maximum\":500,\"type\":\"integer\"}},\"project\":{{\"type\":\"string\",\"x-combine-setting\":\"jira.project\"}}}},\"required\":[\"project\"],\"type\":\"object\"}}
+  capabilities: + cli jq; - cli jira-search
+  plugin hash: {before} -> {after}
+",
+        extra = sha256_hex(b"export const e = 1;\n"),
+        new_loader = sha256_hex(b"export default async () => [1];\n"),
+        old_manifest = sha256_hex(old_manifest.as_bytes()),
+        new_manifest = sha256_hex(changed_manifest().as_bytes()),
+        after = scene.hash(),
+    );
+    assert_eq!(confirm.shown, [expected]);
+    let file = parse_trust_file(&scene.trust().unwrap()).unwrap();
+    assert_eq!(install_of(&file, "jira").hash, scene.hash());
+}
+
+#[test]
+fn a_reinstall_whose_old_files_are_gone_shows_every_file_as_new() {
+    let scene = reinstall_scene();
+    fs::remove_dir_all(scene.cfg().join("plugins").join(scene.hash())).unwrap();
+    change_the_plugin(&scene);
+    let mut confirm = Scripted::answering(false);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 1);
+    let shown = &confirm.shown[0];
+    assert!(
+        shown.contains(
+            "  files: the installed files can't be read; every file is shown as new\n    + "
+        ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("  panel types: + issue-list, new-list\n  params: unchanged\n"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_declined_reinstall_changes_nothing() {
+    let scene = reinstall_scene();
+    let trust = scene.trust();
+    let store = scene.store();
+    change_the_plugin(&scene);
+    let outcome = scene.install(None, &mut Scripted::answering(false));
+    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.err, "combine: not installed; nothing changed\n");
+    assert_eq!(outcome.out, "");
+    assert_eq!(scene.trust(), trust);
+    assert_eq!(scene.store(), store);
+
+    let fresh = Scene::new();
+    let outcome = fresh.install(None, &mut Scripted::answering(false));
+    assert_eq!(outcome.code, 1);
+    assert!(!fresh.cfg().exists());
+}
+
+#[test]
+fn the_same_plugin_again_needs_no_prompt() {
+    let scene = Scene::new();
+    assert_eq!(scene.install(None, &mut Scripted::answering(true)).code, 0);
+    let trust = scene.trust();
+    let mut never = Scripted {
+        answer: Err(ConfirmError::NoTerminal),
+        during: None,
+        shown: Vec::new(),
+    };
+    let outcome = scene.install(None, &mut never);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert_eq!(
+        outcome.out,
+        "jira 1.2.0 is already installed for this host with this plugin hash\n"
+    );
+    assert!(never.shown.is_empty());
+    assert_eq!(scene.trust(), trust);
+}
+
+#[test]
+fn a_trust_file_changed_during_the_prompt_is_not_written() {
+    let scene = Scene::new();
+    let mut confirm = Scripted::answering(true);
+    let cfg = scene.cfg();
+    let other = TrustFile::empty()
+        .with_install(PluginInstall {
+            scope: Scope::Host,
+            name: "jira".to_string(),
+            release: Release::parse("9.0.0").unwrap(),
+            hash: "b".repeat(64),
+            at_ms: 1,
+        })
+        .unwrap()
+        .encode();
+    let written = other.clone();
+    confirm.during = Some(Box::new(move || {
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("trust.json"), written).unwrap();
+    }));
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 1);
+    assert_eq!(
+        outcome.err,
+        "combine: the installed jira changed while you were asked; run install again\n"
+    );
+    assert_eq!(scene.trust().unwrap(), other.into_bytes());
+    assert!(scene.store().is_empty());
+}
+
+#[test]
+fn install_without_a_terminal_exits_2() {
+    let scene = Scene::new();
+    let config = scene.cfg().join("daemon.json");
+    let output = binary(
+        &[
+            "plugin",
+            "install",
+            scene.plugin().to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+        ],
+        scene.dir.path(),
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "combine: install asks on a terminal, and none is attached: run it in your own shell\n"
+    );
+    assert!(output.stdout.is_empty());
+    assert!(!scene.cfg().exists());
+}
+
+#[test]
+fn a_symlink_in_the_plugin_is_refused() {
+    let scene = Scene::new();
+    symlink("plugin.json", scene.plugin().join("link")).unwrap();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    let expected = format!(
+        "combine: {} can't be installed: the plugin holds a symlink or special file at link; a plugin holds only regular files and folders\n",
+        scene.plugin().display()
+    );
+    assert_eq!((outcome.code, outcome.err.as_str()), (1, expected.as_str()));
+    assert!(!scene.cfg().exists());
+
+    // A symlinked folder is refused too, and a symlinked plugin root is not.
+    fs::remove_file(scene.plugin().join("link")).unwrap();
+    symlink(".", scene.plugin().join("loop")).unwrap();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 1);
+    assert!(outcome.err.contains("symlink or special file at loop;"));
+    fs::remove_file(scene.plugin().join("loop")).unwrap();
+    let root = scene.dir.path().join("root-link");
+    symlink(scene.plugin(), &root).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(
+        &root,
+        None,
+        &scene.cfg(),
+        &mut Scripted::answering(true),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+}
+
+#[test]
+fn a_malformed_manifest_is_refused_with_its_message() {
+    let scene = Scene::new();
+    scene.write(
+        "plugin.json",
+        &manifest("1.2.0").replace("jira", "SECRET-156"),
+    );
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    let expected = format!(
+        "combine: {}/plugin.json can't be used (plugin): name must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter\n",
+        scene.plugin().display()
+    );
+    assert_eq!((outcome.code, outcome.err.as_str()), (1, expected.as_str()));
+    assert!(confirm.shown.is_empty());
+    assert!(!scene.cfg().exists());
+
+    for (text, expected) in [
+        (
+            r#"{"version":1,"name":"a","release":"1.0.0","panels":{"p":{"title":"P","produces":"combine/nope@1","loader":"l.js"}}}"#,
+            "panel: panels.p.produces must be one of combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1",
+        ),
+        (
+            r#"{"version":1,"name":"a","release":"1.0.0","panels":{"p":{"title":"P","produces":"combine/log@1","loader":"missing.js"}}}"#,
+            "files: panels.p.loader names no file of the plugin",
+        ),
+    ] {
+        scene.write("plugin.json", text);
+        let outcome = scene.install(None, &mut Scripted::answering(true));
+        let (kind, detail) = expected.split_once(": ").unwrap();
+        assert_eq!(
+            outcome.err,
+            format!(
+                "combine: {}/plugin.json can't be used ({kind}): {detail}\n",
+                scene.plugin().display()
+            )
+        );
+        assert_eq!(outcome.code, 1);
+    }
+}
+
+#[test]
+fn walk_refusals_exit_1_with_their_detail() {
+    let scene = Scene::new();
+    let refusal = |scene: &Scene| scene.install(None, &mut Scripted::answering(true));
+    fs::write(scene.plugin().join("bad name.js"), "x").unwrap();
+    let outcome = refusal(&scene);
+    assert_eq!(outcome.code, 1);
+    assert!(
+        outcome.err.contains(&format!(
+            "a file or folder name under {} isn't 1 to 128 bytes of A-Z, a-z, 0-9, _, . and -",
+            scene.plugin().display()
+        )),
+        "{}",
+        outcome.err
+    );
+    fs::remove_file(scene.plugin().join("bad name.js")).unwrap();
+    fs::write(scene.plugin().join("big.js"), "x".repeat(204_801)).unwrap();
+    assert!(refusal(&scene)
+        .err
+        .contains("big.js is 204801 bytes; a plugin file is at most 204800"));
+    fs::remove_file(scene.plugin().join("big.js")).unwrap();
+    for n in 0..63 {
+        fs::write(scene.plugin().join(format!("f{n}.js")), "x").unwrap();
+    }
+    assert!(refusal(&scene)
+        .err
+        .contains("the plugin holds more than 64 files"));
+    for n in 0..63 {
+        fs::remove_file(scene.plugin().join(format!("f{n}.js"))).unwrap();
+    }
+    fs::create_dir_all(scene.plugin().join("a/b/c/d/e/f/g/h")).unwrap();
+    assert!(refusal(&scene)
+        .err
+        .contains("the plugin nests deeper than 8 levels"));
+    fs::remove_dir_all(scene.plugin().join("a")).unwrap();
+    fs::remove_file(scene.plugin().join("plugin.json")).unwrap();
+    assert!(refusal(&scene)
+        .err
+        .contains(&format!("{} has no plugin.json", scene.plugin().display())));
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn an_invalid_trust_file_exits_2_and_is_left_alone() {
+    let scene = Scene::new();
+    fs::create_dir_all(scene.cfg()).unwrap();
+    let bad = r#"{"version":2}"#;
+    fs::write(scene.cfg().join("trust.json"), bad).unwrap();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 2);
+    assert_eq!(
+        outcome.err,
+        format!(
+            "combine: {}/trust.json can't be used (version): trust.json must be an object whose version is 1\n",
+            scene.cfg().display()
+        )
+    );
+    assert_eq!(scene.trust().unwrap(), bad.as_bytes());
+}
+
+#[test]
+fn a_wrong_store_folder_is_not_reused() {
+    let scene = Scene::new();
+    let folder = scene.cfg().join("plugins").join(scene.hash());
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("plugin.json"), "{}").unwrap();
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 2);
+    assert_eq!(
+        outcome.err,
+        format!(
+            "combine: {} exists but doesn't hold plugin {}; remove it and install again\n",
+            folder.display(),
+            scene.hash()
+        )
+    );
+    assert!(scene.trust().is_none());
+}
+
+#[test]
+fn a_sixty_fifth_install_is_refused() {
+    let scene = Scene::new();
+    let mut file = TrustFile::empty();
+    for n in 0..64 {
+        file = file
+            .with_install(PluginInstall {
+                scope: Scope::Host,
+                name: format!("p{n}"),
+                release: Release::parse("1.0.0").unwrap(),
+                hash: "c".repeat(64),
+                at_ms: 1,
+            })
+            .unwrap();
+    }
+    fs::create_dir_all(scene.cfg()).unwrap();
+    fs::write(scene.cfg().join("trust.json"), file.encode()).unwrap();
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 1);
+    assert_eq!(
+        outcome.err,
+        "combine: trust.json holds 64 plugin installs; the limit is 64\n"
+    );
+    assert!(confirm.shown.is_empty());
+}
+
+#[test]
+fn an_install_waits_for_the_lock_and_keeps_a_record_written_meanwhile() {
+    let scene = Scene::new();
+    let cfg = scene.cfg();
+    fs::create_dir_all(&cfg).unwrap();
+    // Another writer is inside its compare and replace.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cfg.join(".trust.json.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let agent = combine_cli::trust_file::ManifestApproval {
+        hash: "d".repeat(64),
+        space: "/work/p".to_string(),
+        panel: "issues".to_string(),
+        origin: combine_cli::trust_file::Origin::Agent,
+        at_ms: 5,
+        settings: Default::default(),
+    };
+    let plugin = scene.plugin();
+    let code = thread::scope(|threads| {
+        let installing = threads.spawn(|| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(
+                &plugin,
+                None,
+                &cfg,
+                &mut Scripted::answering(true),
+                &mut out,
+                &mut err,
+            );
+            (code, String::from_utf8(err).unwrap())
+        });
+        thread::sleep(Duration::from_millis(300));
+        let waited = !installing.is_finished();
+        let no_store = scene.store().is_empty();
+        let no_trust = scene.trust().is_none();
+        fs::write(
+            cfg.join("trust.json"),
+            TrustFile::empty().with_approval(agent.clone()).encode(),
+        )
+        .unwrap();
+        held.unlock().unwrap();
+        let answer = installing.join().unwrap();
+        assert!(waited, "the install finished while the lock was held");
+        assert!(
+            no_store,
+            "a store folder was written while the lock was held"
+        );
+        assert!(no_trust, "trust.json was written while the lock was held");
+        answer
+    });
+    assert_eq!(code, (0, String::new()));
+    let file = parse_trust_file(&scene.trust().unwrap()).unwrap();
+    assert_eq!(install_of(&file, "jira").hash, scene.hash());
+    assert_eq!(file.approval(&agent.hash).map(|a| a.at_ms), Some(5));
+    assert_eq!(scene.store(), BTreeSet::from([scene.hash()]));
+}

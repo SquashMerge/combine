@@ -2,13 +2,13 @@
 //! user's approval of an entry's definition. The user approves in their own terminal, after
 //! seeing the definition. Only this module writes settings.json.
 
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::host_files;
 use crate::settings::{self, ArgWord, Entry, EntryState, Settings, Slot, SETTINGS_MAX_BYTES};
 
 /// What `combine approvals` was asked to do.
@@ -62,45 +62,18 @@ fn ask(shown: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> io::Result<
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
+const SETTINGS_LOCK: &str = ".settings.json.lock";
+
 /// The lock file beside `settings` that `combine approvals` holds while it compares and
 /// replaces settings.json, so two of its writers never both replace the same file.
 pub fn settings_lock_path(settings: &Path) -> PathBuf {
-    let dir = match settings.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    dir.join(".settings.json.lock")
-}
-
-/// Opens the lock file and takes it, waiting while another writer holds it. It is released
-/// when the returned file is dropped, or when the process ends.
-fn take_settings_lock(settings: &Path) -> io::Result<File> {
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(settings_lock_path(settings))?;
-    lock.lock()?;
-    Ok(lock)
+    host_files::lock_path(settings, SETTINGS_LOCK)
 }
 
 /// The settings.json beside the daemon.json in use: `--config`'s directory, else
 /// `$HOME/.config/combine/`.
 pub fn settings_path(config: Option<PathBuf>, home: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(config) = config {
-        let dir = match config.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        return Ok(dir.join("settings.json"));
-    }
-    home.map(|home| home.join(".config/combine/settings.json"))
-        .ok_or_else(|| {
-            "HOME is not set, so settings.json can't be found; pass --config <path of daemon.json>"
-                .to_string()
-        })
+    host_files::config_dir(config, home, "settings.json").map(|dir| dir.join("settings.json"))
 }
 
 fn needs_quotes(word: &str) -> bool {
@@ -197,10 +170,14 @@ enum Loaded {
 }
 
 fn read(path: &Path) -> io::Result<Loaded> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Loaded::Text(text)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Loaded::Missing),
-        Err(e) => Err(e),
+    match host_files::read_bytes(path)? {
+        Some(bytes) => String::from_utf8(bytes).map(Loaded::Text).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            )
+        }),
+        None => Ok(Loaded::Missing),
     }
 }
 
@@ -237,39 +214,15 @@ fn write_approvals(
     if bytes.len() > SETTINGS_MAX_BYTES {
         return Err(WriteFailure::TooLarge);
     }
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
+    let lock = host_files::lock_beside(path, SETTINGS_LOCK).map_err(WriteFailure::Io)?;
+    let now = read(path).map_err(WriteFailure::Io)?;
+    let result = if same(original, &now) {
+        host_files::write_atomic_0600(path, bytes.as_bytes()).map_err(WriteFailure::Io)
+    } else {
+        Err(WriteFailure::Changed)
     };
-    let lock = take_settings_lock(path).map_err(WriteFailure::Io)?;
-    let temp = dir.join(format!(".settings.json.{}.tmp", std::process::id()));
-    let result = write_temp(&temp, bytes.as_bytes())
-        .map_err(WriteFailure::Io)
-        .and_then(|()| {
-            let now = read(path).map_err(WriteFailure::Io)?;
-            if same(original, &now) {
-                std::fs::rename(&temp, path).map_err(WriteFailure::Io)
-            } else {
-                Err(WriteFailure::Changed)
-            }
-        });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    } else if let Ok(dir) = File::open(dir) {
-        let _ = dir.sync_all();
-    }
     drop(lock);
     result
-}
-
-fn write_temp(temp: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }
 
 enum WriteFailure {
