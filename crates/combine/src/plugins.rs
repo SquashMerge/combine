@@ -1,0 +1,887 @@
+//! `combine plugin install <dir>`: reads a plugin folder once, shows the user exactly what it
+//! holds, and on a yes writes the store folder `plugins/<plugin hash>/` and then the install
+//! record in trust.json. The user approves in their own terminal. The trust.json write is the
+//! commit point: a store folder no install names is garbage, and is removed under the lock.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Number, Value};
+
+use crate::approvals::{quote_word, Confirm, ConfirmError};
+use crate::host_files;
+use crate::plugin_manifest::{
+    check_loader_files, check_plugin, parse_plugin_manifest, plugin_hash, sha256_hex,
+    valid_plugin_segment, ParamFormat, ParamKind, ParamProperty, ParamSchema, PluginManifest,
+    RefreshPolicy, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
+    PLUGIN_PATH_MAX_BYTES,
+};
+use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
+
+const TRUST_FILE: &str = "trust.json";
+const TRUST_LOCK: &str = ".trust.json.lock";
+const PLUGINS_DIR: &str = "plugins";
+const MANIFEST_FILE: &str = "plugin.json";
+
+/// Why a command stopped: a refusal exits 1, anything else exits 2.
+enum Stop {
+    Refused(String),
+    Failed(String),
+}
+
+type Step<T> = Result<T, Stop>;
+
+fn refused<T>(message: impl Into<String>) -> Step<T> {
+    Err(Stop::Refused(message.into()))
+}
+
+fn failed<T>(message: impl Into<String>) -> Step<T> {
+    Err(Stop::Failed(message.into()))
+}
+
+/// The files of a plugin folder, each read once, and the names the walk left out.
+struct Tree {
+    /// By relative path, in byte order.
+    files: Vec<(String, Vec<u8>)>,
+    skipped: Vec<String>,
+}
+
+impl Tree {
+    fn refs(&self) -> Vec<(&str, &[u8])> {
+        self.files
+            .iter()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+            .collect()
+    }
+
+    fn hashes(&self) -> Vec<(String, String)> {
+        self.files
+            .iter()
+            .map(|(path, bytes)| (path.clone(), sha256_hex(bytes)))
+            .collect()
+    }
+}
+
+struct Walker {
+    root_name: String,
+    files: Vec<(String, Vec<u8>)>,
+    skipped: Vec<String>,
+    total: usize,
+}
+
+fn symlink_refusal(relative: &str) -> Stop {
+    Stop::Refused(format!(
+        "the plugin holds a symlink or special file at {}; a plugin holds only regular files and folders",
+        quote_word(relative)
+    ))
+}
+
+impl Walker {
+    fn visit(&mut self, folder: &Path, prefix: &str, depth: usize) -> Step<()> {
+        let entries = fs::read_dir(folder)
+            .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", folder.display())))?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", folder.display())))?;
+            names.push(entry.file_name());
+        }
+        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        for name in names {
+            let shown = name.to_string_lossy().into_owned();
+            let relative = format!("{prefix}{shown}");
+            if name.as_bytes().first() == Some(&b'.') {
+                self.skipped.push(relative);
+                continue;
+            }
+            let path = folder.join(&name);
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", path.display())))?;
+            if !meta.is_dir() && !meta.is_file() {
+                return Err(symlink_refusal(&relative));
+            }
+            if !name.to_str().is_some_and(valid_plugin_segment) {
+                let parent = if prefix.is_empty() {
+                    self.root_name.clone()
+                } else {
+                    prefix.trim_end_matches('/').to_owned()
+                };
+                return refused(format!(
+                    "a file or folder name under {} isn't 1 to 128 bytes of A-Z, a-z, 0-9, _, . and -",
+                    quote_word(&parent)
+                ));
+            }
+            if depth >= PLUGIN_DEPTH_MAX && meta.is_dir() {
+                return refused(format!(
+                    "the plugin nests deeper than {PLUGIN_DEPTH_MAX} levels"
+                ));
+            }
+            if relative.len() > PLUGIN_PATH_MAX_BYTES {
+                return refused(format!(
+                    "{} is {} bytes; a plugin path is at most {PLUGIN_PATH_MAX_BYTES}",
+                    quote_word(&relative),
+                    relative.len()
+                ));
+            }
+            if meta.is_dir() {
+                self.visit(&path, &format!("{relative}/"), depth + 1)?;
+            } else {
+                self.read_file(&path, &relative, &meta)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the file once. The opened file must be the regular file the walk saw.
+    fn read_file(&mut self, path: &Path, relative: &str, seen: &fs::Metadata) -> Step<()> {
+        if self.files.len() >= PLUGIN_FILES_MAX {
+            return refused(format!(
+                "the plugin holds more than {PLUGIN_FILES_MAX} files"
+            ));
+        }
+        let io_error = |e: io::Error| Stop::Failed(format!("cannot read {}: {e}", path.display()));
+        let file = File::open(path).map_err(io_error)?;
+        let opened = file.metadata().map_err(io_error)?;
+        if !opened.is_file() || opened.dev() != seen.dev() || opened.ino() != seen.ino() {
+            return Err(symlink_refusal(relative));
+        }
+        let too_big = |size: usize| {
+            Stop::Refused(format!(
+                "{relative} is {size} bytes; a plugin file is at most {PLUGIN_FILE_MAX_BYTES}"
+            ))
+        };
+        if opened.len() > PLUGIN_FILE_MAX_BYTES as u64 {
+            return Err(too_big(usize::try_from(opened.len()).unwrap_or(usize::MAX)));
+        }
+        let mut bytes = Vec::new();
+        file.take(PLUGIN_FILE_MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        if bytes.len() > PLUGIN_FILE_MAX_BYTES {
+            return Err(too_big(bytes.len()));
+        }
+        self.total += bytes.len();
+        if self.total > PLUGIN_BYTES_MAX {
+            return refused(format!(
+                "the plugin's files are {} bytes; the limit is {PLUGIN_BYTES_MAX}",
+                self.total
+            ));
+        }
+        self.files.push((relative.to_owned(), bytes));
+        Ok(())
+    }
+}
+
+/// Walks the plugin folder `root` (which may itself be a symlink to a folder): names in byte
+/// order, dot-names skipped and listed, symlinks and special files refused, every file read once.
+fn walk(root: &Path) -> Step<Tree> {
+    let shown = root.display();
+    match fs::metadata(root) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return refused("it isn't a folder"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return refused("it isn't a folder"),
+        Err(e) => return failed(format!("cannot read {shown}: {e}")),
+    }
+    let mut walker = Walker {
+        root_name: shown.to_string(),
+        files: Vec::new(),
+        skipped: Vec::new(),
+        total: 0,
+    };
+    walker.visit(root, "", 1)?;
+    if !walker.files.iter().any(|(path, _)| path == MANIFEST_FILE) {
+        return refused(format!("{shown} has no plugin.json"));
+    }
+    walker
+        .files
+        .sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    Ok(Tree {
+        files: walker.files,
+        skipped: walker.skipped,
+    })
+}
+
+/// A walked folder whose plugin.json passed the three phases of checks.
+struct Checked {
+    manifest: PluginManifest,
+    hash: String,
+}
+
+fn check_tree(dir: &Path, tree: &Tree) -> Step<Checked> {
+    let refs = tree.refs();
+    let manifest_bytes = refs
+        .iter()
+        .find(|(path, _)| *path == MANIFEST_FILE)
+        .map_or(&[][..], |(_, bytes)| *bytes);
+    let manifest = parse_plugin_manifest(manifest_bytes)
+        .and_then(|manifest| check_plugin(&manifest).map(|()| manifest))
+        .and_then(|manifest| check_loader_files(&manifest, &refs).map(|()| manifest))
+        .map_err(|e| {
+            Stop::Refused(format!(
+                "{} can't be used ({}): {}",
+                dir.join(MANIFEST_FILE).display(),
+                e.kind.as_str(),
+                e.detail
+            ))
+        })?;
+    Ok(Checked {
+        manifest,
+        hash: plugin_hash(&refs),
+    })
+}
+
+/// What an installed plugin's store folder holds, when it still holds exactly that plugin.
+struct Installed {
+    files: Vec<(String, String)>,
+    manifest: PluginManifest,
+}
+
+fn read_installed(trust_dir: &Path, install: &PluginInstall) -> Option<Installed> {
+    let tree = walk(&trust_dir.join(PLUGINS_DIR).join(&install.hash)).ok()?;
+    if !tree.skipped.is_empty() || plugin_hash(&tree.refs()) != install.hash {
+        return None;
+    }
+    let manifest_bytes = tree
+        .files
+        .iter()
+        .find(|(path, _)| path == MANIFEST_FILE)
+        .map(|(_, bytes)| bytes)?;
+    let manifest = parse_plugin_manifest(manifest_bytes).ok()?;
+    Some(Installed {
+        files: tree.hashes(),
+        manifest,
+    })
+}
+
+fn scope_text(scope: &Scope) -> String {
+    match scope {
+        Scope::Host => "this host".to_owned(),
+        Scope::Project(path) => format!("the project {}", quote_word(path)),
+    }
+}
+
+fn type_name(kind: ParamKind) -> &'static str {
+    match kind {
+        ParamKind::String => "string",
+        ParamKind::Integer => "integer",
+        ParamKind::Number => "number",
+        ParamKind::Boolean => "boolean",
+    }
+}
+
+fn params_line(schema: &ParamSchema) -> String {
+    if schema.properties.is_empty() {
+        return "none".to_owned();
+    }
+    schema
+        .properties
+        .iter()
+        .map(|(name, property)| {
+            let mut notes = vec![type_name(property.kind).to_owned()];
+            if let Some(key) = &property.setting {
+                notes.push(format!("setting {key}"));
+            }
+            if property.default.is_some() {
+                notes.push("default".to_owned());
+            }
+            if schema.required.contains(name) {
+                notes.push("required".to_owned());
+            }
+            format!("{name} ({})", notes.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn object(mut entries: Vec<(&str, Value)>) -> Value {
+    entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut map = Map::new();
+    for (key, value) in entries {
+        map.insert(key.to_owned(), value);
+    }
+    Value::Object(map)
+}
+
+fn property_json(property: &ParamProperty) -> Value {
+    let mut entries = vec![("type", Value::from(type_name(property.kind)))];
+    let mut text = |name, value: &Option<String>| {
+        if let Some(value) = value {
+            entries.push((name, Value::from(value.as_str())));
+        }
+    };
+    text("title", &property.title);
+    text("description", &property.description);
+    text("x-combine-setting", &property.setting);
+    if let Some(values) = &property.enum_values {
+        entries.push(("enum", Value::Array(values.clone())));
+    }
+    for (name, value) in [
+        ("const", &property.const_value),
+        ("default", &property.default),
+    ] {
+        if let Some(value) = value {
+            entries.push((name, value.clone()));
+        }
+    }
+    for (name, value) in [
+        ("minLength", property.min_length),
+        ("maxLength", property.max_length),
+    ] {
+        if let Some(value) = value {
+            entries.push((name, Value::from(value)));
+        }
+    }
+    for (name, value) in [
+        ("minimum", &property.minimum),
+        ("maximum", &property.maximum),
+    ] {
+        if let Some(value) = value {
+            entries.push((name, Value::Number(Number::clone(value))));
+        }
+    }
+    if let Some(pattern) = &property.pattern {
+        entries.push(("pattern", Value::from(pattern.text.as_str())));
+    }
+    if let Some(format) = property.format {
+        let name = match format {
+            ParamFormat::DateTime => "date-time",
+            ParamFormat::Uri => "uri",
+        };
+        entries.push(("format", Value::from(name)));
+    }
+    object(entries)
+}
+
+/// A panel type's params as the user is shown them: the normalized schema, compact, keys in
+/// byte order. No params at all is the empty schema.
+fn params_json(schema: &ParamSchema) -> String {
+    let properties = object(
+        schema
+            .properties
+            .iter()
+            .map(|(name, property)| (name.as_str(), property_json(property)))
+            .collect(),
+    );
+    let mut entries = vec![
+        ("type", Value::from("object")),
+        ("additionalProperties", Value::Bool(false)),
+        ("properties", properties),
+    ];
+    if !schema.required.is_empty() {
+        let required = schema
+            .required
+            .iter()
+            .map(|name| Value::from(name.as_str()));
+        entries.push(("required", Value::Array(required.collect())));
+    }
+    if let Some(title) = &schema.title {
+        entries.push(("title", Value::from(title.as_str())));
+    }
+    if let Some(description) = &schema.description {
+        entries.push(("description", Value::from(description.as_str())));
+    }
+    object(entries).to_string()
+}
+
+fn refresh_text(refresh: RefreshPolicy) -> String {
+    match refresh {
+        RefreshPolicy::Manual => "refresh on request".to_owned(),
+        RefreshPolicy::Interval { secs } => format!("refresh every {secs} s"),
+    }
+}
+
+fn capabilities_text(manifest: &PluginManifest) -> String {
+    if manifest.capabilities.is_empty() {
+        "none".to_owned()
+    } else {
+        format!("cli {}", manifest.capabilities.join(", "))
+    }
+}
+
+/// What a first install shows.
+fn fresh_display(scope: &Scope, new: &Checked, tree: &Tree) -> String {
+    let manifest = &new.manifest;
+    let mut text = format!(
+        "install {} {} for {}\n  files:\n",
+        manifest.name,
+        manifest.release,
+        scope_text(scope)
+    );
+    for (path, hash) in tree.hashes() {
+        text.push_str(&format!("    {hash}  {path}\n"));
+    }
+    if !tree.skipped.is_empty() {
+        let skipped: Vec<String> = tree.skipped.iter().map(|path| quote_word(path)).collect();
+        text.push_str(&format!("  skipped: {}\n", skipped.join(", ")));
+    }
+    text.push_str("  panel types:\n");
+    for (name, panel) in &manifest.panels {
+        text.push_str(&format!(
+            "    {name}: {}, loader {}, {}\n      params: {}\n",
+            panel.produces,
+            panel.loader,
+            refresh_text(panel.refresh),
+            params_line(&panel.params)
+        ));
+    }
+    text.push_str(&format!(
+        "  capabilities: {}\n  plugin hash: {}\n",
+        capabilities_text(manifest),
+        new.hash
+    ));
+    text
+}
+
+/// What a reinstall shows: the change from the installed plugin to this one.
+fn reinstall_display(
+    scope: &Scope,
+    old: &PluginInstall,
+    before: Option<&Installed>,
+    new: &Checked,
+    tree: &Tree,
+) -> String {
+    let manifest = &new.manifest;
+    let mut text = format!(
+        "reinstall {} for {}: {} -> {}\n",
+        manifest.name,
+        scope_text(scope),
+        old.release,
+        manifest.release
+    );
+    let now = tree.hashes();
+    match before {
+        None => {
+            text.push_str(
+                "  files: the installed files can't be read; every file is shown as new\n",
+            );
+            for (path, hash) in &now {
+                text.push_str(&format!("    + {hash}  {path}\n"));
+            }
+        }
+        Some(before) => {
+            text.push_str("  files:\n");
+            text.push_str(&files_diff(&before.files, &now));
+        }
+    }
+    let empty = BTreeMap::new();
+    let was_panels = before.map_or(&empty, |before| &before.manifest.panels);
+    let added: Vec<&str> = manifest
+        .panels
+        .keys()
+        .filter(|name| !was_panels.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    let removed: Vec<&str> = was_panels
+        .keys()
+        .filter(|name| !manifest.panels.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    text.push_str(&format!(
+        "  panel types: {}\n",
+        change_list(&[("+", &added), ("-", &removed)])
+    ));
+    let changed: Vec<(&String, String, String)> = manifest
+        .panels
+        .iter()
+        .filter_map(|(name, panel)| {
+            let was = was_panels.get(name)?;
+            let (was, now) = (params_json(&was.params), params_json(&panel.params));
+            (was != now).then_some((name, was, now))
+        })
+        .collect();
+    if changed.is_empty() {
+        text.push_str("  params: unchanged\n");
+    }
+    for (name, was, now) in changed {
+        text.push_str(&format!(
+            "  params: {name} changed\n    was: {was}\n    now: {now}\n"
+        ));
+    }
+    let was_caps: BTreeSet<&str> = before
+        .iter()
+        .flat_map(|before| before.manifest.capabilities.iter().map(String::as_str))
+        .collect();
+    let now_caps: BTreeSet<&str> = manifest.capabilities.iter().map(String::as_str).collect();
+    let added: Vec<&str> = now_caps.difference(&was_caps).copied().collect();
+    let removed: Vec<&str> = was_caps.difference(&now_caps).copied().collect();
+    let caps = if added.is_empty() && removed.is_empty() {
+        "unchanged".to_owned()
+    } else {
+        let part = |sign: &str, labels: &[&str]| {
+            (!labels.is_empty()).then(|| format!("{sign} cli {}", labels.join(", ")))
+        };
+        [part("+", &added), part("-", &removed)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    text.push_str(&format!("  capabilities: {caps}\n"));
+    text.push_str(&format!("  plugin hash: {} -> {}\n", old.hash, new.hash));
+    text
+}
+
+fn change_list(parts: &[(&str, &[&str])]) -> String {
+    let shown: Vec<String> = parts
+        .iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(sign, names)| format!("{sign} {}", names.join(", ")))
+        .collect();
+    if shown.is_empty() {
+        "unchanged".to_owned()
+    } else {
+        shown.join("; ")
+    }
+}
+
+fn files_diff(before: &[(String, String)], now: &[(String, String)]) -> String {
+    let old: BTreeMap<&[u8], (&str, &str)> = before
+        .iter()
+        .map(|(path, hash)| (path.as_bytes(), (path.as_str(), hash.as_str())))
+        .collect();
+    let new: BTreeMap<&[u8], (&str, &str)> = now
+        .iter()
+        .map(|(path, hash)| (path.as_bytes(), (path.as_str(), hash.as_str())))
+        .collect();
+    let keys: BTreeSet<&[u8]> = old.keys().chain(new.keys()).copied().collect();
+    let mut text = String::new();
+    let mut unchanged = 0usize;
+    for key in keys {
+        match (old.get(key), new.get(key)) {
+            (None, Some((path, hash))) => text.push_str(&format!("    + {hash}  {path}\n")),
+            (Some((path, hash)), None) => text.push_str(&format!("    - {hash}  {path}\n")),
+            (Some((path, was)), Some((_, now))) if was != now => {
+                text.push_str(&format!("    ~ {was} -> {now}  {path}\n"));
+            }
+            _ => unchanged += 1,
+        }
+    }
+    text.push_str(&format!("    {unchanged} unchanged\n"));
+    text
+}
+
+/// The canonical path of `--project`: a folder with a UTF-8 path.
+fn project_scope(project: &Path) -> Step<Scope> {
+    let canonical = fs::canonicalize(project)
+        .ok()
+        .filter(|path| path.is_dir())
+        .and_then(|path| path.to_str().map(str::to_owned))
+        .filter(|path| path.len() <= crate::trust_file::TRUST_PATH_MAX_BYTES);
+    match canonical {
+        Some(path) => Ok(Scope::Project(path)),
+        None => failed(format!(
+            "--project {} isn't a folder",
+            quote_word(&project.to_string_lossy())
+        )),
+    }
+}
+
+fn trust_problem(path: &Path, kind: &str, detail: &str) -> Stop {
+    Stop::Failed(format!(
+        "{} can't be used ({kind}): {detail}",
+        path.display()
+    ))
+}
+
+fn read_trust(path: &Path) -> Step<(Option<Vec<u8>>, TrustFile)> {
+    let bytes = host_files::read_bytes(path)
+        .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", path.display())))?;
+    let file = match &bytes {
+        None => TrustFile::empty(),
+        Some(bytes) => {
+            parse_trust_file(bytes).map_err(|e| trust_problem(path, e.kind.as_str(), &e.detail))?
+        }
+    };
+    Ok((bytes, file))
+}
+
+fn find_install<'a>(file: &'a TrustFile, scope: &Scope, name: &str) -> Option<&'a PluginInstall> {
+    file.plugins()
+        .iter()
+        .find(|install| install.scope == *scope && install.name == name)
+}
+
+/// Writes exactly the bytes the walk kept to `plugins/.tmp-<pid>-<n>/` and renames it to
+/// `plugins/<hash>`. A folder already there is reused when it holds exactly this plugin.
+/// Returns whether this call created it.
+fn write_store(trust_dir: &Path, hash: &str, tree: &Tree) -> Step<bool> {
+    let store = trust_dir.join(PLUGINS_DIR);
+    let target = store.join(hash);
+    let io_error =
+        |path: &Path, e: io::Error| Stop::Failed(format!("cannot write {}: {e}", path.display()));
+    if fs::symlink_metadata(&target).is_ok() {
+        let holds = walk(&target)
+            .map(|held| held.skipped.is_empty() && plugin_hash(&held.refs()) == hash)
+            .unwrap_or(false);
+        return if holds {
+            Ok(false)
+        } else {
+            failed(format!(
+                "{} exists but doesn't hold plugin {hash}; remove it and install again",
+                target.display()
+            ))
+        };
+    }
+    let mut folders = fs::DirBuilder::new();
+    folders.recursive(true).mode(0o700);
+    folders.create(&store).map_err(|e| io_error(&store, e))?;
+    let temp = (0u32..)
+        .map(|n| store.join(format!(".tmp-{}-{n}", std::process::id())))
+        .find_map(
+            |path| match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => Some(Ok(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            },
+        )
+        .unwrap_or_else(|| Err(io::Error::other("no free temp folder")))
+        .map_err(|e| io_error(&store, e))?;
+    let written = write_files(&temp, tree)
+        .and_then(|()| fs::rename(&temp, &target))
+        .and_then(|()| File::open(&store).and_then(|dir| dir.sync_all()));
+    if let Err(e) = written {
+        let _ = fs::remove_dir_all(&temp);
+        let _ = fs::remove_dir_all(&target);
+        return Err(io_error(&target, e));
+    }
+    Ok(true)
+}
+
+fn write_files(folder: &Path, tree: &Tree) -> io::Result<()> {
+    let mut folders = fs::DirBuilder::new();
+    folders.recursive(true).mode(0o700);
+    for (path, bytes) in &tree.files {
+        let target = folder.join(path);
+        if let Some(parent) = target.parent() {
+            folders.create(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&target)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+fn is_hash(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Removes every `plugins/<64 hex>` folder no install names, and this process's temp folders.
+/// Errors are ignored: a folder left behind is removed by the next install.
+fn clean_store(trust_dir: &Path, file: &TrustFile) {
+    let named: BTreeSet<&str> = file
+        .plugins()
+        .iter()
+        .map(|install| install.hash.as_str())
+        .collect();
+    let temp_prefix = format!(".tmp-{}-", std::process::id());
+    let Ok(entries) = fs::read_dir(trust_dir.join(PLUGINS_DIR)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let garbage =
+            (is_hash(&name) && !named.contains(name.as_str())) || name.starts_with(&temp_prefix);
+        let is_folder = fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.is_dir());
+        if garbage && is_folder {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// What the install of (scope, name) was when the user was shown the plugin.
+#[derive(PartialEq, Eq)]
+struct Shown {
+    hash: String,
+    release: String,
+}
+
+fn shown_of(install: Option<&PluginInstall>) -> Option<Shown> {
+    install.map(|install| Shown {
+        hash: install.hash.clone(),
+        release: install.release.to_string(),
+    })
+}
+
+/// Step 8: under the trust lock, the store and then the install record.
+fn commit(
+    trust_dir: &Path,
+    install: PluginInstall,
+    tree: &Tree,
+    shown: Option<Shown>,
+) -> Step<TrustFile> {
+    let path = trust_dir.join(TRUST_FILE);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(trust_dir)
+        .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", trust_dir.display())))?;
+    let lock = host_files::lock_beside(&path, TRUST_LOCK)
+        .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", path.display())))?;
+    let (first, current) = read_trust(&path)?;
+    if shown_of(find_install(&current, &install.scope, &install.name)) != shown {
+        return refused(format!(
+            "the installed {} changed while you were asked; run install again",
+            install.name
+        ));
+    }
+    let hash = install.hash.clone();
+    let created = write_store(trust_dir, &hash, tree)?;
+    let outcome = write_record(&path, &current, first.as_deref(), install);
+    if outcome.is_err() && created {
+        let _ = fs::remove_dir_all(trust_dir.join(PLUGINS_DIR).join(&hash));
+    }
+    let next = outcome?;
+    clean_store(trust_dir, &next);
+    drop(lock);
+    Ok(next)
+}
+
+fn write_record(
+    path: &Path,
+    current: &TrustFile,
+    first: Option<&[u8]>,
+    install: PluginInstall,
+) -> Step<TrustFile> {
+    let next = current
+        .with_install(install)
+        .map_err(|e| Stop::Refused(e.detail))?;
+    let encoded = next.encode();
+    if encoded.len() > TRUST_MAX_BYTES {
+        return failed(format!(
+            "the new trust.json would be over {TRUST_MAX_BYTES} bytes"
+        ));
+    }
+    parse_trust_file(encoded.as_bytes())
+        .map_err(|e| trust_problem(path, e.kind.as_str(), &e.detail))?;
+    let now = host_files::read_bytes(path)
+        .map_err(|e| Stop::Failed(format!("cannot read {}: {e}", path.display())))?;
+    if now.as_deref() != first {
+        return refused("trust.json changed; run install again");
+    }
+    host_files::write_atomic_0600(path, encoded.as_bytes())
+        .map_err(|e| Stop::Failed(format!("cannot write {}: {e}", path.display())))?;
+    Ok(next)
+}
+
+/// The decisions of one install, after the arguments are understood.
+fn install(
+    dir: &Path,
+    project: Option<&Path>,
+    trust_dir: &Path,
+    confirm: &mut dyn Confirm,
+    out: &mut dyn Write,
+) -> Step<()> {
+    let scope = match project {
+        Some(project) => project_scope(project)?,
+        None => Scope::Host,
+    };
+    let tree = walk(dir).map_err(|stop| match stop {
+        Stop::Refused(detail) => {
+            Stop::Refused(format!("{} can't be installed: {detail}", dir.display()))
+        }
+        other => other,
+    })?;
+    let checked = check_tree(dir, &tree)?;
+    let manifest = &checked.manifest;
+    let (_, current) = read_trust(&trust_dir.join(TRUST_FILE))?;
+    let existing = find_install(&current, &scope, &manifest.name);
+    if let Some(existing) = existing {
+        if existing.hash == checked.hash {
+            let _ = writeln!(
+                out,
+                "{} {} is already installed for {} with this plugin hash",
+                manifest.name,
+                existing.release,
+                scope_text(&scope)
+            );
+            return Ok(());
+        }
+    }
+    let record = PluginInstall {
+        scope: scope.clone(),
+        name: manifest.name.clone(),
+        release: manifest.release,
+        hash: checked.hash.clone(),
+        at_ms: now_ms(),
+    };
+    current
+        .with_install(record.clone())
+        .map_err(|e| Stop::Refused(e.detail))?;
+    let display = match existing {
+        None => fresh_display(&scope, &checked, &tree),
+        Some(old) => {
+            let before = read_installed(trust_dir, old);
+            reinstall_display(&scope, old, before.as_ref(), &checked, &tree)
+        }
+    };
+    let shown = shown_of(existing);
+    match confirm.confirm(&display) {
+        Ok(true) => {}
+        Ok(false) => return refused("not installed; nothing changed"),
+        Err(ConfirmError::NoTerminal) => {
+            return failed(
+                "install asks on a terminal, and none is attached: run it in your own shell",
+            );
+        }
+        Err(ConfirmError::Io(e)) => return failed(format!("cannot ask on the terminal: {e}")),
+    }
+    commit(trust_dir, record, &tree, shown)?;
+    let _ = writeln!(
+        out,
+        "installed {} {} for {} (plugin hash {})",
+        manifest.name,
+        manifest.release,
+        scope_text(&scope),
+        checked.hash
+    );
+    Ok(())
+}
+
+/// Runs `combine plugin install <dir>` with the trust files in `trust_dir`. Returns the exit
+/// code: 0 installed or already installed, 1 refused, declined or a malformed plugin, 2 usage,
+/// config or IO.
+pub fn run(
+    dir: &Path,
+    project: Option<&Path>,
+    trust_dir: &Path,
+    confirm: &mut dyn Confirm,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    match install(dir, project, trust_dir, confirm, out) {
+        Ok(()) => 0,
+        Err(Stop::Refused(message)) => {
+            let _ = writeln!(err, "combine: {message}");
+            1
+        }
+        Err(Stop::Failed(message)) => {
+            let _ = writeln!(err, "combine: {message}");
+            2
+        }
+    }
+}
+
+/// The folder holding trust.json and the plugin store: beside the daemon.json in use.
+pub fn trust_dir_path(config: Option<PathBuf>, home: Option<&Path>) -> Result<PathBuf, String> {
+    host_files::config_dir(config, home, TRUST_FILE)
+}

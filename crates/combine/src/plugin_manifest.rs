@@ -1,0 +1,1237 @@
+//! plugin.json as `combine plugin install` checks it: the strict parse, the three phases of
+//! checks, the file list text and plugin hash, and the name, release and path grammars. It
+//! mirrors `combined`'s `model/plugin_manifest.rs`, plus the `produces`, `min_minor` and
+//! descriptor rules of `core/plugins.rs` (phase 2), byte for byte in what it accepts and what it
+//! says; `tests/plugin_parity.rs` locks the two together. Pure: no I/O.
+//!
+//! The checks run in three phases and the first failure wins: [`parse_plugin_manifest`] (phase
+//! 1), [`check_plugin`] (phase 2) and [`check_loader_files`] (phase 3).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use regex::Regex;
+use serde_json::{Number, Value};
+use sha2::{Digest, Sha256};
+
+use crate::strict_json::{parse_strict, StrictJsonError, StrictValue, STRICT_DEPTH_MAX};
+
+/// The most bytes plugin.json may hold.
+pub const PLUGIN_MANIFEST_MAX_BYTES: usize = 65_536;
+/// The most files a plugin holds.
+pub const PLUGIN_FILES_MAX: usize = 64;
+/// The most bytes of one plugin file.
+pub const PLUGIN_FILE_MAX_BYTES: usize = 204_800;
+/// The most bytes of all a plugin's files.
+pub const PLUGIN_BYTES_MAX: usize = 1_048_576;
+/// The most bytes of a plugin path.
+pub const PLUGIN_PATH_MAX_BYTES: usize = 512;
+/// The most segments of a plugin path.
+pub const PLUGIN_DEPTH_MAX: usize = 8;
+/// The most panel types a plugin declares.
+pub const PANEL_TYPES_MAX: usize = 16;
+/// The most parameters a panel type declares.
+pub const PARAMS_MAX: usize = 32;
+/// The most values an `enum` lists.
+pub const ENUM_MAX: usize = 64;
+/// The most bytes of a parameter pattern.
+pub const PARAM_PATTERN_MAX_BYTES: usize = 1_024;
+/// The most bytes of a title.
+pub const TITLE_MAX_BYTES: usize = 256;
+/// The most bytes of a description.
+pub const DESCRIPTION_MAX_BYTES: usize = 1_024;
+/// The most CLI labels a plugin declares.
+pub const CAPABILITIES_MAX: usize = 64;
+/// The shortest `refresh.interval_secs`.
+pub const INTERVAL_MIN_SECS: u32 = 10;
+/// The longest `refresh.interval_secs`.
+pub const INTERVAL_MAX_SECS: u32 = 86_400;
+/// The most bytes of a string parameter value.
+pub const PARAM_STRING_MAX_BYTES: usize = 4_096;
+
+/// The one plugin.json version.
+pub const PLUGIN_MANIFEST_VERSION: u64 = 1;
+
+/// What kind of rule a manifest broke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestErrorKind {
+    TooLarge,
+    Json,
+    DuplicateKey,
+    Version,
+    Schema,
+    Plugin,
+    Capabilities,
+    Panel,
+    Params,
+    Files,
+}
+
+impl ManifestErrorKind {
+    /// The stable lower-case spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ManifestErrorKind::TooLarge => "too_large",
+            ManifestErrorKind::Json => "json",
+            ManifestErrorKind::DuplicateKey => "duplicate_key",
+            ManifestErrorKind::Version => "version",
+            ManifestErrorKind::Schema => "schema",
+            ManifestErrorKind::Plugin => "plugin",
+            ManifestErrorKind::Capabilities => "capabilities",
+            ManifestErrorKind::Panel => "panel",
+            ManifestErrorKind::Params => "params",
+            ManifestErrorKind::Files => "files",
+        }
+    }
+}
+
+/// The first rule a plugin broke. A detail never holds file text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestError {
+    pub kind: ManifestErrorKind,
+    pub detail: String,
+}
+
+impl ManifestError {
+    pub fn new(kind: ManifestErrorKind, detail: impl Into<String>) -> ManifestError {
+        ManifestError {
+            kind,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for ManifestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.kind.as_str(), self.detail)
+    }
+}
+
+impl std::error::Error for ManifestError {}
+
+/// A plugin's `MAJOR.MINOR.PATCH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Release {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl Release {
+    /// Parses `C.C.C`, each `C` being `0|[1-9][0-9]{0,8}`.
+    pub fn parse(text: &str) -> Option<Release> {
+        let mut parts = text.split('.');
+        let major = number_part(parts.next()?)?;
+        let minor = number_part(parts.next()?)?;
+        let patch = number_part(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Release {
+            major,
+            minor,
+            patch,
+        })
+    }
+}
+
+fn number_part(text: &str) -> Option<u32> {
+    let bytes = text.as_bytes();
+    let well_formed = !bytes.is_empty()
+        && bytes.len() <= 9
+        && bytes.iter().all(u8::is_ascii_digit)
+        && (bytes[0] != b'0' || bytes.len() == 1);
+    if well_formed {
+        text.parse().ok()
+    } else {
+        None
+    }
+}
+
+impl fmt::Display for Release {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// How often a panel type's loader runs by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshPolicy {
+    Manual,
+    Interval { secs: u32 },
+}
+
+/// The type of a parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamKind {
+    String,
+    Integer,
+    Number,
+    Boolean,
+}
+
+impl ParamKind {
+    fn parse(text: &str) -> Option<ParamKind> {
+        match text {
+            "string" => Some(ParamKind::String),
+            "integer" => Some(ParamKind::Integer),
+            "number" => Some(ParamKind::Number),
+            "boolean" => Some(ParamKind::Boolean),
+            _ => None,
+        }
+    }
+}
+
+/// The `format` of a string parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamFormat {
+    DateTime,
+    Uri,
+}
+
+/// A parameter's `pattern`: unanchored, compiled when the manifest is parsed.
+#[derive(Debug, Clone)]
+pub struct ParamPattern {
+    pub text: String,
+    pub regex: Regex,
+}
+
+impl PartialEq for ParamPattern {
+    fn eq(&self, other: &ParamPattern) -> bool {
+        self.text == other.text
+    }
+}
+
+/// One parameter of a panel type.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamProperty {
+    pub kind: ParamKind,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub enum_values: Option<Vec<Value>>,
+    pub const_value: Option<Value>,
+    pub default: Option<Value>,
+    pub min_length: Option<u64>,
+    pub max_length: Option<u64>,
+    pub minimum: Option<Number>,
+    pub maximum: Option<Number>,
+    pub pattern: Option<ParamPattern>,
+    pub format: Option<ParamFormat>,
+    /// The space settings key that supplies the value when a panel gives none.
+    pub setting: Option<String>,
+}
+
+/// A panel type's parameters.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ParamSchema {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub required: BTreeSet<String>,
+    pub properties: BTreeMap<String, ParamProperty>,
+}
+
+/// One panel type a plugin offers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelType {
+    pub title: String,
+    pub produces: String,
+    pub min_minor: u32,
+    pub loader: String,
+    pub refresh: RefreshPolicy,
+    pub paging: Option<Value>,
+    pub columns: Option<Value>,
+    pub x_axis: Option<Value>,
+    pub params: ParamSchema,
+}
+
+/// A parsed plugin.json.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginManifest {
+    pub name: String,
+    pub release: Release,
+    pub description: Option<String>,
+    /// The CLI labels the plugin's loaders may call, in byte order.
+    pub capabilities: Vec<String>,
+    pub panels: BTreeMap<String, PanelType>,
+}
+
+/// `[a-z][a-z0-9-]{0,31}`.
+pub fn valid_plugin_name(text: &str) -> bool {
+    text.len() <= 32
+        && lower_start(text, |b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
+        })
+}
+
+/// `[a-z][a-z0-9-]{0,63}`.
+pub fn valid_panel_type(text: &str) -> bool {
+    text.len() <= 64
+        && lower_start(text, |b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
+        })
+}
+
+/// `[a-z][a-z0-9_]{0,63}`.
+pub fn valid_param_name(text: &str) -> bool {
+    text.len() <= 64
+        && lower_start(text, |b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
+        })
+}
+
+/// `[a-z0-9][a-z0-9-]{0,63}`.
+pub fn valid_cli_label(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn lower_start(text: &str, rest: impl Fn(u8) -> bool) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty() && bytes[0].is_ascii_lowercase() && bytes[1..].iter().all(|b| rest(*b))
+}
+
+/// A plugin path: 1 to 512 bytes and at most 8 segments joined by `/`, each 1 to 128 bytes of
+/// `[A-Za-z0-9_.-]` that doesn't start with `.`.
+pub fn valid_plugin_path(text: &str) -> bool {
+    if text.is_empty() || text.len() > PLUGIN_PATH_MAX_BYTES {
+        return false;
+    }
+    let segments: Vec<&str> = text.split('/').collect();
+    segments.len() <= PLUGIN_DEPTH_MAX && segments.iter().all(|s| valid_plugin_segment(s))
+}
+
+/// One path segment of a plugin: 1 to 128 bytes of `[A-Za-z0-9_.-]`, not starting with `.`.
+pub fn valid_plugin_segment(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 128
+        && !text.starts_with('.')
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// The shape of a space settings key: `<namespace>.<name>`, at most 128 bytes.
+pub fn settings_key_shape(text: &str) -> bool {
+    let Some((namespace, name)) = text.split_once('.') else {
+        return false;
+    };
+    let name_bytes = name.as_bytes();
+    valid_plugin_name(namespace)
+        && !name_bytes.is_empty()
+        && name_bytes.len() <= 95
+        && (name_bytes[0].is_ascii_lowercase() || name_bytes[0].is_ascii_digit())
+        && name_bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'_' | b'.' | b'-')
+        })
+}
+
+/// Whether `text` is in the namespace Combine reserves for itself.
+pub fn settings_key_reserved(text: &str) -> bool {
+    text.split_once('.')
+        .is_some_and(|(namespace, _)| namespace == "combine")
+}
+
+/// A space settings key a plugin may bind and a user may set.
+pub fn valid_settings_key(text: &str) -> bool {
+    settings_key_shape(text) && !settings_key_reserved(text)
+}
+
+fn fail(kind: ManifestErrorKind, detail: impl Into<String>) -> ManifestError {
+    ManifestError::new(kind, detail)
+}
+
+fn no_control(text: &str) -> bool {
+    !text.chars().any(char::is_control)
+}
+
+fn valid_title(text: &str) -> bool {
+    !text.is_empty() && text.len() <= TITLE_MAX_BYTES && no_control(text)
+}
+
+fn valid_description(text: &str) -> bool {
+    text.len() <= DESCRIPTION_MAX_BYTES && no_control(text)
+}
+
+fn sorted(entries: &[(String, StrictValue)]) -> Vec<(&str, &StrictValue)> {
+    let mut sorted: Vec<(&str, &StrictValue)> = entries
+        .iter()
+        .map(|(key, value)| (key.as_str(), value))
+        .collect();
+    sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    sorted
+}
+
+fn field<'a>(entries: &'a [(String, StrictValue)], name: &str) -> Option<&'a StrictValue> {
+    entries
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
+}
+
+/// Parses plugin.json: phase 1 of the checks. Rows 1 to 8, then rows 9a, 11 and 12 for each panel
+/// type in byte order.
+pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestError> {
+    if bytes.len() > PLUGIN_MANIFEST_MAX_BYTES {
+        return Err(fail(
+            ManifestErrorKind::TooLarge,
+            format!(
+                "plugin.json is {} bytes; the limit is {PLUGIN_MANIFEST_MAX_BYTES}",
+                bytes.len()
+            ),
+        ));
+    }
+    let root = parse_strict(bytes).map_err(|error| match error {
+        StrictJsonError::Json { line, column } => fail(
+            ManifestErrorKind::Json,
+            format!("plugin.json isn't valid JSON (line {line}, column {column})"),
+        ),
+        StrictJsonError::DuplicateKey { line, column } => fail(
+            ManifestErrorKind::DuplicateKey,
+            format!("plugin.json repeats a key in one object (line {line}, column {column})"),
+        ),
+        StrictJsonError::TooDeep => fail(
+            ManifestErrorKind::Json,
+            format!("plugin.json nests deeper than {STRICT_DEPTH_MAX} levels"),
+        ),
+    })?;
+    let version_ok = root
+        .get("version")
+        .and_then(StrictValue::as_number)
+        .and_then(Number::as_u64)
+        == Some(PLUGIN_MANIFEST_VERSION);
+    let Some(top) = root.as_object().filter(|_| version_ok) else {
+        return Err(fail(
+            ManifestErrorKind::Version,
+            format!("plugin.json must be an object whose version is {PLUGIN_MANIFEST_VERSION}"),
+        ));
+    };
+    const TOP: [&str; 6] = [
+        "version",
+        "name",
+        "release",
+        "description",
+        "capabilities",
+        "panels",
+    ];
+    if top.iter().any(|(key, _)| !TOP.contains(&key.as_str())) {
+        return Err(fail(
+            ManifestErrorKind::Schema,
+            "plugin.json has a field that isn't part of the manifest",
+        ));
+    }
+    for name in ["name", "release", "panels"] {
+        if field(top, name).is_none() {
+            return Err(fail(
+                ManifestErrorKind::Schema,
+                format!("{name} is missing"),
+            ));
+        }
+    }
+    for (name, article) in [
+        ("name", "a string"),
+        ("release", "a string"),
+        ("description", "a string"),
+        ("capabilities", "an object"),
+        ("panels", "an object"),
+    ] {
+        let Some(value) = field(top, name) else {
+            continue;
+        };
+        let right = if article == "a string" {
+            value.as_str().is_some()
+        } else {
+            value.as_object().is_some()
+        };
+        if !right {
+            return Err(fail(
+                ManifestErrorKind::Schema,
+                format!("{name} must be {article}"),
+            ));
+        }
+    }
+    let name = field(top, "name")
+        .and_then(StrictValue::as_str)
+        .unwrap_or("");
+    if !valid_plugin_name(name) {
+        return Err(fail(
+            ManifestErrorKind::Plugin,
+            "name must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter",
+        ));
+    }
+    let release_text = field(top, "release")
+        .and_then(StrictValue::as_str)
+        .unwrap_or("");
+    let release = Release::parse(release_text).ok_or_else(|| {
+        fail(
+            ManifestErrorKind::Plugin,
+            "release must be MAJOR.MINOR.PATCH, each a number of at most 9 digits without leading zeros",
+        )
+    })?;
+    let description = match field(top, "description").and_then(StrictValue::as_str) {
+        Some(text) if !valid_description(text) => {
+            return Err(fail(
+                ManifestErrorKind::Plugin,
+                "description must be a string of at most 1024 bytes with no control characters",
+            ));
+        }
+        other => other.map(str::to_owned),
+    };
+    let capabilities = match field(top, "capabilities") {
+        Some(value) => parse_capabilities(value)?,
+        None => Vec::new(),
+    };
+    let panels = field(top, "panels")
+        .and_then(StrictValue::as_object)
+        .unwrap_or(&[]);
+    if panels.is_empty() || panels.len() > PANEL_TYPES_MAX {
+        return Err(fail(
+            ManifestErrorKind::Panel,
+            format!(
+                "panels must hold 1 to {PANEL_TYPES_MAX} panel types; it holds {}",
+                panels.len()
+            ),
+        ));
+    }
+    let panels = sorted(panels);
+    if panels.iter().any(|(t, _)| !valid_panel_type(t)) {
+        return Err(fail(
+            ManifestErrorKind::Panel,
+            "panels has a name that isn't 1 to 64 bytes of a-z, 0-9 and -, starting with a letter",
+        ));
+    }
+    for (t, value) in &panels {
+        check_panel_fields(t, value)?;
+    }
+    let mut parsed = BTreeMap::new();
+    for (t, value) in &panels {
+        parsed.insert((*t).to_owned(), parse_panel_type(t, value)?);
+    }
+    Ok(PluginManifest {
+        name: name.to_owned(),
+        release,
+        description,
+        capabilities,
+        panels: parsed,
+    })
+}
+
+fn parse_capabilities(value: &StrictValue) -> Result<Vec<String>, ManifestError> {
+    let caps = |detail: String| fail(ManifestErrorKind::Capabilities, detail);
+    let entries = value.as_object().unwrap_or(&[]);
+    if entries.iter().any(|(key, _)| key != "cli") {
+        return Err(caps("capabilities has a field other than cli".to_owned()));
+    }
+    let Some(cli) = field(entries, "cli") else {
+        return Ok(Vec::new());
+    };
+    let labels: Option<Vec<&str>> = cli
+        .as_array()
+        .and_then(|items| items.iter().map(StrictValue::as_str).collect());
+    let Some(labels) = labels else {
+        return Err(caps(
+            "capabilities.cli must be a list of strings".to_owned(),
+        ));
+    };
+    if labels.len() > CAPABILITIES_MAX {
+        return Err(caps(format!(
+            "capabilities.cli holds {} labels; the limit is {CAPABILITIES_MAX}",
+            labels.len()
+        )));
+    }
+    for (i, label) in labels.iter().enumerate() {
+        if !valid_cli_label(label) {
+            return Err(caps(format!(
+                "capabilities.cli[{i}] must be 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit"
+            )));
+        }
+        if let Some(j) = labels[..i].iter().position(|earlier| earlier == label) {
+            return Err(caps(format!(
+                "capabilities.cli[{i}] repeats capabilities.cli[{j}]"
+            )));
+        }
+    }
+    let mut labels: Vec<String> = labels.into_iter().map(str::to_owned).collect();
+    labels.sort();
+    Ok(labels)
+}
+
+const PANEL_FIELDS: [&str; 9] = [
+    "title",
+    "produces",
+    "min_minor",
+    "loader",
+    "refresh",
+    "paging",
+    "columns",
+    "x_axis",
+    "params",
+];
+
+fn check_panel_fields(t: &str, value: &StrictValue) -> Result<(), ManifestError> {
+    let panel = |detail: String| fail(ManifestErrorKind::Panel, detail);
+    let Some(entries) = value.as_object() else {
+        return Err(panel(format!("panels.{t} must be an object")));
+    };
+    if entries
+        .iter()
+        .any(|(key, _)| !PANEL_FIELDS.contains(&key.as_str()))
+    {
+        return Err(panel(format!(
+            "panels.{t} has a field that isn't part of a panel type"
+        )));
+    }
+    for name in ["title", "produces", "loader"] {
+        if field(entries, name).is_none() {
+            return Err(panel(format!("panels.{t}.{name} is missing")));
+        }
+    }
+    Ok(())
+}
+
+fn parse_panel_type(t: &str, value: &StrictValue) -> Result<PanelType, ManifestError> {
+    let panel = |detail: String| fail(ManifestErrorKind::Panel, detail);
+    let entries = value.as_object().unwrap_or(&[]);
+    let title = field(entries, "title")
+        .and_then(StrictValue::as_str)
+        .filter(|text| valid_title(text))
+        .ok_or_else(|| {
+            panel(format!(
+                "panels.{t}.title must be 1 to {TITLE_MAX_BYTES} bytes with no control characters"
+            ))
+        })?;
+    let produces = field(entries, "produces")
+        .and_then(StrictValue::as_str)
+        .ok_or_else(|| panel(format!("panels.{t}.produces must be a string")))?;
+    let min_minor = match field(entries, "min_minor") {
+        None => 0,
+        Some(value) => value
+            .as_number()
+            .and_then(Number::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                panel(format!(
+                    "panels.{t}.min_minor must be an integer of at least 0"
+                ))
+            })?,
+    };
+    let loader = field(entries, "loader")
+        .and_then(StrictValue::as_str)
+        .filter(|text| valid_plugin_path(text))
+        .ok_or_else(|| {
+            panel(format!(
+                "panels.{t}.loader must be a relative path of 1 to 512 bytes and at most 8 segments of 1 to 128 bytes of A-Z, a-z, 0-9, _, . and -, none starting with ."
+            ))
+        })?;
+    let refresh = match field(entries, "refresh") {
+        None => RefreshPolicy::Manual,
+        Some(value) => {
+            let interval = value
+                .as_object()
+                .filter(|entries| entries.len() == 1)
+                .and_then(|entries| field(entries, "interval_secs"))
+                .ok_or_else(|| {
+                    panel(format!(
+                        "panels.{t}.refresh must be an object with interval_secs only"
+                    ))
+                })?;
+            let secs = interval
+                .as_number()
+                .and_then(Number::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (INTERVAL_MIN_SECS..=INTERVAL_MAX_SECS).contains(n))
+                .ok_or_else(|| {
+                    panel(format!(
+                        "panels.{t}.refresh.interval_secs must be from {INTERVAL_MIN_SECS} to {INTERVAL_MAX_SECS}"
+                    ))
+                })?;
+            RefreshPolicy::Interval { secs }
+        }
+    };
+    let params = match field(entries, "params") {
+        Some(value) => parse_param_schema(t, value)?,
+        None => ParamSchema::default(),
+    };
+    let plain = |name: &str| field(entries, name).map(StrictValue::to_value);
+    Ok(PanelType {
+        title: title.to_owned(),
+        produces: produces.to_owned(),
+        min_minor,
+        loader: loader.to_owned(),
+        refresh,
+        paging: plain("paging"),
+        columns: plain("columns"),
+        x_axis: plain("x_axis"),
+        params,
+    })
+}
+
+const PARAM_TOP_KEYWORDS: [&str; 6] = [
+    "type",
+    "additionalProperties",
+    "properties",
+    "required",
+    "title",
+    "description",
+];
+
+fn parse_param_schema(t: &str, value: &StrictValue) -> Result<ParamSchema, ManifestError> {
+    let params = |detail: String| fail(ManifestErrorKind::Params, detail);
+    let prefix = format!("panels.{t}.params");
+    let entries = value.as_object().unwrap_or(&[]);
+    let properties = field(entries, "properties").and_then(StrictValue::as_object);
+    let shaped = value.as_object().is_some()
+        && field(entries, "type").and_then(StrictValue::as_str) == Some("object")
+        && matches!(
+            field(entries, "additionalProperties"),
+            Some(StrictValue::Bool(false))
+        );
+    let Some(properties) = properties.filter(|_| shaped) else {
+        return Err(params(format!(
+            "{prefix} must be an object with type \"object\", additionalProperties false and properties"
+        )));
+    };
+    if entries
+        .iter()
+        .any(|(key, _)| !PARAM_TOP_KEYWORDS.contains(&key.as_str()))
+    {
+        return Err(params(format!(
+            "{prefix} has a keyword outside the parameter subset"
+        )));
+    }
+    if properties.len() > PARAMS_MAX {
+        return Err(params(format!(
+            "{prefix}.properties holds {} parameters; the limit is {PARAMS_MAX}",
+            properties.len()
+        )));
+    }
+    let properties = sorted(properties);
+    if properties.iter().any(|(name, _)| !valid_param_name(name)) {
+        return Err(params(format!(
+            "{prefix}.properties has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter"
+        )));
+    }
+    let mut required = BTreeSet::new();
+    if let Some(list) = field(entries, "required") {
+        let refusal = || {
+            params(format!(
+                "{prefix}.required must list distinct declared parameters"
+            ))
+        };
+        let items = list.as_array().ok_or_else(refusal)?;
+        for item in items {
+            let name = item.as_str().ok_or_else(refusal)?;
+            let declared = properties.iter().any(|(declared, _)| *declared == name);
+            if !declared || !required.insert(name.to_owned()) {
+                return Err(refusal());
+            }
+        }
+    }
+    let title = optional_text(entries, "title", &prefix, ManifestErrorKind::Params, true)?;
+    let description = optional_text(
+        entries,
+        "description",
+        &prefix,
+        ManifestErrorKind::Params,
+        false,
+    )?;
+    let mut parsed = BTreeMap::new();
+    for (name, property) in &properties {
+        parsed.insert(
+            (*name).to_owned(),
+            parse_property(&format!("{prefix}.properties.{name}"), property)?,
+        );
+    }
+    Ok(ParamSchema {
+        title,
+        description,
+        required,
+        properties: parsed,
+    })
+}
+
+/// A `title` (`is_title`) or `description` that follows row 5's text, when the object has one.
+fn optional_text(
+    entries: &[(String, StrictValue)],
+    name: &str,
+    prefix: &str,
+    kind: ManifestErrorKind,
+    is_title: bool,
+) -> Result<Option<String>, ManifestError> {
+    let Some(value) = field(entries, name) else {
+        return Ok(None);
+    };
+    let text = value.as_str().filter(|text| {
+        if is_title {
+            valid_title(text)
+        } else {
+            valid_description(text)
+        }
+    });
+    match text {
+        Some(text) => Ok(Some(text.to_owned())),
+        None if is_title => Err(fail(
+            kind,
+            format!("{prefix}.{name} must be 1 to {TITLE_MAX_BYTES} bytes with no control characters"),
+        )),
+        None => Err(fail(
+            kind,
+            format!("{prefix}.{name} must be a string of at most {DESCRIPTION_MAX_BYTES} bytes with no control characters"),
+        )),
+    }
+}
+
+const PROPERTY_KEYWORDS: [&str; 13] = [
+    "type",
+    "title",
+    "description",
+    "enum",
+    "const",
+    "default",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "pattern",
+    "format",
+    "x-combine-setting",
+];
+
+fn is_scalar(value: &Value) -> bool {
+    matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+}
+
+fn length_bound(value: &StrictValue) -> Option<u64> {
+    value
+        .as_number()
+        .and_then(Number::as_u64)
+        .filter(|n| *n <= PARAM_STRING_MAX_BYTES as u64)
+}
+
+fn parse_property(prefix: &str, value: &StrictValue) -> Result<ParamProperty, ManifestError> {
+    let params = |detail: String| fail(ManifestErrorKind::Params, detail);
+    let Some(entries) = value.as_object() else {
+        return Err(params(format!("{prefix} must be an object")));
+    };
+    if entries
+        .iter()
+        .any(|(key, _)| !PROPERTY_KEYWORDS.contains(&key.as_str()))
+    {
+        return Err(params(format!(
+            "{prefix} has a keyword outside the parameter subset"
+        )));
+    }
+    let kind = field(entries, "type")
+        .and_then(StrictValue::as_str)
+        .and_then(ParamKind::parse)
+        .ok_or_else(|| {
+            params(format!(
+                "{prefix}.type must be string, integer, number or boolean"
+            ))
+        })?;
+    let has = |name: &str| field(entries, name).is_some();
+    if kind != ParamKind::String
+        && ["minLength", "maxLength", "pattern", "format"]
+            .iter()
+            .any(|n| has(n))
+    {
+        return Err(params(format!(
+            "{prefix}: minLength, maxLength, pattern and format apply only to a string"
+        )));
+    }
+    if !matches!(kind, ParamKind::Integer | ParamKind::Number)
+        && ["minimum", "maximum"].iter().any(|n| has(n))
+    {
+        return Err(params(format!(
+            "{prefix}: minimum and maximum apply only to an integer or a number"
+        )));
+    }
+    let min_length = field(entries, "minLength").map(length_bound);
+    let max_length = field(entries, "maxLength").map(length_bound);
+    let lengths_ok = match (min_length, max_length) {
+        (Some(None), _) | (_, Some(None)) => false,
+        (Some(Some(min)), Some(Some(max))) => min <= max,
+        _ => true,
+    };
+    if !lengths_ok {
+        return Err(params(format!(
+            "{prefix}.minLength and maxLength must be integers from 0 to {PARAM_STRING_MAX_BYTES}, minLength at most maxLength"
+        )));
+    }
+    let bound = |name: &str| field(entries, name).map(|v| v.as_number().cloned());
+    let (minimum, maximum) = (bound("minimum"), bound("maximum"));
+    let bounds_ok = match (&minimum, &maximum) {
+        (Some(None), _) | (_, Some(None)) => false,
+        (Some(Some(min)), Some(Some(max))) => {
+            if kind == ParamKind::Integer {
+                min.is_i64() && max.is_i64() && min.as_i64() <= max.as_i64()
+            } else {
+                min.as_f64() <= max.as_f64()
+            }
+        }
+        (Some(Some(only)), None) | (None, Some(Some(only))) => {
+            kind != ParamKind::Integer || only.is_i64()
+        }
+        (None, None) => true,
+    };
+    if !bounds_ok {
+        return Err(params(format!(
+            "{prefix}.minimum and maximum must be numbers (integers for an integer), minimum at most maximum"
+        )));
+    }
+    let pattern = match field(entries, "pattern") {
+        None => None,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .filter(|text| !text.is_empty() && text.len() <= PARAM_PATTERN_MAX_BYTES)
+                .ok_or_else(|| {
+                    params(format!(
+                        "{prefix}.pattern must be 1 to {PARAM_PATTERN_MAX_BYTES} bytes"
+                    ))
+                })?;
+            let regex = Regex::new(text).map_err(|_| {
+                params(format!(
+                    "{prefix}.pattern isn't a regular expression the daemon's regex engine accepts"
+                ))
+            })?;
+            Some(ParamPattern {
+                text: text.to_owned(),
+                regex,
+            })
+        }
+    };
+    let format = match field(entries, "format") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some("date-time") => Some(ParamFormat::DateTime),
+            Some("uri") => Some(ParamFormat::Uri),
+            _ => {
+                return Err(params(format!("{prefix}.format must be date-time or uri")));
+            }
+        },
+    };
+    let enum_values = match field(entries, "enum") {
+        None => None,
+        Some(value) => {
+            let refusal = || {
+                params(format!(
+                    "{prefix}.enum must hold 1 to {ENUM_MAX} distinct strings, numbers or booleans"
+                ))
+            };
+            let items: Vec<Value> = value
+                .as_array()
+                .ok_or_else(refusal)?
+                .iter()
+                .map(StrictValue::to_value)
+                .collect();
+            let distinct = items
+                .iter()
+                .enumerate()
+                .all(|(i, item)| !items[..i].contains(item));
+            if items.is_empty()
+                || items.len() > ENUM_MAX
+                || !items.iter().all(is_scalar)
+                || !distinct
+            {
+                return Err(refusal());
+            }
+            Some(items)
+        }
+    };
+    let scalar = |name: &str| -> Result<Option<Value>, ManifestError> {
+        match field(entries, name).map(StrictValue::to_value) {
+            None => Ok(None),
+            Some(value) if is_scalar(&value) => Ok(Some(value)),
+            Some(_) => Err(params(format!(
+                "{prefix}.{name} must be a string, number or boolean"
+            ))),
+        }
+    };
+    let const_value = scalar("const")?;
+    let default = scalar("default")?;
+    let title = optional_text(entries, "title", prefix, ManifestErrorKind::Params, true)?;
+    let description = optional_text(
+        entries,
+        "description",
+        prefix,
+        ManifestErrorKind::Params,
+        false,
+    )?;
+    let setting = match field(entries, "x-combine-setting") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .filter(|key| valid_settings_key(key))
+                .ok_or_else(|| {
+                    params(format!(
+                        "{prefix}.x-combine-setting must be a space settings key outside the combine. namespace"
+                    ))
+                })?
+                .to_owned(),
+        ),
+    };
+    Ok(ParamProperty {
+        kind,
+        title,
+        description,
+        enum_values,
+        const_value,
+        default,
+        min_length: min_length.flatten(),
+        max_length: max_length.flatten(),
+        minimum: minimum.flatten(),
+        maximum: maximum.flatten(),
+        pattern,
+        format,
+        setting,
+    })
+}
+
+/// Phase 3: each loader names a file of the plugin, and the file is UTF-8 text.
+pub fn check_loader_files(
+    manifest: &PluginManifest,
+    files: &[(&str, &[u8])],
+) -> Result<(), ManifestError> {
+    for (t, panel) in &manifest.panels {
+        let Some((_, bytes)) = files.iter().find(|(path, _)| *path == panel.loader) else {
+            return Err(fail(
+                ManifestErrorKind::Files,
+                format!("panels.{t}.loader names no file of the plugin"),
+            ));
+        };
+        if std::str::from_utf8(bytes).is_err() {
+            return Err(fail(
+                ManifestErrorKind::Files,
+                format!("panels.{t}.loader isn't UTF-8 text"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The file list text: one line `<sha256 hex of the file>  <path>\n` per file, in byte order of
+/// the path.
+pub fn file_list_text(files: &[(&str, &[u8])]) -> String {
+    let mut ordered: Vec<&(&str, &[u8])> = files.iter().collect();
+    ordered.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut text = String::new();
+    for (path, bytes) in ordered {
+        text.push_str(&sha256_hex(bytes));
+        text.push_str("  ");
+        text.push_str(path);
+        text.push('\n');
+    }
+    text
+}
+
+/// The plugin hash: the lowercase hex SHA-256 of the file list text.
+pub fn plugin_hash(files: &[(&str, &[u8])]) -> String {
+    sha256_hex(file_list_text(files).as_bytes())
+}
+
+/// The lowercase hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        hex.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        hex.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    hex
+}
+
+/// The bytes a string takes between the quotes of its JSON encoding.
+pub fn json_len(text: &str) -> usize {
+    text.chars()
+        .map(|c| match c {
+            '\u{0}'..='\u{1f}' => 6,
+            '"' | '\\' => 2,
+            other => other.len_utf8(),
+        })
+        .sum()
+}
+
+/// The record types a daemon ships, as a `produces` names them.
+const RECORD_TYPES: [&str; 6] = [
+    "combine/row@1",
+    "combine/issue@1",
+    "combine/pull_request@1",
+    "combine/check@1",
+    "combine/log@1",
+    "combine/series@1",
+];
+
+const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1";
+
+fn refuse(detail: String) -> ManifestError {
+    fail(ManifestErrorKind::Panel, detail)
+}
+
+/// Phase 2 of the checks, for each panel type in byte order: what it `produces` against the
+/// record types a daemon ships, then `min_minor`, then its descriptor.
+pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
+    for (t, panel) in &manifest.panels {
+        if !RECORD_TYPES.contains(&panel.produces.as_str()) {
+            return Err(refuse(format!(
+                "panels.{t}.produces must be one of {PRODUCES}"
+            )));
+        }
+        if panel.min_minor != 0 {
+            return Err(refuse(format!(
+                "panels.{t}.min_minor is {}; this daemon ships minor 0 of {}",
+                panel.min_minor, panel.produces
+            )));
+        }
+        check_descriptor(&manifest.name, t, panel)?;
+    }
+    Ok(())
+}
+
+const COLUMNS_SHAPE: &str = "columns must be a list of objects with a string id, label and type";
+const COLUMNS_MAX: usize = 32;
+const COLUMN_LABEL_MAX_BYTES: usize = 512;
+const PLUGIN_NAME_MAX_BYTES: usize = 64;
+
+/// A panel type's descriptor rules, in the daemon's order: the shape of `paging`, `columns` and
+/// `x_axis`, then the record type's own rules for columns, `x_axis` and `paging`, then the
+/// plugin's name. A JSON null for any of the three is refused.
+fn check_descriptor(
+    plugin_name: &str,
+    panel_type: &str,
+    panel: &PanelType,
+) -> Result<(), ManifestError> {
+    let shape = |what: &str| refuse(format!("panels.{panel_type}: {what}"));
+    let paging = match &panel.paging {
+        None => None,
+        Some(value) => {
+            let text = |name: &str| value.get(name).and_then(Value::as_str);
+            let exact = value.as_object().is_some_and(|object| object.len() == 2);
+            match (exact, text("mode"), text("key")) {
+                (true, Some(mode), Some(key)) => Some((mode, key)),
+                _ => return Err(shape("paging must be an object with a string mode and key")),
+            }
+        }
+    };
+    let columns = match &panel.columns {
+        None => None,
+        Some(value) => {
+            let items = value.as_array().ok_or_else(|| shape(COLUMNS_SHAPE))?;
+            let mut specs = Vec::with_capacity(items.len());
+            for item in items {
+                let text = |name: &str| item.get(name).and_then(Value::as_str);
+                let exact = item.as_object().is_some_and(|object| object.len() == 3);
+                match (exact, text("id"), text("label"), text("type")) {
+                    (true, Some(id), Some(label), Some(column_type)) => {
+                        specs.push((id, label, column_type));
+                    }
+                    _ => return Err(shape(COLUMNS_SHAPE)),
+                }
+            }
+            Some(specs)
+        }
+    };
+    let x_axis = match &panel.x_axis {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| shape("x_axis must be a string"))?,
+        ),
+    };
+    let record_type = panel.produces.as_str();
+    let is_row = record_type == "combine/row@1";
+    let is_series = record_type == "combine/series@1";
+    let is_table = !is_series && record_type != "combine/log@1";
+    let refusal = check_columns(is_row, columns.as_deref())
+        .or_else(|| check_x_axis(is_series, x_axis))
+        .or_else(|| check_paging(record_type, is_table, paging))
+        .or_else(|| {
+            let valid = (1..=PLUGIN_NAME_MAX_BYTES).contains(&plugin_name.len())
+                && plugin_name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+                });
+            (!valid).then(|| "plugin is 1 to 64 bytes of a-z, 0-9, _, . and -".to_owned())
+        });
+    match refusal {
+        Some(message) => Err(shape(&message)),
+        None => Ok(()),
+    }
+}
+
+fn check_columns(is_row: bool, specs: Option<&[(&str, &str, &str)]>) -> Option<String> {
+    let specs = match (is_row, specs) {
+        (true, None) => {
+            return Some("combine/row@1 needs columns: 1 to 32 of {id, label, type}".to_owned())
+        }
+        (false, Some(_)) => return Some("columns are only for combine/row@1".to_owned()),
+        (false, None) => return None,
+        (true, Some(specs)) => specs,
+    };
+    if specs.is_empty() || specs.len() > COLUMNS_MAX {
+        return Some(format!(
+            "columns holds {} entries; combine/row@1 takes 1 to 32",
+            specs.len()
+        ));
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(specs.len());
+    for (id, label, column_type) in specs {
+        let bytes = id.as_bytes();
+        let id_ok = (1..=64).contains(&bytes.len())
+            && bytes[0].is_ascii_lowercase()
+            && bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_');
+        if !id_ok {
+            return Some(
+                "a column id is 1 to 64 bytes of a-z, 0-9 and _, starting with a letter".to_owned(),
+            );
+        }
+        if seen.contains(id) {
+            return Some("two columns share an id".to_owned());
+        }
+        let label_len = json_len(label);
+        if label_len == 0 || label_len > COLUMN_LABEL_MAX_BYTES {
+            return Some("a column label is 1 to 512 bytes".to_owned());
+        }
+        if !["text", "number", "time", "url", "state", "user", "tags"].contains(column_type) {
+            return Some(
+                "a column type is text, number, time, url, state, user or tags".to_owned(),
+            );
+        }
+        seen.push(id);
+    }
+    None
+}
+
+fn check_x_axis(is_series: bool, x_axis: Option<&str>) -> Option<String> {
+    match (is_series, x_axis) {
+        (true, None) => Some("combine/series@1 needs x_axis: time or category".to_owned()),
+        (false, Some(_)) => Some("x_axis is only for combine/series@1".to_owned()),
+        (false, None) | (true, Some("time" | "category")) => None,
+        (true, Some(_)) => Some("x_axis is time or category".to_owned()),
+    }
+}
+
+fn check_paging(record_type: &str, is_table: bool, paging: Option<(&str, &str)>) -> Option<String> {
+    let (mode, key) = paging?;
+    if !is_table {
+        return Some("combine/log@1 and combine/series@1 take no paging".to_owned());
+    }
+    if !matches!(mode, "append" | "snapshot") {
+        return Some("paging mode is append or snapshot".to_owned());
+    }
+    let wanted = if record_type == "combine/row@1" {
+        "/key"
+    } else {
+        "/ref"
+    };
+    (key != wanted).then(|| {
+        "paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1".to_owned()
+    })
+}
