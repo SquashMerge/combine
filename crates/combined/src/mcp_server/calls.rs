@@ -1,6 +1,7 @@
-//! The nine tools: their arguments, the wait for a verdict, the remove read-back, the event
-//! checks, the loader run, the results and the audit lines.
+//! The ten tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! checks, the loader run, the source list, the results and the audit lines.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -17,10 +18,10 @@ use crate::core::{
     RecordTypeRegistry, ResultOutcome, RunFailure, RunReport, TopicInfo, TopicRefusal, ValidResult,
     BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES,
 };
-use crate::model::Lifetime;
+use crate::model::{ArgWord, Lifetime, Slot};
 use crate::ports::{
-    LoaderEngineError, LoaderRequest, LoaderRun, RunErrorCode, LOADER_PARAMS_MAX_BYTES,
-    LOADER_SOURCE_MAX_BYTES,
+    CatalogEntry, LoaderEngineError, LoaderRequest, LoaderRun, RunErrorCode, SettingsState,
+    SourceCatalog, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES,
 };
 
 const LATER_MILESTONES_SUFFIX: &str = "create_panel makes static Mermaid and Markdown panels";
@@ -30,6 +31,8 @@ const RUN_LOADER_REPLY_MAX: usize = 65_536;
 /// The records and errors a `run_loader` reply starts from, before it is cut to fit.
 const RUN_LOADER_RECORDS: usize = 20;
 const RUN_LOADER_ERRORS: usize = 5;
+/// The most bytes of the encoded `list_sources` tool result, MCP text wrapper included.
+const LIST_SOURCES_MAX: usize = 786_432;
 const REMOVE_CONFLICT: &str = "the panel's files changed outside Combine, so it wasn't removed";
 
 #[derive(Clone, Copy)]
@@ -43,6 +46,7 @@ pub(super) enum Tool {
     Emit,
     ListTopics,
     RunLoader,
+    ListSources,
 }
 
 impl Tool {
@@ -57,6 +61,7 @@ impl Tool {
             "emit_event" => Some(Tool::Emit),
             "list_event_topics" => Some(Tool::ListTopics),
             "run_loader" => Some(Tool::RunLoader),
+            "list_sources" => Some(Tool::ListSources),
             _ => None,
         }
     }
@@ -72,6 +77,7 @@ impl Tool {
             Tool::Emit => "emit_event",
             Tool::ListTopics => "list_event_topics",
             Tool::RunLoader => "run_loader",
+            Tool::ListSources => "list_sources",
         }
     }
 }
@@ -470,6 +476,7 @@ impl McpServer {
             Tool::Emit => return Some(self.emit_event(arguments, api)),
             Tool::ListTopics => return Some(self.list_event_topics(arguments, api, id)),
             Tool::RunLoader => return Some(self.run_loader(arguments, api)),
+            Tool::ListSources => return Some(self.list_sources(arguments, api, id)),
         };
         self.audit_call(tool, &entry);
         reply.map(|reply| reply.result())
@@ -979,6 +986,66 @@ impl McpServer {
         ));
     }
 
+    /// Writes the one audit line of a `list_sources` call: how many sources the reply holds, or
+    /// the code the call was refused with. Never a label, a program or any other source text.
+    fn audit_list_sources(&self, end: Result<usize, &'static str>) {
+        let slot = self
+            .caller
+            .slot
+            .as_deref()
+            .map_or_else(|| "null".to_owned(), |slot| format!("{slot:?}"));
+        let end = match end {
+            Ok(sources) => format!("sources={sources}"),
+            Err(code) => format!("error={code}"),
+        };
+        self.audit.record(&format!(
+            "mcp list_sources space={:?} slot={slot} {end}",
+            self.caller.space.0
+        ));
+    }
+
+    /// The result JSON of `list_sources`: the settings state and the largest prefix of the sources
+    /// whose encoded result stays under the cap and fits one frame. Env names, never values.
+    fn list_sources(&self, arguments: Option<&RawValue>, api: &dyn PanelApi, id: &str) -> String {
+        if let Err(error) = parse_args::<ListArgs>(arguments) {
+            self.audit_list_sources(Err(error.code));
+            return error.reply().result();
+        }
+        let catalog = api.list_sources();
+        let sources: Vec<SourceJson<'_>> = catalog.sources.iter().map(SourceJson::of).collect();
+        let settings = SettingsJson::of(&catalog);
+        let result_of = |kept: usize| {
+            Reply {
+                text: to_json(&SourcesReply {
+                    settings: &settings,
+                    sources: &sources[..kept],
+                    truncated: kept < sources.len(),
+                }),
+                is_error: false,
+            }
+            .result()
+        };
+        let ok = |result: &str| result.len() < LIST_SOURCES_MAX && fits(Some(id), result);
+        let count = sources.len();
+        let full = result_of(count);
+        let (kept, result) = if ok(&full) {
+            (count, full)
+        } else {
+            let (mut fitting, mut over) = (0, count);
+            while over - fitting > 1 {
+                let middle = fitting + (over - fitting) / 2;
+                if ok(&result_of(middle)) {
+                    fitting = middle;
+                } else {
+                    over = middle;
+                }
+            }
+            (fitting, result_of(fitting))
+        };
+        self.audit_list_sources(Ok(kept));
+        result
+    }
+
     /// The result JSON of `list_event_topics`: the built-in topics and the largest prefix of the
     /// listened `agent/` topics whose encoded result stays under the cap and fits one frame.
     fn list_event_topics(
@@ -1090,6 +1157,146 @@ fn topic_json(info: &TopicInfo) -> String {
         names(&info.listeners.loaders),
         names(&info.listeners.agents),
     )
+}
+
+/// The `list_sources` result. The field order is the contract.
+#[derive(Serialize)]
+struct SourcesReply<'a> {
+    settings: &'a SettingsJson<'a>,
+    sources: &'a [SourceJson<'a>],
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct SettingsJson<'a> {
+    state: &'static str,
+    error: Option<SettingsErrorJson<'a>>,
+}
+
+/// A refused settings.json: the kind and the daemon's detail, which holds no file text.
+#[derive(Serialize)]
+struct SettingsErrorJson<'a> {
+    kind: &'static str,
+    message: &'a str,
+}
+
+impl<'a> SettingsJson<'a> {
+    fn of(catalog: &'a SourceCatalog) -> SettingsJson<'a> {
+        let error = match &catalog.settings {
+            SettingsState::Invalid(error) => Some(SettingsErrorJson {
+                kind: error.kind.as_str(),
+                message: &error.detail,
+            }),
+            SettingsState::Missing | SettingsState::Loaded => None,
+        };
+        SettingsJson {
+            state: catalog.settings.as_str(),
+            error,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SourceJson<'a> {
+    label: &'a str,
+    kind: &'static str,
+    state: &'static str,
+    program: &'a str,
+    args: Vec<String>,
+    slots: BTreeMap<&'a str, SlotJson<'a>>,
+    env: &'a [String],
+    output: &'static str,
+    timeout_ms: u64,
+    ttl_ms: u64,
+    cache: CacheJson,
+}
+
+impl<'a> SourceJson<'a> {
+    fn of(entry: &'a CatalogEntry) -> SourceJson<'a> {
+        SourceJson {
+            label: &entry.label,
+            kind: "cli",
+            state: entry.state.as_str(),
+            program: &entry.program,
+            args: entry
+                .args
+                .iter()
+                .map(|word| match word {
+                    ArgWord::Literal(text) => text.clone(),
+                    ArgWord::Slot(name) => format!("{{{name}}}"),
+                })
+                .collect(),
+            slots: entry
+                .slots
+                .iter()
+                .map(|(name, slot)| (name.as_str(), SlotJson::of(slot)))
+                .collect(),
+            env: &entry.env_names,
+            output: entry.output.as_str(),
+            timeout_ms: entry.timeout_ms,
+            ttl_ms: entry.ttl_ms,
+            cache: CacheJson {
+                fresh: entry.cache.fresh,
+                fetching: entry.cache.fetching,
+                backing_off: entry.cache.backing_off,
+                retry_in_ms: entry.cache.retry_in_ms,
+            },
+        }
+    }
+}
+
+/// One slot's type. A plain struct, so the fields keep this order and the unused ones are left
+/// out.
+#[derive(Serialize)]
+struct SlotJson<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pattern: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    values: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max: Option<i64>,
+}
+
+impl<'a> SlotJson<'a> {
+    fn of(slot: &'a Slot) -> SlotJson<'a> {
+        let none = SlotJson {
+            kind: "",
+            pattern: None,
+            values: None,
+            min: None,
+            max: None,
+        };
+        match slot {
+            Slot::String(pattern) => SlotJson {
+                kind: "string",
+                pattern: Some(pattern.text()),
+                ..none
+            },
+            Slot::OneOf(values) => SlotJson {
+                kind: "one_of",
+                values: Some(values),
+                ..none
+            },
+            Slot::Integer { min, max } => SlotJson {
+                kind: "integer",
+                min: Some(*min),
+                max: Some(*max),
+                ..none
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct CacheJson {
+    fresh: usize,
+    fetching: usize,
+    backing_off: usize,
+    retry_in_ms: Option<u64>,
 }
 
 /// How a `run_loader` call ended, for its audit line.
