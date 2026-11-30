@@ -12,7 +12,8 @@ use combine_protocol::HostId;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
-    Driver, EventLimits, LayoutTiming, PanelTiming, TerminalList, STATUS_PUSH_INTERVAL,
+    DeliveryLimits, Driver, EventLimits, LayoutTiming, PanelTiming, TerminalList,
+    STATUS_PUSH_INTERVAL,
 };
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
@@ -81,6 +82,12 @@ pub struct ServeOptions {
     pub status_push_interval: Duration,
     /// The space event bus's bounds and rates: starting values (SPEC, Space events).
     pub events: EventLimits,
+    /// Event delivery's bounds: starting values (SPEC, Space events).
+    pub delivery: DeliveryLimits,
+    /// Test builds only: further agent `app` values event delivery accepts besides
+    /// `VERIFIED_APPS`.
+    #[cfg(feature = "test-support")]
+    pub extra_verified_apps: Vec<String>,
 }
 
 impl Default for ServeOptions {
@@ -99,6 +106,9 @@ impl Default for ServeOptions {
             watch_answer_limit: 16,
             status_push_interval: STATUS_PUSH_INTERVAL,
             events: EventLimits::default(),
+            delivery: DeliveryLimits::default(),
+            #[cfg(feature = "test-support")]
+            extra_verified_apps: Vec::new(),
         }
     }
 }

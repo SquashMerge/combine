@@ -3,12 +3,12 @@
 use combine_protocol::{DroppedNotice, TermId};
 use tokio::sync::{mpsc, oneshot};
 
-#[cfg(feature = "test-support")]
-use crate::core::EventRead;
 use crate::core::{
-    ClientRender, EmitRefusal, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    TopicList,
+    ClientRender, ConnectionId, EmitRefusal, PanelApiError, PanelCreate, PanelList, PanelUpdate,
+    PanelView, SubscribeRefusal, Subscribed, TopicList,
 };
+#[cfg(feature = "test-support")]
+use crate::core::{DeliveryView, EventRead};
 use crate::model::{EventCursor, SpaceId};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
@@ -82,6 +82,26 @@ pub enum PanelCall {
     ListTopics {
         space: SpaceId,
         reply: oneshot::Sender<Result<TopicList, PanelApiError>>,
+    },
+    /// Subscribes `terminal` to the space's events from the MCP channel of `conn`. The outer
+    /// error is the call failing, the inner one delivery refusing the subscription.
+    Subscribe {
+        space: SpaceId,
+        conn: ConnectionId,
+        terminal: TermId,
+        patterns: Vec<String>,
+        reply: oneshot::Sender<Result<Result<Subscribed, SubscribeRefusal>, PanelApiError>>,
+    },
+    /// Ends the subscription of `terminal`, whichever channel made it. Answers whether there was
+    /// one.
+    Unsubscribe {
+        terminal: TermId,
+        reply: oneshot::Sender<Result<bool, PanelApiError>>,
+    },
+    /// Answers with what event delivery holds: the way tests read it.
+    #[cfg(feature = "test-support")]
+    ReadDelivery {
+        reply: oneshot::Sender<Result<DeliveryView, PanelApiError>>,
     },
     /// Answers with the space's ring after `after`: the way tests read the bus.
     #[cfg(feature = "test-support")]
@@ -238,6 +258,34 @@ impl PanelHandle {
             space: space.clone(),
             reply,
         })
+    }
+
+    /// Subscribes `terminal` to the space's events, from the MCP channel of `conn`.
+    pub fn subscribe(
+        &self,
+        space: &SpaceId,
+        conn: ConnectionId,
+        terminal: TermId,
+        patterns: Vec<String>,
+    ) -> Result<Result<Subscribed, SubscribeRefusal>, PanelApiError> {
+        self.call(|reply| PanelCall::Subscribe {
+            space: space.clone(),
+            conn,
+            terminal,
+            patterns,
+            reply,
+        })
+    }
+
+    /// Ends the subscription of `terminal`: whether there was one.
+    pub fn unsubscribe(&self, terminal: TermId) -> Result<bool, PanelApiError> {
+        self.call(|reply| PanelCall::Unsubscribe { terminal, reply })
+    }
+
+    /// What event delivery holds, for tests.
+    #[cfg(feature = "test-support")]
+    pub fn delivery_view(&self) -> Result<DeliveryView, PanelApiError> {
+        self.call(|reply| PanelCall::ReadDelivery { reply })
     }
 
     /// The space's ring after `after`, for tests.

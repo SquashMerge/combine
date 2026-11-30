@@ -1361,6 +1361,30 @@ fn head_and_events_after_follow_the_ring() {
 }
 
 #[test]
+fn ring_accessors_use_each_events_seq_not_the_host_order() {
+    let mut ids = Ids::new();
+    let mut bus = bus(EventLimits::default());
+    let (a, b) = (space("a"), space("b"));
+    for t in 1..=3 {
+        emit(&mut bus, &mut ids, "a", "{}", t);
+    }
+    for t in 4..=5 {
+        emit(&mut bus, &mut ids, "b", "{}", t);
+    }
+    emit(&mut bus, &mut ids, "a", "{}", 6);
+    let after =
+        |s: &SpaceId, seq: u64| -> Vec<u64> { bus.events_after(s, seq).map(|e| e.seq).collect() };
+    assert_eq!(bus.oldest_seq(&b), Some(1));
+    assert_eq!(after(&b, 0), [1, 2]);
+    assert_eq!(after(&b, 1), [2]);
+    assert_eq!(after(&b, 2), Vec::<u64>::new());
+    assert_eq!(bus.event(&b, 2).map(|e| e.seq), Some(2));
+    assert_eq!(bus.oldest_seq(&a), Some(1));
+    assert_eq!(after(&a, 3), [4]);
+    assert_eq!(bus.event(&a, 4).map(|e| e.seq), Some(4));
+}
+
+#[test]
 fn head_cursor_creates_the_bus_once() {
     let mut ids = Ids::new();
     let mut bus = bus(EventLimits::default());
