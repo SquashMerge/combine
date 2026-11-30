@@ -1088,6 +1088,10 @@ impl TerminalBackend for NoAgentState {
     async fn kill(&self, id: &TermId) -> BackendResult<()> {
         self.0.kill(id).await
     }
+
+    async fn remove(&self, id: &TermId) -> BackendResult<()> {
+        self.0.remove(id).await
+    }
 }
 
 #[test]

@@ -441,8 +441,12 @@ fn backend_errors_read_as_documented() {
         "unknown terminal fake:7"
     );
     assert_eq!(
-        BackendError::RemoteTerminal(id).to_string(),
+        BackendError::RemoteTerminal(id.clone()).to_string(),
         "fake:7 is another machine's terminal"
+    );
+    assert_eq!(
+        BackendError::StillRunning(id).to_string(),
+        "fake:7 is still running"
     );
     assert_eq!(
         BackendError::InvalidRequest("x".into()).to_string(),
