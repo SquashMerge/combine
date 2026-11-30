@@ -36,7 +36,7 @@ import {
   tileHolding,
 } from '../model/layout';
 import { closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
-import type { ActionSession, TerminalActionKind } from '../model/terminalActions';
+import { type ActionSession, type TerminalActionKind, sameSession } from '../model/terminalActions';
 import {
   ACTIVE_TERMINAL_TAB,
   type TerminalTabsContext,
@@ -760,20 +760,28 @@ export function App({
 
   /**
    * The listed terminal an action may act on now: in the terminal-action space, in `state`, as the
-   * newest live list shows it, with the session the action is then bound to.
+   * newest live list shows it, with the session the action is then bound to. `origin` is the
+   * session of the list the user acted on; an activation begun on another session is refused,
+   * never rebound to the newest list, where the same ID may name another program.
    */
   const actionableTerminal = useCallback(
-    (space: SpaceKey, id: TermId, state: TerminalSummary['state']): ActionableTerminal | null => {
+    (
+      space: SpaceKey,
+      id: TermId,
+      state: TerminalSummary['state'],
+      origin: ActionSession,
+    ): ActionableTerminal | null => {
       if (terminalActionSpace === null || !sameSpace(terminalActionSpace, space)) return null;
       const listed = listedTerminal(snapshotRef.current, space, id);
-      return listed !== null && listed.terminal.state === state ? listed : null;
+      if (listed === null || listed.terminal.state !== state) return null;
+      return sameSession(listed.session, origin) ? listed : null;
     },
     [terminalActionSpace],
   );
 
   const askEnd = useCallback(
-    (space: SpaceKey, id: TermId, opener: CloseOpener = 'pointer') => {
-      const listed = actionableTerminal(space, id, 'running');
+    (space: SpaceKey, id: TermId, opener: CloseOpener, origin: ActionSession) => {
+      const listed = actionableTerminal(space, id, 'running', origin);
       if (listed === null) return;
       setConfirmClose(null);
       setConfirmEnd({
@@ -788,8 +796,8 @@ export function App({
   );
 
   const removeTerminal = useCallback(
-    (space: SpaceKey, id: TermId) => {
-      const listed = actionableTerminal(space, id, 'exited');
+    (space: SpaceKey, id: TermId, origin: ActionSession) => {
+      const listed = actionableTerminal(space, id, 'exited', origin);
       if (listed === null) return;
       sendTerminalAction('remove', space, id, listed.terminal.name, listed.session);
     },
@@ -797,9 +805,15 @@ export function App({
   );
 
   const onTerminalAction = useCallback(
-    (space: SpaceKey, terminal: TerminalSummary, action: TerminalActionKind, opener: CloseOpener) => {
-      if (action === 'end') askEnd(space, terminal.id, opener);
-      else removeTerminal(space, terminal.id);
+    (
+      space: SpaceKey,
+      terminal: TerminalSummary,
+      action: TerminalActionKind,
+      opener: CloseOpener,
+      origin: ActionSession,
+    ) => {
+      if (action === 'end') askEnd(space, terminal.id, opener, origin);
+      else removeTerminal(space, terminal.id, origin);
     },
     [askEnd, removeTerminal],
   );

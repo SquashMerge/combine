@@ -245,6 +245,96 @@ describe('App terminal actions', () => {
     expect(actions.calls).toEqual([]);
   });
 
+  describe('a Remove begun on one session, finished after a live list from the next reuses the ID', () => {
+    // Connection 2 on core B lists another exited program under term-3.
+    const OTHER = terminal('term-3', 'other', 'false', 'exited');
+    const replace = (hostsPort: MemoryHostsPort) => {
+      act(() =>
+        hostsPort.push(reconnected([RUNNING, IDLE, OTHER], '2', { number: '2', live: true, instance: 'core-b' })),
+      );
+    };
+    const theNewSessionsOwnRemoveWorks = async (actions: MemoryTerminalActionPort) => {
+      expect(actions.calls).toEqual([]);
+      press('Remove terminal: other');
+      await act(async () => {});
+      expect(callsOf(actions)).toEqual([['removeTerminal', HOST_A, PATH, 'term-3']]);
+      expect(actions.calls[0]?.expected).toEqual({ connectionNumber: '2', instance: 'core-b' });
+    };
+
+    it('a pointer press on the row button sends nothing', async () => {
+      const { hostsPort, actions } = await mountApp();
+      const button = rowButton('Remove terminal: done');
+      fireEvent.pointerDown(button);
+      fireEvent.mouseDown(button);
+      replace(hostsPort);
+      await act(async () => {});
+      fireEvent.pointerUp(button);
+      fireEvent.mouseUp(button);
+      fireEvent.click(button, { detail: 1 });
+      await act(async () => {});
+      await theNewSessionsOwnRemoveWorks(actions);
+    });
+
+    it('a held Space on the focused row button sends nothing', async () => {
+      const { hostsPort, actions } = await mountApp();
+      const button = rowButton('Remove terminal: done');
+      button.focus();
+      fireEvent.keyDown(button, { key: ' ' });
+      replace(hostsPort);
+      await act(async () => {});
+      fireEvent.keyUp(button, { key: ' ' });
+      // A browser clicks the element that took the keydown when Space comes up.
+      fireEvent.click(button, { detail: 0 });
+      await act(async () => {});
+      await theNewSessionsOwnRemoveWorks(actions);
+    });
+
+    it('a pointer press on the palette option sends nothing', async () => {
+      const { hostsPort, actions } = await mountApp();
+      openPalette();
+      const option = screen
+        .getAllByRole('option')
+        .find((o) => o.querySelector('.label')?.textContent === 'Remove terminal: done') as HTMLElement;
+      fireEvent.pointerDown(option);
+      fireEvent.mouseDown(option);
+      replace(hostsPort);
+      await act(async () => {});
+      fireEvent.pointerUp(option);
+      fireEvent.mouseUp(option);
+      fireEvent.click(option, { detail: 1 });
+      await act(async () => {});
+      expect(actions.calls).toEqual([]);
+      if (screen.queryByRole('dialog', { name: 'Command palette' }) === null) openPalette();
+      const fresh = screen
+        .getAllByRole('option')
+        .find((o) => o.querySelector('.label')?.textContent === 'Remove terminal: other') as HTMLElement;
+      fireEvent.click(fresh, { detail: 1 });
+      await act(async () => {});
+      expect(callsOf(actions)).toEqual([['removeTerminal', HOST_A, PATH, 'term-3']]);
+      expect(actions.calls[0]?.expected).toEqual({ connectionNumber: '2', instance: 'core-b' });
+    });
+
+    it('an End question asked on the old session is dropped, and its button sends nothing', async () => {
+      const { hostsPort, actions } = await mountApp();
+      const button = rowButton('End terminal…: build');
+      fireEvent.pointerDown(button);
+      act(() =>
+        hostsPort.push(
+          reconnected([terminal('term-1', 'serve', 'npm start', 'running'), IDLE, EXITED], '2', {
+            number: '2',
+            live: true,
+            instance: 'core-b',
+          }),
+        ),
+      );
+      await act(async () => {});
+      fireEvent.click(button, { detail: 1 });
+      await act(async () => {});
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(actions.calls).toEqual([]);
+    });
+  });
+
   it('the question is dropped when the host disconnects', async () => {
     const { hostsPort, actions } = await mountApp();
     press('End terminal…: build');

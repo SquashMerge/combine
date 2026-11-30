@@ -9,7 +9,7 @@ import {
 } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
-import type { TerminalActionKind } from '../model/terminalActions';
+import type { ActionSession, TerminalActionKind } from '../model/terminalActions';
 import type { HostsPort } from '../ipc/port';
 import { StateGlyph, type GlyphShape } from '../panels/StateGlyph';
 import { connectionShape, describeConnection } from './connectionText';
@@ -42,6 +42,7 @@ interface SpaceRailProps {
     terminal: TerminalSummary,
     action: TerminalActionKind,
     opener: CloseOpener,
+    origin: ActionSession,
   ) => void;
   /** The terminals with an action in flight, by `terminalKey`. */
   busyTerminals?: ReadonlySet<string>;
@@ -189,8 +190,8 @@ function HostSection({
                   onSelectTerminal={onSelectTerminal}
                   onTerminalAction={
                     isSelected && onTerminalAction !== undefined
-                      ? (terminal, action, opener) =>
-                          onTerminalAction(space.key, terminal, action, opener)
+                      ? (terminal, action, opener, origin) =>
+                          onTerminalAction(space.key, terminal, action, opener, origin)
                       : undefined
                   }
                   busy={busyTerminals}

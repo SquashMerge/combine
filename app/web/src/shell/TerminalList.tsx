@@ -1,3 +1,4 @@
+import { useRef } from 'react';
 import { type Seen, agentBadge, seenTurn, terminalKey } from '../model/agent';
 import {
   type HostView,
@@ -8,7 +9,13 @@ import {
 } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, folderName, spaceKeyId } from '../model/space';
-import { type TerminalActionKind, actionsLive, terminalActionFor } from '../model/terminalActions';
+import {
+  type ActionSession,
+  type TerminalActionKind,
+  actionSessionOf,
+  sessionKey,
+  terminalActionFor,
+} from '../model/terminalActions';
 import { StateGlyph, agentStateShape, terminalStateShape } from '../panels/StateGlyph';
 import type { CloseOpener } from './closeQuestion';
 
@@ -21,11 +28,15 @@ interface TerminalListProps {
   /** The `done` turns this client has viewed. */
   seen: Seen;
   onSelectTerminal: (space: SpaceKey, id: TermId) => void;
-  /** Offers End on a running row and Remove on an exited one; without it no row has an action. */
+  /**
+   * Offers End on a running row and Remove on an exited one; without it no row has an action.
+   * `origin` is the session of the list the press began on, which the action must still match.
+   */
   onTerminalAction?: (
     terminal: TerminalSummary,
     action: TerminalActionKind,
     opener: CloseOpener,
+    origin: ActionSession,
   ) => void;
   /** The terminals with an action in flight, by `terminalKey`. */
   busy?: ReadonlySet<string>;
@@ -46,6 +57,10 @@ export function TerminalList({
   onTerminalAction,
   busy,
 }: TerminalListProps) {
+  // The button a press began on and the session of its list, kept until a click: a button that
+  // outlived a change of session (it shouldn't, being keyed on it) still answers for the old one.
+  const pressed = useRef<{ button: Element; session: ActionSession } | null>(null);
+  const session = onTerminalAction === undefined ? null : actionSessionOf(host);
   const dimmed = isConnected(host) ? 'false' : 'true';
   const folder = folderName(space.key.path);
   const live = isLive(host);
@@ -62,10 +77,7 @@ export function TerminalList({
             )
           : null;
         const isActive = active.get(spaceKeyId(space.key)) === terminal.id;
-        const action =
-          onTerminalAction !== undefined && actionsLive(host)
-            ? terminalActionFor(terminal.state)
-            : null;
+        const action = session === null ? null : terminalActionFor(terminal.state);
         const wording = action === null ? null : ACTION_WORDING[action];
         // A busy button stays focusable (aria-disabled, not disabled): the End question returns the
         // focus to it in the same render that marks it busy, and a disabled button can't take it.
@@ -101,16 +113,29 @@ export function TerminalList({
                 </span>
               )}
             </button>
-            {action !== null && wording !== null && (
+            {action !== null && wording !== null && session !== null && (
               <button
+                // A new session replaces the button; within one it stays, for focus and busy.
+                key={sessionKey(session)}
                 type="button"
                 className="terminal-action"
                 aria-label={`${wording.label}: ${terminal.name}`}
                 title={`${wording.label}: ${terminal.name}`}
                 aria-disabled={busyNow ? 'true' : undefined}
+                onPointerDown={(event) => {
+                  pressed.current = { button: event.currentTarget, session };
+                }}
+                onKeyDown={(event) => {
+                  if (!event.repeat && (event.key === ' ' || event.key === 'Enter')) {
+                    pressed.current = { button: event.currentTarget, session };
+                  }
+                }}
                 onClick={(event) => {
+                  const press = pressed.current;
+                  pressed.current = null;
                   if (busyNow) return;
-                  onTerminalAction?.(terminal, action, event.detail === 0 ? 'key' : 'pointer');
+                  const origin = press?.button === event.currentTarget ? press.session : session;
+                  onTerminalAction?.(terminal, action, event.detail === 0 ? 'key' : 'pointer', origin);
                 }}
               >
                 <span aria-hidden="true">{wording.glyph}</span>

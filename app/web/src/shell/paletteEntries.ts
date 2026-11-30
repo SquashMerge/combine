@@ -3,7 +3,7 @@ import type { HostsSnapshot } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
 import type { ClosedPanel, PanelSummary } from '../model/panels';
-import { actionsLive } from '../model/terminalActions';
+import { type ActionSession, actionSessionOf, sessionKey } from '../model/terminalActions';
 import { ACTIVE_TERMINAL_TAB } from '../model/terminalTabs';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
@@ -21,8 +21,8 @@ export type PaletteAction =
   | { kind: 'reopen-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
   | { kind: 'add-terminal'; space: SpaceKey }
-  | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId }
-  | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId };
+  | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
+  | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession };
 
 export interface PaletteEntry extends Searchable {
   id: string;
@@ -43,8 +43,14 @@ export interface PaletteHandlers {
   onReopenPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
   onAddTerminal?: (space: SpaceKey) => void;
-  onEndTerminal?: (space: SpaceKey, terminalId: TermId, opener: CloseOpener) => void;
-  onRemoveTerminal?: (space: SpaceKey, terminalId: TermId) => void;
+  /** `origin` is the session of the list the entry was built from, which the action must still match. */
+  onEndTerminal?: (
+    space: SpaceKey,
+    terminalId: TermId,
+    opener: CloseOpener,
+    origin: ActionSession,
+  ) => void;
+  onRemoveTerminal?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
 }
 
 /** The watched space's panels, as the shell knows them; `editable` is false while the layout is offline. */
@@ -167,14 +173,16 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
   const key = spaceKeyId(space);
   const entries: PaletteEntry[] = [];
   for (const host of snapshot.hosts) {
-    if (!actionsLive(host)) continue;
+    const session = actionSessionOf(host);
+    if (session === null) continue;
     for (const listed of host.spaces) {
       if (!sameSpace(listed.key, space)) continue;
       for (const terminal of listed.terminals) {
         if (terminal.state !== 'running' && terminal.state !== 'exited') continue;
         const running = terminal.state === 'running';
         entries.push({
-          id: `${running ? 'end' : 'remove'}-terminal:${key}:${terminal.id}`,
+          // The session is part of the ID, which keys the option: a new session replaces it.
+          id: `${running ? 'end' : 'remove'}-terminal:${key}:${terminal.id}:${sessionKey(session)}`,
           group: GROUP_TERMINAL,
           label: `${running ? 'End terminal…' : 'Remove terminal'}: ${terminal.name}`,
           ...described([
@@ -187,6 +195,7 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
             kind: running ? 'end-terminal' : 'remove-terminal',
             space,
             terminalId: terminal.id,
+            session,
           },
         });
       }
@@ -303,10 +312,10 @@ export function runPaletteAction(
       handlers.onAddTerminal?.(action.space);
       return;
     case 'end-terminal':
-      handlers.onEndTerminal?.(action.space, action.terminalId, opener);
+      handlers.onEndTerminal?.(action.space, action.terminalId, opener, action.session);
       return;
     case 'remove-terminal':
-      handlers.onRemoveTerminal?.(action.space, action.terminalId);
+      handlers.onRemoveTerminal?.(action.space, action.terminalId, action.session);
       return;
   }
 }

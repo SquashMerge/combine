@@ -31,6 +31,14 @@ export function sameSession(a: ActionSession, b: ActionSession): boolean {
 }
 
 /**
+ * A key that changes exactly when the session does. A destructive control is keyed on it, so a
+ * new session replaces the element and a press begun on the old one can't finish on the new.
+ */
+export function sessionKey(session: ActionSession): string {
+  return JSON.stringify([session.connectionNumber, session.instance]);
+}
+
+/**
  * Whether a host's list may offer End and Remove: the host is connected and its list is a live
  * one from this connection, not the last connection's list kept until the first one arrives.
  */

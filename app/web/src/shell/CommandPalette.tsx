@@ -5,6 +5,7 @@ import type { SpaceKey } from '../model/space';
 import { MarkedTextView } from '../panels/MarkedTextView';
 import { fuzzyFilter } from './fuzzy';
 import {
+  type PaletteAction,
   type PaletteHandlers,
   type PalettePanels,
   buildPaletteEntries,
@@ -38,6 +39,9 @@ function PaletteDialog({
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const input = useRef<HTMLInputElement>(null);
+  // The option a pointer press began on and its entry, kept until a click: an option that outlived
+  // a change of its entry (keyed on the entry ID, it shouldn't) runs the action it was pressed for.
+  const pressed = useRef<{ option: Element; action: PaletteAction } | null>(null);
   const entries = useMemo(
     () => buildPaletteEntries(snapshot, panels, addTerminal, terminalActions),
     [snapshot, panels, addTerminal, terminalActions],
@@ -118,8 +122,14 @@ function PaletteDialog({
               aria-selected={position === active}
               data-palette-entry={entry.action.kind}
               onMouseMove={() => setIndex(position)}
-              onClick={() => {
-                runPaletteAction(entry.action, handlers, 'pointer');
+              onPointerDown={(event) => {
+                pressed.current = { option: event.currentTarget, action: entry.action };
+              }}
+              onClick={(event) => {
+                const press = pressed.current;
+                pressed.current = null;
+                const action = press?.option === event.currentTarget ? press.action : entry.action;
+                runPaletteAction(action, handlers, 'pointer');
                 onClose();
               }}
             >
