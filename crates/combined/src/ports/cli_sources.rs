@@ -22,7 +22,8 @@ pub struct CliCall {
     pub label: String,
     /// The JSON text of the loader's args; `None` when omitted.
     pub args: Option<String>,
-    /// How long the caller may wait, in milliseconds.
+    /// How long the caller may wait, in milliseconds, counted from when the call reaches the
+    /// broker: its approval, argument and folder checks count against it.
     pub budget_ms: u64,
 }
 
@@ -159,8 +160,8 @@ pub struct SourceCatalog {
 
 /// The allowlisted commands a loader may call.
 pub trait CliSources: Send + Sync {
-    /// Answers one call. Blocks the calling thread until it answers, at the latest at its
-    /// deadline.
+    /// Answers one call. Blocks the calling thread until it answers, at its deadline at the
+    /// latest, except that the folder check is a blocking filesystem call that can run past it.
     fn run(&self, call: CliCall) -> CliAnswer;
 
     /// The sources, their states and their cache counts.

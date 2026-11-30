@@ -87,8 +87,9 @@ pub use render_status::{
     RENDER_STATUS_MAX_PER_CONNECTION,
 };
 pub use sources::{
-    SourceBroker, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
-    SOURCE_CACHE_MAX_BYTES, SOURCE_PERMITS,
+    SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
+    SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES, SOURCE_CACHE_MAX_BYTES,
+    SOURCE_CACHE_MAX_ENTRIES, SOURCE_PERMITS,
 };
 pub use spaces::Spaces;
 pub use spawn::{PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT};

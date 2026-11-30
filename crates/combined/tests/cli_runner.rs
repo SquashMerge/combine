@@ -155,6 +155,29 @@ fn shell_metacharacters_reach_the_program_as_literal_words() {
     assert_eq!(fs::read_dir(&rig.cwd).unwrap().count(), 0);
 }
 
+// The approved program may be a script with no `#!` line: the platform's spawn runs it with
+// /bin/sh, as if it began `#!/bin/sh`. That is the program the user approved, and its argv
+// still reaches it as literal words: no shell ever reads a command line built from them.
+#[test]
+fn a_script_with_no_interpreter_line_runs_under_sh_with_its_argv_literal() {
+    let rig = Rig::new();
+    let path = rig.scratch.path().join("bare");
+    fs::write(
+        &path,
+        "printf 'bare\\n'\nfor word in \"$@\"; do printf '%s\\n' \"$word\"; done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let words = ["$(touch pwned)", "; touch pwned", "a b", "*"];
+    let end = run(
+        &runner(),
+        rig.command(path.to_str().unwrap(), &words, 10_000),
+    );
+    let lines: Vec<String> = stdout_of(end).lines().map(str::to_string).collect();
+    assert_eq!(lines, ["bare", words[0], words[1], words[2], words[3]]);
+    assert_eq!(fs::read_dir(&rig.cwd).unwrap().count(), 0);
+}
+
 #[test]
 fn the_environment_is_the_base_set_and_the_entrys_env_only() {
     std::env::set_var("COMBINE_TEST_LEAK_155", "leaked");

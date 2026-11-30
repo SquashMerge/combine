@@ -2,17 +2,20 @@
 //! The CLI source broker: approval, args, the permit pool, the cache, in-flight dedup,
 //! freshness and backoff. Deadlines run on a fake clock and `recheck`; nothing sleeps.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use combined::core::{
-    SourceBroker, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
-    SOURCE_CACHE_MAX_BYTES, SOURCE_PERMITS,
+    SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
+    SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES, SOURCE_CACHE_MAX_BYTES,
+    SOURCE_CACHE_MAX_ENTRIES, SOURCE_PERMITS,
 };
 use combined::model::{EntryState, SpaceId};
 use combined::ports::{
     CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, CommandEnd, CommandFailure,
-    DirRefusal, Monotonic, ProjectDirs, SettingsState, NOT_APPROVED,
+    DirRefusal, Monotonic, ProjectDirs, SettingsSnapshot, SettingsState, SettingsWatch,
+    NOT_APPROVED,
 };
 use combined::testing::{
     approve_all, FakeMonotonic, FakeSourceRunner, FakeWallClock, FixedSettings,
@@ -75,20 +78,36 @@ fn settings_text(entries: Vec<Value>) -> String {
 }
 
 fn rig_with(entries: Vec<Value>, cache_max: Option<usize>) -> Rig {
+    let limits = SourceLimits {
+        cache_bytes: cache_max.unwrap_or(SOURCE_CACHE_MAX_BYTES),
+        ..SourceLimits::default()
+    };
+    rig_built(entries, |_| Arc::new(Dirs), None, limits)
+}
+
+/// A rig whose folder check is `dirs` (given the rig's clock), whose broker reads `watch`
+/// instead of the rig's settings when one is given, and whose caps are `limits`.
+fn rig_built(
+    entries: Vec<Value>,
+    dirs: impl FnOnce(Arc<FakeMonotonic>) -> Arc<dyn ProjectDirs>,
+    watch: Option<Arc<dyn SettingsWatch>>,
+    limits: SourceLimits,
+) -> Rig {
     let runner = Arc::new(FakeSourceRunner::new());
     let clock = Arc::new(FakeMonotonic::new(0));
     let wall = Arc::new(FakeWallClock::new(WALL_START));
     let settings = Arc::new(FixedSettings::loaded(&settings_text(entries)));
     let parts = SourceParts {
-        settings: settings.clone(),
+        settings: watch.unwrap_or_else(|| settings.clone()),
         runner: runner.clone(),
-        dirs: Arc::new(Dirs),
+        dirs: dirs(clock.clone()),
         clock: clock.clone(),
         wall: wall.clone(),
     };
-    let broker = match cache_max {
-        Some(bytes) => SourceBroker::with_cache_max(parts, bytes),
-        None => SourceBroker::new(parts),
+    let broker = if limits == SourceLimits::default() {
+        SourceBroker::new(parts)
+    } else {
+        SourceBroker::with_limits(parts, limits)
     };
     Rig {
         broker,
@@ -173,6 +192,9 @@ fn the_pools_and_caps_are_pinned() {
     assert_eq!(BACKOFF_FIRST_MS, 10_000);
     assert_eq!(BACKOFF_MAX_MS, 600_000);
     assert_eq!(BACKOFF_FORGET_MS, 600_000);
+    assert_eq!(SOURCE_CACHE_MAX_ENTRIES, 16_384);
+    assert_eq!(SOURCE_BACKOFF_MAX_KEYS, 16_384);
+    assert_eq!(SOURCE_CACHE_ENTRY_OVERHEAD_BYTES, 256);
 }
 
 #[test]
@@ -483,14 +505,15 @@ fn the_cache_key_is_the_space_label_args_and_definition() {
 
 #[test]
 fn the_cache_holds_at_most_its_byte_cap_dropping_the_oldest() {
-    let rig = rig_with(entries(), Some(100));
-    let forty = "x".repeat(40);
+    // Each entry is charged its output, its key and the fixed overhead: two fit in 3,000 bytes.
+    let rig = rig_with(entries(), Some(3000));
+    let kilo = "x".repeat(1000);
     for (n, tick) in [(1, 0), (2, 1), (3, 2)] {
         rig.clock.set(tick);
         run_one(
             &rig,
             call("gen", Some(&format!("{{\"n\":{n}}}")), 60_000),
-            ok(&forty),
+            ok(&kilo),
         );
     }
     assert_eq!(rig.runner.starts(), 3);
@@ -501,19 +524,19 @@ fn the_cache_holds_at_most_its_byte_cap_dropping_the_oldest() {
         assert_eq!(outcome_of(&answer), "cached", "n={n}");
     }
     assert_eq!(rig.runner.starts(), 3);
-    run_one(&rig, call("gen", Some("{\"n\":1}"), 60_000), ok(&forty));
+    run_one(&rig, call("gen", Some("{\"n\":1}"), 60_000), ok(&kilo));
     assert_eq!(rig.runner.starts(), 4);
 }
 
 #[test]
 fn expired_entries_leave_the_cache_before_the_oldest_fetched() {
-    let rig = rig_with(entries(), Some(100));
-    let forty = "x".repeat(40);
-    run_one(&rig, call("long", None, 60_000), ok(&forty));
+    let rig = rig_with(entries(), Some(3000));
+    let kilo = "x".repeat(1000);
+    run_one(&rig, call("long", None, 60_000), ok(&kilo));
     rig.clock.set(5);
-    run_one(&rig, call("brief", None, 60_000), ok(&forty));
+    run_one(&rig, call("brief", None, 60_000), ok(&kilo));
     rig.clock.set(2000);
-    run_one(&rig, call("plain", None, 60_000), ok(&forty));
+    run_one(&rig, call("plain", None, 60_000), ok(&kilo));
     assert_eq!(rig.runner.starts(), 3);
     assert_eq!(outcome_of(&rig.broker.run(call("long", None, 0))), "cached");
     assert_eq!(
@@ -924,4 +947,230 @@ fn the_catalog_lists_each_entry_with_env_names_and_cache_state() {
         rig.runner.finish(2, ok("x"));
         flying.join().unwrap();
     });
+}
+
+/// `text` with the approval of `label` taken away.
+fn revoked(entries: Vec<Value>, label: &str) -> String {
+    let mut value: Value = serde_json::from_str(&settings_text(entries)).unwrap();
+    value["approvals"].as_object_mut().unwrap().remove(label);
+    value.to_string()
+}
+
+/// Waits until `handle` has returned or the runner has started more than `starts` commands,
+/// whichever comes first, for at most 10 s. A broken broker that starts a command it shouldn't
+/// then fails the test instead of hanging it.
+fn settle(rig: &Rig, handle: &thread::ScopedJoinHandle<'_, CliAnswer>, starts: usize) {
+    let bound = Instant::now() + Duration::from_secs(10);
+    while !handle.is_finished() && rig.runner.starts() == starts && Instant::now() < bound {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_call_queued_for_a_permit_doesnt_start_once_its_entry_is_revoked() {
+    let rig = rig();
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let held = hold_eight(&rig, scope, 0);
+        let ninth = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":50}"), 60_000)));
+        assert!(rig.broker.wait_for_waiting(SOURCE_PERMITS + 1));
+
+        rig.settings.set_text(&revoked(entries(), "gen")).unwrap();
+        let catalog = rig.broker.list_sources();
+        let gen = catalog.sources.iter().find(|s| s.label == "gen").unwrap();
+        assert_eq!(gen.state, EntryState::Pending);
+
+        rig.runner.finish(0, ok("first"));
+        settle(&rig, &ninth, SOURCE_PERMITS);
+        let started = rig.runner.starts();
+        if started > SOURCE_PERMITS {
+            rig.runner.finish(SOURCE_PERMITS, ok("revoked"));
+        }
+        assert_eq!(started, SOURCE_PERMITS, "a revoked command was started");
+        assert_eq!(ninth.join().unwrap(), CliAnswer::denied());
+        for i in 1..SOURCE_PERMITS {
+            rig.runner.finish(i, ok("rest"));
+        }
+        for handle in held {
+            handle.join().unwrap();
+        }
+    });
+}
+
+/// A settings watch that answers its reads in order, then repeats the last.
+struct ScriptedSettings(Mutex<Vec<SettingsSnapshot>>);
+
+impl SettingsWatch for ScriptedSettings {
+    fn current(&self) -> SettingsSnapshot {
+        let mut reads = self.0.lock().unwrap();
+        if reads.len() > 1 {
+            reads.remove(0)
+        } else {
+            reads[0].clone()
+        }
+    }
+}
+
+#[test]
+fn an_older_settings_read_never_rolls_the_settings_back() {
+    let file = FixedSettings::loaded(&settings_text(entries()));
+    let approved = file.current();
+    file.set_text(&revoked(entries(), "plain")).unwrap();
+    let newer = file.current();
+    assert!(newer.generation > approved.generation);
+    // The newer read lands first, then a read taken before it.
+    let watch = Arc::new(ScriptedSettings(Mutex::new(vec![newer, approved])));
+    let rig = rig_built(
+        entries(),
+        |_| Arc::new(Dirs),
+        Some(watch),
+        SourceLimits::default(),
+    );
+
+    let catalog = rig.broker.list_sources();
+    let plain = catalog.sources.iter().find(|s| s.label == "plain").unwrap();
+    assert_eq!(plain.state, EntryState::Pending);
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let caller = scope.spawn(|| rig.broker.run(call("plain", None, 60_000)));
+        settle(&rig, &caller, 0);
+        let started = rig.runner.starts();
+        if started > 0 {
+            rig.runner.finish(0, ok("rolled back"));
+        }
+        assert_eq!(started, 0, "an older read rolled the settings back");
+        assert_eq!(caller.join().unwrap(), CliAnswer::denied());
+    });
+}
+
+/// A folder check that takes `ms` of the rig's clock.
+struct SlowDirs {
+    clock: Arc<FakeMonotonic>,
+    ms: u64,
+}
+
+impl ProjectDirs for SlowDirs {
+    fn check_dir(&self, _root: &SpaceId, _relative: &str) -> Result<(), DirRefusal> {
+        self.clock.advance(self.ms);
+        Ok(())
+    }
+}
+
+#[test]
+fn time_spent_before_the_call_is_admitted_counts_against_its_budget() {
+    let rig = rig_built(
+        entries(),
+        |clock| Arc::new(SlowDirs { clock, ms: 1000 }),
+        None,
+        SourceLimits::default(),
+    );
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let caller = scope.spawn(|| rig.broker.run(call("plain", None, 100)));
+        settle(&rig, &caller, 0);
+        let started = rig.runner.starts();
+        if started > 0 {
+            rig.runner.finish(0, ok("late"));
+        }
+        assert_eq!(started, 0, "a command started after the call's deadline");
+        assert_summary(
+            &caller.join().unwrap(),
+            CliErrorCode::SourceTimeout,
+            "plain: the run had too little time left to run the command",
+            "timeout",
+        );
+    });
+}
+
+#[test]
+fn an_outcome_seen_after_the_deadline_is_refused_but_still_cached() {
+    let rig = rig();
+    thread::scope(|scope| {
+        let _release = Release(&rig);
+        let caller = scope.spawn(|| rig.broker.run(call("slow", None, 300)));
+        assert!(rig.runner.wait_for_starts(1));
+        assert!(rig.broker.wait_for_waiting(1));
+        rig.clock.set(300);
+        rig.runner.finish(0, ok("late"));
+        assert_summary(
+            &caller.join().unwrap(),
+            CliErrorCode::SourceTimeout,
+            "slow: the command didn't answer within the call's 300 ms",
+            "timeout",
+        );
+    });
+    let cached = rig.broker.run(call("slow", None, 0));
+    assert_eq!(outcome_of(&cached), "cached");
+    assert_eq!(text_of(&cached), "late");
+}
+
+#[test]
+fn an_entry_with_no_output_is_still_charged_for_its_key() {
+    let rig = rig_with(entries(), Some(1));
+    for n in 1..=3 {
+        run_one(
+            &rig,
+            call("gen", Some(&format!("{{\"n\":{n}}}")), 60_000),
+            ok(""),
+        );
+    }
+    for n in 1..=3 {
+        let answer = rig
+            .broker
+            .run(call("gen", Some(&format!("{{\"n\":{n}}}")), 0));
+        assert_ne!(outcome_of(&answer), "cached", "n={n}");
+    }
+}
+
+#[test]
+fn the_cache_holds_at_most_its_entry_cap_dropping_the_oldest() {
+    let limits = SourceLimits {
+        cache_entries: 2,
+        ..SourceLimits::default()
+    };
+    let rig = rig_built(entries(), |_| Arc::new(Dirs), None, limits);
+    for n in 1..=3 {
+        rig.clock.set(n);
+        run_one(
+            &rig,
+            call("gen", Some(&format!("{{\"n\":{n}}}")), 60_000),
+            ok(""),
+        );
+    }
+    let outcome = |n: u64| {
+        outcome_of(
+            &rig.broker
+                .run(call("gen", Some(&format!("{{\"n\":{n}}}")), 0)),
+        )
+    };
+    assert_ne!(outcome(1), "cached");
+    assert_eq!(outcome(2), "cached");
+    assert_eq!(outcome(3), "cached");
+}
+
+#[test]
+fn backoff_remembers_at_most_its_key_cap_dropping_the_soonest_to_end() {
+    let limits = SourceLimits {
+        backoff_keys: 2,
+        ..SourceLimits::default()
+    };
+    let rig = rig_built(entries(), |_| Arc::new(Dirs), None, limits);
+    for n in 1..=3 {
+        rig.clock.set(n);
+        run_one(
+            &rig,
+            call("gen", Some(&format!("{{\"n\":{n}}}")), 60_000),
+            failed(),
+        );
+    }
+    let code = |n: u64| {
+        error_of(
+            &rig.broker
+                .run(call("gen", Some(&format!("{{\"n\":{n}}}")), 0)),
+        )
+        .code
+    };
+    assert_eq!(code(1), CliErrorCode::SourceTimeout);
+    assert_eq!(code(2), CliErrorCode::RateLimited);
+    assert_eq!(code(3), CliErrorCode::RateLimited);
 }

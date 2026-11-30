@@ -1,7 +1,10 @@
-//! Runs an allowlisted command with `std::process`: no shell, the argv as an array, a cleared
-//! environment, the space's folder as the working directory, and its own process group so a
-//! timeout or a cancel stops the whole tree. It logs nothing: stderr is sent to the null
-//! device and never read, and no output, argument or environment value is written anywhere.
+//! Runs an allowlisted command with `std::process`: the arguments are passed as an argv array
+//! and never interpolated by a shell, with a cleared environment, the space's folder as the
+//! working directory, and its own process group so a timeout or a cancel stops the whole tree.
+//! The approved program may itself be a script, run by its interpreter, or by /bin/sh when it
+//! has no `#!` line (the platform's spawn does that); either way its argv reaches it as literal
+//! words. It logs nothing: stderr is sent to the null device and never read, and no output,
+//! argument or environment value is written anywhere.
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;

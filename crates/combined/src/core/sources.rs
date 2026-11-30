@@ -20,8 +20,18 @@ use crate::ports::{
 /// How many commands run at once. The loader engine's own admission is separate.
 pub const SOURCE_PERMITS: usize = 8;
 
-/// The most bytes of command output the cache holds.
+/// The most bytes the cache holds: each entry's output, its key and its bookkeeping.
 pub const SOURCE_CACHE_MAX_BYTES: usize = 134_217_728;
+
+/// The most entries the cache holds, whatever their size.
+pub const SOURCE_CACHE_MAX_ENTRIES: usize = 16_384;
+
+/// The most source keys whose failures are remembered for backoff.
+pub const SOURCE_BACKOFF_MAX_KEYS: usize = 16_384;
+
+/// What each cache entry is charged beyond the bytes its key and value own: the key, entry and
+/// map slot themselves.
+pub const SOURCE_CACHE_ENTRY_OVERHEAD_BYTES: usize = 256;
 
 /// The wait after a key's first failure, in milliseconds.
 pub const BACKOFF_FIRST_MS: u64 = 10_000;
@@ -35,6 +45,24 @@ pub const BACKOFF_FORGET_MS: u64 = 600_000;
 /// The longest the test hooks wait with nothing changing.
 #[cfg(feature = "test-support")]
 const HOOK_BOUND: Duration = Duration::from_secs(10);
+
+/// The broker's caps on what it keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceLimits {
+    pub cache_bytes: usize,
+    pub cache_entries: usize,
+    pub backoff_keys: usize,
+}
+
+impl Default for SourceLimits {
+    fn default() -> SourceLimits {
+        SourceLimits {
+            cache_bytes: SOURCE_CACHE_MAX_BYTES,
+            cache_entries: SOURCE_CACHE_MAX_ENTRIES,
+            backoff_keys: SOURCE_BACKOFF_MAX_KEYS,
+        }
+    }
+}
 
 /// What the broker is built from.
 pub struct SourceParts {
@@ -53,20 +81,32 @@ pub struct SourceBroker {
 
 impl SourceBroker {
     pub fn new(parts: SourceParts) -> SourceBroker {
-        SourceBroker::with_max(parts, SOURCE_CACHE_MAX_BYTES)
+        SourceBroker::with_caps(parts, SourceLimits::default())
     }
 
     /// A broker whose cache holds at most `bytes`.
     #[cfg(feature = "test-support")]
     pub fn with_cache_max(parts: SourceParts, bytes: usize) -> SourceBroker {
-        SourceBroker::with_max(parts, bytes)
+        SourceBroker::with_caps(
+            parts,
+            SourceLimits {
+                cache_bytes: bytes,
+                ..SourceLimits::default()
+            },
+        )
     }
 
-    fn with_max(parts: SourceParts, cache_max: usize) -> SourceBroker {
+    /// A broker with the given caps.
+    #[cfg(feature = "test-support")]
+    pub fn with_limits(parts: SourceParts, limits: SourceLimits) -> SourceBroker {
+        SourceBroker::with_caps(parts, limits)
+    }
+
+    fn with_caps(parts: SourceParts, limits: SourceLimits) -> SourceBroker {
         SourceBroker {
             shared: Arc::new(Shared {
                 parts,
-                cache_max,
+                limits,
                 state: Mutex::new(State::new()),
                 changed: Condvar::new(),
             }),
@@ -141,6 +181,27 @@ struct Key {
     hash: String,
 }
 
+impl Key {
+    /// The heap bytes the key owns, with each argument's own `String`.
+    fn owned_bytes(&self) -> usize {
+        self.space.0.len()
+            + self.label.len()
+            + self.hash.len()
+            + self
+                .argv
+                .iter()
+                .map(|word| word.len() + std::mem::size_of::<String>())
+                .sum::<usize>()
+    }
+}
+
+/// Whether `settings` still approves the definition `key` was made under.
+fn approves(settings: &HostSettings, key: &Key) -> bool {
+    settings.entry(&key.label).is_some_and(|entry| {
+        settings.state(entry) == EntryState::Approved && entry.definition_hash == key.hash
+    })
+}
+
 struct Cached {
     value: CliValue,
     fresh_until: Millis,
@@ -170,7 +231,6 @@ type Outcome = Result<(CliValue, u64), Failure>;
 struct Fetch {
     key: Key,
     label: String,
-    output: OutputFormat,
     timeout_ms: u64,
     ttl_ms: u64,
     waiters: usize,
@@ -184,7 +244,8 @@ struct Fetch {
 
 #[derive(Default)]
 struct State {
-    generation: u64,
+    /// The newest settings the broker has seen. Calls are admitted against these.
+    latest: Option<SettingsSnapshot>,
     free_permits: usize,
     cache: HashMap<Key, Cached>,
     cache_bytes: usize,
@@ -209,14 +270,34 @@ impl State {
         }
     }
 
+    /// Takes `read` if it is at least as new as the settings already seen, and answers the
+    /// newest: a read taken before another thread's newer one never rolls the settings back.
+    fn observe(&mut self, read: SettingsSnapshot) -> SettingsSnapshot {
+        match &self.latest {
+            Some(latest) if latest.generation > read.generation => latest.clone(),
+            Some(latest) if latest.generation == read.generation => {
+                self.latest = Some(read.clone());
+                read
+            }
+            _ => {
+                self.prune(&read.settings);
+                self.latest = Some(read.clone());
+                read
+            }
+        }
+    }
+
+    /// Whether the newest settings seen still approve `key`'s definition.
+    fn admits(&self, key: &Key) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|latest| approves(&latest.settings, key))
+    }
+
     /// Drops everything held for a definition that is no longer approved. A fetch still running
     /// for one answers its waiters and is then forgotten.
     fn prune(&mut self, settings: &HostSettings) {
-        let approved = |key: &Key| {
-            settings.entry(&key.label).is_some_and(|entry| {
-                settings.state(entry) == EntryState::Approved && entry.definition_hash == key.hash
-            })
-        };
+        let approved = |key: &Key| approves(settings, key);
         self.cache.retain(|key, _| approved(key));
         self.cache_bytes = self.cache.values().map(|cached| cached.bytes).sum();
         self.backoff.retain(|key, _| approved(key));
@@ -234,7 +315,18 @@ impl State {
             .retain(|_, backoff| backoff.retry_at.0.saturating_add(BACKOFF_FORGET_MS) > now.0);
     }
 
-    fn fail(&mut self, key: &Key, now: Millis) {
+    fn fail(&mut self, key: &Key, now: Millis, max_keys: usize) {
+        if !self.backoff.contains_key(key) {
+            while self.backoff.len() >= max_keys.max(1) {
+                let soonest = self
+                    .backoff
+                    .iter()
+                    .min_by_key(|(_, backoff)| backoff.retry_at)
+                    .map(|(key, _)| key.clone());
+                let Some(soonest) = soonest else { break };
+                self.backoff.remove(&soonest);
+            }
+        }
         let failures = self
             .backoff
             .get(key)
@@ -251,12 +343,14 @@ impl State {
         );
     }
 
-    /// Caches `cached`: expired entries go first, then the oldest fetched, until it fits.
-    fn insert_cache(&mut self, key: Key, cached: Cached, now: Millis, cap: usize) {
+    /// Caches `cached`: expired entries go first, then the oldest fetched, until it fits under
+    /// both the byte cap and the entry cap.
+    fn insert_cache(&mut self, key: Key, cached: Cached, now: Millis, limits: &SourceLimits) {
         if let Some(old) = self.cache.remove(&key) {
             self.cache_bytes -= old.bytes;
         }
-        if cached.bytes > cap {
+        let cap = limits.cache_bytes;
+        if cached.bytes > cap || limits.cache_entries == 0 {
             return;
         }
         let before = self.cache.len();
@@ -264,7 +358,7 @@ impl State {
         if self.cache.len() != before {
             self.cache_bytes = self.cache.values().map(|entry| entry.bytes).sum();
         }
-        while self.cache_bytes + cached.bytes > cap {
+        while self.cache_bytes + cached.bytes > cap || self.cache.len() >= limits.cache_entries {
             let oldest = self
                 .cache
                 .iter()
@@ -282,7 +376,7 @@ impl State {
 
 struct Shared {
     parts: SourceParts,
-    cache_max: usize,
+    limits: SourceLimits,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -363,10 +457,12 @@ fn outcome_of(end: CommandEnd, output: OutputFormat, fetched_unix_ms: u64) -> Ou
     }
 }
 
-fn value_bytes(value: &CliValue) -> usize {
-    match value {
+/// What a cache entry is charged: its value, the bytes its key owns and the fixed overhead.
+fn entry_bytes(key: &Key, value: &CliValue) -> usize {
+    let value = match value {
         CliValue::Text(text) | CliValue::Json(text) => text.len(),
-    }
+    };
+    value + key.owned_bytes() + SOURCE_CACHE_ENTRY_OVERHEAD_BYTES
 }
 
 impl Shared {
@@ -374,15 +470,11 @@ impl Shared {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The settings now in force, with everything held for a dropped definition released.
+    /// The settings now in force, with everything held for a dropped definition released. The
+    /// watch is read outside the broker's lock; [`State::observe`] keeps the newest.
     fn snapshot(&self) -> SettingsSnapshot {
-        let snapshot = self.parts.settings.current();
-        let mut state = self.lock();
-        if state.generation != snapshot.generation {
-            state.generation = snapshot.generation;
-            state.prune(&snapshot.settings);
-        }
-        snapshot
+        let read = self.parts.settings.current();
+        self.lock().observe(read)
     }
 
     /// Blocks until something changes or `deadline` is near, then reads the clock again.
@@ -413,7 +505,12 @@ impl Shared {
         (state, now)
     }
 
+    /// One call. Its deadline is fixed when it arrives, so the approval check, the args, the
+    /// folder check and the lock all count against it, and nothing starts or is accepted after
+    /// it. A call starts a command only while the newest settings the broker has seen still
+    /// approve the definition, checked when it is admitted and again after every wait.
     fn run(self: &Arc<Self>, call: CliCall) -> CliAnswer {
+        let arrived = self.parts.clock.now();
         let snapshot = self.snapshot();
         let settings = &snapshot.settings;
         let entry = match settings.entry(&call.label) {
@@ -444,6 +541,8 @@ impl Shared {
         let wait_ms = timeout_ms
             .saturating_add(CLI_KILL_GRACE_MS)
             .min(call.budget_ms);
+        let deadline = arrived.saturating_add(Millis(wait_ms));
+        let output = entry.output_or_default();
         let key = Key {
             space,
             label: label.to_owned(),
@@ -453,10 +552,12 @@ impl Shared {
 
         let mut state = self.lock();
         let mut now = self.parts.clock.now();
-        let deadline = now.saturating_add(Millis(wait_ms));
         let mut seen = None;
         let mut paused = false;
         let (id, starter) = loop {
+            if !state.admits(&key) {
+                return CliAnswer::denied();
+            }
             state.forget_backoff(now);
             if let Some(cached) = state.cache.get(&key).filter(|c| c.fresh_until > now) {
                 return CliAnswer::value(
@@ -504,7 +605,6 @@ impl Shared {
                     Fetch {
                         key: key.clone(),
                         label: label.to_owned(),
-                        output: entry.output_or_default(),
                         timeout_ms,
                         ttl_ms: entry.ttl_ms_or_default(),
                         waiters: 1,
@@ -527,7 +627,7 @@ impl Shared {
                 let running = self
                     .parts
                     .runner
-                    .start(command, Box::new(move |end| shared.finish(id, end)));
+                    .start(command, Box::new(move |end| shared.finish(id, output, end)));
                 state = self.lock();
                 if let Some(fetch) = state.fetches.get_mut(&id) {
                     if fetch.waiters == 0 {
@@ -542,11 +642,18 @@ impl Shared {
             }
             (state, now) = self.pause(state, deadline, now, &mut seen);
             paused = true;
+            // A permit may have come free after the settings changed: read them again, outside
+            // the lock, before the next admission.
+            drop(state);
+            let read = self.parts.settings.current();
+            state = self.lock();
+            state.observe(read);
         };
         self.await_fetch(label, state, id, starter, deadline, now, wait_ms, seen)
     }
 
-    /// Waits for fetch `id`'s outcome until `deadline`, as one of its waiters.
+    /// Waits for fetch `id`'s outcome until `deadline`, as one of its waiters. An outcome seen
+    /// only after the deadline is refused like no outcome; a success is still cached.
     #[allow(clippy::too_many_arguments)]
     fn await_fetch(
         &self,
@@ -569,6 +676,28 @@ impl Shared {
             };
             let label = fetch.label.clone();
             let timeout_ms = fetch.timeout_ms;
+            if now >= deadline {
+                fetch.waiters -= 1;
+                if fetch.waiters == 0 {
+                    if fetch.outcome.is_some() {
+                        state.fetches.remove(&id);
+                    } else {
+                        fetch.cancelled = true;
+                        if let Some(running) = &fetch.running {
+                            running.cancel();
+                        }
+                        let key = fetch.key.clone();
+                        if state.dedup.get(&key) == Some(&id) {
+                            state.dedup.remove(&key);
+                        }
+                    }
+                }
+                return refused(
+                    &label,
+                    CliErrorCode::SourceTimeout,
+                    &format!("the command didn't answer within the call's {wait_ms} ms"),
+                );
+            }
             if let Some(outcome) = fetch.outcome.clone() {
                 fetch.waiters -= 1;
                 if fetch.waiters == 0 {
@@ -586,30 +715,13 @@ impl Shared {
                     Err(failure) => failure_answer(&label, failure, timeout_ms),
                 };
             }
-            if now >= deadline {
-                fetch.waiters -= 1;
-                if fetch.waiters == 0 {
-                    fetch.cancelled = true;
-                    if let Some(running) = &fetch.running {
-                        running.cancel();
-                    }
-                    let key = fetch.key.clone();
-                    if state.dedup.get(&key) == Some(&id) {
-                        state.dedup.remove(&key);
-                    }
-                }
-                return refused(
-                    &label,
-                    CliErrorCode::SourceTimeout,
-                    &format!("the command didn't answer within the call's {wait_ms} ms"),
-                );
-            }
             (state, now) = self.pause(state, deadline, now, &mut seen);
         }
     }
 
-    /// Fetch `id`'s command ended.
-    fn finish(&self, id: u64, end: CommandEnd) {
+    /// Fetch `id`'s command ended. Its output is checked before the broker's lock is taken.
+    fn finish(&self, id: u64, output: OutputFormat, end: CommandEnd) {
+        let outcome = outcome_of(end, output, self.parts.wall.now_unix_ms());
         let mut state = self.lock();
         state.free_permits += 1;
         let Some(fetch) = state.fetches.get(&id) else {
@@ -617,11 +729,9 @@ impl Shared {
             return;
         };
         let key = fetch.key.clone();
-        let output = fetch.output;
         let ttl_ms = fetch.ttl_ms;
         let counted = !(fetch.cancelled || fetch.stale);
         let now = self.parts.clock.now();
-        let outcome = outcome_of(end, output, self.parts.wall.now_unix_ms());
         if state.dedup.get(&key) == Some(&id) {
             state.dedup.remove(&key);
         }
@@ -632,17 +742,19 @@ impl Shared {
                     state.backoff.remove(&key);
                     if ttl_ms > 0 {
                         let cached = Cached {
+                            bytes: entry_bytes(&key, value),
                             value: value.clone(),
                             fresh_until: now.saturating_add(Millis(ttl_ms)),
                             fetched_at: now,
                             fetch_id: id,
                             fetched_unix_ms: *fetched_unix_ms,
-                            bytes: value_bytes(value),
                         };
-                        state.insert_cache(key, cached, now, self.cache_max);
+                        state.insert_cache(key, cached, now, &self.limits);
                     }
                 }
-                Err(failure) if counts_toward_backoff(*failure) => state.fail(&key, now),
+                Err(failure) if counts_toward_backoff(*failure) => {
+                    state.fail(&key, now, self.limits.backoff_keys)
+                }
                 Err(_) => {}
             }
         }

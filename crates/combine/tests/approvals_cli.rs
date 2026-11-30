@@ -5,8 +5,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
-use combine_cli::approvals::{display_entry, run, ApprovalsAction, Confirm, ConfirmError};
+use combine_cli::approvals::{
+    display_entry, run, settings_lock_path, ApprovalsAction, Confirm, ConfirmError,
+};
 use combine_cli::settings::{self, EntryState};
 use combined::testing::ShortTempDir;
 
@@ -288,11 +292,14 @@ fn a_declined_approval_writes_nothing() {
     assert_eq!(listing(dir.path()).len(), 1);
 }
 
+/// The folder's file names, sorted. The settings lock stays once a write has taken it.
 fn listing(dir: &Path) -> Vec<String> {
-    fs::read_dir(dir)
+    let mut names: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect()
+        .collect();
+    names.sort();
+    names
 }
 
 #[test]
@@ -311,7 +318,10 @@ fn a_file_changed_during_the_prompt_is_not_written() {
         "combine: settings.json changed while this ran, so it was not written; run the command again\n"
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), changed);
-    assert_eq!(listing(dir.path()), ["settings.json"]);
+    assert_eq!(
+        listing(dir.path()),
+        [".settings.json.lock", "settings.json"]
+    );
 }
 
 #[test]
@@ -366,5 +376,70 @@ fn a_written_file_is_mode_0600_with_no_temp_file_left() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
-    assert_eq!(listing(dir.path()), ["settings.json"]);
+    assert_eq!(
+        listing(dir.path()),
+        [".settings.json.lock", "settings.json"]
+    );
+}
+
+#[test]
+fn two_writers_take_turns_and_neither_loses_the_others_change() {
+    let dir = ShortTempDir::new();
+    let (h1, h2) = write_fixture(dir.path());
+    let before = settings_text(dir.path());
+    let path = dir.path().to_path_buf();
+    // Another writer is inside its compare and replace.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(settings_lock_path(&path.join("settings.json")))
+        .unwrap();
+    held.lock().unwrap();
+    let (approved, revoked) = thread::scope(|scope| {
+        let approving =
+            scope.spawn(|| approvals(&path, approve("gh-prs"), &mut Scripted::answering(true)));
+        let revoking = scope.spawn(|| {
+            approvals(
+                &path,
+                ApprovalsAction::Revoke("date".to_string()),
+                &mut Scripted::answering(true),
+            )
+        });
+        thread::sleep(Duration::from_millis(300));
+        let waited = !approving.is_finished() && !revoking.is_finished();
+        let untouched = settings_text(&path) == before;
+        held.unlock().unwrap();
+        let answers = (approving.join().unwrap(), revoking.join().unwrap());
+        assert!(
+            waited,
+            "a writer replaced settings.json while the lock was held"
+        );
+        assert!(untouched, "settings.json changed while the lock was held");
+        answers
+    });
+    // Both read the same file before the lock came free: the first to take it writes, and the
+    // second finds the file changed and writes nothing.
+    let mut codes = [approved.code, revoked.code];
+    codes.sort_unstable();
+    assert_eq!(codes, [0, 1], "{} / {}", approved.err, revoked.err);
+    let loser = if approved.code == 1 {
+        &approved
+    } else {
+        &revoked
+    };
+    assert_eq!(
+        loser.err,
+        "combine: settings.json changed while this ran, so it was not written; run the command again\n"
+    );
+    let parsed = combined::model::parse_host_settings(&settings_text(&path)).unwrap();
+    let approvals = parsed.approvals();
+    if approved.code == 0 {
+        assert_eq!(approvals.get("gh-prs"), Some(&h1));
+        assert_eq!(approvals.get("date"), Some(&h2));
+    } else {
+        assert_eq!(approvals.get("gh-prs"), None);
+        assert_eq!(approvals.get("date"), None);
+    }
 }

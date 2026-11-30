@@ -62,6 +62,30 @@ fn ask(shown: &str, input: &mut dyn BufRead, out: &mut dyn Write) -> io::Result<
     Ok(answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes"))
 }
 
+/// The lock file beside `settings` that `combine approvals` holds while it compares and
+/// replaces settings.json, so two of its writers never both replace the same file.
+pub fn settings_lock_path(settings: &Path) -> PathBuf {
+    let dir = match settings.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    dir.join(".settings.json.lock")
+}
+
+/// Opens the lock file and takes it, waiting while another writer holds it. It is released
+/// when the returned file is dropped, or when the process ends.
+fn take_settings_lock(settings: &Path) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(settings_lock_path(settings))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 /// The settings.json beside the daemon.json in use: `--config`'s directory, else
 /// `$HOME/.config/combine/`.
 pub fn settings_path(config: Option<PathBuf>, home: Option<&Path>) -> Result<PathBuf, String> {
@@ -189,7 +213,9 @@ fn same(a: &Loaded, b: &Loaded) -> bool {
 }
 
 /// Replaces `approvals` in the original text and writes the file through a temp file and a
-/// rename, once `original` is confirmed to still be what the file holds.
+/// rename, once `original` is confirmed to still be what the file holds. The settings lock is
+/// held from that check through the rename, so another `combine approvals` can't replace the
+/// file in between; an editor that doesn't take the lock still can.
 fn write_approvals(
     path: &Path,
     original: &Loaded,
@@ -215,6 +241,7 @@ fn write_approvals(
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
+    let lock = take_settings_lock(path).map_err(WriteFailure::Io)?;
     let temp = dir.join(format!(".settings.json.{}.tmp", std::process::id()));
     let result = write_temp(&temp, bytes.as_bytes())
         .map_err(WriteFailure::Io)
@@ -231,6 +258,7 @@ fn write_approvals(
     } else if let Ok(dir) = File::open(dir) {
         let _ = dir.sync_all();
     }
+    drop(lock);
     result
 }
 
