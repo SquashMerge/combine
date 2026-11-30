@@ -1,7 +1,7 @@
 #!/bin/sh
 # The herdr-core contract suite against an isolated core of its own.
 #
-#   sh tools/verify-herdr-core              the whole lane, with the 49-line audit
+#   sh tools/verify-herdr-core              the whole lane, with the 51-line audit
 #   sh tools/verify-herdr-core FILTER       only the tests whose names contain FILTER
 #   sh tools/verify-herdr-core --capture    refresh crates/combined/src/adapters/herdr_core/fixtures
 #
@@ -294,10 +294,15 @@ SKIPS = {
     "blocked_client_is_disconnected_and_resume_gets_gap",
     "backend_without_byte_credit_is_still_bounded",
 }
+# A skip that depends on the core's capabilities: accepted only with its reason in the line,
+# and a pass is required when the core has the capability.
+CAPABILITY_SKIPS = {
+    "event_delivery_never_submits_into_blocked_on_herdr_core": "reason=the core lacks submit_guard",
+}
 lines = [l for l in open(sys.argv[1]).read().splitlines() if re.search(r"target=herdr-core-[0-9]", l)]
 problems = []
-if len(lines) != 49:
-    problems.append("expected 49 result lines, found %d" % len(lines))
+if len(lines) != 51:
+    problems.append("expected 51 result lines, found %d" % len(lines))
 seen = set()
 for line in lines:
     case = re.search(r"case=(\S+)", line).group(1)
@@ -307,9 +312,15 @@ for line in lines:
     seen.add(case)
     if case in SKIPS and result != "skip":
         problems.append("%s should be a recorded skip, was %s" % (case, result))
+    if case in CAPABILITY_SKIPS:
+        if result == "skip" and CAPABILITY_SKIPS[case] not in line:
+            problems.append("%s skipped without %s" % (case, CAPABILITY_SKIPS[case]))
+        elif result not in ("skip", "pass"):
+            problems.append("%s is %s, not pass or the recorded skip" % (case, result))
+        continue
     if case not in SKIPS and result != "pass":
         problems.append("%s is %s, not pass" % (case, result))
-for case in SKIPS - seen:
+for case in (SKIPS | set(CAPABILITY_SKIPS)) - seen:
     problems.append("%s never ran" % case)
 for line in lines:
     print(line)
@@ -318,7 +329,8 @@ if problems:
     for problem in problems:
         print("  " + problem)
     sys.exit(1)
-print("audit ok: 49 lines, 4 recorded skips, the rest pass")
+skipped = sum(1 for l in lines if re.search(r"result=skip", l))
+print("audit ok: 51 lines, %d recorded skips, the rest pass" % skipped)
 PY
 rm -f "$audit_log"
 if [ "$audit" -ne 0 ]; then

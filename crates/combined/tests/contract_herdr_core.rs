@@ -330,6 +330,47 @@ fn two_panels_recover_across_a_herdr_core_restart() {
 }
 
 #[test]
+fn event_delivery_skips_blocked_on_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    daemon_lane::run(
+        "event_delivery_skips_blocked_on_herdr_core",
+        daemon_lane::delivery_skips_blocked,
+    );
+}
+
+/// The edge `hc send` shares: a program that turns blocked between the paste check and the
+/// submit key can still receive the key. Only a core with `submit_guard` can close it, and none
+/// does yet, so the case is a recorded skip, and a tripwire on a core that has the feature.
+#[test]
+fn event_delivery_never_submits_into_blocked_on_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    let target = HerdrCoreTarget::from_lane();
+    let verdict = if target.backend().capabilities().submit_guard {
+        Verdict::Fail(contract::Failure::new(
+            "mid_paste",
+            "this core has submit_guard: write the mid-paste scenario (SPEC, The herdr-core run, The mid-paste edge) before adopting it",
+        ))
+    } else {
+        Verdict::Skip(
+            "the core lacks submit_guard: it can't withhold the submit key from a program that turns blocked after the paste check"
+                .to_string(),
+        )
+    };
+    let line = record(
+        "event_delivery_never_submits_into_blocked_on_herdr_core",
+        &target.describe(),
+        &verdict,
+    );
+    if let Verdict::Fail(failure) = verdict {
+        panic!("{line}\n{}", failure.message);
+    }
+}
+
+#[test]
 fn watch_reports_real_core_changes() {
     if herdr_core_target::lane().is_err() {
         return;
