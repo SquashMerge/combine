@@ -11,6 +11,7 @@ import {
   markSeen,
   observeAgents,
   pruneSeen,
+  seenTurn,
   spaceAttention,
   terminalKey,
 } from '../../src/model/agent';
@@ -75,11 +76,11 @@ describe('agentBadge', () => {
     const snap = (turn: string) => snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH, [terminal('t1', 'n', 'n', 'running', done(turn))])])]);
     const key = keyOf('t1');
     let seen = NO_SEEN;
-    expect(agentBadge(done('3'), seen.get(key))?.attention).toBe(true);
+    expect(agentBadge(done('3'), seenTurn(seen, key))?.attention).toBe(true);
     seen = markSeen(seen, snap('3'), key);
-    expect(agentBadge(done('3'), seen.get(key))?.attention).toBe(false);
+    expect(agentBadge(done('3'), seenTurn(seen, key))?.attention).toBe(false);
     expect(agentStateShape('done', false)).toBeNull();
-    expect(agentBadge(done('4'), seen.get(key))?.attention).toBe(true);
+    expect(agentBadge(done('4'), seenTurn(seen, key))?.attention).toBe(true);
     expect(pruneSeen(seen, snap('4')).size).toBe(0);
     expect(pruneSeen(seen, snap('3'))).toBe(seen);
     expect(pruneSeen(seen, mac({ t1: 'working' })).size).toBe(0);
@@ -98,7 +99,7 @@ describe('agentBadge', () => {
       ]);
     const key = keyOf('t1');
     const seen = markSeen(NO_SEEN, at(connected, true, '1', '3'), key);
-    expect(seen.get(key)).toBe('3');
+    expect(seenTurn(seen, key)).toBe('3');
     // Dropped: the host keeps its old spaces but isn't live.
     const whileDown = pruneSeen(seen, at(dropped, false, '1', '3'));
     expect(whileDown).toBe(seen);
@@ -107,9 +108,46 @@ describe('agentBadge', () => {
     // The first list: same terminal, same turn, still seen.
     const back = pruneSeen(whileDown, at(connected, true, '2', '3'));
     expect(back).toBe(seen);
-    expect(agentBadge(done('3'), back.get(key))?.attention).toBe(false);
+    expect(agentBadge(done('3'), seenTurn(back, key))?.attention).toBe(false);
     // A new turn after the reconnect is a new done.
     expect(pruneSeen(back, at(connected, true, '2', '4')).size).toBe(0);
+  });
+
+  it('a reconnect to the same core keeps the mark, and one to a replacement core drops it', () => {
+    const done = agent('done', { turn: '1' as DecimalU64 });
+    const at = (
+      connection: HostView['connection'],
+      spacesLive: boolean,
+      number: string,
+      instance: string,
+      path: string,
+    ) =>
+      snapshot([
+        {
+          ...host('mac', HOST_A, connection, [space(HOST_A, path, [terminal('t1', 'n', 'n', 'running', done)])]),
+          spacesLive,
+          connectionNumber: number as DecimalU64,
+          backend: { id: 'herdr-core', instance },
+        },
+      ]);
+    const key = keyOf('t1');
+    const seen = markSeen(NO_SEEN, at(connected, true, '1', 'core-a', PATH), key);
+    const away = pruneSeen(
+      pruneSeen(pruneSeen(seen, at(dropped, false, '1', 'core-a', PATH)), at({ kind: 'reconnecting', attempt: 1 }, false, '1', 'core-a', PATH)),
+      at(connected, false, '2', 'core-a', PATH),
+    );
+    expect(away).toBe(seen);
+
+    // The same core again: the same terminal ID and turn stay viewed.
+    expect(pruneSeen(away, at(connected, true, '2', 'core-a', PATH))).toBe(seen);
+
+    // A replacement core reuses the ID and turn in another space: a new done, not the viewed one.
+    const replaced = at(connected, true, '2', 'core-b', '/src/beta');
+    const pruned = pruneSeen(away, replaced);
+    expect(pruned.size).toBe(0);
+    const beta = replaced.hosts[0]?.spaces[0];
+    expect(beta).toBeDefined();
+    expect(spaceAttention(beta!, pruned, HOST_A).done).toBe(1);
   });
 
   it('drops the marks of a host that is no longer configured', () => {
