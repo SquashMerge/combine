@@ -348,6 +348,7 @@ fn a_valid_run_answers_ok_with_counts_and_a_sample() {
         [LoaderRequest {
             source: "export default () => []".to_owned(),
             params: r#"{"a":1}"#.to_owned(),
+            allowed_cli: None,
         }]
     );
     let api = LoaderApi::returning(logs(0));

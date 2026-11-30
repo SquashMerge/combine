@@ -43,6 +43,7 @@ mod tests {
         LoaderRequest {
             source: source.to_owned(),
             params: "{}".to_owned(),
+            allowed_cli: None,
         }
     }
 
