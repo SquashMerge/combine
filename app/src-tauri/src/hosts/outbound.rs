@@ -3,6 +3,10 @@
 //!
 //! A session registers its writer's channel and gets a [`Registration`]. Dropping it removes
 //! the slot, but only when no newer session has replaced it.
+//!
+//! Request IDs count up per host across its sessions and are never reused while the app runs, so
+//! a reply from one session, or a webview that learns an ID late, can't be taken for a request of
+//! the next.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -65,7 +69,6 @@ fn encodable(message: &ClientMessage) -> Result<(), SendError> {
 struct SessionSlot {
     generation: u64,
     tx: Sender<Outgoing>,
-    next_request: u64,
     kinds: BTreeMap<u64, RequestKind>,
 }
 
@@ -73,6 +76,8 @@ struct SessionSlot {
 struct State {
     next_generation: u64,
     slots: BTreeMap<String, SessionSlot>,
+    /// Each host's next request ID. It outlives the host's sessions.
+    next_requests: BTreeMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -95,7 +100,6 @@ impl Outbound {
             SessionSlot {
                 generation,
                 tx,
-                next_request: 1,
                 kinds: BTreeMap::new(),
             },
         );
@@ -114,17 +118,20 @@ impl Outbound {
         build: impl FnOnce(RequestId) -> ClientMessage,
     ) -> Result<RequestId, SendError> {
         let mut state = self.state();
-        let slot = state
-            .slots
-            .get_mut(&host_id.0)
-            .ok_or(SendError::NotConnected)?;
-        let request = RequestId(slot.next_request);
+        let State {
+            slots,
+            next_requests,
+            ..
+        } = &mut *state;
+        let slot = slots.get_mut(&host_id.0).ok_or(SendError::NotConnected)?;
+        let next = next_requests.entry(host_id.0.clone()).or_insert(1);
+        let request = RequestId(*next);
         let message = build(request);
         encodable(&message)?;
         slot.tx
             .send(Outgoing::Message(message))
             .map_err(|_| SendError::NotConnected)?;
-        slot.next_request += 1;
+        *next += 1;
         slot.kinds.insert(request.0, kind);
         while slot.kinds.len() > MAX_KINDS {
             slot.kinds.pop_first();
@@ -207,6 +214,37 @@ mod tests {
         assert_eq!(
             outbound.kind_of(&host, last.expect("sent")),
             Some(RequestKind::Terminals)
+        );
+    }
+
+    #[test]
+    fn request_ids_are_not_reused_by_the_next_session() {
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (tx, _rx) = mpsc::channel();
+        let first = outbound.register(&host, tx);
+        let one = outbound
+            .send(&host, RequestKind::TerminalAction, watch)
+            .expect("registered");
+        drop(first);
+        let (tx, _rx) = mpsc::channel();
+        let _second = outbound.register(&host, tx);
+        let two = outbound
+            .send(&host, RequestKind::TerminalAction, watch)
+            .expect("registered");
+        assert_eq!((one, two), (RequestId(1), RequestId(2)));
+        assert_eq!(
+            outbound.kind_of(&host, one),
+            None,
+            "the old session's kinds went with it"
+        );
+        // Another host counts on its own.
+        let other = host_id(super::super::testing::HOST_B);
+        let (tx, _rx) = mpsc::channel();
+        let _other = outbound.register(&other, tx);
+        assert_eq!(
+            outbound.send(&other, RequestKind::Terminals, watch),
+            Ok(RequestId(1))
         );
     }
 

@@ -36,7 +36,7 @@ import {
   tileHolding,
 } from '../model/layout';
 import { closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
-import type { TerminalActionKind } from '../model/terminalActions';
+import type { ActionSession, TerminalActionKind } from '../model/terminalActions';
 import {
   ACTIVE_TERMINAL_TAB,
   type TerminalTabsContext,
@@ -51,7 +51,12 @@ import { type CloseOpener, type CloseQuestion, questionStillMatches } from './cl
 import { CommandPalette } from './CommandPalette';
 import { ConfirmClosePanel } from './ConfirmClosePanel';
 import { ConfirmEndTerminal } from './ConfirmEndTerminal';
-import { type EndQuestion, endQuestionStillMatches, listedTerminal } from './endQuestion';
+import {
+  type ActionableTerminal,
+  type EndQuestion,
+  endQuestionStillMatches,
+  listedTerminal,
+} from './endQuestion';
 import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
 import { Notices } from './Notices';
@@ -719,7 +724,13 @@ export function App({
     terminalActionPort !== undefined && hostConnected && selectedListed ? selected : null;
 
   const sendTerminalAction = useCallback(
-    (kind: TerminalActionKind, space: SpaceKey, terminal: TermId, name: string) => {
+    (
+      kind: TerminalActionKind,
+      space: SpaceKey,
+      terminal: TermId,
+      name: string,
+      session: ActionSession,
+    ) => {
       if (terminalActionPort === undefined) return;
       const spaceId = spaceKeyId(space);
       const key = terminalKey(space.hostId, terminal);
@@ -729,8 +740,8 @@ export function App({
       setPanelActionError(null);
       const request =
         kind === 'end'
-          ? terminalActionPort.endTerminal(space.hostId, space.path, terminal)
-          : terminalActionPort.removeTerminal(space.hostId, space.path, terminal);
+          ? terminalActionPort.endTerminal(space.hostId, space.path, terminal, session)
+          : terminalActionPort.removeTerminal(space.hostId, space.path, terminal, session);
       request
         .catch((cause: unknown) => {
           if (!mounted.current || selectedIdRef.current !== spaceId) return;
@@ -747,12 +758,15 @@ export function App({
     [terminalActionPort],
   );
 
-  /** The listed terminal an action may act on now: in the terminal-action space, in `state`. */
+  /**
+   * The listed terminal an action may act on now: in the terminal-action space, in `state`, as the
+   * newest live list shows it, with the session the action is then bound to.
+   */
   const actionableTerminal = useCallback(
-    (space: SpaceKey, id: TermId, state: TerminalSummary['state']): TerminalSummary | null => {
+    (space: SpaceKey, id: TermId, state: TerminalSummary['state']): ActionableTerminal | null => {
       if (terminalActionSpace === null || !sameSpace(terminalActionSpace, space)) return null;
       const listed = listedTerminal(snapshotRef.current, space, id);
-      return listed !== null && listed.state === state ? listed : null;
+      return listed !== null && listed.terminal.state === state ? listed : null;
     },
     [terminalActionSpace],
   );
@@ -765,7 +779,8 @@ export function App({
       setConfirmEnd({
         space,
         terminal: id,
-        name: listed.name,
+        name: listed.terminal.name,
+        session: listed.session,
         keyHeld: opener === 'key' && enterDown.current,
       });
     },
@@ -776,7 +791,7 @@ export function App({
     (space: SpaceKey, id: TermId) => {
       const listed = actionableTerminal(space, id, 'exited');
       if (listed === null) return;
-      sendTerminalAction('remove', space, id, listed.name);
+      sendTerminalAction('remove', space, id, listed.terminal.name, listed.session);
     },
     [actionableTerminal, sendTerminalAction],
   );
@@ -789,9 +804,10 @@ export function App({
     [askEnd, removeTerminal],
   );
 
-  // The end question is dropped, as a Cancel, once its terminal stops running or leaves the list, or
-  // its host isn't connected. The render checks the same thing, so a stale question is never drawn
-  // while the effect is pending.
+  // The end question is dropped, as a Cancel, once its terminal stops running or leaves the list,
+  // its host isn't connected, or the list stops being a live one of the session that showed it (a
+  // new connection, even one never rendered offline, or a new backend instance). The render checks
+  // the same thing, so a stale question is never drawn while the effect is pending.
   const shownEndQuestion =
     confirmEnd !== null && endQuestionStillMatches(snapshot, confirmEnd) ? confirmEnd : null;
   useEffect(() => {
@@ -938,10 +954,10 @@ export function App({
             setConfirmEnd(null);
             // Checked against the newest state received, which may be newer than this render: the
             // space and the terminal may have changed since the question opened.
-            const { space, terminal, name } = shownEndQuestion;
+            const { space, terminal, name, session } = shownEndQuestion;
             if (selectedIdRef.current !== spaceKeyId(space)) return;
             if (!endQuestionStillMatches(snapshotRef.current, shownEndQuestion)) return;
-            sendTerminalAction('end', space, terminal, name);
+            sendTerminalAction('end', space, terminal, name, session);
           }}
         />
       )}

@@ -1,8 +1,9 @@
 import { blockedTerminals } from '../model/agent';
-import { type HostsSnapshot, isConnected } from '../model/hosts';
+import type { HostsSnapshot } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
 import type { ClosedPanel, PanelSummary } from '../model/panels';
+import { actionsLive } from '../model/terminalActions';
 import { ACTIVE_TERMINAL_TAB } from '../model/terminalTabs';
 import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
 import type { Searchable } from './fuzzy';
@@ -159,13 +160,14 @@ function closedPanelEntries(panels: PalettePanels): PaletteEntry[] {
 
 /**
  * One entry per terminal of the space whose terminal actions are on: End terminal… for a running
- * one, Remove terminal for an exited one. Nothing is offered while its host isn't connected.
+ * one, Remove terminal for an exited one. Nothing is offered while its host isn't connected, or
+ * while its list is the last connection's, kept until this connection's first one arrives.
  */
 function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): PaletteEntry[] {
   const key = spaceKeyId(space);
   const entries: PaletteEntry[] = [];
   for (const host of snapshot.hosts) {
-    if (!isConnected(host)) continue;
+    if (!actionsLive(host)) continue;
     for (const listed of host.spaces) {
       if (!sameSpace(listed.key, space)) continue;
       for (const terminal of listed.terminals) {

@@ -8,7 +8,7 @@ import {
 } from '../model/hosts';
 import type { TermId } from '../model/ids';
 import { type SpaceKey, folderName, spaceKeyId } from '../model/space';
-import { type TerminalActionKind, terminalActionFor } from '../model/terminalActions';
+import { type TerminalActionKind, actionsLive, terminalActionFor } from '../model/terminalActions';
 import { StateGlyph, agentStateShape, terminalStateShape } from '../panels/StateGlyph';
 import type { CloseOpener } from './closeQuestion';
 
@@ -63,7 +63,7 @@ export function TerminalList({
           : null;
         const isActive = active.get(spaceKeyId(space.key)) === terminal.id;
         const action =
-          onTerminalAction !== undefined && isConnected(host)
+          onTerminalAction !== undefined && actionsLive(host)
             ? terminalActionFor(terminal.state)
             : null;
         const wording = action === null ? null : ACTION_WORDING[action];

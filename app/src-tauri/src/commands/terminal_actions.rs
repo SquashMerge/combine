@@ -5,12 +5,14 @@
 //! Space and terminal IDs cross unchanged, because the webview names them back to the daemon.
 //! A refusal's text is trimmed.
 
-use combine_protocol::{ClientMessage, EndTerminal, ErrorCode, HostId, RemoveTerminal, TermId};
+use combine_protocol::{
+    ClientMessage, EndTerminal, ErrorCode, HostId, RemoveTerminal, RequestId, TermId,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 
-use crate::hosts::model::DecimalU64;
-use crate::hosts::outbound::{Outbound, RequestKind};
+use crate::hosts::model::{DecimalU64, ExpectedSession};
+use crate::hosts::outbound::RequestKind;
 use crate::hosts::service::HostsService;
 use crate::hosts::terminal_actions::TerminalActionReply;
 
@@ -84,64 +86,73 @@ pub(super) fn emit(handle: &AppHandle, event: IpcTerminalActionEvent) {
     }
 }
 
-fn end(
-    outbound: &Outbound,
-    host_id: String,
-    space: String,
-    terminal: String,
-) -> Result<DecimalU64, String> {
-    outbound
-        .send(&HostId(host_id), RequestKind::TerminalAction, |request| {
-            ClientMessage::EndTerminal(EndTerminal {
-                request,
-                space,
-                terminal: TermId(terminal),
-            })
+fn end_message(space: String, terminal: String) -> impl FnOnce(RequestId) -> ClientMessage {
+    move |request| {
+        ClientMessage::EndTerminal(EndTerminal {
+            request,
+            space,
+            terminal: TermId(terminal),
         })
-        .map(Into::into)
-        .map_err(|err| err.to_string())
+    }
 }
 
-fn remove(
-    outbound: &Outbound,
-    host_id: String,
-    space: String,
-    terminal: String,
-) -> Result<DecimalU64, String> {
-    outbound
-        .send(&HostId(host_id), RequestKind::TerminalAction, |request| {
-            ClientMessage::RemoveTerminal(RemoveTerminal {
-                request,
-                space,
-                terminal: TermId(terminal),
-            })
+fn remove_message(space: String, terminal: String) -> impl FnOnce(RequestId) -> ClientMessage {
+    move |request| {
+        ClientMessage::RemoveTerminal(RemoveTerminal {
+            request,
+            space,
+            terminal: TermId(terminal),
         })
+    }
+}
+
+fn act(
+    service: &HostsService,
+    host_id: String,
+    expected: &ExpectedSession,
+    build: impl FnOnce(RequestId) -> ClientMessage,
+) -> Result<DecimalU64, String> {
+    service
+        .send_in_session(
+            &HostId(host_id),
+            expected,
+            RequestKind::TerminalAction,
+            build,
+        )
         .map(Into::into)
         .map_err(|err| err.to_string())
 }
 
 /// Asks a host to end a running terminal's program. The answer arrives as a `terminal-actions`
-/// event; the result is the request ID it carries.
+/// event; the result is the request ID it carries. `expected` is the session whose live list
+/// showed the terminal: once the host's connection or backend instance has changed, nothing is
+/// sent, since the same terminal ID may name another program there.
 #[tauri::command]
 pub fn end_terminal(
     service: State<'_, HostsService>,
     host_id: String,
     space: String,
     terminal: String,
+    expected: ExpectedSession,
 ) -> Result<DecimalU64, String> {
-    end(&service.outbound(), host_id, space, terminal)
+    act(&service, host_id, &expected, end_message(space, terminal))
 }
 
-/// Asks a host to remove an exited terminal from its list. The answer arrives as a
-/// `terminal-actions` event; the result is the request ID it carries.
+/// Asks a host to remove an exited terminal from its list, on the same terms as `end_terminal`.
 #[tauri::command]
 pub fn remove_terminal(
     service: State<'_, HostsService>,
     host_id: String,
     space: String,
     terminal: String,
+    expected: ExpectedSession,
 ) -> Result<DecimalU64, String> {
-    remove(&service.outbound(), host_id, space, terminal)
+    act(
+        &service,
+        host_id,
+        &expected,
+        remove_message(space, terminal),
+    )
 }
 
 #[cfg(test)]
@@ -153,7 +164,8 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::hosts::outbound::Outgoing;
+    use crate::hosts::outbound::{Outbound, Outgoing};
+    use crate::hosts::service::SessionSendError;
 
     fn fixture(name: &str) -> Value {
         let path = format!("{}/../web/test/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -231,29 +243,29 @@ mod tests {
     }
 
     #[test]
-    fn end_and_remove_send_their_requests() {
+    fn end_and_remove_build_their_requests() {
         let outbound = Arc::new(Outbound::default());
         let (tx, rx) = mpsc::channel();
-        let _registration = outbound.register(&HostId("h".to_string()), tx);
-        let ended = end(
-            &outbound,
-            "h".to_string(),
-            "/work".to_string(),
-            "hc:t1".to_string(),
-        )
-        .expect("sent");
-        let removed = remove(
-            &outbound,
-            "h".to_string(),
-            "/work".to_string(),
-            "hc:t2".to_string(),
-        )
-        .expect("sent");
-        assert_eq!((ended, removed), (DecimalU64(1), DecimalU64(2)));
+        let host = HostId("h".to_string());
+        let _registration = outbound.register(&host, tx);
+        let ended = outbound
+            .send(
+                &host,
+                RequestKind::TerminalAction,
+                end_message("/work".to_string(), "hc:t1".to_string()),
+            )
+            .expect("sent");
+        let removed = outbound
+            .send(
+                &host,
+                RequestKind::TerminalAction,
+                remove_message("/work".to_string(), "hc:t2".to_string()),
+            )
+            .expect("sent");
         assert_eq!(
             rx.try_recv().ok(),
             Some(Outgoing::Message(ClientMessage::EndTerminal(EndTerminal {
-                request: RequestId(1),
+                request: ended,
                 space: "/work".to_string(),
                 terminal: TermId("hc:t1".to_string()),
             })))
@@ -262,41 +274,141 @@ mod tests {
             rx.try_recv().ok(),
             Some(Outgoing::Message(ClientMessage::RemoveTerminal(
                 RemoveTerminal {
-                    request: RequestId(2),
+                    request: removed,
                     space: "/work".to_string(),
                     terminal: TermId("hc:t2".to_string()),
                 }
             )))
         );
-        for request in [RequestId(1), RequestId(2)] {
-            assert_eq!(
-                outbound.kind_of(&HostId("h".to_string()), request),
-                Some(RequestKind::TerminalAction)
-            );
-        }
     }
 
-    #[test]
-    fn commands_without_a_session_are_not_connected() {
-        let outbound = Outbound::default();
-        let not_connected = Err("not connected".to_string());
-        assert_eq!(
-            end(
-                &outbound,
-                "h".to_string(),
-                "/work".to_string(),
-                "hc:t1".to_string()
-            ),
-            not_connected
-        );
-        assert_eq!(
-            remove(
-                &outbound,
-                "h".to_string(),
-                "/work".to_string(),
-                "hc:t1".to_string()
-            ),
-            not_connected
-        );
+    /// The commands invoked through Tauri's mock runtime with the arguments the webview sends
+    /// (`terminal-action-args.json`, which the web's own test holds the webview to). With no host
+    /// connected, each gets Combine's own refusal; a renamed or mis-cased argument would get
+    /// Tauri's "missing required key" or "invalid args" instead.
+    mod arguments {
+        use std::path::PathBuf;
+
+        use combine_protocol::{LayoutSnapshot, RequestId};
+        use serde_json::json;
+        use tauri::ipc::{CallbackFn, InvokeBody};
+        use tauri::test::{
+            get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY,
+        };
+        use tauri::webview::InvokeRequest;
+        use tauri::{Manager, WebviewWindow, WebviewWindowBuilder};
+
+        use super::*;
+        use crate::commands::terminals::TauriTerminalSink;
+        use crate::hosts::model::HostsSnapshot;
+        use crate::hosts::service::{ServiceDeps, SnapshotSink};
+        use crate::hosts::session::LayoutSink;
+        use crate::hosts::spawn::{SpawnReply, SpawnSink};
+
+        struct Ignore;
+
+        impl LayoutSink for Ignore {
+            fn layout(&self, _: &HostId, _: Option<RequestId>, _: LayoutSnapshot) {}
+            fn layout_error(&self, _: &HostId, _: RequestId, _: ErrorCode, _: String) {}
+            fn layout_disconnected(&self, _: &HostId) {}
+        }
+
+        impl SpawnSink for Ignore {
+            fn spawn_reply(&self, _: &HostId, _: SpawnReply) {}
+        }
+
+        impl SnapshotSink for Ignore {
+            fn publish(&self, _: &HostsSnapshot) {}
+        }
+
+        /// A data directory with no `hosts.json`, so no host is ever connected.
+        struct EmptyDataDir(PathBuf);
+
+        impl EmptyDataDir {
+            fn new() -> EmptyDataDir {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("time")
+                    .as_nanos();
+                let dir = std::env::temp_dir().join(format!(
+                    "combine-terminal-action-args-{}-{nanos}",
+                    std::process::id()
+                ));
+                std::fs::create_dir_all(&dir).expect("a scratch data directory");
+                EmptyDataDir(dir)
+            }
+        }
+
+        impl Drop for EmptyDataDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn window(data: &EmptyDataDir) -> WebviewWindow<MockRuntime> {
+            let service = HostsService::start(
+                &data.0,
+                ServiceDeps::system(
+                    Arc::new(Ignore),
+                    Arc::new(Ignore),
+                    Arc::new(TauriTerminalSink::default()),
+                ),
+                Arc::new(Ignore),
+            );
+            let app = mock_builder()
+                .invoke_handler(tauri::generate_handler![end_terminal, remove_terminal])
+                .build(mock_context(noop_assets()))
+                .expect("a mock app");
+            app.manage(service);
+            WebviewWindowBuilder::new(&app, "main", Default::default())
+                .build()
+                .expect("a mock window")
+        }
+
+        fn invoke(
+            window: &WebviewWindow<MockRuntime>,
+            command: &str,
+            args: &Value,
+        ) -> Result<Value, Value> {
+            let request = InvokeRequest {
+                cmd: command.to_string(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: "tauri://localhost".parse().expect("a URL"),
+                body: InvokeBody::Json(args.clone()),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            };
+            get_ipc_response(window, request).map(|body| body.deserialize::<Value>().expect("json"))
+        }
+
+        #[test]
+        fn each_command_takes_the_arguments_the_webview_sends() {
+            let data = EmptyDataDir::new();
+            let window = window(&data);
+            let fixture = fixture("terminal-action-args.json");
+            let commands = fixture["commands"].as_object().expect("commands");
+            let mut names: Vec<&String> = commands.keys().collect();
+            names.sort();
+            assert_eq!(names, ["end_terminal", "remove_terminal"]);
+            let refused = json!(SessionSendError::SessionChanged.to_string());
+            for (command, spec) in commands {
+                assert_eq!(
+                    invoke(&window, command, &spec["args"]),
+                    Err(refused.clone()),
+                    "{command}"
+                );
+                let mut wrong = spec["args"].clone();
+                wrong["expected"] = json!({ "connectionNumber": 5, "instance": null });
+                let error = invoke(&window, command, &wrong).expect_err(command);
+                assert!(
+                    error
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with(&format!("invalid args `expected` for command `{command}`")),
+                    "{command}: {error}"
+                );
+            }
+        }
     }
 }

@@ -1,5 +1,5 @@
 import { type DecimalU64, type HostId, ModelError, type TermId, asRecord, parseDecimalU64, parseTermId } from './ids';
-import type { TerminalSummary } from './hosts';
+import { type HostView, type TerminalSummary, isConnected } from './hosts';
 import {
   EARLY_REPLY_LIMIT,
   MALFORMED_REPLY,
@@ -15,6 +15,33 @@ export function terminalActionFor(state: TerminalSummary['state']): TerminalActi
   if (state === 'running') return 'end';
   if (state === 'exited') return 'remove';
   return null;
+}
+
+/**
+ * The session an end or remove is bound to: the connection, and the backend instance, whose live
+ * list showed the terminal. The host refuses the action once either has changed.
+ */
+export interface ActionSession {
+  connectionNumber: DecimalU64;
+  instance: string | null;
+}
+
+export function sameSession(a: ActionSession, b: ActionSession): boolean {
+  return a.connectionNumber === b.connectionNumber && a.instance === b.instance;
+}
+
+/**
+ * Whether a host's list may offer End and Remove: the host is connected and its list is a live
+ * one from this connection, not the last connection's list kept until the first one arrives.
+ */
+export function actionsLive(host: HostView): boolean {
+  return isConnected(host) && host.spacesLive && host.backend !== null;
+}
+
+/** The session of a host whose list is live, or `null`. */
+export function actionSessionOf(host: HostView): ActionSession | null {
+  if (!actionsLive(host) || host.backend === null) return null;
+  return { connectionNumber: host.connectionNumber, instance: host.backend.instance };
 }
 
 export type TerminalActionEvent =
@@ -73,37 +100,63 @@ type ReplyEvent = Exclude<TerminalActionEvent, { kind: 'disconnected' }>;
 
 interface PendingWait {
   hostId: string;
+  epoch: number;
   resolve: (event: TerminalActionEvent) => void;
   reject: (error: TerminalActionError) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
-function replyKey(hostId: string, request: DecimalU64): string {
-  return JSON.stringify([hostId, request]);
+/** A call begun before its request ID is known: the host's session as the replies last heard of it. */
+export interface StartedCall {
+  hostId: string;
+  epoch: number;
 }
+
+function replyKey(hostId: string, epoch: number, request: DecimalU64): string {
+  return JSON.stringify([hostId, epoch, request]);
+}
+
+const DISCONNECTED = 'The host disconnected.';
 
 /**
  * Matches each reply to the call that waits for it, whichever of the two comes first. It follows
- * the rules of the spawn replies: a 30 s wait, early replies kept up to a limit, and a disconnect
- * that rejects the host's waits.
+ * the rules of the spawn replies (a 30 s wait, early replies kept up to a limit, a disconnect that
+ * rejects the host's waits), and scopes both sides to a session: a call is begun before its
+ * request ID is known, and a disconnect starts the host's next epoch. A reply matches only a call
+ * of its own epoch, so a reply from the next session can't answer a call the old one took, and a
+ * call whose session ended before its ID came back fails at once instead of waiting out 30 s.
  */
 export class TerminalActionReplies {
   private readonly pending = new Map<string, PendingWait>();
   private readonly early = new Map<string, ReplyEvent>();
+  private readonly epochs = new Map<string, number>();
 
-  wait(hostId: HostId | string, request: DecimalU64): Promise<TerminalActionEvent> {
-    const key = replyKey(hostId, request);
+  private epochOf(hostId: string): number {
+    return this.epochs.get(hostId) ?? 0;
+  }
+
+  /** Called before the request goes out, so a disconnect while it is on its way counts. */
+  begin(hostId: HostId | string): StartedCall {
+    return { hostId, epoch: this.epochOf(hostId) };
+  }
+
+  wait(call: StartedCall, request: DecimalU64): Promise<TerminalActionEvent> {
+    const { hostId, epoch } = call;
+    const key = replyKey(hostId, epoch, request);
     const buffered = this.early.get(key);
     if (buffered !== undefined) {
       this.early.delete(key);
       return Promise.resolve(buffered);
+    }
+    if (epoch !== this.epochOf(hostId)) {
+      return Promise.reject(new TerminalActionError(null, DISCONNECTED));
     }
     return new Promise<TerminalActionEvent>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key);
         reject(new TerminalActionError(null, 'No reply from the host within 30 s.'));
       }, SPAWN_WAIT_TIMEOUT_MS);
-      this.pending.set(key, { hostId, resolve, reject, timer });
+      this.pending.set(key, { hostId, epoch, resolve, reject, timer });
     });
   }
 
@@ -124,14 +177,14 @@ export class TerminalActionReplies {
         if (wait.hostId !== event.hostId) continue;
         clearTimeout(wait.timer);
         this.pending.delete(key);
-        wait.reject(new TerminalActionError(null, 'The host disconnected.'));
+        wait.reject(new TerminalActionError(null, DISCONNECTED));
       }
-      for (const [key, buffered] of [...this.early]) {
-        if (buffered.hostId === event.hostId) this.early.delete(key);
-      }
+      // Early replies stay, under the epoch that heard them: a call of that epoch whose ID comes
+      // back late still gets its answer, and no call of a later epoch can match them.
+      this.epochs.set(event.hostId, this.epochOf(event.hostId) + 1);
       return;
     }
-    const key = replyKey(event.hostId, event.request);
+    const key = replyKey(event.hostId, this.epochOf(event.hostId), event.request);
     const wait = this.pending.get(key);
     if (wait !== undefined) {
       clearTimeout(wait.timer);

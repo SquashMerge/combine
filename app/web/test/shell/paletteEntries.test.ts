@@ -417,9 +417,12 @@ describe('paletteEntries', () => {
 
   describe('terminal actions', () => {
     const alpha = { hostId: HOST_A, path: '/src/alpha' };
-    const listing = (connection: Parameters<typeof host>[2] = connected) =>
-      snapshot([
-        host('mac', HOST_A, connection, [
+    const listing = (connection: Parameters<typeof host>[2] = connected, spacesLive?: boolean) => {
+      const base = host(
+        'mac',
+        HOST_A,
+        connection,
+        [
           space(HOST_A, '/src/alpha', [
             terminal('t1', 'first', 'sh', 'running'),
             terminal('t2', 'second', 'make', 'exited'),
@@ -427,10 +430,17 @@ describe('paletteEntries', () => {
             terminal('t4', 'fourth', 'sh', 'idle'),
           ]),
           space(HOST_A, '/src/zed', [terminal('t5', 'other', 'sh', 'running')]),
-        ]),
-      ]);
+        ],
+        { id: 'herdr-core', instance: 'core-a' },
+      );
+      return snapshot([spacesLive === undefined ? base : { ...base, spacesLive }]);
+    };
     const mine = (entries: ReturnType<typeof buildPaletteEntries>) =>
       entries.filter((entry) => /^(end|remove)-terminal:/.test(entry.id));
+
+    it('a list kept from the last connection offers no End or Remove', () => {
+      expect(mine(buildPaletteEntries(listing(connected, false), null, null, alpha))).toEqual([]);
+    });
 
     it('the terminal-action space lists End terminal…: and Remove terminal: entries with host, folder and command', () => {
       const entries = mine(buildPaletteEntries(listing(), null, null, alpha));

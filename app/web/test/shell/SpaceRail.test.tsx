@@ -278,10 +278,16 @@ describe('SpaceRail', () => {
 
   it('only the selected space’s rows get terminal actions, also with All spaces on', () => {
     const hosts = snapshot([
-      host('a', HOST_A, connected, [
-        space(HOST_A, '/src/alpha', [terminal('t1', 'one', 'sh', 'running')]),
-        space(HOST_A, '/src/beta', [terminal('t2', 'two', 'sh', 'exited')]),
-      ]),
+      host(
+        'a',
+        HOST_A,
+        connected,
+        [
+          space(HOST_A, '/src/alpha', [terminal('t1', 'one', 'sh', 'running')]),
+          space(HOST_A, '/src/beta', [terminal('t2', 'two', 'sh', 'exited')]),
+        ],
+        { id: 'herdr-core', instance: 'core-a' },
+      ),
     ]);
     const calls: unknown[][] = [];
     const rail = (allSpaces: boolean) => (

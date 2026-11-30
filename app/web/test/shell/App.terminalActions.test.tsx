@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { type ClientState, defaultClientState } from '../../src/model/clientState';
-import type { BackendView, HostsSnapshot } from '../../src/model/hosts';
+import type { BackendView, HostsSnapshot, TerminalSummary } from '../../src/model/hosts';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { LayoutNode, LayoutOp, LayoutSnapshot } from '../../src/model/layout';
 import { terminalTabId } from '../../src/model/terminalTabs';
@@ -32,6 +32,19 @@ const tab = (id: string): string => {
 
 function hostsOf(terminals = TERMINALS, revision = '1', connection: Parameters<typeof host>[2] = connected): HostsSnapshot {
   return snapshot([host('mac', HOST_A, connection, [space(HOST_A, PATH, terminals)], BACKEND)], revision);
+}
+
+/**
+ * The host after a reconnect the app never rendered as offline: connection `number`, its list
+ * either retained from the last connection (`live` false) or a live one from `instance`.
+ */
+function reconnected(
+  terminals: TerminalSummary[],
+  revision: string,
+  { number, live, instance }: { number: string; live: boolean; instance: string },
+): HostsSnapshot {
+  const base = host('mac', HOST_A, connected, [space(HOST_A, PATH, terminals)], { ...BACKEND, instance });
+  return snapshot([{ ...base, spacesLive: live, connectionNumber: number as DecimalU64 }], revision);
 }
 
 function stored(): ClientState {
@@ -96,6 +109,7 @@ describe('App terminal actions', () => {
     await act(async () => {});
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(callsOf(actions)).toEqual([['removeTerminal', HOST_A, PATH, 'term-3']]);
+    expect(actions.calls[0]?.expected).toEqual({ connectionNumber: '1', instance: INSTANCE });
   });
 
   it("a refused remove shows Couldn't remove <name>: <message>", async () => {
@@ -149,6 +163,7 @@ describe('App terminal actions', () => {
     press('End');
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(callsOf(actions)).toEqual([['endTerminal', HOST_A, PATH, 'term-1']]);
+    expect(actions.calls[0]?.expected).toEqual({ connectionNumber: '1', instance: INSTANCE });
     const button = rowButton('End terminal…: build');
     expect(button.getAttribute('aria-disabled')).toBe('true');
     fireEvent.click(button, { detail: 1 });
@@ -185,6 +200,48 @@ describe('App terminal actions', () => {
     act(() => hostsPort.push(hostsOf([IDLE, EXITED], '4')));
     await act(async () => {});
     expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(actions.calls).toEqual([]);
+  });
+
+  it.each([
+    ['its list is retained, before the new connection’s first live list', false, INSTANCE],
+    ['a live list from another core names a different program under the same ID', true, 'core-b'],
+  ])('an End question is dropped on a reconnect never rendered offline, when %s', async (_, live, instance) => {
+    const { hostsPort, actions } = await mountApp();
+    press('End terminal…: build');
+    screen.getByRole('alertdialog');
+    const other = live ? terminal('term-1', 'serve', 'npm start', 'running') : RUNNING;
+    act(() => hostsPort.push(reconnected([other, IDLE, EXITED], '2', { number: '2', live, instance })));
+    await act(async () => {});
+    const end = screen.queryByRole('button', { name: 'End' });
+    if (end !== null) fireEvent.click(end, { detail: 1 });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(actions.calls).toEqual([]);
+  });
+
+  it('an End question is dropped when the same connection’s backend instance changes', async () => {
+    const { hostsPort, actions } = await mountApp();
+    press('End terminal…: build');
+    act(() => hostsPort.push(reconnected(TERMINALS, '2', { number: '1', live: true, instance: 'core-b' })));
+    await act(async () => {});
+    const end = screen.queryByRole('button', { name: 'End' });
+    if (end !== null) fireEvent.click(end, { detail: 1 });
+    expect(actions.calls).toEqual([]);
+  });
+
+  it('a retained list after a reconnect never rendered offline offers no action, and Remove sends nothing', async () => {
+    const { hostsPort, actions } = await mountApp();
+    const remove = rowButton('Remove terminal: done');
+    act(() => hostsPort.push(reconnected(TERMINALS, '2', { number: '2', live: false, instance: INSTANCE })));
+    await act(async () => {});
+    expect(document.querySelectorAll('button.terminal-action')).toHaveLength(0);
+    // A click that was already on its way, from the row rendered before the reconnect.
+    fireEvent.click(remove, { detail: 1 });
+    await act(async () => {});
+    openPalette();
+    const labels = screen.getAllByRole('option').map((option) => option.querySelector('.label')?.textContent);
+    expect(labels).not.toContain('Remove terminal: done');
+    expect(labels).not.toContain('End terminal…: build');
     expect(actions.calls).toEqual([]);
   });
 

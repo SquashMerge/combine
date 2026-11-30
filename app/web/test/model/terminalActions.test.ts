@@ -101,8 +101,8 @@ describe('TerminalActionReplies', () => {
   it('an early reply resolves a later wait, and a reply resolves the wait that is out', async () => {
     const replies = new TerminalActionReplies();
     replies.onEvent(ended('h', '1'));
-    await expect(replies.wait('h', req('1'))).resolves.toEqual(ended('h', '1'));
-    const waiting = replies.wait('h', req('2'));
+    await expect(replies.wait(replies.begin('h'), req('1'))).resolves.toEqual(ended('h', '1'));
+    const waiting = replies.wait(replies.begin('h'), req('2'));
     replies.onEvent(ended('h', '2'));
     await expect(waiting).resolves.toEqual(ended('h', '2'));
   });
@@ -111,26 +111,47 @@ describe('TerminalActionReplies', () => {
     const replies = new TerminalActionReplies();
     for (let i = 0; i < 33; i += 1) replies.onEvent(ended('h', String(100 + i)));
     vi.useFakeTimers();
-    const evicted = replies.wait('h', req('100'));
+    const evicted = replies.wait(replies.begin('h'), req('100'));
     const evictedResult = expect(evicted).rejects.toBeInstanceOf(TerminalActionError);
     await vi.advanceTimersByTimeAsync(30_000);
     await evictedResult;
-    await expect(replies.wait('h', req('101'))).resolves.toEqual(ended('h', '101'));
+    await expect(replies.wait(replies.begin('h'), req('101'))).resolves.toEqual(ended('h', '101'));
   });
 
   it('a disconnect rejects only that host’s waits', async () => {
     const replies = new TerminalActionReplies();
-    const mine = replies.wait('h', req('1'));
-    const other = replies.wait('other', req('1'));
+    const mine = replies.wait(replies.begin('h'), req('1'));
+    const other = replies.wait(replies.begin('other'), req('1'));
     replies.onEvent({ kind: 'disconnected', hostId: 'h' });
     await expect(mine).rejects.toMatchObject({ code: null, message: 'The host disconnected.' });
     replies.onEvent(ended('other', '1'));
     await expect(other).resolves.toEqual(ended('other', '1'));
   });
 
+  it('a call begun before a disconnect fails once its ID comes back, unless its own session answered it', async () => {
+    const replies = new TerminalActionReplies();
+    const answered = replies.begin('h');
+    const interrupted = replies.begin('h');
+    const otherHost = replies.begin('other');
+    replies.onEvent(ended('h', '1'));
+    replies.onEvent({ kind: 'disconnected', hostId: 'h' });
+    // The next session reuses the IDs: neither reply can answer a call of the session before.
+    replies.onEvent(ended('h', '2'));
+    replies.onEvent({ kind: 'error', hostId: 'h', request: req('1'), code: 'still_running', message: 'no' });
+    await expect(replies.wait(answered, req('1'))).resolves.toEqual(ended('h', '1'));
+    await expect(replies.wait(interrupted, req('2'))).rejects.toMatchObject({
+      code: null,
+      message: 'The host disconnected.',
+    });
+    // Another host's call is untouched, and the next session's calls get their own replies.
+    replies.onEvent(ended('other', '2'));
+    await expect(replies.wait(otherHost, req('2'))).resolves.toEqual(ended('other', '2'));
+    await expect(replies.wait(replies.begin('h'), req('2'))).resolves.toEqual(ended('h', '2'));
+  });
+
   it('a malformed reply fails its call as a refusal', async () => {
     const replies = new TerminalActionReplies();
-    const waiting = replies.wait('h', req('3'));
+    const waiting = replies.wait(replies.begin('h'), req('3'));
     replies.onMalformed('h', req('3'));
     await expect(waiting).resolves.toMatchObject({ kind: 'error', code: 'malformed' });
   });
@@ -138,7 +159,7 @@ describe('TerminalActionReplies', () => {
   it('gives up after 30 s', async () => {
     vi.useFakeTimers();
     const replies = new TerminalActionReplies();
-    const result = expect(replies.wait('h', req('1'))).rejects.toMatchObject({
+    const result = expect(replies.wait(replies.begin('h'), req('1'))).rejects.toMatchObject({
       code: null,
       message: 'No reply from the host within 30 s.',
     });

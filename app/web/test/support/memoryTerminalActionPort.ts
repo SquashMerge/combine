@@ -1,12 +1,13 @@
 import type { TerminalActionPort } from '../../src/ipc/port';
 import type { HostId, TermId } from '../../src/model/ids';
-import { TerminalActionError } from '../../src/model/terminalActions';
+import { type ActionSession, TerminalActionError } from '../../src/model/terminalActions';
 
 export interface TerminalActionCall {
   method: 'endTerminal' | 'removeTerminal';
   hostId: HostId;
   space: string;
   terminal: TermId;
+  expected: ActionSession;
 }
 
 interface Deferred {
@@ -43,13 +44,18 @@ export class MemoryTerminalActionPort implements TerminalActionPort {
     this.take(index).reject(new TerminalActionError(null, message));
   }
 
-  endTerminal(hostId: HostId, space: string, terminal: TermId): Promise<void> {
-    this.calls.push({ method: 'endTerminal', hostId, space, terminal });
+  endTerminal(hostId: HostId, space: string, terminal: TermId, expected: ActionSession): Promise<void> {
+    this.calls.push({ method: 'endTerminal', hostId, space, terminal, expected });
     return this.answer();
   }
 
-  removeTerminal(hostId: HostId, space: string, terminal: TermId): Promise<void> {
-    this.calls.push({ method: 'removeTerminal', hostId, space, terminal });
+  removeTerminal(
+    hostId: HostId,
+    space: string,
+    terminal: TermId,
+    expected: ActionSession,
+  ): Promise<void> {
+    this.calls.push({ method: 'removeTerminal', hostId, space, terminal, expected });
     return this.answer();
   }
 

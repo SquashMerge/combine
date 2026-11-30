@@ -4,6 +4,7 @@ import type { DecimalU64, HostId, TermId } from '../model/ids';
 import type { LayoutEvent, LayoutOp } from '../model/layout';
 import type { PanelContent, PanelsEvent, RenderReport } from '../model/panels';
 import type { SpawnSource, TemplateList } from '../model/spawn';
+import type { ActionSession } from '../model/terminalActions';
 
 export type Unsubscribe = () => void;
 
@@ -41,10 +42,19 @@ export interface SpawnPort {
 }
 
 export interface TerminalActionPort {
-  /** Stops a running terminal's program; resolves when the host says it is ended, rejects with TerminalActionError. */
-  endTerminal(hostId: HostId, space: string, terminal: TermId): Promise<void>;
-  /** Takes an exited terminal off the host's list; resolves when the host says it is removed, rejects with TerminalActionError. */
-  removeTerminal(hostId: HostId, space: string, terminal: TermId): Promise<void>;
+  /**
+   * Stops a running terminal's program; resolves when the host says it is ended, rejects with
+   * TerminalActionError. `expected` is the session whose live list showed the terminal: the
+   * host refuses the call, sending nothing, once that session has changed.
+   */
+  endTerminal(hostId: HostId, space: string, terminal: TermId, expected: ActionSession): Promise<void>;
+  /** Takes an exited terminal off the host's list, on the same terms as `endTerminal`. */
+  removeTerminal(
+    hostId: HostId,
+    space: string,
+    terminal: TermId,
+    expected: ActionSession,
+  ): Promise<void>;
 }
 
 export interface OpenUrlPort {

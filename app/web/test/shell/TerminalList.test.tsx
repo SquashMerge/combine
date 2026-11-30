@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../../src/shell/App';
 import { TerminalList } from '../../src/shell/TerminalList';
@@ -349,10 +349,11 @@ describe('a terminal row’s action', () => {
   function list(
     props: Partial<React.ComponentProps<typeof TerminalList>> = {},
     connection: Parameters<typeof host>[2] = connected,
+    change: Partial<ReturnType<typeof host>> = {},
   ) {
     return render(
       <TerminalList
-        host={host('mac', HOST_A, connection, [alpha])}
+        host={{ ...host('mac', HOST_A, connection, [alpha], { id: 'herdr-core', instance: 'core-a' }), ...change }}
         space={alpha}
         active={new Map()}
         seen={new Map()}
@@ -420,6 +421,14 @@ describe('a terminal row’s action', () => {
       ['t1', 'end', 'pointer'],
       ['t2', 'remove', 'pointer'],
     ]);
+  });
+
+  it('a list kept from the last connection, or with no backend yet, offers no action', () => {
+    list({ onTerminalAction: () => undefined }, connected, { spacesLive: false });
+    expect(document.querySelectorAll('button.terminal-action')).toHaveLength(0);
+    cleanup();
+    list({ onTerminalAction: () => undefined }, connected, { backend: null });
+    expect(document.querySelectorAll('button.terminal-action')).toHaveLength(0);
   });
 
   it('a busy terminal’s button is marked disabled, stays focusable and ignores a click', () => {
