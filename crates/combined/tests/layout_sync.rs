@@ -2049,3 +2049,18 @@ fn start_write_with_no_write_in_flight_is_none() {
     );
     assert_eq!(sim.layouts.start_write(&held, Millis(530)), None);
 }
+
+#[test]
+fn event_revision_starts_after_the_first_read() {
+    let mut sim = Sim::new(LayoutTiming::default());
+    assert_eq!(sim.layouts.event_revision(&space("main")), None);
+    sim.disk.insert(space("main"), bytes_of(&two_tiles()));
+    sim.watch(MAIN, "main", Millis(0));
+    assert_eq!(sim.layouts.event_revision(&space("main")), None);
+    let read = sim.revision("main");
+    sim.outside_write(bytes_of(&with_ratio(&two_tiles(), 0.3)), Millis(10));
+    assert_eq!(
+        sim.layouts.event_revision(&space("main")),
+        Some(LayoutRevision(read.0 + 1))
+    );
+}

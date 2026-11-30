@@ -2,6 +2,7 @@
 
 mod agent;
 mod content_hash;
+mod events;
 mod layout;
 mod panel;
 mod space;
@@ -13,6 +14,7 @@ pub use agent::{
     STATUS_TITLE_MAX_BYTES, TERMINAL_TITLE_MAX_BYTES, WORD_MAX_BYTES,
 };
 pub use content_hash::ContentHash;
+pub use events::{BusEvent, EventCursor, EventSource, Provenance};
 pub use layout::{
     InvalidId, LayoutRevision, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId,
     ACTIVE_TERMINAL_TAB,

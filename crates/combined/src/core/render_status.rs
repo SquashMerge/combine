@@ -8,6 +8,18 @@ use crate::core::effects::ConnectionId;
 use crate::core::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
 use crate::model::SpaceId;
 
+/// What [`RenderStatuses::record_outcome`] did with a report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderRecorded {
+    /// The report was not kept.
+    Refused,
+    /// The report was kept and equals what the connection already had for the panel.
+    Unchanged,
+    /// The report was kept, and the connection had nothing for the panel or something else.
+    /// Holds the status as kept.
+    Changed(ClientRender),
+}
+
 /// The panels one connection keeps a render status for. A new one beyond this evicts the
 /// connection's least recently recorded.
 pub const RENDER_STATUS_MAX_PER_CONNECTION: usize = 1_024;
@@ -54,19 +66,36 @@ impl RenderStatuses {
         report: ClientRender,
         current: u64,
     ) -> bool {
+        !matches!(
+            self.record_outcome(conn, space, panel, report, current),
+            RenderRecorded::Refused
+        )
+    }
+
+    /// [`record`](Self::record) with what it kept: whether the kept status differs from the
+    /// connection's last one for the panel.
+    pub fn record_outcome(
+        &mut self,
+        conn: ConnectionId,
+        space: &SpaceId,
+        panel: &str,
+        report: ClientRender,
+        current: u64,
+    ) -> RenderRecorded {
         if report.revision > current {
-            return false;
+            return RenderRecorded::Refused;
         }
         let key = (space.clone(), panel.to_owned());
         let renders = self.conns.entry(conn).or_default();
-        let old_seq = match renders.entries.get(&key) {
+        let kept = clipped(report);
+        let (old_seq, unchanged) = match renders.entries.get(&key) {
             Some((seq, last)) => {
-                if report.revision < last.revision {
-                    return false;
+                if kept.revision < last.revision {
+                    return RenderRecorded::Refused;
                 }
-                Some(*seq)
+                (Some(*seq), *last == kept)
             }
-            None => None,
+            None => (None, false),
         };
         match old_seq {
             Some(seq) => {
@@ -82,8 +111,12 @@ impl RenderStatuses {
         let seq = renders.next_seq;
         renders.next_seq = renders.next_seq.saturating_add(1);
         renders.by_seq.insert(seq, key.clone());
-        renders.entries.insert(key, (seq, clipped(report)));
-        true
+        renders.entries.insert(key, (seq, kept.clone()));
+        if unchanged {
+            RenderRecorded::Unchanged
+        } else {
+            RenderRecorded::Changed(kept)
+        }
     }
 
     /// Forgets everything `conn` reported.

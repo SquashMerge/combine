@@ -1,6 +1,6 @@
 //! The server loop: one task owns the driver and every connection's state, and waits on the
 //! listener, the connections' inbox, the backend, the terminal watch, the file store's changes,
-//! the panel API's calls, the diagram checks that run beside it, and four timers.
+//! the panel API's calls, the diagram checks that run beside it, and five timers.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
@@ -15,7 +15,7 @@ use std::time::Duration;
 use combine_protocol::{
     ClientMessage, ClosePanel, DaemonMessage, DroppedNotice, ErrorCode, ErrorMessage, GetPanel,
     HostId, JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelClosed, PanelReopened,
-    PanelState, Panels, PinPanel, ReopenPanel, ReportRender, RequestId, TermId,
+    PanelState, Panels, PinPanel, RenderStatus, ReopenPanel, ReportRender, RequestId, TermId,
 };
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -36,14 +36,15 @@ use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     dropped_notice, layout_snapshot, ops_from_wire, panel_error_code, panel_folder_refusal,
     panel_reply, panels_loading, panels_message, pin_answer, resolve_caller, status_push,
-    ClientRender, ConnectionId, DeleteFailure, Driver, LayoutEffect, LayoutOp, Layouts, ListChange,
-    MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
-    PanelView, RenderStatuses, SpawnEffect, SpawnTicket, Spawns, StatusPush, TerminalList,
+    AppendTime, BuiltIn, BuiltInNote, ClientRender, ConnectionId, DeleteFailure, Driver,
+    EmitRefusal, EventBus, LayoutEffect, LayoutOp, Layouts, ListChange, MutateError, PanelApiError,
+    PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, RenderRecorded,
+    RenderStatuses, SpawnEffect, SpawnTicket, Spawns, StatusPush, TerminalList, TopicList,
     WatchError, LAYOUT_FILE, PANELS_DIR,
 };
 use crate::mcp_server::{McpAudit, McpOptions};
 use crate::model::{
-    LayoutRevision, Lifetime, Millis, PanelId, SpaceId, TermEvent, TermInfo, TileId,
+    EventCursor, LayoutRevision, Lifetime, Millis, PanelId, SpaceId, TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
@@ -159,6 +160,7 @@ enum Wake {
     Flush,
     Layout,
     StatusPush,
+    EventFlush,
     Spawned(SpawnTicket, BackendResult<TermId>),
     Checked(CheckDone),
     Panel,
@@ -244,6 +246,14 @@ enum PanelAnswer {
         oneshot::Sender<Result<Option<DroppedNotice>, PanelApiError>>,
         Result<Option<DroppedNotice>, PanelApiError>,
     ),
+    Emitted(
+        oneshot::Sender<Result<Result<EventCursor, EmitRefusal>, PanelApiError>>,
+        Result<Result<EventCursor, EmitRefusal>, PanelApiError>,
+    ),
+    Topics(
+        oneshot::Sender<Result<TopicList, PanelApiError>>,
+        Result<TopicList, PanelApiError>,
+    ),
 }
 
 impl PanelAnswer {
@@ -263,6 +273,8 @@ impl PanelAnswer {
             PanelAnswer::Get(reply, result) => drop(reply.send(result)),
             PanelAnswer::Render(reply, result) => drop(reply.send(result)),
             PanelAnswer::Dropped(reply, result) => drop(reply.send(result)),
+            PanelAnswer::Emitted(reply, result) => drop(reply.send(result)),
+            PanelAnswer::Topics(reply, result) => drop(reply.send(result)),
         }
     }
 }
@@ -310,6 +322,11 @@ struct Server {
     /// Wakes the server when the earliest status-only `terminals` push is due.
     status_timer: Pin<Box<Sleep>>,
     status_armed: bool,
+    /// The space event bus: this loop is its only writer.
+    bus: EventBus,
+    /// Wakes the server when the earliest pending `agent.status` is due.
+    event_timer: Pin<Box<Sleep>>,
+    event_armed: bool,
     spawns: Spawns,
     spawning: Spawning,
     panels: PanelStore,
@@ -451,6 +468,8 @@ pub async fn serve_watched(
     };
 
     let (inbox_tx, inbox) = mpsc::channel(INBOX);
+    let event_host = host_id.clone();
+    let event_limits = options.events;
     let mut housekeeping = tokio::time::interval(options.housekeeping);
     housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut watch_retry =
@@ -478,6 +497,9 @@ pub async fn serve_watched(
         layout_armed: false,
         status_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         status_armed: false,
+        bus: EventBus::new(event_host, event_limits),
+        event_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        event_armed: false,
         spawns: Spawns::new(project_dirs),
         spawning: FuturesUnordered::new(),
         panels: PanelStore::new(panel_timing),
@@ -582,6 +604,7 @@ impl Server {
                 () = &mut self.flush_timer, if self.flush_armed => Wake::Flush,
                 () = &mut self.layout_timer, if self.layout_armed => Wake::Layout,
                 () = &mut self.status_timer, if self.status_armed => Wake::StatusPush,
+                () = &mut self.event_timer, if self.event_armed => Wake::EventFlush,
                 Some((ticket, result)) = self.spawning.next(), if !self.spawning.is_empty() => Wake::Spawned(ticket, result),
                 Some(done) = self.checking.next(), if !self.checking.is_empty() => Wake::Checked(done),
                 () = &mut self.panel_timer, if self.panel_armed && self.panel_lane_idle() => Wake::Panel,
@@ -603,6 +626,8 @@ impl Server {
                 Wake::Driver => {}
                 Wake::Watch(Some(event)) => {
                     self.terminals.apply_event(&event);
+                    let notes = self.terminals.take_notes();
+                    self.publish(notes);
                     match self.terminals.take_change() {
                         ListChange::Terminals => {
                             for state in self.conns.values_mut().filter(|state| state.watching) {
@@ -644,6 +669,10 @@ impl Server {
                     self.layouts.tick(self.clock.now());
                 }
                 Wake::StatusPush => self.status_armed = false,
+                Wake::EventFlush => {
+                    self.event_armed = false;
+                    self.bus.flush(self.append_time());
+                }
                 Wake::Flush => {
                     self.flush_armed = false;
                     let now = self.clock.now();
@@ -963,6 +992,7 @@ impl Server {
                 wait: self.options.mcp_wait,
                 poll: self.options.mcp_poll,
             },
+            events: self.options.events,
             queue: self.options.watch_answer_limit,
         });
         let link = match started {
@@ -1276,8 +1306,54 @@ impl Server {
             status: report.status,
             error: report.error,
         };
-        self.render
-            .record(conn, &space, &report.panel, render, current);
+        let outcome = self
+            .render
+            .record_outcome(conn, &space, &report.panel, render, current);
+        if let RenderRecorded::Changed(kept) = outcome {
+            let (panel, revision, connection) = (report.panel, kept.revision, conn.0);
+            let event = match kept.status {
+                RenderStatus::Rendered => BuiltIn::PanelRendered {
+                    panel,
+                    revision,
+                    connection,
+                },
+                RenderStatus::RenderFailed => BuiltIn::PanelRenderFailed {
+                    panel,
+                    revision,
+                    error: kept.error,
+                    connection,
+                },
+            };
+            self.publish(vec![BuiltInNote { space, event }]);
+        }
+    }
+
+    /// The times a bus append is stamped with.
+    fn append_time(&self) -> AppendTime {
+        AppendTime {
+            now: self.clock.now(),
+            time_ms: self.wall.now_unix_ms(),
+        }
+    }
+
+    /// Appends the built-in events core derived, each to its own space.
+    fn publish(&mut self, notes: Vec<BuiltInNote>) {
+        let at = self.append_time();
+        for note in notes {
+            self.bus.publish(note, at, self.driver.core_mut());
+        }
+    }
+
+    /// Arms the event timer for the earliest pending `agent.status` that is owed.
+    fn arm_event_flush(&mut self, now: Millis) {
+        match self.bus.next_deadline(now) {
+            Some(at) => {
+                let deadline = Instant::from_std(self.clock.instant_at(at));
+                self.event_timer.as_mut().reset(deadline);
+                self.event_armed = true;
+            }
+            None => self.event_armed = false,
+        }
     }
 
     /// Queues an MCP reply for `conn`, and disconnects it when it has left more than
@@ -1617,6 +1693,15 @@ impl Server {
             );
         }
         for space in self.layouts.take_changed() {
+            if let Some(revision) = self.layouts.event_revision(&space) {
+                let event = BuiltIn::LayoutChanged {
+                    layout_revision: revision.0,
+                };
+                self.publish(vec![BuiltInNote {
+                    space: space.clone(),
+                    event,
+                }]);
+            }
             for conn in self.layouts.subscribers(&space) {
                 if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
                     state.layout_stale = true;
@@ -1725,6 +1810,36 @@ impl Server {
                     .and_then(|status| status.dropped)
                     .map(|dropped| dropped_notice(&dropped));
                 PanelAnswer::Dropped(reply, Ok(notice))
+            }
+            PanelCall::Emit {
+                space,
+                terminal,
+                topic,
+                payload,
+                reply,
+            } => {
+                let at = self.append_time();
+                let result = self.bus.emit(
+                    &space,
+                    &topic,
+                    &payload,
+                    terminal,
+                    at,
+                    self.driver.core_mut(),
+                );
+                PanelAnswer::Emitted(reply, Ok(result))
+            }
+            PanelCall::ListTopics { space, reply } => {
+                PanelAnswer::Topics(reply, Ok(self.bus.topics(&space)))
+            }
+            #[cfg(feature = "test-support")]
+            PanelCall::ReadEvents {
+                space,
+                after,
+                reply,
+            } => {
+                drop(reply.send(Ok(self.bus.read(&space, after))));
+                return;
             }
         };
         self.panel_answers.push(answer);
@@ -1993,7 +2108,9 @@ impl Server {
 
     /// Marks the watchers of every space whose panels changed, so each is sent the new list.
     fn consume_panel_events(&mut self) {
-        for event in self.panels.take_events() {
+        let (events, notes) = self.panels.take_events_and_notes();
+        self.publish(notes);
+        for event in events {
             let space = match event {
                 PanelEvent::Changed {
                     space,
@@ -2110,6 +2227,7 @@ impl Server {
                 })?;
             let now = self.clock.now();
             self.arm_status_push(now);
+            self.arm_event_flush(now);
             if self.flush_armed || !self.has_pending(now) {
                 return Ok(());
             }
