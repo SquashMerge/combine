@@ -86,6 +86,39 @@ describe('agentBadge', () => {
     expect(pruneSeen(seen, mac({})).size).toBe(0);
   });
 
+  it('keeps a seen mark while its host is reconnecting, and drops it at a new turn after', () => {
+    const done = (turn: string) => agent('done', { turn: turn as DecimalU64 });
+    const at = (connection: HostView['connection'], spacesLive: boolean, number: string, turn: string) =>
+      snapshot([
+        {
+          ...host('mac', HOST_A, connection, [space(HOST_A, PATH, [terminal('t1', 'n', 'n', 'running', done(turn))])]),
+          spacesLive,
+          connectionNumber: number as DecimalU64,
+        },
+      ]);
+    const key = keyOf('t1');
+    const seen = markSeen(NO_SEEN, at(connected, true, '1', '3'), key);
+    expect(seen.get(key)).toBe('3');
+    // Dropped: the host keeps its old spaces but isn't live.
+    const whileDown = pruneSeen(seen, at(dropped, false, '1', '3'));
+    expect(whileDown).toBe(seen);
+    // Connected again, before the first list of the new connection.
+    expect(pruneSeen(whileDown, at(connected, false, '2', '3'))).toBe(seen);
+    // The first list: same terminal, same turn, still seen.
+    const back = pruneSeen(whileDown, at(connected, true, '2', '3'));
+    expect(back).toBe(seen);
+    expect(agentBadge(done('3'), back.get(key))?.attention).toBe(false);
+    // A new turn after the reconnect is a new done.
+    expect(pruneSeen(back, at(connected, true, '2', '4')).size).toBe(0);
+  });
+
+  it('drops the marks of a host that is no longer configured', () => {
+    const key = keyOf('t1');
+    const seen = markSeen(NO_SEEN, mac({ t1: 'done' }), key);
+    expect(seen.size).toBe(1);
+    expect(pruneSeen(seen, snapshot([])).size).toBe(0);
+  });
+
   it('marks only a done terminal', () => {
     expect(markSeen(NO_SEEN, mac({ t1: 'blocked' }), keyOf('t1'))).toBe(NO_SEEN);
     expect(markSeen(NO_SEEN, mac({ t1: 'done' }), keyOf('nope'))).toBe(NO_SEEN);

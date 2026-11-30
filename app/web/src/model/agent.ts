@@ -48,10 +48,22 @@ export function markSeen(seen: Seen, snapshot: HostsSnapshot, key: string): Seen
   return new Map(seen).set(key, agent.turn);
 }
 
-/** Drops each mark whose terminal isn't `done` at that turn on a live host any more. */
+/** Whether the host named by a terminal key is in the snapshot but not live: dropped,
+ * reconnecting, or connected before its first terminal list. */
+function hostAway(snapshot: HostsSnapshot, key: string): boolean {
+  return snapshot.hosts.some(
+    (host) => host.hostId !== null && key.startsWith(`${host.hostId} `) && !isLive(host),
+  );
+}
+
+/** Drops each mark whose terminal isn't `done` at that turn on a live host any more. A mark
+ * whose host is away (dropped or reconnecting) is kept, so a `done` viewed before a reconnect
+ * stays viewed after it if the terminal and its turn are unchanged. A host that is no longer
+ * configured loses its marks. */
 export function pruneSeen(seen: Seen, snapshot: HostsSnapshot): Seen {
   let kept: Map<string, DecimalU64> | null = null;
   for (const [key, turn] of seen) {
+    if (hostAway(snapshot, key)) continue;
     const agent = findTerminal(snapshot, key)?.agent ?? null;
     if (agent !== null && agent.state === 'done' && agent.turn === turn) continue;
     kept ??= new Map(seen);
