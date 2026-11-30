@@ -230,7 +230,12 @@ impl Double {
         let closer: Closer = Arc::new(move || {
             let _ = shutter.shutdown(Shutdown::Both);
         });
-        let link = Link::new(reader, Box::new(client), closer, Box::new(NoExit));
+        let write_half = client.try_clone().expect("clone the client end");
+        let link = Link::new(reader, Box::new(client), closer, Box::new(NoExit)).with_end_writes(
+            Arc::new(move || {
+                let _ = write_half.shutdown(Shutdown::Write);
+            }),
+        );
         let thread = thread::spawn(move || self.script.serve(server));
         (link, drop_handle, thread)
     }

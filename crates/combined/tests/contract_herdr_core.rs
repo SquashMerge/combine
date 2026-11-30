@@ -341,6 +341,178 @@ fn watch_reports_real_core_changes() {
     }
 }
 
+/// The shell the lane pins for the core (`SHELL` in `tools/herdr-core-lane.sh`), with startup
+/// files only in the lane's own `ZDOTDIR`, whose `.zshrc` prints [`SHELL_READY`].
+const LANE_SHELL: &str = "/bin/zsh";
+const SHELL_READY: &str = "combine-shell-ready";
+
+/// The plain shell on the real core: the adapter sends `argv: []` and an empty `env`, what the
+/// daemon sends for `spawn_terminal` with `{ "type": "shell" }`. The contract this covers is
+/// herdr-core's own choice for that request: the shell named by the core's `SHELL`, started as
+/// a login shell. The lane pins that to `/bin/zsh` with a `ZDOTDIR` of its own, so the test
+/// never depends on the user's shell or startup files; a user's real shell is the same
+/// choice with their own `SHELL`. Only the fake covered the plain shell before.
+async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
+    let backend = target.backend();
+    let mut events = backend.watch().await.map_err(|e| e.to_string())?;
+    let cwd = target.scratch_dir("shell");
+    let mut spec = target.spawn_spec(&cwd, 80, 24);
+    spec.argv = Vec::new();
+    spec.env.clear();
+    let term = backend
+        .spawn(spec)
+        .await
+        .map_err(|e| format!("spawning the plain shell: {e}"))?;
+    let created = wait_for(
+        &mut events,
+        10,
+        "Created(shell)",
+        |e| matches!(e, TermEvent::Created(i) if i.id == term),
+    )
+    .await?;
+    let TermEvent::Created(info) = created else {
+        unreachable!()
+    };
+    if info.state != TermState::Running || info.cwd != cwd {
+        return Err(format!(
+            "the shell was created {:?} in {:?}, expected Running in {cwd:?}",
+            info.state, info.cwd
+        ));
+    }
+    let listed = backend.list().await.map_err(|e| e.to_string())?;
+    let Some(listed) = listed.iter().find(|i| i.id == term) else {
+        return Err(format!("list() is missing the shell {}", term.0));
+    };
+    if listed.state != TermState::Running {
+        return Err(format!("list() shows the shell {:?}", listed.state));
+    }
+    // The backend chose the program for the empty argv: the lane's pinned shell.
+    if listed.argv.first().map(String::as_str) != Some(LANE_SHELL) {
+        return Err(format!(
+            "the shell runs {:?}, expected the lane's {LANE_SHELL}",
+            listed.argv
+        ));
+    }
+
+    let address = term.0.trim_start_matches("hc:").to_string();
+    let probe = target.probe().clone();
+    let screen = |probe: &herdr_core_target::CoreProbe| -> Result<String, String> {
+        let read = probe.call("terminal.read", json!({"terminal": address, "lines": 200}))?;
+        Ok(read
+            .get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string())
+    };
+    // Ready only once the lane's `.zshrc` has run: startup is over and the next read is the
+    // prompt's. A slow startup only delays the marker.
+    let started = tokio::time::Instant::now();
+    while !screen(&probe)?.contains(SHELL_READY) {
+        if started.elapsed() > Duration::from_secs(30) {
+            return Err(format!(
+                "the shell never printed {SHELL_READY} within 30 s; its screen:\n{}",
+                screen(&probe)?
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // `terminal.send` types after about 3 s of quiet. Wait for that quiet here, so the call
+    // returns inside the probe's 5 s reply wait.
+    let mut last = screen(&probe)?;
+    let mut quiet_since = tokio::time::Instant::now();
+    while quiet_since.elapsed() < Duration::from_millis(3_500) {
+        if started.elapsed() > Duration::from_secs(45) {
+            return Err("the shell never went quiet after its ready marker".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let now = screen(&probe)?;
+        if now != last {
+            last = now;
+            quiet_since = tokio::time::Instant::now();
+        }
+    }
+
+    // A shell answers: arithmetic only a shell expands, the name it runs as, and whether
+    // zsh's `login` option is set. Each try asks for a fresh number, so an answer always
+    // belongs to the try that sent it.
+    let mut answer = None;
+    let mut tried = Vec::new();
+    for attempt in 0..3u32 {
+        let expected = format!("combine-{}-ok", 42 + attempt);
+        let text = format!(
+            "echo combine-$((40+{}))-ok shell=$0 login=$([[ -o login ]] && echo yes || echo no)",
+            2 + attempt
+        );
+        if let Err(error) = probe.call("terminal.send", json!({"terminal": address, "text": text}))
+        {
+            tried.push(format!("try {attempt}: send: {error}"));
+        }
+        let sent = tokio::time::Instant::now();
+        while sent.elapsed() < Duration::from_secs(10) {
+            if let Some(line) = screen(&probe)?.lines().find(|l| l.contains(&expected)) {
+                answer = Some(line.to_string());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if answer.is_some() {
+            break;
+        }
+        tried.push(format!("try {attempt}: no {expected} within 10 s"));
+    }
+    let Some(answer) = answer else {
+        return Err(format!(
+            "the shell never answered: {}; its screen:\n{}",
+            tried.join("; "),
+            screen(&probe)?
+        ));
+    };
+    let shell = answer
+        .split_once("shell=")
+        .map(|(_, name)| name.split_whitespace().next().unwrap_or(""))
+        .unwrap_or("");
+    let shell = shell.trim_start_matches('-');
+    let shell = shell.rsplit('/').next().unwrap_or(shell);
+    let program = LANE_SHELL.rsplit('/').next().unwrap_or(LANE_SHELL);
+    if shell != program {
+        return Err(format!("the shell runs as {shell:?}, expected {program:?}"));
+    }
+    if !answer.split_whitespace().any(|word| word == "login=yes") {
+        return Err(format!("the shell is not a login shell: {answer:?}"));
+    }
+
+    backend.kill(&term).await.map_err(|e| e.to_string())?;
+    wait_for(
+        &mut events,
+        10,
+        "Exited(shell)",
+        |e| matches!(e, TermEvent::Exited { id, .. } if *id == term),
+    )
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn plain_shell_spawns_on_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    let mut target = HerdrCoreTarget::from_lane();
+    let outcome = HerdrCoreTarget::block_on(plain_shell_scenario(&mut target));
+    let verdict = match &outcome {
+        Ok(()) => Verdict::Pass,
+        Err(reason) => Verdict::Fail(contract::Failure::new("shell", reason.clone())),
+    };
+    let line = record(
+        "plain_shell_spawns_on_herdr_core",
+        &target.describe(),
+        &verdict,
+    );
+    if let Err(reason) = outcome {
+        panic!("{line}\n{reason}");
+    }
+}
+
 /// How many lines of `events.jsonl` are `kind` events of `address`.
 fn recorded(path: &std::path::Path, address: &str, kind: &str) -> usize {
     let terminal = format!("\"terminal\":\"{address}\"");

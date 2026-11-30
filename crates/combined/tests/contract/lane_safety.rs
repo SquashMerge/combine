@@ -339,6 +339,8 @@ pub fn hc_env(lane: &Lane, caller: &Caller, with_socket: bool) -> Vec<(String, S
         ("XDG_STATE_HOME".to_string(), path("state")),
         ("XDG_CONFIG_HOME".to_string(), path("config")),
         ("XDG_RUNTIME_DIR".to_string(), path("run")),
+        ("SHELL".to_string(), "/bin/zsh".to_string()),
+        ("ZDOTDIR".to_string(), path("zdot")),
     ];
     if with_socket {
         env.push(("HC_SOCKET".to_string(), lane.socket.display().to_string()));
@@ -750,7 +752,9 @@ mod tests {
                 "HC_SESSION",
                 "XDG_STATE_HOME",
                 "XDG_CONFIG_HOME",
-                "XDG_RUNTIME_DIR"
+                "XDG_RUNTIME_DIR",
+                "SHELL",
+                "ZDOTDIR"
             ]
         );
         let with = hc_env(&lane(), &caller, true);
