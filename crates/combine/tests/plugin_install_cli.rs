@@ -7,6 +7,8 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use combine_cli::approvals::{Confirm, ConfirmError};
 use combine_cli::plugin_manifest::{plugin_hash, sha256_hex, Release};
@@ -727,4 +729,66 @@ fn a_sixty_fifth_install_is_refused() {
         "combine: trust.json holds 64 plugin installs; the limit is 64\n"
     );
     assert!(confirm.shown.is_empty());
+}
+
+#[test]
+fn an_install_waits_for_the_lock_and_keeps_a_record_written_meanwhile() {
+    let scene = Scene::new();
+    let cfg = scene.cfg();
+    fs::create_dir_all(&cfg).unwrap();
+    // Another writer is inside its compare and replace.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(cfg.join(".trust.json.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let agent = combine_cli::trust_file::ManifestApproval {
+        hash: "d".repeat(64),
+        space: "/work/p".to_string(),
+        panel: "issues".to_string(),
+        origin: combine_cli::trust_file::Origin::Agent,
+        at_ms: 5,
+        settings: Default::default(),
+    };
+    let plugin = scene.plugin();
+    let code = thread::scope(|threads| {
+        let installing = threads.spawn(|| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(
+                &plugin,
+                None,
+                &cfg,
+                &mut Scripted::answering(true),
+                &mut out,
+                &mut err,
+            );
+            (code, String::from_utf8(err).unwrap())
+        });
+        thread::sleep(Duration::from_millis(300));
+        let waited = !installing.is_finished();
+        let no_store = scene.store().is_empty();
+        let no_trust = scene.trust().is_none();
+        fs::write(
+            cfg.join("trust.json"),
+            TrustFile::empty().with_approval(agent.clone()).encode(),
+        )
+        .unwrap();
+        held.unlock().unwrap();
+        let answer = installing.join().unwrap();
+        assert!(waited, "the install finished while the lock was held");
+        assert!(
+            no_store,
+            "a store folder was written while the lock was held"
+        );
+        assert!(no_trust, "trust.json was written while the lock was held");
+        answer
+    });
+    assert_eq!(code, (0, String::new()));
+    let file = parse_trust_file(&scene.trust().unwrap()).unwrap();
+    assert_eq!(install_of(&file, "jira").hash, scene.hash());
+    assert_eq!(file.approval(&agent.hash).map(|a| a.at_ms), Some(5));
+    assert_eq!(scene.store(), BTreeSet::from([scene.hash()]));
 }

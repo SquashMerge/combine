@@ -385,7 +385,20 @@ fn params_json(schema: &ParamSchema) -> String {
     if let Some(description) = &schema.description {
         entries.push(("description", Value::from(description.as_str())));
     }
-    object(entries).to_string()
+    escape_controls(&object(entries).to_string())
+}
+
+/// JSON text with DEL and the C1 controls written as `\u00XX` escapes, so they show visibly.
+fn escape_controls(json: &str) -> String {
+    let mut text = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c == '\u{7f}' || ('\u{80}'..='\u{9f}').contains(&c) {
+            text.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            text.push(c);
+        }
+    }
+    text
 }
 
 fn refresh_text(refresh: RefreshPolicy) -> String {
@@ -641,11 +654,12 @@ fn write_store(trust_dir: &Path, hash: &str, tree: &Tree) -> Step<bool> {
         )
         .unwrap_or_else(|| Err(io::Error::other("no free temp folder")))
         .map_err(|e| io_error(&store, e))?;
-    let written = write_files(&temp, tree)
-        .and_then(|()| fs::rename(&temp, &target))
-        .and_then(|()| File::open(&store).and_then(|dir| dir.sync_all()));
-    if let Err(e) = written {
+    let renamed = write_files(&temp, tree).and_then(|()| fs::rename(&temp, &target));
+    if let Err(e) = renamed {
         let _ = fs::remove_dir_all(&temp);
+        return Err(io_error(&target, e));
+    }
+    if let Err(e) = File::open(&store).and_then(|dir| dir.sync_all()) {
         let _ = fs::remove_dir_all(&target);
         return Err(io_error(&target, e));
     }
@@ -884,4 +898,38 @@ pub fn run(
 /// The folder holding trust.json and the plugin store: beside the daemon.json in use.
 pub fn trust_dir_path(config: Option<PathBuf>, home: Option<&Path>) -> Result<PathBuf, String> {
     host_files::config_dir(config, home, TRUST_FILE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn del_and_c1_controls_are_escaped_in_params_json() {
+        assert_eq!(
+            escape_controls("{\"a\":\"x\u{7f}\u{85}\u{e9}\"}"),
+            "{\"a\":\"x\\u007f\\u0085\u{e9}\"}"
+        );
+    }
+
+    #[test]
+    fn the_record_is_not_written_when_the_file_changed_since_it_was_read() {
+        let dir = std::env::temp_dir().join(format!("cpl-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(TRUST_FILE);
+        fs::write(&path, "changed").unwrap();
+        let install = PluginInstall {
+            scope: Scope::Host,
+            name: "jira".to_owned(),
+            release: crate::plugin_manifest::Release::parse("1.0.0").unwrap(),
+            hash: "a".repeat(64),
+            at_ms: 1,
+        };
+        let outcome = write_record(&path, &TrustFile::empty(), Some(b"read"), install);
+        assert!(
+            matches!(outcome, Err(Stop::Refused(m)) if m == "trust.json changed; run install again")
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"changed");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
