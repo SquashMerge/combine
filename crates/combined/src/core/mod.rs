@@ -17,6 +17,7 @@ mod panel_wire;
 mod panels;
 mod records;
 mod render_status;
+mod sources;
 mod spaces;
 mod spawn;
 mod status_push;
@@ -83,6 +84,10 @@ pub use records::{
 pub use render_status::{
     ClientRender, RenderRecorded, RenderStatuses, RENDER_ERROR_CODE_MAX,
     RENDER_STATUS_MAX_PER_CONNECTION,
+};
+pub use sources::{
+    SourceBroker, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
+    SOURCE_CACHE_MAX_BYTES, SOURCE_PERMITS,
 };
 pub use spaces::Spaces;
 pub use spawn::{PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT};

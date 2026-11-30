@@ -1,0 +1,212 @@
+#![cfg(feature = "test-support")]
+//! Fakes for the CLI source broker: a runner a test finishes by hand, a clock and a settings
+//! file a test sets.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::model::{parse_host_settings, Millis, SettingsError};
+use crate::ports::{
+    CliCommand, CommandDone, CommandEnd, Monotonic, RunningCommand, SettingsSnapshot,
+    SettingsState, SettingsWatch, SourceRunner,
+};
+
+/// How long a wait for a start gives up.
+const WAIT_BOUND: Duration = Duration::from_secs(10);
+
+struct Started {
+    command: CliCommand,
+    done: Option<CommandDone>,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct RunnerState {
+    started: Vec<Started>,
+}
+
+/// A [`SourceRunner`] that runs nothing: it records each start and ends it when a test says.
+#[derive(Default)]
+pub struct FakeSourceRunner {
+    state: Mutex<RunnerState>,
+    changed: Condvar,
+}
+
+struct Handle {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl RunningCommand for Handle {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+}
+
+impl FakeSourceRunner {
+    pub fn new() -> FakeSourceRunner {
+        FakeSourceRunner::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RunnerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many commands were started.
+    pub fn starts(&self) -> usize {
+        self.lock().started.len()
+    }
+
+    /// The `i`th command started. Panics when there is none.
+    pub fn command(&self, i: usize) -> CliCommand {
+        self.lock().started[i].command.clone()
+    }
+
+    /// Waits until at least `n` commands were started. False after 10 s.
+    pub fn wait_for_starts(&self, n: usize) -> bool {
+        let mut state = self.lock();
+        while state.started.len() < n {
+            let (guard, result) = self
+                .changed
+                .wait_timeout(state, WAIT_BOUND)
+                .unwrap_or_else(PoisonError::into_inner);
+            state = guard;
+            if result.timed_out() {
+                return state.started.len() >= n;
+            }
+        }
+        true
+    }
+
+    /// Ends the `i`th command with `end`, on the calling thread. Panics when it already ended.
+    pub fn finish(&self, i: usize, end: CommandEnd) {
+        let done = self.lock().started[i]
+            .done
+            .take()
+            .expect("the command already ended");
+        done(end);
+    }
+
+    /// Whether the `i`th command was cancelled.
+    pub fn cancelled(&self, i: usize) -> bool {
+        self.lock().started[i].cancelled.load(Ordering::SeqCst)
+    }
+}
+
+impl SourceRunner for FakeSourceRunner {
+    fn start(&self, command: CliCommand, done: CommandDone) -> Box<dyn RunningCommand> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.lock().started.push(Started {
+            command,
+            done: Some(done),
+            cancelled: Arc::clone(&cancelled),
+        });
+        self.changed.notify_all();
+        Box::new(Handle { cancelled })
+    }
+}
+
+/// A [`Monotonic`] clock a test sets. It never moves on its own.
+pub struct FakeMonotonic {
+    ms: AtomicU64,
+}
+
+impl FakeMonotonic {
+    pub fn new(ms: u64) -> FakeMonotonic {
+        FakeMonotonic {
+            ms: AtomicU64::new(ms),
+        }
+    }
+
+    pub fn set(&self, ms: u64) {
+        self.ms.store(ms, Ordering::SeqCst);
+    }
+
+    pub fn advance(&self, ms: u64) {
+        self.ms.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl Monotonic for FakeMonotonic {
+    fn now(&self) -> Millis {
+        Millis(self.ms.load(Ordering::SeqCst))
+    }
+}
+
+/// A [`SettingsWatch`] a test sets.
+pub struct FixedSettings {
+    snapshot: Mutex<SettingsSnapshot>,
+}
+
+impl Default for FixedSettings {
+    fn default() -> Self {
+        FixedSettings::new()
+    }
+}
+
+impl FixedSettings {
+    /// No settings file.
+    pub fn new() -> FixedSettings {
+        FixedSettings {
+            snapshot: Mutex::new(SettingsSnapshot::missing()),
+        }
+    }
+
+    /// Settings read from `text`. Panics when `text` is refused.
+    pub fn loaded(text: &str) -> FixedSettings {
+        let settings = FixedSettings::new();
+        settings.set_text(text).expect("valid settings text");
+        settings
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SettingsSnapshot> {
+        self.snapshot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Valid text replaces the settings and moves the generation. Invalid text keeps the last
+    /// good settings and sets the state to Invalid.
+    pub fn set_text(&self, text: &str) -> Result<(), SettingsError> {
+        let mut snapshot = self.lock();
+        match parse_host_settings(text) {
+            Ok(settings) => {
+                snapshot.settings = Arc::new(settings);
+                snapshot.state = SettingsState::Loaded;
+                snapshot.generation += 1;
+                Ok(())
+            }
+            Err(error) => {
+                snapshot.state = SettingsState::Invalid(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// The file is gone: no entries, and a new generation.
+    pub fn remove(&self) {
+        let mut snapshot = self.lock();
+        let generation = snapshot.generation + 1;
+        *snapshot = SettingsSnapshot::missing();
+        snapshot.generation = generation;
+    }
+}
+
+impl SettingsWatch for FixedSettings {
+    fn current(&self) -> SettingsSnapshot {
+        self.lock().clone()
+    }
+}
+
+/// `text` with `approvals` set to every entry's current hash. Panics when `text` is refused.
+pub fn approve_all(text: &str) -> String {
+    let settings = parse_host_settings(text).expect("valid settings text");
+    let mut value: Value = serde_json::from_str(text).expect("JSON text");
+    let approvals: serde_json::Map<String, Value> = settings
+        .entries()
+        .iter()
+        .map(|entry| (entry.label.clone(), json!(entry.definition_hash)))
+        .collect();
+    value["approvals"] = Value::Object(approvals);
+    value.to_string()
+}

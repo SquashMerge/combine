@@ -1,6 +1,7 @@
 #![cfg(feature = "test-support")]
 //! The in-memory fakes, for tests: the TerminalBackend, the file store, the scratch store, the
-//! wall clock, the diagram check and the caller identity. Also the pieces the test crates
+//! wall clock, the diagram check, the caller identity, the CLI source runner, the settings file
+//! and the monotonic clock. Also the pieces the test crates
 //! share: scratch directories, a wire client, and an in-process daemon wired to the fakes
 //! ([`PanelServer`]).
 //!
@@ -18,6 +19,7 @@ mod file_store;
 mod panel_server;
 mod scratch_dir;
 mod scratch_store;
+mod sources;
 mod wall_clock;
 mod wire_client;
 pub(crate) mod world;
@@ -36,6 +38,7 @@ pub use panel_server::{
 };
 pub use scratch_dir::{check_in_scratch, fresh_dir, wait_until, work_dir, ShortTempDir};
 pub use scratch_store::MemoryScratchStore;
+pub use sources::{approve_all, FakeMonotonic, FakeSourceRunner, FixedSettings};
 pub use wall_clock::FakeWallClock;
 pub use wire_client::{attach, read_until_tail, WireClient, RECV_TIMEOUT};
 
