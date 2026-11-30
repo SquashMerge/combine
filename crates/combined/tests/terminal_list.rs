@@ -645,3 +645,21 @@ fn a_status_at_start_ends_with_no_clear() {
         assert_eq!(bus_events(&bus), [end.to_owned()], "lost: {lost}");
     }
 }
+
+#[test]
+fn terminal_state_reads_running_exited_and_unlisted() {
+    let mut list = list();
+    list.apply_list(&[info("fake:a", "/work/repo"), info("fake:b", "/work/repo")]);
+    list.apply_event(&TermEvent::Exited {
+        id: id("fake:b"),
+        exit_code: Some(3),
+    });
+    assert_eq!(list.terminal_state(&id("fake:a")), Some(TermState::Running));
+    assert_eq!(
+        list.terminal_state(&id("fake:b")),
+        Some(TermState::Exited { exit_code: Some(3) })
+    );
+    assert_eq!(list.terminal_state(&id("fake:z")), None);
+    list.apply_event(&TermEvent::Lost { id: id("fake:b") });
+    assert_eq!(list.terminal_state(&id("fake:b")), None);
+}

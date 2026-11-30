@@ -271,6 +271,14 @@ impl TerminalList {
         self.spaces.space_of(terminal).cloned()
     }
 
+    /// The state of a listed terminal, running or exited; `None` for one the list doesn't hold.
+    pub fn terminal_state(&self, terminal: &TermId) -> Option<TermState> {
+        self.terminals
+            .iter()
+            .find(|known| known.id == *terminal)
+            .map(|known| known.state.clone())
+    }
+
     /// The nearest listed space that is `cwd` or an ancestor of it, compared by path components.
     /// `None` for a relative `cwd`, one with a `..` component, or one under no listed space.
     pub fn space_for_cwd(&self, cwd: &str) -> Option<SpaceId> {

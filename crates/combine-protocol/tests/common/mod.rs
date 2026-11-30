@@ -297,6 +297,28 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             ),
         ),
         (
+            "end_terminal",
+            ClientMessage::EndTerminal(EndTerminal {
+                request: RequestId(17),
+                space: s(SPACE),
+                terminal: TermId(s("hc:t8")),
+            }),
+            control_frame(
+                r#"{"type":"end_terminal","request":17,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#,
+            ),
+        ),
+        (
+            "remove_terminal",
+            ClientMessage::RemoveTerminal(RemoveTerminal {
+                request: RequestId(18),
+                space: s(SPACE),
+                terminal: TermId(s("hc:t8")),
+            }),
+            control_frame(
+                r#"{"type":"remove_terminal","request":18,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#,
+            ),
+        ),
+        (
             "pin_panel",
             ClientMessage::PinPanel(PinPanel {
                 request: RequestId(14),
@@ -679,6 +701,52 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"panel_reopened","request":16,"space":"/Users/me/src/trellis","panel":"notes"}"#,
+            ),
+        ),
+        (
+            "terminal_ended",
+            DaemonMessage::TerminalEnded(TerminalEnded {
+                request: RequestId(17),
+                space: s(SPACE),
+                terminal: TermId(s("hc:t8")),
+            }),
+            control_frame(
+                r#"{"type":"terminal_ended","request":17,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#,
+            ),
+        ),
+        (
+            "terminal_removed",
+            DaemonMessage::TerminalRemoved(TerminalRemoved {
+                request: RequestId(18),
+                space: s(SPACE),
+                terminal: TermId(s("hc:t8")),
+            }),
+            control_frame(
+                r#"{"type":"terminal_removed","request":18,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#,
+            ),
+        ),
+        (
+            "error_still_running",
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::StillRunning,
+                message: s("the terminal is still running; end it first"),
+                request: Some(RequestId(18)),
+                attachment: None,
+            }),
+            control_frame(
+                r#"{"type":"error","code":"still_running","message":"the terminal is still running; end it first","request":18,"attachment":null}"#,
+            ),
+        ),
+        (
+            "error_remote_terminal",
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::RemoteTerminal,
+                message: s("the terminal is another machine's"),
+                request: Some(RequestId(17)),
+                attachment: None,
+            }),
+            control_frame(
+                r#"{"type":"error","code":"remote_terminal","message":"the terminal is another machine's","request":17,"attachment":null}"#,
             ),
         ),
         (

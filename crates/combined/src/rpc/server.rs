@@ -13,9 +13,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use combine_protocol::{
-    ClientMessage, ClosePanel, DaemonMessage, DroppedNotice, ErrorCode, ErrorMessage, GetPanel,
-    HostId, JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelClosed, PanelReopened,
-    PanelState, Panels, PinPanel, RenderStatus, ReopenPanel, ReportRender, RequestId, TermId,
+    ClientMessage, ClosePanel, DaemonMessage, DroppedNotice, EndTerminal, ErrorCode, ErrorMessage,
+    GetPanel, HostId, JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelClosed, PanelReopened,
+    PanelState, Panels, PinPanel, RemoveTerminal, RenderStatus, ReopenPanel, ReportRender,
+    RequestId, TermId,
 };
 use futures::future::BoxFuture;
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -36,11 +37,12 @@ use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     dropped_notice, layout_snapshot, ops_from_wire, panel_error_code, panel_folder_refusal,
     panel_reply, panels_loading, panels_message, pin_answer, resolve_caller, status_push,
-    AppendTime, BuiltIn, BuiltInNote, ClientRender, ConnectionId, DeleteFailure, Driver,
-    EmitRefusal, EventBus, LayoutEffect, LayoutOp, Layouts, ListChange, MutateError, PanelApiError,
-    PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, RenderRecorded,
-    RenderStatuses, SpawnEffect, SpawnTicket, Spawns, StatusPush, TerminalList, TopicList,
-    WatchError, LAYOUT_FILE, PANELS_DIR,
+    ActionEffect, ActionFacts, ActionTicket, AppendTime, BuiltIn, BuiltInNote, ClientRender,
+    ConnectionId, DeleteFailure, Driver, EmitRefusal, EventBus, LayoutEffect, LayoutOp, Layouts,
+    ListChange, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
+    PanelStore, PanelView, RenderRecorded, RenderStatuses, SpawnEffect, SpawnTicket, Spawns,
+    StatusPush, TerminalAction, TerminalActions, TerminalList, TopicList, WatchError, LAYOUT_FILE,
+    PANELS_DIR,
 };
 use crate::mcp_server::{McpAudit, McpOptions};
 use crate::model::{
@@ -109,6 +111,8 @@ struct ConnState {
     layout_stale: bool,
     /// Replies to `list_templates` and `spawn_terminal`, in the order they arose.
     spawn_out: VecDeque<DaemonMessage>,
+    /// Replies to `end_terminal` and `remove_terminal`, in the order they arose.
+    terminal_out: VecDeque<DaemonMessage>,
     /// The connection's MCP channel, once its `mcp_open` was accepted. Dropping it closes the
     /// channel.
     mcp: Option<McpLink>,
@@ -162,6 +166,7 @@ enum Wake {
     StatusPush,
     EventFlush,
     Spawned(SpawnTicket, BackendResult<TermId>),
+    TerminalAction(ActionTicket, BackendResult<()>),
     Checked(CheckDone),
     Panel,
     PanelCall(Option<PanelCall>),
@@ -297,6 +302,7 @@ fn delete_failure(
 type Watch = BoxStream<'static, TermEvent>;
 type Changes = BoxStream<'static, FileChange>;
 type Spawning = FuturesUnordered<BoxFuture<'static, (SpawnTicket, BackendResult<TermId>)>>;
+type TerminalCalls = FuturesUnordered<BoxFuture<'static, (ActionTicket, BackendResult<()>)>>;
 type Checking = FuturesUnordered<BoxFuture<'static, CheckDone>>;
 
 struct Server {
@@ -329,6 +335,8 @@ struct Server {
     event_armed: bool,
     spawns: Spawns,
     spawning: Spawning,
+    terminal_actions: TerminalActions,
+    terminal_calls: TerminalCalls,
     panels: PanelStore,
     layout_io: LayoutIo,
     /// The layout or template file work running on a blocking thread, if any.
@@ -502,6 +510,8 @@ pub async fn serve_watched(
         event_armed: false,
         spawns: Spawns::new(project_dirs),
         spawning: FuturesUnordered::new(),
+        terminal_actions: TerminalActions::new(),
+        terminal_calls: FuturesUnordered::new(),
         panels: PanelStore::new(panel_timing),
         layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane)),
         layout_running: None,
@@ -606,6 +616,7 @@ impl Server {
                 () = &mut self.status_timer, if self.status_armed => Wake::StatusPush,
                 () = &mut self.event_timer, if self.event_armed => Wake::EventFlush,
                 Some((ticket, result)) = self.spawning.next(), if !self.spawning.is_empty() => Wake::Spawned(ticket, result),
+                Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some(done) = self.checking.next(), if !self.checking.is_empty() => Wake::Checked(done),
                 () = &mut self.panel_timer, if self.panel_armed && self.panel_lane_idle() => Wake::Panel,
                 item = next_item(&mut self.panel_calls), if self.panel_calls.is_some() && self.panel_lane_idle() && self.parked_create.is_none() => Wake::PanelCall(item),
@@ -682,6 +693,9 @@ impl Server {
                     }
                 }
                 Wake::Spawned(ticket, result) => self.spawns.apply_spawned(ticket, result),
+                Wake::TerminalAction(ticket, result) => {
+                    self.terminal_actions.apply_result(ticket, result)
+                }
                 Wake::Checked(done) => {
                     if self.panel_lane_idle() {
                         self.apply_check(done);
@@ -769,6 +783,7 @@ impl Server {
                 layout_out: VecDeque::new(),
                 layout_stale: false,
                 spawn_out: VecDeque::new(),
+                terminal_out: VecDeque::new(),
                 panel_out: VecDeque::new(),
                 panels_stale: false,
                 panels_loading_sent: false,
@@ -863,6 +878,28 @@ impl Server {
                         panel,
                         kind: ClientPanelKind::Reopen { tile },
                     }),
+                    ClientMessage::EndTerminal(EndTerminal {
+                        request,
+                        space,
+                        terminal,
+                    }) => self.terminal_action(
+                        conn,
+                        request,
+                        SpaceId(space),
+                        terminal,
+                        TerminalAction::End,
+                    ),
+                    ClientMessage::RemoveTerminal(RemoveTerminal {
+                        request,
+                        space,
+                        terminal,
+                    }) => self.terminal_action(
+                        conn,
+                        request,
+                        SpaceId(space),
+                        terminal,
+                        TerminalAction::Remove,
+                    ),
                     ClientMessage::ReportRender(report) => self.report_render(conn, report),
                     ClientMessage::McpOpen(open) => self.mcp_open(conn, open),
                     ClientMessage::Mcp(mcp) => self.mcp_message(conn, mcp.message),
@@ -873,6 +910,7 @@ impl Server {
                 self.driver.core_mut().disconnect(conn, now);
                 self.layouts.unwatch(conn, now);
                 self.spawns.disconnect(conn);
+                self.terminal_actions.disconnect(conn);
                 self.render.disconnect(conn);
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
@@ -888,6 +926,7 @@ impl Server {
                 state.layout_out.clear();
                 state.layout_stale = false;
                 state.spawn_out.clear();
+                state.terminal_out.clear();
                 state.panel_out.clear();
                 state.panels_stale = false;
                 state.panels_loading_sent = false;
@@ -1183,6 +1222,23 @@ impl Server {
         }
     }
 
+    /// Queues an end or remove reply for `conn`, and disconnects it when it has left more than
+    /// `watch_answer_limit` of them unread.
+    fn queue_terminal_out(&mut self, conn: ConnectionId, message: DaemonMessage) {
+        let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) else {
+            return;
+        };
+        state.terminal_out.push_back(message);
+        if state.terminal_out.len() > self.options.watch_answer_limit {
+            eprintln!(
+                "combined: connection {} left more than {} end and remove replies unread; disconnecting",
+                conn.0, self.options.watch_answer_limit
+            );
+            self.driver.core_mut().disconnect(conn, self.clock.now());
+            self.remove(conn);
+        }
+    }
+
     /// Queues a `get_panel` reply for `conn`, and disconnects it when it has left more than
     /// `watch_answer_limit` of them unread.
     fn queue_panel_out(&mut self, conn: ConnectionId, item: PanelOut) {
@@ -1378,6 +1434,7 @@ impl Server {
     fn remove(&mut self, conn: ConnectionId) {
         self.layouts.unwatch(conn, self.clock.now());
         self.spawns.disconnect(conn);
+        self.terminal_actions.disconnect(conn);
         self.render.disconnect(conn);
         self.panel_deferred
             .retain(|item| !matches!(item, Deferred::Client(call) if call.conn == conn));
@@ -1424,6 +1481,7 @@ impl Server {
                 || !state.layout_out.is_empty()
                 || state.layout_stale
                 || !state.spawn_out.is_empty()
+                || !state.terminal_out.is_empty()
                 || !state.panel_out.is_empty()
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
@@ -1707,6 +1765,58 @@ impl Server {
                     state.layout_stale = true;
                 }
             }
+        }
+    }
+
+    /// Decides an `end_terminal` or `remove_terminal` from what the daemon knows now. The
+    /// terminal must be in the list's own record of that space, which is the space the
+    /// connection watches.
+    fn terminal_action(
+        &mut self,
+        conn: ConnectionId,
+        request: RequestId,
+        space: SpaceId,
+        terminal: TermId,
+        action: TerminalAction,
+    ) {
+        let in_space = self.terminals.space_of_terminal(&terminal).as_ref() == Some(&space);
+        let facts = ActionFacts {
+            space_listed: self.terminals.space_listed(&space),
+            watched: self.layouts.watched(conn) == Some(&space),
+            state: if in_space {
+                self.terminals.terminal_state(&terminal)
+            } else {
+                None
+            },
+        };
+        self.terminal_actions
+            .request(conn, request, space, terminal, action, facts);
+    }
+
+    /// Starts the backend calls end and remove asked for, not awaited; their outcomes arrive as
+    /// `Wake::TerminalAction`. This is the only place the daemon ends or removes a terminal.
+    fn pump_terminal_actions(&mut self) {
+        for effect in self.terminal_actions.take_effects() {
+            let backend = Arc::clone(self.driver.backend());
+            match effect {
+                ActionEffect::Kill { ticket, terminal } => {
+                    self.terminal_calls.push(Box::pin(async move {
+                        (ticket, backend.kill(&terminal).await)
+                    }));
+                }
+                ActionEffect::Remove { ticket, terminal } => {
+                    self.terminal_calls.push(Box::pin(async move {
+                        (ticket, backend.remove(&terminal).await)
+                    }));
+                }
+            }
+        }
+    }
+
+    /// Queues the replies the end and remove requests owe.
+    fn queue_terminal_action_replies(&mut self) {
+        for (conn, message) in self.terminal_actions.take_replies() {
+            self.queue_terminal_out(conn, message);
         }
     }
 
@@ -2208,6 +2318,8 @@ impl Server {
             self.pump_layouts();
             self.queue_layouts();
             self.queue_spawn_replies();
+            self.pump_terminal_actions();
+            self.queue_terminal_action_replies();
             self.settle_panels();
             // A removed connection's unwatch can flush a layout.
             for conn in self.driver.take_disconnects() {
@@ -2333,6 +2445,7 @@ impl Server {
                 state.panels_stale = false;
             }
             batch.extend(state.spawn_out.drain(..));
+            batch.extend(state.terminal_out.drain(..));
             for item in state.panel_out.drain(..) {
                 batch.push(match item {
                     PanelOut::Get {

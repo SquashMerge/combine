@@ -18,9 +18,9 @@ _SPEC.loader.exec_module(el)
 
 class Encoding(unittest.TestCase):
     def test_hello_frame(self):
-        payload = b'{"type":"hello","protocol_version":9}'
+        payload = b'{"type":"hello","protocol_version":10}'
         self.assertEqual(
-            el.encode_control({"type": "hello", "protocol_version": 9}),
+            el.encode_control({"type": "hello", "protocol_version": 10}),
             (len(payload) + 1).to_bytes(4, "big") + b"\x01" + payload,
         )
 
@@ -67,7 +67,7 @@ class Decoding(unittest.TestCase):
         self.assertIsNone(decoder.next_frame())
 
     def test_frames_split_across_reads(self):
-        stream = el.encode_control({"type": "welcome", "protocol_version": 9, "host_id": "h"})
+        stream = el.encode_control({"type": "welcome", "protocol_version": 10, "host_id": "h"})
         stream += self.data_frame(1, 1, 1, b"x")
         decoder = el.FrameDecoder()
         got = []

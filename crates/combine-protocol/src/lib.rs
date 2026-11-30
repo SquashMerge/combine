@@ -33,16 +33,17 @@ mod stream;
 mod terminals;
 
 pub use client::{
-    Ack, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel, Detach, Focus,
-    GetPanel, Hello, Input, ListTemplates, McpOpen, MutateLayout, PinPanel, ReopenPanel,
-    ReportRender, RequestOwnership, Resize, Resume, SetDisplay, SpawnTerminal, UnwatchLayout,
-    WatchLayout, WatchTerminals,
+    Ack, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel, Detach,
+    EndTerminal, Focus, GetPanel, Hello, Input, ListTemplates, McpOpen, MutateLayout, PinPanel,
+    RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, Resize, Resume, SetDisplay,
+    SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, Facts, Fidelity,
     Gap, Layout, Lost, McpOpened, Ownership, Panel, PanelClosed, PanelPinned, PanelReopened,
-    Panels, Resized, Resumed, Resynced, Spawned, Started, Templates, Terminals, Welcome,
+    Panels, Resized, Resumed, Resynced, Spawned, Started, Templates, TerminalEnded,
+    TerminalRemoved, Terminals, Welcome,
 };
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
