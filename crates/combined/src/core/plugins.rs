@@ -23,9 +23,9 @@ fn refuse(detail: String) -> ManifestError {
 /// Phase 2 of the manifest checks, for each panel type in byte order: what it `produces` against
 /// the record types this daemon ships, then `min_minor`, then its descriptor.
 pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
+    let registry = RecordTypeRegistry::shipped()
+        .map_err(|error| refuse(format!("the record types failed to load: {error}")))?;
     for (t, panel) in &manifest.panels {
-        let registry = RecordTypeRegistry::shipped()
-            .map_err(|error| refuse(format!("the record types failed to load: {error}")))?;
         if registry.lookup(&panel.produces).is_none() {
             return Err(refuse(format!(
                 "panels.{t}.produces must be one of {PRODUCES}"
