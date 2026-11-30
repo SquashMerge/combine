@@ -243,7 +243,9 @@ impl SpaceState {
         if rec.pending.is_empty() {
             return;
         }
-        let content = content_file(rec.file.renderer);
+        let Some(content) = rec.content() else {
+            return;
+        };
         let mut files = Vec::new();
         if let (true, Some(changed_at_ms)) = (rec.pending.contains(SCRATCH_FILE), stamped) {
             files.push(FileWrite {
@@ -369,18 +371,19 @@ impl SpaceState {
                 rec.file_error = None;
             }
             rec.busy = Some(ticket);
-            let files = vec![
-                FileWrite {
-                    file: content_file(rec.file.renderer),
+            let mut files = Vec::new();
+            if let Some(content) = rec.content() {
+                files.push(FileWrite {
+                    file: content,
                     bytes: rec.source.as_bytes().to_vec(),
                     expected: into_hand_made.then_some(FileMark::Missing),
-                },
-                FileWrite {
-                    file: PANEL_FILE,
-                    bytes: encode_view_panel(&rec.file),
-                    expected: Some(FileMark::Missing),
-                },
-            ];
+                });
+            }
+            files.push(FileWrite {
+                file: PANEL_FILE,
+                bytes: encode_view_panel(&rec.file),
+                expected: Some(FileMark::Missing),
+            });
             out.effects.push(PanelEffect::Save { ticket, at, files });
         }
         self.abandon_reads(id);
@@ -459,7 +462,8 @@ impl SpaceState {
                 rec.save_failed = failure.is_some();
                 if unsaved {
                     rec.pending.insert(SCRATCH_FILE);
-                    rec.pending.insert(content_file(rec.file.renderer));
+                    let content = rec.content();
+                    rec.pending.extend(content);
                     rec.pending.insert(PANEL_FILE);
                 }
                 if !rec.pending.is_empty() {
@@ -604,7 +608,7 @@ impl SpaceState {
         }
         match &load.file {
             None if file == PANEL_FILE => self.scratch_json(out, dir, got),
-            Some((parsed, _)) if file == content_file(parsed.renderer) => {
+            Some((parsed, _)) if parsed.body.renderer().map(content_file) == Some(file) => {
                 self.scratch_content(out, dir, file, got, ids);
             }
             None | Some(_) => {}
@@ -616,7 +620,11 @@ impl SpaceState {
         let skip = match got {
             Got::Bytes { bytes, hash } => match parse_view_panel(id, &bytes) {
                 Ok(file) => {
-                    let content = content_file(file.renderer);
+                    let Some(renderer) = file.body.renderer() else {
+                        self.scratch_skipped(out, dir, "a plugin panel can't be a scratch panel");
+                        return;
+                    };
+                    let content = content_file(renderer);
                     if let Some(load) = self.scratch_reading.get_mut(id) {
                         load.file = Some((file, FileMark::Hash(hash)));
                     }
@@ -650,7 +658,9 @@ impl SpaceState {
         let Some((parsed, _)) = load.file else {
             return;
         };
-        let renderer = parsed.renderer;
+        let Some(renderer) = parsed.body.renderer() else {
+            return;
+        };
         let (source, core_error) = match got {
             Got::Failed(detail) => {
                 out.scratch.stamped.remove(dir);

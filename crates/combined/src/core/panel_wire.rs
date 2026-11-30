@@ -21,12 +21,12 @@ pub const SKIPPED_TRIMMED: &str =
     "the panel list is larger than one frame; some skipped folders aren't listed";
 
 /// The entry `panels` lists for `view`; `error` is set only while the panel is `failed`, and `lifetime` is
-/// always the view's.
-pub fn panel_summary(view: &PanelView) -> PanelSummary {
-    PanelSummary {
+/// always the view's. A plugin panel has no entry: the client never sees one.
+pub fn panel_summary(view: &PanelView) -> Option<PanelSummary> {
+    Some(PanelSummary {
         id: view.id.clone(),
         title: view.file.title.clone(),
-        renderer: view.file.renderer,
+        renderer: view.file.body.renderer()?,
         revision: view.revision,
         state: view.state,
         error: failed_error(view),
@@ -35,20 +35,20 @@ pub fn panel_summary(view: &PanelView) -> PanelSummary {
             Lifetime::Persistent => PanelLifetime::Persistent,
             Lifetime::Scratch => PanelLifetime::Scratch,
         },
-    }
+    })
 }
 
-/// The entry `panels` lists under `closed` for `view`.
-pub fn closed_summary(view: &PanelView) -> ClosedPanel {
-    ClosedPanel {
+/// The entry `panels` lists under `closed` for `view`, or none for a plugin panel.
+pub fn closed_summary(view: &PanelView) -> Option<ClosedPanel> {
+    Some(ClosedPanel {
         id: view.id.clone(),
         title: view.file.title.clone(),
-        renderer: view.file.renderer,
-    }
+        renderer: view.file.body.renderer()?,
+    })
 }
 
 /// The `panels` message for `list`: every panel that isn't `removed`, sorted by ID, and the closed
-/// panels, sorted by ID. A list too large for one frame is trimmed, deterministically:
+/// panels, sorted by ID. A plugin panel is in neither. A list too large for one frame is trimmed, deterministically:
 /// - first the closed panels, to the largest ID-order prefix that fits with every panel and
 ///   skipped folder, adding [`CLOSED_TRIMMED`] to `error`;
 /// - then, if that isn't enough, the closed panels all go, keeping that text, and the panels are
@@ -61,10 +61,13 @@ pub fn panels_message(request: Option<RequestId>, space: &SpaceId, list: PanelLi
         .filter(|view| view.state != PanelState::Removed)
         .collect();
     views.sort_by(|a, b| a.id.cmp(&b.id));
-    let panels: Vec<PanelSummary> = views.into_iter().map(panel_summary).collect();
+    let panels: Vec<PanelSummary> = views.into_iter().filter_map(panel_summary).collect();
     let mut closed_views: Vec<&PanelView> = list.closed.iter().collect();
     closed_views.sort_by(|a, b| a.id.cmp(&b.id));
-    let closed: Vec<ClosedPanel> = closed_views.into_iter().map(closed_summary).collect();
+    let closed: Vec<ClosedPanel> = closed_views
+        .into_iter()
+        .filter_map(closed_summary)
+        .collect();
     let space = space.0.clone();
     let body = |panels: Vec<PanelSummary>,
                 closed: Vec<ClosedPanel>,
@@ -159,17 +162,18 @@ pub fn panels_loading(request: Option<RequestId>, space: &SpaceId) -> Panels {
 }
 
 /// The `panel` reply for `view` with its `source`; `error` is set only while the panel is `failed`.
-pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Panel {
-    Panel {
+/// A plugin panel has no reply: a request for one is answered as for an ID the space doesn't have.
+pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Option<Panel> {
+    Some(Panel {
         request,
         space: view.space.0.clone(),
         id: view.id.clone(),
         revision: view.revision,
-        renderer: view.file.renderer,
+        renderer: view.file.body.renderer()?,
         source: source.to_owned(),
         state: view.state,
         error: failed_error(view),
-    }
+    })
 }
 
 /// The error code of a refused panel request. Every variant is named, so a new one is a compile
@@ -186,6 +190,7 @@ pub fn panel_error_code(error: &PanelApiError) -> ErrorCode {
         | PanelApiError::InvalidId { .. }
         | PanelApiError::IdTaken { .. }
         | PanelApiError::InvalidField { .. }
+        | PanelApiError::InvalidPluginField { .. }
         | PanelApiError::PanelLimit { .. }
         | PanelApiError::TooLarge { .. }
         | PanelApiError::NotScratch { .. }

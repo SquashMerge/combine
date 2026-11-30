@@ -71,8 +71,8 @@ pub use panel_file::{
 pub use panel_store::{
     CreateOutcome, DeleteFailure, FileWrite, IdSource, PanelApiError, PanelCreate, PanelEffect,
     PanelEvent, PanelFolder, PanelList, PanelStore, PanelTiming, PanelUpdate, PanelView,
-    ReopenRefusal, SaveEnd, SaveReport, SaveTicket, MAX_CHECKS_IN_FLIGHT, REMOVED_IDS_MAX,
-    SCRATCH_ID_OPEN, SCRATCH_LIST_MAX, SCRATCH_TTL_MS,
+    PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket, MAX_CHECKS_IN_FLIGHT,
+    REMOVED_IDS_MAX, SCRATCH_ID_OPEN, SCRATCH_LIST_MAX, SCRATCH_TTL_MS,
 };
 pub use panel_wire::{
     closed_summary, panel_error_code, panel_reply, panel_summary, panels_loading, panels_message,

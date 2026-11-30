@@ -6,9 +6,13 @@ use combine_protocol::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 use crate::core::panels::{PanelSkip, PANEL_FILE, PANEL_MAX_BYTES, SLOT_RULE};
-use crate::model::{PanelId, SpaceId, TileId, ViewPanelFile};
+use crate::model::{
+    valid_param_name, PanelBody, PanelId, PluginPanelFile, PluginRef, SpaceId, TileId,
+    ViewPanelFile, PARAMS_MAX,
+};
 
 pub const MERMAID_FILE: &str = "diagram.mmd";
 pub const MARKDOWN_FILE: &str = "content.md";
@@ -28,6 +32,8 @@ pub(crate) const TITLE_RULE: &str =
     "must be a string of 1 to 1024 bytes with no control characters";
 pub(crate) const KEY_RULE: &str = "must be a string of 1 to 256 bytes with no control characters";
 const RENDERER_RULE: &str = "must be \"mermaid\" or \"markdown\"";
+const PARAMS_NAME_RULE: &str =
+    "has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter";
 const CREATED_BY_RULE: &str =
     "must be {\"type\":\"user\"} or {\"type\":\"agent\",\"slot\":<slot or null>}";
 
@@ -113,14 +119,45 @@ pub fn valid_placement(tile: &str) -> bool {
     TileId::new(tile).is_ok()
 }
 
+/// Reads the `plugin` and `params` of a `panel.json` that names a plugin.
+fn plugin_body(root: &Map<String, Value>, plugin: &Value) -> Result<PluginPanelFile, PanelSkip> {
+    let reference =
+        PluginRef::parse(plugin.as_str().unwrap_or_default()).map_err(PanelSkip::Text)?;
+    let mut params = BTreeMap::new();
+    if let Some(raw) = root.get("params") {
+        let map = raw
+            .as_object()
+            .ok_or_else(|| field("params", "must be an object"))?;
+        if map.len() > PARAMS_MAX {
+            return Err(PanelSkip::Text(format!(
+                "params holds {} values; the limit is {PARAMS_MAX}",
+                map.len()
+            )));
+        }
+        if map.keys().any(|name| !valid_param_name(name)) {
+            return Err(field("params", PARAMS_NAME_RULE));
+        }
+        for (name, value) in map {
+            if !matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_)) {
+                return Err(PanelSkip::Text(format!(
+                    "params.{name} must be a string, number or boolean"
+                )));
+            }
+            params.insert(name.clone(), value.clone());
+        }
+    }
+    Ok(PluginPanelFile { reference, params })
+}
+
 /// Reads one `panel.json` as a view panel.
 pub fn parse_view_panel(folder: &str, bytes: &[u8]) -> Result<ViewPanelFile, PanelSkip> {
     let value: Value =
         serde_json::from_slice(bytes).map_err(|error| PanelSkip::BadJson(error.to_string()))?;
     let root = value.as_object().ok_or(PanelSkip::NotObject)?;
-    let Some(renderer) = root.get("renderer") else {
+    let (renderer, plugin) = (root.get("renderer"), root.get("plugin"));
+    if renderer.is_none() && plugin.is_none() {
         return Err(PanelSkip::NotView);
-    };
+    }
     match root.get("version") {
         None => return Err(PanelSkip::NoVersion),
         Some(version) if version.as_u64() == Some(1) => {}
@@ -131,10 +168,23 @@ pub fn parse_view_panel(folder: &str, bytes: &[u8]) -> Result<ViewPanelFile, Pan
             return Err(PanelSkip::IdMismatch);
         }
     }
-    let renderer = match renderer.as_str() {
-        Some("mermaid") => Renderer::Mermaid,
-        Some("markdown") => Renderer::Markdown,
-        Some(_) | None => return Err(field("renderer", RENDERER_RULE)),
+    let body = match (renderer, plugin) {
+        (Some(_), Some(_)) => {
+            return Err(PanelSkip::Text(
+                "panel.json has both renderer and plugin; a panel is one or the other".to_owned(),
+            ))
+        }
+        (None, Some(plugin)) => PanelBody::Plugin(plugin_body(root, plugin)?),
+        (renderer, None) => {
+            if root.contains_key("params") {
+                return Err(field("params", "goes only with plugin"));
+            }
+            PanelBody::Static(match renderer.and_then(Value::as_str) {
+                Some("mermaid") => Renderer::Mermaid,
+                Some("markdown") => Renderer::Markdown,
+                Some(_) | None => return Err(field("renderer", RENDERER_RULE)),
+            })
+        }
     };
     let title = optional_text(root, "title", TITLE_RULE, valid_title)?;
     let idempotency_key = optional_text(root, "idempotency_key", KEY_RULE, valid_idempotency_key)?;
@@ -151,7 +201,7 @@ pub fn parse_view_panel(folder: &str, bytes: &[u8]) -> Result<ViewPanelFile, Pan
     };
     let placement = optional_text(root, "placement", PLACEMENT_RULE, valid_placement)?;
     Ok(ViewPanelFile {
-        renderer,
+        body,
         title,
         idempotency_key,
         created_by,
@@ -162,7 +212,12 @@ pub fn parse_view_panel(folder: &str, bytes: &[u8]) -> Result<ViewPanelFile, Pan
 #[derive(Serialize)]
 struct ViewPanelJson<'a> {
     version: u8,
-    renderer: Renderer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renderer: Option<Renderer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plugin: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    params: BTreeMap<&'a str, &'a Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,11 +235,25 @@ fn pretty(value: &impl Serialize) -> Vec<u8> {
 }
 
 /// The bytes of `panel.json`: pretty JSON with a trailing newline. It writes only the fields of
-/// a [`ViewPanelFile`]. The worst case is 3,747 bytes, within [`PANEL_MAX_BYTES`].
+/// a [`ViewPanelFile`]. A static panel's worst case is 3,747 bytes, within [`PANEL_MAX_BYTES`];
+/// a plugin panel's size depends on its parameter values, which the caller checks against it.
 pub fn encode_view_panel(file: &ViewPanelFile) -> Vec<u8> {
+    let (renderer, plugin, params) = match &file.body {
+        PanelBody::Static(renderer) => (Some(*renderer), None, BTreeMap::new()),
+        PanelBody::Plugin(body) => (
+            None,
+            Some(body.reference.to_string()),
+            body.params
+                .iter()
+                .map(|(name, value)| (name.as_str(), value))
+                .collect(),
+        ),
+    };
     pretty(&ViewPanelJson {
         version: 1,
-        renderer: file.renderer,
+        renderer,
+        plugin,
+        params,
         title: file.title.as_deref(),
         idempotency_key: file.idempotency_key.as_deref(),
         created_by: file.created_by.as_ref(),

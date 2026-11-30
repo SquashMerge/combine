@@ -6,9 +6,12 @@ use combined::core::PanelRead;
 use combined::core::{
     encode_scratch_meta, panel_reply_len, Core, CoreConfig, FileWrite, IdSource, PanelApiError,
     PanelCreate, PanelEffect, PanelEvent, PanelFolder, PanelStore, PanelTiming, PanelUpdate,
-    PanelView, ReopenRefusal, SaveEnd, SaveReport, SaveTicket, SCRATCH_ID_OPEN, SCRATCH_TTL_MS,
+    PanelView, PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket, SCRATCH_ID_OPEN,
+    SCRATCH_TTL_MS,
 };
-use combined::model::{ContentHash, Lifetime, Millis, SpaceId};
+use combined::model::{
+    ContentHash, Lifetime, Millis, PanelBody, PluginPanelFile, PluginRef, SpaceId,
+};
 use combined::ports::{
     Capabilities, DiagramCheckError, DiagramFailure, DiagramVerdict, DirListing, EntryKind,
     FailureCode, FileMark, ListedEntry, ScratchDir, ScratchListing, StoreError,
@@ -187,7 +190,7 @@ fn changed(events: &[PanelEvent]) -> Vec<(String, u64, PanelState)> {
                 state,
                 ..
             } => Some((panel.clone(), *revision, *state)),
-            PanelEvent::Listing { .. } => None,
+            PanelEvent::Listing { .. } | PanelEvent::PluginChanged { .. } => None,
         })
         .collect()
 }
@@ -206,7 +209,7 @@ fn create_of(id: &str, renderer: Renderer, content: &str) -> PanelCreate {
     PanelCreate {
         id: Some(id.to_owned()),
         lifetime: Lifetime::Persistent,
-        renderer,
+        body: PanelBody::Static(renderer),
         title: None,
         idempotency_key: None,
         created_by: None,
@@ -2154,6 +2157,13 @@ fn api_errors_display_their_texts() {
             },
             "couldn't read .workspace/panels/p/panel.json (denied), so the panel isn't changed until it can be read",
         ),
+        (
+            PanelApiError::InvalidPluginField {
+                field: "content",
+                why: "a plugin panel has no content; its data comes from its loader".into(),
+            },
+            "a plugin panel has no content; its data comes from its loader",
+        ),
         (PanelApiError::Stopped, "the server has stopped"),
     ];
     for (error, text) in cases {
@@ -3275,7 +3285,7 @@ fn bad_scratch_folders_at_load_are_skipped_logged_once_and_never_deleted() {
 fn close_and_recreate_never_start_a_second_check_while_one_runs() {
     let mut rig = Rig::new();
     let mut create = scratch_of("x", "g1");
-    create.renderer = Renderer::Mermaid;
+    create.body = PanelBody::Static(Renderer::Mermaid);
     let first = rig
         .store
         .create(&space(), create.clone(), rig.t(), T, &mut rig.ids)
@@ -4493,4 +4503,430 @@ fn a_spaces_first_load_notes_nothing() {
         got[0].1.contains(r#""state":"validated_parser_only""#),
         "{got:?}"
     );
+}
+
+// ---- plugin panels
+
+fn plugin_json() -> &'static [u8] {
+    br#"{"version":1,"plugin":"jira@1/issue-list","params":{"project":"PROJ"}}"#
+}
+
+fn plugin_body(project: &str) -> PanelBody {
+    PanelBody::Plugin(PluginPanelFile {
+        reference: PluginRef::parse("jira@1/issue-list").unwrap(),
+        params: [("project".to_owned(), serde_json::json!(project))].into(),
+    })
+}
+
+fn plugin_of(id: &str) -> PanelCreate {
+    PanelCreate {
+        body: plugin_body("PROJ"),
+        content: String::new(),
+        ..create_of(id, Renderer::Markdown, "")
+    }
+}
+
+fn plugin_change(events: &[PanelEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            PanelEvent::PluginChanged { panel, .. } => Some(panel.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+impl Rig {
+    /// A plugin panel read from disk: `panel.json` alone completes the read.
+    fn plugin_read(&mut self, id: &str, json: &[u8]) {
+        self.store
+            .apply_read(&at(id), "panel.json", found(json), self.t(), &mut self.ids);
+    }
+
+    /// A plugin panel created and its Save applied.
+    fn plugin_saved(&mut self, id: &str) -> PanelView {
+        let view = self
+            .store
+            .create(&space(), plugin_of(id), self.t(), 0, &mut self.ids)
+            .unwrap();
+        self.finish_save();
+        self.fx();
+        self.ev();
+        notes(self);
+        view
+    }
+}
+
+#[test]
+fn a_plugin_create_saves_panel_json_only_and_validates_without_a_check() {
+    let mut rig = Rig::new();
+    let view = rig
+        .store
+        .create(&space(), plugin_of("plug"), rig.t(), 0, &mut rig.ids)
+        .unwrap();
+    assert_eq!(view.state, PanelState::Validated);
+    assert_eq!(view.error, None);
+    assert_eq!(view.file.body, plugin_body("PROJ"));
+    let fx = rig.fx();
+    assert!(checks(&fx).is_empty(), "{fx:?}");
+    let all = saves(&fx);
+    assert_eq!(all.len(), 1, "{fx:?}");
+    let files = &all[0].1;
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        (files[0].file, files[0].expected),
+        ("panel.json", Some(FileMark::Missing))
+    );
+    let text = String::from_utf8(files[0].bytes.clone()).unwrap();
+    assert!(text.contains("\"plugin\": \"jira@1/issue-list\""), "{text}");
+    let events = rig.ev();
+    assert!(changed(&events).is_empty(), "{events:?}");
+    assert!(!plugin_change(&events).is_empty());
+    assert_eq!(rig.get("plug").1, "");
+}
+
+#[test]
+fn a_plugin_panel_makes_no_note_and_no_changed_event() {
+    let mut rig = Rig::new();
+    rig.plugin_saved("plug");
+    rig.update("plug", title_update(Some("Issues"))).unwrap();
+    rig.finish_save();
+    rig.remove_it("plug");
+    let (events, notes) = rig.store.take_events_and_notes();
+    assert!(changed(&events).is_empty(), "{events:?}");
+    assert!(!plugin_change(&events).is_empty());
+    assert!(notes.is_empty(), "{notes:?}");
+}
+
+impl Rig {
+    fn remove_it(&mut self, id: &str) {
+        self.store.remove(&space(), id, self.t()).unwrap();
+    }
+}
+
+#[test]
+fn a_plugin_read_completes_with_panel_json_and_no_content_read() {
+    let mut rig = Rig::new();
+    rig.store
+        .apply_listing(&space(), listing(&["plug"]), rig.t());
+    assert_eq!(reads(&rig.fx()), [("plug".to_owned(), "panel.json")]);
+    rig.plugin_read("plug", plugin_json());
+    let fx = rig.fx();
+    assert!(reads(&fx).is_empty() && checks(&fx).is_empty(), "{fx:?}");
+    let (view, _) = rig.get("plug");
+    assert_eq!(view.state, PanelState::Validated);
+    assert_eq!(view.file.body, plugin_body("PROJ"));
+    assert!(!view.read_only);
+    assert!(changed(&rig.ev()).is_empty());
+    assert!(rig.store.is_plugin_panel(&space(), "plug"));
+
+    rig.remove_it("plug");
+    let fx = rig.fx();
+    let mark = FileMark::Hash(hash_of(plugin_json()));
+    assert_eq!(
+        deletes(&fx)
+            .into_iter()
+            .map(|(_, files)| files)
+            .collect::<Vec<_>>(),
+        [vec![("panel.json", mark)]]
+    );
+}
+
+#[test]
+fn a_content_file_event_of_a_plugin_panel_reads_panel_json_again() {
+    let mut rig = Rig::new();
+    rig.store
+        .apply_listing(&space(), listing(&["plug"]), rig.t());
+    rig.fx();
+    rig.plugin_read("plug", plugin_json());
+    rig.fx();
+    let fx = rig.outside("panels/plug/content.md");
+    assert_eq!(reads(&fx), [("plug".to_owned(), "panel.json")]);
+    rig.plugin_read("plug", plugin_json());
+    assert!(reads(&rig.fx()).is_empty());
+    assert_eq!(rig.get("plug").0.state, PanelState::Validated);
+}
+
+#[test]
+fn a_plugin_update_refuses_content_and_saves_the_title_in_panel_json_only() {
+    let mut rig = Rig::new();
+    rig.plugin_saved("plug");
+    let error = rig.update("plug", content_update("x")).unwrap_err();
+    assert_eq!(
+        error,
+        PanelApiError::InvalidPluginField {
+            field: "content",
+            why: "a plugin panel has no content; its data comes from its loader".to_owned()
+        }
+    );
+    let error = rig
+        .update(
+            "plug",
+            PanelUpdate {
+                content: Some("x".to_owned()),
+                title: Some(Some("t".to_owned())),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(error, PanelApiError::InvalidPluginField { .. }));
+    assert!(rig.fx().is_empty());
+
+    let view = rig.update("plug", title_update(Some("Issues"))).unwrap();
+    assert_eq!(view.file.title.as_deref(), Some("Issues"));
+    assert_eq!(view.state, PanelState::Validated);
+    let files = rig.finish_save();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file, "panel.json");
+}
+
+#[test]
+fn a_plugin_remove_deletes_panel_json_only() {
+    let mut rig = Rig::new();
+    rig.plugin_saved("plug");
+    rig.remove_it("plug");
+    let fx = rig.fx();
+    let all = deletes(&fx);
+    assert_eq!(all.len(), 1, "{fx:?}");
+    assert_eq!(all[0].1.len(), 1);
+    assert_eq!(all[0].1[0].0, "panel.json");
+    assert!(rig.store.is_plugin_panel(&space(), "plug"), "remembered");
+    assert!(rig.store.plugin_panels(&space()).is_empty());
+}
+
+#[test]
+fn a_scratch_plugin_create_is_refused() {
+    let mut rig = Rig::new();
+    let mut create = plugin_of("plug");
+    create.lifetime = Lifetime::Scratch;
+    let error = rig
+        .store
+        .create(&space(), create, rig.t(), 0, &mut rig.ids)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        PanelApiError::InvalidPluginField {
+            field: "lifetime",
+            why: "a plugin panel is persistent".to_owned()
+        }
+    );
+    assert!(rig.fx().is_empty());
+    assert!(rig.store.list(&space()).unwrap().panels.is_empty());
+}
+
+#[test]
+fn params_that_would_not_fit_panel_json_are_refused() {
+    let mut rig = Rig::new();
+    let mut create = plugin_of("plug");
+    create.body = PanelBody::Plugin(PluginPanelFile {
+        reference: PluginRef::parse("jira@1/issue-list").unwrap(),
+        params: [("note".to_owned(), serde_json::json!("x".repeat(9_000)))].into(),
+    });
+    let error = rig
+        .store
+        .create(&space(), create, rig.t(), 0, &mut rig.ids)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        PanelApiError::InvalidPluginField {
+            field: "params",
+            ..
+        }
+    ));
+    assert!(rig.store.list(&space()).unwrap().panels.is_empty());
+}
+
+#[test]
+fn a_plugin_panel_counts_toward_the_100_panel_limit() {
+    let mut rig = Rig::new();
+    for n in 0..100 {
+        rig.store
+            .create(
+                &space(),
+                plugin_of(&format!("p{n:03}")),
+                rig.t(),
+                0,
+                &mut rig.ids,
+            )
+            .unwrap();
+        rig.fx();
+    }
+    assert_eq!(
+        rig.md_err("m"),
+        PanelApiError::PanelLimit {
+            count: 100,
+            limit: 100
+        }
+    );
+}
+
+impl Rig {
+    fn md_err(&mut self, id: &str) -> PanelApiError {
+        self.create(id, Renderer::Markdown, "x").unwrap_err()
+    }
+}
+
+#[test]
+fn a_scratch_folder_holding_a_plugin_panel_json_is_skipped() {
+    let mut store = started_store(PanelTiming::default());
+    let mut ids = Counter(1_000);
+    let now = Millis(10_000);
+    store.add_space(&space(), now);
+    store.apply_listing(&space(), Ok(None), now);
+    store.take_effects();
+    store.apply_scratch_listing(
+        Ok(ScratchListing {
+            dirs: vec![sdir("d")],
+            truncated: false,
+        }),
+        now,
+    );
+    store.take_effects();
+    let folder = PanelFolder::Scratch(sdir("d"));
+    store.apply_read(&folder, "scratch.json", found(&meta_json(T)), now, &mut ids);
+    store.apply_read(&folder, "panel.json", found(plugin_json()), now, &mut ids);
+    let fx = store.take_effects();
+    assert!(
+        logs(&fx)
+            .iter()
+            .any(|text| text.ends_with("is skipped: a plugin panel can't be a scratch panel")),
+        "{fx:?}"
+    );
+    assert!(reads(&fx).is_empty(), "{fx:?}");
+    assert!(store.get(&space(), "d").is_err());
+}
+
+#[test]
+fn plugin_panels_lists_live_plugin_panels_with_the_last_good_spec() {
+    let mut rig = Rig::new();
+    rig.saved("doc", "# doc");
+    let made = rig.plugin_saved("plug");
+    assert_eq!(
+        rig.store.plugin_panels(&space()),
+        [PluginPanelEntry {
+            id: "plug".to_owned(),
+            revision: made.revision,
+            file: match plugin_body("PROJ") {
+                PanelBody::Plugin(file) => file,
+                PanelBody::Static(_) => unreachable!(),
+            },
+            created_by: None,
+        }]
+    );
+    assert!(rig.store.is_plugin_panel(&space(), "plug"));
+    assert!(!rig.store.is_plugin_panel(&space(), "doc"));
+    assert!(!rig.store.is_plugin_panel(&space(), "nothing"));
+    assert!(rig
+        .store
+        .plugin_panels(&SpaceId("/other".to_owned()))
+        .is_empty());
+
+    rig.plugin_read("plug", br#"{"version":1,"plugin":"nonsense"}"#);
+    let kept = rig.store.plugin_panels(&space());
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].file.params["project"], "PROJ");
+    assert!(rig.store.is_plugin_panel(&space(), "plug"));
+}
+
+#[test]
+fn a_malformed_plugin_panel_json_is_skipped_with_its_reason_and_a_usable_one_is_not() {
+    let mut rig = Rig::new();
+    rig.store
+        .apply_listing(&space(), listing(&["bad", "plug"]), rig.t());
+    rig.fx();
+    rig.plugin_read("bad", br#"{"version":1,"plugin":"a@1/b","params":{"A":1}}"#);
+    rig.plugin_read("plug", plugin_json());
+    let list = rig.store.list(&space()).unwrap();
+    let skipped: Vec<(&str, &str)> = list
+        .skipped
+        .iter()
+        .map(|s| (s.panel.as_str(), s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped,
+        [(
+            "bad",
+            "params has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter"
+        )]
+    );
+    assert_eq!(list.panels.len(), 1);
+}
+
+#[test]
+fn a_static_panel_turned_plugin_reads_as_a_removal_and_notes_panel_removed() {
+    let mut rig = Rig::new();
+    rig.saved("flip", "# doc");
+    notes(&mut rig);
+    rig.store.apply_read(
+        &at("flip"),
+        "panel.json",
+        found(plugin_json()),
+        rig.t(),
+        &mut rig.ids,
+    );
+    let (events, got) = rig.store.take_events_and_notes();
+    assert_eq!(
+        changed(&events),
+        [(
+            "flip".to_owned(),
+            rig.get("flip").0.revision,
+            PanelState::Removed
+        )],
+        "{events:?}"
+    );
+    let got: Vec<&str> = got.iter().map(|note| note.event.topic()).collect();
+    assert_eq!(got, ["panel.removed"]);
+    assert!(rig.store.is_plugin_panel(&space(), "flip"));
+
+    rig.store.apply_read(
+        &at("flip"),
+        "panel.json",
+        found(plugin_json()),
+        rig.t(),
+        &mut rig.ids,
+    );
+    let (events, got) = rig.store.take_events_and_notes();
+    assert!(changed(&events).is_empty(), "{events:?}");
+    assert!(got.is_empty());
+}
+
+#[test]
+fn a_plugin_panel_turned_static_reads_as_a_creation_and_notes_created_then_state() {
+    let mut rig = Rig::new();
+    rig.store
+        .apply_listing(&space(), listing(&["flip"]), rig.t());
+    rig.fx();
+    rig.plugin_read("flip", plugin_json());
+    rig.fx();
+    notes(&mut rig);
+    rig.ev();
+    rig.pair("flip", found(md_json()), found(b"# doc"));
+    let (events, got) = rig.store.take_events_and_notes();
+    assert!(!changed(&events).is_empty(), "{events:?}");
+    let got: Vec<&str> = got.iter().map(|note| note.event.topic()).collect();
+    assert_eq!(&got[..2], ["panel.created", "panel.state"]);
+    assert!(!rig.store.is_plugin_panel(&space(), "flip"));
+    assert_eq!(rig.get("flip").1, "# doc");
+}
+
+#[test]
+fn a_plugin_panel_json_removed_outside_is_a_hidden_change() {
+    let mut rig = Rig::new();
+    rig.store
+        .apply_listing(&space(), listing(&["plug"]), rig.t());
+    rig.fx();
+    rig.plugin_read("plug", plugin_json());
+    rig.ev();
+    notes(&mut rig);
+    rig.store.apply_read(
+        &at("plug"),
+        "panel.json",
+        PanelRead::Missing,
+        rig.t(),
+        &mut rig.ids,
+    );
+    let (events, got) = rig.store.take_events_and_notes();
+    assert!(changed(&events).is_empty(), "{events:?}");
+    assert_eq!(plugin_change(&events), ["plug"]);
+    assert!(got.is_empty());
+    assert!(rig.store.is_plugin_panel(&space(), "plug"), "remembered");
 }

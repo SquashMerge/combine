@@ -30,7 +30,7 @@ use combine_protocol::{
     ReopenPanel, WatchLayout,
 };
 use combined::core::PanelCreate;
-use combined::model::Lifetime;
+use combined::model::{Lifetime, PanelBody};
 use support::{write_hosts, PanelDaemon, PanelEvent, RecordingPanels, ScratchDir};
 
 const HOST: &str = "00000000-0000-4000-8000-000000000114";
@@ -216,7 +216,7 @@ fn create(id: &str, lifetime: Lifetime, content: &str) -> PanelCreate {
     PanelCreate {
         id: Some(id.to_string()),
         lifetime,
-        renderer: Renderer::Markdown,
+        body: PanelBody::Static(Renderer::Markdown),
         title: Some("Doc".to_string()),
         idempotency_key: None,
         created_by: None,

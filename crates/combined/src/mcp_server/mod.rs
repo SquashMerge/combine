@@ -282,7 +282,9 @@ pub fn tool_error_code(error: &PanelApiError) -> &'static str {
         PanelApiError::ReadOnly => "read_only",
         PanelApiError::InvalidId { .. } => "invalid_id",
         PanelApiError::IdTaken { .. } => "id_taken",
-        PanelApiError::InvalidField { .. } => "invalid_field",
+        PanelApiError::InvalidField { .. } | PanelApiError::InvalidPluginField { .. } => {
+            "invalid_field"
+        }
         PanelApiError::PanelLimit { .. } => "panel_limit",
         PanelApiError::TooLarge { .. } => "frame_too_large",
         PanelApiError::NotScratch { .. } => "not_scratch",
