@@ -137,6 +137,16 @@ impl FakeControl {
         lock(&self.world).fail_next_spawn(error);
     }
 
+    /// The next kill fails with `error`: nothing changes and no `FakeCall` is recorded.
+    pub fn fail_next_kill(&self, error: BackendError) {
+        lock(&self.world).fail_next_kill(error);
+    }
+
+    /// The next remove fails with `error`: nothing changes and no `FakeCall` is recorded.
+    pub fn fail_next_remove(&self, error: BackendError) {
+        lock(&self.world).fail_next_remove(error);
+    }
+
     pub fn restart_backend(&self) {
         lock(&self.world).restart_backend();
     }

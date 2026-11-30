@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use combine_protocol::{OwnershipGeneration, TermId};
 use combined::model::{AgentKind, AgentState, TermEvent, TermState};
-use combined::ports::{AttachOptions, TerminalBackend};
+use combined::ports::{AttachOptions, BackendError, TerminalBackend};
 use contract::report::{record, Verdict};
 use contract::target::Target;
 use futures::stream::{BoxStream, StreamExt};
@@ -224,6 +224,17 @@ async fn watch_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
     })
     .await?;
 
+    // A running terminal is refused, and stays on the core's list.
+    target.checked_status()?;
+    match backend.remove(&a).await {
+        Err(BackendError::StillRunning(id)) if id == a => {}
+        other => return Err(format!("remove of the running A answered {other:?}")),
+    }
+    let listed = backend.list().await.map_err(|e| e.to_string())?;
+    if !listed.iter().any(|info| info.id == a) {
+        return Err("A left the list after a refused remove".to_string());
+    }
+
     backend.kill(&a).await.map_err(|e| e.to_string())?;
     wait_for(
         &mut events,
@@ -236,13 +247,7 @@ async fn watch_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
 
     // An exited terminal the core removes leaves the list: the watch reports it `Lost`.
     target.checked_status()?;
-    target
-        .probe()
-        .call(
-            "terminal.rm",
-            json!({"terminal": a.0.trim_start_matches("hc:")}),
-        )
-        .map_err(|e| e.to_string())?;
+    backend.remove(&a).await.map_err(|e| e.to_string())?;
     wait_for(
         &mut events,
         10,
@@ -250,6 +255,10 @@ async fn watch_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
         |e| matches!(e, TermEvent::Lost { id } if *id == a),
     )
     .await?;
+
+    // The core no longer has A: a repeat remove is already done.
+    target.checked_status()?;
+    backend.remove(&a).await.map_err(|e| e.to_string())?;
 
     let b = spawn_one(target, backend.as_ref(), "b").await;
     wait_for(

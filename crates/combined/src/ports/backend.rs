@@ -24,6 +24,8 @@ pub enum BackendError {
     UnknownTerminal(TermId),
     /// Another machine's terminal; rejected in any call.
     RemoteTerminal(TermId),
+    /// remove of a terminal whose program still runs.
+    StillRunning(TermId),
     InvalidRequest(String),
     Closed,
     Failed(String),
@@ -36,6 +38,7 @@ impl fmt::Display for BackendError {
             BackendError::RemoteTerminal(id) => {
                 write!(f, "{} is another machine's terminal", id.0)
             }
+            BackendError::StillRunning(id) => write!(f, "{} is still running", id.0),
             BackendError::InvalidRequest(detail) => write!(f, "invalid request: {detail}"),
             BackendError::Closed => write!(f, "the attachment has closed"),
             BackendError::Failed(detail) => write!(f, "backend failure: {detail}"),
@@ -140,7 +143,11 @@ pub trait TerminalBackend: Send + Sync {
     /// Returns once the pair is ready. The stream's first item is `(g1, Started{..})`, then
     /// the first paint. A failure halfway tears down what opened and returns `Err`.
     async fn attach(&self, id: &TermId, opts: AttachOptions) -> BackendResult<Box<dyn Attachment>>;
+    /// Ends the program.
     async fn kill(&self, id: &TermId) -> BackendResult<()>;
+    /// Takes an exited terminal off the backend's list; the watch then reports it Lost.
+    /// Err(StillRunning) while its program runs; Ok when the backend no longer has it.
+    async fn remove(&self, id: &TermId) -> BackendResult<()>;
 }
 
 /// One viewer of one terminal. Two panels on one terminal are two attachments.
