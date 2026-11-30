@@ -1,0 +1,303 @@
+//! Running one loader: how the daemon asks the loader engine for a run, and what comes back
+//! (SPEC.md, Loaders and Loader output). Plain data and one trait; no I/O.
+
+use std::fmt;
+
+use async_trait::async_trait;
+
+use crate::model::json_len;
+
+/// The most bytes of loader source a run takes.
+pub const LOADER_SOURCE_MAX_BYTES: usize = 204_800;
+/// The most bytes of params JSON text a run takes.
+pub const LOADER_PARAMS_MAX_BYTES: usize = 16_384;
+/// The most bytes of a loader's own message a failure carries.
+pub const LOADER_MESSAGE_MAX_BYTES: usize = 1_024;
+/// The most entries a trace keeps; later ones are counted in `dropped`.
+pub const TRACE_MAX_ENTRIES: usize = 64;
+/// The most bytes the trace's `[...]` entries text takes.
+pub const TRACE_MAX_BYTES: usize = 8_192;
+
+/// One loader run to make.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaderRequest {
+    pub source: String,
+    /// `params` is the JSON text of an object.
+    pub params: String,
+}
+
+/// Why a run failed. [`RunErrorCode::as_str`] is its stable spelling on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunErrorCode {
+    /// `loader_error`: the loader's own code failed, or it isn't a loader.
+    LoaderError,
+    /// `time_limit`: the run went past its time cap and was stopped.
+    TimeLimit,
+    /// `memory_limit`: the run needed more than the engine's memory cap and was stopped.
+    MemoryLimit,
+    /// `invalid_output`: the result broke the envelope's rules.
+    InvalidOutput,
+    /// `not_approved`: the loader asked for something it was not approved to do.
+    NotApproved,
+    /// `empty_with_errors`: the run returned no records and reported errors.
+    EmptyWithErrors,
+}
+
+impl RunErrorCode {
+    /// Every code, in declaration order.
+    pub const ALL: [RunErrorCode; 6] = [
+        RunErrorCode::LoaderError,
+        RunErrorCode::TimeLimit,
+        RunErrorCode::MemoryLimit,
+        RunErrorCode::InvalidOutput,
+        RunErrorCode::NotApproved,
+        RunErrorCode::EmptyWithErrors,
+    ];
+
+    /// The stable snake_case spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunErrorCode::LoaderError => "loader_error",
+            RunErrorCode::TimeLimit => "time_limit",
+            RunErrorCode::MemoryLimit => "memory_limit",
+            RunErrorCode::InvalidOutput => "invalid_output",
+            RunErrorCode::NotApproved => "not_approved",
+            RunErrorCode::EmptyWithErrors => "empty_with_errors",
+        }
+    }
+}
+
+impl fmt::Display for RunErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A run that did not finish.
+///
+/// The engine sets only loader_error, time_limit and memory_limit; summary is the daemon's text
+/// and message the loader's, at most 1 KiB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaderFailure {
+    pub code: RunErrorCode,
+    pub summary: String,
+    pub message: Option<String>,
+}
+
+/// What a run produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoaderOutput {
+    /// The JSON text `JSON.stringify` gave for the loader's result.
+    Returned(String),
+    /// `load` gave `undefined`.
+    NoValue,
+    /// `JSON.stringify` threw, or gave something other than a string.
+    NotJson,
+    Failed(LoaderFailure),
+}
+
+/// The kind of call a trace entry records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceKind {
+    Cli,
+    Mcp,
+    File,
+    Terminal,
+    Event,
+}
+
+impl TraceKind {
+    /// The stable lower-case spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TraceKind::Cli => "cli",
+            TraceKind::Mcp => "mcp",
+            TraceKind::File => "file",
+            TraceKind::Terminal => "terminal",
+            TraceKind::Event => "event",
+        }
+    }
+}
+
+/// How a traced call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceOutcome {
+    Ok,
+    Failed,
+    Denied,
+    Timeout,
+    Cancelled,
+    Cached,
+    Shared,
+}
+
+impl TraceOutcome {
+    /// The stable lower-case spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TraceOutcome::Ok => "ok",
+            TraceOutcome::Failed => "failed",
+            TraceOutcome::Denied => "denied",
+            TraceOutcome::Timeout => "timeout",
+            TraceOutcome::Cancelled => "cancelled",
+            TraceOutcome::Cached => "cached",
+            TraceOutcome::Shared => "shared",
+        }
+    }
+}
+
+/// One call a loader made through its context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceEntry {
+    pub kind: TraceKind,
+    /// label is the daemon's, never the loader's.
+    pub label: String,
+    pub outcome: TraceOutcome,
+}
+
+impl TraceEntry {
+    /// A call that was refused; it names nothing the loader chose.
+    pub fn denied(kind: TraceKind) -> TraceEntry {
+        TraceEntry {
+            kind,
+            label: "not approved".to_owned(),
+            outcome: TraceOutcome::Denied,
+        }
+    }
+
+    /// A project file read.
+    pub fn project_file(outcome: TraceOutcome) -> TraceEntry {
+        TraceEntry {
+            kind: TraceKind::File,
+            label: "project file".to_owned(),
+            outcome,
+        }
+    }
+
+    /// A terminal read.
+    pub fn terminal(outcome: TraceOutcome) -> TraceEntry {
+        TraceEntry {
+            kind: TraceKind::Terminal,
+            label: "terminal".to_owned(),
+            outcome,
+        }
+    }
+
+    /// The bytes of this entry's JSON text: `{"kind":"..","label":"..","outcome":".."}`.
+    pub fn encoded_len(&self) -> usize {
+        35 + self.kind.as_str().len() + json_len(&self.label) + self.outcome.as_str().len()
+    }
+
+    fn write_json(&self, out: &mut String) {
+        out.push_str("{\"kind\":\"");
+        out.push_str(self.kind.as_str());
+        out.push_str("\",\"label\":");
+        out.push_str(&serde_json::to_string(&self.label).unwrap_or_default());
+        out.push_str(",\"outcome\":\"");
+        out.push_str(self.outcome.as_str());
+        out.push_str("\"}");
+    }
+}
+
+/// The calls a run made: at most 64 entries and 8 KiB of entries text; the rest are counted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Trace {
+    entries: Vec<TraceEntry>,
+    /// The length of the `[...]` text of `entries`; 2 when empty. Kept as `0` by `Default` and
+    /// read through [`Trace::entries_len`].
+    entries_len: usize,
+    dropped: u64,
+}
+
+impl Trace {
+    pub fn new() -> Trace {
+        Trace::default()
+    }
+
+    /// Keeps `entry` while fewer than [`TRACE_MAX_ENTRIES`] are kept and the entries text
+    /// stays within [`TRACE_MAX_BYTES`]; otherwise counts it as dropped.
+    pub fn record(&mut self, entry: TraceEntry) {
+        let len = entry.encoded_len();
+        let next = if self.entries.is_empty() {
+            2 + len
+        } else {
+            self.entries_len + 1 + len
+        };
+        if self.entries.len() < TRACE_MAX_ENTRIES && next <= TRACE_MAX_BYTES {
+            self.entries.push(entry);
+            self.entries_len = next;
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
+    }
+
+    pub fn entries(&self) -> &[TraceEntry] {
+        &self.entries
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// The length of the `[...]` text of the kept entries; 2 when there are none.
+    pub fn entries_len(&self) -> usize {
+        self.entries_len.max(2)
+    }
+
+    /// `{"entries":[{"kind":"..","label":"..","outcome":".."},..],"dropped":N}`.
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"entries\":[");
+        for (i, entry) in self.entries.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            entry.write_json(&mut out);
+        }
+        out.push_str("],\"dropped\":");
+        out.push_str(&self.dropped.to_string());
+        out.push('}');
+        out
+    }
+}
+
+/// A finished run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoaderRun {
+    pub output: LoaderOutput,
+    pub trace: Trace,
+    /// The wall clock when the run finished, in milliseconds since the epoch.
+    pub finished_ms: u64,
+}
+
+/// Why no run was made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoaderEngineError {
+    /// One run is in flight and `queued` are waiting; this one was turned away.
+    Busy { queued: usize },
+    /// The engine can't run loaders at all.
+    Unavailable(String),
+}
+
+impl fmt::Display for LoaderEngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LoaderEngineError::Busy { queued } => write!(
+                f,
+                "the loader engine is busy: one loader is running and {queued} are waiting; try again later"
+            ),
+            LoaderEngineError::Unavailable(reason) => {
+                write!(f, "the loader engine is unavailable: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LoaderEngineError {}
+
+/// Runs one loader to its end. At most one run is in flight and a bounded number wait; past
+/// that it answers Busy at once. The calling thread is never blocked by the run: the engine
+/// runs elsewhere and the future waits for it.
+#[async_trait]
+pub trait LoaderEngine: Send + Sync {
+    async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError>;
+}
