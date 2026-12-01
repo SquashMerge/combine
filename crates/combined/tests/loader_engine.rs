@@ -657,6 +657,13 @@ impl Gate {
             .collect()
     }
 
+    /// [`Gate::entered`], failing the test if the calls don't arrive in 5 s.
+    async fn entered_within(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered(count))
+            .await
+            .expect("the calls entered the gate in time");
+    }
+
     async fn entered(&self, count: usize) {
         while self.lock().order.len() < count {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -755,7 +762,7 @@ async fn scheduled_runs_have_their_own_admission_and_run_loader_keeps_its_busy_r
         busy.unwrap_err().to_string(),
         "the loader engine is busy: every worker is running a loader and 4 more are waiting; try again later"
     );
-    gate.entered(LOADER_WORKERS).await;
+    gate.entered_within(LOADER_WORKERS).await;
     gate.open();
     scheduled.await.expect("the scheduled run finishes");
     for run in loaders {
@@ -783,10 +790,10 @@ async fn scheduled_and_run_loader_runs_share_one_fifo() {
     assert!((&mut second).now_or_never().is_none());
     let mut third = Box::pin(engine.run_in(space(), calling("c")));
     assert!((&mut third).now_or_never().is_none());
-    gate.entered(LOADER_WORKERS).await;
+    gate.entered_within(LOADER_WORKERS).await;
     for entered in 1..=3 {
         gate.release_one();
-        gate.entered(LOADER_WORKERS + entered).await;
+        gate.entered_within(LOADER_WORKERS + entered).await;
     }
     gate.open();
     for run in workers {

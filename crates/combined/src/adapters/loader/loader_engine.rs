@@ -910,10 +910,9 @@ mod tests {
         ));
         for (at, answer) in answers.into_iter().enumerate() {
             if at < total {
-                assert_eq!(
-                    failure(answer.expect("an answer").output).code,
-                    RunErrorCode::TimeLimit
-                );
+                let abandoned = failure(answer.expect("an answer").output);
+                assert_eq!(abandoned.code, RunErrorCode::TimeLimit);
+                assert_eq!(abandoned.summary, ABANDONED);
             } else {
                 assert_eq!(answer, Err(LoaderEngineError::Unavailable(stuck())));
             }
