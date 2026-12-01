@@ -1,11 +1,13 @@
 //! One MCP channel: the plain thread that runs a connection's tool calls, and the link the
-//! server loop keeps to it. The loop never blocks on a call: it hands each request over with a
-//! `try_send`, and the thread's replies come back through the loop's inbox.
+//! server loop keeps to it. The loop never blocks on a call: it hands each request over to a
+//! bounded queue, and the thread's replies come back through the loop's inbox. A cancel removes
+//! a waiting request, or marks the running one so only its reply is dropped; the call itself is
+//! never cut short.
 
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use combine_protocol::{DroppedNotice, JsonRpcMessage, TermId};
@@ -24,7 +26,7 @@ use crate::ports::{LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, So
 
 /// The server loop's end of a channel. Dropping it closes the channel.
 pub(super) struct McpLink {
-    requests: SyncSender<JsonRpcMessage>,
+    queue: Arc<Queue>,
     closed: Arc<AtomicBool>,
 }
 
@@ -37,14 +39,129 @@ pub(super) enum Offer {
     Gone,
 }
 
-impl McpLink {
-    /// Hands `message` to the tool thread without waiting.
-    pub(super) fn offer(&self, message: JsonRpcMessage) -> Offer {
-        match self.requests.try_send(message) {
-            Ok(()) => Offer::Queued,
-            Err(TrySendError::Full(_)) => Offer::Full,
-            Err(TrySendError::Disconnected(_)) => Offer::Gone,
+/// A request waiting for the tool thread, with the raw JSON text of its id when it has one.
+struct Queued {
+    message: JsonRpcMessage,
+    id: Option<String>,
+}
+
+/// The call the tool thread is running.
+struct Running {
+    id: Option<String>,
+    cancelled: bool,
+}
+
+#[derive(Default)]
+struct Waiting {
+    requests: VecDeque<Queued>,
+    running: Option<Running>,
+    /// The link is gone: nothing more is offered.
+    hung_up: bool,
+    /// The tool thread has ended: nothing more is taken.
+    ended: bool,
+}
+
+/// The channel's bounded queue. Only requests that wait count toward its capacity. The lock is
+/// never held across a call.
+struct Queue {
+    waiting: Mutex<Waiting>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+impl Queue {
+    fn new(capacity: usize) -> Queue {
+        Queue {
+            waiting: Mutex::new(Waiting::default()),
+            ready: Condvar::new(),
+            capacity,
         }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn offer(&self, message: JsonRpcMessage, id: Option<String>) -> Offer {
+        let mut waiting = self.lock();
+        if waiting.ended {
+            return Offer::Gone;
+        }
+        if waiting.requests.len() >= self.capacity {
+            return Offer::Full;
+        }
+        waiting.requests.push_back(Queued { message, id });
+        self.ready.notify_one();
+        Offer::Queued
+    }
+
+    /// Drops every waiting request with this id unrun, and marks the running one. An id is
+    /// matched by its exact raw JSON text, and nothing is remembered: a cancel for a finished
+    /// or unknown id changes nothing.
+    fn cancel(&self, id: &str) {
+        let mut waiting = self.lock();
+        waiting
+            .requests
+            .retain(|queued| queued.id.as_deref() != Some(id));
+        if let Some(running) = waiting.running.as_mut() {
+            if running.id.as_deref() == Some(id) {
+                running.cancelled = true;
+            }
+        }
+    }
+
+    /// Blocks for the next request and makes it the running one. `None` once the link is gone
+    /// and nothing waits.
+    fn take(&self) -> Option<JsonRpcMessage> {
+        let mut waiting = self.lock();
+        loop {
+            if let Some(Queued { message, id }) = waiting.requests.pop_front() {
+                waiting.running = Some(Running {
+                    id,
+                    cancelled: false,
+                });
+                return Some(message);
+            }
+            if waiting.hung_up {
+                return None;
+            }
+            waiting = self
+                .ready
+                .wait(waiting)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Ends the running call and says whether it was cancelled.
+    fn finish(&self) -> bool {
+        self.lock()
+            .running
+            .take()
+            .is_some_and(|running| running.cancelled)
+    }
+
+    fn hang_up(&self) {
+        self.lock().hung_up = true;
+        self.ready.notify_one();
+    }
+
+    fn end(&self) {
+        let mut waiting = self.lock();
+        waiting.ended = true;
+        waiting.requests.clear();
+    }
+}
+
+impl McpLink {
+    /// Hands `message` to the tool thread without waiting. `id` is the raw JSON text of its
+    /// request id, which a cancel matches.
+    pub(super) fn offer(&self, message: JsonRpcMessage, id: Option<String>) -> Offer {
+        self.queue.offer(message, id)
+    }
+
+    /// Cancels the request whose id has this raw JSON text.
+    pub(super) fn cancel(&self, id: &str) {
+        self.queue.cancel(id);
     }
 
     /// Sets the closed flag: the tool thread runs nothing more.
@@ -57,6 +174,7 @@ impl Drop for McpLink {
     /// Removing the connection closes its channel.
     fn drop(&mut self) {
         self.close();
+        self.queue.hang_up();
     }
 }
 
@@ -87,7 +205,8 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         events,
         queue,
     } = start;
-    let (requests, queued) = mpsc::sync_channel(queue);
+    let queue = Arc::new(Queue::new(queue));
+    let thread_queue = Arc::clone(&queue);
     let closed = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&closed);
     thread::Builder::new()
@@ -104,36 +223,48 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
                 loader,
             };
             let server = McpServer::new(caller, options, audit).with_events(events);
-            serve(&queued, &flag, &server, &api, |reply| {
+            serve(&thread_queue, &flag, &server, &api, |reply| {
                 inbox
                     .blocking_send(ConnEvent::McpReply(conn, reply))
                     .is_ok()
             });
         })?;
-    Ok(McpLink { requests, closed })
+    Ok(McpLink { queue, closed })
 }
 
 /// Runs the channel's requests one at a time, in arrival order, until the channel closes or
 /// `deliver` says the server is gone.
 ///
-/// `recv` keeps handing out buffered requests after the link has dropped, so the closed flag,
+/// `take` keeps handing out waiting requests after the link has dropped, so the closed flag,
 /// not the end of the queue, is what stops a removed connection's calls. It is checked after
-/// each `recv` and after each call: a reply that finished after the flag was set is dropped,
-/// whatever the call was, so nothing is written for a connection that is gone.
+/// each `take` and after each call: a reply that finished after the flag was set is dropped,
+/// whatever the call was, so nothing is written for a connection that is gone. A call that was
+/// cancelled while it ran has finished all its work; only its reply is dropped.
 fn serve(
-    requests: &Receiver<JsonRpcMessage>,
+    queue: &Queue,
     closed: &AtomicBool,
     server: &McpServer,
     api: &dyn PanelApi,
     mut deliver: impl FnMut(JsonRpcMessage) -> bool,
 ) {
-    while let Ok(message) = requests.recv() {
+    struct EndOnExit<'a>(&'a Queue);
+    impl Drop for EndOnExit<'_> {
+        fn drop(&mut self) {
+            self.0.end();
+        }
+    }
+    let _end = EndOnExit(queue);
+    while let Some(message) = queue.take() {
         if closed.load(Ordering::SeqCst) {
             return;
         }
         let reply = server.handle(message.as_str(), api, closed);
+        let cancelled = queue.finish();
         if closed.load(Ordering::SeqCst) {
             return;
+        }
+        if cancelled {
+            continue;
         }
         if let Some(reply) = reply {
             if !deliver(reply) {
@@ -319,12 +450,12 @@ mod tests {
             closed: &closed,
             calls: AtomicUsize::new(0),
         };
-        let (requests, queued) = mpsc::sync_channel(4);
-        requests.send(message).unwrap();
-        requests.send(call(2, "list_panels", "{}")).unwrap();
-        drop(requests);
+        let queue = Queue::new(4);
+        queue.offer(message, Some("1".to_owned()));
+        queue.offer(call(2, "list_panels", "{}"), Some("2".to_owned()));
+        queue.hang_up();
         let mut delivered = Vec::new();
-        serve(&queued, &closed, &server(), &api, |reply| {
+        serve(&queue, &closed, &server(), &api, |reply| {
             delivered.push(reply);
             true
         });
@@ -368,12 +499,12 @@ mod tests {
                 Err(PanelApiError::Stopped)
             }
         }
-        let (requests, queued) = mpsc::sync_channel(4);
-        requests.send(call(1, "list_panels", "{}")).unwrap();
-        requests.send(call(2, "list_panels", "{}")).unwrap();
-        drop(requests);
+        let queue = Queue::new(4);
+        queue.offer(call(1, "list_panels", "{}"), Some("1".to_owned()));
+        queue.offer(call(2, "list_panels", "{}"), Some("2".to_owned()));
+        queue.hang_up();
         let mut delivered = Vec::new();
-        serve(&queued, &closed, &server(), &Gone, |reply| {
+        serve(&queue, &closed, &server(), &Gone, |reply| {
             delivered.push(reply);
             true
         });
@@ -383,5 +514,159 @@ mod tests {
             .map(|(n, reply)| reply.as_str().contains(&format!(r#""id":{}"#, n + 1)))
             .collect();
         assert_eq!(ids, [true, true]);
+    }
+
+    /// An API whose `list` runs `during` first, as a cancel arriving mid-call would.
+    struct HookedApi<F: Fn()> {
+        during: F,
+        calls: AtomicUsize,
+    }
+
+    impl<F: Fn()> PanelApi for HookedApi<F> {
+        fn create(&self, _: PanelCreate) -> Result<PanelView, PanelApiError> {
+            Err(PanelApiError::Stopped)
+        }
+
+        fn update(&self, _: &str, _: PanelUpdate) -> Result<PanelView, PanelApiError> {
+            Err(PanelApiError::Stopped)
+        }
+
+        fn remove(&self, _: &str) -> Result<PanelView, PanelApiError> {
+            Err(PanelApiError::Stopped)
+        }
+
+        fn status(&self, _: &str) -> Result<PanelView, PanelApiError> {
+            Err(PanelApiError::Stopped)
+        }
+
+        fn list(&self) -> Result<PanelList, PanelApiError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            (self.during)();
+            Err(PanelApiError::Stopped)
+        }
+
+        fn render_status(&self, _: &str) -> Result<Vec<ClientRender>, PanelApiError> {
+            Err(PanelApiError::Stopped)
+        }
+    }
+
+    fn list_call(id: &str) -> JsonRpcMessage {
+        JsonRpcMessage::new(format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"list_panels","arguments":{{}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// Serves everything queued, running `during` inside each `list_panels` call, and returns
+    /// how many calls ran and the ids replied to.
+    fn served(queue: &Queue, during: impl Fn()) -> (usize, Vec<String>) {
+        let api = HookedApi {
+            during,
+            calls: AtomicUsize::new(0),
+        };
+        let closed = AtomicBool::new(false);
+        queue.hang_up();
+        let mut delivered = Vec::new();
+        serve(queue, &closed, &server(), &api, |reply| {
+            delivered.push(reply.as_str().to_owned());
+            true
+        });
+        let replied = delivered
+            .iter()
+            .map(|reply| {
+                let rest = reply.split(r#""id":"#).nth(1).unwrap();
+                rest.split(',').next().unwrap().to_owned()
+            })
+            .collect();
+        (api.calls.load(Ordering::SeqCst), replied)
+    }
+
+    #[test]
+    fn a_cancelled_waiting_request_never_runs() {
+        let queue = Queue::new(4);
+        queue.offer(list_call("1"), Some("1".to_owned()));
+        queue.offer(list_call("2"), Some("2".to_owned()));
+        queue.offer(list_call("3"), Some("3".to_owned()));
+        queue.cancel("2");
+        let (calls, replied) = served(&queue, || {});
+        assert_eq!(calls, 2);
+        assert_eq!(replied, ["1", "3"]);
+    }
+
+    #[test]
+    fn a_cancelled_running_call_finishes_and_its_reply_is_dropped() {
+        let queue = Queue::new(4);
+        queue.offer(list_call("1"), Some("1".to_owned()));
+        queue.offer(list_call("2"), Some("2".to_owned()));
+        let (calls, replied) = served(&queue, || {
+            if queue.lock().running.as_ref().and_then(|r| r.id.as_deref()) == Some("1") {
+                queue.cancel("1");
+            }
+        });
+        assert_eq!(calls, 2, "the cancelled call still ran");
+        assert_eq!(replied, ["2"]);
+    }
+
+    #[test]
+    fn a_cancel_for_an_unknown_or_finished_id_changes_nothing() {
+        let queue = Queue::new(4);
+        queue.offer(list_call("1"), Some("1".to_owned()));
+        queue.cancel("9999");
+        let (calls, replied) = served(&queue, || {});
+        assert_eq!((calls, replied), (1, vec!["1".to_owned()]));
+
+        let queue = Queue::new(4);
+        queue.offer(list_call("1"), Some("1".to_owned()));
+        let message = queue.take().unwrap();
+        assert!(!queue.finish());
+        drop(message);
+        queue.cancel("1");
+        queue.offer(list_call("1"), Some("1".to_owned()));
+        let (calls, replied) = served(&queue, || {});
+        assert_eq!((calls, replied), (1, vec!["1".to_owned()]), "a reused id");
+    }
+
+    #[test]
+    fn cancel_matches_the_exact_id_text() {
+        let queue = Queue::new(8);
+        queue.offer(list_call("1"), Some("1".to_owned()));
+        queue.offer(list_call(r#""1""#), Some(r#""1""#.to_owned()));
+        queue.offer(list_call("1.0"), Some("1.0".to_owned()));
+        queue.cancel(r#""1""#);
+        let (calls, replied) = served(&queue, || {});
+        assert_eq!(calls, 2);
+        assert_eq!(replied, ["1", "1.0"]);
+
+        let queue = Queue::new(8);
+        queue.offer(list_call("1"), Some("1".to_owned()));
+        queue.offer(list_call("1.0"), Some("1.0".to_owned()));
+        queue.cancel("1");
+        let (_, replied) = served(&queue, || {});
+        assert_eq!(replied, ["1.0"]);
+    }
+
+    #[test]
+    fn offers_past_the_capacity_are_full_and_after_the_thread_ends_gone() {
+        let queue = Queue::new(2);
+        assert!(matches!(queue.offer(list_call("1"), None), Offer::Queued));
+        assert!(matches!(queue.offer(list_call("2"), None), Offer::Queued));
+        assert!(matches!(queue.offer(list_call("3"), None), Offer::Full));
+        queue.take().unwrap();
+        assert!(
+            matches!(queue.offer(list_call("3"), None), Offer::Queued),
+            "a running call takes no slot"
+        );
+        queue.cancel("never");
+        queue.end();
+        assert!(matches!(queue.offer(list_call("4"), None), Offer::Gone));
+    }
+
+    #[test]
+    fn a_cancelled_waiting_request_frees_its_slot() {
+        let queue = Queue::new(1);
+        queue.offer(list_call("1"), Some("1".to_owned()));
+        assert!(matches!(queue.offer(list_call("2"), None), Offer::Full));
+        queue.cancel("1");
+        assert!(matches!(queue.offer(list_call("2"), None), Offer::Queued));
     }
 }

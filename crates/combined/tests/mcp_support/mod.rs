@@ -6,8 +6,8 @@
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorMessage, JsonRpcMessage, Mcp, McpCaller, McpOpen, RequestId,
-    TermId,
+    ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetPanel, JsonRpcMessage, Mcp,
+    McpCaller, McpOpen, RequestId, TermId,
 };
 use combined::rpc::ServeOptions;
 use serde_json::{json, Value};
@@ -157,6 +157,37 @@ impl McpWire {
             "params": self.params_for(json!({"name": tool, "arguments": arguments})),
         }));
         id
+    }
+
+    /// Sends a `notifications/cancelled` for the request `id`, a JSON value as the client wrote
+    /// the request's id.
+    pub fn cancel(&mut self, id: Value) {
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {"requestId": id, "reason": "test"},
+        }));
+    }
+
+    /// Returns once the server loop has read everything sent before it. The loop reads a
+    /// connection's frames in order and answers a `get_panel` itself, so the answer, an
+    /// `unknown_panel` error, proves the cancels sent ahead of it were acted on, even while the
+    /// tool thread is busy. Call it with no MCP reply pending.
+    pub fn sync(&mut self) {
+        self.next_request += 1;
+        let request = RequestId(self.next_request);
+        self.client.send(&ClientMessage::GetPanel(GetPanel {
+            request,
+            space: self.space.clone(),
+            panel: "sync-no-such-panel".to_string(),
+        }));
+        match self.client.recv() {
+            DaemonMessage::Error(error) => {
+                assert_eq!(error.request, Some(request), "{error:?}");
+                assert_eq!(error.code, ErrorCode::UnknownPanel, "{error:?}");
+            }
+            other => panic!("expected the sync's error, got {other:?}"),
+        }
     }
 
     /// The next JSON-RPC message the daemon sent.
