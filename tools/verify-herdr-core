@@ -26,6 +26,14 @@
 #   daemon or a `combined connect` bridge): when wait_exit times out, and when a failed test
 #   drops it.
 # Needs `hc` (COMBINE_HC_BIN, else the one on PATH) and python3. ./tools/verify needs neither.
+#
+# How long it takes (herdr-core 0.1.22, once the binary is built and the lease is held): about
+# 4 to 5 minutes in all. The shared run takes about 4 minutes, most of it two slow-client cases
+# that print `contract progress` lines as they go: many_small_frames_to_a_paused_client_never_gap
+# (about 140 s) and client_reading_without_acks_is_held_back_not_gapped (about 50 s). No case is
+# silent for longer than about 15 s. The seven runs on a core of their own take about 30 s
+# together. A run well past 10 minutes is worth a look; each run of the binary stops at its
+# 22-minute deadline (see run_binary).
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -262,7 +270,7 @@ if [ -n "$filter" ]; then
   # shellcheck disable=SC2086
   segment $filter
 else
-  step "lane: run the contract suite against the lane core"
+  step "lane: run the contract suite against the lane core (about 4 minutes)"
   skips=
   for name in $restart_tests; do skips="$skips --skip $name"; done
   # shellcheck disable=SC2086

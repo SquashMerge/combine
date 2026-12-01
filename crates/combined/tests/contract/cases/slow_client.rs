@@ -10,6 +10,7 @@ use futures::FutureExt;
 use crate::common::request_options;
 use crate::contract::client::{AckPolicy, Applied, Ending, ReadPolicy, View};
 use crate::contract::generator::Payload;
+use crate::contract::report::Progress;
 use crate::contract::{Case, ClientSim, Failure, Fault, Harness, Outcome, Target};
 
 const PIECE: usize = 65_536;
@@ -18,6 +19,14 @@ const FRAME: usize = 16;
 const FLOOD: usize = 2_000;
 /// Case 25's first entry: acking it alone frees less than `credit_min_grant`.
 const SMALL_ACK: usize = 1_024;
+/// Case 24 reads its first frames one at a time: this many times the log's event bound.
+const SINGLE_READS_PER_EVENT: usize = 2;
+/// After those, case 24's client reads once per this many frames (1 KiB), emitted together.
+const FRAMES_PER_READ: usize = 64;
+/// Case 24 prints a progress line every this many reads.
+const PROGRESS_EVERY: usize = 128;
+/// Case 23 prints a progress line every this many frames.
+const PROGRESS_FRAMES: usize = 2_000;
 
 pub fn cases<T: Target>() -> Vec<Case<T>> {
     vec![
@@ -131,15 +140,22 @@ fn credits(journal: &[BackendCommand]) -> usize {
         .count()
 }
 
-/// Emits `payload` in frames of `frame` bytes.
+/// Emits `payload` in frames of `frame` bytes, with a progress line every `PROGRESS_FRAMES`
+/// frames: on herdr-core each emit is a round trip, and case 23's 20,000 take about 140 s.
 async fn emit_frames<T: Target>(
     h: &mut Harness<'_, T>,
     term: &TermId,
     payload: &Payload,
     frame: usize,
+    case: &'static str,
 ) -> Outcome {
-    for chunk in payload.pieces(frame) {
+    let frames = payload.len().div_ceil(frame);
+    let progress = Progress::start(case, format_args!("frames={frames}"));
+    for (index, chunk) in payload.pieces(frame).enumerate() {
         h.emit(term, chunk).await?;
+        if (index + 1) % PROGRESS_FRAMES == 0 || index + 1 == frames {
+            progress.note(format_args!("frames={}/{frames}", index + 1));
+        }
     }
     Ok(())
 }
@@ -275,7 +291,14 @@ pub async fn many_small_frames_to_a_paused_client_never_gap<T: Target>(t: &mut T
     c.read = ReadPolicy::Paused;
 
     let payload = Payload::new(23, SMALL_FRAMES * FRAME);
-    emit_frames(&mut h, &term, &payload, FRAME).await?;
+    emit_frames(
+        &mut h,
+        &term,
+        &payload,
+        FRAME,
+        "many_small_frames_to_a_paused_client_never_gap",
+    )
+    .await?;
     h.settle(&mut [&mut c]).await?;
     let stats = stats_of(&h, att)?;
     ensure!(
@@ -294,6 +317,26 @@ pub async fn many_small_frames_to_a_paused_client_never_gap<T: Target>(t: &mut T
 }
 
 /// Case 24.
+///
+/// The client reads but never acks, so every entry it has read stays in the log. What fills the
+/// log is the reads, not the bytes: a frame the client reads on its own (an emit, then a
+/// settle) is sealed into an entry of its own, 64 bytes of overhead and one event, while frames
+/// emitted between two reads coalesce into the one open entry. So the first
+/// `SINGLE_READS_PER_EVENT * log_max_events` frames (1,024 with `small_caps`) are each read on
+/// their own. A daemon that sent the open entry on every read would overflow within the first
+/// half of them: by the event bound (512) at the latest, and with byte credit on these caps by
+/// bytes first (on the fake, such a daemon loses the attachment at read 259). One that holds
+/// the open entry back once the log's headroom is under half the reserve or half the events has
+/// engaged by then (read 131 on the fake), and the second half shows it keeps holding while the
+/// client keeps reading.
+///
+/// The rest of the 20,000-frame payload then goes out 64 frames per emit, with a read after
+/// each, so the held-back entry still grows to the whole 320,000 bytes and the client asks about
+/// 300 more times. Emitting those frames one by one between two reads would change nothing in
+/// the log, since they coalesce into the open entry either way, but on a real core every emit
+/// and settle is a round trip (together about 36 ms): reading each of the 20,000 frames on its
+/// own took about 730 s on herdr-core (#167); this takes about 50 s, and prints a progress line
+/// every `PROGRESS_EVERY` reads.
 pub async fn client_reading_without_acks_is_held_back_not_gapped<T: Target>(t: &mut T) -> Outcome {
     let mut h = Harness::new(t, Harness::<T>::small_caps())?;
     let term = h.spawn("p", 80, 24).await?;
@@ -301,11 +344,32 @@ pub async fn client_reading_without_acks_is_held_back_not_gapped<T: Target>(t: &
     c.ack = AckPolicy::Never;
 
     let payload = Payload::new(24, SMALL_FRAMES * FRAME);
+    let single = (SINGLE_READS_PER_EVENT * h.config.log_max_events).min(SMALL_FRAMES);
+    let (singly, batched) = payload.bytes().split_at(single * FRAME);
+    let reads = single + batched.len().div_ceil(FRAME * FRAMES_PER_READ);
+    let progress = Progress::start(
+        "client_reading_without_acks_is_held_back_not_gapped",
+        format_args!(
+            "frames={SMALL_FRAMES} reads={reads} ({single} of one frame, then {FRAMES_PER_READ} \
+             frames each)"
+        ),
+    );
     let mut held_back = false;
-    for chunk in payload.pieces(FRAME) {
+    let mut sent = 0;
+    let pieces = singly
+        .chunks(FRAME)
+        .chain(batched.chunks(FRAME * FRAMES_PER_READ));
+    for (read, chunk) in pieces.enumerate() {
         h.emit(&term, chunk).await?;
         h.settle(&mut [&mut c]).await?;
         held_back |= stats_of(&h, att)?.held_back;
+        sent += chunk.len() / FRAME;
+        if (read + 1) % PROGRESS_EVERY == 0 || read + 1 == reads {
+            progress.note(format_args!(
+                "reads={}/{reads} frames={sent}/{SMALL_FRAMES} held_back={held_back}",
+                read + 1
+            ));
+        }
     }
     ensure!(
         "held-back",
