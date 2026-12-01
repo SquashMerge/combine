@@ -17,8 +17,8 @@ use super::loader_isolate::{self, WorkerOutput, WorkerRequest};
 use crate::model::{cut_json, SpaceId};
 use crate::ports::{
     CliSources, LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest,
-    LoaderRun, NoCliSources, RunErrorCode, SourceCatalog, Trace, WallClock, ENGINE_CONCURRENCY,
-    LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
+    LoaderRun, NoCliSources, RunErrorCode, RunFence, SourceCatalog, Trace, WallClock,
+    ENGINE_CONCURRENCY, LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
 };
 
 /// How many `run_loader` runs may wait while every worker is busy.
@@ -97,6 +97,15 @@ pub(super) struct Job {
     pub(super) space: Option<SpaceId>,
     pub(super) reply: oneshot::Sender<Result<LoaderRun, LoaderEngineError>>,
     pub(super) ticket: Ticket,
+    /// A scheduled run's fence: once cancelled, the run is answered `Cancelled` instead of
+    /// being started.
+    pub(super) fence: Option<RunFence>,
+}
+
+impl Job {
+    fn withdrawn(&self) -> bool {
+        self.fence.as_ref().is_some_and(RunFence::is_cancelled)
+    }
 }
 
 /// What the `combined-loader` thread waits on: a run to serve, a worker's answer, a worker's end,
@@ -211,6 +220,7 @@ impl QuickJsLoaderEngine {
         class: Admission,
         space: Option<SpaceId>,
         request: LoaderRequest,
+        fence: Option<RunFence>,
     ) -> Result<LoaderRun, LoaderEngineError> {
         if let Some(reason) = &self.refused {
             return Err(LoaderEngineError::Unavailable(reason.clone()));
@@ -223,6 +233,7 @@ impl QuickJsLoaderEngine {
                 space,
                 reply,
                 ticket,
+                fence,
             }))
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
@@ -232,7 +243,7 @@ impl QuickJsLoaderEngine {
 #[async_trait]
 impl LoaderEngine for QuickJsLoaderEngine {
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::RunLoader, None, request).await
+        self.submit(Admission::RunLoader, None, request, None).await
     }
 
     async fn run_in(
@@ -240,7 +251,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
         space: SpaceId,
         request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::RunLoader, Some(space), request)
+        self.submit(Admission::RunLoader, Some(space), request, None)
             .await
     }
 
@@ -248,8 +259,9 @@ impl LoaderEngine for QuickJsLoaderEngine {
         &self,
         space: SpaceId,
         request: LoaderRequest,
+        fence: RunFence,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::Scheduled, Some(space), request)
+        self.submit(Admission::Scheduled, Some(space), request, Some(fence))
             .await
     }
 
@@ -413,10 +425,41 @@ impl Supervisor<'_> {
         }
     }
 
-    /// Hands waiting runs to workers, in order, until none is free.
+    /// Answers every waiting run whose fence was cancelled, without starting it: its place is
+    /// freed with the answer, once.
+    fn skip_withdrawn(&mut self) {
+        if !self.waiting.iter().any(Job::withdrawn) {
+            return;
+        }
+        let (withdrawn, kept): (VecDeque<Job>, VecDeque<Job>) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(Job::withdrawn);
+        self.waiting = kept;
+        for job in withdrawn {
+            answer(
+                job.reply,
+                job.ticket,
+                Err(LoaderEngineError::Cancelled),
+                self.wall,
+            );
+        }
+    }
+
+    /// Hands waiting runs to workers, in order, until none is free. A withdrawn run is
+    /// answered `Cancelled` instead, checked as a worker takes it.
     fn dispatch(&mut self) {
         self.given_up.retain(|ended| !ended.load(Ordering::SeqCst));
+        self.skip_withdrawn();
         while let Some(job) = self.waiting.pop_front() {
+            if job.withdrawn() {
+                answer(
+                    job.reply,
+                    job.ticket,
+                    Err(LoaderEngineError::Cancelled),
+                    self.wall,
+                );
+                continue;
+            }
             let live = self.running.len();
             let worker = if let Some(worker) = self.idle.pop() {
                 worker
@@ -446,6 +489,7 @@ impl Supervisor<'_> {
                 space,
                 reply,
                 ticket,
+                ..
             } = job;
             if worker
                 .requests

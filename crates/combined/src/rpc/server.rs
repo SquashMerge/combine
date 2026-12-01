@@ -44,9 +44,9 @@ use crate::core::{
     ListChange, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
     PanelStore, PanelView, PluginPanelStatus, RecordTypeRegistry, RefreshRefusal, Refreshed,
     RenderRecorded, RenderStatuses, ResultOutcome, RunDone, RunOrder, RunOutcome, RunReport,
-    ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket, Spawns,
-    StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions,
-    TerminalList, TopicList, WatchError, LAYOUT_FILE, PANELS_DIR,
+    RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket,
+    Spawns, StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
+    TerminalActions, TerminalList, TopicList, WatchError, LAYOUT_FILE, PANELS_DIR,
 };
 use crate::mcp_server::{McpAudit, McpOptions};
 use crate::model::{
@@ -56,7 +56,7 @@ use crate::model::{
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
     FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
-    PromptOutcome, StoreError, TerminalBackend, WallClock,
+    PromptOutcome, RunFence, StoreError, TerminalBackend, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -393,6 +393,8 @@ struct Server {
     /// How a spawned loader run reports back; the loop keeps a sender so the receiver stays open.
     runs_tx: mpsc::UnboundedSender<RunDone>,
     runs: mpsc::UnboundedReceiver<RunDone>,
+    /// Each scheduled run in flight's fence, cancelled when the scheduler withdraws the run.
+    run_fences: BTreeMap<RunTicket, RunFence>,
     /// The host trust's hook leaves a token here when trust.json or the plugin store changed.
     trust_wake: mpsc::Receiver<()>,
     /// Wakes the server when the scheduler's earliest interval run or busy pause is due.
@@ -601,6 +603,7 @@ pub async fn serve_watched(
         scheduler: Scheduler::new(scheduler_settings),
         runs_tx,
         runs,
+        run_fences: BTreeMap::new(),
         trust_wake,
         scheduler_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         scheduler_armed: false,
@@ -674,8 +677,14 @@ pub async fn serve_watched(
 }
 
 /// Runs one scheduled loader and reports how it ended. A run the engine has no place for goes
-/// back as busy, so the scheduler tries it again.
-async fn run_order(engine: &dyn LoaderEngine, wall: &dyn WallClock, order: RunOrder) -> RunDone {
+/// back as busy, so the scheduler tries it again; one withdrawn through `fence` before it
+/// started goes back as skipped.
+async fn run_order(
+    engine: &dyn LoaderEngine,
+    wall: &dyn WallClock,
+    order: RunOrder,
+    fence: RunFence,
+) -> RunDone {
     let RunOrder {
         ticket,
         space,
@@ -690,12 +699,13 @@ async fn run_order(engine: &dyn LoaderEngine, wall: &dyn WallClock, order: RunOr
         params,
         allowed_cli: Some(allowed_cli),
     };
-    match engine.run_scheduled(space, request).await {
+    match engine.run_scheduled(space, request, fence).await {
         Ok(run) => RunDone::Finished {
             ticket,
             result: scheduled_result(&descriptor, &run),
         },
         Err(LoaderEngineError::Busy { .. }) => RunDone::Busy { ticket },
+        Err(LoaderEngineError::Cancelled) => RunDone::Skipped { ticket },
         Err(LoaderEngineError::Unavailable(_)) => RunDone::Finished {
             ticket,
             result: ScheduledResult {
@@ -908,9 +918,17 @@ impl Server {
                     let now = self.clock.now();
                     match done {
                         RunDone::Finished { ticket, result } => {
+                            self.run_fences.remove(&ticket);
                             self.scheduler.apply_run(ticket, result, now);
                         }
-                        RunDone::Busy { ticket } => self.scheduler.apply_engine_busy(ticket, now),
+                        RunDone::Busy { ticket } => {
+                            self.run_fences.remove(&ticket);
+                            self.scheduler.apply_engine_busy(ticket, now);
+                        }
+                        RunDone::Skipped { ticket } => {
+                            self.run_fences.remove(&ticket);
+                            self.scheduler.apply_skipped(ticket, now);
+                        }
                     }
                 }
                 Wake::TrustChanged => {
@@ -2153,9 +2171,16 @@ impl Server {
                     let engine = Arc::clone(&self.loader_engine);
                     let wall = Arc::clone(&self.wall);
                     let done = self.runs_tx.clone();
+                    let fence = RunFence::new();
+                    self.run_fences.insert(order.ticket, fence.clone());
                     tokio::spawn(async move {
-                        let _ = done.send(run_order(&*engine, &*wall, order).await);
+                        let _ = done.send(run_order(&*engine, &*wall, order, fence).await);
                     });
+                }
+                SchedulerEffect::Cancel(ticket) => {
+                    if let Some(fence) = self.run_fences.get(&ticket) {
+                        fence.cancel();
+                    }
                 }
                 SchedulerEffect::RecordApproval(approval) => {
                     let trust = Arc::clone(&self.host_trust);

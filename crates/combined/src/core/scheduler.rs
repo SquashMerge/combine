@@ -127,6 +127,11 @@ pub enum SchedulerEffect {
     ReadSpaceFile { space: SpaceId, file: SpaceFile },
     /// Run this loader and answer with a [`RunDone`].
     Run(RunOrder),
+    /// The run is no longer wanted: its panel changed, lost its approval, stopped being
+    /// runnable, was asked for again or is gone. If the engine hasn't started it, it mustn't;
+    /// it is answered [`RunDone::Skipped`]. A run already going finishes, and its result is
+    /// dropped. Each ticket is withdrawn at most once.
+    Cancel(RunTicket),
     /// Write this approval to trust.json.
     RecordApproval(ManifestApproval),
     /// A line for the daemon's log.
@@ -164,6 +169,8 @@ pub enum RunDone {
     },
     /// The engine had no place for the run.
     Busy { ticket: RunTicket },
+    /// The run was withdrawn ([`SchedulerEffect::Cancel`]) before the engine started it.
+    Skipped { ticket: RunTicket },
 }
 
 /// The last run of a panel.
@@ -432,6 +439,8 @@ struct RunSlot {
     /// The run's place in its priority, kept for an engine Busy push-back.
     stamp: u64,
     manifest_hash: String,
+    /// Whether [`SchedulerEffect::Cancel`] went out for it.
+    withdrawn: bool,
 }
 
 /// The run scheduler. See the module docs.
@@ -572,9 +581,38 @@ impl Scheduler {
         }
     }
 
-    /// What the caller is to do now; empties the list.
+    /// What the caller is to do now; empties the list. Every run in flight that its panel no
+    /// longer waits on is withdrawn here, once.
     pub fn drain_effects(&mut self) -> Vec<SchedulerEffect> {
+        self.withdraw_stale();
         std::mem::take(&mut self.effects)
+    }
+
+    /// Withdraws each run in flight that isn't its panel's current one: the panel is gone, has
+    /// a newer run or request, or its generation moved on (it stopped being runnable, or its
+    /// manifest changed).
+    fn withdraw_stale(&mut self) {
+        let stale: Vec<RunTicket> = self
+            .running
+            .iter()
+            .filter(|(ticket, slot)| !slot.withdrawn && !self.current(slot, **ticket))
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in stale {
+            if let Some(slot) = self.running.get_mut(&ticket) {
+                slot.withdrawn = true;
+            }
+            self.effects.push(SchedulerEffect::Cancel(ticket));
+        }
+    }
+
+    /// Whether `ticket` is the run its panel waits on, at the panel's generation.
+    fn current(&self, slot: &RunSlot, ticket: RunTicket) -> bool {
+        self.panel(&(slot.space.clone(), slot.panel.clone()))
+            .is_some_and(|panel| {
+                panel.running.is_some_and(|(held, _)| held == ticket)
+                    && panel.generation == slot.generation
+            })
     }
 
     fn panel(&self, key: &Key) -> Option<&PanelSched> {
@@ -1239,6 +1277,7 @@ impl Scheduler {
                 priority,
                 stamp,
                 manifest_hash,
+                withdrawn: false,
             },
         );
         match priority {
@@ -1296,11 +1335,23 @@ impl Scheduler {
 
     /// A run ended.
     pub fn apply_run(&mut self, ticket: RunTicket, result: ScheduledResult, now: Millis) {
+        self.end_run(ticket, Some(result), now);
+    }
+
+    /// The engine skipped a withdrawn run: its permits come back, and nothing is recorded. A
+    /// ticket already answered changes nothing.
+    pub fn apply_skipped(&mut self, ticket: RunTicket, now: Millis) {
+        self.end_run(ticket, None, now);
+    }
+
+    /// Frees the run's permits, once, and records `result` if the panel still waits on it.
+    fn end_run(&mut self, ticket: RunTicket, result: Option<ScheduledResult>, now: Millis) {
         let Some(slot) = self.free_ticket(ticket) else {
             return;
         };
         let key = (slot.space.clone(), slot.panel.clone());
-        if self.holds(&slot, ticket) {
+        let holds = self.holds(&slot, ticket);
+        if let Some(result) = result.filter(|_| holds) {
             let good = (result.outcome != RunOutcome::Failed).then(|| {
                 let text = result.text.clone().unwrap_or_else(|| Arc::from(""));
                 LastGood {

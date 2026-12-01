@@ -1172,3 +1172,226 @@ fn the_daemon_keeps_the_scheduler_limits() {
         world.wait_state(id, "validated");
     }
 }
+
+/// A plugin whose loader calls the CLI source `hold` once, so a test can see it start.
+const GATED_PLUGIN: &str = r#"{"version":1,"name":"gated","release":"1.0.0",
+"capabilities":{"cli":["hold"]},
+"panels":{"list":{"title":"List","produces":"combine/log@1","loader":"l.js"}}}"#;
+const GATED_LOADER: &str = r#"export default async function load(ctx) { try { await ctx.cli.run("hold"); } catch (e) {} return []; }"#;
+
+/// CLI sources whose calls block until [`CliGate::open`], recording each call's label.
+#[derive(Default)]
+struct CliGate {
+    state: std::sync::Mutex<(bool, Vec<String>)>,
+    changed: std::sync::Condvar,
+}
+
+impl CliGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (bool, Vec<String>)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn open(&self) {
+        self.lock().0 = true;
+        self.changed.notify_all();
+    }
+
+    fn labels(&self) -> Vec<String> {
+        self.lock().1.clone()
+    }
+
+    fn wait_for(&self, label: &str, count: usize) {
+        poll(&format!("{count} calls of {label}"), || {
+            let seen = self.lock().1.iter().filter(|l| *l == label).count();
+            (seen >= count).then_some(())
+        });
+    }
+}
+
+impl combined::ports::CliSources for CliGate {
+    fn run(&self, call: combined::ports::CliCall) -> combined::ports::CliAnswer {
+        let mut state = self.lock();
+        state.1.push(call.label);
+        while !state.0 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        combined::ports::CliAnswer::denied()
+    }
+
+    fn list_sources(&self) -> combined::ports::SourceCatalog {
+        combined::ports::SourceCatalog::default()
+    }
+}
+
+struct WallNow;
+
+impl combined::ports::WallClock for WallNow {
+    fn now_unix_ms(&self) -> u64 {
+        START_WALL_MS
+    }
+}
+
+/// The daemon over the real loader engine, whose CLI sources are `gate`, with the gated plugin
+/// installed and nothing approved: the world, the engine and the trust before any approval.
+fn gated_world(
+    gate: &Arc<CliGate>,
+) -> (
+    World,
+    Arc<combined::adapters::loader::QuickJsLoaderEngine>,
+    combined::ports::HostTrustSnapshot,
+) {
+    use combined::ports::HostTrust;
+    let trust = Arc::new(FixedHostTrust::new());
+    let hash = trust.install(
+        Scope::Host,
+        &[("plugin.json", GATED_PLUGIN), ("l.js", GATED_LOADER)],
+    );
+    let bare = trust.current();
+    let sources: Arc<dyn combined::ports::CliSources> = gate.clone();
+    let engine = Arc::new(
+        combined::adapters::loader::QuickJsLoaderEngine::start_with_sources(
+            combined::adapters::loader::LoaderLimits::default(),
+            Arc::new(WallNow),
+            sources,
+        ),
+    );
+    let rig = PanelRig::with_config(PanelServerConfig {
+        options: wire_options(),
+        host_trust: Some(trust.clone()),
+        loader_engine: Some(engine.clone()),
+        ..PanelServerConfig::default()
+    });
+    let world = World::over(rig, trust, HeldLoaderEngine::new(), hash);
+    (world, engine, bare)
+}
+
+/// Fills every worker with a run held at the gate's `w` call.
+fn hold_workers(
+    engine: &Arc<combined::adapters::loader::QuickJsLoaderEngine>,
+    space: &SpaceId,
+    gate: &CliGate,
+) -> Vec<std::thread::JoinHandle<Result<LoaderRun, LoaderEngineError>>> {
+    use combined::ports::LoaderEngine;
+    let holders = (0..combined::ports::LOADER_WORKERS)
+        .map(|_| {
+            let engine = Arc::clone(engine);
+            let space = space.clone();
+            std::thread::spawn(move || {
+                futures::executor::block_on(engine.run_in(
+                    space,
+                    combined::ports::LoaderRequest {
+                        source: r#"export default async function load(ctx) { try { await ctx.cli.run("w"); } catch (e) {} return []; }"#.to_owned(),
+                        params: "{}".to_owned(),
+                        allowed_cli: None,
+                    },
+                ))
+            })
+        })
+        .collect();
+    gate.wait_for("w", combined::ports::LOADER_WORKERS);
+    holders
+}
+
+const GATED_IDS: [&str; 3] = ["p0", "p1", "p2"];
+
+/// Three approved gated panels whose runs the scheduler has handed to the full engine.
+fn queue_gated_runs(world: &mut World) {
+    for id in GATED_IDS {
+        world.panel(id, &panel_json("gated@1/list"));
+    }
+    for id in GATED_IDS {
+        world.approve(id);
+    }
+    for id in GATED_IDS {
+        world.wait_status(id, |body| body["run"]["running"] == true);
+    }
+    // The spawned runs reach the engine's queue.
+    quiet();
+}
+
+/// Releases the workers and checks that no gated loader started; then, once `restore` makes
+/// the panels runnable again, all three run at once, so every place and permit came back.
+fn release_and_check(
+    world: &mut World,
+    gate: &CliGate,
+    holders: Vec<std::thread::JoinHandle<Result<LoaderRun, LoaderEngineError>>>,
+    restore: impl FnOnce(&mut World),
+) {
+    gate.open();
+    for holder in holders {
+        holder.join().expect("a holder").expect("a holding run");
+    }
+    quiet();
+    assert_eq!(gate.labels(), ["w"; 4], "a withdrawn loader started");
+    restore(world);
+    gate.wait_for("hold", GATED_IDS.len());
+    for id in GATED_IDS {
+        world.wait_state(id, "validated");
+    }
+    assert_eq!(gate.labels().len(), 4 + GATED_IDS.len());
+}
+
+#[test]
+fn a_queued_scheduled_run_whose_approval_is_revoked_never_starts() {
+    let gate = Arc::new(CliGate::default());
+    let (mut world, engine, bare) = gated_world(&gate);
+    let holders = hold_workers(&engine, &world.space, &gate);
+    queue_gated_runs(&mut world);
+    world
+        .trust
+        .set((*bare.file).clone(), (*bare.plugins).clone());
+    for id in GATED_IDS {
+        world.wait_state(id, "untrusted");
+    }
+    release_and_check(&mut world, &gate, holders, |world| {
+        for id in GATED_IDS {
+            world.approve(id);
+        }
+    });
+}
+
+#[test]
+fn a_queued_scheduled_run_whose_lockfile_stops_matching_never_starts() {
+    let gate = Arc::new(CliGate::default());
+    let (mut world, engine, _) = gated_world(&gate);
+    let holders = hold_workers(&engine, &world.space, &gate);
+    queue_gated_runs(&mut world);
+    let lock = |hash: &str| {
+        json!({"version": 1, "plugins": {"gated": {"release": "1.0.0", "hash": hash}}}).to_string()
+    };
+    world.write(LOCK, &lock(&"a".repeat(64)));
+    for id in GATED_IDS {
+        world.wait_status(id, |body| body["problem"]["code"] == "lockfile_mismatch");
+    }
+    release_and_check(&mut world, &gate, holders, |world| {
+        let hash = world.plugin_hash.clone();
+        world.write(LOCK, &lock(&hash));
+    });
+}
+
+#[test]
+fn a_refresh_withdraws_the_run_it_supersedes_and_a_skip_frees_its_place() {
+    let mut world = World::start();
+    world.panel("p1", &panel_json("jira@1/list"));
+    world.approve("p1");
+    assert!(world.engine.wait_for_runs(1));
+    assert!(!world.engine.cancelled(0));
+    let refreshed = world.wire.tool("refresh_panel", json!({"panel": "p1"}));
+    assert!(!refreshed.is_error, "{refreshed:?}");
+    // The new run starts beside the old one, whose fence is cancelled.
+    assert!(world.engine.wait_for_runs(2));
+    poll("the first run withdrawn", || {
+        world.engine.cancelled(0).then_some(())
+    });
+    assert!(!world.engine.cancelled(1));
+    world.engine.finish(0, Err(LoaderEngineError::Cancelled));
+    world.finish_ok(1);
+    let done = world.wait_state("p1", "validated");
+    assert_eq!(done["run"]["generation"], refreshed.body["generation"]);
+    assert_eq!(done["run"]["last"]["outcome"], "ok");
+}

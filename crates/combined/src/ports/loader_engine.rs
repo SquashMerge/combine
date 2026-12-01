@@ -2,6 +2,8 @@
 //! (SPEC.md, Loaders and Loader output). Plain data and one trait; no I/O.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -27,6 +29,28 @@ pub const ENGINE_CONCURRENCY: usize = LOADER_WORKERS;
 
 /// How many loaders the engine runs at once, each on a worker with a runtime of its own.
 pub const LOADER_WORKERS: usize = 4;
+
+/// Withdraws a scheduled run the engine hasn't started. The scheduler's caller cancels it when
+/// the run's panel is no longer what the run was ordered for; the engine checks it when it takes
+/// the run from its queue and answers [`LoaderEngineError::Cancelled`] without starting the
+/// loader. A run a worker already started isn't stopped. Clones share one flag.
+#[derive(Debug, Clone, Default)]
+pub struct RunFence(Arc<AtomicBool>);
+
+impl RunFence {
+    pub fn new() -> RunFence {
+        RunFence::default()
+    }
+
+    /// Withdraws the run, if it hasn't started.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
 
 /// One loader run to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +339,8 @@ pub enum LoaderEngineError {
     Busy { queued: usize },
     /// The engine can't run loaders at all.
     Unavailable(String),
+    /// A scheduled run's [`RunFence`] was cancelled before a worker started it.
+    Cancelled,
 }
 
 impl fmt::Display for LoaderEngineError {
@@ -329,6 +355,9 @@ impl fmt::Display for LoaderEngineError {
             ),
             LoaderEngineError::Unavailable(reason) => {
                 write!(f, "the loader engine is unavailable: {reason}")
+            }
+            LoaderEngineError::Cancelled => {
+                f.write_str("the run was withdrawn before a worker started it")
             }
         }
     }
@@ -352,13 +381,18 @@ pub trait LoaderEngine: Send + Sync {
         self.run(request).await
     }
 
-    /// A run the scheduler makes, in `space`'s folder. An engine with places of its own for
-    /// scheduled runs overrides this; the default is [`LoaderEngine::run_in`].
+    /// A run the scheduler makes, in `space`'s folder, unless `fence` is cancelled before the
+    /// run starts. An engine with places of its own for scheduled runs, or a queue, overrides
+    /// this; the default checks `fence` once and is [`LoaderEngine::run_in`].
     async fn run_scheduled(
         &self,
         space: SpaceId,
         request: LoaderRequest,
+        fence: RunFence,
     ) -> Result<LoaderRun, LoaderEngineError> {
+        if fence.is_cancelled() {
+            return Err(LoaderEngineError::Cancelled);
+        }
         self.run_in(space, request).await
     }
 

@@ -284,6 +284,25 @@ impl Rig {
         self.step();
     }
 
+    /// The engine skipped the run: it was withdrawn before a worker started it.
+    fn skip(&mut self, order: &RunOrder) {
+        self.sched.apply_skipped(order.ticket, Millis(self.now));
+        self.step();
+    }
+
+    /// The runs withdrawn since the last call, in order; other effects stay.
+    fn cancels(&mut self) -> Vec<RunTicket> {
+        let mut cancels = Vec::new();
+        self.other.retain(|effect| match effect {
+            SchedulerEffect::Cancel(ticket) => {
+                cancels.push(*ticket);
+                false
+            }
+            _ => true,
+        });
+        cancels
+    }
+
     fn busy(&mut self, order: &RunOrder) {
         self.sched.apply_engine_busy(order.ticket, Millis(self.now));
         self.step();
@@ -1309,6 +1328,77 @@ fn production_holds_one_space_to_three_runs() {
 }
 
 #[test]
+fn an_invalidated_run_in_flight_is_withdrawn_once_and_its_skip_frees_its_permits() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    let b = rig.open("/work/b");
+    let list = [
+        ("p1", "jira@1/list", NONE),
+        ("p2", "jira@1/list", NONE),
+        ("p3", "jira@1/list", NONE),
+    ];
+    rig.panels(&a, &list);
+    rig.panels(&b, &list);
+    rig.approve_all();
+    // Two runs of each space are in flight, and one of each waits.
+    assert_eq!(rig.runs.len(), 4);
+    assert_eq!((in_space(&rig.runs, &a), in_space(&rig.runs, &b)), (2, 2));
+    assert!(rig.cancels().is_empty());
+    // A's lockfile now pins another hash: A's runs are withdrawn, B's aren't.
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.step();
+    rig.lock_file(&a, Some(&lock_text_for(&"0".repeat(64))));
+    let in_a: Vec<RunTicket> = rig
+        .runs
+        .iter()
+        .filter(|order| order.space == a)
+        .map(|order| order.ticket)
+        .collect();
+    assert_eq!(rig.cancels(), in_a);
+    // Each is withdrawn once, however often the effects are drained.
+    rig.tick(rig.now + 1);
+    assert!(rig.cancels().is_empty());
+    // A skipped run frees its permits once: B's waiting run takes the host permit.
+    let withdrawn: Vec<RunOrder> = rig.runs.iter().filter(|o| o.space == a).cloned().collect();
+    rig.runs.retain(|order| order.space != a);
+    rig.skip(&withdrawn[0]);
+    assert_eq!(rig.runs.len(), 3, "{:?}", ids(&rig.runs));
+    assert_eq!(in_space(&rig.runs, &b), 3);
+    rig.skip(&withdrawn[0]);
+    rig.finish(&withdrawn[0]);
+    rig.skip(&withdrawn[1]);
+    assert_eq!(rig.runs.len(), 3, "a second answer frees nothing");
+    // Neither left a result, and B's runs still count.
+    for (id, _, _) in &list {
+        let run = rig.status(&a, id).run;
+        assert!(run.and_then(|run| run.last).is_none(), "{id}");
+    }
+    rig.drain_runs();
+    for (id, _, _) in &list {
+        assert!(rig.status(&b, id).run.unwrap().last.is_some(), "{id}");
+    }
+    assert!(rig.cancels().is_empty());
+}
+
+#[test]
+fn a_superseded_run_in_flight_is_withdrawn_and_the_new_one_runs() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/list", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    let generation = rig.refresh(&a, "p").unwrap();
+    assert_eq!(rig.cancels(), [first.ticket]);
+    let second = rig.take_runs().remove(0);
+    assert_eq!(second.generation, generation);
+    rig.skip(&first);
+    rig.finish(&second);
+    let last = rig.status(&a, "p").run.unwrap().last.unwrap();
+    assert_eq!(last.generation, generation);
+    assert!(rig.cancels().is_empty());
+}
+
+#[test]
 fn the_last_good_result_survives_a_failure_marked_failed() {
     let mut rig = Rig::new(spec());
     let a = rig.open("/work/a");
@@ -1764,7 +1854,8 @@ fn sim_panels() -> Vec<(String, &'static str)> {
         .collect()
 }
 
-fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
+/// Runs the simulation; how many withdrawn runs the engine skipped.
+fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
     let limits = settings.limits;
     let mut rng = Lcg(seed);
     let mut rig = Rig::new(settings);
@@ -1807,6 +1898,8 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
         .collect();
     let mut reads: Vec<(SpaceId, SpaceFile)> = Vec::new();
     let mut busy_until = 0u64;
+    let mut withdrawn: std::collections::BTreeSet<RunTicket> = std::collections::BTreeSet::new();
+    let mut skipped = 0;
     let mut waited: BTreeMap<(SpaceId, String), (u64, usize)> = BTreeMap::new();
     let bound = (MOST_SKIPPED + 1) * spaces.len() * all.len();
     let fail = |step: usize, what: String| -> ! {
@@ -1834,7 +1927,7 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
         }
         let s = rng.below(spaces.len());
         let space = spaces[s].clone();
-        let action = rng.below(13);
+        let action = rng.below(14);
         match action {
             0..=2 => {
                 let ids = list_of(&present[s]);
@@ -1889,6 +1982,31 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
                 }
             }
             10 => rig.approve_all(),
+            13 if rig
+                .runs
+                .iter()
+                .any(|order| withdrawn.contains(&order.ticket)) =>
+            {
+                // The engine skips a withdrawn run: its permits come back once.
+                let at = rig
+                    .runs
+                    .iter()
+                    .position(|order| withdrawn.contains(&order.ticket))
+                    .unwrap();
+                let order = rig.runs.remove(at);
+                removed = 1;
+                rig.skip(&order);
+                skipped += 1;
+                let after = rig.runs.len();
+                rig.skip(&order);
+                rig.finish(&order);
+                if rig.runs.len() != after {
+                    fail(
+                        step,
+                        "a second answer to a skipped run dispatched".to_owned(),
+                    );
+                }
+            }
             _ => {
                 let which = 1 + rng.below(all.len() - 1);
                 present[s][which] = !present[s][which];
@@ -1896,8 +2014,21 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
             }
         }
         for effect in rig.other.drain(..) {
-            if let SchedulerEffect::ReadSpaceFile { space, file } = effect {
-                reads.push((space, file));
+            match effect {
+                SchedulerEffect::ReadSpaceFile { space, file } => reads.push((space, file)),
+                // A run is withdrawn only while in flight, and only once.
+                SchedulerEffect::Cancel(ticket) => {
+                    if !rig.runs.iter().any(|order| order.ticket == ticket) {
+                        fail(
+                            step,
+                            format!("{ticket:?} was withdrawn but isn't in flight"),
+                        );
+                    }
+                    if !withdrawn.insert(ticket) {
+                        fail(step, format!("{ticket:?} was withdrawn twice"));
+                    }
+                }
+                _ => {}
             }
         }
         // Never more in flight than the permits allow, on the host or in a space.
@@ -1960,6 +2091,7 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
         }
         waited = next;
     }
+    skipped
 }
 
 fn lock_text_for(hash: &str) -> String {
@@ -1968,9 +2100,11 @@ fn lock_text_for(hash: &str) -> String {
 
 #[test]
 fn a_seeded_simulation_keeps_every_invariant_and_bound() {
+    let mut skipped = 0;
     for seed in 1..=6u64 {
-        simulate(SchedulerSettings::production(), seed, 3_000);
-        simulate(spec(), seed, 3_000);
-        simulate(limits(2, 1, 4), seed, 3_000);
+        skipped += simulate(SchedulerSettings::production(), seed, 3_000);
+        skipped += simulate(spec(), seed, 3_000);
+        skipped += simulate(limits(2, 1, 4), seed, 3_000);
     }
+    assert!(skipped > 0, "no withdrawn run was skipped");
 }
