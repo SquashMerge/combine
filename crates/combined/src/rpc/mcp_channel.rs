@@ -20,7 +20,7 @@ use crate::core::{
     PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller,
     SubscribeRefusal, Subscribed, TopicList,
 };
-use crate::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
+use crate::mcp_server::{CancelKey, McpAudit, McpOptions, McpServer, PanelApi};
 use crate::model::{EventCursor, SpaceId};
 use crate::ports::{LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
 
@@ -39,15 +39,15 @@ pub(super) enum Offer {
     Gone,
 }
 
-/// A request waiting for the tool thread, with the raw JSON text of its id when it has one.
+/// A request waiting for the tool thread, with the key of its id when it has one.
 struct Queued {
     message: JsonRpcMessage,
-    id: Option<String>,
+    key: Option<CancelKey>,
 }
 
 /// The call the tool thread is running.
 struct Running {
-    id: Option<String>,
+    key: Option<CancelKey>,
     cancelled: bool,
 }
 
@@ -82,7 +82,7 @@ impl Queue {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn offer(&self, message: JsonRpcMessage, id: Option<String>) -> Offer {
+    fn offer(&self, message: JsonRpcMessage, key: Option<CancelKey>) -> Offer {
         let mut waiting = self.lock();
         if waiting.ended {
             return Offer::Gone;
@@ -90,21 +90,21 @@ impl Queue {
         if waiting.requests.len() >= self.capacity {
             return Offer::Full;
         }
-        waiting.requests.push_back(Queued { message, id });
+        waiting.requests.push_back(Queued { message, key });
         self.ready.notify_one();
         Offer::Queued
     }
 
-    /// Drops every waiting request with this id unrun, and marks the running one. An id is
-    /// matched by its exact raw JSON text, and nothing is remembered: a cancel for a finished
-    /// or unknown id changes nothing.
-    fn cancel(&self, id: &str) {
+    /// Drops every waiting request whose id has this key unrun, and marks the running one. A
+    /// string id is matched by its decoded text and a number by its JSON text (`CancelKey`), and
+    /// nothing is remembered: a cancel for a finished or unknown id changes nothing.
+    fn cancel(&self, key: &CancelKey) {
         let mut waiting = self.lock();
         waiting
             .requests
-            .retain(|queued| queued.id.as_deref() != Some(id));
+            .retain(|queued| queued.key.as_ref() != Some(key));
         if let Some(running) = waiting.running.as_mut() {
-            if running.id.as_deref() == Some(id) {
+            if running.key.as_ref() == Some(key) {
                 running.cancelled = true;
             }
         }
@@ -115,9 +115,9 @@ impl Queue {
     fn take(&self) -> Option<JsonRpcMessage> {
         let mut waiting = self.lock();
         loop {
-            if let Some(Queued { message, id }) = waiting.requests.pop_front() {
+            if let Some(Queued { message, key }) = waiting.requests.pop_front() {
                 waiting.running = Some(Running {
-                    id,
+                    key,
                     cancelled: false,
                 });
                 return Some(message);
@@ -153,15 +153,15 @@ impl Queue {
 }
 
 impl McpLink {
-    /// Hands `message` to the tool thread without waiting. `id` is the raw JSON text of its
-    /// request id, which a cancel matches.
-    pub(super) fn offer(&self, message: JsonRpcMessage, id: Option<String>) -> Offer {
-        self.queue.offer(message, id)
+    /// Hands `message` to the tool thread without waiting. `key` is the key of its request id,
+    /// which a cancel matches.
+    pub(super) fn offer(&self, message: JsonRpcMessage, key: Option<CancelKey>) -> Offer {
+        self.queue.offer(message, key)
     }
 
-    /// Cancels the request whose id has this raw JSON text.
-    pub(super) fn cancel(&self, id: &str) {
-        self.queue.cancel(id);
+    /// Cancels the requests whose id has this key.
+    pub(super) fn cancel(&self, key: &CancelKey) {
+        self.queue.cancel(key);
     }
 
     /// Sets the closed flag: the tool thread runs nothing more.
@@ -419,6 +419,15 @@ mod tests {
         }
     }
 
+    /// The key of an id written as this JSON text.
+    fn key(text: &str) -> Option<CancelKey> {
+        CancelKey::of(serde_json::from_str::<&serde_json::value::RawValue>(text).unwrap())
+    }
+
+    fn id(text: &str) -> CancelKey {
+        key(text).unwrap()
+    }
+
     fn call(id: u32, tool: &str, arguments: &str) -> JsonRpcMessage {
         JsonRpcMessage::new(format!(
             r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
@@ -451,8 +460,8 @@ mod tests {
             calls: AtomicUsize::new(0),
         };
         let queue = Queue::new(4);
-        queue.offer(message, Some("1".to_owned()));
-        queue.offer(call(2, "list_panels", "{}"), Some("2".to_owned()));
+        queue.offer(message, key("1"));
+        queue.offer(call(2, "list_panels", "{}"), key("2"));
         queue.hang_up();
         let mut delivered = Vec::new();
         serve(&queue, &closed, &server(), &api, |reply| {
@@ -500,8 +509,8 @@ mod tests {
             }
         }
         let queue = Queue::new(4);
-        queue.offer(call(1, "list_panels", "{}"), Some("1".to_owned()));
-        queue.offer(call(2, "list_panels", "{}"), Some("2".to_owned()));
+        queue.offer(call(1, "list_panels", "{}"), key("1"));
+        queue.offer(call(2, "list_panels", "{}"), key("2"));
         queue.hang_up();
         let mut delivered = Vec::new();
         serve(&queue, &closed, &server(), &Gone, |reply| {
@@ -584,10 +593,10 @@ mod tests {
     #[test]
     fn a_cancelled_waiting_request_never_runs() {
         let queue = Queue::new(4);
-        queue.offer(list_call("1"), Some("1".to_owned()));
-        queue.offer(list_call("2"), Some("2".to_owned()));
-        queue.offer(list_call("3"), Some("3".to_owned()));
-        queue.cancel("2");
+        queue.offer(list_call("1"), key("1"));
+        queue.offer(list_call("2"), key("2"));
+        queue.offer(list_call("3"), key("3"));
+        queue.cancel(&id("2"));
         let (calls, replied) = served(&queue, || {});
         assert_eq!(calls, 2);
         assert_eq!(replied, ["1", "3"]);
@@ -596,11 +605,11 @@ mod tests {
     #[test]
     fn a_cancelled_running_call_finishes_and_its_reply_is_dropped() {
         let queue = Queue::new(4);
-        queue.offer(list_call("1"), Some("1".to_owned()));
-        queue.offer(list_call("2"), Some("2".to_owned()));
+        queue.offer(list_call("1"), key("1"));
+        queue.offer(list_call("2"), key("2"));
         let (calls, replied) = served(&queue, || {
-            if queue.lock().running.as_ref().and_then(|r| r.id.as_deref()) == Some("1") {
-                queue.cancel("1");
+            if queue.lock().running.as_ref().and_then(|r| r.key.as_ref()) == key("1").as_ref() {
+                queue.cancel(&id("1"));
             }
         });
         assert_eq!(calls, 2, "the cancelled call still ran");
@@ -610,39 +619,50 @@ mod tests {
     #[test]
     fn a_cancel_for_an_unknown_or_finished_id_changes_nothing() {
         let queue = Queue::new(4);
-        queue.offer(list_call("1"), Some("1".to_owned()));
-        queue.cancel("9999");
+        queue.offer(list_call("1"), key("1"));
+        queue.cancel(&id("9999"));
         let (calls, replied) = served(&queue, || {});
         assert_eq!((calls, replied), (1, vec!["1".to_owned()]));
 
         let queue = Queue::new(4);
-        queue.offer(list_call("1"), Some("1".to_owned()));
+        queue.offer(list_call("1"), key("1"));
         let message = queue.take().unwrap();
         assert!(!queue.finish());
         drop(message);
-        queue.cancel("1");
-        queue.offer(list_call("1"), Some("1".to_owned()));
+        queue.cancel(&id("1"));
+        queue.offer(list_call("1"), key("1"));
         let (calls, replied) = served(&queue, || {});
         assert_eq!((calls, replied), (1, vec!["1".to_owned()]), "a reused id");
     }
 
     #[test]
-    fn cancel_matches_the_exact_id_text() {
+    fn cancel_matches_a_string_decoded_and_a_number_by_its_text() {
         let queue = Queue::new(8);
-        queue.offer(list_call("1"), Some("1".to_owned()));
-        queue.offer(list_call(r#""1""#), Some(r#""1""#.to_owned()));
-        queue.offer(list_call("1.0"), Some("1.0".to_owned()));
-        queue.cancel(r#""1""#);
+        queue.offer(list_call("1"), key("1"));
+        queue.offer(list_call(r#""1""#), key(r#""1""#));
+        queue.offer(list_call("1.0"), key("1.0"));
+        queue.cancel(&id(r#""1""#));
         let (calls, replied) = served(&queue, || {});
         assert_eq!(calls, 2);
         assert_eq!(replied, ["1", "1.0"]);
 
         let queue = Queue::new(8);
-        queue.offer(list_call("1"), Some("1".to_owned()));
-        queue.offer(list_call("1.0"), Some("1.0".to_owned()));
-        queue.cancel("1");
+        queue.offer(list_call("1"), key("1"));
+        queue.offer(list_call("1.0"), key("1.0"));
+        queue.cancel(&id("1"));
         let (_, replied) = served(&queue, || {});
         assert_eq!(replied, ["1.0"]);
+
+        let escaped = r#""\u0031""#;
+        let queue = Queue::new(8);
+        queue.offer(list_call(escaped), key(escaped));
+        queue.offer(list_call("1"), key("1"));
+        queue.offer(list_call(r#""a""#), key(r#""a""#));
+        queue.cancel(&id(r#""1""#));
+        queue.cancel(&id(r#""\u0061""#));
+        let (calls, replied) = served(&queue, || {});
+        assert_eq!(calls, 1);
+        assert_eq!(replied, ["1"]);
     }
 
     #[test]
@@ -656,7 +676,7 @@ mod tests {
             matches!(queue.offer(list_call("3"), None), Offer::Queued),
             "a running call takes no slot"
         );
-        queue.cancel("never");
+        queue.cancel(&id(r#""never""#));
         queue.end();
         assert!(matches!(queue.offer(list_call("4"), None), Offer::Gone));
     }
@@ -664,9 +684,9 @@ mod tests {
     #[test]
     fn a_cancelled_waiting_request_frees_its_slot() {
         let queue = Queue::new(1);
-        queue.offer(list_call("1"), Some("1".to_owned()));
+        queue.offer(list_call("1"), key("1"));
         assert!(matches!(queue.offer(list_call("2"), None), Offer::Full));
-        queue.cancel("1");
+        queue.cancel(&id("1"));
         assert!(matches!(queue.offer(list_call("2"), None), Offer::Queued));
     }
 }

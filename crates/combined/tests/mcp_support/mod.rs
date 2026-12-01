@@ -146,6 +146,12 @@ impl McpWire {
         self.client.send(&ClientMessage::Mcp(Mcp { message }));
     }
 
+    /// Sends one JSON-RPC message as exactly this text, for a test that controls its spelling.
+    pub fn send_raw(&mut self, text: &str) {
+        let message = JsonRpcMessage::new(text.to_owned()).unwrap();
+        self.client.send(&ClientMessage::Mcp(Mcp { message }));
+    }
+
     /// Sends a `tools/call` without waiting for its reply, and returns the request's id.
     pub fn send_call(&mut self, tool: &str, arguments: Value) -> u64 {
         self.next_id += 1;
@@ -194,6 +200,14 @@ impl McpWire {
     pub fn recv(&self) -> Value {
         match self.client.recv() {
             DaemonMessage::Mcp(mcp) => serde_json::from_str(mcp.message.as_str()).unwrap(),
+            other => panic!("expected an mcp frame, got {other:?}"),
+        }
+    }
+
+    /// The next JSON-RPC message the daemon sent, as the exact text it sent.
+    pub fn recv_raw(&self) -> String {
+        match self.client.recv() {
+            DaemonMessage::Mcp(mcp) => mcp.message.as_str().to_owned(),
             other => panic!("expected an mcp frame, got {other:?}"),
         }
     }

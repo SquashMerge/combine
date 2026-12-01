@@ -1349,12 +1349,12 @@ impl Server {
         let Some(link) = self.conns.get(&conn).and_then(|state| state.mcp.as_ref()) else {
             return;
         };
-        let id = match prescan(message.as_str()) {
-            Prescan::Cancel(id) => return link.cancel(&id),
+        let key = match prescan(message.as_str()) {
+            Prescan::Cancel(key) => return link.cancel(&key),
             Prescan::IgnoredCancel => return,
-            Prescan::Queue { id } => id,
+            Prescan::Queue { key } => key,
         };
-        match link.offer(message, id) {
+        match link.offer(message, key) {
             Offer::Queued => return,
             Offer::Full => eprintln!(
                 "combined: connection {} left more than {} MCP requests waiting; disconnecting",

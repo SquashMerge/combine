@@ -35,7 +35,7 @@ use jsonrpc::{
 
 pub use api::PanelApi;
 pub use audit::{McpAudit, StderrAudit};
-pub use cancel::{prescan, Prescan};
+pub use cancel::{prescan, CancelKey, Prescan};
 pub use era::{MODERN_VERSIONS, PROTOCOL_VERSION_MAX_BYTES};
 pub use resources::StaticResource;
 

@@ -471,6 +471,79 @@ fn cancels_never_wait_or_count_toward_the_16(era: Era) {
 
 both_eras!(cancels_never_wait_or_count_toward_the_16);
 
+/// A `tools/call` that creates the markdown panel `panel`, its `id` written as this raw JSON text.
+fn raw_create(era: Era, id: &str, panel: &str) -> String {
+    let params = mcp_era::params_in(
+        era,
+        &format!(
+            r#"{{"name":"create_panel","arguments":{{"id":"{panel}","renderer":"markdown","content":"{panel}"}}}}"#
+        ),
+    );
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{params}}}"#)
+}
+
+/// A `notifications/cancelled` whose `requestId` is written as this raw JSON text.
+fn raw_cancel(request_id: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{request_id}}}}}"#
+    )
+}
+
+/// The ids and cancels are hand-written lines, so a request and its cancel spell one string two
+/// ways: JSON string equality, not the escapes, decides the match.
+fn a_cancel_matches_a_string_id_by_its_decoded_text(era: Era) {
+    let (server, mut wire) = cancel_rig(era);
+    let hold = server.check.hold(HELD);
+    let first = wire.send_call(
+        "create_panel",
+        json!({"id": "s0", "renderer": "mermaid", "content": HELD}),
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        "the first call never reached its wait"
+    );
+    wire.send_raw(&raw_create(era, r#""\u0061b""#, "s1"));
+    wire.send_raw(&raw_create(era, r#""cd""#, "s2"));
+    wire.send_raw(&raw_create(era, r#""\/x""#, "s3"));
+    wire.send_raw(&raw_create(era, r#""7""#, "s4"));
+    wire.send_raw(&raw_create(era, r#""\u0065f""#, "s5"));
+    wire.send_raw(&raw_cancel(r#""ab""#));
+    wire.send_raw(&raw_cancel(r#""\u0063\u0064""#));
+    wire.send_raw(&raw_cancel(r#""/x""#));
+    // A number never matches a string: `7` leaves `"7"` waiting.
+    wire.send_raw(&raw_cancel("7"));
+    wire.sync();
+    drop(hold);
+
+    assert_eq!(wire.recv()["id"], first);
+    // The requests that ran are answered with their ids exactly as they were written.
+    let s4 = wire.recv_raw();
+    assert!(s4.contains(r#""id":"7","#), "{s4}");
+    let s5 = wire.recv_raw();
+    assert!(s5.contains(r#""id":"\u0065f","#), "{s5}");
+    for reply in [&s4, &s5] {
+        let reply: serde_json::Value = serde_json::from_str(reply).unwrap();
+        assert!(!tool_result(&reply).is_error, "{reply}");
+    }
+    assert!(wire.recv_within(Duration::from_millis(300)).is_none());
+    for panel in ["s1", "s2", "s3"] {
+        assert!(
+            matches!(
+                server.panels.status(&server.space, panel),
+                Err(PanelApiError::UnknownPanel { .. })
+            ),
+            "{panel} was created"
+        );
+        assert!(!audit_names(&server, panel), "{:?}", server.audit.lines());
+    }
+    for panel in ["s4", "s5"] {
+        server.panels.status(&server.space, panel).unwrap();
+        assert!(audit_names(&server, panel), "{:?}", server.audit.lines());
+    }
+}
+
+both_eras!(a_cancel_matches_a_string_id_by_its_decoded_text);
+
 /// A connection closing after a malformed frame keeps its MCP slot until its socket is closed,
 /// even when the channel's tool thread has already ended and the writer is stuck on a batch.
 #[test]
