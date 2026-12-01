@@ -5,6 +5,7 @@
 
 mod common;
 mod daemon_support;
+mod mcp_era;
 mod mcp_support;
 mod panel_support;
 
@@ -21,6 +22,7 @@ use combined::testing::{
     approve_all, FakeSourceRunner, FakeWallClock, FixedSettings, ShortTempDir,
 };
 use combined::wiring::clock::MonotonicClock;
+use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{PanelRig, PanelServerConfig, START_WALL_MS};
 use serde_json::{json, Value};
@@ -53,7 +55,7 @@ fn rig_and_wire(sources: Arc<dyn CliSources>) -> (PanelRig, McpWire) {
         ..PanelServerConfig::default()
     });
     rig.spawn_terminal();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
     wire.wait_loaded();
     (rig, wire)
 }
