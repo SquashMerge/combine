@@ -1,0 +1,195 @@
+//! The records file of a records panel: `records.json`, `{"descriptor":…,"result":…}`. A static
+//! panel drawn by the `records` renderer holds a loader result and the descriptor to draw it by,
+//! checked as a loader's result is. Pure.
+
+use combine_protocol::{PanelError, ResultColumn, ResultDescriptor, ResultJson};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use super::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
+use super::records::{
+    check_result, ColumnSpec, ColumnType, Descriptor, DescriptorSpec, InvalidOutput, RecordType,
+    RecordTypeRegistry, XAxis,
+};
+
+/// The latest `as_of` a records panel's result may name, 9999-12-31T23:59:59.999Z: a records panel
+/// has no run, so nothing bounds its `as_of` but the calendar.
+pub const RECORDS_PANEL_AS_OF_BOUND_MS: u64 = 253_402_300_799_999;
+
+/// The `descriptor` of a records file as written: every key is present, `null` where it doesn't
+/// apply.
+#[derive(Deserialize)]
+struct DescriptorIn {
+    record_type: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    columns: Option<Vec<ColumnIn>>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    x_axis: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ColumnIn {
+    id: String,
+    label: String,
+    #[serde(rename = "type")]
+    column_type: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordsFileIn<'a> {
+    descriptor: DescriptorIn,
+    #[serde(borrow)]
+    result: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct RecordsFileOut<'a> {
+    descriptor: &'a ResultDescriptor,
+    result: &'a RawValue,
+}
+
+#[derive(Deserialize)]
+struct RecordsParts {
+    descriptor: ResultDescriptor,
+    result: ResultJson,
+}
+
+/// The wire form of a checked descriptor: the columns of a row result, the x axis of a series
+/// result, `null` otherwise.
+pub fn result_descriptor(descriptor: &Descriptor) -> ResultDescriptor {
+    ResultDescriptor {
+        record_type: descriptor.record_type.name().to_owned(),
+        columns: (descriptor.record_type == RecordType::Row).then(|| {
+            descriptor
+                .columns
+                .iter()
+                .map(|column| ResultColumn {
+                    id: column.id.clone(),
+                    label: column.label.clone(),
+                    kind: column_kind(column.column_type),
+                })
+                .collect()
+        }),
+        x_axis: descriptor.x_axis.map(|axis| match axis {
+            XAxis::Time => combine_protocol::XAxis::Time,
+            XAxis::Category => combine_protocol::XAxis::Category,
+        }),
+    }
+}
+
+fn column_kind(column_type: ColumnType) -> combine_protocol::ColumnKind {
+    use combine_protocol::ColumnKind;
+    match column_type {
+        ColumnType::Text => ColumnKind::Text,
+        ColumnType::Number => ColumnKind::Number,
+        ColumnType::Time => ColumnKind::Time,
+        ColumnType::Url => ColumnKind::Url,
+        ColumnType::State => ColumnKind::State,
+        ColumnType::User => ColumnKind::User,
+        ColumnType::Tags => ColumnKind::Tags,
+    }
+}
+
+/// The text of a records file for `descriptor` and the loader-shaped `records_text`, once the
+/// text passes the checks a loader's result does.
+pub fn records_file(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    records_text: &str,
+) -> Result<String, InvalidOutput> {
+    check_result(
+        registry,
+        descriptor,
+        records_text,
+        RECORDS_PANEL_AS_OF_BOUND_MS,
+    )?;
+    let raw = RawValue::from_string(records_text.to_owned()).map_err(|_| InvalidOutput {
+        index: None,
+        pointer: String::new(),
+        summary: "the result isn't valid JSON".to_owned(),
+    })?;
+    let wire = result_descriptor(descriptor);
+    serde_json::to_string(&RecordsFileOut {
+        descriptor: &wire,
+        result: &raw,
+    })
+    .map_err(|_| InvalidOutput {
+        index: None,
+        pointer: String::new(),
+        summary: "the records file can't be written as JSON".to_owned(),
+    })
+}
+
+fn refused(message: String) -> PanelError {
+    PanelError {
+        code: "invalid_output".to_owned(),
+        message: clip_text(&message, PANEL_ERROR_TEXT_MAX).to_owned(),
+        line: None,
+        column: None,
+        snippet: None,
+    }
+}
+
+/// Why a result was refused, in one line: the record and pointer first, then the summary.
+fn describe(refusal: &InvalidOutput) -> String {
+    let summary = match refusal.index {
+        Some(index) => refusal
+            .summary
+            .strip_prefix(&format!("record {index}: "))
+            .unwrap_or(&refusal.summary),
+        None => &refusal.summary,
+    };
+    match (refusal.index, refusal.pointer.is_empty()) {
+        (Some(index), false) => format!("record {index} at {}: {summary}", refusal.pointer),
+        (Some(index), true) => format!("record {index}: {summary}"),
+        (None, false) => format!("{}: {summary}", refusal.pointer),
+        (None, true) => summary.to_owned(),
+    }
+}
+
+/// Checks the text of a records file: its shape, then its descriptor as a panel type's is checked
+/// (with no paging and no plugin), then its result against that descriptor. It returns the
+/// descriptor as the wire carries it and the result's JSON text. Text that fails, including an
+/// empty one, is an `invalid_output` panel error of at most [`PANEL_ERROR_TEXT_MAX`] bytes.
+pub fn check_records_file<'a>(
+    registry: &RecordTypeRegistry,
+    text: &'a str,
+) -> Result<(ResultDescriptor, &'a str), PanelError> {
+    let file: RecordsFileIn<'a> = serde_json::from_str(text).map_err(|error| {
+        refused(if text.trim().is_empty() {
+            "records.json is empty: it holds {descriptor, result}".to_owned()
+        } else {
+            format!("records.json isn't {{descriptor, result}}: {error}")
+        })
+    })?;
+    let columns: Option<Vec<ColumnSpec<'_>>> = file.descriptor.columns.as_ref().map(|columns| {
+        columns
+            .iter()
+            .map(|column| ColumnSpec {
+                id: &column.id,
+                label: &column.label,
+                column_type: &column.column_type,
+            })
+            .collect()
+    });
+    let descriptor = Descriptor::check(&DescriptorSpec {
+        record_type: &file.descriptor.record_type,
+        paging: None,
+        columns,
+        x_axis: file.descriptor.x_axis.as_deref(),
+        plugin: None,
+    })
+    .map_err(|refusal| refused(format!("descriptor: {}", refusal.message())))?;
+    let result = file.result.get();
+    check_result(registry, &descriptor, result, RECORDS_PANEL_AS_OF_BOUND_MS)
+        .map_err(|refusal| refused(describe(&refusal)))?;
+    Ok((result_descriptor(&descriptor), result))
+}
+
+/// The descriptor and result of a records file already checked, for the `panel` reply. It is
+/// `None` for text that doesn't hold both.
+pub fn records_parts(text: &str) -> Option<(ResultDescriptor, ResultJson)> {
+    let parts: RecordsParts = serde_json::from_str(text).ok()?;
+    Some((parts.descriptor, parts.result))
+}

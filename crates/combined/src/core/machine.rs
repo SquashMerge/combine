@@ -501,6 +501,27 @@ impl Core {
                 Some(get.request),
                 None,
             ),
+            ClientMessage::GetPanelResult(get) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(get.request),
+                None,
+            ),
+            ClientMessage::GetExecutionManifest(get) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(get.request),
+                None,
+            ),
+            ClientMessage::ApprovePanel(approve) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(approve.request),
+                None,
+            ),
             ClientMessage::ClosePanel(close) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

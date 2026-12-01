@@ -157,6 +157,9 @@ impl IpcTerminalEvent {
             | DaemonMessage::Spawned(_)
             | DaemonMessage::Panels(_)
             | DaemonMessage::Panel(_)
+            | DaemonMessage::PanelResult(_)
+            | DaemonMessage::ExecutionManifest(_)
+            | DaemonMessage::PanelApproved(_)
             | DaemonMessage::PanelClosed(_)
             | DaemonMessage::PanelPinned(_)
             | DaemonMessage::PanelReopened(_)
@@ -1165,7 +1168,7 @@ mod tests {
                     "id": "classes", "title": "Class diagram", "renderer": "mermaid",
                     "revision": 7, "state": "validated", "error": null,
                     "created_by": { "type": "agent", "slot": "claude" },
-                    "lifetime": "persistent"
+                    "lifetime": "persistent", "plugin": null
                 }],
                 "closed": [], "skipped": [], "error": null
             }),
@@ -1173,7 +1176,22 @@ mod tests {
                 "type": "panel", "request": 12, "space": space, "id": "classes",
                 "revision": 7, "renderer": "mermaid",
                 "source": "classDiagram\n  Animal <|-- Duck\n",
-                "state": "validated", "error": null
+                "state": "validated", "error": null, "descriptor": null, "result": null
+            }),
+            json!({
+                "type": "panel_result", "request": 21, "space": space, "panel": "issues",
+                "result_id": 7, "descriptor_hash": "0".repeat(64),
+                "descriptor": { "record_type": "combine/log@1", "columns": null, "x_axis": null },
+                "result": { "type": "combine/log@1", "records": [] }
+            }),
+            json!({
+                "type": "execution_manifest", "request": 22, "space": space, "panel": "issues",
+                "manifest_hash": "0".repeat(64), "approved": false, "manifest": "{}",
+                "params": [], "unapproved_settings": [], "also": []
+            }),
+            json!({
+                "type": "panel_approved", "request": 23, "space": space, "panel": "issues",
+                "manifest_hash": "0".repeat(64)
             }),
             json!({ "type": "panel_closed", "request": 13, "space": space, "panel": "scratch-1" }),
             json!({ "type": "panel_pinned", "request": 14, "space": space, "panel": "classes" }),

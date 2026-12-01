@@ -508,6 +508,7 @@ mod tests {
                     slot: Some("claude".to_string()),
                 }),
                 lifetime: PanelLifetime::Persistent,
+                plugin: None,
             },
             PanelSummary {
                 id: "notes".to_string(),
@@ -518,6 +519,7 @@ mod tests {
                 error: None,
                 created_by: Some(CreatedBy::User),
                 lifetime: PanelLifetime::Scratch,
+                plugin: None,
             },
         ]
     }
@@ -550,6 +552,8 @@ mod tests {
             source: "# Notes\n".to_string(),
             state: PanelState::Validated,
             error: None,
+            descriptor: None,
+            result: None,
         }
     }
 
@@ -678,6 +682,7 @@ mod tests {
                 slot: Some("sl\not".to_string()),
             }),
             lifetime: PanelLifetime::Scratch,
+            plugin: None,
         };
         let panels: IpcPanelList = Panels {
             request: None,

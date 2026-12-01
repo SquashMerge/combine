@@ -1098,6 +1098,8 @@ mod tests {
             source: "# Notes\n".to_string(),
             state: PanelState::Validated,
             error: None,
+            descriptor: None,
+            result: None,
         }
     }
 
@@ -1117,6 +1119,7 @@ mod tests {
                 error: None,
                 created_by: Some(CreatedBy::User),
                 lifetime: PanelLifetime::Scratch,
+                plugin: None,
             }],
             closed: Vec::new(),
             skipped: Vec::new(),

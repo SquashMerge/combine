@@ -1,7 +1,8 @@
 //! Core's fallbacks for messages the server handles: `list_templates` and `spawn_terminal`, and
 //! the version 5 messages `mcp_open` and `mcp`, `get_panel`, `close_panel`, `pin_panel` and
 //! `report_render`, version 8's `reopen_panel`, and version 10's `end_terminal` and
-//! `remove_terminal`. A real connection never reaches them.
+//! `remove_terminal`, and version 11's `get_panel_result`, `get_execution_manifest` and
+//! `approve_panel`. A real connection never reaches them.
 
 use combine_protocol as wire;
 use combined::core::{Core, CoreConfig};
@@ -193,4 +194,43 @@ fn v10_end_and_remove_get_invalid_request_from_core() {
         vec![error(TERMINAL_ACTION, 17), error(TERMINAL_ACTION, 18)]
     );
     assert!(core.take_effects().is_empty());
+}
+
+#[test]
+fn v11_result_manifest_and_approval_requests_get_invalid_request_from_core() {
+    let requests = [
+        (
+            wire::ClientMessage::GetPanelResult(wire::GetPanelResult {
+                request: wire::RequestId(31),
+                space: "/work/repo".to_string(),
+                panel: "issues".to_string(),
+                result_id: 7,
+            }),
+            error(PANEL, 31),
+        ),
+        (
+            wire::ClientMessage::GetExecutionManifest(wire::GetExecutionManifest {
+                request: wire::RequestId(32),
+                space: "/work/repo".to_string(),
+                panel: "issues".to_string(),
+            }),
+            error(PANEL, 32),
+        ),
+        (
+            wire::ClientMessage::ApprovePanel(wire::ApprovePanel {
+                request: wire::RequestId(33),
+                space: "/work/repo".to_string(),
+                panel: "issues".to_string(),
+                manifest_hash: "0".repeat(64),
+            }),
+            error(PANEL, 33),
+        ),
+    ];
+    for (message, reply) in requests {
+        let mut core = core();
+        let connection = core.connect();
+        core.client_message(connection, message, Millis(0));
+        assert_eq!(core.pull(connection, usize::MAX, Millis(0)), vec![reply]);
+        assert!(core.take_effects().is_empty());
+    }
 }

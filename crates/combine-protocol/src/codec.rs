@@ -5,15 +5,16 @@ use std::fmt::{self, Write as _};
 use serde::Deserialize;
 
 use crate::client::{
-    Ack, Attach, AutomaticReply, ClientMessage, ClosePanel, Detach, EndTerminal, Focus, GetPanel,
-    Hello, Input, ListTemplates, McpOpen, MutateLayout, PinPanel, RemoveTerminal, ReopenPanel,
-    ReportRender, RequestOwnership, Resize, Resume, SetDisplay, SpawnTerminal, UnwatchLayout,
-    WatchLayout, WatchTerminals,
+    Ack, ApprovePanel, Attach, AutomaticReply, ClientMessage, ClosePanel, Detach, EndTerminal,
+    Focus, GetExecutionManifest, GetPanel, GetPanelResult, Hello, Input, ListTemplates, McpOpen,
+    MutateLayout, PinPanel, RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, Resize,
+    Resume, SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 use crate::daemon::{
-    Attached, Closed, DaemonMessage, Data, ErrorMessage, Facts, Gap, Layout, Lost, McpOpened,
-    Ownership, Panel, PanelClosed, PanelPinned, PanelReopened, Panels, Resized, Resumed, Resynced,
-    Spawned, Started, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    Attached, Closed, DaemonMessage, Data, ErrorMessage, ExecutionManifest, Facts, Gap, Layout,
+    Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed, PanelPinned, PanelReopened,
+    PanelResult, Panels, Resized, Resumed, Resynced, Spawned, Started, Templates, TerminalEnded,
+    TerminalRemoved, Terminals, Welcome,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
@@ -211,6 +212,11 @@ impl sealed::Sealed for ClientMessage {
                     "list_templates" => Self::ListTemplates(parse::<ListTemplates>(text)?),
                     "spawn_terminal" => Self::SpawnTerminal(parse::<SpawnTerminal>(text)?),
                     "get_panel" => Self::GetPanel(parse::<GetPanel>(text)?),
+                    "get_panel_result" => Self::GetPanelResult(parse::<GetPanelResult>(text)?),
+                    "get_execution_manifest" => {
+                        Self::GetExecutionManifest(parse::<GetExecutionManifest>(text)?)
+                    }
+                    "approve_panel" => Self::ApprovePanel(parse::<ApprovePanel>(text)?),
                     "report_render" => Self::ReportRender(parse::<ReportRender>(text)?),
                     "close_panel" => Self::ClosePanel(parse::<ClosePanel>(text)?),
                     "pin_panel" => Self::PinPanel(parse::<PinPanel>(text)?),
@@ -273,6 +279,11 @@ impl sealed::Sealed for DaemonMessage {
                     "spawned" => Self::Spawned(parse::<Spawned>(text)?),
                     "panels" => Self::Panels(parse::<Panels>(text)?),
                     "panel" => Self::Panel(parse::<Panel>(text)?),
+                    "panel_result" => Self::PanelResult(parse::<PanelResult>(text)?),
+                    "execution_manifest" => {
+                        Self::ExecutionManifest(parse::<ExecutionManifest>(text)?)
+                    }
+                    "panel_approved" => Self::PanelApproved(parse::<PanelApproved>(text)?),
                     "panel_closed" => Self::PanelClosed(parse::<PanelClosed>(text)?),
                     "panel_pinned" => Self::PanelPinned(parse::<PanelPinned>(text)?),
                     "panel_reopened" => Self::PanelReopened(parse::<PanelReopened>(text)?),
