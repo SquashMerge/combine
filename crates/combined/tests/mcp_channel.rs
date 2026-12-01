@@ -2,6 +2,8 @@
 //! The MCP channel in the server loop: `mcp_open`, the cap, the frames before it, the closed
 //! channel's slot and the order of the replies.
 
+#[macro_use]
+mod mcp_era;
 mod common;
 mod daemon_support;
 mod mcp_support;
@@ -17,6 +19,7 @@ use combine_protocol::{
 use combined::core::PanelApiError;
 use combined::rpc::ServeOptions;
 use daemon_support::{wait_until, WireClient};
+use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{PanelServer, PanelServerConfig};
 use serde_json::json;
@@ -56,14 +59,14 @@ fn mcp_open_names_the_terminals_space() {
         terminal_socket: Some(socket),
         cwd: Some(server.space.0.clone()),
     };
-    let wire = McpWire::open(&server, caller);
+    let wire = McpWire::open(&server, caller, Era::Legacy);
     assert_eq!(wire.space, other.to_str().unwrap());
 }
 
 #[test]
 fn a_second_mcp_open_is_refused() {
     let server = server();
-    let mut wire = McpWire::open(&server, cwd_caller(&server));
+    let mut wire = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
     let error = wire.try_open(cwd_caller(&server)).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert_eq!(
@@ -153,8 +156,8 @@ fn mcp_open_beyond_the_cap_is_refused() {
         ..wire_options()
     });
     server.spawn_terminal();
-    let _first = McpWire::open(&server, cwd_caller(&server));
-    let _second = McpWire::open(&server, cwd_caller(&server));
+    let _first = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
+    let _second = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
 
     let mut third = McpWire::unopened(WireClient::open(&server.socket).0);
     let error = third.try_open(cwd_caller(&server)).unwrap_err();
@@ -171,8 +174,8 @@ fn a_closed_channel_frees_its_slot_within_1s() {
     });
     server.spawn_terminal();
     let stats = server.server.stats();
-    let first = McpWire::open(&server, cwd_caller(&server));
-    let _second = McpWire::open(&server, cwd_caller(&server));
+    let first = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
+    let _second = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
     assert_eq!(stats.mcp_channels(), 2);
 
     drop(first.into_client());
@@ -191,7 +194,7 @@ fn mcp_connections_take_no_client_slot() {
         ..wire_options()
     });
     server.spawn_terminal();
-    let _channel = McpWire::open(&server, cwd_caller(&server));
+    let _channel = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
 
     let (mut client, _) = WireClient::open(&server.socket);
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
@@ -203,14 +206,13 @@ fn mcp_connections_take_no_client_slot() {
     third.expect_closed();
 }
 
-#[test]
-fn a_connection_that_queues_more_than_16_requests_is_disconnected() {
+fn a_connection_that_queues_more_than_16_requests_is_disconnected(era: Era) {
     let server = server_with(ServeOptions {
         mcp_wait: Duration::from_secs(2),
         ..wire_options()
     });
     server.spawn_terminal();
-    let mut wire = McpWire::open(&server, cwd_caller(&server));
+    let mut wire = McpWire::open(&server, cwd_caller(&server), era);
     wire.wait_loaded();
     let _hold = server.check.hold("graph TD; A-->B");
     wire.send_call(
@@ -229,10 +231,11 @@ fn a_connection_that_queues_more_than_16_requests_is_disconnected() {
     wire.into_client().expect_closed();
 }
 
-#[test]
-fn mcp_replies_keep_request_order() {
+both_eras!(a_connection_that_queues_more_than_16_requests_is_disconnected);
+
+fn mcp_replies_keep_request_order(era: Era) {
     let server = server();
-    let mut wire = McpWire::open(&server, cwd_caller(&server));
+    let mut wire = McpWire::open(&server, cwd_caller(&server), era);
     wire.wait_loaded();
     let hold = server.check.hold("graph TD; A-->B");
     let slow = wire.send_call(
@@ -249,8 +252,9 @@ fn mcp_replies_keep_request_order() {
     drop(hold);
 }
 
-#[test]
-fn a_closed_connections_queued_calls_never_run_and_its_slot_frees() {
+both_eras!(mcp_replies_keep_request_order);
+
+fn a_closed_connections_queued_calls_never_run_and_its_slot_frees(era: Era) {
     const SRC1: &str = "graph TD; A-->B";
     let server = server_with(ServeOptions {
         mcp_wait: Duration::from_secs(30),
@@ -259,7 +263,7 @@ fn a_closed_connections_queued_calls_never_run_and_its_slot_frees() {
     });
     server.spawn_terminal();
     let stats = server.server.stats();
-    let mut wire = McpWire::open(&server, cwd_caller(&server));
+    let mut wire = McpWire::open(&server, cwd_caller(&server), era);
     wire.wait_loaded();
     let hold = server.check.hold(SRC1);
     server
@@ -321,6 +325,8 @@ fn a_closed_connections_queued_calls_never_run_and_its_slot_frees() {
     assert!(lines[0].contains("state=validating"), "{}", lines[0]);
     drop(hold);
 }
+
+both_eras!(a_closed_connections_queued_calls_never_run_and_its_slot_frees);
 
 /// A connection closing after a malformed frame keeps its MCP slot until its socket is closed,
 /// even when the channel's tool thread has already ended and the writer is stuck on a batch.

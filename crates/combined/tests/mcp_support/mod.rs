@@ -13,6 +13,7 @@ use combined::rpc::ServeOptions;
 use serde_json::{json, Value};
 
 use crate::daemon_support::WireClient;
+use crate::mcp_era::{assert_era, modern_meta, Era};
 use crate::panel_support::PanelServer;
 
 /// The options the MCP wire tests serve with: a short wait, so every tool reply is well inside
@@ -66,19 +67,22 @@ pub struct McpWire {
     client: WireClient,
     next_request: u64,
     next_id: u64,
+    era: Era,
     pub space: String,
 }
 
 impl McpWire {
     /// Handshakes and opens the channel, trying again while the server has not yet listed the
-    /// caller's space: a terminal that just started is listed a moment later.
-    pub fn open(server: &PanelServer, caller: McpCaller) -> McpWire {
+    /// caller's space: a terminal that just started is listed a moment later. The requests the
+    /// wire builds speak `era`: a modern one carries the protocol `_meta` in its params.
+    pub fn open(server: &PanelServer, caller: McpCaller, era: Era) -> McpWire {
         let deadline = Instant::now() + Duration::from_secs(5);
         let (client, _) = WireClient::open(&server.socket);
         let mut wire = McpWire {
             client,
             next_request: 0,
             next_id: 0,
+            era,
             space: String::new(),
         };
         loop {
@@ -96,14 +100,25 @@ impl McpWire {
         }
     }
 
-    /// Wraps a handshaken client without opening its channel.
+    /// Wraps a handshaken client without opening its channel. Its requests are legacy.
     pub fn unopened(client: WireClient) -> McpWire {
         McpWire {
             client,
             next_request: 0,
             next_id: 0,
+            era: Era::Legacy,
             space: String::new(),
         }
+    }
+
+    /// `params` as this wire's era sends it: a modern request's gets the protocol `_meta`.
+    fn params_for(&self, mut params: Value) -> Value {
+        if self.era == Era::Modern {
+            if let Some(object) = params.as_object_mut() {
+                object.insert("_meta".to_string(), modern_meta());
+            }
+        }
+        params
     }
 
     /// One `mcp_open`: the space it named, or the error that refused it.
@@ -139,7 +154,7 @@ impl McpWire {
             "jsonrpc": "2.0",
             "id": id,
             "method": "tools/call",
-            "params": {"name": tool, "arguments": arguments},
+            "params": self.params_for(json!({"name": tool, "arguments": arguments})),
         }));
         id
     }
@@ -164,17 +179,20 @@ impl McpWire {
     pub fn call(&mut self, method: &str, params: Value) -> Value {
         self.next_id += 1;
         let id = self.next_id;
+        let params = self.params_for(params);
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         let reply = self.recv();
         assert_eq!(reply["id"], id, "{reply}");
         reply
     }
 
-    /// Calls a tool and returns its result, with the text parsed.
+    /// Calls a tool and returns its result, with the text parsed. The reply must be in the
+    /// wire's era.
     pub fn tool(&mut self, tool: &str, arguments: Value) -> ToolResult {
         let id = self.send_call(tool, arguments);
         let reply = self.recv();
         assert_eq!(reply["id"], id, "{reply}");
+        assert_era(self.era, &reply);
         tool_result(&reply)
     }
 

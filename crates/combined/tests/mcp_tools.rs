@@ -2,6 +2,8 @@
 //! The six MCP tools over a real channel: what each writes, what it audits, and how it answers
 //! when an outside edit races it.
 
+#[macro_use]
+mod mcp_era;
 mod common;
 mod daemon_support;
 mod mcp_support;
@@ -18,6 +20,7 @@ use combined::core::{LayoutTiming, LAYOUT_FILE, SCRATCH_TTL_MS};
 use combined::model::ACTIVE_TERMINAL_TAB;
 use combined::ports::{ScratchDir, StoreError};
 use daemon_support::wait_until;
+use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{settled_read_count, watch_panels, PanelRig, PanelServerConfig, Race};
 use serde_json::{json, Value};
@@ -41,26 +44,26 @@ fn content_path(id: &str) -> String {
 }
 
 /// A rig with a terminal in the project folder and an open channel on its space.
-fn rig_and_wire() -> (PanelRig, McpWire) {
+fn rig_and_wire(era: Era) -> (PanelRig, McpWire) {
     let rig = PanelRig::with_options(wire_options());
-    let wire = wire_of(&rig);
+    let wire = wire_of(&rig, era);
     (rig, wire)
 }
 
 /// [`rig_and_wire`] with the layout written on `timing`.
-fn rig_and_wire_with(timing: LayoutTiming) -> (PanelRig, McpWire) {
+fn rig_and_wire_with(timing: LayoutTiming, era: Era) -> (PanelRig, McpWire) {
     let rig = PanelRig::with_config(PanelServerConfig {
         layout_timing: timing,
         options: wire_options(),
         ..PanelServerConfig::default()
     });
-    let wire = wire_of(&rig);
+    let wire = wire_of(&rig, era);
     (rig, wire)
 }
 
-fn wire_of(rig: &PanelRig) -> McpWire {
+fn wire_of(rig: &PanelRig, era: Era) -> McpWire {
     rig.spawn_terminal();
-    let mut wire = McpWire::open(rig, cwd_caller(rig));
+    let mut wire = McpWire::open(rig, cwd_caller(rig), era);
     wire.wait_loaded();
     wire
 }
@@ -116,9 +119,8 @@ fn wait_validated(rig: &PanelRig, id: &str) {
 
 // AC4
 
-#[test]
-fn a_repeated_key_makes_a_new_panel_after_a_scratch_expiry() {
-    let (rig, mut wire) = rig_and_wire();
+fn a_repeated_key_makes_a_new_panel_after_a_scratch_expiry(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let args = json!({"renderer": "markdown", "content": "one", "lifetime": "scratch", "idempotency_key": "K"});
     let first = wire.tool("create_panel", args.clone());
     assert!(!first.is_error, "{first:?}");
@@ -138,9 +140,10 @@ fn a_repeated_key_makes_a_new_panel_after_a_scratch_expiry() {
     assert_ne!(renewed.body["panel"], id.as_str());
 }
 
-#[test]
-fn a_repeated_key_makes_a_new_panel_after_a_remove() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(a_repeated_key_makes_a_new_panel_after_a_scratch_expiry);
+
+fn a_repeated_key_makes_a_new_panel_after_a_remove(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let args = json!({"renderer": "markdown", "content": "one", "idempotency_key": "K"});
     let first = wire.tool("create_panel", args.clone());
     assert!(!first.is_error, "{first:?}");
@@ -156,12 +159,13 @@ fn a_repeated_key_makes_a_new_panel_after_a_remove() {
     assert_ne!(renewed.body["panel"], id.as_str());
 }
 
+both_eras!(a_repeated_key_makes_a_new_panel_after_a_remove);
+
 // AC11
 
-#[test]
-fn each_mutating_call_writes_one_audit_line_without_the_source() {
+fn each_mutating_call_writes_one_audit_line_without_the_source(era: Era) {
     const MARKER: &str = "SECRET-MARKER-4711";
-    let (rig, mut wire) = rig_and_wire();
+    let (rig, mut wire) = rig_and_wire(era);
     let space = format!("{:?}", rig.space.0);
     let prefix =
         |tool: &str, panel: &str| format!("mcp {tool} space={space} slot=null panel={panel} ");
@@ -198,9 +202,10 @@ fn each_mutating_call_writes_one_audit_line_without_the_source() {
     assert!(lines.iter().all(|line| !line.contains(MARKER)), "{lines:?}");
 }
 
-#[test]
-fn reads_and_protocol_methods_write_no_audit_line() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(each_mutating_call_writes_one_audit_line_without_the_source);
+
+fn reads_and_protocol_methods_write_no_audit_line(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     wire.tool("create_panel", markdown_args("r1", "x"));
     let before = rig.audit.lines().len();
 
@@ -214,11 +219,12 @@ fn reads_and_protocol_methods_write_no_audit_line() {
     assert_eq!(rig.audit.lines().len(), before);
 }
 
+both_eras!(reads_and_protocol_methods_write_no_audit_line);
+
 // AC13
 
-#[test]
-fn create_refuses_later_milestone_fields_naming_the_milestone() {
-    let (rig, mut wire) = rig_and_wire();
+fn create_refuses_later_milestone_fields_naming_the_milestone(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     for (field, milestone) in [
         ("kind", "M4"),
         ("group", "M4"),
@@ -237,9 +243,10 @@ fn create_refuses_later_milestone_fields_naming_the_milestone() {
     assert_eq!(rig.write_count(&file_path("later")), 0);
 }
 
-#[test]
-fn create_refuses_terminals() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(create_refuses_later_milestone_fields_naming_the_milestone);
+
+fn create_refuses_terminals(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let result = wire.tool(
         "create_panel",
         json!({"id": "t", "renderer": "terminal", "content": "x"}),
@@ -252,9 +259,10 @@ fn create_refuses_terminals() {
     assert!(rig.list_ids().is_empty());
 }
 
-#[test]
-fn show_diagram_makes_a_scratch_mermaid_panel() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(create_refuses_terminals);
+
+fn show_diagram_makes_a_scratch_mermaid_panel(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let shown = wire.tool("show_diagram", json!({"id": "d1", "source": MERMAID}));
     assert!(!shown.is_error, "{shown:?}");
     assert_eq!(shown.body["lifetime"], "scratch");
@@ -267,11 +275,12 @@ fn show_diagram_makes_a_scratch_mermaid_panel() {
     assert_eq!(rig.bytes(&file_path("d1")), None);
 }
 
+both_eras!(show_diagram_makes_a_scratch_mermaid_panel);
+
 // AC14
 
-#[test]
-fn placement_is_stored_and_applied_to_the_layout() {
-    let (rig, mut wire) = rig_and_wire();
+fn placement_is_stored_and_applied_to_the_layout(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let mut args = markdown_args("pl", "x");
     args["placement"] = json!("main");
     let created = wire.tool("create_panel", args);
@@ -285,9 +294,10 @@ fn placement_is_stored_and_applied_to_the_layout() {
     assert_eq!(rig.write_count(LAYOUT_FILE), 1);
 }
 
-#[test]
-fn an_invalid_placement_is_invalid_field() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(placement_is_stored_and_applied_to_the_layout);
+
+fn an_invalid_placement_is_invalid_field(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     for placement in ["p".repeat(257), "a\u{7}b".to_string()] {
         let mut args = markdown_args("bad", "x");
         args["placement"] = json!(placement);
@@ -298,11 +308,12 @@ fn an_invalid_placement_is_invalid_field() {
     assert!(rig.list_ids().is_empty());
 }
 
+both_eras!(an_invalid_placement_is_invalid_field);
+
 // AC16
 
-#[test]
-fn a_future_revision_is_unknown_revision() {
-    let (rig, mut wire) = rig_and_wire();
+fn a_future_revision_is_unknown_revision(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let created = wire.tool("create_panel", markdown_args("r", "one"));
     let r1 = created.body["revision"].as_u64().unwrap();
     wait_validated(&rig, "r");
@@ -319,11 +330,12 @@ fn a_future_revision_is_unknown_revision() {
     assert_eq!(current.body["superseded"], false);
 }
 
+both_eras!(a_future_revision_is_unknown_revision);
+
 // AC17
 
-#[test]
-fn list_panels_lists_only_the_callers_space() {
-    let (rig, mut in_a) = rig_and_wire();
+fn list_panels_lists_only_the_callers_space(era: Era) {
+    let (rig, mut in_a) = rig_and_wire(era);
     let other = rig.dir.path().join("other");
     std::fs::create_dir_all(other.join(".git")).unwrap();
     rig.spawn_terminal_in(&other);
@@ -334,6 +346,7 @@ fn list_panels_lists_only_the_callers_space() {
             terminal_socket: None,
             cwd: Some(other.to_str().unwrap().to_string()),
         },
+        era,
     );
     in_b.wait_loaded();
     in_a.tool("create_panel", markdown_args("a1", "a"));
@@ -347,9 +360,10 @@ fn list_panels_lists_only_the_callers_space() {
     assert_eq!(panel_ids(&listed_b.body), ["b1"]);
 }
 
-#[test]
-fn remove_panel_removes_persistent_and_scratch_panels() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(list_panels_lists_only_the_callers_space);
+
+fn remove_panel_removes_persistent_and_scratch_panels(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     wire.tool("create_panel", markdown_args("p", "x"));
     wire.tool(
         "create_panel",
@@ -369,10 +383,11 @@ fn remove_panel_removes_persistent_and_scratch_panels() {
     assert!(rig.scratch.dirs().is_empty());
 }
 
-#[test]
-fn a_remove_that_conflicts_with_an_outside_edit_is_remove_conflict_and_the_panel_stays() {
+both_eras!(remove_panel_removes_persistent_and_scratch_panels);
+
+fn a_remove_that_conflicts_with_an_outside_edit_is_remove_conflict_and_the_panel_stays(era: Era) {
     let (rig, racing) = PanelRig::racing_with(wire_options());
-    let mut wire = wire_of(&rig);
+    let mut wire = wire_of(&rig, era);
     let created = wire.tool("create_panel", markdown_args("p", "one"));
     let r = created.body["revision"].as_u64().unwrap();
     wait_validated(&rig, "p");
@@ -405,9 +420,10 @@ fn a_remove_that_conflicts_with_an_outside_edit_is_remove_conflict_and_the_panel
         .ends_with("error=remove_conflict"));
 }
 
-#[test]
-fn a_scratch_remove_whose_delete_fails_is_delete_failed_and_the_panel_and_tab_stay() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(a_remove_that_conflicts_with_an_outside_edit_is_remove_conflict_and_the_panel_stays);
+
+fn a_scratch_remove_whose_delete_fails_is_delete_failed_and_the_panel_and_tab_stay(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     wire.tool(
         "create_panel",
         json!({"id": "s", "renderer": "markdown", "content": "y", "lifetime": "scratch"}),
@@ -433,9 +449,10 @@ fn a_scratch_remove_whose_delete_fails_is_delete_failed_and_the_panel_and_tab_st
     wait_tile(&rig, "main", &[]);
 }
 
-#[test]
-fn remove_panel_takes_the_id_out_of_the_layout() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(a_scratch_remove_whose_delete_fails_is_delete_failed_and_the_panel_and_tab_stay);
+
+fn remove_panel_takes_the_id_out_of_the_layout(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     wire.tool("create_panel", markdown_args("p", "x"));
     wire.tool(
         "create_panel",
@@ -449,10 +466,11 @@ fn remove_panel_takes_the_id_out_of_the_layout() {
     wait_tile(&rig, "main", &[]);
 }
 
-#[test]
-fn a_remove_conflict_keeps_the_tab() {
+both_eras!(remove_panel_takes_the_id_out_of_the_layout);
+
+fn a_remove_conflict_keeps_the_tab(era: Era) {
     let (rig, racing) = PanelRig::racing_with(wire_options());
-    let mut wire = wire_of(&rig);
+    let mut wire = wire_of(&rig, era);
     wire.tool("create_panel", markdown_args("p", "one"));
     wait_validated(&rig, "p");
     wait_tile(&rig, "main", &["p"]);
@@ -473,6 +491,8 @@ fn a_remove_conflict_keeps_the_tab() {
     assert_eq!(rig.write_count(LAYOUT_FILE), 1);
 }
 
+both_eras!(a_remove_conflict_keeps_the_tab);
+
 // AC16
 
 /// A layout with `main` holding `p1` and an empty `side` tile, written by someone else.
@@ -487,9 +507,8 @@ fn dropped_of(wire: &mut McpWire) -> Value {
     wire.tool("list_panels", json!({})).body["dropped"].clone()
 }
 
-#[test]
-fn list_panels_reports_dropped_until_the_next_mutation() {
-    let (rig, mut wire) = rig_and_wire_with(HOUR);
+fn list_panels_reports_dropped_until_the_next_mutation(era: Era) {
+    let (rig, mut wire) = rig_and_wire_with(HOUR, era);
     rig.store
         .write_outside(&rig.space, LAYOUT_FILE, TWO_TILES.as_bytes().to_vec());
     assert_eq!(dropped_of(&mut wire), Value::Null);
@@ -540,20 +559,22 @@ fn list_panels_reports_dropped_until_the_next_mutation() {
     assert_eq!(dropped_of(&mut wire), Value::Null);
 }
 
-#[test]
-fn list_panels_dropped_is_null_with_no_held_layout() {
-    let (_rig, mut wire) = rig_and_wire();
+both_eras!(list_panels_reports_dropped_until_the_next_mutation);
+
+fn list_panels_dropped_is_null_with_no_held_layout(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(era);
     let listed = wire.tool("list_panels", json!({}));
     assert!(!listed.is_error, "{listed:?}");
     assert_eq!(listed.body["dropped"], Value::Null);
 }
 
+both_eras!(list_panels_dropped_is_null_with_no_held_layout);
+
 // AC20
 
-#[test]
-fn a_255_byte_id_is_accepted_and_256_refused_with_nothing_written() {
+fn a_255_byte_id_is_accepted_and_256_refused_with_nothing_written(era: Era) {
     for lifetime in ["persistent", "scratch"] {
-        let (rig, mut wire) = rig_and_wire();
+        let (rig, mut wire) = rig_and_wire(era);
         let long = "a".repeat(256);
         let args = |id: &str| json!({"id": id, "renderer": "markdown", "content": "x", "lifetime": lifetime});
         let refused = wire.tool("create_panel", args(&long));
@@ -572,11 +593,12 @@ fn a_255_byte_id_is_accepted_and_256_refused_with_nothing_written() {
     }
 }
 
+both_eras!(a_255_byte_id_is_accepted_and_256_refused_with_nothing_written);
+
 // AC21
 
-#[test]
-fn a_title_update_while_panel_json_is_invalid_is_panel_file_invalid() {
-    let (rig, mut wire) = rig_and_wire();
+fn a_title_update_while_panel_json_is_invalid_is_panel_file_invalid(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     wire.tool("create_panel", markdown_args("p", "one"));
     wait_validated(&rig, "p");
 
@@ -593,12 +615,13 @@ fn a_title_update_while_panel_json_is_invalid_is_panel_file_invalid() {
     assert_eq!(updated.code(), "panel_file_invalid");
 }
 
+both_eras!(a_title_update_while_panel_json_is_invalid_is_panel_file_invalid);
+
 // AC22
 
-#[test]
-fn a_create_that_gives_way_answers_the_folders_panel_superseded() {
+fn a_create_that_gives_way_answers_the_folders_panel_superseded(era: Era) {
     let (rig, racing) = PanelRig::racing_with(wire_options());
-    let mut wire = wire_of(&rig);
+    let mut wire = wire_of(&rig, era);
     racing.arm(
         &rig.space,
         &file_path("x"),
@@ -617,10 +640,11 @@ fn a_create_that_gives_way_answers_the_folders_panel_superseded() {
     assert_eq!(rig.write_count(&content_path("x")), 0);
 }
 
-#[test]
-fn a_create_that_gives_way_to_a_folder_with_no_view_panel_answers_removed() {
+both_eras!(a_create_that_gives_way_answers_the_folders_panel_superseded);
+
+fn a_create_that_gives_way_to_a_folder_with_no_view_panel_answers_removed(era: Era) {
     let (rig, racing) = PanelRig::racing_with(wire_options());
-    let mut wire = wire_of(&rig);
+    let mut wire = wire_of(&rig, era);
     racing.arm(
         &rig.space,
         &file_path("x"),
@@ -638,10 +662,11 @@ fn a_create_that_gives_way_to_a_folder_with_no_view_panel_answers_removed() {
     assert_eq!(rig.bytes(&file_path("x")).unwrap(), b"{not json");
 }
 
-#[test]
-fn on_disk_a_create_that_gives_way_to_a_folder_with_no_view_panel_answers_removed() {
+both_eras!(a_create_that_gives_way_to_a_folder_with_no_view_panel_answers_removed);
+
+fn on_disk_a_create_that_gives_way_to_a_folder_with_no_view_panel_answers_removed(era: Era) {
     let (rig, racing) = PanelRig::racing_on_disk(wire_options());
-    let mut wire = wire_of(&rig);
+    let mut wire = wire_of(&rig, era);
     racing.arm(
         &rig.space,
         &file_path("x"),
@@ -672,9 +697,10 @@ fn on_disk_a_create_that_gives_way_to_a_folder_with_no_view_panel_answers_remove
     );
 }
 
-#[test]
-fn panel_errors_reach_the_tools_as_their_own_codes() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(on_disk_a_create_that_gives_way_to_a_folder_with_no_view_panel_answers_removed);
+
+fn panel_errors_reach_the_tools_as_their_own_codes(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let created = wire.tool("create_panel", markdown_args("taken", "one"));
     assert!(!created.is_error, "{created:?}");
 
@@ -705,9 +731,10 @@ fn panel_errors_reach_the_tools_as_their_own_codes() {
     assert_eq!(rig.write_count(&file_path("nope")), 0);
 }
 
-#[test]
-fn the_101st_panel_is_panel_limit() {
-    let (_rig, mut wire) = rig_and_wire();
+both_eras!(panel_errors_reach_the_tools_as_their_own_codes);
+
+fn the_101st_panel_is_panel_limit(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(era);
     for n in 0..combined::core::MAX_PANELS {
         let made = wire.tool("create_panel", markdown_args(&format!("p{n}"), "x"));
         assert!(!made.is_error, "{n}: {made:?}");
@@ -715,3 +742,5 @@ fn the_101st_panel_is_panel_limit() {
     let over = wire.tool("create_panel", markdown_args("one-too-many", "x"));
     assert_eq!(over.code(), "panel_limit");
 }
+
+both_eras!(the_101st_panel_is_panel_limit);
