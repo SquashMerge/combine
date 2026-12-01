@@ -252,10 +252,30 @@ describe('dataView', () => {
     expect(view(drawn(['5'], 2, errors), pluginEntry('5')).notices).toEqual([
       'Some sources failed: jira (timeout).',
     ]);
+    const capped = pluginEntry('5', { announce: { recordType: 'combine/row@1', records: 1_000, recordsCapped: true } });
     const table = drawn(['5'], 1_000, [], 'combine/row@1');
-    expect(view(table, pluginEntry('5')).notices).toEqual(['Showing the first 1,000 records.']);
+    expect(view(table, capped).notices).toEqual(['Showing the first 1,000 records.']);
     const log = drawn(['5'], 1_000);
     expect(view(log, pluginEntry('5')).notices).toEqual([]);
+  });
+
+  it("a plugin panel's 'showing first' line follows the wire's records_capped, not a client count", () => {
+    const table = drawn(['5'], 1_000, [], 'combine/row@1');
+    // 1,000 records drawn, but the daemon says the result wasn't capped: no line.
+    const uncapped = pluginEntry('5', { announce: { recordType: 'combine/row@1', records: 1_000, recordsCapped: false } });
+    expect(view(table, uncapped).notices).toEqual([]);
+    // The daemon says capped: the line counts the announced records.
+    const capped = pluginEntry('5', { announce: { recordType: 'combine/row@1', records: 1_000, recordsCapped: true } });
+    expect(view(table, capped).notices).toEqual(['Showing the first 1,000 records.']);
+    // The kept result of a failed run keeps its line.
+    const failed = pluginEntry('5', {
+      state: 'failed',
+      error: { code: 'loader_error', message: 'boom', line: null, column: null, snippet: null },
+      announce: { recordType: 'combine/row@1', records: 1_000, recordsCapped: true, mark: 'failed' },
+    });
+    const v = view(table, failed);
+    expect(v.state).toBe('last-run-failed');
+    expect(v.notices).toEqual(['Showing the first 1,000 records.']);
   });
 
   it('a static panel: current once drawn, with the age from as_of', () => {

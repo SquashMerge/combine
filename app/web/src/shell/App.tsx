@@ -64,7 +64,7 @@ import { Notices } from './Notices';
 import { RecordsModal } from './RecordsModal';
 import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
 import { SpaceRail } from './SpaceRail';
-import { TileTree } from './TileTree';
+import { READ_ONLY_TITLE, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
 import { useAgentStatus } from './useAgentStatus';
@@ -909,7 +909,11 @@ export function App({
     noteFirstSeen(seen, panelList, inLayout, now());
     return recordsModalQueue(panelList, inLayout, seen);
   }, [selectedId, shownLayout, panelList, now]);
-  const modalPanel = panelPort !== undefined && selected !== null ? (modalQueue[0] ?? null) : null;
+  // The modal is drawn only over a live layout of a connected host: offline, its scrim would cover
+  // the rail with Pin and Close both dead. It comes back from the list once the host reconnects.
+  const modalLive = hostConnected && layout.snapshot !== null && layout.panels?.connected === true;
+  const modalPanel =
+    panelPort !== undefined && selected !== null && modalLive ? (modalQueue[0] ?? null) : null;
 
   const retry = useCallback((name: string) => void port.retryHost(name), [port]);
 
@@ -1053,7 +1057,9 @@ export function App({
           session={layout.panels?.session ?? 0}
           connected={layout.panels?.connected ?? false}
           port={panelPort}
-          busy={busyPanels.has(modalPanel.id) || !layoutEditable}
+          busy={busyPanels.has(modalPanel.id)}
+          // Pin changes the layout; Close of a scratch panel doesn't, so it works in a read-only one.
+          pinBlocked={layoutEditable ? null : READ_ONLY_TITLE}
           onClose={(revision) =>
             sendPanelAction({ kind: 'close', revision }, selected, modalPanel.id, tabLabel(panelList, modalPanel.id))
           }

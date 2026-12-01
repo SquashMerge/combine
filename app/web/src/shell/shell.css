@@ -816,6 +816,12 @@ li[data-dimmed="true"] > .terminal-entry .name {
   margin-top: 16px;
 }
 
+.records-modal-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .records-modal-waiting {
   color: var(--text-muted);
 }

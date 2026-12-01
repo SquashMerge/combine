@@ -1,6 +1,6 @@
 import type { GlyphShape } from '../model/glyphs';
 import type { MarkedText } from '../model/markedText';
-import type { PanelEntry, PanelSummary, PluginPanel } from '../model/panels';
+import type { PanelEntry, PanelSummary, PluginPanel, ResultAnnouncement } from '../model/panels';
 import { isStale, partialNotice, showingFirst, updatedAgo, viewKind } from '../model/records';
 import type { DataState } from './dataPanelMachine';
 import { viewMarked, viewState } from './viewPanelMachine';
@@ -45,7 +45,10 @@ export interface DataView {
 /** The `error.code`s of a plugin panel whose plugin this host can't run. */
 export const MISSING_PLUGIN_CODES: readonly string[] = ['plugin_missing', 'plugin_wrong_major', 'unknown_panel_type'];
 
-/** The most records a table result holds. */
+/**
+ * The most records a table result holds. Only a static records panel uses it: it has no
+ * announcement, so no `records_capped` from the daemon. A plugin panel's notice follows the wire.
+ */
 export const TABLE_RECORD_CAP = 1_000;
 
 const UNTRUSTED_COPY = "This panel's loader isn't approved on this host.";
@@ -68,13 +71,16 @@ function base(state: DataViewState, overrides: Partial<DataView> = {}): DataView
 
 const LOADING: Partial<DataView> = { glyph: 'half-ring', word: 'Loading…' };
 
-function noticesOf(state: DataState): string[] {
+/** `announcement` is a plugin panel's, whose `recordsCapped` decides the "showing first" line; null for a static panel. */
+function noticesOf(state: DataState, announcement: ResultAnnouncement | null): string[] {
   const { meta } = state;
   if (meta === null) return [];
   const notices: string[] = [];
   const partial = partialNotice(meta.errors);
   if (partial !== null) notices.push(partial);
-  if (viewKind(meta.recordType) === 'table' && meta.records === TABLE_RECORD_CAP) {
+  if (announcement !== null) {
+    if (announcement.recordsCapped) notices.push(showingFirst(announcement.records));
+  } else if (viewKind(meta.recordType) === 'table' && meta.records === TABLE_RECORD_CAP) {
     notices.push(showingFirst(TABLE_RECORD_CAP));
   }
   return notices;
@@ -99,7 +105,7 @@ function staticView(state: DataState, entry: PanelEntry, id: string, nowMs: numb
         word: 'Current',
         detail: age(state.meta?.asOf ?? null, nowMs),
         content: true,
-        notices: noticesOf(state),
+        notices: noticesOf(state, null),
       });
     case 'render_failed':
       return failure('render-failed');
@@ -109,7 +115,7 @@ function staticView(state: DataState, entry: PanelEntry, id: string, nowMs: numb
       return failure('fetch-failed');
     default: {
       const shown = state.view.shown?.status === 'rendered';
-      return base('loading', { ...LOADING, content: shown, notices: shown ? noticesOf(state) : [] });
+      return base('loading', { ...LOADING, content: shown, notices: shown ? noticesOf(state, null) : [] });
     }
   }
 }
@@ -148,7 +154,7 @@ function pluginView(
         lines: [{ text: `Couldn't refresh: ${message ?? 'the last run failed'}`, alert: true }],
         greyed: true,
         content: true,
-        notices: noticesOf(state),
+        notices: noticesOf(state, announcement),
       });
     }
     return base('failed', {
@@ -180,7 +186,7 @@ function pluginView(
     return base('loading', LOADING);
   }
   const stale = isStale(announcement.mark, plugin.refresh?.intervalSecs ?? null, announcement.asOfMs, nowMs);
-  const common = { content: true, notices: noticesOf(state) };
+  const common = { content: true, notices: noticesOf(state, announcement) };
   const ago = `· ${updatedAgo(announcement.asOfMs, nowMs)}`;
   if (stale) return base('stale', { glyph: 'dashed-ring', word: 'Stale', detail: ago, ...common });
   return base('current', { glyph: 'check', word: 'Current', detail: ago, ...common });

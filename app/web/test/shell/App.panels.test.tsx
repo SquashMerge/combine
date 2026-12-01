@@ -58,12 +58,16 @@ function layoutOf(root: LayoutNode): LayoutSnapshot {
   return { space: PATH, layoutRevision: '1' as DecimalU64, root, readOnly: false, error: null, dropped: null };
 }
 
-async function mount(panelPort: MemoryPanelPort) {
+function hostsPortOf(): MemoryHostsPort {
+  return new MemoryHostsPort(snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH), space(HOST_A, '/src/beta')])]));
+}
+
+async function mount(panelPort: MemoryPanelPort, hostsPort: MemoryHostsPort = hostsPortOf()) {
   const layoutPort = new MemoryLayoutPort();
   render(
     <App
       terminalPort={new MemoryTerminalPort()}
-      port={new MemoryHostsPort(snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH), space(HOST_A, '/src/beta')])]))}
+      port={hostsPort}
       clientStatePort={new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, saved()]]))}
       layoutPort={layoutPort}
       panelPort={panelPort}
@@ -808,23 +812,21 @@ describe('App records modal and approval', () => {
       }),
     );
 
+  const modalRoot: LayoutNode = {
+    type: 'split',
+    dir: 'h',
+    ratio: 0.5,
+    a: { type: 'tile', id: 't1', panels: ['p0'], active: 'p0' },
+    b: { type: 'tile', id: 't2', panels: [], active: null },
+  };
+
   async function setup() {
     const panelPort = new MemoryPanelPort();
     panelPort.autoAnswer((panel) => (panel === 'p0' ? content('p0') : recordsContent(panel, '3')));
-    const layoutPort = await mount(panelPort);
-    act(() =>
-      layoutPort.push(
-        HOST_A,
-        layoutOf({
-          type: 'split',
-          dir: 'h',
-          ratio: 0.5,
-          a: { type: 'tile', id: 't1', panels: ['p0'], active: 'p0' },
-          b: { type: 'tile', id: 't2', panels: [], active: null },
-        }),
-      ),
-    );
-    return { panelPort, layoutPort };
+    const hostsPort = hostsPortOf();
+    const layoutPort = await mount(panelPort, hostsPort);
+    act(() => layoutPort.push(HOST_A, layoutOf(modalRoot)));
+    return { panelPort, layoutPort, hostsPort };
   }
   const base = (): PanelSummary => ({ ...summary('p0'), lifetime: 'persistent' });
   const dialog = () => screen.getByRole('dialog');
@@ -865,6 +867,80 @@ describe('App records modal and approval', () => {
         layoutPort.calls.filter((call) => call.kind === 'mutate').flatMap((call) => (call.kind === 'mutate' ? call.ops : [])),
       ).toEqual([{ op: 'add_panel', panel: 'a', tile: 't1' }]),
     );
+  });
+
+  it('the modal opening leaves the focus where it was, and typed Enter or Space does nothing to it', async () => {
+    const { panelPort } = await setup();
+    const input = document.createElement('textarea');
+    document.body.append(input);
+    input.focus();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    expect(document.activeElement).toBe(input);
+    for (const key of ['Enter', ' ']) {
+      fireEvent.keyDown(input, { key });
+      fireEvent.keyUp(input, { key });
+    }
+    expect(document.activeElement).toBe(input);
+    expect(panelPort.actions).toEqual([]);
+    expect(dialog()).toBeTruthy();
+    // Cmd+K doesn't open the palette over the modal: it moves the focus into the modal.
+    fireEvent.keyDown(input, { key: 'k', metaKey: true });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    expect(document.activeElement).toBe(dialog());
+    input.remove();
+  });
+
+  it('the modal is not drawn while the host is offline, and comes back on reconnect', async () => {
+    const { panelPort, layoutPort, hostsPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    act(() => {
+      layoutPort.emit({ kind: 'disconnected', hostId: HOST_A });
+      panelPort.emit({ kind: 'disconnected', hostId: HOST_A });
+      hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 });
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.querySelector('.records-modal-backdrop')).toBeNull();
+    // Nothing blocks the palette any more.
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(screen.getByRole('dialog', { name: 'Command palette' })).not.toBeNull();
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    act(() => hostsPort.setConnection('mac', { kind: 'connected' }));
+    await waitFor(() => expect(layoutPort.calls.filter((c) => c.kind === 'watch')).toHaveLength(2));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    act(() => layoutPort.push(HOST_A, { ...layoutOf(modalRoot), layoutRevision: '2' as DecimalU64 }));
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Findings a' })).toBeTruthy());
+    expect(panelPort.actions).toEqual([]);
+  });
+
+  it('the modal is not drawn over an offline layout while the host still reads connected', async () => {
+    const { panelPort, layoutPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('in a read-only layout, Close works and Pin is disabled with the reason', async () => {
+    const { panelPort, layoutPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog().querySelector('[data-view-state="current"]')).not.toBeNull());
+    act(() => layoutPort.push(HOST_A, { ...layoutOf(modalRoot), layoutRevision: '2' as DecimalU64, readOnly: true }));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Pin' }) as HTMLButtonElement).disabled).toBe(true));
+    const pin = screen.getByRole('button', { name: 'Pin' }) as HTMLButtonElement;
+    expect(pin.title).toBe('This layout is read-only');
+    expect(within(dialog()).getByText('This layout is read-only')).toBeTruthy();
+    fireEvent.click(pin);
+    expect(panelPort.actions).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(panelPort.actions.map((a) => [a.kind, a.panel, a.revision])).toEqual([['close', 'a', '3']]);
+    await act(async () => panelPort.actions[0]?.resolve());
+    emitList(panelPort, [base()]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(layoutPort.calls.filter((call) => call.kind === 'mutate')).toEqual([]);
   });
 
   it('a failed pin shows its error and places nothing', async () => {

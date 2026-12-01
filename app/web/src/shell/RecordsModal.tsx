@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import type { PanelSummary } from '../model/panels';
 import { DataPanel } from '../panels/DataPanel';
+import { useGlobalShortcut } from './useGlobalShortcut';
 
 interface RecordsModalProps {
   hostId: HostId;
@@ -14,8 +15,10 @@ interface RecordsModalProps {
   connected: boolean;
   port: PanelPort;
   openUrlPort?: OpenUrlPort;
-  /** Close and Pin are held while the panel has an action in flight, or the layout can't be changed. */
+  /** Close and Pin are held while the panel has an action in flight. */
   busy: boolean;
+  /** Why Pin is unavailable, such as a read-only layout, or null. Closing a scratch panel never needs the layout. */
+  pinBlocked: string | null;
   onClose: (revision: DecimalU64) => void;
   onPin: () => void;
 }
@@ -23,6 +26,11 @@ interface RecordsModalProps {
 /**
  * A scratch records panel over the window. Close deletes the panel, so Escape is unbound and the
  * backdrop is not a way out: only the buttons answer.
+ *
+ * It opens on its own when an agent's panel lands, so it never takes the focus: keys typed into a
+ * terminal stay there. The user clicks a button, Tabs in, or presses Cmd+K (which can't open the
+ * palette over it) to move the focus into it. Once inside, Tab cycles within it. When it goes, the
+ * focus returns to where it came from, but only if the focus was inside it.
  */
 export function RecordsModal({
   hostId,
@@ -34,19 +42,39 @@ export function RecordsModal({
   port,
   openUrlPort,
   busy,
+  pinBlocked,
   onClose,
   onPin,
 }: RecordsModalProps) {
   const [shown, setShown] = useState<DecimalU64 | null>(null);
-  const pin = useRef<HTMLButtonElement>(null);
+  const dialog = useRef<HTMLDivElement>(null);
+  // Where the focus was before it entered the modal: the element focused when the modal opened,
+  // replaced by the element the focus last came in from.
+  const cameFrom = useRef<Element | null>(null);
 
-  useEffect(() => {
-    const previous = document.activeElement;
-    pin.current?.focus();
+  useLayoutEffect(() => {
+    cameFrom.current = document.activeElement;
+    // A layout effect's cleanup runs before the modal leaves the document, so it still sees whether
+    // the focus is inside it.
     return () => {
-      if (previous instanceof HTMLElement) previous.focus();
+      const root = dialog.current;
+      const previous = cameFrom.current;
+      if (root === null || !root.contains(document.activeElement)) return;
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
     };
   }, []);
+
+  // Cmd+K is the keyboard's way in from a terminal that keeps Tab for itself.
+  const enter = useCallback(() => {
+    const root = dialog.current;
+    if (root !== null && !root.contains(document.activeElement)) root.focus();
+  }, []);
+  useGlobalShortcut('k', enter);
+
+  function onFocus(event: React.FocusEvent) {
+    const from = event.relatedTarget;
+    if (from instanceof Element && !event.currentTarget.contains(from)) cameFrom.current = from;
+  }
 
   function onKeyDown(event: React.KeyboardEvent) {
     if (event.key !== 'Tab') return;
@@ -54,10 +82,11 @@ export function RecordsModal({
     const first = buttons[0];
     const last = buttons[buttons.length - 1];
     if (first === undefined || last === undefined) return;
-    if (event.shiftKey && document.activeElement === first) {
+    const onDialog = document.activeElement === dialog.current;
+    if (event.shiftKey && (onDialog || document.activeElement === first)) {
       event.preventDefault();
       last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
+    } else if (!event.shiftKey && (onDialog || document.activeElement === last)) {
       event.preventDefault();
       first.focus();
     }
@@ -65,12 +94,14 @@ export function RecordsModal({
 
   const title = panel.title ?? panel.id;
   return (
-    <div className="confirm-backdrop records-modal-backdrop" onKeyDown={onKeyDown}>
+    <div className="confirm-backdrop records-modal-backdrop" onKeyDown={onKeyDown} onFocus={onFocus}>
+      {/* Not aria-modal: the page behind keeps the focus, and keys typed there still go there. */}
       <div
+        ref={dialog}
         className="records-modal"
         role="dialog"
-        aria-modal="true"
         aria-labelledby="records-modal-title"
+        tabIndex={-1}
       >
         <h2 id="records-modal-title">{title}</h2>
         <div className="records-modal-body">
@@ -89,14 +120,23 @@ export function RecordsModal({
           />
         </div>
         <div className="records-modal-footer">
-          {waiting > 0 && <span className="records-modal-waiting">{waiting} more waiting</span>}
+          {(waiting > 0 || pinBlocked !== null) && (
+            <div className="records-modal-notes">
+              {waiting > 0 && <span className="records-modal-waiting">{waiting} more waiting</span>}
+              {pinBlocked !== null && (
+                <span id="records-modal-pin-blocked" className="records-modal-waiting">
+                  {pinBlocked}
+                </span>
+              )}
+            </div>
+          )}
           <div className="confirm-actions">
             <button
-              ref={pin}
               type="button"
-              disabled={busy}
+              disabled={busy || pinBlocked !== null}
               onClick={onPin}
-              title="Keep it in the project"
+              title={pinBlocked ?? 'Keep it in the project'}
+              {...(pinBlocked === null ? {} : { 'aria-describedby': 'records-modal-pin-blocked' })}
             >
               Pin
             </button>
