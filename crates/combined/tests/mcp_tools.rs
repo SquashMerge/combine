@@ -214,6 +214,24 @@ fn reads_and_protocol_methods_write_no_audit_line() {
     assert_eq!(rig.audit.lines().len(), before);
 }
 
+#[test]
+fn run_loader_states_the_result_caps_and_asks_for_one_page() {
+    let (_rig, mut wire) = rig_and_wire();
+    let listed = wire.call("tools/list", json!({}));
+    let description = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == "run_loader")
+        .and_then(|tool| tool["description"].as_str())
+        .expect("run_loader is listed");
+    assert!(description.contains(
+        "960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points per series"
+    ));
+    assert!(description.contains("one page (gh ... --limit, JQL maxResults)"));
+    assert!(description.contains("only the fields you show (gh ... --json number,title,...)"));
+}
+
 // AC13
 
 #[test]

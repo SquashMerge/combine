@@ -1223,7 +1223,7 @@ fn production_limits_follow_the_engine() {
     assert_eq!(settings.limits.host_permits, 1);
     assert_eq!(settings.limits.space_permits, 1);
     assert_eq!(settings.limits.queue_max, 64);
-    assert_eq!(settings.limits.results_max_bytes, 268_435_456);
+    assert_eq!(settings.limits.results_max_bytes, 134_217_728);
     assert_eq!(settings.timing.busy_retry_ms, 1_000);
     assert_eq!((SPEC_HOST_RUNS, SPEC_SPACE_RUNS), (8, 3));
 }
@@ -1311,7 +1311,7 @@ fn last_good_results_stay_within_256_mib() {
         .filter(|id| rig.sched.last_good(&a, id).is_some())
         .collect();
     assert_eq!(held, ["p2", "p3"]);
-    assert_eq!(RESULTS_MAX_BYTES, 256 * 1024 * 1024);
+    assert_eq!(RESULTS_MAX_BYTES, 128 * 1024 * 1024);
 }
 
 #[test]

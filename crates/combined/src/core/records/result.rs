@@ -13,10 +13,11 @@ use super::time::{format_rfc3339_ms, parse_rfc3339, parse_rfc3339_ms};
 use crate::model::json_len;
 use crate::ports::{LoaderOutput, LoaderRun, RunErrorCode};
 
-pub const RESULT_MAX_BYTES: usize = 8_388_608;
+pub const RESULT_MAX_BYTES: usize = 983_040;
 pub const RESULT_MAX_DEPTH: usize = 32;
-pub const RECORD_MAX_BYTES: usize = 16_384;
-pub const TABLE_RECORDS_MAX: usize = 10_000;
+pub const RECORD_MAX_BYTES: usize = 8_192;
+pub const TABLE_RECORDS_MAX: usize = 1_000;
+const SERIES_POINTS_MAX: usize = 1_000;
 pub const EXT_MAX_BYTES: usize = 4_096;
 pub const CELLS_MAX: usize = 32;
 pub const TAGS_MAX: usize = 16;
@@ -439,6 +440,16 @@ fn check_result_as_of(
             "/records",
             &format!(
                 "holds {} records; a table result holds at most {TABLE_RECORDS_MAX}",
+                records.len()
+            ),
+        )));
+    }
+
+    if descriptor.record_type == RecordType::Series && records.len() > SERIES_POINTS_MAX {
+        return Err(envelope_violation(at(
+            "/records",
+            &format!(
+                "holds {} points; a series result holds at most {SERIES_POINTS_MAX}",
                 records.len()
             ),
         )));

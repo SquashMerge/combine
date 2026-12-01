@@ -958,28 +958,28 @@ fn record_urls_follow_the_url_rule() {
 }
 
 #[test]
-fn a_result_over_8_mib_is_invalid() {
-    let at_limit = format!("\"{}\"", " ".repeat(8_388_606));
-    assert_eq!(at_limit.len(), 8_388_608);
+fn a_result_over_960_kib_is_invalid() {
+    let at_limit = format!("\"{}\"", " ".repeat(983_038));
+    assert_eq!(at_limit.len(), 983_040);
     let refused = refusal(check(&plain("combine/log@1"), &at_limit));
     assert_eq!(
         refused.summary,
         "the result must be an envelope object or an array of records"
     );
-    let over = " ".repeat(8_388_609);
+    let over = " ".repeat(983_041);
     let refused = refusal(check(&plain("combine/log@1"), &over));
     assert_eq!(
         refused.summary,
-        "the result is 8388609 bytes of JSON; the limit is 8388608"
+        "the result is 983041 bytes of JSON; the limit is 983040"
     );
     assert_eq!((refused.index, refused.pointer.as_str()), (None, ""));
 }
 
 #[test]
-fn a_record_over_16_kib_is_invalid() {
+fn a_record_over_8_kib_is_invalid() {
     let sized = |total: usize| {
         let build = |tail: usize| {
-            let mut labels = vec!["l".repeat(4_000); 4];
+            let mut labels = vec!["l".repeat(1_500); 4];
             labels.push("m".repeat(tail));
             with(issue(), "labels", json!(labels))
         };
@@ -990,39 +990,64 @@ fn a_record_over_16_kib_is_invalid() {
         assert_eq!(serde_json::to_string(&record).expect("json").len(), total);
         record
     };
-    assert!(records(&plain("combine/issue@1"), vec![sized(16_384)]).is_ok());
+    assert!(records(&plain("combine/issue@1"), vec![sized(8_192)]).is_ok());
     let refused = refusal(records(
         &plain("combine/issue@1"),
-        vec![issue(), sized(16_385)],
+        vec![issue(), sized(8_193)],
     ));
     assert_eq!(refused.index, Some(1));
     assert_eq!(refused.pointer, "");
     assert_eq!(
         refused.summary,
-        "record 1 is 16385 bytes of JSON; a record holds at most 16384"
+        "record 1 is 8193 bytes of JSON; a record holds at most 8192"
     );
 }
 
 #[test]
-fn a_table_result_over_10000_records_is_invalid() {
+fn a_series_result_over_1000_points_is_invalid() {
+    let points = |n: usize| {
+        let items: Vec<String> = (0..n)
+            .map(|i| json!({"series": "s", "x": i.to_string(), "y": 1}).to_string())
+            .collect();
+        format!("[{}]", items.join(","))
+    };
+    let descriptor = series_descriptor("category");
+    assert_eq!(
+        check(&descriptor, &points(1_000))
+            .expect("at the cap")
+            .records
+            .len(),
+        1_000
+    );
+    let refused = refusal(check(&descriptor, &points(1_001)));
+    assert_eq!(refused.pointer, "/records");
+    assert_eq!(
+        refused.summary,
+        "the value at the pointer holds 1001 points; a series result holds at most 1000"
+    );
+    assert_eq!(refused.index, None);
+}
+
+#[test]
+fn a_table_result_over_1000_records_is_invalid() {
     let lines = |n: usize| {
         let items: Vec<String> = (0..n).map(|_| log().to_string()).collect();
         format!("[{}]", items.join(","))
     };
-    let valid = check(&plain("combine/log@1"), &lines(10_001)).expect("a log is not a table");
-    assert_eq!(valid.records.len(), 10_001);
+    let valid = check(&plain("combine/log@1"), &lines(1_001)).expect("a log is not a table");
+    assert_eq!(valid.records.len(), 1_001);
     let rows = |n: usize| {
         let items: Vec<String> = (0..n)
             .map(|i| json!({"key": i.to_string(), "cells": {}}).to_string())
             .collect();
         format!("[{}]", items.join(","))
     };
-    assert!(check(&row_descriptor(), &rows(10_000)).is_ok());
-    let refused = refusal(check(&row_descriptor(), &rows(10_001)));
+    assert!(check(&row_descriptor(), &rows(1_000)).is_ok());
+    let refused = refusal(check(&row_descriptor(), &rows(1_001)));
     assert_eq!(refused.pointer, "/records");
     assert_eq!(
         refused.summary,
-        "the value at the pointer holds 10001 records; a table result holds at most 10000"
+        "the value at the pointer holds 1001 records; a table result holds at most 1000"
     );
     assert_eq!(refused.index, None);
 }

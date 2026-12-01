@@ -256,7 +256,7 @@ fn stdin_is_empty() {
 }
 
 #[test]
-fn exactly_10_mb_is_accepted_and_one_byte_more_is_refused() {
+fn exactly_2_mb_is_accepted_and_one_byte_more_is_refused() {
     let rig = Rig::new();
     let cap = CLI_OUTPUT_MAX_BYTES.to_string();
     let over = (CLI_OUTPUT_MAX_BYTES + 1).to_string();

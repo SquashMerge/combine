@@ -28,7 +28,7 @@ pub const SPEC_SPACE_RUNS: usize = 3;
 /// The most runs that wait for a permit; past that the oldest lowest-priority run is deferred.
 pub const QUEUE_MAX: usize = 64;
 /// The most bytes of last good result text the host holds.
-pub const RESULTS_MAX_BYTES: usize = 268_435_456;
+pub const RESULTS_MAX_BYTES: usize = 134_217_728;
 /// The most approvals the daemon holds in memory until trust.json shows them.
 pub const APPROVAL_OVERLAY_MAX: usize = 4_096;
 /// The turn rule (D50): after this many dispatches since the last initial load, a waiting
