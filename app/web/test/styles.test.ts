@@ -343,13 +343,14 @@ describe('focus and opacity', () => {
     }
   });
 
-  it('uses opacity only for disabled controls, the offline tile and the stale screen', () => {
+  it('uses opacity only for disabled controls, the offline tile, the stale screen and the greyed last good result', () => {
     const used = rules
       .filter((r) => r.declarations['opacity'] !== undefined)
       .map((r) => `${r.selector} = ${r.declarations['opacity']}`)
       .sort();
     expect(used).toEqual(
       [
+        '.data-panel-content[data-greyed] = var(--disabled-opacity)',
         '.layout[data-offline] .tile = 0.85',
         '.terminal-view__viewport[data-dimmed="true"] = 0.4',
         'button:disabled, button[aria-disabled="true"] = var(--disabled-opacity)',
