@@ -96,6 +96,14 @@ fn listed_ids(panels: &Panels) -> Vec<&str> {
         .collect()
 }
 
+fn closed_ids(panels: &Panels) -> Vec<&str> {
+    panels
+        .closed
+        .iter()
+        .map(|panel| panel.id.as_str())
+        .collect()
+}
+
 fn encoded(panels: &Panels) -> Vec<u8> {
     DaemonMessage::Panels(panels.clone()).encode().unwrap()
 }
@@ -170,24 +178,30 @@ fn expect_error(client: &WireClient, request: u64) -> ErrorMessage {
 #[test]
 fn the_panels_message_is_byte_identical_with_a_plugin_panel_folder() {
     let rig = loaded_rig();
-    for id in ["a", "b"] {
+    for id in ["a", "b", "c"] {
         let made = rig.create(named(id, markdown("# one"))).unwrap();
         rig.wait_state(&made.id, PanelState::Validated);
     }
+    rig.panels.close(&rig.space, "c").unwrap();
     let mut before = rig.client();
     let (_, without) = watch_panels(&mut before, &rig.space, 1);
     assert_eq!(listed_ids(&without), ["a", "b"]);
+    assert_eq!(closed_ids(&without), ["c"]);
 
     write_plugin(&rig, "plug");
+    rig.panels.close(&rig.space, "plug").unwrap();
     let mut after = rig.client();
     let (_, with) = watch_panels(&mut after, &rig.space, 1);
 
     assert_eq!(listed_ids(&with), ["a", "b"]);
-    assert!(
-        with.closed.is_empty() && with.skipped.is_empty(),
-        "{with:?}"
-    );
+    assert_eq!(closed_ids(&with), ["c"]);
+    assert!(with.skipped.is_empty(), "{with:?}");
     assert_eq!(encoded(&with), encoded(&without));
+    assert_eq!(
+        next_panels(&before, QUIET),
+        None,
+        "a push to the first watcher"
+    );
 }
 
 #[test]
