@@ -483,13 +483,13 @@ fn row_args() -> String {
     .to_string()
 }
 
-/// A row of four 3,900-byte cells: about 15.7 KiB of JSON text.
+/// A row of four 1,950-byte cells: about 7.85 KiB of JSON text.
 fn fat_row(n: usize) -> Value {
     let cells: serde_json::Map<String, Value> = (0..4)
         .map(|c| {
             (
                 format!("c{c}"),
-                Value::String(format!("{}{n}", "a".repeat(3_899))),
+                Value::String(format!("{}{n}", "a".repeat(1_949))),
             )
         })
         .collect();
@@ -502,7 +502,7 @@ fn the_reply_stays_within_64_kib_and_keeps_whole_records() {
     let records: Vec<Value> = (0..20).map(fat_row).collect();
     for record in &records {
         let size = record.to_string().len();
-        assert!((15_600..16_384).contains(&size), "{size}");
+        assert!((7_700..8_192).contains(&size), "{size}");
     }
     let output = LoaderOutput::Returned(Value::Array(records.clone()).to_string());
     let api = LoaderApi::returning(output);

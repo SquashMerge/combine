@@ -21,7 +21,7 @@ use crate::ports::{
 pub const SOURCE_PERMITS: usize = 8;
 
 /// The most bytes the cache holds: each entry's output, its key and its bookkeeping.
-pub const SOURCE_CACHE_MAX_BYTES: usize = 134_217_728;
+pub const SOURCE_CACHE_MAX_BYTES: usize = 67_108_864;
 
 /// The most entries the cache holds, whatever their size.
 pub const SOURCE_CACHE_MAX_ENTRIES: usize = 16_384;
