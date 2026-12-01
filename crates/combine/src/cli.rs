@@ -7,12 +7,13 @@ use std::process::ExitCode;
 use combine_protocol::PROTOCOL_VERSION;
 
 use crate::approvals::{self, ApprovalsAction, TtyConfirm};
-use crate::{relay, settings, socket};
+use crate::{plugins, relay, settings, socket};
 
 pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine approvals list [--config <path>]
        combine approvals approve <label> [--config <path>]
        combine approvals revoke <label> [--config <path>]
+       combine plugin install <dir> [--project <path>] [--config <path>]
        combine --version";
 
 /// What the command line asks for.
@@ -24,6 +25,11 @@ pub enum Invocation {
     },
     Approvals {
         action: ApprovalsAction,
+        config: Option<PathBuf>,
+    },
+    PluginInstall {
+        dir: PathBuf,
+        project: Option<PathBuf>,
         config: Option<PathBuf>,
     },
     Version,
@@ -41,6 +47,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Invocation, String> {
         Some("help" | "--help") => no_more(args, Invocation::Help),
         Some("mcp") => parse_mcp(args),
         Some("approvals") => parse_approvals(args),
+        Some("plugin") => parse_plugin(args),
         _ => Err(format!("unknown subcommand {}", first.to_string_lossy())),
     }
 }
@@ -119,6 +126,49 @@ fn parse_approvals(mut args: impl Iterator<Item = OsString>) -> Result<Invocatio
     Ok(Invocation::Approvals { action, config })
 }
 
+fn parse_plugin(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    let Some(action) = args.next() else {
+        return Err("plugin needs install <dir>".to_string());
+    };
+    if action.to_str() != Some("install") {
+        return Err(format!(
+            "unknown plugin action {}",
+            action.to_string_lossy()
+        ));
+    }
+    let mut dir: Option<PathBuf> = None;
+    let mut project = None;
+    let mut config = None;
+    while let Some(arg) = args.next() {
+        let slot = match arg.to_str() {
+            Some("--project") => Some((&mut project, "--project")),
+            Some("--config") => Some((&mut config, "--config")),
+            _ => None,
+        };
+        if let Some((slot, name)) = slot {
+            if slot.is_some() {
+                return Err(format!("{name} was given twice"));
+            }
+            match args.next() {
+                Some(value) => *slot = Some(PathBuf::from(value)),
+                None => return Err(format!("{name} needs a value")),
+            }
+        } else if dir.is_none() && !arg.to_string_lossy().starts_with("--") {
+            dir = Some(PathBuf::from(arg));
+        } else {
+            return Err(format!("unexpected argument {}", arg.to_string_lossy()));
+        }
+    }
+    match dir {
+        Some(dir) => Ok(Invocation::PluginInstall {
+            dir,
+            project,
+            config,
+        }),
+        None => Err("plugin needs install <dir>".to_string()),
+    }
+}
+
 fn usage_error(reason: &str) -> ExitCode {
     eprintln!("combine: {reason}");
     eprintln!("{USAGE}");
@@ -157,6 +207,24 @@ pub fn main() -> ExitCode {
             ExitCode::from(approvals::run(
                 &action,
                 &path,
+                &mut TtyConfirm,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            ))
+        }
+        Invocation::PluginInstall {
+            dir,
+            project,
+            config,
+        } => {
+            let trust_dir = match plugins::trust_dir_path(config, home().as_deref()) {
+                Ok(path) => path,
+                Err(reason) => return usage_error(&reason),
+            };
+            ExitCode::from(plugins::run(
+                &dir,
+                project.as_deref(),
+                &trust_dir,
                 &mut TtyConfirm,
                 &mut std::io::stdout().lock(),
                 &mut std::io::stderr().lock(),
@@ -215,9 +283,22 @@ mod tests {
         })
     }
 
+    fn plugin_install(
+        dir: &str,
+        project: Option<&str>,
+        config: Option<&str>,
+    ) -> Result<Invocation, String> {
+        Ok(Invocation::PluginInstall {
+            dir: PathBuf::from(dir),
+            project: project.map(PathBuf::from),
+            config: config.map(PathBuf::from),
+        })
+    }
+
     #[test]
     fn the_parse_table() {
-        let table: Vec<(Vec<&str>, Result<Invocation, String>)> = vec![
+        let table: Vec<(Vec<&str>, Result<Invocation, String>)> =
+            vec![
             (vec!["mcp"], mcp(None, None)),
             (vec!["mcp", "--socket", "/a"], mcp(Some("/a"), None)),
             (vec!["mcp", "--config", "/c"], mcp(None, Some("/c"))),
@@ -311,6 +392,54 @@ mod tests {
                 vec!["approvals", "list", "--config"],
                 Err("--config needs a value".into()),
             ),
+            (vec!["plugin"], Err("plugin needs install <dir>".into())),
+            (
+                vec!["plugin", "install"],
+                Err("plugin needs install <dir>".into()),
+            ),
+            (
+                vec!["plugin", "install", "--project", "/p"],
+                Err("plugin needs install <dir>".into()),
+            ),
+            (
+                vec!["plugin", "remove", "x"],
+                Err("unknown plugin action remove".into()),
+            ),
+            (
+                vec!["plugin", "install", "./jira"],
+                plugin_install("./jira", None, None),
+            ),
+            (
+                vec![
+                    "plugin", "install", "--config", "/c/daemon.json", "./jira", "--project",
+                    "/p",
+                ],
+                plugin_install("./jira", Some("/p"), Some("/c/daemon.json")),
+            ),
+            (
+                vec!["plugin", "install", "a", "b"],
+                Err("unexpected argument b".into()),
+            ),
+            (
+                vec!["plugin", "install", "a", "--bogus"],
+                Err("unexpected argument --bogus".into()),
+            ),
+            (
+                vec!["plugin", "install", "a", "--project", "/p", "--project", "/q"],
+                Err("--project was given twice".into()),
+            ),
+            (
+                vec!["plugin", "install", "a", "--config", "/p", "--config", "/q"],
+                Err("--config was given twice".into()),
+            ),
+            (
+                vec!["plugin", "install", "a", "--project"],
+                Err("--project needs a value".into()),
+            ),
+            (
+                vec!["plugin", "install", "a", "--config"],
+                Err("--config needs a value".into()),
+            ),
         ];
         for (input, expected) in table {
             assert_eq!(parse(args(&input)), expected, "{input:?}");
@@ -324,10 +453,11 @@ mod tests {
             "combine approvals list [--config <path>]",
             "combine approvals approve <label> [--config <path>]",
             "combine approvals revoke <label> [--config <path>]",
+            "combine plugin install <dir> [--project <path>] [--config <path>]",
             "combine --version",
         ] {
             assert!(USAGE.contains(form), "{form}");
         }
-        assert_eq!(USAGE.lines().count(), 5);
+        assert_eq!(USAGE.lines().count(), 6);
     }
 }

@@ -16,6 +16,8 @@ mod panel_file;
 mod panel_store;
 mod panel_wire;
 mod panels;
+mod params;
+mod plugins;
 mod records;
 mod render_status;
 mod sources;
@@ -24,6 +26,7 @@ mod spawn;
 mod status_push;
 mod terminal_actions;
 mod terminal_list;
+mod trust;
 
 pub use caller::{resolve_caller, CallerMatch, ResolvedCaller};
 pub use config::{ConfigError, CoreConfig, EVENT_OVERHEAD};
@@ -81,6 +84,13 @@ pub use panels::{
     DEFAULT_ROWS, MAX_PANELS, PANELS_DIR, PANEL_FILE, PANEL_ID_MAX_BYTES, PANEL_LIST_MAX,
     PANEL_MAX_BYTES, REASON_MAX_BYTES,
 };
+pub use params::{
+    check_panel_params, check_value, resolve_params, ParamLevel, ParamResolution, ParamsProblem,
+    ResolvedParam, SettingsInput, RESOLVED_PARAMS_MAX_BYTES,
+};
+pub use plugins::{
+    check_plugin, panel_descriptor, resolve, Availability, LockInput, PluginFacts, Resolved,
+};
 pub use records::{
     check_result, finish_run, format_rfc3339_ms, parse_rfc3339_ms, valid_url, Column, ColumnSpec,
     ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode,
@@ -107,3 +117,6 @@ pub use terminal_actions::{
     MAX_TERMINAL_ACTIONS_IN_FLIGHT,
 };
 pub use terminal_list::{ListChange, TerminalList};
+pub use trust::{
+    agent_approval, ExecutionManifest, Problem, ProblemCode, TrustView, EXECUTION_MANIFEST_VERSION,
+};

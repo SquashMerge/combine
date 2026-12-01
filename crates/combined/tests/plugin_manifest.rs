@@ -1,0 +1,530 @@
+//! plugin.json: the strict parse, the three phases of checks, the plugin hash and the grammars.
+
+use combined::core::check_plugin;
+use combined::model::{
+    check_loader_files, file_list_text, parse_plugin_manifest, parse_strict, plugin_hash,
+    valid_param_name, valid_plugin_path, valid_settings_key, ManifestErrorKind, ParamKind,
+    PluginRef, RefreshPolicy, Release, StrictJsonError,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+fn base() -> Value {
+    json!({
+        "version": 1, "name": "jira", "release": "1.2.0", "description": "Jira issues",
+        "capabilities": { "cli": ["jira-search", "gh"] },
+        "panels": { "issue-list": {
+            "title": "Issues", "produces": "combine/issue@1", "min_minor": 0,
+            "loader": "panels/issue-list/loader.js",
+            "refresh": { "interval_secs": 120 },
+            "paging": { "mode": "snapshot", "key": "/ref" },
+            "params": { "type": "object", "additionalProperties": false, "required": ["project"],
+                "properties": {
+                    "project": { "type": "string", "title": "Jira project",
+                        "pattern": "^[A-Z][A-Z0-9_]{0,31}$", "x-combine-setting": "jira.project" },
+                    "jql": { "type": "string", "maxLength": 1024, "default": "statusCategory != Done" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 } } } } }
+    })
+}
+
+fn parse(value: &Value) -> Result<combined::model::PluginManifest, (ManifestErrorKind, String)> {
+    parse_plugin_manifest(value.to_string().as_bytes()).map_err(|error| (error.kind, error.detail))
+}
+
+fn with(edit: impl FnOnce(&mut Value)) -> Value {
+    let mut value = base();
+    edit(&mut value);
+    value
+}
+
+fn panel(value: &mut Value) -> &mut Value {
+    &mut value["panels"]["issue-list"]
+}
+
+fn prop<'a>(value: &'a mut Value, name: &str) -> &'a mut Value {
+    &mut value["panels"]["issue-list"]["params"]["properties"][name]
+}
+
+#[test]
+fn a_valid_manifest_parses_every_field() {
+    let manifest = parse(&base()).unwrap();
+    assert_eq!(manifest.name, "jira");
+    assert_eq!(
+        manifest.release,
+        Release {
+            major: 1,
+            minor: 2,
+            patch: 0
+        }
+    );
+    assert_eq!(manifest.description.as_deref(), Some("Jira issues"));
+    assert_eq!(manifest.capabilities, ["gh", "jira-search"]);
+    let issue = &manifest.panels["issue-list"];
+    assert_eq!(issue.title, "Issues");
+    assert_eq!(issue.produces, "combine/issue@1");
+    assert_eq!(issue.min_minor, 0);
+    assert_eq!(issue.loader, "panels/issue-list/loader.js");
+    assert_eq!(issue.refresh, RefreshPolicy::Interval { secs: 120 });
+    assert_eq!(
+        issue.paging,
+        Some(json!({ "mode": "snapshot", "key": "/ref" }))
+    );
+    assert!(issue.columns.is_none() && issue.x_axis.is_none());
+    assert_eq!(
+        issue.params.required.iter().collect::<Vec<_>>(),
+        ["project"]
+    );
+    let project = &issue.params.properties["project"];
+    assert_eq!(project.kind, ParamKind::String);
+    assert_eq!(project.title.as_deref(), Some("Jira project"));
+    assert_eq!(project.setting.as_deref(), Some("jira.project"));
+    assert_eq!(
+        project.pattern.as_ref().unwrap().text,
+        "^[A-Z][A-Z0-9_]{0,31}$"
+    );
+    let limit = &issue.params.properties["limit"];
+    assert_eq!(limit.kind, ParamKind::Integer);
+    assert_eq!(limit.minimum, Some(1.into()));
+    assert_eq!(limit.maximum, Some(500.into()));
+    assert_eq!(limit.default, Some(json!(100)));
+    assert_eq!(issue.params.properties["jql"].max_length, Some(1024));
+    assert_eq!(check_plugin(&manifest), Ok(()));
+
+    let minimal = json!({ "version": 1, "name": "a", "release": "0.0.1", "panels": { "p": {
+        "title": "P", "produces": "combine/log@1", "loader": "l.js" } } });
+    let minimal = parse(&minimal).unwrap();
+    assert!(minimal.capabilities.is_empty() && minimal.description.is_none());
+    assert_eq!(minimal.panels["p"].refresh, RefreshPolicy::Manual);
+    assert!(minimal.panels["p"].params.properties.is_empty());
+}
+
+fn long(n: usize) -> String {
+    "x".repeat(n)
+}
+
+#[test]
+fn each_refusal_has_its_kind_and_message() {
+    use ManifestErrorKind::*;
+    let params =
+        |edit: &dyn Fn(&mut Value)| with(|v| edit(&mut v["panels"]["issue-list"]["params"]));
+    let cases: Vec<(Value, ManifestErrorKind, String)> = vec![
+        (with(|v| v["name"] = json!("SECRET-156")), Plugin,
+            "name must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter".into()),
+        (with(|v| v["release"] = json!("01.2.0")), Plugin,
+            "release must be MAJOR.MINOR.PATCH, each a number of at most 9 digits without leading zeros".into()),
+        (with(|v| v["description"] = json!("a\nb")), Plugin,
+            "description must be a string of at most 1024 bytes with no control characters".into()),
+        (with(|v| { v.as_object_mut().unwrap().remove("name"); }), Schema, "name is missing".into()),
+        (with(|v| { v.as_object_mut().unwrap().remove("panels"); }), Schema, "panels is missing".into()),
+        (with(|v| v["panels"] = json!([])), Schema, "panels must be an object".into()),
+        (with(|v| v["name"] = json!(5)), Schema, "name must be a string".into()),
+        (with(|v| v["SECRET-156"] = json!(1)), Schema,
+            "plugin.json has a field that isn't part of the manifest".into()),
+        (with(|v| v["version"] = json!(2)), Version, "plugin.json must be an object whose version is 1".into()),
+        (with(|v| v["version"] = json!(1.0)), Version, "plugin.json must be an object whose version is 1".into()),
+        (with(|v| v["capabilities"] = json!({ "net": [] })), Capabilities,
+            "capabilities has a field other than cli".into()),
+        (with(|v| v["capabilities"] = json!({ "cli": "gh" })), Capabilities,
+            "capabilities.cli must be a list of strings".into()),
+        (with(|v| v["capabilities"] = json!({ "cli": [1] })), Capabilities,
+            "capabilities.cli must be a list of strings".into()),
+        (with(|v| v["capabilities"] = json!({ "cli": (0..65).map(|i| format!("c{i}")).collect::<Vec<_>>() })),
+            Capabilities, "capabilities.cli holds 65 labels; the limit is 64".into()),
+        (with(|v| v["capabilities"] = json!({ "cli": ["gh", "-x"] })), Capabilities,
+            "capabilities.cli[1] must be 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit".into()),
+        (with(|v| v["capabilities"] = json!({ "cli": ["gh", "x", "gh"] })), Capabilities,
+            "capabilities.cli[2] repeats capabilities.cli[0]".into()),
+        (with(|v| v["panels"] = json!({})), Panel, "panels must hold 1 to 16 panel types; it holds 0".into()),
+        (with(|v| v["panels"] = json!({ "Bad": {} })), Panel,
+            "panels has a name that isn't 1 to 64 bytes of a-z, 0-9 and -, starting with a letter".into()),
+        (with(|v| v["panels"]["issue-list"] = json!(1)), Panel, "panels.issue-list must be an object".into()),
+        (with(|v| panel(v)["SECRET-156"] = json!(1)), Panel,
+            "panels.issue-list has a field that isn't part of a panel type".into()),
+        (with(|v| { panel(v).as_object_mut().unwrap().remove("loader"); }), Panel,
+            "panels.issue-list.loader is missing".into()),
+        (with(|v| panel(v)["title"] = json!("")), Panel,
+            "panels.issue-list.title must be 1 to 256 bytes with no control characters".into()),
+        (with(|v| panel(v)["produces"] = json!(3)), Panel, "panels.issue-list.produces must be a string".into()),
+        (with(|v| panel(v)["min_minor"] = json!(-1)), Panel,
+            "panels.issue-list.min_minor must be an integer of at least 0".into()),
+        (with(|v| panel(v)["loader"] = json!("../x.js")), Panel,
+            "panels.issue-list.loader must be a relative path of 1 to 512 bytes and at most 8 segments of 1 to 128 bytes of A-Z, a-z, 0-9, _, . and -, none starting with .".into()),
+        (with(|v| panel(v)["refresh"] = json!({ "interval_secs": 120, "x": 1 })), Panel,
+            "panels.issue-list.refresh must be an object with interval_secs only".into()),
+        (with(|v| panel(v)["refresh"] = json!({ "interval_secs": 9 })), Panel,
+            "panels.issue-list.refresh.interval_secs must be from 10 to 86400".into()),
+        (with(|v| panel(v)["refresh"] = json!({ "interval_secs": 86401 })), Panel,
+            "panels.issue-list.refresh.interval_secs must be from 10 to 86400".into()),
+        (with(|v| panel(v)["params"] = json!([])), Params,
+            "panels.issue-list.params must be an object with type \"object\", additionalProperties false and properties".into()),
+        (params(&|p| p["additionalProperties"] = json!(true)), Params,
+            "panels.issue-list.params must be an object with type \"object\", additionalProperties false and properties".into()),
+        (params(&|p| p["$ref"] = json!("#/x")), Params,
+            "panels.issue-list.params has a keyword outside the parameter subset".into()),
+        (params(&|p| p["properties"] = json!((0..33).map(|i| (format!("p{i}"), json!({ "type": "string" }))).collect::<serde_json::Map<_, _>>())),
+            Params, "panels.issue-list.params.properties holds 33 parameters; the limit is 32".into()),
+        (params(&|p| p["properties"]["Bad"] = json!({ "type": "string" })), Params,
+            "panels.issue-list.params.properties has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter".into()),
+        (params(&|p| p["required"] = json!(["nope"])), Params,
+            "panels.issue-list.params.required must list distinct declared parameters".into()),
+        (params(&|p| p["required"] = json!(["limit", "limit"])), Params,
+            "panels.issue-list.params.required must list distinct declared parameters".into()),
+        (params(&|p| p["title"] = json!("")), Params,
+            "panels.issue-list.params.title must be 1 to 256 bytes with no control characters".into()),
+        (params(&|p| p["description"] = json!(long(1025))), Params,
+            "panels.issue-list.params.description must be a string of at most 1024 bytes with no control characters".into()),
+    ];
+    for (value, kind, detail) in cases {
+        let (got_kind, got_detail) = parse(&value).unwrap_err();
+        assert_eq!(
+            (got_kind, got_detail.as_str()),
+            (kind, detail.as_str()),
+            "{value}"
+        );
+        assert!(!got_detail.contains("SECRET-156"), "{got_detail}");
+    }
+
+    let prefix = "panels.issue-list.params.properties.limit";
+    let property: Vec<(Value, String)> = vec![
+        (json!(1), format!("{prefix} must be an object")),
+        (json!({ "type": "integer", "$ref": "x" }), format!("{prefix} has a keyword outside the parameter subset")),
+        (json!({ "type": "array" }), format!("{prefix}.type must be string, integer, number or boolean")),
+        (json!({ "type": "integer", "pattern": "a" }),
+            format!("{prefix}: minLength, maxLength, pattern and format apply only to a string")),
+        (json!({ "type": "string", "minimum": 1 }),
+            format!("{prefix}: minimum and maximum apply only to an integer or a number")),
+        (json!({ "type": "string", "minLength": 5, "maxLength": 2 }),
+            format!("{prefix}.minLength and maxLength must be integers from 0 to 4096, minLength at most maxLength")),
+        (json!({ "type": "string", "maxLength": 4097 }),
+            format!("{prefix}.minLength and maxLength must be integers from 0 to 4096, minLength at most maxLength")),
+        (json!({ "type": "integer", "minimum": 1.5 }),
+            format!("{prefix}.minimum and maximum must be numbers (integers for an integer), minimum at most maximum")),
+        (json!({ "type": "number", "minimum": 5, "maximum": 1 }),
+            format!("{prefix}.minimum and maximum must be numbers (integers for an integer), minimum at most maximum")),
+        (json!({ "type": "string", "pattern": "" }), format!("{prefix}.pattern must be 1 to 1024 bytes")),
+        (json!({ "type": "string", "pattern": long(1025) }), format!("{prefix}.pattern must be 1 to 1024 bytes")),
+        (json!({ "type": "string", "pattern": "(?=x)" }),
+            format!("{prefix}.pattern isn't a regular expression the daemon's regex engine accepts")),
+        (json!({ "type": "string", "format": "email" }), format!("{prefix}.format must be date-time or uri")),
+        (json!({ "type": "string", "enum": [] }),
+            format!("{prefix}.enum must hold 1 to 64 distinct strings, numbers or booleans")),
+        (json!({ "type": "string", "enum": ["a", "a"] }),
+            format!("{prefix}.enum must hold 1 to 64 distinct strings, numbers or booleans")),
+        (json!({ "type": "string", "enum": [null] }),
+            format!("{prefix}.enum must hold 1 to 64 distinct strings, numbers or booleans")),
+        (json!({ "type": "string", "const": [1] }), format!("{prefix}.const must be a string, number or boolean")),
+        (json!({ "type": "string", "default": null }), format!("{prefix}.default must be a string, number or boolean")),
+        (json!({ "type": "string", "title": "" }),
+            format!("{prefix}.title must be 1 to 256 bytes with no control characters")),
+        (json!({ "type": "string", "description": "a\u{7}" }),
+            format!("{prefix}.description must be a string of at most 1024 bytes with no control characters")),
+        (json!({ "type": "string", "x-combine-setting": "combine.x" }),
+            format!("{prefix}.x-combine-setting must be a space settings key outside the combine. namespace")),
+    ];
+    for (value, detail) in property {
+        let edited = with(|v| *prop(v, "limit") = value.clone());
+        let (kind, got) = parse(&edited).unwrap_err();
+        assert_eq!((kind, got.as_str()), (Params, detail.as_str()), "{value}");
+    }
+
+    let raw = |text: &str| parse_plugin_manifest(text.as_bytes()).unwrap_err();
+    let error = raw(&long(65_537));
+    assert_eq!(error.kind, TooLarge);
+    assert_eq!(
+        error.detail,
+        "plugin.json is 65537 bytes; the limit is 65536"
+    );
+    let error = raw("{\n  \"version\": }");
+    assert_eq!(error.kind, Json);
+    assert_eq!(
+        error.detail,
+        "plugin.json isn't valid JSON (line 2, column 14)"
+    );
+    let error = raw("{\"version\":1,\n\"name\":\"a\",\"name\":\"b\"}");
+    assert_eq!(error.kind, DuplicateKey);
+    assert!(
+        error
+            .detail
+            .starts_with("plugin.json repeats a key in one object (line 2"),
+        "{error}"
+    );
+    let deep = format!("{}1{}", "[".repeat(33), "]".repeat(33));
+    let error = raw(&deep);
+    assert_eq!(
+        (error.kind, error.detail.as_str()),
+        (Json, "plugin.json nests deeper than 32 levels")
+    );
+    assert_eq!(
+        error.to_string(),
+        "json: plugin.json nests deeper than 32 levels"
+    );
+    assert_eq!(raw("[]").kind, Version);
+}
+
+#[test]
+fn the_first_failure_wins_across_rows() {
+    let value = with(|v| {
+        v["name"] = json!("Bad");
+        v["panels"] = json!({});
+    });
+    assert_eq!(parse(&value).unwrap_err().0, ManifestErrorKind::Plugin);
+    // Row 8 runs for every panel type before row 9a runs for any.
+    let value = with(|v| {
+        v["panels"]["a"] = json!({ "title": "", "produces": "x", "loader": "l.js" });
+        v["panels"]["b"] = json!({ "title": "B" });
+    });
+    assert_eq!(parse(&value).unwrap_err().1, "panels.b.produces is missing");
+}
+
+#[test]
+fn the_parameter_subset_is_exactly_the_proposals() {
+    let all = json!({
+        "s": { "type": "string", "title": "S", "description": "d", "enum": ["a", "b"], "const": "a",
+            "default": "a", "minLength": 0, "maxLength": 4096, "pattern": "a+", "format": "date-time",
+            "x-combine-setting": "jira.x" },
+        "u": { "type": "string", "format": "uri" },
+        "i": { "type": "integer", "minimum": -5, "maximum": 5, "enum": [1, 2] },
+        "n": { "type": "number", "minimum": 0.5, "maximum": 1.5, "default": 1.0 },
+        "b": { "type": "boolean", "default": true, "const": true }
+    });
+    let ok = with(|v| {
+        v["panels"]["issue-list"]["params"]["properties"] = all.clone();
+        v["panels"]["issue-list"]["params"]["required"] = json!(["s"]);
+    });
+    let manifest = parse(&ok).unwrap();
+    assert_eq!(manifest.panels["issue-list"].params.properties.len(), 5);
+
+    let refused: Vec<(&str, Value)> = vec![
+        ("$ref", json!({ "$ref": "#/x" })),
+        ("items", json!({ "type": "string", "items": {} })),
+        ("minItems", json!({ "type": "string", "minItems": 1 })),
+        ("maxItems", json!({ "type": "string", "maxItems": 1 })),
+        ("oneOf", json!({ "type": "string", "oneOf": [] })),
+        ("allOf", json!({ "type": "string", "allOf": [] })),
+        ("not", json!({ "type": "string", "not": {} })),
+        ("if", json!({ "type": "string", "if": {} })),
+        (
+            "patternProperties",
+            json!({ "type": "string", "patternProperties": {} }),
+        ),
+        ("type array", json!({ "type": ["string", "null"] })),
+        ("type object", json!({ "type": "object" })),
+        ("type null", json!({ "type": "null" })),
+        (
+            "nested object",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        (
+            "format email",
+            json!({ "type": "string", "format": "email" }),
+        ),
+        ("lookahead", json!({ "type": "string", "pattern": "(?=x)" })),
+        (
+            "backreference",
+            json!({ "type": "string", "pattern": "(a)\\1" }),
+        ),
+        (
+            "combine setting",
+            json!({ "type": "string", "x-combine-setting": "combine.x" }),
+        ),
+        (
+            "malformed key",
+            json!({ "type": "string", "x-combine-setting": "Jira.X" }),
+        ),
+    ];
+    for (what, property) in refused {
+        let edited = with(|v| *prop(v, "limit") = property.clone());
+        let (kind, _) = parse(&edited).expect_err(what);
+        assert_eq!(kind, ManifestErrorKind::Params, "{what}");
+    }
+    for (what, edit) in [
+        (
+            "additionalProperties true",
+            json!({ "type": "object", "additionalProperties": true, "properties": {} }),
+        ),
+        (
+            "additionalProperties missing",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        (
+            "required undeclared",
+            json!({ "type": "object", "additionalProperties": false, "properties": {}, "required": ["x"] }),
+        ),
+    ] {
+        let edited = with(|v| panel(v)["params"] = edit.clone());
+        assert_eq!(
+            parse(&edited).expect_err(what).0,
+            ManifestErrorKind::Params,
+            "{what}"
+        );
+    }
+    assert!(valid_param_name("a_b1") && !valid_param_name("1a") && !valid_param_name("A"));
+}
+
+#[test]
+fn the_plugin_hash_is_sha256_of_the_file_list() {
+    let loader: &[u8] = b"export default async () => [];";
+    let manifest: &[u8] = br#"{"version":1}"#;
+    let hex = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let files = [("plugin.json", manifest), ("panels/a/loader.js", loader)];
+    let text = file_list_text(&files);
+    assert_eq!(
+        text,
+        format!(
+            "{}  panels/a/loader.js\n{}  plugin.json\n",
+            hex(loader),
+            hex(manifest)
+        )
+    );
+    assert_eq!(plugin_hash(&files), hex(text.as_bytes()));
+    assert_eq!(plugin_hash(&files).len(), 64);
+    // The order given doesn't matter; the content does.
+    let reversed = [files[1], files[0]];
+    assert_eq!(plugin_hash(&reversed), plugin_hash(&files));
+    let changed = [("plugin.json", manifest), ("panels/a/loader.js", &b"x"[..])];
+    assert_ne!(plugin_hash(&changed), plugin_hash(&files));
+    // A file's path is covered too.
+    let renamed = [("plugin.json", manifest), ("panels/b/loader.js", loader)];
+    assert_ne!(plugin_hash(&renamed), plugin_hash(&files));
+}
+
+#[test]
+fn references_and_releases_follow_their_grammar() {
+    for (text, major) in [("0.0.0", 0), ("1.2.3", 1), ("999999999.0.1", 999_999_999)] {
+        let release = Release::parse(text).unwrap();
+        assert_eq!(release.major, major);
+        assert_eq!(release.to_string(), text);
+    }
+    for text in [
+        "",
+        "1",
+        "1.2",
+        "1.2.3.4",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1.2.-3",
+        "1.2.x",
+        "1..3",
+        "9999999999.0.0",
+        " 1.2.3",
+        "1.2.3 ",
+        "+1.2.3",
+    ] {
+        assert!(Release::parse(text).is_none(), "{text:?}");
+    }
+    let reference = PluginRef::parse("jira@1/issue-list").unwrap();
+    assert_eq!(
+        reference,
+        PluginRef {
+            plugin: "jira".into(),
+            major: 1,
+            panel_type: "issue-list".into()
+        }
+    );
+    assert_eq!(reference.to_string(), "jira@1/issue-list");
+    assert_eq!(PluginRef::parse("a@0/b").unwrap().major, 0);
+    for text in [
+        "",
+        "jira",
+        "jira@1",
+        "jira@/x",
+        "jira@1/",
+        "@1/x",
+        "Jira@1/x",
+        "jira@01/x",
+        "jira@1.2/x",
+        "jira@1/X",
+        "jira@1/x/y",
+        "jira@-1/x",
+        "-a@1/x",
+        "jira@1/-x",
+    ] {
+        assert_eq!(
+            PluginRef::parse(text).unwrap_err(),
+            "plugin must be <plugin>@<major>/<panel type>",
+            "{text:?}"
+        );
+    }
+    assert!(valid_plugin_path("panels/a/loader.js") && valid_plugin_path("a"));
+    for path in [
+        "",
+        "/a",
+        "a/",
+        "a//b",
+        ".a",
+        "a/.b",
+        "../a",
+        "a b",
+        "a\\b",
+        &"a/".repeat(9),
+        &"x".repeat(129),
+    ] {
+        assert!(!valid_plugin_path(path), "{path:?}");
+    }
+    assert!(valid_plugin_path(&"a/".repeat(7).add("a")));
+    assert!(valid_settings_key("jira.project") && valid_settings_key("a.0_b-c.d"));
+    for key in [
+        "jira",
+        "combine.x",
+        "Jira.x",
+        "jira.",
+        "jira._x",
+        "jira.X",
+        ".x",
+    ] {
+        assert!(!valid_settings_key(key), "{key:?}");
+    }
+    assert!(!valid_settings_key(&format!("jira.x{}", "y".repeat(95))));
+    assert!(valid_settings_key(&format!("jira.{}", "y".repeat(95))));
+}
+
+trait Add {
+    fn add(self, other: &str) -> String;
+}
+
+impl Add for String {
+    fn add(mut self, other: &str) -> String {
+        self.push_str(other);
+        self
+    }
+}
+
+#[test]
+fn loader_files_are_checked_in_the_third_phase() {
+    let manifest = parse(&base()).unwrap();
+    let loader = "panels/issue-list/loader.js";
+    assert_eq!(check_loader_files(&manifest, &[(loader, b"x")]), Ok(()));
+    let error = check_loader_files(&manifest, &[("plugin.json", b"{}")]).unwrap_err();
+    assert_eq!(error.kind, ManifestErrorKind::Files);
+    assert_eq!(
+        error.detail,
+        "panels.issue-list.loader names no file of the plugin"
+    );
+    let error = check_loader_files(&manifest, &[(loader, &[0xff, 0xfe])]).unwrap_err();
+    assert_eq!(error.detail, "panels.issue-list.loader isn't UTF-8 text");
+}
+
+#[test]
+fn strict_parse_refuses_repeats_and_depth() {
+    assert!(parse_strict(br#"{"a":[1,{"b":null}],"c":"d"}"#).is_ok());
+    assert!(matches!(
+        parse_strict(br#"{"a":{"b":1,"b":2}}"#),
+        Err(StrictJsonError::DuplicateKey { line: 1, .. })
+    ));
+    assert!(matches!(
+        parse_strict(b"{} x"),
+        Err(StrictJsonError::Json { .. })
+    ));
+    let nest = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    assert!(parse_strict(nest(32).as_bytes()).is_ok());
+    assert_eq!(
+        parse_strict(nest(33).as_bytes()),
+        Err(StrictJsonError::TooDeep)
+    );
+}

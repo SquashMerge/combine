@@ -15,7 +15,7 @@ use super::loader_isolate::{self, WorkerOutput, WorkerRequest};
 use crate::model::{cut_json, SpaceId};
 use crate::ports::{
     CliSources, LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest,
-    LoaderRun, NoCliSources, RunErrorCode, SourceCatalog, Trace, WallClock,
+    LoaderRun, NoCliSources, RunErrorCode, SourceCatalog, Trace, WallClock, ENGINE_CONCURRENCY,
     LOADER_MESSAGE_MAX_BYTES,
 };
 
@@ -59,7 +59,14 @@ impl Default for LoaderLimits {
     }
 }
 
-/// A place in the engine's admission count, given back when it is dropped.
+/// Whose places a run takes: `run_loader`'s queue, or the scheduler's one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admission {
+    RunLoader,
+    Scheduled,
+}
+
+/// A place in its class's admission count, given back when it is dropped.
 pub(super) struct Ticket(Arc<AtomicUsize>);
 
 impl Drop for Ticket {
@@ -78,11 +85,13 @@ pub(super) struct Job {
 }
 
 /// Loaders in QuickJS on a worker thread of their own: one run in flight and
-/// [`LoaderLimits::queue`] waiting, shared by every caller of this engine.
+/// [`LoaderLimits::queue`] waiting, shared by every caller of this engine. Scheduled runs have
+/// [`ENGINE_CONCURRENCY`] place of their own beside them, and every run goes through one FIFO.
 pub struct QuickJsLoaderEngine {
     limits: LoaderLimits,
     jobs: mpsc::Sender<Job>,
     admitted: Arc<AtomicUsize>,
+    scheduled: Arc<AtomicUsize>,
     refused: Option<String>,
     sources: Arc<dyn CliSources>,
 }
@@ -120,6 +129,7 @@ impl QuickJsLoaderEngine {
             limits,
             jobs,
             admitted: Arc::new(AtomicUsize::new(0)),
+            scheduled: Arc::new(AtomicUsize::new(0)),
             refused,
             sources,
         }
@@ -138,33 +148,37 @@ impl QuickJsLoaderEngine {
             limits,
             jobs,
             admitted: Arc::new(AtomicUsize::new(0)),
+            scheduled: Arc::new(AtomicUsize::new(0)),
             refused: None,
             sources: Arc::new(NoCliSources),
         };
         (engine, inbox)
     }
 
-    fn admit(&self) -> Result<Ticket, LoaderEngineError> {
-        let before = self.admitted.fetch_add(1, Ordering::SeqCst);
-        let ticket = Ticket(Arc::clone(&self.admitted));
-        if before > self.limits.queue {
+    fn admit(&self, class: Admission) -> Result<Ticket, LoaderEngineError> {
+        let (count, places, queued) = match class {
+            Admission::RunLoader => (&self.admitted, self.limits.queue + 1, self.limits.queue),
+            Admission::Scheduled => (&self.scheduled, ENGINE_CONCURRENCY, 0),
+        };
+        let before = count.fetch_add(1, Ordering::SeqCst);
+        let ticket = Ticket(Arc::clone(count));
+        if before >= places {
             drop(ticket);
-            return Err(LoaderEngineError::Busy {
-                queued: self.limits.queue,
-            });
+            return Err(LoaderEngineError::Busy { queued });
         }
         Ok(ticket)
     }
 
     async fn submit(
         &self,
+        class: Admission,
         space: Option<SpaceId>,
         request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
         if let Some(reason) = &self.refused {
             return Err(LoaderEngineError::Unavailable(reason.clone()));
         }
-        let ticket = self.admit()?;
+        let ticket = self.admit(class)?;
         let (reply, answer) = oneshot::channel();
         self.jobs
             .send(Job {
@@ -181,7 +195,7 @@ impl QuickJsLoaderEngine {
 #[async_trait]
 impl LoaderEngine for QuickJsLoaderEngine {
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(None, request).await
+        self.submit(Admission::RunLoader, None, request).await
     }
 
     async fn run_in(
@@ -189,7 +203,17 @@ impl LoaderEngine for QuickJsLoaderEngine {
         space: SpaceId,
         request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Some(space), request).await
+        self.submit(Admission::RunLoader, Some(space), request)
+            .await
+    }
+
+    async fn run_scheduled(
+        &self,
+        space: SpaceId,
+        request: LoaderRequest,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.submit(Admission::Scheduled, Some(space), request)
+            .await
     }
 
     fn list_sources(&self) -> SourceCatalog {
@@ -511,6 +535,7 @@ mod tests {
         LoaderRequest {
             source: format!("export default async function load(ctx) {{ {body} }}"),
             params: "{}".to_owned(),
+            allowed_cli: None,
         }
     }
 
@@ -605,6 +630,7 @@ mod tests {
         LoaderRequest {
             source: String::new(),
             params: "{}".to_owned(),
+            allowed_cli: None,
         }
     }
 

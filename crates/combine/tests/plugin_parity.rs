@@ -1,0 +1,1435 @@
+//! The `combine` CLI repeats `combined`'s strict JSON parse, plugin.json checks, plugin hash,
+//! trust.json parse and encoding, and the rules by which a plugin store folder can be run. Each
+//! test here runs one input through both crates and requires the same answer, and pins what that
+//! answer is.
+
+use std::collections::BTreeMap;
+
+use combine_cli::{plugin_manifest as cli, strict_json as cli_json, trust_file as cli_trust};
+use combined::model as daemon;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+fn hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+type Outcome = Result<String, (String, String)>;
+
+/// The files a fixture's loader may name: one that exists, and one that isn't text.
+fn files(manifest: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("plugin.json", manifest.to_vec()),
+        ("l.js", b"export default async () => [];".to_vec()),
+        (
+            "panels/issue-list/loader.js",
+            b"export default async () => [];".to_vec(),
+        ),
+        ("bad.js", vec![0xff, 0xfe]),
+    ]
+}
+
+/// The daemon's three phases, in its order.
+fn daemon_outcome(bytes: &[u8]) -> Outcome {
+    let files = files(bytes);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+    let fail = |e: daemon::ManifestError| (e.kind.as_str().to_owned(), e.detail);
+    let manifest = daemon::parse_plugin_manifest(bytes).map_err(fail)?;
+    combined::core::check_plugin(&manifest).map_err(fail)?;
+    daemon::check_loader_files(&manifest, &refs).map_err(fail)?;
+    Ok(format!("{manifest:?}"))
+}
+
+fn cli_outcome(bytes: &[u8]) -> Outcome {
+    let files = files(bytes);
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+    let fail = |e: cli::ManifestError| (e.kind.as_str().to_owned(), e.detail);
+    let manifest = cli::parse_plugin_manifest(bytes).map_err(fail)?;
+    cli::check_plugin(&manifest).map_err(fail)?;
+    cli::check_loader_files(&manifest, &refs).map_err(fail)?;
+    Ok(format!("{manifest:?}"))
+}
+
+fn base() -> Value {
+    json!({
+        "version": 1, "name": "jira", "release": "1.2.0", "description": "Jira issues",
+        "capabilities": { "cli": ["jira-search", "gh"] },
+        "panels": { "issue-list": {
+            "title": "Issues", "produces": "combine/issue@1", "min_minor": 0,
+            "loader": "panels/issue-list/loader.js",
+            "refresh": { "interval_secs": 120 },
+            "paging": { "mode": "snapshot", "key": "/ref" },
+            "params": { "type": "object", "additionalProperties": false, "required": ["project"],
+                "properties": {
+                    "project": { "type": "string", "title": "Jira project",
+                        "pattern": "^[A-Z][A-Z0-9_]{0,31}$", "x-combine-setting": "jira.project" },
+                    "jql": { "type": "string", "maxLength": 1024, "default": "statusCategory != Done" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 } } } } }
+    })
+}
+
+fn with(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut value = base();
+    edit(&mut value);
+    value.to_string().into_bytes()
+}
+
+fn panel(value: &mut Value) -> &mut Value {
+    &mut value["panels"]["issue-list"]
+}
+
+fn params(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    with(|v| edit(&mut v["panels"]["issue-list"]["params"]))
+}
+
+fn property(value: Value) -> Vec<u8> {
+    with(|v| v["panels"]["issue-list"]["params"]["properties"]["limit"] = value)
+}
+
+/// A panel type of the given record type, with whatever descriptor keys `extra` adds.
+fn descriptor(produces: &str, extra: Value) -> Vec<u8> {
+    with(|v| {
+        let p = panel(v);
+        p.as_object_mut().unwrap().remove("paging");
+        p["produces"] = json!(produces);
+        for (key, value) in extra.as_object().unwrap() {
+            p[key] = value.clone();
+        }
+    })
+}
+
+fn columns(n: usize) -> Value {
+    json!((0..n)
+        .map(|i| json!({ "id": format!("c{i}"), "label": "L", "type": "text" }))
+        .collect::<Vec<_>>())
+}
+
+struct Row {
+    what: &'static str,
+    bytes: Vec<u8>,
+    /// `None` for a manifest both crates accept; else the kind and detail both must give.
+    refusal: Option<(&'static str, String)>,
+}
+
+fn ok(what: &'static str, bytes: Vec<u8>) -> Row {
+    Row {
+        what,
+        bytes,
+        refusal: None,
+    }
+}
+
+fn no(what: &'static str, bytes: Vec<u8>, kind: &'static str, detail: impl Into<String>) -> Row {
+    Row {
+        what,
+        bytes,
+        refusal: Some((kind, detail.into())),
+    }
+}
+
+fn raw(text: &str) -> Vec<u8> {
+    text.as_bytes().to_vec()
+}
+
+fn long(n: usize) -> String {
+    "x".repeat(n)
+}
+
+fn rows() -> Vec<Row> {
+    let issue = "panels.issue-list";
+    let prop = "panels.issue-list.params.properties.limit";
+    let p = "panels.issue-list.params";
+    let produces_list = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1";
+    let subset = "has a keyword outside the parameter subset";
+    let mut rows = vec![
+        ok("the base manifest", with(|_| {})),
+        ok(
+            "a minimal manifest",
+            raw(r#"{"version":1,"name":"a","release":"0.0.1","panels":{"p":{"title":"P","produces":"combine/log@1","loader":"l.js"}}}"#),
+        ),
+        ok(
+            "every allowed keyword",
+            with(|v| {
+                let all = json!({
+                    "s": { "type": "string", "title": "S", "description": "d", "enum": ["a", "b"], "const": "a",
+                        "default": "a", "minLength": 0, "maxLength": 4096, "pattern": "a+", "format": "date-time",
+                        "x-combine-setting": "jira.x" },
+                    "u": { "type": "string", "format": "uri" },
+                    "i": { "type": "integer", "minimum": -5, "maximum": 5, "enum": [1, 2] },
+                    "n": { "type": "number", "minimum": 0.5, "maximum": 1.5, "default": 1.0 },
+                    "b": { "type": "boolean", "default": true, "const": true }
+                });
+                v["panels"]["issue-list"]["params"]["properties"] = all;
+                v["panels"]["issue-list"]["params"]["required"] = json!(["s"]);
+            }),
+        ),
+        ok("a row with columns", descriptor("combine/row@1", json!({ "columns": columns(32), "paging": { "mode": "append", "key": "/key" } }))),
+        ok("a series with an x axis", descriptor("combine/series@1", json!({ "x_axis": "category" }))),
+        ok("a log", descriptor("combine/log@1", json!({}))),
+        // Rows 1 and 2.
+        no("too large", long(65_537).into_bytes(), "too_large", "plugin.json is 65537 bytes; the limit is 65536"),
+        no("invalid JSON", raw("{\n  \"version\": }"), "json", "plugin.json isn't valid JSON (line 2, column 14)"),
+        no(
+            "a repeated key",
+            raw("{\"version\":1,\n\"name\":\"a\",\"name\":\"b\"}"),
+            "duplicate_key",
+            "plugin.json repeats a key in one object (line 2, column 17)",
+        ),
+        no(
+            "too deep",
+            format!("{}1{}", "[".repeat(33), "]".repeat(33)).into_bytes(),
+            "json",
+            "plugin.json nests deeper than 32 levels",
+        ),
+        // Row 3 and 4.
+        no("not an object", raw("[]"), "version", "plugin.json must be an object whose version is 1"),
+        no("version 2", with(|v| v["version"] = json!(2)), "version", "plugin.json must be an object whose version is 1"),
+        no("version 1.0", raw(r#"{"version":1.0}"#), "version", "plugin.json must be an object whose version is 1"),
+        no("an extra field", with(|v| v["SECRET-156"] = json!(1)), "schema", "plugin.json has a field that isn't part of the manifest"),
+        no("no name", with(|v| { v.as_object_mut().unwrap().remove("name"); }), "schema", "name is missing"),
+        no("no release", with(|v| { v.as_object_mut().unwrap().remove("release"); }), "schema", "release is missing"),
+        no("no panels", with(|v| { v.as_object_mut().unwrap().remove("panels"); }), "schema", "panels is missing"),
+        no("name not a string", with(|v| v["name"] = json!(5)), "schema", "name must be a string"),
+        no("description not a string", with(|v| v["description"] = json!(5)), "schema", "description must be a string"),
+        no("capabilities not an object", with(|v| v["capabilities"] = json!([])), "schema", "capabilities must be an object"),
+        no("panels not an object", with(|v| v["panels"] = json!([])), "schema", "panels must be an object"),
+        // Row 5.
+        no("a bad name", with(|v| v["name"] = json!("SECRET-156")), "plugin", "name must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter"),
+        no("a long name", with(|v| v["name"] = json!(long(33))), "plugin", "name must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter"),
+        no("a bad release", with(|v| v["release"] = json!("01.2.0")), "plugin", "release must be MAJOR.MINOR.PATCH, each a number of at most 9 digits without leading zeros"),
+        no("a long release", with(|v| v["release"] = json!("1.2.1234567890")), "plugin", "release must be MAJOR.MINOR.PATCH, each a number of at most 9 digits without leading zeros"),
+        no("a bad description", with(|v| v["description"] = json!("a\nb")), "plugin", "description must be a string of at most 1024 bytes with no control characters"),
+        // Row 6.
+        no("capabilities with another field", with(|v| v["capabilities"] = json!({ "net": [] })), "capabilities", "capabilities has a field other than cli"),
+        no("cli not a list", with(|v| v["capabilities"] = json!({ "cli": "gh" })), "capabilities", "capabilities.cli must be a list of strings"),
+        no("cli holds a number", with(|v| v["capabilities"] = json!({ "cli": [1] })), "capabilities", "capabilities.cli must be a list of strings"),
+        no("65 labels", with(|v| v["capabilities"] = json!({ "cli": (0..65).map(|i| format!("c{i}")).collect::<Vec<_>>() })), "capabilities", "capabilities.cli holds 65 labels; the limit is 64"),
+        no("a bad label", with(|v| v["capabilities"] = json!({ "cli": ["gh", "-x"] })), "capabilities", "capabilities.cli[1] must be 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit"),
+        no("a repeated label", with(|v| v["capabilities"] = json!({ "cli": ["gh", "x", "gh"] })), "capabilities", "capabilities.cli[2] repeats capabilities.cli[0]"),
+        // Rows 7 and 8.
+        no("no panel types", with(|v| v["panels"] = json!({})), "panel", "panels must hold 1 to 16 panel types; it holds 0"),
+        no("17 panel types", with(|v| v["panels"] = json!((0..17).map(|i| (format!("t{i}"), json!({}))).collect::<serde_json::Map<_, _>>())), "panel", "panels must hold 1 to 16 panel types; it holds 17"),
+        no("a bad panel type name", with(|v| v["panels"] = json!({ "Bad": {} })), "panel", "panels has a name that isn't 1 to 64 bytes of a-z, 0-9 and -, starting with a letter"),
+        no("a panel type that isn't an object", with(|v| v["panels"]["issue-list"] = json!(1)), "panel", format!("{issue} must be an object")),
+        no("a panel type with another field", with(|v| panel(v)["SECRET-156"] = json!(1)), "panel", format!("{issue} has a field that isn't part of a panel type")),
+        no("no loader", with(|v| { panel(v).as_object_mut().unwrap().remove("loader"); }), "panel", format!("{issue}.loader is missing")),
+        no("no title", with(|v| { panel(v).as_object_mut().unwrap().remove("title"); }), "panel", format!("{issue}.title is missing")),
+        no("no produces", with(|v| { panel(v).as_object_mut().unwrap().remove("produces"); }), "panel", format!("{issue}.produces is missing")),
+        // Row 9a, in the daemon's order: title, produces, min_minor, loader, refresh.
+        no("an empty title", with(|v| panel(v)["title"] = json!("")), "panel", format!("{issue}.title must be 1 to 256 bytes with no control characters")),
+        no("a produces that isn't a string", with(|v| panel(v)["produces"] = json!(3)), "panel", format!("{issue}.produces must be a string")),
+        no("a negative min_minor", with(|v| panel(v)["min_minor"] = json!(-1)), "panel", format!("{issue}.min_minor must be an integer of at least 0")),
+        no("a bad loader", with(|v| panel(v)["loader"] = json!("../x.js")), "panel", format!("{issue}.loader must be a relative path of 1 to 512 bytes and at most 8 segments of 1 to 128 bytes of A-Z, a-z, 0-9, _, . and -, none starting with .")),
+        no("a refresh with another field", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 120, "x": 1 })), "panel", format!("{issue}.refresh must be an object with interval_secs only")),
+        no("a refresh under 10", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 9 })), "panel", format!("{issue}.refresh.interval_secs must be from 10 to 86400")),
+        no("a refresh over a day", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 86401 })), "panel", format!("{issue}.refresh.interval_secs must be from 10 to 86400")),
+        no(
+            "title, produces, min_minor and loader all wrong",
+            with(|v| {
+                panel(v)["title"] = json!("");
+                panel(v)["produces"] = json!(3);
+                panel(v)["min_minor"] = json!(-1);
+                panel(v)["loader"] = json!("../x");
+            }),
+            "panel",
+            format!("{issue}.title must be 1 to 256 bytes with no control characters"),
+        ),
+        no(
+            "produces, min_minor and loader all wrong",
+            with(|v| {
+                panel(v)["produces"] = json!(3);
+                panel(v)["min_minor"] = json!(-1);
+                panel(v)["loader"] = json!("../x");
+            }),
+            "panel",
+            format!("{issue}.produces must be a string"),
+        ),
+        no(
+            "min_minor and loader wrong",
+            with(|v| {
+                panel(v)["min_minor"] = json!(-1);
+                panel(v)["loader"] = json!("../x");
+            }),
+            "panel",
+            format!("{issue}.min_minor must be an integer of at least 0"),
+        ),
+        // Row 11.
+        no("params that isn't an object", with(|v| panel(v)["params"] = json!([])), "params", format!("{p} must be an object with type \"object\", additionalProperties false and properties")),
+        no("additionalProperties true", params(|p| p["additionalProperties"] = json!(true)), "params", format!("{p} must be an object with type \"object\", additionalProperties false and properties")),
+        no("additionalProperties missing", params(|p| { p.as_object_mut().unwrap().remove("additionalProperties"); }), "params", format!("{p} must be an object with type \"object\", additionalProperties false and properties")),
+        no("a $ref", params(|p| p["$ref"] = json!("#/x")), "params", format!("{p} {subset}")),
+        no("33 parameters", params(|p| p["properties"] = json!((0..33).map(|i| (format!("p{i}"), json!({ "type": "string" }))).collect::<serde_json::Map<_, _>>())), "params", format!("{p}.properties holds 33 parameters; the limit is 32")),
+        no("a bad parameter name", params(|p| p["properties"]["Bad"] = json!({ "type": "string" })), "params", format!("{p}.properties has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter")),
+        no("required names an undeclared parameter", params(|p| p["required"] = json!(["nope"])), "params", format!("{p}.required must list distinct declared parameters")),
+        no("required repeats", params(|p| p["required"] = json!(["limit", "limit"])), "params", format!("{p}.required must list distinct declared parameters")),
+        no("required isn't a list", params(|p| p["required"] = json!("limit")), "params", format!("{p}.required must list distinct declared parameters")),
+        no("an empty params title", params(|p| p["title"] = json!("")), "params", format!("{p}.title must be 1 to 256 bytes with no control characters")),
+        no("a long params description", params(|p| p["description"] = json!(long(1025))), "params", format!("{p}.description must be a string of at most 1024 bytes with no control characters")),
+        // Row 12.
+        no("a property that isn't an object", property(json!(1)), "params", format!("{prop} must be an object")),
+        no("a property keyword outside the subset", property(json!({ "type": "integer", "$ref": "x" })), "params", format!("{prop} {subset}")),
+        no("a property type array", property(json!({ "type": "array" })), "params", format!("{prop}.type must be string, integer, number or boolean")),
+        no("a property type list", property(json!({ "type": ["string", "null"] })), "params", format!("{prop}.type must be string, integer, number or boolean")),
+        no("a property type object", property(json!({ "type": "object" })), "params", format!("{prop}.type must be string, integer, number or boolean")),
+        no("a property type null", property(json!({ "type": "null" })), "params", format!("{prop}.type must be string, integer, number or boolean")),
+        no("a pattern on an integer", property(json!({ "type": "integer", "pattern": "a" })), "params", format!("{prop}: minLength, maxLength, pattern and format apply only to a string")),
+        no("a minimum on a string", property(json!({ "type": "string", "minimum": 1 })), "params", format!("{prop}: minimum and maximum apply only to an integer or a number")),
+        no("a minimum on a boolean", property(json!({ "type": "boolean", "maximum": 1 })), "params", format!("{prop}: minimum and maximum apply only to an integer or a number")),
+        no("minLength over maxLength", property(json!({ "type": "string", "minLength": 5, "maxLength": 2 })), "params", format!("{prop}.minLength and maxLength must be integers from 0 to 4096, minLength at most maxLength")),
+        no("maxLength over 4096", property(json!({ "type": "string", "maxLength": 4097 })), "params", format!("{prop}.minLength and maxLength must be integers from 0 to 4096, minLength at most maxLength")),
+        no("a fractional integer minimum", property(json!({ "type": "integer", "minimum": 1.5 })), "params", format!("{prop}.minimum and maximum must be numbers (integers for an integer), minimum at most maximum")),
+        no("minimum over maximum", property(json!({ "type": "number", "minimum": 5, "maximum": 1 })), "params", format!("{prop}.minimum and maximum must be numbers (integers for an integer), minimum at most maximum")),
+        no("a string minimum", property(json!({ "type": "number", "minimum": "1" })), "params", format!("{prop}.minimum and maximum must be numbers (integers for an integer), minimum at most maximum")),
+        no("an empty pattern", property(json!({ "type": "string", "pattern": "" })), "params", format!("{prop}.pattern must be 1 to 1024 bytes")),
+        no("a long pattern", property(json!({ "type": "string", "pattern": long(1025) })), "params", format!("{prop}.pattern must be 1 to 1024 bytes")),
+        no("a lookahead", property(json!({ "type": "string", "pattern": "(?=x)" })), "params", format!("{prop}.pattern isn't a regular expression the daemon's regex engine accepts")),
+        no("a backreference", property(json!({ "type": "string", "pattern": "(a)\\1" })), "params", format!("{prop}.pattern isn't a regular expression the daemon's regex engine accepts")),
+        no("an unclosed group", property(json!({ "type": "string", "pattern": "(a" })), "params", format!("{prop}.pattern isn't a regular expression the daemon's regex engine accepts")),
+        no("format email", property(json!({ "type": "string", "format": "email" })), "params", format!("{prop}.format must be date-time or uri")),
+        no("an empty enum", property(json!({ "type": "string", "enum": [] })), "params", format!("{prop}.enum must hold 1 to 64 distinct strings, numbers or booleans")),
+        no("a repeated enum value", property(json!({ "type": "string", "enum": ["a", "a"] })), "params", format!("{prop}.enum must hold 1 to 64 distinct strings, numbers or booleans")),
+        no("a null enum value", property(json!({ "type": "string", "enum": [null] })), "params", format!("{prop}.enum must hold 1 to 64 distinct strings, numbers or booleans")),
+        no("65 enum values", property(json!({ "type": "integer", "enum": (0..65).collect::<Vec<_>>() })), "params", format!("{prop}.enum must hold 1 to 64 distinct strings, numbers or booleans")),
+        no("a list const", property(json!({ "type": "string", "const": [1] })), "params", format!("{prop}.const must be a string, number or boolean")),
+        no("a null default", property(json!({ "type": "string", "default": null })), "params", format!("{prop}.default must be a string, number or boolean")),
+        no("an empty property title", property(json!({ "type": "string", "title": "" })), "params", format!("{prop}.title must be 1 to 256 bytes with no control characters")),
+        no("a bad property description", property(json!({ "type": "string", "description": "a\u{7}" })), "params", format!("{prop}.description must be a string of at most 1024 bytes with no control characters")),
+        no("the combine namespace", property(json!({ "type": "string", "x-combine-setting": "combine.x" })), "params", format!("{prop}.x-combine-setting must be a space settings key outside the combine. namespace")),
+        no("a malformed setting key", property(json!({ "type": "string", "x-combine-setting": "Jira.X" })), "params", format!("{prop}.x-combine-setting must be a space settings key outside the combine. namespace")),
+        no("items", property(json!({ "type": "string", "items": {} })), "params", format!("{prop} {subset}")),
+        no("minItems", property(json!({ "type": "string", "minItems": 1 })), "params", format!("{prop} {subset}")),
+        no("maxItems", property(json!({ "type": "string", "maxItems": 1 })), "params", format!("{prop} {subset}")),
+        no("oneOf", property(json!({ "type": "string", "oneOf": [] })), "params", format!("{prop} {subset}")),
+        no("allOf", property(json!({ "type": "string", "allOf": [] })), "params", format!("{prop} {subset}")),
+        no("not", property(json!({ "type": "string", "not": {} })), "params", format!("{prop} {subset}")),
+        no("if", property(json!({ "type": "string", "if": {} })), "params", format!("{prop} {subset}")),
+        no("patternProperties", property(json!({ "type": "string", "patternProperties": {} })), "params", format!("{prop} {subset}")),
+        no("a nested object", params(|p| p["properties"]["limit"] = json!({ "type": "object", "properties": {} })), "params", format!("{prop} {subset}")),
+        // Phase 2: produces, then min_minor, then the descriptor.
+        no("an unknown produces", with(|v| panel(v)["produces"] = json!("combine/nope@1")), "panel", format!("{issue}.produces must be one of {produces_list}")),
+        no("min_minor 1", with(|v| panel(v)["min_minor"] = json!(1)), "panel", format!("{issue}.min_minor is 1; this daemon ships minor 0 of combine/issue@1")),
+        no("a row with no columns", descriptor("combine/row@1", json!({})), "panel", format!("{issue}: combine/row@1 needs columns: 1 to 32 of {{id, label, type}}")),
+        no("a row with no columns and a paging", descriptor("combine/row@1", json!({ "paging": { "mode": "snapshot", "key": "/ref" } })), "panel", format!("{issue}: combine/row@1 needs columns: 1 to 32 of {{id, label, type}}")),
+        no("paging on a series", descriptor("combine/series@1", json!({ "x_axis": "time", "paging": { "mode": "append", "key": "/key" } })), "panel", format!("{issue}: combine/log@1 and combine/series@1 take no paging")),
+        no("paging on a log", descriptor("combine/log@1", json!({ "paging": { "mode": "append", "key": "/key" } })), "panel", format!("{issue}: combine/log@1 and combine/series@1 take no paging")),
+        no("/ref on a row", descriptor("combine/row@1", json!({ "columns": columns(1), "paging": { "mode": "snapshot", "key": "/ref" } })), "panel", format!("{issue}: paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1")),
+        no("/key on an issue", with(|v| panel(v)["paging"] = json!({ "mode": "snapshot", "key": "/key" })), "panel", format!("{issue}: paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1")),
+        no("a paging mode", with(|v| panel(v)["paging"] = json!({ "mode": "page", "key": "/ref" })), "panel", format!("{issue}: paging mode is append or snapshot")),
+        no("a paging with another field", with(|v| panel(v)["paging"] = json!({ "mode": "append", "key": "/ref", "x": 1 })), "panel", format!("{issue}: paging must be an object with a string mode and key")),
+        no("a paging that is a string", with(|v| panel(v)["paging"] = json!("append")), "panel", format!("{issue}: paging must be an object with a string mode and key")),
+        no("a null paging", with(|v| panel(v)["paging"] = json!(null)), "panel", format!("{issue}: paging must be an object with a string mode and key")),
+        no("a null columns", descriptor("combine/row@1", json!({ "columns": null })), "panel", format!("{issue}: columns must be a list of objects with a string id, label and type")),
+        no("columns that isn't a list", descriptor("combine/row@1", json!({ "columns": {} })), "panel", format!("{issue}: columns must be a list of objects with a string id, label and type")),
+        no("a column with another field", descriptor("combine/row@1", json!({ "columns": [{ "id": "a", "label": "A", "type": "text", "x": 1 }] })), "panel", format!("{issue}: columns must be a list of objects with a string id, label and type")),
+        no("a column id that isn't a string", descriptor("combine/row@1", json!({ "columns": [{ "id": 1, "label": "A", "type": "text" }] })), "panel", format!("{issue}: columns must be a list of objects with a string id, label and type")),
+        no("a null x_axis", descriptor("combine/series@1", json!({ "x_axis": null })), "panel", format!("{issue}: x_axis must be a string")),
+        no("an x_axis that isn't a string", descriptor("combine/series@1", json!({ "x_axis": 1 })), "panel", format!("{issue}: x_axis must be a string")),
+        no("columns on an issue", with(|v| panel(v)["columns"] = columns(1)), "panel", format!("{issue}: columns are only for combine/row@1")),
+        no("no columns listed", descriptor("combine/row@1", json!({ "columns": [] })), "panel", format!("{issue}: columns holds 0 entries; combine/row@1 takes 1 to 32")),
+        no("33 columns", descriptor("combine/row@1", json!({ "columns": columns(33) })), "panel", format!("{issue}: columns holds 33 entries; combine/row@1 takes 1 to 32")),
+        no("a bad column id", descriptor("combine/row@1", json!({ "columns": [{ "id": "A", "label": "A", "type": "text" }] })), "panel", format!("{issue}: a column id is 1 to 64 bytes of a-z, 0-9 and _, starting with a letter")),
+        no("a repeated column id", descriptor("combine/row@1", json!({ "columns": [{ "id": "a", "label": "A", "type": "text" }, { "id": "a", "label": "B", "type": "text" }] })), "panel", format!("{issue}: two columns share an id")),
+        no("an empty column label", descriptor("combine/row@1", json!({ "columns": [{ "id": "a", "label": "", "type": "text" }] })), "panel", format!("{issue}: a column label is 1 to 512 bytes")),
+        no("a long column label", descriptor("combine/row@1", json!({ "columns": [{ "id": "a", "label": long(513), "type": "text" }] })), "panel", format!("{issue}: a column label is 1 to 512 bytes")),
+        no("a column label of escapes", descriptor("combine/row@1", json!({ "columns": [{ "id": "a", "label": "\u{1}".repeat(86), "type": "text" }] })), "panel", format!("{issue}: a column label is 1 to 512 bytes")),
+        ok("a column label at 512", descriptor("combine/row@1", json!({ "columns": [{ "id": "a", "label": long(512), "type": "text" }] }))),
+        no("a bad column type", descriptor("combine/row@1", json!({ "columns": [{ "id": "a", "label": "A", "type": "blob" }] })), "panel", format!("{issue}: a column type is text, number, time, url, state, user or tags")),
+        no("a series with no x axis", descriptor("combine/series@1", json!({})), "panel", format!("{issue}: combine/series@1 needs x_axis: time or category")),
+        no("an x axis on an issue", with(|v| panel(v)["x_axis"] = json!("time")), "panel", format!("{issue}: x_axis is only for combine/series@1")),
+        no("a bad x axis", descriptor("combine/series@1", json!({ "x_axis": "depth" })), "panel", format!("{issue}: x_axis is time or category")),
+        // The first of two rows wins inside the descriptor: columns, then x_axis, then paging.
+        no("columns before x_axis", descriptor("combine/series@1", json!({ "columns": columns(1) })), "panel", format!("{issue}: columns are only for combine/row@1")),
+        no("x_axis before paging", with(|v| { panel(v)["x_axis"] = json!("time"); panel(v)["paging"] = json!({ "mode": "page", "key": "/x" }); }), "panel", format!("{issue}: x_axis is only for combine/series@1")),
+        // Phase 3: the loader files.
+        no("a loader that names no file", with(|v| panel(v)["loader"] = json!("nope.js")), "files", format!("{issue}.loader names no file of the plugin")),
+        no("a loader that isn't UTF-8", with(|v| panel(v)["loader"] = json!("bad.js")), "files", format!("{issue}.loader isn't UTF-8 text")),
+    ];
+    // The order across rows: phase 1 before phase 2 before phase 3, by panel type in byte order.
+    let two = |a: Value, b: Value| {
+        with(|v| {
+            v["panels"] = json!({ "a": a, "b": b });
+        })
+    };
+    let good = json!({ "title": "T", "produces": "combine/log@1", "loader": "l.js" });
+    let phase1 = json!({ "title": "", "produces": "combine/log@1", "loader": "l.js" });
+    let phase2 = json!({ "title": "T", "produces": "combine/nope@1", "loader": "l.js" });
+    let phase3 = json!({ "title": "T", "produces": "combine/log@1", "loader": "nope.js" });
+    rows.push(no(
+        "phase 1 in b beats phase 2 in a",
+        two(phase2.clone(), phase1.clone()),
+        "panel",
+        "panels.b.title must be 1 to 256 bytes with no control characters",
+    ));
+    rows.push(no(
+        "phase 2 in b beats phase 3 in a",
+        two(phase3.clone(), phase2.clone()),
+        "panel",
+        format!("panels.b.produces must be one of {produces_list}"),
+    ));
+    rows.push(no(
+        "phase 1 in b beats phase 3 in a",
+        two(phase3.clone(), phase1.clone()),
+        "panel",
+        "panels.b.title must be 1 to 256 bytes with no control characters",
+    ));
+    rows.push(no(
+        "phase 2 in a beats phase 2 in b",
+        two(phase2.clone(), phase2.clone()),
+        "panel",
+        format!("panels.a.produces must be one of {produces_list}"),
+    ));
+    rows.push(no(
+        "phase 3 in a",
+        two(phase3, good.clone()),
+        "files",
+        "panels.a.loader names no file of the plugin",
+    ));
+    rows.push(no(
+        "row 8 runs for every panel type before row 9a",
+        two(
+            json!({ "title": "", "produces": "x", "loader": "l.js" }),
+            json!({ "title": "B" }),
+        ),
+        "panel",
+        "panels.b.produces is missing",
+    ));
+    rows
+}
+
+#[test]
+fn both_parsers_agree_on_every_manifest_fixture() {
+    for row in rows() {
+        let daemon = daemon_outcome(&row.bytes);
+        let cli = cli_outcome(&row.bytes);
+        assert_eq!(cli, daemon, "{}", row.what);
+        match (&row.refusal, &cli) {
+            (None, Ok(_)) => {}
+            (Some((kind, detail)), Err((got_kind, got_detail))) => {
+                assert_eq!(
+                    (got_kind.as_str(), got_detail.as_str()),
+                    (*kind, detail.as_str()),
+                    "{}",
+                    row.what
+                );
+                assert!(!got_detail.contains("SECRET-156"), "{}", row.what);
+            }
+            (expected, got) => panic!("{}: expected {expected:?}, got {got:?}", row.what),
+        }
+    }
+}
+
+#[test]
+fn multi_error_fixtures_fail_first_on_the_same_row() {
+    let multi = [
+        "phase 1 in b beats phase 2 in a",
+        "phase 2 in b beats phase 3 in a",
+        "phase 1 in b beats phase 3 in a",
+        "phase 2 in a beats phase 2 in b",
+        "title, produces, min_minor and loader all wrong",
+        "produces, min_minor and loader all wrong",
+        "min_minor and loader wrong",
+        "row 8 runs for every panel type before row 9a",
+        "x_axis before paging",
+        "columns before x_axis",
+    ];
+    let rows = rows();
+    for what in multi {
+        let row = rows.iter().find(|row| row.what == what).expect(what);
+        let (kind, detail) = row.refusal.clone().expect(what);
+        let expected = Err((kind.to_owned(), detail));
+        assert_eq!(daemon_outcome(&row.bytes), expected, "{what}");
+        assert_eq!(cli_outcome(&row.bytes), expected, "{what}");
+    }
+}
+
+#[test]
+fn a_manifest_parses_to_the_same_value_in_both() {
+    let bytes = with(|_| {});
+    let manifest = cli::parse_plugin_manifest(&bytes).unwrap();
+    assert_eq!(manifest.name, "jira");
+    assert_eq!(manifest.release.to_string(), "1.2.0");
+    assert_eq!(manifest.capabilities, ["gh", "jira-search"]);
+    assert_eq!(
+        cli_outcome(&bytes).unwrap(),
+        daemon_outcome(&bytes).unwrap()
+    );
+}
+
+#[test]
+fn both_compute_the_same_plugin_hash() {
+    let loader: &[u8] = b"export default async () => [];";
+    let manifest: &[u8] = br#"{"version":1}"#;
+    let files = [("plugin.json", manifest), ("panels/a/loader.js", loader)];
+    let text = format!(
+        "{}  panels/a/loader.js\n{}  plugin.json\n",
+        hex(loader),
+        hex(manifest)
+    );
+    assert_eq!(daemon::file_list_text(&files), text);
+    assert_eq!(cli::file_list_text(&files), text);
+    assert_eq!(daemon::plugin_hash(&files), hex(text.as_bytes()));
+    assert_eq!(cli::plugin_hash(&files), hex(text.as_bytes()));
+
+    // Order, content, paths and file counts agree too.
+    let many: Vec<(String, Vec<u8>)> = (0..40)
+        .map(|n| {
+            (
+                format!("d{}/f{n}.js", n % 3),
+                format!("body {n}").into_bytes(),
+            )
+        })
+        .chain([("plugin.json".to_owned(), manifest.to_vec())])
+        .collect();
+    let refs: Vec<(&str, &[u8])> = many
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    let mut reversed = refs.clone();
+    reversed.reverse();
+    assert_eq!(cli::plugin_hash(&refs), daemon::plugin_hash(&refs));
+    assert_eq!(cli::plugin_hash(&reversed), daemon::plugin_hash(&refs));
+    assert_eq!(
+        cli::file_list_text(&reversed),
+        daemon::file_list_text(&refs)
+    );
+    assert_eq!(cli::plugin_hash(&[]), daemon::plugin_hash(&[]));
+    assert_eq!(cli::sha256_hex(b"abc"), hex(b"abc"));
+}
+
+#[test]
+fn both_parse_strict_json_alike() {
+    let nest = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    let inputs = [
+        r#"{"a":[1,{"b":null}],"c":"d","e":1.5,"f":-2,"g":true}"#.to_owned(),
+        r#"{"a":{"b":1,"b":2}}"#.to_owned(),
+        "{\"a\":1,\n\"a\":2}".to_owned(),
+        "{} x".to_owned(),
+        "".to_owned(),
+        "[1,]".to_owned(),
+        "1e999".to_owned(),
+        nest(32),
+        nest(33),
+        format!("{{\"a\":{}}}", nest(32)),
+    ];
+    for input in inputs {
+        let daemon = daemon::parse_strict(input.as_bytes())
+            .map(|value| value.to_value())
+            .map_err(|e| (e.to_string(), format!("{e:?}")));
+        let cli = cli_json::parse_strict(input.as_bytes())
+            .map(|value| value.to_value())
+            .map_err(|e| (e.to_string(), format!("{e:?}")));
+        assert_eq!(cli, daemon, "{input}");
+    }
+    assert!(cli_json::parse_strict(nest(32).as_bytes()).is_ok());
+    assert_eq!(
+        cli_json::parse_strict(nest(33).as_bytes()),
+        Err(cli_json::StrictJsonError::TooDeep)
+    );
+}
+
+#[test]
+fn both_grammars_agree() {
+    let texts = [
+        "",
+        "a",
+        "a-b",
+        "A",
+        "1a",
+        "a_b",
+        "a.b",
+        "-a",
+        "a-",
+        "jira",
+        "jira.project",
+        "combine.x",
+        "jira.",
+        "jira._x",
+        "Jira.x",
+        ".x",
+        "a/b",
+        "a//b",
+        "/a",
+        "a/",
+        ".a",
+        "a/.b",
+        "../a",
+        "a b",
+        "a\\b",
+        "0",
+        "0.0.0",
+        "1.2.3",
+        "01.2.3",
+        "1.2",
+        "1.2.3.4",
+        "999999999.0.1",
+        "9999999999.0.0",
+        "+1.2.3",
+        " 1.2.3",
+        "x\u{e9}",
+    ];
+    let long_name = "a".repeat(33);
+    let long_type = "a".repeat(65);
+    let long_segment = "a".repeat(129);
+    let deep = "a/".repeat(9);
+    let deep_ok = format!("{}a", "a/".repeat(7));
+    let long_key = format!("jira.{}", "y".repeat(96));
+    let ok_key = format!("jira.{}", "y".repeat(95));
+    for text in texts.iter().copied().chain([
+        long_name.as_str(),
+        long_type.as_str(),
+        long_segment.as_str(),
+        deep.as_str(),
+        deep_ok.as_str(),
+        long_key.as_str(),
+        ok_key.as_str(),
+    ]) {
+        assert_eq!(
+            cli::valid_plugin_name(text),
+            daemon::valid_plugin_name(text),
+            "{text:?}"
+        );
+        assert_eq!(
+            cli::valid_panel_type(text),
+            daemon::valid_panel_type(text),
+            "{text:?}"
+        );
+        assert_eq!(
+            cli::valid_param_name(text),
+            daemon::valid_param_name(text),
+            "{text:?}"
+        );
+        assert_eq!(
+            cli::valid_cli_label(text),
+            daemon::valid_cli_label(text),
+            "{text:?}"
+        );
+        assert_eq!(
+            cli::valid_plugin_path(text),
+            daemon::valid_plugin_path(text),
+            "{text:?}"
+        );
+        assert_eq!(
+            cli::valid_plugin_segment(text),
+            daemon::valid_plugin_segment(text),
+            "{text:?}"
+        );
+        assert_eq!(
+            cli::valid_settings_key(text),
+            daemon::valid_settings_key(text),
+            "{text:?}"
+        );
+        assert_eq!(
+            cli::settings_key_shape(text),
+            daemon::settings_key_shape(text),
+            "{text:?}"
+        );
+        assert_eq!(
+            cli::settings_key_reserved(text),
+            daemon::settings_key_reserved(text),
+            "{text:?}"
+        );
+        assert_eq!(
+            cli::Release::parse(text).map(|r| (r.major, r.minor, r.patch, r.to_string())),
+            daemon::Release::parse(text).map(|r| (r.major, r.minor, r.patch, r.to_string())),
+            "{text:?}"
+        );
+    }
+    let caps = [
+        (
+            cli::PLUGIN_MANIFEST_MAX_BYTES,
+            daemon::PLUGIN_MANIFEST_MAX_BYTES,
+        ),
+        (cli::PLUGIN_FILES_MAX, daemon::PLUGIN_FILES_MAX),
+        (cli::PLUGIN_FILE_MAX_BYTES, daemon::PLUGIN_FILE_MAX_BYTES),
+        (cli::PLUGIN_BYTES_MAX, daemon::PLUGIN_BYTES_MAX),
+        (cli::PLUGIN_PATH_MAX_BYTES, daemon::PLUGIN_PATH_MAX_BYTES),
+        (cli::PLUGIN_DEPTH_MAX, daemon::PLUGIN_DEPTH_MAX),
+        (cli::PANEL_TYPES_MAX, daemon::PANEL_TYPES_MAX),
+        (cli::PARAMS_MAX, daemon::PARAMS_MAX),
+        (cli::ENUM_MAX, daemon::ENUM_MAX),
+        (
+            cli::PARAM_PATTERN_MAX_BYTES,
+            daemon::PARAM_PATTERN_MAX_BYTES,
+        ),
+        (cli::TITLE_MAX_BYTES, daemon::TITLE_MAX_BYTES),
+        (cli::DESCRIPTION_MAX_BYTES, daemon::DESCRIPTION_MAX_BYTES),
+        (cli::CAPABILITIES_MAX, daemon::CAPABILITIES_MAX),
+        (cli::PARAM_STRING_MAX_BYTES, daemon::PARAM_STRING_MAX_BYTES),
+        (cli_json::STRICT_DEPTH_MAX, daemon::STRICT_DEPTH_MAX),
+        (cli_trust::TRUST_MAX_BYTES, daemon::TRUST_MAX_BYTES),
+        (cli_trust::INSTALLS_MAX, daemon::INSTALLS_MAX),
+        (
+            cli_trust::APPROVALS_PER_ORIGIN_MAX,
+            daemon::APPROVALS_PER_ORIGIN_MAX,
+        ),
+        (
+            cli_trust::APPROVAL_SETTINGS_MAX,
+            daemon::APPROVAL_SETTINGS_MAX,
+        ),
+        (
+            cli_trust::TRUST_PATH_MAX_BYTES,
+            daemon::TRUST_PATH_MAX_BYTES,
+        ),
+        (
+            cli_trust::APPROVAL_PANEL_MAX_BYTES,
+            daemon::APPROVAL_PANEL_MAX_BYTES,
+        ),
+    ];
+    for (cli_cap, daemon_cap) in caps {
+        assert_eq!(cli_cap, daemon_cap);
+    }
+    assert_eq!(cli::INTERVAL_MIN_SECS, daemon::INTERVAL_MIN_SECS);
+    assert_eq!(cli::INTERVAL_MAX_SECS, daemon::INTERVAL_MAX_SECS);
+    assert_eq!(cli_trust::TRUST_VERSION, daemon::TRUST_VERSION);
+    assert_eq!(
+        cli::PLUGIN_MANIFEST_VERSION,
+        daemon::PLUGIN_MANIFEST_VERSION
+    );
+}
+
+fn h(n: u64) -> String {
+    format!("{n:064x}")
+}
+
+fn install_json(scope: &str, name: &str, n: u64) -> Value {
+    if scope == "project" {
+        json!({ "scope": "project", "project": "/Users/u/proj", "name": name, "release": "1.2.0", "hash": h(n), "at_ms": n })
+    } else {
+        json!({ "scope": "host", "name": name, "release": "1.2.0", "hash": h(n), "at_ms": n })
+    }
+}
+
+fn approval_json(n: u64, origin: &str) -> Value {
+    json!({ "hash": h(n), "space": "/Users/u/proj", "panel": "issues", "origin": origin, "at_ms": n,
+        "settings": { "jira.project": "PROJ", "jira.limit": 5, "jira.on": true } })
+}
+
+fn trust(plugins: Vec<Value>, manifests: Vec<Value>) -> Vec<u8> {
+    json!({ "version": 1, "plugins": plugins, "manifests": manifests })
+        .to_string()
+        .into_bytes()
+}
+
+fn trust_with(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut value = json!({ "version": 1,
+        "plugins": [install_json("host", "jira", 1), install_json("project", "jira", 2)],
+        "manifests": [approval_json(3, "user"), approval_json(4, "agent")] });
+    edit(&mut value);
+    value.to_string().into_bytes()
+}
+
+fn trust_fixtures() -> Vec<(&'static str, Vec<u8>)> {
+    let many = |scope: &str, n: u64| -> Vec<Value> {
+        (0..n)
+            .map(|i| install_json(scope, &format!("p{i}"), i + 10))
+            .collect()
+    };
+    let repeated: Vec<Value> = (0..4_097).map(|n| approval_json(n + 100, "user")).collect();
+    vec![
+        ("a full file", trust_with(|_| {})),
+        ("only a version", raw(r#"{"version":1}"#)),
+        ("an empty file", trust(vec![], vec![])),
+        ("too large", vec![b' '; daemon::TRUST_MAX_BYTES + 1]),
+        ("invalid JSON", raw("{\n \"version\": }")),
+        ("a repeated key", raw("{\"version\":1,\n\"version\":1}")),
+        (
+            "a repeated key deeper",
+            raw(r#"{"version":1,"plugins":[{"scope":"host","scope":"host"}]}"#),
+        ),
+        (
+            "too deep",
+            format!("{}1{}", "[".repeat(33), "]".repeat(33)).into_bytes(),
+        ),
+        ("not an object", raw("[]")),
+        ("version 2", raw(r#"{"version":2}"#)),
+        ("an extra top field", trust_with(|v| v["x"] = json!(1))),
+        (
+            "plugins not a list",
+            trust_with(|v| v["plugins"] = json!({})),
+        ),
+        (
+            "manifests not a list",
+            trust_with(|v| v["manifests"] = json!("x")),
+        ),
+        ("64 installs", trust(many("host", 64), vec![])),
+        ("65 installs", trust(many("host", 65), vec![])),
+        (
+            "an install that isn't an object",
+            trust_with(|v| v["plugins"][0] = json!(1)),
+        ),
+        (
+            "an install with another field",
+            trust_with(|v| v["plugins"][0]["x"] = json!(1)),
+        ),
+        (
+            "an install without a hash",
+            trust_with(|v| {
+                v["plugins"][0].as_object_mut().unwrap().remove("hash");
+            }),
+        ),
+        (
+            "an install without a scope",
+            trust_with(|v| {
+                v["plugins"][0].as_object_mut().unwrap().remove("scope");
+            }),
+        ),
+        (
+            "a bad scope",
+            trust_with(|v| v["plugins"][0]["scope"] = json!("user")),
+        ),
+        (
+            "a host install with a project",
+            trust_with(|v| v["plugins"][0]["project"] = json!("/p")),
+        ),
+        (
+            "a project install without a project",
+            trust_with(|v| {
+                v["plugins"][1].as_object_mut().unwrap().remove("project");
+            }),
+        ),
+        (
+            "a relative project",
+            trust_with(|v| v["plugins"][1]["project"] = json!("p")),
+        ),
+        (
+            "a long project",
+            trust_with(|v| v["plugins"][1]["project"] = json!(format!("/{}", "p".repeat(4_096)))),
+        ),
+        (
+            "a NUL in a project",
+            trust_with(|v| v["plugins"][1]["project"] = json!("/p\u{0}")),
+        ),
+        (
+            "a bad plugin name",
+            trust_with(|v| v["plugins"][0]["name"] = json!("Jira")),
+        ),
+        (
+            "a bad release",
+            trust_with(|v| v["plugins"][0]["release"] = json!("1.2")),
+        ),
+        (
+            "a bad install hash",
+            trust_with(|v| v["plugins"][0]["hash"] = json!("ABC")),
+        ),
+        (
+            "an uppercase hash",
+            trust_with(|v| v["plugins"][0]["hash"] = json!("A".repeat(64))),
+        ),
+        (
+            "a bad at_ms",
+            trust_with(|v| v["plugins"][0]["at_ms"] = json!(-1)),
+        ),
+        (
+            "a fractional at_ms",
+            trust_with(|v| v["plugins"][0]["at_ms"] = json!(1.5)),
+        ),
+        (
+            "a repeated install",
+            trust_with(|v| v["plugins"][1] = install_json("host", "jira", 9)),
+        ),
+        (
+            "two projects with one name",
+            trust_with(|v| {
+                v["plugins"][1]["project"] = json!("/other");
+                v["plugins"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(install_json("project", "jira", 7));
+            }),
+        ),
+        (
+            "an approval that isn't an object",
+            trust_with(|v| v["manifests"][0] = json!(1)),
+        ),
+        (
+            "an approval with another field",
+            trust_with(|v| v["manifests"][0]["x"] = json!(1)),
+        ),
+        (
+            "an approval without a panel",
+            trust_with(|v| {
+                v["manifests"][0].as_object_mut().unwrap().remove("panel");
+            }),
+        ),
+        (
+            "a bad approval hash",
+            trust_with(|v| v["manifests"][0]["hash"] = json!("x")),
+        ),
+        (
+            "a relative space",
+            trust_with(|v| v["manifests"][0]["space"] = json!("p")),
+        ),
+        (
+            "an empty panel",
+            trust_with(|v| v["manifests"][0]["panel"] = json!("")),
+        ),
+        (
+            "a control panel",
+            trust_with(|v| v["manifests"][0]["panel"] = json!("a\nb")),
+        ),
+        (
+            "a long panel",
+            trust_with(|v| v["manifests"][0]["panel"] = json!("p".repeat(256))),
+        ),
+        (
+            "a bad origin",
+            trust_with(|v| v["manifests"][0]["origin"] = json!("root")),
+        ),
+        (
+            "a bad approval at_ms",
+            trust_with(|v| v["manifests"][0]["at_ms"] = json!("1")),
+        ),
+        (
+            "settings that isn't an object",
+            trust_with(|v| v["manifests"][0]["settings"] = json!([])),
+        ),
+        (
+            "33 settings",
+            trust_with(|v| {
+                v["manifests"][0]["settings"] = json!((0..33)
+                    .map(|i| (format!("jira.k{i}"), json!(1)))
+                    .collect::<serde_json::Map<_, _>>())
+            }),
+        ),
+        (
+            "a bad settings key",
+            trust_with(|v| v["manifests"][0]["settings"] = json!({ "Jira.x": 1 })),
+        ),
+        (
+            "a reserved settings key",
+            trust_with(|v| v["manifests"][0]["settings"] = json!({ "combine.x": 1 })),
+        ),
+        (
+            "a list settings value",
+            trust_with(|v| v["manifests"][0]["settings"] = json!({ "jira.x": [1] })),
+        ),
+        (
+            "a null settings value",
+            trust_with(|v| v["manifests"][0]["settings"] = json!({ "jira.x": null })),
+        ),
+        (
+            "a repeated approval",
+            trust_with(|v| v["manifests"][1]["hash"] = v["manifests"][0]["hash"].clone()),
+        ),
+        (
+            "4096 user approvals",
+            trust(vec![], repeated[..4_096].to_vec()),
+        ),
+        ("4097 user approvals", trust(vec![], repeated)),
+        (
+            "approvals without settings",
+            trust(
+                vec![],
+                vec![
+                    json!({ "hash": h(5), "space": "/s", "panel": "p", "origin": "user", "at_ms": 1 }),
+                ],
+            ),
+        ),
+    ]
+}
+
+fn daemon_trust(bytes: &[u8]) -> Result<(String, String), (String, String)> {
+    daemon::parse_trust_file(bytes)
+        .map(|file| (format!("{file:?}"), file.encode()))
+        .map_err(|e| (e.kind.as_str().to_owned(), e.detail))
+}
+
+fn cli_trust_parse(bytes: &[u8]) -> Result<(String, String), (String, String)> {
+    cli_trust::parse_trust_file(bytes)
+        .map(|file| (format!("{file:?}"), file.encode()))
+        .map_err(|e| (e.kind.as_str().to_owned(), e.detail))
+}
+
+#[test]
+fn both_parse_trust_json_alike() {
+    let mut refused = 0;
+    for (what, bytes) in trust_fixtures() {
+        let daemon = daemon_trust(&bytes);
+        let cli = cli_trust_parse(&bytes);
+        assert_eq!(cli, daemon, "{what}");
+        refused += usize::from(cli.is_err());
+    }
+    assert!(refused > 40, "the fixtures are meant to refuse most rows");
+
+    let expected = [
+        (
+            "too large",
+            (
+                "too_large",
+                format!(
+                    "trust.json is {} bytes; the limit is {}",
+                    daemon::TRUST_MAX_BYTES + 1,
+                    daemon::TRUST_MAX_BYTES
+                ),
+            ),
+        ),
+        (
+            "65 installs",
+            (
+                "install",
+                "plugins holds 65 installs; the limit is 64".to_owned(),
+            ),
+        ),
+        (
+            "too deep",
+            ("json", "trust.json nests deeper than 32 levels".to_owned()),
+        ),
+        (
+            "a repeated key",
+            (
+                "duplicate_key",
+                "trust.json repeats a key in one object (line 2, column 9)".to_owned(),
+            ),
+        ),
+        (
+            "a repeated install",
+            ("install", "plugins[1] repeats plugins[0]".to_owned()),
+        ),
+        (
+            "4097 user approvals",
+            (
+                "approval",
+                "manifests holds more than 4096 user records".to_owned(),
+            ),
+        ),
+        (
+            "a reserved settings key",
+            (
+                "approval",
+                "manifests[0].settings has a key that isn't a settings key".to_owned(),
+            ),
+        ),
+        (
+            "version 2",
+            (
+                "version",
+                "trust.json must be an object whose version is 1".to_owned(),
+            ),
+        ),
+    ];
+    let fixtures = trust_fixtures();
+    for (what, (kind, detail)) in expected {
+        let bytes = &fixtures.iter().find(|(name, _)| *name == what).unwrap().1;
+        assert_eq!(
+            cli_trust_parse(bytes),
+            Err((kind.to_owned(), detail)),
+            "{what}"
+        );
+    }
+}
+
+/// An install: its project (none for the host), name, release and a number for hash and time.
+type InstallSpec = (Option<&'static str>, &'static str, &'static str, u64);
+
+/// An approval: a number for the hash, whether a user made it, its time and its settings.
+type ApprovalSpec = (u64, bool, u64, Vec<(&'static str, Value)>);
+
+/// A file built the same way in both crates: installs, then approvals.
+struct Spec {
+    installs: Vec<InstallSpec>,
+    approvals: Vec<ApprovalSpec>,
+}
+
+fn spec() -> Spec {
+    Spec {
+        installs: vec![
+            (Some("/b/proj"), "zed", "1.0.0", 1),
+            (Some("/a/proj"), "zed", "1.0.1", 2),
+            (None, "zed", "1.3.0", 3),
+            (None, "jira", "1.2.0", 4),
+            (None, "zed", "2.0.0", 5),
+        ],
+        approvals: vec![
+            (9, false, 10, vec![]),
+            (
+                2,
+                true,
+                20,
+                vec![("jira.project", json!("PROJ")), ("jira.limit", json!(5))],
+            ),
+            (9, true, 30, vec![]),
+            (7, true, 5, vec![("a.b", json!(true))]),
+        ],
+    }
+}
+
+fn build_daemon(spec: &Spec) -> daemon::TrustFile {
+    let mut file = daemon::TrustFile::empty();
+    for (project, name, release, n) in &spec.installs {
+        file = file
+            .with_install(daemon::PluginInstall {
+                scope: match project {
+                    Some(project) => daemon::Scope::Project((*project).to_owned()),
+                    None => daemon::Scope::Host,
+                },
+                name: (*name).to_owned(),
+                release: daemon::Release::parse(release).unwrap(),
+                hash: h(*n),
+                at_ms: *n,
+            })
+            .unwrap();
+    }
+    for (n, user, at_ms, settings) in &spec.approvals {
+        file = file.with_approval(daemon::ManifestApproval {
+            hash: h(*n),
+            space: "/Users/u/proj".to_owned(),
+            panel: "issues".to_owned(),
+            origin: if *user {
+                daemon::Origin::User
+            } else {
+                daemon::Origin::Agent
+            },
+            at_ms: *at_ms,
+            settings: settings
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+        });
+    }
+    file
+}
+
+fn build_cli(spec: &Spec) -> cli_trust::TrustFile {
+    let mut file = cli_trust::TrustFile::empty();
+    for (project, name, release, n) in &spec.installs {
+        file = file
+            .with_install(cli_trust::PluginInstall {
+                scope: match project {
+                    Some(project) => cli_trust::Scope::Project((*project).to_owned()),
+                    None => cli_trust::Scope::Host,
+                },
+                name: (*name).to_owned(),
+                release: cli::Release::parse(release).unwrap(),
+                hash: h(*n),
+                at_ms: *n,
+            })
+            .unwrap();
+    }
+    for (n, user, at_ms, settings) in &spec.approvals {
+        file = file.with_approval(cli_trust::ManifestApproval {
+            hash: h(*n),
+            space: "/Users/u/proj".to_owned(),
+            panel: "issues".to_owned(),
+            origin: if *user {
+                cli_trust::Origin::User
+            } else {
+                cli_trust::Origin::Agent
+            },
+            at_ms: *at_ms,
+            settings: settings
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect::<BTreeMap<_, _>>(),
+        });
+    }
+    file
+}
+
+#[test]
+fn both_encode_trust_json_alike() {
+    let spec = spec();
+    let (daemon_file, cli_file) = (build_daemon(&spec), build_cli(&spec));
+    let text = daemon_file.encode();
+    assert_eq!(cli_file.encode(), text);
+    assert_eq!(
+        text,
+        format!(
+            r#"{{
+  "version": 1,
+  "plugins": [
+    {{
+      "scope": "host",
+      "name": "jira",
+      "release": "1.2.0",
+      "hash": "{}",
+      "at_ms": 4
+    }},
+    {{
+      "scope": "host",
+      "name": "zed",
+      "release": "2.0.0",
+      "hash": "{}",
+      "at_ms": 5
+    }},
+    {{
+      "scope": "project",
+      "project": "/a/proj",
+      "name": "zed",
+      "release": "1.0.1",
+      "hash": "{}",
+      "at_ms": 2
+    }},
+    {{
+      "scope": "project",
+      "project": "/b/proj",
+      "name": "zed",
+      "release": "1.0.0",
+      "hash": "{}",
+      "at_ms": 1
+    }}
+  ],
+  "manifests": [
+    {{
+      "hash": "{}",
+      "space": "/Users/u/proj",
+      "panel": "issues",
+      "origin": "user",
+      "at_ms": 20,
+      "settings": {{
+        "jira.limit": 5,
+        "jira.project": "PROJ"
+      }}
+    }},
+    {{
+      "hash": "{}",
+      "space": "/Users/u/proj",
+      "panel": "issues",
+      "origin": "user",
+      "at_ms": 5,
+      "settings": {{
+        "a.b": true
+      }}
+    }},
+    {{
+      "hash": "{}",
+      "space": "/Users/u/proj",
+      "panel": "issues",
+      "origin": "agent",
+      "at_ms": 10,
+      "settings": {{}}
+    }}
+  ]
+}}
+"#,
+            h(4),
+            h(5),
+            h(2),
+            h(1),
+            h(2),
+            h(7),
+            h(9)
+        )
+    );
+    // Each crate parses the other's output, and the empty file encodes alike.
+    assert_eq!(cli_trust_parse(text.as_bytes()).unwrap().1, text);
+    assert_eq!(daemon_trust(text.as_bytes()).unwrap().1, text);
+    assert_eq!(
+        cli_trust::TrustFile::empty().encode(),
+        daemon::TrustFile::empty().encode()
+    );
+
+    // The caps evict the same records: a file at 4096 user approvals takes one more.
+    let records: Vec<Value> = (0..4_096).map(|n| approval_json(n + 100, "user")).collect();
+    let bytes = trust(vec![], records);
+    let newest = |n: u64| (n, true, 1_000_000, vec![]);
+    let spec = Spec {
+        installs: vec![],
+        approvals: vec![newest(1)],
+    };
+    let daemon_full = daemon::parse_trust_file(&bytes).unwrap();
+    let cli_full = cli_trust::parse_trust_file(&bytes).unwrap();
+    let extra_daemon = build_daemon(&spec).manifests()[0].clone();
+    let extra_cli = build_cli(&spec).manifests()[0].clone();
+    let (daemon_after, cli_after) = (
+        daemon_full.with_approval(extra_daemon),
+        cli_full.with_approval(extra_cli),
+    );
+    assert_eq!(cli_after.encode(), daemon_after.encode());
+    assert_eq!(cli_after.manifests().len(), 4_096);
+    assert!(cli_after.approval(&h(100)).is_none());
+    assert!(cli_after.approval(&h(1)).is_some());
+}
+
+// --- The plugin store: `combine_cli::plugin_store` and `FsHostTrust` accept the same folders.
+
+const STORE_LOADER: &str = "export default async () => [];";
+
+fn store_manifest(release: &str) -> String {
+    json!({ "version": 1, "name": "jira", "release": release, "panels": {
+        "issue-list": { "title": "Issues", "produces": "combine/issue@1", "loader": "l.js",
+            "paging": { "mode": "snapshot", "key": "/ref" } } } })
+    .to_string()
+}
+
+/// A plugin's files, as an install writes them.
+fn store_files() -> Vec<(String, Vec<u8>)> {
+    vec![
+        (
+            "plugin.json".to_owned(),
+            store_manifest("1.2.0").into_bytes(),
+        ),
+        ("l.js".to_owned(), STORE_LOADER.as_bytes().to_vec()),
+    ]
+}
+
+fn files_hash(files: &[(String, Vec<u8>)]) -> String {
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    cli::plugin_hash(&refs)
+}
+
+/// One store layout: the files written to `plugins/<hash>/` (with the hash of `files` unless
+/// `hash` overrides it), the install's release, and a change made to the folder afterwards.
+struct StoreCase {
+    what: &'static str,
+    files: Vec<(String, Vec<u8>)>,
+    hash: Option<String>,
+    release: &'static str,
+    after: fn(cfg: &std::path::Path, folder: &std::path::Path),
+    reason: Option<&'static str>,
+}
+
+fn store_case(
+    what: &'static str,
+    files: Vec<(String, Vec<u8>)>,
+    after: fn(&std::path::Path, &std::path::Path),
+    reason: Option<&'static str>,
+) -> StoreCase {
+    StoreCase {
+        what,
+        files,
+        hash: None,
+        release: "1.2.0",
+        after,
+        reason,
+    }
+}
+
+fn with_file(path: &str, bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let mut files = store_files();
+    files.retain(|(p, _)| p != path);
+    files.push((path.to_owned(), bytes.to_vec()));
+    files
+}
+
+fn mkfifo(path: &std::path::Path) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+const FOREIGN: &str = "its store folder holds a file the installer didn't write";
+const MISMATCH: &str = "its installed files no longer match the approved plugin hash; reinstall it";
+const MISSING: &str = "its installed files are missing; reinstall it";
+const STORE: &str = "its plugin store folder is a symlink or isn't a folder";
+
+fn store_cases() -> Vec<StoreCase> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let none = |_: &std::path::Path, _: &std::path::Path| {};
+    let deep: String = (0..8).map(|i| format!("d{i}/")).collect::<String>() + "x.js";
+    vec![
+        store_case("an intact copy", store_files(), none, None),
+        store_case("no store folder", store_files(), |cfg, _| fs::remove_dir_all(cfg.join("plugins")).unwrap(), Some(MISSING)),
+        store_case("a symlinked store", store_files(), |cfg, _| {
+            let elsewhere = cfg.with_file_name("elsewhere");
+            fs::rename(cfg.join("plugins"), &elsewhere).unwrap();
+            symlink(&elsewhere, cfg.join("plugins")).unwrap();
+        }, Some(STORE)),
+        store_case("a store that is a file", store_files(), |cfg, _| {
+            fs::remove_dir_all(cfg.join("plugins")).unwrap();
+            fs::write(cfg.join("plugins"), "x").unwrap();
+        }, Some(STORE)),
+        store_case("no hash folder", store_files(), |_, folder| fs::remove_dir_all(folder).unwrap(), Some(MISSING)),
+        store_case("a symlinked hash folder", store_files(), |cfg, folder| {
+            let elsewhere = cfg.with_file_name("elsewhere");
+            fs::rename(folder, &elsewhere).unwrap();
+            symlink(&elsewhere, folder).unwrap();
+        }, Some(FOREIGN)),
+        store_case("a hash folder that is a file", store_files(), |_, folder| {
+            fs::remove_dir_all(folder).unwrap();
+            fs::write(folder, "x").unwrap();
+        }, Some(FOREIGN)),
+        store_case("a symlinked file", store_files(), |cfg, folder| {
+            let elsewhere = cfg.with_file_name("elsewhere.js");
+            fs::rename(folder.join("l.js"), &elsewhere).unwrap();
+            symlink(&elsewhere, folder.join("l.js")).unwrap();
+        }, Some(FOREIGN)),
+        store_case("a dot file", store_files(), |_, folder| fs::write(folder.join(".DS_Store"), "x").unwrap(), Some(FOREIGN)),
+        store_case("a FIFO", store_files(), |_, folder| mkfifo(&folder.join("p.js")), Some(FOREIGN)),
+        store_case("a name the installer wouldn't write", with_file("bad name.js", b"x"), none, Some(FOREIGN)),
+        store_case("nesting past the limit", with_file(&deep, b"x"), none, Some(FOREIGN)),
+        store_case("a file over the size limit", with_file("big.js", &vec![b'x'; 204_801]), none, Some(FOREIGN)),
+        store_case("a changed loader", store_files(), |_, folder| fs::write(folder.join("l.js"), "changed").unwrap(), Some(MISMATCH)),
+        store_case("an added file", store_files(), |_, folder| fs::write(folder.join("extra.js"), "x").unwrap(), Some(MISMATCH)),
+        store_case("a removed loader", store_files(), |_, folder| fs::remove_file(folder.join("l.js")).unwrap(), Some(MISMATCH)),
+        store_case("no plugin.json", vec![("l.js".to_owned(), STORE_LOADER.as_bytes().to_vec())], none, Some(MISSING)),
+        store_case("a plugin.json that fails its checks", with_file("plugin.json", b"{}"), none, Some("its plugin.json can't be used (version): plugin.json must be an object whose version is 1")),
+        store_case("a loader that isn't UTF-8", with_file("l.js", &[0xff, 0xfe]), none, Some("its plugin.json can't be used (files): panels.issue-list.loader isn't UTF-8 text")),
+        StoreCase {
+            what: "a plugin.json naming another release",
+            files: store_files(),
+            hash: None,
+            release: "1.3.0",
+            after: none,
+            reason: Some("its plugin.json names jira 1.2.0, not the installed jira 1.3.0"),
+        },
+        StoreCase {
+            what: "the files of another plugin hash",
+            files: store_files(),
+            hash: Some("c".repeat(64)),
+            release: "1.2.0",
+            after: none,
+            reason: Some(MISMATCH),
+        },
+    ]
+}
+
+#[test]
+fn both_accept_and_refuse_the_same_store_folders() {
+    use std::fs;
+    use std::sync::Arc;
+
+    use combine_cli::plugin_store;
+    use combined::adapters::fs::host_trust::FsHostTrust;
+    use combined::ports::HostTrust;
+
+    for case in store_cases() {
+        let dir = combined::testing::ShortTempDir::new();
+        let cfg = dir.path().join("cfg");
+        let hash = case.hash.clone().unwrap_or_else(|| files_hash(&case.files));
+        let folder = cfg.join("plugins").join(&hash);
+        for (path, bytes) in &case.files {
+            let target = folder.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, bytes).unwrap();
+        }
+        let install = cli_trust::PluginInstall {
+            scope: cli_trust::Scope::Host,
+            name: "jira".to_owned(),
+            release: cli::Release::parse(case.release).unwrap(),
+            hash,
+            at_ms: 1,
+        };
+        let file = cli_trust::TrustFile::empty()
+            .with_install(install.clone())
+            .unwrap();
+        fs::write(cfg.join("trust.json"), file.encode()).unwrap();
+        (case.after)(&cfg, &folder);
+
+        let trust = FsHostTrust::unwatched(&cfg, Arc::new(|_: &str| {}));
+        let daemon = trust.current().plugins[0]
+            .approved
+            .as_ref()
+            .map(|_| ())
+            .map_err(String::clone);
+        let cli = plugin_store::load(&cfg, &install)
+            .map(|_| ())
+            .map_err(|refusal| refusal.reason(&install));
+        assert_eq!(cli, daemon, "{}", case.what);
+        match case.reason {
+            None => assert_eq!(daemon, Ok(()), "{}", case.what),
+            Some(reason) => {
+                let got = daemon.clone().unwrap_err();
+                assert_eq!(got, reason, "{}", case.what);
+            }
+        }
+    }
+}

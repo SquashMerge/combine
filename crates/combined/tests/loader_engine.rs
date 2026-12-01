@@ -9,8 +9,8 @@ use combined::adapters::loader::{
     DiagramLimits, LoaderLimits, PeleDiagramCheck, QuickJsLoaderEngine,
 };
 use combined::ports::{
-    DiagramCheck, DiagramVerdict, LoaderEngine, LoaderFailure, LoaderOutput, LoaderRequest,
-    RunErrorCode, WallClock,
+    DiagramCheck, DiagramVerdict, LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput,
+    LoaderRequest, RunErrorCode, WallClock,
 };
 use serde_json::{json, Value};
 
@@ -47,6 +47,7 @@ fn request(source: &str, params: &str) -> LoaderRequest {
     LoaderRequest {
         source: source.to_owned(),
         params: params.to_owned(),
+        allowed_cli: None,
     }
 }
 
@@ -603,4 +604,130 @@ async fn half_an_emoji_is_written_as_a_lone_surrogate_escape() {
 async fn a_replaced_json_stringify_returns_its_text() {
     let source = body(r#"JSON.stringify = () => '{"hacked":true}'; return [1];"#);
     assert_eq!(text(output(&source).await), "[1]");
+}
+
+/// A `CliSources` whose `hold` call blocks until [`Gate::open`], and which records the order in
+/// which loaders called it.
+#[derive(Default)]
+struct Gate {
+    state: std::sync::Mutex<(bool, Vec<String>)>,
+    changed: std::sync::Condvar,
+}
+
+impl Gate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (bool, Vec<String>)> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn open(&self) {
+        self.lock().0 = true;
+        self.changed.notify_all();
+    }
+
+    fn order(&self) -> Vec<String> {
+        self.lock().1.clone()
+    }
+
+    async fn entered(&self, count: usize) {
+        while self.order().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+impl combined::ports::CliSources for Gate {
+    fn run(&self, call: combined::ports::CliCall) -> combined::ports::CliAnswer {
+        let mut state = self.lock();
+        state.1.push(call.label.clone());
+        while !state.0 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        combined::ports::CliAnswer::denied()
+    }
+
+    fn list_sources(&self) -> combined::ports::SourceCatalog {
+        combined::ports::SourceCatalog::default()
+    }
+}
+
+fn gated(gate: &Arc<Gate>) -> QuickJsLoaderEngine {
+    let sources: Arc<dyn combined::ports::CliSources> = gate.clone();
+    QuickJsLoaderEngine::start_with_sources(
+        LoaderLimits::default(),
+        Arc::new(FixedClock(1_700_000_000_000)),
+        sources,
+    )
+}
+
+/// A loader that calls CLI source `label` and returns whatever came of it.
+fn calling(label: &str) -> LoaderRequest {
+    request(
+        &body(&format!(
+            r#"try {{ await ctx.cli.run("{label}"); }} catch (e) {{}} return [];"#
+        )),
+        "{}",
+    )
+}
+
+fn space() -> combined::model::SpaceId {
+    combined::model::SpaceId("/work".to_owned())
+}
+
+#[tokio::test]
+async fn scheduled_runs_have_their_own_admission_and_run_loader_keeps_its_busy_rule() {
+    use futures::FutureExt;
+
+    assert_eq!(combined::ports::ENGINE_CONCURRENCY, 1);
+    let gate = Arc::new(Gate::default());
+    let engine = gated(&gate);
+    let mut scheduled = Box::pin(engine.run_scheduled(space(), calling("hold")));
+    assert!((&mut scheduled).now_or_never().is_none());
+    let second = Box::pin(engine.run_scheduled(space(), calling("hold"))).now_or_never();
+    assert!(
+        matches!(second, Some(Err(LoaderEngineError::Busy { .. }))),
+        "a second scheduled run is busy: {second:?}"
+    );
+    let mut loaders: Vec<_> = (0..5)
+        .map(|_| Box::pin(engine.run_in(space(), calling("hold"))))
+        .collect();
+    for run in &mut loaders {
+        assert!(run.now_or_never().is_none());
+    }
+    let sixth = Box::pin(engine.run_in(space(), calling("hold"))).now_or_never();
+    assert_eq!(
+        sixth.expect("a sixth answers at once"),
+        Err(LoaderEngineError::Busy { queued: 4 })
+    );
+    gate.open();
+    scheduled.await.expect("the scheduled run finishes");
+    for run in loaders {
+        run.await.expect("a run_loader run finishes");
+    }
+    let again = engine.run_scheduled(space(), calling("again")).await;
+    assert!(again.is_ok(), "the ticket freed the scheduled place");
+}
+
+#[tokio::test]
+async fn scheduled_and_run_loader_runs_share_one_fifo() {
+    use futures::FutureExt;
+
+    let gate = Arc::new(Gate::default());
+    let engine = gated(&gate);
+    let mut first = Box::pin(engine.run_in(space(), calling("a")));
+    assert!((&mut first).now_or_never().is_none());
+    let mut second = Box::pin(engine.run_scheduled(space(), calling("b")));
+    assert!((&mut second).now_or_never().is_none());
+    let mut third = Box::pin(engine.run_in(space(), calling("c")));
+    assert!((&mut third).now_or_never().is_none());
+    gate.entered(1).await;
+    gate.open();
+    first.await.expect("a run");
+    second.await.expect("a run");
+    third.await.expect("a run");
+    assert_eq!(gate.order(), ["a", "b", "c"]);
 }

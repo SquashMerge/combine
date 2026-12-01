@@ -1086,6 +1086,7 @@ impl McpServer {
             .run_loader(LoaderRequest {
                 source,
                 params: params.to_owned(),
+                allowed_cli: None,
             })
             .map_err(|error| loader_engine_error(&error))?;
         Ok(loader_reply(

@@ -54,7 +54,8 @@ impl State {
 /// Files by space and path. A write bumps its space's revision; reads report the revision the
 /// space has at the time. A write to a watched space queues a [`FileChange`], and so does
 /// [`MemoryFileStore::write_outside`] and [`MemoryFileStore::remove_outside`], which stand for
-/// someone else editing the file.
+/// someone else editing the file. Any path counts, so `settings.json` and `plugins.lock.json` are
+/// reported as the real watcher reports them.
 pub struct MemoryFileStore {
     state: Mutex<State>,
     changes: Mutex<Option<UnboundedReceiver<FileChange>>>,

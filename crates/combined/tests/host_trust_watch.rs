@@ -1,0 +1,518 @@
+#![cfg(feature = "test-support")]
+//! `FsHostTrust`: trust.json, the plugin store and the approved copies.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use combined::adapters::fs::host_trust::FsHostTrust;
+use combined::model::{
+    parse_trust_file, plugin_hash, ManifestApproval, Origin, PluginInstall, Release, Scope,
+    TrustFile,
+};
+use combined::ports::{HostTrust, TrustState, TrustWriteError};
+use combined::testing::{wait_until, ShortTempDir};
+use serde_json::json;
+
+const BOUND: Duration = Duration::from_secs(30);
+const LOADER: &str = "export default async () => [];";
+
+type Lines = Arc<Mutex<Vec<String>>>;
+
+fn manifest(name: &str, release: &str) -> String {
+    json!({ "version": 1, "name": name, "release": release, "panels": {
+        "issue-list": { "title": "Issues", "produces": "combine/issue@1", "loader": "l.js",
+            "paging": { "mode": "snapshot", "key": "/ref" } } } })
+    .to_string()
+}
+
+fn files(name: &str, release: &str) -> Vec<(String, String)> {
+    vec![
+        ("plugin.json".to_string(), manifest(name, release)),
+        ("l.js".to_string(), LOADER.to_string()),
+    ]
+}
+
+fn hash_of(files: &[(String, String)]) -> String {
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_bytes()))
+        .collect();
+    plugin_hash(&refs)
+}
+
+fn store(dir: &Path, files: &[(String, String)]) -> String {
+    let hash = hash_of(files);
+    let folder = dir.join("plugins").join(&hash);
+    for (path, text) in files {
+        let target = folder.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, text).unwrap();
+    }
+    hash
+}
+
+fn install(name: &str, release: &str, hash: &str) -> PluginInstall {
+    PluginInstall {
+        scope: Scope::Host,
+        name: name.to_string(),
+        release: Release::parse(release).unwrap(),
+        hash: hash.to_string(),
+        at_ms: 1,
+    }
+}
+
+fn write_trust(dir: &Path, file: &TrustFile) {
+    fs::write(dir.join("trust.json"), file.encode()).unwrap();
+}
+
+fn approval(hash: &str, origin: Origin) -> ManifestApproval {
+    ManifestApproval {
+        hash: hash.to_string(),
+        space: "/work/p".to_string(),
+        panel: "issues".to_string(),
+        origin,
+        at_ms: 5,
+        settings: BTreeMap::new(),
+    }
+}
+
+fn open(dir: &Path) -> (Arc<FsHostTrust>, Lines) {
+    let lines: Lines = Arc::default();
+    let sink = lines.clone();
+    let trust = FsHostTrust::unwatched(
+        dir,
+        Arc::new(move |line: &str| sink.lock().unwrap().push(line.to_string())),
+    );
+    (trust, lines)
+}
+
+fn installed(dir: &Path, name: &str, release: &str) -> (String, TrustFile) {
+    let hash = store(dir, &files(name, release));
+    let file = TrustFile::empty()
+        .with_install(install(name, release, &hash))
+        .unwrap();
+    write_trust(dir, &file);
+    (hash, file)
+}
+
+fn reason(trust: &FsHostTrust) -> String {
+    trust.current().plugins[0].approved.clone().unwrap_err()
+}
+
+#[test]
+fn a_missing_trust_file_installs_and_approves_nothing() {
+    let dir = ShortTempDir::new();
+    let (trust, lines) = open(dir.path());
+    let snapshot = trust.current();
+    assert_eq!(snapshot.state, TrustState::Missing);
+    assert!(snapshot.plugins.is_empty());
+    assert!(snapshot.file.plugins().is_empty() && snapshot.file.manifests().is_empty());
+    assert_eq!(snapshot.generation, 0);
+    assert!(lines.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_install_loads_its_approved_copy() {
+    let dir = ShortTempDir::new();
+    let (hash, _) = installed(dir.path(), "jira", "1.2.0");
+    let (trust, lines) = open(dir.path());
+    let snapshot = trust.current();
+    assert_eq!(snapshot.state, TrustState::Loaded);
+    assert_eq!(snapshot.generation, 1);
+    let approved = snapshot.plugins[0].approved.clone().unwrap();
+    assert_eq!(approved.hash, hash);
+    assert_eq!(approved.manifest.name, "jira");
+    assert_eq!(&*approved.loaders["l.js"], LOADER);
+    let lines = lines.lock().unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].ends_with("loaded: 1 plugin installs (0 unavailable), 0 panel approvals"));
+    drop(lines);
+    trust.reread();
+    assert_eq!(
+        trust.current().generation,
+        1,
+        "an unchanged read changes nothing"
+    );
+}
+
+#[test]
+fn files_changed_after_install_make_the_plugin_unavailable() {
+    let dir = ShortTempDir::new();
+    let (hash, _) = installed(dir.path(), "jira", "1.2.0");
+    let (trust, _) = open(dir.path());
+    let woken = Arc::new(Mutex::new(0u32));
+    let count = woken.clone();
+    trust.on_change(Box::new(move || *count.lock().unwrap() += 1));
+    assert!(trust.current().plugins[0].approved.is_ok());
+
+    let loader = dir.path().join("plugins").join(&hash).join("l.js");
+    trust.reread();
+    trust.reread();
+    assert_eq!(
+        *woken.lock().unwrap(),
+        0,
+        "an unchanged re-read wakes no one"
+    );
+
+    fs::write(&loader, "export default async () => [{}]; // changed").unwrap();
+    trust.reread();
+    assert_eq!(
+        reason(&trust),
+        "its installed files no longer match the approved plugin hash; reinstall it"
+    );
+    assert_eq!(*woken.lock().unwrap(), 1);
+    trust.reread();
+    assert_eq!(
+        *woken.lock().unwrap(),
+        1,
+        "the same unavailable plugin wakes no one again"
+    );
+
+    fs::write(&loader, LOADER).unwrap();
+    trust.reread();
+    assert!(
+        trust.current().plugins[0].approved.is_ok(),
+        "restored bytes load again"
+    );
+
+    fs::remove_file(&loader).unwrap();
+    trust.reread();
+    assert_eq!(
+        reason(&trust),
+        "its installed files no longer match the approved plugin hash; reinstall it"
+    );
+    fs::remove_dir_all(dir.path().join("plugins").join(&hash)).unwrap();
+    trust.reread();
+    assert_eq!(
+        reason(&trust),
+        "its installed files are missing; reinstall it"
+    );
+}
+
+#[test]
+fn a_symlink_in_the_store_is_refused() {
+    let dir = ShortTempDir::new();
+    let (hash, _) = installed(dir.path(), "jira", "1.2.0");
+    let folder = dir.path().join("plugins").join(&hash);
+    let real = dir.path().join("elsewhere.js");
+    fs::rename(folder.join("l.js"), &real).unwrap();
+    symlink(&real, folder.join("l.js")).unwrap();
+    let (trust, _) = open(dir.path());
+    assert_eq!(
+        reason(&trust),
+        "its store folder holds a file the installer didn't write"
+    );
+}
+
+#[test]
+fn a_symlinked_store_folder_is_refused() {
+    let dir = ShortTempDir::new();
+    let (hash, _) = installed(dir.path(), "jira", "1.2.0");
+    let folder = dir.path().join("plugins").join(&hash);
+    let real = dir.path().join("elsewhere");
+    fs::rename(&folder, &real).unwrap();
+    symlink(&real, &folder).unwrap();
+    let (trust, _) = open(dir.path());
+    assert_eq!(
+        reason(&trust),
+        "its store folder holds a file the installer didn't write"
+    );
+}
+
+#[test]
+fn a_symlinked_plugin_store_is_refused() {
+    let dir = ShortTempDir::new();
+    let config = dir.path().join("cfg");
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir_all(&config).unwrap();
+    // A valid store, reached only through a symlink at `<config>/plugins`.
+    let hash = store(&elsewhere, &files("jira", "1.2.0"));
+    symlink(elsewhere.join("plugins"), config.join("plugins")).unwrap();
+    let file = TrustFile::empty()
+        .with_install(install("jira", "1.2.0", &hash))
+        .unwrap();
+    write_trust(&config, &file);
+    let (trust, _) = open(&config);
+    assert_eq!(
+        reason(&trust),
+        "its plugin store folder is a symlink or isn't a folder"
+    );
+}
+
+#[test]
+fn a_same_size_change_with_its_mtime_restored_is_noticed() {
+    let dir = ShortTempDir::new();
+    let (hash, _) = installed(dir.path(), "jira", "1.2.0");
+    let (trust, _) = open(dir.path());
+    assert!(trust.current().plugins[0].approved.is_ok());
+
+    let loader = dir.path().join("plugins").join(&hash).join("l.js");
+    let before = fs::metadata(&loader).unwrap();
+    let changed = LOADER.replace("[]", "[1]").replace("async ", "async");
+    assert_eq!(changed.len(), LOADER.len());
+    fs::write(&loader, &changed).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&loader)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    let after = fs::metadata(&loader).unwrap();
+    assert_eq!(
+        (after.len(), after.modified().unwrap()),
+        (before.len(), before.modified().unwrap())
+    );
+
+    trust.reread();
+    assert_eq!(
+        reason(&trust),
+        "its installed files no longer match the approved plugin hash; reinstall it"
+    );
+}
+
+/// A store whose hash matches, with `plugin.json` replaced by `manifest`.
+fn broken_manifest(manifest: &str) -> String {
+    let dir = ShortTempDir::new();
+    let files = vec![
+        ("plugin.json".to_string(), manifest.to_string()),
+        ("l.js".to_string(), LOADER.to_string()),
+    ];
+    let hash = store(dir.path(), &files);
+    let file = TrustFile::empty()
+        .with_install(install("jira", "1.2.0", &hash))
+        .unwrap();
+    write_trust(dir.path(), &file);
+    let (trust, lines) = open(dir.path());
+    let reason = reason(&trust);
+    let logged = lines.lock().unwrap().join("\n");
+    assert!(
+        logged.contains(&format!("is unavailable: {reason}")),
+        "{logged}"
+    );
+    reason
+}
+
+#[test]
+fn a_plugin_json_that_fails_its_checks_gives_the_pinned_reason() {
+    let parse = r#"{"version":1}"#;
+    let error = combined::model::parse_plugin_manifest(parse.as_bytes()).unwrap_err();
+    assert_eq!(
+        broken_manifest(parse),
+        format!(
+            "its plugin.json can't be used ({}): {}",
+            error.kind.as_str(),
+            error.detail
+        )
+    );
+
+    let produces = manifest("jira", "1.2.0").replace("combine/issue@1", "combine/nope@1");
+    let parsed = combined::model::parse_plugin_manifest(produces.as_bytes()).unwrap();
+    let error = combined::core::check_plugin(&parsed).unwrap_err();
+    let reason = broken_manifest(&produces);
+    assert_eq!(
+        reason,
+        format!(
+            "its plugin.json can't be used ({}): {}",
+            error.kind.as_str(),
+            error.detail
+        )
+    );
+    assert!(
+        reason.starts_with(
+            "its plugin.json can't be used (panel): panels.issue-list.produces must be one of"
+        ),
+        "{reason}"
+    );
+    assert!(!reason.ends_with(')'), "{reason}");
+}
+
+#[test]
+fn a_plugin_json_naming_another_release_is_unavailable() {
+    let dir = ShortTempDir::new();
+    let files = files("jira", "1.2.0");
+    let hash = store(dir.path(), &files);
+    let file = TrustFile::empty()
+        .with_install(install("jira", "1.3.0", &hash))
+        .unwrap();
+    write_trust(dir.path(), &file);
+    let (trust, _) = open(dir.path());
+    assert_eq!(
+        reason(&trust),
+        "its plugin.json names jira 1.2.0, not the installed jira 1.3.0"
+    );
+}
+
+#[test]
+fn an_invalid_trust_file_keeps_the_last_good() {
+    let dir = ShortTempDir::new();
+    let (_, file) = installed(dir.path(), "jira", "1.2.0");
+    let (trust, lines) = open(dir.path());
+    let good = trust.current();
+    fs::write(dir.path().join("trust.json"), "{ not json").unwrap();
+    trust.reread();
+    trust.reread();
+    let snapshot = trust.current();
+    assert!(matches!(snapshot.state, TrustState::Invalid(_)));
+    assert_eq!(*snapshot.file, file);
+    assert_eq!(snapshot.plugins, good.plugins);
+    let invalid: Vec<_> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("can't be used"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        invalid.len(),
+        1,
+        "logged once per distinct bytes: {invalid:?}"
+    );
+
+    fs::remove_file(dir.path().join("trust.json")).unwrap();
+    trust.reread();
+    assert_eq!(trust.current().state, TrustState::Missing);
+    assert!(trust.current().plugins.is_empty());
+    assert!(lines
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("is gone")));
+}
+
+#[test]
+fn a_rename_over_trust_json_is_read() {
+    let dir = ShortTempDir::new();
+    // The timed re-read is an hour away, so only the watch can show a change within the bound.
+    let trust = FsHostTrust::start_with_interval(
+        dir.path(),
+        Arc::new(|_: &str| {}),
+        Duration::from_secs(3600),
+    );
+    assert_eq!(trust.current().state, TrustState::Missing);
+    let hash = store(dir.path(), &files("jira", "1.2.0"));
+    let rename_over = |file: &TrustFile| {
+        let temp = dir.path().join(".trust.json.tmp");
+        fs::write(&temp, file.encode()).unwrap();
+        fs::rename(&temp, dir.path().join("trust.json")).unwrap();
+    };
+    let first = TrustFile::empty()
+        .with_install(install("jira", "1.2.0", &hash))
+        .unwrap();
+    // This may land before the watch is armed, when the re-read after arming sees it. Once it
+    // is seen the watch is armed, so the second change can only come from an event.
+    rename_over(&first);
+    assert!(
+        wait_until(BOUND, || trust.current().state == TrustState::Loaded),
+        "the first rename was never read"
+    );
+    let second = first.with_approval(approval(&"c".repeat(64), Origin::User));
+    rename_over(&second);
+    assert!(
+        wait_until(BOUND, || trust.current().file.manifests().len() == 1),
+        "the watch never saw the rename"
+    );
+    assert!(trust.current().plugins[0].approved.is_ok());
+}
+
+#[test]
+fn record_adds_an_approval_under_the_lock_and_rereads() {
+    let dir = ShortTempDir::new();
+    let (hash, _) = installed(dir.path(), "jira", "1.2.0");
+    let (trust, _) = open(dir.path());
+    let generation = trust.current().generation;
+    trust
+        .record(approval(&"a".repeat(64), Origin::Agent))
+        .unwrap();
+    let snapshot = trust.current();
+    assert!(snapshot.generation > generation);
+    assert_eq!(snapshot.file.manifests().len(), 1);
+    assert_eq!(snapshot.file.plugins()[0].hash, hash, "the install is kept");
+    let written = fs::read(dir.path().join("trust.json")).unwrap();
+    assert_eq!(parse_trust_file(&written).unwrap(), *snapshot.file);
+    let mode = |name: &str| {
+        fs::metadata(dir.path().join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode("trust.json"), 0o600);
+    assert_eq!(mode(".trust.json.lock"), 0o600);
+
+    let again = trust.current().generation;
+    trust
+        .record(approval(&"a".repeat(64), Origin::Agent))
+        .unwrap();
+    assert_eq!(
+        trust.current().generation,
+        again,
+        "a known hash writes nothing"
+    );
+    trust
+        .record(approval(&"b".repeat(64), Origin::Agent))
+        .unwrap();
+    assert_eq!(trust.current().file.manifests().len(), 2);
+    assert!(
+        dir.path().join(".trust.json.lock").exists(),
+        "the lock is never removed"
+    );
+}
+
+#[test]
+fn record_never_writes_an_invalid_file() {
+    let dir = ShortTempDir::new();
+    fs::write(dir.path().join("trust.json"), "{ not json").unwrap();
+    let (trust, _) = open(dir.path());
+    let error = trust
+        .record(approval(&"a".repeat(64), Origin::Agent))
+        .unwrap_err();
+    assert!(matches!(error, TrustWriteError::Invalid(_)), "{error:?}");
+    assert_eq!(
+        fs::read(dir.path().join("trust.json")).unwrap(),
+        b"{ not json"
+    );
+
+    let none = FsHostTrust::unwatched(
+        PathBuf::from("/nonexistent-combined-trust/inner"),
+        Arc::new(|_: &str| {}),
+    );
+    assert!(none
+        .record(approval(&"a".repeat(64), Origin::Agent))
+        .is_err());
+}
+
+#[test]
+fn log_lines_hold_no_file_text() {
+    let dir = ShortTempDir::new();
+    let secret_loader = "SECRET-LOADER-TEXT";
+    let secret_manifest = "SECRET-MANIFEST-TEXT";
+    let mut files = files("jira", "1.2.0");
+    files[1].1 = format!("export default () => '{secret_loader}';");
+    let hash = store(dir.path(), &files);
+    let file = TrustFile::empty()
+        .with_install(install("jira", "1.2.0", &hash))
+        .unwrap();
+    write_trust(dir.path(), &file);
+    let (trust, lines) = open(dir.path());
+    let folder = dir.path().join("plugins").join(&hash);
+    fs::write(
+        folder.join("plugin.json"),
+        format!("{{\"x\":\"{secret_manifest}\""),
+    )
+    .unwrap();
+    trust.reread();
+    fs::write(dir.path().join("trust.json"), "{\"SECRET-TRUST-TEXT\":1").unwrap();
+    trust.reread();
+    let lines = lines.lock().unwrap();
+    assert!(lines.iter().any(|line| line.contains("is unavailable")));
+    assert!(lines.iter().any(|line| line.contains("can't be used")));
+    for line in lines.iter() {
+        for secret in [secret_loader, secret_manifest, "SECRET-TRUST-TEXT"] {
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+}

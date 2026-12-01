@@ -12,6 +12,22 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 /// Replaces `path` with `bytes`: writes `.<name>.tmp-<pid>-<n>` beside it, where `n` is unique to the call with `mode`, syncs it and
 /// renames it over `path`, then syncs the directory on a best-effort basis.
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    stage(path, bytes, mode)?.commit()
+}
+
+/// A new file written and synced beside its target, not yet renamed over it. Dropping it
+/// removes the temp file.
+pub struct Staged {
+    temp: PathBuf,
+    target: PathBuf,
+    dir: PathBuf,
+    done: bool,
+}
+
+/// Writes and syncs `bytes` to `.<name>.tmp-<pid>-<n>` beside `path` with `mode`, without
+/// replacing `path`. A writer that compares the target before replacing it stages first and
+/// compares after, so an edit made while the temp file was written and synced is still seen.
+pub fn stage(path: &Path, bytes: &[u8], mode: u32) -> io::Result<Staged> {
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -30,18 +46,37 @@ pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     ));
 
     let mut file = create_temp(&temp, mode)?;
-    let written = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&temp, path));
-    if let Err(error) = written {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
+    let staged = Staged {
+        temp,
+        target: path.to_path_buf(),
+        dir: dir.to_path_buf(),
+        done: false,
+    };
+    file.write_all(bytes)?;
+    #[cfg(test)]
+    staging::run();
+    file.sync_all()?;
+    Ok(staged)
+}
+
+impl Staged {
+    /// Renames the temp file over the target, then syncs the directory on a best-effort basis.
+    pub fn commit(mut self) -> io::Result<()> {
+        fs::rename(&self.temp, &self.target)?;
+        self.done = true;
+        if let Ok(directory) = File::open(&self.dir) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
     }
-    if let Ok(directory) = File::open(dir) {
-        let _ = directory.sync_all();
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = fs::remove_file(&self.temp);
+        }
     }
-    Ok(())
 }
 
 /// A leftover from an earlier process with the same PID is removed and the create retried once.
@@ -59,5 +94,26 @@ fn create_temp(temp: &PathBuf, mode: u32) -> io::Result<File> {
             open()
         }
         other => other,
+    }
+}
+
+/// A test's stand-in for another program editing the file while the new one is staged.
+#[cfg(test)]
+pub(crate) mod staging {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DURING: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+
+    /// Runs `edit` once, on this thread, while the next temp file is being written.
+    pub(crate) fn during(edit: impl FnOnce() + 'static) {
+        DURING.with(|during| *during.borrow_mut() = Some(Box::new(edit)));
+    }
+
+    pub(super) fn run() {
+        if let Some(edit) = DURING.with(|during| during.borrow_mut().take()) {
+            edit();
+        }
     }
 }

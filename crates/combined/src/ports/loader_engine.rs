@@ -19,12 +19,19 @@ pub const TRACE_MAX_ENTRIES: usize = 64;
 /// The most bytes the trace's `[...]` entries text takes.
 pub const TRACE_MAX_BYTES: usize = 8_192;
 
+/// How many scheduled loader runs the engine admits at once. `run_loader` has its own places
+/// beside it.
+pub const ENGINE_CONCURRENCY: usize = 1;
+
 /// One loader run to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaderRequest {
     pub source: String,
     /// `params` is the JSON text of an object.
     pub params: String,
+    /// The CLI source labels the run may call: `None` filters nothing, `Some` answers every
+    /// other label as not approved, before the sources hear of it.
+    pub allowed_cli: Option<Vec<String>>,
 }
 
 /// Why a run failed. [`RunErrorCode::as_str`] is its stable spelling on the wire.
@@ -334,6 +341,16 @@ pub trait LoaderEngine: Send + Sync {
         request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
         self.run(request).await
+    }
+
+    /// A run the scheduler makes, in `space`'s folder. An engine with places of its own for
+    /// scheduled runs overrides this; the default is [`LoaderEngine::run_in`].
+    async fn run_scheduled(
+        &self,
+        space: SpaceId,
+        request: LoaderRequest,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.run_in(space, request).await
     }
 
     /// The CLI sources this engine's loaders may call.
