@@ -13,7 +13,9 @@ use combined::ports::{DiagramCheck, DiagramFailure, DiagramVerdict, FailureCode,
 use combined::rpc::ServeOptions;
 use combined::testing::{attach, read_until_tail, wait_until, FakeConfig, WireClient};
 use serde_json::{json, Value};
-use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck};
+use shim_support::{
+    tool_reply, PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck, MODERN_META,
+};
 
 const MERMAID: &str = "graph TD; A-->B";
 const OTHER_MERMAID: &str = "graph TD; B-->C";
@@ -118,6 +120,99 @@ fn tools_list_through_the_shim_is_exactly_thirteen() {
     for tool in reply["result"]["tools"].as_array().unwrap().iter().skip(6) {
         assert!(!tool["description"].as_str().unwrap().is_empty());
     }
+}
+
+// AC12
+
+#[test]
+fn a_dual_era_client_probes_server_discover_and_works_in_the_modern_era() {
+    let server = server();
+    let mut shim = shim_for(&server);
+
+    let discover = shim.request_modern("server/discover", json!({}));
+    let result = &discover["result"];
+    assert_eq!(result["resultType"], "complete", "{discover}");
+    assert_eq!(result["supportedVersions"], json!(["2026-07-28"]));
+    assert_eq!(result["capabilities"]["tools"], json!({}));
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "combine"
+    );
+
+    let listed = shim.request_modern("tools/list", json!({}));
+    assert_eq!(listed["result"]["resultType"], "complete", "{listed}");
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
+
+    // A cancel for an id the server doesn't know gets no reply and doesn't disturb the channel.
+    shim.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": 9_999},
+    }));
+    let created = shim.request_modern(
+        "tools/call",
+        json!({"name": "create_panel", "arguments": mermaid(MERMAID)}),
+    );
+    assert_eq!(created["result"]["resultType"], "complete", "{created}");
+    assert_eq!(
+        created["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "combine"
+    );
+    let created = tool_reply(&created);
+    assert!(!created.is_error, "{created:?}");
+    let panel = created.body["panel"].as_str().unwrap().to_string();
+    let status = status_of(&mut shim, &panel);
+    assert_eq!(status["panel"], panel.as_str());
+}
+
+#[test]
+fn a_dual_era_client_retries_after_32022() {
+    let server = server();
+    let mut shim = shim_for(&server);
+
+    let mut meta: Value = serde_json::from_str(MODERN_META).unwrap();
+    meta["io.modelcontextprotocol/protocolVersion"] = json!("2099-01-01");
+    let refused = shim.request("tools/list", json!({"_meta": meta}));
+    assert_eq!(refused["error"]["code"], -32022, "{refused}");
+    assert_eq!(refused["error"]["data"]["requested"], "2099-01-01");
+    let supported = refused["error"]["data"]["supported"].as_array().unwrap();
+    assert!(!supported.is_empty(), "{refused}");
+
+    meta["io.modelcontextprotocol/protocolVersion"] = supported[0].clone();
+    let retried = shim.request("tools/list", json!({"_meta": meta}));
+    assert_eq!(retried["result"]["resultType"], "complete", "{retried}");
+    assert_eq!(retried["result"]["tools"].as_array().unwrap().len(), 13);
+}
+
+#[test]
+fn a_legacy_client_still_works() {
+    let server = server();
+    let mut shim = shim_for(&server);
+
+    let initialized = shim.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "legacy-client", "version": "0"},
+        }),
+    );
+    assert!(initialized["result"]["protocolVersion"].is_string());
+    assert!(initialized["result"].get("resultType").is_none());
+    assert!(shim.request("ping", json!({}))["result"].is_object());
+
+    let listed = shim.request("tools/list", json!({}));
+    assert!(listed["result"].get("resultType").is_none(), "{listed}");
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 13);
+
+    let created = shim.request(
+        "tools/call",
+        json!({"name": "create_panel", "arguments": mermaid(MERMAID)}),
+    );
+    assert!(created["result"].get("resultType").is_none(), "{created}");
+    assert!(created["result"].get("_meta").is_none(), "{created}");
+    let created = tool_reply(&created);
+    assert!(!created.is_error, "{created:?}");
 }
 
 // AC2

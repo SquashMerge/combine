@@ -7,6 +7,7 @@
 
 mod common;
 mod daemon_support;
+mod mcp_era;
 mod mcp_support;
 mod panel_support;
 
@@ -22,6 +23,7 @@ use combined::model::{Lifetime, ACTIVE_TERMINAL_TAB};
 use combined::ports::StoreError;
 use combined::rpc::ServeOptions;
 use daemon_support::{wait_until, WireClient};
+use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{
     markdown, mermaid, named, scratch, settled_read_count, watch_panels, PanelRig,
@@ -522,7 +524,7 @@ fn a_closed_panel_leaves_the_next_panels_list() {
 #[test]
 fn close_during_validation_then_recreate_runs_one_check_per_id() {
     let rig = rig();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
     wire.wait_loaded();
     let held = "graph TD; H-->I";
     let hold = rig.check.hold(held);
@@ -1139,7 +1141,7 @@ fn a_reopen_of_content_that_fails_its_checks_is_refused_and_nothing_is_placed() 
 #[test]
 fn reopen_answers_open_unknown_and_removed_panels_with_their_errors() {
     let rig = rig();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
     wire.wait_loaded();
     rig.create(named("open", markdown("one"))).unwrap();
     rig.create(named("gone", markdown("two"))).unwrap();
@@ -1169,7 +1171,7 @@ fn reopen_answers_open_unknown_and_removed_panels_with_their_errors() {
 #[test]
 fn scratch_and_mcp_removed_panels_are_never_listed_as_closed() {
     let rig = rig();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
     wire.wait_loaded();
     rig.create(named("s", scratch(markdown("one")))).unwrap();
     rig.create(named("p", markdown("two"))).unwrap();
@@ -1195,7 +1197,7 @@ fn scratch_and_mcp_removed_panels_are_never_listed_as_closed() {
 #[test]
 fn mcp_remove_of_a_closed_panel_answers_removed_and_keeps_it_closed() {
     let rig = rig();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
     wire.wait_loaded();
     let (mut client, _) = closed_notes(&rig);
 
@@ -1276,7 +1278,7 @@ fn a_close_of_a_closed_panel_with_its_revision_is_answered_closed() {
 #[test]
 fn an_old_close_never_deletes_a_scratch_panel_that_replaced_a_removed_persistent_one() {
     let rig = rig();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
     wire.wait_loaded();
     rig.create(named("x", markdown("old"))).unwrap();
     rig.wait_state("x", PanelState::Validated);
@@ -1307,7 +1309,7 @@ fn an_old_close_never_deletes_a_scratch_panel_that_replaced_a_removed_persistent
 #[test]
 fn an_old_close_is_refused_after_the_same_id_is_made_again() {
     let rig = rig();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
     wire.wait_loaded();
     rig.create(named("x", markdown("old"))).unwrap();
     rig.create(named("y", scratch(markdown("old")))).unwrap();

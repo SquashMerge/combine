@@ -3,13 +3,18 @@
 //! subscribe to space events, run_loader, which runs a loader once in the isolate, list_sources,
 //! which lists the CLI sources a loader may call, and refresh_panel, which runs a plugin panel's
 //! loader now. It is a hand-written protocol subset, bounded in what it reads and in what it
-//! answers. It never listens and never blocks the server loop: one tool thread per channel calls
-//! `McpServer::handle`.
+//! answers, and it speaks two eras: legacy (`initialize`, then requests) and modern
+//! (`server/discover`, with the protocol version in each request's `_meta`). The era is read per
+//! request and never stored. It never listens and never blocks the server loop: one tool thread
+//! per channel calls `McpServer::handle`.
 
 mod api;
 mod audit;
 mod calls;
+mod cancel;
+mod era;
 mod jsonrpc;
+mod resources;
 mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +27,7 @@ use serde_json::value::RawValue;
 
 use crate::core::{EventLimits, PanelApiError, ResolvedCaller, TokenBucket};
 use crate::model::Millis;
+use era::{Caching, Era, EraRead};
 use jsonrpc::{
     clip, echoable_id, error_reply, nests_deeper_than, result_reply, salvage_id, Envelope,
     INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, NAME_TEXT_MAX, SERDE_TEXT_MAX,
@@ -29,6 +35,9 @@ use jsonrpc::{
 
 pub use api::PanelApi;
 pub use audit::{McpAudit, StderrAudit};
+pub use cancel::{prescan, CancelKey, Prescan};
+pub use era::{MODERN_VERSIONS, PROTOCOL_VERSION_MAX_BYTES};
+pub use resources::StaticResource;
 
 /// The most bytes of one JSON-RPC message: the frame cap.
 pub const MCP_MESSAGE_MAX_BYTES: usize = 1 << 20;
@@ -51,7 +60,7 @@ pub const TOOL_NAMES: [&str; 13] = [
     "unsubscribe_events",
     "refresh_panel",
 ];
-/// The MCP protocol versions the server answers to, newest first.
+/// The legacy MCP protocol versions `initialize` answers to, newest first.
 pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "Combine shows Mermaid diagrams and Markdown notes as panels next to this terminal. Create one with show_diagram or create_panel, read its validation result, and fix the same panel with update_panel until it is validated.";
@@ -69,6 +78,8 @@ pub struct McpServer {
     options: McpOptions,
     audit: Arc<dyn McpAudit>,
     events: EventLimits,
+    /// The static resources: empty in production, so `resources` is never advertised.
+    resources: &'static [StaticResource],
     /// The channel's `emit_event` rate: one bucket per `McpServer`, which is one per channel.
     emit_bucket: Mutex<TokenBucket>,
     /// The bucket's zero: its clock counts from when the channel started.
@@ -98,6 +109,7 @@ impl McpServer {
             options,
             audit,
             events,
+            resources: resources::RESOURCES,
             emit_bucket: Mutex::new(emit_bucket(&events)),
             origin,
         }
@@ -107,6 +119,13 @@ impl McpServer {
     pub fn with_events(mut self, events: EventLimits) -> McpServer {
         self.emit_bucket = Mutex::new(emit_bucket(&events));
         self.events = events;
+        self
+    }
+
+    /// Serves `resources` instead of the empty production set.
+    #[cfg(feature = "test-support")]
+    pub fn with_resources(mut self, resources: &'static [StaticResource]) -> McpServer {
+        self.resources = resources;
         self
     }
 
@@ -192,22 +211,64 @@ impl McpServer {
                 "Invalid Request: a request needs a method",
             ));
         };
+        let read = if method == "initialize" {
+            EraRead::Legacy
+        } else {
+            era::read(id, envelope.params)
+        };
+        match read {
+            EraRead::Legacy => self.legacy(id, method, envelope.params, api, closed),
+            EraRead::Modern => self.modern(id, method, envelope.params, api, closed),
+            EraRead::Refused(reply) => Some(reply),
+        }
+    }
+
+    /// Answers a legacy request: the protocol before `server/discover`.
+    fn legacy(
+        &self,
+        id: &str,
+        method: &str,
+        params: Option<&RawValue>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+    ) -> Option<JsonRpcMessage> {
         match method {
             "initialize" => {
-                let params: InitializeParams = envelope
-                    .params
+                let params: InitializeParams = params
                     .and_then(|params| serde_json::from_str(params.get()).ok())
                     .unwrap_or_default();
                 Some(result_reply(Some(id), &initialize_result(&params)))
             }
             "ping" => Some(result_reply(Some(id), "{}")),
             "tools/list" => Some(result_reply(Some(id), &tools::list_result())),
-            "tools/call" => self.tools_call(id, envelope.params, api, closed),
-            other => Some(error_reply(
+            "tools/call" => self.tools_call(id, params, api, closed, Era::Legacy),
+            other => Some(method_not_found(id, other)),
+        }
+    }
+
+    /// Answers a modern request, whose version and capabilities `era::read` already checked.
+    /// `ping` is gone in this era, and `resources/*` exist only while the resource set is not
+    /// empty.
+    fn modern(
+        &self,
+        id: &str,
+        method: &str,
+        params: Option<&RawValue>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+    ) -> Option<JsonRpcMessage> {
+        let resources = !self.resources.is_empty();
+        match method {
+            "server/discover" => Some(era::discover_result(id, resources, INSTRUCTIONS)),
+            "tools/list" => Some(result_reply(
                 Some(id),
-                METHOD_NOT_FOUND,
-                &format!("Method not found: {}", clip(other, NAME_TEXT_MAX)),
+                &Era::Modern.result(&tools::list_result(), Caching::Public),
             )),
+            "tools/call" => self.tools_call(id, params, api, closed, Era::Modern),
+            "resources/list" if resources => Some(resources::list_result(id, self.resources)),
+            "resources/templates/list" if resources => Some(resources::templates_result(id)),
+            "resources/read" if resources => Some(resources::read(id, params, self.resources)),
+            other => Some(method_not_found(id, other)),
         }
     }
 
@@ -217,6 +278,7 @@ impl McpServer {
         params: Option<&RawValue>,
         api: &dyn PanelApi,
         closed: &AtomicBool,
+        era: Era,
     ) -> Option<JsonRpcMessage> {
         const NEEDS_NAME: &str = "Invalid params: params must be an object with a name";
         let Some(params) = params.filter(|p| p.get().trim_start().starts_with('{')) else {
@@ -249,9 +311,17 @@ impl McpServer {
                 &format!("Unknown tool: {}", clip(&name, NAME_TEXT_MAX)),
             ));
         };
-        let result = self.run_tool(tool, call.arguments, api, closed, id)?;
+        let result = self.run_tool(tool, call.arguments, api, closed, id, era)?;
         Some(result_reply(Some(id), &result))
     }
+}
+
+fn method_not_found(id: &str, method: &str) -> JsonRpcMessage {
+    error_reply(
+        Some(id),
+        METHOD_NOT_FOUND,
+        &format!("Method not found: {}", clip(method, NAME_TEXT_MAX)),
+    )
 }
 
 fn emit_bucket(events: &EventLimits) -> TokenBucket {

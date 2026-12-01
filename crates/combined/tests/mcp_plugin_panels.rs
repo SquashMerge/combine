@@ -3,6 +3,8 @@
 //! the held loader engine, the fixed host trust, and what `list_panels`, `panel_status`,
 //! `create_panel` and `refresh_panel` show of it all.
 
+#[macro_use]
+mod mcp_era;
 mod common;
 mod daemon_support;
 mod mcp_support;
@@ -17,6 +19,7 @@ use combined::ports::{
     LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRun, RunErrorCode, Trace,
 };
 use combined::testing::{FixedHostTrust, HeldLoaderEngine};
+use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire, ToolResult};
 use panel_support::{PanelRig, PanelServerConfig, StallingStore, START_WALL_MS};
 use serde_json::{json, Value};
@@ -81,11 +84,11 @@ struct World {
 }
 
 impl World {
-    fn start() -> World {
-        World::with(None)
+    fn start(era: Era) -> World {
+        World::with(None, era)
     }
 
-    fn with(scheduler: Option<SchedulerSettings>) -> World {
+    fn with(scheduler: Option<SchedulerSettings>, era: Era) -> World {
         let (trust, engine, plugin_hash) = installed();
         let rig = PanelRig::with_config(PanelServerConfig {
             options: wire_options(),
@@ -94,7 +97,7 @@ impl World {
             scheduler,
             ..PanelServerConfig::default()
         });
-        World::over(rig, trust, engine, plugin_hash)
+        World::over(rig, trust, engine, plugin_hash, era)
     }
 
     fn over(
@@ -102,9 +105,10 @@ impl World {
         trust: Arc<FixedHostTrust>,
         engine: HeldLoaderEngine,
         plugin_hash: String,
+        era: Era,
     ) -> World {
         rig.spawn_terminal();
-        let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+        let mut wire = McpWire::open(&rig, cwd_caller(&rig), era);
         wire.wait_loaded();
         let space = rig.space.clone();
         World {
@@ -206,9 +210,8 @@ fn quiet() {
     std::thread::sleep(Duration::from_millis(300));
 }
 
-#[test]
-fn a_repo_panel_json_is_untrusted_until_approved() {
-    let mut world = World::start();
+fn a_repo_panel_json_is_untrusted_until_approved(era: Era) {
+    let mut world = World::start(era);
     world.panel("p1", &panel_json("jira@1/list"));
 
     let status = world.wait_state("p1", "untrusted");
@@ -256,9 +259,10 @@ fn a_repo_panel_json_is_untrusted_until_approved() {
     assert_eq!(world.engine.runs(), 1);
 }
 
-#[test]
-fn space_settings_are_read_and_watched() {
-    let mut world = World::start();
+both_eras!(a_repo_panel_json_is_untrusted_until_approved);
+
+fn space_settings_are_read_and_watched(era: Era) {
+    let mut world = World::start(era);
     world.panel("p1", &panel_json("jira@1/proj"));
     let missing = world.wait_state("p1", "failed");
     assert_eq!(missing["problem"]["code"], "invalid_params");
@@ -298,9 +302,10 @@ fn space_settings_are_read_and_watched() {
     assert_eq!(unusable["state"], "failed");
 }
 
-#[test]
-fn the_daemon_restart_forgets_results_but_keeps_approvals() {
-    let mut world = World::start();
+both_eras!(space_settings_are_read_and_watched);
+
+fn the_daemon_restart_forgets_results_but_keeps_approvals(era: Era) {
+    let mut world = World::start(era);
     world.panel("p1", &panel_json("jira@1/list"));
     world.approve("p1");
     assert!(world.engine.wait_for_runs(1));
@@ -309,7 +314,7 @@ fn the_daemon_restart_forgets_results_but_keeps_approvals() {
     assert_eq!(before["run"]["last_good"]["mark"], "current");
 
     world.rig.restart();
-    world.wire = McpWire::open(&world.rig, cwd_caller(&world.rig));
+    world.wire = McpWire::open(&world.rig, cwd_caller(&world.rig), era);
     world.wire.wait_loaded();
 
     // The approval is still there, so the panel runs again at once: one run for the panel, and
@@ -344,9 +349,10 @@ fn the_daemon_restart_forgets_results_but_keeps_approvals() {
     assert_eq!(world.rig.store.write_count(&space, LOCK), 0);
 }
 
-#[test]
-fn a_broken_plugin_stops_running() {
-    let mut world = World::start();
+both_eras!(the_daemon_restart_forgets_results_but_keeps_approvals);
+
+fn a_broken_plugin_stops_running(era: Era) {
+    let mut world = World::start(era);
     world.panel("p1", &panel_json("jira@1/tick"));
     world.approve("p1");
     assert!(world.engine.wait_for_runs(1));
@@ -366,9 +372,10 @@ fn a_broken_plugin_stops_running() {
     assert_eq!(world.engine.runs(), 1);
 }
 
-#[test]
-fn each_state_reaches_both_tools() {
-    let mut world = World::start();
+both_eras!(a_broken_plugin_stops_running);
+
+fn each_state_reaches_both_tools(era: Era) {
+    let mut world = World::start(era);
     let check = |world: &mut World, id: &str, state: &str, avail: &Value, code: &Value| {
         // A panel already in `state` may still be waiting for the read that changes its
         // problem: wait for both.
@@ -548,8 +555,9 @@ fn each_state_reaches_both_tools() {
     );
 }
 
-#[test]
-fn pending_space_files_show_as_validating_and_never_run() {
+both_eras!(each_state_reaches_both_tools);
+
+fn pending_space_files_show_as_validating_and_never_run(era: Era) {
     let (trust, engine, hash) = installed();
     let (rig, stalling) = PanelRig::stalling_with(PanelServerConfig {
         options: wire_options(),
@@ -568,7 +576,7 @@ fn pending_space_files_show_as_validating_and_never_run() {
     // is stopped.
     let mut world;
     let stall = stalling.stall(&space, SETTINGS);
-    world = World::over(rig, trust, engine, hash);
+    world = World::over(rig, trust, engine, hash, era);
     let pending = world.wait_state("p1", "validating");
     assert_eq!(pending["plugin"]["availability"], Value::Null);
     assert_eq!(pending["problem"], Value::Null);
@@ -587,9 +595,10 @@ fn pending_space_files_show_as_validating_and_never_run() {
     assert_eq!(world.engine.runs(), 0);
 }
 
-#[test]
-fn list_panels_and_panel_status_show_ref_params_levels_run_generation_policy() {
-    let mut world = World::start();
+both_eras!(pending_space_files_show_as_validating_and_never_run);
+
+fn list_panels_and_panel_status_show_ref_params_levels_run_generation_policy(era: Era) {
+    let mut world = World::start(era);
     world.write(SETTINGS, &settings_text(json!({"jira.project": "PROJ"})));
     world.panel("p1", &panel_json_with("jira@1/proj", json!({"limit": 7})));
     world.approve("p1");
@@ -644,9 +653,10 @@ fn list_panels_and_panel_status_show_ref_params_levels_run_generation_policy() {
     assert_eq!(tick["run"]["interval_secs"], 30);
 }
 
-#[test]
-fn no_raw_output_or_loader_text_reaches_the_tools() {
-    let mut world = World::start();
+both_eras!(list_panels_and_panel_status_show_ref_params_levels_run_generation_policy);
+
+fn no_raw_output_or_loader_text_reaches_the_tools(era: Era) {
+    let mut world = World::start(era);
     world.panel("p1", &panel_json("jira@1/list"));
     world.approve("p1");
     assert!(world.engine.wait_for_runs(1));
@@ -691,9 +701,10 @@ fn no_raw_output_or_loader_text_reaches_the_tools() {
     );
 }
 
-#[test]
-fn a_static_panels_result_is_unchanged() {
-    let mut world = World::start();
+both_eras!(no_raw_output_or_loader_text_reaches_the_tools);
+
+fn a_static_panels_result_is_unchanged(era: Era) {
+    let mut world = World::start(era);
     let created = world.wire.tool(
         "create_panel",
         json!({"id": "s1", "renderer": "markdown", "content": "hi", "title": "t"}),
@@ -715,9 +726,10 @@ fn a_static_panels_result_is_unchanged() {
     assert_eq!(keys.len(), 12);
 }
 
-#[test]
-fn create_panel_refuses_bad_references_and_params() {
-    let mut world = World::start();
+both_eras!(a_static_panels_result_is_unchanged);
+
+fn create_panel_refuses_bad_references_and_params(era: Era) {
+    let mut world = World::start(era);
     let refused = |world: &mut World, arguments: Value, code: &str, field: Option<&str>| {
         let result = world.wire.tool("create_panel", arguments.clone());
         assert_eq!(result.code(), code, "{arguments}: {:?}", result.body);
@@ -817,9 +829,10 @@ fn create_panel_refuses_bad_references_and_params() {
     assert_eq!(world.engine.runs(), 0);
 }
 
-#[test]
-fn an_agent_create_approves_its_own_first_manifest_only() {
-    let mut world = World::start();
+both_eras!(create_panel_refuses_bad_references_and_params);
+
+fn an_agent_create_approves_its_own_first_manifest_only(era: Era) {
+    let mut world = World::start(era);
     let created = world.wire.tool(
         "create_panel",
         json!({"plugin": "jira@1/list", "id": "a1", "idempotency_key": "k1"}),
@@ -877,8 +890,9 @@ fn an_agent_create_approves_its_own_first_manifest_only() {
     );
 }
 
-#[test]
-fn a_create_that_loses_its_save_runs_and_approves_nothing() {
+both_eras!(an_agent_create_approves_its_own_first_manifest_only);
+
+fn a_create_that_loses_its_save_runs_and_approves_nothing(era: Era) {
     let (trust, engine, hash) = installed();
     let (rig, stalling) = PanelRig::stalling_with(PanelServerConfig {
         options: wire_options(),
@@ -887,7 +901,7 @@ fn a_create_that_loses_its_save_runs_and_approves_nothing() {
         ..PanelServerConfig::default()
     });
     let (store, space) = (Arc::clone(&rig.store), rig.space.clone());
-    let mut world = World::over(rig, trust, engine, hash);
+    let mut world = World::over(rig, trust, engine, hash, era);
     // The create's comparing read of panel.json is held while someone else writes a Markdown
     // panel into the folder, so the create's write finds it and gives way.
     let stall = stalling.stall(&space, &panel_path("a1"));
@@ -930,9 +944,10 @@ fn a_create_that_loses_its_save_runs_and_approves_nothing() {
     assert!(world.trust.recorded().is_empty());
 }
 
-#[test]
-fn no_tool_approves_beyond_an_agent_create() {
-    let mut world = World::start();
+both_eras!(a_create_that_loses_its_save_runs_and_approves_nothing);
+
+fn no_tool_approves_beyond_an_agent_create(era: Era) {
+    let mut world = World::start(era);
     // A panel.json somebody else wrote is the user's to approve.
     world.panel("repo", &panel_json("jira@1/list"));
     world.wait_state("repo", "untrusted");
@@ -985,9 +1000,10 @@ fn no_tool_approves_beyond_an_agent_create() {
     assert_eq!(world.trust.recorded().len(), 1);
 }
 
-#[test]
-fn refresh_panel_jumps_the_queue_and_audits() {
-    let mut world = World::with(Some(one_at_a_time()));
+both_eras!(no_tool_approves_beyond_an_agent_create);
+
+fn refresh_panel_jumps_the_queue_and_audits(era: Era) {
+    let mut world = World::with(Some(one_at_a_time()), era);
     for id in ["a", "b", "c"] {
         world.panel(id, &panel_json("jira@1/list"));
     }
@@ -1039,6 +1055,8 @@ fn refresh_panel_jumps_the_queue_and_audits() {
     );
 }
 
+both_eras!(refresh_panel_jumps_the_queue_and_audits);
+
 fn one_at_a_time() -> SchedulerSettings {
     SchedulerSettings {
         limits: SchedulerLimits {
@@ -1053,9 +1071,8 @@ fn one_at_a_time() -> SchedulerSettings {
     }
 }
 
-#[test]
-fn refresh_panel_errors() {
-    let mut world = World::start();
+fn refresh_panel_errors(era: Era) {
+    let mut world = World::start(era);
     let code = |world: &mut World, arguments: Value| {
         let result = world.wire.tool("refresh_panel", arguments);
         result.code().to_owned()
@@ -1104,9 +1121,10 @@ fn refresh_panel_errors() {
     assert_eq!(world.engine.runs(), 0);
 }
 
-#[test]
-fn the_refresh_audit_line_holds_no_params() {
-    let mut world = World::start();
+both_eras!(refresh_panel_errors);
+
+fn the_refresh_audit_line_holds_no_params(era: Era) {
+    let mut world = World::start(era);
     world.write(SETTINGS, &settings_text(json!({"jira.project": "PROJ"})));
     world.panel("p1", &panel_json_with("jira@1/proj", json!({"limit": 400})));
     world.approve("p1");
@@ -1145,10 +1163,11 @@ fn the_refresh_audit_line_holds_no_params() {
     }
 }
 
-#[test]
-fn the_daemon_keeps_the_scheduler_limits() {
+both_eras!(the_refresh_audit_line_holds_no_params);
+
+fn the_daemon_keeps_the_scheduler_limits(era: Era) {
     // The production limits: 4 per host and 3 per space.
-    let mut world = World::start();
+    let mut world = World::start(era);
     let ids: Vec<String> = (0..5).map(|n| format!("p{n}")).collect();
     for id in &ids {
         world.panel(id, &panel_json("jira@1/list"));
@@ -1176,6 +1195,8 @@ fn the_daemon_keeps_the_scheduler_limits() {
         world.wait_state(id, "validated");
     }
 }
+
+both_eras!(the_daemon_keeps_the_scheduler_limits);
 
 /// A plugin whose loader calls the CLI source `hold` once, so a test can see it start.
 const GATED_PLUGIN: &str = r#"{"version":1,"name":"gated","release":"1.0.0",
@@ -1311,7 +1332,7 @@ fn gated_world_on(
     } else {
         (PanelRig::with_config(config), None)
     };
-    let world = World::over(rig, trust, HeldLoaderEngine::new(), hash);
+    let world = World::over(rig, trust, HeldLoaderEngine::new(), hash, Era::Legacy);
     (world, engine, bare, store)
 }
 
@@ -1421,7 +1442,7 @@ fn a_queued_scheduled_run_whose_lockfile_stops_matching_never_starts() {
 
 #[test]
 fn a_refresh_withdraws_the_run_it_supersedes_and_a_skip_frees_its_place() {
-    let mut world = World::start();
+    let mut world = World::start(Era::Legacy);
     world.panel("p1", &panel_json("jira@1/list"));
     world.approve("p1");
     assert!(world.engine.wait_for_runs(1));
@@ -1507,6 +1528,7 @@ fn a_known_lockfile_change_that_matches_runs_the_withdrawn_runs_once_after_the_r
             terminal_socket: None,
             cwd: Some(other.to_str().unwrap().to_string()),
         },
+        Era::Legacy,
     );
     in_other.wait_loaded();
     let other_space = SpaceId(

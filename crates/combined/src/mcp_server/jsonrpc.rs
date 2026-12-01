@@ -13,11 +13,14 @@ pub(super) const INVALID_REQUEST: i32 = -32600;
 pub(super) const METHOD_NOT_FOUND: i32 = -32601;
 pub(super) const INVALID_PARAMS: i32 = -32602;
 pub(super) const INTERNAL_ERROR: i32 = -32603;
+pub(super) const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 
 /// The most serde text an error reply echoes.
 pub(super) const SERDE_TEXT_MAX: usize = 256;
 /// The most method or tool name text an error reply echoes.
 pub(super) const NAME_TEXT_MAX: usize = 128;
+/// The most client text an error's `data` echoes: a requested version or a resource URI.
+pub(super) const DATA_TEXT_MAX: usize = 128;
 
 /// What `handle` reads of a message first. Unknown fields and the bodies of the `RawValue`
 /// fields are skipped by serde_json without building anything.
@@ -152,9 +155,11 @@ fn seal(text: String) -> Option<JsonRpcMessage> {
     }
 }
 
-fn error_text(id: Option<&str>, code: i32, message: &str) -> String {
+/// The text of an error reply. `data` is the JSON text of the error's `data` member, if any.
+fn error_text(id: Option<&str>, code: i32, message: &str, data: Option<&str>) -> String {
+    let data = data.map_or_else(String::new, |data| format!(r#","data":{data}"#));
     format!(
-        r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":{code},"message":{}}}}}"#,
+        r#"{{"jsonrpc":"2.0","id":{},"error":{{"code":{code},"message":{}{data}}}}}"#,
         id_text(id),
         quoted(message)
     )
@@ -162,14 +167,24 @@ fn error_text(id: Option<&str>, code: i32, message: &str) -> String {
 
 /// An error reply. The id is at most `MCP_ID_MAX_BYTES` and the message is short, so it fits.
 pub(super) fn error_reply(id: Option<&str>, code: i32, message: &str) -> JsonRpcMessage {
-    seal(error_text(id, code, message)).unwrap_or_else(|| too_large_reply(None))
+    seal(error_text(id, code, message, None)).unwrap_or_else(|| too_large_reply(None))
+}
+
+/// An error reply with a `data` member, given as JSON text. The caller bounds `data`.
+pub(super) fn error_reply_with_data(
+    id: Option<&str>,
+    code: i32,
+    message: &str,
+    data: &str,
+) -> JsonRpcMessage {
+    seal(error_text(id, code, message, Some(data))).unwrap_or_else(|| too_large_reply(None))
 }
 
 fn too_large_reply(id: Option<&str>) -> JsonRpcMessage {
     let message =
         format!("Internal error: the reply is larger than one frame ({MAX_FRAME_LEN} bytes)");
-    seal(error_text(id, INTERNAL_ERROR, &message)).unwrap_or_else(|| {
-        let text = error_text(None, INTERNAL_ERROR, &message);
+    seal(error_text(id, INTERNAL_ERROR, &message, None)).unwrap_or_else(|| {
+        let text = error_text(None, INTERNAL_ERROR, &message, None);
         match JsonRpcMessage::new(text) {
             Ok(message) => message,
             Err(_) => unreachable!("a fixed JSON-RPC error is one JSON object"),
