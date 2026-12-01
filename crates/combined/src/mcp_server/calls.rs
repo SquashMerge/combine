@@ -19,7 +19,7 @@ use crate::core::{
     RunFailure, RunReport, SubscribeRefusal, TopicInfo, TopicRefusal, ValidResult, BUILT_IN_TOPICS,
     PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
 };
-use crate::model::{ArgWord, Lifetime, Slot};
+use crate::model::{ArgWord, Lifetime, PanelBody, Slot};
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderRequest, LoaderRun, RunErrorCode, SettingsState,
     SourceCatalog, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES,
@@ -213,7 +213,7 @@ struct PanelResult<'a> {
     revision: u64,
     state: PanelState,
     error: Option<&'a PanelError>,
-    renderer: Renderer,
+    renderer: Option<Renderer>,
     lifetime: &'static str,
     title: Option<&'a str>,
     placement: Option<&'a str>,
@@ -285,7 +285,7 @@ fn panel_json(view: &PanelView, superseded: bool, renders: Option<&[ClientRender
         revision: view.revision,
         state: view.state,
         error: view.error.as_ref(),
-        renderer: view.file.renderer,
+        renderer: view.file.body.renderer(),
         lifetime: lifetime_name(view.lifetime),
         title: view.file.title.as_deref(),
         placement: view.file.placement.as_deref(),
@@ -368,7 +368,8 @@ impl ToolError {
             code: tool_error_code(error),
             message: error.to_string(),
             field: match error {
-                PanelApiError::InvalidField { field, .. } => Some(field),
+                PanelApiError::InvalidField { field, .. }
+                | PanelApiError::InvalidPluginField { field, .. } => Some(field),
                 _ => None,
             },
             conflict: None,
@@ -581,7 +582,7 @@ impl McpServer {
         let request = PanelCreate {
             id: args.id,
             lifetime,
-            renderer,
+            body: PanelBody::Static(renderer),
             title: args.title,
             idempotency_key: args.idempotency_key,
             created_by: Some(self.created_by()),
@@ -608,7 +609,7 @@ impl McpServer {
         let request = PanelCreate {
             id: args.id,
             lifetime: Lifetime::Scratch,
-            renderer: Renderer::Mermaid,
+            body: PanelBody::Static(Renderer::Mermaid),
             title: args.title,
             idempotency_key: args.idempotency_key,
             created_by: Some(self.created_by()),

@@ -31,7 +31,7 @@ pub use layout::{
     InvalidId, LayoutRevision, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId,
     ACTIVE_TERMINAL_TAB,
 };
-pub use panel::{Lifetime, ViewPanelFile};
+pub use panel::{Lifetime, PanelBody, PluginPanelFile, ViewPanelFile};
 pub use plugin_manifest::{
     check_loader_files, file_list_text, param_string_len, parse_plugin_manifest, plugin_hash,
     settings_key_reserved, settings_key_shape, valid_cli_label, valid_panel_type, valid_param_name,

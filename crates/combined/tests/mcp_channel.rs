@@ -269,7 +269,7 @@ fn a_closed_connections_queued_calls_never_run_and_its_slot_frees() {
             combined::core::PanelCreate {
                 id: Some("keep".to_string()),
                 lifetime: combined::model::Lifetime::Persistent,
-                renderer: combine_protocol::Renderer::Markdown,
+                body: combined::model::PanelBody::Static(combine_protocol::Renderer::Markdown),
                 title: None,
                 idempotency_key: None,
                 created_by: None,
@@ -350,7 +350,7 @@ fn a_closing_mcp_connection_keeps_its_slot_until_its_socket_closes() {
                 combined::core::PanelCreate {
                     id: Some(format!("p{n:03}")),
                     lifetime: combined::model::Lifetime::Persistent,
-                    renderer: combine_protocol::Renderer::Markdown,
+                    body: combined::model::PanelBody::Static(combine_protocol::Renderer::Markdown),
                     title: Some("t".repeat(512)),
                     idempotency_key: None,
                     created_by: None,

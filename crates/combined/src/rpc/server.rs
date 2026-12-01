@@ -1377,7 +1377,11 @@ impl Server {
 
     fn run_client_panel_call(&mut self, call: ClientPanelCall) {
         let now = self.clock.now();
+        let hidden = self.panels.is_plugin_panel(&call.space, &call.panel);
         let refused = match call.kind {
+            _ if hidden => Some(PanelApiError::UnknownPanel {
+                id: call.panel.clone(),
+            }),
             ClientPanelKind::Close { revision } => {
                 let result = self
                     .panels
@@ -1399,6 +1403,9 @@ impl Server {
     /// Records what the connection drew. It is never answered, not even with an error.
     fn report_render(&mut self, conn: ConnectionId, report: ReportRender) {
         let space = SpaceId(report.space);
+        if self.panels.is_plugin_panel(&space, &report.panel) {
+            return;
+        }
         let current = match self.panels.get(&space, &report.panel) {
             Ok((view, _)) if view.state != PanelState::Removed => view.revision,
             _ => return,
@@ -2111,6 +2118,9 @@ impl Server {
     /// Adds an MCP-created panel the store just made to its space's layout, in the tile its
     /// placement names.
     fn place(&mut self, space: &SpaceId, view: &PanelView, now: Millis) {
+        if view.file.body.renderer().is_none() {
+            return;
+        }
         let Ok(panel) = PanelId::new(view.id.as_str()) else {
             return;
         };
@@ -2380,6 +2390,7 @@ impl Server {
                     space
                 }
                 PanelEvent::Changed { space, .. } | PanelEvent::Listing { space } => space,
+                PanelEvent::PluginChanged { .. } => continue,
             };
             for conn in self.layouts.subscribers(&space) {
                 if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
@@ -2587,9 +2598,10 @@ impl Server {
                         space,
                         panel,
                     } => match self.panels.get(&space, &panel) {
-                        Ok((view, source)) => {
-                            DaemonMessage::Panel(panel_reply(request, &view, source))
-                        }
+                        Ok((view, source)) => match panel_reply(request, &view, source) {
+                            Some(reply) => DaemonMessage::Panel(reply),
+                            None => DaemonMessage::Error(unknown_panel(request, panel)),
+                        },
                         Err(error) => DaemonMessage::Error(ErrorMessage {
                             code: panel_error_code(&error),
                             message: error.to_string(),
@@ -2610,6 +2622,17 @@ impl Server {
                 let _ = state.socket.shutdown(Shutdown::Both);
             }
         }
+    }
+}
+
+/// The error for a panel the space doesn't have; a plugin panel is answered with it too.
+fn unknown_panel(request: RequestId, panel: String) -> ErrorMessage {
+    let error = PanelApiError::UnknownPanel { id: panel };
+    ErrorMessage {
+        code: panel_error_code(&error),
+        message: error.to_string(),
+        request: Some(request),
+        attachment: None,
     }
 }
 

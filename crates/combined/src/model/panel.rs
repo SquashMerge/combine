@@ -1,6 +1,11 @@
 //! Panels the daemon stores: where one lives and what a view panel's `panel.json` holds.
 
+use std::collections::BTreeMap;
+
 use combine_protocol::{CreatedBy, Renderer};
+use serde_json::Value;
+
+use crate::model::PluginRef;
 
 /// Where a panel lives: in the project, or in the daemon's own data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,10 +14,36 @@ pub enum Lifetime {
     Scratch,
 }
 
+/// What a plugin panel's `panel.json` holds besides the common fields: the panel type it uses
+/// and the parameter values it sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPanelFile {
+    pub reference: PluginRef,
+    /// Scalar values only, by parameter name.
+    pub params: BTreeMap<String, Value>,
+}
+
+/// What draws a view panel: a built-in renderer, or a plugin's panel type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelBody {
+    Static(Renderer),
+    Plugin(PluginPanelFile),
+}
+
+impl PanelBody {
+    /// The renderer of a static panel; a plugin panel has none.
+    pub fn renderer(&self) -> Option<Renderer> {
+        match self {
+            PanelBody::Static(renderer) => Some(*renderer),
+            PanelBody::Plugin(_) => None,
+        }
+    }
+}
+
 /// The fields of a view panel's `panel.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewPanelFile {
-    pub renderer: Renderer,
+    pub body: PanelBody,
     pub title: Option<String>,
     pub idempotency_key: Option<String>,
     pub created_by: Option<CreatedBy>,

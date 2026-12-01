@@ -10,7 +10,7 @@ use combined::core::{
     PanelApiError, PanelList, PanelView, CLOSED_TRIMMED, PANELS_LOADING, PIN_UNDONE,
     SKIPPED_TRIMMED, TRIMMED_REASON,
 };
-use combined::model::{Lifetime, SpaceId, ViewPanelFile};
+use combined::model::{Lifetime, PanelBody, SpaceId, ViewPanelFile};
 
 fn view(space: &SpaceId, id: &str, state: PanelState) -> PanelView {
     PanelView {
@@ -18,7 +18,7 @@ fn view(space: &SpaceId, id: &str, state: PanelState) -> PanelView {
         id: id.to_owned(),
         lifetime: Lifetime::Persistent,
         file: ViewPanelFile {
-            renderer: Renderer::Markdown,
+            body: PanelBody::Static(Renderer::Markdown),
             title: Some("Title".to_owned()),
             idempotency_key: None,
             created_by: Some(CreatedBy::User),
@@ -102,7 +102,7 @@ fn a_worst_case_list_is_trimmed_to_one_frame() {
     let untrimmed = Panels {
         request: Some(RequestId(u64::MAX)),
         space: space.0.clone(),
-        panels: list.panels.iter().map(panel_summary).collect(),
+        panels: list.panels.iter().filter_map(panel_summary).collect(),
         closed: Vec::new(),
         skipped: list.skipped.clone(),
         error: None,
@@ -140,7 +140,7 @@ fn trimming_keeps_the_largest_prefix() {
     assert_eq!(message.request, None);
     // One more panel would not fit.
     let mut more = message.clone();
-    more.panels.push(panel_summary(&list.panels[kept]));
+    more.panels.extend(panel_summary(&list.panels[kept]));
     more.skipped.retain(|s| s.panel != list.panels[kept].id);
     assert!(!fits(&more));
 }
@@ -260,7 +260,7 @@ fn panels_lists_closed_panels_sorted_by_id_and_not_in_panels() {
     let space = SpaceId("/work/app".to_owned());
     let mut untitled = view(&space, "b", PanelState::Removed);
     untitled.file.title = None;
-    untitled.file.renderer = Renderer::Mermaid;
+    untitled.file.body = PanelBody::Static(Renderer::Mermaid);
     let list = PanelList {
         panels: vec![
             view(&space, "z", PanelState::Validated),
@@ -286,7 +286,10 @@ fn panels_lists_closed_panels_sorted_by_id_and_not_in_panels() {
             ("c", Some("Title"), Renderer::Markdown)
         ]
     );
-    assert_eq!(message.closed[1], closed_summary(&list.closed[0]));
+    assert_eq!(
+        Some(&message.closed[1]),
+        closed_summary(&list.closed[0]).as_ref()
+    );
     assert_eq!(message.error, None);
     assert!(panels_loading(None, &space).closed.is_empty());
 }
@@ -323,7 +326,7 @@ fn a_list_too_large_for_one_frame_cuts_closed_panels_first() {
         let kept = message.closed.len();
         assert!(kept > 0 && kept < closed.len(), "kept {kept}");
         for (shown, view) in message.closed.iter().zip(&closed) {
-            assert_eq!(*shown, closed_summary(view));
+            assert_eq!(Some(shown), closed_summary(view).as_ref());
         }
         let expected = match error {
             Some(error) => format!("{error}; {CLOSED_TRIMMED}"),
@@ -331,7 +334,7 @@ fn a_list_too_large_for_one_frame_cuts_closed_panels_first() {
         };
         assert_eq!(message.error, Some(expected));
         let mut one_more = message.clone();
-        one_more.closed.push(closed_summary(&closed[kept]));
+        one_more.closed.extend(closed_summary(&closed[kept]));
         assert!(!fits(&one_more));
     }
 }
@@ -373,9 +376,12 @@ fn when_no_closed_panel_fits_the_panel_trim_keeps_both_notes() {
 fn a_summary_carries_the_views_lifetime() {
     let space = SpaceId("/work/app".to_owned());
     let mut v = view(&space, "p", PanelState::Validated);
-    assert_eq!(panel_summary(&v).lifetime, PanelLifetime::Persistent);
+    assert_eq!(
+        panel_summary(&v).unwrap().lifetime,
+        PanelLifetime::Persistent
+    );
     v.lifetime = Lifetime::Scratch;
-    assert_eq!(panel_summary(&v).lifetime, PanelLifetime::Scratch);
+    assert_eq!(panel_summary(&v).unwrap().lifetime, PanelLifetime::Scratch);
 }
 
 #[test]
@@ -389,12 +395,12 @@ fn error_is_set_only_while_failed() {
         PanelState::Untrusted,
     ] {
         let v = view(&space, "p", state);
-        assert_eq!(panel_summary(&v).error, None);
-        assert_eq!(panel_reply(RequestId(1), &v, "src").error, None);
+        assert_eq!(panel_summary(&v).unwrap().error, None);
+        assert_eq!(panel_reply(RequestId(1), &v, "src").unwrap().error, None);
     }
     let failed = view(&space, "p", PanelState::Failed);
-    assert_eq!(panel_summary(&failed).error, failed.error);
-    let reply = panel_reply(RequestId(4), &failed, "src");
+    assert_eq!(panel_summary(&failed).unwrap().error, failed.error);
+    let reply = panel_reply(RequestId(4), &failed, "src").unwrap();
     assert_eq!(reply.error, failed.error);
     assert_eq!(
         (

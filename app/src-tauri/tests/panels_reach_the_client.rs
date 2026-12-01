@@ -24,7 +24,7 @@ use combine_protocol::{
     PinPanel, RenderStatus, Renderer, ReportRender, WatchLayout,
 };
 use combined::core::{PanelCreate, PANELS_LOADING};
-use combined::model::Lifetime;
+use combined::model::{Lifetime, PanelBody};
 use support::{write_hosts, PanelDaemon, PanelEvent, RecordingPanels, ScratchDir};
 
 const HOST: &str = "00000000-0000-4000-8000-000000000048";
@@ -144,7 +144,7 @@ fn a_panel_created_in_core_reaches_the_client() {
             PanelCreate {
                 id: Some("doc".to_string()),
                 lifetime: Lifetime::Persistent,
-                renderer: Renderer::Markdown,
+                body: PanelBody::Static(Renderer::Markdown),
                 title: Some("Doc".to_string()),
                 idempotency_key: None,
                 created_by: None,
@@ -256,7 +256,7 @@ fn markdown_create(id: &str, lifetime: Lifetime) -> PanelCreate {
     PanelCreate {
         id: Some(id.to_string()),
         lifetime,
-        renderer: Renderer::Markdown,
+        body: PanelBody::Static(Renderer::Markdown),
         title: None,
         idempotency_key: None,
         created_by: None,
