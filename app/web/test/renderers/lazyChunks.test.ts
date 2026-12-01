@@ -17,9 +17,11 @@ const srcRoot = resolve(webRoot, 'src') + sep;
 
 const LAZY_DIRS = ['renderers/mermaid/', 'renderers/markdown/', 'renderers/records/', 'renderers/sanitize/'];
 const RENDERER_LIBRARIES = ['pele', 'markdown-it', 'highlight.js', 'dompurify'];
-// The records renderer joins this list when the data panel imports `renderRecords` from
-// renderers/lazy.ts: until something does, the build drops the unused import().
-const RENDERERS = ['renderers/mermaid/render.ts', 'renderers/markdown/render.ts'];
+const RENDERERS = [
+  'renderers/mermaid/render.ts',
+  'renderers/markdown/render.ts',
+  'renderers/records/render.ts',
+];
 
 /** The parts of a Rolldown chunk the checks read. */
 interface Chunk {

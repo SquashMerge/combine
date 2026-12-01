@@ -46,6 +46,7 @@ import {
   terminalTabLabel,
 } from '../model/terminalTabs';
 import { AddTerminalMenu } from './AddTerminalMenu';
+import { ApproveSheet } from './ApproveSheet';
 import { busyKey, busyPanelsOf } from './busyPanels';
 import { type CloseOpener, type CloseQuestion, questionStillMatches } from './closeQuestion';
 import { CommandPalette } from './CommandPalette';
@@ -60,6 +61,8 @@ import {
 import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
 import { Notices } from './Notices';
+import { RecordsModal } from './RecordsModal';
+import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
 import { SpaceRail } from './SpaceRail';
 import { TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
@@ -134,6 +137,7 @@ export function App({
   const [busyActions, setBusyActions] = useState<ReadonlySet<string>>(new Set());
   const [confirmClose, setConfirmClose] = useState<ConfirmClose | null>(null);
   const [confirmEnd, setConfirmEnd] = useState<ConfirmEnd | null>(null);
+  const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
   const [busyTerminals, setBusyTerminals] = useState<ReadonlySet<string>>(new Set());
   const statesRef = useRef<ClientStates>(new Map());
   const snapshotRef = useRef<HostsSnapshot | null>(null);
@@ -142,6 +146,8 @@ export function App({
   const mounted = useRef(false);
   const restored = useRef(false);
   const pendingFocus = useRef<{ space: string; panel: string } | null>(null);
+  // When each space's scratch records panel first waited for the modal, so the newest opens first.
+  const firstSeen = useRef(new Map<string, FirstSeen>());
   const previousRoot = useRef<{ space: string; root: LayoutNode } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const busyTerminalsRef = useRef<ReadonlySet<string>>(new Set());
@@ -447,6 +453,7 @@ export function App({
     setPanelActionError(null);
     setConfirmClose(null);
     setConfirmEnd(null);
+    setApproveTarget(null);
   }, [selectedId]);
 
   // The question is dropped, as a Cancel, once the layout stops being live and writable: offline, or
@@ -498,6 +505,7 @@ export function App({
       space: SpaceKey,
       panel: string,
       label: string,
+      onDone?: () => void,
     ) => {
       if (panelPort === undefined) return;
       const spaceId = spaceKeyId(space);
@@ -509,11 +517,17 @@ export function App({
           ? panelPort.closePanel(space.hostId, space.path, panel, action.revision)
           : panelPort.pinPanel(space.hostId, space.path, panel);
       request
-        .catch((cause: unknown) => {
-          if (!mounted.current || selectedIdRef.current !== spaceId) return;
-          const verb = action.kind === 'close' ? 'close' : 'pin';
-          setPanelActionError(`Couldn't ${verb} ${label}: ${errorText(cause)}`);
-        })
+        .then(
+          () => {
+            if (!mounted.current || selectedIdRef.current !== spaceId) return;
+            onDone?.();
+          },
+          (cause: unknown) => {
+            if (!mounted.current || selectedIdRef.current !== spaceId) return;
+            const verb = action.kind === 'close' ? 'close' : 'pin';
+            setPanelActionError(`Couldn't ${verb} ${label}: ${errorText(cause)}`);
+          },
+        )
         .finally(() => {
           if (!mounted.current) return;
           setBusyActions((current) => {
@@ -563,6 +577,25 @@ export function App({
       sendPanelAction({ kind: 'pin' }, space, panel, tabLabel(panelList, panel));
     },
     [layoutEditable, panelList, sendPanelAction],
+  );
+
+  // The modal's Pin keeps the panel, then puts it in the tile that has the focus.
+  const pinFromModal = useCallback(
+    (space: SpaceKey, panel: string) => {
+      if (!layoutEditable) return;
+      const focusedId = restoredTiles?.focusedTile ?? null;
+      sendPanelAction({ kind: 'pin' }, space, panel, tabLabel(panelList, panel), () => {
+        const current = layout.currentSnapshot(space);
+        if (current === null || current.readOnly || tileHolding(current.root, panel) !== null) return;
+        pendingFocus.current = { space: spaceKeyId(space), panel };
+        if (focusedId !== null && layoutTiles(current.root).has(focusedId)) {
+          layout.addPanelTo(panel, focusedId);
+        } else {
+          layout.addPanel(panel);
+        }
+      });
+    },
+    [layout, layoutEditable, panelList, restoredTiles, sendPanelAction],
   );
 
   const reopenPanel = useCallback(
@@ -865,6 +898,19 @@ export function App({
     };
   }, [selected, shownLayout, hostConnected, layout.panels, panelList, restoredTiles, snapshot, layoutEditable, terminalTabs]);
 
+  const modalQueue = useMemo(() => {
+    if (selectedId === null || shownLayout === null) return [];
+    const inLayout = new Set([...layoutTiles(shownLayout.root).values()].flatMap((tile) => tile.panels));
+    let seen = firstSeen.current.get(selectedId);
+    if (seen === undefined) {
+      seen = new Map();
+      firstSeen.current.set(selectedId, seen);
+    }
+    noteFirstSeen(seen, panelList, inLayout, now());
+    return recordsModalQueue(panelList, inLayout, seen);
+  }, [selectedId, shownLayout, panelList, now]);
+  const modalPanel = panelPort !== undefined && selected !== null ? (modalQueue[0] ?? null) : null;
+
   const retry = useCallback((name: string) => void port.retryHost(name), [port]);
 
   if (error !== null) return <p role="alert">Cannot reach the Combine backend: {error}</p>;
@@ -937,6 +983,7 @@ export function App({
           busyPanels={busyPanels}
           onCloseTab={(_tile, panel, opener) => selected !== null && closePanel(selected, panel, opener)}
           onPinPanel={(panel) => selected !== null && pinPanel(selected, panel)}
+          onReviewApprove={(panel) => selected !== null && setApproveTarget({ space: selected, panel })}
           {...(panelPort === undefined ? {} : { panelPort })}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
           {...(createAdapter === undefined ? {} : { createAdapter })}
@@ -958,7 +1005,9 @@ export function App({
         terminalActions={terminalActionSpace}
         onEndTerminal={askEnd}
         onRemoveTerminal={removeTerminal}
-        blocked={shownQuestion !== null || shownEndQuestion !== null}
+        blocked={
+          shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null || modalPanel !== null
+        }
       />
       {shownEndQuestion !== null && (
         <ConfirmEndTerminal
@@ -992,6 +1041,34 @@ export function App({
             if (!questionStillMatches(layout.currentPanels(space), shownQuestion)) return;
             sendPanelAction({ kind: 'close', revision }, space, panel, label);
           }}
+        />
+      )}
+      {modalPanel !== null && selected !== null && panelPort !== undefined && (
+        <RecordsModal
+          key={`${spaceKeyId(selected)}/${modalPanel.id}`}
+          hostId={selected.hostId}
+          space={selected.path}
+          panel={modalPanel}
+          waiting={modalQueue.length - 1}
+          session={layout.panels?.session ?? 0}
+          connected={layout.panels?.connected ?? false}
+          port={panelPort}
+          busy={busyPanels.has(modalPanel.id) || !layoutEditable}
+          onClose={(revision) =>
+            sendPanelAction({ kind: 'close', revision }, selected, modalPanel.id, tabLabel(panelList, modalPanel.id))
+          }
+          onPin={() => pinFromModal(selected, modalPanel.id)}
+          {...(openUrlPort === undefined ? {} : { openUrlPort })}
+        />
+      )}
+      {approveTarget !== null && panelPort !== undefined && selected !== null && sameSpace(approveTarget.space, selected) && (
+        <ApproveSheet
+          key={`${spaceKeyId(approveTarget.space)}/${approveTarget.panel}`}
+          hostId={approveTarget.space.hostId}
+          space={approveTarget.space.path}
+          panel={approveTarget.panel}
+          port={panelPort}
+          onClose={() => setApproveTarget(null)}
         />
       )}
       {stateErrors.length > 0 && (
