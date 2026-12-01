@@ -1,0 +1,810 @@
+//! The built-in skills the MCP server serves: `skills/list`, `skills/get` and the resource set,
+//! their digests, frontmatter, bounds and errors, and a drift guard that holds each SKILL.md to
+//! the tools and record types the daemon has. It uses the public API only, so it runs in the
+//! shipped build as well as with `test-support`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[macro_use]
+mod mcp_era;
+
+use combine_protocol::{DaemonMessage, DroppedNotice, Mcp, WireMessage};
+use combined::core::{
+    CallerMatch, ClientRender, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    RecordType, RecordTypeRegistry, ResolvedCaller,
+};
+use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi, TOOL_NAMES};
+use combined::model::SpaceId;
+use mcp_era::{params_in, Era};
+use regex::Regex;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use yaml_rust2::{Yaml, YamlLoader};
+
+const NAMES: [&str; 4] = ["panels", "loaders", "space-events", "plugins"];
+const MAX_FILES: usize = 512;
+const MAX_SKILL_BYTES: usize = 16 * 1024 * 1024;
+const SKILL_MD_MAX_BYTES: usize = 16_384;
+const SKILL_MD_MAX_LINES: usize = 500;
+const HIDDEN_TOOLS: [&str; 5] = [
+    "list_kinds",
+    "get_kind",
+    "list_groups",
+    "create_group",
+    "push_panel_data",
+];
+
+/// The snake_case words in the skills' code text that are not tools or record types: error
+/// codes, field names and states. A new one must be added here on purpose.
+const NOT_TOOLS: [&str; 41] = [
+    "as_of",
+    "bad_args",
+    "caller_not_terminal",
+    "empty_with_errors",
+    "forbidden_topic",
+    "id_taken",
+    "idempotency_key",
+    "interval_secs",
+    "invalid_field",
+    "invalid_output",
+    "invalid_params",
+    "loader_error",
+    "lockfile_mismatch",
+    "lockfile_unusable",
+    "memory_limit",
+    "min_minor",
+    "no_agent_status",
+    "not_a_plugin_panel",
+    "not_approved",
+    "not_supported",
+    "panel_limit",
+    "payload_too_large",
+    "plugin_missing",
+    "plugin_unavailable",
+    "plugin_wrong_major",
+    "rate_limited",
+    "read_only",
+    "remove_conflict",
+    "render_failed",
+    "render_status",
+    "settings_unusable",
+    "source_failed",
+    "source_timeout",
+    "space_loading",
+    "time_limit",
+    "timeout_ms",
+    "ttl_ms",
+    "unknown_panel_type",
+    "unknown_topic",
+    "validated_parser_only",
+    "x_axis",
+];
+
+struct NoPanels;
+
+impl PanelApi for NoPanels {
+    fn create(&self, _: PanelCreate) -> Result<PanelView, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn update(&self, _: &str, _: PanelUpdate) -> Result<PanelView, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn remove(&self, _: &str) -> Result<PanelView, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn status(&self, _: &str) -> Result<PanelView, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn list(&self) -> Result<PanelList, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn render_status(&self, _: &str) -> Result<Vec<ClientRender>, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn layout_dropped(&self) -> Result<Option<DroppedNotice>, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<String>>);
+
+impl McpAudit for Recorder {
+    fn record(&self, line: &str) {
+        self.0.lock().unwrap().push(line.to_owned());
+    }
+}
+
+fn server() -> (McpServer, Arc<Recorder>) {
+    let audit = Arc::new(Recorder::default());
+    let caller = ResolvedCaller {
+        space: SpaceId("/work".to_owned()),
+        slot: None,
+        by: CallerMatch::Terminal,
+        terminal: None,
+    };
+    let options = McpOptions {
+        wait: Duration::from_millis(100),
+        poll: Duration::from_millis(10),
+    };
+    (McpServer::new(caller, options, audit.clone()), audit)
+}
+
+fn send(server: &McpServer, message: &str) -> String {
+    let closed = AtomicBool::new(false);
+    server
+        .handle(message, &NoPanels, &closed)
+        .expect("a reply")
+        .as_str()
+        .to_owned()
+}
+
+fn request(id: &str, method: &str, params: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#)
+}
+
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+/// The raw reply text of a modern request.
+fn raw(server: &McpServer, id: &str, method: &str, params: &str) -> String {
+    send(
+        server,
+        &request(id, method, &params_in(Era::Modern, params)),
+    )
+}
+
+/// The parsed reply of a modern request.
+fn modern(server: &McpServer, method: &str, params: &str) -> Value {
+    json(&raw(server, "1", method, params))
+}
+
+fn legacy(server: &McpServer, method: &str, params: &str) -> Value {
+    json(&send(server, &request("1", method, params)))
+}
+
+fn fits_one_frame(reply: &str) -> bool {
+    let message = combine_protocol::JsonRpcMessage::new(reply.to_owned()).unwrap();
+    DaemonMessage::Mcp(Mcp { message }).encode().is_ok()
+}
+
+fn skills(server: &McpServer) -> Vec<Value> {
+    modern(server, "skills/list", "{}")["result"]["skills"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn text_of(server: &McpServer, uri: &str) -> String {
+    let reply = modern(server, "resources/read", &format!(r#"{{"uri":"{uri}"}}"#));
+    reply["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .to_owned()
+}
+
+fn resource_uris(skill: &Value) -> Vec<String> {
+    skill["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|resource| resource["uri"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn error_of(reply: &Value) -> (i64, String) {
+    assert!(reply.get("result").is_none(), "{reply}");
+    (
+        reply["error"]["code"].as_i64().unwrap(),
+        reply["error"]["message"].as_str().unwrap().to_owned(),
+    )
+}
+
+fn keys(value: &Value) -> BTreeSet<String> {
+    value.as_object().unwrap().keys().cloned().collect()
+}
+
+fn manifest_path(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/mcp_server/skills")
+        .join(name)
+        .join("SKILL.md")
+}
+
+fn skill_md(server: &McpServer, name: &str) -> String {
+    text_of(server, &format!("skill://combine/{name}/SKILL.md"))
+}
+
+#[test]
+fn skills_list_is_the_four_shipped_skills_in_one_page() {
+    let (server, audit) = server();
+    let reply = modern(&server, "skills/list", "{}");
+    let result = &reply["result"];
+    assert_eq!(
+        keys(result),
+        ["resultType", "skills", "ttlMs", "cacheScope", "_meta"]
+            .map(String::from)
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(result["resultType"], "complete");
+    assert_eq!(result["ttlMs"], 300_000);
+    assert_eq!(result["cacheScope"], "public");
+    assert!(result.get("nextCursor").is_none());
+    let entries = result["skills"].as_array().unwrap();
+    let uris: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry["uri"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        uris,
+        NAMES.map(|name| format!("skill://combine/{name}/SKILL.md"))
+    );
+    for entry in entries {
+        assert_eq!(
+            keys(entry),
+            ["uri", "frontmatter", "resources"]
+                .map(String::from)
+                .into_iter()
+                .collect()
+        );
+        let resources = resource_uris(entry);
+        assert_eq!(resources[0], entry["uri"].as_str().unwrap());
+        for resource in entry["resources"].as_array().unwrap() {
+            assert_eq!(
+                keys(resource),
+                ["uri", "digest", "size"]
+                    .map(String::from)
+                    .into_iter()
+                    .collect()
+            );
+            assert_ne!(resource["digest"], "dynamic");
+        }
+        let name = entry["frontmatter"]["name"].as_str().unwrap();
+        let mut expected = vec![format!("skill://combine/{name}/SKILL.md")];
+        if name == "loaders" {
+            expected.extend(
+                RecordType::ALL
+                    .iter()
+                    .map(|rt| format!("skill://combine/loaders/references/{}.json", rt.short())),
+            );
+            expected.push("skill://combine/loaders/references/envelope.json".to_owned());
+        }
+        assert_eq!(resources, expected);
+    }
+    assert!(audit.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn skills_list_refuses_any_cursor() {
+    let (server, _) = server();
+    let plain = raw(&server, "1", "skills/list", "{}");
+    assert_eq!(
+        raw(&server, "1", "skills/list", r#"{"cursor":null}"#),
+        plain
+    );
+    for cursor in [r#""abc""#, r#""""#, "5"] {
+        let reply = modern(&server, "skills/list", &format!(r#"{{"cursor":{cursor}}}"#));
+        assert_eq!(
+            error_of(&reply),
+            (
+                -32602,
+                "Invalid params: skills/list has one page and takes no cursor".to_owned()
+            ),
+            "{cursor}"
+        );
+    }
+}
+
+#[test]
+fn digests_and_sizes_match_the_bytes_read() {
+    let (server, _) = server();
+    let digest = Regex::new("^sha256:[0-9a-f]{64}$").unwrap();
+    for entry in skills(&server) {
+        for resource in entry["resources"].as_array().unwrap() {
+            let text = text_of(&server, resource["uri"].as_str().unwrap());
+            let digest_text = resource["digest"].as_str().unwrap();
+            assert!(digest.is_match(digest_text), "{digest_text}");
+            let hash: String = Sha256::digest(text.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(digest_text, format!("sha256:{hash}"));
+            assert_eq!(resource["size"].as_u64().unwrap(), text.len() as u64);
+        }
+    }
+}
+
+#[test]
+fn frontmatter_matches_a_yaml_parse() {
+    let (server, _) = server();
+    for entry in skills(&server) {
+        let uri = entry["uri"].as_str().unwrap();
+        let text = text_of(&server, uri);
+        let rest = text.strip_prefix("---\n").expect("frontmatter");
+        let end = rest.find("\n---\n").expect("frontmatter end");
+        let documents = YamlLoader::load_from_str(&rest[..end]).unwrap();
+        assert_eq!(documents.len(), 1, "{uri}");
+        let Yaml::Hash(hash) = &documents[0] else {
+            panic!("{uri}: frontmatter is not a map");
+        };
+        let mut parsed = BTreeSet::new();
+        for (key, value) in hash {
+            let (Yaml::String(key), Yaml::String(value)) = (key, value) else {
+                panic!("{uri}: a non-string scalar");
+            };
+            parsed.insert((key.clone(), value.clone()));
+        }
+        assert_eq!(parsed.len(), hash.len());
+        let names: BTreeSet<&str> = parsed.iter().map(|(key, _)| key.as_str()).collect();
+        assert!(names.is_subset(&BTreeSet::from(["name", "description", "license"])));
+        assert!(names.contains("name") && names.contains("description"));
+        let served: BTreeSet<(String, String)> = entry["frontmatter"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned()))
+            .collect();
+        assert_eq!(parsed, served, "{uri}");
+        for resource in resource_uris(&entry) {
+            let path = resource
+                .rsplit_once(&format!("{}/", uri_dir(uri)))
+                .unwrap()
+                .1;
+            assert!(
+                path == "SKILL.md" || path.starts_with("references/"),
+                "{resource}"
+            );
+        }
+    }
+}
+
+fn uri_dir(skill_uri: &str) -> &str {
+    skill_uri.strip_suffix("/SKILL.md").unwrap()
+}
+
+#[test]
+fn skill_names_follow_the_agent_skills_rules() {
+    let (server, _) = server();
+    let pattern = Regex::new("^[a-z0-9]+(-[a-z0-9]+)*$").unwrap();
+    let mut seen = BTreeSet::new();
+    for entry in skills(&server) {
+        let name = entry["frontmatter"]["name"].as_str().unwrap();
+        assert_eq!(
+            entry["uri"].as_str().unwrap(),
+            format!("skill://combine/{name}/SKILL.md")
+        );
+        assert!(pattern.is_match(name) && (1..=64).contains(&name.chars().count()));
+        assert!(seen.insert(name.to_owned()), "{name} twice");
+        let description = entry["frontmatter"]["description"].as_str().unwrap();
+        assert!((1..=1_024).contains(&description.chars().count()), "{name}");
+        let on_disk = fs::read(manifest_path(name)).unwrap();
+        assert_eq!(on_disk, skill_md(&server, name).as_bytes());
+    }
+}
+
+#[test]
+fn every_read_reply_and_the_list_fit_one_frame() {
+    let (server, _) = server();
+    let id = format!("\"{}\"", "a".repeat(1_022));
+    assert_eq!(id.len(), 1_024);
+    let params = |method: &str, params: &str| {
+        let reply = raw(&server, &id, method, params);
+        assert!(fits_one_frame(&reply), "{method}");
+        let reply = json(&reply);
+        assert!(reply.get("error").is_none(), "{method}: {reply}");
+        reply
+    };
+    params("resources/list", "{}");
+    let list = params("skills/list", "{}");
+    for entry in list["result"]["skills"].as_array().unwrap() {
+        let uri = entry["uri"].as_str().unwrap();
+        params("skills/get", &format!(r#"{{"uri":"{uri}"}}"#));
+        let resources = entry["resources"].as_array().unwrap();
+        assert!(resources.len() <= MAX_FILES);
+        let total: u64 = resources.iter().map(|r| r["size"].as_u64().unwrap()).sum();
+        assert!(total <= MAX_SKILL_BYTES as u64);
+        for resource in resources {
+            let uri = resource["uri"].as_str().unwrap();
+            params("resources/read", &format!(r#"{{"uri":"{uri}"}}"#));
+        }
+    }
+}
+
+#[test]
+fn skill_files_are_small_enough_to_read() {
+    let (server, _) = server();
+    for name in NAMES {
+        let text = skill_md(&server, name);
+        assert!(
+            text.len() <= SKILL_MD_MAX_BYTES,
+            "{name}: {} bytes",
+            text.len()
+        );
+        assert!(text.lines().count() < SKILL_MD_MAX_LINES, "{name}");
+    }
+}
+
+#[test]
+fn loader_references_are_the_registry_schemas() {
+    let (server, _) = server();
+    for rt in RecordType::ALL {
+        let uri = format!("skill://combine/loaders/references/{}.json", rt.short());
+        let reply = modern(&server, "resources/read", &format!(r#"{{"uri":"{uri}"}}"#));
+        let content = &reply["result"]["contents"][0];
+        assert_eq!(content["text"], rt.schema_text(), "{uri}");
+        assert_eq!(content["mimeType"], "application/json");
+    }
+    assert_eq!(
+        text_of(&server, "skill://combine/loaders/references/envelope.json"),
+        RecordTypeRegistry::ENVELOPE_SCHEMA_TEXT
+    );
+    assert!(RecordTypeRegistry::shipped().is_ok());
+}
+
+#[test]
+fn resources_list_and_read_serve_every_skill_file() {
+    let (server, _) = server();
+    let expected: Vec<String> = skills(&server).iter().flat_map(resource_uris).collect();
+    let reply = modern(&server, "resources/list", "{}");
+    let result = &reply["result"];
+    assert_eq!(result["ttlMs"], 300_000);
+    assert_eq!(result["cacheScope"], "public");
+    let listed = result["resources"].as_array().unwrap();
+    let uris: Vec<&str> = listed.iter().map(|r| r["uri"].as_str().unwrap()).collect();
+    assert_eq!(uris, expected);
+    for resource in listed {
+        let uri = resource["uri"].as_str().unwrap();
+        if uri.ends_with("/SKILL.md") {
+            let name = uri_dir(uri).rsplit('/').next().unwrap();
+            assert_eq!(
+                keys(resource),
+                ["uri", "name", "description", "mimeType"]
+                    .map(String::from)
+                    .into_iter()
+                    .collect()
+            );
+            assert_eq!(resource["name"], name);
+            assert_eq!(resource["mimeType"], "text/markdown");
+            let entry = skills(&server)
+                .into_iter()
+                .find(|entry| entry["uri"] == uri)
+                .unwrap();
+            assert_eq!(resource["description"], entry["frontmatter"]["description"]);
+        } else {
+            assert_eq!(
+                keys(resource),
+                ["uri", "name", "mimeType"]
+                    .map(String::from)
+                    .into_iter()
+                    .collect()
+            );
+            assert_eq!(resource["name"], uri.rsplit('/').next().unwrap());
+            assert_eq!(resource["mimeType"], "application/json");
+        }
+        let read = modern(&server, "resources/read", &format!(r#"{{"uri":"{uri}"}}"#));
+        let result = &read["result"];
+        assert_eq!(result["ttlMs"], 300_000);
+        assert_eq!(result["cacheScope"], "public");
+        let contents = result["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 1);
+        assert_eq!(
+            keys(&contents[0]),
+            ["uri", "mimeType", "text"]
+                .map(String::from)
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(contents[0]["uri"], uri);
+        assert_eq!(contents[0]["mimeType"], resource["mimeType"]);
+    }
+    let templates = modern(&server, "resources/templates/list", "{}");
+    assert_eq!(
+        templates["result"]["resourceTemplates"],
+        serde_json::json!([])
+    );
+    assert_eq!(templates["result"]["ttlMs"], 300_000);
+    assert_eq!(templates["result"]["cacheScope"], "public");
+}
+
+#[test]
+fn skills_get_answers_each_skill_and_refuses_the_rest() {
+    let (server, _) = server();
+    for entry in skills(&server) {
+        let uri = entry["uri"].as_str().unwrap();
+        let reply = modern(&server, "skills/get", &format!(r#"{{"uri":"{uri}"}}"#));
+        assert_eq!(reply["result"]["skill"], entry);
+        assert_eq!(reply["result"]["ttlMs"], 300_000);
+        assert_eq!(reply["result"]["cacheScope"], "public");
+    }
+    let get = |uri: &str| modern(&server, "skills/get", &format!(r#"{{"uri":"{uri}"}}"#));
+    let nope = "skill://combine/nope/SKILL.md";
+    let reply = get(nope);
+    assert_eq!(
+        error_of(&reply),
+        (-32602, format!("No skill is served at {nope}"))
+    );
+    assert!(reply["error"].get("data").is_none());
+    for uri in [
+        "skill://combine/loaders/references/row.json",
+        "skill://combine/panels",
+    ] {
+        assert_eq!(error_of(&get(uri)).0, -32602, "{uri}");
+    }
+    let long = format!("skill://{}", "x".repeat(1_016));
+    assert_eq!(long.len(), 1_024);
+    assert_eq!(
+        error_of(&get(&long)).1,
+        format!("No skill is served at {}", &long[..256])
+    );
+    let multibyte = format!("{}\u{e9}{}", "a".repeat(255), "b".repeat(300));
+    assert_eq!(
+        error_of(&get(&multibyte)).1,
+        format!("No skill is served at {}", "a".repeat(255))
+    );
+    let over = "x".repeat(1_025);
+    let reply = get(&over);
+    assert_eq!(
+        error_of(&reply),
+        (
+            -32602,
+            "Invalid params: uri is longer than 1024 bytes".to_owned()
+        )
+    );
+    assert!(reply["error"].get("data").is_none());
+    assert_eq!(
+        error_of(&modern(&server, "skills/get", "{}")),
+        (-32602, "Invalid params: uri is required".to_owned())
+    );
+    let wrong = modern(&server, "skills/get", r#"{"uri":5}"#);
+    let (code, message) = error_of(&wrong);
+    assert_eq!(code, -32602);
+    assert!(message.starts_with("Invalid params: "), "{message}");
+    for reply in [get(nope), wrong] {
+        assert!(reply["error"].get("resultType").is_none());
+        assert!(reply.get("result").is_none());
+    }
+}
+
+#[test]
+fn resources_read_refuses_unknown_and_overlong_uris() {
+    let (server, _) = server();
+    let read = |uri: &str| modern(&server, "resources/read", &format!(r#"{{"uri":"{uri}"}}"#));
+    let reply = read("combine://nope");
+    assert_eq!(error_of(&reply), (-32602, "Resource not found".to_owned()));
+    assert_eq!(
+        reply["error"]["data"],
+        serde_json::json!({"uri":"combine://nope"})
+    );
+    let multibyte = format!("{}\u{e9}{}", "u".repeat(127), "w".repeat(171));
+    assert_eq!(multibyte.len(), 300);
+    let reply = read(&multibyte);
+    assert_eq!(reply["error"]["data"]["uri"], "u".repeat(127));
+    let exact = "x".repeat(1_024);
+    let reply = read(&exact);
+    assert_eq!(error_of(&reply).1, "Resource not found");
+    assert_eq!(reply["error"]["data"]["uri"], "x".repeat(128));
+    let reply = read(&"x".repeat(1_025));
+    assert_eq!(
+        error_of(&reply),
+        (
+            -32602,
+            "Invalid params: uri is longer than 1024 bytes".to_owned()
+        )
+    );
+    assert!(reply["error"].get("data").is_none());
+    for params in ["{}", r#"{"uri":5}"#] {
+        let reply = modern(&server, "resources/read", params);
+        assert_eq!(error_of(&reply).0, -32602, "{params}");
+    }
+    assert_eq!(
+        error_of(&modern(&server, "resources/read", "{}")).1,
+        "Invalid params: uri is required"
+    );
+    let reply = modern(&server, "resources/read", r#"{"uri":5}"#);
+    assert!(error_of(&reply).1.starts_with("Invalid params: "));
+}
+
+#[test]
+fn unserved_methods_and_legacy_skills_are_32601() {
+    let (server, _) = server();
+    for method in [
+        "resources/directory/read",
+        "resources/subscribe",
+        "resources/unsubscribe",
+        "skills/nope",
+    ] {
+        let reply = modern(&server, method, "{}");
+        assert_eq!(error_of(&reply).0, -32601, "{method}");
+        assert!(reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Method not found: "));
+    }
+    for method in [
+        "skills/list",
+        "skills/get",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+        "resources/directory/read",
+    ] {
+        let reply = legacy(&server, method, "{}");
+        assert_eq!(error_of(&reply).0, -32601, "{method}");
+    }
+}
+
+#[test]
+fn discover_instructions_name_every_skill() {
+    let (server, _) = server();
+    let reply = modern(&server, "server/discover", "{}");
+    let capabilities = &reply["result"]["capabilities"];
+    assert_eq!(
+        capabilities["extensions"]["io.modelcontextprotocol/skills"],
+        serde_json::json!({})
+    );
+    assert_eq!(capabilities["resources"], serde_json::json!({}));
+    assert!(capabilities["extensions"]["io.modelcontextprotocol/skills"]
+        .get("directoryRead")
+        .is_none());
+    let instructions = reply["result"]["instructions"].as_str().unwrap();
+    for entry in skills(&server) {
+        assert!(instructions.contains(entry["uri"].as_str().unwrap()));
+    }
+    assert!(instructions.contains("run_loader"));
+    assert!(instructions.contains("emit_event"));
+}
+
+/// The code text of a SKILL.md: every fenced block and every single-backtick span outside fences.
+fn code_text(name: &str, text: &str) -> String {
+    let mut code = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            code.push_str(line);
+            code.push('\n');
+            continue;
+        }
+        assert!(!line.contains("``"), "{name}: a double backtick: {line}");
+        assert_eq!(line.matches('`').count() % 2, 0, "{name}: {line}");
+        for (at, part) in line.split('`').enumerate() {
+            if at % 2 == 1 {
+                code.push_str(part);
+                code.push('\n');
+            }
+        }
+    }
+    assert!(!in_fence, "{name}: an unclosed fence");
+    code
+}
+
+#[test]
+fn skills_name_only_real_tools_and_record_types() {
+    let (server, _) = server();
+    let record_names = Regex::new("combine/[a-z0-9_]+@[0-9]+").unwrap();
+    let snake = Regex::new(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b").unwrap();
+    let shorts: BTreeSet<&str> = RecordType::ALL.iter().map(|rt| rt.short()).collect();
+    let tools: BTreeSet<&str> = TOOL_NAMES.into_iter().collect();
+    let not_tools: BTreeSet<&str> = NOT_TOOLS.into_iter().collect();
+    assert!(not_tools.is_disjoint(&tools));
+    let mut used = BTreeSet::new();
+    for name in NAMES {
+        let text = skill_md(&server, name);
+        for found in record_names.find_iter(&text) {
+            assert!(
+                RecordType::from_name(found.as_str()).is_some(),
+                "{name}: {}",
+                found.as_str()
+            );
+        }
+        let code = code_text(name, &text);
+        let code = record_names.replace_all(&code, "");
+        for found in snake.find_iter(&code) {
+            let word = found.as_str();
+            if !tools.contains(word) && !shorts.contains(word) {
+                used.insert(word.to_owned());
+            }
+        }
+        for hidden in HIDDEN_TOOLS {
+            assert!(
+                !text.contains(hidden) || tools.contains(hidden),
+                "{name}: {hidden}"
+            );
+        }
+    }
+    let used: BTreeSet<&str> = used.iter().map(String::as_str).collect();
+    assert_eq!(used, not_tools);
+    for hidden in HIDDEN_TOOLS {
+        assert!(!not_tools.contains(hidden));
+    }
+}
+
+#[test]
+fn skills_cover_their_workflows() {
+    let (server, _) = server();
+    let required: [(&str, Vec<&str>); 4] = [
+        (
+            "panels",
+            vec![
+                "show_diagram",
+                "create_panel",
+                "update_panel",
+                "panel_status",
+                "list_panels",
+                "remove_panel",
+                "remove_conflict",
+                "idempotency_key",
+                "placement",
+            ],
+        ),
+        (
+            "loaders",
+            vec![
+                "load(ctx)",
+                "@combine/loader",
+                "ctx.cli.run",
+                "run_loader",
+                "list_sources",
+                "combine approvals approve <label>",
+            ],
+        ),
+        (
+            "space-events",
+            vec![
+                "emit_event",
+                "list_event_topics",
+                "subscribe_events",
+                "unsubscribe_events",
+                "agent/<name>",
+            ],
+        ),
+        (
+            "plugins",
+            vec![
+                "plugin.json",
+                "create_panel",
+                "refresh_panel",
+                "combine plugin install",
+                "combine trust approve",
+                ".workspace/settings.json",
+                "x-combine-setting",
+            ],
+        ),
+    ];
+    let references = Regex::new("references/[A-Za-z0-9_.-]+").unwrap();
+    let entries = skills(&server);
+    for (name, mentions) in required {
+        let text = skill_md(&server, name);
+        let code = code_text(name, &text);
+        for mention in mentions {
+            assert!(code.contains(mention), "{name}: {mention}");
+        }
+        if name == "loaders" {
+            for rt in RecordType::ALL {
+                assert!(code.contains(rt.name()), "{name}: {}", rt.name());
+            }
+        }
+        if name == "loaders" || name == "space-events" {
+            assert!(text.to_lowercase().contains("untrusted"), "{name}");
+        }
+        let entry = entries
+            .iter()
+            .find(|entry| entry["frontmatter"]["name"] == name)
+            .unwrap();
+        let listed: BTreeSet<String> = resource_uris(entry).into_iter().collect();
+        for found in references.find_iter(&text) {
+            let uri = format!("skill://combine/{name}/{}", found.as_str());
+            assert!(listed.contains(&uri), "{name}: {uri}");
+        }
+    }
+}

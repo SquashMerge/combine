@@ -67,6 +67,19 @@ impl RecordType {
             .find(|record_type| record_type.name() == name)
     }
 
+    /// The type's schema file, as compiled into the daemon. The registry loads these bytes, and
+    /// the built-in loaders skill serves them.
+    pub const fn schema_text(self) -> &'static str {
+        match self {
+            RecordType::Row => include_str!("schemas/row.json"),
+            RecordType::Issue => include_str!("schemas/issue.json"),
+            RecordType::PullRequest => include_str!("schemas/pull_request.json"),
+            RecordType::Check => include_str!("schemas/check.json"),
+            RecordType::Log => include_str!("schemas/log.json"),
+            RecordType::Series => include_str!("schemas/series.json"),
+        }
+    }
+
     /// Whether a result of this type is a table, so it holds at most 10,000 records.
     pub fn is_table(self) -> bool {
         matches!(
@@ -99,6 +112,9 @@ pub struct RecordTypeRegistry {
 static SHIPPED: OnceLock<Result<RecordTypeRegistry, SchemaError>> = OnceLock::new();
 
 impl RecordTypeRegistry {
+    /// The result envelope's schema file, as compiled into the daemon.
+    pub const ENVELOPE_SCHEMA_TEXT: &'static str = include_str!("schemas/envelope.json");
+
     /// The registry built from the files compiled into the daemon. An error here means a
     /// shipped schema left the subset, which a test pins.
     pub fn shipped() -> Result<&'static RecordTypeRegistry, &'static SchemaError> {
@@ -127,13 +143,13 @@ impl RecordTypeRegistry {
 fn build() -> Result<RecordTypeRegistry, SchemaError> {
     Ok(RecordTypeRegistry {
         schemas: [
-            Schema::load(include_str!("schemas/row.json"))?,
-            Schema::load(include_str!("schemas/issue.json"))?,
-            Schema::load(include_str!("schemas/pull_request.json"))?,
-            Schema::load(include_str!("schemas/check.json"))?,
-            Schema::load(include_str!("schemas/log.json"))?,
-            Schema::load(include_str!("schemas/series.json"))?,
+            Schema::load(RecordType::Row.schema_text())?,
+            Schema::load(RecordType::Issue.schema_text())?,
+            Schema::load(RecordType::PullRequest.schema_text())?,
+            Schema::load(RecordType::Check.schema_text())?,
+            Schema::load(RecordType::Log.schema_text())?,
+            Schema::load(RecordType::Series.schema_text())?,
         ],
-        envelope: Schema::load(include_str!("schemas/envelope.json"))?,
+        envelope: Schema::load(RecordTypeRegistry::ENVELOPE_SCHEMA_TEXT)?,
     })
 }
