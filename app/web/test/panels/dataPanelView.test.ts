@@ -1,0 +1,291 @@
+import { describe, expect, it } from 'vitest';
+import { plainText } from '../../src/model/markedText';
+import { type DataState, type Input, decide, initialState } from '../../src/panels/dataPanelMachine';
+import { dataView } from '../../src/panels/dataPanelView';
+import type { DecimalU64 } from '../../src/model/ids';
+import type {
+  PanelContent,
+  PanelEntry,
+  PanelResultContent,
+  PanelState,
+  PanelSummary,
+  PluginPanel,
+  ResultAnnouncement,
+} from '../../src/model/panels';
+import { parseDescriptor, parseResult } from '../../src/model/records';
+
+const NOW = Date.parse('2026-12-01T12:00:00Z');
+
+function descriptor(recordType = 'combine/log@1') {
+  const parsed = parseDescriptor({ record_type: recordType });
+  if (parsed === null) throw new Error('bad descriptor');
+  return parsed;
+}
+
+function logResult(count = 2, errors: unknown[] = [], recordType = 'combine/log@1') {
+  const records = Array.from({ length: count }, (_, i) => ({
+    at: `10:00:0${i % 10}`,
+    title: `t${i}`,
+    level: 'info',
+    text: `line ${i}`,
+  }));
+  const parsed = parseResult({ type: recordType, records, errors, as_of: new Date(NOW - 5_000).toISOString() });
+  if (parsed === null) throw new Error('bad result');
+  return parsed;
+}
+
+function announcement(resultId: string, overrides: Partial<ResultAnnouncement> = {}): ResultAnnouncement {
+  return {
+    resultId: resultId as DecimalU64,
+    generation: '1' as DecimalU64,
+    descriptorHash: 'h',
+    recordType: 'combine/log@1',
+    bytes: 10,
+    records: 2,
+    errors: 0,
+    recordsCapped: false,
+    asOfMs: NOW - 5_000,
+    finishedMs: NOW - 5_000,
+    mark: 'current',
+    ...overrides,
+  };
+}
+
+function pluginSummary(
+  resultId: string | null,
+  options: {
+    state?: PanelState;
+    error?: PanelSummary['error'];
+    plugin?: Partial<PluginPanel>;
+    announce?: Partial<ResultAnnouncement>;
+  } = {},
+): PanelSummary {
+  return {
+    id: 'p',
+    title: null,
+    renderer: 'records',
+    revision: '1' as DecimalU64,
+    state: options.state ?? 'validated',
+    error: options.error ?? null,
+    createdBy: null,
+    lifetime: 'persistent',
+    plugin: {
+      reference: 'jira@1/log',
+      refresh: { policy: 'interval', intervalSecs: 60 },
+      manifestHash: 'abc',
+      announcement: resultId === null ? null : announcement(resultId, options.announce),
+      ...options.plugin,
+    },
+  };
+}
+
+function pluginEntry(resultId: string | null, options: Parameters<typeof pluginSummary>[1] = {}): PanelEntry {
+  return { kind: 'listed', summary: pluginSummary(resultId, options) };
+}
+
+function resultContent(
+  resultId: string,
+  count = 2,
+  errors: unknown[] = [],
+  recordType = 'combine/log@1',
+): PanelResultContent {
+  return {
+    space: '/work',
+    panel: 'p',
+    resultId: resultId as DecimalU64,
+    descriptorHash: 'h',
+    descriptor: descriptor(recordType),
+    result: logResult(count, errors, recordType),
+  };
+}
+
+function staticSummary(revision: string, overrides: Partial<PanelSummary> = {}): PanelSummary {
+  return {
+    id: 'p',
+    title: null,
+    renderer: 'records',
+    revision: revision as DecimalU64,
+    state: 'validated',
+    error: null,
+    createdBy: { type: 'agent', slot: null },
+    lifetime: 'scratch',
+    plugin: null,
+    ...overrides,
+  };
+}
+
+function staticContent(revision: string): PanelContent {
+  return {
+    space: '/work',
+    id: 'p',
+    revision: revision as DecimalU64,
+    renderer: 'records',
+    source: '',
+    state: 'validated',
+    error: null,
+    descriptor: descriptor(),
+    result: logResult(),
+  };
+}
+
+
+function drawn(
+  entry: Parameters<typeof pluginEntry>,
+  count = 2,
+  errors: unknown[] = [],
+  recordType = 'combine/log@1',
+): DataState {
+  let state = initialState();
+  const step = (input: Input) => {
+    const decision = decide(state, input);
+    state = decision.state;
+    return decision;
+  };
+  const synced = pluginEntry(...entry);
+  step({ kind: 'sync', entry: synced, session: 1, connected: true, focused: false });
+  step({ kind: 'fetched', token: 1, content: resultContent('5', count, errors, recordType) });
+  step({ kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } });
+  return state;
+}
+
+const view = (state: DataState, entry: ReturnType<typeof pluginEntry>, now = NOW) =>
+  dataView(state, entry, 'p', now);
+const text = (lines: ReturnType<typeof view>['lines']) => lines.map((line) => plainText(line.text));
+
+describe('dataView', () => {
+  it('loading: a half-ring and Loading…', () => {
+    const entry = pluginEntry('5');
+    const v = view(initialState(), entry);
+    expect([v.state, v.glyph, v.word]).toEqual(['loading', 'half-ring', 'Loading…']);
+    expect(view(initialState(), { kind: 'loading' }).state).toBe('loading');
+  });
+
+  it('untrusted: a bang, the copy and the review button', () => {
+    const v = view(initialState(), pluginEntry(null, { state: 'untrusted' }));
+    expect([v.state, v.glyph, v.word, v.reviewable]).toEqual(['untrusted', 'bang', 'Untrusted', true]);
+    expect(text(v.lines)).toEqual(["This panel's loader isn't approved on this host."]);
+  });
+
+  it.each(['plugin_missing', 'plugin_wrong_major', 'unknown_panel_type'])('missing plugin: %s', (code) => {
+    const entry = pluginEntry(null, {
+      state: 'failed',
+      error: { code, message: 'no such plugin', line: null, column: null, snippet: null },
+    });
+    const v = view(initialState(), entry);
+    expect([v.state, v.glyph, v.word]).toEqual(['missing-plugin', 'square', 'Plugin missing']);
+    expect(text(v.lines)).toEqual([
+      "This panel needs jira@1/log, which isn't installed on this host.",
+      'no such plugin',
+    ]);
+  });
+
+  it('failed: a cross and the daemon message', () => {
+    const entry = pluginEntry(null, {
+      state: 'failed',
+      error: { code: 'loader_error', message: 'the loader threw', line: null, column: null, snippet: null },
+    });
+    const v = view(initialState(), entry);
+    expect([v.state, v.glyph, v.word]).toEqual(['failed', 'cross', 'Failed']);
+    expect(text(v.lines)).toEqual(['the loader threw']);
+  });
+
+  it('current: a check and the age', () => {
+    const entry = pluginEntry('5');
+    const v = view(drawn(['5']), entry);
+    expect([v.state, v.glyph, v.word, v.detail, v.content, v.greyed]).toEqual([
+      'current',
+      'check',
+      'Current',
+      '· updated just now',
+      true,
+      false,
+    ]);
+    expect(view(drawn(['5']), entry, NOW + 3 * 60_000).detail).toBe('· updated 3 min ago');
+  });
+
+  it('stale once the interval has passed, and the age keeps counting', () => {
+    const entry = pluginEntry('5');
+    const v = view(drawn(['5']), entry, NOW + 2 * 60_000);
+    expect([v.state, v.glyph, v.word, v.detail]).toEqual(['stale', 'dashed-ring', 'Stale', '· updated 2 min ago']);
+  });
+
+  it('a manual panel is never stale by age', () => {
+    const entry = pluginEntry('5', { plugin: { refresh: { policy: 'manual', intervalSecs: null } } });
+    expect(view(drawn(['5']), entry, NOW + 86_400_000).state).toBe('current');
+  });
+
+  it('last run failed: the last good result stays, greyed', () => {
+    const base = drawn(['5']);
+    const entry = pluginEntry('5', {
+      state: 'failed',
+      error: { code: 'loader_error', message: 'the loader threw', line: null, column: null, snippet: null },
+      announce: { mark: 'failed' },
+    });
+    const v = view(base, entry);
+    expect([v.state, v.glyph, v.word, v.greyed, v.content]).toEqual(['last-run-failed', 'cross', 'Last run failed', true, true]);
+    expect(text(v.lines)).toEqual(["Couldn't refresh: the loader threw"]);
+  });
+
+  it('dropped: announced, gone, nothing drawn', () => {
+    let state = initialState();
+    state = decide(state, { kind: 'sync', entry: pluginEntry('5'), session: 1, connected: true, focused: false }).state;
+    state = decide(state, { kind: 'fetchFailed', token: 1, message: 'x', code: 'result_gone' }).state;
+    const v = view(state, pluginEntry('5'));
+    expect(v.state).toBe('dropped');
+    expect(text(v.lines)).toEqual(['The result was dropped to save memory; it comes back at the next refresh.']);
+  });
+
+  it('fetch-failed', () => {
+    let state = initialState();
+    state = decide(state, { kind: 'sync', entry: pluginEntry('5'), session: 1, connected: true, focused: false }).state;
+    state = decide(state, { kind: 'fetchFailed', token: 1, message: 'timed out', code: null }).state;
+    const v = view(state, pluginEntry('5'));
+    expect(v.state).toBe('fetch-failed');
+    expect(text(v.lines)).toEqual(["Couldn't load the result: timed out"]);
+  });
+
+  it('notices: the partial line, and the first 1,000 of a table', () => {
+    const errors = [
+      { source: 'jira', code: 'timeout', message: 'slow' },
+      { source: 'jira', code: 'timeout', message: 'slow' },
+    ];
+    expect(view(drawn(['5'], 2, errors), pluginEntry('5')).notices).toEqual([
+      'Some sources failed: jira (timeout).',
+    ]);
+    const table = drawn(['5'], 1_000, [], 'combine/row@1');
+    expect(view(table, pluginEntry('5')).notices).toEqual(['Showing the first 1,000 records.']);
+    const log = drawn(['5'], 1_000);
+    expect(view(log, pluginEntry('5')).notices).toEqual([]);
+  });
+
+  it('a static panel: current once drawn, with the age from as_of', () => {
+    const entry = { kind: 'listed', summary: staticSummary('3') } as const;
+    let state = initialState();
+    state = decide(state, { kind: 'sync', entry, session: 1, connected: true, focused: false }).state;
+    expect(dataView(state, entry, 'p', NOW).state).toBe('loading');
+    state = decide(state, { kind: 'fetched', token: 1, content: staticContent('3') }).state;
+    state = decide(state, { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } }).state;
+    const v = dataView(state, entry, 'p', NOW);
+    expect([v.state, v.word, v.detail]).toEqual(['current', 'Current', '· updated just now']);
+  });
+
+  it('a static panel that failed validation says why', () => {
+    const entry = {
+      kind: 'listed',
+      summary: staticSummary('3', {
+        state: 'failed',
+        error: { code: 'invalid_output', message: 'bad records', line: null, column: null, snippet: null },
+      }),
+    } as const;
+    const v = dataView(initialState(), entry, 'p', NOW);
+    expect([v.state, v.glyph, v.word]).toEqual(['failed', 'cross', 'Failed']);
+    expect(text(v.lines)).toEqual(['Validation failed: bad records']);
+  });
+
+  it('missing and skipped panels name the ID', () => {
+    expect(text(dataView(initialState(), { kind: 'missing' }, 'p', NOW).lines)).toEqual(['Panel p is missing']);
+    expect(text(dataView(initialState(), { kind: 'skipped', reason: 'bad json' }, 'p', NOW).lines)).toEqual([
+      "Panel p isn't loaded: bad json",
+    ]);
+  });
+});
