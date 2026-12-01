@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -159,18 +159,19 @@ pub(super) struct WorkerRequest {
 /// What a worker answers: the run's output and the calls it made.
 pub(super) type WorkerOutput = Result<(LoaderOutput, Trace), LoaderEngineError>;
 
-/// Runs on a loader worker thread with a runtime of its own: answers each request in `requests`
-/// in order, until the channel closes or no one listens on `outputs`. A worker the engine gave
-/// up on finds both gone once its stuck call returns, and ends without touching any later run.
+/// Runs on a loader worker thread with a runtime of its own: passes the output of each request
+/// in `requests` to `answer`, in order, until the channel closes or `answer` returns false. A
+/// given-up worker finds its requests closed once its stuck call returns, and ends; the engine
+/// drops its late answer.
 pub(super) fn work(
     limits: LoaderLimits,
     sources: &Arc<dyn CliSources>,
     requests: &Receiver<WorkerRequest>,
-    outputs: &Sender<WorkerOutput>,
+    mut answer: impl FnMut(WorkerOutput) -> bool,
 ) {
     let mut state = IsolateState::new(limits);
     while let Ok(WorkerRequest { request, space }) = requests.recv() {
-        if outputs.send(state.run(&request, sources, space)).is_err() {
+        if !answer(state.run(&request, sources, space)) {
             break;
         }
     }
@@ -236,6 +237,11 @@ pub(super) mod native_stall {
         while state.1 < calls {
             state = CHANGED.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// How many calls have reached the gate since it was closed.
+    pub(in super::super) fn calls() -> usize {
+        gate().1
     }
 
     pub(super) fn wait() {

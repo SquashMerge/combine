@@ -1,0 +1,55 @@
+#!/bin/sh
+# Measures the heap each representative loader needs (docs/m3-l3b-loader-bench.md), to size
+# the loader engine's heap cap. It takes the large tier of the shared heavy-run lease
+# (AGENTS.md), because it measures memory, and ./tools/verify never runs it.
+#
+#   sh tools/loader-bench
+#
+# It prints one `loader_bench` line per input and per metric and ends with the go line; it
+# exits 0 only when that line says go=true.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+heavy=${COMBINE_HEAVY_LARGE_SH:-/Users/jcarreira/projects/squashmerge/trellis-evidence/heavy-lock/heavy.sh}
+if [ -z "${COMBINE_LOADER_BENCH_LEASED:-}" ]; then
+  if [ -n "${MIMIR_HEAVY_LOCK_HELD:-}" ]; then
+    echo "loader-bench: started inside another heavy-run lease; if it is the medium tier, the numbers may be skewed" >&2
+  elif [ -x "$heavy" ]; then
+    exec env COMBINE_LOADER_BENCH_LEASED=1 "$heavy" sh "$0" "$@"
+  fi
+fi
+
+# One build directory per checkout or worktree, never shared (AGENTS.md).
+# COMBINE_TARGETS sets the parent; otherwise the shared directory beside the main
+# checkout if it exists, else one beside this checkout. Factory sandboxes are named
+# after their run, so each still gets its own.
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  targets=${COMBINE_TARGETS:-}
+  if [ -z "$targets" ]; then
+    shared="$HOME/projects/squashmerge/combine-targets"
+    if [ -d "$shared" ]; then targets=$shared; else targets="$(dirname "$root")/combine-targets"; fi
+  fi
+  case $root in
+    */.factory-sandboxes/*) name="factory-$(basename "$root")" ;;
+    *) name=$(basename "$root") ;;
+  esac
+  CARGO_TARGET_DIR="$targets/$name"
+  export CARGO_TARGET_DIR
+fi
+
+out=${TMPDIR:-/tmp}/combine-loader-bench-$$.txt
+status=0
+cargo test --release --locked -p combined --test loader_bench -- --ignored --nocapture --test-threads=1 >"$out" 2>&1 || status=$?
+cat "$out"
+if [ "$status" -ne 0 ]; then
+  rm -f "$out"
+  exit "$status"
+fi
+if grep -q '^loader_bench go=true' "$out"; then
+  rm -f "$out"
+  exit 0
+fi
+rm -f "$out"
+exit 1
