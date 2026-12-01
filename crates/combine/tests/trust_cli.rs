@@ -218,6 +218,7 @@ fn list_shows_pending_manifests_with_inputs_and_levels() {
          p1: untrusted, jira@1/proj\n  \
          plugin: jira 1.2.0 for this host, plugin hash {plugin_hash}\n  \
          capabilities: cli jira-search\n  \
+         paging: none\n  \
          params:\n    \
          limit = 100 (default)\n    \
          project = \"PROJ\" (setting jira.project)\n  \
@@ -311,6 +312,10 @@ struct StubPanel {
     hash: String,
     manifest: String,
     status_params: Value,
+    /// The `ref` the status gives, whatever the manifest says.
+    reference: &'static str,
+    /// Whether `list_panels` says its list was cut.
+    truncated: bool,
 }
 
 impl Stub {
@@ -383,7 +388,7 @@ fn stub_tool(tool: &str, panel: Option<&StubPanel>) -> Value {
     let panel = panel.unwrap();
     let mut shown = json!({
         "panel": "p1",
-        "plugin": {"ref": "jira@1/proj"},
+        "plugin": {"ref": panel.reference},
         "params": panel.status_params,
         "trust": {"state": "untrusted", "manifest_hash": panel.hash,
                   "origin": null, "unapproved_settings": []},
@@ -392,7 +397,7 @@ fn stub_tool(tool: &str, panel: Option<&StubPanel>) -> Value {
         shown["trust"]["manifest"] = json!(panel.manifest);
         shown
     } else {
-        json!({"space": "/stub/space", "panels": [shown], "truncated": false})
+        json!({"space": "/stub/space", "panels": [shown], "truncated": panel.truncated})
     }
 }
 
@@ -405,6 +410,102 @@ fn stub_panel(manifest: String, hash: String, limit: i64) -> StubPanel {
         hash,
         manifest,
         status_params: json!([{"name": "limit", "value": limit, "from": "default", "setting": null}]),
+        reference: "jira@1/proj",
+        truncated: false,
+    }
+}
+
+#[test]
+fn approve_says_the_search_was_incomplete_when_the_list_was_cut() {
+    let manifest = stub_manifest();
+    let mut panel = stub_panel(manifest.clone(), sha256_hex(&manifest), 100);
+    panel.truncated = true;
+    let stub = Stub::start(Some(panel), false);
+    let cfg = ShortTempDir::new();
+    let other = "ef".repeat(32);
+    let mut confirm = Scripted::answering(true);
+    let outcome = trust(
+        &approve(&other),
+        None,
+        &stub.socket,
+        cfg.path(),
+        &mut confirm,
+    );
+    assert_eq!(outcome.code, 2, "{}", outcome.err);
+    assert_eq!(
+        outcome.err,
+        format!(
+            "combine: no panel the daemon listed has the execution manifest {other}, but its list of the panels in /stub/space was cut to fit one frame, so the search is incomplete; nothing was approved. If the panel is in another project, name it with --project\n"
+        )
+    );
+    assert!(confirm.shown.is_empty());
+    assert!(!cfg.path().join("trust.json").exists());
+}
+
+#[test]
+fn the_confirmation_shows_the_panel_type_and_paging_from_the_hashed_manifest() {
+    let manifest = stub_manifest().replace(
+        r#""paging":null"#,
+        r#""paging":{"key":"/ref","mode":"snapshot"}"#,
+    );
+    let hash = sha256_hex(&manifest);
+    let mut panel = stub_panel(manifest, hash.clone(), 100);
+    // The status names another panel type: only the hashed manifest is shown.
+    panel.reference = "jira@1/list";
+    let stub = Stub::start(Some(panel), false);
+    let cfg = ShortTempDir::new();
+    let mut confirm = Scripted::answering(false);
+    let outcome = trust(
+        &approve(&hash),
+        None,
+        &stub.socket,
+        cfg.path(),
+        &mut confirm,
+    );
+    assert_eq!(outcome.code, 1, "{}", outcome.err);
+    assert_eq!(
+        confirm.shown,
+        [format!(
+            "p1: untrusted, jira@1/proj\n  \
+             space: /stub/space\n  \
+             plugin: jira 1.2.0 for this host, plugin hash aaaa\n  \
+             capabilities: none\n  \
+             paging: mode \"snapshot\", key \"/ref\"\n  \
+             params:\n    \
+             limit = 100 (default)\n  \
+             space settings read: none\n  \
+             manifest hash: {hash}\n"
+        )]
+    );
+}
+
+#[test]
+fn a_manifest_with_a_field_the_confirmation_doesnt_show_is_refused() {
+    for manifest in [
+        stub_manifest().replace(r#""selection":null"#, r#""selection":{"x":1}"#),
+        stub_manifest().replace(r#""version":1"#, r#""version":1,"zz":true"#),
+        stub_manifest().replace(r#""scope":"host""#, r#""scope":"host","extra":1"#),
+    ] {
+        let hash = sha256_hex(&manifest);
+        let stub = Stub::start(Some(stub_panel(manifest, hash.clone(), 100)), false);
+        let cfg = ShortTempDir::new();
+        let mut confirm = Scripted::answering(true);
+        let outcome = trust(
+            &approve(&hash),
+            None,
+            &stub.socket,
+            cfg.path(),
+            &mut confirm,
+        );
+        assert_eq!(outcome.code, 2, "{}", outcome.err);
+        assert_eq!(
+            outcome.err,
+            format!(
+                "combine: the daemon's manifest for {hash} holds something approve can't show; nothing was approved\n"
+            )
+        );
+        assert!(confirm.shown.is_empty());
+        assert!(!cfg.path().join("trust.json").exists());
     }
 }
 

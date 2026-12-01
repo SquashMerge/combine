@@ -92,6 +92,14 @@ pub struct CreateOutcome {
     pub created: bool,
 }
 
+/// Where a create's first write stands ([`PanelStore::create_landing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateLanding {
+    Writing,
+    Landed,
+    Lost,
+}
+
 /// A request to make a panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PanelCreate {
@@ -2723,7 +2731,8 @@ impl PanelStore {
     }
 
     /// The live plugin panels of the space, by ID. A panel whose `panel.json` can't be used now
-    /// carries the last good one.
+    /// carries the last good one. A create whose first write hasn't landed isn't one yet: its
+    /// write may still find the folder taken and give way (see [`PanelStore::create_landing`]).
     pub fn plugin_panels(&self, space: &SpaceId) -> Vec<PluginPanelEntry> {
         let Some(state) = self.spaces.get(space) else {
             return Vec::new();
@@ -2731,7 +2740,7 @@ impl PanelStore {
         state
             .records
             .iter()
-            .filter(|(_, rec)| rec.live() && !rec.closed)
+            .filter(|(_, rec)| rec.live() && !rec.closed && !rec.is_create_save())
             .filter_map(|(id, rec)| match &rec.file.body {
                 PanelBody::Plugin(file) => Some(PluginPanelEntry {
                     id: id.clone(),
@@ -2742,6 +2751,22 @@ impl PanelStore {
                 PanelBody::Static(_) => None,
             })
             .collect()
+    }
+
+    /// How the create that made `id` at `revision` stands: its first write still to land, landed
+    /// (the panel is the create's, at that revision), or lost (it gave way to a `panel.json`
+    /// found in the folder, or the panel changed or went since).
+    pub fn create_landing(&self, space: &SpaceId, id: &str, revision: u64) -> CreateLanding {
+        let rec = self
+            .spaces
+            .get(space)
+            .and_then(|state| state.records.get(id))
+            .filter(|rec| rec.revision == revision && rec.live() && !rec.closed);
+        match rec {
+            None => CreateLanding::Lost,
+            Some(rec) if rec.is_create_save() => CreateLanding::Writing,
+            Some(_) => CreateLanding::Landed,
+        }
     }
 
     /// Whether the panel is, or was last known to be, a plugin panel: live, closed or removed.

@@ -491,3 +491,81 @@ fn a_layout_naming_a_plugin_panel_is_kept_as_is() {
     assert_eq!(rig.bytes(LAYOUT_FILE), Some(layout.as_bytes().to_vec()));
     assert_eq!(rig.write_count(LAYOUT_FILE), 0);
 }
+
+#[test]
+fn a_panel_that_turns_plugin_during_its_reopen_is_unknown_and_never_placed() {
+    let rig = loaded_rig();
+    let doc = rig.create(named("doc", markdown("# one"))).unwrap();
+    rig.wait_state(&doc.id, PanelState::Validated);
+    assert!(
+        wait_until(WAIT, || stored_names(&rig) == Some(vec!["doc".to_owned()])),
+        "the stored layout is {:?}",
+        stored_names(&rig)
+    );
+    rig.panels.close(&rig.space, "doc").unwrap();
+    assert!(
+        wait_until(WAIT, || stored_names(&rig) == Some(Vec::new())),
+        "the stored layout is {:?}",
+        stored_names(&rig)
+    );
+    let mut client = rig.client();
+    let (layout, panels) = watch_panels(&mut client, &rig.space, 1);
+    assert!(names(&layout).is_empty());
+    assert_eq!(closed_ids(&panels), ["doc"]);
+    // The folder now holds a plugin panel, and no watch event has said so.
+    rig.store.write_quiet(
+        &rig.space,
+        &json_path("doc"),
+        PLUGIN_JSON.as_bytes().to_vec(),
+    );
+
+    client.send(&ClientMessage::ReopenPanel(ReopenPanel {
+        request: RequestId(2),
+        space: rig.space.0.clone(),
+        panel: "doc".to_owned(),
+        tile: None,
+    }));
+    let mut seen = Vec::new();
+    let answer = loop {
+        let message = client.recv();
+        let done = match &message {
+            DaemonMessage::PanelReopened(reopened) => reopened.request == RequestId(2),
+            DaemonMessage::Error(error) => error.request == Some(RequestId(2)),
+            _ => false,
+        };
+        if done {
+            break message;
+        }
+        seen.push(message);
+    };
+    while let Some(message) = client.recv_within(QUIET) {
+        seen.push(message);
+    }
+    match &answer {
+        DaemonMessage::Error(error) => {
+            assert_eq!(error.code, ErrorCode::UnknownPanel, "{error:?}");
+            assert_eq!(error.message, expect_unknown_message(&rig));
+        }
+        other => panic!("the reopen was answered {other:?}; seen {seen:?}"),
+    }
+    for message in &seen {
+        if let DaemonMessage::Layout(layout) = message {
+            assert!(names(layout).is_empty(), "a layout names doc: {seen:?}");
+        }
+    }
+    assert_eq!(stored_names(&rig), Some(Vec::new()));
+    assert!(is_plugin(&rig, "doc"));
+}
+
+/// What a reopen of an ID the space doesn't have is answered.
+fn expect_unknown_message(rig: &PanelRig) -> String {
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    client.send(&ClientMessage::ReopenPanel(ReopenPanel {
+        request: RequestId(90),
+        space: rig.space.0.clone(),
+        panel: "ghost".to_owned(),
+        tile: None,
+    }));
+    expect_error(&client, 90).message.replace("ghost", "doc")
+}

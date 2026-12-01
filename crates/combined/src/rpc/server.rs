@@ -39,14 +39,14 @@ use crate::core::{
     dropped_notice, finish_run, layout_snapshot, ops_from_wire, panel_error_code,
     panel_folder_refusal, panel_reply, panels_loading, panels_message, pin_answer, resolve_caller,
     status_push, ActionEffect, ActionFacts, ActionTicket, AppendTime, BuiltIn, BuiltInNote,
-    ClientRender, ConnectionId, DeleteFailure, DeliveryEffect, DeliveryFacts, Descriptor, Driver,
-    EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange, MutateError,
-    PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView,
-    PluginPanelStatus, RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded,
-    RenderStatuses, ResultOutcome, RunDone, RunOrder, RunOutcome, RunReport, ScheduledResult,
-    Scheduler, SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket, Spawns, StatusPush,
-    SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList,
-    TopicList, WatchError, LAYOUT_FILE, PANELS_DIR,
+    ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts,
+    Descriptor, Driver, EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts,
+    ListChange, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
+    PanelStore, PanelView, PluginPanelStatus, RecordTypeRegistry, RefreshRefusal, Refreshed,
+    RenderRecorded, RenderStatuses, ResultOutcome, RunDone, RunOrder, RunOutcome, RunReport,
+    ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket, Spawns,
+    StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions,
+    TerminalList, TopicList, WatchError, LAYOUT_FILE, PANELS_DIR,
 };
 use crate::mcp_server::{McpAudit, McpOptions};
 use crate::model::{
@@ -217,6 +217,14 @@ enum ClientPanelKind {
     Reopen {
         tile: Option<String>,
     },
+}
+
+/// A plugin panel a create made, waiting for its first write to land.
+#[derive(Debug, Clone)]
+struct PendingCreate {
+    revision: u64,
+    /// The plugin hash an agent's create resolved; `None` when no agent made it.
+    agent_plugin_hash: Option<String>,
 }
 
 /// A `close_panel`, `pin_panel` or `reopen_panel` a client sent.
@@ -392,6 +400,9 @@ struct Server {
     scheduler_armed: bool,
     /// The spaces whose plugin panels the scheduler hasn't been told of since they changed.
     scheduler_dirty: BTreeSet<SpaceId>,
+    /// Plugin panels this daemon created whose first write hasn't landed yet: the scheduler sees
+    /// one, and an agent's create marks it, only once its write won (see `pump_scheduler`).
+    pending_creates: BTreeMap<(SpaceId, String), PendingCreate>,
     panels: PanelStore,
     layout_io: LayoutIo,
     /// The layout or template file work running on a blocking thread, if any.
@@ -594,6 +605,7 @@ pub async fn serve_watched(
         scheduler_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         scheduler_armed: false,
         scheduler_dirty: BTreeSet::new(),
+        pending_creates: BTreeMap::new(),
         panels: PanelStore::new(panel_timing),
         layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane)),
         layout_running: None,
@@ -2096,10 +2108,39 @@ impl Server {
     /// its timer. A space file read joins the layout lane, a loader run starts beside the loop
     /// and returns as `Wake::RunDone`, and an agent's approval is written on a blocking thread.
     fn pump_scheduler(&mut self) {
+        let mut landed = Vec::new();
+        let panels = &self.panels;
+        self.pending_creates.retain(|(space, id), pending| {
+            match panels.create_landing(space, id, pending.revision) {
+                CreateLanding::Writing => true,
+                CreateLanding::Landed => {
+                    landed.push((space.clone(), id.clone(), pending.clone()));
+                    false
+                }
+                CreateLanding::Lost => false,
+            }
+        });
+        for (space, _, _) in &landed {
+            self.scheduler_dirty.insert(space.clone());
+        }
         for space in std::mem::take(&mut self.scheduler_dirty) {
             let panels = self.panels.plugin_panels(&space);
             self.scheduler
                 .set_panels(&space, panels, self.clock.now(), self.wall.now_unix_ms());
+        }
+        // An agent's create approves only the panel its own write made, at the revision it
+        // accepted and with the plugin it resolved; a create that gave way approves nothing.
+        for (space, id, pending) in landed {
+            if let Some(hash) = &pending.agent_plugin_hash {
+                self.scheduler.mark_agent_created(
+                    &space,
+                    &id,
+                    pending.revision,
+                    hash,
+                    self.clock.now(),
+                    self.wall.now_unix_ms(),
+                );
+            }
         }
         for effect in self.scheduler.drain_effects() {
             match effect {
@@ -2370,14 +2411,13 @@ impl Server {
         if let Ok(outcome) = &result {
             if outcome.created {
                 self.place(&space, &outcome.view, now);
-                if let Some(hash) = &plugin_hash {
-                    self.scheduler.mark_agent_created(
-                        &space,
-                        &outcome.view.id,
-                        outcome.view.revision,
-                        hash,
-                        now,
-                        wall_ms,
+                if matches!(outcome.view.file.body, PanelBody::Plugin(_)) {
+                    self.pending_creates.insert(
+                        (space.clone(), outcome.view.id.clone()),
+                        PendingCreate {
+                            revision: outcome.view.revision,
+                            agent_plugin_hash: plugin_hash,
+                        },
                     );
                 }
                 self.removals.push((space, outcome.view.id.clone()));
@@ -2502,7 +2542,18 @@ impl Server {
                     self.panels.get(&space, &panel).map(|(view, _)| view),
                 )),
                 (None, ClientPanelKind::Reopen { tile }) => {
-                    match self.panels.reopen_outcome(&space, &panel) {
+                    // The reopen read the folder again; what it found may be a plugin panel now,
+                    // which the client wire doesn't show: answered as an ID the space doesn't
+                    // have, and not placed.
+                    let outcome = self.panels.reopen_outcome(&space, &panel).and_then(|view| {
+                        match view.file.body {
+                            PanelBody::Plugin(_) => {
+                                Err(PanelApiError::UnknownPanel { id: panel.clone() })
+                            }
+                            PanelBody::Static(_) => Ok(view),
+                        }
+                    });
+                    match outcome {
                         Ok(view) => {
                             self.place_reopened(&space, &view, tile);
                             PanelOut::Answer(DaemonMessage::PanelReopened(PanelReopened {

@@ -1346,3 +1346,176 @@ fn a_removed_panel_drops_its_queue_entry_and_result() {
     rig.finish(&z[0]);
     assert!(rig.sched.last_good(&a, "z").is_none());
 }
+
+fn approvals_recorded(rig: &Rig) -> usize {
+    rig.other
+        .iter()
+        .filter(|effect| matches!(effect, SchedulerEffect::RecordApproval(_)))
+        .count()
+}
+
+fn reads_asked(rig: &mut Rig, space: &SpaceId, file: SpaceFile) -> usize {
+    let asked = rig
+        .other
+        .iter()
+        .filter(|effect| {
+            matches!(effect, SchedulerEffect::ReadSpaceFile { space: s, file: f }
+                if s == space && *f == file)
+        })
+        .count();
+    rig.other.clear();
+    asked
+}
+
+#[test]
+fn a_known_space_file_change_holds_new_runs_until_its_last_read_lands() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(
+        &a,
+        &[("p", "jira@1/list", NONE), ("t", "jira@1/tick", NONE)],
+    );
+    rig.approve_all();
+    for order in rig.take_runs() {
+        rig.finish(&order);
+    }
+    for file in [SpaceFile::Lock, SpaceFile::Settings] {
+        rig.other.clear();
+        // The change is known and its read is held: no refresh, interval run or queued run may
+        // start with the file as it was.
+        rig.sched.space_file_changed(&a, file);
+        rig.step();
+        assert_eq!(reads_asked(&mut rig, &a, file), 1);
+        rig.refresh(&a, "p").unwrap();
+        rig.tick(rig.now + 60_000);
+        assert!(rig.runs.is_empty(), "{file:?}: {:?}", ids(&rig.runs));
+        assert!(rig.status(&a, "t").run.unwrap().queued);
+        // Another change while the read is held: its answer is not the last one.
+        rig.sched.space_file_changed(&a, file);
+        rig.step();
+        let answer = |rig: &mut Rig| match file {
+            SpaceFile::Lock => rig.lock_file(&a, None),
+            SpaceFile::Settings => rig.settings_file(&a, None),
+        };
+        answer(&mut rig);
+        assert_eq!(reads_asked(&mut rig, &a, file), 1);
+        assert!(rig.runs.is_empty(), "{file:?}: {:?}", ids(&rig.runs));
+        // The last read lands: the runs start, with the file as it is now.
+        answer(&mut rig);
+        let started = rig.take_runs();
+        let mut names = ids(&started);
+        names.sort();
+        assert_eq!(names, ["p", "t"], "{file:?}");
+        for order in &started {
+            rig.finish(order);
+        }
+    }
+}
+
+#[test]
+fn a_blocked_first_evaluation_consumes_the_create_mark() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/proj", NONE)]);
+    let hash = rig.plugin_hash.clone();
+    rig.sched
+        .mark_agent_created(&a, "p", rig.revision, &hash, Millis(rig.now), rig.wall);
+    rig.step();
+    let status = rig.status(&a, "p");
+    assert_eq!(status.problem.unwrap().code, ProblemCode::InvalidParams);
+    // The user approves the value for another panel of the space, and the setting appears at the
+    // panel's unchanged revision: the create approved nothing, so nothing approves it now.
+    rig.trust.approve(
+        &"c".repeat(64),
+        &a.0,
+        "other",
+        BTreeMap::from([("jira.project".to_owned(), json!("PROJ"))]),
+    );
+    rig.sync_trust();
+    rig.settings_file(&a, Some(&settings_text(json!({"jira.project": "PROJ"}))));
+    let status = rig.status(&a, "p");
+    assert_eq!(status.state, PanelState::Untrusted);
+    assert_eq!(approvals_recorded(&rig), 0);
+    assert!(rig.runs.is_empty(), "{:?}", ids(&rig.runs));
+}
+
+/// Runs the one run in flight for 9 s, admits what fell due, finishes it, and returns it.
+fn nine_seconds(rig: &mut Rig) -> RunOrder {
+    assert_eq!(rig.runs.len(), 1, "{:?}", ids(&rig.runs));
+    let order = rig.runs.remove(0);
+    rig.tick(rig.now + 9_000);
+    rig.finish(&order);
+    order
+}
+
+#[test]
+fn an_initial_load_gets_a_turn_among_sustained_interval_runs() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    let ticks = [
+        ("t1", "jira@1/tick", NONE),
+        ("t2", "jira@1/tick", NONE),
+        ("t3", "jira@1/tick", NONE),
+        ("t4", "jira@1/tick", NONE),
+        ("t5", "jira@1/tick", NONE),
+    ];
+    rig.panels(&a, &ticks);
+    rig.approve_all();
+    // Five 30 s panels with 9 s runs: there is always an interval run waiting.
+    for _ in 0..20 {
+        nine_seconds(&mut rig);
+    }
+    let mut with_manual = ticks.to_vec();
+    with_manual.push(("m", "jira@1/list", NONE));
+    rig.panels(&a, &with_manual);
+    rig.approve_all();
+    assert!(rig.status(&a, "m").run.unwrap().queued);
+    let mut before = Vec::new();
+    loop {
+        let order = nine_seconds(&mut rig);
+        if rig.runs.first().is_some_and(|next| next.panel == "m") {
+            break;
+        }
+        before.push(order.panel);
+        assert!(before.len() < 30, "m never ran: {before:?}");
+    }
+    // At most three other runs end before it starts.
+    assert!(before.len() <= JUMP_STREAK_MAX as usize, "{before:?}");
+}
+
+#[test]
+fn a_deferred_initial_load_gets_a_turn_among_sustained_refreshes() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    let names: Vec<String> = (0..65).map(|n| format!("p{n:02}")).collect();
+    let list: Vec<(&str, &str, Params<'_>)> = names
+        .iter()
+        .map(|n| (n.as_str(), "jira@1/list", NONE))
+        .collect();
+    rig.panels(&a, &list);
+    rig.approve_all();
+    rig.drain_runs();
+    // One refresh runs and 64 wait: the queue is full of jumps.
+    for name in &names {
+        rig.refresh(&a, name).unwrap();
+    }
+    assert_eq!(rig.runs.len(), 1);
+    let mut with_new = list.clone();
+    with_new.push(("m", "jira@1/list", NONE));
+    rig.panels(&a, &with_new);
+    rig.approve_all();
+    assert!(rig.status(&a, "m").run.unwrap().deferred);
+    let mut before = Vec::new();
+    loop {
+        let order = rig.runs.remove(0);
+        rig.finish(&order);
+        if rig.runs.first().is_some_and(|next| next.panel == "m") {
+            break;
+        }
+        // Each run is asked for again at once, so 64 jumps stay queued.
+        rig.refresh(&a, &order.panel).unwrap();
+        before.push(order.panel);
+        assert!(before.len() < 200, "m never ran");
+    }
+    assert!(before.len() <= JUMP_STREAK_MAX as usize, "{before:?}");
+}

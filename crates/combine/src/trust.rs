@@ -82,48 +82,95 @@ pub fn quote_value(value: &Value) -> String {
     quoted
 }
 
-/// The parts of an execution manifest the display and the approval use.
+/// An execution manifest as the display and the approval use it. Every field of the hashed text
+/// is here: the display is drawn from it alone, never from the panel's status.
 struct Manifest {
     space: String,
+    /// `<plugin>@<major>/<panel type>`.
+    reference: String,
     plugin_line: String,
     capabilities: Vec<String>,
+    /// (mode, key).
+    paging: Option<(String, String)>,
     params: Map<String, Value>,
     settings: Map<String, Value>,
 }
 
+/// The object's fields, when it has exactly `names`.
+fn exactly<'a>(value: &'a Value, names: &[&str]) -> Option<&'a Map<String, Value>> {
+    let object = value.as_object()?;
+    (object.len() == names.len() && names.iter().all(|name| object.contains_key(*name)))
+        .then_some(object)
+}
+
+/// The manifest, or `None` when it holds anything the display doesn't show: a field it doesn't
+/// know, a version other than 1, or a selection.
 fn parse_manifest(text: &str) -> Option<Manifest> {
     let value: Value = serde_json::from_str(text).ok()?;
-    let plugin = value.get("plugin")?;
-    let scope = match plugin.get("scope")?.as_str()? {
+    let top = exactly(
+        &value,
+        &[
+            "capabilities",
+            "paging",
+            "panel_type",
+            "params",
+            "plugin",
+            "selection",
+            "settings",
+            "space",
+            "version",
+        ],
+    )?;
+    if top["version"] != json!(1) || !top["selection"].is_null() {
+        return None;
+    }
+    let plugin = exactly(&top["plugin"], &["hash", "name", "release", "scope"])?;
+    let scope = match plugin["scope"].as_str()? {
         "host" => "for this host",
         "project" => "for this project",
         _ => return None,
     };
-    let capabilities = value
-        .get("capabilities")?
-        .get("cli")?
+    let capabilities = exactly(&top["capabilities"], &["cli"])?["cli"]
         .as_array()?
         .iter()
         .map(|label| label.as_str().map(str::to_owned))
         .collect::<Option<Vec<_>>>()?;
+    let paging = match &top["paging"] {
+        Value::Null => None,
+        paging => {
+            let paging = exactly(paging, &["key", "mode"])?;
+            Some((
+                paging["mode"].as_str()?.to_owned(),
+                paging["key"].as_str()?.to_owned(),
+            ))
+        }
+    };
+    let name = plugin["name"].as_str()?;
+    let release = plugin["release"].as_str()?;
+    let major = release.split('.').next()?;
     Some(Manifest {
-        space: value.get("space")?.as_str()?.to_owned(),
+        space: top["space"].as_str()?.to_owned(),
+        reference: format!(
+            "{}@{major}/{}",
+            quote_word(name),
+            quote_word(top["panel_type"].as_str()?)
+        ),
         plugin_line: format!(
             "{} {} {scope}, plugin hash {}",
-            plugin.get("name")?.as_str()?,
-            plugin.get("release")?.as_str()?,
-            plugin.get("hash")?.as_str()?
+            quote_word(name),
+            quote_word(release),
+            quote_word(plugin["hash"].as_str()?)
         ),
         capabilities,
-        params: value.get("params")?.as_object()?.clone(),
-        settings: value.get("settings")?.as_object()?.clone(),
+        paging,
+        params: top["params"].as_object()?.clone(),
+        settings: top["settings"].as_object()?.clone(),
     })
 }
 
 /// One plugin panel as `list_panels` or `panel_status` shows it.
 struct Panel {
     id: String,
-    reference: String,
     approved: bool,
     hash: String,
     unapproved: Vec<String>,
@@ -135,7 +182,6 @@ fn parse_panel(value: &Value) -> Option<Panel> {
     let trust = value.get("trust").filter(|trust| trust.is_object())?;
     Some(Panel {
         id: value.get("panel")?.as_str()?.to_owned(),
-        reference: value["plugin"]["ref"].as_str().unwrap_or("").to_owned(),
         approved: trust["state"] == "approved",
         hash: trust.get("manifest_hash")?.as_str()?.to_owned(),
         unapproved: trust["unapproved_settings"]
@@ -165,18 +211,33 @@ fn level_of(status: &[Value], name: &str, value: &Value) -> String {
     }
 }
 
-/// The block of one panel waiting for approval, from its hashed manifest.
+/// The block of one panel waiting for approval. Every value shown is the hashed manifest's;
+/// the panel's status adds only its ID, the level each parameter came from and whether each
+/// setting value is approved already.
 fn block(panel: &Panel, manifest: &Manifest) -> Vec<String> {
     let mut lines = vec![format!(
         "{}: untrusted, {}",
         quote_word(&panel.id),
-        panel.reference
+        manifest.reference
     )];
     lines.push(format!("  plugin: {}", manifest.plugin_line));
     lines.push(if manifest.capabilities.is_empty() {
         "  capabilities: none".to_owned()
     } else {
-        format!("  capabilities: cli {}", manifest.capabilities.join(", "))
+        let labels: Vec<String> = manifest
+            .capabilities
+            .iter()
+            .map(|l| quote_word(l))
+            .collect();
+        format!("  capabilities: cli {}", labels.join(", "))
+    });
+    lines.push(match &manifest.paging {
+        None => "  paging: none".to_owned(),
+        Some((mode, key)) => format!(
+            "  paging: mode {}, key {}",
+            quote_value(&Value::String(mode.clone())),
+            quote_value(&Value::String(key.clone()))
+        ),
     });
     if manifest.params.is_empty() {
         lines.push("  params: none".to_owned());
@@ -372,13 +433,17 @@ struct Found {
 }
 
 fn find(session: &mut Session, hash: &str) -> Step<Result<Found, String>> {
+    let mut cut = Vec::new();
     for space in session.spaces()? {
         let Some(mut channel) = session.open(&space)? else {
             continue;
         };
-        let (panels, _) = plugin_panels(&mut channel, &space)?;
+        let (panels, truncated) = plugin_panels(&mut channel, &space)?;
         let mut same = panels.iter().filter(|panel| panel.hash == hash);
         let Some(first) = same.next() else {
+            if truncated {
+                cut.push(quote_word(&space));
+            }
             continue;
         };
         if first.approved {
@@ -394,20 +459,32 @@ fn find(session: &mut Session, hash: &str) -> Step<Result<Found, String>> {
                 "the daemon's manifest for {hash} doesn't hash to it; nothing was approved"
             ));
         }
-        let mismatch = || {
-            Stop::Failed(format!(
-                "the daemon's panel status doesn't match the manifest for {hash}; nothing was approved"
-            ))
+        let Some(manifest) = parse_manifest(&text) else {
+            return failed(format!(
+                "the daemon's manifest for {hash} holds something approve can't show; nothing was approved"
+            ));
         };
-        let manifest = parse_manifest(&text).ok_or_else(mismatch)?;
         if !params_agree(&status.params, &manifest.params) {
-            return Err(mismatch());
+            return failed(format!(
+                "the daemon's panel status doesn't match the manifest for {hash}; nothing was approved"
+            ));
         }
         return Ok(Ok(Found {
             status,
             manifest,
             also,
         }));
+    }
+    // A list cut to fit one frame shows only the first panels by ID: the hash may be past it.
+    if !cut.is_empty() {
+        let more = match &session.project {
+            Some(_) => "",
+            None => ". If the panel is in another project, name it with --project",
+        };
+        return failed(format!(
+            "no panel the daemon listed has the execution manifest {hash}, but its list of the panels in {} was cut to fit one frame, so the search is incomplete; nothing was approved{more}",
+            cut.join(", ")
+        ));
     }
     Err(Stop::Refused(match &session.project {
         Some(project) => format!(

@@ -874,6 +874,59 @@ fn an_agent_create_approves_its_own_first_manifest_only() {
 }
 
 #[test]
+fn a_create_that_loses_its_save_runs_and_approves_nothing() {
+    let (trust, engine, hash) = installed();
+    let (rig, stalling) = PanelRig::stalling_with(PanelServerConfig {
+        options: wire_options(),
+        host_trust: Some(trust.clone()),
+        loader_engine: Some(Arc::new(engine.clone())),
+        ..PanelServerConfig::default()
+    });
+    let (store, space) = (Arc::clone(&rig.store), rig.space.clone());
+    let mut world = World::over(rig, trust, engine, hash);
+    // The create's comparing read of panel.json is held while someone else writes a Markdown
+    // panel into the folder, so the create's write finds it and gives way.
+    let stall = stalling.stall(&space, &panel_path("a1"));
+    let outside = {
+        let (engine, trust) = (world.engine.clone(), Arc::clone(&world.trust));
+        let stalling = Arc::clone(&stalling);
+        std::thread::spawn(move || {
+            poll("the held comparing read", || {
+                stalling.entered().then_some(())
+            });
+            store.write_outside(&space, "panels/a1/content.md", b"# outside".to_vec());
+            store.write_outside(
+                &space,
+                &panel_path("a1"),
+                br#"{"version":1,"renderer":"markdown"}"#.to_vec(),
+            );
+            // Time for a run or an approval to show, if the lost create could start one.
+            quiet();
+            let during = (engine.runs(), trust.recorded().len());
+            stall.release();
+            during
+        })
+    };
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/list", "id": "a1", "idempotency_key": "k1"}),
+    );
+    let during = outside.join().unwrap();
+    assert_eq!(
+        during,
+        (0, 0),
+        "(runs, approvals) while the create's write was held"
+    );
+    assert!(!created.is_error, "{created:?}");
+    assert_eq!(created.body["panel"], "a1");
+    assert_eq!(created.body["renderer"], "markdown");
+    assert_eq!(created.body["superseded"], true);
+    quiet();
+    assert_eq!(world.engine.runs(), 0);
+    assert!(world.trust.recorded().is_empty());
+}
+
+#[test]
 fn no_tool_approves_beyond_an_agent_create() {
     let mut world = World::start();
     // A panel.json somebody else wrote is the user's to approve.

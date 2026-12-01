@@ -31,7 +31,9 @@ pub const QUEUE_MAX: usize = 64;
 pub const RESULTS_MAX_BYTES: usize = 268_435_456;
 /// The most approvals the daemon holds in memory until trust.json shows them.
 pub const APPROVAL_OVERLAY_MAX: usize = 4_096;
-/// After this many jumps in a row, a waiting interval or initial run goes next.
+/// The turn rule (D50): after this many dispatches since the last initial load, a waiting
+/// initial load goes next; else, after this many jumps since the last interval refresh, a
+/// waiting interval refresh goes next. Queued or deferred, the waiting run takes the turn.
 pub const JUMP_STREAK_MAX: u32 = 3;
 /// How long dispatching pauses after the engine answered Busy.
 pub const BUSY_RETRY_MS: u64 = 1_000;
@@ -317,6 +319,13 @@ impl<T> FileSlot<T> {
     }
 }
 
+impl SpaceSched {
+    /// Whether both files are as last read: no change is known whose read hasn't landed.
+    fn inputs_current(&self) -> bool {
+        !self.settings.in_flight && !self.lock.in_flight
+    }
+}
+
 /// What an agent's create promised: the panel's revision and the plugin it resolved.
 #[derive(Clone)]
 struct AgentMark {
@@ -427,7 +436,10 @@ pub struct Scheduler {
     queue: [VecDeque<Key>; 3],
     deferred: VecDeque<Key>,
     last_space: Option<SpaceId>,
-    jump_streak: u32,
+    /// Dispatches since the last initial load.
+    since_initial: u32,
+    /// Jumps since the last interval refresh.
+    jumps_since_interval: u32,
     running: BTreeMap<RunTicket, RunSlot>,
     busy_until: Option<Millis>,
     next_ticket: u64,
@@ -537,7 +549,8 @@ impl Scheduler {
             queue: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
             deferred: VecDeque::new(),
             last_space: None,
-            jump_streak: 0,
+            since_initial: 0,
+            jumps_since_interval: 0,
             running: BTreeMap::new(),
             busy_until: None,
             next_ticket: 1,
@@ -692,7 +705,10 @@ impl Scheduler {
             }
         };
         if again {
+            // Another change is known: this answer is already old. Nothing is evaluated or
+            // dispatched from it; the next read's answer is.
             self.space_file_changed(space, file);
+            return;
         }
         for key in self.keys_of(space) {
             self.reevaluate(&key, wall);
@@ -897,9 +913,15 @@ impl Scheduler {
         let mark = sp.marks.get(id).cloned();
         let mut drop_mark = mark.as_ref().is_some_and(|m| m.revision < panel.revision);
         let mut earned = None;
-        if let (Some(mark), Some(manifest)) = (&mark, &eval.manifest) {
-            if mark.revision == panel.revision {
-                drop_mark = true;
+        // The mark is spent by the first evaluation of its revision that completes on current
+        // inputs, whether it yields a manifest or stops on a problem: only that evaluation's
+        // manifest can be approved by the create.
+        let first = mark
+            .as_ref()
+            .filter(|m| m.revision == panel.revision && !eval.pending && sp.inputs_current());
+        if let Some(mark) = first {
+            drop_mark = true;
+            if let Some(manifest) = &eval.manifest {
                 if eval.approved.is_none() {
                     let view = TrustView {
                         file: &self.trust.file,
@@ -1050,39 +1072,79 @@ impl Scheduler {
         }
     }
 
-    fn space_free(&self, space: &SpaceId) -> bool {
+    /// Whether a run of the space may start now: a space permit is free and no change to its
+    /// settings or lockfile is known whose read hasn't landed, so a run never starts with inputs
+    /// the daemon knows are old.
+    fn space_ready(&self, space: &SpaceId) -> bool {
         self.spaces
             .get(space)
-            .is_some_and(|sp| sp.running < self.limits.space_permits)
+            .is_some_and(|sp| sp.running < self.limits.space_permits && sp.inputs_current())
     }
 
-    /// The next run to dispatch, taken out of its list.
-    fn pick(&mut self) -> Option<(Priority, Key)> {
-        let order = if self.jump_streak >= JUMP_STREAK_MAX {
-            [Priority::Interval, Priority::Initial, Priority::Jump]
-        } else {
-            [Priority::Jump, Priority::Interval, Priority::Initial]
-        };
-        for priority in order {
-            let list = &self.queue[priority.index()];
-            let free: BTreeSet<&SpaceId> = list
-                .iter()
-                .map(|(space, _)| space)
-                .filter(|space| self.space_free(space))
-                .collect();
-            let chosen = match &self.last_space {
-                Some(last) => free.iter().find(|space| **space > last),
-                None => None,
-            }
-            .or_else(|| free.iter().next());
-            let Some(chosen) = chosen else {
-                continue;
-            };
-            let at = list.iter().position(|(space, _)| space == *chosen)?;
-            let key = self.queue[priority.index()].remove(at)?;
-            return Some((priority, key));
+    /// Of the ready spaces among `keys`, the first in byte order after the last space served,
+    /// wrapping round; the index in `keys` of that space's first entry.
+    fn round_robin<'a>(&self, keys: impl Iterator<Item = &'a Key> + Clone) -> Option<usize> {
+        let ready: BTreeSet<&SpaceId> = keys
+            .clone()
+            .map(|(space, _)| space)
+            .filter(|space| self.space_ready(space))
+            .collect();
+        let chosen = match &self.last_space {
+            Some(last) => ready.iter().find(|space| **space > last),
+            None => None,
         }
-        None
+        .or_else(|| ready.iter().next())?;
+        keys.into_iter().position(|(space, _)| space == *chosen)
+    }
+
+    /// The next queued run of `priority`, taken out of its list.
+    fn take_queued(&mut self, priority: Priority) -> Option<Key> {
+        let at = self.round_robin(self.queue[priority.index()].iter())?;
+        self.queue[priority.index()].remove(at)
+    }
+
+    /// The next deferred run of `priority`, taken off the deferred list.
+    fn take_deferred(&mut self, priority: Priority) -> Option<Key> {
+        let of_priority: Vec<Key> = self
+            .deferred
+            .iter()
+            .filter(|key| self.panel(key).and_then(|panel| panel.deferred) == Some(priority))
+            .cloned()
+            .collect();
+        let at = self.round_robin(of_priority.iter())?;
+        let key = of_priority.into_iter().nth(at)?;
+        self.deferred.retain(|entry| *entry != key);
+        if let Some(panel) = self.panel_mut(&key) {
+            panel.deferred = None;
+        }
+        Some(key)
+    }
+
+    /// The next run to dispatch, taken out of its list. Jumps go first, then interval refreshes,
+    /// then initial loads, except for a turn (D50, [`JUMP_STREAK_MAX`]): after three dispatches
+    /// since the last initial load, a waiting initial load goes next; else, after three jumps
+    /// since the last interval refresh, a waiting interval refresh goes next. A run takes its
+    /// turn from the queue, or from the deferred list when none of its priority is queued, so a
+    /// full queue can't keep it out.
+    fn pick(&mut self) -> Option<(Priority, Key)> {
+        let mut turns = Vec::new();
+        if self.since_initial >= JUMP_STREAK_MAX {
+            turns.push(Priority::Initial);
+        }
+        if self.jumps_since_interval >= JUMP_STREAK_MAX {
+            turns.push(Priority::Interval);
+        }
+        for priority in turns {
+            let key = self
+                .take_queued(priority)
+                .or_else(|| self.take_deferred(priority));
+            if let Some(key) = key {
+                return Some((priority, key));
+            }
+        }
+        [Priority::Jump, Priority::Interval, Priority::Initial]
+            .into_iter()
+            .find_map(|priority| Some((priority, self.take_queued(priority)?)))
     }
 
     fn dispatch(&mut self, priority: Priority, key: Key) {
@@ -1128,11 +1190,17 @@ impl Scheduler {
                 manifest_hash,
             },
         );
-        self.jump_streak = if priority == Priority::Jump {
-            self.jump_streak.saturating_add(1)
-        } else {
-            0
-        };
+        match priority {
+            Priority::Initial => self.since_initial = 0,
+            Priority::Interval => {
+                self.since_initial = self.since_initial.saturating_add(1);
+                self.jumps_since_interval = 0;
+            }
+            Priority::Jump => {
+                self.since_initial = self.since_initial.saturating_add(1);
+                self.jumps_since_interval = self.jumps_since_interval.saturating_add(1);
+            }
+        }
         self.last_space = Some(key.0);
         self.effects.push(SchedulerEffect::Run(order));
     }
