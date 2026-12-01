@@ -14,9 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use combine_protocol::{
-    ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EndTerminal, ErrorCode,
-    ErrorMessage, GetPanel, HostId, JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelClosed,
-    PanelReopened, PanelState, Panels, PinPanel, RemoveTerminal, RenderStatus, ReopenPanel,
+    ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EndTerminal,
+    ErrorCode, ErrorMessage, GetExecutionManifest, GetPanel, GetPanelResult, HostId,
+    JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelApproved, PanelClosed, PanelReopened,
+    PanelState, Panels, PinPanel, RemoveTerminal, RenderStatus, Renderer, ReopenPanel,
     ReportRender, RequestId, TermId,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
@@ -36,17 +37,19 @@ use super::panel_lane::{LaneOutcome, PanelIo};
 use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
-    dropped_notice, finish_run, layout_snapshot, ops_from_wire, panel_error_code,
-    panel_folder_refusal, panel_reply, panels_loading, panels_message, pin_answer, resolve_caller,
-    status_push, ActionEffect, ActionFacts, ActionTicket, AppendTime, BuiltIn, BuiltInNote,
-    ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts,
-    Descriptor, Driver, EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts,
-    ListChange, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
+    dropped_notice, execution_manifest_reply, finish_run, layout_snapshot, ops_from_wire,
+    panel_error_code, panel_folder_refusal, panel_reply, panel_result, panels_loading,
+    panels_message, parse_rfc3339_ms, pin_answer, resolve_caller, status_push, ActionEffect,
+    ActionFacts, ActionTicket, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ClientRender,
+    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Descriptor, Driver,
+    EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange,
+    ManifestRefusal, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
     PanelStore, PanelView, PluginPanelStatus, RecordTypeRegistry, RefreshRefusal, Refreshed,
-    RenderRecorded, RenderStatuses, ResultOutcome, RunDone, RunOrder, RunOutcome, RunReport,
-    ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket, Spawns,
-    StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions,
-    TerminalList, TopicList, WatchError, LAYOUT_FILE, PANELS_DIR,
+    RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDone, RunOrder, RunOutcome,
+    RunReport, ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket,
+    Spawns, StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
+    TerminalActions, TerminalList, TopicList, UserApproval, WatchError, LAYOUT_FILE,
+    MANIFEST_STILL_READING, PANELS_DIR,
 };
 use crate::mcp_server::{McpAudit, McpOptions};
 use crate::model::{
@@ -56,7 +59,7 @@ use crate::model::{
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
     FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
-    PromptOutcome, StoreError, TerminalBackend, WallClock,
+    PromptOutcome, StoreError, TerminalBackend, TrustWriteError, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -68,6 +71,10 @@ const INBOX: usize = 256;
 const WRITER_QUEUE: usize = 2;
 /// How long the loop waits after a failed accept, so a persistent failure can't spin.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// How many `get_panel_result` requests a connection may have unanswered.
+const RESULT_REQUESTS_MAX: usize = 4;
+/// How many `approve_panel` requests a connection may have waiting for their write.
+const APPROVALS_MAX: usize = 4;
 
 /// Why the server stopped.
 #[derive(Debug)]
@@ -124,6 +131,11 @@ struct ConnState {
     mcp: Option<McpLink>,
     /// Replies to `get_panel`, in the order they arose.
     panel_out: VecDeque<PanelOut>,
+    /// The `get_panel_result` requests not answered yet, at most [`RESULT_REQUESTS_MAX`]. Each
+    /// flush answers the oldest one, after the connection's terminal output.
+    result_out: VecDeque<ResultOut>,
+    /// The `approve_panel` requests whose trust write is running, at most [`APPROVALS_MAX`].
+    approvals: usize,
     /// The panels of the watched space changed since the connection's last `panels` message.
     panels_stale: bool,
     /// The connection's last `panels` message was the loading form, so it is owed another once
@@ -149,9 +161,33 @@ enum PanelOut {
         space: SpaceId,
         panel: String,
     },
+    /// Answered from the scheduler when it is flushed.
+    Manifest {
+        request: RequestId,
+        space: SpaceId,
+        panel: String,
+    },
     Error(ErrorMessage),
     /// A reply that is already complete.
     Answer(DaemonMessage),
+}
+
+/// A `get_panel_result` waiting for its flush.
+struct ResultOut {
+    request: RequestId,
+    space: SpaceId,
+    panel: String,
+    result_id: u64,
+}
+
+/// An `approve_panel` whose trust write has ended.
+struct ApprovalDone {
+    conn: ConnectionId,
+    request: RequestId,
+    space: SpaceId,
+    panel: String,
+    hash: String,
+    result: Result<(), TrustWriteError>,
 }
 
 enum LayoutOut {
@@ -179,6 +215,8 @@ enum Wake {
     RunDone(RunDone),
     /// The host's trust.json or plugin store changed.
     TrustChanged,
+    /// A user's approval was written, or refused.
+    Approved(ApprovalDone),
     SchedulerTick,
     Checked(CheckDone),
     Panel,
@@ -395,6 +433,10 @@ struct Server {
     runs: mpsc::UnboundedReceiver<RunDone>,
     /// The host trust's hook leaves a token here when trust.json or the plugin store changed.
     trust_wake: mpsc::Receiver<()>,
+    /// How a spawned approval write reports back; the loop keeps a sender so the receiver stays
+    /// open.
+    approvals_tx: mpsc::UnboundedSender<ApprovalDone>,
+    approvals: mpsc::UnboundedReceiver<ApprovalDone>,
     /// Wakes the server when the scheduler's earliest interval run or busy pause is due.
     scheduler_timer: Pin<Box<Sleep>>,
     scheduler_armed: bool,
@@ -557,6 +599,7 @@ pub async fn serve_watched(
         let _ = trust_tx.try_send(());
     }));
     let (runs_tx, runs) = mpsc::unbounded_channel();
+    let (approvals_tx, approvals) = mpsc::unbounded_channel();
     let (inbox_tx, inbox) = mpsc::channel(INBOX);
     let event_host = host_id.clone();
     let event_limits = options.events;
@@ -602,6 +645,8 @@ pub async fn serve_watched(
         runs_tx,
         runs,
         trust_wake,
+        approvals_tx,
+        approvals,
         scheduler_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         scheduler_armed: false,
         scheduler_dirty: BTreeSet::new(),
@@ -705,6 +750,7 @@ async fn run_order(engine: &dyn LoaderEngine, wall: &dyn WallClock, order: RunOr
                 message: Some("the loader engine isn't running".to_owned()),
                 records: None,
                 errors: None,
+                as_of_unix_ms: None,
                 text: None,
             },
         },
@@ -721,6 +767,7 @@ fn scheduled_result(descriptor: &Descriptor, run: &LoaderRun) -> ScheduledResult
         message: Some(message),
         records: None,
         errors: None,
+        as_of_unix_ms: None,
         text: None,
     };
     let registry = match RecordTypeRegistry::shipped() {
@@ -759,6 +806,11 @@ fn scheduled_result(descriptor: &Descriptor, run: &LoaderRun) -> ScheduledResult
                 message: None,
                 records: Some(valid.records.len()),
                 errors: Some(valid.errors.len()),
+                as_of_unix_ms: Some(
+                    parse_rfc3339_ms(&valid.as_of)
+                        .and_then(|ms| u64::try_from(ms).ok())
+                        .unwrap_or(run.finished_ms),
+                ),
                 text: Some(text),
             }
         }
@@ -811,6 +863,7 @@ impl Server {
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
                 Some(()) = self.trust_wake.recv() => Wake::TrustChanged,
+                Some(done) = self.approvals.recv() => Wake::Approved(done),
                 () = &mut self.scheduler_timer, if self.scheduler_armed => Wake::SchedulerTick,
                 Some(done) = self.checking.next(), if !self.checking.is_empty() => Wake::Checked(done),
                 () = &mut self.panel_timer, if self.panel_armed && self.panel_lane_idle() => Wake::Panel,
@@ -921,6 +974,7 @@ impl Server {
                         self.wall.now_unix_ms(),
                     );
                 }
+                Wake::Approved(done) => self.approval_done(done),
                 Wake::SchedulerTick => {
                     self.scheduler_armed = false;
                     self.scheduler.tick(self.clock.now());
@@ -1014,6 +1068,8 @@ impl Server {
                 spawn_out: VecDeque::new(),
                 terminal_out: VecDeque::new(),
                 panel_out: VecDeque::new(),
+                result_out: VecDeque::new(),
+                approvals: 0,
                 panels_stale: false,
                 panels_loading_sent: false,
                 watch_unanswered: None,
@@ -1072,6 +1128,11 @@ impl Server {
                         );
                     }
                     ClientMessage::GetPanel(get) => self.get_panel(conn, get),
+                    ClientMessage::GetPanelResult(get) => self.get_panel_result(conn, get),
+                    ClientMessage::GetExecutionManifest(get) => {
+                        self.get_execution_manifest(conn, get)
+                    }
+                    ClientMessage::ApprovePanel(approve) => self.approve_panel(conn, approve),
                     ClientMessage::ClosePanel(ClosePanel {
                         request,
                         space,
@@ -1158,6 +1219,8 @@ impl Server {
                 state.spawn_out.clear();
                 state.terminal_out.clear();
                 state.panel_out.clear();
+                state.result_out.clear();
+                state.approvals = 0;
                 state.panels_stale = false;
                 state.panels_loading_sent = false;
                 state.watch_unanswered = None;
@@ -1506,6 +1569,186 @@ impl Server {
         self.queue_panel_out(conn, item);
     }
 
+    /// Queues a `get_panel_result`: refused at once when the connection has 4 unanswered, else
+    /// answered by a flush, after the connection's terminal output.
+    fn get_panel_result(&mut self, conn: ConnectionId, get: GetPanelResult) {
+        let Some(state) = self.conns.get_mut(&conn) else {
+            return;
+        };
+        if state.result_out.len() >= RESULT_REQUESTS_MAX {
+            let message =
+                format!("too many result requests in flight; the limit is {RESULT_REQUESTS_MAX}");
+            self.queue_panel_out(conn, PanelOut::Error(invalid_request(get.request, message)));
+            return;
+        }
+        if let Some(why) = panel_folder_refusal(&get.panel) {
+            let message = format!("the panel ID isn't valid: {why}");
+            self.queue_panel_out(conn, PanelOut::Error(invalid_request(get.request, message)));
+            return;
+        }
+        state.result_out.push_back(ResultOut {
+            request: get.request,
+            space: SpaceId(get.space),
+            panel: get.panel,
+            result_id: get.result_id,
+        });
+    }
+
+    /// Queues the answer to a `get_execution_manifest`, read from the scheduler when it is
+    /// flushed.
+    fn get_execution_manifest(&mut self, conn: ConnectionId, get: GetExecutionManifest) {
+        let item = match panel_folder_refusal(&get.panel) {
+            Some(why) => PanelOut::Error(invalid_request(
+                get.request,
+                format!("the panel ID isn't valid: {why}"),
+            )),
+            None => PanelOut::Manifest {
+                request: get.request,
+                space: SpaceId(get.space),
+                panel: get.panel,
+            },
+        };
+        self.queue_panel_out(conn, item);
+    }
+
+    /// Approves a plugin panel's manifest as the user: checks the hash against the manifest now,
+    /// and writes the approval on a blocking thread. The answer waits for the write.
+    fn approve_panel(&mut self, conn: ConnectionId, approve: ApprovePanel) {
+        let ApprovePanel {
+            request,
+            space,
+            panel,
+            manifest_hash,
+        } = approve;
+        let space = SpaceId(space);
+        let refuse = |server: &mut Server, code, message: String| {
+            let error = ErrorMessage {
+                code,
+                message,
+                request: Some(request),
+                attachment: None,
+            };
+            server.queue_panel_out(conn, PanelOut::Error(error));
+        };
+        let Some(state) = self.conns.get(&conn) else {
+            return;
+        };
+        if state.approvals >= APPROVALS_MAX {
+            let message = format!("too many approvals in flight; the limit is {APPROVALS_MAX}");
+            return refuse(self, ErrorCode::InvalidRequest, message);
+        }
+        if !is_hex_hash(&manifest_hash) {
+            let message = "manifest_hash must be 64 lowercase hex digits".to_owned();
+            return refuse(self, ErrorCode::InvalidRequest, message);
+        }
+        if let Some(why) = panel_folder_refusal(&panel) {
+            let message = format!("the panel ID isn't valid: {why}");
+            return refuse(self, ErrorCode::InvalidRequest, message);
+        }
+        self.sync_scheduler_space(&space);
+        let nothing_to_approve =
+            || format!("the panel {panel} runs no code; there is nothing to approve");
+        if let Err((code, message)) = plugin_target(
+            &self.panels,
+            &self.layouts,
+            conn,
+            &space,
+            &panel,
+            nothing_to_approve,
+        ) {
+            return refuse(self, code, message);
+        }
+        let wall = self.wall.now_unix_ms();
+        match self
+            .scheduler
+            .user_approval(&space, &panel, &manifest_hash, wall)
+        {
+            Err(ApproveRefusal::Changed) => {
+                let message = format!(
+                    "the execution manifest of panel {panel} changed since it was shown; review it again"
+                );
+                refuse(self, ErrorCode::ManifestChanged, message)
+            }
+            Err(ApproveRefusal::NotPluginPanel) => {
+                let message = no_manifest_yet(&panel, MANIFEST_STILL_READING);
+                refuse(self, ErrorCode::InvalidRequest, message)
+            }
+            Err(ApproveRefusal::NoManifest(why)) => {
+                let message = no_manifest_yet(&panel, &why);
+                refuse(self, ErrorCode::InvalidRequest, message)
+            }
+            Ok(UserApproval::Already) => {
+                let answer = DaemonMessage::PanelApproved(PanelApproved {
+                    request,
+                    space: space.0,
+                    panel,
+                    manifest_hash,
+                });
+                self.queue_panel_out(conn, PanelOut::Answer(answer));
+            }
+            Ok(UserApproval::Record(approval)) => {
+                if let Some(state) = self.conns.get_mut(&conn) {
+                    state.approvals += 1;
+                }
+                let trust = Arc::clone(&self.host_trust);
+                let done = self.approvals_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = trust.record(approval);
+                    let _ = done.send(ApprovalDone {
+                        conn,
+                        request,
+                        space,
+                        panel,
+                        hash: manifest_hash,
+                        result,
+                    });
+                });
+            }
+        }
+    }
+
+    /// An approval's write ended: on success the scheduler is told, so the panel runs, and the
+    /// client is answered; a failed write approves nothing.
+    fn approval_done(&mut self, done: ApprovalDone) {
+        let ApprovalDone {
+            conn,
+            request,
+            space,
+            panel,
+            hash,
+            result,
+        } = done;
+        if let Some(state) = self.conns.get_mut(&conn) {
+            state.approvals = state.approvals.saturating_sub(1);
+        }
+        let out = match result {
+            Ok(()) => {
+                eprintln!(
+                    "combined: trust space={} panel={panel} manifest={hash} origin=user",
+                    space.0
+                );
+                let snapshot = self.host_trust.current();
+                self.scheduler
+                    .trust_changed(snapshot, self.clock.now(), self.wall.now_unix_ms());
+                PanelOut::Answer(DaemonMessage::PanelApproved(PanelApproved {
+                    request,
+                    space: space.0,
+                    panel,
+                    manifest_hash: hash,
+                }))
+            }
+            Err(error) => PanelOut::Error(ErrorMessage {
+                code: ErrorCode::Internal,
+                message: format!(
+                    "couldn't record the approval in trust.json: {error}; nothing was approved"
+                ),
+                request: Some(request),
+                attachment: None,
+            }),
+        };
+        self.queue_panel_out(conn, out);
+    }
+
     /// Runs a client's `close_panel` or `pin_panel` now when the panel lane is idle and no create is
     /// parked, and otherwise once it is, so the store is never changed while lane work runs.
     ///
@@ -1546,7 +1789,7 @@ impl Server {
         let unread = self
             .conns
             .get(&conn)
-            .map_or(0, |state| state.panel_out.len());
+            .map_or(0, |state| state.panel_out.len() + state.approvals);
         let waiting = self
             .panel_deferred
             .iter()
@@ -1562,11 +1805,7 @@ impl Server {
 
     fn run_client_panel_call(&mut self, call: ClientPanelCall) {
         let now = self.clock.now();
-        let hidden = self.panels.is_plugin_panel(&call.space, &call.panel);
         let refused = match call.kind {
-            _ if hidden => Some(PanelApiError::UnknownPanel {
-                id: call.panel.clone(),
-            }),
             ClientPanelKind::Close { revision } => {
                 let result = self
                     .panels
@@ -1588,6 +1827,8 @@ impl Server {
     /// Records what the connection drew. It is never answered, not even with an error.
     fn report_render(&mut self, conn: ConnectionId, report: ReportRender) {
         let space = SpaceId(report.space);
+        // A plugin panel's revision doesn't name the result drawn, and a plugin panel appends no
+        // `panel.*` event: a report naming one is ignored.
         if self.panels.is_plugin_panel(&space, &report.panel) {
             return;
         }
@@ -1722,6 +1963,7 @@ impl Server {
                 || !state.spawn_out.is_empty()
                 || !state.terminal_out.is_empty()
                 || !state.panel_out.is_empty()
+                || !state.result_out.is_empty()
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
         })
@@ -2178,6 +2420,11 @@ impl Server {
                 SchedulerEffect::Log(text) => eprintln!("combined: {text}"),
             }
         }
+        // A space whose announcements changed is pushed its panels: only a change in what a
+        // client is shown, never a clock.
+        for space in self.scheduler.take_wire_changes() {
+            self.mark_panel_watchers(&space);
+        }
         match self.scheduler.next_deadline() {
             Some(at) => {
                 let deadline = Instant::from_std(self.clock.instant_at(at));
@@ -2457,7 +2704,10 @@ impl Server {
     /// Adds an MCP-created panel the store just made to its space's layout, in the tile its
     /// placement names.
     fn place(&mut self, space: &SpaceId, view: &PanelView, now: Millis) {
-        if view.file.body.renderer().is_none() {
+        // A scratch records panel opens over the window, not in a tile.
+        if view.lifetime == Lifetime::Scratch
+            && view.file.body.renderer() == Some(Renderer::Records)
+        {
             return;
         }
         let Ok(panel) = PanelId::new(view.id.as_str()) else {
@@ -2542,18 +2792,9 @@ impl Server {
                     self.panels.get(&space, &panel).map(|(view, _)| view),
                 )),
                 (None, ClientPanelKind::Reopen { tile }) => {
-                    // The reopen read the folder again; what it found may be a plugin panel now,
-                    // which the client wire doesn't show: answered as an ID the space doesn't
-                    // have, and not placed.
-                    let outcome = self.panels.reopen_outcome(&space, &panel).and_then(|view| {
-                        match view.file.body {
-                            PanelBody::Plugin(_) => {
-                                Err(PanelApiError::UnknownPanel { id: panel.clone() })
-                            }
-                            PanelBody::Static(_) => Ok(view),
-                        }
-                    });
-                    match outcome {
+                    // The reopen read the folder again: what it found, static or plugin, is
+                    // placed as it now is.
+                    match self.panels.reopen_outcome(&space, &panel) {
                         Ok(view) => {
                             self.place_reopened(&space, &view, tile);
                             PanelOut::Answer(DaemonMessage::PanelReopened(PanelReopened {
@@ -2739,17 +2980,20 @@ impl Server {
                     }
                     space
                 }
-                PanelEvent::Changed { space, .. } | PanelEvent::Listing { space } => space,
-                PanelEvent::PluginChanged { space, .. } => {
-                    self.scheduler_dirty.insert(space);
-                    continue;
-                }
+                PanelEvent::Changed { space, .. }
+                | PanelEvent::Listing { space }
+                | PanelEvent::PluginChanged { space, .. } => space,
             };
             self.scheduler_dirty.insert(space.clone());
-            for conn in self.layouts.subscribers(&space) {
-                if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
-                    state.panels_stale = true;
-                }
+            self.mark_panel_watchers(&space);
+        }
+    }
+
+    /// Marks the watchers of `space`, so each is sent its panels.
+    fn mark_panel_watchers(&mut self, space: &SpaceId) {
+        for conn in self.layouts.subscribers(space) {
+            if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
+                state.panels_stale = true;
             }
         }
     }
@@ -2906,6 +3150,7 @@ impl Server {
                                 panels_answered = true;
                                 batch.push(DaemonMessage::Panels(panels_for(
                                     &self.panels,
+                                    &self.scheduler,
                                     &mut bodies,
                                     state,
                                     &space,
@@ -2934,6 +3179,7 @@ impl Server {
                 if let Some(space) = watched {
                     batch.push(DaemonMessage::Panels(panels_for(
                         &self.panels,
+                        &self.scheduler,
                         &mut bodies,
                         state,
                         space,
@@ -2955,7 +3201,7 @@ impl Server {
                     } => match self.panels.get(&space, &panel) {
                         Ok((view, source)) => match panel_reply(request, &view, source) {
                             Some(reply) => DaemonMessage::Panel(reply),
-                            None => DaemonMessage::Error(unknown_panel(request, panel)),
+                            None => DaemonMessage::Error(plugin_panel_get(request, &panel)),
                         },
                         Err(error) => DaemonMessage::Error(ErrorMessage {
                             code: panel_error_code(&error),
@@ -2964,12 +3210,36 @@ impl Server {
                             attachment: None,
                         }),
                     },
+                    PanelOut::Manifest {
+                        request,
+                        space,
+                        panel,
+                    } => manifest_answer(
+                        &self.panels,
+                        &self.layouts,
+                        &self.scheduler,
+                        conn,
+                        request,
+                        &space,
+                        &panel,
+                    ),
                     PanelOut::Error(error) => DaemonMessage::Error(error),
                     PanelOut::Answer(message) => message,
                 });
             }
             batch.extend(state.mcp_out.drain(..));
             batch.extend(self.driver.core_mut().pull(conn, max_bytes, now));
+            // A result follows the terminal output of this flush, one at most, so the output
+            // waits behind at most one frame of about 1 MiB.
+            if let Some(ask) = state.result_out.pop_front() {
+                batch.push(result_answer(
+                    &self.panels,
+                    &self.layouts,
+                    &self.scheduler,
+                    conn,
+                    ask,
+                ));
+            }
             if batch.is_empty() {
                 continue;
             }
@@ -2980,15 +3250,143 @@ impl Server {
     }
 }
 
-/// The error for a panel the space doesn't have; a plugin panel is answered with it too.
-fn unknown_panel(request: RequestId, panel: String) -> ErrorMessage {
-    let error = PanelApiError::UnknownPanel { id: panel };
+/// The error for a `get_panel` naming a plugin panel: its result is fetched with
+/// `get_panel_result`.
+fn plugin_panel_get(request: RequestId, panel: &str) -> ErrorMessage {
+    invalid_request(
+        request,
+        format!("the panel {panel} is a plugin panel; get_panel_result fetches its result"),
+    )
+}
+
+fn invalid_request(request: RequestId, message: String) -> ErrorMessage {
     ErrorMessage {
-        code: panel_error_code(&error),
-        message: error.to_string(),
+        code: ErrorCode::InvalidRequest,
+        message,
         request: Some(request),
         attachment: None,
     }
+}
+
+/// The checks a result, manifest or approval request makes of its space and panel at send time,
+/// in order: the host lists the space; the connection watches it; the space has loaded and the
+/// panel exists. A panel that runs no code is refused with `static_text`.
+fn plugin_target(
+    panels: &PanelStore,
+    layouts: &Layouts,
+    conn: ConnectionId,
+    space: &SpaceId,
+    panel: &str,
+    static_text: impl FnOnce() -> String,
+) -> Result<(), (ErrorCode, String)> {
+    let found = panels.get(space, panel);
+    if let Err(error @ PanelApiError::UnknownSpace) = &found {
+        return Err((panel_error_code(error), error.to_string()));
+    }
+    if layouts.watched(conn) != Some(space) {
+        return Err((
+            ErrorCode::InvalidRequest,
+            "the connection isn't watching that space".to_owned(),
+        ));
+    }
+    let (view, _) = found.map_err(|error| (panel_error_code(&error), error.to_string()))?;
+    if view.state == PanelState::Removed {
+        let error = PanelApiError::Removed { id: view.id };
+        return Err((panel_error_code(&error), error.to_string()));
+    }
+    match view.file.body {
+        PanelBody::Plugin(_) => Ok(()),
+        PanelBody::Static(_) => Err((ErrorCode::InvalidRequest, static_text())),
+    }
+}
+
+fn no_manifest_yet(panel: &str, why: &str) -> String {
+    format!("the panel {panel} has no execution manifest yet: {why}")
+}
+
+/// The answer to a `get_panel_result`, read from the scheduler at the flush.
+fn result_answer(
+    panels: &PanelStore,
+    layouts: &Layouts,
+    scheduler: &Scheduler,
+    conn: ConnectionId,
+    ask: ResultOut,
+) -> DaemonMessage {
+    let ResultOut {
+        request,
+        space,
+        panel,
+        result_id,
+    } = ask;
+    let refused = |code, message| {
+        DaemonMessage::Error(ErrorMessage {
+            code,
+            message,
+            request: Some(request),
+            attachment: None,
+        })
+    };
+    let no_result = || format!("the panel {panel} has no loader result; get_panel fetches it");
+    if let Err((code, message)) = plugin_target(panels, layouts, conn, &space, &panel, no_result) {
+        return refused(code, message);
+    }
+    match scheduler.current_result(&space, &panel, result_id) {
+        Ok(good) => match panel_result(request, &space, &panel, good) {
+            Ok(result) => DaemonMessage::PanelResult(result),
+            Err(detail) => refused(
+                ErrorCode::Internal,
+                format!("the result of panel {panel} can't be sent: {detail}"),
+            ),
+        },
+        Err(ResultRefusal::NotPluginPanel | ResultRefusal::Gone) => refused(
+            ErrorCode::ResultGone,
+            format!("the result {result_id} is no longer the panel's current result"),
+        ),
+    }
+}
+
+/// The answer to a `get_execution_manifest`, read from the scheduler at the flush.
+fn manifest_answer(
+    panels: &PanelStore,
+    layouts: &Layouts,
+    scheduler: &Scheduler,
+    conn: ConnectionId,
+    request: RequestId,
+    space: &SpaceId,
+    panel: &str,
+) -> DaemonMessage {
+    let refused = |code, message| {
+        DaemonMessage::Error(ErrorMessage {
+            code,
+            message,
+            request: Some(request),
+            attachment: None,
+        })
+    };
+    let runs_no_code = || format!("the panel {panel} runs no code; it has no execution manifest");
+    if let Err((code, message)) = plugin_target(panels, layouts, conn, space, panel, runs_no_code) {
+        return refused(code, message);
+    }
+    match scheduler.execution_manifest(space, panel) {
+        Ok(view) => {
+            DaemonMessage::ExecutionManifest(execution_manifest_reply(request, space, panel, view))
+        }
+        Err(ManifestRefusal::NotPluginPanel) => refused(
+            ErrorCode::InvalidRequest,
+            no_manifest_yet(panel, MANIFEST_STILL_READING),
+        ),
+        Err(ManifestRefusal::NoManifest(why)) => {
+            refused(ErrorCode::InvalidRequest, no_manifest_yet(panel, &why))
+        }
+    }
+}
+
+/// Whether `hash` is 64 lowercase hex digits.
+fn is_hex_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Whether a `panels` push is due: the watched space's panels changed, the connection's watch
@@ -3007,6 +3405,7 @@ fn panels_push_due(
 /// the connection is then owed a replacement for.
 fn panels_for(
     panels: &PanelStore,
+    scheduler: &Scheduler,
     bodies: &mut BTreeMap<SpaceId, (Panels, bool)>,
     state: &mut ConnState,
     space: &SpaceId,
@@ -3014,7 +3413,7 @@ fn panels_for(
 ) -> Panels {
     let (body, loading) = bodies
         .entry(space.clone())
-        .or_insert_with(|| panels_body(panels, space));
+        .or_insert_with(|| panels_body(panels, scheduler, space));
     state.panels_loading_sent = *loading;
     Panels {
         request,
@@ -3022,9 +3421,12 @@ fn panels_for(
     }
 }
 
-fn panels_body(panels: &PanelStore, space: &SpaceId) -> (Panels, bool) {
+fn panels_body(panels: &PanelStore, scheduler: &Scheduler, space: &SpaceId) -> (Panels, bool) {
     match panels.list(space) {
-        Ok(list) => (panels_message(None, space, list), false),
+        Ok(list) => (
+            panels_message(None, space, list, scheduler.announcements(space)),
+            false,
+        ),
         Err(PanelApiError::SpaceLoading | PanelApiError::UnknownSpace) => {
             (panels_loading(None, space), true)
         }

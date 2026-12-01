@@ -1,7 +1,9 @@
 //! What a panel type declares about its loader's output, checked the way a manifest would be.
 
+use sha2::{Digest, Sha256};
+
 use super::registry::RecordType;
-use crate::model::json_len;
+use crate::model::{json_len, ContentHash};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PagingMode {
@@ -176,6 +178,48 @@ impl Descriptor {
             plugin,
         })
     }
+}
+
+fn json_text(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_default()
+}
+
+/// The descriptor's view inputs as compact JSON, keys in byte order:
+/// `{"columns":[{"id":…,"label":…,"type":…}]|null,"record_type":…,"x_axis":…|null}`. The columns
+/// are `null` unless the record type is `combine/row@1`, the x axis unless it is
+/// `combine/series@1`; the paging and the plugin are not part of it.
+pub fn descriptor_canonical(descriptor: &Descriptor) -> String {
+    let columns = if descriptor.record_type == RecordType::Row {
+        let entries: Vec<String> = descriptor
+            .columns
+            .iter()
+            .map(|column| {
+                format!(
+                    "{{\"id\":{},\"label\":{},\"type\":{}}}",
+                    json_text(&column.id),
+                    json_text(&column.label),
+                    json_text(column.column_type.as_str())
+                )
+            })
+            .collect();
+        format!("[{}]", entries.join(","))
+    } else {
+        "null".to_owned()
+    };
+    let x_axis = match descriptor.x_axis {
+        Some(XAxis::Time) => "\"time\"",
+        Some(XAxis::Category) => "\"category\"",
+        None => "null",
+    };
+    format!(
+        "{{\"columns\":{columns},\"record_type\":{},\"x_axis\":{x_axis}}}",
+        json_text(descriptor.record_type.name())
+    )
+}
+
+/// The lowercase hex SHA-256 of [`descriptor_canonical`].
+pub fn descriptor_hash(descriptor: &Descriptor) -> String {
+    ContentHash(Sha256::digest(descriptor_canonical(descriptor).as_bytes()).into()).to_hex()
 }
 
 fn check_columns(

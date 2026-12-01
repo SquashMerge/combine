@@ -1,6 +1,8 @@
 #![cfg(feature = "test-support")]
 //! The `panels` and `panel` messages, and the trim that keeps a list within one frame.
 
+use std::collections::BTreeMap;
+
 use combine_protocol::{
     CreatedBy, DaemonMessage, ErrorCode, PanelError, PanelLifetime, PanelState, Panels, Renderer,
     RequestId, SkippedPanel, WireMessage,
@@ -102,14 +104,23 @@ fn a_worst_case_list_is_trimmed_to_one_frame() {
     let untrimmed = Panels {
         request: Some(RequestId(u64::MAX)),
         space: space.0.clone(),
-        panels: list.panels.iter().filter_map(panel_summary).collect(),
+        panels: list
+            .panels
+            .iter()
+            .map(|view| panel_summary(view, None))
+            .collect(),
         closed: Vec::new(),
         skipped: list.skipped.clone(),
         error: None,
     };
     assert!(!fits(&untrimmed), "the input must be too big for a frame");
 
-    let message = panels_message(Some(RequestId(u64::MAX)), &space, list.clone());
+    let message = panels_message(
+        Some(RequestId(u64::MAX)),
+        &space,
+        list.clone(),
+        &BTreeMap::new(),
+    );
     assert!(DaemonMessage::Panels(message.clone()).encode().is_ok());
     assert!(!message.panels.is_empty());
     assert!(message.panels.len() < 100);
@@ -135,12 +146,12 @@ fn a_worst_case_list_is_trimmed_to_one_frame() {
 #[test]
 fn trimming_keeps_the_largest_prefix() {
     let (space, list) = worst_case();
-    let message = panels_message(None, &space, list.clone());
+    let message = panels_message(None, &space, list.clone(), &BTreeMap::new());
     let kept = message.panels.len();
     assert_eq!(message.request, None);
     // One more panel would not fit.
     let mut more = message.clone();
-    more.panels.extend(panel_summary(&list.panels[kept]));
+    more.panels.push(panel_summary(&list.panels[kept], None));
     more.skipped.retain(|s| s.panel != list.panels[kept].id);
     assert!(!fits(&more));
 }
@@ -148,10 +159,10 @@ fn trimming_keeps_the_largest_prefix() {
 #[test]
 fn trimming_is_deterministic() {
     let (space, list) = worst_case();
-    let first = panels_message(Some(RequestId(1)), &space, list.clone());
-    let again = panels_message(Some(RequestId(1)), &space, list.clone());
+    let first = panels_message(Some(RequestId(1)), &space, list.clone(), &BTreeMap::new());
+    let again = panels_message(Some(RequestId(1)), &space, list.clone(), &BTreeMap::new());
     assert_eq!(first, again);
-    let other = panels_message(Some(RequestId(9)), &space, list);
+    let other = panels_message(Some(RequestId(9)), &space, list, &BTreeMap::new());
     assert_eq!(
         Panels {
             request: Some(RequestId(1)),
@@ -175,7 +186,7 @@ fn skipped_entries_are_dropped_only_when_needed() {
         skipped: (0..256).map(skipped).collect(),
         error: Some("some folders were unreadable".to_owned()),
     };
-    let message = panels_message(None, &space, small.clone());
+    let message = panels_message(None, &space, small.clone(), &BTreeMap::new());
     assert_eq!(message.skipped, small.skipped);
     assert_eq!(message.panels.len(), 1);
     assert_eq!(message.error, small.error);
@@ -193,7 +204,7 @@ fn skipped_entries_are_dropped_only_when_needed() {
         skipped: huge.clone(),
         error: Some("first".to_owned()),
     };
-    let message = panels_message(None, &space, list);
+    let message = panels_message(None, &space, list, &BTreeMap::new());
     assert!(fits(&message));
     let m = message.skipped.len();
     assert!(m > 0 && m < huge.len());
@@ -210,7 +221,7 @@ fn skipped_entries_are_dropped_only_when_needed() {
         error: None,
     };
     assert_eq!(
-        panels_message(None, &space, list).error,
+        panels_message(None, &space, list, &BTreeMap::new()).error,
         Some(SKIPPED_TRIMMED.to_owned())
     );
 }
@@ -224,7 +235,7 @@ fn a_trimmed_panel_sorts_before_a_folder_with_its_id() {
         reason: "no panel.json".to_owned(),
     });
     list.skipped.sort_by(|a, b| a.panel.cmp(&b.panel));
-    let message = panels_message(None, &space, list);
+    let message = panels_message(None, &space, list, &BTreeMap::new());
     let same: Vec<&str> = message
         .skipped
         .iter()
@@ -247,7 +258,7 @@ fn removed_panels_are_not_listed_and_the_rest_are_sorted() {
         skipped: Vec::new(),
         error: None,
     };
-    let message = panels_message(Some(RequestId(7)), &space, list);
+    let message = panels_message(Some(RequestId(7)), &space, list, &BTreeMap::new());
     let ids: Vec<&str> = message.panels.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids, vec!["a", "b"]);
     assert_eq!(message.request, Some(RequestId(7)));
@@ -271,7 +282,7 @@ fn panels_lists_closed_panels_sorted_by_id_and_not_in_panels() {
         skipped: Vec::new(),
         error: None,
     };
-    let message = panels_message(Some(RequestId(7)), &space, list.clone());
+    let message = panels_message(Some(RequestId(7)), &space, list.clone(), &BTreeMap::new());
     let panels: Vec<&str> = message.panels.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(panels, ["z"]);
     let closed: Vec<(&str, Option<&str>, Renderer)> = message
@@ -286,10 +297,7 @@ fn panels_lists_closed_panels_sorted_by_id_and_not_in_panels() {
             ("c", Some("Title"), Renderer::Markdown)
         ]
     );
-    assert_eq!(
-        Some(&message.closed[1]),
-        closed_summary(&list.closed[0]).as_ref()
-    );
+    assert_eq!(message.closed[1], closed_summary(&list.closed[0]));
     assert_eq!(message.error, None);
     assert!(panels_loading(None, &space).closed.is_empty());
 }
@@ -318,7 +326,7 @@ fn a_list_too_large_for_one_frame_cuts_closed_panels_first() {
             skipped: Vec::new(),
             error: error.clone(),
         };
-        let message = panels_message(None, &space, list);
+        let message = panels_message(None, &space, list, &BTreeMap::new());
 
         assert!(fits(&message));
         assert_eq!(message.panels.len(), 3);
@@ -326,7 +334,7 @@ fn a_list_too_large_for_one_frame_cuts_closed_panels_first() {
         let kept = message.closed.len();
         assert!(kept > 0 && kept < closed.len(), "kept {kept}");
         for (shown, view) in message.closed.iter().zip(&closed) {
-            assert_eq!(Some(shown), closed_summary(view).as_ref());
+            assert_eq!(*shown, closed_summary(view));
         }
         let expected = match error {
             Some(error) => format!("{error}; {CLOSED_TRIMMED}"),
@@ -334,7 +342,7 @@ fn a_list_too_large_for_one_frame_cuts_closed_panels_first() {
         };
         assert_eq!(message.error, Some(expected));
         let mut one_more = message.clone();
-        one_more.closed.extend(closed_summary(&closed[kept]));
+        one_more.closed.push(closed_summary(&closed[kept]));
         assert!(!fits(&one_more));
     }
 }
@@ -343,7 +351,7 @@ fn a_list_too_large_for_one_frame_cuts_closed_panels_first() {
 fn when_no_closed_panel_fits_the_panel_trim_keeps_both_notes() {
     let (space, mut list) = worst_case();
     list.closed = vec![closed_view(&space, 1)];
-    let message = panels_message(None, &space, list.clone());
+    let message = panels_message(None, &space, list.clone(), &BTreeMap::new());
     assert!(fits(&message));
     assert!(message.closed.is_empty());
     assert!(!message.panels.is_empty() && message.panels.len() < 100);
@@ -361,7 +369,7 @@ fn when_no_closed_panel_fits_the_panel_trim_keeps_both_notes() {
             .collect(),
         error: None,
     };
-    let message = panels_message(None, &space, list);
+    let message = panels_message(None, &space, list, &BTreeMap::new());
     assert!(fits(&message));
     assert!(message.closed.is_empty());
     assert!(message.panels.is_empty());
@@ -376,12 +384,9 @@ fn when_no_closed_panel_fits_the_panel_trim_keeps_both_notes() {
 fn a_summary_carries_the_views_lifetime() {
     let space = SpaceId("/work/app".to_owned());
     let mut v = view(&space, "p", PanelState::Validated);
-    assert_eq!(
-        panel_summary(&v).unwrap().lifetime,
-        PanelLifetime::Persistent
-    );
+    assert_eq!(panel_summary(&v, None).lifetime, PanelLifetime::Persistent);
     v.lifetime = Lifetime::Scratch;
-    assert_eq!(panel_summary(&v).unwrap().lifetime, PanelLifetime::Scratch);
+    assert_eq!(panel_summary(&v, None).lifetime, PanelLifetime::Scratch);
 }
 
 #[test]
@@ -395,11 +400,11 @@ fn error_is_set_only_while_failed() {
         PanelState::Untrusted,
     ] {
         let v = view(&space, "p", state);
-        assert_eq!(panel_summary(&v).unwrap().error, None);
+        assert_eq!(panel_summary(&v, None).error, None);
         assert_eq!(panel_reply(RequestId(1), &v, "src").unwrap().error, None);
     }
     let failed = view(&space, "p", PanelState::Failed);
-    assert_eq!(panel_summary(&failed).unwrap().error, failed.error);
+    assert_eq!(panel_summary(&failed, None).error, failed.error);
     let reply = panel_reply(RequestId(4), &failed, "src").unwrap();
     assert_eq!(reply.error, failed.error);
     assert_eq!(
@@ -440,15 +445,9 @@ fn a_validated_records_panels_reply_carries_its_descriptor_and_raw_result() {
         reply.result.unwrap().as_str(),
         r#"{"type":"combine/log@1","records":[{"text":"hello"}]}"#
     );
-    assert_eq!(
-        panel_summary(&validated).unwrap().renderer,
-        Renderer::Records
-    );
-    assert_eq!(panel_summary(&validated).unwrap().plugin, None);
-    assert_eq!(
-        closed_summary(&validated).unwrap().renderer,
-        Renderer::Records
-    );
+    assert_eq!(panel_summary(&validated, None).renderer, Renderer::Records);
+    assert_eq!(panel_summary(&validated, None).plugin, None);
+    assert_eq!(closed_summary(&validated).renderer, Renderer::Records);
 }
 
 #[test]

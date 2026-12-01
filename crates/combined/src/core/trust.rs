@@ -224,3 +224,16 @@ pub fn agent_approval(
         settings: manifest.settings.clone(),
     })
 }
+
+/// The approval a user gives the panel's manifest from the app: it approves every space-settings
+/// value the manifest read, as `combine trust approve` does.
+pub fn user_approval(manifest: &ExecutionManifest, panel: &str, wall_ms: u64) -> ManifestApproval {
+    ManifestApproval {
+        hash: manifest.manifest_hash(),
+        space: manifest.space.clone(),
+        panel: panel.to_owned(),
+        origin: Origin::User,
+        at_ms: wall_ms,
+        settings: manifest.settings.clone(),
+    }
+}

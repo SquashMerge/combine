@@ -1,18 +1,21 @@
 #![cfg(feature = "test-support")]
-//! Plugin panels are in the panel store but never reach a client: the `panels` message, the
-//! panel operations, the layout, the event bus and the pushes stay as they are for static
-//! panels. Over the running server with in-memory stores.
+//! Plugin panels on the client wire: they are listed with the renderer `records`, closed, reopened
+//! and placed like any panel, answer `get_panel` with `invalid_request`, ignore `report_render`
+//! and append no `panel.*` event. Over the running server with in-memory stores.
 
 mod common;
 mod daemon_support;
+mod mcp_support;
 mod panel_support;
+mod plugin_support;
 
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ClientMessage, ClosePanel, DaemonMessage, ErrorCode, ErrorMessage, GetPanel, Layout,
-    PanelState, Panels, PinPanel, RenderStatus, ReopenPanel, ReportRender, RequestId, WireMessage,
+    PanelLifetime, PanelState, Panels, PinPanel, RenderStatus, Renderer, ReopenPanel, ReportRender,
+    RequestId,
 };
 use combined::core::{LayoutTiming, PanelCreate, PanelUpdate, LAYOUT_FILE};
 use combined::model::{
@@ -22,6 +25,7 @@ use daemon_support::{wait_until, WireClient};
 use panel_support::{
     markdown, named, next_panels, watch_panels, PanelRig, PanelServerConfig, WAIT,
 };
+use plugin_support::World;
 use serde_json::{json, Value};
 
 /// How long a test waits to be sure nothing is sent.
@@ -104,10 +108,6 @@ fn closed_ids(panels: &Panels) -> Vec<&str> {
         .collect()
 }
 
-fn encoded(panels: &Panels) -> Vec<u8> {
-    DaemonMessage::Panels(panels.clone()).encode().unwrap()
-}
-
 fn topics_of(events: &[BusEvent], panel: &str) -> Vec<String> {
     events
         .iter()
@@ -176,140 +176,196 @@ fn expect_error(client: &WireClient, request: u64) -> ErrorMessage {
 }
 
 #[test]
-fn the_panels_message_is_byte_identical_with_a_plugin_panel_folder() {
+fn plugin_panels_are_listed_with_renderer_records() {
     let rig = loaded_rig();
-    for id in ["a", "b", "c"] {
-        let made = rig.create(named(id, markdown("# one"))).unwrap();
-        rig.wait_state(&made.id, PanelState::Validated);
-    }
-    rig.panels.close(&rig.space, "c").unwrap();
-    let mut before = rig.client();
-    let (_, without) = watch_panels(&mut before, &rig.space, 1);
-    assert_eq!(listed_ids(&without), ["a", "b"]);
-    assert_eq!(closed_ids(&without), ["c"]);
+    let made = rig.create(named("doc", markdown("# one"))).unwrap();
+    rig.wait_state(&made.id, PanelState::Validated);
+    write_plugin(&rig, "plug");
+    let mut client = rig.client();
+    let panels = loop {
+        let (_, panels) = watch_panels(&mut client, &rig.space, 1);
+        if panels.panels.len() == 2 {
+            break panels;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
 
+    assert_eq!(listed_ids(&panels), ["doc", "plug"]);
+    let plug = &panels.panels[1];
+    assert_eq!(plug.renderer, Renderer::Records);
+    assert_eq!(plug.title.as_deref(), Some("Issues"));
+    assert_eq!(plug.lifetime, PanelLifetime::Persistent);
+    assert_eq!(plug.plugin.as_ref().unwrap().reference, "jira@1/issue-list");
+    // A static panel's entry has no plugin.
+    assert_eq!(panels.panels[0].plugin, None);
+    assert_eq!(panels.panels[0].renderer, Renderer::Markdown);
+    assert!(panels.skipped.is_empty(), "{panels:?}");
+}
+
+#[test]
+fn closed_plugin_panels_are_listed() {
+    let rig = loaded_rig();
     write_plugin(&rig, "plug");
     rig.panels.close(&rig.space, "plug").unwrap();
-    let mut after = rig.client();
-    let (_, with) = watch_panels(&mut after, &rig.space, 1);
+    let mut client = rig.client();
+    let (_, panels) = watch_panels(&mut client, &rig.space, 1);
 
-    assert_eq!(listed_ids(&with), ["a", "b"]);
-    assert_eq!(closed_ids(&with), ["c"]);
-    assert!(with.skipped.is_empty(), "{with:?}");
-    assert_eq!(encoded(&with), encoded(&without));
-    assert_eq!(
-        next_panels(&before, QUIET),
-        None,
-        "a push to the first watcher"
+    assert!(panels.panels.is_empty(), "{panels:?}");
+    assert_eq!(closed_ids(&panels), ["plug"]);
+    assert_eq!(panels.closed[0].renderer, Renderer::Records);
+    assert_eq!(panels.closed[0].title.as_deref(), Some("Issues"));
+}
+
+#[test]
+fn close_and_reopen_run_for_a_plugin_panel() {
+    let rig = loaded_rig();
+    write_plugin(&rig, "plug");
+    let mut client = rig.client();
+    let (_, listed) = watch_panels(&mut client, &rig.space, 1);
+    assert_eq!(listed_ids(&listed), ["plug"]);
+    let revision = listed.panels[0].revision;
+    let space = rig.space.0.clone();
+
+    // Pin answers as it does for any persistent panel.
+    client.send(&ClientMessage::PinPanel(PinPanel {
+        request: RequestId(9),
+        space: space.clone(),
+        panel: "plug".to_owned(),
+    }));
+    let pinned = expect_error(&client, 9);
+    assert_eq!(pinned.code, ErrorCode::InvalidRequest);
+    assert!(
+        pinned.message.contains("already in .workspace/"),
+        "{pinned:?}"
+    );
+
+    client.send(&ClientMessage::ClosePanel(ClosePanel {
+        request: RequestId(10),
+        space: space.clone(),
+        panel: "plug".to_owned(),
+        revision,
+    }));
+    let closed = next_panels(&client, WAIT).expect("no push after the close");
+    assert_eq!(closed_ids(&closed), ["plug"]);
+    assert!(closed.panels.is_empty());
+
+    client.send(&ClientMessage::ReopenPanel(ReopenPanel {
+        request: RequestId(11),
+        space,
+        panel: "plug".to_owned(),
+        tile: None,
+    }));
+    let mut reopened = false;
+    let mut placed = false;
+    let mut listed_again = false;
+    let deadline = Instant::now() + WAIT;
+    while !(reopened && placed && listed_again) && Instant::now() < deadline {
+        match client.recv_within(Duration::from_millis(100)) {
+            Some(DaemonMessage::PanelReopened(done)) => {
+                assert_eq!(done.request, RequestId(11));
+                reopened = true;
+            }
+            Some(DaemonMessage::Layout(layout)) => placed |= names(&layout) == ["plug"],
+            Some(DaemonMessage::Panels(panels)) => {
+                listed_again |= listed_ids(&panels) == ["plug"] && panels.closed.is_empty();
+            }
+            Some(DaemonMessage::Error(error)) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+    assert!(reopened, "no panel_reopened");
+    assert!(listed_again, "the panel wasn't listed again");
+    assert!(placed || stored_names(&rig) == Some(vec!["plug".to_owned()]));
+    assert!(
+        wait_until(WAIT, || stored_names(&rig) == Some(vec!["plug".to_owned()])),
+        "the stored layout is {:?}",
+        stored_names(&rig)
     );
 }
 
 #[test]
-fn wire_ops_answer_a_plugin_panel_id_as_unknown() {
+fn get_panel_of_a_plugin_panel_is_invalid_request() {
     let rig = loaded_rig();
     write_plugin(&rig, "plug");
     let mut client = rig.client();
     watch_panels(&mut client, &rig.space, 1);
-    let space = rig.space.0.clone();
-    let ask = |client: &mut WireClient, request: u64, panel: &str, op: u8| {
-        let (space, panel) = (space.clone(), panel.to_owned());
-        client.send(&match op {
-            0 => ClientMessage::GetPanel(GetPanel {
-                request: RequestId(request),
-                space,
-                panel,
-            }),
-            1 => ClientMessage::ClosePanel(ClosePanel {
-                request: RequestId(request),
-                space,
-                panel,
-                revision: 1,
-            }),
-            2 => ClientMessage::PinPanel(PinPanel {
-                request: RequestId(request),
-                space,
-                panel,
-            }),
-            _ => ClientMessage::ReopenPanel(ReopenPanel {
-                request: RequestId(request),
-                space,
-                panel,
-                tile: None,
-            }),
-        });
-    };
-    for op in 0..4u8 {
-        let request = 10 + u64::from(op);
-        ask(&mut client, request, "plug", op);
-        let plugin = expect_error(&client, request);
-        ask(&mut client, request + 100, "ghost", op);
-        let missing = expect_error(&client, request + 100);
-        assert_eq!(plugin.code, ErrorCode::UnknownPanel, "op {op}: {plugin:?}");
-        assert_eq!(plugin.code, missing.code, "op {op}");
-        assert_eq!(
-            plugin.message.replace("plug", "ID"),
-            missing.message.replace("ghost", "ID"),
-            "op {op}"
-        );
-    }
+    client.send(&ClientMessage::GetPanel(GetPanel {
+        request: RequestId(5),
+        space: rig.space.0.clone(),
+        panel: "plug".to_owned(),
+    }));
+    let refused = expect_error(&client, 5);
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        refused.message,
+        "the panel plug is a plugin panel; get_panel_result fetches its result"
+    );
+    client.send(&ClientMessage::GetPanel(GetPanel {
+        request: RequestId(6),
+        space: rig.space.0.clone(),
+        panel: "ghost".to_owned(),
+    }));
+    assert_eq!(expect_error(&client, 6).code, ErrorCode::UnknownPanel);
+}
 
+#[test]
+fn report_render_of_a_plugin_panel_is_ignored() {
+    let rig = loaded_rig();
+    write_plugin(&rig, "plug");
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
     let panel = rig.panels.get(&rig.space, "plug").unwrap().0;
     client.send(&ClientMessage::ReportRender(ReportRender {
-        space: space.clone(),
+        space: rig.space.0.clone(),
         panel: "plug".to_owned(),
         revision: panel.revision,
         status: RenderStatus::Rendered,
         error: None,
     }));
+    // A reply to the next request proves the report was read, and not answered.
     client.send(&ClientMessage::GetPanel(GetPanel {
         request: RequestId(900),
-        space,
+        space: rig.space.0.clone(),
         panel: "a/b".to_owned(),
     }));
-    let sync = expect_error(&client, 900);
-    assert_eq!(sync.code, ErrorCode::InvalidRequest);
+    assert_eq!(expect_error(&client, 900).code, ErrorCode::InvalidRequest);
     assert_eq!(
         rig.panels.render_status(&rig.space, "plug").unwrap(),
         Vec::new()
     );
-    assert!(is_plugin(&rig, "plug"));
 }
 
 #[test]
-fn a_plugin_panel_is_never_placed() {
-    let rig = loaded_rig();
-    let made = rig.create(plugin_create("plug")).unwrap();
-    assert_eq!(made.state, PanelState::Validated);
-    let doc = rig.create(named("doc", markdown("# one"))).unwrap();
-    rig.wait_state(&doc.id, PanelState::Validated);
-
-    assert!(
-        wait_until(WAIT, || stored_names(&rig) == Some(vec!["doc".to_owned()])),
-        "the stored layout is {:?}",
-        stored_names(&rig)
+fn an_agent_plugin_panel_is_placed() {
+    let mut world = World::start();
+    let made = world.mcp.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/log", "title": "Log"}),
     );
-    let mut client = rig.client();
-    let (layout, _) = watch_panels(&mut client, &rig.space, 1);
-    assert_eq!(names(&layout), ["doc"]);
+    assert!(!made.is_error, "{:?}", made.body);
+    let id = made.body["panel"].as_str().unwrap().to_owned();
+    let doc = world.rig.create(named("doc", markdown("# one"))).unwrap();
+    world.rig.wait_state(&doc.id, PanelState::Validated);
+
+    let mut placed = world.placed(2);
+    placed.sort();
+    let mut expected = vec!["doc".to_owned(), id.clone()];
+    expected.sort();
+    assert_eq!(placed, expected);
+    let panels = world.watch();
+    assert!(listed_ids(&panels).contains(&id.as_str()), "{panels:?}");
 }
 
 #[test]
-fn a_plugin_panel_change_pushes_nothing() {
+fn a_plugin_panel_change_pushes_panels() {
     let rig = loaded_rig();
     let mut client = rig.client();
     watch_panels(&mut client, &rig.space, 1);
 
     let made = rig.create(plugin_create("plug")).unwrap();
-    rig.store.write_outside(
-        &rig.space,
-        &json_path("plug"),
-        PLUGIN_JSON.replace("PROJ", "OTHER").into_bytes(),
-    );
-    assert!(wait_until(WAIT, || {
-        rig.panels
-            .get(&rig.space, "plug")
-            .is_ok_and(|(view, _)| view.revision != made.revision)
-    }));
+    let created = next_panels(&client, WAIT).expect("no push for the new panel");
+    assert_eq!(listed_ids(&created), ["plug"]);
+
     rig.panels
         .update(
             &rig.space,
@@ -320,10 +376,22 @@ fn a_plugin_panel_change_pushes_nothing() {
             },
         )
         .unwrap();
-    rig.panels.remove(&rig.space, "plug").unwrap();
-    assert!(wait_until(WAIT, || rig.bytes(&json_path("plug")).is_none()));
+    let renamed = loop {
+        let push = next_panels(&client, WAIT).expect("no push for the new title");
+        if push.panels.first().and_then(|panel| panel.title.as_deref()) == Some("Renamed") {
+            break push;
+        }
+    };
+    assert!(renamed.panels[0].revision > made.revision);
 
-    assert_eq!(next_panels(&client, QUIET), None);
+    rig.panels.remove(&rig.space, "plug").unwrap();
+    let removed = loop {
+        let push = next_panels(&client, WAIT).expect("no push for the removal");
+        if push.panels.is_empty() {
+            break push;
+        }
+    };
+    assert!(removed.closed.is_empty());
 }
 
 #[test]
@@ -354,7 +422,7 @@ fn a_plugin_panel_appends_no_panel_events() {
 }
 
 #[test]
-fn a_static_panel_turned_plugin_leaves_the_wire_once() {
+fn a_static_panel_turned_plugin_changes_its_entry_once() {
     let rig = loaded_rig();
     rig.store.write_outside(
         &rig.space,
@@ -371,6 +439,8 @@ fn a_static_panel_turned_plugin_leaves_the_wire_once() {
     let mut client = rig.client();
     let (_, first) = watch_panels(&mut client, &rig.space, 1);
     assert_eq!(listed_ids(&first), ["flip"]);
+    assert_eq!(first.panels[0].renderer, Renderer::Markdown);
+    assert_eq!(first.panels[0].plugin, None);
 
     rig.store.write_outside(
         &rig.space,
@@ -378,10 +448,18 @@ fn a_static_panel_turned_plugin_leaves_the_wire_once() {
         PLUGIN_JSON.as_bytes().to_vec(),
     );
 
-    let push = next_panels(&client, WAIT).expect("the panel never left the wire");
+    let push = loop {
+        let push = next_panels(&client, WAIT).expect("the entry never changed");
+        if push
+            .panels
+            .first()
+            .is_some_and(|panel| panel.plugin.is_some())
+        {
+            break push;
+        }
+    };
     assert_eq!(push.request, None);
-    assert!(push.panels.is_empty() && push.closed.is_empty(), "{push:?}");
-    assert_eq!(next_panels(&client, QUIET), None, "a second push");
+    assert_eq!(push.panels[0].renderer, Renderer::Records);
     assert!(is_plugin(&rig, "flip"));
 
     let events = rig.wait_events(&rig.space, |events| {
@@ -393,12 +471,13 @@ fn a_static_panel_turned_plugin_leaves_the_wire_once() {
 }
 
 #[test]
-fn a_plugin_panel_turned_static_joins_the_wire_once() {
+fn a_plugin_panel_turned_static_changes_its_entry_once() {
     let rig = loaded_rig();
     write_plugin(&rig, "flip");
     let mut client = rig.client();
     let (_, first) = watch_panels(&mut client, &rig.space, 1);
-    assert!(first.panels.is_empty());
+    assert_eq!(listed_ids(&first), ["flip"]);
+    assert!(first.panels[0].plugin.is_some());
 
     rig.store.write_outside(
         &rig.space,
@@ -410,7 +489,7 @@ fn a_plugin_panel_turned_static_joins_the_wire_once() {
 
     let mut joined = None;
     while joined.is_none() {
-        let push = next_panels(&client, WAIT).expect("the panel never joined the wire");
+        let push = next_panels(&client, WAIT).expect("the entry never changed");
         assert_eq!(push.request, None);
         joined = push
             .panels
@@ -418,7 +497,10 @@ fn a_plugin_panel_turned_static_joins_the_wire_once() {
             .find(|panel| panel.id == "flip" && panel.state == PanelState::Validated)
             .cloned();
     }
-    assert_eq!(joined.unwrap().title.as_deref(), Some("Doc"));
+    let joined = joined.unwrap();
+    assert_eq!(joined.title.as_deref(), Some("Doc"));
+    assert_eq!(joined.plugin, None);
+    assert_eq!(joined.renderer, Renderer::Markdown);
     assert!(!is_plugin(&rig, "flip"));
 
     let events = rig.wait_events(&rig.space, |events| {
@@ -465,7 +547,7 @@ fn skipped_lists_a_malformed_plugin_panel_json_only() {
             ),
         ]
     );
-    assert!(panels.panels.is_empty());
+    assert_eq!(listed_ids(&panels), ["plug"]);
 }
 
 #[test]
@@ -493,7 +575,7 @@ fn a_layout_naming_a_plugin_panel_is_kept_as_is() {
 }
 
 #[test]
-fn a_panel_that_turns_plugin_during_its_reopen_is_unknown_and_never_placed() {
+fn a_panel_that_turns_plugin_during_its_reopen_is_reopened_and_placed() {
     let rig = loaded_rig();
     let doc = rig.create(named("doc", markdown("# one"))).unwrap();
     rig.wait_state(&doc.id, PanelState::Validated);
@@ -525,7 +607,6 @@ fn a_panel_that_turns_plugin_during_its_reopen_is_unknown_and_never_placed() {
         panel: "doc".to_owned(),
         tile: None,
     }));
-    let mut seen = Vec::new();
     let answer = loop {
         let message = client.recv();
         let done = match &message {
@@ -536,36 +617,15 @@ fn a_panel_that_turns_plugin_during_its_reopen_is_unknown_and_never_placed() {
         if done {
             break message;
         }
-        seen.push(message);
     };
-    while let Some(message) = client.recv_within(QUIET) {
-        seen.push(message);
-    }
     match &answer {
-        DaemonMessage::Error(error) => {
-            assert_eq!(error.code, ErrorCode::UnknownPanel, "{error:?}");
-            assert_eq!(error.message, expect_unknown_message(&rig));
-        }
-        other => panic!("the reopen was answered {other:?}; seen {seen:?}"),
+        DaemonMessage::PanelReopened(reopened) => assert_eq!(reopened.panel, "doc"),
+        other => panic!("the reopen was answered {other:?}"),
     }
-    for message in &seen {
-        if let DaemonMessage::Layout(layout) = message {
-            assert!(names(layout).is_empty(), "a layout names doc: {seen:?}");
-        }
-    }
-    assert_eq!(stored_names(&rig), Some(Vec::new()));
+    assert!(
+        wait_until(WAIT, || stored_names(&rig) == Some(vec!["doc".to_owned()])),
+        "the stored layout is {:?}",
+        stored_names(&rig)
+    );
     assert!(is_plugin(&rig, "doc"));
-}
-
-/// What a reopen of an ID the space doesn't have is answered.
-fn expect_unknown_message(rig: &PanelRig) -> String {
-    let mut client = rig.client();
-    watch_panels(&mut client, &rig.space, 1);
-    client.send(&ClientMessage::ReopenPanel(ReopenPanel {
-        request: RequestId(90),
-        space: rig.space.0.clone(),
-        panel: "ghost".to_owned(),
-        tile: None,
-    }));
-    expect_error(&client, 90).message.replace("ghost", "doc")
 }

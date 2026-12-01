@@ -8,10 +8,10 @@ use std::sync::Arc;
 use combine_protocol::PanelState;
 use combined::core::PluginPanelEntry;
 use combined::core::{
-    PluginPanelStatus, ProblemCode, RefreshRefusal, RunOrder, RunOutcome, RunTicket,
-    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
-    SchedulerTiming, JUMP_STREAK_MAX, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
-    SPEC_SPACE_RUNS,
+    descriptor_hash, ApproveRefusal, ManifestRefusal, PluginPanelStatus, ProblemCode,
+    RefreshRefusal, ResultRefusal, RunOrder, RunOutcome, RunTicket, ScheduledResult, Scheduler,
+    SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming, UserApproval,
+    JUMP_STREAK_MAX, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 use combined::model::{
     ContentHash, Millis, Origin, PluginPanelFile, PluginRef, Scope, SpaceFile, SpaceId,
@@ -76,6 +76,7 @@ fn ok_result(text: &str, finished: u64) -> ScheduledResult {
         message: None,
         records: Some(1),
         errors: Some(0),
+        as_of_unix_ms: Some(finished),
         text: Some(Arc::from(text)),
     }
 }
@@ -88,6 +89,7 @@ fn failed_result(finished: u64) -> ScheduledResult {
         message: Some("the loader failed".to_owned()),
         records: None,
         errors: None,
+        as_of_unix_ms: None,
         text: None,
     }
 }
@@ -1312,6 +1314,301 @@ fn last_good_results_stay_within_256_mib() {
         .collect();
     assert_eq!(held, ["p2", "p3"]);
     assert_eq!(RESULTS_MAX_BYTES, 128 * 1024 * 1024);
+}
+
+#[test]
+fn a_result_gets_an_id_a_hash_and_the_as_of_of_its_run() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(
+        &a,
+        &[("p", "jira@1/list", NONE), ("q", "jira@1/list", NONE)],
+    );
+    rig.approve_all();
+    let runs = rig.take_runs();
+    rig.finish_with(&runs[0], ok_result("[]", 70));
+    let mut unreadable = ok_result("[]", 80);
+    unreadable.as_of_unix_ms = None;
+    rig.finish_with(&runs[1], unreadable);
+
+    let first = rig.sched.last_good(&a, &runs[0].panel).unwrap();
+    let second = rig.sched.last_good(&a, &runs[1].panel).unwrap();
+    assert_eq!((first.result_id, second.result_id), (1, 2));
+    assert_eq!((first.as_of_unix_ms, second.as_of_unix_ms), (70, 80));
+    assert_eq!(first.descriptor_hash, descriptor_hash(&first.descriptor));
+    assert_eq!(first.descriptor_hash.len(), 64);
+    assert_eq!(first.descriptor.record_type.name(), "combine/issue@1");
+}
+
+#[test]
+fn result_ids_are_never_reused() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/list", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    rig.finish(&first);
+    assert_eq!(rig.sched.last_good(&a, "p").unwrap().result_id, 1);
+    rig.refresh(&a, "p").unwrap();
+    let second = rig.take_runs().remove(0);
+    rig.finish(&second);
+    assert_eq!(rig.sched.last_good(&a, "p").unwrap().result_id, 2);
+
+    // Removing the panel and adding it again starts no id over.
+    rig.panels(&a, &[]);
+    rig.panels(&a, &[("p", "jira@1/list", NONE)]);
+    let third = rig.take_runs().remove(0);
+    rig.finish(&third);
+    assert_eq!(rig.sched.last_good(&a, "p").unwrap().result_id, 3);
+
+    assert_eq!(rig.sched.current_result(&a, "p", 3).unwrap().result_id, 3);
+    for old in [1, 2, 4] {
+        assert_eq!(
+            rig.sched.current_result(&a, "p", old).unwrap_err(),
+            ResultRefusal::Gone
+        );
+    }
+    assert_eq!(
+        rig.sched.current_result(&a, "ghost", 3).unwrap_err(),
+        ResultRefusal::NotPluginPanel
+    );
+}
+
+#[test]
+fn announcements_change_only_with_what_a_client_is_shown() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/tick", NONE)]);
+    assert_eq!(rig.sched.take_wire_changes(), std::slice::from_ref(&a));
+    let untrusted = &rig.sched.announcements(&a)["p"];
+    assert_eq!(untrusted.state, PanelState::Untrusted);
+    assert_eq!(untrusted.error.as_ref().unwrap().0, "untrusted");
+    assert_eq!(untrusted.reference, "jira@1/tick");
+    assert!(untrusted.manifest_hash.is_some() && untrusted.result.is_none());
+    assert!(rig.sched.take_wire_changes().is_empty());
+
+    rig.approve_all();
+    assert_eq!(rig.sched.take_wire_changes(), std::slice::from_ref(&a));
+    let running = &rig.sched.announcements(&a)["p"];
+    assert_eq!(
+        (running.state, running.error.clone()),
+        (PanelState::Validating, None)
+    );
+    assert!(rig.sched.take_wire_changes().is_empty());
+
+    let run = rig.take_runs().remove(0);
+    rig.finish_with(&run, ok_result("[]", 77));
+    assert_eq!(rig.sched.take_wire_changes(), std::slice::from_ref(&a));
+    let done = &rig.sched.announcements(&a)["p"];
+    assert_eq!(done.state, PanelState::Validated);
+    let result = done.result.as_ref().unwrap();
+    assert_eq!((result.result_id, result.bytes), (1, 2));
+    assert_eq!((result.records, result.errors), (1, 0));
+    assert_eq!(result.record_type, "combine/issue@1");
+    assert_eq!((result.as_of_unix_ms, result.finished_unix_ms), (77, 77));
+    assert!(!result.records_capped && !result.failed);
+
+    // Being queued or running, a pause and a tick are not shown.
+    rig.tick(2_000);
+    rig.refresh(&a, "p").unwrap();
+    rig.tick(3_000);
+    assert!(rig.sched.take_wire_changes().is_empty());
+    rig.finish_with(&rig.runs[0].clone(), ok_result("[]", 90));
+    assert_eq!(rig.sched.take_wire_changes(), std::slice::from_ref(&a));
+    assert_eq!(
+        rig.sched.announcements(&a)["p"]
+            .result
+            .as_ref()
+            .unwrap()
+            .result_id,
+        2
+    );
+}
+
+#[test]
+fn a_failed_run_marks_the_kept_result_failed_in_the_announcement() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/list", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    rig.finish(&first);
+    rig.sched.take_wire_changes();
+    rig.refresh(&a, "p").unwrap();
+    let second = rig.take_runs().remove(0);
+    rig.finish_with(&second, failed_result(2));
+
+    assert_eq!(rig.sched.take_wire_changes(), std::slice::from_ref(&a));
+    let failed = &rig.sched.announcements(&a)["p"];
+    assert_eq!(failed.state, PanelState::Failed);
+    assert_eq!(
+        failed.error,
+        Some(("loader_error".to_owned(), "the loader failed".to_owned()))
+    );
+    let result = failed.result.as_ref().unwrap();
+    assert_eq!(result.result_id, 1);
+    assert!(result.failed);
+}
+
+#[test]
+fn revocation_a_manifest_change_and_eviction_clear_the_announcement() {
+    let proj = |v: &str| settings_text(json!({"jira.project": v}));
+    let mut rig = Rig::new(spec());
+    let a = rig.open_with("/work/a", Some(&proj("A")), None);
+    rig.panels(&a, &[("p", "jira@1/proj", NONE)]);
+    rig.approve_all();
+    rig.drain_runs();
+    assert!(rig.sched.announcements(&a)["p"].result.is_some());
+    rig.sched.take_wire_changes();
+
+    rig.settings_file(&a, Some(&proj("B")));
+    assert_eq!(rig.sched.take_wire_changes(), std::slice::from_ref(&a));
+    let changed = &rig.sched.announcements(&a)["p"];
+    assert_eq!(changed.state, PanelState::Untrusted);
+    assert!(changed.result.is_none());
+
+    rig.approve_all();
+    rig.drain_runs();
+    assert!(rig.sched.announcements(&a)["p"].result.is_some());
+    rig.sched.take_wire_changes();
+    rig.trust
+        .break_plugin(&rig.plugin_hash.clone(), "files changed");
+    rig.sync_trust();
+    assert_eq!(rig.sched.take_wire_changes(), std::slice::from_ref(&a));
+    let revoked = &rig.sched.announcements(&a)["p"];
+    assert_eq!(revoked.state, PanelState::Failed);
+    assert_eq!(revoked.error.as_ref().unwrap().0, "plugin_unavailable");
+    assert!(revoked.result.is_none());
+
+    // An eviction clears the evicted panel's announcement, in its space.
+    let mut settings = spec();
+    settings.limits.results_max_bytes = 100;
+    let mut rig = Rig::new(settings);
+    let b = rig.open("/work/b");
+    let c = rig.open("/work/c");
+    rig.panels(&b, &[("p", "jira@1/list", NONE)]);
+    rig.panels(&c, &[("q", "jira@1/list", NONE)]);
+    rig.approve_all();
+    let runs = rig.take_runs();
+    let text = "x".repeat(60);
+    rig.now = 10;
+    rig.finish_with(&runs[0], ok_result(&text, 1));
+    rig.now = 20;
+    rig.sched.take_wire_changes();
+    rig.finish_with(&runs[1], ok_result(&text, 1));
+    let mut changed = rig.sched.take_wire_changes();
+    changed.sort();
+    assert_eq!(changed, [b.clone(), c.clone()]);
+    assert!(rig.sched.announcements(&b)["p"].result.is_none());
+    assert!(rig.sched.announcements(&c)["q"].result.is_some());
+}
+
+#[test]
+fn the_wire_state_never_shows_a_queued_or_running_run() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/list", NONE)]);
+    rig.approve_all();
+    assert_eq!(rig.status(&a, "p").state, PanelState::Fetching);
+    assert_eq!(
+        rig.sched.announcements(&a)["p"].state,
+        PanelState::Validating
+    );
+    let run = rig.take_runs().remove(0);
+    rig.finish(&run);
+    rig.refresh(&a, "p").unwrap();
+    assert_eq!(rig.status(&a, "p").state, PanelState::Fetching);
+    assert_eq!(
+        rig.sched.announcements(&a)["p"].state,
+        PanelState::Validated
+    );
+    assert_eq!(
+        rig.sched.announcements(&a)["p"].policy,
+        Some(combined::model::RefreshPolicy::Manual)
+    );
+}
+
+#[test]
+fn a_user_approval_names_the_manifest_and_the_settings_it_read() {
+    let proj = settings_text(json!({"jira.project": "PROJ"}));
+    let mut rig = Rig::new(spec());
+    let a = rig.open_with("/work/a", Some(&proj), None);
+    rig.panels(
+        &a,
+        &[
+            ("p", "jira@1/proj", NONE),
+            ("q", "jira@1/proj", NONE),
+            ("l", "jira@1/list", NONE),
+        ],
+    );
+    let view = rig.sched.execution_manifest(&a, "p").unwrap();
+    assert!(!view.approved);
+    assert_eq!(view.unapproved, ["jira.project"]);
+    assert_eq!(view.also, ["q"]);
+    assert_eq!(view.params.len(), 2);
+    assert_eq!(
+        rig.sched.execution_manifest(&a, "l").unwrap().also,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        rig.status(&a, "p").trust.unwrap().manifest,
+        view.text,
+        "the text the CLI shows"
+    );
+
+    let wall = 123;
+    let Ok(UserApproval::Record(approval)) = rig.sched.user_approval(&a, "p", &view.hash, wall)
+    else {
+        panic!("expected an approval to write");
+    };
+    assert_eq!(approval.origin, Origin::User);
+    assert_eq!(
+        (
+            approval.hash.as_str(),
+            approval.panel.as_str(),
+            approval.at_ms
+        ),
+        (view.hash.as_str(), "p", wall)
+    );
+    assert_eq!(approval.space, "/work/a");
+    assert_eq!(approval.settings.get("jira.project"), Some(&json!("PROJ")));
+
+    assert_eq!(
+        rig.sched.user_approval(&a, "p", &"0".repeat(64), wall),
+        Err(ApproveRefusal::Changed)
+    );
+    assert_eq!(
+        rig.sched.user_approval(&a, "ghost", &view.hash, wall),
+        Err(ApproveRefusal::NotPluginPanel)
+    );
+    assert_eq!(
+        rig.sched.execution_manifest(&a, "ghost"),
+        Err(ManifestRefusal::NotPluginPanel)
+    );
+
+    rig.approve_all();
+    assert_eq!(
+        rig.sched.user_approval(&a, "p", &view.hash, wall),
+        Ok(UserApproval::Already)
+    );
+    let approved = rig.sched.execution_manifest(&a, "p").unwrap();
+    assert!(approved.approved && approved.unapproved.is_empty());
+}
+
+#[test]
+fn a_panel_with_no_manifest_says_why() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("g", "ghost@1/list", NONE)]);
+    let refusal = rig.sched.execution_manifest(&a, "g").unwrap_err();
+    let ManifestRefusal::NoManifest(why) = refusal else {
+        panic!("{refusal:?}");
+    };
+    assert_eq!(why, rig.status(&a, "g").problem.unwrap().message);
+    assert_eq!(
+        rig.sched.user_approval(&a, "g", &"0".repeat(64), 1),
+        Err(ApproveRefusal::NoManifest(why))
+    );
 }
 
 #[test]
