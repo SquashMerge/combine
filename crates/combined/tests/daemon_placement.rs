@@ -5,6 +5,7 @@
 
 mod common;
 mod daemon_support;
+mod mcp_era;
 mod mcp_support;
 mod panel_support;
 
@@ -19,6 +20,7 @@ use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{LayoutTiming, PanelTiming, LAYOUT_FILE, SCRATCH_TTL_MS};
 use combined::ports::FileStore;
 use daemon_support::{wait_until, ShortTempDir};
+use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{watch_panels, PanelRig, PanelServerConfig, TEST_TIMING};
 use serde_json::{json, Value};
@@ -66,7 +68,7 @@ fn rig_and_wire(timing: LayoutTiming) -> (PanelRig, McpWire) {
 
 fn wire_for(rig: PanelRig) -> (PanelRig, McpWire) {
     rig.spawn_terminal();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
     wire.wait_loaded();
     (rig, wire)
 }

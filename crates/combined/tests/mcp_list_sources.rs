@@ -3,6 +3,8 @@
 //! with the real source broker: the description, the reply's fields and order, the settings state
 //! and error, the 768 KiB cap, the audit line and that no env value or output ever shows.
 
+#[macro_use]
+mod mcp_era;
 mod common;
 mod daemon_support;
 mod mcp_support;
@@ -29,6 +31,7 @@ use combined::ports::{
 };
 use combined::testing::{approve_all, FakeWallClock, FixedSettings, ShortTempDir};
 use combined::wiring::clock::MonotonicClock;
+use mcp_era::{assert_era, params_in, Era};
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::{PanelRig, PanelServerConfig, START_WALL_MS};
 use serde_json::{json, Value};
@@ -126,30 +129,33 @@ fn server() -> (McpServer, Arc<Recorder>) {
     (McpServer::new(caller, options, audit.clone()), audit)
 }
 
-fn request(method: &str, params: &str) -> String {
+fn request(method: &str, params: &str, era: Era) -> String {
+    let params = params_in(era, params);
     format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#)
 }
 
-fn call_message(arguments: &str) -> String {
+fn call_message(arguments: &str, era: Era) -> String {
     request(
         "tools/call",
         &format!(r#"{{"name":"list_sources","arguments":{arguments}}}"#),
+        era,
     )
 }
 
 /// The whole reply of a `list_sources` call.
-fn raw_call(server: &McpServer, api: &dyn PanelApi, arguments: &str) -> String {
+fn raw_call(server: &McpServer, api: &dyn PanelApi, arguments: &str, era: Era) -> String {
     let closed = AtomicBool::new(false);
     server
-        .handle(&call_message(arguments), api, &closed)
+        .handle(&call_message(arguments, era), api, &closed)
         .expect("a reply")
         .as_str()
         .to_owned()
 }
 
 /// The result text of a `list_sources` call, as the reply carried it, and its `isError` flag.
-fn call_text(server: &McpServer, api: &dyn PanelApi, arguments: &str) -> (String, bool) {
-    let reply: Value = serde_json::from_str(&raw_call(server, api, arguments)).unwrap();
+fn call_text(server: &McpServer, api: &dyn PanelApi, arguments: &str, era: Era) -> (String, bool) {
+    let reply: Value = serde_json::from_str(&raw_call(server, api, arguments, era)).unwrap();
+    assert_era(era, &reply);
     let result = &reply["result"];
     (
         result["content"][0]["text"].as_str().unwrap().to_owned(),
@@ -190,12 +196,11 @@ fn positions(text: &str, fields: &[&str]) -> Vec<usize> {
         .collect()
 }
 
-#[test]
-fn list_sources_is_described() {
+fn list_sources_is_described(era: Era) {
     let (server, _) = server();
     let closed = AtomicBool::new(false);
     let reply = server
-        .handle(&request("tools/list", "{}"), &Bare, &closed)
+        .handle(&request("tools/list", "{}", era), &Bare, &closed)
         .unwrap();
     let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
     let tools = reply["result"]["tools"].as_array().unwrap();
@@ -228,8 +233,9 @@ fn list_sources_is_described() {
     }
 }
 
-#[test]
-fn the_reply_lists_each_source_in_order_with_env_names_only() {
+both_eras!(list_sources_is_described);
+
+fn the_reply_lists_each_source_in_order_with_env_names_only(era: Era) {
     let mut full = entry("gh-issues");
     full.state = EntryState::Changed;
     full.args = vec![
@@ -259,7 +265,7 @@ fn the_reply_lists_each_source_in_order_with_env_names_only() {
     let api = ListSourcesApi::listing(catalog(vec![full, pending]));
     let (server, _) = server();
 
-    let (text, is_error) = call_text(&server, &api, "{}");
+    let (text, is_error) = call_text(&server, &api, "{}", era);
     assert!(!is_error, "{text}");
     assert!(!text.contains("SECRET-155-ENV"), "{text}");
     let reply: Value = serde_json::from_str(&text).unwrap();
@@ -328,8 +334,9 @@ fn the_reply_lists_each_source_in_order_with_env_names_only() {
     );
 }
 
-#[test]
-fn settings_state_and_error_are_reported() {
+both_eras!(the_reply_lists_each_source_in_order_with_env_names_only);
+
+fn settings_state_and_error_are_reported(era: Era) {
     let (server, _) = server();
     let missing = SourceCatalog::default();
     let invalid = SourceCatalog {
@@ -340,7 +347,7 @@ fn settings_state_and_error_are_reported() {
         sources: vec![entry("kept")],
     };
     let reported = |catalog: SourceCatalog| -> Value {
-        let (text, is_error) = call_text(&server, &ListSourcesApi::listing(catalog), "{}");
+        let (text, is_error) = call_text(&server, &ListSourcesApi::listing(catalog), "{}", era);
         assert!(!is_error, "{text}");
         serde_json::from_str::<Value>(&text).unwrap()["settings"].clone()
     };
@@ -361,12 +368,13 @@ fn settings_state_and_error_are_reported() {
     );
 }
 
-#[test]
-fn arguments_are_refused() {
+both_eras!(settings_state_and_error_are_reported);
+
+fn arguments_are_refused(era: Era) {
     let (server, audit) = server();
     let api = ListSourcesApi::listing(catalog(vec![entry("one")]));
     for arguments in [r#"{"x":1}"#, "[]", "3"] {
-        let (text, is_error) = call_text(&server, &api, arguments);
+        let (text, is_error) = call_text(&server, &api, arguments, era);
         assert!(is_error, "{arguments}: {text}");
         let body: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(body["error"]["code"], "invalid_arguments", "{arguments}");
@@ -377,8 +385,9 @@ fn arguments_are_refused() {
     );
 }
 
-#[test]
-fn the_reply_stays_under_768_kib_and_says_truncated() {
+both_eras!(arguments_are_refused);
+
+fn the_reply_stays_under_768_kib_and_says_truncated(era: Era) {
     let words: Vec<ArgWord> = (0..64)
         .map(|i| ArgWord::Literal(format!("{i:02}{}", "x".repeat(4_094))))
         .collect();
@@ -390,7 +399,12 @@ fn the_reply_stays_under_768_kib_and_says_truncated() {
         })
         .collect();
     let (server, audit) = server();
-    let raw = raw_call(&server, &ListSourcesApi::listing(catalog(sources)), "{}");
+    let raw = raw_call(
+        &server,
+        &ListSourcesApi::listing(catalog(sources)),
+        "{}",
+        era,
+    );
     assert!(raw.len() < REPLY_MAX, "{}", raw.len());
     let reply: Value = serde_json::from_str(&raw).unwrap();
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
@@ -409,14 +423,58 @@ fn the_reply_stays_under_768_kib_and_says_truncated() {
     );
 }
 
+both_eras!(the_reply_stays_under_768_kib_and_says_truncated);
+
+/// A catalog of a small source and a padded one whose args hold `padding` plain bytes, each byte
+/// adding exactly one byte to the reply in either era.
+fn padded_catalog(padding: usize) -> ListSourcesApi {
+    let mut padded = entry("padded");
+    padded.args = vec![ArgWord::Literal("x".repeat(padding))];
+    ListSourcesApi::listing(catalog(vec![entry("first"), padded]))
+}
+
 #[test]
-fn the_audit_line_holds_only_the_count() {
+fn the_768_kib_cap_is_measured_on_each_eras_encoding() {
+    let (server, _) = server();
+    let probe = 1_000;
+    let legacy = raw_call(&server, &padded_catalog(probe), "{}", Era::Legacy).len();
+    let modern = raw_call(&server, &padded_catalog(probe), "{}", Era::Modern).len();
+    let extra = modern - legacy;
+    assert!(extra > 0, "the modern encoding is not larger: {extra}");
+
+    // The padding that makes the legacy reply one byte under the cap: the modern encoding of the
+    // same catalog is `extra` bytes longer, so it is over the cap.
+    let padding = probe + (REPLY_MAX - 1 - legacy);
+    let api = padded_catalog(padding);
+
+    let raw = raw_call(&server, &api, "{}", Era::Legacy);
+    assert_eq!(raw.len(), REPLY_MAX - 1);
+    let (text, _) = call_text(&server, &api, "{}", Era::Legacy);
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["truncated"], false);
+    assert_eq!(body["sources"].as_array().unwrap().len(), 2);
+
+    let raw = raw_call(&server, &api, "{}", Era::Modern);
+    assert!(raw.len() < REPLY_MAX, "{}", raw.len());
+    let (text, _) = call_text(&server, &api, "{}", Era::Modern);
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["truncated"], true);
+    let labels: Vec<&str> = body["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| source["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels, ["first"]);
+}
+
+fn the_audit_line_holds_only_the_count(era: Era) {
     let mut one = entry("SECRET-155-LABEL");
     one.env_names = vec!["SECRET-155-NAME".to_owned()];
     let api = ListSourcesApi::listing(catalog(vec![one, entry("two")]));
     let (server, audit) = server();
-    call_text(&server, &api, "{}");
-    call_text(&server, &Bare, "{}");
+    call_text(&server, &api, "{}", era);
+    call_text(&server, &Bare, "{}", era);
     assert_eq!(
         audit.lines(),
         [
@@ -426,16 +484,19 @@ fn the_audit_line_holds_only_the_count() {
     );
 }
 
-#[test]
-fn an_api_without_sources_lists_none() {
+both_eras!(the_audit_line_holds_only_the_count);
+
+fn an_api_without_sources_lists_none(era: Era) {
     let (server, _) = server();
-    let (text, is_error) = call_text(&server, &Bare, "{}");
+    let (text, is_error) = call_text(&server, &Bare, "{}", era);
     assert!(!is_error, "{text}");
     assert_eq!(
         text,
         r#"{"settings":{"state":"missing","error":null},"sources":[],"truncated":false}"#
     );
 }
+
+both_eras!(an_api_without_sources_lists_none);
 
 fn write_script(dir: &ShortTempDir, name: &str, body: &str) -> String {
     let path = dir.path().join(name);
@@ -455,8 +516,7 @@ fn broker(settings: &str) -> Arc<dyn CliSources> {
     }))
 }
 
-#[test]
-fn list_sources_reports_states_and_cache_through_the_channel() {
+fn list_sources_reports_states_and_cache_through_the_channel(era: Era) {
     let scripts = ShortTempDir::new();
     let fine = write_script(&scripts, "fine.sh", "echo SECRET-155-OUT");
     let fail = write_script(&scripts, "fail.sh", "echo SECRET-155-OUT\nexit 1");
@@ -487,7 +547,7 @@ fn list_sources_reports_states_and_cache_through_the_channel() {
         ..PanelServerConfig::default()
     });
     rig.spawn_terminal();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), era);
     wire.wait_loaded();
 
     let before = wire.tool("list_sources", json!({}));
@@ -563,3 +623,5 @@ export default async function load(ctx) {
     let everything = format!("{} {}", before.body, listed.body);
     assert!(!everything.contains("SECRET-155"), "{everything}");
 }
+
+both_eras!(list_sources_reports_states_and_cache_through_the_channel);

@@ -18,6 +18,9 @@ pub use combined::testing::{PanelServer, PanelServerConfig, TestDiagramCheck};
 /// How long a test waits for a reply the daemon gives by itself, past the tool wait.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A modern request's `_meta`: the protocol version, empty client capabilities and a client info.
+pub const MODERN_META: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"combine-tests","version":"0"}}"#;
+
 /// What a shim runs with. Nothing else is inherited: the environment is cleared.
 pub struct ShimEnv {
     /// The `--socket` flag. `None` leaves the lookup to `daemon.json`.
@@ -267,6 +270,19 @@ impl Shim {
         let id = self.send_request(method, params);
         self.reply(id, REPLY_TIMEOUT)
             .unwrap_or_else(|| panic!("no reply to {method}; stderr: {}", self.stderr()))
+    }
+
+    /// Sends a request in the modern era, with [`MODERN_META`] in `params`, and returns its reply.
+    /// `params` must be an object.
+    pub fn request_modern(&mut self, method: &str, mut params: Value) -> Value {
+        params
+            .as_object_mut()
+            .expect("params must be an object")
+            .insert(
+                "_meta".to_string(),
+                serde_json::from_str(MODERN_META).unwrap(),
+            );
+        self.request(method, params)
     }
 
     /// Calls a tool and returns its result, with the text parsed.

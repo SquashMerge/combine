@@ -1,6 +1,6 @@
 # M3-L3b benchmark: the loader engine's heap cap
 
-Part 1 of run #173. The result is **go**: the cap is 16 MiB, at least twice the largest peak heap of the decision set, which was 7 MiB.
+Part 1 of run #173. The result is **go**: the cap is 16 MiB, at least twice the largest peak heap of the decision set, which was 7 MiB. #166's remainder made the fixtures schema-valid and re-ran the bench: every peak was the same, and the decision stands (Re-run with schema-valid fixtures, below).
 
 - **Command:** `sh tools/loader-bench` (exit 0, twice). It takes the large tier of the shared heavy-run lease (`heavy.sh`) itself, and both runs were started outside any other lease.
 - **Commit:** 7c46ceb (the bench's final code). The first run used that code with `LOADER_MEMORY_LIMIT` temporarily set to 64 MiB; the second ran it as committed, at 16 MiB.
@@ -9,7 +9,7 @@ Part 1 of run #173. The result is **go**: the cap is 16 MiB, at least twice the 
 
 ## Method
 
-For each input the bench finds the smallest heap cap, at 1 MiB resolution, at which two runs on one fresh engine both return the result the loader gives at the 256 MiB ceiling. It checks the ceiling first, then bisects (0, 256) MiB. The time limit is 60 s, so only the heap decides. Each record-type loader's pad is tuned until a record is about 1,000 bytes of result (between 900 and 1,100). A decision loader that doesn't return at the ceiling stops the bench.
+For each input the bench finds the smallest heap cap, at 1 MiB resolution, at which two runs on one fresh engine both return the result the loader gives at the 256 MiB ceiling. Since the re-run, a trial compares the result's SHA-256 with the ceiling result's; the first runs compared only its length. It checks the ceiling first, then bisects (0, 256) MiB. The time limit is 60 s, so only the heap decides. Each record-type loader's pad is tuned until a record is about 1,000 bytes of result (between 900 and 1,100). A decision loader that doesn't return at the ceiling stops the bench; since the re-run, so does a decision result that its record type's checks refuse, while an informational input that doesn't return there is reported as `value=>256`.
 
 Bisection measures what the engine needs under its own cap. Reading the heap with QuickJS's `malloc_size` was not used: the post-run heap read is not a peak (docs/m2-s2-bench.md), and a peak hook would need a custom allocator, which means an `unsafe` trait that Combine's crates forbid. The bisected number can sit slightly below the peak seen at a roomy cap, because QuickJS collects under pressure; the 2x headroom absorbs that.
 
@@ -134,6 +134,56 @@ loader_bench metric=largest_peak_heap input=cli_json_2mb unit=MiB value=7
 loader_bench go=true cap_mib=16 largest_peak_heap_mib=7 rule_cap_mib=16
 ```
 
+## Re-run with schema-valid fixtures
+
+The #178 review found that the fixtures weren't all schema-valid, and that a trial compared only the result's length. #166's remainder fixed both:
+
+- `issue` pads `native_state` (4,096-byte cap) and `pull_request` pads `head`, instead of `title` (512-byte cap);
+- the pull request's link uses the `fixes` relation instead of the unsupported `closes`;
+- each row carries its 32 columns in `cells`, as `combine/row@1` requires;
+- a trial compares the result's SHA-256;
+- the bench checks every decision input's result at the ceiling against its record type.
+
+A non-ignored test, `the_bench_fixtures_return_schema_valid_records`, checks each fixture's result the same way.
+
+- **Command:** `sh tools/loader-bench` (exit 0), started outside any other lease; it took the large tier itself.
+- **Code:** this branch's `tests/loader_bench.rs` (the #166 change), on main at 7cf11bf.
+- **Date:** 2026-12-01. **Machine:** the same Apple M5 Pro, 18 cores, 64 GiB, macOS 27.2; rustc 1.98.1; release profile.
+
+Only the result sizes of `pull_request_*` (one byte shorter per record: `fixes`) and `row_*` (the `cells` object) changed. Every peak is the same as before. P is still 7 MiB, from `cli_json_2mb`, and the cap stays 16 MiB.
+
+```
+loader_bench header engine=rquickjs profile=release ceiling_mib=256 resolution_mib=1 runs_per_trial=2
+loader_bench input name=minimal set=decision records=0 result_bytes=2 cli_bytes=0 pad=0
+loader_bench input name=issue_500 set=decision records=500 result_bytes=514953 cli_bytes=0 pad=530
+loader_bench input name=issue_1000 set=decision records=1000 result_bytes=1030454 cli_bytes=0 pad=530
+loader_bench input name=pull_request_500 set=decision records=500 result_bytes=516343 cli_bytes=0 pad=500
+loader_bench input name=pull_request_1000 set=decision records=1000 result_bytes=1033344 cli_bytes=0 pad=500
+loader_bench input name=row_500 set=decision records=500 result_bytes=503761 cli_bytes=0 pad=9
+loader_bench input name=row_1000 set=decision records=1000 result_bytes=1011261 cli_bytes=0 pad=9
+loader_bench input name=log_500 set=decision records=500 result_bytes=499891 cli_bytes=0 pad=915
+loader_bench input name=log_1000 set=decision records=1000 result_bytes=999891 cli_bytes=0 pad=915
+loader_bench input name=cli_json_1mb set=decision records=1000 result_bytes=287038 cli_bytes=1000001 pad=732
+loader_bench input name=cli_json_2mb set=decision records=2000 result_bytes=574038 cli_bytes=2000001 pad=732
+loader_bench input name=log_8mb_result set=informational records=8000 result_bytes=8006891 cli_bytes=0 pad=915
+loader_bench input name=cli_json_10mb set=informational records=9900 result_bytes=2841338 cli_bytes=9900001 pad=732
+loader_bench metric=peak_heap input=minimal unit=MiB value=1
+loader_bench metric=peak_heap input=issue_500 unit=MiB value=2
+loader_bench metric=peak_heap input=issue_1000 unit=MiB value=4
+loader_bench metric=peak_heap input=pull_request_500 unit=MiB value=2
+loader_bench metric=peak_heap input=pull_request_1000 unit=MiB value=4
+loader_bench metric=peak_heap input=row_500 unit=MiB value=3
+loader_bench metric=peak_heap input=row_1000 unit=MiB value=5
+loader_bench metric=peak_heap input=log_500 unit=MiB value=2
+loader_bench metric=peak_heap input=log_1000 unit=MiB value=3
+loader_bench metric=peak_heap input=cli_json_1mb unit=MiB value=4
+loader_bench metric=peak_heap input=cli_json_2mb unit=MiB value=7
+loader_bench metric=peak_heap input=log_8mb_result unit=MiB value=20
+loader_bench metric=peak_heap input=cli_json_10mb unit=MiB value=34
+loader_bench metric=largest_peak_heap input=cli_json_2mb unit=MiB value=7
+loader_bench go=true cap_mib=16 largest_peak_heap_mib=7 rule_cap_mib=16
+```
+
 ## Re-run at the M3-L4 caps (run 157)
 
 The result is **go=true**. M3-L4 cut the result cap to 983,040 bytes (960 KiB), the record cap to 8,192 bytes, a table to 1,000 records and CLI output to 2,000,000 bytes, and added a 1,000-point series cap. The decision set is unchanged and the heap cap stays 16 MiB; only the two informational inputs moved to the new caps.
@@ -150,7 +200,7 @@ The informational inputs, replacing `log_8mb_result` and `cli_json_10mb`:
 | `log_result_cap` | informational | 953 | 952,891 | 0 | 915 | 3 |
 | `cli_json_cap` | informational | 1,985 | 569,733 | 1,985,001 | 732 | 7 |
 
-`log_result_cap` is within [95%, 100%] of `RESULT_MAX_BYTES` (983,040): 96.9%. `cli_json_cap` is within [99%, 100%] of `CLI_OUTPUT_MAX_BYTES` (2,000,000): 99.25%. The decision inputs and their peaks are identical to the run above (P = 7 MiB, from `cli_json_2mb`).
+`log_result_cap` is within [95%, 100%] of `RESULT_MAX_BYTES` (983,040): 96.9%. `cli_json_cap` is within [99%, 100%] of `CLI_OUTPUT_MAX_BYTES` (2,000,000): 99.25%. The decision inputs and their peaks are identical to the final run at 16 MiB above (P = 7 MiB, from `cli_json_2mb`). This run predates #166's schema-valid fixtures (Re-run with schema-valid fixtures, above): it ran on the earlier fixtures, so its `pull_request_*` and `row_*` result sizes are the older ones. That change moved no peak. Its check of every decision input's result against its record type now skips the 1,000-record inputs, whose results (about 1 MB) are over the 960 KiB result cap; `the_bench_fixtures_return_schema_valid_records` still checks every fixture's records.
 
 Known limits, updated: at 16 MiB a result at the 960 KiB result cap needs 3 MiB, and CLI output at the 2 MB cap needs 7 MiB, so both fit with margin. The earlier limits (a result near 8 MiB needing 20 MiB, CLI output near 10 MB needing 34 MiB) no longer apply, because those inputs can't reach the loader any more.
 

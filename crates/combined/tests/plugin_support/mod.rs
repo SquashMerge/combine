@@ -17,6 +17,7 @@ use combined::rpc::ServeOptions;
 use combined::testing::{FixedHostTrust, HeldLoaderEngine, WireClient};
 use serde_json::{json, Value};
 
+use crate::mcp_era::Era;
 use crate::mcp_support::{cwd_caller, wire_options, McpWire};
 use crate::panel_support::{watch_panels, PanelRig, PanelServerConfig, START_WALL_MS, WAIT};
 
@@ -137,7 +138,7 @@ impl World {
             ..PanelServerConfig::default()
         });
         let term = rig.spawn_terminal();
-        let mut mcp = McpWire::open(&rig, cwd_caller(&rig));
+        let mut mcp = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
         mcp.wait_loaded();
         let space = rig.space.clone();
         let client = rig.client();

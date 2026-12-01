@@ -4,7 +4,7 @@
     "input": {
       "space": "/work/p",
       "panel": "p1",
-      "manifestHash": "abababababababababababababababababababababababababababababababab",
+      "manifestHash": "4a9e5aece1cf3e469c7ea54513e3d2f6fb05e5253e076ca64a04dacdec90a9ee",
       "approved": false,
       "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\",\"gh\"]},\"paging\":{\"key\":\"next\",\"mode\":\"cursor\"},\"panel_type\":\"log\",\"params\":{\"label\":\"a \\\"b\\\"\\n\",\"limit\":50,\"opts\":{\"a\":[1,2],\"b\":1},\"project\":\"APP\"},\"plugin\":{\"hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{\"jira.project\":\"APP\",\"jira.site\":\"é\"},\"space\":\"/work/p\",\"version\":1}",
       "params": [
@@ -62,7 +62,7 @@
       "    jira.project = \"APP\" (approved)",
       "    jira.site = \"\\u{00E9}\" (not approved yet)",
       "  also: p2, p3",
-      "  manifest hash: abababababababababababababababababababababababababababababababab"
+      "  manifest hash: 4a9e5aece1cf3e469c7ea54513e3d2f6fb05e5253e076ca64a04dacdec90a9ee"
     ]
   },
   {
@@ -70,7 +70,7 @@
     "input": {
       "space": "/my work/é",
       "panel": "my panel",
-      "manifestHash": "abababababababababababababababababababababababababababababababab",
+      "manifestHash": "1eec2ec5b1a7ee1d921ed08ae94b912a6a909915c4d6098ce10ccac8be9c968a",
       "approved": false,
       "manifest": "{\"capabilities\":{\"cli\":[]},\"paging\":null,\"panel_type\":\"x y\",\"params\":{},\"plugin\":{\"hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"name\":\"it's\",\"release\":\"2.0.1\",\"scope\":\"project\"},\"selection\":null,\"settings\":{},\"space\":\"/my work/é\",\"version\":1}",
       "params": [],
@@ -85,7 +85,7 @@
       "  paging: none",
       "  params: none",
       "  space settings read: none",
-      "  manifest hash: abababababababababababababababababababababababababababababababab"
+      "  manifest hash: 1eec2ec5b1a7ee1d921ed08ae94b912a6a909915c4d6098ce10ccac8be9c968a"
     ]
   },
   {
@@ -93,7 +93,7 @@
     "input": {
       "space": "/work/p",
       "panel": "p1",
-      "manifestHash": "abababababababababababababababababababababababababababababababab",
+      "manifestHash": "e0fead770ccecc74b59e61b329d30e4252a48cb54d137b498844103212fe2008",
       "approved": false,
       "manifest": "{\"capabilities\":{\"cli\":[\"a\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{\"n\":1,\"s\":\"x\"},\"plugin\":{\"hash\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"name\":\"jira\",\"release\":\"1.0.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{},\"space\":\"/work/p\",\"version\":1}",
       "params": [
@@ -123,7 +123,7 @@
       "    n = 1 (level unknown)",
       "    s = \"x\" (level unknown)",
       "  space settings read: none",
-      "  manifest hash: abababababababababababababababababababababababababababababababab"
+      "  manifest hash: e0fead770ccecc74b59e61b329d30e4252a48cb54d137b498844103212fe2008"
     ]
   },
   {
@@ -131,7 +131,7 @@
     "input": {
       "space": "/work/p",
       "panel": "p1",
-      "manifestHash": "abababababababababababababababababababababababababababababababab",
+      "manifestHash": "732322c128ed67841ef5aa42c7cd04ffcd74a61b2d17d710cd502b713d62930d",
       "approved": false,
       "manifest": "{\"version\":2}",
       "params": [],

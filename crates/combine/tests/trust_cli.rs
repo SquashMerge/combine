@@ -480,6 +480,30 @@ fn the_confirmation_shows_the_panel_type_and_paging_from_the_hashed_manifest() {
 }
 
 #[test]
+fn list_shows_the_hash_of_the_manifest_text_not_the_status() {
+    let manifest = stub_manifest();
+    let hash = sha256_hex(&manifest);
+    // The status names another hash: only the manifest text's own is shown.
+    let other = "cd".repeat(32);
+    let stub = Stub::start(Some(stub_panel(manifest, other.clone(), 100)), false);
+    let cfg = ShortTempDir::new();
+    let outcome = trust(
+        &TrustAction::List,
+        None,
+        &stub.socket,
+        cfg.path(),
+        &mut Scripted::answering(false),
+    );
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert!(
+        outcome.out.ends_with(&format!("  manifest hash: {hash}\n")),
+        "{}",
+        outcome.out
+    );
+    assert!(!outcome.out.contains(&other), "{}", outcome.out);
+}
+
+#[test]
 fn a_manifest_with_a_field_the_confirmation_doesnt_show_is_refused() {
     for manifest in [
         stub_manifest().replace(r#""selection":null"#, r#""selection":{"x":1}"#),

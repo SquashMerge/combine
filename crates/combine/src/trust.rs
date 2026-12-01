@@ -85,6 +85,8 @@ pub fn quote_value(value: &Value) -> String {
 /// An execution manifest as the display and the approval use it. Every field of the hashed text
 /// is here: the display is drawn from it alone, never from the panel's status.
 struct Manifest {
+    /// The SHA-256 of the manifest text: what an approval names.
+    hash: String,
     space: String,
     /// `<plugin>@<major>/<panel type>`.
     reference: String,
@@ -149,6 +151,7 @@ fn parse_manifest(text: &str) -> Option<Manifest> {
     let release = plugin["release"].as_str()?;
     let major = release.split('.').next()?;
     Some(Manifest {
+        hash: sha256_hex(text),
         space: top["space"].as_str()?.to_owned(),
         reference: format!(
             "{}@{major}/{}",
@@ -211,9 +214,9 @@ fn level_of(status: &[Value], name: &str, value: &Value) -> String {
     }
 }
 
-/// The block of one panel waiting for approval. Every value shown is the hashed manifest's;
-/// the panel's status adds only its ID, the level each parameter came from and whether each
-/// setting value is approved already.
+/// The block of one panel waiting for approval. Every value shown, its hash included, is the
+/// hashed manifest's; the panel's status adds only its ID, the level each parameter came from
+/// and whether each setting value is approved already.
 fn block(panel: &Panel, manifest: &Manifest) -> Vec<String> {
     let mut lines = vec![format!(
         "{}: untrusted, {}",
@@ -264,7 +267,7 @@ fn block(panel: &Panel, manifest: &Manifest) -> Vec<String> {
             lines.push(format!("    {key} = {} ({state})", quote_value(value)));
         }
     }
-    lines.push(format!("  manifest hash: {}", panel.hash));
+    lines.push(format!("  manifest hash: {}", manifest.hash));
     lines
 }
 

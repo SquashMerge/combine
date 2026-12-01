@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::api::PanelApi;
+use super::era::{Caching, Era};
 use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
 use super::{tool_error_code, McpServer};
 use crate::core::{
@@ -50,12 +51,12 @@ const SPACE_LOADING: &str =
     "the space's settings and plugin lockfile are still being read; try again";
 const UNTRUSTED: &str = "the execution manifest isn't approved on this host";
 const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, plugin}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, and no other field";
-/// The most bytes of the encoded `run_loader` tool result, MCP text wrapper included.
+/// The most bytes of the `run_loader` tool result in the request's era, MCP text wrapper included.
 const RUN_LOADER_REPLY_MAX: usize = 65_536;
 /// The records and errors a `run_loader` reply starts from, before it is cut to fit.
 const RUN_LOADER_RECORDS: usize = 20;
 const RUN_LOADER_ERRORS: usize = 5;
-/// The most bytes of the encoded `list_sources` tool result, MCP text wrapper included.
+/// The most bytes of the `list_sources` tool result in the request's era, MCP text wrapper included.
 const LIST_SOURCES_MAX: usize = 786_432;
 const SUBSCRIBE_ARGUMENTS: &str =
     "subscribe_events takes {topics}: topics an array of 1 to 16 strings, and no other field";
@@ -648,13 +649,14 @@ impl Reply {
         }
     }
 
-    /// The `tools/call` result JSON.
-    fn result(&self) -> String {
-        format!(
+    /// The `tools/call` result JSON in the request's era.
+    fn result(&self, era: Era) -> String {
+        let body = format!(
             r#"{{"content":[{{"type":"text","text":{}}}],"isError":{}}}"#,
             quoted(&self.text),
             self.is_error
-        )
+        );
+        era.result(&body, Caching::Uncached)
     }
 }
 
@@ -939,24 +941,25 @@ impl McpServer {
         api: &dyn PanelApi,
         closed: &AtomicBool,
         id: &str,
+        era: Era,
     ) -> Option<String> {
         let (reply, entry) = match tool {
             Tool::Create => self.create(arguments, api, closed),
             Tool::Update => self.update(arguments, api, closed),
             Tool::Show => self.show(arguments, api, closed),
             Tool::Remove => self.remove(arguments, api, closed),
-            Tool::Status => return Some(self.status(arguments, api).result()),
-            Tool::List => return Some(self.list(arguments, api, id)),
-            Tool::Emit => return Some(self.emit_event(arguments, api)),
-            Tool::ListTopics => return Some(self.list_event_topics(arguments, api, id)),
-            Tool::RunLoader => return Some(self.run_loader(arguments, api)),
-            Tool::ListSources => return Some(self.list_sources(arguments, api, id)),
-            Tool::Subscribe => return Some(self.subscribe_events(arguments, api)),
-            Tool::Unsubscribe => return Some(self.unsubscribe_events(arguments, api)),
+            Tool::Status => return Some(self.status(arguments, api).result(era)),
+            Tool::List => return Some(self.list(arguments, api, id, era)),
+            Tool::Emit => return Some(self.emit_event(arguments, api, era)),
+            Tool::ListTopics => return Some(self.list_event_topics(arguments, api, id, era)),
+            Tool::RunLoader => return Some(self.run_loader(arguments, api, era)),
+            Tool::ListSources => return Some(self.list_sources(arguments, api, id, era)),
+            Tool::Subscribe => return Some(self.subscribe_events(arguments, api, era)),
+            Tool::Unsubscribe => return Some(self.unsubscribe_events(arguments, api, era)),
             Tool::RefreshPanel => self.refresh_panel(arguments, api),
         };
         self.audit_call(tool, &entry);
-        reply.map(|reply| reply.result())
+        reply.map(|reply| reply.result(era))
     }
 
     fn audit_call(&self, tool: Tool, entry: &Entry) {
@@ -1332,25 +1335,25 @@ impl McpServer {
 
     /// The result JSON of `list_panels`: the largest prefix of the panels, sorted by id, that
     /// fits one frame.
-    fn list(&self, arguments: Option<&RawValue>, api: &dyn PanelApi, id: &str) -> String {
+    fn list(&self, arguments: Option<&RawValue>, api: &dyn PanelApi, id: &str, era: Era) -> String {
         if let Err(error) = parse_args::<ListArgs>(arguments) {
-            return error.reply().result();
+            return error.reply().result(era);
         }
         let list = match api.list() {
             Ok(list) => list,
-            Err(error) => return ToolError::api(&error).reply().result(),
+            Err(error) => return ToolError::api(&error).reply().result(era),
         };
         let dropped = match api.layout_dropped() {
             Ok(Some(notice)) => to_json(&notice),
             Ok(None) => "null".to_owned(),
-            Err(error) => return ToolError::api(&error).reply().result(),
+            Err(error) => return ToolError::api(&error).reply().result(era),
         };
         let mut views: Vec<&PanelView> = list.panels.iter().collect();
         views.sort_by(|a, b| a.id.cmp(&b.id));
         let scheduled = if views.iter().any(|view| view.file.body.renderer().is_none()) {
             match api.plugin_panels() {
                 Ok(scheduled) => scheduled,
-                Err(error) => return ToolError::api(&error).reply().result(),
+                Err(error) => return ToolError::api(&error).reply().result(era),
             }
         } else {
             Vec::new()
@@ -1385,7 +1388,7 @@ impl McpServer {
                 text,
                 is_error: false,
             }
-            .result()
+            .result(era)
         };
         let full = result_of(count);
         if fits(Some(id), &full) {
@@ -1426,7 +1429,7 @@ impl McpServer {
     }
 
     /// The result JSON of `emit_event`, with its audit line written.
-    fn emit_event(&self, arguments: Option<&RawValue>, api: &dyn PanelApi) -> String {
+    fn emit_event(&self, arguments: Option<&RawValue>, api: &dyn PanelApi, era: Era) -> String {
         let text = arguments.map_or("{}", |raw| raw.get());
         let parsed: Result<EmitArgs<'_>, ToolError> = if text.trim_start().starts_with('{') {
             serde_json::from_str(text).map_err(|_| ToolError::invalid(EMIT_ARGUMENTS))
@@ -1435,18 +1438,18 @@ impl McpServer {
         };
         let args = match parsed {
             Ok(args) => args,
-            Err(error) => return self.emit_refused(None, error),
+            Err(error) => return self.emit_refused(None, error, era),
         };
         let topic = args.topic.as_deref();
         let Some(named) = topic else {
-            return self.emit_refused(None, ToolError::required("topic"));
+            return self.emit_refused(None, ToolError::required("topic"), era);
         };
         let Some(raw) = args.payload else {
-            return self.emit_refused(topic, ToolError::required("payload"));
+            return self.emit_refused(topic, ToolError::required("payload"), era);
         };
         let payload = raw.get();
         if let Err(refusal) = check_emit(named, payload, &self.events) {
-            return self.emit_refused(topic, emit_refusal(refusal, &self.events));
+            return self.emit_refused(topic, emit_refusal(refusal, &self.events), era);
         }
         if !self.take_emit_token() {
             let error = ToolError::new(
@@ -1456,7 +1459,7 @@ impl McpServer {
                     self.events.emit_per_sec, self.events.emit_burst
                 ),
             );
-            return self.emit_refused(topic, error);
+            return self.emit_refused(topic, error, era);
         }
         match api.emit(named, payload, self.caller.terminal.as_ref()) {
             Ok(Ok(cursor)) => {
@@ -1470,16 +1473,16 @@ impl McpServer {
                     ),
                     is_error: false,
                 }
-                .result()
+                .result(era)
             }
-            Ok(Err(refusal)) => self.emit_refused(topic, emit_refusal(refusal, &self.events)),
-            Err(error) => self.emit_refused(topic, ToolError::api(&error)),
+            Ok(Err(refusal)) => self.emit_refused(topic, emit_refusal(refusal, &self.events), era),
+            Err(error) => self.emit_refused(topic, ToolError::api(&error), era),
         }
     }
 
-    fn emit_refused(&self, topic: Option<&str>, error: ToolError) -> String {
+    fn emit_refused(&self, topic: Option<&str>, error: ToolError, era: Era) -> String {
         self.audit_emit(topic, Err(error.code));
-        error.reply().result()
+        error.reply().result(era)
     }
 
     /// Writes the one audit line of a `subscribe_events` call: the caller's terminal, then its
@@ -1509,7 +1512,12 @@ impl McpServer {
     }
 
     /// The result JSON of `subscribe_events`, with its audit line written.
-    fn subscribe_events(&self, arguments: Option<&RawValue>, api: &dyn PanelApi) -> String {
+    fn subscribe_events(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        era: Era,
+    ) -> String {
         let text = arguments.map_or("{}", |raw| raw.get());
         let parsed: Result<SubscribeArgs, ToolError> = if text.trim_start().starts_with('{') {
             serde_json::from_str(text).map_err(|_| ToolError::invalid(SUBSCRIBE_ARGUMENTS))
@@ -1518,13 +1526,13 @@ impl McpServer {
         };
         let args = match parsed {
             Ok(args) => args,
-            Err(error) => return self.subscribe_refused(None, error),
+            Err(error) => return self.subscribe_refused(None, error, era),
         };
         let Some(patterns) = args.topics else {
-            return self.subscribe_refused(None, ToolError::required("topics"));
+            return self.subscribe_refused(None, ToolError::required("topics"), era);
         };
         if let Err(refusal) = check_patterns(&patterns) {
-            return self.subscribe_refused(None, pattern_refusal(refusal));
+            return self.subscribe_refused(None, pattern_refusal(refusal), era);
         }
         let terminal = match (&self.caller.terminal, self.caller.by) {
             (Some(terminal), CallerMatch::Terminal) => terminal,
@@ -1533,7 +1541,7 @@ impl McpServer {
                     "caller_not_terminal",
                     "only an agent matched by its own terminal (HC_TERMINAL_ID and HC_TERMINAL_SOCKET) can subscribe; this caller was matched by its working directory",
                 );
-                return self.subscribe_refused(Some(&patterns), error);
+                return self.subscribe_refused(Some(&patterns), error, era);
             }
         };
         match api.subscribe(terminal, &patterns) {
@@ -1551,20 +1559,27 @@ impl McpServer {
                     ),
                     is_error: false,
                 }
-                .result()
+                .result(era)
             }
-            Ok(Err(refusal)) => self.subscribe_refused(Some(&patterns), subscribe_refusal(refusal)),
-            Err(error) => self.subscribe_refused(Some(&patterns), ToolError::api(&error)),
+            Ok(Err(refusal)) => {
+                self.subscribe_refused(Some(&patterns), subscribe_refusal(refusal), era)
+            }
+            Err(error) => self.subscribe_refused(Some(&patterns), ToolError::api(&error), era),
         }
     }
 
-    fn subscribe_refused(&self, patterns: Option<&[String]>, error: ToolError) -> String {
+    fn subscribe_refused(&self, patterns: Option<&[String]>, error: ToolError, era: Era) -> String {
         self.audit_subscribe(patterns, Some(error.code));
-        error.reply().result()
+        error.reply().result(era)
     }
 
     /// The result JSON of `unsubscribe_events`, with its audit line written.
-    fn unsubscribe_events(&self, arguments: Option<&RawValue>, api: &dyn PanelApi) -> String {
+    fn unsubscribe_events(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        era: Era,
+    ) -> String {
         let text = arguments.map_or("{}", |raw| raw.get());
         let parsed: Result<UnsubscribeArgs, ToolError> = if text.trim_start().starts_with('{') {
             serde_json::from_str(text).map_err(|_| ToolError::invalid(UNSUBSCRIBE_ARGUMENTS))
@@ -1584,9 +1599,9 @@ impl McpServer {
                     text: format!(r#"{{"ended":{ended}}}"#),
                     is_error: false,
                 }
-                .result(),
+                .result(era),
             ),
-            Err(error) => (format!("error={}", error.code), error.reply().result()),
+            Err(error) => (format!("error={}", error.code), error.reply().result(era)),
         };
         self.audit.record(&format!(
             "mcp unsubscribe_events space={:?} terminal={} {end}",
@@ -1632,9 +1647,9 @@ impl McpServer {
     }
 
     /// The result JSON of `run_loader`, with its audit line written.
-    fn run_loader(&self, arguments: Option<&RawValue>, api: &dyn PanelApi) -> String {
+    fn run_loader(&self, arguments: Option<&RawValue>, api: &dyn PanelApi, era: Era) -> String {
         let mut record_type = None;
-        let (reply, end) = match self.run_loader_call(arguments, api, &mut record_type) {
+        let (reply, end) = match self.run_loader_call(arguments, api, &mut record_type, era) {
             Ok(done) => done,
             Err(error) => {
                 let end = LoaderEnd::Refused(error.code);
@@ -1642,7 +1657,7 @@ impl McpServer {
             }
         };
         self.audit_run_loader(record_type, &end);
-        reply.result()
+        reply.result(era)
     }
 
     /// Checks the arguments in order, runs the loader and shapes the reply. `record_type` is set
@@ -1652,6 +1667,7 @@ impl McpServer {
         arguments: Option<&RawValue>,
         api: &dyn PanelApi,
         record_type: &mut Option<&'static str>,
+        era: Era,
     ) -> Result<(Reply, LoaderEnd), ToolError> {
         let args: RunLoaderArgs<'_> = {
             let text = arguments.map_or("{}", |raw| raw.get());
@@ -1719,6 +1735,7 @@ impl McpServer {
             &finish_run(registry, &descriptor, &run),
             &run,
             descriptor.record_type.name(),
+            era,
         ))
     }
 
@@ -1769,10 +1786,16 @@ impl McpServer {
 
     /// The result JSON of `list_sources`: the settings state and the largest prefix of the sources
     /// whose encoded result stays under the cap and fits one frame. Env names, never values.
-    fn list_sources(&self, arguments: Option<&RawValue>, api: &dyn PanelApi, id: &str) -> String {
+    fn list_sources(
+        &self,
+        arguments: Option<&RawValue>,
+        api: &dyn PanelApi,
+        id: &str,
+        era: Era,
+    ) -> String {
         if let Err(error) = parse_args::<ListArgs>(arguments) {
             self.audit_list_sources(Err(error.code));
-            return error.reply().result();
+            return error.reply().result(era);
         }
         let catalog = api.list_sources();
         let sources: Vec<SourceJson<'_>> = catalog.sources.iter().map(SourceJson::of).collect();
@@ -1786,7 +1809,7 @@ impl McpServer {
                 }),
                 is_error: false,
             }
-            .result()
+            .result(era)
         };
         let ok = |result: &str| result.len() < LIST_SOURCES_MAX && fits(Some(id), result);
         let count = sources.len();
@@ -1816,14 +1839,15 @@ impl McpServer {
         arguments: Option<&RawValue>,
         api: &dyn PanelApi,
         id: &str,
+        era: Era,
     ) -> String {
         let args: ListTopicsArgs = match parse_args(arguments) {
             Ok(args) => args,
-            Err(error) => return error.reply().result(),
+            Err(error) => return error.reply().result(era),
         };
         let list = match api.list_topics() {
             Ok(list) => list,
-            Err(error) => return ToolError::api(&error).reply().result(),
+            Err(error) => return ToolError::api(&error).reply().result(era),
         };
         let typescript = args.typescript == Some(true);
         let entries: Vec<String> = list.topics.iter().map(topic_json).collect();
@@ -1846,7 +1870,7 @@ impl McpServer {
                 text,
                 is_error: false,
             }
-            .result()
+            .result(era)
         };
         let ok =
             |result: &str| result.len() < self.events.list_topics_max && fits(Some(id), result);
@@ -2102,7 +2126,8 @@ enum LoaderEnd {
 fn loader_engine_error(error: &LoaderEngineError) -> ToolError {
     match error {
         LoaderEngineError::Busy { .. } => ToolError::new("busy", error.to_string()),
-        LoaderEngineError::Unavailable(_) => {
+        // run_loader's runs have no fence, so this never comes; it isn't busy.
+        LoaderEngineError::Unavailable(_) | LoaderEngineError::Cancelled => {
             ToolError::new("loader_unavailable", error.to_string())
         }
     }
@@ -2114,7 +2139,12 @@ fn quoted_or_null(text: Option<&str>) -> String {
 
 /// The reply of a run that reached the engine: a result with `isError: false`, even for a failed
 /// run. The field order is part of the contract.
-fn loader_reply(report: &RunReport, run: &LoaderRun, record_type: &str) -> (Reply, LoaderEnd) {
+fn loader_reply(
+    report: &RunReport,
+    run: &LoaderRun,
+    record_type: &str,
+    era: Era,
+) -> (Reply, LoaderEnd) {
     let trace = run.trace.to_json();
     let (outcome, error, valid, end) = match report {
         RunReport::Failed(failure) => (
@@ -2183,10 +2213,10 @@ fn loader_reply(report: &RunReport, run: &LoaderRun, record_type: &str) -> (Repl
     };
     let mut k = records.len();
     let mut j = errors.len();
-    while text_with(k, j).result().len() > RUN_LOADER_REPLY_MAX && k > 0 {
+    while text_with(k, j).result(era).len() > RUN_LOADER_REPLY_MAX && k > 0 {
         k -= 1;
     }
-    while text_with(k, j).result().len() > RUN_LOADER_REPLY_MAX && j > 0 {
+    while text_with(k, j).result(era).len() > RUN_LOADER_REPLY_MAX && j > 0 {
         j -= 1;
     }
     (text_with(k, j), end)

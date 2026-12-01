@@ -1,6 +1,8 @@
 #![cfg(feature = "test-support")]
 //! `panel_status` over a real channel shows what each connected client reported drawing.
 
+#[macro_use]
+mod mcp_era;
 mod common;
 mod daemon_support;
 mod mcp_support;
@@ -10,15 +12,15 @@ use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorCode, GetPanel, PanelError, PanelState, RenderStatus,
     ReportRender, RequestId,
 };
+use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::PanelRig;
 use serde_json::json;
 
-#[test]
-fn panel_status_shows_a_clients_render_failed() {
+fn panel_status_shows_a_clients_render_failed(era: Era) {
     let rig = PanelRig::with_options(wire_options());
     rig.spawn_terminal();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), era);
     wire.wait_loaded();
 
     let created = wire.tool(
@@ -75,3 +77,5 @@ fn panel_status_shows_a_clients_render_failed() {
         }])
     );
 }
+
+both_eras!(panel_status_shows_a_clients_render_failed);

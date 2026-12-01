@@ -5,6 +5,7 @@
 //! reply, which a later loop pass has already pumped.
 
 mod daemon_support;
+mod mcp_era;
 mod mcp_support;
 mod panel_support;
 
@@ -20,6 +21,7 @@ use combined::testing::{FakeConfig, FakePromptEnd, FakeSendAnswer, WireClient};
 use daemon_support::{
     combined_command, wait_until, write_daemon_config, DaemonPaths, ShortTempDir,
 };
+use mcp_era::Era;
 use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire};
 use panel_support::{PanelServer, PanelServerConfig};
 use serde_json::{json, Value};
@@ -107,11 +109,11 @@ fn set_state(server: &PanelServer, term: &TermId, state: AgentState) {
 
 /// An open channel for the terminal, as an agent in it has.
 fn subscriber(server: &PanelServer, term: &TermId) -> McpWire {
-    McpWire::open(server, terminal_caller(server, term))
+    McpWire::open(server, terminal_caller(server, term), Era::Legacy)
 }
 
 fn emitter(server: &PanelServer) -> McpWire {
-    McpWire::open(server, cwd_caller(server))
+    McpWire::open(server, cwd_caller(server), Era::Legacy)
 }
 
 fn subscribe(wire: &mut McpWire, topics: Value) -> Value {

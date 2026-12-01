@@ -2,6 +2,8 @@
 //! `create_panel` with renderer `records` over a real MCP channel: the panel it makes, and each
 //! argument it refuses.
 
+#[macro_use]
+mod mcp_era;
 mod common;
 mod daemon_support;
 mod mcp_support;
@@ -9,16 +11,17 @@ mod panel_support;
 
 use combine_protocol::{CreatedBy, PanelState, Renderer};
 use combined::model::{Lifetime, PanelBody};
+use mcp_era::Era;
 use mcp_support::{cwd_caller, wire_options, McpWire};
 use panel_support::PanelRig;
 use serde_json::{json, Value};
 
 const FIELDS_RULE: &str = "records, columns and x_axis go only with renderer records";
 
-fn rig_and_wire() -> (PanelRig, McpWire) {
+fn rig_and_wire(era: Era) -> (PanelRig, McpWire) {
     let rig = PanelRig::with_options(wire_options());
     rig.spawn_terminal();
-    let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+    let mut wire = McpWire::open(&rig, cwd_caller(&rig), era);
     wire.wait_loaded();
     (rig, wire)
 }
@@ -58,9 +61,8 @@ fn refused(wire: &mut McpWire, arguments: Value, code: &str, field: Option<&str>
     result.body["error"]["message"].as_str().unwrap().to_owned()
 }
 
-#[test]
-fn a_records_panel_is_made_validated_scratch_and_unplaced() {
-    let (rig, mut wire) = rig_and_wire();
+fn a_records_panel_is_made_validated_scratch_and_unplaced(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let created = wire.tool(
         "create_panel",
         json!({"renderer": "records", "records": log_envelope(), "id": "rec", "title": "Log"}),
@@ -85,9 +87,10 @@ fn a_records_panel_is_made_validated_scratch_and_unplaced() {
     assert_eq!(listed.body["panels"][0]["placement"], Value::Null);
 }
 
-#[test]
-fn a_row_records_panel_takes_columns_and_a_series_takes_x_axis() {
-    let (_rig, mut wire) = rig_and_wire();
+both_eras!(a_records_panel_is_made_validated_scratch_and_unplaced);
+
+fn a_row_records_panel_takes_columns_and_a_series_takes_x_axis(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(era);
     let rows = wire.tool(
         "create_panel",
         json!({"renderer": "records", "records": row_envelope(), "columns": columns(), "lifetime": "scratch"}),
@@ -111,9 +114,10 @@ fn a_row_records_panel_takes_columns_and_a_series_takes_x_axis() {
     assert_eq!(series.body["state"], "validated");
 }
 
-#[test]
-fn a_repeated_idempotency_key_returns_the_panel_and_writes_nothing() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(a_row_records_panel_takes_columns_and_a_series_takes_x_axis);
+
+fn a_repeated_idempotency_key_returns_the_panel_and_writes_nothing(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let arguments =
         json!({"renderer": "records", "records": log_envelope(), "idempotency_key": "k"});
     let first = wire.tool("create_panel", arguments.clone());
@@ -127,9 +131,10 @@ fn a_repeated_idempotency_key_returns_the_panel_and_writes_nothing() {
     assert_eq!(after, before);
 }
 
-#[test]
-fn a_records_panel_refuses_what_it_does_not_take() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(a_repeated_idempotency_key_returns_the_panel_and_writes_nothing);
+
+fn a_records_panel_refuses_what_it_does_not_take(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let records = log_envelope();
     let message = refused(
         &mut wire,
@@ -179,9 +184,10 @@ fn a_records_panel_refuses_what_it_does_not_take() {
     assert!(rig.list_ids().is_empty());
 }
 
-#[test]
-fn the_records_check_refuses_as_a_field() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(a_records_panel_refuses_what_it_does_not_take);
+
+fn the_records_check_refuses_as_a_field(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     let mut bad = log_envelope();
     bad["records"] = json!([{"at": "2023-11-14T22:00:00Z"}]);
     refused(
@@ -219,9 +225,10 @@ fn the_records_check_refuses_as_a_field() {
     assert!(rig.list_ids().is_empty());
 }
 
-#[test]
-fn records_columns_and_x_axis_go_only_with_renderer_records() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(the_records_check_refuses_as_a_field);
+
+fn records_columns_and_x_axis_go_only_with_renderer_records(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     for renderer in ["markdown", "mermaid"] {
         for extra in [
             json!({"records": log_envelope()}),
@@ -240,9 +247,10 @@ fn records_columns_and_x_axis_go_only_with_renderer_records() {
     assert!(rig.list_ids().is_empty());
 }
 
-#[test]
-fn records_columns_and_x_axis_are_refused_on_the_plugin_form() {
-    let (rig, mut wire) = rig_and_wire();
+both_eras!(records_columns_and_x_axis_go_only_with_renderer_records);
+
+fn records_columns_and_x_axis_are_refused_on_the_plugin_form(era: Era) {
+    let (rig, mut wire) = rig_and_wire(era);
     for extra in [
         json!({"records": log_envelope()}),
         json!({"columns": columns()}),
@@ -258,3 +266,5 @@ fn records_columns_and_x_axis_are_refused_on_the_plugin_form() {
     }
     assert!(rig.list_ids().is_empty());
 }
+
+both_eras!(records_columns_and_x_axis_are_refused_on_the_plugin_form);

@@ -46,12 +46,12 @@ use crate::core::{
     ManifestRefusal, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
     PanelStore, PanelView, PluginPanelStatus, RecordTypeRegistry, RefreshRefusal, Refreshed,
     RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDone, RunOrder, RunOutcome,
-    RunReport, ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket,
-    Spawns, StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
-    TerminalActions, TerminalList, TopicList, UserApproval, WatchError, LAYOUT_FILE,
-    MANIFEST_STILL_READING, PANELS_DIR,
+    RunReport, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpawnEffect,
+    SpawnTicket, Spawns, StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed,
+    TerminalAction, TerminalActions, TerminalList, TopicList, UserApproval, WatchError,
+    LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
 };
-use crate::mcp_server::{McpAudit, McpOptions};
+use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
 use crate::model::{
     EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, SpaceFile, SpaceId,
     TermEvent, TermInfo, TileId,
@@ -59,7 +59,7 @@ use crate::model::{
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
     FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
-    PromptOutcome, StoreError, TerminalBackend, TrustWriteError, WallClock,
+    PromptOutcome, RunFence, StoreError, TerminalBackend, TrustWriteError, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -431,6 +431,8 @@ struct Server {
     /// How a spawned loader run reports back; the loop keeps a sender so the receiver stays open.
     runs_tx: mpsc::UnboundedSender<RunDone>,
     runs: mpsc::UnboundedReceiver<RunDone>,
+    /// Each scheduled run in flight's fence, cancelled when the scheduler withdraws the run.
+    run_fences: BTreeMap<RunTicket, RunFence>,
     /// The host trust's hook leaves a token here when trust.json or the plugin store changed.
     trust_wake: mpsc::Receiver<()>,
     /// How a spawned approval write reports back; the loop keeps a sender so the receiver stays
@@ -644,6 +646,7 @@ pub async fn serve_watched(
         scheduler: Scheduler::new(scheduler_settings),
         runs_tx,
         runs,
+        run_fences: BTreeMap::new(),
         trust_wake,
         approvals_tx,
         approvals,
@@ -718,9 +721,57 @@ pub async fn serve_watched(
     result.and(flushed)
 }
 
+/// Applies a batch's withdrawals before anything else in it, and returns the rest in order.
+/// Every fence the batch closes is closed before a read, run or write of the batch launches, so
+/// a worker that wins its claim did so before the batch's reads began. A run the batch both
+/// orders and withdraws gets a fence that is already closed, so it never starts.
+fn withdraw_first(
+    effects: Vec<SchedulerEffect>,
+    fences: &mut BTreeMap<RunTicket, RunFence>,
+) -> Vec<SchedulerEffect> {
+    let (withdrawals, rest): (Vec<_>, Vec<_>) = effects
+        .into_iter()
+        .partition(|effect| matches!(effect, SchedulerEffect::Cancel(_)));
+    let ordered: BTreeSet<RunTicket> = rest
+        .iter()
+        .filter_map(|effect| match effect {
+            SchedulerEffect::Run(order) => Some(order.ticket),
+            _ => None,
+        })
+        .collect();
+    for effect in withdrawals {
+        if let SchedulerEffect::Cancel(ticket) = effect {
+            if ordered.contains(&ticket) {
+                fence_for(fences, ticket).cancel();
+            } else {
+                cancel_fence(fences, ticket);
+            }
+        }
+    }
+    rest
+}
+
+/// Withdraws the run `ticket`, if it is in flight.
+fn cancel_fence(fences: &BTreeMap<RunTicket, RunFence>, ticket: RunTicket) {
+    if let Some(fence) = fences.get(&ticket) {
+        fence.cancel();
+    }
+}
+
+/// The fence a run about to be spawned goes with: one already closed if its batch withdrew it.
+fn fence_for(fences: &mut BTreeMap<RunTicket, RunFence>, ticket: RunTicket) -> RunFence {
+    fences.entry(ticket).or_default().clone()
+}
+
 /// Runs one scheduled loader and reports how it ended. A run the engine has no place for goes
-/// back as busy, so the scheduler tries it again.
-async fn run_order(engine: &dyn LoaderEngine, wall: &dyn WallClock, order: RunOrder) -> RunDone {
+/// back as busy, so the scheduler tries it again; one withdrawn through `fence` before it
+/// started goes back as skipped.
+async fn run_order(
+    engine: &dyn LoaderEngine,
+    wall: &dyn WallClock,
+    order: RunOrder,
+    fence: RunFence,
+) -> RunDone {
     let RunOrder {
         ticket,
         space,
@@ -735,12 +786,13 @@ async fn run_order(engine: &dyn LoaderEngine, wall: &dyn WallClock, order: RunOr
         params,
         allowed_cli: Some(allowed_cli),
     };
-    match engine.run_scheduled(space, request).await {
+    match engine.run_scheduled(space, request, fence).await {
         Ok(run) => RunDone::Finished {
             ticket,
             result: scheduled_result(&descriptor, &run),
         },
         Err(LoaderEngineError::Busy { .. }) => RunDone::Busy { ticket },
+        Err(LoaderEngineError::Cancelled) => RunDone::Skipped { ticket },
         Err(LoaderEngineError::Unavailable(_)) => RunDone::Finished {
             ticket,
             result: ScheduledResult {
@@ -961,9 +1013,17 @@ impl Server {
                     let now = self.clock.now();
                     match done {
                         RunDone::Finished { ticket, result } => {
+                            self.run_fences.remove(&ticket);
                             self.scheduler.apply_run(ticket, result, now);
                         }
-                        RunDone::Busy { ticket } => self.scheduler.apply_engine_busy(ticket, now),
+                        RunDone::Busy { ticket } => {
+                            self.run_fences.remove(&ticket);
+                            self.scheduler.apply_engine_busy(ticket, now);
+                        }
+                        RunDone::Skipped { ticket } => {
+                            self.run_fences.remove(&ticket);
+                            self.scheduler.apply_skipped(ticket, now);
+                        }
                     }
                 }
                 Wake::TrustChanged => {
@@ -1344,13 +1404,20 @@ impl Server {
         self.queue_mcp_out(conn, DaemonMessage::McpOpened(McpOpened { request, space }));
     }
 
-    /// Hands an `mcp` frame to the connection's tool thread. With no open channel it is
-    /// ignored: `mcp` is never answered by an `error`.
+    /// Hands an `mcp` frame to the connection's tool thread, except a `notifications/cancelled`,
+    /// which is acted on here at once: it never waits, never takes one of the queue's slots and
+    /// is never answered. With no open channel a frame is ignored: `mcp` is never answered by an
+    /// `error`.
     fn mcp_message(&mut self, conn: ConnectionId, message: JsonRpcMessage) {
         let Some(link) = self.conns.get(&conn).and_then(|state| state.mcp.as_ref()) else {
             return;
         };
-        match link.offer(message) {
+        let key = match prescan(message.as_str()) {
+            Prescan::Cancel(key) => return link.cancel(&key),
+            Prescan::IgnoredCancel => return,
+            Prescan::Queue { key } => key,
+        };
+        match link.offer(message, key) {
             Offer::Queued => return,
             Offer::Full => eprintln!(
                 "combined: connection {} left more than {} MCP requests waiting; disconnecting",
@@ -2384,7 +2451,8 @@ impl Server {
                 );
             }
         }
-        for effect in self.scheduler.drain_effects() {
+        let effects = withdraw_first(self.scheduler.drain_effects(), &mut self.run_fences);
+        for effect in effects {
             match effect {
                 SchedulerEffect::ReadSpaceFile { space, file } => {
                     self.layout_queue
@@ -2395,10 +2463,12 @@ impl Server {
                     let engine = Arc::clone(&self.loader_engine);
                     let wall = Arc::clone(&self.wall);
                     let done = self.runs_tx.clone();
+                    let fence = fence_for(&mut self.run_fences, order.ticket);
                     tokio::spawn(async move {
-                        let _ = done.send(run_order(&*engine, &*wall, order).await);
+                        let _ = done.send(run_order(&*engine, &*wall, order, fence).await);
                     });
                 }
+                SchedulerEffect::Cancel(ticket) => cancel_fence(&self.run_fences, ticket),
                 SchedulerEffect::RecordApproval(approval) => {
                     let trust = Arc::clone(&self.host_trust);
                     tokio::task::spawn_blocking(move || {
@@ -3466,6 +3536,61 @@ fn layout_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn order(ticket: u64) -> RunOrder {
+        RunOrder {
+            ticket: RunTicket(ticket),
+            space: SpaceId("/work/a".to_owned()),
+            panel: format!("p{ticket}"),
+            generation: 1,
+            manifest_hash: String::new(),
+            loader: Arc::from("export default function load() { return []; }"),
+            params: "{}".to_owned(),
+            allowed_cli: Vec::new(),
+            descriptor: crate::core::Descriptor::check(&crate::core::DescriptorSpec {
+                record_type: "combine/log@1",
+                paging: None,
+                columns: None,
+                x_axis: None,
+                plugin: None,
+            })
+            .expect("a descriptor"),
+        }
+    }
+
+    /// The server's order for one batch, with a worker paused between receiving run 1 and
+    /// starting it: the worker tries to start the moment the batch's read is launched, and
+    /// run 2, dispatched and withdrawn in the same batch, tries the moment it is spawned.
+    /// Neither may start: every fence the batch closes is closed before anything launches.
+    #[test]
+    fn a_batch_closes_its_fences_before_any_read_or_run_launches() {
+        let paused = RunFence::new();
+        let mut fences = BTreeMap::from([(RunTicket(1), paused.clone())]);
+        let batch = vec![
+            SchedulerEffect::ReadSpaceFile {
+                space: SpaceId("/work/a".to_owned()),
+                file: SpaceFile::Lock,
+            },
+            SchedulerEffect::Cancel(RunTicket(1)),
+            SchedulerEffect::Run(order(2)),
+            SchedulerEffect::Cancel(RunTicket(2)),
+        ];
+        let mut started = Vec::new();
+        for effect in withdraw_first(batch, &mut fences) {
+            match effect {
+                SchedulerEffect::ReadSpaceFile { .. } => {
+                    started.push(("run 1", paused.claim_start()))
+                }
+                SchedulerEffect::Run(order) => {
+                    let fence = fence_for(&mut fences, order.ticket);
+                    started.push(("run 2", fence.claim_start()));
+                }
+                SchedulerEffect::Cancel(ticket) => cancel_fence(&fences, ticket),
+                _ => {}
+            }
+        }
+        assert_eq!(started, [("run 1", false), ("run 2", false)]);
+    }
 
     #[test]
     fn no_push_precedes_the_answer_to_a_watch() {

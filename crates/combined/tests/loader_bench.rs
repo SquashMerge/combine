@@ -8,13 +8,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use combined::adapters::loader::{LoaderLimits, QuickJsLoaderEngine, LOADER_MEMORY_LIMIT};
-use combined::core::RESULT_MAX_BYTES;
+use combined::core::{
+    check_result, ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry, RESULT_MAX_BYTES,
+};
 use combined::model::SpaceId;
 use combined::ports::{
     CliAnswer, CliCall, CliSources, CliValue, LoaderEngine, LoaderOutput, LoaderRequest,
     SourceCatalog, TraceOutcome, WallClock, CLI_OUTPUT_MAX_BYTES,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 const MIB: usize = 1024 * 1024;
 const CEILING_MIB: usize = 256;
@@ -55,9 +58,9 @@ export default async function load(ctx) {
   for (let i = 0; i < ctx.params.n; i += 1) {
     out.push({
       ref: ref("jira", "example.atlassian.net", "PROJ", String(i)),
-      title: "Issue " + i + " " + pad,
+      title: "Issue " + i,
       state: "Open",
-      native_state: "In Progress",
+      native_state: "In Progress " + pad,
       url: "https://example.atlassian.net/browse/PROJ-" + i,
       assignees: ["alice", "bob"],
       labels: ["bug", "ui", "p2"],
@@ -77,18 +80,18 @@ export default async function load(ctx) {
   for (let i = 0; i < ctx.params.n; i += 1) {
     out.push({
       ref: ref("github", "github.com", "acme/repo", String(i)),
-      title: "Pull request " + i + " " + pad,
+      title: "Pull request " + i,
       state: "Open",
       author: "alice",
       url: "https://github.com/acme/repo/pull/" + i,
-      head: "feature/branch-" + i,
+      head: "feature/branch-" + i + "-" + pad,
       base: "main",
       updated_at: "2023-11-14T22:13:20.000Z",
       checks: { state: "Failing", total: 12, failed: 2 },
       review: { state: "Approved" },
       additions: 120,
       deletions: 45,
-      links: [link("closes", { type: "issue", ref: ref("github", "github.com", "acme/repo", String(i + 1)), label: "Fixes " + i, state: "Open" })],
+      links: [link("fixes", { type: "issue", ref: ref("github", "github.com", "acme/repo", String(i + 1)), label: "Fixes " + i, state: "Open" })],
     });
   }
   return out;
@@ -98,11 +101,11 @@ const ROW: &str = r#"export default async function load(ctx) {
   const pad = "x".repeat(ctx.params.pad);
   const out = [];
   for (let i = 0; i < ctx.params.n; i += 1) {
-    const row = { key: "row-" + i, url: "https://example.com/rows/" + i };
+    const cells = {};
     for (let c = 0; c < 32; c += 1) {
-      row["c" + String(c).padStart(2, "0")] = "cell " + i + "." + c + " " + pad;
+      cells["c" + String(c).padStart(2, "0")] = "cell " + i + "." + c + " " + pad;
     }
-    out.push(row);
+    out.push({ key: "row-" + i, url: "https://example.com/rows/" + i, cells });
   }
   return out;
 }"#;
@@ -186,35 +189,45 @@ async fn run_once(engine: &QuickJsLoaderEngine, input: &Input) -> Option<String>
     }
 }
 
-/// Whether two runs on one fresh engine at `mib` both return `bytes` bytes.
-async fn returns_at(input: &Input, mib: usize, bytes: usize) -> bool {
+/// The SHA-256 of a result's text.
+fn digest(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
+}
+
+/// Whether two runs on one fresh engine at `mib` both return the result whose digest is `want`.
+async fn returns_at(input: &Input, mib: usize, want: &[u8; 32]) -> bool {
     let engine = engine(mib * MIB, &input.cli);
     for _ in 0..2 {
         match run_once(&engine, input).await {
-            Some(text) if text.len() == bytes => {}
+            Some(text) if digest(&text) == *want => {}
             _ => return false,
         }
     }
     true
 }
 
-/// The result length at the ceiling, or `None` when the loader doesn't return there.
-async fn ceiling_bytes(input: &Input) -> Option<usize> {
+/// The result text at the ceiling, or `None` when the loader doesn't return there.
+async fn ceiling_result(input: &Input) -> Option<String> {
     let engine = engine(CEILING_MIB * MIB, &input.cli);
-    run_once(&engine, input).await.map(|text| text.len())
+    run_once(&engine, input).await
 }
 
-/// The smallest heap cap, in MiB, at which two runs return as they do at the ceiling; `None`
-/// when the loader doesn't return at the ceiling.
+/// The result length at the ceiling, or `None` when the loader doesn't return there.
+async fn ceiling_bytes(input: &Input) -> Option<usize> {
+    ceiling_result(input).await.map(|text| text.len())
+}
+
+/// The smallest heap cap, in MiB, at which two runs return the result they return at the
+/// ceiling; `None` when the loader doesn't return at the ceiling.
 async fn peak_heap_mib(input: &Input) -> Option<usize> {
-    let bytes = ceiling_bytes(input).await?;
-    if !returns_at(input, CEILING_MIB, bytes).await {
+    let want = digest(&ceiling_result(input).await?);
+    if !returns_at(input, CEILING_MIB, &want).await {
         return None;
     }
     let (mut low, mut high) = (0, CEILING_MIB);
     while high - low > 1 {
         let middle = (low + high) / 2;
-        if returns_at(input, middle, bytes).await {
+        if returns_at(input, middle, &want).await {
             high = middle;
         } else {
             low = middle;
@@ -378,11 +391,11 @@ async fn loader_heap_benchmark() {
         cli: None,
         result_bytes: 0,
     };
-    log_cap.result_bytes = ceiling_bytes(&log_cap)
-        .await
-        .expect("log_result_cap returns at the ceiling");
+    // An informational input that fails at the ceiling is reported as `value=>256`.
+    log_cap.result_bytes = ceiling_bytes(&log_cap).await.unwrap_or(0);
     assert!(
-        (RESULT_MAX_BYTES / 100 * 95..=RESULT_MAX_BYTES).contains(&log_cap.result_bytes),
+        log_cap.result_bytes == 0
+            || (RESULT_MAX_BYTES / 100 * 95..=RESULT_MAX_BYTES).contains(&log_cap.result_bytes),
         "log_result_cap is {} bytes",
         log_cap.result_bytes
     );
@@ -405,6 +418,27 @@ async fn loader_heap_benchmark() {
             input.cli_bytes(),
             input.pad
         );
+    }
+
+    // Every decision input's result is one a panel would show. The 1,000-record inputs stay in
+    // the decision set as #173 measured them, at about 1 MB of result, over the 960 KiB result
+    // cap, so only the results within the cap are checked here;
+    // `the_bench_fixtures_return_schema_valid_records` checks every fixture's records.
+    let registry = RecordTypeRegistry::shipped().expect("the shipped schemas load");
+    for input in inputs.iter().filter(|input| input.set == Set::Decision) {
+        let text = ceiling_result(input)
+            .await
+            .unwrap_or_else(|| panic!("{} returns at the ceiling", input.name));
+        if text.len() > RESULT_MAX_BYTES {
+            continue;
+        }
+        let valid = check_result(
+            registry,
+            &descriptor(input.source),
+            &text,
+            1_700_000_000_000,
+        );
+        assert!(valid.is_ok(), "{}: {valid:?}", input.name);
     }
 
     let mut largest: Option<(usize, &str)> = None;
@@ -433,4 +467,65 @@ async fn loader_heap_benchmark() {
         "loader_bench go={go} cap_mib={cap_mib} largest_peak_heap_mib={peak} rule_cap_mib={}",
         rule.map_or("none".to_owned(), |mib| mib.to_string())
     );
+}
+
+/// The record type each fixture's loader returns, as a panel type would declare it.
+fn descriptor(source: &str) -> Descriptor {
+    let ids: Vec<String> = (0..32).map(|c| format!("c{c:02}")).collect();
+    let (record_type, columns) = match source {
+        ISSUE | CLI_JSON | MINIMAL => ("combine/issue@1", None),
+        PULL_REQUEST => ("combine/pull_request@1", None),
+        LOG => ("combine/log@1", None),
+        ROW => (
+            "combine/row@1",
+            Some(
+                ids.iter()
+                    .map(|id| ColumnSpec {
+                        id,
+                        label: id,
+                        column_type: "text",
+                    })
+                    .collect(),
+            ),
+        ),
+        _ => unreachable!("a bench fixture"),
+    };
+    Descriptor::check(&DescriptorSpec {
+        record_type,
+        paging: None,
+        columns,
+        x_axis: None,
+        plugin: None,
+    })
+    .expect("a valid declaration")
+}
+
+#[tokio::test]
+async fn the_bench_fixtures_return_schema_valid_records() {
+    let registry = RecordTypeRegistry::shipped().expect("the shipped schemas load");
+    let (cli, body_pad) = github_items(20_000);
+    let fixtures = [
+        ("minimal", MINIMAL, 0, None),
+        ("issue", ISSUE, 600, None),
+        ("pull_request", PULL_REQUEST, 600, None),
+        ("row", ROW, 20, None),
+        ("log", LOG, 1_000, None),
+        ("cli_json", CLI_JSON, body_pad, Some(cli)),
+    ];
+    for (name, source, pad, cli) in fixtures {
+        let input = Input {
+            name: name.to_owned(),
+            set: Set::Decision,
+            source,
+            records: 3,
+            pad,
+            cli,
+            result_bytes: 0,
+        };
+        let text = run_once(&engine(LOADER_MEMORY_LIMIT, &input.cli), &input)
+            .await
+            .unwrap_or_else(|| panic!("{name} returns"));
+        let valid = check_result(registry, &descriptor(source), &text, 1_700_000_000_000);
+        assert!(valid.is_ok(), "{name}: {valid:?}");
+    }
 }

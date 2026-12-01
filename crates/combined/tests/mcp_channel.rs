@@ -2,6 +2,8 @@
 //! The MCP channel in the server loop: `mcp_open`, the cap, the frames before it, the closed
 //! channel's slot and the order of the replies.
 
+#[macro_use]
+mod mcp_era;
 mod common;
 mod daemon_support;
 mod mcp_support;
@@ -17,7 +19,8 @@ use combine_protocol::{
 use combined::core::PanelApiError;
 use combined::rpc::ServeOptions;
 use daemon_support::{wait_until, WireClient};
-use mcp_support::{cwd_caller, wire_options, McpWire};
+use mcp_era::Era;
+use mcp_support::{cwd_caller, tool_result, wire_options, McpWire};
 use panel_support::{PanelServer, PanelServerConfig};
 use serde_json::json;
 use std::os::unix::net::UnixStream;
@@ -56,14 +59,14 @@ fn mcp_open_names_the_terminals_space() {
         terminal_socket: Some(socket),
         cwd: Some(server.space.0.clone()),
     };
-    let wire = McpWire::open(&server, caller);
+    let wire = McpWire::open(&server, caller, Era::Legacy);
     assert_eq!(wire.space, other.to_str().unwrap());
 }
 
 #[test]
 fn a_second_mcp_open_is_refused() {
     let server = server();
-    let mut wire = McpWire::open(&server, cwd_caller(&server));
+    let mut wire = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
     let error = wire.try_open(cwd_caller(&server)).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidRequest);
     assert_eq!(
@@ -153,8 +156,8 @@ fn mcp_open_beyond_the_cap_is_refused() {
         ..wire_options()
     });
     server.spawn_terminal();
-    let _first = McpWire::open(&server, cwd_caller(&server));
-    let _second = McpWire::open(&server, cwd_caller(&server));
+    let _first = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
+    let _second = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
 
     let mut third = McpWire::unopened(WireClient::open(&server.socket).0);
     let error = third.try_open(cwd_caller(&server)).unwrap_err();
@@ -171,8 +174,8 @@ fn a_closed_channel_frees_its_slot_within_1s() {
     });
     server.spawn_terminal();
     let stats = server.server.stats();
-    let first = McpWire::open(&server, cwd_caller(&server));
-    let _second = McpWire::open(&server, cwd_caller(&server));
+    let first = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
+    let _second = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
     assert_eq!(stats.mcp_channels(), 2);
 
     drop(first.into_client());
@@ -191,7 +194,7 @@ fn mcp_connections_take_no_client_slot() {
         ..wire_options()
     });
     server.spawn_terminal();
-    let _channel = McpWire::open(&server, cwd_caller(&server));
+    let _channel = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
 
     let (mut client, _) = WireClient::open(&server.socket);
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
@@ -203,14 +206,13 @@ fn mcp_connections_take_no_client_slot() {
     third.expect_closed();
 }
 
-#[test]
-fn a_connection_that_queues_more_than_16_requests_is_disconnected() {
+fn a_connection_that_queues_more_than_16_requests_is_disconnected(era: Era) {
     let server = server_with(ServeOptions {
         mcp_wait: Duration::from_secs(2),
         ..wire_options()
     });
     server.spawn_terminal();
-    let mut wire = McpWire::open(&server, cwd_caller(&server));
+    let mut wire = McpWire::open(&server, cwd_caller(&server), era);
     wire.wait_loaded();
     let _hold = server.check.hold("graph TD; A-->B");
     wire.send_call(
@@ -229,10 +231,11 @@ fn a_connection_that_queues_more_than_16_requests_is_disconnected() {
     wire.into_client().expect_closed();
 }
 
-#[test]
-fn mcp_replies_keep_request_order() {
+both_eras!(a_connection_that_queues_more_than_16_requests_is_disconnected);
+
+fn mcp_replies_keep_request_order(era: Era) {
     let server = server();
-    let mut wire = McpWire::open(&server, cwd_caller(&server));
+    let mut wire = McpWire::open(&server, cwd_caller(&server), era);
     wire.wait_loaded();
     let hold = server.check.hold("graph TD; A-->B");
     let slow = wire.send_call(
@@ -249,8 +252,9 @@ fn mcp_replies_keep_request_order() {
     drop(hold);
 }
 
-#[test]
-fn a_closed_connections_queued_calls_never_run_and_its_slot_frees() {
+both_eras!(mcp_replies_keep_request_order);
+
+fn a_closed_connections_queued_calls_never_run_and_its_slot_frees(era: Era) {
     const SRC1: &str = "graph TD; A-->B";
     let server = server_with(ServeOptions {
         mcp_wait: Duration::from_secs(30),
@@ -259,7 +263,7 @@ fn a_closed_connections_queued_calls_never_run_and_its_slot_frees() {
     });
     server.spawn_terminal();
     let stats = server.server.stats();
-    let mut wire = McpWire::open(&server, cwd_caller(&server));
+    let mut wire = McpWire::open(&server, cwd_caller(&server), era);
     wire.wait_loaded();
     let hold = server.check.hold(SRC1);
     server
@@ -321,6 +325,224 @@ fn a_closed_connections_queued_calls_never_run_and_its_slot_frees() {
     assert!(lines[0].contains("state=validating"), "{}", lines[0]);
     drop(hold);
 }
+
+both_eras!(a_closed_connections_queued_calls_never_run_and_its_slot_frees);
+
+const HELD: &str = "graph TD; A-->B";
+
+/// A server whose tool calls may wait long enough for a held check, with a loaded space.
+fn cancel_rig(era: Era) -> (PanelServer, McpWire) {
+    let server = server_with(ServeOptions {
+        mcp_wait: Duration::from_secs(30),
+        mcp_poll: Duration::from_millis(10),
+        ..wire_options()
+    });
+    server.spawn_terminal();
+    let mut wire = McpWire::open(&server, cwd_caller(&server), era);
+    wire.wait_loaded();
+    (server, wire)
+}
+
+fn audit_names(server: &PanelServer, panel: &str) -> bool {
+    let needle = format!(r#"panel="{panel}""#);
+    server
+        .audit
+        .lines()
+        .iter()
+        .any(|line| line.contains(&needle))
+}
+
+fn a_cancelled_waiting_request_is_dropped_unrun(era: Era) {
+    let (server, mut wire) = cancel_rig(era);
+    let hold = server.check.hold(HELD);
+    let c1 = wire.send_call(
+        "create_panel",
+        json!({"id": "c1", "renderer": "mermaid", "content": HELD}),
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        "the first call never reached its wait"
+    );
+    let c2 = wire.send_call(
+        "create_panel",
+        json!({"id": "c2", "renderer": "markdown", "content": "c2"}),
+    );
+    let list = wire.send_call("list_panels", json!({}));
+    wire.cancel(json!(c2));
+    wire.sync();
+    drop(hold);
+
+    let ids: Vec<u64> = (0..2)
+        .map(|_| wire.recv()["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids, [c1, list]);
+    assert!(wire.recv_within(Duration::from_millis(300)).is_none());
+    assert!(matches!(
+        server.panels.status(&server.space, "c2"),
+        Err(PanelApiError::UnknownPanel { .. })
+    ));
+    assert!(audit_names(&server, "c1"));
+    assert!(!audit_names(&server, "c2"), "{:?}", server.audit.lines());
+}
+
+both_eras!(a_cancelled_waiting_request_is_dropped_unrun);
+
+fn a_cancelled_running_call_finishes_and_sends_no_reply(era: Era) {
+    let (server, mut wire) = cancel_rig(era);
+    let hold = server.check.hold(HELD);
+    let r1 = wire.send_call(
+        "create_panel",
+        json!({"id": "r1", "renderer": "mermaid", "content": HELD}),
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        "the call never reached its wait"
+    );
+    wire.cancel(json!(r1));
+    wire.sync();
+    let list = wire.send_call("list_panels", json!({}));
+    drop(hold);
+
+    let reply = wire.recv();
+    assert_eq!(reply["id"], list, "{reply}");
+    let listed = tool_result(&reply);
+    assert!(listed.body.to_string().contains("r1"), "{:?}", listed.body);
+    assert!(audit_names(&server, "r1"), "{:?}", server.audit.lines());
+    assert!(wire.recv_within(Duration::from_millis(300)).is_none());
+    server.panels.status(&server.space, "r1").unwrap();
+}
+
+both_eras!(a_cancelled_running_call_finishes_and_sends_no_reply);
+
+fn a_cancel_for_an_unknown_or_finished_id_is_ignored(era: Era) {
+    let server = server();
+    let mut wire = McpWire::open(&server, cwd_caller(&server), era);
+    wire.wait_loaded();
+    let finished = wire.send_call("list_panels", json!({}));
+    assert_eq!(wire.recv()["id"], finished);
+
+    wire.cancel(json!(finished));
+    wire.cancel(json!(9999));
+    wire.cancel(json!({}));
+    wire.cancel(json!("x".repeat(1_100)));
+    for params in [json!([]), json!(null)] {
+        wire.send(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": params,
+        }));
+    }
+    wire.send(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled"}));
+    wire.sync();
+
+    wire.send(&json!({"jsonrpc": "2.0", "id": finished, "method": "ping"}));
+    assert_eq!(wire.recv()["id"], finished);
+    assert!(!wire.tool("list_panels", json!({})).is_error);
+}
+
+both_eras!(a_cancel_for_an_unknown_or_finished_id_is_ignored);
+
+fn cancels_never_wait_or_count_toward_the_16(era: Era) {
+    let (server, mut wire) = cancel_rig(era);
+    let hold = server.check.hold(HELD);
+    let first = wire.send_call(
+        "create_panel",
+        json!({"id": "q1", "renderer": "mermaid", "content": HELD}),
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        "the call never reached its wait"
+    );
+    // Notifications fill the 16 waiting slots without 16 replies, which a slow reader of this
+    // test could leave unread long enough to be disconnected for.
+    for _ in 0..16 {
+        wire.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    }
+    for n in 0..40 {
+        wire.cancel(json!(5_000 + n));
+    }
+    wire.sync();
+    drop(hold);
+
+    assert_eq!(wire.recv()["id"], first);
+    assert!(wire.recv_within(Duration::from_millis(300)).is_none());
+    assert!(!wire.tool("list_panels", json!({})).is_error);
+}
+
+both_eras!(cancels_never_wait_or_count_toward_the_16);
+
+/// A `tools/call` that creates the markdown panel `panel`, its `id` written as this raw JSON text.
+fn raw_create(era: Era, id: &str, panel: &str) -> String {
+    let params = mcp_era::params_in(
+        era,
+        &format!(
+            r#"{{"name":"create_panel","arguments":{{"id":"{panel}","renderer":"markdown","content":"{panel}"}}}}"#
+        ),
+    );
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{params}}}"#)
+}
+
+/// A `notifications/cancelled` whose `requestId` is written as this raw JSON text.
+fn raw_cancel(request_id: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","method":"notifications/cancelled","params":{{"requestId":{request_id}}}}}"#
+    )
+}
+
+/// The ids and cancels are hand-written lines, so a request and its cancel spell one string two
+/// ways: JSON string equality, not the escapes, decides the match.
+fn a_cancel_matches_a_string_id_by_its_decoded_text(era: Era) {
+    let (server, mut wire) = cancel_rig(era);
+    let hold = server.check.hold(HELD);
+    let first = wire.send_call(
+        "create_panel",
+        json!({"id": "s0", "renderer": "mermaid", "content": HELD}),
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || server.check.in_flight() == 1),
+        "the first call never reached its wait"
+    );
+    wire.send_raw(&raw_create(era, r#""\u0061b""#, "s1"));
+    wire.send_raw(&raw_create(era, r#""cd""#, "s2"));
+    wire.send_raw(&raw_create(era, r#""\/x""#, "s3"));
+    wire.send_raw(&raw_create(era, r#""7""#, "s4"));
+    wire.send_raw(&raw_create(era, r#""\u0065f""#, "s5"));
+    wire.send_raw(&raw_cancel(r#""ab""#));
+    wire.send_raw(&raw_cancel(r#""\u0063\u0064""#));
+    wire.send_raw(&raw_cancel(r#""/x""#));
+    // A number never matches a string: `7` leaves `"7"` waiting.
+    wire.send_raw(&raw_cancel("7"));
+    wire.sync();
+    drop(hold);
+
+    assert_eq!(wire.recv()["id"], first);
+    // The requests that ran are answered with their ids exactly as they were written.
+    let s4 = wire.recv_raw();
+    assert!(s4.contains(r#""id":"7","#), "{s4}");
+    let s5 = wire.recv_raw();
+    assert!(s5.contains(r#""id":"\u0065f","#), "{s5}");
+    for reply in [&s4, &s5] {
+        let reply: serde_json::Value = serde_json::from_str(reply).unwrap();
+        assert!(!tool_result(&reply).is_error, "{reply}");
+    }
+    assert!(wire.recv_within(Duration::from_millis(300)).is_none());
+    for panel in ["s1", "s2", "s3"] {
+        assert!(
+            matches!(
+                server.panels.status(&server.space, panel),
+                Err(PanelApiError::UnknownPanel { .. })
+            ),
+            "{panel} was created"
+        );
+        assert!(!audit_names(&server, panel), "{:?}", server.audit.lines());
+    }
+    for panel in ["s4", "s5"] {
+        server.panels.status(&server.space, panel).unwrap();
+        assert!(audit_names(&server, panel), "{:?}", server.audit.lines());
+    }
+}
+
+both_eras!(a_cancel_matches_a_string_id_by_its_decoded_text);
 
 /// A connection closing after a malformed frame keeps its MCP slot until its socket is closed,
 /// even when the channel's tool thread has already ended and the writer is stuck on a batch.

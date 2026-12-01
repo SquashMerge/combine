@@ -5,6 +5,7 @@
 
 mod common;
 mod daemon_support;
+mod mcp_era;
 mod mcp_support;
 mod panel_support;
 mod plugin_support;
