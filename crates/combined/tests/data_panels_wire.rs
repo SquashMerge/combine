@@ -11,12 +11,15 @@ mod panel_support;
 mod plugin_support;
 
 use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    DaemonMessage, ErrorCode, ErrorMessage, PanelLifetime, PanelState, ParamSource, RefreshKind,
-    Renderer, RequestId, ResultMark, WireMessage,
+    read_message, write_message, Attach, AttachRequestOptions, ClientMessage, DaemonMessage,
+    Display, ErrorCode, ErrorMessage, GetPanelResult, PanelLifetime, PanelState, ParamSource,
+    RefreshKind, Renderer, RequestId, ResultMark, TermId, WatchLayout, WireMessage,
 };
 use combined::core::{
     descriptor_hash, panel_result, records_file, ColumnSpec, Descriptor, DescriptorSpec, LastGood,
@@ -283,6 +286,218 @@ fn a_fifth_result_request_in_flight_is_refused() {
         "too many result requests in flight; the limit is 4"
     );
     assert_eq!(results, asked[..4]);
+}
+
+/// A log result of about 840 KB, far more than a socket buffers.
+fn big_log_result() -> String {
+    let line = format!(
+        r#"{{"at":"2023-11-14T22:13:20.000Z","text":"{}"}}"#,
+        "w".repeat(3_000)
+    );
+    let text = format!(
+        r#"{{"type":"combine/log@1","records":[{}],"as_of":"2023-11-14T22:13:20.500Z"}}"#,
+        vec![line; 280].join(",")
+    );
+    assert!(text.len() > 800_000 && text.len() <= RESULT_MAX_BYTES);
+    text
+}
+
+/// A client that reads only when asked: until then the daemon's writes to it pile up, and a
+/// frame larger than the socket buffers stays partly written.
+struct PausedClient {
+    stream: UnixStream,
+    space: String,
+    /// The byte read to see that the daemon had started writing.
+    ahead: Vec<u8>,
+}
+
+impl PausedClient {
+    /// Connected, watching the world's space, with the watch's answer read.
+    fn watching(world: &World) -> PausedClient {
+        let stream = daemon_support::connect_and_never_read(&world.rig.socket);
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut client = PausedClient {
+            stream,
+            space: world.space.0.clone(),
+            ahead: Vec::new(),
+        };
+        client.send(&[ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(1),
+            space: client.space.clone(),
+        })]);
+        loop {
+            if let DaemonMessage::Panels(panels) = client.recv() {
+                if panels.request == Some(RequestId(1)) {
+                    break;
+                }
+            }
+        }
+        client
+    }
+
+    /// Attached to `term`, with everything up to `started` and the screen that follows it read.
+    fn attach(&mut self, term: &TermId) {
+        self.send(&[ClientMessage::Attach(Attach {
+            request: RequestId(2),
+            terminal: term.clone(),
+            options: AttachRequestOptions {
+                cols: 80,
+                rows: 24,
+                display: Display {
+                    foreground: "#d4d4d4".to_string(),
+                    background: "#1e1e1e".to_string(),
+                    cursor_color: "#ffffff".to_string(),
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                observe: false,
+                history: 0,
+            },
+            instance: None,
+        })]);
+        while !matches!(self.recv(), DaemonMessage::Started(_)) {}
+        while !matches!(self.recv(), DaemonMessage::Data(_)) {}
+    }
+
+    fn pull(&self, request: u64, result_id: u64) -> ClientMessage {
+        ClientMessage::GetPanelResult(GetPanelResult {
+            request: RequestId(request),
+            space: self.space.clone(),
+            panel: "p".to_owned(),
+            result_id,
+        })
+    }
+
+    /// Sends `messages` in one write.
+    fn send(&mut self, messages: &[ClientMessage]) {
+        let mut bytes = Vec::new();
+        for message in messages {
+            write_message(&mut bytes, message).unwrap();
+        }
+        self.stream.write_all(&bytes).unwrap();
+        self.stream.flush().unwrap();
+    }
+
+    /// Waits, still not reading what follows, until the daemon has written something.
+    fn wait_for_bytes(&mut self) {
+        assert!(self.ahead.is_empty());
+        self.stream.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + WAIT;
+        let mut byte = [0u8; 1];
+        loop {
+            match self.stream.read(&mut byte) {
+                Ok(1) => break,
+                Ok(_) => panic!("the daemon closed the connection"),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "the daemon never wrote");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        self.stream.set_nonblocking(false).unwrap();
+        self.ahead.push(byte[0]);
+    }
+
+    fn recv(&mut self) -> DaemonMessage {
+        let ahead = std::mem::take(&mut self.ahead);
+        let mut reader = ahead.as_slice().chain(&self.stream);
+        read_message::<DaemonMessage, _>(&mut reader)
+            .unwrap()
+            .expect("a message")
+    }
+}
+
+/// An answer the writer is still writing is unanswered: with one result partly written to a
+/// client that has stopped reading, only three more pulls are taken, so at most four results
+/// are outstanding end to end.
+#[test]
+fn a_result_still_being_written_counts_toward_the_limit() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &big_log_result());
+    let id = announced(&world, "p").result_id;
+    let mut paused = PausedClient::watching(&world);
+
+    paused.send(&[paused.pull(10, id)]);
+    paused.wait_for_bytes();
+    let more: Vec<ClientMessage> = (11..16).map(|request| paused.pull(request, id)).collect();
+    paused.send(&more);
+
+    let mut results = Vec::new();
+    let mut refused = Vec::new();
+    while results.len() + refused.len() < 6 {
+        match paused.recv() {
+            DaemonMessage::PanelResult(result) => results.push(result.request.0),
+            DaemonMessage::Error(error) => refused.push(error),
+            _ => {}
+        }
+    }
+    assert_eq!(results, [10, 11, 12, 13]);
+    let refused: Vec<(Option<RequestId>, ErrorCode, &str)> = refused
+        .iter()
+        .map(|error| (error.request, error.code, error.message.as_str()))
+        .collect();
+    let message = "too many result requests in flight; the limit is 4";
+    assert_eq!(
+        refused,
+        [
+            (Some(RequestId(14)), ErrorCode::InvalidRequest, message),
+            (Some(RequestId(15)), ErrorCode::InvalidRequest, message),
+        ]
+    );
+}
+
+/// The writer may still be writing a batch it has taken: a second result isn't handed to it
+/// behind the first, so terminal output that arises meanwhile waits behind one result frame,
+/// not two.
+#[test]
+fn output_waits_behind_one_result_while_the_writer_is_busy() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &big_log_result());
+    let id = announced(&world, "p").result_id;
+    let term = world.term.clone();
+    let mut paused = PausedClient::watching(&world);
+    paused.attach(&term);
+
+    paused.send(&[paused.pull(10, id)]);
+    paused.wait_for_bytes();
+    // A second pull while the first frame is going out, then a few flushes for it.
+    paused.send(&[paused.pull(11, id)]);
+    std::thread::sleep(Duration::from_millis(100));
+    world.rig.control.emit(&term, b"output behind one frame");
+    std::thread::sleep(Duration::from_millis(100));
+    paused.send(&[paused.pull(12, id)]);
+
+    let mut seen = Vec::new();
+    let mut output = Vec::new();
+    while !seen.contains(&"result 12") {
+        match paused.recv() {
+            DaemonMessage::PanelResult(result) => seen.push(match result.request.0 {
+                10 => "result 10",
+                11 => "result 11",
+                12 => "result 12",
+                other => panic!("an answer to {other}"),
+            }),
+            DaemonMessage::Data(data) => {
+                output.extend_from_slice(&data.bytes);
+                if seen.last() != Some(&"data") {
+                    seen.push("data");
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["result 10", "data", "result 11", "result 12"],
+        "{:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert!(output.ends_with(b"output behind one frame"));
 }
 
 #[test]
@@ -632,6 +847,59 @@ fn approve_also_approves_the_settings_values_read() {
     let after = world.wait_manifest("a");
     assert!(after.approved);
     assert!(after.unapproved_settings.is_empty());
+}
+
+/// A change to the settings is known while its read is held: the manifest last evaluated may be
+/// stale, so it is neither shown nor approved, and nothing is written to trust.json.
+#[test]
+fn a_held_settings_read_shows_and_approves_no_manifest() {
+    let (mut world, store) = World::stalling();
+    world.write(SETTINGS, &settings_text("PROJ"));
+    world.panel("a", "jira@1/proj");
+    world.watch();
+    let shown = world.wait_manifest("a").manifest_hash;
+
+    let stall = store.stall(&world.space, SETTINGS);
+    world.write(SETTINGS, &settings_text("OTHER"));
+    let deadline = Instant::now() + WAIT;
+    while !store.entered() {
+        assert!(Instant::now() < deadline, "the settings read never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        expect_error(world.manifest("a"), ErrorCode::InvalidRequest),
+        "the panel a has no execution manifest yet: a change to the space's settings or plugin \
+         lockfile is still being read"
+    );
+    assert_eq!(
+        expect_error(world.approve_with("a", &shown), ErrorCode::ManifestChanged),
+        "the execution manifest of panel a changed since it was shown; review it again"
+    );
+    assert!(world.trust.recorded().is_empty());
+
+    stall.release();
+    let deadline = Instant::now() + WAIT;
+    let fresh = loop {
+        if let Ok(manifest) = world.manifest("a") {
+            if manifest.manifest_hash != shown {
+                break manifest;
+            }
+        }
+        assert!(Instant::now() < deadline, "the manifest never changed");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    expect_error(world.approve_with("a", &shown), ErrorCode::ManifestChanged);
+    assert!(world.trust.recorded().is_empty());
+    assert_eq!(world.engine.runs(), 0);
+    assert_eq!(
+        world.approve_with("a", &fresh.manifest_hash).unwrap(),
+        fresh.manifest_hash
+    );
+    let recorded = world.trust.recorded();
+    assert_eq!(
+        recorded[0].settings,
+        BTreeMap::from([("jira.project".to_owned(), json!("OTHER"))])
+    );
 }
 
 #[test]

@@ -1,7 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parseManifest, quoteValue, quoteWord, sheetLines } from '../../src/model/approval';
+import {
+  ExactNumber,
+  parseExact,
+  parseManifest,
+  quoteValue,
+  quoteWord,
+  sheetLines,
+} from '../../src/model/approval';
 import type { ExecutionManifest } from '../../src/model/panels';
 
 interface Case {
@@ -93,5 +100,42 @@ describe('parseManifest', () => {
     ['a paging with a stray field', ok({ paging: { key: 'k', mode: 'm', more: 1 } })],
   ])('refuses_%s', (_name, text) => {
     expect(parseManifest(text)).toBeNull();
+  });
+});
+
+describe('parseExact', () => {
+  it('keeps_every_number_as_its_token', () => {
+    const value = parseExact('{"a":[9007199254740993,1.0,-0.5e-7],"b":{"c":18446744073709551615}}');
+    expect(value).toEqual(
+      new Map<string, unknown>([
+        ['a', [new ExactNumber('9007199254740993'), new ExactNumber('1.0'), new ExactNumber('-0.5e-7')]],
+        ['b', new Map([['c', new ExactNumber('18446744073709551615')]])],
+      ]),
+    );
+  });
+
+  it('reads_escapes_and_keeps_the_last_of_a_repeated_key', () => {
+    expect(parseExact(' {"k":1,"k":"\\u00e9\\ud83d\\ude00\\n\\/"} ')).toEqual(
+      new Map([['k', 'é\u{1F600}\n/']]),
+    );
+  });
+
+  it.each([
+    ['a leading zero', '01'],
+    ['a bare fraction', '.5'],
+    ['a trailing comma', '[1,]'],
+    ['a raw control character', '"a\u0001"'],
+    ['a lone leading surrogate', '"\\ud83d"'],
+    ['a lone trailing surrogate', '"\\ude00"'],
+    ['an unknown escape', '"\\x"'],
+    ['trailing text', '1 2'],
+    ['nesting serde_json refuses', `${'['.repeat(128)}${']'.repeat(128)}`],
+    ['nothing', ''],
+  ])('refuses_%s', (_name, text) => {
+    expect(parseExact(text)).toBeUndefined();
+  });
+
+  it('reads_the_deepest_nesting_serde_json_reads', () => {
+    expect(parseExact(`${'['.repeat(127)}${']'.repeat(127)}`)).toBeDefined();
   });
 });

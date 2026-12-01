@@ -187,4 +187,3 @@ describe('TileTree panel tabs', () => {
     expect(body().querySelector('section.data-panel')).toBeNull();
   });
 });
-

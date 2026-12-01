@@ -160,9 +160,11 @@ describe('a plugin panel', () => {
     expect(first.effects).toEqual([{ kind: 'fetchResult', token: 1, resultId: '5', urgent: false }]);
     const fetched = run(first.state, { kind: 'fetched', token: 1, content: resultContent('5') });
     expect(kinds(fetched.effects)).toEqual(['render']);
-    expect(fetched.state.meta?.records).toBe(2);
+    expect(fetched.state.plugin.drawn).toBeNull();
     const drawn = run(fetched.state, { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } });
     expect(kinds(drawn.effects)).toEqual(['show']);
+    expect(drawn.state.plugin.drawn).toMatchObject({ resultId: '5', session: 1, meta: { records: 2 } });
+    expect(drawn.state.plugin.drawn?.announcement.resultId).toBe('5');
     expect(run(drawn.state, sync(pluginEntry('5'))).effects).toEqual([]);
   });
 
@@ -193,10 +195,38 @@ describe('a plugin panel', () => {
       sync(pluginEntry('5')),
     );
     expect(gone.effects.map((e) => e.kind)).toEqual(['fetchResult']);
-    expect(gone.state.plugin.gone).toBe('5');
+    expect(gone.state.plugin.gone).toEqual({ resultId: '5', session: 1 });
     const next = run(gone.state, sync(pluginEntry('6')));
     expect(kinds(next.effects)).toEqual(['fetchResult']);
     expect(next.state.plugin.gone).toBeNull();
+  });
+
+  it('forgets result_gone in a new host session, whose IDs are new', () => {
+    const gone = run(
+      initialState(),
+      sync(pluginEntry('5')),
+      { kind: 'fetchFailed', token: 1, message: 'gone', code: 'result_gone' },
+    );
+    const restarted = run(gone.state, sync(pluginEntry('5'), 2));
+    expect(restarted.effects).toEqual([{ kind: 'fetchResult', token: 2, resultId: '5', urgent: false }]);
+    expect(restarted.state.plugin.gone).toBeNull();
+  });
+
+  it('keeps the drawn result and what describes it while a newer one is pulled', () => {
+    const drawn = run(
+      initialState(),
+      sync(pluginEntry('5')),
+      { kind: 'fetched', token: 1, content: resultContent('5') },
+      { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } },
+    );
+    const newer = run(drawn.state, sync(pluginEntry('6', { announce: { recordsCapped: true } })), {
+      kind: 'fetchFailed',
+      token: 3,
+      message: 'boom',
+      code: null,
+    });
+    expect(newer.state.plugin.drawn).toMatchObject({ resultId: '5', announcement: { recordsCapped: false } });
+    expect(newer.state.plugin.failed).toEqual({ resultId: '6', session: 1, message: 'boom' });
   });
 
   it('does not retry a failed pull until the announcement or session changes', () => {

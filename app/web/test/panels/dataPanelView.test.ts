@@ -278,6 +278,64 @@ describe('dataView', () => {
     expect(v.notices).toEqual(['Showing the first 1,000 records.']);
   });
 
+  describe('a newer result announced while an older one is drawn', () => {
+    const TEN_MIN = 10 * 60_000;
+    const older = () => drawn(['5', { announce: { asOfMs: NOW - TEN_MIN } }], 1);
+    const newer = pluginEntry('6', {
+      announce: { asOfMs: NOW, records: 1_000, recordsCapped: true, recordType: 'combine/row@1' },
+    });
+    const pulled = (state: DataState) =>
+      decide(state, { kind: 'sync', entry: newer, session: 1, connected: true, focused: false }).state;
+
+    it('keeps the drawn result its own age, freshness and notices, and says the pull failed', () => {
+      const failed = decide(pulled(older()), { kind: 'fetchFailed', token: 3, message: 'timed out', code: null }).state;
+      const v = view(failed, newer);
+      expect([v.state, v.word, v.detail, v.content]).toEqual(['stale', 'Stale', '· updated 10 min ago', true]);
+      expect(v.notices).toEqual([]);
+      expect(v.lines).toEqual([{ text: "Couldn't load the newer result: timed out", alert: true }]);
+    });
+
+    it('says the newer one is loading while its pull is pending, then describes it once drawn', () => {
+      const pending = pulled(older());
+      const v = view(pending, newer);
+      expect([v.state, v.detail, v.notices]).toEqual(['stale', '· updated 10 min ago', []]);
+      expect(v.lines).toEqual([{ text: 'Loading a newer result…', alert: false }]);
+
+      let state = decide(pending, { kind: 'fetched', token: 3, content: resultContent('6', 1_000, [], 'combine/row@1') }).state;
+      expect(view(state, newer).lines).toEqual([{ text: 'Loading a newer result…', alert: false }]);
+      expect(view(state, newer).detail).toBe('· updated 10 min ago');
+      state = decide(state, { kind: 'rendered', token: 4, outcome: { ok: true, fragment: document.createDocumentFragment() } }).state;
+      const shown = view(state, newer);
+      expect([shown.state, shown.detail, shown.notices, shown.lines]).toEqual([
+        'current',
+        '· updated just now',
+        ['Showing the first 1,000 records.'],
+        [],
+      ]);
+    });
+
+    it('keeps the kept result of a failed run described by its own announcement', () => {
+      const failed = decide(pulled(older()), { kind: 'fetchFailed', token: 3, message: 'timed out', code: null }).state;
+      const entry = pluginEntry('6', {
+        state: 'failed',
+        error: { code: 'loader_error', message: 'boom', line: null, column: null, snippet: null },
+        announce: { records: 1_000, recordsCapped: true, mark: 'failed' },
+      });
+      const v = view(failed, entry);
+      expect(v.state).toBe('last-run-failed');
+      expect(v.notices).toEqual([]);
+      expect(text(v.lines)).toEqual(["Couldn't refresh: boom", "Couldn't load the newer result: timed out"]);
+    });
+  });
+
+  it('a result_gone of an older host session is forgotten', () => {
+    let state = initialState();
+    state = decide(state, { kind: 'sync', entry: pluginEntry('5'), session: 1, connected: true, focused: false }).state;
+    state = decide(state, { kind: 'fetchFailed', token: 1, message: 'x', code: 'result_gone' }).state;
+    state = decide(state, { kind: 'sync', entry: pluginEntry('5'), session: 2, connected: true, focused: false }).state;
+    expect(view(state, pluginEntry('5')).state).toBe('loading');
+  });
+
   it('a static panel: current once drawn, with the age from as_of', () => {
     const entry = { kind: 'listed', summary: staticSummary('3') } as const;
     let state = initialState();

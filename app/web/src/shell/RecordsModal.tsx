@@ -5,6 +5,17 @@ import type { PanelSummary } from '../model/panels';
 import { DataPanel } from '../panels/DataPanel';
 import { useGlobalShortcut } from './useGlobalShortcut';
 
+/** What Tab can stop on: the drawn panel's controls (a table's filter, a log's scroller) and the buttons. */
+const TABBABLE = 'a[href], button, input, select, textarea, [tabindex]';
+
+/** The elements inside `root` that Tab stops on, in document order. */
+function tabStops(root: Element): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(TABBABLE)].filter(
+    (element) =>
+      element.tabIndex >= 0 && !element.matches(':disabled') && element.closest('[hidden], [inert]') === null,
+  );
+}
+
 interface RecordsModalProps {
   hostId: HostId;
   space: string;
@@ -78,9 +89,9 @@ export function RecordsModal({
 
   function onKeyDown(event: React.KeyboardEvent) {
     if (event.key !== 'Tab') return;
-    const buttons = [...event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled)')];
-    const first = buttons[0];
-    const last = buttons[buttons.length - 1];
+    const stops = tabStops(event.currentTarget);
+    const first = stops[0];
+    const last = stops[stops.length - 1];
     if (first === undefined || last === undefined) return;
     const onDialog = document.activeElement === dialog.current;
     if (event.shiftKey && (onDialog || document.activeElement === first)) {

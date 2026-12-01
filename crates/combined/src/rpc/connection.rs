@@ -4,6 +4,8 @@
 use std::io::{self, BufWriter, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,7 +37,12 @@ pub(super) enum ConnEvent {
 /// What the server tells a connection's writer.
 #[derive(Debug)]
 pub(super) enum WriterCmd {
-    Batch(Vec<DaemonMessage>),
+    /// Messages to write in order. `results` of them answer `get_panel_result`s: the writer
+    /// takes them off the connection's [`Spawn::results_unwritten`] once the batch is written.
+    Batch {
+        messages: Vec<DaemonMessage>,
+        results: usize,
+    },
     /// Writes the message if there is one, then closes the socket.
     Close(Option<DaemonMessage>),
 }
@@ -49,6 +56,9 @@ pub(super) struct Spawn {
     pub handshake_timeout: Duration,
     /// When the server took the connection: the hello deadline counts from here.
     pub admitted: Instant,
+    /// The connection's result answers the server has handed the writer and the writer hasn't
+    /// written yet. They count as unanswered until their frames are on the socket.
+    pub results_unwritten: Arc<AtomicUsize>,
 }
 
 pub(super) fn spawn(parts: Spawn) -> std::io::Result<()> {
@@ -102,6 +112,7 @@ fn read_side(parts: Spawn) {
         host_id,
         handshake_timeout,
         admitted,
+        results_unwritten,
     } = parts;
     let Ok(mut write_half) = stream.try_clone() else {
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -141,7 +152,9 @@ fn read_side(parts: Spawn) {
     let writer_inbox = inbox.clone();
     let spawned = thread::Builder::new()
         .name(format!("combined-write-{}", conn.0))
-        .spawn(move || write_side(conn, write_half, commands, writer_inbox));
+        .spawn(move || {
+            write_side(conn, write_half, commands, writer_inbox, &results_unwritten);
+        });
     if spawned.is_err() {
         let _ = stream.shutdown(Shutdown::Both);
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -210,6 +223,7 @@ fn write_side(
     stream: UnixStream,
     mut commands: mpsc::Receiver<WriterCmd>,
     inbox: mpsc::Sender<ConnEvent>,
+    results_unwritten: &AtomicUsize,
 ) {
     let Ok(socket) = stream.try_clone() else {
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -218,10 +232,14 @@ fn write_side(
     let mut out = BufWriter::with_capacity(WRITE_BUFFER, stream);
     loop {
         let result = match commands.blocking_recv() {
-            Some(WriterCmd::Batch(messages)) => messages
+            Some(WriterCmd::Batch { messages, results }) => messages
                 .iter()
                 .try_for_each(|message| write_one(&mut out, message))
-                .and_then(|()| out.flush().map_err(WriteError::from)),
+                .and_then(|()| out.flush().map_err(WriteError::from))
+                .map(|()| {
+                    // Only now are the batch's result frames on the socket, answered.
+                    results_unwritten.fetch_sub(results, Ordering::SeqCst);
+                }),
             Some(WriterCmd::Close(message)) => {
                 if let Some(message) = message {
                     let _ = write_one(&mut out, &message);

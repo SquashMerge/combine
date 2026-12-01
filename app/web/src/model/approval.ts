@@ -7,18 +7,199 @@ import type { ExecutionManifest, ManifestParam } from './panels';
  * `approvals.rs`; `approval-sheet.json` holds the cases both sides are checked against.
  */
 
-type JsonObject = Record<string, unknown>;
-
-function isObject(value: unknown): value is JsonObject {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+/** A number of the hashed text, kept as the token it is there: never rounded through a double. */
+export class ExactNumber {
+  constructor(readonly text: string) {}
 }
 
-/** The text of a JSON value as serde_json prints it: compact, object keys in byte order. */
+/** A JSON value as the hashed text holds it: objects as maps, numbers as their exact tokens. */
+export type ExactValue = null | boolean | string | ExactNumber | ExactValue[] | ExactObject;
+export type ExactObject = Map<string, ExactValue>;
+
+/** serde_json's nesting limit: it refuses a 128th level. */
+const MAX_DEPTH = 127;
+
+/**
+ * The JSON text as exact values, or undefined when serde_json would refuse it: the grammar of RFC
+ * 8259, no lone surrogate in an escape, and no more than serde_json's nesting. A repeated key
+ * keeps its last value, as serde_json's map does.
+ */
+export function parseExact(text: string): ExactValue | undefined {
+  let at = 0;
+  const fail = (): never => {
+    throw new SyntaxError('not JSON');
+  };
+  const space = () => {
+    while (at < text.length && ' \t\n\r'.includes(text[at] ?? '')) at += 1;
+  };
+  const hex4 = (): number => {
+    const digits = text.slice(at, at + 4);
+    if (!/^[0-9a-fA-F]{4}$/.test(digits)) fail();
+    at += 4;
+    return parseInt(digits, 16);
+  };
+  const string = (): string => {
+    at += 1;
+    let out = '';
+    for (;;) {
+      const c = text[at];
+      if (c === undefined) return fail();
+      if (c === '"') {
+        at += 1;
+        return out;
+      }
+      if (c.charCodeAt(0) < 0x20) fail();
+      if (c !== '\\') {
+        out += c;
+        at += 1;
+        continue;
+      }
+      const e = text[at + 1];
+      at += 2;
+      switch (e) {
+        case '"':
+        case '\\':
+        case '/':
+          out += e;
+          break;
+        case 'b':
+          out += '\b';
+          break;
+        case 'f':
+          out += '\f';
+          break;
+        case 'n':
+          out += '\n';
+          break;
+        case 'r':
+          out += '\r';
+          break;
+        case 't':
+          out += '\t';
+          break;
+        case 'u': {
+          const unit = hex4();
+          if (unit >= 0xdc00 && unit <= 0xdfff) fail();
+          if (unit >= 0xd800 && unit <= 0xdbff) {
+            if (text[at] !== '\\' || text[at + 1] !== 'u') fail();
+            at += 2;
+            const low = hex4();
+            if (low < 0xdc00 || low > 0xdfff) fail();
+            out += String.fromCharCode(unit, low);
+          } else {
+            out += String.fromCharCode(unit);
+          }
+          break;
+        }
+        default:
+          fail();
+      }
+    }
+  };
+  const value = (depth: number): ExactValue => {
+    space();
+    const c = text[at];
+    if (c === '"') return string();
+    if (c === '{' || c === '[') {
+      if (depth >= MAX_DEPTH) fail();
+      at += 1;
+      space();
+      if (c === '[') {
+        const items: ExactValue[] = [];
+        if (text[at] === ']') {
+          at += 1;
+          return items;
+        }
+        for (;;) {
+          items.push(value(depth + 1));
+          space();
+          if (text[at] === ']') {
+            at += 1;
+            return items;
+          }
+          if (text[at] !== ',') fail();
+          at += 1;
+        }
+      }
+      const fields: ExactObject = new Map();
+      if (text[at] === '}') {
+        at += 1;
+        return fields;
+      }
+      for (;;) {
+        space();
+        if (text[at] !== '"') fail();
+        const key = string();
+        space();
+        if (text[at] !== ':') fail();
+        at += 1;
+        fields.delete(key);
+        fields.set(key, value(depth + 1));
+        space();
+        if (text[at] === '}') {
+          at += 1;
+          return fields;
+        }
+        if (text[at] !== ',') fail();
+        at += 1;
+      }
+    }
+    for (const [word, literal] of [
+      ['true', true],
+      ['false', false],
+      ['null', null],
+    ] as const) {
+      if (text.startsWith(word, at)) {
+        at += word.length;
+        return literal;
+      }
+    }
+    const number = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
+    number.lastIndex = at;
+    const found = number.exec(text);
+    if (found === null) return fail();
+    at += found[0].length;
+    return new ExactNumber(found[0]);
+  };
+  try {
+    const parsed = value(0);
+    space();
+    return at === text.length ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isMap(value: unknown): value is ExactObject {
+  return value instanceof Map;
+}
+
+/** Keys in byte order of their UTF-8, which is code point order: serde_json's map order. */
+function byteOrder(a: string, b: string): number {
+  const left = Array.from(a, (c) => c.codePointAt(0) ?? 0);
+  const right = Array.from(b, (c) => c.codePointAt(0) ?? 0);
+  for (let i = 0; i < Math.min(left.length, right.length); i += 1) {
+    const d = (left[i] ?? 0) - (right[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return left.length - right.length;
+}
+
+/**
+ * The text of a JSON value as serde_json prints it: compact, object keys in byte order. An exact
+ * number prints as its token, so a value read from the hashed text shows as it is written there.
+ */
 function jsonText(value: unknown): string {
+  if (value instanceof ExactNumber) return value.text;
   if (Array.isArray(value)) return `[${value.map(jsonText).join(',')}]`;
-  if (isObject(value)) {
-    const keys = Object.keys(value).sort();
-    return `{${keys.map((key) => `${JSON.stringify(key)}:${jsonText(value[key])}`).join(',')}}`;
+  if (isMap(value)) {
+    const keys = [...value.keys()].sort(byteOrder);
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${jsonText(value.get(key))}`).join(',')}}`;
+  }
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record).sort(byteOrder);
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${jsonText(record[key])}`).join(',')}}`;
   }
   return JSON.stringify(value);
 }
@@ -76,21 +257,20 @@ export interface ParsedManifest {
   capabilities: string[];
   /** The paging mode and key, or null. */
   paging: { mode: string; key: string } | null;
-  params: [string, unknown][];
-  settings: [string, unknown][];
+  /** Each value exactly as the hashed text holds it. */
+  params: [string, ExactValue][];
+  settings: [string, ExactValue][];
 }
 
-function exactly(value: unknown, names: readonly string[]): JsonObject | null {
-  if (!isObject(value)) return null;
-  const keys = Object.keys(value);
-  return keys.length === names.length && names.every((name) => keys.includes(name)) ? value : null;
+/** The object's fields, when it has exactly `names`. */
+function exactly(value: ExactValue | undefined, names: readonly string[]): ExactObject | null {
+  if (!isMap(value)) return null;
+  return value.size === names.length && names.every((name) => value.has(name)) ? value : null;
 }
 
-function sortedEntries(value: unknown): [string, unknown][] | null {
-  if (!isObject(value)) return null;
-  return Object.keys(value)
-    .sort()
-    .map((key) => [key, value[key]]);
+function sortedEntries(value: ExactValue | undefined): [string, ExactValue][] | null {
+  if (!isMap(value)) return null;
+  return [...value.entries()].sort(([a], [b]) => byteOrder(a, b));
 }
 
 /**
@@ -98,13 +278,7 @@ function sortedEntries(value: unknown): [string, unknown][] | null {
  * a version other than 1, or a selection.
  */
 export function parseManifest(text: string): ParsedManifest | null {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  const top = exactly(value, [
+  const top = exactly(parseExact(text), [
     'capabilities',
     'paging',
     'panel_type',
@@ -115,11 +289,15 @@ export function parseManifest(text: string): ParsedManifest | null {
     'space',
     'version',
   ]);
-  if (top === null || top['version'] !== 1 || top['selection'] !== null) return null;
-  const plugin = exactly(top['plugin'], ['hash', 'name', 'release', 'scope']);
+  if (top === null) return null;
+  const version = top.get('version');
+  if (!(version instanceof ExactNumber) || version.text !== '1' || top.get('selection') !== null) {
+    return null;
+  }
+  const plugin = exactly(top.get('plugin'), ['hash', 'name', 'release', 'scope']);
   if (plugin === null) return null;
   let scope: string;
-  switch (plugin['scope']) {
+  switch (plugin.get('scope')) {
     case 'host':
       scope = 'for this host';
       break;
@@ -129,22 +307,22 @@ export function parseManifest(text: string): ParsedManifest | null {
     default:
       return null;
   }
-  const cli = exactly(top['capabilities'], ['cli']);
-  const labels = cli?.['cli'];
+  const cli = exactly(top.get('capabilities'), ['cli']);
+  const labels = cli?.get('cli');
   if (!Array.isArray(labels) || !labels.every((label) => typeof label === 'string')) return null;
   let paging: ParsedManifest['paging'] = null;
-  if (top['paging'] !== null) {
-    const found = exactly(top['paging'], ['key', 'mode']);
-    if (found === null || typeof found['mode'] !== 'string' || typeof found['key'] !== 'string') {
-      return null;
-    }
-    paging = { mode: found['mode'], key: found['key'] };
+  if (top.get('paging') !== null) {
+    const found = exactly(top.get('paging'), ['key', 'mode']);
+    const mode = found?.get('mode');
+    const key = found?.get('key');
+    if (typeof mode !== 'string' || typeof key !== 'string') return null;
+    paging = { mode, key };
   }
-  const name = plugin['name'];
-  const release = plugin['release'];
-  const hash = plugin['hash'];
-  const panelType = top['panel_type'];
-  const space = top['space'];
+  const name = plugin.get('name');
+  const release = plugin.get('release');
+  const hash = plugin.get('hash');
+  const panelType = top.get('panel_type');
+  const space = top.get('space');
   if (
     typeof name !== 'string' ||
     typeof release !== 'string' ||
@@ -154,8 +332,8 @@ export function parseManifest(text: string): ParsedManifest | null {
   ) {
     return null;
   }
-  const params = sortedEntries(top['params']);
-  const settings = sortedEntries(top['settings']);
+  const params = sortedEntries(top.get('params'));
+  const settings = sortedEntries(top.get('settings'));
   if (params === null || settings === null) return null;
   const major = release.split('.')[0] ?? release;
   return {
@@ -169,9 +347,13 @@ export function parseManifest(text: string): ParsedManifest | null {
   };
 }
 
-/** Where the status says a parameter's value came from, when it gives that value. */
-function levelOf(params: readonly ManifestParam[], name: string, value: unknown): string {
-  const text = jsonText(value);
+/**
+ * Where the status says a parameter's value came from, when it gives that value. The status
+ * arrives as plain JSON, its numbers already doubles, so the manifest's value is compared as a
+ * double too; only this level, never the value shown, comes from the status.
+ */
+function levelOf(params: readonly ManifestParam[], name: string, value: ExactValue): string {
+  const text = jsonText(JSON.parse(jsonText(value)));
   const found = params.find((param) => param.name === name && jsonText(param.value) === text);
   switch (found?.from) {
     case 'default':

@@ -19,7 +19,9 @@ use serde_json::{json, Value};
 
 use crate::mcp_era::Era;
 use crate::mcp_support::{cwd_caller, wire_options, McpWire};
-use crate::panel_support::{watch_panels, PanelRig, PanelServerConfig, START_WALL_MS, WAIT};
+use crate::panel_support::{
+    watch_panels, PanelRig, PanelServerConfig, StallingStore, START_WALL_MS, WAIT,
+};
 
 pub const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
 "capabilities":{"cli":["jira-search"]},
@@ -122,15 +124,35 @@ impl World {
         World::build(wire_options(), Some(settings))
     }
 
+    /// A world whose file store is a [`StallingStore`] over the rig's memory store, so a read of
+    /// the space's settings or lockfile can be held.
+    pub fn stalling() -> (World, Arc<StallingStore>) {
+        let mut stalling = None;
+        let world = World::build_with(wire_options(), None, |config| {
+            let (rig, store) = PanelRig::stalling_with(config);
+            stalling = Some(store);
+            rig
+        });
+        (world, stalling.expect("the stalling store"))
+    }
+
     fn serving(options: ServeOptions) -> World {
         World::build(options, None)
     }
 
     fn build(options: ServeOptions, scheduler: Option<SchedulerSettings>) -> World {
+        World::build_with(options, scheduler, PanelRig::with_config)
+    }
+
+    fn build_with(
+        options: ServeOptions,
+        scheduler: Option<SchedulerSettings>,
+        rig_of: impl FnOnce(PanelServerConfig) -> PanelRig,
+    ) -> World {
         let trust = Arc::new(FixedHostTrust::new());
         let plugin_hash = trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
         let engine = HeldLoaderEngine::new();
-        let rig = PanelRig::with_config(PanelServerConfig {
+        let rig = rig_of(PanelServerConfig {
             options,
             host_trust: Some(trust.clone()),
             loader_engine: Some(Arc::new(engine.clone())),

@@ -10,6 +10,7 @@ use std::io;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,9 +132,14 @@ struct ConnState {
     mcp: Option<McpLink>,
     /// Replies to `get_panel`, in the order they arose.
     panel_out: VecDeque<PanelOut>,
-    /// The `get_panel_result` requests not answered yet, at most [`RESULT_REQUESTS_MAX`]. Each
-    /// flush answers the oldest one, after the connection's terminal output.
+    /// The `get_panel_result` requests not answered yet. A flush answers the oldest one, after
+    /// the connection's terminal output, once the writer has written the answer before it.
+    /// With `results_unwritten`, at most [`RESULT_REQUESTS_MAX`].
     result_out: VecDeque<ResultOut>,
+    /// The result answers handed to the writer whose frames it hasn't written yet, 0 or 1:
+    /// still unanswered, so they count toward [`RESULT_REQUESTS_MAX`]. The writer takes them
+    /// off.
+    results_unwritten: Arc<AtomicUsize>,
     /// The `approve_panel` requests whose trust write is running, at most [`APPROVALS_MAX`].
     approvals: usize,
     /// The panels of the watched space changed since the connection's last `panels` message.
@@ -1099,6 +1105,7 @@ impl Server {
         };
         let conn = self.driver.core_mut().connect();
         let (writer, commands) = mpsc::channel(WRITER_QUEUE);
+        let results_unwritten = Arc::new(AtomicUsize::new(0));
         let started = connection::spawn(connection::Spawn {
             conn,
             stream,
@@ -1107,6 +1114,7 @@ impl Server {
             host_id: self.host_id.clone(),
             handshake_timeout: self.options.handshake_timeout,
             admitted,
+            results_unwritten: Arc::clone(&results_unwritten),
         });
         if let Err(error) = started {
             eprintln!("combined: cannot start a connection thread: {error}");
@@ -1129,6 +1137,7 @@ impl Server {
                 terminal_out: VecDeque::new(),
                 panel_out: VecDeque::new(),
                 result_out: VecDeque::new(),
+                results_unwritten,
                 approvals: 0,
                 panels_stale: false,
                 panels_loading_sent: false,
@@ -1637,12 +1646,14 @@ impl Server {
     }
 
     /// Queues a `get_panel_result`: refused at once when the connection has 4 unanswered, else
-    /// answered by a flush, after the connection's terminal output.
+    /// answered by a flush, after the connection's terminal output. An answer stays unanswered
+    /// until the writer has written its frame, so one still being written counts.
     fn get_panel_result(&mut self, conn: ConnectionId, get: GetPanelResult) {
         let Some(state) = self.conns.get_mut(&conn) else {
             return;
         };
-        if state.result_out.len() >= RESULT_REQUESTS_MAX {
+        let unanswered = state.result_out.len() + state.results_unwritten.load(Ordering::SeqCst);
+        if unanswered >= RESULT_REQUESTS_MAX {
             let message =
                 format!("too many result requests in flight; the limit is {RESULT_REQUESTS_MAX}");
             self.queue_panel_out(conn, PanelOut::Error(invalid_request(get.request, message)));
@@ -3299,9 +3310,19 @@ impl Server {
             }
             batch.extend(state.mcp_out.drain(..));
             batch.extend(self.driver.core_mut().pull(conn, max_bytes, now));
-            // A result follows the terminal output of this flush, one at most, so the output
-            // waits behind at most one frame of about 1 MiB.
-            if let Some(ask) = state.result_out.pop_front() {
+            // A result follows the terminal output of this flush, one at most, and only once the
+            // writer has written the one before: a batch the writer has taken may still be
+            // going out, so this is what keeps terminal output behind at most one result frame
+            // of about 1 MiB. The answer counts as unanswered until the writer has written it.
+            let mut results = 0;
+            let ask = if state.results_unwritten.load(Ordering::SeqCst) == 0 {
+                state.result_out.pop_front()
+            } else {
+                None
+            };
+            if let Some(ask) = ask {
+                results = 1;
+                state.results_unwritten.fetch_add(1, Ordering::SeqCst);
                 batch.push(result_answer(
                     &self.panels,
                     &self.layouts,
@@ -3313,7 +3334,11 @@ impl Server {
             if batch.is_empty() {
                 continue;
             }
-            if state.writer.try_send(WriterCmd::Batch(batch)).is_err() {
+            let command = WriterCmd::Batch {
+                messages: batch,
+                results,
+            };
+            if state.writer.try_send(command).is_err() {
                 let _ = state.socket.shutdown(Shutdown::Both);
             }
         }

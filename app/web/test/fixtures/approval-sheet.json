@@ -127,6 +127,56 @@
     ]
   },
   {
+    "name": "exact_numbers",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "ab6b80eee2cff657a35db6788fc91a90cac5a3784de6b05058edfc1b5947d7c4",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{\"big\":9007199254740993,\"ratio\":1.0,\"tiny\":1e-7},\"plugin\":{\"hash\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{\"jira.limit\":9007199254740993,\"jira.range\":{\"hi\":9007199254740993,\"lo\":-9007199254740993,\"step\":1.0},\"jira.tiny\":1e-7},\"space\":\"/work/p\",\"version\":1}",
+      "params": [
+        {
+          "name": "big",
+          "value": 9007199254740993,
+          "from": "panel",
+          "setting": null
+        },
+        {
+          "name": "ratio",
+          "value": 1.0,
+          "from": "default",
+          "setting": null
+        },
+        {
+          "name": "tiny",
+          "value": 1e-7,
+          "from": "setting",
+          "setting": "jira.tiny"
+        }
+      ],
+      "unapprovedSettings": [
+        "jira.limit"
+      ],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, jira@1/log",
+      "  space: /work/p",
+      "  plugin: jira 1.2.0 for this host, plugin hash ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "  capabilities: cli jira-search",
+      "  paging: none",
+      "  params:",
+      "    big = 9007199254740993 (panel)",
+      "    ratio = 1.0 (default)",
+      "    tiny = 1e-7 (setting jira.tiny)",
+      "  space settings read:",
+      "    jira.limit = 9007199254740993 (not approved yet)",
+      "    jira.range = {\"hi\":9007199254740993,\"lo\":-9007199254740993,\"step\":1.0} (approved)",
+      "    jira.tiny = 1e-7 (approved)",
+      "  manifest hash: ab6b80eee2cff657a35db6788fc91a90cac5a3784de6b05058edfc1b5947d7c4"
+    ]
+  },
+  {
     "name": "unreadable",
     "input": {
       "space": "/work/p",

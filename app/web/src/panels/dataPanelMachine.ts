@@ -5,6 +5,7 @@ import type {
   PanelResultContent,
   PanelSummary,
   PluginPanel,
+  ResultAnnouncement,
 } from '../model/panels';
 import type { RecordsDescriptor, RecordsResult, ResultError } from '../model/records';
 import type { RenderOutcome } from '../model/render';
@@ -25,15 +26,27 @@ export interface ResultMeta {
   asOf: number | null;
 }
 
+/**
+ * A result drawn in the panel, with what describes it: the announcement it was pulled under and
+ * the meta of its records. The age, freshness and notices shown are these, never a newer
+ * announcement's, until a newer result is drawn.
+ */
+export interface DrawnResult {
+  resultId: DecimalU64;
+  session: number;
+  announcement: ResultAnnouncement;
+  meta: ResultMeta;
+}
+
 /** A plugin panel's pulled result: `session` is the host session the pull was made in. */
 export interface PluginState {
-  fetching: { token: number; resultId: DecimalU64; session: number } | null;
-  rendering: { token: number; resultId: DecimalU64 } | null;
+  fetching: { token: number; resultId: DecimalU64; session: number; announcement: ResultAnnouncement } | null;
+  rendering: { token: number; resultId: DecimalU64; drawn: DrawnResult } | null;
   shown: { resultId: DecimalU64; session: number; ok: boolean; message: string | null } | null;
-  /** A result is drawn: the last render succeeded, so its fragment is in the panel. */
-  visible: boolean;
+  /** The result drawn: the last render succeeded, so its fragment is in the panel. */
+  drawn: DrawnResult | null;
   /** The announced result the daemon no longer holds: wait for the next announcement. */
-  gone: DecimalU64 | null;
+  gone: { resultId: DecimalU64; session: number } | null;
   failed: { resultId: DecimalU64; session: number; message: string } | null;
 }
 
@@ -41,7 +54,7 @@ export interface DataState {
   /** A static records panel follows the view panel's revision rules. */
   view: ViewMachineState;
   plugin: PluginState;
-  /** The result being drawn or drawn last. */
+  /** A static records panel's result being drawn or drawn last; a plugin panel's is `plugin.drawn`. */
   meta: ResultMeta | null;
   /** One counter for both kinds, so a token names one request whichever kind sent it. */
   nextToken: number;
@@ -76,7 +89,7 @@ export interface Decision {
 export const RESULT_GONE = 'result_gone';
 
 function initialPlugin(): PluginState {
-  return { fetching: null, rendering: null, shown: null, visible: false, gone: null, failed: null };
+  return { fetching: null, rendering: null, shown: null, drawn: null, gone: null, failed: null };
 }
 
 export function initialState(): DataState {
@@ -96,7 +109,7 @@ function isEmpty(plugin: PluginState): boolean {
     plugin.fetching === null &&
     plugin.rendering === null &&
     plugin.shown === null &&
-    !plugin.visible &&
+    plugin.drawn === null &&
     plugin.gone === null &&
     plugin.failed === null
   );
@@ -152,10 +165,12 @@ function pluginSync(state: DataState, summary: PanelSummary, plugin: PluginPanel
   const { resultId } = announcement;
   const { session } = state;
   let next = state.plugin;
-  if (next.gone !== null && next.gone !== resultId) next = { ...next, gone: null };
+  if (next.gone !== null && (next.gone.resultId !== resultId || next.gone.session !== session)) {
+    next = { ...next, gone: null };
+  }
   const { shown, fetching, failed } = next;
   const covered =
-    next.gone === resultId ||
+    next.gone !== null ||
     (shown !== null && shown.resultId === resultId && shown.session === session) ||
     (fetching !== null && fetching.resultId === resultId && fetching.session === session) ||
     (failed !== null && failed.resultId === resultId && failed.session === session);
@@ -166,7 +181,7 @@ function pluginSync(state: DataState, summary: PanelSummary, plugin: PluginPanel
     state: {
       ...state,
       nextToken: token + 1,
-      plugin: { ...next, fetching: { token, resultId, session } },
+      plugin: { ...next, fetching: { token, resultId, session, announcement } },
     },
     effects,
   };
@@ -178,17 +193,22 @@ function pluginFetched(state: DataState, token: number, content: PanelContent | 
   if (fetching?.token !== token || !isResult(content)) return { state, effects };
   const renderToken = state.nextToken;
   effects.push({ kind: 'render', token: renderToken, descriptor: content.descriptor, result: content.result });
+  const drawn: DrawnResult = {
+    resultId: fetching.resultId,
+    session: fetching.session,
+    announcement: fetching.announcement,
+    meta: metaOf(content.descriptor, content.result),
+  };
   return {
     state: {
       ...state,
       nextToken: renderToken + 1,
-      meta: metaOf(content.descriptor, content.result),
       plugin: {
         ...state.plugin,
         fetching: null,
         failed: null,
         gone: null,
-        rendering: { token: renderToken, resultId: fetching.resultId },
+        rendering: { token: renderToken, resultId: fetching.resultId, drawn },
         shown: { resultId: fetching.resultId, session: fetching.session, ok: true, message: null },
       },
     },
@@ -201,7 +221,7 @@ function pluginFetchFailed(state: DataState, token: number, message: string, cod
   if (fetching?.token !== token) return { state, effects: [] };
   const plugin: PluginState =
     code === RESULT_GONE
-      ? { ...state.plugin, fetching: null, gone: fetching.resultId }
+      ? { ...state.plugin, fetching: null, gone: { resultId: fetching.resultId, session: fetching.session } }
       : {
           ...state.plugin,
           fetching: null,
@@ -219,7 +239,7 @@ function pluginRendered(state: DataState, token: number, outcome: RenderOutcome)
       plugin: {
         ...state.plugin,
         rendering: null,
-        visible: outcome.ok,
+        drawn: outcome.ok ? rendering.drawn : null,
         shown: { ...shown, ok: outcome.ok, message: outcome.ok ? null : outcome.error.message },
       },
     },

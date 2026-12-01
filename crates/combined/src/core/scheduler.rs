@@ -385,13 +385,19 @@ pub enum UserApproval {
 pub enum ApproveRefusal {
     NotPluginPanel,
     NoManifest(String),
-    /// The hash isn't the panel's current manifest hash.
+    /// The hash isn't known to be the panel's current manifest hash: it differs, or a change to
+    /// the space's settings or lockfile is known and its read hasn't landed.
     Changed,
 }
 
 /// Why a plugin panel has no manifest while nothing stops it: the scheduler hasn't read what the
 /// manifest is made of.
 pub const MANIFEST_STILL_READING: &str = "its plugin and parameters are still being read";
+
+/// Why a plugin panel's manifest isn't shown while a known change to its space's settings or
+/// lockfile is being read: the manifest last evaluated may already be stale.
+const MANIFEST_INPUTS_READING: &str =
+    "a change to the space's settings or plugin lockfile is still being read";
 
 type Key = (SpaceId, String);
 
@@ -1123,7 +1129,8 @@ impl Scheduler {
             .ok_or(ResultRefusal::Gone)
     }
 
-    /// The panel's execution manifest, what approving it would approve.
+    /// The panel's execution manifest, what approving it would approve. None is shown while a
+    /// known change to the space's settings or lockfile is being read.
     pub fn execution_manifest(
         &self,
         space: &SpaceId,
@@ -1137,6 +1144,11 @@ impl Scheduler {
             .panels
             .get(panel)
             .ok_or(ManifestRefusal::NotPluginPanel)?;
+        if !sp.inputs_current() {
+            return Err(ManifestRefusal::NoManifest(
+                MANIFEST_INPUTS_READING.to_owned(),
+            ));
+        }
         let (eval, manifest, hash) = manifest_of(entry).map_err(ManifestRefusal::NoManifest)?;
         let also = sp
             .panels
@@ -1161,7 +1173,8 @@ impl Scheduler {
     }
 
     /// What a user's approval of the manifest with `hash` comes to. The hash is checked against
-    /// the manifest as it is now.
+    /// the manifest as it is now; while a known change to the space's settings or lockfile is
+    /// being read, no hash is current.
     pub fn user_approval(
         &self,
         space: &SpaceId,
@@ -1169,13 +1182,13 @@ impl Scheduler {
         hash: &str,
         wall_ms: u64,
     ) -> Result<UserApproval, ApproveRefusal> {
-        let entry = self
+        let sp = self
             .spaces
             .get(space)
-            .and_then(|sp| sp.panels.get(panel))
             .ok_or(ApproveRefusal::NotPluginPanel)?;
+        let entry = sp.panels.get(panel).ok_or(ApproveRefusal::NotPluginPanel)?;
         let (eval, manifest, current) = manifest_of(entry).map_err(ApproveRefusal::NoManifest)?;
-        if current != hash {
+        if current != hash || !sp.inputs_current() {
             return Err(ApproveRefusal::Changed);
         }
         if eval.approved.is_some() {

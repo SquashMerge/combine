@@ -28,6 +28,15 @@ function content(revision: string): PanelContent {
   return { space: '/work', id: 'rec', revision: revision as DecimalU64, renderer: 'records', source: '', state: 'validated', error: null, descriptor, result };
 }
 
+function tableContent(revision: string): PanelContent {
+  const descriptor = parseDescriptor({
+    record_type: 'combine/row@1',
+    columns: [{ id: 'name', label: 'Name', type: 'text' }],
+  });
+  const result = parseResult({ type: 'combine/row@1', records: [{ name: 'one' }, { name: 'two' }] });
+  return { ...content(revision), descriptor, result };
+}
+
 function mount(
   overrides: { waiting?: number; busy?: boolean; pinBlocked?: string | null; panel?: PanelSummary } = {},
 ) {
@@ -181,6 +190,49 @@ describe('RecordsModal', () => {
     expect(document.activeElement?.textContent).toBe('Pin');
     fireEvent.keyDown(document.activeElement as Element, { key: 'Tab', shiftKey: true });
     expect(document.activeElement?.textContent).toBe('Close');
+    input.remove();
+  });
+
+  /** The modal with its records drawn, the focus still in the terminal behind it. */
+  async function loaded(records: PanelContent) {
+    const input = terminal();
+    const { port } = mount();
+    await waitFor(() => expect(port.sends).toHaveLength(1));
+    act(() => port.sends[0]?.resolve(records));
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect(dialog.querySelector('[data-view-state="current"]')).not.toBeNull());
+    expect(document.activeElement).toBe(input);
+    return { input, dialog };
+  }
+
+  it("Tab's loop includes a drawn table's filter, in both directions", async () => {
+    const { input, dialog } = await loaded(tableContent('3'));
+    const filter = screen.getByRole('searchbox', { name: 'Filter rows' });
+    const close = screen.getByRole('button', { name: 'Close' });
+    fireEvent.keyDown(input, { key: 'k', metaKey: true });
+    expect(document.activeElement).toBe(dialog);
+    fireEvent.keyDown(dialog, { key: 'Tab' });
+    expect(document.activeElement).toBe(filter);
+    fireEvent.keyDown(filter, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(close, { key: 'Tab' });
+    expect(document.activeElement).toBe(filter);
+    fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(close);
+    input.remove();
+  });
+
+  it("Tab's loop includes a drawn log's scroller, in both directions", async () => {
+    const { input, dialog } = await loaded(content('3'));
+    const scroller = screen.getByRole('log', { name: 'Log' });
+    const close = screen.getByRole('button', { name: 'Close' });
+    fireEvent.keyDown(input, { key: 'k', metaKey: true });
+    fireEvent.keyDown(dialog, { key: 'Tab' });
+    expect(document.activeElement).toBe(scroller);
+    fireEvent.keyDown(scroller, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(close, { key: 'Tab' });
+    expect(document.activeElement).toBe(scroller);
     input.remove();
   });
 
