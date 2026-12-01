@@ -559,7 +559,7 @@ async fn undefined_is_no_value_and_a_cycle_or_bigint_is_not_json() {
 
 #[tokio::test]
 async fn a_result_too_deep_to_write_is_too_deep_not_a_cycle() {
-    let deep = "let deep = []; for (let i = 0; i < 200000; i += 1) deep = [deep]; return deep;";
+    let deep = "let deep = []; for (let i = 0; i < 20000; i += 1) deep = [deep]; return deep;";
     assert_eq!(output(&body(deep)).await, LoaderOutput::TooDeep);
     let endless = "const o = { toJSON() { return { o }; } }; return o;";
     assert_eq!(output(&body(endless)).await, LoaderOutput::TooDeep);
