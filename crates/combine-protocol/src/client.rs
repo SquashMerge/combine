@@ -177,6 +177,44 @@ pub struct GetPanel {
     pub panel: String,
 }
 
+/// Asks for the current result of a plugin panel. `result_id` is the one the panel's `panels`
+/// entry announced. The daemon answers `panel_result` carrying this `request`, or an `error`
+/// with `unknown_space`, `unknown_panel`, `invalid_request` (4 result requests already
+/// unanswered, a space the connection doesn't watch, or a panel that isn't a plugin panel),
+/// `result_gone` (that result is no longer the panel's current one) or `internal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetPanelResult {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub result_id: u64,
+}
+
+/// Asks for the execution manifest of a plugin panel: what approving it would approve. The daemon
+/// answers `execution_manifest` carrying this `request`, or an `error` with `unknown_space`,
+/// `unknown_panel`, `invalid_request` (a space the connection doesn't watch, a panel that runs no
+/// code, or one with no manifest yet) or `internal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetExecutionManifest {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+}
+
+/// Approves a plugin panel's execution manifest as the user. `manifest_hash` is the one the
+/// `execution_manifest` showed: the daemon refuses with `manifest_changed` when the panel's
+/// current manifest has another. The daemon answers `panel_approved` carrying this `request`
+/// once the approval is recorded, or an `error` with `unknown_space`, `unknown_panel`,
+/// `invalid_request` (4 approvals already waiting, a hash that isn't 64 lowercase hex digits, a
+/// panel that runs no code, or one with no manifest yet), `manifest_changed` or `internal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovePanel {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub manifest_hash: String,
+}
+
 /// Reports whether this client drew a panel's revision. `error` says why when
 /// `status` is `render_failed`. It has no `request` and gets no reply, not
 /// even an `error`.
@@ -301,6 +339,9 @@ pub enum ClientMessage {
     ListTemplates(ListTemplates),
     SpawnTerminal(SpawnTerminal),
     GetPanel(GetPanel),
+    GetPanelResult(GetPanelResult),
+    GetExecutionManifest(GetExecutionManifest),
+    ApprovePanel(ApprovePanel),
     ReportRender(ReportRender),
     ClosePanel(ClosePanel),
     PinPanel(PinPanel),
@@ -337,6 +378,9 @@ impl ClientMessage {
             Self::ListTemplates(_) => "list_templates",
             Self::SpawnTerminal(_) => "spawn_terminal",
             Self::GetPanel(_) => "get_panel",
+            Self::GetPanelResult(_) => "get_panel_result",
+            Self::GetExecutionManifest(_) => "get_execution_manifest",
+            Self::ApprovePanel(_) => "approve_panel",
             Self::ReportRender(_) => "report_render",
             Self::ClosePanel(_) => "close_panel",
             Self::PinPanel(_) => "pin_panel",

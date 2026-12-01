@@ -1,0 +1,152 @@
+//! Loader results on the wire: the descriptor a client draws a result by, the announcement of a
+//! panel's current result, the result itself as exact JSON text, and the parameters of an execution
+//! manifest.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
+
+use crate::codec::bad_json;
+use crate::error::DecodeError;
+
+const NOT_OBJECT_OR_ARRAY: &str = "a result must be a JSON object or array";
+
+/// The type of a `combine/row@1` column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnKind {
+    Text,
+    Number,
+    Time,
+    Url,
+    State,
+    User,
+    Tags,
+}
+
+/// One column of a `combine/row@1` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultColumn {
+    pub id: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub kind: ColumnKind,
+}
+
+/// What the x axis of a `combine/series@1` result holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XAxis {
+    Time,
+    Category,
+}
+
+/// The view inputs of a result: its record type, and the columns of a row result or the x axis
+/// of a series result, `null` otherwise. Every field is always present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultDescriptor {
+    pub record_type: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub columns: Option<Vec<ResultColumn>>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub x_axis: Option<XAxis>,
+}
+
+/// Whether the run after a result failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultMark {
+    Current,
+    Failed,
+}
+
+/// What a plugin panel's `panels` entry says about its current result: enough to ask for it with
+/// `get_panel_result` and to describe it, with no records. Every field is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultAnnouncement {
+    pub result_id: u64,
+    pub generation: u64,
+    pub descriptor_hash: String,
+    pub record_type: String,
+    pub bytes: u64,
+    pub records: u64,
+    pub errors: u64,
+    pub records_capped: bool,
+    pub as_of_ms: u64,
+    pub finished_ms: u64,
+    pub mark: ResultMark,
+}
+
+/// A result: one JSON object or array, kept as the exact JSON text it arrived as. It is written
+/// back byte for byte, and two results are equal when their text is. It is never decoded into a
+/// tree, which can hold far more memory than its text, and its text isn't escaped again.
+///
+/// It decodes only straight from serde_json, as the codec decodes every message. serde's
+/// buffered forms (internally tagged or untagged enums, `flatten`) can't carry it.
+#[derive(Debug, Clone)]
+pub struct ResultJson(Box<RawValue>);
+
+impl ResultJson {
+    /// Takes a result's JSON text. Text that isn't exactly one JSON object or array is a
+    /// [`DecodeError::BadJson`].
+    pub fn new(json: String) -> Result<ResultJson, DecodeError> {
+        let raw = RawValue::from_string(json).map_err(|e| bad_json(&e))?;
+        ResultJson::from_raw(raw).map_err(|detail| DecodeError::BadJson {
+            detail: detail.to_owned(),
+        })
+    }
+
+    /// The result's JSON text, exactly as it was received or given.
+    pub fn as_str(&self) -> &str {
+        self.0.get()
+    }
+
+    fn from_raw(raw: Box<RawValue>) -> Result<ResultJson, &'static str> {
+        let text = raw.get().trim_start_matches([' ', '\t', '\n', '\r']);
+        if text.starts_with('{') || text.starts_with('[') {
+            Ok(ResultJson(raw))
+        } else {
+            Err(NOT_OBJECT_OR_ARRAY)
+        }
+    }
+}
+
+impl PartialEq for ResultJson {
+    fn eq(&self, other: &ResultJson) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for ResultJson {}
+
+impl Serialize for ResultJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ResultJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<ResultJson, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        ResultJson::from_raw(raw).map_err(<D::Error as serde::de::Error>::custom)
+    }
+}
+
+/// Where an execution manifest's parameter got its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamSource {
+    Panel,
+    Setting,
+    Default,
+}
+
+/// One resolved parameter of an execution manifest. `setting` names the space setting a `setting`
+/// value came from, and is `null` otherwise. Every field is required.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestParam {
+    pub name: String,
+    pub value: serde_json::Value,
+    pub from: ParamSource,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub setting: Option<String>,
+}

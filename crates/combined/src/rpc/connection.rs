@@ -183,6 +183,12 @@ fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), Write
                 }
                 DaemonMessage::Panels(panels) => ("the panel list".to_string(), panels.request),
                 DaemonMessage::Panel(panel) => ("the panel".to_string(), Some(panel.request)),
+                DaemonMessage::PanelResult(result) => {
+                    ("the result".to_string(), Some(result.request))
+                }
+                DaemonMessage::ExecutionManifest(manifest) => {
+                    ("the execution manifest".to_string(), Some(manifest.request))
+                }
                 other => (format!("a {} message", other.type_name()), None),
             };
             write_message(
@@ -243,7 +249,8 @@ fn write_side(
 mod tests {
     use super::*;
     use combine_protocol::{
-        read_message, Panel, PanelState, Panels, Renderer, RequestId, SkippedPanel,
+        read_message, ExecutionManifest, Panel, PanelResult, PanelState, Panels, Renderer,
+        RequestId, ResultDescriptor, ResultJson, SkippedPanel,
     };
 
     /// Writes `message`, which is too large for a frame, and reads back what was written.
@@ -297,11 +304,55 @@ mod tests {
             source: "\u{1}".repeat(300_000),
             state: PanelState::Validated,
             error: None,
+            descriptor: None,
+            result: None,
         };
         expect_internal(
             written(DaemonMessage::Panel(big)),
             "the panel",
             RequestId(9),
+        );
+    }
+
+    #[test]
+    fn write_one_names_the_request_of_an_oversize_result() {
+        let big = PanelResult {
+            request: RequestId(10),
+            space: "/s".to_string(),
+            panel: "p".to_string(),
+            result_id: 1,
+            descriptor_hash: "h".to_string(),
+            descriptor: ResultDescriptor {
+                record_type: "combine/log@1".to_string(),
+                columns: None,
+                x_axis: None,
+            },
+            result: ResultJson::new(format!("[\"{}\"]", "x".repeat(2_000_000))).unwrap(),
+        };
+        expect_internal(
+            written(DaemonMessage::PanelResult(big)),
+            "the result",
+            RequestId(10),
+        );
+    }
+
+    #[test]
+    fn write_one_names_the_request_of_an_oversize_execution_manifest() {
+        let big = ExecutionManifest {
+            request: RequestId(11),
+            space: "/s".to_string(),
+            panel: "p".to_string(),
+            manifest_hash: "h".to_string(),
+            approved: false,
+            manifest: "x".repeat(2_000_000),
+            params: Vec::new(),
+            unapproved_settings: Vec::new(),
+            also: Vec::new(),
+        };
+        expect_internal(
+            written(DaemonMessage::ExecutionManifest(big)),
+            "the execution manifest",
+            RequestId(11),
         );
     }
 }

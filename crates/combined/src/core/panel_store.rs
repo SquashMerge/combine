@@ -20,13 +20,15 @@ use crate::core::layout_sync::store_error_detail;
 use crate::core::machine::Core;
 use crate::core::panel_file::{
     clip_text, content_file, created_by_refusal, encode_view_panel, panel_reply_len,
-    parse_view_panel, valid_idempotency_key, valid_placement, valid_title, KEY_RULE,
-    PANEL_ERROR_TEXT_MAX, PLACEMENT_RULE, SCRATCH_FILE, SOURCE_MAX_BYTES, TITLE_RULE,
+    parse_view_panel, valid_idempotency_key, valid_placement, valid_title, CONTENT_READ_MAX_BYTES,
+    KEY_RULE, PANEL_ERROR_TEXT_MAX, PLACEMENT_RULE, SCRATCH_FILE, SOURCE_MAX_BYTES, TITLE_RULE,
 };
 use crate::core::panels::{
     panel_folder_refusal, valid_panel_folder, PanelSkip, MAX_PANELS, PANELS_DIR, PANEL_FILE,
     PANEL_LIST_MAX, PANEL_MAX_BYTES,
 };
+use crate::core::records::RecordTypeRegistry;
+use crate::core::records_panel::check_records_file;
 use crate::core::spawn::PanelRead;
 use crate::model::{
     ContentHash, Lifetime, Millis, PanelBody, PluginPanelFile, SpaceId, ViewPanelFile,
@@ -735,6 +737,35 @@ fn too_large_source(size: u64) -> PanelError {
     )
 }
 
+fn too_large_records(size: u64) -> PanelError {
+    plain_error(
+        "too_large",
+        format!("the records file is {size} bytes; the limit is {CONTENT_READ_MAX_BYTES}"),
+    )
+}
+
+/// What the records check makes of the text of a records file: why it failed, if it did.
+fn records_error(text: &str) -> Option<PanelError> {
+    match RecordTypeRegistry::shipped() {
+        Ok(registry) => check_records_file(registry, text).err(),
+        Err(_) => Some(plain_error(
+            "internal",
+            "the record types failed to load".to_owned(),
+        )),
+    }
+}
+
+/// The check a records panel's file gets in place of the source cap: a static panel's source is
+/// refused past [`SOURCE_MAX_BYTES`], a records file is checked as a loader's result is.
+fn content_error(renderer: Renderer, content: &str) -> Option<PanelError> {
+    match renderer {
+        Renderer::Records => records_error(content),
+        Renderer::Mermaid | Renderer::Markdown => {
+            (content.len() > SOURCE_MAX_BYTES).then(|| too_large_source(content.len() as u64))
+        }
+    }
+}
+
 fn too_large_frame(encoded: usize) -> PanelError {
     plain_error(
         "too_large",
@@ -752,7 +783,7 @@ fn outside_source(
     renderer: Renderer,
     bytes: Vec<u8>,
 ) -> (String, Option<PanelError>) {
-    if bytes.len() > SOURCE_MAX_BYTES {
+    if renderer != Renderer::Records && bytes.len() > SOURCE_MAX_BYTES {
         return (String::new(), Some(too_large_source(bytes.len() as u64)));
     }
     match String::from_utf8(bytes) {
@@ -764,6 +795,11 @@ fn outside_source(
             )),
         ),
         Ok(text) => {
+            if renderer == Renderer::Records {
+                if let Some(error) = records_error(&text) {
+                    return (String::new(), Some(error));
+                }
+            }
             let encoded = panel_reply_len(space, id, renderer, &text);
             if encoded > MAX_FRAME_LEN as usize {
                 (String::new(), Some(too_large_frame(encoded)))
@@ -1124,7 +1160,7 @@ impl SpaceState {
                     rec.error = Some(error);
                 }
                 None => match renderer {
-                    Renderer::Markdown => rec.state = PanelState::Validated,
+                    Renderer::Markdown | Renderer::Records => rec.state = PanelState::Validated,
                     Renderer::Mermaid => {
                         rec.wants_check = true;
                         out.enqueue((self.id.clone(), id.to_owned()));
@@ -1158,6 +1194,11 @@ impl SpaceState {
                 field: "lifetime",
                 why: "a plugin panel is persistent".to_owned(),
             });
+        }
+        if create.lifetime == Lifetime::Persistent
+            && create.body.renderer() == Some(Renderer::Records)
+        {
+            return Err(invalid_field("lifetime", RECORDS_LIFETIME_RULE));
         }
         if create.lifetime == Lifetime::Scratch {
             if let Some(detail) = &out.scratch.list_failed {
@@ -1241,8 +1282,10 @@ impl SpaceState {
             PanelBody::Static(_) => create.content,
             PanelBody::Plugin(_) => String::new(),
         };
-        let core_error =
-            (content.len() > SOURCE_MAX_BYTES).then(|| too_large_source(content.len() as u64));
+        let core_error = file
+            .body
+            .renderer()
+            .and_then(|renderer| content_error(renderer, &content));
         let content_name = file.body.renderer().map(content_file);
         let mut rec = Record::new(file, content, revision);
         rec.hidden = core_error.is_some();
@@ -1297,6 +1340,9 @@ impl SpaceState {
                 why: "a plugin panel has no content; its data comes from its loader".to_owned(),
             });
         }
+        if update.content.is_some() && rec.file.body.renderer() == Some(Renderer::Records) {
+            return Err(invalid_field("content", RECORDS_CONTENT_RULE));
+        }
         if rec.read_only {
             return Err(PanelApiError::ReadOnly);
         }
@@ -1350,8 +1396,11 @@ impl SpaceState {
             rec.save_retry_at = None;
             core_error = rec.core_error.clone();
             if let Some(content) = update.content {
-                core_error = (content.len() > SOURCE_MAX_BYTES)
-                    .then(|| too_large_source(content.len() as u64));
+                core_error = rec
+                    .file
+                    .body
+                    .renderer()
+                    .and_then(|renderer| content_error(renderer, &content));
                 rec.hidden = core_error.is_some();
                 rec.source = content;
                 rec.pending.extend(rec.content());
@@ -2015,11 +2064,20 @@ impl SpaceState {
                 }
                 return;
             }
-            Got::Missing => (FileMark::Missing, String::new(), None),
+            Got::Missing => (
+                FileMark::Missing,
+                String::new(),
+                (renderer == Some(Renderer::Records))
+                    .then(|| records_error(""))
+                    .flatten(),
+            ),
             Got::TooLarge { size } => (
                 FileMark::TooLarge,
                 String::new(),
-                Some(too_large_source(size)),
+                Some(match renderer {
+                    Some(Renderer::Records) => too_large_records(size),
+                    Some(Renderer::Mermaid | Renderer::Markdown) | None => too_large_source(size),
+                }),
             ),
             Got::Bytes { bytes, hash } => match renderer {
                 Some(renderer) => {
@@ -2068,13 +2126,13 @@ impl SpaceState {
                     // A reopen shows a panel only when a load would: missing
                     // content is refused here, though discovery reads it as empty.
                     let refusal = match (renderer.map(content_file), &core_error, &pair.1) {
+                        (Some(file), _, FileMark::Missing) => {
+                            Some(ReopenRefusal::ContentMissing { file })
+                        }
                         (Some(file), Some(error), _) => Some(ReopenRefusal::Content {
                             file,
                             message: error.message.clone(),
                         }),
-                        (Some(file), None, FileMark::Missing) => {
-                            Some(ReopenRefusal::ContentMissing { file })
-                        }
                         (Some(_) | None, _, _) => None,
                     };
                     if let Some(refusal) = refusal {
@@ -2420,6 +2478,10 @@ fn bump_range(range: &mut Option<(Millis, Millis)>, now: Millis) {
     let first = range.map_or(now, |(first, _)| first);
     *range = Some((first, now));
 }
+
+const RECORDS_LIFETIME_RULE: &str =
+    "a records panel is a scratch panel; the user pins it to keep it";
+const RECORDS_CONTENT_RULE: &str = "a records panel's records can't be changed; create a new panel";
 
 fn invalid_field(field: &'static str, rule: &str) -> PanelApiError {
     PanelApiError::InvalidField {

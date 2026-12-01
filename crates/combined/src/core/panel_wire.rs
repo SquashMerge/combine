@@ -3,10 +3,11 @@
 
 use combine_protocol::{
     ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, Panel, PanelLifetime, PanelPinned,
-    PanelState, PanelSummary, Panels, RequestId, SkippedPanel, WireMessage,
+    PanelState, PanelSummary, Panels, Renderer, RequestId, SkippedPanel, WireMessage,
 };
 
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
+use crate::core::records_panel::records_parts;
 use crate::model::{Lifetime, SpaceId};
 
 /// The `error` of a `panels` message for a space whose panels aren't read yet.
@@ -35,6 +36,7 @@ pub fn panel_summary(view: &PanelView) -> Option<PanelSummary> {
             Lifetime::Persistent => PanelLifetime::Persistent,
             Lifetime::Scratch => PanelLifetime::Scratch,
         },
+        plugin: None,
     })
 }
 
@@ -162,17 +164,33 @@ pub fn panels_loading(request: Option<RequestId>, space: &SpaceId) -> Panels {
 }
 
 /// The `panel` reply for `view` with its `source`; `error` is set only while the panel is `failed`.
-/// A plugin panel has no reply: a request for one is answered as for an ID the space doesn't have.
+/// A validated records panel's reply carries the descriptor and raw result of its records file
+/// instead, and its `source` is empty. A plugin panel has no reply: a request for one is answered
+/// as for an ID the space doesn't have.
 pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Option<Panel> {
+    let renderer = view.file.body.renderer()?;
+    let (source, descriptor, result) = match renderer {
+        Renderer::Records => {
+            match records_parts(source).filter(|_| view.state == PanelState::Validated) {
+                Some((descriptor, result)) => {
+                    ("", Some(Box::new(descriptor)), Some(Box::new(result)))
+                }
+                None => ("", None, None),
+            }
+        }
+        Renderer::Mermaid | Renderer::Markdown => (source, None, None),
+    };
     Some(Panel {
         request,
         space: view.space.0.clone(),
         id: view.id.clone(),
         revision: view.revision,
-        renderer: view.file.body.renderer()?,
+        renderer,
         source: source.to_owned(),
         state: view.state,
         error: failed_error(view),
+        descriptor,
+        result,
     })
 }
 

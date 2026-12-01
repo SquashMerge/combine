@@ -19,6 +19,7 @@ mod panels;
 mod params;
 mod plugins;
 mod records;
+mod records_panel;
 mod render_status;
 mod scheduler;
 mod sources;
@@ -66,8 +67,8 @@ pub use panel_file::{
     clip_text, content_file, created_by_refusal, encode_scratch_meta, encode_view_panel,
     panel_file_bound, panel_reply_len, parse_scratch_meta, parse_view_panel, valid_idempotency_key,
     valid_placement, valid_slot, valid_title, ScratchMeta, CONTENT_READ_MAX_BYTES, DS_STORE,
-    IDEMPOTENCY_KEY_MAX_BYTES, MARKDOWN_FILE, MERMAID_FILE, PANEL_ERROR_TEXT_MAX, SCRATCH_FILE,
-    SCRATCH_FILE_MAX_BYTES, SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
+    IDEMPOTENCY_KEY_MAX_BYTES, MARKDOWN_FILE, MERMAID_FILE, PANEL_ERROR_TEXT_MAX, RECORDS_FILE,
+    SCRATCH_FILE, SCRATCH_FILE_MAX_BYTES, SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
 };
 pub use panel_store::{
     CreateLanding, CreateOutcome, DeleteFailure, FileWrite, IdSource, PanelApiError, PanelCreate,
@@ -100,6 +101,10 @@ pub use records::{
     EXT_MAX_BYTES, ISSUE_STATES, POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES,
     RESULT_MAX_BYTES, RESULT_MAX_DEPTH, SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX,
     TAG_MAX_BYTES,
+};
+pub use records_panel::{
+    check_records_file, records_file, records_parts, result_descriptor,
+    RECORDS_PANEL_AS_OF_BOUND_MS,
 };
 pub use render_status::{
     ClientRender, RenderRecorded, RenderStatuses, RENDER_ERROR_CODE_MAX,

@@ -68,6 +68,7 @@ fn entry(state: PanelState, renderer: Renderer) -> PanelSummary {
         error: None,
         created_by: None,
         lifetime: PanelLifetime::Persistent,
+        plugin: None,
     }
 }
 
@@ -101,6 +102,7 @@ fn renderers_have_their_wire_spellings() {
     for (renderer, name) in [
         (Renderer::Mermaid, "mermaid"),
         (Renderer::Markdown, "markdown"),
+        (Renderer::Records, "records"),
     ] {
         let message = panels_message(Panels {
             panels: vec![entry(PanelState::Validated, renderer)],

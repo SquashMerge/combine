@@ -1,0 +1,582 @@
+#![cfg(feature = "test-support")]
+//! Records panels: a static panel drawn by the `records` renderer holds `records.json`, a loader
+//! result with its descriptor, checked as a loader's result is. The store and the `panel` reply.
+
+use combine_protocol::{PanelState, Renderer, RequestId, MAX_FRAME_LEN};
+use combined::core::{
+    check_records_file, panel_reply, records_file, result_descriptor, Descriptor, DescriptorSpec,
+    FileWrite, IdSource, PanelApiError, PanelCreate, PanelEffect, PanelFolder, PanelRead,
+    PanelStore, PanelTiming, PanelUpdate, PanelView, RecordTypeRegistry, SaveEnd, SaveReport,
+    RECORDS_FILE, RECORDS_PANEL_AS_OF_BOUND_MS,
+};
+use combined::model::{ContentHash, Lifetime, Millis, PanelBody, SpaceId};
+use combined::ports::{ScratchDir, ScratchListing};
+use sha2::{Digest, Sha256};
+
+struct Counter(u64);
+
+impl IdSource for Counter {
+    fn take_id(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+}
+
+fn space() -> SpaceId {
+    SpaceId("/work/app".to_owned())
+}
+
+fn registry() -> &'static RecordTypeRegistry {
+    RecordTypeRegistry::shipped().unwrap()
+}
+
+fn log_descriptor() -> Descriptor {
+    Descriptor::check(&DescriptorSpec {
+        record_type: "combine/log@1",
+        paging: None,
+        columns: None,
+        x_axis: None,
+        plugin: None,
+    })
+    .unwrap()
+}
+
+fn log_result(lines: usize) -> String {
+    let records: Vec<String> = (0..lines)
+        .map(|n| {
+            format!(
+                r#"{{"at":"2026-12-01T09:00:00.000Z","text":"line {n:04} {}"}}"#,
+                "x".repeat(80)
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"type":"combine/log@1","records":[{}],"as_of":"2026-12-01T09:00:00.000Z"}}"#,
+        records.join(",")
+    )
+}
+
+fn file_text(lines: usize) -> String {
+    records_file(registry(), &log_descriptor(), &log_result(lines)).unwrap()
+}
+
+fn hash_of(bytes: &[u8]) -> ContentHash {
+    ContentHash(Sha256::digest(bytes).into())
+}
+
+fn found(bytes: &[u8]) -> PanelRead {
+    PanelRead::Found {
+        bytes: bytes.to_vec(),
+        hash: hash_of(bytes),
+    }
+}
+
+fn done(files: &[FileWrite]) -> SaveReport {
+    SaveReport {
+        written: files
+            .iter()
+            .map(|file| (file.file, hash_of(&file.bytes)))
+            .collect(),
+        end: SaveEnd::Done,
+    }
+}
+
+struct Rig {
+    store: PanelStore,
+    ids: Counter,
+    now: u64,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        let mut rig = Rig {
+            store: PanelStore::new(PanelTiming::default()),
+            ids: Counter(1_000),
+            now: 10_000,
+        };
+        rig.store.start(rig.t());
+        rig.store.add_space(&space(), rig.t());
+        rig.store.apply_scratch_listing(
+            Ok(ScratchListing {
+                dirs: Vec::new(),
+                truncated: false,
+            }),
+            rig.t(),
+        );
+        rig.store.apply_listing(&space(), Ok(None), rig.t());
+        rig.fx();
+        rig.store.take_events();
+        rig
+    }
+
+    fn t(&self) -> Millis {
+        Millis(self.now)
+    }
+
+    fn fx(&mut self) -> Vec<PanelEffect> {
+        self.store.take_effects()
+    }
+
+    fn create(&mut self, lifetime: Lifetime, content: &str) -> Result<PanelView, PanelApiError> {
+        let create = PanelCreate {
+            id: Some("log".to_owned()),
+            lifetime,
+            body: PanelBody::Static(Renderer::Records),
+            title: Some("Build log".to_owned()),
+            idempotency_key: None,
+            created_by: None,
+            placement: None,
+            content: content.to_owned(),
+        };
+        self.store
+            .create(&space(), create, self.t(), 5_000, &mut self.ids)
+    }
+
+    fn scratch(&mut self, content: &str) -> Result<PanelView, PanelApiError> {
+        self.create(Lifetime::Scratch, content)
+    }
+
+    /// The one save of the effects, applied as done.
+    fn finish_save(&mut self) -> (PanelFolder, Vec<FileWrite>) {
+        let (ticket, at, files) = self
+            .fx()
+            .into_iter()
+            .find_map(|effect| match effect {
+                PanelEffect::Save { ticket, at, files } => Some((ticket, at, files)),
+                _ => None,
+            })
+            .expect("a save");
+        self.store.apply_saved(ticket, done(&files), self.t());
+        (at, files)
+    }
+
+    fn get(&self) -> (PanelView, String) {
+        let (view, source) = self.store.get(&space(), "log").unwrap();
+        (view, source.to_owned())
+    }
+
+    /// A workspace folder `log` whose `panel.json` names the records renderer and whose
+    /// `records.json` reads as `records`.
+    fn disk(&mut self, records: PanelRead) -> Rig {
+        let mut rig = Rig::new();
+        rig.store.apply_listing(
+            &space(),
+            Ok(Some(combined::ports::DirListing {
+                entries: vec![combined::ports::ListedEntry {
+                    name: "log".to_owned(),
+                    kind: combined::ports::EntryKind::Directory,
+                }],
+                truncated: false,
+            })),
+            rig.t(),
+        );
+        rig.fx();
+        let folder = PanelFolder::Workspace {
+            space: space(),
+            panel: "log".to_owned(),
+        };
+        let json = br#"{"version":1,"renderer":"records"}"#;
+        rig.store
+            .apply_read(&folder, "panel.json", found(json), rig.t(), &mut rig.ids);
+        let asked: Vec<&'static str> = rig
+            .fx()
+            .iter()
+            .filter_map(|effect| match effect {
+                PanelEffect::Read { file, .. } => Some(*file),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, [RECORDS_FILE]);
+        rig.store
+            .apply_read(&folder, RECORDS_FILE, records, rig.t(), &mut rig.ids);
+        rig
+    }
+}
+
+fn scratch_dir() -> ScratchDir {
+    ScratchDir {
+        key: space().sha256_hex(),
+        panel: "log".to_owned(),
+    }
+}
+
+#[test]
+fn a_scratch_records_panel_is_validated_without_a_check() {
+    let mut rig = Rig::new();
+    let text = file_text(3);
+    let view = rig.scratch(&text).unwrap();
+    assert_eq!(
+        (view.lifetime, view.state),
+        (Lifetime::Scratch, PanelState::Validated)
+    );
+    let effects = rig.fx();
+    assert!(effects
+        .iter()
+        .all(|effect| !matches!(effect, PanelEffect::Check { .. })));
+    let saved = effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            PanelEffect::Save { at, files, .. } => Some((at, files)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(saved.0, PanelFolder::Scratch(scratch_dir()));
+    let names: Vec<&str> = saved.1.iter().map(|file| file.file).collect();
+    assert_eq!(names, ["scratch.json", "records.json", "panel.json"]);
+    assert_eq!(saved.1[1].bytes, text.as_bytes());
+}
+
+#[test]
+fn get_panel_serves_the_raw_descriptor_and_result() {
+    let mut rig = Rig::new();
+    let text = file_text(3);
+    rig.scratch(&text).unwrap();
+    rig.finish_save();
+    let (view, source) = rig.get();
+    assert_eq!(source, text);
+    let reply = panel_reply(RequestId(9), &view, &source).unwrap();
+    assert_eq!(
+        (reply.renderer, reply.source.as_str()),
+        (Renderer::Records, "")
+    );
+    assert_eq!(reply.state, PanelState::Validated);
+    assert_eq!(
+        reply.descriptor.as_deref(),
+        Some(&result_descriptor(&log_descriptor()))
+    );
+    assert_eq!(reply.result.unwrap().as_str(), log_result(3));
+}
+
+#[test]
+fn a_records_file_past_the_source_cap_is_validated() {
+    let mut rig = Rig::new();
+    let text = file_text(2_000);
+    assert!(text.len() > 204_800 && text.len() < MAX_FRAME_LEN as usize - 20_000);
+    let view = rig.scratch(&text).unwrap();
+    assert_eq!(view.state, PanelState::Validated);
+    assert_eq!(view.error, None);
+}
+
+#[test]
+fn a_records_file_too_large_for_one_reply_is_refused() {
+    let mut rig = Rig::new();
+    let text = file_text(8_000);
+    assert!(text.len() > MAX_FRAME_LEN as usize);
+    assert!(matches!(
+        rig.scratch(&text),
+        Err(PanelApiError::TooLarge { .. })
+    ));
+}
+
+#[test]
+fn a_scratch_records_panel_can_be_pinned_and_closed() {
+    let mut rig = Rig::new();
+    let text = file_text(2);
+    rig.scratch(&text).unwrap();
+    rig.finish_save();
+    rig.store.pin(&space(), "log", rig.t()).unwrap();
+    let (at, files) = rig.finish_save();
+    assert!(matches!(at, PanelFolder::Workspace { .. }));
+    let names: Vec<&str> = files.iter().map(|file| file.file).collect();
+    assert_eq!(names, ["records.json", "panel.json"]);
+    assert_eq!(rig.get().0.lifetime, Lifetime::Persistent);
+    assert_eq!(rig.get().0.state, PanelState::Validated);
+
+    let mut closing = Rig::new();
+    closing.scratch(&text).unwrap();
+    closing.finish_save();
+    closing.store.close(&space(), "log", closing.t()).unwrap();
+    let deleted = closing.fx().into_iter().any(|effect| {
+        matches!(
+            effect,
+            PanelEffect::Delete { at: PanelFolder::Scratch(dir), .. } if dir == scratch_dir()
+        )
+    });
+    assert!(deleted);
+    assert_eq!(closing.get().0.state, PanelState::Removed);
+}
+
+#[test]
+fn a_persistent_records_panel_is_refused() {
+    let mut rig = Rig::new();
+    let error = rig.create(Lifetime::Persistent, &file_text(1)).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "lifetime a records panel is a scratch panel; the user pins it to keep it"
+    );
+    assert!(matches!(
+        error,
+        PanelApiError::InvalidField {
+            field: "lifetime",
+            ..
+        }
+    ));
+    assert!(rig.fx().is_empty());
+}
+
+#[test]
+fn a_records_panels_records_cant_be_updated_but_its_title_can() {
+    let mut rig = Rig::new();
+    rig.scratch(&file_text(1)).unwrap();
+    rig.finish_save();
+    let error = rig
+        .store
+        .update(
+            &space(),
+            "log",
+            PanelUpdate {
+                content: Some(file_text(2)),
+                title: None,
+            },
+            rig.t(),
+            6_000,
+            &mut rig.ids,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "content a records panel's records can't be changed; create a new panel"
+    );
+    let renamed = rig
+        .store
+        .update(
+            &space(),
+            "log",
+            PanelUpdate {
+                content: None,
+                title: Some(Some("Renamed".to_owned())),
+            },
+            rig.t(),
+            6_000,
+            &mut rig.ids,
+        )
+        .unwrap();
+    assert_eq!(renamed.state, PanelState::Validated);
+    assert_eq!(renamed.file.title.as_deref(), Some("Renamed"));
+}
+
+#[test]
+fn an_invalid_records_file_is_failed_with_invalid_output() {
+    let bad = [
+        (
+            r#"{"descriptor":{"record_type":"combine/log@1","columns":null,"x_axis":null},"result":{"type":"combine/log@1","records":[{"at":"2026-12-01T09:00:00.000Z"}]}}"#,
+            "record 0 at ",
+        ),
+        (
+            r#"{"descriptor":{"record_type":"combine/log@1","columns":null,"x_axis":null},"result":{"type":"combine/issue@1","records":[]}}"#,
+            "/type: ",
+        ),
+        (
+            r#"{"descriptor":{"record_type":"combine/nope@1","columns":null,"x_axis":null},"result":[]}"#,
+            "descriptor: type must be one of ",
+        ),
+        (
+            r#"{"descriptor":{"record_type":"combine/log@1","other":1},"result":[]}"#,
+            "records.json isn't ",
+        ),
+        (r#"{"result":[]}"#, "records.json isn't "),
+        (r#"[]"#, "records.json isn't "),
+        (
+            r#"{"descriptor":{"record_type":"combine/log@1","columns":null,"x_axis":null},"result":[],"extra":1}"#,
+            "records.json isn't ",
+        ),
+    ];
+    for (text, start) in bad {
+        let mut rig = Rig::new();
+        let view = rig.scratch(text).unwrap();
+        assert_eq!(view.state, PanelState::Failed, "{text}");
+        let error = view.error.unwrap();
+        assert_eq!(error.code, "invalid_output", "{text}");
+        assert!(
+            error.message.starts_with(start),
+            "{text}: {}",
+            error.message
+        );
+        let (view, source) = rig.get();
+        assert_eq!(source, "", "{text}");
+        assert_eq!(
+            panel_reply(RequestId(1), &view, &source).unwrap().result,
+            None
+        );
+    }
+}
+
+#[test]
+fn an_empty_records_file_fails_the_records_check() {
+    for text in ["", "  \n"] {
+        let error = check_records_file(registry(), text).unwrap_err();
+        assert_eq!(error.code, "invalid_output");
+        assert!(
+            error.message.starts_with("records.json is empty"),
+            "{error:?}"
+        );
+        let mut rig = Rig::new();
+        let view = rig.scratch(text).unwrap();
+        assert_eq!(view.state, PanelState::Failed);
+    }
+}
+
+#[test]
+fn a_records_file_read_from_disk_is_checked() {
+    let text = file_text(2);
+    let rig = Rig::new().disk(found(text.as_bytes()));
+    let (view, source) = rig.get();
+    assert_eq!((view.state, source), (PanelState::Validated, text));
+
+    let rig = Rig::new().disk(found(b"{"));
+    let (view, source) = rig.get();
+    assert_eq!(view.state, PanelState::Failed);
+    assert_eq!(view.error.unwrap().code, "invalid_output");
+    assert_eq!(source, "");
+}
+
+#[test]
+fn a_missing_or_empty_records_file_on_disk_is_never_validated() {
+    for read in [PanelRead::Missing, found(b"")] {
+        let rig = Rig::new().disk(read);
+        let (view, source) = rig.get();
+        assert_eq!(view.state, PanelState::Failed);
+        assert_eq!(view.error.unwrap().code, "invalid_output");
+        assert_eq!(source, "");
+    }
+}
+
+#[test]
+fn a_records_file_past_one_mebibyte_on_disk_fails_with_its_own_limit() {
+    let rig = Rig::new().disk(PanelRead::TooLarge { size: 2_000_000 });
+    let error = rig.get().0.error.unwrap();
+    assert_eq!(error.code, "too_large");
+    assert_eq!(
+        error.message,
+        "the records file is 2000000 bytes; the limit is 1048576"
+    );
+}
+
+#[test]
+fn records_file_checks_the_result_and_writes_the_descriptor_first() {
+    let descriptor = log_descriptor();
+    let text = records_file(registry(), &descriptor, &log_result(1)).unwrap();
+    assert!(text.starts_with(
+        r#"{"descriptor":{"record_type":"combine/log@1","columns":null,"x_axis":null},"result":{"#
+    ));
+    let (wire, result) = check_records_file(registry(), &text).unwrap();
+    assert_eq!(wire, result_descriptor(&descriptor));
+    assert_eq!(result, log_result(1));
+
+    let refused = records_file(
+        registry(),
+        &descriptor,
+        r#"{"type":"combine/log@1","records":[{}]}"#,
+    )
+    .unwrap_err();
+    assert_eq!(refused.index, Some(0));
+}
+
+#[test]
+fn a_records_panels_as_of_is_bounded_only_by_the_calendar() {
+    assert_eq!(RECORDS_PANEL_AS_OF_BOUND_MS, 253_402_300_799_999);
+    let far = r#"{"type":"combine/log@1","records":[],"as_of":"9999-12-31T23:59:59.999Z"}"#;
+    assert!(records_file(registry(), &log_descriptor(), far).is_ok());
+}
+
+#[test]
+fn a_refusal_is_cut_to_1024_bytes() {
+    let long = "é".repeat(3_000);
+    let text = format!(
+        r#"{{"descriptor":{{"record_type":"{long}","columns":null,"x_axis":null}},"result":[]}}"#
+    );
+    let error = check_records_file(registry(), &text).unwrap_err();
+    assert!(error.message.len() <= 1_024, "{}", error.message.len());
+    assert!(error.message.starts_with("descriptor: "));
+}
+
+#[test]
+fn a_row_descriptor_carries_its_columns_to_the_reply() {
+    let text = r#"{"descriptor":{"record_type":"combine/row@1","columns":[{"id":"name","label":"Name","type":"text"}],"x_axis":null},"result":[{"key":"a","cells":{"name":"x"}}]}"#;
+    let (descriptor, result) = check_records_file(registry(), text).unwrap();
+    assert_eq!(descriptor.columns.as_ref().unwrap()[0].id, "name");
+    assert_eq!(result, r#"[{"key":"a","cells":{"name":"x"}}]"#);
+    let series = r#"{"descriptor":{"record_type":"combine/series@1","columns":null,"x_axis":"category"},"result":[]}"#;
+    let (descriptor, _) = check_records_file(registry(), series).unwrap();
+    assert_eq!(descriptor.x_axis, Some(combine_protocol::XAxis::Category));
+}
+
+#[test]
+fn a_descriptor_may_leave_out_columns_and_x_axis() {
+    let text = r#"{"descriptor":{"record_type":"combine/log@1"},"result":[]}"#;
+    let mut rig = Rig::new();
+    let view = rig.scratch(text).unwrap();
+    assert_eq!(view.state, PanelState::Validated);
+    rig.finish_save();
+    let (view, source) = rig.get();
+    let reply = panel_reply(RequestId(2), &view, &source).unwrap();
+    let descriptor = reply.descriptor.unwrap();
+    assert_eq!(
+        (
+            descriptor.record_type.as_str(),
+            descriptor.columns,
+            descriptor.x_axis
+        ),
+        ("combine/log@1", None, None)
+    );
+    assert_eq!(reply.result.unwrap().as_str(), "[]");
+}
+
+#[test]
+fn an_unknown_descriptor_key_is_refused_by_name() {
+    let text = r#"{"descriptor":{"record_type":"combine/log@1","other":1},"result":[]}"#;
+    let error = check_records_file(registry(), text).unwrap_err();
+    assert_eq!(error.code, "invalid_output");
+    assert!(
+        error.message.contains("unknown field `other`"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_pinned_then_closed_records_panel_reopens_validated() {
+    let text = file_text(2);
+    let mut rig = Rig::new();
+    rig.scratch(&text).unwrap();
+    rig.finish_save();
+    rig.store.pin(&space(), "log", rig.t()).unwrap();
+    rig.finish_save();
+    rig.fx();
+    let closed = rig.store.close(&space(), "log", rig.t()).unwrap().revision;
+    rig.fx();
+
+    rig.store.reopen(&space(), "log", rig.t()).unwrap();
+    rig.fx();
+    let folder = PanelFolder::Workspace {
+        space: space(),
+        panel: "log".to_owned(),
+    };
+    rig.store.apply_read(
+        &folder,
+        "panel.json",
+        found(br#"{"version":1,"renderer":"records"}"#),
+        rig.t(),
+        &mut rig.ids,
+    );
+    let asked: Vec<&'static str> = rig
+        .fx()
+        .iter()
+        .filter_map(|effect| match effect {
+            PanelEffect::Read { file, .. } => Some(*file),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, [RECORDS_FILE]);
+    rig.store.apply_read(
+        &folder,
+        RECORDS_FILE,
+        found(text.as_bytes()),
+        rig.t(),
+        &mut rig.ids,
+    );
+    let view = rig.store.reopen_outcome(&space(), "log").unwrap();
+    assert_eq!(view.state, PanelState::Validated);
+    assert!(view.revision > closed);
+    assert_eq!(rig.get().1, text);
+}

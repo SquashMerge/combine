@@ -111,6 +111,8 @@ fn code_name(code: ErrorCode) -> &'static str {
         ErrorCode::StalePanel => "stale_panel",
         ErrorCode::StillRunning => "still_running",
         ErrorCode::RemoteTerminal => "remote_terminal",
+        ErrorCode::ResultGone => "result_gone",
+        ErrorCode::ManifestChanged => "manifest_changed",
         ErrorCode::Internal => "internal",
     }
 }
@@ -236,6 +238,8 @@ mod tests {
             (ErrorCode::StalePanel, "stale_panel"),
             (ErrorCode::StillRunning, "still_running"),
             (ErrorCode::RemoteTerminal, "remote_terminal"),
+            (ErrorCode::ResultGone, "result_gone"),
+            (ErrorCode::ManifestChanged, "manifest_changed"),
             (ErrorCode::Internal, "internal"),
         ];
         for (code, name) in codes {
@@ -250,6 +254,16 @@ mod tests {
         assert_eq!(code_name(ErrorCode::StillRunning), "still_running");
         assert_eq!(code_name(ErrorCode::RemoteTerminal), "remote_terminal");
         for name in ["still_running", "remote_terminal"] {
+            let code: ErrorCode = serde_json::from_str(&format!("\"{name}\"")).expect("decode");
+            assert_eq!(code_name(code), name);
+        }
+    }
+
+    #[test]
+    fn the_v11_codes_have_their_wire_names() {
+        assert_eq!(code_name(ErrorCode::ResultGone), "result_gone");
+        assert_eq!(code_name(ErrorCode::ManifestChanged), "manifest_changed");
+        for name in ["result_gone", "manifest_changed"] {
             let code: ErrorCode = serde_json::from_str(&format!("\"{name}\"")).expect("decode");
             assert_eq!(code_name(code), name);
         }

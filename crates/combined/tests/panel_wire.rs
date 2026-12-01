@@ -417,6 +417,53 @@ fn error_is_set_only_while_failed() {
     );
 }
 
+const RECORDS_FILE_TEXT: &str = r#"{"descriptor":{"record_type":"combine/log@1","columns":null,"x_axis":null},"result":{"type":"combine/log@1","records":[{"text":"hello"}]}}"#;
+
+fn records_view(space: &SpaceId, state: PanelState) -> PanelView {
+    let mut records = view(space, "log", state);
+    records.file.body = PanelBody::Static(Renderer::Records);
+    records.lifetime = Lifetime::Scratch;
+    records
+}
+
+#[test]
+fn a_validated_records_panels_reply_carries_its_descriptor_and_raw_result() {
+    let space = SpaceId("/work/app".to_owned());
+    let validated = records_view(&space, PanelState::Validated);
+    let reply = panel_reply(RequestId(5), &validated, RECORDS_FILE_TEXT).unwrap();
+    assert_eq!(
+        (reply.renderer, reply.source.as_str()),
+        (Renderer::Records, "")
+    );
+    assert_eq!(reply.descriptor.unwrap().record_type, "combine/log@1");
+    assert_eq!(
+        reply.result.unwrap().as_str(),
+        r#"{"type":"combine/log@1","records":[{"text":"hello"}]}"#
+    );
+    assert_eq!(
+        panel_summary(&validated).unwrap().renderer,
+        Renderer::Records
+    );
+    assert_eq!(panel_summary(&validated).unwrap().plugin, None);
+    assert_eq!(
+        closed_summary(&validated).unwrap().renderer,
+        Renderer::Records
+    );
+}
+
+#[test]
+fn a_records_panel_that_isnt_validated_has_no_result() {
+    let space = SpaceId("/work/app".to_owned());
+    let failed = records_view(&space, PanelState::Failed);
+    let reply = panel_reply(RequestId(5), &failed, "").unwrap();
+    assert_eq!((reply.descriptor, reply.result), (None, None));
+    assert_eq!(reply.error, failed.error);
+    let validating = records_view(&space, PanelState::Validating);
+    let reply = panel_reply(RequestId(5), &validating, RECORDS_FILE_TEXT).unwrap();
+    assert_eq!((reply.descriptor, reply.result), (None, None));
+    assert_eq!(reply.source, "");
+}
+
 #[test]
 fn the_loading_message_has_no_panels() {
     let space = SpaceId("/work/app".to_owned());
