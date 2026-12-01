@@ -272,8 +272,9 @@ async fn record_input(
     input
 }
 
-/// A JSON array of GitHub-like issues, about 1,000 bytes each, of about `bytes` bytes in all.
-fn github_items(bytes: usize) -> String {
+/// A JSON array of GitHub-like issues, about 1,000 bytes each, of about `bytes` bytes in all,
+/// and the length of each one's body pad.
+fn github_items(bytes: usize) -> (String, usize) {
     let item = |number: usize, body: &str| {
         json!({
             "number": number,
@@ -299,22 +300,21 @@ fn github_items(bytes: usize) -> String {
         "{} bytes of CLI JSON for {bytes}",
         text.len()
     );
-    text
+    (text, body.len())
 }
 
 async fn cli_input(name: &str, set: Set, bytes: usize) -> Input {
-    let cli = github_items(bytes);
+    let (cli, body_pad) = github_items(bytes);
     let records = cli.matches("\"number\"").count();
     let mut input = Input {
         name: name.to_owned(),
         set,
         source: CLI_JSON,
         records,
-        pad: 0,
+        pad: body_pad,
         cli: Some(cli),
         result_bytes: 0,
     };
-    input.pad = input.cli_bytes() / records - 320;
     input.result_bytes = ceiling_bytes(&input).await.unwrap_or(0);
     input
 }
@@ -338,15 +338,19 @@ async fn loader_heap_benchmark() {
         "loader_bench header engine=rquickjs profile={profile} ceiling_mib={CEILING_MIB} resolution_mib=1 runs_per_trial=2"
     );
 
-    let mut inputs = vec![Input {
+    let mut minimal = Input {
         name: "minimal".to_owned(),
         set: Set::Decision,
         source: MINIMAL,
         records: 0,
         pad: 0,
         cli: None,
-        result_bytes: 2,
-    }];
+        result_bytes: 0,
+    };
+    minimal.result_bytes = ceiling_bytes(&minimal)
+        .await
+        .expect("minimal returns at the ceiling");
+    let mut inputs = vec![minimal];
     for (kind, source, pad, pads) in [
         ("issue", ISSUE, 530, 1),
         ("pull_request", PULL_REQUEST, 500, 1),
