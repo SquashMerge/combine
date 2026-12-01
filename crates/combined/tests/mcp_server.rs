@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[macro_use]
+mod mcp_era;
+
 use combine_protocol::{
     CreatedBy, DaemonMessage, DroppedNotice, Mcp, PanelError, PanelState, RenderStatus, Renderer,
     SkippedPanel, WireMessage,
@@ -18,10 +21,11 @@ use combined::core::{
     ResolvedCaller,
 };
 use combined::mcp_server::{
-    tool_error_code, McpAudit, McpOptions, McpServer, PanelApi, MCP_MAX_DEPTH, PROTOCOL_VERSIONS,
-    TOOL_NAMES,
+    tool_error_code, McpAudit, McpOptions, McpServer, PanelApi, StaticResource, MCP_MAX_DEPTH,
+    MODERN_VERSIONS, PROTOCOL_VERSIONS, PROTOCOL_VERSION_MAX_BYTES, TOOL_NAMES,
 };
 use combined::model::{Lifetime, PanelBody, SpaceId, ViewPanelFile};
+use mcp_era::{assert_era, params_in, Era};
 use serde_json::Value;
 
 type Status = Box<dyn Fn() -> Result<PanelView, PanelApiError>>;
@@ -169,8 +173,14 @@ fn request(id: &str, method: &str, params: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#)
 }
 
-fn call_message(name: &str, arguments: &str) -> String {
-    request(
+/// A request whose params carry the era's `_meta`. The params are a JSON object's text.
+fn request_in(era: Era, id: &str, method: &str, params: &str) -> String {
+    request(id, method, &params_in(era, params))
+}
+
+fn call_message(era: Era, name: &str, arguments: &str) -> String {
+    request_in(
+        era,
         "1",
         "tools/call",
         &format!(r#"{{"name":"{name}","arguments":{arguments}}}"#),
@@ -178,9 +188,10 @@ fn call_message(name: &str, arguments: &str) -> String {
 }
 
 /// Calls a tool and returns the parsed text of its result and the isError flag.
-fn tool(server: &McpServer, api: &Fake, name: &str, arguments: &str) -> (Value, bool) {
-    let reply = send(server, api, &call_message(name, arguments)).expect("a reply");
+fn tool(era: Era, server: &McpServer, api: &Fake, name: &str, arguments: &str) -> (Value, bool) {
+    let reply = send(server, api, &call_message(era, name, arguments)).expect("a reply");
     let reply = json(&reply);
+    assert_era(era, &reply);
     let result = &reply["result"];
     let text = result["content"][0]["text"].as_str().expect("text content");
     (json(text), result["isError"].as_bool().unwrap())
@@ -203,10 +214,14 @@ fn fits_one_frame(reply: &str) -> bool {
     DaemonMessage::Mcp(Mcp { message }).encode().is_ok()
 }
 
-#[test]
-fn tools_list_is_the_thirteen_tools_in_order_with_closed_schemas() {
+fn tools_list_is_the_thirteen_tools_in_order_with_closed_schemas(era: Era) {
     let (server, _) = server();
-    let reply = send(&server, &Fake::new(), &request("1", "tools/list", "{}")).unwrap();
+    let reply = send(
+        &server,
+        &Fake::new(),
+        &request_in(era, "1", "tools/list", "{}"),
+    )
+    .unwrap();
     let tools = json(&reply)["result"]["tools"].as_array().unwrap().clone();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
@@ -237,10 +252,16 @@ fn tools_list_is_the_thirteen_tools_in_order_with_closed_schemas() {
     }
 }
 
-#[test]
-fn descriptions_state_the_rules() {
+both_eras!(tools_list_is_the_thirteen_tools_in_order_with_closed_schemas);
+
+fn descriptions_state_the_rules(era: Era) {
     let (server, _) = server();
-    let reply = send(&server, &Fake::new(), &request("1", "tools/list", "{}")).unwrap();
+    let reply = send(
+        &server,
+        &Fake::new(),
+        &request_in(era, "1", "tools/list", "{}"),
+    )
+    .unwrap();
     let tools = json(&reply)["result"]["tools"].as_array().unwrap().clone();
     let description = |name: &str| -> String {
         let tool = tools.iter().find(|t| t["name"] == name).unwrap();
@@ -262,14 +283,16 @@ fn descriptions_state_the_rules() {
     assert!(description("remove_panel").contains("remove_conflict"));
 }
 
-#[test]
-fn a_create_answers_validating_after_the_wait() {
+both_eras!(descriptions_state_the_rules);
+
+fn a_create_answers_validating_after_the_wait(era: Era) {
     let (server, _) = server_with(200);
     let mut api = Fake::new();
     api.create = Ok(view("p", 1, PanelState::Validating, Lifetime::Persistent));
     api.status = Box::new(|| Ok(view("p", 1, PanelState::Validating, Lifetime::Persistent)));
     let started = Instant::now();
     let (result, is_error) = tool(
+        era,
         &server,
         &api,
         "create_panel",
@@ -281,14 +304,16 @@ fn a_create_answers_validating_after_the_wait() {
     assert_eq!(result["superseded"], false);
 }
 
-#[test]
-fn a_create_returns_the_panel_result_in_order_and_passes_placement_and_creator() {
+both_eras!(a_create_answers_validating_after_the_wait);
+
+fn a_create_returns_the_panel_result_in_order_and_passes_placement_and_creator(era: Era) {
     let (server, _) = server();
     let api = Fake::new();
     let reply = send(
         &server,
         &api,
         &call_message(
+            era,
             "create_panel",
             r#"{"renderer":"markdown","content":"hi","placement":"main","id":"p"}"#,
         ),
@@ -324,18 +349,26 @@ fn a_create_returns_the_panel_result_in_order_and_passes_placement_and_creator()
     assert_eq!(created[0].created_by, Some(CreatedBy::Agent { slot: None }));
 }
 
-#[test]
-fn show_diagram_makes_a_scratch_mermaid_panel() {
+both_eras!(a_create_returns_the_panel_result_in_order_and_passes_placement_and_creator);
+
+fn show_diagram_makes_a_scratch_mermaid_panel(era: Era) {
     let (server, _) = server();
     let api = Fake::new();
-    tool(&server, &api, "show_diagram", r#"{"source":"graph TD"}"#);
+    tool(
+        era,
+        &server,
+        &api,
+        "show_diagram",
+        r#"{"source":"graph TD"}"#,
+    );
     let created = api.created.lock().unwrap();
     assert_eq!(created[0].lifetime, Lifetime::Scratch);
     assert_eq!(created[0].body, PanelBody::Static(Renderer::Mermaid));
 }
 
-#[test]
-fn create_refuses_later_milestones_and_terminals() {
+both_eras!(show_diagram_makes_a_scratch_mermaid_panel);
+
+fn create_refuses_later_milestones_and_terminals(era: Era) {
     let (server, audit) = server();
     let api = Fake::new();
     for (field, milestone) in [
@@ -346,7 +379,7 @@ fn create_refuses_later_milestones_and_terminals() {
         ("refresh", "M3"),
     ] {
         let arguments = format!(r#"{{"renderer":"mermaid","content":"x","{field}":{{}}}}"#);
-        let (result, is_error) = tool(&server, &api, "create_panel", &arguments);
+        let (result, is_error) = tool(era, &server, &api, "create_panel", &arguments);
         assert!(is_error);
         assert_eq!(result["error"]["code"], "not_supported");
         assert!(result["error"]["message"]
@@ -355,6 +388,7 @@ fn create_refuses_later_milestones_and_terminals() {
             .contains(milestone));
     }
     let (result, _) = tool(
+        era,
         &server,
         &api,
         "create_panel",
@@ -362,6 +396,7 @@ fn create_refuses_later_milestones_and_terminals() {
     );
     assert_eq!(result["error"]["code"], "not_supported");
     let (result, _) = tool(
+        era,
         &server,
         &api,
         "create_panel",
@@ -373,18 +408,19 @@ fn create_refuses_later_milestones_and_terminals() {
     assert_eq!(audit.lines().len(), 7);
 }
 
-#[test]
-fn a_refused_call_clips_a_long_id_in_its_audit_line() {
+both_eras!(create_refuses_later_milestones_and_terminals);
+
+fn a_refused_call_clips_a_long_id_in_its_audit_line(era: Era) {
     let (server, audit) = server();
     let api = Fake::new();
     let id = format!("{}\u{e9}", "a".repeat(254));
     let arguments = format!(r#"{{"renderer":"terminal","content":"x","id":"{id}"}}"#);
-    let (result, is_error) = tool(&server, &api, "create_panel", &arguments);
+    let (result, is_error) = tool(era, &server, &api, "create_panel", &arguments);
     assert!(is_error);
     assert_eq!(result["error"]["code"], "not_supported");
     let long = "b".repeat(100_000);
     let arguments = format!(r#"{{"renderer":"terminal","content":"x","id":"{long}"}}"#);
-    tool(&server, &api, "create_panel", &arguments);
+    tool(era, &server, &api, "create_panel", &arguments);
     let lines = audit.lines();
     assert_eq!(lines.len(), 2);
     let expected = format!(r#"panel="{}" error=not_supported"#, "a".repeat(254));
@@ -393,8 +429,9 @@ fn a_refused_call_clips_a_long_id_in_its_audit_line() {
     assert!(lines[1].ends_with(&clipped), "{}", lines[1].len());
 }
 
-#[test]
-fn argument_problems_are_invalid_arguments() {
+both_eras!(a_refused_call_clips_a_long_id_in_its_audit_line);
+
+fn argument_problems_are_invalid_arguments(era: Era) {
     let (server, _) = server();
     let api = Fake::new();
     for (tool_name, arguments) in [
@@ -417,7 +454,7 @@ fn argument_problems_are_invalid_arguments() {
         ("remove_panel", "{}"),
         ("list_panels", r#"{"x":1}"#),
     ] {
-        let (result, is_error) = tool(&server, &api, tool_name, arguments);
+        let (result, is_error) = tool(era, &server, &api, tool_name, arguments);
         assert!(is_error, "{tool_name} {arguments}");
         assert_eq!(
             result["error"]["code"], "invalid_arguments",
@@ -427,11 +464,13 @@ fn argument_problems_are_invalid_arguments() {
     assert!(api.calls().is_empty());
 }
 
-#[test]
-fn an_update_can_clear_the_title_with_null() {
+both_eras!(argument_problems_are_invalid_arguments);
+
+fn an_update_can_clear_the_title_with_null(era: Era) {
     let (server, _) = server();
     let api = Fake::new();
     let (result, is_error) = tool(
+        era,
         &server,
         &api,
         "update_panel",
@@ -441,8 +480,9 @@ fn an_update_can_clear_the_title_with_null() {
     assert_eq!(result["panel"], "p");
 }
 
-#[test]
-fn panel_status_ends_with_render_status() {
+both_eras!(an_update_can_clear_the_title_with_null);
+
+fn panel_status_ends_with_render_status(era: Era) {
     let (server, _) = server();
     let mut api = Fake::new();
     api.renders = vec![
@@ -466,7 +506,7 @@ fn panel_status_ends_with_render_status() {
     let reply = send(
         &server,
         &api,
-        &call_message("panel_status", r#"{"panel":"p"}"#),
+        &call_message(era, "panel_status", r#"{"panel":"p"}"#),
     )
     .unwrap();
     let text = json(&reply)["result"]["content"][0]["text"]
@@ -486,7 +526,7 @@ fn panel_status_ends_with_render_status() {
 
     let mut none = Fake::new();
     none.renders = Vec::new();
-    let (result, _) = tool(&server, &none, "panel_status", r#"{"panel":"p"}"#);
+    let (result, _) = tool(era, &server, &none, "panel_status", r#"{"panel":"p"}"#);
     assert_eq!(result["render_status"], serde_json::json!([]));
 
     api.list = Ok(PanelList {
@@ -495,14 +535,14 @@ fn panel_status_ends_with_render_status() {
         skipped: Vec::new(),
         error: None,
     });
-    let (result, _) = tool(&server, &api, "list_panels", "{}");
+    let (result, _) = tool(era, &server, &api, "list_panels", "{}");
     assert_eq!(result["panels"][0]["panel"], "p", "{result}");
     assert!(result.get("render_status").is_none());
     assert!(
         result.to_string().find("render_status").is_none(),
         "list_panels carries no render status anywhere: {result}"
     );
-    let (result, _) = tool(&server, &api, "remove_panel", r#"{"panel":"p"}"#);
+    let (result, _) = tool(era, &server, &api, "remove_panel", r#"{"panel":"p"}"#);
     assert!(result.get("render_status").is_none());
     let asked = api
         .calls()
@@ -512,12 +552,14 @@ fn panel_status_ends_with_render_status() {
     assert_eq!(asked, 1, "only panel_status reads the render status");
 }
 
-#[test]
-fn panel_status_reports_superseded_and_unknown_revisions() {
+both_eras!(panel_status_ends_with_render_status);
+
+fn panel_status_reports_superseded_and_unknown_revisions(era: Era) {
     let (server, audit) = server();
     let mut api = Fake::new();
     api.status = Box::new(|| Ok(view("p", 5, PanelState::Validated, Lifetime::Persistent)));
     let (result, is_error) = tool(
+        era,
         &server,
         &api,
         "panel_status",
@@ -526,6 +568,7 @@ fn panel_status_reports_superseded_and_unknown_revisions() {
     assert!(!is_error);
     assert_eq!(result["superseded"], true);
     let (result, _) = tool(
+        era,
         &server,
         &api,
         "panel_status",
@@ -533,6 +576,7 @@ fn panel_status_reports_superseded_and_unknown_revisions() {
     );
     assert_eq!(result["superseded"], false);
     let (result, is_error) = tool(
+        era,
         &server,
         &api,
         "panel_status",
@@ -547,8 +591,9 @@ fn panel_status_reports_superseded_and_unknown_revisions() {
     assert!(audit.lines().is_empty());
 }
 
-#[test]
-fn list_panels_sorts_by_id_and_counts() {
+both_eras!(panel_status_reports_superseded_and_unknown_revisions);
+
+fn list_panels_sorts_by_id_and_counts(era: Era) {
     let (server, _) = server();
     let mut api = Fake::new();
     api.list = Ok(PanelList {
@@ -563,7 +608,7 @@ fn list_panels_sorts_by_id_and_counts() {
         }],
         error: None,
     });
-    let (result, _) = tool(&server, &api, "list_panels", "{}");
+    let (result, _) = tool(era, &server, &api, "list_panels", "{}");
     assert_eq!(result["space"], "/work");
     assert_eq!(result["panels"][0]["panel"], "a");
     assert_eq!(result["panels"][1]["panel"], "b");
@@ -572,6 +617,8 @@ fn list_panels_sorts_by_id_and_counts() {
     assert_eq!(result["skipped"][0]["reason"], "empty");
     assert_eq!(result["dropped"], Value::Null);
 }
+
+both_eras!(list_panels_sorts_by_id_and_counts);
 
 #[test]
 fn deep_nesting_is_an_invalid_request_with_the_id() {
@@ -745,8 +792,7 @@ fn ping_answers_empty() {
     );
 }
 
-#[test]
-fn a_reply_too_big_for_one_frame_is_32603_with_the_id() {
+fn a_reply_too_big_for_one_frame_is_32603_with_the_id(era: Era) {
     let (server, _) = server();
     let mut api = Fake::new();
     api.list = Ok(PanelList {
@@ -760,13 +806,14 @@ fn a_reply_too_big_for_one_frame_is_32603_with_the_id() {
             .collect(),
         error: None,
     });
-    let reply = send(&server, &api, &call_message("list_panels", "{}")).unwrap();
+    let reply = send(&server, &api, &call_message(era, "list_panels", "{}")).unwrap();
     assert_eq!(error_of(&reply), (-32603, Value::from(1)));
     assert!(fits_one_frame(&reply));
 }
 
-#[test]
-fn list_panels_truncates_to_fit_one_frame() {
+both_eras!(a_reply_too_big_for_one_frame_is_32603_with_the_id);
+
+fn list_panels_truncates_to_fit_one_frame(era: Era) {
     let (server, _) = server();
     let mut api = Fake::new();
     let noise = "\u{1}".repeat(1_024);
@@ -793,7 +840,7 @@ fn list_panels_truncates_to_fit_one_frame() {
         skipped: Vec::new(),
         error: None,
     });
-    let reply = send(&server, &api, &call_message("list_panels", "{}")).unwrap();
+    let reply = send(&server, &api, &call_message(era, "list_panels", "{}")).unwrap();
     assert!(fits_one_frame(&reply));
     let text = json(&reply)["result"]["content"][0]["text"]
         .as_str()
@@ -808,8 +855,9 @@ fn list_panels_truncates_to_fit_one_frame() {
     assert_eq!(list["dropped"], Value::Null);
 }
 
-#[test]
-fn list_panels_keeps_dropped_when_it_trims_to_one_frame() {
+both_eras!(list_panels_truncates_to_fit_one_frame);
+
+fn list_panels_keeps_dropped_when_it_trims_to_one_frame(era: Era) {
     let (server, _) = server();
     let mut api = Fake::new();
     api.dropped = Some(DroppedNotice {
@@ -840,7 +888,7 @@ fn list_panels_keeps_dropped_when_it_trims_to_one_frame() {
         skipped: Vec::new(),
         error: None,
     });
-    let reply = send(&server, &api, &call_message("list_panels", "{}")).unwrap();
+    let reply = send(&server, &api, &call_message(era, "list_panels", "{}")).unwrap();
     assert!(fits_one_frame(&reply));
     let text = json(&reply)["result"]["content"][0]["text"]
         .as_str()
@@ -854,6 +902,8 @@ fn list_panels_keeps_dropped_when_it_trims_to_one_frame() {
         "3 pending change(s) were dropped"
     );
 }
+
+both_eras!(list_panels_keeps_dropped_when_it_trims_to_one_frame);
 
 fn scan(dir: &Path, found: &mut Vec<String>) {
     for entry in fs::read_dir(dir).unwrap() {
@@ -879,13 +929,12 @@ fn mcp_server_builds_no_json_tree() {
     assert!(found.is_empty(), "{found:?}");
 }
 
-#[test]
-fn remove_reads_back_and_reports_a_conflict() {
+fn remove_reads_back_and_reports_a_conflict(era: Era) {
     let (server, audit) = server();
     let mut api = Fake::new();
     api.remove = Ok(view("p", 4, PanelState::Removed, Lifetime::Persistent));
     api.status = Box::new(|| Ok(view("p", 4, PanelState::Validated, Lifetime::Persistent)));
-    let (result, is_error) = tool(&server, &api, "remove_panel", r#"{"panel":"p"}"#);
+    let (result, is_error) = tool(era, &server, &api, "remove_panel", r#"{"panel":"p"}"#);
     assert!(is_error);
     assert_eq!(
         result,
@@ -900,12 +949,13 @@ fn remove_reads_back_and_reports_a_conflict() {
     );
 }
 
-#[test]
-fn a_clean_remove_reads_back_removed() {
+both_eras!(remove_reads_back_and_reports_a_conflict);
+
+fn a_clean_remove_reads_back_removed(era: Era) {
     let (server, audit) = server();
     let mut api = Fake::new();
     api.status = Box::new(|| Ok(view("p", 3, PanelState::Removed, Lifetime::Persistent)));
-    let (result, is_error) = tool(&server, &api, "remove_panel", r#"{"panel":"p"}"#);
+    let (result, is_error) = tool(era, &server, &api, "remove_panel", r#"{"panel":"p"}"#);
     assert!(!is_error);
     assert_eq!(result["state"], "removed");
     assert_eq!(api.calls(), ["remove", "status"]);
@@ -915,20 +965,22 @@ fn a_clean_remove_reads_back_removed() {
     );
 }
 
-#[test]
-fn a_scratch_remove_is_not_read_back() {
+both_eras!(a_clean_remove_reads_back_removed);
+
+fn a_scratch_remove_is_not_read_back(era: Era) {
     let (server, _) = server();
     let mut api = Fake::new();
     api.remove = Ok(view("s", 2, PanelState::Removed, Lifetime::Scratch));
     api.status = Box::new(|| Ok(view("s", 2, PanelState::Validated, Lifetime::Persistent)));
-    let (result, is_error) = tool(&server, &api, "remove_panel", r#"{"panel":"s"}"#);
+    let (result, is_error) = tool(era, &server, &api, "remove_panel", r#"{"panel":"s"}"#);
     assert!(!is_error);
     assert_eq!(result["state"], "removed");
     assert_eq!(api.calls(), ["remove"]);
 }
 
-#[test]
-fn a_remove_cut_short_by_the_closed_flag_audits_removed() {
+both_eras!(a_scratch_remove_is_not_read_back);
+
+fn a_remove_cut_short_by_the_closed_flag_audits_removed(era: Era) {
     let (server, audit) = server();
     let api = Fake::new();
     struct SetsClosed<'a>(&'a Fake, &'a AtomicBool);
@@ -957,7 +1009,7 @@ fn a_remove_cut_short_by_the_closed_flag_audits_removed() {
     let closed = AtomicBool::new(false);
     let api_closing = SetsClosed(&api, &closed);
     let reply = server.handle(
-        &call_message("remove_panel", r#"{"panel":"p"}"#),
+        &call_message(era, "remove_panel", r#"{"panel":"p"}"#),
         &api_closing,
         &closed,
     );
@@ -969,8 +1021,9 @@ fn a_remove_cut_short_by_the_closed_flag_audits_removed() {
     );
 }
 
-#[test]
-fn every_panel_api_error_maps_to_its_tool_code() {
+both_eras!(a_remove_cut_short_by_the_closed_flag_audits_removed);
+
+fn every_panel_api_error_maps_to_its_tool_code(era: Era) {
     let table: [(PanelApiError, &str, &str); 17] = [
         (PanelApiError::UnknownSpace, "unknown_space", "the host lists no such space"),
         (
@@ -1057,7 +1110,7 @@ fn every_panel_api_error_maps_to_its_tool_code() {
             let error = error.clone();
             move || Err(error.clone())
         });
-        let (result, is_error) = tool(&server, &api, "panel_status", r#"{"panel":"p"}"#);
+        let (result, is_error) = tool(era, &server, &api, "panel_status", r#"{"panel":"p"}"#);
         assert!(is_error);
         assert_eq!(result["error"]["code"], code);
         assert_eq!(result["error"]["message"], message);
@@ -1071,13 +1124,15 @@ fn every_panel_api_error_maps_to_its_tool_code() {
     }
 }
 
-#[test]
-fn the_wait_reads_the_panel_again_before_trusting_the_call() {
+both_eras!(every_panel_api_error_maps_to_its_tool_code);
+
+fn the_wait_reads_the_panel_again_before_trusting_the_call(era: Era) {
     let (server, _) = server();
     let mut api = Fake::new();
     api.create = Ok(view("p", 1, PanelState::Validated, Lifetime::Persistent));
     api.status = Box::new(|| Ok(view("p", 1, PanelState::Removed, Lifetime::Persistent)));
     let (result, _) = tool(
+        era,
         &server,
         &api,
         "create_panel",
@@ -1086,12 +1141,14 @@ fn the_wait_reads_the_panel_again_before_trusting_the_call() {
     assert_eq!(result["state"], "removed");
 }
 
-#[test]
-fn a_newer_revision_is_answered_superseded() {
+both_eras!(the_wait_reads_the_panel_again_before_trusting_the_call);
+
+fn a_newer_revision_is_answered_superseded(era: Era) {
     let (server, _) = server();
     let mut api = Fake::new();
     api.status = Box::new(|| Ok(view("p", 2, PanelState::Validated, Lifetime::Persistent)));
     let (result, _) = tool(
+        era,
         &server,
         &api,
         "create_panel",
@@ -1101,8 +1158,9 @@ fn a_newer_revision_is_answered_superseded() {
     assert_eq!(result["superseded"], true);
 }
 
-#[test]
-fn a_closed_flag_set_during_a_wait_ends_it_with_no_reply_and_one_audit_line() {
+both_eras!(a_newer_revision_is_answered_superseded);
+
+fn a_closed_flag_set_during_a_wait_ends_it_with_no_reply_and_one_audit_line(era: Era) {
     let (server, audit) = server_with(5_000);
     let mut api = Fake::new();
     api.create = Ok(view("p", 1, PanelState::Validating, Lifetime::Persistent));
@@ -1117,6 +1175,7 @@ fn a_closed_flag_set_during_a_wait_ends_it_with_no_reply_and_one_audit_line() {
     };
     let started = Instant::now();
     let message = call_message(
+        era,
         "create_panel",
         r#"{"renderer":"markdown","content":"SECRET"}"#,
     );
@@ -1135,35 +1194,44 @@ fn a_closed_flag_set_during_a_wait_ends_it_with_no_reply_and_one_audit_line() {
     );
 }
 
-#[test]
-fn a_closed_flag_set_before_a_call_runs_nothing() {
+both_eras!(a_closed_flag_set_during_a_wait_ends_it_with_no_reply_and_one_audit_line);
+
+fn a_closed_flag_set_before_a_call_runs_nothing(era: Era) {
     let (server, audit) = server();
     let api = Fake::new();
     let closed = AtomicBool::new(true);
-    let message = call_message("create_panel", r#"{"renderer":"markdown","content":"x"}"#);
+    let message = call_message(
+        era,
+        "create_panel",
+        r#"{"renderer":"markdown","content":"x"}"#,
+    );
     assert!(server.handle(&message, &api, &closed).is_none());
     assert!(api.calls().is_empty());
     assert!(audit.lines().is_empty());
 }
 
-#[test]
-fn audit_lines_hold_no_arguments_and_only_mutating_calls_write_them() {
+both_eras!(a_closed_flag_set_before_a_call_runs_nothing);
+
+fn audit_lines_hold_no_arguments_and_only_mutating_calls_write_them(era: Era) {
     let (server, audit) = server();
     let mut api = Fake::new();
     tool(
+        era,
         &server,
         &api,
         "create_panel",
         r#"{"renderer":"markdown","content":"SECRET","title":"SECRET","id":"p"}"#,
     );
     tool(
+        era,
         &server,
         &api,
         "update_panel",
         r#"{"panel":"p","content":"SECRET"}"#,
     );
-    tool(&server, &api, "show_diagram", r#"{"source":"SECRET"}"#);
+    tool(era, &server, &api, "show_diagram", r#"{"source":"SECRET"}"#);
     tool(
+        era,
         &server,
         &api,
         "create_panel",
@@ -1171,16 +1239,17 @@ fn audit_lines_hold_no_arguments_and_only_mutating_calls_write_them() {
     );
     api.update = Err(PanelApiError::ReadOnly);
     tool(
+        era,
         &server,
         &api,
         "update_panel",
         r#"{"panel":"p","content":"SECRET"}"#,
     );
-    tool(&server, &api, "panel_status", r#"{"panel":"p"}"#);
-    tool(&server, &api, "list_panels", "{}");
-    send(&server, &api, &request("1", "ping", "{}"));
-    send(&server, &api, &request("1", "nope", "{}"));
-    send(&server, &api, &call_message("nope", "{}"));
+    tool(era, &server, &api, "panel_status", r#"{"panel":"p"}"#);
+    tool(era, &server, &api, "list_panels", "{}");
+    send(&server, &api, &request_in(era, "1", "ping", "{}"));
+    send(&server, &api, &request_in(era, "1", "nope", "{}"));
+    send(&server, &api, &call_message(era, "nope", "{}"));
     let lines = audit.lines();
     assert_eq!(
         lines,
@@ -1193,4 +1262,613 @@ fn audit_lines_hold_no_arguments_and_only_mutating_calls_write_them() {
         ]
     );
     assert!(lines.iter().all(|line| !line.contains("SECRET")));
+}
+
+both_eras!(audit_lines_hold_no_arguments_and_only_mutating_calls_write_them);
+
+// The two eras. A request is modern when its `params._meta` holds the protocol version key.
+
+const VERSION: &str = r#""io.modelcontextprotocol/protocolVersion""#;
+const CAPABILITIES: &str = r#""io.modelcontextprotocol/clientCapabilities""#;
+const SERVER_INFO: &str =
+    r#""_meta":{"io.modelcontextprotocol/serverInfo":{"name":"combine","version":"#;
+
+/// A request whose `_meta` holds exactly `members` and whose params continue with `rest`.
+fn with_meta(id: &str, method: &str, members: &str, rest: &str) -> String {
+    let rest = if rest.is_empty() {
+        String::new()
+    } else {
+        format!(",{rest}")
+    };
+    request(id, method, &format!(r#"{{"_meta":{{{members}}}{rest}}}"#))
+}
+
+/// A request with a version and empty capabilities.
+fn with_version(id: &str, method: &str, version_json: &str, rest: &str) -> String {
+    let members = format!(r#"{VERSION}:{version_json},{CAPABILITIES}:{{}}"#);
+    with_meta(id, method, &members, rest)
+}
+
+fn modern_discover(id: &str) -> String {
+    request_in(Era::Modern, id, "server/discover", "{}")
+}
+
+fn error_message(reply: &str) -> String {
+    json(reply)["error"]["message"].as_str().unwrap().to_owned()
+}
+
+fn instructions_of_initialize() -> Value {
+    let (server, _) = server();
+    let reply = send(
+        &server,
+        &Fake::new(),
+        &request("1", "initialize", r#"{"protocolVersion":"2025-06-18"}"#),
+    )
+    .unwrap();
+    json(&reply)["result"]["instructions"].clone()
+}
+
+#[test]
+fn every_modern_version_fits_the_documented_bound() {
+    assert_eq!(MODERN_VERSIONS, ["2026-07-28"]);
+    assert_eq!(PROTOCOL_VERSION_MAX_BYTES, 64);
+    for version in MODERN_VERSIONS {
+        assert!(version.len() <= PROTOCOL_VERSION_MAX_BYTES, "{version}");
+    }
+}
+
+#[test]
+fn the_era_is_chosen_per_request() {
+    let (server, _) = server();
+    let api = Fake::new();
+    let legacy_list = request("1", "tools/list", "{}");
+    let first = send(&server, &api, &legacy_list).unwrap();
+    let discover = send(&server, &api, &modern_discover("2")).unwrap();
+    assert_eq!(json(&discover)["result"]["resultType"], "complete");
+    let modern_list = send(
+        &server,
+        &api,
+        &request_in(Era::Modern, "3", "tools/list", "{}"),
+    )
+    .unwrap();
+    assert_eq!(json(&modern_list)["result"]["resultType"], "complete");
+    assert_eq!(send(&server, &api, &legacy_list).unwrap(), first);
+    let ping = send(&server, &api, &request("4", "ping", "{}")).unwrap();
+    assert_eq!(ping, r#"{"jsonrpc":"2.0","id":4,"result":{}}"#);
+}
+
+#[test]
+fn a_request_without_the_version_key_is_legacy() {
+    let (server, _) = server();
+    let api = Fake::new();
+    let plain = send(&server, &api, &request("1", "ping", "{}")).unwrap();
+    let metas = [
+        r#"{"_meta":{}}"#.to_owned(),
+        format!(r#"{{"_meta":{{{CAPABILITIES}:{{}}}}}}"#),
+        r#"{"_meta":"x"}"#.to_owned(),
+        r#"{"_meta":null}"#.to_owned(),
+        r#"{"_meta":[1]}"#.to_owned(),
+        r#"[{"_meta":{}}]"#.to_owned(),
+        r#"{"_meta":{"a":1},"_meta":{"b":2}}"#.to_owned(),
+        format!(r#"{{"_meta":{{{VERSION}:"2026-07-28"}},"_meta":{{}}}}"#),
+        r#"{"meta":{}}"#.to_owned(),
+    ];
+    for params in metas {
+        let reply = send(&server, &api, &request("1", "ping", &params)).unwrap();
+        assert_eq!(reply, plain, "{params}");
+    }
+}
+
+#[test]
+fn initialize_stays_legacy_with_a_modern_meta() {
+    let (server, _) = server();
+    let api = Fake::new();
+    let params = r#"{"protocolVersion":"2025-06-18"}"#;
+    let plain = send(&server, &api, &request("1", "initialize", params)).unwrap();
+    let with_meta = send(
+        &server,
+        &api,
+        &request_in(Era::Modern, "1", "initialize", params),
+    )
+    .unwrap();
+    assert_eq!(with_meta, plain);
+    assert_era(Era::Legacy, &json(&with_meta));
+    let bad = with_version("1", "initialize", "5", r#""protocolVersion":"2025-06-18""#);
+    assert_eq!(send(&server, &api, &bad).unwrap(), plain);
+}
+
+#[test]
+fn legacy_replies_are_byte_identical() {
+    let (server, _) = server();
+    let api = Fake::new();
+    let version = env!("CARGO_PKG_VERSION");
+    let initialize = send(
+        &server,
+        &api,
+        &request("1", "initialize", r#"{"protocolVersion":"2025-06-18"}"#),
+    )
+    .unwrap();
+    let instructions = instructions_of_initialize().to_string();
+    assert_eq!(
+        initialize,
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{"listChanged":false}}}},"serverInfo":{{"name":"combine","version":"{version}"}},"instructions":{instructions}}}}}"#
+        )
+    );
+    let ping = send(&server, &api, &request("7", "ping", "{}")).unwrap();
+    assert_eq!(ping, r#"{"jsonrpc":"2.0","id":7,"result":{}}"#);
+    let missing = send(&server, &api, &request("2", "nope", "{}")).unwrap();
+    assert_eq!(
+        missing,
+        r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"Method not found: nope"}}"#
+    );
+    let unknown = send(&server, &api, &call_message(Era::Legacy, "nope", "{}")).unwrap();
+    assert_eq!(
+        unknown,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Unknown tool: nope"}}"#
+    );
+    let list = send(
+        &server,
+        &api,
+        &call_message(Era::Legacy, "list_panels", "{}"),
+    )
+    .unwrap();
+    let text = r#"{\"space\":\"/work\",\"panels\":[],\"skipped\":[],\"error\":null,\"dropped\":null,\"count\":0,\"truncated\":false}"#;
+    assert_eq!(
+        list,
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"content":[{{"type":"text","text":"{text}"}}],"isError":false}}}}"#
+        )
+    );
+    let tools = send(&server, &api, &request("1", "tools/list", "{}")).unwrap();
+    let keys: Vec<String> = json(&tools)["result"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(keys, ["tools"]);
+    assert!(!tools.contains("resultType"));
+    for method in ["server/discover", "resources/list", "resources/read"] {
+        let reply = send(&server, &api, &request("5", method, "{}")).unwrap();
+        assert_eq!(error_of(&reply), (-32601, Value::from(5)), "{method}");
+    }
+}
+
+#[test]
+fn an_unsupported_modern_version_is_32022_with_supported_and_requested() {
+    let (server, audit) = server();
+    let api = Fake::new();
+    let sixty_four = "v".repeat(PROTOCOL_VERSION_MAX_BYTES);
+    let sixty_five = "v".repeat(PROTOCOL_VERSION_MAX_BYTES + 1);
+    let multibyte = format!("{}\u{e9}{}", "a".repeat(127), "b".repeat(171));
+    assert_eq!(multibyte.len(), 300);
+    let versions = [
+        "1900-01-01".to_owned(),
+        "2025-11-25".to_owned(),
+        "2025-06-18".to_owned(),
+        String::new(),
+        sixty_four.clone(),
+        sixty_five.clone(),
+        multibyte.clone(),
+    ];
+    for requested in &versions {
+        let quoted = serde_json::to_string(requested).unwrap();
+        for method in ["server/discover", "tools/list", "ping", "anything"] {
+            let message = with_version("9", method, &quoted, "");
+            let reply = send(&server, &api, &message).unwrap();
+            let reply = json(&reply);
+            assert_eq!(reply["id"], 9);
+            assert_eq!(reply["error"]["code"], -32022, "{requested:?} {method}");
+            assert_eq!(reply["error"]["message"], "Unsupported protocol version");
+            assert_eq!(
+                reply["error"]["data"]["supported"],
+                serde_json::json!(["2026-07-28"])
+            );
+            let echoed = reply["error"]["data"]["requested"].as_str().unwrap();
+            assert!(echoed.len() <= 128, "{}", echoed.len());
+            assert!(requested.starts_with(echoed));
+            if requested.len() <= 128 {
+                assert_eq!(echoed, requested);
+            }
+            assert!(reply.get("result").is_none());
+        }
+    }
+    let reply = send(
+        &server,
+        &api,
+        &with_version(
+            "9",
+            "tools/list",
+            &serde_json::to_string(&multibyte).unwrap(),
+            "",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        json(&reply)["error"]["data"]["requested"].as_str().unwrap(),
+        "a".repeat(127)
+    );
+    // The version is refused before capabilities are read.
+    let message = with_meta("9", "tools/list", &format!(r#"{VERSION}:"1900-01-01""#), "");
+    let reply = send(&server, &api, &message).unwrap();
+    assert_eq!(error_of(&reply), (-32022, Value::from(9)));
+    // A call is refused whole: no tool runs and no audit line is written.
+    let call = with_version(
+        "9",
+        "tools/call",
+        r#""1900-01-01""#,
+        r#""name":"create_panel","arguments":{"renderer":"markdown","content":"x"}"#,
+    );
+    let reply = send(&server, &api, &call).unwrap();
+    assert_eq!(error_of(&reply), (-32022, Value::from(9)));
+    assert!(api.calls().is_empty());
+    assert!(audit.lines().is_empty());
+}
+
+#[test]
+fn a_malformed_protocol_version_is_32602() {
+    let (server, _) = server();
+    let api = Fake::new();
+    for version in [
+        "5",
+        "null",
+        "true",
+        "{}",
+        r#"{"a":"2026-07-28"}"#,
+        "[]",
+        r#"["2026-07-28"]"#,
+    ] {
+        let reply = send(&server, &api, &with_version("4", "tools/list", version, "")).unwrap();
+        assert_eq!(error_of(&reply), (-32602, Value::from(4)), "{version}");
+        assert!(error_message(&reply).contains("protocolVersion must be a string"));
+        assert!(!reply.contains("data"));
+    }
+    let repeated = with_meta(
+        "4",
+        "tools/list",
+        &format!(r#"{VERSION}:"2026-07-28",{VERSION}:"2026-07-28",{CAPABILITIES}:{{}}"#),
+        "",
+    );
+    let reply = send(&server, &api, &repeated).unwrap();
+    assert_eq!(error_of(&reply), (-32602, Value::from(4)));
+    assert!(error_message(&reply).starts_with("Invalid params: _meta: "));
+}
+
+#[test]
+fn a_modern_request_without_client_capabilities_is_32602() {
+    let (server, _) = server();
+    let api = Fake::new();
+    let version = format!(r#"{VERSION}:"2026-07-28""#);
+    let missing = with_meta("6", "tools/list", &version, "");
+    let reply = send(&server, &api, &missing).unwrap();
+    assert_eq!(error_of(&reply), (-32602, Value::from(6)));
+    assert!(error_message(&reply).ends_with("clientCapabilities is required"));
+    for capabilities in ["null", "[]", r#""x""#, "5", "true"] {
+        let members = format!("{version},{CAPABILITIES}:{capabilities}");
+        let reply = send(&server, &api, &with_meta("6", "tools/list", &members, "")).unwrap();
+        assert_eq!(error_of(&reply), (-32602, Value::from(6)), "{capabilities}");
+        assert!(error_message(&reply).ends_with("clientCapabilities must be an object"));
+    }
+    let members = format!("{version},{CAPABILITIES}:{{}},{CAPABILITIES}:{{}}");
+    let reply = send(&server, &api, &with_meta("6", "tools/list", &members, "")).unwrap();
+    assert_eq!(error_of(&reply), (-32602, Value::from(6)));
+    for capabilities in ["{}", r#"{"extensions":{"x":{}}}"#] {
+        let members = format!("{version},{CAPABILITIES}:{capabilities}");
+        let reply = send(&server, &api, &with_meta("6", "tools/list", &members, "")).unwrap();
+        assert_eq!(json(&reply)["result"]["resultType"], "complete");
+    }
+}
+
+#[test]
+fn server_discover_has_the_modern_shape() {
+    let (server, _) = server();
+    let api = Fake::new();
+    let reply = send(&server, &api, &modern_discover("12")).unwrap();
+    let instructions = instructions_of_initialize().to_string();
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        reply,
+        format!(
+            r#"{{"jsonrpc":"2.0","id":12,"result":{{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{{"tools":{{}}}},"instructions":{instructions},"ttlMs":3600000,"cacheScope":"public","_meta":{{"io.modelcontextprotocol/serverInfo":{{"name":"combine","version":"{version}"}}}}}}}}"#
+        )
+    );
+}
+
+#[test]
+fn modern_tools_list_carries_result_type_ttl_and_cache_scope() {
+    let (server, _) = server();
+    let reply = send(
+        &server,
+        &Fake::new(),
+        &request_in(Era::Modern, "1", "tools/list", "{}"),
+    )
+    .unwrap();
+    let result = json(&reply)["result"].clone();
+    assert_eq!(result["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(result["ttlMs"], 3_600_000);
+    assert_eq!(result["cacheScope"], "public");
+    assert_era(Era::Modern, &result);
+    assert!(result.get("nextCursor").is_none());
+    let with_cursor = request_in(Era::Modern, "1", "tools/list", r#"{"cursor":"abc"}"#);
+    assert_eq!(send(&server, &Fake::new(), &with_cursor).unwrap(), reply);
+}
+
+#[test]
+fn modern_tools_call_carries_result_type_and_server_info_but_no_cache_fields() {
+    let (server, _) = server();
+    let api = Fake::new();
+    for (name, arguments) in [("list_panels", "{}"), ("panel_status", "{}")] {
+        let reply = send(&server, &api, &call_message(Era::Modern, name, arguments)).unwrap();
+        let result = json(&reply)["result"].clone();
+        assert_era(Era::Modern, &result);
+        assert!(result.get("ttlMs").is_none(), "{reply}");
+        assert!(result.get("cacheScope").is_none(), "{reply}");
+        assert!(result["content"][0]["text"].is_string());
+        assert!(result["isError"].is_boolean());
+        assert!(
+            reply.contains(r#"{"resultType":"complete","content":["#),
+            "{reply}"
+        );
+        assert!(reply.contains(r#""isError":"#));
+    }
+}
+
+#[test]
+fn modern_ping_is_32601() {
+    let (server, _) = server();
+    let reply = send(
+        &server,
+        &Fake::new(),
+        &request_in(Era::Modern, "7", "ping", "{}"),
+    )
+    .unwrap();
+    assert_eq!(
+        reply,
+        r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found: ping"}}"#
+    );
+}
+
+#[test]
+fn modern_methods_the_server_lacks_are_32601() {
+    let (server, audit) = server();
+    let api = Fake::new();
+    for method in [
+        "prompts/list",
+        "completion/complete",
+        "subscriptions/listen",
+        "logging/setLevel",
+        "initialize2",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+    ] {
+        let reply = send(&server, &api, &request_in(Era::Modern, "3", method, "{}")).unwrap();
+        assert_eq!(error_of(&reply), (-32601, Value::from(3)), "{method}");
+        assert!(!reply.contains("resultType"));
+        assert!(!reply.contains("-32002"));
+    }
+    assert!(api.calls().is_empty());
+    assert!(audit.lines().is_empty());
+}
+
+#[test]
+fn every_modern_result_carries_result_type_and_server_info() {
+    static SET: [StaticResource; 1] = [StaticResource {
+        uri: "combine://docs/one",
+        name: "one",
+        mime_type: "text/plain",
+        text: "hello",
+    }];
+    let (server, _) = server();
+    let server = server.with_resources(&SET);
+    let api = Fake::new();
+    let cached = [
+        "server/discover",
+        "tools/list",
+        "resources/list",
+        "resources/templates/list",
+        "resources/read",
+    ];
+    for method in cached.iter().copied().chain(["tools/call"]) {
+        let params = match method {
+            "resources/read" => r#"{"uri":"combine://docs/one"}"#,
+            "tools/call" => r#"{"name":"list_panels","arguments":{}}"#,
+            _ => "{}",
+        };
+        let reply = send(&server, &api, &request_in(Era::Modern, "1", method, params)).unwrap();
+        let prefix = r#"{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","#;
+        assert!(reply.starts_with(prefix), "{method}: {reply}");
+        assert!(reply.contains(SERVER_INFO), "{method}");
+        assert!(reply.ends_with(r#""}}}}"#), "{method}: {reply}");
+        let hints = reply.contains(r#""ttlMs":3600000,"cacheScope":"public""#);
+        assert_eq!(hints, cached.contains(&method), "{method}");
+        if hints {
+            assert!(reply.contains(r#""ttlMs":3600000,"cacheScope":"public","_meta""#));
+        }
+    }
+    let errors = [
+        with_version("1", "tools/list", r#""1900-01-01""#, ""),
+        with_meta("1", "tools/list", VERSION, ""),
+        request_in(Era::Modern, "1", "nope", "{}"),
+        call_message(Era::Modern, "nope", "{}"),
+        request_in(Era::Modern, "1", "resources/read", r#"{"uri":"nope"}"#),
+    ];
+    for message in errors {
+        let reply = send(&server, &api, &message).unwrap();
+        assert!(json(&reply).get("error").is_some(), "{reply}");
+        assert!(!reply.contains("resultType"), "{reply}");
+    }
+}
+
+#[test]
+fn meta_past_64_levels_or_1_mib_is_32600() {
+    let (server, _) = server();
+    let api = Fake::new();
+    let info = |inner: &str| {
+        format!(
+            r#"{VERSION}:"2026-07-28",{CAPABILITIES}:{{}},"io.modelcontextprotocol/clientInfo":{inner}"#
+        )
+    };
+    let deep = with_meta(
+        "8",
+        "tools/list",
+        &info(&format!(r#"{{"x":{}}}"#, nested(70))),
+        "",
+    );
+    let reply = send(&server, &api, &deep).unwrap();
+    assert_eq!(error_of(&reply), (-32600, Value::from(8)));
+    // 3 levels for the message, `params` and `_meta`, 1 for `clientInfo`: 64 in all is accepted.
+    let ok = with_meta(
+        "8",
+        "tools/list",
+        &info(&format!(r#"{{"x":{}}}"#, nested(60))),
+        "",
+    );
+    assert_eq!(
+        json(&send(&server, &api, &ok).unwrap())["result"]["resultType"],
+        "complete"
+    );
+    let padded = info(&format!(r#"{{"pad":"{}"}}"#, "a".repeat(1 << 20)));
+    let reply = send(&server, &api, &with_meta("8", "tools/list", &padded, "")).unwrap();
+    assert_eq!(error_of(&reply), (-32600, Value::Null));
+}
+
+#[test]
+fn a_900_kib_client_info_is_accepted_never_echoed_or_logged() {
+    let (server, audit) = server();
+    let api = Fake::new();
+    let marker = "CLIENTINFOMARKER";
+    let pad = format!("{marker}{}", "p".repeat(900 * 1024));
+    let members = format!(
+        r#"{VERSION}:"2026-07-28",{CAPABILITIES}:{{}},"io.modelcontextprotocol/clientInfo":{{"name":"x","pad":"{pad}"}}"#
+    );
+    let create = with_meta(
+        "2",
+        "tools/call",
+        &members,
+        r#""name":"create_panel","arguments":{"renderer":"markdown","content":"x"}"#,
+    );
+    for message in [create, with_meta("3", "server/discover", &members, "")] {
+        assert!(message.len() > 900 * 1024 && message.len() < 1 << 20);
+        let reply = send(&server, &api, &message).unwrap();
+        assert!(reply.len() < 10 * 1024, "{}", reply.len());
+        assert!(!reply.contains(marker));
+        assert_eq!(json(&reply)["result"]["resultType"], "complete");
+    }
+    assert_eq!(audit.lines().len(), 1);
+    assert!(audit.lines().iter().all(|line| !line.contains(marker)));
+}
+
+#[test]
+fn resources_are_served_only_when_the_set_is_non_empty() {
+    static SET: [StaticResource; 2] = [
+        StaticResource {
+            uri: "combine://docs/one",
+            name: "one",
+            mime_type: "text/markdown",
+            text: "# one\n\"quoted\"",
+        },
+        StaticResource {
+            uri: "combine://docs/two",
+            name: "two",
+            mime_type: "text/plain",
+            text: "two",
+        },
+    ];
+    let api = Fake::new();
+    let (empty, _) = server();
+    let discover = send(&empty, &api, &modern_discover("1")).unwrap();
+    assert!(
+        discover.contains(r#""capabilities":{"tools":{}}"#),
+        "{discover}"
+    );
+    assert!(!discover.contains("resources"));
+    let (full, _) = server();
+    let full = full.with_resources(&SET);
+    let discover = send(&full, &api, &modern_discover("1")).unwrap();
+    assert!(
+        discover.contains(r#""capabilities":{"tools":{},"resources":{}}"#),
+        "{discover}"
+    );
+
+    let list = send(
+        &full,
+        &api,
+        &request_in(Era::Modern, "2", "resources/list", "{}"),
+    )
+    .unwrap();
+    let result = json(&list)["result"].clone();
+    assert_eq!(
+        result["resources"],
+        serde_json::json!([
+            {"uri":"combine://docs/one","name":"one","mimeType":"text/markdown"},
+            {"uri":"combine://docs/two","name":"two","mimeType":"text/plain"}
+        ])
+    );
+    assert_eq!(result["ttlMs"], 3_600_000);
+    assert_eq!(result["cacheScope"], "public");
+    let templates = request_in(Era::Modern, "3", "resources/templates/list", "{}");
+    let result = json(&send(&full, &api, &templates).unwrap())["result"].clone();
+    assert_eq!(result["resourceTemplates"], serde_json::json!([]));
+    assert_eq!(result["cacheScope"], "public");
+    let read = request_in(
+        Era::Modern,
+        "4",
+        "resources/read",
+        r#"{"uri":"combine://docs/one"}"#,
+    );
+    let result = json(&send(&full, &api, &read).unwrap())["result"].clone();
+    assert_eq!(
+        result["contents"],
+        serde_json::json!([{"uri":"combine://docs/one","mimeType":"text/markdown","text":"# one\n\"quoted\""}])
+    );
+    assert_eq!(result["ttlMs"], 3_600_000);
+
+    let unknown = |params: &str| {
+        send(
+            &full,
+            &api,
+            &request_in(Era::Modern, "5", "resources/read", params),
+        )
+        .unwrap()
+    };
+    let reply = unknown(r#"{"uri":"combine://nope"}"#);
+    assert_eq!(error_of(&reply), (-32602, Value::from(5)));
+    assert_eq!(json(&reply)["error"]["message"], "Resource not found");
+    assert_eq!(
+        json(&reply)["error"]["data"],
+        serde_json::json!({"uri":"combine://nope"})
+    );
+    let long = format!("{}\u{e9}{}", "u".repeat(127), "w".repeat(171));
+    let reply = unknown(&format!(r#"{{"uri":"{long}"}}"#));
+    let uri = json(&reply)["error"]["data"]["uri"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(uri, "u".repeat(127));
+    for params in ["{}", r#"{"uri":5}"#] {
+        let reply = unknown(params);
+        assert_eq!(error_of(&reply).0, -32602, "{params}");
+        assert!(!reply.contains("-32002"));
+    }
+    // The legacy era never has resources, with a set or without.
+    for server in [&empty, &full] {
+        for method in [
+            "resources/list",
+            "resources/templates/list",
+            "resources/read",
+        ] {
+            let reply = send(server, &api, &request("6", method, "{}")).unwrap();
+            assert_eq!(error_of(&reply), (-32601, Value::from(6)), "{method}");
+        }
+    }
+    // The modern era without a set answers them as unknown methods.
+    let reply = send(
+        &empty,
+        &api,
+        &request_in(Era::Modern, "7", "resources/list", "{}"),
+    )
+    .unwrap();
+    assert_eq!(error_of(&reply), (-32601, Value::from(7)));
 }
