@@ -1,9 +1,14 @@
 import type { RenderOutcome, Renderer, RendererName } from '../model/render';
+import type { RecordsDescriptor, RecordsResult } from '../model/records';
 import { failure, failureFrom } from './outcome';
+import type { renderRecords as drawRecords } from './records/render';
+
+export const RECORDS_THROUGH_DATA_PANEL = 'records panels draw through the data panel';
 
 const NOT_AVAILABLE: Record<RendererName, string> = {
   mermaid: 'The mermaid renderer is not available.',
   markdown: 'The markdown renderer is not available.',
+  records: 'The records renderer is not available.',
 };
 
 /**
@@ -14,6 +19,7 @@ export async function renderSource(
   renderer: RendererName,
   source: string,
 ): Promise<RenderOutcome> {
+  if (renderer === 'records') return failure(RECORDS_THROUGH_DATA_PANEL);
   let render: Renderer;
   try {
     render =
@@ -25,6 +31,30 @@ export async function renderSource(
   }
   try {
     return await render(source);
+  } catch (e) {
+    return failureFrom(e);
+  }
+}
+
+interface RecordsOptions {
+  onOpen: (url: string) => void;
+  nowMs: number;
+}
+
+/** Draws a records result, loading the records renderer on first use. Never rejects. */
+export async function renderRecords(
+  descriptor: RecordsDescriptor,
+  result: RecordsResult,
+  options: RecordsOptions,
+): Promise<RenderOutcome> {
+  let draw: typeof drawRecords;
+  try {
+    draw = (await import('./records/render')).renderRecords;
+  } catch {
+    return failure(NOT_AVAILABLE.records);
+  }
+  try {
+    return await draw(descriptor, result, options);
   } catch (e) {
     return failureFrom(e);
   }

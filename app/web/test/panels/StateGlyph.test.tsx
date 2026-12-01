@@ -16,9 +16,19 @@ const SHAPES: readonly GlyphShape[] = [
   'dashed-ring',
   'cross',
   'check',
+  'bang',
 ];
 
 const TERMINAL_STATES: readonly TerminalState[] = ['running', 'waiting', 'idle', 'exited', 'unknown'];
+
+const EXPECTED: Record<'half-ring' | 'bang' | 'cross', string> = {
+  'half-ring':
+    `<svg class="state-glyph" data-glyph="half-ring" width="12" height="12" viewBox="0 0 12 12" fill="currentColor" stroke="currentColor" aria-hidden="true" focusable="false"><circle cx="6" cy="6" r="4" fill="none" stroke-width="2"></circle><path d="M6 2a4 4 0 0 1 0 8z" stroke="none"></path></svg>`,
+  bang:
+    `<svg class="state-glyph" data-glyph="bang" width="12" height="12" viewBox="0 0 12 12" fill="currentColor" stroke="currentColor" aria-hidden="true" focusable="false"><path d="M6 2v5" fill="none" stroke-width="2" stroke-linecap="round"></path><circle cx="6" cy="9.75" r="1.25" stroke="none"></circle></svg>`,
+  cross:
+    `<svg class="state-glyph" data-glyph="cross" width="12" height="12" viewBox="0 0 12 12" fill="currentColor" stroke="currentColor" aria-hidden="true" focusable="false"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" fill="none" stroke-width="2" stroke-linecap="round"></path></svg>`,
+};
 
 describe('terminalStateShape', () => {
   it('maps every terminal state, each to its own shape', () => {
@@ -59,6 +69,14 @@ describe('StateGlyph', () => {
     expect(container.textContent).toBe('');
     expect(svg?.children.length).toBeGreaterThan(0);
   });
+
+  it.each(['half-ring', 'bang', 'cross'] as const)(
+    'draws %s exactly as it always has, from the shared shape specs',
+    (shape) => {
+      const { container } = render(<StateGlyph shape={shape} />);
+      expect(container.innerHTML).toBe(EXPECTED[shape]);
+    },
+  );
 
   it('draws nothing for a null shape', () => {
     const { container } = render(<StateGlyph shape={null} />);
