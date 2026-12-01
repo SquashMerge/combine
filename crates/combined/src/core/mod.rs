@@ -20,6 +20,7 @@ mod params;
 mod plugins;
 mod records;
 mod render_status;
+mod scheduler;
 mod sources;
 mod spaces;
 mod spawn;
@@ -103,6 +104,13 @@ pub use records::{
 pub use render_status::{
     ClientRender, RenderRecorded, RenderStatuses, RENDER_ERROR_CODE_MAX,
     RENDER_STATUS_MAX_PER_CONNECTION,
+};
+pub use scheduler::{
+    CreateRefusal, LastGood, LastGoodMark, LastGoodStatus, LastRun, PluginPanelStatus, Priority,
+    RefreshRefusal, Refreshed, RunDone, RunOrder, RunOutcome, RunStatus, RunTicket,
+    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
+    SchedulerTiming, TrustStatus, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS, JUMP_STREAK_MAX, QUEUE_MAX,
+    RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 pub use sources::{
     SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
