@@ -1,4 +1,5 @@
 import { type DecimalU64, type HostId, ModelError, asRecord, parseDecimalU64 } from './ids';
+import { type RecordsDescriptor, type RecordsResult, parseDescriptor, parseResult } from './records';
 import type { RendererName } from './render';
 import type { MarkedText } from './markedText';
 import type { SkippedPanel } from './spawn';
@@ -25,6 +26,38 @@ export type CreatedBy = { type: 'user' } | { type: 'agent'; slot: string | null 
 /** Where a panel lives: in the project's `.workspace/`, or in the daemon's own data. */
 export type PanelLifetime = 'persistent' | 'scratch';
 
+export type RefreshPolicy = 'interval' | 'manual';
+
+export interface PanelRefresh {
+  policy: RefreshPolicy;
+  intervalSecs: number | null;
+}
+
+export type ResultMark = 'current' | 'failed';
+
+/** What a plugin panel's entry says about its current result; it carries no records. */
+export interface ResultAnnouncement {
+  resultId: DecimalU64;
+  generation: DecimalU64;
+  descriptorHash: string;
+  recordType: string;
+  bytes: number;
+  records: number;
+  errors: number;
+  recordsCapped: boolean;
+  asOfMs: number;
+  finishedMs: number;
+  mark: ResultMark;
+}
+
+/** `reference` is `<plugin>@<major>/<panel type>`. */
+export interface PluginPanel {
+  reference: string;
+  refresh: PanelRefresh | null;
+  manifestHash: string | null;
+  announcement: ResultAnnouncement | null;
+}
+
 export interface PanelSummary {
   id: string;
   title: string | null;
@@ -34,6 +67,8 @@ export interface PanelSummary {
   error: PanelError | null;
   createdBy: CreatedBy | null;
   lifetime: PanelLifetime;
+  /** Null for a static panel. The parsers always fill it; a missing field reads as null. */
+  plugin?: PluginPanel | null;
 }
 
 /** A persistent panel closed this run, its files kept; ⌘K can reopen it. */
@@ -59,6 +94,41 @@ export interface PanelContent {
   source: string;
   state: PanelState;
   error: PanelError | null;
+  /** A records panel's descriptor, else null. The parsers always fill it; a missing field reads as null. */
+  descriptor?: RecordsDescriptor | null;
+  /** A records panel's result, else null. The parsers always fill it; a missing field reads as null. */
+  result?: RecordsResult | null;
+}
+
+/** A plugin panel's current result, as a pull answers it. */
+export interface PanelResultContent {
+  space: string;
+  panel: string;
+  resultId: DecimalU64;
+  descriptorHash: string;
+  descriptor: RecordsDescriptor;
+  result: RecordsResult;
+}
+
+export type ParamSource = 'panel' | 'setting' | 'default';
+
+export interface ManifestParam {
+  name: string;
+  value: unknown;
+  from: ParamSource;
+  setting: string | null;
+}
+
+/** What approving a plugin panel would approve. `manifest` is the canonical text `manifestHash` covers. */
+export interface ExecutionManifest {
+  space: string;
+  panel: string;
+  manifestHash: string;
+  approved: boolean;
+  manifest: string;
+  params: ManifestParam[];
+  unapprovedSettings: string[];
+  also: string[];
 }
 
 export type RenderStatus = 'rendered' | 'render_failed';
@@ -74,6 +144,9 @@ export interface RenderReport {
 export type PanelsChanged =
   | { kind: 'list'; hostId: string; request: DecimalU64 | null; list: PanelList }
   | { kind: 'panel'; hostId: string; request: DecimalU64; panel: PanelContent }
+  | { kind: 'result'; hostId: string; request: DecimalU64; result: PanelResultContent }
+  | { kind: 'manifest'; hostId: string; request: DecimalU64; manifest: ExecutionManifest }
+  | { kind: 'approved'; hostId: string; request: DecimalU64; space: string; panel: string; manifestHash: string }
   | { kind: 'closed' | 'pinned' | 'reopened'; hostId: string; request: DecimalU64; space: string; panel: string }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | { kind: 'disconnected'; hostId: string };
@@ -116,8 +189,8 @@ function array(value: unknown, what: string): unknown[] {
 }
 
 function renderer(value: unknown, what: string): RendererName {
-  if (value !== 'mermaid' && value !== 'markdown') {
-    throw new ModelError(`${what} must be "mermaid" or "markdown"`);
+  if (value !== 'mermaid' && value !== 'markdown' && value !== 'records') {
+    throw new ModelError(`${what} must be "mermaid", "markdown" or "records"`);
   }
   return value;
 }
@@ -160,6 +233,73 @@ function parseLifetime(value: unknown, what: string): PanelLifetime {
   return value;
 }
 
+function count(value: unknown, what: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new ModelError(`${what} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function bool(value: unknown, what: string): boolean {
+  if (typeof value !== 'boolean') throw new ModelError(`${what} must be a boolean`);
+  return value;
+}
+
+function parseRefresh(value: unknown, what: string): PanelRefresh | null {
+  if (value === null) return null;
+  const r = asRecord(value, what);
+  const policy = r['policy'];
+  if (policy !== 'interval' && policy !== 'manual') {
+    throw new ModelError(`${what}.policy must be "interval" or "manual"`);
+  }
+  return { policy, intervalSecs: nullableCount(r['intervalSecs'], `${what}.intervalSecs`) };
+}
+
+function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | null {
+  if (value === null) return null;
+  const r = asRecord(value, what);
+  const mark = r['mark'];
+  if (mark !== 'current' && mark !== 'failed') {
+    throw new ModelError(`${what}.mark must be "current" or "failed"`);
+  }
+  return {
+    resultId: parseDecimalU64(r['resultId']),
+    generation: parseDecimalU64(r['generation']),
+    descriptorHash: str(r['descriptorHash'], `${what}.descriptorHash`),
+    recordType: str(r['recordType'], `${what}.recordType`),
+    bytes: count(r['bytes'], `${what}.bytes`),
+    records: count(r['records'], `${what}.records`),
+    errors: count(r['errors'], `${what}.errors`),
+    recordsCapped: bool(r['recordsCapped'], `${what}.recordsCapped`),
+    asOfMs: count(r['asOfMs'], `${what}.asOfMs`),
+    finishedMs: count(r['finishedMs'], `${what}.finishedMs`),
+    mark,
+  };
+}
+
+function parsePlugin(value: unknown, what: string): PluginPanel | null {
+  if (value === null || value === undefined) return null;
+  const r = asRecord(value, what);
+  return {
+    reference: str(r['reference'], `${what}.reference`),
+    refresh: parseRefresh(r['refresh'], `${what}.refresh`),
+    manifestHash: nullableStr(r['manifestHash'], `${what}.manifestHash`),
+    announcement: parseAnnouncement(r['announcement'], `${what}.announcement`),
+  };
+}
+
+function parseRecordsDescriptor(value: unknown, what: string): RecordsDescriptor {
+  const descriptor = parseDescriptor(value);
+  if (descriptor === null) throw new ModelError(`${what} is not a result descriptor`);
+  return descriptor;
+}
+
+function parseRecordsResult(value: unknown, what: string): RecordsResult {
+  const result = parseResult(value);
+  if (result === null) throw new ModelError(`${what} is not a result`);
+  return result;
+}
+
 function parseSummary(value: unknown, what: string): PanelSummary {
   const r = asRecord(value, what);
   return {
@@ -171,6 +311,7 @@ function parseSummary(value: unknown, what: string): PanelSummary {
     error: parseError(r['error'], `${what}.error`),
     createdBy: parseCreatedBy(r['createdBy'], `${what}.createdBy`),
     lifetime: parseLifetime(r['lifetime'], `${what}.lifetime`),
+    plugin: parsePlugin(r['plugin'], `${what}.plugin`),
   };
 }
 
@@ -215,6 +356,60 @@ function parseContent(value: unknown): PanelContent {
     source: str(r['source'], 'panel content.source'),
     state: panelState(r['state'], 'panel content.state'),
     error: parseError(r['error'], 'panel content.error'),
+    descriptor:
+      r['descriptor'] === null || r['descriptor'] === undefined
+        ? null
+        : parseRecordsDescriptor(r['descriptor'], 'panel content.descriptor'),
+    result:
+      r['result'] === null || r['result'] === undefined
+        ? null
+        : parseRecordsResult(r['result'], 'panel content.result'),
+  };
+}
+
+function parseResultContent(value: unknown): PanelResultContent {
+  const r = asRecord(value, 'panel result');
+  return {
+    space: str(r['space'], 'panel result.space'),
+    panel: str(r['panel'], 'panel result.panel'),
+    resultId: parseDecimalU64(r['resultId']),
+    descriptorHash: str(r['descriptorHash'], 'panel result.descriptorHash'),
+    descriptor: parseRecordsDescriptor(r['descriptor'], 'panel result.descriptor'),
+    result: parseRecordsResult(r['result'], 'panel result.result'),
+  };
+}
+
+function strings(value: unknown, what: string): string[] {
+  return array(value, what).map((item, i) => str(item, `${what}[${i}]`));
+}
+
+function parseParam(value: unknown, what: string): ManifestParam {
+  const r = asRecord(value, what);
+  const from = r['from'];
+  if (from !== 'panel' && from !== 'setting' && from !== 'default') {
+    throw new ModelError(`${what}.from must be "panel", "setting" or "default"`);
+  }
+  return {
+    name: str(r['name'], `${what}.name`),
+    value: r['value'],
+    from,
+    setting: nullableStr(r['setting'], `${what}.setting`),
+  };
+}
+
+function parseExecutionManifest(value: unknown): ExecutionManifest {
+  const r = asRecord(value, 'execution manifest');
+  return {
+    space: str(r['space'], 'execution manifest.space'),
+    panel: str(r['panel'], 'execution manifest.panel'),
+    manifestHash: str(r['manifestHash'], 'execution manifest.manifestHash'),
+    approved: bool(r['approved'], 'execution manifest.approved'),
+    manifest: str(r['manifest'], 'execution manifest.manifest'),
+    params: array(r['params'], 'execution manifest.params').map((p, i) =>
+      parseParam(p, `execution manifest.params[${i}]`),
+    ),
+    unapprovedSettings: strings(r['unapprovedSettings'], 'execution manifest.unapprovedSettings'),
+    also: strings(r['also'], 'execution manifest.also'),
   };
 }
 
@@ -235,6 +430,29 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         hostId,
         request: parseDecimalU64(r['request']),
         panel: parseContent(r['panel']),
+      };
+    case 'result':
+      return {
+        kind: 'result',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        result: parseResultContent(r['result']),
+      };
+    case 'manifest':
+      return {
+        kind: 'manifest',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        manifest: parseExecutionManifest(r['manifest']),
+      };
+    case 'approved':
+      return {
+        kind: 'approved',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        space: str(r['space'], 'panels event.space'),
+        panel: str(r['panel'], 'panels event.panel'),
+        manifestHash: str(r['manifestHash'], 'panels event.manifestHash'),
       };
     case 'closed':
     case 'pinned':
@@ -257,7 +475,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
     case 'disconnected':
       return { kind: 'disconnected', hostId };
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "closed", "pinned", "reopened", "error" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "manifest", "approved", "closed", "pinned", "reopened", "error" or "disconnected"');
   }
 }
 
@@ -337,8 +555,8 @@ function replyKey(hostId: string, request: DecimalU64): string {
 }
 
 /**
- * Matches each reply to a `get_panel`, `close_panel`, `pin_panel` or `reopen_panel` request to the call that
- * waits for it, whichever of the two comes first.
+ * Matches each reply to a `get_panel`, `get_panel_result`, `get_execution_manifest`, `approve_panel`,
+ * `close_panel`, `pin_panel` or `reopen_panel` request to the call that waits for it, whichever of the two comes first.
  */
 export class PanelReplies {
   private readonly pending = new Map<string, PendingWait>();
@@ -351,10 +569,31 @@ export class PanelReplies {
     throw unexpectedReply();
   }
 
-  /** Resolves when a `close_panel`, `pin_panel` or `reopen_panel` request is answered. */
+  /** Resolves with the result a `get_panel_result` request asked for. */
+  async waitResult(hostId: HostId | string, request: DecimalU64): Promise<PanelResultContent> {
+    const event = await this.waitEvent(hostId, request);
+    if (event.kind === 'result') return event.result;
+    throw unexpectedReply();
+  }
+
+  /** Resolves with the manifest a `get_execution_manifest` request asked for. */
+  async waitManifest(hostId: HostId | string, request: DecimalU64): Promise<ExecutionManifest> {
+    const event = await this.waitEvent(hostId, request);
+    if (event.kind === 'manifest') return event.manifest;
+    throw unexpectedReply();
+  }
+
+  /** Resolves when a `close_panel`, `pin_panel`, `reopen_panel` or `approve_panel` request is answered. */
   async waitDone(hostId: HostId | string, request: DecimalU64): Promise<void> {
     const event = await this.waitEvent(hostId, request);
-    if (event.kind === 'closed' || event.kind === 'pinned' || event.kind === 'reopened') return;
+    if (
+      event.kind === 'closed' ||
+      event.kind === 'pinned' ||
+      event.kind === 'reopened' ||
+      event.kind === 'approved'
+    ) {
+      return;
+    }
     throw unexpectedReply();
   }
 
@@ -425,17 +664,18 @@ function unexpectedReply(): PanelRequestError {
 
 export const PANEL_FETCHES_IN_FLIGHT = 4;
 
-interface Waiting {
+interface Waiting<T, A> {
   space: string;
   panel: string;
+  arg: A;
   urgent: boolean;
-  resolve: (content: PanelContent) => void;
+  resolve: (content: T) => void;
   reject: (error: PanelRequestError) => void;
 }
 
-interface HostQueue {
+interface HostQueue<T, A> {
   inFlight: number;
-  waiting: Waiting[];
+  waiting: Waiting<T, A>[];
 }
 
 function waitingKey(space: string, panel: string): string {
@@ -443,22 +683,23 @@ function waitingKey(space: string, panel: string): string {
 }
 
 /**
- * Keeps at most `limit` `get_panel` calls unsettled per host, so a screen of panel tiles never
+ * Keeps at most `limit` calls unsettled per host, `get_panel` calls for panel content and
+ * `get_panel_result` calls (with the result ID as `A`) for results, so a screen of panel tiles never
  * has more replies outstanding than the daemon tolerates. The rest wait: urgent ones first, then
  * in call order. A waiting call is replaced by a newer one for the same panel; a sent one is not.
  */
-export class PanelFetchQueue {
-  private readonly hosts = new Map<string, HostQueue>();
+export class PanelFetchQueue<T = PanelContent, A = void> {
+  private readonly hosts = new Map<string, HostQueue<T, A>>();
 
   constructor(
-    private readonly send: (hostId: HostId, space: string, panel: string) => Promise<PanelContent>,
+    private readonly send: (hostId: HostId, space: string, panel: string, arg: A) => Promise<T>,
     private readonly limit: number = PANEL_FETCHES_IN_FLIGHT,
   ) {}
 
-  fetch(hostId: HostId, space: string, panel: string, urgent: boolean): Promise<PanelContent> {
+  fetch(hostId: HostId, space: string, panel: string, urgent: boolean, arg: A): Promise<T> {
     const host = this.hostQueue(hostId);
-    return new Promise<PanelContent>((resolve, reject) => {
-      const call: Waiting = { space, panel, urgent, resolve, reject };
+    return new Promise<T>((resolve, reject) => {
+      const call: Waiting<T, A> = { space, panel, arg, urgent, resolve, reject };
       const key = waitingKey(space, panel);
       const at = host.waiting.findIndex((w) => waitingKey(w.space, w.panel) === key);
       const replaced = at < 0 ? undefined : host.waiting[at];
@@ -486,7 +727,7 @@ export class PanelFetchQueue {
     return this.hosts.get(hostId)?.inFlight ?? 0;
   }
 
-  private hostQueue(hostId: HostId): HostQueue {
+  private hostQueue(hostId: HostId): HostQueue<T, A> {
     let host = this.hosts.get(hostId);
     if (host === undefined) {
       host = { inFlight: 0, waiting: [] };
@@ -495,7 +736,7 @@ export class PanelFetchQueue {
     return host;
   }
 
-  private pump(hostId: HostId, host: HostQueue): void {
+  private pump(hostId: HostId, host: HostQueue<T, A>): void {
     while (host.inFlight < this.limit && host.waiting.length > 0) {
       const urgent = host.waiting.findIndex((call) => call.urgent);
       const [next] = host.waiting.splice(urgent < 0 ? 0 : urgent, 1);
@@ -505,9 +746,9 @@ export class PanelFetchQueue {
         host.inFlight -= 1;
         this.pump(hostId, host);
       };
-      let sent: Promise<PanelContent>;
+      let sent: Promise<T>;
       try {
-        sent = this.send(hostId, next.space, next.panel);
+        sent = this.send(hostId, next.space, next.panel, next.arg);
       } catch (cause) {
         sent = Promise.reject(cause);
       }

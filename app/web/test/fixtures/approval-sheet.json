@@ -1,0 +1,143 @@
+[
+  {
+    "name": "full",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "abababababababababababababababababababababababababababababababab",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\",\"gh\"]},\"paging\":{\"key\":\"next\",\"mode\":\"cursor\"},\"panel_type\":\"log\",\"params\":{\"label\":\"a \\\"b\\\"\\n\",\"limit\":50,\"opts\":{\"a\":[1,2],\"b\":1},\"project\":\"APP\"},\"plugin\":{\"hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{\"jira.project\":\"APP\",\"jira.site\":\"é\"},\"space\":\"/work/p\",\"version\":1}",
+      "params": [
+        {
+          "name": "limit",
+          "value": 50,
+          "from": "default",
+          "setting": null
+        },
+        {
+          "name": "project",
+          "value": "APP",
+          "from": "setting",
+          "setting": "jira.project"
+        },
+        {
+          "name": "label",
+          "value": "a \"b\"\n",
+          "from": "panel",
+          "setting": null
+        },
+        {
+          "name": "opts",
+          "value": {
+            "a": [
+              1,
+              2
+            ],
+            "b": 1
+          },
+          "from": "panel",
+          "setting": null
+        }
+      ],
+      "unapprovedSettings": [
+        "jira.site"
+      ],
+      "also": [
+        "p2",
+        "p3"
+      ]
+    },
+    "lines": [
+      "p1: untrusted, jira@1/log",
+      "  space: /work/p",
+      "  plugin: jira 1.2.0 for this host, plugin hash cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "  capabilities: cli jira-search, gh",
+      "  paging: mode \"cursor\", key \"next\"",
+      "  params:",
+      "    label = \"a \\\"b\\\"\\n\" (panel)",
+      "    limit = 50 (default)",
+      "    opts = {\"a\":[1,2],\"b\":1} (panel)",
+      "    project = \"APP\" (setting jira.project)",
+      "  space settings read:",
+      "    jira.project = \"APP\" (approved)",
+      "    jira.site = \"\\u{00E9}\" (not approved yet)",
+      "  also: p2, p3",
+      "  manifest hash: abababababababababababababababababababababababababababababababab"
+    ]
+  },
+  {
+    "name": "minimal",
+    "input": {
+      "space": "/my work/é",
+      "panel": "my panel",
+      "manifestHash": "abababababababababababababababababababababababababababababababab",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[]},\"paging\":null,\"panel_type\":\"x y\",\"params\":{},\"plugin\":{\"hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"name\":\"it's\",\"release\":\"2.0.1\",\"scope\":\"project\"},\"selection\":null,\"settings\":{},\"space\":\"/my work/é\",\"version\":1}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": [
+      "\"my panel\": untrusted, \"it's\"@2/\"x y\"",
+      "  space: \"/my work/\\u{00E9}\"",
+      "  plugin: \"it's\" 2.0.1 for this project, plugin hash dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "  capabilities: none",
+      "  paging: none",
+      "  params: none",
+      "  space settings read: none",
+      "  manifest hash: abababababababababababababababababababababababababababababababab"
+    ]
+  },
+  {
+    "name": "level_unknown",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "abababababababababababababababababababababababababababababababab",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[\"a\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{\"n\":1,\"s\":\"x\"},\"plugin\":{\"hash\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"name\":\"jira\",\"release\":\"1.0.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{},\"space\":\"/work/p\",\"version\":1}",
+      "params": [
+        {
+          "name": "n",
+          "value": 2,
+          "from": "default",
+          "setting": null
+        },
+        {
+          "name": "s",
+          "value": "x",
+          "from": "setting",
+          "setting": null
+        }
+      ],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, jira@1/log",
+      "  space: /work/p",
+      "  plugin: jira 1.0.0 for this host, plugin hash eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "  capabilities: cli a",
+      "  paging: none",
+      "  params:",
+      "    n = 1 (level unknown)",
+      "    s = \"x\" (level unknown)",
+      "  space settings read: none",
+      "  manifest hash: abababababababababababababababababababababababababababababababab"
+    ]
+  },
+  {
+    "name": "unreadable",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "abababababababababababababababababababababababababababababababab",
+      "approved": false,
+      "manifest": "{\"version\":2}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": null
+  }
+]

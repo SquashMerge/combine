@@ -33,8 +33,101 @@ function list(panels: PanelSummary[], skipped: PanelList['skipped'] = []): Panel
 }
 
 describe('parsePanelsChanged', () => {
+  it('parses_a_plugin_panel_and_its_announcement', () => {
+    const pushed = parsePanelsChanged(fixture.plugins);
+    if (pushed.kind !== 'list') throw new Error('a list');
+    const [prs, fresh] = pushed.list.panels;
+    expect(prs?.renderer).toBe('records');
+    expect(prs?.plugin).toEqual({
+      reference: 'gh@1/prs',
+      refresh: { policy: 'interval', intervalSecs: 60 },
+      manifestHash: 'cd'.repeat(32),
+      announcement: {
+        resultId: '9007199254740993',
+        generation: '4',
+        descriptorHash: 'ab'.repeat(32),
+        recordType: 'combine/row@1',
+        bytes: 2048,
+        records: 12,
+        errors: 1,
+        recordsCapped: false,
+        asOfMs: 1767225600000,
+        finishedMs: 1767225601500,
+        mark: 'current',
+      },
+    });
+    expect(fresh?.plugin).toEqual({
+      reference: 'gh@1/issues',
+      refresh: null,
+      manifestHash: null,
+      announcement: null,
+    });
+  });
+
+  it('parses_a_pulled_result_a_manifest_and_an_approval', () => {
+    const result = parsePanelsChanged(fixture.result);
+    if (result.kind !== 'result') throw new Error('a result');
+    expect(result).toMatchObject({ request: '14', result: { panel: 'prs', resultId: '9007199254740993' } });
+    expect(result.result.descriptor).toMatchObject({ recordType: 'combine/row@1', xAxis: null });
+    expect(result.result.descriptor.columns?.map((column) => column.id)).toEqual(['title', 'state']);
+    expect(result.result.result.records).toEqual([{ title: 'Fix it', state: 'open' }]);
+    expect(parsePanelsChanged(fixture.manifest)).toEqual({
+      kind: 'manifest',
+      hostId: 'host-1',
+      request: '15',
+      manifest: {
+        space: '/work',
+        panel: 'prs',
+        manifestHash: 'cd'.repeat(32),
+        approved: false,
+        manifest: '{"version":1}',
+        params: [{ name: 'state', value: 'open', from: 'setting', setting: 'gh.state' }],
+        unapprovedSettings: ['gh.state'],
+        also: ['issues'],
+      },
+    });
+    expect(parsePanelsChanged(fixture.approved)).toEqual({
+      kind: 'approved',
+      hostId: 'host-1',
+      request: '16',
+      space: '/work',
+      panel: 'prs',
+      manifestHash: 'cd'.repeat(32),
+    });
+  });
+
+  it('fills_the_data_fields_of_a_panel_that_has_none_and_refuses_a_bad_result', () => {
+    const bare = { ...(fixture.panel['panel'] as object) } as Record<string, unknown>;
+    delete bare['descriptor'];
+    delete bare['result'];
+    const parsed = parsePanelsChanged({ ...fixture.panel, panel: bare });
+    if (parsed.kind !== 'panel') throw new Error('a panel');
+    expect(parsed.panel.descriptor).toBeNull();
+    expect(parsed.panel.result).toBeNull();
+    expect(() => parsePanelsChanged({ ...fixture.panel, panel: { ...bare, descriptor: 3 } })).toThrow(
+      'panel content.descriptor',
+    );
+    expect(() => parsePanelsChanged({ ...fixture.panel, panel: { ...bare, result: 'x' } })).toThrow(
+      'panel content.result',
+    );
+  });
+
   it('parses_every_kind_of_the_shared_fixture', () => {
-    expect(Object.keys(fixture)).toEqual(['list', 'push', 'loading', 'panel', 'error', 'closed', 'pinned', 'reopened', 'disconnected']);
+    expect(Object.keys(fixture)).toEqual([
+      'list',
+      'push',
+      'plugins',
+      'loading',
+      'panel',
+      'result',
+      'manifest',
+      'approved',
+      'error',
+      'closed',
+      'pinned',
+      'reopened',
+      'disconnected',
+    ]);
     const listed = parsePanelsChanged(fixture.list);
     expect(listed).toMatchObject({ kind: 'list', hostId: 'host-1', request: '7' });
     if (listed.kind !== 'list') throw new Error('a list');
@@ -48,6 +141,7 @@ describe('parsePanelsChanged', () => {
       error: { code: 'syntax', message: 'unexpected token', line: 2, column: 11, snippet: '  A -> B' },
       createdBy: { type: 'agent', slot: 'claude' },
       lifetime: 'persistent',
+      plugin: null,
     });
     expect(notes).toMatchObject({ title: null, state: 'validated', error: null, createdBy: { type: 'user' } });
     expect(listed.list.skipped).toEqual([{ panel: 'broken', reason: "panel.json can't be used" }]);
@@ -59,7 +153,7 @@ describe('parsePanelsChanged', () => {
     expect(parsePanelsChanged(fixture.panel)).toMatchObject({
       kind: 'panel',
       request: '9',
-      panel: { id: 'notes', revision: '12', source: '# Notes\n', state: 'validated' },
+      panel: { id: 'notes', revision: '12', source: '# Notes\n', state: 'validated', descriptor: null, result: null },
     });
     expect(parsePanelsChanged(fixture.error)).toEqual({
       kind: 'error',
