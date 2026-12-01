@@ -751,12 +751,6 @@ fn create_panel_refuses_bad_references_and_params() {
     );
     refused(
         &mut world,
-        json!({"plugin": "jira@1/list", "placement": "main"}),
-        "not_supported",
-        None,
-    );
-    refused(
-        &mut world,
         json!({"plugin": "jira"}),
         "invalid_field",
         Some("plugin"),
@@ -811,6 +805,19 @@ fn create_panel_refuses_bad_references_and_params() {
     );
     assert!(world.rig.list_ids().is_empty());
     assert_eq!(world.engine.runs(), 0);
+}
+
+#[test]
+fn create_panel_accepts_placement_for_a_plugin_panel() {
+    let mut world = World::start();
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/list", "id": "placed", "placement": "main"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    let listed = world.wire.tool("list_panels", json!({}));
+    assert_eq!(listed.body["panels"][0]["panel"], "placed");
+    assert_eq!(listed.body["panels"][0]["placement"], "main");
 }
 
 #[test]
