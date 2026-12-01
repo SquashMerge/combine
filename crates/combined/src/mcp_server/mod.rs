@@ -11,6 +11,7 @@
 mod api;
 mod audit;
 mod calls;
+mod cancel;
 mod era;
 mod jsonrpc;
 mod resources;
@@ -34,6 +35,7 @@ use jsonrpc::{
 
 pub use api::PanelApi;
 pub use audit::{McpAudit, StderrAudit};
+pub use cancel::{prescan, Prescan};
 pub use era::{MODERN_VERSIONS, PROTOCOL_VERSION_MAX_BYTES};
 pub use resources::StaticResource;
 

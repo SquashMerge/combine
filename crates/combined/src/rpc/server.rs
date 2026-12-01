@@ -48,7 +48,7 @@ use crate::core::{
     StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions,
     TerminalList, TopicList, WatchError, LAYOUT_FILE, PANELS_DIR,
 };
-use crate::mcp_server::{McpAudit, McpOptions};
+use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
 use crate::model::{
     EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, SpaceFile, SpaceId,
     TermEvent, TermInfo, TileId,
@@ -1281,13 +1281,20 @@ impl Server {
         self.queue_mcp_out(conn, DaemonMessage::McpOpened(McpOpened { request, space }));
     }
 
-    /// Hands an `mcp` frame to the connection's tool thread. With no open channel it is
-    /// ignored: `mcp` is never answered by an `error`.
+    /// Hands an `mcp` frame to the connection's tool thread, except a `notifications/cancelled`,
+    /// which is acted on here at once: it never waits, never takes one of the queue's slots and
+    /// is never answered. With no open channel a frame is ignored: `mcp` is never answered by an
+    /// `error`.
     fn mcp_message(&mut self, conn: ConnectionId, message: JsonRpcMessage) {
         let Some(link) = self.conns.get(&conn).and_then(|state| state.mcp.as_ref()) else {
             return;
         };
-        match link.offer(message) {
+        let id = match prescan(message.as_str()) {
+            Prescan::Cancel(id) => return link.cancel(&id),
+            Prescan::IgnoredCancel => return,
+            Prescan::Queue { id } => id,
+        };
+        match link.offer(message, id) {
             Offer::Queued => return,
             Offer::Full => eprintln!(
                 "combined: connection {} left more than {} MCP requests waiting; disconnecting",
