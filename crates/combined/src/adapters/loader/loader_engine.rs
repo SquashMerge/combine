@@ -74,7 +74,7 @@ impl Default for LoaderLimits {
     }
 }
 
-/// Whose places a run takes: `run_loader`'s queue, or the scheduler's one.
+/// Whose places a run takes: `run_loader`'s, or the scheduler's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
     RunLoader,
@@ -110,8 +110,9 @@ enum Event {
 
 /// Loaders in QuickJS on a pool of up to [`LOADER_WORKERS`] worker threads, each with a runtime
 /// of its own, and [`LoaderLimits::queue`] `run_loader` runs waiting, shared by every caller of
-/// this engine. Scheduled runs have [`ENGINE_CONCURRENCY`] place of their own beside them, and
-/// every run goes through one FIFO to whichever worker is free.
+/// this engine. Scheduled runs have [`ENGINE_CONCURRENCY`] places of their own beside them,
+/// one per worker, and every run goes through one FIFO to whichever worker is free, so a run
+/// waits behind at most the runs admitted before it, of either kind.
 pub struct QuickJsLoaderEngine {
     limits: LoaderLimits,
     events: mpsc::Sender<Event>,

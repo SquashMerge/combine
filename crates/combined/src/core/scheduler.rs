@@ -61,7 +61,8 @@ pub struct SchedulerSettings {
 }
 
 impl SchedulerSettings {
-    /// SPEC's caps, held to what the loader engine runs at once.
+    /// SPEC's caps, held to what the loader engine runs at once: 4 per host (the pool) and
+    /// 3 per space.
     pub fn production() -> SchedulerSettings {
         SchedulerSettings {
             limits: SchedulerLimits {

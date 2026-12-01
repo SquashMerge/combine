@@ -19,9 +19,11 @@ pub const TRACE_MAX_ENTRIES: usize = 64;
 /// The most bytes the trace's `[...]` entries text takes.
 pub const TRACE_MAX_BYTES: usize = 8_192;
 
-/// How many scheduled loader runs the engine admits at once. `run_loader` has its own places
-/// beside it; scheduled runs share the [`LOADER_WORKERS`] workers.
-pub const ENGINE_CONCURRENCY: usize = 1;
+/// How many scheduled loader runs the engine admits at once: one per worker, so the scheduler
+/// can fill the pool. `run_loader` has its own places beside them, and both kinds share the
+/// [`LOADER_WORKERS`] workers through one FIFO, so neither waits behind more than the runs
+/// already admitted.
+pub const ENGINE_CONCURRENCY: usize = LOADER_WORKERS;
 
 /// How many loaders the engine runs at once, each on a worker with a runtime of its own.
 pub const LOADER_WORKERS: usize = 4;
@@ -323,7 +325,7 @@ impl fmt::Display for LoaderEngineError {
             ),
             LoaderEngineError::Busy { queued } => write!(
                 f,
-                "the loader engine is busy: every worker is running a loader and {queued} more are waiting; try again later"
+                "the loader engine is busy: every worker is running a loader and at least {queued} more are waiting; try again later"
             ),
             LoaderEngineError::Unavailable(reason) => {
                 write!(f, "the loader engine is unavailable: {reason}")

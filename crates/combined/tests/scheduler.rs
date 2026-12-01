@@ -16,7 +16,7 @@ use combined::core::{
 use combined::model::{
     ContentHash, Millis, Origin, PluginPanelFile, PluginRef, Scope, SpaceFile, SpaceId,
 };
-use combined::ports::{StoreError, StoreRevision, StoredFile, ENGINE_CONCURRENCY};
+use combined::ports::{StoreError, StoreRevision, StoredFile, ENGINE_CONCURRENCY, LOADER_WORKERS};
 use combined::testing::FixedHostTrust;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -49,6 +49,12 @@ fn limits(host: usize, space: usize, queue: usize) -> SchedulerSettings {
 
 fn spec() -> SchedulerSettings {
     limits(SPEC_HOST_RUNS, SPEC_SPACE_RUNS, QUEUE_MAX)
+}
+
+/// One run at a time, so each dispatch shows on its own: the turn and order tests use it. The
+/// seeded simulation checks the same rules' bounds at the production limits.
+fn one_permit() -> SchedulerSettings {
+    limits(1, 1, QUEUE_MAX)
 }
 
 fn space(path: &str) -> SpaceId {
@@ -856,13 +862,14 @@ fn past_64_runs_are_deferred_and_each_still_runs_at_production_limits() {
         .collect();
     rig.panels(&a, &list);
     rig.approve_all();
-    assert_eq!(rig.runs.len(), 1);
+    // Three run (the space's permits), 64 wait in the queue and the other three are deferred.
+    assert_eq!(rig.runs.len(), 3);
     let statuses = rig.sched.statuses(&a, Millis(rig.now));
     let deferred = statuses
         .iter()
         .filter(|s| s.run.as_ref().unwrap().deferred)
         .count();
-    assert_eq!(deferred, 5);
+    assert_eq!(deferred, 3);
     assert!(statuses.iter().all(|s| s.state == PanelState::Fetching));
     let done = rig.drain_runs();
     let mut seen = ids(&done);
@@ -1219,13 +1226,86 @@ fn an_engine_busy_push_back_keeps_the_queue_within_64() {
 #[test]
 fn production_limits_follow_the_engine() {
     let settings = SchedulerSettings::production();
-    assert_eq!(ENGINE_CONCURRENCY, 1);
-    assert_eq!(settings.limits.host_permits, 1);
-    assert_eq!(settings.limits.space_permits, 1);
+    assert_eq!(ENGINE_CONCURRENCY, LOADER_WORKERS);
+    assert_eq!(ENGINE_CONCURRENCY, 4);
+    assert_eq!(settings.limits.host_permits, 4);
+    assert_eq!(settings.limits.space_permits, 3);
     assert_eq!(settings.limits.queue_max, 64);
     assert_eq!(settings.limits.results_max_bytes, 268_435_456);
     assert_eq!(settings.timing.busy_retry_ms, 1_000);
     assert_eq!((SPEC_HOST_RUNS, SPEC_SPACE_RUNS), (8, 3));
+}
+
+/// How many of `runs` are in `space`.
+fn in_space(runs: &[RunOrder], space: &SpaceId) -> usize {
+    runs.iter().filter(|order| order.space == *space).count()
+}
+
+#[test]
+fn production_runs_up_to_four_at_once_across_spaces() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let spaces: Vec<SpaceId> = ["/work/a", "/work/b", "/work/c"]
+        .iter()
+        .map(|path| rig.open(path))
+        .collect();
+    let list = [
+        ("p1", "jira@1/list", NONE),
+        ("p2", "jira@1/list", NONE),
+        ("p3", "jira@1/list", NONE),
+    ];
+    for space in &spaces {
+        rig.panels(space, &list);
+    }
+    rig.approve_all();
+    // Nine runs are wanted: four start, from more than one space, at most three in any one.
+    assert_eq!(rig.runs.len(), 4, "{:?}", ids(&rig.runs));
+    assert!(spaces.iter().filter(|s| in_space(&rig.runs, s) > 0).count() > 1);
+    let mut ran = 0;
+    while !rig.runs.is_empty() {
+        assert!(rig.runs.len() <= 4);
+        for space in &spaces {
+            assert!(in_space(&rig.runs, space) <= 3, "{:?}", ids(&rig.runs));
+        }
+        let order = rig.runs.remove(0);
+        rig.finish(&order);
+        ran += 1;
+        // A freed permit is taken at once while runs wait.
+        assert_eq!(rig.runs.len(), (9 - ran).min(4));
+    }
+    assert_eq!(ran, 9);
+    for space in &spaces {
+        for (id, _, _) in &list {
+            assert!(rig.status(space, id).run.unwrap().last.is_some(), "{id}");
+        }
+    }
+}
+
+#[test]
+fn production_holds_one_space_to_three_runs() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    let names: Vec<String> = (0..6).map(|n| format!("p{n}")).collect();
+    let list: Vec<(&str, &str, Params<'_>)> = names
+        .iter()
+        .map(|n| (n.as_str(), "jira@1/list", NONE))
+        .collect();
+    rig.panels(&a, &list);
+    rig.approve_all();
+    // A host permit is free, but the space has three in flight.
+    assert_eq!(rig.runs.len(), 3, "{:?}", ids(&rig.runs));
+    let first = rig.runs.remove(0);
+    rig.finish(&first);
+    assert_eq!(rig.runs.len(), 3, "{:?}", ids(&rig.runs));
+    // Another space takes the fourth host permit beside them.
+    let b = rig.open("/work/b");
+    rig.panels(&b, &[("q", "jira@1/list", NONE)]);
+    rig.approve_all();
+    assert_eq!(rig.runs.len(), 4, "{:?}", ids(&rig.runs));
+    assert_eq!(in_space(&rig.runs, &a), 3);
+    assert_eq!(in_space(&rig.runs, &b), 1);
+    // A's other five and B's one.
+    let done = rig.drain_runs();
+    assert_eq!(done.len(), names.len());
 }
 
 #[test]
@@ -1453,7 +1533,7 @@ fn nine_seconds(rig: &mut Rig) -> RunOrder {
 
 #[test]
 fn an_initial_load_gets_a_turn_among_sustained_interval_runs() {
-    let mut rig = Rig::new(SchedulerSettings::production());
+    let mut rig = Rig::new(one_permit());
     let a = rig.open("/work/a");
     let ticks = [
         ("t1", "jira@1/tick", NONE),
@@ -1488,7 +1568,7 @@ fn an_initial_load_gets_a_turn_among_sustained_interval_runs() {
 
 #[test]
 fn a_deferred_initial_load_gets_a_turn_among_sustained_refreshes() {
-    let mut rig = Rig::new(SchedulerSettings::production());
+    let mut rig = Rig::new(one_permit());
     let a = rig.open("/work/a");
     let names: Vec<String> = (0..65).map(|n| format!("p{n:02}")).collect();
     let list: Vec<(&str, &str, Params<'_>)> = names
@@ -1525,7 +1605,7 @@ fn a_deferred_initial_load_gets_a_turn_among_sustained_refreshes() {
 
 #[test]
 fn an_interval_turn_rotates_its_own_spaces_whatever_the_jumps_do() {
-    let mut rig = Rig::new(SchedulerSettings::production());
+    let mut rig = Rig::new(one_permit());
     let a = rig.open("/work/a");
     let b = rig.open("/work/b");
     rig.panels(
@@ -1564,7 +1644,7 @@ fn defer_b_behind_jumps_in_a(rig: &mut Rig, a: &SpaceId, b: &SpaceId, names: &[S
 
 #[test]
 fn a_ready_deferred_jump_runs_while_another_space_waits_for_its_read() {
-    let mut rig = Rig::new(SchedulerSettings::production());
+    let mut rig = Rig::new(one_permit());
     let a = rig.open("/work/a");
     let b = rig.open("/work/b");
     let names: Vec<String> = (0..64).map(|n| format!("a{n:02}")).collect();
@@ -1598,7 +1678,7 @@ fn a_ready_deferred_jump_runs_while_another_space_waits_for_its_read() {
 
 #[test]
 fn a_ready_deferred_jump_goes_ahead_of_initial_loads() {
-    let mut rig = Rig::new(SchedulerSettings::production());
+    let mut rig = Rig::new(one_permit());
     let a = rig.open("/work/a");
     let b = rig.open("/work/b");
     let names: Vec<String> = (0..64).map(|n| format!("a{n:02}")).collect();
@@ -1818,6 +1898,16 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
         for effect in rig.other.drain(..) {
             if let SchedulerEffect::ReadSpaceFile { space, file } = effect {
                 reads.push((space, file));
+            }
+        }
+        // Never more in flight than the permits allow, on the host or in a space.
+        if rig.runs.len() > limits.host_permits {
+            fail(step, format!("{} runs in flight", rig.runs.len()));
+        }
+        for space in &spaces {
+            let flying = rig.runs.iter().filter(|o| o.space == *space).count();
+            if flying > limits.space_permits {
+                fail(step, format!("{flying} runs in flight in {space:?}"));
             }
         }
         let dispatched = rig.runs.len() + removed - in_flight_before;

@@ -1143,17 +1143,8 @@ fn the_refresh_audit_line_holds_no_params() {
 
 #[test]
 fn the_daemon_keeps_the_scheduler_limits() {
-    let mut world = World::with(Some(SchedulerSettings {
-        limits: SchedulerLimits {
-            host_permits: 8,
-            space_permits: 3,
-            queue_max: 64,
-            results_max_bytes: RESULTS_MAX_BYTES,
-        },
-        timing: SchedulerTiming {
-            busy_retry_ms: 1_000,
-        },
-    }));
+    // The production limits: 4 per host and 3 per space.
+    let mut world = World::start();
     let ids: Vec<String> = (0..5).map(|n| format!("p{n}")).collect();
     for id in &ids {
         world.panel(id, &panel_json("jira@1/list"));

@@ -141,7 +141,8 @@ pub struct ServerParts {
     pub caller_identity: Option<Arc<dyn CallerIdentity>>,
     /// Where each mutating MCP call's audit line goes.
     pub mcp_audit: Arc<dyn McpAudit>,
-    /// Runs MCP run_loader calls, one loader at a time, beside the server loop.
+    /// Runs MCP run_loader calls and the scheduler's runs on its worker pool, beside the server
+    /// loop.
     pub loader_engine: Arc<dyn LoaderEngine>,
     /// The installs and approvals the run scheduler reads.
     pub host_trust: Arc<dyn HostTrust>,
