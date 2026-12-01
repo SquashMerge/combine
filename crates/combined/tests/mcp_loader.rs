@@ -6,6 +6,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[macro_use]
+mod mcp_era;
+
 use combined::core::{
     CallerMatch, ClientRender, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
     ResolvedCaller,
@@ -16,6 +19,7 @@ use combined::ports::{
     LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun, RunErrorCode, Trace,
     TraceEntry, TraceKind, TraceOutcome,
 };
+use mcp_era::{assert_era, params_in, Era};
 use serde_json::{json, Value};
 
 const NOW: u64 = 1_700_000_000_000;
@@ -119,25 +123,36 @@ fn failed(code: RunErrorCode, summary: &str, message: Option<&str>) -> LoaderOut
     })
 }
 
-fn call_message(arguments: &str) -> String {
+fn request_in(era: Era, method: &str, params: &str) -> String {
     format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"run_loader","arguments":{arguments}}}}}"#
+        r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{}}}"#,
+        params_in(era, params)
     )
 }
 
-/// The whole reply text of a `run_loader` call.
-fn raw_call(server: &McpServer, api: &LoaderApi, arguments: &str) -> String {
+fn call_message(era: Era, arguments: &str) -> String {
+    request_in(
+        era,
+        "tools/call",
+        &format!(r#"{{"name":"run_loader","arguments":{arguments}}}"#),
+    )
+}
+
+/// The whole reply text of a `run_loader` call, checked for its era.
+fn raw_call(era: Era, server: &McpServer, api: &LoaderApi, arguments: &str) -> String {
     let closed = AtomicBool::new(false);
-    server
-        .handle(&call_message(arguments), api, &closed)
+    let reply = server
+        .handle(&call_message(era, arguments), api, &closed)
         .expect("a reply")
         .as_str()
-        .to_owned()
+        .to_owned();
+    assert_era(era, &serde_json::from_str(&reply).unwrap());
+    reply
 }
 
 /// The parsed text of a `run_loader` result and its `isError` flag.
-fn call(server: &McpServer, api: &LoaderApi, arguments: &str) -> (Value, bool) {
-    let reply: Value = serde_json::from_str(&raw_call(server, api, arguments)).unwrap();
+fn call(era: Era, server: &McpServer, api: &LoaderApi, arguments: &str) -> (Value, bool) {
+    let reply: Value = serde_json::from_str(&raw_call(era, server, api, arguments)).unwrap();
     let result = &reply["result"];
     let text = result["content"][0]["text"].as_str().expect("text content");
     (
@@ -175,19 +190,15 @@ fn error_of(reply: &Value) -> (&str, &str) {
     )
 }
 
-#[test]
-fn run_loader_is_described_with_its_limits() {
+fn run_loader_is_described_with_its_limits(era: Era) {
     let (server, _) = server();
     let closed = AtomicBool::new(false);
     let api = LoaderApi::returning(logs(0));
     let reply = server
-        .handle(
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
-            &api,
-            &closed,
-        )
+        .handle(&request_in(era, "tools/list", "{}"), &api, &closed)
         .unwrap();
     let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
+    assert_era(era, &reply);
     let tool = reply["result"]["tools"]
         .as_array()
         .unwrap()
@@ -221,8 +232,9 @@ fn run_loader_is_described_with_its_limits() {
     assert_eq!(tool["inputSchema"]["required"], json!(["source", "type"]));
 }
 
-#[test]
-fn argument_refusals_use_fixed_texts() {
+both_eras!(run_loader_is_described_with_its_limits);
+
+fn argument_refusals_use_fixed_texts(era: Era) {
     let arguments_text = "run_loader takes {source, type, params, paging, columns, x_axis, plugin}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, and no other field";
     let long_source = "x".repeat(204_801);
     let long_params = format!(r#"{{"a":"{}"}}"#, "x".repeat(16_400));
@@ -303,24 +315,26 @@ fn argument_refusals_use_fixed_texts() {
     for (arguments, code, message) in cases {
         let (server, _) = server();
         let api = LoaderApi::returning(logs(0));
-        let (reply, is_error) = call(&server, &api, &arguments);
+        let (reply, is_error) = call(era, &server, &api, &arguments);
         assert!(is_error, "{message}");
         assert_eq!(error_of(&reply), (code, message.as_str()));
         assert!(api.requests().is_empty(), "{message}");
     }
 }
 
-#[test]
-fn a_valid_run_answers_ok_with_counts_and_a_sample() {
+both_eras!(argument_refusals_use_fixed_texts);
+
+fn a_valid_run_answers_ok_with_counts_and_a_sample(era: Era) {
     let (server, _) = server();
     let api = LoaderApi::returning(logs(3));
     let (reply, is_error) = call(
+        era,
         &server,
         &api,
         r#"{"source":"export default () => []","type":"combine/log@1","params":{"a":1}}"#,
     );
     assert!(!is_error);
-    let raw = raw_call(&server, &LoaderApi::returning(logs(3)), &log_args("x"));
+    let raw = raw_call(era, &server, &LoaderApi::returning(logs(3)), &log_args("x"));
     let outer: Value = serde_json::from_str(&raw).unwrap();
     let text = outer["result"]["content"][0]["text"].as_str().unwrap();
     let positions: Vec<usize> = [
@@ -361,9 +375,11 @@ fn a_valid_run_answers_ok_with_counts_and_a_sample() {
         }]
     );
     let api = LoaderApi::returning(logs(0));
-    call(&server, &api, &log_args("x"));
+    call(era, &server, &api, &log_args("x"));
     assert_eq!(api.requests()[0].params, "{}");
 }
+
+both_eras!(a_valid_run_answers_ok_with_counts_and_a_sample);
 
 fn envelope(records: Vec<Value>, errors: Vec<Value>) -> LoaderOutput {
     LoaderOutput::Returned(
@@ -375,11 +391,10 @@ fn source_error(n: usize) -> Value {
     json!({"source": format!("s{n}"), "code": "source_failed", "message": format!("m{n}")})
 }
 
-#[test]
-fn a_partial_run_and_an_empty_one_with_errors() {
+fn a_partial_run_and_an_empty_one_with_errors(era: Era) {
     let (server, audit) = server();
     let api = LoaderApi::returning(envelope(vec![log_line(0)], vec![source_error(0)]));
-    let (reply, is_error) = call(&server, &api, &log_args("x"));
+    let (reply, is_error) = call(era, &server, &api, &log_args("x"));
     assert!(!is_error);
     assert_eq!(reply["outcome"], "partial");
     assert_eq!(reply["error"], Value::Null);
@@ -387,7 +402,7 @@ fn a_partial_run_and_an_empty_one_with_errors() {
     assert_eq!(reply["errors"], json!([source_error(0)]));
 
     let api = LoaderApi::returning(envelope(Vec::new(), vec![source_error(0), source_error(1)]));
-    let (reply, is_error) = call(&server, &api, &log_args("x"));
+    let (reply, is_error) = call(era, &server, &api, &log_args("x"));
     assert!(!is_error);
     assert_eq!(reply["outcome"], "failed");
     assert_eq!(
@@ -411,8 +426,9 @@ fn a_partial_run_and_an_empty_one_with_errors() {
     );
 }
 
-#[test]
-fn each_failure_code_maps_to_error_fields() {
+both_eras!(a_partial_run_and_an_empty_one_with_errors);
+
+fn each_failure_code_maps_to_error_fields(era: Era) {
     for code in [
         RunErrorCode::LoaderError,
         RunErrorCode::TimeLimit,
@@ -421,7 +437,7 @@ fn each_failure_code_maps_to_error_fields() {
     ] {
         let (server, _) = server();
         let api = LoaderApi::returning(failed(code, "the daemon says", Some("the loader says")));
-        let (reply, is_error) = call(&server, &api, &log_args("x"));
+        let (reply, is_error) = call(era, &server, &api, &log_args("x"));
         assert!(!is_error, "{code}");
         assert_eq!(reply["outcome"], "failed");
         assert_eq!(
@@ -443,7 +459,7 @@ fn each_failure_code_maps_to_error_fields() {
     let (server, _) = server();
     let broken = json!([log_line(0), {"at": "2023-11-14T22:13:20Z"}]).to_string();
     let api = LoaderApi::returning(LoaderOutput::Returned(broken));
-    let (reply, _) = call(&server, &api, &log_args("x"));
+    let (reply, _) = call(era, &server, &api, &log_args("x"));
     assert_eq!(reply["outcome"], "failed");
     assert_eq!(reply["error"]["code"], "invalid_output");
     assert_eq!(reply["error"]["index"], 1);
@@ -455,24 +471,27 @@ fn each_failure_code_maps_to_error_fields() {
         LoaderOutput::TooDeep,
     ] {
         let api = LoaderApi::returning(output);
-        let (reply, is_error) = call(&server, &api, &log_args("x"));
+        let (reply, is_error) = call(era, &server, &api, &log_args("x"));
         assert!(!is_error);
         assert_eq!(reply["error"]["code"], "invalid_output");
     }
 }
 
-#[test]
-fn the_reply_shows_at_most_20_records_and_5_errors() {
+both_eras!(each_failure_code_maps_to_error_fields);
+
+fn the_reply_shows_at_most_20_records_and_5_errors(era: Era) {
     let (server, _) = server();
     let errors: Vec<Value> = (0..8).map(source_error).collect();
     let records: Vec<Value> = (0..25).map(log_line).collect();
     let api = LoaderApi::returning(envelope(records.clone(), errors.clone()));
-    let (reply, _) = call(&server, &api, &log_args("x"));
+    let (reply, _) = call(era, &server, &api, &log_args("x"));
     assert_eq!(reply["counts"], json!({"records": 25, "errors": 8}));
     assert_eq!(reply["shown"], json!({"records": 20, "errors": 5}));
     assert_eq!(reply["records"], json!(records[..20]));
     assert_eq!(reply["errors"], json!(errors[..5]));
 }
+
+both_eras!(the_reply_shows_at_most_20_records_and_5_errors);
 
 fn row_args() -> String {
     json!({
@@ -496,8 +515,7 @@ fn fat_row(n: usize) -> Value {
     json!({"key": format!("k{n}"), "cells": cells})
 }
 
-#[test]
-fn the_reply_stays_within_64_kib_and_keeps_whole_records() {
+fn the_reply_stays_within_64_kib_and_keeps_whole_records(era: Era) {
     let (server, _) = server();
     let records: Vec<Value> = (0..20).map(fat_row).collect();
     for record in &records {
@@ -506,7 +524,7 @@ fn the_reply_stays_within_64_kib_and_keeps_whole_records() {
     }
     let output = LoaderOutput::Returned(Value::Array(records.clone()).to_string());
     let api = LoaderApi::returning(output);
-    let raw = raw_call(&server, &api, &row_args());
+    let raw = raw_call(era, &server, &api, &row_args());
     let len = result_len(&raw);
     assert!(len <= REPLY_MAX, "{len}");
     let reply: Value = serde_json::from_str(&raw).unwrap();
@@ -528,8 +546,9 @@ fn the_reply_stays_within_64_kib_and_keeps_whole_records() {
     );
 }
 
-#[test]
-fn a_reply_at_every_cap_still_fits() {
+both_eras!(the_reply_stays_within_64_kib_and_keeps_whole_records);
+
+fn a_reply_at_every_cap_still_fits(era: Era) {
     let (server, _) = server();
     let mut trace = Trace::new();
     for n in 0..70 {
@@ -562,7 +581,7 @@ fn a_reply_at_every_cap_still_fits() {
         "columns": (0..4).map(|n| json!({"id": format!("c{n}"), "label": "L", "type": "text"})).collect::<Vec<_>>(),
     })
     .to_string();
-    let raw = raw_call(&server, &api, &arguments);
+    let raw = raw_call(era, &server, &api, &arguments);
     assert!(result_len(&raw) <= REPLY_MAX, "{}", result_len(&raw));
     let reply: Value = serde_json::from_str(&raw).unwrap();
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
@@ -582,8 +601,63 @@ fn a_reply_at_every_cap_still_fits() {
     );
 }
 
-#[test]
-fn busy_and_unavailable_are_tool_errors() {
+both_eras!(a_reply_at_every_cap_still_fits);
+
+/// Four rows of four cells, every cell grown by an equal share of `pad` bytes and the last one
+/// by what is left over, so that no row passes the 16,384 byte record limit.
+fn padded_rows(pad: usize) -> LoaderOutput {
+    let mut records: Vec<Value> = (0..4).map(fat_row).collect();
+    for (n, record) in records.iter_mut().enumerate() {
+        for c in 0..4 {
+            let extra = pad / 16 + if n * 4 + c == 15 { pad % 16 } else { 0 };
+            let cell = record["cells"][format!("c{c}")]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            record["cells"][format!("c{c}")] =
+                Value::String(format!("{cell}{}", "a".repeat(extra)));
+        }
+        assert!(record.to_string().len() < 16_384);
+    }
+    LoaderOutput::Returned(Value::Array(records).to_string())
+}
+
+fn padded_reply(era: Era, pad: usize) -> String {
+    let (server, _) = server();
+    let api = LoaderApi::returning(padded_rows(pad));
+    raw_call(era, &server, &api, &row_args())
+}
+
+fn the_64_kib_cap_is_measured_on_each_eras_encoding(era: Era) {
+    // The cells are padded until the legacy result of all four rows is exactly the cap. The
+    // modern result of the same rows is longer by its wrapper, so the fourth row stays only in
+    // the legacy reply.
+    let pad = REPLY_MAX - result_len(&padded_reply(Era::Legacy, 0));
+    assert_eq!(result_len(&padded_reply(Era::Legacy, pad)), REPLY_MAX);
+    let modern_whole = result_len(&padded_reply(Era::Modern, 0)) + pad;
+    assert!(modern_whole > REPLY_MAX, "{modern_whole}");
+
+    let raw = padded_reply(era, pad);
+    let len = result_len(&raw);
+    let reply: Value = serde_json::from_str(&raw).unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let reply: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(reply["counts"]["records"], 4);
+    match era {
+        Era::Legacy => {
+            assert_eq!(len, REPLY_MAX);
+            assert_eq!(reply["shown"]["records"], 4);
+        }
+        Era::Modern => {
+            assert!(len <= REPLY_MAX, "{len}");
+            assert_eq!(reply["shown"]["records"], 3);
+        }
+    }
+}
+
+both_eras!(the_64_kib_cap_is_measured_on_each_eras_encoding);
+
+fn busy_and_unavailable_are_tool_errors(era: Era) {
     for (answer, code) in [
         (LoaderEngineError::Busy { queued: 4 }, "busy"),
         (
@@ -594,7 +668,7 @@ fn busy_and_unavailable_are_tool_errors() {
         let (server, audit) = server();
         let message = answer.to_string();
         let api = LoaderApi::answering(Err(answer));
-        let (reply, is_error) = call(&server, &api, &log_args("x"));
+        let (reply, is_error) = call(era, &server, &api, &log_args("x"));
         assert!(is_error);
         assert_eq!(error_of(&reply), (code, message.as_str()));
         assert_eq!(
@@ -606,8 +680,9 @@ fn busy_and_unavailable_are_tool_errors() {
     }
 }
 
-#[test]
-fn the_default_panel_api_has_no_loader_engine() {
+both_eras!(busy_and_unavailable_are_tool_errors);
+
+fn the_default_panel_api_has_no_loader_engine(era: Era) {
     struct Bare;
     impl PanelApi for Bare {
         fn create(&self, _: PanelCreate) -> Result<PanelView, PanelApiError> {
@@ -632,16 +707,18 @@ fn the_default_panel_api_has_no_loader_engine() {
     let (server, _) = server();
     let closed = AtomicBool::new(false);
     let reply = server
-        .handle(&call_message(&log_args("x")), &Bare, &closed)
+        .handle(&call_message(era, &log_args("x")), &Bare, &closed)
         .unwrap();
     let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
+    assert_era(era, &reply);
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
     let body: Value = serde_json::from_str(text).unwrap();
     assert_eq!(body["error"]["code"], "loader_unavailable");
 }
 
-#[test]
-fn an_ext_block_needs_the_plugin_argument() {
+both_eras!(the_default_panel_api_has_no_loader_engine);
+
+fn an_ext_block_needs_the_plugin_argument(era: Era) {
     let issue = json!({
         "ref": {"backend": "github", "site": "github.com", "scope": "o/r", "id": "1"},
         "title": "T",
@@ -656,12 +733,18 @@ fn an_ext_block_needs_the_plugin_argument() {
     let output = LoaderOutput::Returned(json!([issue]).to_string());
     let (server, _) = server();
     let api = LoaderApi::returning(output.clone());
-    let (without, _) = call(&server, &api, r#"{"source":"x","type":"combine/issue@1"}"#);
+    let (without, _) = call(
+        era,
+        &server,
+        &api,
+        r#"{"source":"x","type":"combine/issue@1"}"#,
+    );
     assert_eq!(without["error"]["code"], "invalid_output");
     assert_eq!(without["error"]["index"], 0);
     assert_eq!(without["error"]["pointer"], "/ext");
     let api = LoaderApi::returning(output);
     let (with, _) = call(
+        era,
         &server,
         &api,
         r#"{"source":"x","type":"combine/issue@1","plugin":"acme"}"#,
@@ -669,40 +752,43 @@ fn an_ext_block_needs_the_plugin_argument() {
     assert_eq!(with["outcome"], "ok", "{with}");
 }
 
-#[test]
-fn no_message_echoes_loader_text() {
+both_eras!(an_ext_block_needs_the_plugin_argument);
+
+fn no_message_echoes_loader_text(era: Era) {
     let secret = "SECRET-154";
     let (server, _) = server();
     let record = json!({"at": "2023-11-14T22:13:20Z", "text": 7, "note": secret});
     let api = LoaderApi::returning(LoaderOutput::Returned(json!([record]).to_string()));
-    let (reply, _) = call(&server, &api, &log_args(secret));
+    let (reply, _) = call(era, &server, &api, &log_args(secret));
     assert_eq!(reply["error"]["code"], "invalid_output");
     assert!(!reply.to_string().contains(secret));
     let api = LoaderApi::returning(LoaderOutput::Returned(
         json!({"type": "combine/log@1", "records": [], "extra": secret}).to_string(),
     ));
-    let (reply, _) = call(&server, &api, &log_args(secret));
+    let (reply, _) = call(era, &server, &api, &log_args(secret));
     assert!(!reply.to_string().contains(secret));
 }
 
-#[test]
-fn the_trace_is_in_the_reply() {
+both_eras!(no_message_echoes_loader_text);
+
+fn the_trace_is_in_the_reply(era: Era) {
     let (server, _) = server();
     let mut run = run_of(logs(1));
     run.trace.record(TraceEntry::denied(TraceKind::Cli));
     run.trace.record(TraceEntry::project_file(TraceOutcome::Ok));
     let expected: Value = serde_json::from_str(&run.trace.to_json()).unwrap();
     let api = LoaderApi::answering(Ok(run));
-    let (reply, _) = call(&server, &api, &log_args("x"));
+    let (reply, _) = call(era, &server, &api, &log_args("x"));
     assert_eq!(reply["trace"], expected);
     assert_eq!(reply["trace"]["entries"].as_array().unwrap().len(), 2);
     let api = LoaderApi::returning(logs(1));
-    let (reply, _) = call(&server, &api, &log_args("x"));
+    let (reply, _) = call(era, &server, &api, &log_args("x"));
     assert_eq!(reply["trace"], json!({"entries": [], "dropped": 0}));
 }
 
-#[test]
-fn the_audit_line_never_holds_source_params_or_results() {
+both_eras!(the_trace_is_in_the_reply);
+
+fn the_audit_line_never_holds_source_params_or_results(era: Era) {
     let (server, audit) = server();
     let record = json!({"at": "2023-11-14T22:13:20Z", "text": "RESULT-SECRET"});
     let output = LoaderOutput::Returned(json!([record]).to_string());
@@ -713,14 +799,19 @@ fn the_audit_line_never_holds_source_params_or_results() {
         "params": {"token": "PARAM-SECRET"},
     })
     .to_string();
-    call(&server, &api, &arguments);
+    call(era, &server, &api, &arguments);
     let api = LoaderApi::returning(failed(
         RunErrorCode::LoaderError,
         "summary",
         Some("MESSAGE-SECRET"),
     ));
-    call(&server, &api, &arguments);
-    call(&server, &api, r#"{"source":"SOURCE-SECRET","type":"nope"}"#);
+    call(era, &server, &api, &arguments);
+    call(
+        era,
+        &server,
+        &api,
+        r#"{"source":"SOURCE-SECRET","type":"nope"}"#,
+    );
     let lines = audit.lines();
     assert_eq!(
         lines,
@@ -734,3 +825,5 @@ fn the_audit_line_never_holds_source_params_or_results() {
         assert!(!line.contains("SECRET"), "{line}");
     }
 }
+
+both_eras!(the_audit_line_never_holds_source_params_or_results);
