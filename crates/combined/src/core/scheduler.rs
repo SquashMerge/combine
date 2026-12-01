@@ -5,7 +5,7 @@
 //! clock. Time comes in as arguments, files are read by the caller (`ReadSpaceFile`) and loaders
 //! are run by the caller (`Run`).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -403,6 +403,9 @@ struct PanelSched {
     generation: u64,
     queued: Option<Priority>,
     deferred: Option<Priority>,
+    /// When the panel joined the priority it waits at: orders runs within a priority, oldest
+    /// first, queued or deferred. Meaningful only while it waits.
+    stamp: u64,
     running: Option<(RunTicket, u64)>,
     due: Option<Millis>,
     last: Option<LastRun>,
@@ -425,6 +428,8 @@ struct RunSlot {
     panel: String,
     generation: u64,
     priority: Priority,
+    /// The run's place in its priority, kept for an engine Busy push-back.
+    stamp: u64,
     manifest_hash: String,
 }
 
@@ -433,9 +438,14 @@ pub struct Scheduler {
     limits: SchedulerLimits,
     timing: SchedulerTiming,
     spaces: BTreeMap<SpaceId, SpaceSched>,
-    queue: [VecDeque<Key>; 3],
-    deferred: VecDeque<Key>,
-    last_space: Option<SpaceId>,
+    /// The queued runs of each priority, by stamp; at most `queue_max` in all.
+    queue: [BTreeMap<u64, Key>; 3],
+    /// The runs the full queue gave up, by stamp; each still waits at its own priority.
+    deferred: BTreeMap<u64, Key>,
+    next_stamp: u64,
+    /// Per priority, the space whose run of that priority went last: each priority rotates
+    /// through the spaces on its own.
+    cursors: [Option<SpaceId>; 3],
     /// Dispatches since the last initial load.
     since_initial: u32,
     /// Jumps since the last interval refresh.
@@ -546,9 +556,10 @@ impl Scheduler {
             limits: settings.limits,
             timing: settings.timing,
             spaces: BTreeMap::new(),
-            queue: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
-            deferred: VecDeque::new(),
-            last_space: None,
+            queue: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
+            deferred: BTreeMap::new(),
+            next_stamp: 1,
+            cursors: [None, None, None],
             since_initial: 0,
             jumps_since_interval: 0,
             running: BTreeMap::new(),
@@ -671,8 +682,21 @@ impl Scheduler {
         let Some(sp) = self.spaces.get_mut(space) else {
             return;
         };
-        let unusable = |why: String| format!("{} {why}", file.path());
         let again = match file {
+            SpaceFile::Settings => &mut sp.settings.again,
+            SpaceFile::Lock => &mut sp.lock.again,
+        };
+        if std::mem::take(again) {
+            // A newer change is known: this answer is already old and is dropped unseen. The
+            // slot keeps what it held, and stays in flight for the read asked for now.
+            self.effects.push(SchedulerEffect::ReadSpaceFile {
+                space: space.clone(),
+                file,
+            });
+            return;
+        }
+        let unusable = |why: String| format!("{} {why}", file.path());
+        match file {
             SpaceFile::Settings => {
                 sp.settings.state = match read {
                     Ok(None) => SlotState::Missing,
@@ -686,7 +710,6 @@ impl Scheduler {
                     Err(error) => SlotState::Unusable(error.to_string()),
                 };
                 sp.settings.in_flight = false;
-                std::mem::take(&mut sp.settings.again)
             }
             SpaceFile::Lock => {
                 sp.lock.state = match read {
@@ -701,14 +724,7 @@ impl Scheduler {
                     Err(error) => SlotState::Unusable(error.to_string()),
                 };
                 sp.lock.in_flight = false;
-                std::mem::take(&mut sp.lock.again)
             }
-        };
-        if again {
-            // Another change is known: this answer is already old. Nothing is evaluated or
-            // dispatched from it; the next read's answer is.
-            self.space_file_changed(space, file);
-            return;
         }
         for key in self.keys_of(space) {
             self.reevaluate(&key, wall);
@@ -753,6 +769,7 @@ impl Scheduler {
                                 generation: 0,
                                 queued: None,
                                 deferred: None,
+                                stamp: 0,
                                 running: None,
                                 due: None,
                                 last: None,
@@ -1013,63 +1030,95 @@ impl Scheduler {
         let Some(panel) = self.panel_mut(key) else {
             return;
         };
+        let stamp = panel.stamp;
         let queued = panel.queued.take();
         let deferred = panel.deferred.take();
         if let Some(priority) = queued {
-            self.queue[priority.index()].retain(|entry| entry != key);
+            self.queue[priority.index()].remove(&stamp);
         }
         if deferred.is_some() {
-            self.deferred.retain(|entry| entry != key);
+            self.deferred.remove(&stamp);
         }
     }
 
     fn queued_total(&self) -> usize {
-        self.queue.iter().map(VecDeque::len).sum()
+        self.queue.iter().map(BTreeMap::len).sum()
     }
 
-    /// Defers the oldest lowest-priority runs while the queue is over its limit.
+    /// Defers the oldest runs of the lowest priority while the queue is over its limit.
     fn overflow(&mut self) {
         while self.queued_total() > self.limits.queue_max {
-            let Some(list) = self.queue.iter_mut().find(|list| !list.is_empty()) else {
-                return;
-            };
-            let Some(key) = list.pop_front() else {
+            let Some((stamp, key)) = self
+                .queue
+                .iter_mut()
+                .find(|list| !list.is_empty())
+                .and_then(BTreeMap::pop_first)
+            else {
                 return;
             };
             if let Some(panel) = self.panel_mut(&key) {
                 panel.deferred = panel.queued.take();
             }
-            self.deferred.push_back(key);
+            self.deferred.insert(stamp, key);
         }
     }
 
+    /// Queues deferred runs again, oldest first, while the queue has room. A panel that stopped
+    /// being runnable is forgotten instead.
+    fn refill(&mut self) {
+        while self.queued_total() < self.limits.queue_max {
+            let Some((stamp, key)) = self.deferred.pop_first() else {
+                return;
+            };
+            let Some(panel) = self.panel_mut(&key) else {
+                continue;
+            };
+            let runnable = panel.eval.as_ref().is_some_and(Evaluation::runnable);
+            match panel.deferred.take() {
+                Some(level) if runnable => {
+                    panel.queued = Some(level);
+                    self.queue[level.index()].insert(stamp, key);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Queues a run of the panel at `priority`, or raises the run it has waiting. A run that
+    /// joins a priority takes a new stamp; one already waiting at that priority keeps its place.
     fn admit(&mut self, key: &Key, priority: Priority) {
+        let fresh = self.next_stamp;
         let Some(panel) = self.panel_mut(key) else {
             return;
         };
         panel.ever_admitted = true;
         panel.generation += 1;
         panel.due = None;
-        let deferred = panel.deferred.take();
-        let queued = panel.queued;
-        if let Some(d) = deferred {
-            let level = d.max(priority);
-            panel.queued = Some(level);
-            self.deferred.retain(|entry| entry != key);
-            self.queue[level.index()].push_back(key.clone());
-            self.overflow();
-        } else if let Some(q) = queued {
-            let level = q.max(priority);
-            if level != q {
-                panel.queued = Some(level);
-                self.queue[q.index()].retain(|entry| entry != key);
-                self.queue[level.index()].push_back(key.clone());
-            }
-        } else {
-            panel.queued = Some(priority);
-            self.queue[priority.index()].push_back(key.clone());
-            self.overflow();
+        let waiting = panel.queued.or(panel.deferred);
+        let was_deferred = panel.deferred.is_some();
+        let level = waiting.map_or(priority, |at| at.max(priority));
+        if waiting == Some(level) && !was_deferred {
+            return;
         }
+        let old = panel.stamp;
+        let stamp = if waiting == Some(level) { old } else { fresh };
+        panel.queued = Some(level);
+        panel.deferred = None;
+        panel.stamp = stamp;
+        if stamp == fresh {
+            self.next_stamp += 1;
+        }
+        match waiting {
+            Some(_) if was_deferred => {
+                self.deferred.remove(&old);
+            }
+            Some(at) => {
+                self.queue[at.index()].remove(&old);
+            }
+            None => {}
+        }
+        self.queue[level.index()].insert(stamp, key.clone());
+        self.overflow();
     }
 
     /// Whether a run of the space may start now: a space permit is free and no change to its
@@ -1081,73 +1130,73 @@ impl Scheduler {
             .is_some_and(|sp| sp.running < self.limits.space_permits && sp.inputs_current())
     }
 
-    /// Of the ready spaces among `keys`, the first in byte order after the last space served,
-    /// wrapping round; the index in `keys` of that space's first entry.
-    fn round_robin<'a>(&self, keys: impl Iterator<Item = &'a Key> + Clone) -> Option<usize> {
-        let ready: BTreeSet<&SpaceId> = keys
-            .clone()
-            .map(|(space, _)| space)
-            .filter(|space| self.space_ready(space))
-            .collect();
-        let chosen = match &self.last_space {
-            Some(last) => ready.iter().find(|space| **space > last),
-            None => None,
-        }
-        .or_else(|| ready.iter().next())?;
-        keys.into_iter().position(|(space, _)| space == *chosen)
-    }
-
-    /// The next queued run of `priority`, taken out of its list.
-    fn take_queued(&mut self, priority: Priority) -> Option<Key> {
-        let at = self.round_robin(self.queue[priority.index()].iter())?;
-        self.queue[priority.index()].remove(at)
-    }
-
-    /// The next deferred run of `priority`, taken off the deferred list.
-    fn take_deferred(&mut self, priority: Priority) -> Option<Key> {
-        let of_priority: Vec<Key> = self
+    /// The next run of `priority` that may start, taken out of the queue or the deferred list,
+    /// with its stamp. The priority's spaces take turns in byte order after the one it served
+    /// last; in the chosen space its oldest run goes, queued or deferred.
+    fn take(&mut self, priority: Priority) -> Option<(Key, u64)> {
+        let mut ready: BTreeMap<SpaceId, bool> = BTreeMap::new();
+        let mut oldest: BTreeMap<SpaceId, (u64, bool)> = BTreeMap::new();
+        let queued = self.queue[priority.index()]
+            .iter()
+            .map(|(stamp, key)| (*stamp, key, false));
+        let deferred = self
             .deferred
             .iter()
-            .filter(|key| self.panel(key).and_then(|panel| panel.deferred) == Some(priority))
-            .cloned()
-            .collect();
-        let at = self.round_robin(of_priority.iter())?;
-        let key = of_priority.into_iter().nth(at)?;
-        self.deferred.retain(|entry| *entry != key);
+            .filter(|(_, key)| self.panel(key).and_then(|panel| panel.deferred) == Some(priority))
+            .map(|(stamp, key)| (*stamp, key, true));
+        for (stamp, (space, _), from_deferred) in queued.chain(deferred) {
+            let ok = *ready
+                .entry(space.clone())
+                .or_insert_with(|| self.space_ready(space));
+            if !ok {
+                continue;
+            }
+            let best = oldest
+                .entry(space.clone())
+                .or_insert((stamp, from_deferred));
+            if stamp < best.0 {
+                *best = (stamp, from_deferred);
+            }
+        }
+        let cursor = &self.cursors[priority.index()];
+        let (_, &(stamp, from_deferred)) = cursor
+            .as_ref()
+            .and_then(|last| oldest.iter().find(|(space, _)| *space > last))
+            .or_else(|| oldest.iter().next())?;
+        let key = if from_deferred {
+            self.deferred.remove(&stamp)?
+        } else {
+            self.queue[priority.index()].remove(&stamp)?
+        };
         if let Some(panel) = self.panel_mut(&key) {
+            panel.queued = None;
             panel.deferred = None;
         }
-        Some(key)
+        Some((key, stamp))
     }
 
     /// The next run to dispatch, taken out of its list. Jumps go first, then interval refreshes,
     /// then initial loads, except for a turn (D50, [`JUMP_STREAK_MAX`]): after three dispatches
     /// since the last initial load, a waiting initial load goes next; else, after three jumps
-    /// since the last interval refresh, a waiting interval refresh goes next. A run takes its
-    /// turn from the queue, or from the deferred list when none of its priority is queued, so a
-    /// full queue can't keep it out.
-    fn pick(&mut self) -> Option<(Priority, Key)> {
-        let mut turns = Vec::new();
+    /// since the last interval refresh, a waiting interval refresh goes next. Deferred runs
+    /// wait at their own priority beside the queued ones, so the queue cap never holds one
+    /// back.
+    fn pick(&mut self) -> Option<(Priority, Key, u64)> {
+        let mut order = Vec::with_capacity(5);
         if self.since_initial >= JUMP_STREAK_MAX {
-            turns.push(Priority::Initial);
+            order.push(Priority::Initial);
         }
         if self.jumps_since_interval >= JUMP_STREAK_MAX {
-            turns.push(Priority::Interval);
+            order.push(Priority::Interval);
         }
-        for priority in turns {
-            let key = self
-                .take_queued(priority)
-                .or_else(|| self.take_deferred(priority));
-            if let Some(key) = key {
-                return Some((priority, key));
-            }
-        }
-        [Priority::Jump, Priority::Interval, Priority::Initial]
-            .into_iter()
-            .find_map(|priority| Some((priority, self.take_queued(priority)?)))
+        order.extend([Priority::Jump, Priority::Interval, Priority::Initial]);
+        order.into_iter().find_map(|priority| {
+            let (key, stamp) = self.take(priority)?;
+            Some((priority, key, stamp))
+        })
     }
 
-    fn dispatch(&mut self, priority: Priority, key: Key) {
+    fn dispatch(&mut self, priority: Priority, key: Key, stamp: u64) {
         let ticket = RunTicket(self.next_ticket);
         let Some(sp) = self.spaces.get_mut(&key.0) else {
             return;
@@ -1187,6 +1236,7 @@ impl Scheduler {
                 panel: key.1.clone(),
                 generation,
                 priority,
+                stamp,
                 manifest_hash,
             },
         );
@@ -1201,34 +1251,24 @@ impl Scheduler {
                 self.jumps_since_interval = self.jumps_since_interval.saturating_add(1);
             }
         }
-        self.last_space = Some(key.0);
+        self.cursors[priority.index()] = Some(key.0);
         self.effects.push(SchedulerEffect::Run(order));
     }
 
+    /// Refills the queue and dispatches until no permit is free or no waiting run may start:
+    /// a free permit is never left idle while a ready run waits, in any space.
     fn pump(&mut self, now: Millis) {
-        while self.busy_until.is_none_or(|until| until <= now)
-            && self.running.len() < self.limits.host_permits
-        {
-            let Some((priority, key)) = self.pick() else {
-                break;
-            };
-            self.dispatch(priority, key);
-        }
-        while self.queued_total() < self.limits.queue_max {
-            let Some(key) = self.deferred.pop_front() else {
-                break;
-            };
-            let Some(panel) = self.panel_mut(&key) else {
-                continue;
-            };
-            let runnable = panel.eval.as_ref().is_some_and(Evaluation::runnable);
-            match panel.deferred.take() {
-                Some(level) if runnable => {
-                    panel.queued = Some(level);
-                    self.queue[level.index()].push_back(key);
-                }
-                _ => {}
+        loop {
+            self.refill();
+            let free = self.busy_until.is_none_or(|until| until <= now)
+                && self.running.len() < self.limits.host_permits;
+            if !free {
+                return;
             }
+            let Some((priority, key, stamp)) = self.pick() else {
+                return;
+            };
+            self.dispatch(priority, key, stamp);
         }
     }
 
@@ -1356,8 +1396,9 @@ impl Scheduler {
             if !waiting {
                 if let Some(panel) = self.panel_mut(&key) {
                     panel.queued = Some(slot.priority);
+                    panel.stamp = slot.stamp;
                 }
-                self.queue[slot.priority.index()].push_front(key);
+                self.queue[slot.priority.index()].insert(slot.stamp, key);
                 self.overflow();
             }
         }
@@ -1412,21 +1453,29 @@ impl Scheduler {
         }
         let mut seen: BTreeSet<(Option<usize>, &Key)> = BTreeSet::new();
         for (level, list) in self.queue.iter().enumerate() {
-            for key in list {
-                let flag = self.panel(key).and_then(|panel| panel.queued);
+            for (stamp, key) in list {
+                let panel = self.panel(key);
+                let flag = panel.and_then(|panel| panel.queued);
                 if flag.map(Priority::index) != Some(level) {
                     return Err(format!(
                         "{key:?} is in list {level} but its flag is {flag:?}"
                     ));
+                }
+                if panel.map(|panel| panel.stamp) != Some(*stamp) {
+                    return Err(format!("{key:?} is in list {level} under another stamp"));
                 }
                 if !seen.insert((Some(level), key)) {
                     return Err(format!("{key:?} is twice in list {level}"));
                 }
             }
         }
-        for key in &self.deferred {
-            if self.panel(key).and_then(|panel| panel.deferred).is_none() {
+        for (stamp, key) in &self.deferred {
+            let panel = self.panel(key);
+            if panel.and_then(|panel| panel.deferred).is_none() {
                 return Err(format!("{key:?} is on the deferred list without its flag"));
+            }
+            if panel.map(|panel| panel.stamp) != Some(*stamp) {
+                return Err(format!("{key:?} is deferred under another stamp"));
             }
             if !seen.insert((None, key)) {
                 return Err(format!("{key:?} is twice on the deferred list"));

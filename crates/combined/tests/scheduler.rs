@@ -1017,7 +1017,7 @@ fn past_64_the_oldest_lowest_priority_run_is_deferred() {
 }
 
 #[test]
-fn a_deferred_jump_refreshed_again_is_queued_and_dispatched() {
+fn a_deferred_jump_refreshed_again_keeps_its_place_and_runs_first() {
     let mut rig = Rig::new(limits(1, 1, 64));
     let a = rig.open("/work/a");
     let names: Vec<String> = (0..65).map(|n| format!("p{n:02}")).collect();
@@ -1042,12 +1042,15 @@ fn a_deferred_jump_refreshed_again_is_queued_and_dispatched() {
             .collect()
     };
     assert!(deferred(&rig).contains(&"p00".to_owned()));
+    // Asked for again, it keeps its place: one run waits, the oldest of the jumps, and a
+    // deferred run waits at its own priority, so it goes first.
     rig.refresh(&a, "p00").unwrap();
     rig.sched.queue_consistency().unwrap();
     let status = rig.status(&a, "p00");
-    assert!(status.run.as_ref().unwrap().queued && !status.run.as_ref().unwrap().deferred);
-    assert!(!deferred(&rig).contains(&"p00".to_owned()));
+    let run = status.run.as_ref().unwrap();
+    assert!(run.queued != run.deferred, "{run:?}");
     rig.finish(&first[0]);
+    assert_eq!(ids(&rig.runs), ["p00"]);
     let done = rig.drain_runs();
     assert!(ids(&done).contains(&"p00".to_owned()));
 }
@@ -1518,4 +1521,366 @@ fn a_deferred_initial_load_gets_a_turn_among_sustained_refreshes() {
         assert!(before.len() < 200, "m never ran");
     }
     assert!(before.len() <= JUMP_STREAK_MAX as usize, "{before:?}");
+}
+
+#[test]
+fn an_interval_turn_rotates_its_own_spaces_whatever_the_jumps_do() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    let b = rig.open("/work/b");
+    rig.panels(
+        &a,
+        &[("m", "jira@1/list", NONE), ("ta", "jira@1/tick", NONE)],
+    );
+    rig.panels(
+        &b,
+        &[("tb1", "jira@1/tick", NONE), ("tb2", "jira@1/tick", NONE)],
+    );
+    rig.approve_all();
+    let mut ran: BTreeMap<String, usize> = BTreeMap::new();
+    for step in 0..120 {
+        // The manual panel in A is asked for again and again, so a jump in A always waits.
+        rig.refresh(&a, "m").unwrap();
+        let order = nine_seconds(&mut rig);
+        if step >= 40 {
+            *ran.entry(order.panel.clone()).or_default() += 1;
+        }
+    }
+    for id in ["ta", "tb1", "tb2"] {
+        assert!(ran.get(id).copied().unwrap_or(0) >= 3, "{id}: {ran:?}");
+    }
+}
+
+/// 64 queued jumps in `a` and B's refresh `b` deferred behind them, with `b` running: the first
+/// part of both deferred-jump replays.
+fn defer_b_behind_jumps_in_a(rig: &mut Rig, a: &SpaceId, b: &SpaceId, names: &[String]) {
+    rig.refresh(b, "b").unwrap();
+    for name in names {
+        rig.refresh(a, name).unwrap();
+    }
+    let status = rig.status(b, "b");
+    assert!(status.run.as_ref().unwrap().deferred, "{status:?}");
+}
+
+#[test]
+fn a_ready_deferred_jump_runs_while_another_space_waits_for_its_read() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    let b = rig.open("/work/b");
+    let names: Vec<String> = (0..64).map(|n| format!("a{n:02}")).collect();
+    let list: Vec<(&str, &str, Params<'_>)> = names
+        .iter()
+        .map(|n| (n.as_str(), "jira@1/list", NONE))
+        .collect();
+    rig.panels(&a, &list);
+    rig.panels(&b, &[("b", "jira@1/list", NONE)]);
+    rig.approve_all();
+    rig.drain_runs();
+    rig.refresh(&b, "b").unwrap();
+    let running = rig.take_runs();
+    assert_eq!(ids(&running), ["b"]);
+    defer_b_behind_jumps_in_a(&mut rig, &a, &b, &names);
+    // A's lockfile is read again and the read is held: A can't run, B can.
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.step();
+    rig.finish(&running[0]);
+    assert_eq!(ids(&rig.runs), ["b"], "the engine is idle with B ready");
+    // With A's queued panels gone, nothing is left behind either.
+    let b_run = rig.take_runs();
+    rig.panels(&a, &[]);
+    rig.finish(&b_run[0]);
+    assert!(rig.runs.is_empty());
+    assert!(rig.sched.statuses(&b, Millis(rig.now)).iter().all(|s| {
+        let run = s.run.as_ref().unwrap();
+        !run.queued && !run.deferred
+    }));
+}
+
+#[test]
+fn a_ready_deferred_jump_goes_ahead_of_initial_loads() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    let b = rig.open("/work/b");
+    let names: Vec<String> = (0..64).map(|n| format!("a{n:02}")).collect();
+    let list: Vec<(&str, &str, Params<'_>)> = names
+        .iter()
+        .map(|n| (n.as_str(), "jira@1/list", NONE))
+        .collect();
+    rig.panels(&a, &list);
+    rig.approve_all();
+    rig.drain_runs();
+    // B's initial load runs: no turn is due when it ends.
+    rig.panels(&b, &[("b", "jira@1/list", NONE)]);
+    rig.approve_all();
+    let running = rig.take_runs();
+    assert_eq!(ids(&running), ["b"]);
+    defer_b_behind_jumps_in_a(&mut rig, &a, &b, &names);
+    // A's queued panels are replaced by 64 new ones with an approved manifest: initial loads.
+    let fresh: Vec<String> = (0..64).map(|n| format!("n{n:02}")).collect();
+    let list: Vec<(&str, &str, Params<'_>)> = fresh
+        .iter()
+        .map(|n| (n.as_str(), "jira@1/list", NONE))
+        .collect();
+    rig.panels(&a, &list);
+    rig.finish(&running[0]);
+    assert_eq!(ids(&rig.runs), ["b"]);
+}
+
+#[test]
+fn a_superseded_file_read_changes_nothing() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/list", NONE)]);
+    rig.approve_all();
+    rig.drain_runs();
+    assert!(rig.sched.last_good(&a, "p").is_some());
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.step();
+    // The first answer is already superseded: it must not reach the panel.
+    rig.lock_file(&a, Some("{"));
+    // Another input arrives before the last lockfile answer.
+    rig.sched.space_file_changed(&a, SpaceFile::Settings);
+    rig.step();
+    rig.settings_file(&a, None);
+    let status = rig.status(&a, "p");
+    assert_eq!(status.problem, None, "{status:?}");
+    assert!(rig.sched.last_good(&a, "p").is_some());
+    // The last answer is the file as it was: nothing to run again.
+    rig.lock_file(&a, None);
+    assert!(rig.runs.is_empty(), "{:?}", ids(&rig.runs));
+    assert!(rig.sched.last_good(&a, "p").is_some());
+}
+
+/// A small seeded generator for the simulation: the same seed gives the same run.
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as usize) % n
+    }
+}
+
+/// The most dispatches in a row, while a run of a priority may start, that serve other
+/// priorities under the turn rule: 2 for a jump, 5 for an interval refresh (an initial turn, three
+/// jumps, an initial turn) and 3 for an initial load. A space's oldest run of a priority goes
+/// first and the spaces take turns per priority, so a run that may start goes within
+/// (5 + 1) x spaces x panels per space dispatches.
+const MOST_SKIPPED: usize = 5;
+
+/// Each space's panels: ten manual, ten interval and five that read a space setting, so three
+/// spaces hold more runs than the queue's 64.
+fn sim_panels() -> Vec<(String, &'static str)> {
+    (0..25)
+        .map(|n| match n {
+            0..=9 => (format!("m{n:02}"), "jira@1/list"),
+            10..=19 => (format!("t{n:02}"), "jira@1/tick"),
+            _ => (format!("p{n:02}"), "jira@1/proj"),
+        })
+        .collect()
+}
+
+fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
+    let limits = settings.limits;
+    let mut rng = Lcg(seed);
+    let mut rig = Rig::new(settings);
+    let spaces: Vec<SpaceId> = ["/sim/a", "/sim/b", "/sim/c"]
+        .iter()
+        .map(|path| {
+            rig.open_with(
+                path,
+                Some(&settings_text(json!({"jira.project": "P"}))),
+                None,
+            )
+        })
+        .collect();
+    rig.other.clear();
+    let all = sim_panels();
+    let mut present: Vec<Vec<bool>> = spaces.iter().map(|_| vec![true; all.len()]).collect();
+    let list_of = |present: &[bool]| -> Vec<(&str, &str, Params<'static>)> {
+        all.iter()
+            .zip(present)
+            .filter(|(_, here)| **here)
+            .map(|((id, reference), _)| (id.as_str(), *reference, NONE))
+            .collect()
+    };
+    for (s, space) in spaces.iter().enumerate() {
+        rig.panels(space, &list_of(&present[s]));
+    }
+    rig.approve_all();
+    let lock_ok = lock_text_for(&rig.plugin_hash);
+    let lock_bad = lock_text_for(&"0".repeat(64));
+    let settings_texts = [
+        Some(settings_text(json!({"jira.project": "P"}))),
+        Some(settings_text(json!({"jira.project": "Q"}))),
+        None,
+        Some("{".to_owned()),
+    ];
+    let lock_texts = [None, Some(lock_ok), Some(lock_bad), Some("{".to_owned())];
+    let mut disk: Vec<(Option<String>, Option<String>)> = spaces
+        .iter()
+        .map(|_| (settings_texts[0].clone(), None))
+        .collect();
+    let mut reads: Vec<(SpaceId, SpaceFile)> = Vec::new();
+    let mut busy_until = 0u64;
+    let mut waited: BTreeMap<(SpaceId, String), (u64, usize)> = BTreeMap::new();
+    let bound = (MOST_SKIPPED + 1) * spaces.len() * all.len();
+    let fail = |step: usize, what: String| -> ! {
+        panic!("seed {seed}, step {step}, limits {limits:?}: {what}")
+    };
+    for step in 0..steps {
+        let waiting_before: BTreeMap<(SpaceId, String), u64> = spaces
+            .iter()
+            .flat_map(|space| {
+                rig.sched
+                    .statuses(space, Millis(rig.now))
+                    .into_iter()
+                    .filter_map(move |status| {
+                        let run = status.run?;
+                        (run.queued || run.deferred)
+                            .then(|| ((space.clone(), status.panel), run.generation))
+                    })
+            })
+            .collect();
+        let in_flight_before = rig.runs.len();
+        let mut removed = 0;
+        // An agent keeps asking for one panel of the first space, as a polling loop would.
+        if rng.below(2) == 0 {
+            let _ = rig.sched.refresh(&spaces[0], "m00", Millis(rig.now));
+        }
+        let s = rng.below(spaces.len());
+        let space = spaces[s].clone();
+        let action = rng.below(13);
+        match action {
+            0..=2 => {
+                let ids = list_of(&present[s]);
+                let (id, _, _) = ids[rng.below(ids.len())];
+                let _ = rig.refresh(&space, id);
+            }
+            12 => {
+                // A burst: every panel of the space is asked for, past the queue's limit.
+                let ids: Vec<String> = list_of(&present[s])
+                    .into_iter()
+                    .map(|(id, _, _)| id.to_owned())
+                    .collect();
+                for id in ids {
+                    let _ = rig.sched.refresh(&space, &id, Millis(rig.now));
+                }
+                rig.step();
+            }
+            3..=4 if !rig.runs.is_empty() => {
+                let order = rig.runs.remove(rng.below(rig.runs.len()));
+                removed = 1;
+                rig.now += 1 + rng.below(9_000) as u64;
+                if rng.below(4) == 0 {
+                    rig.finish_with(&order, failed_result(rig.wall));
+                } else {
+                    rig.finish(&order);
+                }
+            }
+            5 if !rig.runs.is_empty() => {
+                let order = rig.runs.remove(rng.below(rig.runs.len()));
+                removed = 1;
+                busy_until = rig.now + 1_000;
+                rig.busy(&order);
+            }
+            6 => rig.tick(rig.now + rng.below(15_000) as u64),
+            7 => {
+                let file = if rng.below(2) == 0 {
+                    disk[s].0 = settings_texts[rng.below(settings_texts.len())].clone();
+                    SpaceFile::Settings
+                } else {
+                    disk[s].1 = lock_texts[rng.below(lock_texts.len())].clone();
+                    SpaceFile::Lock
+                };
+                rig.sched.space_file_changed(&space, file);
+                rig.step();
+            }
+            8..=9 if !reads.is_empty() => {
+                let (space, file) = reads.remove(rng.below(reads.len()));
+                let at = spaces.iter().position(|known| *known == space).unwrap();
+                match file {
+                    SpaceFile::Settings => rig.settings_file(&space, disk[at].0.clone().as_deref()),
+                    SpaceFile::Lock => rig.lock_file(&space, disk[at].1.clone().as_deref()),
+                }
+            }
+            10 => rig.approve_all(),
+            _ => {
+                let which = 1 + rng.below(all.len() - 1);
+                present[s][which] = !present[s][which];
+                rig.panels(&space, &list_of(&present[s]));
+            }
+        }
+        for effect in rig.other.drain(..) {
+            if let SchedulerEffect::ReadSpaceFile { space, file } = effect {
+                reads.push((space, file));
+            }
+        }
+        let dispatched = rig.runs.len() + removed - in_flight_before;
+        let busy = busy_until > rig.now;
+        let flying = |space: &SpaceId| rig.runs.iter().filter(|o| o.space == *space).count();
+        let ready = |space: &SpaceId| {
+            !busy
+                && flying(space) < limits.space_permits
+                && !reads.iter().any(|(held, _)| held == space)
+        };
+        let mut waiting_now = BTreeMap::new();
+        for space in &spaces {
+            for status in rig.sched.statuses(space, Millis(rig.now)) {
+                let Some(run) = status.run else { continue };
+                if run.queued || run.deferred {
+                    waiting_now.insert((space.clone(), status.panel), run.generation);
+                }
+            }
+        }
+        // A free permit is never left idle while a run that may start waits.
+        if !busy && rig.runs.len() < limits.host_permits {
+            if let Some(((space, id), _)) = waiting_now.iter().find(|((space, _), _)| ready(space))
+            {
+                let st = rig.status(space, id);
+                fail(step, format!("{id} in {space:?} waits with a free permit; runs {:?}; reads {reads:?}; status {st:?}", rig.runs.iter().map(|o| (o.space.0.clone(), o.panel.clone())).collect::<Vec<_>>()));
+            }
+        }
+        // Every waiting run that may start goes within the bound.
+        let mut next = BTreeMap::new();
+        for (key, generation) in &waiting_now {
+            let count = match (waiting_before.get(key), waited.get(key)) {
+                (Some(before), Some((held, count)))
+                    if before == generation && held == generation =>
+                {
+                    if ready(&key.0) {
+                        count + dispatched
+                    } else {
+                        *count
+                    }
+                }
+                _ => 0,
+            };
+            if count > bound {
+                fail(
+                    step,
+                    format!("{key:?} waited {count} dispatches; the bound is {bound}"),
+                );
+            }
+            next.insert(key.clone(), (*generation, count));
+        }
+        waited = next;
+    }
+}
+
+fn lock_text_for(hash: &str) -> String {
+    json!({"version": 1, "plugins": {"jira": {"release": "1.2.0", "hash": hash}}}).to_string()
+}
+
+#[test]
+fn a_seeded_simulation_keeps_every_invariant_and_bound() {
+    for seed in 1..=6u64 {
+        simulate(SchedulerSettings::production(), seed, 3_000);
+        simulate(spec(), seed, 3_000);
+        simulate(limits(2, 1, 4), seed, 3_000);
+    }
 }
