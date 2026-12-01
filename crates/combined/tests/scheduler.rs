@@ -1445,6 +1445,30 @@ fn a_known_change_withdraws_the_spaces_runs_and_requeues_them_for_after_the_read
 }
 
 #[test]
+fn a_known_change_withdraws_the_spaces_runs_before_it_asks_for_the_read() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let (a, _) = two_busy_spaces(&mut rig);
+    rig.other.clear();
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.step();
+    let in_a: Vec<RunTicket> = rig
+        .runs
+        .iter()
+        .filter(|order| order.space == a)
+        .map(|order| order.ticket)
+        .collect();
+    let mut expected: Vec<SchedulerEffect> = in_a
+        .iter()
+        .map(|ticket| SchedulerEffect::Cancel(*ticket))
+        .collect();
+    expected.push(SchedulerEffect::ReadSpaceFile {
+        space: a.clone(),
+        file: SpaceFile::Lock,
+    });
+    assert_eq!(rig.other, expected);
+}
+
+#[test]
 fn a_known_change_that_invalidates_never_runs_the_withdrawn_runs() {
     let mut rig = Rig::new(SchedulerSettings::production());
     let (a, _) = two_busy_spaces(&mut rig);
@@ -2102,9 +2126,26 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
                 rig.panels(&space, &list_of(&present[s]));
             }
         }
+        // A read of a space goes out only after every run of it in flight is withdrawn.
+        let mut read_asked: Vec<SpaceId> = Vec::new();
         for effect in rig.other.drain(..) {
+            if let SchedulerEffect::Cancel(ticket) = &effect {
+                let space = rig.runs.iter().find(|order| order.ticket == *ticket);
+                if let Some(order) = space.filter(|order| read_asked.contains(&order.space)) {
+                    fail(
+                        step,
+                        format!(
+                            "{ticket:?} in {:?} was withdrawn after its read",
+                            order.space
+                        ),
+                    );
+                }
+            }
             match effect {
-                SchedulerEffect::ReadSpaceFile { space, file } => reads.push((space, file)),
+                SchedulerEffect::ReadSpaceFile { space, file } => {
+                    read_asked.push(space.clone());
+                    reads.push((space, file));
+                }
                 // A run is withdrawn only while in flight, and only once.
                 SchedulerEffect::Cancel(ticket) => {
                     if !rig.runs.iter().any(|order| order.ticket == ticket) {

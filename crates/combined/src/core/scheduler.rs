@@ -698,16 +698,22 @@ impl Scheduler {
         if !Path::new(&space.0).is_absolute() {
             return;
         }
-        if *slot_busy {
+        let read = if *slot_busy {
             *again = true;
+            false
         } else {
             *slot_busy = true;
+            true
+        };
+        // The withdrawals go out before the read, so every run of the space that hasn't
+        // started is fenced before the read can begin.
+        self.withdraw_space(space);
+        if read {
             self.effects.push(SchedulerEffect::ReadSpaceFile {
                 space: space.clone(),
                 file,
             });
         }
-        self.withdraw_space(space);
     }
 
     /// A change to the space's files is known: no run of it may start until the read lands, so
@@ -741,7 +747,9 @@ impl Scheduler {
         };
         if std::mem::take(again) {
             // A newer change is known: this answer is already old and is dropped unseen. The
-            // slot keeps what it held, and stays in flight for the read asked for now.
+            // slot keeps what it held, and stays in flight for the read asked for now, which
+            // goes out after any withdrawal.
+            self.withdraw_space(space);
             self.effects.push(SchedulerEffect::ReadSpaceFile {
                 space: space.clone(),
                 file,

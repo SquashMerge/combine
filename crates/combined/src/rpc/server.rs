@@ -676,6 +676,48 @@ pub async fn serve_watched(
     result.and(flushed)
 }
 
+/// Applies a batch's withdrawals before anything else in it, and returns the rest in order.
+/// Every fence the batch closes is closed before a read, run or write of the batch launches, so
+/// a worker that wins its claim did so before the batch's reads began. A run the batch both
+/// orders and withdraws gets a fence that is already closed, so it never starts.
+fn withdraw_first(
+    effects: Vec<SchedulerEffect>,
+    fences: &mut BTreeMap<RunTicket, RunFence>,
+) -> Vec<SchedulerEffect> {
+    let (withdrawals, rest): (Vec<_>, Vec<_>) = effects
+        .into_iter()
+        .partition(|effect| matches!(effect, SchedulerEffect::Cancel(_)));
+    let ordered: BTreeSet<RunTicket> = rest
+        .iter()
+        .filter_map(|effect| match effect {
+            SchedulerEffect::Run(order) => Some(order.ticket),
+            _ => None,
+        })
+        .collect();
+    for effect in withdrawals {
+        if let SchedulerEffect::Cancel(ticket) = effect {
+            if ordered.contains(&ticket) {
+                fence_for(fences, ticket).cancel();
+            } else {
+                cancel_fence(fences, ticket);
+            }
+        }
+    }
+    rest
+}
+
+/// Withdraws the run `ticket`, if it is in flight.
+fn cancel_fence(fences: &BTreeMap<RunTicket, RunFence>, ticket: RunTicket) {
+    if let Some(fence) = fences.get(&ticket) {
+        fence.cancel();
+    }
+}
+
+/// The fence a run about to be spawned goes with: one already closed if its batch withdrew it.
+fn fence_for(fences: &mut BTreeMap<RunTicket, RunFence>, ticket: RunTicket) -> RunFence {
+    fences.entry(ticket).or_default().clone()
+}
+
 /// Runs one scheduled loader and reports how it ended. A run the engine has no place for goes
 /// back as busy, so the scheduler tries it again; one withdrawn through `fence` before it
 /// started goes back as skipped.
@@ -2160,7 +2202,8 @@ impl Server {
                 );
             }
         }
-        for effect in self.scheduler.drain_effects() {
+        let effects = withdraw_first(self.scheduler.drain_effects(), &mut self.run_fences);
+        for effect in effects {
             match effect {
                 SchedulerEffect::ReadSpaceFile { space, file } => {
                     self.layout_queue
@@ -2171,17 +2214,12 @@ impl Server {
                     let engine = Arc::clone(&self.loader_engine);
                     let wall = Arc::clone(&self.wall);
                     let done = self.runs_tx.clone();
-                    let fence = RunFence::new();
-                    self.run_fences.insert(order.ticket, fence.clone());
+                    let fence = fence_for(&mut self.run_fences, order.ticket);
                     tokio::spawn(async move {
                         let _ = done.send(run_order(&*engine, &*wall, order, fence).await);
                     });
                 }
-                SchedulerEffect::Cancel(ticket) => {
-                    if let Some(fence) = self.run_fences.get(&ticket) {
-                        fence.cancel();
-                    }
-                }
+                SchedulerEffect::Cancel(ticket) => cancel_fence(&self.run_fences, ticket),
                 SchedulerEffect::RecordApproval(approval) => {
                     let trust = Arc::clone(&self.host_trust);
                     tokio::task::spawn_blocking(move || {
@@ -3089,6 +3127,61 @@ fn layout_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn order(ticket: u64) -> RunOrder {
+        RunOrder {
+            ticket: RunTicket(ticket),
+            space: SpaceId("/work/a".to_owned()),
+            panel: format!("p{ticket}"),
+            generation: 1,
+            manifest_hash: String::new(),
+            loader: Arc::from("export default function load() { return []; }"),
+            params: "{}".to_owned(),
+            allowed_cli: Vec::new(),
+            descriptor: crate::core::Descriptor::check(&crate::core::DescriptorSpec {
+                record_type: "combine/log@1",
+                paging: None,
+                columns: None,
+                x_axis: None,
+                plugin: None,
+            })
+            .expect("a descriptor"),
+        }
+    }
+
+    /// The server's order for one batch, with a worker paused between receiving run 1 and
+    /// starting it: the worker tries to start the moment the batch's read is launched, and
+    /// run 2, dispatched and withdrawn in the same batch, tries the moment it is spawned.
+    /// Neither may start: every fence the batch closes is closed before anything launches.
+    #[test]
+    fn a_batch_closes_its_fences_before_any_read_or_run_launches() {
+        let paused = RunFence::new();
+        let mut fences = BTreeMap::from([(RunTicket(1), paused.clone())]);
+        let batch = vec![
+            SchedulerEffect::ReadSpaceFile {
+                space: SpaceId("/work/a".to_owned()),
+                file: SpaceFile::Lock,
+            },
+            SchedulerEffect::Cancel(RunTicket(1)),
+            SchedulerEffect::Run(order(2)),
+            SchedulerEffect::Cancel(RunTicket(2)),
+        ];
+        let mut started = Vec::new();
+        for effect in withdraw_first(batch, &mut fences) {
+            match effect {
+                SchedulerEffect::ReadSpaceFile { .. } => {
+                    started.push(("run 1", paused.claim_start()))
+                }
+                SchedulerEffect::Run(order) => {
+                    let fence = fence_for(&mut fences, order.ticket);
+                    started.push(("run 2", fence.claim_start()));
+                }
+                SchedulerEffect::Cancel(ticket) => cancel_fence(&fences, ticket),
+                _ => {}
+            }
+        }
+        assert_eq!(started, [("run 1", false), ("run 2", false)]);
+    }
 
     #[test]
     fn no_push_precedes_the_answer_to_a_watch() {
