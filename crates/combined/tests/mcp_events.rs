@@ -5,6 +5,9 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+#[macro_use]
+mod mcp_era;
+
 use combine_protocol::TermId;
 use combined::core::{
     topic_list, unverified_app_message, CallerMatch, EmitRefusal, EventLimits, ListenedTopic,
@@ -13,6 +16,7 @@ use combined::core::{
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{EventCursor, SpaceId};
+use mcp_era::{assert_era, params_in, Era};
 use serde_json::Value;
 
 const SPACE: &str = "/work";
@@ -205,23 +209,38 @@ fn request(id: u64, method: &str, params: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#)
 }
 
-fn call_text(server: &McpServer, api: &EventsApi, name: &str, arguments: &str) -> String {
+/// A request whose params carry the era's `_meta`. The params are a JSON object's text.
+fn request_in(era: Era, id: u64, method: &str, params: &str) -> String {
+    request(id, method, &params_in(era, params))
+}
+
+/// The whole reply text of a tool call, checked for its era.
+fn call_text(era: Era, server: &McpServer, api: &EventsApi, name: &str, arguments: &str) -> String {
     let closed = AtomicBool::new(false);
-    let message = request(
+    let message = request_in(
+        era,
         1,
         "tools/call",
         &format!(r#"{{"name":"{name}","arguments":{arguments}}}"#),
     );
-    server
+    let reply = server
         .handle(&message, api, &closed)
         .expect("a reply")
         .as_str()
-        .to_owned()
+        .to_owned();
+    assert_era(era, &serde_json::from_str(&reply).unwrap());
+    reply
 }
 
 /// A tool call's parsed result text and its isError flag.
-fn tool(server: &McpServer, api: &EventsApi, name: &str, arguments: &str) -> (Value, bool) {
-    let reply: Value = serde_json::from_str(&call_text(server, api, name, arguments)).unwrap();
+fn tool(
+    era: Era,
+    server: &McpServer,
+    api: &EventsApi,
+    name: &str,
+    arguments: &str,
+) -> (Value, bool) {
+    let reply: Value = serde_json::from_str(&call_text(era, server, api, name, arguments)).unwrap();
     let result = &reply["result"];
     let text = result["content"][0]["text"].as_str().expect("text content");
     (
@@ -230,9 +249,16 @@ fn tool(server: &McpServer, api: &EventsApi, name: &str, arguments: &str) -> (Va
     )
 }
 
-fn emit(server: &McpServer, api: &EventsApi, topic: &str, payload: &str) -> (Value, bool) {
+fn emit(
+    era: Era,
+    server: &McpServer,
+    api: &EventsApi,
+    topic: &str,
+    payload: &str,
+) -> (Value, bool) {
     let topic = serde_json::to_string(topic).unwrap();
     tool(
+        era,
         server,
         api,
         "emit_event",
@@ -256,14 +282,18 @@ fn object(len: usize) -> String {
     text
 }
 
-#[test]
-fn the_event_tool_descriptions_state_their_limits_and_that_payloads_are_untrusted() {
+fn the_event_tool_descriptions_state_their_limits_and_that_payloads_are_untrusted(era: Era) {
     let (server, _) = server();
     let closed = AtomicBool::new(false);
     let reply = server
-        .handle(&request(1, "tools/list", "{}"), &EventsApi::new(), &closed)
+        .handle(
+            &request_in(era, 1, "tools/list", "{}"),
+            &EventsApi::new(),
+            &closed,
+        )
         .unwrap();
     let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
+    assert_era(era, &reply);
     let tools = reply["result"]["tools"].as_array().unwrap();
     let description = |name: &str| -> String {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
@@ -285,11 +315,18 @@ fn the_event_tool_descriptions_state_their_limits_and_that_payloads_are_untruste
     }
 }
 
-#[test]
-fn emit_event_answers_its_space_and_cursor() {
+both_eras!(the_event_tool_descriptions_state_their_limits_and_that_payloads_are_untrusted);
+
+fn emit_event_answers_its_space_and_cursor(era: Era) {
     let (server, _) = server();
     let api = EventsApi::answering(Ok(Ok(EventCursor { epoch: 42, seq: 7 })));
-    let answered = emit(&server, &api, "agent/handoff", r#"{ "to" : "review" }"#);
+    let answered = emit(
+        era,
+        &server,
+        &api,
+        "agent/handoff",
+        r#"{ "to" : "review" }"#,
+    );
     assert!(!answered.1, "{}", answered.0);
     assert_eq!(answered.0["space"], SPACE);
     assert_eq!(answered.0["cursor"]["epoch"], 42);
@@ -301,16 +338,18 @@ fn emit_event_answers_its_space_and_cursor() {
     assert_eq!(emits[0].2, Some(TermId("fake:t1".to_owned())));
 }
 
-#[test]
-fn a_cwd_caller_emits_with_no_terminal() {
+both_eras!(emit_event_answers_its_space_and_cursor);
+
+fn a_cwd_caller_emits_with_no_terminal(era: Era) {
     let (server, _) = server_with(None, EventLimits::default());
     let api = EventsApi::new();
-    assert!(!emit(&server, &api, "agent/x", "{}").1);
+    assert!(!emit(era, &server, &api, "agent/x", "{}").1);
     assert_eq!(api.emits()[0].2, None);
 }
 
-#[test]
-fn emit_refusals_map_to_their_codes() {
+both_eras!(a_cwd_caller_emits_with_no_terminal);
+
+fn emit_refusals_map_to_their_codes(era: Era) {
     let (server, _) = server();
     let big = object(16_385);
     let cases: [(&str, &str, &str, &str); 7] = [
@@ -359,17 +398,18 @@ fn emit_refusals_map_to_their_codes() {
     ];
     let api = EventsApi::new();
     for (topic, payload, want_code, want_message) in cases {
-        let refused = emit(&server, &api, topic, payload);
+        let refused = emit(era, &server, &api, topic, payload);
         assert_eq!(code(&refused), want_code, "{topic}");
         assert_eq!(message(&refused), want_message, "{topic}");
     }
     assert!(api.emits().is_empty(), "a refused emit reached the bus");
-    let at_the_cap = emit(&server, &api, "agent/x", &object(16_384));
+    let at_the_cap = emit(era, &server, &api, "agent/x", &object(16_384));
     assert!(!at_the_cap.1, "{}", at_the_cap.0);
 }
 
-#[test]
-fn emit_argument_refusals_are_invalid_arguments() {
+both_eras!(emit_refusals_map_to_their_codes);
+
+fn emit_argument_refusals_are_invalid_arguments(era: Era) {
     let (server, _) = server();
     let api = EventsApi::new();
     let fixed = "emit_event takes {topic, payload}: topic a string and payload a JSON object, and no other field";
@@ -377,36 +417,41 @@ fn emit_argument_refusals_are_invalid_arguments() {
         r#"{"topic":"agent/x","payload":{},"extra":1}"#,
         r#"{"topic":5,"payload":{}}"#,
     ] {
-        let refused = tool(&server, &api, "emit_event", arguments);
+        let refused = tool(era, &server, &api, "emit_event", arguments);
         assert_eq!(code(&refused), "invalid_arguments", "{arguments}");
         assert_eq!(message(&refused), fixed);
     }
-    let no_topic = tool(&server, &api, "emit_event", r#"{"payload":{}}"#);
+    let no_topic = tool(era, &server, &api, "emit_event", r#"{"payload":{}}"#);
     assert_eq!(message(&no_topic), "topic is required");
-    let no_payload = tool(&server, &api, "emit_event", r#"{"topic":"agent/x"}"#);
+    let no_payload = tool(era, &server, &api, "emit_event", r#"{"topic":"agent/x"}"#);
     assert_eq!(code(&no_payload), "invalid_arguments");
     assert_eq!(message(&no_payload), "payload is required");
-    let not_an_object = tool(&server, &api, "emit_event", "[]");
+    let not_an_object = tool(era, &server, &api, "emit_event", "[]");
     assert_eq!(message(&not_an_object), "arguments must be an object");
     assert!(api.emits().is_empty());
 }
 
-#[test]
-fn the_space_bucket_and_api_failures_map_to_their_codes() {
+both_eras!(emit_argument_refusals_are_invalid_arguments);
+
+fn the_space_bucket_and_api_failures_map_to_their_codes(era: Era) {
     let (server, _) = server();
     let limited = EventsApi::answering(Ok(Err(EmitRefusal::RateLimited)));
-    let refused = emit(&server, &limited, "agent/x", "{}");
+    let refused = emit(era, &server, &limited, "agent/x", "{}");
     assert_eq!(code(&refused), "rate_limited");
     assert_eq!(
         message(&refused),
         "the space's events went past 200 a second (burst 400); try again later"
     );
     let stopped = EventsApi::answering(Err(PanelApiError::Stopped));
-    assert_eq!(code(&emit(&server, &stopped, "agent/x", "{}")), "stopped");
+    assert_eq!(
+        code(&emit(era, &server, &stopped, "agent/x", "{}")),
+        "stopped"
+    );
 }
 
-#[test]
-fn no_error_message_echoes_the_payload() {
+both_eras!(the_space_bucket_and_api_failures_map_to_their_codes);
+
+fn no_error_message_echoes_the_payload(era: Era) {
     let (server, _) = server();
     let api = EventsApi::new();
     let secret = r#"{"SECRET-KEY":"SECRET-PAYLOAD"}"#;
@@ -419,7 +464,7 @@ fn no_error_message_echoes_the_payload() {
         ("agent/x", "[\"SECRET-PAYLOAD\"]"),
         ("agent/SECRET-TOPIC", long.as_str()),
     ] {
-        let refused = emit(&server, &api, topic, payload);
+        let refused = emit(era, &server, &api, topic, payload);
         assert!(refused.1, "{topic}");
         assert!(
             !refused.0.to_string().contains("SECRET"),
@@ -431,14 +476,15 @@ fn no_error_message_echoes_the_payload() {
         r#"{"topic":"agent/x","payload":{},"SECRET-FIELD":"SECRET-VALUE"}"#,
         r#"{"topic":"agent/x","payload":{"a":1},"payload":{"SECRET-DUPLICATE":1}}"#,
     ] {
-        let refused = tool(&server, &api, "emit_event", arguments);
+        let refused = tool(era, &server, &api, "emit_event", arguments);
         assert!(refused.1, "{arguments}");
         assert!(!refused.0.to_string().contains("SECRET"), "{}", refused.0);
     }
 }
 
-#[test]
-fn the_channel_bucket_refuses_past_its_burst() {
+both_eras!(no_error_message_echoes_the_payload);
+
+fn the_channel_bucket_refuses_past_its_burst(era: Era) {
     let limits = EventLimits {
         emit_per_sec: 0,
         emit_burst: 2,
@@ -446,9 +492,9 @@ fn the_channel_bucket_refuses_past_its_burst() {
     };
     let (server, audit) = server_with(Some("t1"), limits);
     let api = EventsApi::new();
-    assert!(!emit(&server, &api, "agent/x", "{}").1);
-    assert!(!emit(&server, &api, "agent/x", "{}").1);
-    let refused = emit(&server, &api, "agent/x", "{}");
+    assert!(!emit(era, &server, &api, "agent/x", "{}").1);
+    assert!(!emit(era, &server, &api, "agent/x", "{}").1);
+    let refused = emit(era, &server, &api, "agent/x", "{}");
     assert_eq!(code(&refused), "rate_limited");
     assert_eq!(
         message(&refused),
@@ -461,8 +507,9 @@ fn the_channel_bucket_refuses_past_its_burst() {
     );
 }
 
-#[test]
-fn a_refusal_by_check_spends_no_channel_token() {
+both_eras!(the_channel_bucket_refuses_past_its_burst);
+
+fn a_refusal_by_check_spends_no_channel_token(era: Era) {
     let limits = EventLimits {
         emit_per_sec: 0,
         emit_burst: 1,
@@ -471,32 +518,39 @@ fn a_refusal_by_check_spends_no_channel_token() {
     let (server, _) = server_with(Some("t1"), limits);
     let api = EventsApi::new();
     assert_eq!(
-        code(&emit(&server, &api, "agent.status", "{}")),
+        code(&emit(era, &server, &api, "agent.status", "{}")),
         "forbidden_topic"
     );
-    assert!(!emit(&server, &api, "agent/x", "{}").1);
+    assert!(!emit(era, &server, &api, "agent/x", "{}").1);
 }
 
-#[test]
-fn the_emit_audit_line_never_holds_the_payload() {
+both_eras!(a_refusal_by_check_spends_no_channel_token);
+
+fn the_emit_audit_line_never_holds_the_payload(era: Era) {
     let (server, audit) = server();
     let api = EventsApi::answering(Ok(Ok(EventCursor { epoch: 3, seq: 12 })));
     let secret = r#"{"k":"SECRET-PAYLOAD"}"#;
-    emit(&server, &api, "agent/a", secret);
+    emit(era, &server, &api, "agent/a", secret);
     *api.emit.lock().unwrap() = Ok(Err(EmitRefusal::RateLimited));
-    emit(&server, &api, "agent/b", secret);
-    emit(&server, &api, "agent.status", secret);
-    emit(&server, &api, "plugin/p/x", secret);
-    emit(&server, &api, "agent/c", r#"["SECRET-PAYLOAD"]"#);
-    emit(&server, &api, "agent/d", &object(16_385));
+    emit(era, &server, &api, "agent/b", secret);
+    emit(era, &server, &api, "agent.status", secret);
+    emit(era, &server, &api, "plugin/p/x", secret);
+    emit(era, &server, &api, "agent/c", r#"["SECRET-PAYLOAD"]"#);
+    emit(era, &server, &api, "agent/d", &object(16_385));
     let long = format!("agent/{}", "a".repeat(294));
-    emit(&server, &api, &long, secret);
+    emit(era, &server, &api, &long, secret);
     let accented = format!("agent/{}", "\u{e9}".repeat(100));
-    emit(&server, &api, &accented, secret);
-    tool(&server, &api, "emit_event", r#"{"payload":{}}"#);
-    tool(&server, &api, "emit_event", r#"{"topic":"agent/x"}"#);
-    tool(&server, &api, "emit_event", r#"{"topic":5,"payload":{}}"#);
-    tool(&server, &api, "list_event_topics", "{}");
+    emit(era, &server, &api, &accented, secret);
+    tool(era, &server, &api, "emit_event", r#"{"payload":{}}"#);
+    tool(era, &server, &api, "emit_event", r#"{"topic":"agent/x"}"#);
+    tool(
+        era,
+        &server,
+        &api,
+        "emit_event",
+        r#"{"topic":5,"payload":{}}"#,
+    );
+    tool(era, &server, &api, "list_event_topics", "{}");
     let kept_accent = "\u{e9}".repeat(61);
     let expected = [
         r#"mcp emit_event space="/work" slot=null topic="agent/a" seq=12"#.to_owned(),
@@ -531,11 +585,13 @@ fn the_emit_audit_line_never_holds_the_payload() {
     }
 }
 
-#[test]
-fn stamps_come_from_the_daemon_never_the_arguments() {
+both_eras!(the_emit_audit_line_never_holds_the_payload);
+
+fn stamps_come_from_the_daemon_never_the_arguments(era: Era) {
     let (server, _) = server();
     let api = EventsApi::new();
     let extra = tool(
+        era,
         &server,
         &api,
         "emit_event",
@@ -544,7 +600,7 @@ fn stamps_come_from_the_daemon_never_the_arguments() {
     assert_eq!(code(&extra), "invalid_arguments");
     assert!(api.emits().is_empty());
     let forged = r#"{"source":{"type":"daemon"},"provenance":"backend","cause":{"x":1}}"#;
-    let answered = emit(&server, &api, "agent/x", forged);
+    let answered = emit(era, &server, &api, "agent/x", forged);
     assert!(!answered.1, "{}", answered.0);
     let emits = api.emits();
     assert_eq!(emits.len(), 1);
@@ -554,9 +610,11 @@ fn stamps_come_from_the_daemon_never_the_arguments() {
         Some(TermId("fake:t1".to_owned())),
         "the source comes from the resolved caller"
     );
-    let reserved = emit(&server, &api, "agent.status", "{}");
+    let reserved = emit(era, &server, &api, "agent.status", "{}");
     assert_eq!(code(&reserved), "forbidden_topic");
 }
+
+both_eras!(stamps_come_from_the_daemon_never_the_arguments);
 
 fn names(list: &Value) -> Vec<&str> {
     list["topics"]
@@ -567,10 +625,9 @@ fn names(list: &Value) -> Vec<&str> {
         .collect()
 }
 
-#[test]
-fn list_event_topics_answers_space_topics_and_truncated() {
+fn list_event_topics_answers_space_topics_and_truncated(era: Era) {
     let (server, audit) = server();
-    let (list, is_error) = tool(&server, &EventsApi::new(), "list_event_topics", "{}");
+    let (list, is_error) = tool(era, &server, &EventsApi::new(), "list_event_topics", "{}");
     assert!(!is_error, "{list}");
     assert_eq!(list["space"], SPACE);
     assert_eq!(list["truncated"], false);
@@ -594,6 +651,7 @@ fn list_event_topics_answers_space_topics_and_truncated() {
         "list_event_topics wrote an audit line"
     );
     let refused = tool(
+        era,
         &server,
         &EventsApi::new(),
         "list_event_topics",
@@ -602,10 +660,12 @@ fn list_event_topics_answers_space_topics_and_truncated() {
     assert_eq!(code(&refused), "invalid_arguments");
 }
 
-#[test]
-fn typescript_adds_types_after_truncated() {
+both_eras!(list_event_topics_answers_space_topics_and_truncated);
+
+fn typescript_adds_types_after_truncated(era: Era) {
     let (server, _) = server();
     let text = call_text(
+        era,
         &server,
         &EventsApi::new(),
         "list_event_topics",
@@ -621,6 +681,7 @@ fn typescript_adds_types_after_truncated() {
     let types = list["types"].as_str().unwrap();
     assert!(types.starts_with(BUILT_IN_TYPES));
     let plain = tool(
+        era,
         &server,
         &EventsApi::new(),
         "list_event_topics",
@@ -629,6 +690,8 @@ fn typescript_adds_types_after_truncated() {
     assert!(plain.0.get("types").is_none());
 }
 
+both_eras!(typescript_adds_types_after_truncated);
+
 fn listened(name: &str, listeners: Listeners) -> ListenedTopic {
     ListenedTopic {
         topic: name.to_owned(),
@@ -636,8 +699,7 @@ fn listened(name: &str, listeners: Listeners) -> ListenedTopic {
     }
 }
 
-#[test]
-fn synthetic_listeners_are_listed() {
+fn synthetic_listeners_are_listed(era: Era) {
     let (server, _) = server();
     let api = EventsApi::listening(vec![
         listened(
@@ -650,7 +712,13 @@ fn synthetic_listeners_are_listed() {
         ),
         listened("agent/alpha", Listeners::default()),
     ]);
-    let (list, _) = tool(&server, &api, "list_event_topics", r#"{"typescript":true}"#);
+    let (list, _) = tool(
+        era,
+        &server,
+        &api,
+        "list_event_topics",
+        r#"{"typescript":true}"#,
+    );
     let topics = names(&list);
     assert_eq!(&topics[14..], ["agent/alpha", "agent/zeta"]);
     let zeta = &list["topics"][15];
@@ -663,6 +731,8 @@ fn synthetic_listeners_are_listed() {
     assert!(types.contains("  \"agent/alpha\": unknown;\n"));
     assert!(types.contains("  \"agent/zeta\": unknown;\n"));
 }
+
+both_eras!(synthetic_listeners_are_listed);
 
 /// The `result` member of a reply: the encoded tool result, its MCP text wrapper included.
 fn result_text(reply: &str) -> &str {
@@ -688,16 +758,21 @@ fn synthetic(count: usize) -> Vec<ListenedTopic> {
         .collect()
 }
 
-#[test]
-fn a_topic_list_at_its_cap_stays_under_768_kib_as_encoded_mcp_text() {
+fn a_topic_list_at_its_cap_stays_under_768_kib_as_encoded_mcp_text(era: Era) {
     let (server, _) = server();
     let count = 20_000;
     for typescript in [false, true] {
         let arguments = format!(r#"{{"typescript":{typescript}}}"#);
-        let base_reply = call_text(&server, &EventsApi::new(), "list_event_topics", &arguments);
+        let base_reply = call_text(
+            era,
+            &server,
+            &EventsApi::new(),
+            "list_event_topics",
+            &arguments,
+        );
         let base = result_text(&base_reply).len();
         let api = EventsApi::listening(synthetic(count));
-        let reply = call_text(&server, &api, "list_event_topics", &arguments);
+        let reply = call_text(era, &server, &api, "list_event_topics", &arguments);
         let result = result_text(&reply);
         assert!(result.len() < CAP, "{typescript}: {} bytes", result.len());
         let outer: Value = serde_json::from_str(&reply).unwrap();
@@ -721,18 +796,81 @@ fn a_topic_list_at_its_cap_stays_under_768_kib_as_encoded_mcp_text() {
     }
 }
 
-fn subscribe(server: &McpServer, api: &EventsApi, arguments: &str) -> (Value, bool) {
-    tool(server, api, "subscribe_events", arguments)
+both_eras!(a_topic_list_at_its_cap_stays_under_768_kib_as_encoded_mcp_text);
+
+/// The `result` length of a `list_event_topics` reply to a space with one listened topic whose
+/// listener name is `pad` bytes long.
+fn padded_result_len(era: Era, pad: usize) -> usize {
+    let (server, _) = server();
+    let api = EventsApi::listening(vec![listened(
+        "agent/pad",
+        Listeners {
+            panels: vec!["p".repeat(pad)],
+            loaders: Vec::new(),
+            agents: Vec::new(),
+        },
+    )]);
+    result_text(&call_text(era, &server, &api, "list_event_topics", "{}")).len()
 }
 
-#[test]
-fn the_delivery_tool_descriptions_state_their_limits_framing_and_untrusted_data() {
+fn the_topic_list_cap_is_measured_on_each_eras_encoding(era: Era) {
+    // One listener name is padded until the legacy result is one byte under the cap. The
+    // modern result of the same list is longer by its wrapper, so only the encoding of the
+    // era that is spoken decides whether the topic stays.
+    let pad = CAP - 1 - padded_result_len(Era::Legacy, 0);
+    assert_eq!(padded_result_len(Era::Legacy, pad), CAP - 1);
+    let modern_whole = padded_result_len(Era::Modern, 0) + pad;
+    assert!(
+        modern_whole >= CAP,
+        "{modern_whole}: the wrapper adds nothing"
+    );
+
+    let (server, _) = server();
+    let api = EventsApi::listening(vec![listened(
+        "agent/pad",
+        Listeners {
+            panels: vec!["p".repeat(pad)],
+            loaders: Vec::new(),
+            agents: Vec::new(),
+        },
+    )]);
+    let reply = call_text(era, &server, &api, "list_event_topics", "{}");
+    let result = result_text(&reply);
+    let outer: Value = serde_json::from_str(&reply).unwrap();
+    let text = outer["result"]["content"][0]["text"].as_str().unwrap();
+    let list: Value = serde_json::from_str(text).unwrap();
+    match era {
+        Era::Legacy => {
+            assert_eq!(result.len(), CAP - 1);
+            assert_eq!(list["truncated"], false);
+            assert_eq!(names(&list).len(), BUILT_IN_TOPICS.len() + 1);
+        }
+        Era::Modern => {
+            assert!(result.len() < CAP, "{} bytes", result.len());
+            assert_eq!(list["truncated"], true);
+            assert_eq!(names(&list).len(), BUILT_IN_TOPICS.len());
+        }
+    }
+}
+
+both_eras!(the_topic_list_cap_is_measured_on_each_eras_encoding);
+
+fn subscribe(era: Era, server: &McpServer, api: &EventsApi, arguments: &str) -> (Value, bool) {
+    tool(era, server, api, "subscribe_events", arguments)
+}
+
+fn the_delivery_tool_descriptions_state_their_limits_framing_and_untrusted_data(era: Era) {
     let (server, _) = server();
     let closed = AtomicBool::new(false);
     let reply = server
-        .handle(&request(1, "tools/list", "{}"), &EventsApi::new(), &closed)
+        .handle(
+            &request_in(era, 1, "tools/list", "{}"),
+            &EventsApi::new(),
+            &closed,
+        )
         .unwrap();
     let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
+    assert_era(era, &reply);
     let tools = reply["result"]["tools"].as_array().unwrap();
     let description = |name: &str| -> String {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
@@ -759,8 +897,9 @@ fn the_delivery_tool_descriptions_state_their_limits_framing_and_untrusted_data(
     assert!(description("list_event_topics").contains("listeners.agents"));
 }
 
-#[test]
-fn subscribe_events_checks_its_arguments_first() {
+both_eras!(the_delivery_tool_descriptions_state_their_limits_framing_and_untrusted_data);
+
+fn subscribe_events_checks_its_arguments_first(era: Era) {
     let (server, _) = server();
     let api = EventsApi::new();
     let long = "a".repeat(129);
@@ -795,22 +934,28 @@ fn subscribe_events_checks_its_arguments_first() {
         ),
     ];
     for (arguments, text) in &cases {
-        let answered = subscribe(&server, &api, arguments);
+        let answered = subscribe(era, &server, &api, arguments);
         assert_eq!(code(&answered), "invalid_arguments", "{arguments}");
         assert_eq!(message(&answered), *text, "{arguments}");
     }
     assert!(api.subscribes().is_empty());
 }
 
-#[test]
-fn subscribe_events_answers_space_terminal_topics_and_cursor() {
+both_eras!(subscribe_events_checks_its_arguments_first);
+
+fn subscribe_events_answers_space_terminal_topics_and_cursor(era: Era) {
     let (server, _) = server();
     let api = EventsApi::subscribing(Ok(Ok(Subscribed {
         topics: vec!["agent/*".to_owned(), "panel.state".to_owned()],
         cursor: EventCursor { epoch: 42, seq: 7 },
         ..subscribed()
     })));
-    let answered = subscribe(&server, &api, r#"{"topics":["agent/*","panel.state"]}"#);
+    let answered = subscribe(
+        era,
+        &server,
+        &api,
+        r#"{"topics":["agent/*","panel.state"]}"#,
+    );
     assert!(!answered.1, "{}", answered.0);
     assert_eq!(
         answered.0,
@@ -830,11 +975,12 @@ fn subscribe_events_answers_space_terminal_topics_and_cursor() {
     );
 }
 
-#[test]
-fn subscribe_events_from_a_cwd_caller_is_caller_not_terminal() {
+both_eras!(subscribe_events_answers_space_terminal_topics_and_cursor);
+
+fn subscribe_events_from_a_cwd_caller_is_caller_not_terminal(era: Era) {
     let (server, _) = cwd_server();
     let api = EventsApi::new();
-    let answered = subscribe(&server, &api, r#"{"topics":["agent/*"]}"#);
+    let answered = subscribe(era, &server, &api, r#"{"topics":["agent/*"]}"#);
     assert_eq!(code(&answered), "caller_not_terminal");
     assert_eq!(
         message(&answered),
@@ -850,13 +996,14 @@ fn subscribe_events_from_a_cwd_caller_is_caller_not_terminal() {
         },
         EventLimits::default(),
     );
-    let answered = subscribe(&matched_by_cwd, &api, r#"{"topics":["agent/*"]}"#);
+    let answered = subscribe(era, &matched_by_cwd, &api, r#"{"topics":["agent/*"]}"#);
     assert_eq!(code(&answered), "caller_not_terminal");
     assert!(api.subscribes().is_empty());
 }
 
-#[test]
-fn subscribe_refusals_map_to_their_codes() {
+both_eras!(subscribe_events_from_a_cwd_caller_is_caller_not_terminal);
+
+fn subscribe_refusals_map_to_their_codes(era: Era) {
     let (server, _) = server();
     let cases: [(SubscribeRefusal, &str, String); 4] = [
         (
@@ -882,17 +1029,18 @@ fn subscribe_refusals_map_to_their_codes() {
     ];
     for (refusal, expected, text) in cases {
         let api = EventsApi::subscribing(Ok(Err(refusal)));
-        let answered = subscribe(&server, &api, r#"{"topics":["agent/*"]}"#);
+        let answered = subscribe(era, &server, &api, r#"{"topics":["agent/*"]}"#);
         assert_eq!(code(&answered), expected);
         assert_eq!(message(&answered), text);
     }
     let api = EventsApi::subscribing(Err(PanelApiError::Stopped));
-    let answered = subscribe(&server, &api, r#"{"topics":["agent/*"]}"#);
+    let answered = subscribe(era, &server, &api, r#"{"topics":["agent/*"]}"#);
     assert_eq!(code(&answered), "stopped");
 }
 
-#[test]
-fn no_subscribe_message_quotes_a_pattern_or_app() {
+both_eras!(subscribe_refusals_map_to_their_codes);
+
+fn no_subscribe_message_quotes_a_pattern_or_app(era: Era) {
     let (server, _) = server();
     let pattern = "agent/secret-pattern-163";
     let arguments = format!(r#"{{"topics":["{pattern}"]}}"#);
@@ -902,7 +1050,7 @@ fn no_subscribe_message_quotes_a_pattern_or_app() {
         SubscribeRefusal::UnverifiedApp,
     ] {
         let api = EventsApi::subscribing(Ok(Err(refusal)));
-        let answered = subscribe(&server, &api, &arguments);
+        let answered = subscribe(era, &server, &api, &arguments);
         assert!(!message(&answered).contains(pattern), "{}", answered.0);
         assert!(
             !message(&answered).contains("combinetest"),
@@ -911,40 +1059,47 @@ fn no_subscribe_message_quotes_a_pattern_or_app() {
         );
     }
     let (cwd, _) = cwd_server();
-    let answered = subscribe(&cwd, &EventsApi::new(), &arguments);
+    let answered = subscribe(era, &cwd, &EventsApi::new(), &arguments);
     assert!(!message(&answered).contains(pattern), "{}", answered.0);
-    let refused = subscribe(&server, &EventsApi::new(), r#"{"topics":["Secret-163"]}"#);
+    let refused = subscribe(
+        era,
+        &server,
+        &EventsApi::new(),
+        r#"{"topics":["Secret-163"]}"#,
+    );
     assert!(!message(&refused).contains("Secret-163"), "{}", refused.0);
 }
 
-#[test]
-fn unsubscribe_events_answers_ended() {
+both_eras!(no_subscribe_message_quotes_a_pattern_or_app);
+
+fn unsubscribe_events_answers_ended(era: Era) {
     let (server, _) = server();
     let api = EventsApi::new();
-    let answered = tool(&server, &api, "unsubscribe_events", "{}");
+    let answered = tool(era, &server, &api, "unsubscribe_events", "{}");
     assert_eq!(answered.0, serde_json::json!({"ended": true}));
     assert_eq!(api.unsubscribes(), [TermId("fake:t1".to_owned())]);
 
     *api.unsubscribe.lock().unwrap() = Ok(false);
-    let answered = tool(&server, &api, "unsubscribe_events", "{}");
+    let answered = tool(era, &server, &api, "unsubscribe_events", "{}");
     assert_eq!(answered.0, serde_json::json!({"ended": false}));
 
     let (cwd, _) = cwd_server();
     let api = EventsApi::new();
-    let answered = tool(&cwd, &api, "unsubscribe_events", "{}");
+    let answered = tool(era, &cwd, &api, "unsubscribe_events", "{}");
     assert_eq!(answered.0, serde_json::json!({"ended": false}));
     assert!(api.unsubscribes().is_empty());
 
-    let refused = tool(&server, &api, "unsubscribe_events", r#"{"x":1}"#);
+    let refused = tool(era, &server, &api, "unsubscribe_events", r#"{"x":1}"#);
     assert_eq!(code(&refused), "invalid_arguments");
     assert_eq!(message(&refused), "unsubscribe_events takes no arguments");
 }
 
-#[test]
-fn subscribe_and_unsubscribe_write_one_audit_line_each() {
+both_eras!(unsubscribe_events_answers_ended);
+
+fn subscribe_and_unsubscribe_write_one_audit_line_each(era: Era) {
     let lines_after = |server: &McpServer, audit: &Recorder, api: &EventsApi, arguments: &str| {
         let before = audit.lines().len();
-        subscribe(server, api, arguments);
+        subscribe(era, server, api, arguments);
         let lines = audit.lines();
         assert_eq!(lines.len(), before + 1, "{lines:?}");
         lines[before].clone()
@@ -1004,8 +1159,8 @@ fn subscribe_and_unsubscribe_write_one_audit_line_each() {
     );
 
     let before = audit.lines().len();
-    tool(&server, &ok, "unsubscribe_events", "{}");
-    tool(&server, &ok, "unsubscribe_events", r#"{"x":1}"#);
+    tool(era, &server, &ok, "unsubscribe_events", "{}");
+    tool(era, &server, &ok, "unsubscribe_events", r#"{"x":1}"#);
     let lines = audit.lines();
     assert_eq!(
         lines[before..],
@@ -1014,9 +1169,11 @@ fn subscribe_and_unsubscribe_write_one_audit_line_each() {
             r#"mcp unsubscribe_events space="/work" terminal="fake:t1" error=invalid_arguments"#,
         ]
     );
-    tool(&cwd, &ok, "unsubscribe_events", "{}");
+    tool(era, &cwd, &ok, "unsubscribe_events", "{}");
     assert_eq!(
         cwd_audit.lines().last().unwrap(),
         r#"mcp unsubscribe_events space="/work" terminal=null ended=false"#
     );
 }
+
+both_eras!(subscribe_and_unsubscribe_write_one_audit_line_each);
