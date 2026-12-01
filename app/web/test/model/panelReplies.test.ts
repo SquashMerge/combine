@@ -3,7 +3,9 @@ import type { DecimalU64 } from '../../src/model/ids';
 import {
   EARLY_PANEL_REPLY_LIMIT,
   PANEL_FETCH_TIMEOUT_MS,
+  type ExecutionManifest,
   type PanelContent,
+  type PanelResultContent,
   PanelRequestError,
   PanelReplies,
   type PanelsChanged,
@@ -159,5 +161,48 @@ describe('PanelReplies', () => {
     replies.onEvent(panel(1));
     await expect(second).resolves.toBe(content);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('waitResult_resolves_with_the_result_and_refuses_another_reply', async () => {
+    const replies = new PanelReplies();
+    const result = { space: '/work', panel: 'p', resultId: '5' as DecimalU64 } as PanelResultContent;
+    const waiting = replies.waitResult('h1', req(1));
+    replies.onEvent({ kind: 'result', hostId: 'h1', request: req(1), result });
+    await expect(waiting).resolves.toBe(result);
+    replies.onEvent(panel(2));
+    await expect(replies.waitResult('h1', req(2))).rejects.toMatchObject({
+      message: 'The host sent an unexpected reply.',
+    });
+  });
+
+  it('waitManifest_resolves_with_the_manifest_and_carries_the_daemons_error', async () => {
+    const replies = new PanelReplies();
+    const manifest = { space: '/work', panel: 'p', manifestHash: 'ab' } as ExecutionManifest;
+    replies.onEvent({ kind: 'manifest', hostId: 'h1', request: req(1), manifest });
+    await expect(replies.waitManifest('h1', req(1))).resolves.toBe(manifest);
+    const waiting = replies.waitManifest('h1', req(2));
+    replies.onEvent(failure(2));
+    await expect(waiting).rejects.toMatchObject({ code: 'unknown_panel' });
+  });
+
+  it('waitDone_accepts_approved', async () => {
+    const replies = new PanelReplies();
+    const waiting = replies.waitDone('h1', req(1));
+    replies.onEvent({
+      kind: 'approved',
+      hostId: 'h1',
+      request: req(1),
+      space: '/work',
+      panel: 'p',
+      manifestHash: 'ab',
+    });
+    await expect(waiting).resolves.toBeUndefined();
+    replies.onEvent({
+      kind: 'manifest',
+      hostId: 'h1',
+      request: req(2),
+      manifest: { space: '/work', panel: 'p', manifestHash: 'ab' } as ExecutionManifest,
+    });
+    await expect(replies.waitDone('h1', req(2))).rejects.toBeInstanceOf(PanelRequestError);
   });
 });

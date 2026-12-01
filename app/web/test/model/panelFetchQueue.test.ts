@@ -122,4 +122,26 @@ describe('PanelFetchQueue', () => {
     sent[1]?.resolve();
     await expect(otherHost).resolves.toBeDefined();
   });
+
+  it('carries_an_argument_to_the_send_and_replaces_a_waiting_call_with_the_newest', async () => {
+    const sent: { panel: string; arg: string }[] = [];
+    const queue = new PanelFetchQueue<string, string>(
+      (_host, _space, panel, arg) =>
+        new Promise<string>((resolve) => {
+          sent.push({ panel, arg });
+          setTimeout(() => resolve(`${panel}:${arg}`), 0);
+        }),
+      1,
+    );
+    const first = queue.fetch(A, '/w', 'p', false, 'r1');
+    const stale = queue.fetch(A, '/w', 'q', false, 'r2');
+    const fresh = queue.fetch(A, '/w', 'q', false, 'r3');
+    await expect(stale).rejects.toMatchObject({ code: 'superseded' });
+    await expect(first).resolves.toBe('p:r1');
+    await expect(fresh).resolves.toBe('q:r3');
+    expect(sent).toEqual([
+      { panel: 'p', arg: 'r1' },
+      { panel: 'q', arg: 'r3' },
+    ]);
+  });
 });

@@ -268,6 +268,18 @@ fn block(panel: &Panel, manifest: &Manifest) -> Vec<String> {
     lines
 }
 
+/// What `approve` shows: the panel's block, with its space after the first line and the other
+/// panels of the space with the same manifest before the hash.
+fn sheet(panel: &Panel, manifest: &Manifest, also: &[String]) -> Vec<String> {
+    let mut lines = block(panel, manifest);
+    lines.insert(1, format!("  space: {}", quote_word(&manifest.space)));
+    if !also.is_empty() {
+        let at = lines.len() - 1;
+        lines.insert(at, format!("  also: {}", also.join(", ")));
+    }
+    lines
+}
+
 fn sha256_hex(text: &str) -> String {
     Sha256::digest(text.as_bytes())
         .iter()
@@ -558,13 +570,7 @@ fn approve(session: &mut Session, confirm: &mut dyn Confirm, hash: &str) -> Step
             return Ok(());
         }
     };
-    let mut lines = block(&found.status, &found.manifest);
-    lines.insert(1, format!("  space: {}", quote_word(&found.manifest.space)));
-    if !found.also.is_empty() {
-        let at = lines.len() - 1;
-        lines.insert(at, format!("  also: {}", found.also.join(", ")));
-    }
-    let shown = lines.join("\n") + "\n";
+    let shown = sheet(&found.status, &found.manifest, &found.also).join("\n") + "\n";
     match confirm.confirm(&shown) {
         Ok(true) => {}
         Ok(false) => return refused("not approved; trust.json is unchanged"),
@@ -681,6 +687,58 @@ mod tests {
         assert!(!valid_hash(&"A1".repeat(32)));
         assert!(!valid_hash(&"a".repeat(63)));
         assert!(!valid_hash(&"g".repeat(64)));
+    }
+
+    /// The cases the app's approval sheet is checked against: the same input, the same lines.
+    #[test]
+    fn approval_sheet_lines_match_the_app_fixture() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../app/web/test/fixtures/approval-sheet.json"
+        );
+        let text = fs::read_to_string(path).expect("fixture is readable");
+        let cases: Value = serde_json::from_str(&text).expect("fixture is JSON");
+        let cases = cases.as_array().expect("an array of cases");
+        assert!(!cases.is_empty());
+        for case in cases {
+            let input = &case["input"];
+            let name = case["name"].as_str().expect("a name");
+            let manifest_text = input["manifest"].as_str().expect("manifest text");
+            let shown = parse_manifest(manifest_text).map(|manifest| {
+                let panel = Panel {
+                    id: input["panel"].as_str().expect("panel").to_owned(),
+                    approved: input["approved"] == json!(true),
+                    hash: input["manifestHash"].as_str().expect("hash").to_owned(),
+                    unapproved: input["unapprovedSettings"]
+                        .as_array()
+                        .expect("unapprovedSettings")
+                        .iter()
+                        .map(|key| key.as_str().expect("a key").to_owned())
+                        .collect(),
+                    params: input["params"].as_array().expect("params").clone(),
+                    manifest: Some(manifest_text.to_owned()),
+                };
+                let also: Vec<String> = input["also"]
+                    .as_array()
+                    .expect("also")
+                    .iter()
+                    .map(|id| id.as_str().expect("an ID").to_owned())
+                    .collect();
+                sheet(&panel, &manifest, &also)
+            });
+            let expected = match &case["lines"] {
+                Value::Null => None,
+                lines => Some(
+                    lines
+                        .as_array()
+                        .expect("lines")
+                        .iter()
+                        .map(|line| line.as_str().expect("a line").to_owned())
+                        .collect::<Vec<_>>(),
+                ),
+            };
+            assert_eq!(shown, expected, "{name}");
+        }
     }
 
     fn approval(hash: &str) -> ManifestApproval {

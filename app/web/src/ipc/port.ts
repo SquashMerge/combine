@@ -2,7 +2,13 @@ import type { ClientSpaceState, ClientState } from '../model/clientState';
 import type { HostsSnapshot } from '../model/hosts';
 import type { DecimalU64, HostId, TermId } from '../model/ids';
 import type { LayoutEvent, LayoutOp } from '../model/layout';
-import type { PanelContent, PanelsEvent, RenderReport } from '../model/panels';
+import type {
+  ExecutionManifest,
+  PanelContent,
+  PanelResultContent,
+  PanelsEvent,
+  RenderReport,
+} from '../model/panels';
 import type { SpawnSource, TemplateList } from '../model/spawn';
 import type { ActionSession } from '../model/terminalActions';
 
@@ -66,6 +72,18 @@ export interface PanelPort {
   onPanelsEvent(listener: (event: PanelsEvent) => void): Promise<Unsubscribe>;
   /** Through the host's PanelFetchQueue; rejects with PanelRequestError. */
   fetchPanel(hostId: HostId, space: string, panel: string, urgent: boolean): Promise<PanelContent>;
+  /** A plugin panel's result as announced under `resultId`, through its own limited queue; rejects with PanelRequestError (code `result_gone` once another result replaced it). */
+  fetchResult(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    resultId: DecimalU64,
+    urgent: boolean,
+  ): Promise<PanelResultContent>;
+  /** What approving a plugin panel would approve; rejects with PanelRequestError. */
+  fetchExecutionManifest(hostId: HostId, space: string, panel: string): Promise<ExecutionManifest>;
+  /** Approves the manifest with `manifestHash`, the one the sheet showed; resolves when the daemon says it is recorded; rejects with PanelRequestError (code `manifest_changed` when the manifest moved on). */
+  approvePanel(hostId: HostId, space: string, panel: string, manifestHash: string): Promise<void>;
   /** Closes a panel and resolves when the daemon says it is closed; rejects with PanelRequestError. */
   closePanel(hostId: HostId, space: string, panel: string, revision: DecimalU64): Promise<void>;
   /** Keeps a scratch panel in the project and resolves when the daemon says it is kept; rejects with PanelRequestError. */

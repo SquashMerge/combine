@@ -23,7 +23,8 @@
             "type": "agent",
             "slot": "claude"
           },
-          "lifetime": "persistent"
+          "lifetime": "persistent",
+          "plugin": null
         },
         {
           "id": "notes",
@@ -35,7 +36,8 @@
           "createdBy": {
             "type": "user"
           },
-          "lifetime": "scratch"
+          "lifetime": "scratch",
+          "plugin": null
         }
       ],
       "closedPanels": [
@@ -78,7 +80,8 @@
             "type": "agent",
             "slot": "claude"
           },
-          "lifetime": "persistent"
+          "lifetime": "persistent",
+          "plugin": null
         },
         {
           "id": "notes",
@@ -90,7 +93,8 @@
           "createdBy": {
             "type": "user"
           },
-          "lifetime": "scratch"
+          "lifetime": "scratch",
+          "plugin": null
         }
       ],
       "closedPanels": [
@@ -106,6 +110,70 @@
           "reason": "panel.json can't be used"
         }
       ],
+      "error": null
+    }
+  },
+  "plugins": {
+    "kind": "list",
+    "hostId": "host-1",
+    "request": null,
+    "list": {
+      "space": "/work",
+      "panels": [
+        {
+          "id": "prs",
+          "title": "Pull requests",
+          "renderer": "records",
+          "revision": "3",
+          "state": "validated",
+          "error": null,
+          "createdBy": {
+            "type": "user"
+          },
+          "lifetime": "persistent",
+          "plugin": {
+            "reference": "gh@1/prs",
+            "refresh": {
+              "policy": "interval",
+              "intervalSecs": 60
+            },
+            "manifestHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "announcement": {
+              "resultId": "9007199254740993",
+              "generation": "4",
+              "descriptorHash": "abababababababababababababababababababababababababababababababab",
+              "recordType": "combine/row@1",
+              "bytes": 2048,
+              "records": 12,
+              "errors": 1,
+              "recordsCapped": false,
+              "asOfMs": 1767225600000,
+              "finishedMs": 1767225601500,
+              "mark": "current"
+            }
+          }
+        },
+        {
+          "id": "fresh",
+          "title": null,
+          "renderer": "records",
+          "revision": "1",
+          "state": "untrusted",
+          "error": null,
+          "createdBy": {
+            "type": "user"
+          },
+          "lifetime": "persistent",
+          "plugin": {
+            "reference": "gh@1/issues",
+            "refresh": null,
+            "manifestHash": null,
+            "announcement": null
+          }
+        }
+      ],
+      "closedPanels": [],
+      "skipped": [],
       "error": null
     }
   },
@@ -132,8 +200,81 @@
       "renderer": "markdown",
       "source": "# Notes\n",
       "state": "validated",
-      "error": null
+      "error": null,
+      "descriptor": null,
+      "result": null
     }
+  },
+  "result": {
+    "kind": "result",
+    "hostId": "host-1",
+    "request": "14",
+    "result": {
+      "space": "/work",
+      "panel": "prs",
+      "resultId": "9007199254740993",
+      "descriptorHash": "abababababababababababababababababababababababababababababababab",
+      "descriptor": {
+        "record_type": "combine/row@1",
+        "columns": [
+          {
+            "id": "title",
+            "label": "Title",
+            "type": "text"
+          },
+          {
+            "id": "state",
+            "label": "State",
+            "type": "state"
+          }
+        ],
+        "x_axis": null
+      },
+      "result": {
+        "schema": "combine/row@1",
+        "records": [
+          {
+            "title": "Fix it",
+            "state": "open"
+          }
+        ],
+        "errors": []
+      }
+    }
+  },
+  "manifest": {
+    "kind": "manifest",
+    "hostId": "host-1",
+    "request": "15",
+    "manifest": {
+      "space": "/work",
+      "panel": "prs",
+      "manifestHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "approved": false,
+      "manifest": "{\"version\":1}",
+      "params": [
+        {
+          "name": "state",
+          "value": "open",
+          "from": "setting",
+          "setting": "gh.state"
+        }
+      ],
+      "unapprovedSettings": [
+        "gh.state"
+      ],
+      "also": [
+        "issues"
+      ]
+    }
+  },
+  "approved": {
+    "kind": "approved",
+    "hostId": "host-1",
+    "request": "16",
+    "space": "/work",
+    "panel": "prs",
+    "manifestHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
   },
   "error": {
     "kind": "error",

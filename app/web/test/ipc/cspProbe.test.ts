@@ -129,4 +129,19 @@ describe('withCspProbe', () => {
       },
     });
   });
+
+  it('forwards_the_data_panel_methods', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const result = port.fetchResult(host, '/work', 'p', '5' as DecimalU64, true);
+    const manifest = port.fetchExecutionManifest(host, '/work', 'p');
+    const approved = port.approvePanel(host, '/work', 'p', 'ab'.repeat(32));
+    expect(inner.resultSends).toMatchObject([{ panel: 'p', resultId: '5' }]);
+    expect(inner.manifestSends).toMatchObject([{ panel: 'p' }]);
+    expect(inner.actions).toMatchObject([{ kind: 'approve', panel: 'p', manifestHash: 'ab'.repeat(32) }]);
+    inner.actions.forEach((action) => action.resolve());
+    await expect(approved).resolves.toBeUndefined();
+    void result.catch(() => undefined);
+    void manifest.catch(() => undefined);
+  });
 });

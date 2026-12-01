@@ -13,13 +13,21 @@ use combine_app::hosts::panels::PanelReply;
 use combine_app::hosts::session::LayoutSink;
 use combine_protocol::{ErrorCode, HostId, LayoutSnapshot, Panels, RequestId, TermId};
 use combined::adapters::fs::data_dir::DataDir;
-use combined::model::{SpaceId, SpawnSpec};
+use combined::core::LayoutTiming;
+use combined::model::{Scope, SpaceId, SpawnSpec};
+use combined::ports::FileStore;
 use combined::ports::TerminalBackend;
 use combined::rpc::socket::{bind, MAX_SOCKET_PATH};
 use combined::rpc::{self, PanelHandle, ServeOptions, ServerHandle};
-use combined::testing::{fresh_dir, FakeBackend, FakeConfig, FakeControl};
+use combined::testing::{
+    fresh_dir, FakeBackend, FakeConfig, FakeControl, FakeDiagramCheck, FakeWallClock,
+    FixedHostTrust, HeldLoaderEngine, MemoryFileStore, MemoryScratchStore, START_WALL_MS,
+    TEST_TIMING,
+};
 use combined::wiring::ids::IdReservation;
+use combined::wiring::panels::PanelParts;
 use combined::wiring::server_parts;
+use combined::wiring::server_parts_with_panels;
 
 /// `/tmp/c48-<8 random hex digits>`, always new, mode 0700, removed on drop.
 pub struct ScratchDir {
@@ -179,6 +187,139 @@ impl PanelDaemon {
             self.socket.display()
         );
         &self.socket
+    }
+}
+
+const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
+"capabilities":{"cli":["jira-search"]},
+"panels":{"log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#;
+const LOADER: &str = "export default function load(ctx) { return []; }";
+
+/// A `combine/log@1` result of `lines` lines, as a loader returns it.
+pub fn log_result(lines: usize) -> String {
+    let records: Vec<String> = (0..lines)
+        .map(|n| format!(r#"{{"at":"2023-11-14T22:13:20.000Z","text":"line {n}"}}"#))
+        .collect();
+    format!(
+        r#"{{"type":"combine/log@1","records":[{}],"as_of":"2023-11-14T22:13:20.500Z"}}"#,
+        records.join(",")
+    )
+}
+
+/// A daemon on the fake backend with the `jira` plugin installed for the host, one plugin panel
+/// `panel` waiting for approval, and a loader engine the test answers by hand. It serves under a
+/// valid host ID, which the in-process server of `combined::testing` doesn't.
+pub struct PluginDaemon {
+    pub engine: HeldLoaderEngine,
+    pub panel: String,
+    space: SpaceId,
+    socket: PathBuf,
+    server: Option<ServerHandle>,
+}
+
+impl PluginDaemon {
+    pub fn start(scratch: &ScratchDir, host_id: &str, panel: &str) -> PluginDaemon {
+        let root = scratch.path.join("plugin");
+        let data_path = root.join("data");
+        let work = root.join("work");
+        fs::create_dir_all(work.join(".git")).expect("create the project");
+        let (backend, _control) = FakeBackend::new(FakeConfig::default());
+        let spec = SpawnSpec {
+            argv: vec!["sh".to_string()],
+            cwd: work.to_string_lossy().into_owned(),
+            env: Default::default(),
+            labels: Default::default(),
+            cols: 80,
+            rows: 24,
+        };
+        futures::executor::block_on(TerminalBackend::spawn(&*backend, spec))
+            .expect("seed a terminal");
+        let space = SpaceId(work.to_string_lossy().into_owned());
+        let store = Arc::new(MemoryFileStore::new());
+        store.write_outside(
+            &space,
+            &format!("panels/{panel}/panel.json"),
+            br#"{"version":1,"plugin":"jira@1/log","title":"Issues"}"#.to_vec(),
+        );
+        let trust = Arc::new(FixedHostTrust::new());
+        trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
+        let engine = HeldLoaderEngine::new();
+
+        let data_dir = DataDir::open(&data_path).expect("open the data dir");
+        let (ids, id_base) = IdReservation::start(&data_dir.ids_json()).expect("reserve IDs");
+        let socket_path = data_path.join("combined.sock");
+        let socket = bind(&socket_path).expect("bind the socket");
+        let backend: Arc<dyn TerminalBackend> = backend;
+        let host_id = HostId(host_id.to_string());
+        let served: Arc<dyn FileStore> = store;
+        let loader = engine.clone();
+        let server = rpc::spawn(
+            socket,
+            move || {
+                drop(data_dir);
+                let mut parts = server_parts_with_panels(
+                    backend,
+                    id_base,
+                    host_id,
+                    ids,
+                    served,
+                    LayoutTiming::default(),
+                    PanelParts {
+                        diagram_check: Arc::new(FakeDiagramCheck::new()),
+                        wall_clock: Arc::new(FakeWallClock::new(START_WALL_MS)),
+                        scratch: Arc::new(MemoryScratchStore::new()),
+                        timing: TEST_TIMING,
+                        loader: Arc::new(loader),
+                    },
+                )
+                .expect("build the server");
+                parts.host_trust = trust;
+                parts
+            },
+            ServeOptions::default(),
+        )
+        .expect("start the server");
+        PluginDaemon {
+            engine,
+            panel: panel.to_string(),
+            space,
+            socket: socket_path,
+            server: Some(server),
+        }
+    }
+
+    pub fn space(&self) -> &SpaceId {
+        &self.space
+    }
+
+    /// The socket, after checking it is short enough and not herdr-core's.
+    pub fn checked_socket(&self) -> &Path {
+        let socket = self.socket.as_path();
+        assert!(socket.as_os_str().len() <= MAX_SOCKET_PATH);
+        assert_eq!(
+            herdr_core_socket_refusal(socket, &SocketGuardEnv::from_process()),
+            None,
+            "{} must not look like a herdr-core socket",
+            socket.display()
+        );
+        socket
+    }
+
+    pub fn stop(&mut self) {
+        let mut server = self.server.take().expect("the daemon is running");
+        assert!(
+            server.shutdown().is_none(),
+            "the server stopped with an error"
+        );
+    }
+
+    /// Answers the first held run with a loader that returned `text`.
+    pub fn finish_run(&self, text: &str) {
+        assert!(self.engine.wait_for_runs(1), "the loader never ran");
+        self.engine.finish(
+            0,
+            Ok(HeldLoaderEngine::returned(text, START_WALL_MS + 1_000)),
+        );
     }
 }
 
