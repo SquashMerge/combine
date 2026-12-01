@@ -586,8 +586,10 @@ fn a_changed_or_removed_entry_drops_its_cache_and_dedup_slots() {
     // isn't joined by a call under the new definition.
     thread::scope(|scope| {
         let _release = Release(&rig);
-        let old = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":2}"), 60_000)));
+        // Count the starts before the old call runs: read after the spawn, the count could
+        // already include its start, and the wait below would then wait for one too many.
         let started = rig.runner.starts();
+        let old = scope.spawn(|| rig.broker.run(call("gen", Some("{\"n\":2}"), 60_000)));
         assert!(rig.runner.wait_for_starts(started + 1));
         assert!(rig.broker.wait_for_waiting(1));
         let mut changed = entries();
