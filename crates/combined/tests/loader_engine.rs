@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use combined::adapters::loader::{
-    DiagramLimits, LoaderLimits, PeleDiagramCheck, QuickJsLoaderEngine,
+    DiagramLimits, LoaderLimits, PeleDiagramCheck, QuickJsLoaderEngine, LOADER_QUEUE,
 };
 use combined::ports::{
     DiagramCheck, DiagramVerdict, LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput,
-    LoaderRequest, RunErrorCode, WallClock,
+    LoaderRequest, RunErrorCode, WallClock, LOADER_WORKERS,
 };
 use serde_json::{json, Value};
 
@@ -606,32 +606,66 @@ async fn a_replaced_json_stringify_returns_its_text() {
     assert_eq!(text(output(&source).await), "[1]");
 }
 
-/// A `CliSources` whose `hold` call blocks until [`Gate::open`], and which records the order in
-/// which loaders called it.
+/// One call into a [`Gate`]: which label, and the thread it ran on.
+struct Entry {
+    label: String,
+    thread: std::thread::ThreadId,
+    thread_name: Option<String>,
+}
+
+#[derive(Default)]
+struct GateState {
+    open: bool,
+    /// Calls let through one at a time while the gate is shut.
+    permits: usize,
+    order: Vec<Entry>,
+    inside: usize,
+    most_inside: usize,
+}
+
+/// A `CliSources` whose calls block until [`Gate::open`] or [`Gate::release_one`], and which
+/// records the order in which loaders called it, on which thread, and how many were inside.
 #[derive(Default)]
 struct Gate {
-    state: std::sync::Mutex<(bool, Vec<String>)>,
+    state: std::sync::Mutex<GateState>,
     changed: std::sync::Condvar,
 }
 
 impl Gate {
-    fn lock(&self) -> std::sync::MutexGuard<'_, (bool, Vec<String>)> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn open(&self) {
-        self.lock().0 = true;
+        self.lock().open = true;
+        self.changed.notify_all();
+    }
+
+    /// Lets one blocked call through.
+    fn release_one(&self) {
+        self.lock().permits += 1;
         self.changed.notify_all();
     }
 
     fn order(&self) -> Vec<String> {
-        self.lock().1.clone()
+        self.lock()
+            .order
+            .iter()
+            .map(|entry| entry.label.clone())
+            .collect()
+    }
+
+    /// [`Gate::entered`], failing the test if the calls don't arrive in 5 s.
+    async fn entered_within(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered(count))
+            .await
+            .expect("the calls entered the gate in time");
     }
 
     async fn entered(&self, count: usize) {
-        while self.order().len() < count {
+        while self.lock().order.len() < count {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -640,13 +674,23 @@ impl Gate {
 impl combined::ports::CliSources for Gate {
     fn run(&self, call: combined::ports::CliCall) -> combined::ports::CliAnswer {
         let mut state = self.lock();
-        state.1.push(call.label.clone());
-        while !state.0 {
+        state.order.push(Entry {
+            label: call.label.clone(),
+            thread: std::thread::current().id(),
+            thread_name: std::thread::current().name().map(str::to_owned),
+        });
+        state.inside += 1;
+        state.most_inside = state.most_inside.max(state.inside);
+        while !state.open && state.permits == 0 {
             state = self
                 .changed
                 .wait(state)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        if !state.open {
+            state.permits -= 1;
+        }
+        state.inside -= 1;
         combined::ports::CliAnswer::denied()
     }
 
@@ -655,13 +699,17 @@ impl combined::ports::CliSources for Gate {
     }
 }
 
-fn gated(gate: &Arc<Gate>) -> QuickJsLoaderEngine {
+fn gated_with(gate: &Arc<Gate>, limits: LoaderLimits) -> QuickJsLoaderEngine {
     let sources: Arc<dyn combined::ports::CliSources> = gate.clone();
     QuickJsLoaderEngine::start_with_sources(
-        LoaderLimits::default(),
+        limits,
         Arc::new(FixedClock(1_700_000_000_000)),
         sources,
     )
+}
+
+fn gated(gate: &Arc<Gate>) -> QuickJsLoaderEngine {
+    gated_with(gate, LoaderLimits::default())
 }
 
 /// A loader that calls CLI source `label` and returns whatever came of it.
@@ -692,17 +740,29 @@ async fn scheduled_runs_have_their_own_admission_and_run_loader_keeps_its_busy_r
         matches!(second, Some(Err(LoaderEngineError::Busy { .. }))),
         "a second scheduled run is busy: {second:?}"
     );
-    let mut loaders: Vec<_> = (0..5)
+    assert_eq!(
+        second.expect("answers at once").unwrap_err().to_string(),
+        "the loader engine is busy: every place it has for this kind of run is taken; try again later"
+    );
+    let mut loaders: Vec<_> = (0..LOADER_WORKERS + LOADER_QUEUE)
         .map(|_| Box::pin(engine.run_in(space(), calling("hold"))))
         .collect();
     for run in &mut loaders {
         assert!(run.now_or_never().is_none());
     }
-    let sixth = Box::pin(engine.run_in(space(), calling("hold"))).now_or_never();
+    let next = Box::pin(engine.run_in(space(), calling("hold"))).now_or_never();
+    let busy = next.expect("the next answers at once");
     assert_eq!(
-        sixth.expect("a sixth answers at once"),
-        Err(LoaderEngineError::Busy { queued: 4 })
+        busy,
+        Err(LoaderEngineError::Busy {
+            queued: LOADER_QUEUE
+        })
     );
+    assert_eq!(
+        busy.unwrap_err().to_string(),
+        "the loader engine is busy: every worker is running a loader and 4 more are waiting; try again later"
+    );
+    gate.entered_within(LOADER_WORKERS).await;
     gate.open();
     scheduled.await.expect("the scheduled run finishes");
     for run in loaders {
@@ -718,16 +778,98 @@ async fn scheduled_and_run_loader_runs_share_one_fifo() {
 
     let gate = Arc::new(Gate::default());
     let engine = gated(&gate);
+    let mut workers: Vec<_> = (0..LOADER_WORKERS)
+        .map(|_| Box::pin(engine.run_in(space(), calling("w"))))
+        .collect();
+    for run in &mut workers {
+        assert!(run.now_or_never().is_none());
+    }
     let mut first = Box::pin(engine.run_in(space(), calling("a")));
     assert!((&mut first).now_or_never().is_none());
     let mut second = Box::pin(engine.run_scheduled(space(), calling("b")));
     assert!((&mut second).now_or_never().is_none());
     let mut third = Box::pin(engine.run_in(space(), calling("c")));
     assert!((&mut third).now_or_never().is_none());
-    gate.entered(1).await;
+    gate.entered_within(LOADER_WORKERS).await;
+    for entered in 1..=3 {
+        gate.release_one();
+        gate.entered_within(LOADER_WORKERS + entered).await;
+    }
     gate.open();
+    for run in workers {
+        run.await.expect("a run");
+    }
     first.await.expect("a run");
     second.await.expect("a run");
     third.await.expect("a run");
-    assert_eq!(gate.order(), ["a", "b", "c"]);
+    let order = gate.order();
+    assert_eq!(order[LOADER_WORKERS..], ["a", "b", "c"]);
+    assert!(order[..LOADER_WORKERS].iter().all(|label| label == "w"));
+}
+
+#[tokio::test]
+async fn run_loader_runs_use_every_worker_at_once() {
+    let gate = Arc::new(Gate::default());
+    let engine = Arc::new(gated(&gate));
+    let runs: Vec<_> = (0..LOADER_WORKERS + LOADER_QUEUE)
+        .map(|_| {
+            let engine = Arc::clone(&engine);
+            tokio::spawn(async move { engine.run_in(space(), calling("hold")).await })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered(LOADER_WORKERS))
+        .await
+        .expect("every worker has a run inside before any ends");
+    gate.open();
+    for run in runs {
+        run.await.expect("the task ends").expect("a run");
+    }
+    let state = gate.lock();
+    assert_eq!(state.most_inside, LOADER_WORKERS);
+    assert_eq!(state.order.len(), LOADER_WORKERS + LOADER_QUEUE);
+    let first: Vec<_> = state.order[..LOADER_WORKERS].iter().collect();
+    let threads: std::collections::HashSet<_> = first.iter().map(|entry| entry.thread).collect();
+    assert_eq!(threads.len(), LOADER_WORKERS);
+    assert!(first
+        .iter()
+        .all(|entry| entry.thread_name.as_deref() == Some("combined-loader-run")));
+}
+
+#[tokio::test]
+async fn a_run_past_its_heap_cap_fails_without_affecting_the_others() {
+    use futures::FutureExt;
+
+    let _serial = SERIAL.lock().await;
+    let gate = Arc::new(Gate::default());
+    let engine = gated_with(
+        &gate,
+        LoaderLimits {
+            time_limit: Duration::from_secs(5),
+            memory_limit: 8 * 1024 * 1024,
+            ..LoaderLimits::default()
+        },
+    );
+    let holder = body(
+        r#"const keep = new Array(1e5).fill(1); try { await ctx.cli.run("hold"); } catch (e) {} return keep.length;"#,
+    );
+    let mut held = Box::pin(engine.run(request(&holder, "{}")));
+    assert!((&mut held).now_or_never().is_none());
+    gate.entered(1).await;
+    let greedy = body("const a = []; for (;;) a.push(new Array(1e5).fill(0));");
+    let capped = engine.run(request(&greedy, "{}")).await.expect("a run");
+    let capped = failure(capped.output);
+    assert_eq!(capped.code, RunErrorCode::MemoryLimit);
+    assert!(
+        capped.summary.contains("8388608-byte memory limit"),
+        "{}",
+        capped.summary
+    );
+    gate.open();
+    let held = held.await.expect("the held run finishes");
+    assert_eq!(text(held.output), "100000");
+    let next = engine
+        .run(request(&body("return [];"), "{}"))
+        .await
+        .expect("a run");
+    assert_eq!(text(next.output), "[]");
 }

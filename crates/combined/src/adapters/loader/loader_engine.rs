@@ -1,11 +1,13 @@
-//! The loader adapter's [`LoaderEngine`]: loaders run one at a time, in a QuickJS runtime apart
-//! from the diagram check's. The `combined-loader` thread supervises a worker thread that owns
-//! the runtime, and replaces a worker stuck past its deadline. Names no JS engine.
+//! The loader adapter's [`LoaderEngine`]: loaders run on a pool of worker threads, each with a
+//! QuickJS runtime of its own, apart from the diagram check's. The `combined-loader` thread
+//! hands each run to a free worker, watches every worker's deadline, and replaces a worker
+//! stuck past its deadline. Names no JS engine.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tokio::sync::oneshot;
@@ -16,10 +18,10 @@ use crate::model::{cut_json, SpaceId};
 use crate::ports::{
     CliSources, LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest,
     LoaderRun, NoCliSources, RunErrorCode, SourceCatalog, Trace, WallClock, ENGINE_CONCURRENCY,
-    LOADER_MESSAGE_MAX_BYTES,
+    LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
 };
 
-/// How many runs may wait behind the one in flight.
+/// How many `run_loader` runs may wait while every worker is busy.
 pub const LOADER_QUEUE: usize = 4;
 
 /// Each loader runtime's heap cap, sized from `sh tools/loader-bench` (SPEC.md, Loaders, The
@@ -30,14 +32,23 @@ pub const LOADER_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 /// native code that the deadline can't interrupt.
 pub const LOADER_GRACE: Duration = Duration::from_secs(1);
 
-/// How many given-up workers may still be running while a fresh worker serves runs. Past that,
-/// with no worker left to serve, runs are answered `Unavailable` until one of them ends, so at
-/// most two worker threads, and two runtimes, exist at once.
-pub const ABANDONED_WORKERS_MAX: usize = 1;
+/// How many given-up workers may still be running beside a full pool. Each one past that
+/// leaves a place in the pool empty until one ends, so at most
+/// `LOADER_WORKERS + ABANDONED_WORKERS_MAX` worker threads, and runtimes, exist at once.
+pub const ABANDONED_WORKERS_MAX: usize = 4;
 
-/// Why a run is refused while given-up workers are still stuck.
-const STUCK: &str =
-    "two loader runs are stuck in native code the time limit can't stop; runs resume when one ends";
+const _: () = assert!(LOADER_WORKERS >= 3 && LOADER_WORKERS <= 4);
+const _: () = assert!(LOADER_WORKERS + ABANDONED_WORKERS_MAX <= 8);
+const _: () =
+    assert!((LOADER_WORKERS + ABANDONED_WORKERS_MAX) * LOADER_MEMORY_LIMIT <= 256 * 1024 * 1024);
+
+/// Why a run is refused when every worker is given up and still stuck.
+fn stuck() -> String {
+    format!(
+        "{} loader runs are stuck in native code the time limit can't stop; runs resume when one ends",
+        LOADER_WORKERS + ABANDONED_WORKERS_MAX
+    )
+}
 
 /// The caps a [`QuickJsLoaderEngine`] enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +57,7 @@ pub struct LoaderLimits {
     pub time_limit: Duration,
     /// Each worker runtime's heap cap. It is the heap, not the process.
     pub memory_limit: usize,
-    /// How many runs may wait behind the one in flight.
+    /// How many `run_loader` runs may wait while every worker is busy.
     pub queue: usize,
     /// How long past `time_limit` the engine waits before it gives a run up as stuck.
     pub grace: Duration,
@@ -88,16 +99,32 @@ pub(super) struct Job {
     pub(super) ticket: Ticket,
 }
 
-/// Loaders in QuickJS on a worker thread of their own: one run in flight and
-/// [`LoaderLimits::queue`] waiting, shared by every caller of this engine. Scheduled runs have
-/// [`ENGINE_CONCURRENCY`] place of their own beside them, and every run goes through one FIFO.
+/// What the `combined-loader` thread waits on: a run to serve, a worker's answer, a worker's end,
+/// or the engine's drop.
+enum Event {
+    Job(Job),
+    Done { worker: u64, output: WorkerOutput },
+    Ended { worker: u64 },
+    Stop,
+}
+
+/// Loaders in QuickJS on a pool of up to [`LOADER_WORKERS`] worker threads, each with a runtime
+/// of its own, and [`LoaderLimits::queue`] `run_loader` runs waiting, shared by every caller of
+/// this engine. Scheduled runs have [`ENGINE_CONCURRENCY`] place of their own beside them, and
+/// every run goes through one FIFO to whichever worker is free.
 pub struct QuickJsLoaderEngine {
     limits: LoaderLimits,
-    jobs: mpsc::Sender<Job>,
+    events: mpsc::Sender<Event>,
     admitted: Arc<AtomicUsize>,
     scheduled: Arc<AtomicUsize>,
     refused: Option<String>,
     sources: Arc<dyn CliSources>,
+}
+
+impl Drop for QuickJsLoaderEngine {
+    fn drop(&mut self) {
+        let _ = self.events.send(Event::Stop);
+    }
 }
 
 fn stopped() -> LoaderEngineError {
@@ -105,8 +132,8 @@ fn stopped() -> LoaderEngineError {
 }
 
 impl QuickJsLoaderEngine {
-    /// Spawns the `combined-loader` thread, which starts a worker on the first run and then
-    /// serves runs in order. Returns at once. Zero limits, or a thread that won't start, leave
+    /// Spawns the `combined-loader` thread, which starts workers as runs need them and serves
+    /// runs in order. Returns at once. Zero limits, or a thread that won't start, leave
     /// an engine that answers every run with `Unavailable`.
     pub fn start(limits: LoaderLimits, wall: Arc<dyn WallClock>) -> QuickJsLoaderEngine {
         QuickJsLoaderEngine::start_with_sources(limits, wall, Arc::new(NoCliSources))
@@ -118,20 +145,21 @@ impl QuickJsLoaderEngine {
         wall: Arc<dyn WallClock>,
         sources: Arc<dyn CliSources>,
     ) -> QuickJsLoaderEngine {
-        let (jobs, inbox) = mpsc::channel();
+        let (events, inbox) = mpsc::channel();
         let served = Arc::clone(&sources);
+        let workers_events = events.clone();
         let refused = if limits.time_limit.is_zero() || limits.memory_limit == 0 {
             Some("the loader engine's limits must be non-zero".to_owned())
         } else {
             std::thread::Builder::new()
                 .name("combined-loader".into())
-                .spawn(move || supervise(limits, &served, &inbox, wall.as_ref()))
+                .spawn(move || supervise(limits, &served, &workers_events, &inbox, wall.as_ref()))
                 .err()
                 .map(|error| format!("cannot start the loader thread: {error}"))
         };
         QuickJsLoaderEngine {
             limits,
-            jobs,
+            events,
             admitted: Arc::new(AtomicUsize::new(0)),
             scheduled: Arc::new(AtomicUsize::new(0)),
             refused,
@@ -146,11 +174,11 @@ impl QuickJsLoaderEngine {
 
     /// An engine with no thread: its jobs wait in the returned receiver.
     #[cfg(test)]
-    fn unserved(limits: LoaderLimits) -> (QuickJsLoaderEngine, mpsc::Receiver<Job>) {
-        let (jobs, inbox) = mpsc::channel();
+    fn unserved(limits: LoaderLimits) -> (QuickJsLoaderEngine, mpsc::Receiver<Event>) {
+        let (events, inbox) = mpsc::channel();
         let engine = QuickJsLoaderEngine {
             limits,
-            jobs,
+            events,
             admitted: Arc::new(AtomicUsize::new(0)),
             scheduled: Arc::new(AtomicUsize::new(0)),
             refused: None,
@@ -161,7 +189,11 @@ impl QuickJsLoaderEngine {
 
     fn admit(&self, class: Admission) -> Result<Ticket, LoaderEngineError> {
         let (count, places, queued) = match class {
-            Admission::RunLoader => (&self.admitted, self.limits.queue + 1, self.limits.queue),
+            Admission::RunLoader => (
+                &self.admitted,
+                LOADER_WORKERS + self.limits.queue,
+                self.limits.queue,
+            ),
             Admission::Scheduled => (&self.scheduled, ENGINE_CONCURRENCY, 0),
         };
         let before = count.fetch_add(1, Ordering::SeqCst);
@@ -184,13 +216,13 @@ impl QuickJsLoaderEngine {
         }
         let ticket = self.admit(class)?;
         let (reply, answer) = oneshot::channel();
-        self.jobs
-            .send(Job {
+        self.events
+            .send(Event::Job(Job {
                 request,
                 space,
                 reply,
                 ticket,
-            })
+            }))
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
     }
@@ -227,104 +259,259 @@ impl LoaderEngine for QuickJsLoaderEngine {
 
 /// A worker thread and its runtime, serving one run at a time.
 struct Worker {
+    id: u64,
     requests: mpsc::Sender<WorkerRequest>,
-    outputs: Receiver<WorkerOutput>,
     /// Set when the worker's thread ends, however it ends.
     ended: Arc<AtomicBool>,
 }
 
-/// Marks its worker ended when dropped, so on unwinding too.
-struct EndMark(Arc<AtomicBool>);
+/// Marks its worker ended and tells the supervisor when dropped, so on unwinding too.
+struct EndMark {
+    ended: Arc<AtomicBool>,
+    worker: u64,
+    events: mpsc::Sender<Event>,
+}
 
 impl Drop for EndMark {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.ended.store(true, Ordering::SeqCst);
+        let _ = self.events.send(Event::Ended {
+            worker: self.worker,
+        });
     }
 }
 
-fn spawn_worker(limits: LoaderLimits, sources: Arc<dyn CliSources>) -> Result<Worker, String> {
+fn spawn_worker(
+    id: u64,
+    limits: LoaderLimits,
+    sources: Arc<dyn CliSources>,
+    events: &mpsc::Sender<Event>,
+) -> Result<Worker, String> {
     let (requests, inbox) = mpsc::channel();
-    let (answers, outputs) = mpsc::channel();
     let ended = Arc::new(AtomicBool::new(false));
-    let marker = EndMark(Arc::clone(&ended));
+    let marker = EndMark {
+        ended: Arc::clone(&ended),
+        worker: id,
+        events: events.clone(),
+    };
+    let answers = events.clone();
     std::thread::Builder::new()
         .name("combined-loader-run".into())
         .stack_size(ENGINE_STACK_BYTES)
         .spawn(move || {
             let _marker = marker;
-            loader_isolate::work(limits, &sources, &inbox, &answers);
+            loader_isolate::work(limits, &sources, &inbox, |output| {
+                answers.send(Event::Done { worker: id, output }).is_ok()
+            });
         })
         .map_err(|error| format!("cannot start a loader worker: {error}"))?;
     Ok(Worker {
+        id,
         requests,
-        outputs,
         ended,
     })
 }
 
-/// Runs on the `combined-loader` thread: hands each job to the worker in order and waits for it
-/// up to the time limit plus the grace. A worker still busy then is stuck in native code the
-/// deadline can't interrupt: its caller is answered `time_limit`, the worker is given up (no
-/// thread can be stopped safely; it ends when its call returns, and its runtime is never used
-/// again) and a fresh worker serves the next run. While more than [`ABANDONED_WORKERS_MAX`]
-/// given-up workers are still running, runs are answered `Unavailable`. A job's ticket is
-/// dropped before its reply is sent, so a caller that hears back finds its place free.
+/// A worker serving a run, and the run's caller.
+struct Running {
+    worker: Worker,
+    /// When the run is given up, or `None` if that instant can't be represented.
+    due: Option<Instant>,
+    reply: oneshot::Sender<Result<LoaderRun, LoaderEngineError>>,
+    ticket: Ticket,
+}
+
+/// Answers a run: a job's ticket is dropped before its reply is sent, so a caller that hears
+/// back finds its place free.
+fn answer(
+    reply: oneshot::Sender<Result<LoaderRun, LoaderEngineError>>,
+    ticket: Ticket,
+    output: WorkerOutput,
+    wall: &dyn WallClock,
+) {
+    let run = output.map(|(output, trace)| LoaderRun {
+        output,
+        trace,
+        finished_ms: wall.now_unix_ms(),
+    });
+    drop(ticket);
+    let _ = reply.send(run);
+}
+
+/// The `combined-loader` thread's state.
+struct Supervisor<'a> {
+    limits: LoaderLimits,
+    sources: &'a Arc<dyn CliSources>,
+    events: &'a mpsc::Sender<Event>,
+    wall: &'a dyn WallClock,
+    /// The one FIFO, for `run_loader` and scheduled runs alike.
+    waiting: VecDeque<Job>,
+    idle: Vec<Worker>,
+    running: Vec<Running>,
+    given_up: Vec<Arc<AtomicBool>>,
+    next_id: u64,
+}
+
+impl Supervisor<'_> {
+    /// Handles one event. False means the engine was dropped.
+    fn handle(&mut self, event: Event) -> bool {
+        match event {
+            Event::Job(job) => self.waiting.push_back(job),
+            Event::Done { worker, output } => {
+                // A late answer from a given-up worker finds no running entry and is dropped.
+                if let Some(at) = self.running.iter().position(|run| run.worker.id == worker) {
+                    let Running {
+                        worker,
+                        reply,
+                        ticket,
+                        ..
+                    } = self.running.swap_remove(at);
+                    self.idle.push(worker);
+                    answer(reply, ticket, output, self.wall);
+                }
+            }
+            Event::Ended { worker } => {
+                self.idle.retain(|idle| idle.id != worker);
+                if let Some(at) = self.running.iter().position(|run| run.worker.id == worker) {
+                    let run = self.running.swap_remove(at);
+                    answer(run.reply, run.ticket, Err(stopped()), self.wall);
+                }
+            }
+            Event::Stop => return false,
+        }
+        true
+    }
+
+    /// Gives up every worker past its deadline: it ends when its stuck call returns, and its
+    /// runtime is never used again.
+    fn give_up_overdue(&mut self) {
+        let now = Instant::now();
+        let mut at = 0;
+        while at < self.running.len() {
+            if self.running[at].due.is_some_and(|due| due <= now) {
+                let Running {
+                    worker,
+                    reply,
+                    ticket,
+                    ..
+                } = self.running.swap_remove(at);
+                self.given_up.push(Arc::clone(&worker.ended));
+                drop(worker);
+                let abandoned = (
+                    failed(
+                        RunErrorCode::TimeLimit,
+                        abandoned_summary(&self.limits),
+                        None,
+                    ),
+                    Trace::new(),
+                );
+                answer(reply, ticket, Ok(abandoned), self.wall);
+            } else {
+                at += 1;
+            }
+        }
+    }
+
+    /// Hands waiting runs to workers, in order, until none is free.
+    fn dispatch(&mut self) {
+        self.given_up.retain(|ended| !ended.load(Ordering::SeqCst));
+        while let Some(job) = self.waiting.pop_front() {
+            let live = self.running.len();
+            let worker = if let Some(worker) = self.idle.pop() {
+                worker
+            } else if live < LOADER_WORKERS
+                && live + self.given_up.len() < LOADER_WORKERS + ABANDONED_WORKERS_MAX
+            {
+                let id = self.next_id;
+                self.next_id += 1;
+                match spawn_worker(id, self.limits, Arc::clone(self.sources), self.events) {
+                    Ok(worker) => worker,
+                    Err(reason) => {
+                        let error = LoaderEngineError::Unavailable(reason);
+                        answer(job.reply, job.ticket, Err(error), self.wall);
+                        continue;
+                    }
+                }
+            } else if live == 0 {
+                let error = LoaderEngineError::Unavailable(stuck());
+                answer(job.reply, job.ticket, Err(error), self.wall);
+                continue;
+            } else {
+                self.waiting.push_front(job);
+                break;
+            };
+            let Job {
+                request,
+                space,
+                reply,
+                ticket,
+            } = job;
+            if worker
+                .requests
+                .send(WorkerRequest { request, space })
+                .is_err()
+            {
+                answer(reply, ticket, Err(stopped()), self.wall);
+                continue;
+            }
+            let wait = self.limits.time_limit.saturating_add(self.limits.grace);
+            self.running.push(Running {
+                worker,
+                due: Instant::now().checked_add(wait),
+                reply,
+                ticket,
+            });
+        }
+    }
+}
+
+/// Runs on the `combined-loader` thread: one event loop. It hands each job, in order, to an idle
+/// worker or a freshly spawned one (at most [`LOADER_WORKERS`] serve at once) and waits for each
+/// worker up to the time limit plus the grace from its own run's start. A worker still busy then
+/// is stuck in native code the deadline can't interrupt: its caller is answered `time_limit`,
+/// the worker is given up (no thread can be stopped safely; it ends when its call returns, and
+/// its runtime is never used again) and a fresh worker takes its place. While
+/// [`ABANDONED_WORKERS_MAX`] given-up workers beside a full pool are still running, no further
+/// worker starts, and with none left to serve, runs are answered `Unavailable`. Every ready
+/// event is handled before the watchdog, so an answer already queued is never overtaken by it.
 fn supervise(
     limits: LoaderLimits,
     sources: &Arc<dyn CliSources>,
-    jobs: &Receiver<Job>,
+    events: &mpsc::Sender<Event>,
+    inbox: &Receiver<Event>,
     wall: &dyn WallClock,
 ) {
-    let wait = limits.time_limit.saturating_add(limits.grace);
-    let mut live: Option<Worker> = None;
-    let mut given_up: Vec<Arc<AtomicBool>> = Vec::new();
-    while let Ok(job) = jobs.recv() {
-        let Job {
-            request,
-            space,
-            reply,
-            ticket,
-        } = job;
-        given_up.retain(|ended| !ended.load(Ordering::SeqCst));
-        let worker = match live.take() {
-            Some(worker) => Ok(worker),
-            None if given_up.len() > ABANDONED_WORKERS_MAX => Err(STUCK.to_owned()),
-            None => spawn_worker(limits, Arc::clone(sources)),
+    let mut supervisor = Supervisor {
+        limits,
+        sources,
+        events,
+        wall,
+        waiting: VecDeque::new(),
+        idle: Vec::new(),
+        running: Vec::new(),
+        given_up: Vec::new(),
+        next_id: 0,
+    };
+    loop {
+        let due = supervisor.running.iter().filter_map(|run| run.due).min();
+        let first = match due {
+            Some(due) => match inbox.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(event) => Some(event),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            },
+            None => match inbox.recv() {
+                Ok(event) => Some(event),
+                Err(_) => return,
+            },
         };
-        let answer = match worker {
-            Err(reason) => Err(LoaderEngineError::Unavailable(reason)),
-            Ok(worker) => {
-                if worker
-                    .requests
-                    .send(WorkerRequest { request, space })
-                    .is_err()
-                {
-                    Err(stopped())
-                } else {
-                    match worker.outputs.recv_timeout(wait) {
-                        Ok(answer) => {
-                            live = Some(worker);
-                            answer
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            given_up.push(Arc::clone(&worker.ended));
-                            Ok((
-                                failed(RunErrorCode::TimeLimit, abandoned_summary(&limits), None),
-                                Trace::new(),
-                            ))
-                        }
-                        Err(RecvTimeoutError::Disconnected) => Err(stopped()),
-                    }
-                }
+        for event in first.into_iter().chain(inbox.try_iter()) {
+            if !supervisor.handle(event) {
+                return;
             }
-        };
-        let answer = answer.map(|(output, trace)| LoaderRun {
-            output,
-            trace,
-            finished_ms: wall.now_unix_ms(),
-        });
-        drop(ticket);
-        let _ = reply.send(answer);
+        }
+        supervisor.give_up_overdue();
+        supervisor.dispatch();
     }
 }
 
@@ -543,10 +730,13 @@ mod tests {
         }
     }
 
+    const ABANDONED: &str =
+        "the loader ran past the time limit (200ms) in native code that can't be interrupted; \
+         its run was abandoned and may still be running until that code returns";
+
     /// A run stuck in native code the deadline can't interrupt is answered `time_limit` after
     /// the grace, the run queued behind it is served by a fresh worker, and the stuck worker's
-    /// late result reaches no one. A second stuck worker leaves none to serve: runs are
-    /// `Unavailable` until the native calls return, and then they run again.
+    /// late result reaches no one.
     #[test]
     fn a_run_stuck_in_native_code_is_a_time_limit_and_the_next_run_proceeds() {
         let _serial = serial();
@@ -560,29 +750,183 @@ mod tests {
             Arc::new(Clock),
         );
         let stall = loader("__nativeStall(); return [];");
-        let good = loader("return [1];");
-        let (stuck, next) = block_on(futures::future::join(
-            engine.run(stall.clone()),
-            engine.run(good.clone()),
-        ));
-        let stuck = failure(stuck.expect("an answer").output);
-        assert_eq!(stuck.code, RunErrorCode::TimeLimit);
-        assert_eq!(
-            stuck.summary,
-            "the loader ran past the time limit (200ms) in native code that can't be interrupted; \
-             its run was abandoned and may still be running until that code returns"
-        );
+        let runs: Vec<_> = (0..LOADER_WORKERS)
+            .map(|_| engine.run(stall.clone()))
+            .chain(std::iter::once(engine.run(loader("return [1];"))))
+            .collect();
+        let mut answers = block_on(futures::future::join_all(runs));
+        let next = answers.pop().expect("the good run");
+        for stuck in answers {
+            let stuck = failure(stuck.expect("an answer").output);
+            assert_eq!(stuck.code, RunErrorCode::TimeLimit);
+            assert_eq!(stuck.summary, ABANDONED);
+        }
         assert_eq!(
             next.expect("an answer").output,
             LoaderOutput::Returned("[1]".to_owned())
         );
+        native_stall::open();
+    }
 
-        let again = block_on(engine.run(stall)).expect("an answer");
-        assert_eq!(failure(again.output).code, RunErrorCode::TimeLimit);
+    /// A `CliSources` whose every call blocks until [`Hold::open`], counting the calls that
+    /// have entered.
+    struct Hold {
+        state: std::sync::Mutex<(bool, usize)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Hold {
+        fn new() -> Arc<Hold> {
+            Arc::new(Hold {
+                state: std::sync::Mutex::new((false, 0)),
+                changed: std::sync::Condvar::new(),
+            })
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, (bool, usize)> {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// Waits until `count` calls have entered; false if `timeout` passes first.
+        fn wait_entered(&self, count: usize, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.lock();
+            while state.1 < count {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                state = self
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            true
+        }
+
+        fn open(&self) {
+            self.lock().0 = true;
+            self.changed.notify_all();
+        }
+    }
+
+    impl CliSources for Hold {
+        fn run(&self, _call: crate::ports::CliCall) -> crate::ports::CliAnswer {
+            let mut state = self.lock();
+            state.1 += 1;
+            self.changed.notify_all();
+            while !state.0 {
+                state = self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            crate::ports::CliAnswer::denied()
+        }
+
+        fn list_sources(&self) -> SourceCatalog {
+            SourceCatalog::default()
+        }
+    }
+
+    /// A worker stuck in native code is given up on its own deadline while the others keep
+    /// serving: the other workers' runs finish before the stuck run is answered, and a full
+    /// pool then runs beside the given-up worker.
+    #[test]
+    fn a_stuck_worker_is_given_up_while_the_others_keep_running() {
+        let _serial = serial();
+        native_stall::close();
+        let hold = Hold::new();
+        let engine = QuickJsLoaderEngine::start_with_sources(
+            LoaderLimits {
+                time_limit: Duration::from_secs(2),
+                grace: Duration::from_millis(500),
+                ..limits()
+            },
+            Arc::new(Clock),
+            hold.clone(),
+        );
+        let mut stall = Box::pin(engine.run(loader("__nativeStall(); return [];")));
+        assert!((&mut stall).now_or_never().is_none());
+        native_stall::wait_for(1);
+        let goods = (0..LOADER_WORKERS - 1).map(|_| engine.run(loader("return [1];")));
+        for good in block_on(futures::future::join_all(goods)) {
+            assert_eq!(
+                good.expect("an answer").output,
+                LoaderOutput::Returned("[1]".to_owned())
+            );
+        }
+        assert!((&mut stall).now_or_never().is_none());
+        assert_eq!(native_stall::calls(), 1);
+        let stalled = failure(block_on(stall).expect("an answer").output);
+        assert_eq!(stalled.code, RunErrorCode::TimeLimit);
+        assert_eq!(
+            stalled.summary,
+            "the loader ran past the time limit (2s) in native code that can't be interrupted; \
+             its run was abandoned and may still be running until that code returns"
+        );
+
+        let held = loader(r#"try { await ctx.cli.run("hold"); } catch (e) {} return [2];"#);
+        let mut full: Vec<_> = (0..LOADER_WORKERS)
+            .map(|_| Box::pin(engine.run(held.clone())))
+            .collect();
+        for run in &mut full {
+            assert!(run.now_or_never().is_none());
+        }
+        assert!(hold.wait_entered(LOADER_WORKERS, Duration::from_secs(5)));
+        hold.open();
+        for run in full {
+            assert_eq!(
+                block_on(run).expect("an answer").output,
+                LoaderOutput::Returned("[2]".to_owned())
+            );
+        }
+        assert_eq!(native_stall::calls(), 1);
+        native_stall::open();
+    }
+
+    /// With every place a given-up worker may take used, runs are `Unavailable`, and they
+    /// resume once the stuck calls return.
+    #[test]
+    fn the_given_up_bound_holds_under_repeated_stalls() {
+        let _serial = serial();
+        native_stall::close();
+        let total = LOADER_WORKERS + ABANDONED_WORKERS_MAX;
+        let engine = QuickJsLoaderEngine::start(
+            LoaderLimits {
+                time_limit: Duration::from_millis(200),
+                grace: Duration::from_millis(100),
+                queue: total + 2,
+                ..limits()
+            },
+            Arc::new(Clock),
+        );
+        let stall = loader("__nativeStall(); return [];");
+        let good = loader("return [1];");
+        let answers = block_on(futures::future::join_all(
+            (0..total + 2).map(|_| engine.run(stall.clone())),
+        ));
+        for (at, answer) in answers.into_iter().enumerate() {
+            if at < total {
+                let abandoned = failure(answer.expect("an answer").output);
+                assert_eq!(abandoned.code, RunErrorCode::TimeLimit);
+                assert_eq!(abandoned.summary, ABANDONED);
+            } else {
+                assert_eq!(answer, Err(LoaderEngineError::Unavailable(stuck())));
+            }
+        }
+        assert_eq!(native_stall::calls(), total);
         assert_eq!(
             block_on(engine.run(good.clone())),
-            Err(LoaderEngineError::Unavailable(STUCK.to_owned()))
+            Err(LoaderEngineError::Unavailable(stuck()))
         );
+        assert_eq!(
+            block_on(engine.run(stall)),
+            Err(LoaderEngineError::Unavailable(stuck()))
+        );
+        assert_eq!(native_stall::calls(), total);
 
         native_stall::open();
         let mut answer = block_on(engine.run(good.clone()));
@@ -597,6 +941,33 @@ mod tests {
             answer.expect("runs resume").output,
             LoaderOutput::Returned("[1]".to_owned())
         );
+    }
+
+    /// Dropping the engine stops its supervisor, which drops every worker's requests: the
+    /// workers end and let go of the sources.
+    #[test]
+    fn dropping_the_engine_ends_its_threads() {
+        let hold = Hold::new();
+        let sources: Arc<dyn CliSources> = hold.clone();
+        let engine = QuickJsLoaderEngine::start_with_sources(limits(), Arc::new(Clock), sources);
+        let held = loader(r#"try { await ctx.cli.run("hold"); } catch (e) {} return [];"#);
+        let mut runs: Vec<_> = (0..LOADER_WORKERS)
+            .map(|_| Box::pin(engine.run(held.clone())))
+            .collect();
+        for run in &mut runs {
+            assert!(run.now_or_never().is_none());
+        }
+        assert!(hold.wait_entered(LOADER_WORKERS, Duration::from_secs(5)));
+        hold.open();
+        drop(runs);
+        drop(engine);
+        for _ in 0..200 {
+            if Arc::strong_count(&hold) == 1 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the workers still hold the sources");
     }
 
     /// A run whose native code returns after the time limit, but inside the grace, never let
@@ -658,36 +1029,55 @@ mod tests {
     }
 
     #[test]
-    fn five_runs_are_admitted_and_a_sixth_is_busy() {
+    fn the_pool_and_its_queue_are_admitted_and_the_next_run_is_busy() {
         let (engine, inbox) = QuickJsLoaderEngine::unserved(limits());
-        let mut pending: Vec<_> = (0..5).map(|_| Box::pin(engine.run(request()))).collect();
+        let places = LOADER_WORKERS + LOADER_QUEUE;
+        let mut pending: Vec<_> = (0..places)
+            .map(|_| Box::pin(engine.run(request())))
+            .collect();
         for run in &mut pending {
             assert!(run.now_or_never().is_none());
         }
-        let sixth = Box::pin(engine.run(request())).now_or_never();
+        let next = Box::pin(engine.run(request())).now_or_never();
         assert_eq!(
-            sixth.expect("a sixth answers at once"),
-            Err(LoaderEngineError::Busy { queued: 4 })
+            next.expect("the next answers at once"),
+            Err(LoaderEngineError::Busy {
+                queued: LOADER_QUEUE
+            })
         );
-        assert_eq!(inbox.try_iter().count(), 5);
+        let jobs = inbox
+            .try_iter()
+            .filter(|event| matches!(event, Event::Job(_)))
+            .count();
+        assert_eq!(jobs, places);
     }
 
     #[test]
     fn a_finished_run_frees_its_place() {
         let (engine, inbox) = QuickJsLoaderEngine::unserved(limits());
-        let mut pending: Vec<_> = (0..5).map(|_| Box::pin(engine.run(request()))).collect();
+        let mut pending: Vec<_> = (0..LOADER_WORKERS + LOADER_QUEUE)
+            .map(|_| Box::pin(engine.run(request())))
+            .collect();
         for run in &mut pending {
             assert!(run.now_or_never().is_none());
         }
-        let mut jobs: Vec<Job> = inbox.try_iter().collect();
+        let mut jobs: Vec<Job> = inbox
+            .try_iter()
+            .filter_map(|event| match event {
+                Event::Job(job) => Some(job),
+                _ => None,
+            })
+            .collect();
         let first = jobs.remove(0);
         drop(first.ticket);
-        let mut sixth = Box::pin(engine.run(request()));
-        assert!((&mut sixth).now_or_never().is_none());
-        let seventh = Box::pin(engine.run(request())).now_or_never();
+        let mut again = Box::pin(engine.run(request()));
+        assert!((&mut again).now_or_never().is_none());
+        let next = Box::pin(engine.run(request())).now_or_never();
         assert_eq!(
-            seventh.expect("a seventh answers at once"),
-            Err(LoaderEngineError::Busy { queued: 4 })
+            next.expect("the next answers at once"),
+            Err(LoaderEngineError::Busy {
+                queued: LOADER_QUEUE
+            })
         );
     }
 

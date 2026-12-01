@@ -1,6 +1,7 @@
 //! The loader adapter: Pele, run headlessly behind [`DiagramCheck`](crate::ports::DiagramCheck),
 //! and the loader engine behind [`LoaderEngine`](crate::ports::LoaderEngine) (SPEC.md, Feedback
-//! and Loaders), each on a thread and runtime of its own. Only `engine.rs` and
+//! and Loaders). The diagram check runs on a thread and runtime of its own; the loader engine
+//! runs on a pool of worker threads, each with its own runtime. Only `engine.rs` and
 //! `loader_isolate.rs` name the JS engine.
 
 mod combine_loader;
