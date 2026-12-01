@@ -24,7 +24,13 @@ A plugin is a folder with a `plugin.json` and the loader files it names. Each pa
       "loader": "open.js",
       "refresh": { "interval_secs": 300 },
       "paging": { "mode": "snapshot", "key": "/ref" },
-      "params": { "label": { "type": "string", "default": "bug" } }
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "label": { "type": "string", "maxLength": 64, "default": "bug", "x-combine-setting": "issues.label" }
+        }
+      }
     }
   }
 }
@@ -45,10 +51,13 @@ Rules:
 
 ## Parameters
 
-A panel type's `params` is a JSON Schema subset for scalars: `type` (string, integer, number or boolean), `enum`, `const`, `default`, `minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format` (date-time or uri) and `x-combine-setting`.
+A panel type's `params` declares the values a panel may give its loader. It is an object with `type` "object", `additionalProperties` false and `properties`, and may add `required` (a list of declared parameter names), `title` and `description`. Any other key is refused, and so is a flat map of parameters.
 
-- A value resolves in this order: the panel's own value, then the space setting named by `x-combine-setting`, then `default`. A value that fails its schema is `invalid_params`.
-- Limits: 32 parameters per panel type, and 16,384 bytes once resolved.
+- A parameter name is 1 to 64 bytes of a-z, 0-9 and `_`, starting with a letter. There are at most 32 per panel type.
+- Each property is a scalar schema. It has a `type` (string, integer, number or boolean) and may add `title`, `description`, `enum`, `const`, `default`, `minLength`, `maxLength` and `pattern` and `format` (date-time or uri) for strings, `minimum` and `maximum` for integers and numbers, and `x-combine-setting`, the key of a space setting.
+- `combine plugin install` checks the shape of these keywords, not whether a `default`, `enum` or `const` agrees with the rest. A default that breaks its own schema is `invalid_params` when the panel runs.
+- A value resolves in this order: the panel's own value, then the space setting named by `x-combine-setting`, then `default`. A required parameter with none of them is `invalid_params`, as is a value that fails its schema.
+- At most 16,384 bytes once resolved.
 
 ## Space settings
 
@@ -71,7 +80,7 @@ Without `refresh`, a panel refreshes only on request. `interval_secs` is 10 to 8
 
 ## Install
 
-`combine plugin install <dir>` installs a plugin, at host scope or, with `--project <path>`, at project scope. `--config <path>` names the daemon's config.
+`combine plugin install <dir>` shows the plugin and asks the user to confirm on their terminal. It installs it at host scope or, with `--project <path>`, at project scope. `--config <path>` names the daemon's config.
 
 - The installed copy is kept in the daemon's config, under `plugins/<plugin hash>/`.
 - `.workspace/plugins.lock.json` pins the `release` and `hash` a project uses. A lockfile that disagrees is `lockfile_mismatch`, and one that can't be used is `lockfile_unusable`.

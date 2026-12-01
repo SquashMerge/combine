@@ -15,11 +15,11 @@ mod mcp_era;
 
 use combine_protocol::{DaemonMessage, DroppedNotice, Mcp, WireMessage};
 use combined::core::{
-    CallerMatch, ClientRender, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    RecordType, RecordTypeRegistry, ResolvedCaller,
+    check_plugin, CallerMatch, ClientRender, PanelApiError, PanelCreate, PanelList, PanelUpdate,
+    PanelView, RecordType, RecordTypeRegistry, ResolvedCaller,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi, TOOL_NAMES};
-use combined::model::SpaceId;
+use combined::model::{parse_plugin_manifest, SpaceId};
 use mcp_era::{params_in, Era};
 use regex::Regex;
 use serde_json::Value;
@@ -41,13 +41,14 @@ const HIDDEN_TOOLS: [&str; 5] = [
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 41] = [
+const NOT_TOOLS: [&str; 42] = [
     "as_of",
     "bad_args",
     "caller_not_terminal",
     "empty_with_errors",
     "forbidden_topic",
     "id_taken",
+    "invalid_arguments",
     "idempotency_key",
     "interval_secs",
     "invalid_field",
@@ -807,4 +808,16 @@ fn skills_cover_their_workflows() {
             assert!(listed.contains(&uri), "{name}: {uri}");
         }
     }
+}
+
+#[test]
+fn the_plugins_skill_example_manifest_passes_the_daemons_checks() {
+    let (server, _) = server();
+    let text = skill_md(&server, "plugins");
+    let start = text.find("```\n").expect("a fence") + 4;
+    let end = start + text[start..].find("\n```").expect("the fence's end");
+    let manifest = parse_plugin_manifest(&text.as_bytes()[start..end]).unwrap();
+    check_plugin(&manifest).unwrap();
+    let panel = manifest.panels.values().next().unwrap();
+    assert!(!panel.params.properties.is_empty());
 }
