@@ -34,7 +34,7 @@ use crate::ports::{
 const LATER_MILESTONES_SUFFIX: &str =
     "create_panel makes Mermaid, Markdown and records panels and plugin panels";
 const CREATE_ARGUMENTS: &str =
-    "create_panel takes renderer and content, renderer records and records, or plugin with optional params";
+    "create_panel takes renderer and content, or plugin with optional params";
 const RECORDS_FIELDS_RULE: &str = "records, columns and x_axis go only with renderer records";
 const RECORDS_PLACEMENT_RULE: &str = "a records panel opens over the window, not in a tile";
 const RECORDS_LIFETIME_RULE: &str =
@@ -1120,6 +1120,9 @@ impl McpServer {
     ) -> Outcome {
         if args.content.is_some() {
             return refused(ToolError::invalid("a plugin panel has no content"), named);
+        }
+        if args.records.is_some() || args.columns.is_some() || args.x_axis.is_some() {
+            return refused(ToolError::invalid(RECORDS_FIELDS_RULE), named);
         }
         match args.lifetime.as_deref() {
             None | Some("persistent") => {}

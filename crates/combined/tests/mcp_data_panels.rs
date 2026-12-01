@@ -239,3 +239,22 @@ fn records_columns_and_x_axis_go_only_with_renderer_records() {
     }
     assert!(rig.list_ids().is_empty());
 }
+
+#[test]
+fn records_columns_and_x_axis_are_refused_on_the_plugin_form() {
+    let (rig, mut wire) = rig_and_wire();
+    for extra in [
+        json!({"records": log_envelope()}),
+        json!({"columns": columns()}),
+        json!({"x_axis": "time"}),
+    ] {
+        let mut arguments = json!({"plugin": "jira@1/list"});
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let message = refused(&mut wire, arguments, "invalid_arguments", None);
+        assert_eq!(message, FIELDS_RULE);
+    }
+    assert!(rig.list_ids().is_empty());
+}
