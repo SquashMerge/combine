@@ -26,6 +26,9 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
 "panels":{
  "list":{"title":"List","produces":"combine/log@1","loader":"l.js"},
  "tick":{"title":"Tick","produces":"combine/log@1","loader":"l.js","refresh":{"interval_secs":30}},
+ "baddef":{"title":"Bad default","produces":"combine/log@1","loader":"l.js",
+  "params":{"type":"object","additionalProperties":false,"properties":{
+    "n":{"type":"integer","minimum":1,"default":0}}}},
  "proj":{"title":"Proj","produces":"combine/log@1","loader":"l.js",
   "params":{"type":"object","additionalProperties":false,"required":["project"],"properties":{
     "project":{"type":"string","pattern":"^[A-Z0-9]+$","x-combine-setting":"jira.project"},
@@ -435,6 +438,25 @@ fn each_state_reaches_both_tools() {
     );
     assert_eq!(body["problem"]["level"], "setting");
     assert_eq!(body["problem"]["setting"], "jira.project");
+    world.panel("default-level", &panel_json("jira@1/baddef"));
+    let body = check(
+        &mut world,
+        "default-level",
+        "failed",
+        &json!("installed"),
+        &json!("invalid_params"),
+    );
+    assert_eq!(body["problem"]["level"], "default");
+    assert_eq!(body["problem"]["param"], "n");
+    let listed = world.wire.tool("list_panels", json!({}));
+    let entry = listed.body["panels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|panel| panel["panel"] == "default-level")
+        .unwrap();
+    assert_eq!(entry["problem"]["level"], "default");
+    assert_eq!(world.engine.runs(), 0);
     world.write(SETTINGS, "{");
     check(
         &mut world,
@@ -538,13 +560,23 @@ fn pending_space_files_show_as_validating_and_never_run() {
         &panel_path("p1"),
         panel_json("jira@1/list").into_bytes(),
     );
+    // Declared before the stall, so a failed assertion frees the held read before the server
+    // is stopped.
+    let mut world;
     let stall = stalling.stall(&space, SETTINGS);
-    let mut world = World::over(rig, trust, engine, hash);
+    world = World::over(rig, trust, engine, hash);
     let pending = world.wait_state("p1", "validating");
     assert_eq!(pending["plugin"]["availability"], Value::Null);
     assert_eq!(pending["problem"], Value::Null);
     let refused = world.wire.tool("refresh_panel", json!({"panel": "p1"}));
     assert_eq!(refused.code(), "space_loading");
+    assert_eq!(world.engine.runs(), 0);
+    let listed = world.wire.tool("list_panels", json!({}));
+    let entry = &listed.body["panels"][0];
+    assert_eq!(entry["panel"], "p1");
+    assert_eq!(entry["state"], "validating");
+    assert_eq!(entry["plugin"]["availability"], Value::Null);
+    assert_eq!(entry["problem"], Value::Null);
     assert_eq!(world.engine.runs(), 0);
     stall.release();
     world.wait_state("p1", "untrusted");
