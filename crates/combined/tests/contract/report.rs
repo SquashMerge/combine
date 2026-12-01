@@ -1,10 +1,12 @@
 //! Cases, verdicts and the one-line result record that carries the revision under test.
 
+use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use futures::future::LocalBoxFuture;
 
@@ -12,7 +14,7 @@ use super::harness::{Failure, Outcome};
 use super::target::{Fault, Target};
 
 /// The SPEC.md revision this suite checks.
-pub const SPEC_REVISION: u32 = 56;
+pub const SPEC_REVISION: u32 = 58;
 
 /// One contract case. `needs` lists the faults the target must be able to produce; without
 /// them the case is skipped. A `heavy` case is left out of the mutation runs.
@@ -81,6 +83,32 @@ pub fn record(case: &str, target: &str, verdict: &Verdict) -> String {
         let _ = log.write_all(format!("{line}\n").as_bytes());
     }
     line
+}
+
+/// Progress lines for a case that runs for a while, so a run that would otherwise print
+/// nothing for a minute doesn't look hung. They go to stderr, are not result lines and aren't
+/// written to `contract-results.log`; a captured test run hides them.
+pub struct Progress {
+    case: &'static str,
+    started: Instant,
+}
+
+impl Progress {
+    pub fn start(case: &'static str, plan: fmt::Arguments<'_>) -> Self {
+        eprintln!("contract progress case={case} start {plan}");
+        Progress {
+            case,
+            started: Instant::now(),
+        }
+    }
+
+    pub fn note(&self, what: fmt::Arguments<'_>) {
+        eprintln!(
+            "contract progress case={} {what} elapsed={:.1}s",
+            self.case,
+            self.started.elapsed().as_secs_f64()
+        );
+    }
 }
 
 fn verdict_of<T: Target>(target: &mut T, case: &Case<T>) -> Verdict {

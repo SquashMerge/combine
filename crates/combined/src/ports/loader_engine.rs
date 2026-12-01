@@ -20,8 +20,11 @@ pub const TRACE_MAX_ENTRIES: usize = 64;
 pub const TRACE_MAX_BYTES: usize = 8_192;
 
 /// How many scheduled loader runs the engine admits at once. `run_loader` has its own places
-/// beside it.
+/// beside it; scheduled runs share the [`LOADER_WORKERS`] workers.
 pub const ENGINE_CONCURRENCY: usize = 1;
+
+/// How many loaders the engine runs at once, each on a worker with a runtime of its own.
+pub const LOADER_WORKERS: usize = 4;
 
 /// One loader run to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,7 +308,8 @@ pub struct LoaderRun {
 /// Why no run was made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoaderEngineError {
-    /// One run is in flight and `queued` are waiting; this one was turned away.
+    /// Every place for this kind of run is taken; for `run_loader`, every worker is running a
+    /// loader and at least `queued` more runs are waiting.
     Busy { queued: usize },
     /// The engine can't run loaders at all.
     Unavailable(String),
@@ -314,9 +318,12 @@ pub enum LoaderEngineError {
 impl fmt::Display for LoaderEngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            LoaderEngineError::Busy { queued: 0 } => f.write_str(
+                "the loader engine is busy: every place it has for this kind of run is taken; try again later",
+            ),
             LoaderEngineError::Busy { queued } => write!(
                 f,
-                "the loader engine is busy: one loader is running and {queued} are waiting; try again later"
+                "the loader engine is busy: every worker is running a loader and {queued} more are waiting; try again later"
             ),
             LoaderEngineError::Unavailable(reason) => {
                 write!(f, "the loader engine is unavailable: {reason}")
@@ -327,8 +334,8 @@ impl fmt::Display for LoaderEngineError {
 
 impl std::error::Error for LoaderEngineError {}
 
-/// Runs one loader to its end. At most one run is in flight and a bounded number wait; past
-/// that it answers Busy at once. The calling thread is never blocked by the run: the engine
+/// Runs one loader to its end. Up to [`LOADER_WORKERS`] runs are in flight at once and a
+/// bounded number wait; past that it answers Busy at once. The calling thread is never blocked by the run: the engine
 /// runs elsewhere and the future waits for it.
 #[async_trait]
 pub trait LoaderEngine: Send + Sync {

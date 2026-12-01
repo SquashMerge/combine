@@ -40,8 +40,8 @@ pub use host_trust::{
 pub use loader_engine::{
     LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun,
     RunErrorCode, Trace, TraceEntry, TraceKind, TraceOutcome, ENGINE_CONCURRENCY,
-    LOADER_MESSAGE_MAX_BYTES, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES, TRACE_MAX_BYTES,
-    TRACE_MAX_ENTRIES,
+    LOADER_MESSAGE_MAX_BYTES, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES, LOADER_WORKERS,
+    TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
 };
 pub use monotonic::Monotonic;
 pub use project_dirs::{DirRefusal, ProjectDirs};

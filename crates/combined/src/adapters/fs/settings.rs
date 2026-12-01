@@ -209,9 +209,13 @@ fn read_file(path: &Path) -> Found {
     }
 }
 
-/// Arms a non-recursive watch on the file's folder, sending a unit for each event.
+/// Arms a non-recursive watch on the file's folder, sending a unit for each event. A bare file
+/// name's folder is `.`, as in `wiring::config::config_dir`.
 fn arm(path: &Path, events: &mpsc::Sender<()>) -> Option<RecommendedWatcher> {
-    let folder = path.parent()?;
+    let folder = match path.parent()? {
+        parent if parent.as_os_str().is_empty() => Path::new("."),
+        parent => parent,
+    };
     let events = events.clone();
     let mut watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
         let _ = events.send(());
