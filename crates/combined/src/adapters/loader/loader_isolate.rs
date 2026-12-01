@@ -21,7 +21,7 @@ use super::loader_engine::{classify, Caught, Ending, LoaderLimits, Raw, Settled,
 use crate::model::SpaceId;
 use crate::ports::{
     CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError,
-    LoaderOutput, LoaderRequest, Trace, RUN_MARGIN_MS,
+    LoaderOutput, LoaderRequest, RunFence, Trace, RUN_MARGIN_MS,
 };
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
@@ -154,7 +154,12 @@ pub(super) struct IsolateState {
 pub(super) struct WorkerRequest {
     pub(super) request: LoaderRequest,
     pub(super) space: Option<SpaceId>,
+    /// A scheduled run's fence, claimed as the worker starts the run.
+    pub(super) fence: Option<RunFence>,
 }
+
+/// Called on a worker between receiving a run and deciding to start it; tests pause there.
+pub(super) type StartHook = Arc<dyn Fn() + Send + Sync>;
 
 /// What a worker answers: the run's output and the calls it made.
 pub(super) type WorkerOutput = Result<(LoaderOutput, Trace), LoaderEngineError>;
@@ -167,11 +172,27 @@ pub(super) fn work(
     limits: LoaderLimits,
     sources: &Arc<dyn CliSources>,
     requests: &Receiver<WorkerRequest>,
+    hook: Option<&StartHook>,
     mut answer: impl FnMut(WorkerOutput) -> bool,
 ) {
     let mut state = IsolateState::new(limits);
-    while let Ok(WorkerRequest { request, space }) = requests.recv() {
-        if !answer(state.run(&request, sources, space)) {
+    while let Ok(WorkerRequest {
+        request,
+        space,
+        fence,
+    }) = requests.recv()
+    {
+        if let Some(hook) = hook {
+            hook();
+        }
+        // A withdrawn run is answered without starting: claiming and cancelling race on the
+        // fence's one atomic, so a cancel up to this moment wins and one after it loses.
+        let output = if fence.as_ref().is_some_and(|fence| !fence.claim_start()) {
+            Err(LoaderEngineError::Cancelled)
+        } else {
+            state.run(&request, sources, space)
+        };
+        if !answer(output) {
             break;
         }
     }

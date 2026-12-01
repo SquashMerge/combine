@@ -10,7 +10,7 @@ use combined::adapters::loader::{
 };
 use combined::ports::{
     DiagramCheck, DiagramVerdict, LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput,
-    LoaderRequest, RunErrorCode, WallClock, LOADER_WORKERS,
+    LoaderRequest, RunErrorCode, RunFence, WallClock, ENGINE_CONCURRENCY, LOADER_WORKERS,
 };
 use serde_json::{json, Value};
 
@@ -730,27 +730,35 @@ fn space() -> combined::model::SpaceId {
 async fn scheduled_runs_have_their_own_admission_and_run_loader_keeps_its_busy_rule() {
     use futures::FutureExt;
 
-    assert_eq!(combined::ports::ENGINE_CONCURRENCY, 1);
+    assert_eq!(ENGINE_CONCURRENCY, LOADER_WORKERS);
     let gate = Arc::new(Gate::default());
     let engine = gated(&gate);
-    let mut scheduled = Box::pin(engine.run_scheduled(space(), calling("hold")));
-    assert!((&mut scheduled).now_or_never().is_none());
-    let second = Box::pin(engine.run_scheduled(space(), calling("hold"))).now_or_never();
+    // The scheduler's places: one run on each worker.
+    let mut scheduled: Vec<_> = (0..ENGINE_CONCURRENCY)
+        .map(|_| Box::pin(engine.run_scheduled(space(), calling("s"), RunFence::new())))
+        .collect();
+    for run in &mut scheduled {
+        assert!(run.now_or_never().is_none());
+    }
+    let next =
+        Box::pin(engine.run_scheduled(space(), calling("s"), RunFence::new())).now_or_never();
     assert!(
-        matches!(second, Some(Err(LoaderEngineError::Busy { .. }))),
-        "a second scheduled run is busy: {second:?}"
+        matches!(next, Some(Err(LoaderEngineError::Busy { .. }))),
+        "a scheduled run past the scheduler's places is busy: {next:?}"
     );
     assert_eq!(
-        second.expect("answers at once").unwrap_err().to_string(),
+        next.expect("answers at once").unwrap_err().to_string(),
         "the loader engine is busy: every place it has for this kind of run is taken; try again later"
     );
+    // run_loader keeps its own 4 + 4 places, all waiting while the scheduled runs hold every
+    // worker.
     let mut loaders: Vec<_> = (0..LOADER_WORKERS + LOADER_QUEUE)
-        .map(|_| Box::pin(engine.run_in(space(), calling("hold"))))
+        .map(|_| Box::pin(engine.run_in(space(), calling("r"))))
         .collect();
     for run in &mut loaders {
         assert!(run.now_or_never().is_none());
     }
-    let next = Box::pin(engine.run_in(space(), calling("hold"))).now_or_never();
+    let next = Box::pin(engine.run_in(space(), calling("r"))).now_or_never();
     let busy = next.expect("the next answers at once");
     assert_eq!(
         busy,
@@ -760,16 +768,168 @@ async fn scheduled_runs_have_their_own_admission_and_run_loader_keeps_its_busy_r
     );
     assert_eq!(
         busy.unwrap_err().to_string(),
-        "the loader engine is busy: every worker is running a loader and 4 more are waiting; try again later"
+        "the loader engine is busy: every worker is running a loader and at least 4 more are waiting; try again later"
     );
     gate.entered_within(LOADER_WORKERS).await;
+    // Every worker took a scheduled run at once.
+    assert_eq!(gate.lock().most_inside, ENGINE_CONCURRENCY);
+    assert!(gate.order().iter().all(|label| label == "s"));
     gate.open();
-    scheduled.await.expect("the scheduled run finishes");
+    for run in scheduled {
+        run.await.expect("a scheduled run finishes");
+    }
     for run in loaders {
         run.await.expect("a run_loader run finishes");
     }
-    let again = engine.run_scheduled(space(), calling("again")).await;
-    assert!(again.is_ok(), "the ticket freed the scheduled place");
+    let again = engine
+        .run_scheduled(space(), calling("again"), RunFence::new())
+        .await;
+    assert!(again.is_ok(), "the tickets freed the scheduled places");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_loader_and_scheduled_runs_both_progress_when_both_are_saturated() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let gate = Arc::new(Gate::default());
+    let engine = Arc::new(gated(&gate));
+    let stop = Arc::new(AtomicBool::new(false));
+    // How many runs the tasks have in the engine.
+    let in_engine = Arc::new(AtomicUsize::new(0));
+    // The scheduler fills every worker, and run_loader every one of its places; each task asks
+    // again as soon as its run ends, so both kinds stay saturated.
+    let kinds = [("s", LOADER_WORKERS), ("r", LOADER_WORKERS + LOADER_QUEUE)];
+    let places: usize = kinds.iter().map(|(_, n)| n).sum();
+    let mut tasks = Vec::new();
+    for (label, count) in kinds {
+        for _ in 0..count {
+            let engine = Arc::clone(&engine);
+            let stop = Arc::clone(&stop);
+            let in_engine = Arc::clone(&in_engine);
+            tasks.push(tokio::spawn(async move {
+                while !stop.load(Ordering::SeqCst) {
+                    in_engine.fetch_add(1, Ordering::SeqCst);
+                    let run = if label == "s" {
+                        engine
+                            .run_scheduled(space(), calling(label), RunFence::new())
+                            .await
+                    } else {
+                        engine.run_in(space(), calling(label)).await
+                    };
+                    in_engine.fetch_sub(1, Ordering::SeqCst);
+                    run.unwrap_or_else(|error| panic!("a {label} run within its places: {error}"));
+                }
+            }));
+        }
+    }
+    let saturated = || async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while in_engine.load(Ordering::SeqCst) < places {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("every task has a run in the engine");
+    };
+    let starts = 6 * places;
+    gate.entered_within(LOADER_WORKERS).await;
+    // One run ends at a time, and the next in the FIFO takes its worker.
+    for started in LOADER_WORKERS..starts {
+        saturated().await;
+        gate.release_one();
+        gate.entered_within(started + 1).await;
+    }
+    stop.store(true, Ordering::SeqCst);
+    gate.open();
+    for task in tasks {
+        task.await.expect("the task ends");
+    }
+    let order = gate.order();
+    // Each kind starts again within one FIFO's length of starts: neither starves the other.
+    for (kind, _) in kinds {
+        let at: Vec<usize> = order[..starts]
+            .iter()
+            .enumerate()
+            .filter(|(_, label)| *label == kind)
+            .map(|(n, _)| n)
+            .collect();
+        assert!(!at.is_empty(), "no {kind} run started: {order:?}");
+        let gaps = std::iter::once(at[0] + 1)
+            .chain(at.windows(2).map(|pair| pair[1] - pair[0]))
+            .chain(std::iter::once(starts - at[at.len() - 1]));
+        for gap in gaps {
+            assert!(gap <= places, "{kind} waited {gap} starts: {order:?}");
+        }
+    }
+    assert_eq!(gate.lock().most_inside, LOADER_WORKERS);
+}
+
+#[tokio::test]
+async fn a_withdrawn_scheduled_run_is_skipped_before_a_worker_starts_it() {
+    use futures::FutureExt;
+
+    let gate = Arc::new(Gate::default());
+    let engine = gated(&gate);
+    let mut workers: Vec<_> = (0..LOADER_WORKERS)
+        .map(|_| Box::pin(engine.run_in(space(), calling("w"))))
+        .collect();
+    for run in &mut workers {
+        assert!(run.now_or_never().is_none());
+    }
+    gate.entered_within(LOADER_WORKERS).await;
+    // Three scheduled runs wait behind the full pool; two are withdrawn there.
+    let fences: Vec<RunFence> = (0..3).map(|_| RunFence::new()).collect();
+    let mut waiting: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .zip(&fences)
+        .map(|(label, fence)| {
+            Box::pin(engine.run_scheduled(space(), calling(label), fence.clone()))
+        })
+        .collect();
+    for run in &mut waiting {
+        assert!(run.now_or_never().is_none());
+    }
+    fences[0].cancel();
+    fences[2].cancel();
+    gate.open();
+    for run in workers {
+        run.await.expect("a run");
+    }
+    let mut answers = Vec::new();
+    for run in waiting {
+        answers.push(run.await);
+    }
+    assert_eq!(answers[0], Err(LoaderEngineError::Cancelled));
+    assert!(answers[1].is_ok(), "{:?}", answers[1]);
+    assert_eq!(answers[2], Err(LoaderEngineError::Cancelled));
+    assert_eq!(
+        answers[0].clone().unwrap_err().to_string(),
+        "the run was withdrawn before a worker started it"
+    );
+    // No withdrawn loader started, and every place came back.
+    let order = gate.order();
+    assert_eq!(order[LOADER_WORKERS..], ["b"]);
+    let again: Vec<_> = (0..ENGINE_CONCURRENCY)
+        .map(|_| engine.run_scheduled(space(), calling("again"), RunFence::new()))
+        .collect();
+    for run in futures::future::join_all(again).await {
+        assert!(run.is_ok(), "{run:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_scheduled_run_withdrawn_after_it_started_finishes() {
+    let gate = Arc::new(Gate::default());
+    let engine = gated(&gate);
+    let fence = RunFence::new();
+    let mut run = Box::pin(engine.run_scheduled(space(), calling("a"), fence.clone()));
+    tokio::select! {
+        _ = &mut run => panic!("the run ended while held"),
+        () = gate.entered_within(1) => {}
+    }
+    fence.cancel();
+    gate.open();
+    assert!(run.await.is_ok());
 }
 
 #[tokio::test]
@@ -786,7 +946,7 @@ async fn scheduled_and_run_loader_runs_share_one_fifo() {
     }
     let mut first = Box::pin(engine.run_in(space(), calling("a")));
     assert!((&mut first).now_or_never().is_none());
-    let mut second = Box::pin(engine.run_scheduled(space(), calling("b")));
+    let mut second = Box::pin(engine.run_scheduled(space(), calling("b"), RunFence::new()));
     assert!((&mut second).now_or_never().is_none());
     let mut third = Box::pin(engine.run_in(space(), calling("c")));
     assert!((&mut third).now_or_never().is_none());

@@ -16,7 +16,7 @@ use combined::core::{
 use combined::model::{
     ContentHash, Millis, Origin, PluginPanelFile, PluginRef, Scope, SpaceFile, SpaceId,
 };
-use combined::ports::{StoreError, StoreRevision, StoredFile, ENGINE_CONCURRENCY};
+use combined::ports::{StoreError, StoreRevision, StoredFile, ENGINE_CONCURRENCY, LOADER_WORKERS};
 use combined::testing::FixedHostTrust;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -49,6 +49,12 @@ fn limits(host: usize, space: usize, queue: usize) -> SchedulerSettings {
 
 fn spec() -> SchedulerSettings {
     limits(SPEC_HOST_RUNS, SPEC_SPACE_RUNS, QUEUE_MAX)
+}
+
+/// One run at a time, so each dispatch shows on its own: the turn and order tests use it. The
+/// seeded simulation checks the same rules' bounds at the production limits.
+fn one_permit() -> SchedulerSettings {
+    limits(1, 1, QUEUE_MAX)
 }
 
 fn space(path: &str) -> SpaceId {
@@ -276,6 +282,25 @@ impl Rig {
     fn finish_with(&mut self, order: &RunOrder, result: ScheduledResult) {
         self.sched.apply_run(order.ticket, result, Millis(self.now));
         self.step();
+    }
+
+    /// The engine skipped the run: it was withdrawn before a worker started it.
+    fn skip(&mut self, order: &RunOrder) {
+        self.sched.apply_skipped(order.ticket, Millis(self.now));
+        self.step();
+    }
+
+    /// The runs withdrawn since the last call, in order; other effects stay.
+    fn cancels(&mut self) -> Vec<RunTicket> {
+        let mut cancels = Vec::new();
+        self.other.retain(|effect| match effect {
+            SchedulerEffect::Cancel(ticket) => {
+                cancels.push(*ticket);
+                false
+            }
+            _ => true,
+        });
+        cancels
     }
 
     fn busy(&mut self, order: &RunOrder) {
@@ -856,13 +881,14 @@ fn past_64_runs_are_deferred_and_each_still_runs_at_production_limits() {
         .collect();
     rig.panels(&a, &list);
     rig.approve_all();
-    assert_eq!(rig.runs.len(), 1);
+    // Three run (the space's permits), 64 wait in the queue and the other three are deferred.
+    assert_eq!(rig.runs.len(), 3);
     let statuses = rig.sched.statuses(&a, Millis(rig.now));
     let deferred = statuses
         .iter()
         .filter(|s| s.run.as_ref().unwrap().deferred)
         .count();
-    assert_eq!(deferred, 5);
+    assert_eq!(deferred, 3);
     assert!(statuses.iter().all(|s| s.state == PanelState::Fetching));
     let done = rig.drain_runs();
     let mut seen = ids(&done);
@@ -1219,13 +1245,268 @@ fn an_engine_busy_push_back_keeps_the_queue_within_64() {
 #[test]
 fn production_limits_follow_the_engine() {
     let settings = SchedulerSettings::production();
-    assert_eq!(ENGINE_CONCURRENCY, 1);
-    assert_eq!(settings.limits.host_permits, 1);
-    assert_eq!(settings.limits.space_permits, 1);
+    assert_eq!(ENGINE_CONCURRENCY, LOADER_WORKERS);
+    assert_eq!(ENGINE_CONCURRENCY, 4);
+    assert_eq!(settings.limits.host_permits, 4);
+    assert_eq!(settings.limits.space_permits, 3);
     assert_eq!(settings.limits.queue_max, 64);
     assert_eq!(settings.limits.results_max_bytes, 268_435_456);
     assert_eq!(settings.timing.busy_retry_ms, 1_000);
     assert_eq!((SPEC_HOST_RUNS, SPEC_SPACE_RUNS), (8, 3));
+}
+
+/// How many of `runs` are in `space`.
+fn in_space(runs: &[RunOrder], space: &SpaceId) -> usize {
+    runs.iter().filter(|order| order.space == *space).count()
+}
+
+#[test]
+fn production_runs_up_to_four_at_once_across_spaces() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let spaces: Vec<SpaceId> = ["/work/a", "/work/b", "/work/c"]
+        .iter()
+        .map(|path| rig.open(path))
+        .collect();
+    let list = [
+        ("p1", "jira@1/list", NONE),
+        ("p2", "jira@1/list", NONE),
+        ("p3", "jira@1/list", NONE),
+    ];
+    for space in &spaces {
+        rig.panels(space, &list);
+    }
+    rig.approve_all();
+    // Nine runs are wanted: four start, from more than one space, at most three in any one.
+    assert_eq!(rig.runs.len(), 4, "{:?}", ids(&rig.runs));
+    assert!(spaces.iter().filter(|s| in_space(&rig.runs, s) > 0).count() > 1);
+    let mut ran = 0;
+    while !rig.runs.is_empty() {
+        assert!(rig.runs.len() <= 4);
+        for space in &spaces {
+            assert!(in_space(&rig.runs, space) <= 3, "{:?}", ids(&rig.runs));
+        }
+        let order = rig.runs.remove(0);
+        rig.finish(&order);
+        ran += 1;
+        // A freed permit is taken at once while runs wait.
+        assert_eq!(rig.runs.len(), (9 - ran).min(4));
+    }
+    assert_eq!(ran, 9);
+    for space in &spaces {
+        for (id, _, _) in &list {
+            assert!(rig.status(space, id).run.unwrap().last.is_some(), "{id}");
+        }
+    }
+}
+
+#[test]
+fn production_holds_one_space_to_three_runs() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    let names: Vec<String> = (0..6).map(|n| format!("p{n}")).collect();
+    let list: Vec<(&str, &str, Params<'_>)> = names
+        .iter()
+        .map(|n| (n.as_str(), "jira@1/list", NONE))
+        .collect();
+    rig.panels(&a, &list);
+    rig.approve_all();
+    // A host permit is free, but the space has three in flight.
+    assert_eq!(rig.runs.len(), 3, "{:?}", ids(&rig.runs));
+    let first = rig.runs.remove(0);
+    rig.finish(&first);
+    assert_eq!(rig.runs.len(), 3, "{:?}", ids(&rig.runs));
+    // Another space takes the fourth host permit beside them.
+    let b = rig.open("/work/b");
+    rig.panels(&b, &[("q", "jira@1/list", NONE)]);
+    rig.approve_all();
+    assert_eq!(rig.runs.len(), 4, "{:?}", ids(&rig.runs));
+    assert_eq!(in_space(&rig.runs, &a), 3);
+    assert_eq!(in_space(&rig.runs, &b), 1);
+    // A's other five and B's one.
+    let done = rig.drain_runs();
+    assert_eq!(done.len(), names.len());
+}
+
+#[test]
+fn an_invalidated_run_in_flight_is_withdrawn_once_and_its_skip_frees_its_permits() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    let b = rig.open("/work/b");
+    let list = [
+        ("p1", "jira@1/list", NONE),
+        ("p2", "jira@1/list", NONE),
+        ("p3", "jira@1/list", NONE),
+    ];
+    rig.panels(&a, &list);
+    rig.panels(&b, &list);
+    rig.approve_all();
+    // Two runs of each space are in flight, and one of each waits.
+    assert_eq!(rig.runs.len(), 4);
+    assert_eq!((in_space(&rig.runs, &a), in_space(&rig.runs, &b)), (2, 2));
+    assert!(rig.cancels().is_empty());
+    // A's lockfile now pins another hash: A's runs are withdrawn, B's aren't.
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.step();
+    rig.lock_file(&a, Some(&lock_text_for(&"0".repeat(64))));
+    let in_a: Vec<RunTicket> = rig
+        .runs
+        .iter()
+        .filter(|order| order.space == a)
+        .map(|order| order.ticket)
+        .collect();
+    assert_eq!(rig.cancels(), in_a);
+    // Each is withdrawn once, however often the effects are drained.
+    rig.tick(rig.now + 1);
+    assert!(rig.cancels().is_empty());
+    // A skipped run frees its permits once: B's waiting run takes the host permit.
+    let withdrawn: Vec<RunOrder> = rig.runs.iter().filter(|o| o.space == a).cloned().collect();
+    rig.runs.retain(|order| order.space != a);
+    rig.skip(&withdrawn[0]);
+    assert_eq!(rig.runs.len(), 3, "{:?}", ids(&rig.runs));
+    assert_eq!(in_space(&rig.runs, &b), 3);
+    rig.skip(&withdrawn[0]);
+    rig.finish(&withdrawn[0]);
+    rig.skip(&withdrawn[1]);
+    assert_eq!(rig.runs.len(), 3, "a second answer frees nothing");
+    // Neither left a result, and B's runs still count.
+    for (id, _, _) in &list {
+        let run = rig.status(&a, id).run;
+        assert!(run.and_then(|run| run.last).is_none(), "{id}");
+    }
+    rig.drain_runs();
+    for (id, _, _) in &list {
+        assert!(rig.status(&b, id).run.unwrap().last.is_some(), "{id}");
+    }
+    assert!(rig.cancels().is_empty());
+}
+
+/// Two spaces of three list panels each at the production limits: two runs of each are in
+/// flight and one of each waits.
+fn two_busy_spaces(rig: &mut Rig) -> (SpaceId, SpaceId) {
+    let a = rig.open("/work/a");
+    let b = rig.open("/work/b");
+    let list = [
+        ("p1", "jira@1/list", NONE),
+        ("p2", "jira@1/list", NONE),
+        ("p3", "jira@1/list", NONE),
+    ];
+    rig.panels(&a, &list);
+    rig.panels(&b, &list);
+    rig.approve_all();
+    assert_eq!((in_space(&rig.runs, &a), in_space(&rig.runs, &b)), (2, 2));
+    assert!(rig.cancels().is_empty());
+    (a, b)
+}
+
+#[test]
+fn a_known_change_withdraws_the_spaces_runs_and_requeues_them_for_after_the_read() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let (a, b) = two_busy_spaces(&mut rig);
+    let in_a: Vec<RunOrder> = rig.runs.iter().filter(|o| o.space == a).cloned().collect();
+    rig.sched.space_file_changed(&a, SpaceFile::Settings);
+    rig.step();
+    // Only A's runs are withdrawn, at once, before the read lands.
+    let tickets: Vec<RunTicket> = in_a.iter().map(|order| order.ticket).collect();
+    assert_eq!(rig.cancels(), tickets);
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.step();
+    assert!(rig.cancels().is_empty(), "each is withdrawn once");
+    // The engine hadn't started them: their permits come back and B's waiting run starts.
+    rig.runs.retain(|order| order.space != a);
+    for order in &in_a {
+        rig.skip(order);
+    }
+    assert_eq!(in_space(&rig.runs, &b), 3);
+    assert_eq!(
+        in_space(&rig.runs, &a),
+        0,
+        "nothing of A starts during the read"
+    );
+    for order in &in_a {
+        let run = rig.status(&a, &order.panel).run.unwrap();
+        assert!(run.queued && run.last.is_none(), "{}: {run:?}", order.panel);
+    }
+    // Both reads land unchanged: the withdrawn runs go again, each once, in their old order.
+    rig.settings_file(&a, None);
+    rig.lock_file(&a, None);
+    let mut ran: Vec<String> = Vec::new();
+    while !rig.runs.is_empty() {
+        let order = rig.runs.remove(0);
+        if order.space == a {
+            ran.push(order.panel.clone());
+        }
+        rig.finish(&order);
+    }
+    ran.sort();
+    assert_eq!(ran, ["p1", "p2", "p3"]);
+    for id in ["p1", "p2", "p3"] {
+        assert!(rig.status(&a, id).run.unwrap().last.is_some(), "{id}");
+    }
+}
+
+#[test]
+fn a_known_change_withdraws_the_spaces_runs_before_it_asks_for_the_read() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let (a, _) = two_busy_spaces(&mut rig);
+    rig.other.clear();
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.step();
+    let in_a: Vec<RunTicket> = rig
+        .runs
+        .iter()
+        .filter(|order| order.space == a)
+        .map(|order| order.ticket)
+        .collect();
+    let mut expected: Vec<SchedulerEffect> = in_a
+        .iter()
+        .map(|ticket| SchedulerEffect::Cancel(*ticket))
+        .collect();
+    expected.push(SchedulerEffect::ReadSpaceFile {
+        space: a.clone(),
+        file: SpaceFile::Lock,
+    });
+    assert_eq!(rig.other, expected);
+}
+
+#[test]
+fn a_known_change_that_invalidates_never_runs_the_withdrawn_runs() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let (a, _) = two_busy_spaces(&mut rig);
+    let in_a: Vec<RunOrder> = rig.runs.iter().filter(|o| o.space == a).cloned().collect();
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.step();
+    assert_eq!(rig.cancels().len(), 2);
+    rig.runs.retain(|order| order.space != a);
+    // One had started and finishes before the read lands; the other is skipped.
+    rig.finish(&in_a[0]);
+    rig.skip(&in_a[1]);
+    rig.lock_file(&a, Some(&lock_text_for(&"0".repeat(64))));
+    while !rig.runs.is_empty() {
+        let order = rig.runs.remove(0);
+        assert_ne!(order.space, a, "a run of the mismatched space started");
+        rig.finish(&order);
+    }
+    let skipped = rig.status(&a, &in_a[1].panel);
+    assert_eq!(skipped.state, PanelState::Failed);
+    assert!(skipped.run.and_then(|run| run.last).is_none());
+}
+
+#[test]
+fn a_superseded_run_in_flight_is_withdrawn_and_the_new_one_runs() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/list", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    let generation = rig.refresh(&a, "p").unwrap();
+    assert_eq!(rig.cancels(), [first.ticket]);
+    let second = rig.take_runs().remove(0);
+    assert_eq!(second.generation, generation);
+    rig.skip(&first);
+    rig.finish(&second);
+    let last = rig.status(&a, "p").run.unwrap().last.unwrap();
+    assert_eq!(last.generation, generation);
+    assert!(rig.cancels().is_empty());
 }
 
 #[test]
@@ -1453,7 +1734,7 @@ fn nine_seconds(rig: &mut Rig) -> RunOrder {
 
 #[test]
 fn an_initial_load_gets_a_turn_among_sustained_interval_runs() {
-    let mut rig = Rig::new(SchedulerSettings::production());
+    let mut rig = Rig::new(one_permit());
     let a = rig.open("/work/a");
     let ticks = [
         ("t1", "jira@1/tick", NONE),
@@ -1488,7 +1769,7 @@ fn an_initial_load_gets_a_turn_among_sustained_interval_runs() {
 
 #[test]
 fn a_deferred_initial_load_gets_a_turn_among_sustained_refreshes() {
-    let mut rig = Rig::new(SchedulerSettings::production());
+    let mut rig = Rig::new(one_permit());
     let a = rig.open("/work/a");
     let names: Vec<String> = (0..65).map(|n| format!("p{n:02}")).collect();
     let list: Vec<(&str, &str, Params<'_>)> = names
@@ -1525,7 +1806,7 @@ fn a_deferred_initial_load_gets_a_turn_among_sustained_refreshes() {
 
 #[test]
 fn an_interval_turn_rotates_its_own_spaces_whatever_the_jumps_do() {
-    let mut rig = Rig::new(SchedulerSettings::production());
+    let mut rig = Rig::new(one_permit());
     let a = rig.open("/work/a");
     let b = rig.open("/work/b");
     rig.panels(
@@ -1564,7 +1845,7 @@ fn defer_b_behind_jumps_in_a(rig: &mut Rig, a: &SpaceId, b: &SpaceId, names: &[S
 
 #[test]
 fn a_ready_deferred_jump_runs_while_another_space_waits_for_its_read() {
-    let mut rig = Rig::new(SchedulerSettings::production());
+    let mut rig = Rig::new(one_permit());
     let a = rig.open("/work/a");
     let b = rig.open("/work/b");
     let names: Vec<String> = (0..64).map(|n| format!("a{n:02}")).collect();
@@ -1598,7 +1879,7 @@ fn a_ready_deferred_jump_runs_while_another_space_waits_for_its_read() {
 
 #[test]
 fn a_ready_deferred_jump_goes_ahead_of_initial_loads() {
-    let mut rig = Rig::new(SchedulerSettings::production());
+    let mut rig = Rig::new(one_permit());
     let a = rig.open("/work/a");
     let b = rig.open("/work/b");
     let names: Vec<String> = (0..64).map(|n| format!("a{n:02}")).collect();
@@ -1684,7 +1965,8 @@ fn sim_panels() -> Vec<(String, &'static str)> {
         .collect()
 }
 
-fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
+/// Runs the simulation; how many withdrawn runs the engine skipped.
+fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
     let limits = settings.limits;
     let mut rng = Lcg(seed);
     let mut rig = Rig::new(settings);
@@ -1727,6 +2009,8 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
         .collect();
     let mut reads: Vec<(SpaceId, SpaceFile)> = Vec::new();
     let mut busy_until = 0u64;
+    let mut withdrawn: std::collections::BTreeSet<RunTicket> = std::collections::BTreeSet::new();
+    let mut skipped = 0;
     let mut waited: BTreeMap<(SpaceId, String), (u64, usize)> = BTreeMap::new();
     let bound = (MOST_SKIPPED + 1) * spaces.len() * all.len();
     let fail = |step: usize, what: String| -> ! {
@@ -1747,6 +2031,8 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
             })
             .collect();
         let in_flight_before = rig.runs.len();
+        let tickets_before: std::collections::BTreeSet<RunTicket> =
+            rig.runs.iter().map(|order| order.ticket).collect();
         let mut removed = 0;
         // An agent keeps asking for one panel of the first space, as a polling loop would.
         if rng.below(2) == 0 {
@@ -1754,7 +2040,7 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
         }
         let s = rng.below(spaces.len());
         let space = spaces[s].clone();
-        let action = rng.below(13);
+        let action = rng.below(14);
         match action {
             0..=2 => {
                 let ids = list_of(&present[s]);
@@ -1809,15 +2095,100 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
                 }
             }
             10 => rig.approve_all(),
+            13 if rig
+                .runs
+                .iter()
+                .any(|order| withdrawn.contains(&order.ticket)) =>
+            {
+                // The engine skips a withdrawn run: its permits come back once.
+                let at = rig
+                    .runs
+                    .iter()
+                    .position(|order| withdrawn.contains(&order.ticket))
+                    .unwrap();
+                let order = rig.runs.remove(at);
+                removed = 1;
+                rig.skip(&order);
+                skipped += 1;
+                let after = rig.runs.len();
+                rig.skip(&order);
+                rig.finish(&order);
+                if rig.runs.len() != after {
+                    fail(
+                        step,
+                        "a second answer to a skipped run dispatched".to_owned(),
+                    );
+                }
+            }
             _ => {
                 let which = 1 + rng.below(all.len() - 1);
                 present[s][which] = !present[s][which];
                 rig.panels(&space, &list_of(&present[s]));
             }
         }
+        // A read of a space goes out only after every run of it in flight is withdrawn.
+        let mut read_asked: Vec<SpaceId> = Vec::new();
         for effect in rig.other.drain(..) {
-            if let SchedulerEffect::ReadSpaceFile { space, file } = effect {
-                reads.push((space, file));
+            if let SchedulerEffect::Cancel(ticket) = &effect {
+                let space = rig.runs.iter().find(|order| order.ticket == *ticket);
+                if let Some(order) = space.filter(|order| read_asked.contains(&order.space)) {
+                    fail(
+                        step,
+                        format!(
+                            "{ticket:?} in {:?} was withdrawn after its read",
+                            order.space
+                        ),
+                    );
+                }
+            }
+            match effect {
+                SchedulerEffect::ReadSpaceFile { space, file } => {
+                    read_asked.push(space.clone());
+                    reads.push((space, file));
+                }
+                // A run is withdrawn only while in flight, and only once.
+                SchedulerEffect::Cancel(ticket) => {
+                    if !rig.runs.iter().any(|order| order.ticket == ticket) {
+                        fail(
+                            step,
+                            format!("{ticket:?} was withdrawn but isn't in flight"),
+                        );
+                    }
+                    if !withdrawn.insert(ticket) {
+                        fail(step, format!("{ticket:?} was withdrawn twice"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // No run of a space starts while a known change to its files is being read, and every
+        // run of it in flight then has been withdrawn.
+        for order in &rig.runs {
+            let reading = reads.iter().any(|(held, _)| *held == order.space);
+            if reading && !tickets_before.contains(&order.ticket) {
+                fail(
+                    step,
+                    format!("{} in {:?} started during a read", order.panel, order.space),
+                );
+            }
+            if reading && !withdrawn.contains(&order.ticket) {
+                fail(
+                    step,
+                    format!(
+                        "{} in {:?} wasn't withdrawn for a read",
+                        order.panel, order.space
+                    ),
+                );
+            }
+        }
+        // Never more in flight than the permits allow, on the host or in a space.
+        if rig.runs.len() > limits.host_permits {
+            fail(step, format!("{} runs in flight", rig.runs.len()));
+        }
+        for space in &spaces {
+            let flying = rig.runs.iter().filter(|o| o.space == *space).count();
+            if flying > limits.space_permits {
+                fail(step, format!("{flying} runs in flight in {space:?}"));
             }
         }
         let dispatched = rig.runs.len() + removed - in_flight_before;
@@ -1870,6 +2241,7 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) {
         }
         waited = next;
     }
+    skipped
 }
 
 fn lock_text_for(hash: &str) -> String {
@@ -1878,9 +2250,11 @@ fn lock_text_for(hash: &str) -> String {
 
 #[test]
 fn a_seeded_simulation_keeps_every_invariant_and_bound() {
+    let mut skipped = 0;
     for seed in 1..=6u64 {
-        simulate(SchedulerSettings::production(), seed, 3_000);
-        simulate(spec(), seed, 3_000);
-        simulate(limits(2, 1, 4), seed, 3_000);
+        skipped += simulate(SchedulerSettings::production(), seed, 3_000);
+        skipped += simulate(spec(), seed, 3_000);
+        skipped += simulate(limits(2, 1, 4), seed, 3_000);
     }
+    assert!(skipped > 0, "no withdrawn run was skipped");
 }

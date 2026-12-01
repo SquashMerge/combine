@@ -61,7 +61,8 @@ pub struct SchedulerSettings {
 }
 
 impl SchedulerSettings {
-    /// SPEC's caps, held to what the loader engine runs at once.
+    /// SPEC's caps, held to what the loader engine runs at once: 4 per host (the pool) and
+    /// 3 per space.
     pub fn production() -> SchedulerSettings {
         SchedulerSettings {
             limits: SchedulerLimits {
@@ -126,6 +127,11 @@ pub enum SchedulerEffect {
     ReadSpaceFile { space: SpaceId, file: SpaceFile },
     /// Run this loader and answer with a [`RunDone`].
     Run(RunOrder),
+    /// The run is no longer wanted: its panel changed, lost its approval, stopped being
+    /// runnable, was asked for again or is gone. If the engine hasn't started it, it mustn't;
+    /// it is answered [`RunDone::Skipped`]. A run already going finishes, and its result is
+    /// dropped. Each ticket is withdrawn at most once.
+    Cancel(RunTicket),
     /// Write this approval to trust.json.
     RecordApproval(ManifestApproval),
     /// A line for the daemon's log.
@@ -163,6 +169,8 @@ pub enum RunDone {
     },
     /// The engine had no place for the run.
     Busy { ticket: RunTicket },
+    /// The run was withdrawn ([`SchedulerEffect::Cancel`]) before the engine started it.
+    Skipped { ticket: RunTicket },
 }
 
 /// The last run of a panel.
@@ -431,6 +439,8 @@ struct RunSlot {
     /// The run's place in its priority, kept for an engine Busy push-back.
     stamp: u64,
     manifest_hash: String,
+    /// Whether [`SchedulerEffect::Cancel`] went out for it.
+    withdrawn: bool,
 }
 
 /// The run scheduler. See the module docs.
@@ -571,9 +581,38 @@ impl Scheduler {
         }
     }
 
-    /// What the caller is to do now; empties the list.
+    /// What the caller is to do now; empties the list. Every run in flight that its panel no
+    /// longer waits on is withdrawn here, once.
     pub fn drain_effects(&mut self) -> Vec<SchedulerEffect> {
+        self.withdraw_stale();
         std::mem::take(&mut self.effects)
+    }
+
+    /// Withdraws each run in flight that isn't its panel's current one: the panel is gone, has
+    /// a newer run or request, or its generation moved on (it stopped being runnable, or its
+    /// manifest changed).
+    fn withdraw_stale(&mut self) {
+        let stale: Vec<RunTicket> = self
+            .running
+            .iter()
+            .filter(|(ticket, slot)| !slot.withdrawn && !self.current(slot, **ticket))
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in stale {
+            if let Some(slot) = self.running.get_mut(&ticket) {
+                slot.withdrawn = true;
+            }
+            self.effects.push(SchedulerEffect::Cancel(ticket));
+        }
+    }
+
+    /// Whether `ticket` is the run its panel waits on, at the panel's generation.
+    fn current(&self, slot: &RunSlot, ticket: RunTicket) -> bool {
+        self.panel(&(slot.space.clone(), slot.panel.clone()))
+            .is_some_and(|panel| {
+                panel.running.is_some_and(|(held, _)| held == ticket)
+                    && panel.generation == slot.generation
+            })
     }
 
     fn panel(&self, key: &Key) -> Option<&PanelSched> {
@@ -659,14 +698,34 @@ impl Scheduler {
         if !Path::new(&space.0).is_absolute() {
             return;
         }
-        if *slot_busy {
+        let read = if *slot_busy {
             *again = true;
+            false
         } else {
             *slot_busy = true;
+            true
+        };
+        // The withdrawals go out before the read, so every run of the space that hasn't
+        // started is fenced before the read can begin.
+        self.withdraw_space(space);
+        if read {
             self.effects.push(SchedulerEffect::ReadSpaceFile {
                 space: space.clone(),
                 file,
             });
+        }
+    }
+
+    /// A change to the space's files is known: no run of it may start until the read lands, so
+    /// every run of it in flight is withdrawn. One the engine hasn't started comes back skipped
+    /// and, if its panel still waits on it, is queued again at its own priority and place, to
+    /// run once the read lands and leaves it runnable. One already going finishes.
+    fn withdraw_space(&mut self, space: &SpaceId) {
+        for (ticket, slot) in self.running.iter_mut() {
+            if slot.space == *space && !slot.withdrawn {
+                slot.withdrawn = true;
+                self.effects.push(SchedulerEffect::Cancel(*ticket));
+            }
         }
     }
 
@@ -688,7 +747,9 @@ impl Scheduler {
         };
         if std::mem::take(again) {
             // A newer change is known: this answer is already old and is dropped unseen. The
-            // slot keeps what it held, and stays in flight for the read asked for now.
+            // slot keeps what it held, and stays in flight for the read asked for now, which
+            // goes out after any withdrawal.
+            self.withdraw_space(space);
             self.effects.push(SchedulerEffect::ReadSpaceFile {
                 space: space.clone(),
                 file,
@@ -1238,6 +1299,7 @@ impl Scheduler {
                 priority,
                 stamp,
                 manifest_hash,
+                withdrawn: false,
             },
         );
         match priority {
@@ -1295,11 +1357,49 @@ impl Scheduler {
 
     /// A run ended.
     pub fn apply_run(&mut self, ticket: RunTicket, result: ScheduledResult, now: Millis) {
+        self.end_run(ticket, result, now);
+    }
+
+    /// The engine skipped a withdrawn run: its permits come back, once, and nothing is
+    /// recorded. A run its panel still waits on (it was withdrawn for a known change to the
+    /// space's files) is queued again at its own priority and place. A ticket already answered
+    /// changes nothing.
+    pub fn apply_skipped(&mut self, ticket: RunTicket, now: Millis) {
         let Some(slot) = self.free_ticket(ticket) else {
             return;
         };
         let key = (slot.space.clone(), slot.panel.clone());
         if self.holds(&slot, ticket) {
+            self.requeue(&slot, key);
+        }
+        self.pump(now);
+    }
+
+    /// Puts a run its panel still waits on back at its own priority and place, unless the
+    /// panel already has a run waiting.
+    fn requeue(&mut self, slot: &RunSlot, key: Key) {
+        let waiting = self
+            .panel(&key)
+            .is_some_and(|panel| panel.queued.is_some() || panel.deferred.is_some());
+        if waiting {
+            return;
+        }
+        if let Some(panel) = self.panel_mut(&key) {
+            panel.queued = Some(slot.priority);
+            panel.stamp = slot.stamp;
+        }
+        self.queue[slot.priority.index()].insert(slot.stamp, key);
+        self.overflow();
+    }
+
+    /// Frees the run's permits, once, and records `result` if the panel still waits on it.
+    fn end_run(&mut self, ticket: RunTicket, result: ScheduledResult, now: Millis) {
+        let Some(slot) = self.free_ticket(ticket) else {
+            return;
+        };
+        let key = (slot.space.clone(), slot.panel.clone());
+        let holds = self.holds(&slot, ticket);
+        if holds {
             let good = (result.outcome != RunOutcome::Failed).then(|| {
                 let text = result.text.clone().unwrap_or_else(|| Arc::from(""));
                 LastGood {
@@ -1390,17 +1490,7 @@ impl Scheduler {
         self.busy_until = Some(now.saturating_add(Millis(self.timing.busy_retry_ms)));
         let key = (slot.space.clone(), slot.panel.clone());
         if self.holds(&slot, ticket) {
-            let waiting = self
-                .panel(&key)
-                .is_some_and(|panel| panel.queued.is_some() || panel.deferred.is_some());
-            if !waiting {
-                if let Some(panel) = self.panel_mut(&key) {
-                    panel.queued = Some(slot.priority);
-                    panel.stamp = slot.stamp;
-                }
-                self.queue[slot.priority.index()].insert(slot.stamp, key);
-                self.overflow();
-            }
+            self.requeue(&slot, key);
         }
         self.pump(now);
     }
