@@ -13,12 +13,12 @@ use async_trait::async_trait;
 use tokio::sync::oneshot;
 
 use super::diagram_check::{ENGINE_STACK_BYTES, TIME_LIMIT};
-use super::loader_isolate::{self, WorkerOutput, WorkerRequest};
+use super::loader_isolate::{self, StartHook, WorkerOutput, WorkerRequest};
 use crate::model::{cut_json, SpaceId};
 use crate::ports::{
     CliSources, LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest,
-    LoaderRun, NoCliSources, RunErrorCode, SourceCatalog, Trace, WallClock, ENGINE_CONCURRENCY,
-    LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
+    LoaderRun, NoCliSources, RunErrorCode, RunFence, SourceCatalog, Trace, WallClock,
+    ENGINE_CONCURRENCY, LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
 };
 
 /// How many `run_loader` runs may wait while every worker is busy.
@@ -74,7 +74,7 @@ impl Default for LoaderLimits {
     }
 }
 
-/// Whose places a run takes: `run_loader`'s queue, or the scheduler's one.
+/// Whose places a run takes: `run_loader`'s, or the scheduler's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
     RunLoader,
@@ -97,6 +97,15 @@ pub(super) struct Job {
     pub(super) space: Option<SpaceId>,
     pub(super) reply: oneshot::Sender<Result<LoaderRun, LoaderEngineError>>,
     pub(super) ticket: Ticket,
+    /// A scheduled run's fence: once cancelled, the run is answered `Cancelled` instead of
+    /// being started.
+    pub(super) fence: Option<RunFence>,
+}
+
+impl Job {
+    fn withdrawn(&self) -> bool {
+        self.fence.as_ref().is_some_and(RunFence::is_cancelled)
+    }
 }
 
 /// What the `combined-loader` thread waits on: a run to serve, a worker's answer, a worker's end,
@@ -110,8 +119,9 @@ enum Event {
 
 /// Loaders in QuickJS on a pool of up to [`LOADER_WORKERS`] worker threads, each with a runtime
 /// of its own, and [`LoaderLimits::queue`] `run_loader` runs waiting, shared by every caller of
-/// this engine. Scheduled runs have [`ENGINE_CONCURRENCY`] place of their own beside them, and
-/// every run goes through one FIFO to whichever worker is free.
+/// this engine. Scheduled runs have [`ENGINE_CONCURRENCY`] places of their own beside them,
+/// one per worker, and every run goes through one FIFO to whichever worker is free, so a run
+/// waits behind at most the runs admitted before it, of either kind.
 pub struct QuickJsLoaderEngine {
     limits: LoaderLimits,
     events: mpsc::Sender<Event>,
@@ -145,6 +155,17 @@ impl QuickJsLoaderEngine {
         wall: Arc<dyn WallClock>,
         sources: Arc<dyn CliSources>,
     ) -> QuickJsLoaderEngine {
+        QuickJsLoaderEngine::start_hooked(limits, wall, sources, None)
+    }
+
+    /// [`QuickJsLoaderEngine::start_with_sources`] whose workers call `hook` between receiving
+    /// a run and deciding to start it.
+    fn start_hooked(
+        limits: LoaderLimits,
+        wall: Arc<dyn WallClock>,
+        sources: Arc<dyn CliSources>,
+        hook: Option<StartHook>,
+    ) -> QuickJsLoaderEngine {
         let (events, inbox) = mpsc::channel();
         let served = Arc::clone(&sources);
         let workers_events = events.clone();
@@ -153,7 +174,16 @@ impl QuickJsLoaderEngine {
         } else {
             std::thread::Builder::new()
                 .name("combined-loader".into())
-                .spawn(move || supervise(limits, &served, &workers_events, &inbox, wall.as_ref()))
+                .spawn(move || {
+                    supervise(
+                        limits,
+                        &served,
+                        &workers_events,
+                        &inbox,
+                        wall.as_ref(),
+                        hook,
+                    );
+                })
                 .err()
                 .map(|error| format!("cannot start the loader thread: {error}"))
         };
@@ -210,6 +240,7 @@ impl QuickJsLoaderEngine {
         class: Admission,
         space: Option<SpaceId>,
         request: LoaderRequest,
+        fence: Option<RunFence>,
     ) -> Result<LoaderRun, LoaderEngineError> {
         if let Some(reason) = &self.refused {
             return Err(LoaderEngineError::Unavailable(reason.clone()));
@@ -222,6 +253,7 @@ impl QuickJsLoaderEngine {
                 space,
                 reply,
                 ticket,
+                fence,
             }))
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
@@ -231,7 +263,7 @@ impl QuickJsLoaderEngine {
 #[async_trait]
 impl LoaderEngine for QuickJsLoaderEngine {
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::RunLoader, None, request).await
+        self.submit(Admission::RunLoader, None, request, None).await
     }
 
     async fn run_in(
@@ -239,7 +271,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
         space: SpaceId,
         request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::RunLoader, Some(space), request)
+        self.submit(Admission::RunLoader, Some(space), request, None)
             .await
     }
 
@@ -247,8 +279,9 @@ impl LoaderEngine for QuickJsLoaderEngine {
         &self,
         space: SpaceId,
         request: LoaderRequest,
+        fence: RunFence,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::Scheduled, Some(space), request)
+        self.submit(Admission::Scheduled, Some(space), request, Some(fence))
             .await
     }
 
@@ -286,6 +319,7 @@ fn spawn_worker(
     limits: LoaderLimits,
     sources: Arc<dyn CliSources>,
     events: &mpsc::Sender<Event>,
+    hook: Option<StartHook>,
 ) -> Result<Worker, String> {
     let (requests, inbox) = mpsc::channel();
     let ended = Arc::new(AtomicBool::new(false));
@@ -300,7 +334,7 @@ fn spawn_worker(
         .stack_size(ENGINE_STACK_BYTES)
         .spawn(move || {
             let _marker = marker;
-            loader_isolate::work(limits, &sources, &inbox, |output| {
+            loader_isolate::work(limits, &sources, &inbox, hook.as_ref(), |output| {
                 answers.send(Event::Done { worker: id, output }).is_ok()
             });
         })
@@ -350,6 +384,7 @@ struct Supervisor<'a> {
     running: Vec<Running>,
     given_up: Vec<Arc<AtomicBool>>,
     next_id: u64,
+    hook: Option<StartHook>,
 }
 
 impl Supervisor<'_> {
@@ -412,10 +447,41 @@ impl Supervisor<'_> {
         }
     }
 
-    /// Hands waiting runs to workers, in order, until none is free.
+    /// Answers every waiting run whose fence was cancelled, without starting it: its place is
+    /// freed with the answer, once.
+    fn skip_withdrawn(&mut self) {
+        if !self.waiting.iter().any(Job::withdrawn) {
+            return;
+        }
+        let (withdrawn, kept): (VecDeque<Job>, VecDeque<Job>) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(Job::withdrawn);
+        self.waiting = kept;
+        for job in withdrawn {
+            answer(
+                job.reply,
+                job.ticket,
+                Err(LoaderEngineError::Cancelled),
+                self.wall,
+            );
+        }
+    }
+
+    /// Hands waiting runs to workers, in order, until none is free. A withdrawn run is
+    /// answered `Cancelled` instead, checked as a worker takes it.
     fn dispatch(&mut self) {
         self.given_up.retain(|ended| !ended.load(Ordering::SeqCst));
+        self.skip_withdrawn();
         while let Some(job) = self.waiting.pop_front() {
+            if job.withdrawn() {
+                answer(
+                    job.reply,
+                    job.ticket,
+                    Err(LoaderEngineError::Cancelled),
+                    self.wall,
+                );
+                continue;
+            }
             let live = self.running.len();
             let worker = if let Some(worker) = self.idle.pop() {
                 worker
@@ -424,7 +490,13 @@ impl Supervisor<'_> {
             {
                 let id = self.next_id;
                 self.next_id += 1;
-                match spawn_worker(id, self.limits, Arc::clone(self.sources), self.events) {
+                match spawn_worker(
+                    id,
+                    self.limits,
+                    Arc::clone(self.sources),
+                    self.events,
+                    self.hook.clone(),
+                ) {
                     Ok(worker) => worker,
                     Err(reason) => {
                         let error = LoaderEngineError::Unavailable(reason);
@@ -445,10 +517,15 @@ impl Supervisor<'_> {
                 space,
                 reply,
                 ticket,
+                fence,
             } = job;
             if worker
                 .requests
-                .send(WorkerRequest { request, space })
+                .send(WorkerRequest {
+                    request,
+                    space,
+                    fence,
+                })
                 .is_err()
             {
                 answer(reply, ticket, Err(stopped()), self.wall);
@@ -480,6 +557,7 @@ fn supervise(
     events: &mpsc::Sender<Event>,
     inbox: &Receiver<Event>,
     wall: &dyn WallClock,
+    hook: Option<StartHook>,
 ) {
     let mut supervisor = Supervisor {
         limits,
@@ -491,6 +569,7 @@ fn supervise(
         running: Vec::new(),
         given_up: Vec::new(),
         next_id: 0,
+        hook,
     };
     loop {
         let due = supervisor.running.iter().filter_map(|run| run.due).min();
@@ -766,6 +845,66 @@ mod tests {
             LoaderOutput::Returned("[1]".to_owned())
         );
         native_stall::open();
+    }
+
+    /// A run withdrawn after the supervisor handed it to a cold-started worker, while the worker
+    /// is between receiving it and starting it, never runs: it is answered `Cancelled` and its
+    /// place comes back once. A cancel that comes after the worker claimed the run loses.
+    #[test]
+    fn a_run_withdrawn_after_handoff_but_before_its_worker_starts_never_runs() {
+        let (arrived_tx, arrived) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel::<()>();
+        let go_rx = std::sync::Mutex::new(go_rx);
+        let hook: StartHook = Arc::new(move || {
+            let _ = arrived_tx.send(());
+            let _ = go_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv();
+        });
+        let engine = Arc::new(QuickJsLoaderEngine::start_hooked(
+            limits(),
+            Arc::new(Clock),
+            Arc::new(NoCliSources),
+            Some(hook),
+        ));
+        let space = SpaceId("/work".to_owned());
+        let fence = RunFence::new();
+        let run = {
+            let (engine, space, fence) = (Arc::clone(&engine), space.clone(), fence.clone());
+            std::thread::spawn(move || {
+                block_on(engine.run_scheduled(space, loader("return [1];"), fence))
+            })
+        };
+        arrived
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the worker received the run");
+        assert!(fence.cancel(), "the run hadn't started");
+        go.send(()).expect("the worker waits");
+        assert_eq!(
+            run.join().expect("the run's thread"),
+            Err(LoaderEngineError::Cancelled)
+        );
+        // From here the hook no longer waits. Every scheduled place is free again.
+        drop(go);
+        let again: Vec<_> = (0..ENGINE_CONCURRENCY)
+            .map(|_| engine.run_scheduled(space.clone(), loader("return [2];"), RunFence::new()))
+            .collect();
+        for answer in block_on(futures::future::join_all(again)) {
+            assert_eq!(
+                answer.expect("a run").output,
+                LoaderOutput::Returned("[2]".to_owned())
+            );
+        }
+        // A cancel after the worker claimed the run changes nothing.
+        let late = RunFence::new();
+        let answer = block_on(engine.run_scheduled(space, loader("return [3];"), late.clone()));
+        assert_eq!(
+            answer.expect("a run").output,
+            LoaderOutput::Returned("[3]".to_owned())
+        );
+        assert!(!late.cancel());
+        assert!(!late.is_cancelled());
     }
 
     /// A `CliSources` whose every call blocks until [`Hold::open`], counting the calls that

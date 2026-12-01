@@ -1996,7 +1996,8 @@ enum LoaderEnd {
 fn loader_engine_error(error: &LoaderEngineError) -> ToolError {
     match error {
         LoaderEngineError::Busy { .. } => ToolError::new("busy", error.to_string()),
-        LoaderEngineError::Unavailable(_) => {
+        // run_loader's runs have no fence, so this never comes; it isn't busy.
+        LoaderEngineError::Unavailable(_) | LoaderEngineError::Cancelled => {
             ToolError::new("loader_unavailable", error.to_string())
         }
     }

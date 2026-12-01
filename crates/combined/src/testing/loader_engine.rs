@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 
 use crate::model::SpaceId;
 use crate::ports::{
-    LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, Trace,
+    LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun, RunFence, Trace,
 };
 
 /// How long [`HeldLoaderEngine::wait_for_runs`] waits.
@@ -27,6 +27,8 @@ pub struct HeldRun {
 
 struct Slot {
     held: HeldRun,
+    /// A scheduled run's fence.
+    fence: Option<RunFence>,
     answer: Option<oneshot::Sender<Result<LoaderRun, LoaderEngineError>>>,
     finished: bool,
 }
@@ -98,6 +100,14 @@ impl HeldLoaderEngine {
         }
     }
 
+    /// Whether the `i`th run's fence was cancelled; false for a run with none.
+    pub fn cancelled(&self, i: usize) -> bool {
+        match self.slots().get(i) {
+            Some(slot) => slot.fence.as_ref().is_some_and(RunFence::is_cancelled),
+            None => panic!("run {i} hasn't arrived"),
+        }
+    }
+
     /// Answers the `i`th run. A second answer panics.
     pub fn finish(&self, i: usize, answer: Result<LoaderRun, LoaderEngineError>) {
         let sender = {
@@ -118,8 +128,9 @@ impl HeldLoaderEngine {
         &self,
         space: Option<SpaceId>,
         request: LoaderRequest,
-        scheduled: bool,
+        fence: Option<RunFence>,
     ) -> Result<LoaderRun, LoaderEngineError> {
+        let scheduled = fence.is_some();
         let (sender, receiver) = oneshot::channel();
         {
             let mut slots = self.slots();
@@ -129,6 +140,7 @@ impl HeldLoaderEngine {
                     request,
                     scheduled,
                 },
+                fence,
                 answer: Some(sender),
                 finished: false,
             });
@@ -143,7 +155,7 @@ impl HeldLoaderEngine {
 #[async_trait]
 impl LoaderEngine for HeldLoaderEngine {
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
-        self.hold(None, request, false).await
+        self.hold(None, request, None).await
     }
 
     async fn run_in(
@@ -151,14 +163,15 @@ impl LoaderEngine for HeldLoaderEngine {
         space: SpaceId,
         request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.hold(Some(space), request, false).await
+        self.hold(Some(space), request, None).await
     }
 
     async fn run_scheduled(
         &self,
         space: SpaceId,
         request: LoaderRequest,
+        fence: RunFence,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.hold(Some(space), request, true).await
+        self.hold(Some(space), request, Some(fence)).await
     }
 }
