@@ -232,6 +232,57 @@ fn run_loader_states_the_result_caps_and_asks_for_one_page() {
     assert!(description.contains("only the fields you show (gh ... --json number,title,...)"));
 }
 
+#[test]
+fn run_loader_says_a_result_over_a_cap_may_be_refused() {
+    let (_rig, mut wire) = rig_and_wire();
+    let listed = wire.call("tools/list", json!({}));
+    let description = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == "run_loader")
+        .and_then(|tool| tool["description"].as_str())
+        .expect("run_loader is listed");
+    assert!(description
+        .contains("(gh ... --json number,title,...): a result over a cap may be refused."));
+    assert!(!description.contains("or the result is refused"));
+}
+
+#[test]
+fn create_panel_states_the_records_form() {
+    let (_rig, mut wire) = rig_and_wire();
+    let listed = wire.call("tools/list", json!({}));
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == "create_panel")
+        .expect("create_panel is listed")
+        .clone();
+    let description = tool["description"].as_str().unwrap();
+    for needle in [
+        r#"renderer "records""#,
+        "a modal in the app",
+        "always scratch",
+        "expires 7 days after its last change",
+        "960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points per series",
+        "one page (gh ... --limit, JQL maxResults)",
+        "only the fields you show (gh ... --json number,title,...)",
+        "takes placement like any panel",
+    ] {
+        assert!(description.contains(needle), "{needle}");
+    }
+    assert!(!description.contains("isn't placed in a tile"));
+    let properties = &tool["inputSchema"]["properties"];
+    assert_eq!(
+        properties["renderer"]["enum"],
+        json!(["mermaid", "markdown", "records"])
+    );
+    assert_eq!(properties["records"]["type"], "object");
+    assert_eq!(properties["columns"]["type"], "array");
+    assert_eq!(properties["x_axis"]["enum"], json!(["time", "category"]));
+}
+
 // AC13
 
 #[test]
