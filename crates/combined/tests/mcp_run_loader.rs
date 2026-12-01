@@ -131,7 +131,7 @@ fn a_result_nested_too_deep_to_write_says_so_not_a_cycle() {
     let (_rig, mut wire) = rig_and_wire(LoaderLimits::default());
     let source = r#"export default async function load(ctx) {
   let deep = [];
-  for (let i = 0; i < 200000; i += 1) deep = [deep];
+  for (let i = 0; i < 20000; i += 1) deep = [deep];
   return deep;
 }"#;
     let run = wire.tool("run_loader", log_arguments(source));

@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::oneshot;
 
-use super::diagram_check::{ENGINE_STACK_BYTES, MEMORY_LIMIT, TIME_LIMIT};
+use super::diagram_check::{ENGINE_STACK_BYTES, TIME_LIMIT};
 use super::loader_isolate::{self, WorkerOutput, WorkerRequest};
 use crate::model::{cut_json, SpaceId};
 use crate::ports::{
@@ -21,6 +21,10 @@ use crate::ports::{
 
 /// How many runs may wait behind the one in flight.
 pub const LOADER_QUEUE: usize = 4;
+
+/// Each loader runtime's heap cap, sized from `sh tools/loader-bench` (SPEC.md, Loaders, The
+/// heap cap); the heap, not the process; a cap, not a reservation.
+pub const LOADER_MEMORY_LIMIT: usize = 16 * 1024 * 1024;
 
 /// How long past its time limit the engine waits for a run before giving it up as stuck in
 /// native code that the deadline can't interrupt.
@@ -40,7 +44,7 @@ const STUCK: &str =
 pub struct LoaderLimits {
     /// How long one run may take before it is stopped.
     pub time_limit: Duration,
-    /// The isolate heap's cap. It is the heap, not the process.
+    /// Each worker runtime's heap cap. It is the heap, not the process.
     pub memory_limit: usize,
     /// How many runs may wait behind the one in flight.
     pub queue: usize,
@@ -52,7 +56,7 @@ impl Default for LoaderLimits {
     fn default() -> Self {
         LoaderLimits {
             time_limit: TIME_LIMIT,
-            memory_limit: MEMORY_LIMIT,
+            memory_limit: LOADER_MEMORY_LIMIT,
             queue: LOADER_QUEUE,
             grace: LOADER_GRACE,
         }
@@ -735,7 +739,9 @@ mod tests {
 
     #[test]
     fn classify_memory_limit_rules() {
-        let summary = "the loader needed more than the 67108864-byte memory limit and was stopped";
+        let summary = format!(
+            "the loader needed more than the {LOADER_MEMORY_LIMIT}-byte memory limit and was stopped"
+        );
         let null = Caught {
             thrown_null: true,
             ..Caught::default()

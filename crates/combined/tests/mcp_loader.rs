@@ -195,12 +195,16 @@ fn run_loader_is_described_with_its_limits() {
         .find(|tool| tool["name"] == "run_loader")
         .expect("run_loader is listed");
     let description = tool["description"].as_str().unwrap();
+    let heap = format!(
+        "{} MiB heap",
+        combined::adapters::loader::LOADER_MEMORY_LIMIT / (1024 * 1024)
+    );
     for needle in [
         "204,800",
         "16,384",
         "@combine/loader",
         "10 s",
-        "64 MiB",
+        heap.as_str(),
         "64 KiB",
         "busy",
         "makes no panel",
