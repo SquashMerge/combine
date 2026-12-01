@@ -87,7 +87,7 @@ fn status_of(shim: &mut Shim, panel: &str) -> Value {
 // AC1
 
 #[test]
-fn tools_list_through_the_shim_is_exactly_twelve() {
+fn tools_list_through_the_shim_is_exactly_thirteen() {
     let server = server();
     let mut shim = shim_for(&server);
     let reply = shim.request("tools/list", json!({}));
@@ -111,7 +111,8 @@ fn tools_list_through_the_shim_is_exactly_twelve() {
             "run_loader",
             "list_sources",
             "subscribe_events",
-            "unsubscribe_events"
+            "unsubscribe_events",
+            "refresh_panel"
         ]
     );
     for tool in reply["result"]["tools"].as_array().unwrap().iter().skip(6) {

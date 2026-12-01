@@ -1,9 +1,9 @@
 //! The server loop: one task owns the driver and every connection's state, and waits on the
 //! listener, the connections' inbox, the backend, the terminal watch, the file store's changes,
-//! the panel API's calls, the diagram checks that run beside it, the event delivery sends, and
-//! five timers.
+//! the panel API's calls, the diagram checks that run beside it, the event delivery sends, the
+//! run scheduler's loader runs and the host trust's wake, and six timers.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -14,10 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use combine_protocol::{
-    ClientMessage, ClosePanel, DaemonMessage, DroppedNotice, EndTerminal, ErrorCode, ErrorMessage,
-    GetPanel, HostId, JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelClosed, PanelReopened,
-    PanelState, Panels, PinPanel, RemoveTerminal, RenderStatus, ReopenPanel, ReportRender,
-    RequestId, TermId,
+    ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EndTerminal, ErrorCode,
+    ErrorMessage, GetPanel, HostId, JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelClosed,
+    PanelReopened, PanelState, Panels, PinPanel, RemoveTerminal, RenderStatus, ReopenPanel,
+    ReportRender, RequestId, TermId,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -36,23 +36,27 @@ use super::panel_lane::{LaneOutcome, PanelIo};
 use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
-    dropped_notice, layout_snapshot, ops_from_wire, panel_error_code, panel_folder_refusal,
-    panel_reply, panels_loading, panels_message, pin_answer, resolve_caller, status_push,
-    ActionEffect, ActionFacts, ActionTicket, AppendTime, BuiltIn, BuiltInNote, ClientRender,
-    ConnectionId, DeleteFailure, DeliveryEffect, DeliveryFacts, Driver, EmitRefusal, EventBus,
-    EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange, MutateError, PanelApiError,
-    PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, RenderRecorded,
-    RenderStatuses, SendTicket, SpawnEffect, SpawnTicket, Spawns, StatusPush, SubscribeRefusal,
-    SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList,
-    WatchError, LAYOUT_FILE, PANELS_DIR,
+    dropped_notice, finish_run, layout_snapshot, ops_from_wire, panel_error_code,
+    panel_folder_refusal, panel_reply, panels_loading, panels_message, pin_answer, resolve_caller,
+    status_push, ActionEffect, ActionFacts, ActionTicket, AppendTime, BuiltIn, BuiltInNote,
+    ClientRender, ConnectionId, DeleteFailure, DeliveryEffect, DeliveryFacts, Descriptor, Driver,
+    EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange, MutateError,
+    PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView,
+    PluginPanelStatus, RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded,
+    RenderStatuses, ResultOutcome, RunDone, RunOrder, RunOutcome, RunReport, ScheduledResult,
+    Scheduler, SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket, Spawns, StatusPush,
+    SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList,
+    TopicList, WatchError, LAYOUT_FILE, PANELS_DIR,
 };
 use crate::mcp_server::{McpAudit, McpOptions};
 use crate::model::{
-    EventCursor, LayoutRevision, Lifetime, Millis, PanelId, SpaceId, TermEvent, TermInfo, TileId,
+    EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, SpaceFile, SpaceId,
+    TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, LoaderEngine, PromptOutcome, StoreError, TerminalBackend, WallClock,
+    FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
+    PromptOutcome, StoreError, TerminalBackend, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -171,6 +175,11 @@ enum Wake {
     TerminalAction(ActionTicket, BackendResult<()>),
     /// A prompt send ended: with its outcome, or `Aborted` when delivery cancelled it.
     Delivered(SendTicket, Result<BackendResult<PromptOutcome>, Aborted>),
+    /// A scheduled loader run ended, or the engine had no place for it.
+    RunDone(RunDone),
+    /// The host's trust.json or plugin store changed.
+    TrustChanged,
+    SchedulerTick,
     Checked(CheckDone),
     Panel,
     PanelCall(Option<PanelCall>),
@@ -271,6 +280,14 @@ enum PanelAnswer {
         oneshot::Sender<Result<bool, PanelApiError>>,
         Result<bool, PanelApiError>,
     ),
+    PluginPanels(
+        oneshot::Sender<Result<Vec<PluginPanelStatus>, PanelApiError>>,
+        Result<Vec<PluginPanelStatus>, PanelApiError>,
+    ),
+    Refreshed(
+        oneshot::Sender<Result<Result<Refreshed, RefreshRefusal>, PanelApiError>>,
+        Result<Result<Refreshed, RefreshRefusal>, PanelApiError>,
+    ),
 }
 
 impl PanelAnswer {
@@ -294,6 +311,8 @@ impl PanelAnswer {
             PanelAnswer::Topics(reply, result) => drop(reply.send(result)),
             PanelAnswer::Subscribed(reply, result) => drop(reply.send(result)),
             PanelAnswer::Unsubscribed(reply, result) => drop(reply.send(result)),
+            PanelAnswer::PluginPanels(reply, result) => drop(reply.send(result)),
+            PanelAnswer::Refreshed(reply, result) => drop(reply.send(result)),
         }
     }
 }
@@ -360,6 +379,19 @@ struct Server {
     delivering: Delivering,
     /// How to cancel each send in `delivering`.
     send_aborts: BTreeMap<SendTicket, AbortHandle>,
+    host_trust: Arc<dyn HostTrust>,
+    /// Which plugin panels' loaders run, when and with what: core decides, this loop runs them.
+    scheduler: Scheduler,
+    /// How a spawned loader run reports back; the loop keeps a sender so the receiver stays open.
+    runs_tx: mpsc::UnboundedSender<RunDone>,
+    runs: mpsc::UnboundedReceiver<RunDone>,
+    /// The host trust's hook leaves a token here when trust.json or the plugin store changed.
+    trust_wake: mpsc::Receiver<()>,
+    /// Wakes the server when the scheduler's earliest interval run or busy pause is due.
+    scheduler_timer: Pin<Box<Sleep>>,
+    scheduler_armed: bool,
+    /// The spaces whose plugin panels the scheduler hasn't been told of since they changed.
+    scheduler_dirty: BTreeSet<SpaceId>,
     panels: PanelStore,
     layout_io: LayoutIo,
     /// The layout or template file work running on a blocking thread, if any.
@@ -483,6 +515,8 @@ pub async fn serve_watched(
         caller_identity,
         mcp_audit,
         loader_engine,
+        host_trust,
+        scheduler: scheduler_settings,
     } = parts;
     let Watched { watch, list } = watched;
     let file_store_for_lane = Arc::clone(&file_store);
@@ -507,6 +541,11 @@ pub async fn serve_watched(
         delivery.allow_app(app.clone());
     }
 
+    let (trust_tx, trust_wake) = mpsc::channel::<()>(1);
+    host_trust.on_change(Box::new(move || {
+        let _ = trust_tx.try_send(());
+    }));
+    let (runs_tx, runs) = mpsc::unbounded_channel();
     let (inbox_tx, inbox) = mpsc::channel(INBOX);
     let event_host = host_id.clone();
     let event_limits = options.events;
@@ -547,6 +586,14 @@ pub async fn serve_watched(
         delivery,
         delivering: FuturesUnordered::new(),
         send_aborts: BTreeMap::new(),
+        host_trust,
+        scheduler: Scheduler::new(scheduler_settings),
+        runs_tx,
+        runs,
+        trust_wake,
+        scheduler_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
+        scheduler_armed: false,
+        scheduler_dirty: BTreeSet::new(),
         panels: PanelStore::new(panel_timing),
         layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane)),
         layout_running: None,
@@ -582,6 +629,10 @@ pub async fn serve_watched(
     };
     let mut shutdown = std::pin::pin!(shutdown);
     let now = server.clock.now();
+    let snapshot = server.host_trust.current();
+    server
+        .scheduler
+        .trust_changed(snapshot, now, server.wall.now_unix_ms());
     server.panels.start(now);
     server.add_terminal_spaces(now);
     // The start-up load runs before the first wake, so the timers are armed and a call that
@@ -608,6 +659,98 @@ pub async fn serve_watched(
     server.close_all();
     drop(lock);
     result.and(flushed)
+}
+
+/// Runs one scheduled loader and reports how it ended. A run the engine has no place for goes
+/// back as busy, so the scheduler tries it again.
+async fn run_order(engine: &dyn LoaderEngine, wall: &dyn WallClock, order: RunOrder) -> RunDone {
+    let RunOrder {
+        ticket,
+        space,
+        loader,
+        params,
+        allowed_cli,
+        descriptor,
+        ..
+    } = order;
+    let request = LoaderRequest {
+        source: loader.to_string(),
+        params,
+        allowed_cli: Some(allowed_cli),
+    };
+    match engine.run_scheduled(space, request).await {
+        Ok(run) => RunDone::Finished {
+            ticket,
+            result: scheduled_result(&descriptor, &run),
+        },
+        Err(LoaderEngineError::Busy { .. }) => RunDone::Busy { ticket },
+        Err(LoaderEngineError::Unavailable(_)) => RunDone::Finished {
+            ticket,
+            result: ScheduledResult {
+                finished_unix_ms: wall.now_unix_ms(),
+                outcome: RunOutcome::Failed,
+                code: Some("loader_unavailable".to_owned()),
+                message: Some("the loader engine isn't running".to_owned()),
+                records: None,
+                errors: None,
+                text: None,
+            },
+        },
+    }
+}
+
+/// What a finished run came to, in the daemon's own words: the loader's message never leaves
+/// the engine's reply.
+fn scheduled_result(descriptor: &Descriptor, run: &LoaderRun) -> ScheduledResult {
+    let failed = |code: &str, message: String| ScheduledResult {
+        finished_unix_ms: run.finished_ms,
+        outcome: RunOutcome::Failed,
+        code: Some(code.to_owned()),
+        message: Some(message),
+        records: None,
+        errors: None,
+        text: None,
+    };
+    let registry = match RecordTypeRegistry::shipped() {
+        Ok(registry) => registry,
+        Err(_) => {
+            return failed(
+                "loader_unavailable",
+                "the record types failed to load".to_owned(),
+            )
+        }
+    };
+    match finish_run(registry, descriptor, run) {
+        RunReport::Failed(failure) => failed(failure.code.as_str(), failure.summary),
+        RunReport::Valid(valid) => {
+            let outcome = match valid.outcome() {
+                ResultOutcome::Complete => RunOutcome::Ok,
+                ResultOutcome::Partial => RunOutcome::Partial,
+                ResultOutcome::EmptyWithErrors => {
+                    return failed(
+                        "empty_with_errors",
+                        format!(
+                            "the loader returned no records and {} errors",
+                            valid.errors.len()
+                        ),
+                    )
+                }
+            };
+            let text = match &run.output {
+                LoaderOutput::Returned(text) => Arc::from(text.as_str()),
+                _ => Arc::from(""),
+            };
+            ScheduledResult {
+                finished_unix_ms: run.finished_ms,
+                outcome,
+                code: None,
+                message: None,
+                records: Some(valid.records.len()),
+                errors: Some(valid.errors.len()),
+                text: Some(text),
+            }
+        }
+    }
 }
 
 async fn next_item<T>(watch: &mut Option<BoxStream<'static, T>>) -> Option<T> {
@@ -654,6 +797,9 @@ impl Server {
                 Some((ticket, result)) = self.spawning.next(), if !self.spawning.is_empty() => Wake::Spawned(ticket, result),
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
+                Some(done) = self.runs.recv() => Wake::RunDone(done),
+                Some(()) = self.trust_wake.recv() => Wake::TrustChanged,
+                () = &mut self.scheduler_timer, if self.scheduler_armed => Wake::SchedulerTick,
                 Some(done) = self.checking.next(), if !self.checking.is_empty() => Wake::Checked(done),
                 () = &mut self.panel_timer, if self.panel_armed && self.panel_lane_idle() => Wake::Panel,
                 item = next_item(&mut self.panel_calls), if self.panel_calls.is_some() && self.panel_lane_idle() && self.parked_create.is_none() => Wake::PanelCall(item),
@@ -705,6 +851,12 @@ impl Server {
                 Wake::File(Some(change)) => {
                     if change.path == LAYOUT_FILE {
                         self.layouts.apply_change(&change.space);
+                    } else if change.path == SpaceFile::Settings.path() {
+                        self.scheduler
+                            .space_file_changed(&change.space, SpaceFile::Settings);
+                    } else if change.path == SpaceFile::Lock.path() {
+                        self.scheduler
+                            .space_file_changed(&change.space, SpaceFile::Lock);
                     } else if change.path == PANELS_DIR
                         || change.path.starts_with(&format!("{PANELS_DIR}/"))
                     {
@@ -739,6 +891,27 @@ impl Server {
                         let at = self.append_time();
                         self.delivery.outcome(ticket, result, at);
                     }
+                }
+                Wake::RunDone(done) => {
+                    let now = self.clock.now();
+                    match done {
+                        RunDone::Finished { ticket, result } => {
+                            self.scheduler.apply_run(ticket, result, now);
+                        }
+                        RunDone::Busy { ticket } => self.scheduler.apply_engine_busy(ticket, now),
+                    }
+                }
+                Wake::TrustChanged => {
+                    let snapshot = self.host_trust.current();
+                    self.scheduler.trust_changed(
+                        snapshot,
+                        self.clock.now(),
+                        self.wall.now_unix_ms(),
+                    );
+                }
+                Wake::SchedulerTick => {
+                    self.scheduler_armed = false;
+                    self.scheduler.tick(self.clock.now());
                 }
                 Wake::Checked(done) => {
                     if self.panel_lane_idle() {
@@ -1733,6 +1906,7 @@ impl Server {
                         panels,
                     }
                 }
+                LayoutQueued::SpaceFile { space, file } => LayoutWork::SpaceFile { space, file },
             };
             self.layout_running = Some(self.layout_io.start(work));
         }
@@ -1753,14 +1927,19 @@ impl Server {
                 self.spawns.apply_listing(ticket, listing);
             }
             LayoutOutcome::Panels { ticket, reads } => self.spawns.apply_panels(ticket, reads),
+            LayoutOutcome::SpaceFile { space, file, read } => {
+                let wall = self.wall.now_unix_ms();
+                self.scheduler
+                    .apply_space_file(&space, file, read, now, wall);
+            }
         }
     }
 
-    /// Runs the layouts' last flush at shutdown: queued template work is dropped, and the lane's
-    /// running and queued reads and writes are run dry first, so a write still in flight
-    /// doesn't hold its space out of the flush. Then two passes flush the pending ops and run
-    /// the lane dry: a write that found an outside edit is rebased by the conflict and written
-    /// by the second pass.
+    /// Runs the layouts' last flush at shutdown: queued template and space file work is dropped,
+    /// and the lane's running and queued reads and writes are run dry first, so a write still in
+    /// flight doesn't hold its space out of the flush. Then two passes flush the pending ops and
+    /// run the lane dry: a write that found an outside edit is rebased by the conflict and
+    /// written by the second pass.
     async fn finish_layouts(&mut self) -> Result<(), ServeError> {
         self.layout_queue
             .retain(|queued| matches!(queued, LayoutQueued::Read(_) | LayoutQueued::Write(_)));
@@ -1913,6 +2092,61 @@ impl Server {
         }
     }
 
+    /// Tells the scheduler of the plugin panels that changed, runs what it asked for and arms
+    /// its timer. A space file read joins the layout lane, a loader run starts beside the loop
+    /// and returns as `Wake::RunDone`, and an agent's approval is written on a blocking thread.
+    fn pump_scheduler(&mut self) {
+        for space in std::mem::take(&mut self.scheduler_dirty) {
+            let panels = self.panels.plugin_panels(&space);
+            self.scheduler
+                .set_panels(&space, panels, self.clock.now(), self.wall.now_unix_ms());
+        }
+        for effect in self.scheduler.drain_effects() {
+            match effect {
+                SchedulerEffect::ReadSpaceFile { space, file } => {
+                    self.layout_queue
+                        .push_back(LayoutQueued::SpaceFile { space, file });
+                    self.start_layout_work();
+                }
+                SchedulerEffect::Run(order) => {
+                    let engine = Arc::clone(&self.loader_engine);
+                    let wall = Arc::clone(&self.wall);
+                    let done = self.runs_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = done.send(run_order(&*engine, &*wall, order).await);
+                    });
+                }
+                SchedulerEffect::RecordApproval(approval) => {
+                    let trust = Arc::clone(&self.host_trust);
+                    tokio::task::spawn_blocking(move || {
+                        let (space, panel, hash) = (
+                            approval.space.clone(),
+                            approval.panel.clone(),
+                            approval.hash.clone(),
+                        );
+                        match trust.record(approval) {
+                            Ok(()) => eprintln!(
+                                "combined: trust space={space:?} panel={panel:?} manifest={hash} origin=agent"
+                            ),
+                            Err(error) => eprintln!(
+                                "combined: couldn't record the approval of panel {panel:?} in trust.json ({error}); it lasts until the daemon stops"
+                            ),
+                        }
+                    });
+                }
+                SchedulerEffect::Log(text) => eprintln!("combined: {text}"),
+            }
+        }
+        match self.scheduler.next_deadline() {
+            Some(at) => {
+                let deadline = Instant::from_std(self.clock.instant_at(at));
+                self.scheduler_timer.as_mut().reset(deadline);
+                self.scheduler_armed = true;
+            }
+            None => self.scheduler_armed = false,
+        }
+    }
+
     /// Queues the replies the end and remove requests owe.
     fn queue_terminal_action_replies(&mut self) {
         for (conn, message) in self.terminal_actions.take_replies() {
@@ -1943,6 +2177,7 @@ impl Server {
     fn add_terminal_spaces(&mut self, now: Millis) {
         for space in self.terminals.space_ids() {
             self.panels.add_space(&space, now);
+            self.scheduler.add_space(&space);
         }
     }
 
@@ -1959,6 +2194,7 @@ impl Server {
                 reply,
             } => {
                 self.panels.add_space(&space, now);
+                self.scheduler.add_space(&space);
                 self.pump_panels();
                 if !self.panel_lane_idle() {
                     self.parked_create = Some(PanelCall::Create {
@@ -2077,6 +2313,15 @@ impl Server {
             PanelCall::Unsubscribe { terminal, reply } => {
                 PanelAnswer::Unsubscribed(reply, Ok(self.delivery.unsubscribe(&terminal)))
             }
+            PanelCall::PluginPanels { space, reply } => {
+                self.sync_scheduler_space(&space);
+                PanelAnswer::PluginPanels(reply, Ok(self.scheduler.statuses(&space, now)))
+            }
+            PanelCall::Refresh {
+                space,
+                panel,
+                reply,
+            } => PanelAnswer::Refreshed(reply, self.refresh_panel(&space, &panel)),
             #[cfg(feature = "test-support")]
             PanelCall::ReadDelivery { reply } => {
                 drop(reply.send(Ok(self.delivery.view())));
@@ -2103,16 +2348,70 @@ impl Server {
     ) -> PanelAnswer {
         let now = self.clock.now();
         let wall_ms = self.wall.now_unix_ms();
+        let by_agent = matches!(create.created_by, Some(CreatedBy::Agent { .. }));
+        let plugin_hash = match &create.body {
+            PanelBody::Plugin(file) if by_agent => {
+                match self.scheduler.check_create(&space, file) {
+                    Ok(hash) => Some(hash),
+                    Err(refusal) => {
+                        let error = PanelApiError::InvalidPluginField {
+                            field: refusal.field,
+                            why: refusal.message,
+                        };
+                        return PanelAnswer::View(reply, Err(error));
+                    }
+                }
+            }
+            PanelBody::Plugin(_) | PanelBody::Static(_) => None,
+        };
         let result =
             self.panels
                 .create_with_outcome(&space, create, now, wall_ms, self.driver.core_mut());
         if let Ok(outcome) = &result {
             if outcome.created {
                 self.place(&space, &outcome.view, now);
+                if let Some(hash) = &plugin_hash {
+                    self.scheduler.mark_agent_created(
+                        &space,
+                        &outcome.view.id,
+                        outcome.view.revision,
+                        hash,
+                        now,
+                        wall_ms,
+                    );
+                }
                 self.removals.push((space, outcome.view.id.clone()));
             }
         }
         PanelAnswer::View(reply, result.map(|outcome| outcome.view))
+    }
+
+    /// Asks the scheduler to run a plugin panel's loader now. The store answers first for a panel
+    /// it doesn't hold, holds removed or holds as a static panel, so the scheduler's own refusals
+    /// are only for a plugin panel.
+    fn refresh_panel(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+    ) -> Result<Result<Refreshed, RefreshRefusal>, PanelApiError> {
+        let (view, _) = self.panels.get(space, panel)?;
+        if view.state == PanelState::Removed {
+            return Err(PanelApiError::Removed { id: view.id });
+        }
+        if view.file.body.renderer().is_some() {
+            return Ok(Err(RefreshRefusal::NotPluginPanel));
+        }
+        self.sync_scheduler_space(space);
+        Ok(self.scheduler.refresh(space, panel, self.clock.now()))
+    }
+
+    /// Tells the scheduler of the space's plugin panels now, if they changed since it was told.
+    fn sync_scheduler_space(&mut self, space: &SpaceId) {
+        if self.scheduler_dirty.remove(space) {
+            let panels = self.panels.plugin_panels(space);
+            self.scheduler
+                .set_panels(space, panels, self.clock.now(), self.wall.now_unix_ms());
+        }
     }
 
     /// Adds an MCP-created panel the store just made to its space's layout, in the tile its
@@ -2390,8 +2689,12 @@ impl Server {
                     space
                 }
                 PanelEvent::Changed { space, .. } | PanelEvent::Listing { space } => space,
-                PanelEvent::PluginChanged { .. } => continue,
+                PanelEvent::PluginChanged { space, .. } => {
+                    self.scheduler_dirty.insert(space);
+                    continue;
+                }
             };
+            self.scheduler_dirty.insert(space.clone());
             for conn in self.layouts.subscribers(&space) {
                 if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
                     state.panels_stale = true;
@@ -2470,6 +2773,7 @@ impl Server {
                 self.remove(conn);
             }
             self.pump_deliveries();
+            self.pump_scheduler();
             // Panel calls and answers place and unplace panels, and an unwatch flushes. Run that
             // layout work in this pass, so it is read and written without waiting for another
             // wake.

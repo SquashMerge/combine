@@ -17,9 +17,11 @@ use crate::adapters::fs::host_id;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::scratch_store::FsScratchStore;
 use crate::adapters::loader::{DiagramLimits, LoaderLimits};
-use crate::core::{Core, CoreConfig, Driver, LayoutTiming, PanelTiming, TerminalList};
+use crate::core::{
+    Core, CoreConfig, Driver, LayoutTiming, PanelTiming, SchedulerSettings, TerminalList,
+};
 use crate::mcp_server::StderrAudit;
-use crate::ports::{FileStore, TerminalBackend, WallClock};
+use crate::ports::{FileStore, NoHostTrust, TerminalBackend, WallClock};
 use crate::rpc::socket::{self, BindError};
 use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats};
 use cli::Command;
@@ -40,6 +42,7 @@ pub mod fd_limit;
 pub mod ids;
 pub mod loader;
 pub mod panels;
+pub mod plugins;
 pub mod sources;
 
 /// Why the daemon did not start or stopped.
@@ -245,6 +248,8 @@ pub fn server_parts_with_panels(
         caller_identity: None,
         mcp_audit: Arc::new(StderrAudit),
         loader_engine: panels.loader,
+        host_trust: Arc::new(NoHostTrust),
+        scheduler: SchedulerSettings::production(),
     })
 }
 
@@ -374,6 +379,7 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
         let diagram_check = diagram::build(DiagramLimits::default());
         let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
         let sources = sources::build(settings, env.home.clone(), Arc::clone(&wall));
+        let host_trust = plugins::build(config::config_dir(config_flag, &env));
         let Some(backend) =
             rpc::until_shutdown(shutdown.as_mut(), backend::build(&resolved.backend)).await
         else {
@@ -395,6 +401,7 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
             },
         )?;
         parts.caller_identity = backend::caller_identity(&resolved.backend);
+        parts.host_trust = host_trust;
         serve_after_build_with(
             parts,
             &resolved.socket,

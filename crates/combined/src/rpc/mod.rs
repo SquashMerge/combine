@@ -12,13 +12,14 @@ use combine_protocol::HostId;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
-    DeliveryLimits, Driver, EventLimits, LayoutTiming, PanelTiming, TerminalList,
-    STATUS_PUSH_INTERVAL,
+    DeliveryLimits, Driver, EventLimits, LayoutTiming, PanelTiming, SchedulerSettings,
+    TerminalList, STATUS_PUSH_INTERVAL,
 };
 use crate::mcp_server::McpAudit;
 use crate::model::Millis;
 use crate::ports::{
-    CallerIdentity, DiagramCheck, FileStore, LoaderEngine, ProjectDirs, ScratchStore, WallClock,
+    CallerIdentity, DiagramCheck, FileStore, HostTrust, LoaderEngine, ProjectDirs, ScratchStore,
+    WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -142,6 +143,9 @@ pub struct ServerParts {
     pub mcp_audit: Arc<dyn McpAudit>,
     /// Runs MCP run_loader calls, one loader at a time, beside the server loop.
     pub loader_engine: Arc<dyn LoaderEngine>,
+    /// The installs and approvals the run scheduler reads.
+    pub host_trust: Arc<dyn HostTrust>,
+    pub scheduler: SchedulerSettings,
 }
 
 /// Counters the server keeps for whoever started it.

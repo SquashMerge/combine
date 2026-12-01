@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-//! The MCP server's JSON-RPC bounds, its twelve tools, the wait, the remove read-back and the
+//! The MCP server's JSON-RPC bounds, its thirteen tools, the wait, the remove read-back and the
 //! audit line, over a fake panel API and a recording audit.
 
 use std::fs;
@@ -204,7 +204,7 @@ fn fits_one_frame(reply: &str) -> bool {
 }
 
 #[test]
-fn tools_list_is_the_twelve_tools_in_order_with_closed_schemas() {
+fn tools_list_is_the_thirteen_tools_in_order_with_closed_schemas() {
     let (server, _) = server();
     let reply = send(&server, &Fake::new(), &request("1", "tools/list", "{}")).unwrap();
     let tools = json(&reply)["result"]["tools"].as_array().unwrap().clone();
@@ -224,6 +224,7 @@ fn tools_list_is_the_twelve_tools_in_order_with_closed_schemas() {
             "list_sources",
             "subscribe_events",
             "unsubscribe_events",
+            "refresh_panel",
         ]
     );
     assert_eq!(names, TOOL_NAMES);
@@ -343,7 +344,6 @@ fn create_refuses_later_milestones_and_terminals() {
         ("loader", "M3"),
         ("sources", "M3"),
         ("refresh", "M3"),
-        ("params", "M3"),
     ] {
         let arguments = format!(r#"{{"renderer":"mermaid","content":"x","{field}":{{}}}}"#);
         let (result, is_error) = tool(&server, &api, "create_panel", &arguments);
@@ -361,6 +361,14 @@ fn create_refuses_later_milestones_and_terminals() {
         r#"{"renderer":"terminal","content":"x"}"#,
     );
     assert_eq!(result["error"]["code"], "not_supported");
+    let (result, _) = tool(
+        &server,
+        &api,
+        "create_panel",
+        r#"{"renderer":"mermaid","content":"x","params":{}}"#,
+    );
+    assert_eq!(result["error"]["code"], "invalid_arguments");
+    assert_eq!(result["error"]["message"], "params goes only with plugin");
     assert!(api.calls().is_empty());
     assert_eq!(audit.lines().len(), 7);
 }

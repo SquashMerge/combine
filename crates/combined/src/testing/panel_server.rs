@@ -20,10 +20,13 @@ use super::{
 };
 use crate::adapters::fs::data_dir::DataDir;
 use crate::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
-use crate::core::{DeliveryView, EventRead, LayoutTiming, PanelTiming};
+use crate::core::{DeliveryView, EventRead, LayoutTiming, PanelTiming, SchedulerSettings};
 use crate::mcp_server::McpAudit;
 use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
-use crate::ports::{CliSources, DiagramCheck, FileStore, ScratchStore, TerminalBackend};
+use crate::ports::{
+    CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, NoHostTrust, ScratchStore,
+    TerminalBackend,
+};
 use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle};
 use crate::wiring::ids::IdReservation;
 use crate::wiring::panels::PanelParts;
@@ -65,6 +68,13 @@ pub struct PanelServerConfig {
     pub loader: LoaderLimits,
     /// The CLI sources `ctx.cli.run` calls; `None` is an empty allowlist.
     pub sources: Option<Arc<dyn CliSources>>,
+    /// The installs and approvals the run scheduler reads; `None` installs nothing and approves
+    /// nothing. A restart keeps the same one.
+    pub host_trust: Option<Arc<dyn HostTrust>>,
+    /// The engine that runs loaders, in place of the real one built from `loader` and `sources`.
+    pub loader_engine: Option<Arc<dyn LoaderEngine>>,
+    /// The scheduler's limits and timing; `None` is production's.
+    pub scheduler: Option<SchedulerSettings>,
 }
 
 impl Default for PanelServerConfig {
@@ -77,6 +87,9 @@ impl Default for PanelServerConfig {
             diagram: TestDiagramCheck::Fake,
             loader: LoaderLimits::default(),
             sources: None,
+            host_trust: None,
+            loader_engine: None,
+            scheduler: None,
         }
     }
 }
@@ -389,6 +402,9 @@ fn launch_server(
     let diagram = config.diagram;
     let loader_limits = config.loader;
     let sources = config.sources.clone();
+    let host_trust = config.host_trust.clone();
+    let loader_engine = config.loader_engine.clone();
+    let scheduler = config.scheduler;
     let wall = fixtures.wall.clone();
     let scratch = fixtures.scratch.clone();
     let timing = config.timing;
@@ -416,17 +432,24 @@ fn launch_server(
                     wall_clock: wall.clone(),
                     scratch,
                     timing,
-                    loader: Arc::new(match sources {
-                        Some(sources) => {
-                            QuickJsLoaderEngine::start_with_sources(loader_limits, wall, sources)
-                        }
-                        None => QuickJsLoaderEngine::start(loader_limits, wall),
-                    }),
+                    loader: match loader_engine {
+                        Some(engine) => engine,
+                        None => Arc::new(match sources {
+                            Some(sources) => QuickJsLoaderEngine::start_with_sources(
+                                loader_limits,
+                                wall,
+                                sources,
+                            ),
+                            None => QuickJsLoaderEngine::start(loader_limits, wall),
+                        }),
+                    },
                 },
             )
             .unwrap();
             parts.caller_identity = Some(callers);
             parts.mcp_audit = audit;
+            parts.host_trust = host_trust.unwrap_or_else(|| Arc::new(NoHostTrust));
+            parts.scheduler = scheduler.unwrap_or_else(SchedulerSettings::production);
             parts
         },
         config.options.clone(),
