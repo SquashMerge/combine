@@ -371,7 +371,7 @@ fn an_invalid_records_file_is_failed_with_invalid_output() {
             "descriptor: type must be one of ",
         ),
         (
-            r#"{"descriptor":{"record_type":"combine/log@1"},"result":[]}"#,
+            r#"{"descriptor":{"record_type":"combine/log@1","other":1},"result":[]}"#,
             "records.json isn't ",
         ),
         (r#"{"result":[]}"#, "records.json isn't "),
@@ -499,4 +499,84 @@ fn a_row_descriptor_carries_its_columns_to_the_reply() {
     let series = r#"{"descriptor":{"record_type":"combine/series@1","columns":null,"x_axis":"category"},"result":[]}"#;
     let (descriptor, _) = check_records_file(registry(), series).unwrap();
     assert_eq!(descriptor.x_axis, Some(combine_protocol::XAxis::Category));
+}
+
+#[test]
+fn a_descriptor_may_leave_out_columns_and_x_axis() {
+    let text = r#"{"descriptor":{"record_type":"combine/log@1"},"result":[]}"#;
+    let mut rig = Rig::new();
+    let view = rig.scratch(text).unwrap();
+    assert_eq!(view.state, PanelState::Validated);
+    rig.finish_save();
+    let (view, source) = rig.get();
+    let reply = panel_reply(RequestId(2), &view, &source).unwrap();
+    let descriptor = reply.descriptor.unwrap();
+    assert_eq!(
+        (
+            descriptor.record_type.as_str(),
+            descriptor.columns,
+            descriptor.x_axis
+        ),
+        ("combine/log@1", None, None)
+    );
+    assert_eq!(reply.result.unwrap().as_str(), "[]");
+}
+
+#[test]
+fn an_unknown_descriptor_key_is_refused_by_name() {
+    let text = r#"{"descriptor":{"record_type":"combine/log@1","other":1},"result":[]}"#;
+    let error = check_records_file(registry(), text).unwrap_err();
+    assert_eq!(error.code, "invalid_output");
+    assert!(
+        error.message.contains("unknown field `other`"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_pinned_then_closed_records_panel_reopens_validated() {
+    let text = file_text(2);
+    let mut rig = Rig::new();
+    rig.scratch(&text).unwrap();
+    rig.finish_save();
+    rig.store.pin(&space(), "log", rig.t()).unwrap();
+    rig.finish_save();
+    rig.fx();
+    let closed = rig.store.close(&space(), "log", rig.t()).unwrap().revision;
+    rig.fx();
+
+    rig.store.reopen(&space(), "log", rig.t()).unwrap();
+    rig.fx();
+    let folder = PanelFolder::Workspace {
+        space: space(),
+        panel: "log".to_owned(),
+    };
+    rig.store.apply_read(
+        &folder,
+        "panel.json",
+        found(br#"{"version":1,"renderer":"records"}"#),
+        rig.t(),
+        &mut rig.ids,
+    );
+    let asked: Vec<&'static str> = rig
+        .fx()
+        .iter()
+        .filter_map(|effect| match effect {
+            PanelEffect::Read { file, .. } => Some(*file),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked, [RECORDS_FILE]);
+    rig.store.apply_read(
+        &folder,
+        RECORDS_FILE,
+        found(text.as_bytes()),
+        rig.t(),
+        &mut rig.ids,
+    );
+    let view = rig.store.reopen_outcome(&space(), "log").unwrap();
+    assert_eq!(view.state, PanelState::Validated);
+    assert!(view.revision > closed);
+    assert_eq!(rig.get().1, text);
 }

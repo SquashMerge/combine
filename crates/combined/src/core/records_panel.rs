@@ -16,14 +16,13 @@ use super::records::{
 /// has no run, so nothing bounds its `as_of` but the calendar.
 pub const RECORDS_PANEL_AS_OF_BOUND_MS: u64 = 253_402_300_799_999;
 
-/// The `descriptor` of a records file as written: every key is present, `null` where it doesn't
-/// apply.
+/// The `descriptor` of a records file as written: `columns` and `x_axis` may be left out or
+/// `null` where they don't apply, and there are no other keys.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DescriptorIn {
     record_type: String,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
     columns: Option<Vec<ColumnIn>>,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
     x_axis: Option<String>,
 }
 
@@ -51,8 +50,16 @@ struct RecordsFileOut<'a> {
 
 #[derive(Deserialize)]
 struct RecordsParts {
-    descriptor: ResultDescriptor,
+    descriptor: PartsDescriptor,
     result: ResultJson,
+}
+
+/// The descriptor of a file already checked, read as [`DescriptorIn`] reads it.
+#[derive(Deserialize)]
+struct PartsDescriptor {
+    record_type: String,
+    columns: Option<Vec<ResultColumn>>,
+    x_axis: Option<combine_protocol::XAxis>,
 }
 
 /// The wire form of a checked descriptor: the columns of a row result, the x axis of a series
@@ -191,5 +198,10 @@ pub fn check_records_file<'a>(
 /// `None` for text that doesn't hold both.
 pub fn records_parts(text: &str) -> Option<(ResultDescriptor, ResultJson)> {
     let parts: RecordsParts = serde_json::from_str(text).ok()?;
-    Some((parts.descriptor, parts.result))
+    let descriptor = ResultDescriptor {
+        record_type: parts.descriptor.record_type,
+        columns: parts.descriptor.columns,
+        x_axis: parts.descriptor.x_axis,
+    };
+    Some((descriptor, parts.result))
 }
