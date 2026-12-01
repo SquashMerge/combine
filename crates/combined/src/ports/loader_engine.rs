@@ -2,7 +2,7 @@
 //! (SPEC.md, Loaders and Loader output). Plain data and one trait; no I/O.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -31,24 +31,51 @@ pub const ENGINE_CONCURRENCY: usize = LOADER_WORKERS;
 pub const LOADER_WORKERS: usize = 4;
 
 /// Withdraws a scheduled run the engine hasn't started. The scheduler's caller cancels it when
-/// the run's panel is no longer what the run was ordered for; the engine checks it when it takes
-/// the run from its queue and answers [`LoaderEngineError::Cancelled`] without starting the
-/// loader. A run a worker already started isn't stopped. Clones share one flag.
+/// the run is no longer wanted as ordered. The worker claims the fence as it starts the run;
+/// cancelling and claiming race on one atomic, so exactly one of them wins. A run whose fence
+/// was cancelled first is answered [`LoaderEngineError::Cancelled`] and its loader never runs;
+/// a cancel that comes after the claim changes nothing, and the run finishes. Clones share one
+/// state.
 #[derive(Debug, Clone, Default)]
-pub struct RunFence(Arc<AtomicBool>);
+pub struct RunFence(Arc<AtomicU8>);
+
+const FENCE_PENDING: u8 = 0;
+const FENCE_STARTED: u8 = 1;
+const FENCE_CANCELLED: u8 = 2;
 
 impl RunFence {
     pub fn new() -> RunFence {
         RunFence::default()
     }
 
-    /// Withdraws the run, if it hasn't started.
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+    /// Withdraws the run if it hasn't started; whether it was withdrawn.
+    pub fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(
+                FENCE_PENDING,
+                FENCE_CANCELLED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+            || self.is_cancelled()
+    }
+
+    /// Claims the run for starting; false when it was withdrawn first.
+    pub fn claim_start(&self) -> bool {
+        self.0
+            .compare_exchange(
+                FENCE_PENDING,
+                FENCE_STARTED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+            || self.0.load(Ordering::SeqCst) == FENCE_STARTED
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::SeqCst) == FENCE_CANCELLED
     }
 }
 
@@ -390,7 +417,7 @@ pub trait LoaderEngine: Send + Sync {
         request: LoaderRequest,
         fence: RunFence,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        if fence.is_cancelled() {
+        if !fence.claim_start() {
             return Err(LoaderEngineError::Cancelled);
         }
         self.run_in(space, request).await

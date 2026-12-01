@@ -370,7 +370,11 @@ fn a_broken_plugin_stops_running() {
 fn each_state_reaches_both_tools() {
     let mut world = World::start();
     let check = |world: &mut World, id: &str, state: &str, avail: &Value, code: &Value| {
-        let body = world.wait_status(id, |body| body["state"] == state);
+        // A panel already in `state` may still be waiting for the read that changes its
+        // problem: wait for both.
+        let body = world.wait_status(id, |body| {
+            body["state"] == state && &body["problem"]["code"] == code
+        });
         assert_eq!(&body["plugin"]["availability"], avail, "{id}: {body}");
         assert_eq!(&body["problem"]["code"], code, "{id}: {body}");
         let listed = world.wire.tool("list_panels", json!({}));
@@ -1184,9 +1188,26 @@ const GATED_LOADER: &str = r#"export default async function load(ctx) { try { aw
 struct CliGate {
     state: std::sync::Mutex<(bool, Vec<String>)>,
     changed: std::sync::Condvar,
+    /// The space of each call, in the same order.
+    spaces: std::sync::Mutex<Vec<Option<SpaceId>>>,
 }
 
 impl CliGate {
+    /// How many `hold` calls loaders of `space` made.
+    fn holds_in(&self, space: &SpaceId) -> usize {
+        let labels = self.labels();
+        let spaces = self
+            .spaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        labels
+            .iter()
+            .zip(&spaces)
+            .filter(|(label, at)| *label == "hold" && at.as_ref() == Some(space))
+            .count()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, (bool, Vec<String>)> {
         self.state
             .lock()
@@ -1213,6 +1234,10 @@ impl CliGate {
 impl combined::ports::CliSources for CliGate {
     fn run(&self, call: combined::ports::CliCall) -> combined::ports::CliAnswer {
         let mut state = self.lock();
+        self.spaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(call.space.clone());
         state.1.push(call.label);
         while !state.0 {
             state = self
@@ -1245,6 +1270,20 @@ fn gated_world(
     Arc<combined::adapters::loader::QuickJsLoaderEngine>,
     combined::ports::HostTrustSnapshot,
 ) {
+    let (world, engine, bare, _) = gated_world_on(gate, false);
+    (world, engine, bare)
+}
+
+/// [`gated_world`], over a store whose reads a test can hold when `stalling`.
+fn gated_world_on(
+    gate: &Arc<CliGate>,
+    stalling: bool,
+) -> (
+    World,
+    Arc<combined::adapters::loader::QuickJsLoaderEngine>,
+    combined::ports::HostTrustSnapshot,
+    Option<Arc<StallingStore>>,
+) {
     use combined::ports::HostTrust;
     let trust = Arc::new(FixedHostTrust::new());
     let hash = trust.install(
@@ -1260,14 +1299,20 @@ fn gated_world(
             sources,
         ),
     );
-    let rig = PanelRig::with_config(PanelServerConfig {
+    let config = PanelServerConfig {
         options: wire_options(),
         host_trust: Some(trust.clone()),
         loader_engine: Some(engine.clone()),
         ..PanelServerConfig::default()
-    });
+    };
+    let (rig, store) = if stalling {
+        let (rig, store) = PanelRig::stalling_with(config);
+        (rig, Some(store))
+    } else {
+        (PanelRig::with_config(config), None)
+    };
     let world = World::over(rig, trust, HeldLoaderEngine::new(), hash);
-    (world, engine, bare)
+    (world, engine, bare, store)
 }
 
 /// Fills every worker with a run held at the gate's `w` call.
@@ -1394,4 +1439,117 @@ fn a_refresh_withdraws_the_run_it_supersedes_and_a_skip_frees_its_place() {
     let done = world.wait_state("p1", "validated");
     assert_eq!(done["run"]["generation"], refreshed.body["generation"]);
     assert_eq!(done["run"]["last"]["outcome"], "ok");
+}
+
+fn gated_lock(hash: &str) -> String {
+    json!({"version": 1, "plugins": {"gated": {"release": "1.0.0", "hash": hash}}}).to_string()
+}
+
+/// Holds every worker, queues three runs of the gated panels in the engine, then writes
+/// `lock` with its read held. Returns what holds the workers and the read.
+fn queue_behind_a_held_lockfile_read(
+    world: &mut World,
+    engine: &Arc<combined::adapters::loader::QuickJsLoaderEngine>,
+    gate: &CliGate,
+    store: &StallingStore,
+    lock: &str,
+) -> (
+    Vec<std::thread::JoinHandle<Result<LoaderRun, LoaderEngineError>>>,
+    panel_support::Stall,
+) {
+    let holders = hold_workers(engine, &world.space, gate);
+    queue_gated_runs(world);
+    let stall = store.stall(&world.space, LOCK);
+    world.write(LOCK, lock);
+    poll("the held lockfile read", || store.entered().then_some(()));
+    (holders, stall)
+}
+
+#[test]
+fn a_known_lockfile_change_withdraws_queued_runs_and_a_mismatch_never_runs_them() {
+    let gate = Arc::new(CliGate::default());
+    let (mut world, engine, _, store) = gated_world_on(&gate, true);
+    let store = store.expect("a stalling store");
+    let (holders, stall) = queue_behind_a_held_lockfile_read(
+        &mut world,
+        &engine,
+        &gate,
+        &store,
+        &gated_lock(&"a".repeat(64)),
+    );
+    gate.open();
+    for holder in holders {
+        holder.join().expect("a holder").expect("a holding run");
+    }
+    quiet();
+    assert_eq!(gate.labels(), ["w"; 4], "a loader started during the read");
+    stall.release();
+    for id in GATED_IDS {
+        world.wait_status(id, |body| body["problem"]["code"] == "lockfile_mismatch");
+    }
+    quiet();
+    assert_eq!(gate.labels(), ["w"; 4], "a withdrawn loader started later");
+}
+
+#[test]
+fn a_known_lockfile_change_that_matches_runs_the_withdrawn_runs_once_after_the_read() {
+    let gate = Arc::new(CliGate::default());
+    let (mut world, engine, _, store) = gated_world_on(&gate, true);
+    let store = store.expect("a stalling store");
+    // Another space with a gated panel an agent made, approved by that create.
+    let other = world.rig.dir.path().join("other");
+    std::fs::create_dir_all(other.join(".git")).unwrap();
+    world.rig.spawn_terminal_in(&other);
+    let mut in_other = McpWire::open(
+        &world.rig,
+        combine_protocol::McpCaller {
+            terminal_id: None,
+            terminal_socket: None,
+            cwd: Some(other.to_str().unwrap().to_string()),
+        },
+    );
+    in_other.wait_loaded();
+    let other_space = SpaceId(
+        in_other.tool("list_panels", json!({})).body["space"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+    let hash = world.plugin_hash.clone();
+    let (holders, stall) =
+        queue_behind_a_held_lockfile_read(&mut world, &engine, &gate, &store, &gated_lock(&hash));
+    // The other space's run waits in the engine too: four in all, the host's limit.
+    let created = in_other.tool(
+        "create_panel",
+        json!({"plugin": "gated@1/list", "id": "o1"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    poll("the other space's run dispatched", || {
+        let status = in_other.tool("panel_status", json!({"panel": "o1"}));
+        (status.body["run"]["running"] == true).then_some(())
+    });
+    quiet();
+    gate.open();
+    for holder in holders {
+        holder.join().expect("a holder").expect("a holding run");
+    }
+    // The other space runs while the read is held; this space's withdrawn runs don't.
+    gate.wait_for("hold", 1);
+    quiet();
+    assert_eq!(gate.holds_in(&other_space), 1);
+    assert_eq!(
+        gate.holds_in(&world.space),
+        0,
+        "a loader started during the read"
+    );
+    stall.release();
+    for id in GATED_IDS {
+        world.wait_state(id, "validated");
+    }
+    quiet();
+    assert_eq!(
+        gate.holds_in(&world.space),
+        GATED_IDS.len(),
+        "each runs once"
+    );
 }

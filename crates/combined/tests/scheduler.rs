@@ -1380,6 +1380,93 @@ fn an_invalidated_run_in_flight_is_withdrawn_once_and_its_skip_frees_its_permits
     assert!(rig.cancels().is_empty());
 }
 
+/// Two spaces of three list panels each at the production limits: two runs of each are in
+/// flight and one of each waits.
+fn two_busy_spaces(rig: &mut Rig) -> (SpaceId, SpaceId) {
+    let a = rig.open("/work/a");
+    let b = rig.open("/work/b");
+    let list = [
+        ("p1", "jira@1/list", NONE),
+        ("p2", "jira@1/list", NONE),
+        ("p3", "jira@1/list", NONE),
+    ];
+    rig.panels(&a, &list);
+    rig.panels(&b, &list);
+    rig.approve_all();
+    assert_eq!((in_space(&rig.runs, &a), in_space(&rig.runs, &b)), (2, 2));
+    assert!(rig.cancels().is_empty());
+    (a, b)
+}
+
+#[test]
+fn a_known_change_withdraws_the_spaces_runs_and_requeues_them_for_after_the_read() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let (a, b) = two_busy_spaces(&mut rig);
+    let in_a: Vec<RunOrder> = rig.runs.iter().filter(|o| o.space == a).cloned().collect();
+    rig.sched.space_file_changed(&a, SpaceFile::Settings);
+    rig.step();
+    // Only A's runs are withdrawn, at once, before the read lands.
+    let tickets: Vec<RunTicket> = in_a.iter().map(|order| order.ticket).collect();
+    assert_eq!(rig.cancels(), tickets);
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.step();
+    assert!(rig.cancels().is_empty(), "each is withdrawn once");
+    // The engine hadn't started them: their permits come back and B's waiting run starts.
+    rig.runs.retain(|order| order.space != a);
+    for order in &in_a {
+        rig.skip(order);
+    }
+    assert_eq!(in_space(&rig.runs, &b), 3);
+    assert_eq!(
+        in_space(&rig.runs, &a),
+        0,
+        "nothing of A starts during the read"
+    );
+    for order in &in_a {
+        let run = rig.status(&a, &order.panel).run.unwrap();
+        assert!(run.queued && run.last.is_none(), "{}: {run:?}", order.panel);
+    }
+    // Both reads land unchanged: the withdrawn runs go again, each once, in their old order.
+    rig.settings_file(&a, None);
+    rig.lock_file(&a, None);
+    let mut ran: Vec<String> = Vec::new();
+    while !rig.runs.is_empty() {
+        let order = rig.runs.remove(0);
+        if order.space == a {
+            ran.push(order.panel.clone());
+        }
+        rig.finish(&order);
+    }
+    ran.sort();
+    assert_eq!(ran, ["p1", "p2", "p3"]);
+    for id in ["p1", "p2", "p3"] {
+        assert!(rig.status(&a, id).run.unwrap().last.is_some(), "{id}");
+    }
+}
+
+#[test]
+fn a_known_change_that_invalidates_never_runs_the_withdrawn_runs() {
+    let mut rig = Rig::new(SchedulerSettings::production());
+    let (a, _) = two_busy_spaces(&mut rig);
+    let in_a: Vec<RunOrder> = rig.runs.iter().filter(|o| o.space == a).cloned().collect();
+    rig.sched.space_file_changed(&a, SpaceFile::Lock);
+    rig.step();
+    assert_eq!(rig.cancels().len(), 2);
+    rig.runs.retain(|order| order.space != a);
+    // One had started and finishes before the read lands; the other is skipped.
+    rig.finish(&in_a[0]);
+    rig.skip(&in_a[1]);
+    rig.lock_file(&a, Some(&lock_text_for(&"0".repeat(64))));
+    while !rig.runs.is_empty() {
+        let order = rig.runs.remove(0);
+        assert_ne!(order.space, a, "a run of the mismatched space started");
+        rig.finish(&order);
+    }
+    let skipped = rig.status(&a, &in_a[1].panel);
+    assert_eq!(skipped.state, PanelState::Failed);
+    assert!(skipped.run.and_then(|run| run.last).is_none());
+}
+
 #[test]
 fn a_superseded_run_in_flight_is_withdrawn_and_the_new_one_runs() {
     let mut rig = Rig::new(SchedulerSettings::production());
@@ -1920,6 +2007,8 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
             })
             .collect();
         let in_flight_before = rig.runs.len();
+        let tickets_before: std::collections::BTreeSet<RunTicket> =
+            rig.runs.iter().map(|order| order.ticket).collect();
         let mut removed = 0;
         // An agent keeps asking for one panel of the first space, as a polling loop would.
         if rng.below(2) == 0 {
@@ -2029,6 +2118,26 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
                     }
                 }
                 _ => {}
+            }
+        }
+        // No run of a space starts while a known change to its files is being read, and every
+        // run of it in flight then has been withdrawn.
+        for order in &rig.runs {
+            let reading = reads.iter().any(|(held, _)| *held == order.space);
+            if reading && !tickets_before.contains(&order.ticket) {
+                fail(
+                    step,
+                    format!("{} in {:?} started during a read", order.panel, order.space),
+                );
+            }
+            if reading && !withdrawn.contains(&order.ticket) {
+                fail(
+                    step,
+                    format!(
+                        "{} in {:?} wasn't withdrawn for a read",
+                        order.panel, order.space
+                    ),
+                );
             }
         }
         // Never more in flight than the permits allow, on the host or in a space.
