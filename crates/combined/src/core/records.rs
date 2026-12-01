@@ -9,8 +9,8 @@ mod schema;
 mod time;
 
 pub use descriptor::{
-    Column, ColumnSpec, ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec, Paging,
-    PagingMode, XAxis,
+    descriptor_canonical, descriptor_hash, Column, ColumnSpec, ColumnType, Descriptor,
+    DescriptorRefusal, DescriptorSpec, Paging, PagingMode, XAxis,
 };
 pub use registry::{
     RecordType, RecordTypeRegistry, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES,

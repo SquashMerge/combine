@@ -12,8 +12,10 @@ use std::sync::Arc;
 use super::panel_store::{PanelApiError, PluginPanelEntry};
 use super::params::{check_panel_params, resolve_params, ResolvedParam, SettingsInput};
 use super::plugins::{panel_descriptor, resolve, LockInput, PluginFacts};
-use super::records::Descriptor;
-use super::trust::{agent_approval, ExecutionManifest, Problem, ProblemCode, TrustView};
+use super::records::{descriptor_hash, Descriptor, TABLE_RECORDS_MAX};
+use super::trust::{
+    agent_approval, user_approval, ExecutionManifest, Problem, ProblemCode, TrustView,
+};
 use crate::model::{
     parse_plugin_lock, parse_space_settings, ManifestApproval, Millis, Origin, PluginLock,
     PluginPanelFile, RefreshPolicy, SpaceFile, SpaceId, SpaceSettings,
@@ -150,6 +152,9 @@ pub struct ScheduledResult {
     pub message: Option<String>,
     pub records: Option<usize>,
     pub errors: Option<usize>,
+    /// The result's `as_of` in Unix milliseconds, or the finish time when it can't be read; set
+    /// only for `Ok` and `Partial`.
+    pub as_of_unix_ms: Option<u64>,
     /// The result text; set only for `Ok` and `Partial`.
     pub text: Option<Arc<str>>,
 }
@@ -180,14 +185,21 @@ pub struct LastRun {
 /// The last result of a panel that was `ok` or `partial`, held in memory only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastGood {
+    /// Counted from 1 and never reused during one run of the daemon; set when the scheduler keeps
+    /// the result.
+    pub result_id: u64,
     pub generation: u64,
     pub manifest_hash: String,
     pub finished_unix_ms: u64,
     pub finished_at: Millis,
+    pub as_of_unix_ms: u64,
     pub records: Option<usize>,
     pub errors: Option<usize>,
     pub text: Arc<str>,
     pub bytes: usize,
+    /// What the result is drawn by, and its hash.
+    pub descriptor: Arc<Descriptor>,
+    pub descriptor_hash: String,
 }
 
 /// How the last good result stands against the panel's latest run.
@@ -289,6 +301,89 @@ pub struct CreateRefusal {
     pub field: &'static str,
     pub message: String,
 }
+
+/// What a plugin panel's `panels` entry says of its current result, with no records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncedResult {
+    pub result_id: u64,
+    pub generation: u64,
+    pub descriptor_hash: String,
+    pub record_type: String,
+    pub bytes: u64,
+    pub records: u64,
+    pub errors: u64,
+    pub records_capped: bool,
+    pub as_of_unix_ms: u64,
+    pub finished_unix_ms: u64,
+    /// A run after the result failed.
+    pub failed: bool,
+}
+
+/// What a plugin panel's `panels` entry says of the panel, as the scheduler computes it. It shows
+/// no queued or running run, so it changes only with a result, a mark, the trust or a problem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelAnnouncement {
+    pub panel: String,
+    pub state: PanelState,
+    /// The problem's, or the last failed run's, code and message.
+    pub error: Option<(String, String)>,
+    pub reference: String,
+    pub policy: Option<RefreshPolicy>,
+    pub manifest_hash: Option<String>,
+    pub result: Option<AnnouncedResult>,
+}
+
+/// Why a result can't be handed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResultRefusal {
+    NotPluginPanel,
+    /// The panel has no result, or another one, now.
+    Gone,
+}
+
+/// What approving a panel's execution manifest would approve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestView {
+    pub hash: String,
+    /// The canonical manifest text.
+    pub text: String,
+    /// Whether any approval covers the hash.
+    pub approved: bool,
+    pub params: Vec<ResolvedParam>,
+    pub unapproved: Vec<String>,
+    /// The other panels of the space with the same hash, sorted.
+    pub also: Vec<String>,
+}
+
+/// Why a manifest can't be shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestRefusal {
+    NotPluginPanel,
+    /// The panel has no manifest yet: the problem's message, or why it is still being read.
+    NoManifest(String),
+}
+
+/// What a user's approval of a panel's manifest comes to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UserApproval {
+    /// An approval already covers the hash; nothing is written.
+    Already,
+    /// Write this approval.
+    Record(ManifestApproval),
+}
+
+/// Why a user's approval was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApproveRefusal {
+    NotPluginPanel,
+    NoManifest(String),
+    /// The hash isn't the panel's current manifest hash.
+    Changed,
+}
+
+/// Why a plugin panel has no manifest while nothing stops it: the scheduler hasn't read what the
+/// manifest is made of.
+pub const MANIFEST_STILL_READING: &str = "its plugin and parameters are still being read";
 
 type Key = (SpaceId, String);
 
@@ -431,6 +526,7 @@ struct RunSlot {
     /// The run's place in its priority, kept for an engine Busy push-back.
     stamp: u64,
     manifest_hash: String,
+    descriptor: Arc<Descriptor>,
 }
 
 /// The run scheduler. See the module docs.
@@ -456,7 +552,16 @@ pub struct Scheduler {
     trust: HostTrustSnapshot,
     overlay: BTreeMap<String, ManifestApproval>,
     effects: Vec<SchedulerEffect>,
+    /// The next result ID; counted from 1.
+    next_result_id: u64,
+    /// What each space's plugin panels last announced.
+    announced: BTreeMap<SpaceId, BTreeMap<String, PanelAnnouncement>>,
+    /// The spaces whose announcements changed since `take_wire_changes`.
+    wire_changed: BTreeSet<SpaceId>,
 }
+
+/// What a space with no plugin panels announces.
+static NO_ANNOUNCEMENTS: BTreeMap<String, PanelAnnouncement> = BTreeMap::new();
 
 fn not_absolute(space: &SpaceId) -> String {
     format!("the space {} is not an absolute folder", space.0)
@@ -568,6 +673,9 @@ impl Scheduler {
             trust: HostTrustSnapshot::missing(),
             overlay: BTreeMap::new(),
             effects: Vec::new(),
+            next_result_id: 1,
+            announced: BTreeMap::new(),
+            wire_changed: BTreeSet::new(),
         }
     }
 
@@ -730,6 +838,7 @@ impl Scheduler {
             self.reevaluate(&key, wall);
         }
         self.pump(now);
+        self.note_space(space);
     }
 
     /// The plugin panels of `space` now. Panels that are gone are forgotten, with their queue
@@ -784,6 +893,7 @@ impl Scheduler {
             self.reevaluate(&key, wall);
         }
         self.pump(now);
+        self.note_space(space);
     }
 
     fn remove_panel(&mut self, key: &Key) {
@@ -804,6 +914,10 @@ impl Scheduler {
             self.reevaluate(&key, wall);
         }
         self.pump(now);
+        let spaces: Vec<SpaceId> = self.spaces.keys().cloned().collect();
+        for space in &spaces {
+            self.note_space(space);
+        }
     }
 
     /// An agent created the plugin panel `panel` at `revision`, resolving the plugin with hash
@@ -832,6 +946,7 @@ impl Scheduler {
             self.reevaluate(&(space.clone(), panel.to_owned()), wall);
         }
         self.pump(now);
+        self.note_space(space);
     }
 
     /// What `create_panel` checks before it writes a plugin panel; the plugin's hash.
@@ -916,6 +1031,121 @@ impl Scheduler {
             .get(panel)?
             .last_good
             .as_ref()
+    }
+
+    /// What each plugin panel of `space` announces on the wire, by ID.
+    pub fn announcements(&self, space: &SpaceId) -> &BTreeMap<String, PanelAnnouncement> {
+        self.announced.get(space).unwrap_or(&NO_ANNOUNCEMENTS)
+    }
+
+    /// The spaces whose announcements changed since the last call.
+    pub fn take_wire_changes(&mut self) -> Vec<SpaceId> {
+        std::mem::take(&mut self.wire_changed).into_iter().collect()
+    }
+
+    /// The panel's last good result, if it is the one with `result_id`.
+    pub fn current_result(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        result_id: u64,
+    ) -> Result<&LastGood, ResultRefusal> {
+        let entry = self
+            .spaces
+            .get(space)
+            .and_then(|sp| sp.panels.get(panel))
+            .ok_or(ResultRefusal::NotPluginPanel)?;
+        entry
+            .last_good
+            .as_ref()
+            .filter(|good| good.result_id == result_id)
+            .ok_or(ResultRefusal::Gone)
+    }
+
+    /// The panel's execution manifest, what approving it would approve.
+    pub fn execution_manifest(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+    ) -> Result<ManifestView, ManifestRefusal> {
+        let sp = self
+            .spaces
+            .get(space)
+            .ok_or(ManifestRefusal::NotPluginPanel)?;
+        let entry = sp
+            .panels
+            .get(panel)
+            .ok_or(ManifestRefusal::NotPluginPanel)?;
+        let (eval, manifest, hash) = manifest_of(entry).map_err(ManifestRefusal::NoManifest)?;
+        let also = sp
+            .panels
+            .iter()
+            .filter(|(id, other)| {
+                id.as_str() != panel
+                    && other
+                        .eval
+                        .as_ref()
+                        .is_some_and(|other| other.hash.as_deref() == Some(hash))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        Ok(ManifestView {
+            hash: hash.to_owned(),
+            text: manifest.canonical_json(),
+            approved: eval.approved.is_some(),
+            params: eval.params.clone().unwrap_or_default(),
+            unapproved: eval.unapproved.clone(),
+            also,
+        })
+    }
+
+    /// What a user's approval of the manifest with `hash` comes to. The hash is checked against
+    /// the manifest as it is now.
+    pub fn user_approval(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        hash: &str,
+        wall_ms: u64,
+    ) -> Result<UserApproval, ApproveRefusal> {
+        let entry = self
+            .spaces
+            .get(space)
+            .and_then(|sp| sp.panels.get(panel))
+            .ok_or(ApproveRefusal::NotPluginPanel)?;
+        let (eval, manifest, current) = manifest_of(entry).map_err(ApproveRefusal::NoManifest)?;
+        if current != hash {
+            return Err(ApproveRefusal::Changed);
+        }
+        if eval.approved.is_some() {
+            return Ok(UserApproval::Already);
+        }
+        Ok(UserApproval::Record(user_approval(
+            manifest, panel, wall_ms,
+        )))
+    }
+
+    /// Computes the space's announcements again; the space is marked changed when they differ.
+    fn note_space(&mut self, space: &SpaceId) {
+        let now: BTreeMap<String, PanelAnnouncement> = self
+            .spaces
+            .get(space)
+            .map(|sp| {
+                sp.panels
+                    .iter()
+                    .map(|(id, panel)| (id.clone(), announcement_of(id, panel)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if &now == self.announcements(space) {
+            return;
+        }
+        if now.is_empty() {
+            self.announced.remove(space);
+        } else {
+            self.announced.insert(space.clone(), now);
+        }
+        self.wire_changed.insert(space.clone());
     }
 
     fn reevaluate(&mut self, key: &Key, wall: u64) {
@@ -1238,6 +1468,7 @@ impl Scheduler {
                 priority,
                 stamp,
                 manifest_hash,
+                descriptor: Arc::new(launch.descriptor.clone()),
             },
         );
         match priority {
@@ -1303,14 +1534,18 @@ impl Scheduler {
             let good = (result.outcome != RunOutcome::Failed).then(|| {
                 let text = result.text.clone().unwrap_or_else(|| Arc::from(""));
                 LastGood {
+                    result_id: 0,
                     generation: slot.generation,
                     manifest_hash: slot.manifest_hash.clone(),
                     finished_unix_ms: result.finished_unix_ms,
                     finished_at: now,
+                    as_of_unix_ms: result.as_of_unix_ms.unwrap_or(result.finished_unix_ms),
                     records: result.records,
                     errors: result.errors,
                     bytes: text.len(),
                     text,
+                    descriptor_hash: descriptor_hash(&slot.descriptor),
+                    descriptor: Arc::clone(&slot.descriptor),
                 }
             });
             if let Some(panel) = self.panel_mut(&key) {
@@ -1325,8 +1560,11 @@ impl Scheduler {
                 });
             }
             if let Some(good) = good {
-                self.keep_last_good(&key, good);
+                for space in self.keep_last_good(&key, good) {
+                    self.note_space(&space);
+                }
             }
+            self.note_space(&slot.space);
         }
         if let Some(panel) = self.panel_mut(&key) {
             let idle =
@@ -1349,13 +1587,16 @@ impl Scheduler {
             .sum()
     }
 
-    fn keep_last_good(&mut self, key: &Key, good: LastGood) {
+    /// Keeps `good` as the panel's last good result, under a new result ID, after evicting the
+    /// oldest results of any panel until it fits. Returns the spaces of the panels it evicted.
+    fn keep_last_good(&mut self, key: &Key, mut good: LastGood) -> Vec<SpaceId> {
+        let mut evicted = Vec::new();
         if let Some(panel) = self.panel_mut(key) {
             panel.last_good = None;
         }
         let max = self.limits.results_max_bytes;
         if good.bytes > max {
-            return;
+            return evicted;
         }
         while self.results_bytes() + good.bytes > max {
             let oldest = self
@@ -1373,13 +1614,17 @@ impl Scheduler {
             let Some((_, space, id)) = oldest else {
                 break;
             };
+            evicted.push(space.clone());
             if let Some(panel) = self.panel_mut(&(space, id)) {
                 panel.last_good = None;
             }
         }
+        good.result_id = self.next_result_id;
+        self.next_result_id += 1;
         if let Some(panel) = self.panel_mut(key) {
             panel.last_good = Some(good);
         }
+        evicted
     }
 
     /// The engine had no place for the run: it goes back after the retry delay.
@@ -1516,14 +1761,8 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
         };
     };
     let state = match &eval.problem {
-        Some(problem) if problem.code == ProblemCode::Untrusted => PanelState::Untrusted,
-        Some(_) => PanelState::Failed,
         None if waiting => PanelState::Fetching,
-        None => match &panel.last {
-            Some(last) if last.outcome == RunOutcome::Failed => PanelState::Failed,
-            Some(_) => PanelState::Validated,
-            None => PanelState::Validating,
-        },
+        _ => wire_state(eval, panel),
     };
     let trust = match (&eval.hash, &eval.manifest) {
         (Some(hash), Some(manifest)) => Some(TrustStatus {
@@ -1573,5 +1812,79 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
         trust,
         run,
         problem: eval.problem.clone(),
+    }
+}
+
+/// A plugin panel's state as a client is told it: never a queued or running loader.
+fn wire_state(eval: &Evaluation, panel: &PanelSched) -> PanelState {
+    match &eval.problem {
+        Some(problem) if problem.code == ProblemCode::Untrusted => PanelState::Untrusted,
+        Some(_) => PanelState::Failed,
+        None => match &panel.last {
+            Some(last) if last.outcome == RunOutcome::Failed => PanelState::Failed,
+            Some(_) => PanelState::Validated,
+            None => PanelState::Validating,
+        },
+    }
+}
+
+/// The evaluation, manifest and manifest hash of a panel that has them, else why not.
+fn manifest_of(panel: &PanelSched) -> Result<(&Evaluation, &ExecutionManifest, &str), String> {
+    let eval = panel
+        .eval
+        .as_ref()
+        .filter(|eval| !eval.pending)
+        .ok_or_else(|| MANIFEST_STILL_READING.to_owned())?;
+    match (&eval.manifest, &eval.hash) {
+        (Some(manifest), Some(hash)) => Ok((eval, manifest, hash)),
+        _ => Err(eval.problem.as_ref().map_or_else(
+            || MANIFEST_STILL_READING.to_owned(),
+            |problem| problem.message.clone(),
+        )),
+    }
+}
+
+fn announcement_of(id: &str, panel: &PanelSched) -> PanelAnnouncement {
+    let eval = panel.eval.as_ref().filter(|eval| !eval.pending);
+    let state = eval.map_or(PanelState::Validating, |eval| wire_state(eval, panel));
+    let failed_last = panel
+        .last
+        .as_ref()
+        .filter(|last| last.outcome == RunOutcome::Failed);
+    let error = match eval.and_then(|eval| eval.problem.as_ref()) {
+        Some(problem) => Some((problem.code.as_str().to_owned(), problem.message.clone())),
+        None if state == PanelState::Failed => failed_last.map(|last| {
+            (
+                last.code.clone().unwrap_or_else(|| "failed".to_owned()),
+                last.message.clone().unwrap_or_default(),
+            )
+        }),
+        None => None,
+    };
+    let result = panel.last_good.as_ref().map(|good| AnnouncedResult {
+        result_id: good.result_id,
+        generation: good.generation,
+        descriptor_hash: good.descriptor_hash.clone(),
+        record_type: good.descriptor.record_type.name().to_owned(),
+        bytes: good.bytes as u64,
+        records: good.records.unwrap_or(0) as u64,
+        errors: good.errors.unwrap_or(0) as u64,
+        records_capped: good.descriptor.record_type.is_table()
+            && good.records == Some(TABLE_RECORDS_MAX),
+        as_of_unix_ms: good.as_of_unix_ms,
+        finished_unix_ms: good.finished_unix_ms,
+        failed: failed_last.is_some_and(|last| last.generation >= good.generation),
+    });
+    PanelAnnouncement {
+        panel: id.to_owned(),
+        state,
+        error,
+        reference: eval.map_or_else(
+            || panel.file.reference.to_string(),
+            |eval| eval.facts.reference.clone(),
+        ),
+        policy: eval.and_then(|eval| eval.policy),
+        manifest_hash: eval.and_then(|eval| eval.hash.clone()),
+        result,
     }
 }
