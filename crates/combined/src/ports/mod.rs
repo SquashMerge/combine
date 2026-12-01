@@ -38,10 +38,10 @@ pub use host_trust::{
     HostTrust, HostTrustSnapshot, LoadedPlugin, NoHostTrust, TrustState, TrustWriteError,
 };
 pub use loader_engine::{
-    LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun,
-    RunErrorCode, RunFence, Trace, TraceEntry, TraceKind, TraceOutcome, ENGINE_CONCURRENCY,
-    LOADER_MESSAGE_MAX_BYTES, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES, LOADER_WORKERS,
-    TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
+    LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput, LoaderRequest,
+    LoaderRun, RecentEvent, RunErrorCode, RunFence, Trace, TraceEntry, TraceKind, TraceOutcome,
+    TriggerContext, ENGINE_CONCURRENCY, LOADER_MESSAGE_MAX_BYTES, LOADER_PARAMS_MAX_BYTES,
+    LOADER_SOURCE_MAX_BYTES, LOADER_WORKERS, TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
 };
 pub use monotonic::Monotonic;
 pub use project_dirs::{DirRefusal, ProjectDirs};
