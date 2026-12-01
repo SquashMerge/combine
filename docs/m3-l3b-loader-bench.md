@@ -3,7 +3,7 @@
 Part 1 of run #173. The result is **go**: the cap is 16 MiB, at least twice the largest peak heap of the decision set, which was 7 MiB.
 
 - **Command:** `sh tools/loader-bench` (exit 0, twice). It takes the large tier of the shared heavy-run lease (`heavy.sh`) itself, and both runs were started outside any other lease.
-- **Commit:** the slice commit that adds this file; the first run measured the code at the provisional cap of 64 MiB, the second after the cap was set to 16 MiB.
+- **Commit:** 7c46ceb (the bench's final code). The first run used that code with `LOADER_MEMORY_LIMIT` temporarily set to 64 MiB; the second ran it as committed, at 16 MiB.
 - **Date:** 2026-11-30.
 - **Machine:** Apple M5 Pro, 18 cores, 64 GiB, macOS 27.2, aarch64-apple-darwin; rustc 1.98.1 (48a229cea 2026-09-01); release profile.
 
@@ -26,10 +26,10 @@ Bisection measures what the engine needs under its own cap. Reading the heap wit
 | `row_1000` | decision | 1,000 | 1,001,261 | 0 | 9 |
 | `log_500` | decision | 500 | 499,891 | 0 | 915 |
 | `log_1000` | decision | 1,000 | 999,891 | 0 | 915 |
-| `cli_json_1mb` | decision | 1,000 | 287,038 | 1,000,001 | 680 |
-| `cli_json_2mb` | decision | 2,000 | 574,038 | 2,000,001 | 680 |
+| `cli_json_1mb` | decision | 1,000 | 287,038 | 1,000,001 | 732 |
+| `cli_json_2mb` | decision | 2,000 | 574,038 | 2,000,001 | 732 |
 | `log_8mb_result` | informational | 8,000 | 8,006,891 | 0 | 915 |
-| `cli_json_10mb` | informational | 9,900 | 2,841,338 | 9,900,001 | 680 |
+| `cli_json_10mb` | informational | 9,900 | 2,841,338 | 9,900,001 | 732 |
 
 `log_8mb_result` is within 7,500,000 and the 8,388,608-byte result cap (core/records/result.rs:16). `cli_json_10mb` is within the 10,000,000-byte CLI output cap. The two informational inputs are limits stated in SPEC, not part of the decision.
 
@@ -64,9 +64,12 @@ Peak heap, MiB: the smallest cap at which two runs return.
 
 ## Raw output
 
-First run, at the provisional 64 MiB (`go=true`, as the cap was then 64 MiB):
+Every `loader_bench` line of each run, in order, as the run printed it. The header is printed on the same line as the test harness's `test loader_heap_benchmark ... `, so that prefix is left off it. For the `cli_json_*` inputs the pad is the length of the body string of each item.
+
+First run, with `LOADER_MEMORY_LIMIT` temporarily at 64 MiB (`go=true` against that cap):
 
 ```
+loader_bench header engine=rquickjs profile=release ceiling_mib=256 resolution_mib=1 runs_per_trial=2
 loader_bench input name=minimal set=decision records=0 result_bytes=2 cli_bytes=0 pad=0
 loader_bench input name=issue_500 set=decision records=500 result_bytes=514953 cli_bytes=0 pad=530
 loader_bench input name=issue_1000 set=decision records=1000 result_bytes=1030454 cli_bytes=0 pad=530
@@ -76,10 +79,10 @@ loader_bench input name=row_500 set=decision records=500 result_bytes=498761 cli
 loader_bench input name=row_1000 set=decision records=1000 result_bytes=1001261 cli_bytes=0 pad=9
 loader_bench input name=log_500 set=decision records=500 result_bytes=499891 cli_bytes=0 pad=915
 loader_bench input name=log_1000 set=decision records=1000 result_bytes=999891 cli_bytes=0 pad=915
-loader_bench input name=cli_json_1mb set=decision records=1000 result_bytes=287038 cli_bytes=1000001 pad=680
-loader_bench input name=cli_json_2mb set=decision records=2000 result_bytes=574038 cli_bytes=2000001 pad=680
+loader_bench input name=cli_json_1mb set=decision records=1000 result_bytes=287038 cli_bytes=1000001 pad=732
+loader_bench input name=cli_json_2mb set=decision records=2000 result_bytes=574038 cli_bytes=2000001 pad=732
 loader_bench input name=log_8mb_result set=informational records=8000 result_bytes=8006891 cli_bytes=0 pad=915
-loader_bench input name=cli_json_10mb set=informational records=9900 result_bytes=2841338 cli_bytes=9900001 pad=680
+loader_bench input name=cli_json_10mb set=informational records=9900 result_bytes=2841338 cli_bytes=9900001 pad=732
 loader_bench metric=peak_heap input=minimal unit=MiB value=1
 loader_bench metric=peak_heap input=issue_500 unit=MiB value=2
 loader_bench metric=peak_heap input=issue_1000 unit=MiB value=4
@@ -100,6 +103,7 @@ loader_bench go=true cap_mib=64 largest_peak_heap_mib=7 rule_cap_mib=16
 Final run, at 16 MiB:
 
 ```
+loader_bench header engine=rquickjs profile=release ceiling_mib=256 resolution_mib=1 runs_per_trial=2
 loader_bench input name=minimal set=decision records=0 result_bytes=2 cli_bytes=0 pad=0
 loader_bench input name=issue_500 set=decision records=500 result_bytes=514953 cli_bytes=0 pad=530
 loader_bench input name=issue_1000 set=decision records=1000 result_bytes=1030454 cli_bytes=0 pad=530
@@ -109,10 +113,10 @@ loader_bench input name=row_500 set=decision records=500 result_bytes=498761 cli
 loader_bench input name=row_1000 set=decision records=1000 result_bytes=1001261 cli_bytes=0 pad=9
 loader_bench input name=log_500 set=decision records=500 result_bytes=499891 cli_bytes=0 pad=915
 loader_bench input name=log_1000 set=decision records=1000 result_bytes=999891 cli_bytes=0 pad=915
-loader_bench input name=cli_json_1mb set=decision records=1000 result_bytes=287038 cli_bytes=1000001 pad=680
-loader_bench input name=cli_json_2mb set=decision records=2000 result_bytes=574038 cli_bytes=2000001 pad=680
+loader_bench input name=cli_json_1mb set=decision records=1000 result_bytes=287038 cli_bytes=1000001 pad=732
+loader_bench input name=cli_json_2mb set=decision records=2000 result_bytes=574038 cli_bytes=2000001 pad=732
 loader_bench input name=log_8mb_result set=informational records=8000 result_bytes=8006891 cli_bytes=0 pad=915
-loader_bench input name=cli_json_10mb set=informational records=9900 result_bytes=2841338 cli_bytes=9900001 pad=680
+loader_bench input name=cli_json_10mb set=informational records=9900 result_bytes=2841338 cli_bytes=9900001 pad=732
 loader_bench metric=peak_heap input=minimal unit=MiB value=1
 loader_bench metric=peak_heap input=issue_500 unit=MiB value=2
 loader_bench metric=peak_heap input=issue_1000 unit=MiB value=4
