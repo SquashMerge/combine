@@ -5,7 +5,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
     ClientRender, ConnectionId, EmitRefusal, PanelApiError, PanelCreate, PanelList, PanelUpdate,
-    PanelView, SubscribeRefusal, Subscribed, TopicList,
+    PanelView, PluginPanelStatus, RefreshRefusal, Refreshed, SubscribeRefusal, Subscribed,
+    TopicList,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
@@ -97,6 +98,18 @@ pub enum PanelCall {
     Unsubscribe {
         terminal: TermId,
         reply: oneshot::Sender<Result<bool, PanelApiError>>,
+    },
+    /// Answers with what the run scheduler knows of the space's plugin panels.
+    PluginPanels {
+        space: SpaceId,
+        reply: oneshot::Sender<Result<Vec<PluginPanelStatus>, PanelApiError>>,
+    },
+    /// Asks the scheduler to run a plugin panel's loader now. The outer error is the call
+    /// failing, the inner one the scheduler or the store refusing the request.
+    Refresh {
+        space: SpaceId,
+        panel: String,
+        reply: oneshot::Sender<Result<Result<Refreshed, RefreshRefusal>, PanelApiError>>,
     },
     /// Answers with what event delivery holds: the way tests read it.
     #[cfg(feature = "test-support")]
@@ -280,6 +293,24 @@ impl PanelHandle {
     /// Ends the subscription of `terminal`: whether there was one.
     pub fn unsubscribe(&self, terminal: TermId) -> Result<bool, PanelApiError> {
         self.call(|reply| PanelCall::Unsubscribe { terminal, reply })
+    }
+
+    /// What the run scheduler knows of the space's plugin panels.
+    pub fn plugin_panels(&self, space: &SpaceId) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
+        self.call(|reply| PanelCall::PluginPanels {
+            space: space.clone(),
+            reply,
+        })
+    }
+
+    /// Asks the scheduler to run the plugin panel's loader now.
+    pub fn refresh(&self, space: &SpaceId, panel: &str) -> Result<Refreshed, RefreshRefusal> {
+        self.call(|reply| PanelCall::Refresh {
+            space: space.clone(),
+            panel: panel.to_owned(),
+            reply,
+        })
+        .map_err(RefreshRefusal::Api)?
     }
 
     /// What event delivery holds, for tests.

@@ -225,7 +225,6 @@ fn create_refuses_later_milestone_fields_naming_the_milestone() {
         ("loader", "M3"),
         ("sources", "M3"),
         ("refresh", "M3"),
-        ("params", "M3"),
     ] {
         let mut args = markdown_args("later", "x");
         args[field] = json!("anything");

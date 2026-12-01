@@ -1,8 +1,8 @@
-//! The layout lane: the layouts' reads and writes and the template reads run on a blocking
-//! thread, one at a time, beside the panel lane, so a slow layout or template file never holds
-//! the server loop. The loop applies each outcome before the next item starts. A space's watch
-//! setups run on their own blocking thread, one at a time, so a slow setup holds neither the loop
-//! nor the lane.
+//! The layout lane: the layouts' reads and writes, the template reads and the space file reads of
+//! the run scheduler run on a blocking thread, one at a time, beside the panel lane, so a slow
+//! layout, template or space file never holds the server loop. The loop applies each outcome
+//! before the next item starts. A space's watch setups run on their own blocking thread, one at a
+//! time, so a slow setup holds neither the loop nor the lane.
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use crate::core::{
     LayoutRead, LayoutWritten, PanelRead, SpawnTicket, LAYOUT_FILE, LAYOUT_MAX_BYTES, PANELS_DIR,
     PANEL_FILE, PANEL_LIST_MAX, PANEL_MAX_BYTES,
 };
-use crate::model::SpaceId;
+use crate::model::{SpaceFile, SpaceId};
 use crate::ports::{DirListing, FileMark, FileStore, StoreError, StoredFile};
 
 /// Layout and template work the server has asked for and not started. A write carries no bytes:
@@ -29,6 +29,11 @@ pub(super) enum LayoutQueued {
         ticket: SpawnTicket,
         space: SpaceId,
         panels: Vec<String>,
+    },
+    /// A read of the space's `settings.json` or `plugins.lock.json` for the run scheduler.
+    SpaceFile {
+        space: SpaceId,
+        file: SpaceFile,
     },
 }
 
@@ -51,6 +56,10 @@ pub(super) enum LayoutWork {
         ticket: SpawnTicket,
         space: SpaceId,
         panels: Vec<String>,
+    },
+    SpaceFile {
+        space: SpaceId,
+        file: SpaceFile,
     },
 }
 
@@ -76,6 +85,11 @@ pub(super) enum LayoutOutcome {
     Panels {
         ticket: SpawnTicket,
         reads: Vec<(String, PanelRead)>,
+    },
+    SpaceFile {
+        space: SpaceId,
+        file: SpaceFile,
+        read: Result<Option<StoredFile>, StoreError>,
     },
 }
 
@@ -169,6 +183,10 @@ async fn run(store: &dyn FileStore, work: LayoutWork) -> LayoutOutcome {
                 reads.push((panel, PanelRead::from(read)));
             }
             LayoutOutcome::Panels { ticket, reads }
+        }
+        LayoutWork::SpaceFile { space, file } => {
+            let read = store.read(&space, file.path(), file.max_bytes() + 1).await;
+            LayoutOutcome::SpaceFile { space, file, read }
         }
     }
 }

@@ -15,7 +15,8 @@ use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
     ClientRender, ConnectionId, EmitRefusal, EventLimits, PanelApiError, PanelCreate, PanelList,
-    PanelUpdate, PanelView, ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
+    PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller,
+    SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use crate::model::{EventCursor, SpaceId};
@@ -218,6 +219,14 @@ impl PanelApi for SpacePanels {
 
     fn unsubscribe(&self, terminal: &TermId) -> Result<bool, PanelApiError> {
         self.handle.unsubscribe(terminal.clone())
+    }
+
+    fn plugin_panels(&self) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
+        self.handle.plugin_panels(&self.space)
+    }
+
+    fn refresh(&self, panel: &str) -> Result<Refreshed, RefreshRefusal> {
+        self.handle.refresh(&self.space, panel)
     }
 
     /// Blocks the tool thread, never the server loop.
