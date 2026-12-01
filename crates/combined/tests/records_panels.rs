@@ -258,14 +258,25 @@ fn a_records_file_past_the_source_cap_is_validated() {
 }
 
 #[test]
-fn a_records_file_too_large_for_one_reply_is_refused() {
-    let mut rig = Rig::new();
-    let text = file_text(8_000);
-    assert!(text.len() > MAX_FRAME_LEN as usize);
-    assert!(matches!(
-        rig.scratch(&text),
-        Err(PanelApiError::TooLarge { .. })
-    ));
+fn a_result_over_the_cap_is_refused_so_no_records_file_outgrows_one_reply() {
+    // A result at RESULT_MAX_BYTES with its descriptor and the reply's envelope fits one frame
+    // (SPEC, Sizes), so the result cap is what refuses a file that would not.
+    let text = log_result(8_000);
+    assert!(text.len() > 983_040);
+    let refused = records_file(registry(), &log_descriptor(), &text).unwrap_err();
+    assert_eq!(
+        refused.summary,
+        format!(
+            "the result is {} bytes of JSON; the limit is 983040",
+            text.len()
+        )
+    );
+    let file = format!(
+        r#"{{"descriptor":{{"record_type":"combine/log@1","columns":null,"x_axis":null}},"result":{text}}}"#
+    );
+    assert!(file.len() > MAX_FRAME_LEN as usize);
+    let error = check_records_file(registry(), &file).unwrap_err();
+    assert_eq!(error.code, "invalid_output");
 }
 
 #[test]
