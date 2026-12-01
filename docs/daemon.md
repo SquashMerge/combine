@@ -6,7 +6,7 @@
 
 | Name | Path | Holds |
 | --- | --- | --- |
-| `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings; `settings.json`, the CLI allowlist and approvals |
+| `<daemon config>` | `~/.config/combine/` | `daemon.json`, the start-up settings; `settings.json`, the CLI allowlist and approvals; `trust.json`, plugin installs and panel approvals; `plugins/`, installed plugin files |
 | `<daemon data>` | `~/Library/Application Support/com.squashmerge.combined/`, mode 0700 | `host.json`, `ids.json`, `combined.lock`, `combined.sock`, `combined.sock.lock` |
 | `<daemon cache>` | `~/Library/Caches/com.squashmerge.combined/` | cached source data (later milestones) |
 | log | `~/Library/Logs/combined.log` | stdout and stderr when run by launchd |
@@ -130,6 +130,22 @@ Host mini
 - This was measured at p99 36 ms: better than Tailscale SSH, but just over budget.
 
 **Host keys:** keep host-key checking on. The first time you connect to a new name or address, accept the host key interactively, after checking its fingerprint against `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the host. The app's bridge uses `BatchMode=yes`, so it can't answer that prompt.
+
+## Plugins and panel approvals
+
+Three commands manage plugins and the approvals of plugin panels. All three take `--config <path of daemon.json>` to name the directory of `trust.json` (default `~/.config/combine/`), and none has a flag that skips its question.
+
+```
+combine plugin install <dir> [--project <path>] [--config <path>]
+combine trust list [--project <path>] [--socket <path>] [--config <path>]
+combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
+```
+
+- **Files.** `<daemon config>/trust.json` holds the installs and the approvals (mode 0600), `<daemon config>/.trust.json.lock` is held while it is written, and `<daemon config>/plugins/<plugin hash>/` holds each installed plugin's files. A project holds `.workspace/settings.json` (space settings) and `.workspace/plugins.lock.json`, both meant to be committed.
+- **`plugin install`** shows the plugin and asks on `/dev/tty` before it records anything. It doesn't need the daemon.
+- **`trust list` and `trust approve` need the daemon running.** They ask it over the same socket `combine mcp` uses (`--socket`, else the `socket` or `data_dir` of the `daemon.json` in use), one space at a time. With no daemon they exit 2 (`can't reach the Combine daemon`). Without `--project` they cover every space the daemon's terminal list names, so a space with no terminal in it can't be reached until one runs there.
+- **`trust approve <hash>`** shows the execution manifest the daemon hashed, checks that its SHA-256 is the hash, and asks `Approve? [y/N] ` on `/dev/tty`. It exits 2 when no terminal is attached.
+- **Exit codes.** 0 done or already done; 1 refused, declined or not found; 2 usage, config or IO, no terminal, no daemon, or a refused channel.
 
 ## Check that no network port is open
 

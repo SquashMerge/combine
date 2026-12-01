@@ -141,6 +141,8 @@ pub enum PanelSkip {
         cwd: String,
         refusal: CwdRefusal,
     },
+    /// A refusal whose text is built from the file's own values.
+    Text(String),
 }
 
 impl fmt::Display for PanelSkip {
@@ -171,6 +173,7 @@ impl fmt::Display for PanelSkip {
             PanelSkip::NotView => f.write_str("not a view panel"),
             PanelSkip::Field { path, rule } => write!(f, "{path} {rule}"),
             PanelSkip::Cwd { cwd, refusal } => write!(f, "cwd \"{cwd}\" {refusal}"),
+            PanelSkip::Text(text) => f.write_str(text),
         }
     }
 }

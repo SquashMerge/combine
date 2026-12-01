@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{PanelState, Renderer};
 use combined::core::PanelCreate;
-use combined::model::Lifetime;
+use combined::model::{Lifetime, PanelBody};
 use serde_json::{json, Value};
 use support::{write_hosts, PanelDaemon, ScratchDir};
 
@@ -271,7 +271,7 @@ fn probe(plant: bool) -> (Outcome, Value) {
                 PanelCreate {
                     id: Some(id.to_string()),
                     lifetime: Lifetime::Persistent,
-                    renderer,
+                    body: PanelBody::Static(renderer),
                     title: Some(title.to_string()),
                     content: fixture(file),
                     idempotency_key: None,

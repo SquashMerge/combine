@@ -1,6 +1,7 @@
 //! The relay: one agent's stdin and stdout against one MCP channel on the daemon's socket.
 
 use std::ffi::OsStr;
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::MetadataExt;
@@ -9,8 +10,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    client_handshake, read_message, ClientMessage, DaemonMessage, DecodeError, EncodeError, Mcp,
-    McpCaller, McpOpen, ReadError, RequestId, WireMessage,
+    client_handshake, read_message, ClientMessage, DaemonMessage, DecodeError, EncodeError,
+    ErrorCode, Mcp, McpCaller, McpOpen, ReadError, RequestId, WireMessage,
 };
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -211,10 +212,15 @@ fn timed_out(e: &ReadError) -> bool {
 const CLOSED: &str =
     "the Combine daemon closed the connection; restart this MCP server to reconnect";
 
+/// Connects to the daemon's socket.
+pub(crate) fn connect(socket: &Path) -> io::Result<UnixStream> {
+    UnixStream::connect(socket)
+}
+
 /// Connects, opens the MCP channel and relays until stdin ends (exit 0) or the daemon goes away
 /// (exit 1). It never reconnects.
 pub fn run(socket: &Path, caller: McpCaller) -> ! {
-    let stream = match UnixStream::connect(socket) {
+    let stream = match connect(socket) {
         Ok(stream) => stream,
         Err(e) => finish(
             1,
@@ -228,7 +234,9 @@ pub fn run(socket: &Path, caller: McpCaller) -> ! {
         (Ok(reader), Ok(writer)) => (BufReader::with_capacity(STDIN_BUFFER, reader), writer),
         (Err(e), _) | (_, Err(e)) => finish(1, Some(&format!("cannot use the socket: {e}"))),
     };
-    open_channel(&stream, &mut reader, caller);
+    if let Err(failure) = open_channel(&stream, &mut reader, caller) {
+        finish(1, Some(&failure.to_string()));
+    }
 
     let stdin_writer = writer;
     let stdin_thread = std::thread::Builder::new()
@@ -240,54 +248,106 @@ pub fn run(socket: &Path, caller: McpCaller) -> ! {
     relay_daemon(&mut reader)
 }
 
+/// Why the handshake or `mcp_open` didn't give a channel. `Display` is the shim's message.
+#[derive(Debug)]
+pub(crate) enum OpenFailure {
+    Handshake(String),
+    Send(String),
+    NoAnswer,
+    Closed,
+    /// The daemon answered `mcp_open` with an error.
+    Refused {
+        code: ErrorCode,
+        message: String,
+    },
+    Read(String),
+}
+
+impl fmt::Display for OpenFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Handshake(e) => write!(f, "the daemon refused the connection: {e}"),
+            Self::Send(e) => write!(f, "cannot send mcp_open: {e}"),
+            Self::NoAnswer => f.write_str("the daemon didn't answer mcp_open within 10 s"),
+            Self::Closed => f.write_str(CLOSED),
+            Self::Refused { code, message } => write!(
+                f,
+                "the daemon refused the MCP channel ({}): {message}",
+                code_text(*code)
+            ),
+            Self::Read(e) => f.write_str(e),
+        }
+    }
+}
+
 /// The handshake and `mcp_open`, within [`OPEN_TIMEOUT`] altogether. Returns once the daemon
-/// answered `mcp_opened`; any other outcome ends the process.
-fn open_channel(stream: &UnixStream, reader: &mut BufReader<UnixStream>, caller: McpCaller) {
+/// answered `mcp_opened`.
+pub(crate) fn open_channel(
+    stream: &UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    caller: McpCaller,
+) -> Result<(), OpenFailure> {
     let started = Instant::now();
-    let remaining = || OPEN_TIMEOUT.checked_sub(started.elapsed());
+    hello(stream, reader)?;
+    mcp_open(stream, reader, caller, started)
+}
+
+/// Sets the open timeouts and runs the client's side of the handshake.
+pub(crate) fn hello(
+    stream: &UnixStream,
+    reader: &mut BufReader<UnixStream>,
+) -> Result<(), OpenFailure> {
     let _ = stream.set_read_timeout(Some(OPEN_TIMEOUT));
     let _ = stream.set_write_timeout(Some(OPEN_TIMEOUT));
     let mut write_half = stream;
-    if let Err(e) = client_handshake(reader, &mut write_half) {
-        finish(1, Some(&format!("the daemon refused the connection: {e}")));
-    }
+    client_handshake(reader, &mut write_half).map_err(|e| OpenFailure::Handshake(e.to_string()))?;
+    Ok(())
+}
+
+/// Sends `mcp_open` and waits for the answer until [`OPEN_TIMEOUT`] after `started`. On success
+/// both timeouts are cleared.
+pub(crate) fn mcp_open(
+    stream: &UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    caller: McpCaller,
+    started: Instant,
+) -> Result<(), OpenFailure> {
+    let remaining = || OPEN_TIMEOUT.checked_sub(started.elapsed());
+    let mut write_half = stream;
     let open = ClientMessage::McpOpen(McpOpen {
         request: OPEN_REQUEST,
         caller,
     });
-    let sent = open.encode().map_err(|e| e.to_string()).and_then(|frame| {
-        write_half
-            .write_all(&frame)
-            .and_then(|()| write_half.flush())
-            .map_err(|e| e.to_string())
-    });
-    if let Err(e) = sent {
-        finish(1, Some(&format!("cannot send mcp_open: {e}")));
-    }
-    let no_answer = "the daemon didn't answer mcp_open within 10 s";
+    open.encode()
+        .map_err(|e| e.to_string())
+        .and_then(|frame| {
+            write_half
+                .write_all(&frame)
+                .and_then(|()| write_half.flush())
+                .map_err(|e| e.to_string())
+        })
+        .map_err(OpenFailure::Send)?;
     loop {
         let Some(left) = remaining().filter(|left| !left.is_zero()) else {
-            finish(1, Some(no_answer));
+            return Err(OpenFailure::NoAnswer);
         };
         let _ = stream.set_read_timeout(Some(left));
         match read_message::<DaemonMessage, _>(reader) {
             Ok(Some(DaemonMessage::McpOpened(opened))) if opened.request == OPEN_REQUEST => {
                 let _ = stream.set_read_timeout(None);
                 let _ = stream.set_write_timeout(None);
-                return;
+                return Ok(());
             }
-            Ok(Some(DaemonMessage::Error(e))) if e.request == Some(OPEN_REQUEST) => finish(
-                1,
-                Some(&format!(
-                    "the daemon refused the MCP channel ({}): {}",
-                    code_text(e.code),
-                    e.trimmed_message()
-                )),
-            ),
+            Ok(Some(DaemonMessage::Error(e))) if e.request == Some(OPEN_REQUEST) => {
+                return Err(OpenFailure::Refused {
+                    code: e.code,
+                    message: e.trimmed_message().to_owned(),
+                });
+            }
             Ok(Some(_)) => {}
-            Ok(None) => finish(1, Some(CLOSED)),
-            Err(e) if timed_out(&e) => finish(1, Some(no_answer)),
-            Err(e) => finish(1, Some(&read_failure(&e))),
+            Ok(None) => return Err(OpenFailure::Closed),
+            Err(e) if timed_out(&e) => return Err(OpenFailure::NoAnswer),
+            Err(e) => return Err(OpenFailure::Read(read_failure(&e))),
         }
     }
 }

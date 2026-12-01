@@ -1,5 +1,5 @@
 #![cfg(feature = "test-support")]
-//! The MCP server's JSON-RPC bounds, its twelve tools, the wait, the remove read-back and the
+//! The MCP server's JSON-RPC bounds, its thirteen tools, the wait, the remove read-back and the
 //! audit line, over a fake panel API and a recording audit.
 
 use std::fs;
@@ -21,7 +21,7 @@ use combined::mcp_server::{
     tool_error_code, McpAudit, McpOptions, McpServer, PanelApi, MCP_MAX_DEPTH, PROTOCOL_VERSIONS,
     TOOL_NAMES,
 };
-use combined::model::{Lifetime, SpaceId, ViewPanelFile};
+use combined::model::{Lifetime, PanelBody, SpaceId, ViewPanelFile};
 use serde_json::Value;
 
 type Status = Box<dyn Fn() -> Result<PanelView, PanelApiError>>;
@@ -120,7 +120,7 @@ fn view(id: &str, revision: u64, state: PanelState, lifetime: Lifetime) -> Panel
         id: id.to_owned(),
         lifetime,
         file: ViewPanelFile {
-            renderer: Renderer::Mermaid,
+            body: PanelBody::Static(Renderer::Mermaid),
             title: None,
             idempotency_key: None,
             created_by: None,
@@ -204,7 +204,7 @@ fn fits_one_frame(reply: &str) -> bool {
 }
 
 #[test]
-fn tools_list_is_the_twelve_tools_in_order_with_closed_schemas() {
+fn tools_list_is_the_thirteen_tools_in_order_with_closed_schemas() {
     let (server, _) = server();
     let reply = send(&server, &Fake::new(), &request("1", "tools/list", "{}")).unwrap();
     let tools = json(&reply)["result"]["tools"].as_array().unwrap().clone();
@@ -224,6 +224,7 @@ fn tools_list_is_the_twelve_tools_in_order_with_closed_schemas() {
             "list_sources",
             "subscribe_events",
             "unsubscribe_events",
+            "refresh_panel",
         ]
     );
     assert_eq!(names, TOOL_NAMES);
@@ -318,7 +319,7 @@ fn a_create_returns_the_panel_result_in_order_and_passes_placement_and_creator()
     assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
     let created = api.created.lock().unwrap();
     assert_eq!(created[0].placement.as_deref(), Some("main"));
-    assert_eq!(created[0].renderer, Renderer::Markdown);
+    assert_eq!(created[0].body, PanelBody::Static(Renderer::Markdown));
     assert_eq!(created[0].lifetime, Lifetime::Persistent);
     assert_eq!(created[0].created_by, Some(CreatedBy::Agent { slot: None }));
 }
@@ -330,7 +331,7 @@ fn show_diagram_makes_a_scratch_mermaid_panel() {
     tool(&server, &api, "show_diagram", r#"{"source":"graph TD"}"#);
     let created = api.created.lock().unwrap();
     assert_eq!(created[0].lifetime, Lifetime::Scratch);
-    assert_eq!(created[0].renderer, Renderer::Mermaid);
+    assert_eq!(created[0].body, PanelBody::Static(Renderer::Mermaid));
 }
 
 #[test]
@@ -343,7 +344,6 @@ fn create_refuses_later_milestones_and_terminals() {
         ("loader", "M3"),
         ("sources", "M3"),
         ("refresh", "M3"),
-        ("params", "M3"),
     ] {
         let arguments = format!(r#"{{"renderer":"mermaid","content":"x","{field}":{{}}}}"#);
         let (result, is_error) = tool(&server, &api, "create_panel", &arguments);
@@ -361,6 +361,14 @@ fn create_refuses_later_milestones_and_terminals() {
         r#"{"renderer":"terminal","content":"x"}"#,
     );
     assert_eq!(result["error"]["code"], "not_supported");
+    let (result, _) = tool(
+        &server,
+        &api,
+        "create_panel",
+        r#"{"renderer":"mermaid","content":"x","params":{}}"#,
+    );
+    assert_eq!(result["error"]["code"], "invalid_arguments");
+    assert_eq!(result["error"]["message"], "params goes only with plugin");
     assert!(api.calls().is_empty());
     assert_eq!(audit.lines().len(), 7);
 }
@@ -963,7 +971,7 @@ fn a_remove_cut_short_by_the_closed_flag_audits_removed() {
 
 #[test]
 fn every_panel_api_error_maps_to_its_tool_code() {
-    let table: [(PanelApiError, &str, &str); 16] = [
+    let table: [(PanelApiError, &str, &str); 17] = [
         (PanelApiError::UnknownSpace, "unknown_space", "the host lists no such space"),
         (
             PanelApiError::SpaceLoading,
@@ -1031,6 +1039,14 @@ fn every_panel_api_error_maps_to_its_tool_code() {
             "unreadable",
             "couldn't read a (denied), so the panel isn't changed until it can be read",
         ),
+        (
+            PanelApiError::InvalidPluginField {
+                field: "content",
+                why: "a plugin panel has no content; its data comes from its loader".into(),
+            },
+            "invalid_field",
+            "a plugin panel has no content; its data comes from its loader",
+        ),
         (PanelApiError::Stopped, "stopped", "the server has stopped"),
     ];
     let (server, _) = server();
@@ -1045,7 +1061,9 @@ fn every_panel_api_error_maps_to_its_tool_code() {
         assert!(is_error);
         assert_eq!(result["error"]["code"], code);
         assert_eq!(result["error"]["message"], message);
-        if let PanelApiError::InvalidField { field, .. } = &error {
+        if let PanelApiError::InvalidField { field, .. }
+        | PanelApiError::InvalidPluginField { field, .. } = &error
+        {
             assert_eq!(result["error"]["field"], *field);
         } else {
             assert!(result["error"].get("field").is_none());

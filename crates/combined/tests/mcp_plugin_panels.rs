@@ -1,0 +1,1183 @@
+#![cfg(feature = "test-support")]
+//! Plugin panels through the running daemon and its MCP tools: the scheduler in the server loop,
+//! the held loader engine, the fixed host trust, and what `list_panels`, `panel_status`,
+//! `create_panel` and `refresh_panel` show of it all.
+
+mod common;
+mod daemon_support;
+mod mcp_support;
+mod panel_support;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use combined::core::{SchedulerLimits, SchedulerSettings, SchedulerTiming, RESULTS_MAX_BYTES};
+use combined::model::{Origin, Scope, SpaceId};
+use combined::ports::{
+    LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRun, RunErrorCode, Trace,
+};
+use combined::testing::{FixedHostTrust, HeldLoaderEngine};
+use mcp_support::{cwd_caller, wire_options, McpWire, ToolResult};
+use panel_support::{PanelRig, PanelServerConfig, StallingStore, START_WALL_MS};
+use serde_json::{json, Value};
+
+const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
+"capabilities":{"cli":["jira-search"]},
+"panels":{
+ "list":{"title":"List","produces":"combine/log@1","loader":"l.js"},
+ "tick":{"title":"Tick","produces":"combine/log@1","loader":"l.js","refresh":{"interval_secs":30}},
+ "baddef":{"title":"Bad default","produces":"combine/log@1","loader":"l.js",
+  "params":{"type":"object","additionalProperties":false,"properties":{
+    "n":{"type":"integer","minimum":1,"default":0}}}},
+ "proj":{"title":"Proj","produces":"combine/log@1","loader":"l.js",
+  "params":{"type":"object","additionalProperties":false,"required":["project"],"properties":{
+    "project":{"type":"string","pattern":"^[A-Z0-9]+$","x-combine-setting":"jira.project"},
+    "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}}}}}}"#;
+const LOADER: &str = "export default function load(ctx) { return []; }";
+const SETTINGS: &str = "settings.json";
+const LOCK: &str = "plugins.lock.json";
+const WAIT: Duration = Duration::from_secs(5);
+
+fn panel_json(plugin: &str) -> String {
+    json!({"version": 1, "plugin": plugin, "title": "Issues"}).to_string()
+}
+
+fn panel_json_with(plugin: &str, params: Value) -> String {
+    json!({"version": 1, "plugin": plugin, "params": params}).to_string()
+}
+
+fn panel_path(id: &str) -> String {
+    format!("panels/{id}/panel.json")
+}
+
+fn settings_text(values: Value) -> String {
+    json!({"version": 1, "settings": values}).to_string()
+}
+
+fn lock_text(release: &str, hash: &str) -> String {
+    json!({"version": 1, "plugins": {"jira": {"release": release, "hash": hash}}}).to_string()
+}
+
+/// Polls until `found` has something, for at most [`WAIT`].
+fn poll<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(value) = found() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "never saw {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The daemon with one plugin installed, a held loader engine and an open channel.
+struct World {
+    rig: PanelRig,
+    trust: Arc<FixedHostTrust>,
+    engine: HeldLoaderEngine,
+    plugin_hash: String,
+    wire: McpWire,
+    space: SpaceId,
+}
+
+impl World {
+    fn start() -> World {
+        World::with(None)
+    }
+
+    fn with(scheduler: Option<SchedulerSettings>) -> World {
+        let (trust, engine, plugin_hash) = installed();
+        let rig = PanelRig::with_config(PanelServerConfig {
+            options: wire_options(),
+            host_trust: Some(trust.clone()),
+            loader_engine: Some(Arc::new(engine.clone())),
+            scheduler,
+            ..PanelServerConfig::default()
+        });
+        World::over(rig, trust, engine, plugin_hash)
+    }
+
+    fn over(
+        rig: PanelRig,
+        trust: Arc<FixedHostTrust>,
+        engine: HeldLoaderEngine,
+        plugin_hash: String,
+    ) -> World {
+        rig.spawn_terminal();
+        let mut wire = McpWire::open(&rig, cwd_caller(&rig));
+        wire.wait_loaded();
+        let space = rig.space.clone();
+        World {
+            rig,
+            trust,
+            engine,
+            plugin_hash,
+            wire,
+            space,
+        }
+    }
+
+    /// Writes a file under `.workspace/` as someone outside the daemon would.
+    fn write(&self, path: &str, text: &str) {
+        self.rig
+            .store
+            .write_outside(&self.space, path, text.as_bytes().to_vec());
+    }
+
+    fn panel(&self, id: &str, text: &str) {
+        self.write(&panel_path(id), text);
+    }
+
+    fn status(&mut self, id: &str) -> ToolResult {
+        self.wire.tool("panel_status", json!({"panel": id}))
+    }
+
+    /// The `panel_status` result once `until` holds of it.
+    fn wait_status(&mut self, id: &str, until: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let status = self.status(id);
+            if !status.is_error && until(&status.body) {
+                return status.body;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "panel {id} never matched: {}",
+                status.body
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_state(&mut self, id: &str, state: &str) -> Value {
+        self.wait_status(id, |body| body["state"] == state)
+    }
+
+    /// Approves the panel's manifest as the user would, and returns the hash.
+    fn approve(&mut self, id: &str) -> String {
+        let body = self.wait_status(id, |body| body["trust"].is_object());
+        let hash = body["trust"]["manifest_hash"].as_str().unwrap().to_owned();
+        let settings = body["params"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|param| param["from"] == "setting")
+            .map(|param| {
+                (
+                    param["setting"].as_str().unwrap().to_owned(),
+                    param["value"].clone(),
+                )
+            })
+            .collect();
+        self.trust.approve(&hash, &self.space.0, id, settings);
+        hash
+    }
+
+    /// Answers the `i`th held run with a loader that returned nothing, now.
+    fn finish_ok(&self, i: usize) {
+        self.engine.finish(i, Ok(returned()));
+    }
+}
+
+fn installed() -> (Arc<FixedHostTrust>, HeldLoaderEngine, String) {
+    let trust = Arc::new(FixedHostTrust::new());
+    let hash = trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
+    (trust, HeldLoaderEngine::new(), hash)
+}
+
+fn returned() -> LoaderRun {
+    HeldLoaderEngine::returned("[]", START_WALL_MS + 1_000)
+}
+
+fn failed_run(message: &str) -> LoaderRun {
+    LoaderRun {
+        output: LoaderOutput::Failed(LoaderFailure {
+            code: RunErrorCode::LoaderError,
+            summary: "the loader threw".to_owned(),
+            loader_message: Some(message.to_owned()),
+        }),
+        trace: Trace::new(),
+        finished_ms: START_WALL_MS + 2_000,
+    }
+}
+
+/// How long a test waits to be sure nothing happens.
+fn quiet() {
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+#[test]
+fn a_repo_panel_json_is_untrusted_until_approved() {
+    let mut world = World::start();
+    world.panel("p1", &panel_json("jira@1/list"));
+
+    let status = world.wait_state("p1", "untrusted");
+    assert_eq!(status["renderer"], Value::Null);
+    assert_eq!(status["plugin"]["ref"], "jira@1/list");
+    assert_eq!(status["plugin"]["availability"], "installed");
+    assert_eq!(status["plugin"]["scope"], "host");
+    assert_eq!(status["plugin"]["release"], "1.2.0");
+    assert_eq!(status["plugin"]["hash"], world.plugin_hash.as_str());
+    assert_eq!(status["trust"]["state"], "untrusted");
+    assert_eq!(status["problem"]["code"], "untrusted");
+    quiet();
+    assert_eq!(world.engine.runs(), 0);
+
+    // The run starts on the trust change itself: nothing ticks and nothing is asked.
+    world.approve("p1");
+    assert!(world.engine.wait_for_runs(1));
+    let held = world.engine.run(0);
+    assert!(held.scheduled);
+    assert_eq!(held.space, Some(world.space.clone()));
+    assert_eq!(held.request.source, LOADER);
+    assert_eq!(held.request.params, "{}");
+    assert_eq!(
+        held.request.allowed_cli,
+        Some(vec!["jira-search".to_owned()])
+    );
+    let running = world.wait_state("p1", "fetching");
+    assert_eq!(running["run"]["running"], true);
+    assert_eq!(running["trust"]["state"], "approved");
+
+    world.finish_ok(0);
+    let done = world.wait_state("p1", "validated");
+    assert_eq!(done["run"]["last"]["outcome"], "ok");
+    assert_eq!(done["run"]["last_good"]["mark"], "current");
+    assert_eq!(done["problem"], Value::Null);
+
+    // A changed panel.json is another manifest: untrusted again, and nothing runs.
+    world.panel(
+        "p1",
+        &json!({"version": 1, "plugin": "jira@1/tick"}).to_string(),
+    );
+    let again = world.wait_state("p1", "untrusted");
+    assert_eq!(again["trust"]["state"], "untrusted");
+    quiet();
+    assert_eq!(world.engine.runs(), 1);
+}
+
+#[test]
+fn space_settings_are_read_and_watched() {
+    let mut world = World::start();
+    world.panel("p1", &panel_json("jira@1/proj"));
+    let missing = world.wait_state("p1", "failed");
+    assert_eq!(missing["problem"]["code"], "invalid_params");
+    assert_eq!(missing["problem"]["param"], "project");
+
+    world.write(SETTINGS, &settings_text(json!({"jira.project": "PROJ"})));
+    let read = world.wait_state("p1", "untrusted");
+    let params = read["params"].as_array().unwrap();
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[0]["name"], "limit");
+    assert_eq!(params[0]["from"], "default");
+    assert_eq!(params[1]["name"], "project");
+    assert_eq!(params[1]["value"], "PROJ");
+    assert_eq!(params[1]["from"], "setting");
+    assert_eq!(params[1]["setting"], "jira.project");
+    assert_eq!(read["trust"]["state"], "untrusted");
+
+    world.approve("p1");
+    assert!(world.engine.wait_for_runs(1));
+    let held = world.engine.run(0);
+    assert_eq!(held.request.params, r#"{"limit":100,"project":"PROJ"}"#);
+
+    // A new setting value is another manifest, and the approval was for the old one.
+    world.write(SETTINGS, &settings_text(json!({"jira.project": "OTHER"})));
+    let changed = world.wait_status("p1", |body| body["state"] == "untrusted");
+    assert_eq!(changed["params"][1]["value"], "OTHER");
+    assert_eq!(
+        changed["trust"]["unapproved_settings"],
+        json!(["jira.project"])
+    );
+    quiet();
+    assert_eq!(world.engine.runs(), 1);
+
+    // An unusable file stops the panels that read a setting, with the daemon's reason.
+    world.write(SETTINGS, "not json");
+    let unusable = world.wait_status("p1", |body| body["problem"]["code"] == "settings_unusable");
+    assert_eq!(unusable["state"], "failed");
+}
+
+#[test]
+fn the_daemon_restart_forgets_results_but_keeps_approvals() {
+    let mut world = World::start();
+    world.panel("p1", &panel_json("jira@1/list"));
+    world.approve("p1");
+    assert!(world.engine.wait_for_runs(1));
+    world.finish_ok(0);
+    let before = world.wait_state("p1", "validated");
+    assert_eq!(before["run"]["last_good"]["mark"], "current");
+
+    world.rig.restart();
+    world.wire = McpWire::open(&world.rig, cwd_caller(&world.rig));
+    world.wire.wait_loaded();
+
+    // The approval is still there, so the panel runs again at once: one run for the panel, and
+    // the earlier result is gone until it finishes.
+    assert!(world.engine.wait_for_runs(2));
+    let after = world.wait_state("p1", "fetching");
+    assert_eq!(after["run"]["last_good"], Value::Null);
+    assert_eq!(after["run"]["last"], Value::Null);
+    assert_eq!(after["trust"]["state"], "approved");
+    quiet();
+    assert_eq!(world.engine.runs(), 2);
+    world.finish_ok(1);
+    world.wait_state("p1", "validated");
+
+    // The daemon wrote nothing beside the panel's own file.
+    let space = world.space.clone();
+    let listing = futures::executor::block_on(combined::ports::FileStore::list_dir(
+        &*world.rig.store,
+        &space,
+        "panels/p1",
+        16,
+    ))
+    .unwrap()
+    .unwrap();
+    let names: Vec<&str> = listing
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, ["panel.json"]);
+    assert_eq!(world.rig.store.write_count(&space, SETTINGS), 0);
+    assert_eq!(world.rig.store.write_count(&space, LOCK), 0);
+}
+
+#[test]
+fn a_broken_plugin_stops_running() {
+    let mut world = World::start();
+    world.panel("p1", &panel_json("jira@1/tick"));
+    world.approve("p1");
+    assert!(world.engine.wait_for_runs(1));
+    world.finish_ok(0);
+    world.wait_state("p1", "validated");
+
+    // The store files no longer match what was approved.
+    world
+        .trust
+        .break_plugin(&world.plugin_hash, "a file changed");
+    let broken = world.wait_state("p1", "failed");
+    assert_eq!(broken["plugin"]["availability"], "unavailable");
+    assert_eq!(broken["problem"]["code"], "plugin_unavailable");
+    let refreshed = world.wire.tool("refresh_panel", json!({"panel": "p1"}));
+    assert_eq!(refreshed.code(), "plugin_unavailable");
+    quiet();
+    assert_eq!(world.engine.runs(), 1);
+}
+
+#[test]
+fn each_state_reaches_both_tools() {
+    let mut world = World::start();
+    let check = |world: &mut World, id: &str, state: &str, avail: &Value, code: &Value| {
+        let body = world.wait_status(id, |body| body["state"] == state);
+        assert_eq!(&body["plugin"]["availability"], avail, "{id}: {body}");
+        assert_eq!(&body["problem"]["code"], code, "{id}: {body}");
+        let listed = world.wire.tool("list_panels", json!({}));
+        let entry = listed.body["panels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|panel| panel["panel"] == id)
+            .unwrap_or_else(|| panic!("{id} isn't listed: {}", listed.body))
+            .clone();
+        assert_eq!(entry["state"], state, "{id}");
+        assert_eq!(&entry["plugin"]["availability"], avail, "{id}");
+        assert_eq!(&entry["problem"]["code"], code, "{id}");
+        assert!(entry["trust"].get("manifest").is_none() || entry["trust"].is_null());
+        body
+    };
+
+    world.panel("missing", &panel_json("nope@1/list"));
+    world.panel("major", &panel_json("jira@2/list"));
+    world.panel("type", &panel_json("jira@1/nope"));
+    check(
+        &mut world,
+        "missing",
+        "failed",
+        &json!("missing"),
+        &json!("plugin_missing"),
+    );
+    check(
+        &mut world,
+        "major",
+        "failed",
+        &json!("wrong_major"),
+        &json!("plugin_wrong_major"),
+    );
+    check(
+        &mut world,
+        "type",
+        "failed",
+        &json!("unknown_panel_type"),
+        &json!("unknown_panel_type"),
+    );
+
+    // Invalid params at the panel level and at the setting level.
+    world.panel(
+        "panel-level",
+        &panel_json_with("jira@1/proj", json!({"project": "PROJ", "limit": 0})),
+    );
+    let body = check(
+        &mut world,
+        "panel-level",
+        "failed",
+        &json!("installed"),
+        &json!("invalid_params"),
+    );
+    assert_eq!(body["problem"]["level"], "panel");
+    assert_eq!(body["problem"]["param"], "limit");
+    world.write(SETTINGS, &settings_text(json!({"jira.project": "bad one"})));
+    world.panel("setting-level", &panel_json("jira@1/proj"));
+    let body = check(
+        &mut world,
+        "setting-level",
+        "failed",
+        &json!("installed"),
+        &json!("invalid_params"),
+    );
+    assert_eq!(body["problem"]["level"], "setting");
+    assert_eq!(body["problem"]["setting"], "jira.project");
+    world.panel("default-level", &panel_json("jira@1/baddef"));
+    let body = check(
+        &mut world,
+        "default-level",
+        "failed",
+        &json!("installed"),
+        &json!("invalid_params"),
+    );
+    assert_eq!(body["problem"]["level"], "default");
+    assert_eq!(body["problem"]["param"], "n");
+    let listed = world.wire.tool("list_panels", json!({}));
+    let entry = listed.body["panels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|panel| panel["panel"] == "default-level")
+        .unwrap();
+    assert_eq!(entry["problem"]["level"], "default");
+    assert_eq!(world.engine.runs(), 0);
+    world.write(SETTINGS, "{");
+    check(
+        &mut world,
+        "setting-level",
+        "failed",
+        &json!("installed"),
+        &json!("settings_unusable"),
+    );
+    world.write(SETTINGS, &settings_text(json!({"jira.project": "PROJ"})));
+    world.wait_state("setting-level", "untrusted");
+
+    // A lockfile that pins another hash, then one that can't be used.
+    world.write(LOCK, &lock_text("1.2.0", &"a".repeat(64)));
+    check(
+        &mut world,
+        "type",
+        "failed",
+        &json!("lockfile_mismatch"),
+        &json!("lockfile_mismatch"),
+    );
+    world.write(LOCK, "not json");
+    check(
+        &mut world,
+        "type",
+        "failed",
+        &json!("unavailable"),
+        &json!("lockfile_unusable"),
+    );
+    world.write(LOCK, &lock_text("1.2.0", &world.plugin_hash.clone()));
+
+    // Untrusted, then running, then good, then failed after a good run.
+    world.panel("ok", &panel_json("jira@1/list"));
+    check(
+        &mut world,
+        "ok",
+        "untrusted",
+        &json!("installed"),
+        &json!("untrusted"),
+    );
+    quiet();
+    let runs = world.engine.runs();
+    assert_eq!(runs, 0, "no run may start for an unapproved panel");
+    world.approve("ok");
+    assert!(world.engine.wait_for_runs(1));
+    check(
+        &mut world,
+        "ok",
+        "fetching",
+        &json!("installed"),
+        &Value::Null,
+    );
+    world.finish_ok(0);
+    check(
+        &mut world,
+        "ok",
+        "validated",
+        &json!("installed"),
+        &Value::Null,
+    );
+    let refreshed = world.wire.tool("refresh_panel", json!({"panel": "ok"}));
+    assert!(!refreshed.is_error, "{refreshed:?}");
+    assert!(world.engine.wait_for_runs(2));
+    world.engine.finish(1, Ok(failed_run("boom")));
+    let failed = check(
+        &mut world,
+        "ok",
+        "failed",
+        &json!("installed"),
+        &Value::Null,
+    );
+    assert_eq!(failed["run"]["last"]["outcome"], "failed");
+    assert_eq!(failed["run"]["last"]["code"], "loader_error");
+    assert_eq!(failed["run"]["last_good"]["mark"], "failed");
+
+    // Store files tampered with.
+    world
+        .trust
+        .break_plugin(&world.plugin_hash.clone(), "changed");
+    check(
+        &mut world,
+        "ok",
+        "failed",
+        &json!("unavailable"),
+        &json!("plugin_unavailable"),
+    );
+}
+
+#[test]
+fn pending_space_files_show_as_validating_and_never_run() {
+    let (trust, engine, hash) = installed();
+    let (rig, stalling) = PanelRig::stalling_with(PanelServerConfig {
+        options: wire_options(),
+        host_trust: Some(trust.clone()),
+        loader_engine: Some(Arc::new(engine.clone())),
+        ..PanelServerConfig::default()
+    });
+    let StallingStore { .. } = &*stalling;
+    let space = rig.space.clone();
+    rig.store.write_outside(
+        &space,
+        &panel_path("p1"),
+        panel_json("jira@1/list").into_bytes(),
+    );
+    // Declared before the stall, so a failed assertion frees the held read before the server
+    // is stopped.
+    let mut world;
+    let stall = stalling.stall(&space, SETTINGS);
+    world = World::over(rig, trust, engine, hash);
+    let pending = world.wait_state("p1", "validating");
+    assert_eq!(pending["plugin"]["availability"], Value::Null);
+    assert_eq!(pending["problem"], Value::Null);
+    let refused = world.wire.tool("refresh_panel", json!({"panel": "p1"}));
+    assert_eq!(refused.code(), "space_loading");
+    assert_eq!(world.engine.runs(), 0);
+    let listed = world.wire.tool("list_panels", json!({}));
+    let entry = &listed.body["panels"][0];
+    assert_eq!(entry["panel"], "p1");
+    assert_eq!(entry["state"], "validating");
+    assert_eq!(entry["plugin"]["availability"], Value::Null);
+    assert_eq!(entry["problem"], Value::Null);
+    assert_eq!(world.engine.runs(), 0);
+    stall.release();
+    world.wait_state("p1", "untrusted");
+    assert_eq!(world.engine.runs(), 0);
+}
+
+#[test]
+fn list_panels_and_panel_status_show_ref_params_levels_run_generation_policy() {
+    let mut world = World::start();
+    world.write(SETTINGS, &settings_text(json!({"jira.project": "PROJ"})));
+    world.panel("p1", &panel_json_with("jira@1/proj", json!({"limit": 7})));
+    world.approve("p1");
+    assert!(world.engine.wait_for_runs(1));
+    world.finish_ok(0);
+    let status = world.wait_state("p1", "validated");
+
+    assert_eq!(status["plugin"]["ref"], "jira@1/proj");
+    assert_eq!(
+        status["params"],
+        json!([
+            {"name": "limit", "value": 7, "from": "panel", "setting": null},
+            {"name": "project", "value": "PROJ", "from": "setting", "setting": "jira.project"},
+        ])
+    );
+    assert_eq!(status["trust"]["state"], "approved");
+    assert_eq!(status["trust"]["origin"], "user");
+    assert_eq!(status["trust"]["unapproved_settings"], json!([]));
+    assert!(status["trust"]["manifest"].is_string());
+    assert_eq!(status["run"]["policy"], "manual");
+    assert_eq!(status["run"]["interval_secs"], Value::Null);
+    let generation = status["run"]["generation"].clone();
+    assert!(generation.as_u64().unwrap() >= 1);
+    assert_eq!(status["run"]["queued"], false);
+    assert_eq!(status["run"]["deferred"], false);
+    assert_eq!(status["run"]["running"], false);
+    assert_eq!(status["run"]["last"]["generation"], generation);
+    assert_eq!(status["run"]["last"]["outcome"], "ok");
+    assert_eq!(status["run"]["last"]["records"], 0);
+    assert_eq!(status["run"]["last_good"]["mark"], "current");
+
+    let listed = world.wire.tool("list_panels", json!({}));
+    assert_eq!(listed.body["count"], 1);
+    let entry = &listed.body["panels"][0];
+    assert_eq!(entry["panel"], "p1");
+    assert_eq!(entry["plugin"], status["plugin"]);
+    assert_eq!(entry["params"], status["params"]);
+    assert_eq!(entry["run"], status["run"]);
+    assert!(
+        entry["trust"].get("manifest").is_none(),
+        "list_panels doesn't carry the manifest"
+    );
+    assert_eq!(
+        entry["trust"]["manifest_hash"],
+        status["trust"]["manifest_hash"]
+    );
+
+    // An interval panel shows its policy.
+    world.panel("t1", &panel_json("jira@1/tick"));
+    let tick = world.wait_state("t1", "untrusted");
+    assert_eq!(tick["run"]["policy"], "interval");
+    assert_eq!(tick["run"]["interval_secs"], 30);
+}
+
+#[test]
+fn no_raw_output_or_loader_text_reaches_the_tools() {
+    let mut world = World::start();
+    world.panel("p1", &panel_json("jira@1/list"));
+    world.approve("p1");
+    assert!(world.engine.wait_for_runs(1));
+    world
+        .engine
+        .finish(0, Ok(HeldLoaderEngine::returned("[]", START_WALL_MS + 10)));
+    let good = world.wait_state("p1", "validated");
+    assert_eq!(good["run"]["last"]["records"], 0);
+    let text = good.to_string();
+    assert!(!text.contains("SECRET-156-OUT"), "{text}");
+
+    let refreshed = world.wire.tool("refresh_panel", json!({"panel": "p1"}));
+    assert!(!refreshed.is_error);
+    assert!(world.engine.wait_for_runs(2));
+    world
+        .engine
+        .finish(1, Ok(failed_run("SECRET-156-MSG at secret.js:4")));
+    let failed = world.wait_state("p1", "failed");
+    let text = failed.to_string();
+    assert!(!text.contains("SECRET-156-MSG"), "{text}");
+    assert_eq!(failed["run"]["last"]["message"], "the loader threw");
+    let listed = world.wire.tool("list_panels", json!({}));
+    let text = listed.body.to_string();
+    assert!(!text.contains("SECRET-156"), "{text}");
+
+    // An engine that can't run says so in the daemon's words.
+    let refreshed = world.wire.tool("refresh_panel", json!({"panel": "p1"}));
+    assert!(!refreshed.is_error);
+    assert!(world.engine.wait_for_runs(3));
+    world.engine.finish(
+        2,
+        Err(LoaderEngineError::Unavailable("SECRET-156-ENG".into())),
+    );
+    let unavailable = world.wait_status("p1", |body| {
+        body["run"]["last"]["code"] == "loader_unavailable"
+    });
+    let text = unavailable.to_string();
+    assert!(!text.contains("SECRET-156-ENG"), "{text}");
+    assert_eq!(
+        unavailable["run"]["last"]["message"],
+        "the loader engine isn't running"
+    );
+}
+
+#[test]
+fn a_static_panels_result_is_unchanged() {
+    let mut world = World::start();
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"id": "s1", "renderer": "markdown", "content": "hi", "title": "t"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    let keys: Vec<&String> = created.body.as_object().unwrap().keys().collect();
+    assert_eq!(keys.len(), 12);
+    assert!(created.body.get("plugin").is_none() && created.body.get("run").is_none());
+    let status = world.status("s1");
+    let keys: Vec<&String> = status.body.as_object().unwrap().keys().collect();
+    assert!(status.body.get("render_status").is_some());
+    assert_eq!(keys.len(), 13);
+    let listed = world.wire.tool("list_panels", json!({}));
+    let keys: Vec<&String> = listed.body["panels"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .collect();
+    assert_eq!(keys.len(), 12);
+}
+
+#[test]
+fn create_panel_refuses_bad_references_and_params() {
+    let mut world = World::start();
+    let refused = |world: &mut World, arguments: Value, code: &str, field: Option<&str>| {
+        let result = world.wire.tool("create_panel", arguments.clone());
+        assert_eq!(result.code(), code, "{arguments}: {:?}", result.body);
+        assert_eq!(
+            result.body["error"]["field"].as_str(),
+            field,
+            "{arguments}: {:?}",
+            result.body
+        );
+    };
+    refused(
+        &mut world,
+        json!({"plugin": "jira@1/list", "renderer": "markdown", "content": "x"}),
+        "invalid_arguments",
+        None,
+    );
+    refused(&mut world, json!({"title": "x"}), "invalid_arguments", None);
+    refused(
+        &mut world,
+        json!({"renderer": "markdown", "content": "x", "params": {}}),
+        "invalid_arguments",
+        None,
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira@1/list", "content": "x"}),
+        "invalid_arguments",
+        None,
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira@1/list", "lifetime": "scratch"}),
+        "invalid_field",
+        Some("lifetime"),
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira@1/list", "placement": "main"}),
+        "not_supported",
+        None,
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira"}),
+        "invalid_field",
+        Some("plugin"),
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "nope@1/list"}),
+        "invalid_field",
+        Some("plugin"),
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira@2/list"}),
+        "invalid_field",
+        Some("plugin"),
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira@1/nope"}),
+        "invalid_field",
+        Some("plugin"),
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira@1/list", "params": []}),
+        "invalid_field",
+        Some("params"),
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira@1/list", "params": {"x": 1}}),
+        "invalid_field",
+        Some("params"),
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira@1/list", "params": {"Bad": 1}}),
+        "invalid_field",
+        Some("params"),
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira@1/proj", "params": {"project": {"a": 1}}}),
+        "invalid_field",
+        Some("params"),
+    );
+    refused(
+        &mut world,
+        json!({"plugin": "jira@1/proj", "params": {"project": "bad one"}}),
+        "invalid_field",
+        Some("params"),
+    );
+    assert!(world.rig.list_ids().is_empty());
+    assert_eq!(world.engine.runs(), 0);
+}
+
+#[test]
+fn an_agent_create_approves_its_own_first_manifest_only() {
+    let mut world = World::start();
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/list", "id": "a1", "idempotency_key": "k1"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    assert_eq!(created.body["renderer"], Value::Null);
+    assert!(world.engine.wait_for_runs(1));
+    let recorded = poll("the recorded approval", || {
+        Some(world.trust.recorded()).filter(|recorded| !recorded.is_empty())
+    });
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].origin, Origin::Agent);
+    assert_eq!(recorded[0].space, world.space.0);
+    assert_eq!(recorded[0].panel, "a1");
+    let status = world.wait_status("a1", |body| body["trust"]["state"] == "approved");
+    assert_eq!(status["trust"]["origin"], "agent");
+    assert_eq!(recorded[0].hash, status["trust"]["manifest_hash"]);
+    world.finish_ok(0);
+
+    // A repeated create with the same key answers the panel and approves nothing more.
+    let again = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/list", "id": "a2", "idempotency_key": "k1"}),
+    );
+    assert!(!again.is_error, "{again:?}");
+    assert_eq!(again.body["panel"], "a1");
+    quiet();
+    assert_eq!(world.trust.recorded().len(), 1);
+
+    // A plugin that reads a setting nobody approved is created, but not approved.
+    world.write(SETTINGS, &settings_text(json!({"jira.project": "PROJ"})));
+    let created = world
+        .wire
+        .tool("create_panel", json!({"plugin": "jira@1/proj", "id": "a3"}));
+    assert!(!created.is_error, "{created:?}");
+    let status = world.wait_state("a3", "untrusted");
+    assert_eq!(
+        status["trust"]["unapproved_settings"],
+        json!(["jira.project"])
+    );
+    quiet();
+    assert_eq!(world.trust.recorded().len(), 1);
+    assert_eq!(world.engine.runs(), 1);
+
+    // With the panel value given, nothing is read from settings, so the create approves it.
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/proj", "id": "a4", "params": {"project": "ABC"}}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    assert!(world.engine.wait_for_runs(2));
+    assert_eq!(
+        world.engine.run(1).request.params,
+        r#"{"limit":100,"project":"ABC"}"#
+    );
+}
+
+#[test]
+fn a_create_that_loses_its_save_runs_and_approves_nothing() {
+    let (trust, engine, hash) = installed();
+    let (rig, stalling) = PanelRig::stalling_with(PanelServerConfig {
+        options: wire_options(),
+        host_trust: Some(trust.clone()),
+        loader_engine: Some(Arc::new(engine.clone())),
+        ..PanelServerConfig::default()
+    });
+    let (store, space) = (Arc::clone(&rig.store), rig.space.clone());
+    let mut world = World::over(rig, trust, engine, hash);
+    // The create's comparing read of panel.json is held while someone else writes a Markdown
+    // panel into the folder, so the create's write finds it and gives way.
+    let stall = stalling.stall(&space, &panel_path("a1"));
+    let outside = {
+        let (engine, trust) = (world.engine.clone(), Arc::clone(&world.trust));
+        let stalling = Arc::clone(&stalling);
+        std::thread::spawn(move || {
+            poll("the held comparing read", || {
+                stalling.entered().then_some(())
+            });
+            store.write_outside(&space, "panels/a1/content.md", b"# outside".to_vec());
+            store.write_outside(
+                &space,
+                &panel_path("a1"),
+                br#"{"version":1,"renderer":"markdown"}"#.to_vec(),
+            );
+            // Time for a run or an approval to show, if the lost create could start one.
+            quiet();
+            let during = (engine.runs(), trust.recorded().len());
+            stall.release();
+            during
+        })
+    };
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/list", "id": "a1", "idempotency_key": "k1"}),
+    );
+    let during = outside.join().unwrap();
+    assert_eq!(
+        during,
+        (0, 0),
+        "(runs, approvals) while the create's write was held"
+    );
+    assert!(!created.is_error, "{created:?}");
+    assert_eq!(created.body["panel"], "a1");
+    assert_eq!(created.body["renderer"], "markdown");
+    assert_eq!(created.body["superseded"], true);
+    quiet();
+    assert_eq!(world.engine.runs(), 0);
+    assert!(world.trust.recorded().is_empty());
+}
+
+#[test]
+fn no_tool_approves_beyond_an_agent_create() {
+    let mut world = World::start();
+    // A panel.json somebody else wrote is the user's to approve.
+    world.panel("repo", &panel_json("jira@1/list"));
+    world.wait_state("repo", "untrusted");
+    let same = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/list", "id": "repo"}),
+    );
+    assert_eq!(same.code(), "id_taken");
+    let renamed = world
+        .wire
+        .tool("update_panel", json!({"panel": "repo", "title": "renamed"}));
+    assert!(!renamed.is_error, "{renamed:?}");
+    let refreshed = world.wire.tool("refresh_panel", json!({"panel": "repo"}));
+    assert_eq!(refreshed.code(), "untrusted");
+    assert!(
+        refreshed.body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("combine trust approve"),
+        "{refreshed:?}"
+    );
+    quiet();
+    assert!(world.trust.recorded().is_empty());
+    assert_eq!(world.engine.runs(), 0);
+
+    // An agent create approves its own panel; updating that panel's title is not another create.
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/list", "id": "mine"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    assert!(world.engine.wait_for_runs(1));
+    assert_eq!(world.trust.recorded().len(), 1);
+    let renamed = world
+        .wire
+        .tool("update_panel", json!({"panel": "mine", "title": "renamed"}));
+    assert!(!renamed.is_error, "{renamed:?}");
+    quiet();
+    assert_eq!(world.trust.recorded().len(), 1);
+    world.finish_ok(0);
+
+    // A failed write of the approval is logged and the approval lasts until the daemon stops.
+    world.trust.fail_records(true);
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/tick", "id": "lost"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    assert!(world.engine.wait_for_runs(2));
+    assert_eq!(world.trust.recorded().len(), 1);
+}
+
+#[test]
+fn refresh_panel_jumps_the_queue_and_audits() {
+    let mut world = World::with(Some(one_at_a_time()));
+    for id in ["a", "b", "c"] {
+        world.panel(id, &panel_json("jira@1/list"));
+    }
+    for id in ["a", "b", "c"] {
+        world.approve(id);
+    }
+    assert!(world.engine.wait_for_runs(1));
+    quiet();
+    assert_eq!(world.engine.runs(), 1, "one at a time");
+    let first = world.engine.run(0);
+    assert!(first.scheduled);
+
+    // Which panels are still waiting for their initial load?
+    let waiting: Vec<String> = ["a", "b", "c"]
+        .into_iter()
+        .filter(|id| {
+            let status = world.status(id);
+            status.body["run"]["queued"] == true
+        })
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(waiting.len(), 2, "{waiting:?}");
+    let last_in_line = waiting[1].clone();
+
+    let answer = world
+        .wire
+        .tool("refresh_panel", json!({"panel": last_in_line}));
+    assert!(!answer.is_error, "{answer:?}");
+    assert_eq!(answer.body["panel"], last_in_line.as_str());
+    assert!(answer.body["revision"].as_u64().unwrap() > 0);
+    let generation = answer.body["generation"].as_u64().unwrap();
+    assert!(generation >= 1);
+
+    // It runs next, ahead of the other initial load.
+    world.finish_ok(0);
+    assert!(world.engine.wait_for_runs(2));
+    let next = world.engine.run(1);
+    assert!(next.scheduled);
+    let status = world.wait_status(&last_in_line, |body| body["run"]["running"] == true);
+    assert_eq!(status["run"]["generation"], generation);
+
+    let line = world.rig.wait_audit(|line| line.contains("refresh_panel"));
+    assert_eq!(
+        line,
+        format!(
+            "mcp refresh_panel space={:?} slot=null panel={:?} generation={generation}",
+            world.space.0, last_in_line
+        )
+    );
+}
+
+fn one_at_a_time() -> SchedulerSettings {
+    SchedulerSettings {
+        limits: SchedulerLimits {
+            host_permits: 1,
+            space_permits: 1,
+            queue_max: 64,
+            results_max_bytes: RESULTS_MAX_BYTES,
+        },
+        timing: SchedulerTiming {
+            busy_retry_ms: 1_000,
+        },
+    }
+}
+
+#[test]
+fn refresh_panel_errors() {
+    let mut world = World::start();
+    let code = |world: &mut World, arguments: Value| {
+        let result = world.wire.tool("refresh_panel", arguments);
+        result.code().to_owned()
+    };
+    assert_eq!(code(&mut world, json!({})), "invalid_arguments");
+    assert_eq!(code(&mut world, json!({"panel": 5})), "invalid_arguments");
+    assert_eq!(
+        code(&mut world, json!({"panel": "x", "other": 1})),
+        "invalid_arguments"
+    );
+    assert_eq!(code(&mut world, json!({"panel": "nope"})), "unknown_panel");
+
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"id": "doc", "renderer": "markdown", "content": "hi"}),
+    );
+    assert!(!created.is_error);
+    let result = world.wire.tool("refresh_panel", json!({"panel": "doc"}));
+    assert_eq!(result.code(), "not_a_plugin_panel");
+    assert_eq!(
+        result.body["error"]["message"],
+        "the panel is a Mermaid or Markdown panel; only a plugin panel has a loader to run"
+    );
+
+    world.panel("gone", &panel_json("nope@1/list"));
+    world.wait_state("gone", "failed");
+    assert_eq!(
+        code(&mut world, json!({"panel": "gone"})),
+        "plugin_unavailable"
+    );
+
+    world.panel(
+        "bad",
+        &panel_json_with("jira@1/proj", json!({"project": "PROJ", "limit": 0})),
+    );
+    world.wait_state("bad", "failed");
+    assert_eq!(code(&mut world, json!({"panel": "bad"})), "invalid_params");
+
+    world.panel("plain", &panel_json("jira@1/list"));
+    world.wait_state("plain", "untrusted");
+    assert_eq!(code(&mut world, json!({"panel": "plain"})), "untrusted");
+
+    let removed = world.wire.tool("remove_panel", json!({"panel": "plain"}));
+    assert!(!removed.is_error, "{removed:?}");
+    assert_eq!(code(&mut world, json!({"panel": "plain"})), "removed");
+    assert_eq!(world.engine.runs(), 0);
+}
+
+#[test]
+fn the_refresh_audit_line_holds_no_params() {
+    let mut world = World::start();
+    world.write(SETTINGS, &settings_text(json!({"jira.project": "PROJ"})));
+    world.panel("p1", &panel_json_with("jira@1/proj", json!({"limit": 400})));
+    world.approve("p1");
+    assert!(world.engine.wait_for_runs(1));
+    world.finish_ok(0);
+    world.wait_state("p1", "validated");
+    let answer = world.wire.tool("refresh_panel", json!({"panel": "p1"}));
+    assert!(!answer.is_error);
+    let refused = world.wire.tool("refresh_panel", json!({"panel": "nope"}));
+    assert_eq!(refused.code(), "unknown_panel");
+    let lines: Vec<String> = world
+        .rig
+        .audit
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("refresh_panel"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains(" generation="), "{}", lines[0]);
+    assert!(
+        lines[1].ends_with(r#"panel="nope" error=unknown_panel"#),
+        "{}",
+        lines[1]
+    );
+    for line in &lines {
+        assert!(!line.contains("400") && !line.contains("PROJ"), "{line}");
+        assert!(!line.contains("limit"), "{line}");
+    }
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/proj", "id": "p2", "params": {"project": "SECRETPARAM"}}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    for line in world.rig.audit.lines() {
+        assert!(!line.contains("SECRETPARAM"), "{line}");
+    }
+}
+
+#[test]
+fn the_daemon_keeps_the_scheduler_limits() {
+    let mut world = World::with(Some(SchedulerSettings {
+        limits: SchedulerLimits {
+            host_permits: 8,
+            space_permits: 3,
+            queue_max: 64,
+            results_max_bytes: RESULTS_MAX_BYTES,
+        },
+        timing: SchedulerTiming {
+            busy_retry_ms: 1_000,
+        },
+    }));
+    let ids: Vec<String> = (0..5).map(|n| format!("p{n}")).collect();
+    for id in &ids {
+        world.panel(id, &panel_json("jira@1/list"));
+    }
+    for id in &ids {
+        world.approve(id);
+    }
+    assert!(world.engine.wait_for_runs(3));
+    quiet();
+    assert_eq!(world.engine.runs(), 3, "three at a time in a space");
+
+    // Each finished run frees its place for the next, never more than three at once.
+    world.finish_ok(0);
+    assert!(world.engine.wait_for_runs(4));
+    quiet();
+    assert_eq!(world.engine.runs(), 4);
+    world.finish_ok(1);
+    assert!(world.engine.wait_for_runs(5));
+    quiet();
+    assert_eq!(world.engine.runs(), 5);
+    for i in 2..5 {
+        world.finish_ok(i);
+    }
+    for id in &ids {
+        world.wait_state(id, "validated");
+    }
+}

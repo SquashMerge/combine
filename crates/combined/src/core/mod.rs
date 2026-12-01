@@ -20,6 +20,7 @@ mod params;
 mod plugins;
 mod records;
 mod render_status;
+mod scheduler;
 mod sources;
 mod spaces;
 mod spawn;
@@ -69,10 +70,10 @@ pub use panel_file::{
     SCRATCH_FILE_MAX_BYTES, SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
 };
 pub use panel_store::{
-    CreateOutcome, DeleteFailure, FileWrite, IdSource, PanelApiError, PanelCreate, PanelEffect,
-    PanelEvent, PanelFolder, PanelList, PanelStore, PanelTiming, PanelUpdate, PanelView,
-    ReopenRefusal, SaveEnd, SaveReport, SaveTicket, MAX_CHECKS_IN_FLIGHT, REMOVED_IDS_MAX,
-    SCRATCH_ID_OPEN, SCRATCH_LIST_MAX, SCRATCH_TTL_MS,
+    CreateLanding, CreateOutcome, DeleteFailure, FileWrite, IdSource, PanelApiError, PanelCreate,
+    PanelEffect, PanelEvent, PanelFolder, PanelList, PanelStore, PanelTiming, PanelUpdate,
+    PanelView, PluginPanelEntry, ReopenRefusal, SaveEnd, SaveReport, SaveTicket,
+    MAX_CHECKS_IN_FLIGHT, REMOVED_IDS_MAX, SCRATCH_ID_OPEN, SCRATCH_LIST_MAX, SCRATCH_TTL_MS,
 };
 pub use panel_wire::{
     closed_summary, panel_error_code, panel_reply, panel_summary, panels_loading, panels_message,
@@ -103,6 +104,13 @@ pub use records::{
 pub use render_status::{
     ClientRender, RenderRecorded, RenderStatuses, RENDER_ERROR_CODE_MAX,
     RENDER_STATUS_MAX_PER_CONNECTION,
+};
+pub use scheduler::{
+    CreateRefusal, LastGood, LastGoodMark, LastGoodStatus, LastRun, PluginPanelStatus, Priority,
+    RefreshRefusal, Refreshed, RunDone, RunOrder, RunOutcome, RunStatus, RunTicket,
+    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
+    SchedulerTiming, TrustStatus, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS, JUMP_STREAK_MAX, QUEUE_MAX,
+    RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 pub use sources::{
     SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,

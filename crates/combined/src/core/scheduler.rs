@@ -1,0 +1,1577 @@
+//! The run scheduler: which plugin panels' loaders run, when, and with what (SPEC.md, Plugins
+//! and Loaders). It evaluates each plugin panel (its plugin, its parameters, its execution
+//! manifest and the approval of that manifest's hash), queues runs by priority, hands them out
+//! under host and space permits, and keeps the last good result in memory. Pure: no I/O and no
+//! clock. Time comes in as arguments, files are read by the caller (`ReadSpaceFile`) and loaders
+//! are run by the caller (`Run`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use super::panel_store::{PanelApiError, PluginPanelEntry};
+use super::params::{check_panel_params, resolve_params, ResolvedParam, SettingsInput};
+use super::plugins::{panel_descriptor, resolve, LockInput, PluginFacts};
+use super::records::Descriptor;
+use super::trust::{agent_approval, ExecutionManifest, Problem, ProblemCode, TrustView};
+use crate::model::{
+    parse_plugin_lock, parse_space_settings, ManifestApproval, Millis, Origin, PluginLock,
+    PluginPanelFile, RefreshPolicy, SpaceFile, SpaceId, SpaceSettings,
+};
+use crate::ports::{HostTrustSnapshot, StoreError, StoredFile, ENGINE_CONCURRENCY};
+use combine_protocol::PanelState;
+
+/// How many loader runs SPEC.md lets a host run at once.
+pub const SPEC_HOST_RUNS: usize = 8;
+/// How many loader runs SPEC.md lets one space run at once.
+pub const SPEC_SPACE_RUNS: usize = 3;
+/// The most runs that wait for a permit; past that the oldest lowest-priority run is deferred.
+pub const QUEUE_MAX: usize = 64;
+/// The most bytes of last good result text the host holds.
+pub const RESULTS_MAX_BYTES: usize = 268_435_456;
+/// The most approvals the daemon holds in memory until trust.json shows them.
+pub const APPROVAL_OVERLAY_MAX: usize = 4_096;
+/// The turn rule (D50): after this many dispatches since the last initial load, a waiting
+/// initial load goes next; else, after this many jumps since the last interval refresh, a
+/// waiting interval refresh goes next. Queued or deferred, the waiting run takes the turn.
+pub const JUMP_STREAK_MAX: u32 = 3;
+/// How long dispatching pauses after the engine answered Busy.
+pub const BUSY_RETRY_MS: u64 = 1_000;
+
+/// What the scheduler may run at once, and how much it keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerLimits {
+    pub host_permits: usize,
+    pub space_permits: usize,
+    pub queue_max: usize,
+    pub results_max_bytes: usize,
+}
+
+/// The scheduler's delays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerTiming {
+    pub busy_retry_ms: u64,
+}
+
+/// A scheduler's limits and timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchedulerSettings {
+    pub limits: SchedulerLimits,
+    pub timing: SchedulerTiming,
+}
+
+impl SchedulerSettings {
+    /// SPEC's caps, held to what the loader engine runs at once.
+    pub fn production() -> SchedulerSettings {
+        SchedulerSettings {
+            limits: SchedulerLimits {
+                host_permits: SPEC_HOST_RUNS.min(ENGINE_CONCURRENCY),
+                space_permits: SPEC_SPACE_RUNS.min(ENGINE_CONCURRENCY),
+                queue_max: QUEUE_MAX,
+                results_max_bytes: RESULTS_MAX_BYTES,
+            },
+            timing: SchedulerTiming {
+                busy_retry_ms: BUSY_RETRY_MS,
+            },
+        }
+    }
+}
+
+/// Why a run is wanted. A later variant goes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    /// A panel's first load.
+    Initial,
+    /// A panel's own refresh period came round.
+    Interval,
+    /// A request: `refresh_panel`, an approval, or a changed input.
+    Jump,
+}
+
+impl Priority {
+    fn index(self) -> usize {
+        match self {
+            Priority::Initial => 0,
+            Priority::Interval => 1,
+            Priority::Jump => 2,
+        }
+    }
+}
+
+/// Names one dispatched run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunTicket(pub u64);
+
+/// A loader run to make.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunOrder {
+    pub ticket: RunTicket,
+    pub space: SpaceId,
+    pub panel: String,
+    pub generation: u64,
+    pub manifest_hash: String,
+    /// The approved loader source.
+    pub loader: Arc<str>,
+    /// The resolved parameters as the JSON text of an object: `ctx.params`.
+    pub params: String,
+    /// The CLI labels the plugin declares.
+    pub allowed_cli: Vec<String>,
+    pub descriptor: Descriptor,
+}
+
+/// What the caller is to do for the scheduler.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SchedulerEffect {
+    /// Read the space's file and answer with [`Scheduler::apply_space_file`].
+    ReadSpaceFile { space: SpaceId, file: SpaceFile },
+    /// Run this loader and answer with a [`RunDone`].
+    Run(RunOrder),
+    /// Write this approval to trust.json.
+    RecordApproval(ManifestApproval),
+    /// A line for the daemon's log.
+    Log(String),
+}
+
+/// How a scheduled run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Ok,
+    Partial,
+    Failed,
+}
+
+/// A finished run, as the scheduler keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledResult {
+    pub finished_unix_ms: u64,
+    pub outcome: RunOutcome,
+    pub code: Option<String>,
+    /// The daemon's summary, never the loader's own message.
+    pub message: Option<String>,
+    pub records: Option<usize>,
+    pub errors: Option<usize>,
+    /// The result text; set only for `Ok` and `Partial`.
+    pub text: Option<Arc<str>>,
+}
+
+/// What a spawned run reports back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunDone {
+    Finished {
+        ticket: RunTicket,
+        result: ScheduledResult,
+    },
+    /// The engine had no place for the run.
+    Busy { ticket: RunTicket },
+}
+
+/// The last run of a panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastRun {
+    pub generation: u64,
+    pub outcome: RunOutcome,
+    pub code: Option<String>,
+    pub message: Option<String>,
+    pub finished_unix_ms: u64,
+    pub records: Option<usize>,
+    pub errors: Option<usize>,
+}
+
+/// The last result of a panel that was `ok` or `partial`, held in memory only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastGood {
+    pub generation: u64,
+    pub manifest_hash: String,
+    pub finished_unix_ms: u64,
+    pub finished_at: Millis,
+    pub records: Option<usize>,
+    pub errors: Option<usize>,
+    pub text: Arc<str>,
+    pub bytes: usize,
+}
+
+/// How the last good result stands against the panel's latest run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastGoodMark {
+    Current,
+    Stale,
+    Failed,
+}
+
+impl LastGoodMark {
+    /// `current`, `stale` or `failed`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LastGoodMark::Current => "current",
+            LastGoodMark::Stale => "stale",
+            LastGoodMark::Failed => "failed",
+        }
+    }
+}
+
+/// The last good result without its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastGoodStatus {
+    pub generation: u64,
+    pub finished_unix_ms: u64,
+    pub records: Option<usize>,
+    pub errors: Option<usize>,
+    pub mark: LastGoodMark,
+}
+
+/// Where a panel's runs stand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStatus {
+    pub policy: RefreshPolicy,
+    pub generation: u64,
+    pub queued: bool,
+    /// Taken out of the full queue; queued again when there is room.
+    pub deferred: bool,
+    pub running: bool,
+    pub last: Option<LastRun>,
+    pub last_good: Option<LastGoodStatus>,
+}
+
+/// The approval of a panel's execution manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustStatus {
+    pub approved: bool,
+    pub manifest_hash: String,
+    pub origin: Option<Origin>,
+    /// The space settings keys the manifest read whose values nobody approved.
+    pub unapproved_settings: Vec<String>,
+    /// The canonical manifest text; hashing it gives `manifest_hash`.
+    pub manifest: String,
+}
+
+/// What the scheduler knows of one plugin panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginPanelStatus {
+    pub panel: String,
+    pub revision: u64,
+    pub state: PanelState,
+    pub plugin: PluginFacts,
+    /// None while the parameters haven't resolved.
+    pub params: Option<Vec<ResolvedParam>>,
+    /// None while there is no manifest.
+    pub trust: Option<TrustStatus>,
+    /// None while no panel type has resolved.
+    pub run: Option<RunStatus>,
+    pub problem: Option<Problem>,
+}
+
+/// What a run request answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refreshed {
+    pub panel: String,
+    pub revision: u64,
+    pub generation: u64,
+}
+
+/// Why a run request was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshRefusal {
+    Api(PanelApiError),
+    NotPluginPanel,
+    /// The space's settings and lockfile aren't read yet.
+    Pending,
+    Untrusted,
+    /// The plugin or the lockfile stops the panel; the problem's message.
+    PluginUnavailable(String),
+    /// The parameters don't resolve; the problem's message.
+    InvalidParams(String),
+}
+
+/// Why a plugin panel can't be created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateRefusal {
+    /// `plugin` or `params`.
+    pub field: &'static str,
+    pub message: String,
+}
+
+type Key = (SpaceId, String);
+
+enum SlotState<T> {
+    Unread,
+    Missing,
+    Loaded(T),
+    Unusable(String),
+}
+
+struct FileSlot<T> {
+    state: SlotState<T>,
+    in_flight: bool,
+    again: bool,
+}
+
+impl<T> FileSlot<T> {
+    fn new(state: SlotState<T>) -> FileSlot<T> {
+        FileSlot {
+            state,
+            in_flight: false,
+            again: false,
+        }
+    }
+
+    fn unread(&self) -> bool {
+        matches!(self.state, SlotState::Unread)
+    }
+}
+
+impl SpaceSched {
+    /// Whether both files are as last read: no change is known whose read hasn't landed.
+    fn inputs_current(&self) -> bool {
+        !self.settings.in_flight && !self.lock.in_flight
+    }
+}
+
+/// What an agent's create promised: the panel's revision and the plugin it resolved.
+#[derive(Clone)]
+struct AgentMark {
+    revision: u64,
+    plugin_hash: String,
+}
+
+/// What a panel's loader runs with, once its evaluation is runnable.
+struct Launch {
+    descriptor: Descriptor,
+    loader: Arc<str>,
+    allowed_cli: Vec<String>,
+    params_json: String,
+}
+
+struct Evaluation {
+    pending: bool,
+    facts: PluginFacts,
+    policy: Option<RefreshPolicy>,
+    params: Option<Vec<ResolvedParam>>,
+    manifest: Option<ExecutionManifest>,
+    hash: Option<String>,
+    approved: Option<Origin>,
+    unapproved: Vec<String>,
+    problem: Option<Problem>,
+    launch: Option<Launch>,
+}
+
+impl Evaluation {
+    fn runnable(&self) -> bool {
+        !self.pending && self.problem.is_none() && self.launch.is_some()
+    }
+
+    fn pending(reference: String) -> Evaluation {
+        Evaluation {
+            pending: true,
+            facts: PluginFacts {
+                reference,
+                availability: None,
+                scope: None,
+                release: None,
+                hash: None,
+            },
+            policy: None,
+            params: None,
+            manifest: None,
+            hash: None,
+            approved: None,
+            unapproved: Vec::new(),
+            problem: None,
+            launch: None,
+        }
+    }
+
+    fn stopped(facts: PluginFacts, policy: Option<RefreshPolicy>, problem: Problem) -> Evaluation {
+        Evaluation {
+            pending: false,
+            facts,
+            policy,
+            params: None,
+            manifest: None,
+            hash: None,
+            approved: None,
+            unapproved: Vec::new(),
+            problem: Some(problem),
+            launch: None,
+        }
+    }
+}
+
+struct PanelSched {
+    revision: u64,
+    file: PluginPanelFile,
+    eval: Option<Evaluation>,
+    generation: u64,
+    queued: Option<Priority>,
+    deferred: Option<Priority>,
+    /// When the panel joined the priority it waits at: orders runs within a priority, oldest
+    /// first, queued or deferred. Meaningful only while it waits.
+    stamp: u64,
+    running: Option<(RunTicket, u64)>,
+    due: Option<Millis>,
+    last: Option<LastRun>,
+    last_good: Option<LastGood>,
+    ever_admitted: bool,
+    prev_runnable_hash: Option<String>,
+}
+
+struct SpaceSched {
+    settings: FileSlot<SpaceSettings>,
+    lock: FileSlot<PluginLock>,
+    panels: BTreeMap<String, PanelSched>,
+    running: usize,
+    marks: BTreeMap<String, AgentMark>,
+    created: BTreeSet<String>,
+}
+
+struct RunSlot {
+    space: SpaceId,
+    panel: String,
+    generation: u64,
+    priority: Priority,
+    /// The run's place in its priority, kept for an engine Busy push-back.
+    stamp: u64,
+    manifest_hash: String,
+}
+
+/// The run scheduler. See the module docs.
+pub struct Scheduler {
+    limits: SchedulerLimits,
+    timing: SchedulerTiming,
+    spaces: BTreeMap<SpaceId, SpaceSched>,
+    /// The queued runs of each priority, by stamp; at most `queue_max` in all.
+    queue: [BTreeMap<u64, Key>; 3],
+    /// The runs the full queue gave up, by stamp; each still waits at its own priority.
+    deferred: BTreeMap<u64, Key>,
+    next_stamp: u64,
+    /// Per priority, the space whose run of that priority went last: each priority rotates
+    /// through the spaces on its own.
+    cursors: [Option<SpaceId>; 3],
+    /// Dispatches since the last initial load.
+    since_initial: u32,
+    /// Jumps since the last interval refresh.
+    jumps_since_interval: u32,
+    running: BTreeMap<RunTicket, RunSlot>,
+    busy_until: Option<Millis>,
+    next_ticket: u64,
+    trust: HostTrustSnapshot,
+    overlay: BTreeMap<String, ManifestApproval>,
+    effects: Vec<SchedulerEffect>,
+}
+
+fn not_absolute(space: &SpaceId) -> String {
+    format!("the space {} is not an absolute folder", space.0)
+}
+
+fn evaluate(
+    space: &SpaceId,
+    sp: &SpaceSched,
+    file: &PluginPanelFile,
+    trust: &HostTrustSnapshot,
+    overlay: &BTreeMap<String, ManifestApproval>,
+) -> Evaluation {
+    if sp.settings.unread() || sp.lock.unread() {
+        return Evaluation::pending(file.reference.to_string());
+    }
+    let lock = match &sp.lock.state {
+        SlotState::Loaded(lock) => LockInput::Loaded(lock),
+        SlotState::Unusable(reason) => LockInput::Unusable(reason),
+        SlotState::Unread | SlotState::Missing => LockInput::Missing,
+    };
+    let resolved = match resolve(&file.reference, &space.0, &trust.plugins, &lock) {
+        Ok(resolved) => resolved,
+        Err(stopped) => {
+            let (facts, problem) = *stopped;
+            return Evaluation::stopped(facts, None, problem);
+        }
+    };
+    let policy = Some(resolved.panel_type.refresh);
+    let settings = match &sp.settings.state {
+        SlotState::Loaded(settings) => SettingsInput::Loaded(settings),
+        SlotState::Unusable(reason) => SettingsInput::Unusable(reason),
+        SlotState::Unread | SlotState::Missing => SettingsInput::Missing,
+    };
+    let resolution = match resolve_params(&resolved.panel_type.params, &file.params, settings) {
+        Ok(resolution) => resolution,
+        Err(problem) => return Evaluation::stopped(resolved.facts, policy, problem),
+    };
+    let manifest = &resolved.plugin.manifest;
+    let unusable = |why: String| {
+        Problem::new(
+            ProblemCode::PluginUnavailable,
+            format!(
+                "{} {} can't be used: {why}",
+                manifest.name, manifest.release
+            ),
+        )
+    };
+    let descriptor = match panel_descriptor(
+        &manifest.name,
+        &resolved.panel_type_name,
+        resolved.panel_type,
+    ) {
+        Ok(descriptor) => descriptor,
+        Err(error) => {
+            let problem = unusable(error.detail);
+            return Evaluation::stopped(resolved.facts, policy, problem);
+        }
+    };
+    let Some(loader) = resolved.plugin.loaders.get(&resolved.panel_type.loader) else {
+        let problem = unusable(format!(
+            "its loader {} isn't in the approved copy",
+            resolved.panel_type.loader
+        ));
+        return Evaluation::stopped(resolved.facts, policy, problem);
+    };
+    let execution = ExecutionManifest::from_resolution(&space.0, &resolved, &resolution);
+    let hash = execution.manifest_hash();
+    let view = TrustView {
+        file: &trust.file,
+        overlay,
+    };
+    let approved = view.approval(&hash);
+    let problem = approved.is_none().then(|| Problem::untrusted(&hash));
+    Evaluation {
+        pending: false,
+        facts: resolved.facts.clone(),
+        policy,
+        params: Some(resolution.params),
+        unapproved: view.unapproved_settings(&execution),
+        manifest: Some(execution),
+        hash: Some(hash),
+        approved,
+        problem,
+        launch: Some(Launch {
+            descriptor,
+            loader: Arc::clone(loader),
+            allowed_cli: manifest.capabilities.clone(),
+            params_json: resolution.json,
+        }),
+    }
+}
+
+impl Scheduler {
+    /// A scheduler with no spaces, no installs and nothing approved.
+    pub fn new(settings: SchedulerSettings) -> Scheduler {
+        Scheduler {
+            limits: settings.limits,
+            timing: settings.timing,
+            spaces: BTreeMap::new(),
+            queue: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
+            deferred: BTreeMap::new(),
+            next_stamp: 1,
+            cursors: [None, None, None],
+            since_initial: 0,
+            jumps_since_interval: 0,
+            running: BTreeMap::new(),
+            busy_until: None,
+            next_ticket: 1,
+            trust: HostTrustSnapshot::missing(),
+            overlay: BTreeMap::new(),
+            effects: Vec::new(),
+        }
+    }
+
+    /// What the caller is to do now; empties the list.
+    pub fn drain_effects(&mut self) -> Vec<SchedulerEffect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    fn panel(&self, key: &Key) -> Option<&PanelSched> {
+        self.spaces.get(&key.0)?.panels.get(&key.1)
+    }
+
+    fn panel_mut(&mut self, key: &Key) -> Option<&mut PanelSched> {
+        self.spaces.get_mut(&key.0)?.panels.get_mut(&key.1)
+    }
+
+    fn keys_of(&self, space: &SpaceId) -> Vec<Key> {
+        self.spaces.get(space).map_or_else(Vec::new, |sp| {
+            sp.panels
+                .keys()
+                .map(|id| (space.clone(), id.clone()))
+                .collect()
+        })
+    }
+
+    fn all_keys(&self) -> Vec<Key> {
+        self.spaces
+            .iter()
+            .flat_map(|(space, sp)| sp.panels.keys().map(|id| (space.clone(), id.clone())))
+            .collect()
+    }
+
+    /// Starts to track a space and asks for its two files. A space whose ID isn't an absolute
+    /// path has no files to read: its lockfile and settings are unusable, so every plugin panel
+    /// in it stops. Doing it again changes nothing.
+    pub fn add_space(&mut self, space: &SpaceId) {
+        if self.spaces.contains_key(space) {
+            return;
+        }
+        let readable = Path::new(&space.0).is_absolute();
+        let (settings, lock) = if readable {
+            let mut settings = FileSlot::new(SlotState::Unread);
+            let mut lock = FileSlot::new(SlotState::Unread);
+            settings.in_flight = true;
+            lock.in_flight = true;
+            self.effects.push(SchedulerEffect::ReadSpaceFile {
+                space: space.clone(),
+                file: SpaceFile::Settings,
+            });
+            self.effects.push(SchedulerEffect::ReadSpaceFile {
+                space: space.clone(),
+                file: SpaceFile::Lock,
+            });
+            (settings, lock)
+        } else {
+            (
+                FileSlot::new(SlotState::Unusable(not_absolute(space))),
+                FileSlot::new(SlotState::Unusable(not_absolute(space))),
+            )
+        };
+        self.spaces.insert(
+            space.clone(),
+            SpaceSched {
+                settings,
+                lock,
+                panels: BTreeMap::new(),
+                running: 0,
+                marks: BTreeMap::new(),
+                created: BTreeSet::new(),
+            },
+        );
+    }
+}
+
+impl Scheduler {
+    /// A space's file changed on disk: reads it again, after the read in flight if there is one.
+    pub fn space_file_changed(&mut self, space: &SpaceId, file: SpaceFile) {
+        let Some(sp) = self.spaces.get_mut(space) else {
+            return;
+        };
+        let slot_busy = match file {
+            SpaceFile::Settings => &mut sp.settings.in_flight,
+            SpaceFile::Lock => &mut sp.lock.in_flight,
+        };
+        let again = match file {
+            SpaceFile::Settings => &mut sp.settings.again,
+            SpaceFile::Lock => &mut sp.lock.again,
+        };
+        if !Path::new(&space.0).is_absolute() {
+            return;
+        }
+        if *slot_busy {
+            *again = true;
+        } else {
+            *slot_busy = true;
+            self.effects.push(SchedulerEffect::ReadSpaceFile {
+                space: space.clone(),
+                file,
+            });
+        }
+    }
+
+    /// The answer to a `ReadSpaceFile`.
+    pub fn apply_space_file(
+        &mut self,
+        space: &SpaceId,
+        file: SpaceFile,
+        read: Result<Option<StoredFile>, StoreError>,
+        now: Millis,
+        wall: u64,
+    ) {
+        let Some(sp) = self.spaces.get_mut(space) else {
+            return;
+        };
+        let again = match file {
+            SpaceFile::Settings => &mut sp.settings.again,
+            SpaceFile::Lock => &mut sp.lock.again,
+        };
+        if std::mem::take(again) {
+            // A newer change is known: this answer is already old and is dropped unseen. The
+            // slot keeps what it held, and stays in flight for the read asked for now.
+            self.effects.push(SchedulerEffect::ReadSpaceFile {
+                space: space.clone(),
+                file,
+            });
+            return;
+        }
+        let unusable = |why: String| format!("{} {why}", file.path());
+        match file {
+            SpaceFile::Settings => {
+                sp.settings.state = match read {
+                    Ok(None) => SlotState::Missing,
+                    Ok(Some(stored)) => match parse_space_settings(&stored.bytes) {
+                        Ok(settings) => SlotState::Loaded(settings),
+                        Err(reason) => SlotState::Unusable(reason),
+                    },
+                    Err(StoreError::TooLarge { .. }) => {
+                        SlotState::Unusable(unusable(format!("is over {} bytes", file.max_bytes())))
+                    }
+                    Err(error) => SlotState::Unusable(error.to_string()),
+                };
+                sp.settings.in_flight = false;
+            }
+            SpaceFile::Lock => {
+                sp.lock.state = match read {
+                    Ok(None) => SlotState::Missing,
+                    Ok(Some(stored)) => match parse_plugin_lock(&stored.bytes) {
+                        Ok(lock) => SlotState::Loaded(lock),
+                        Err(reason) => SlotState::Unusable(reason),
+                    },
+                    Err(StoreError::TooLarge { .. }) => {
+                        SlotState::Unusable(unusable(format!("is over {} bytes", file.max_bytes())))
+                    }
+                    Err(error) => SlotState::Unusable(error.to_string()),
+                };
+                sp.lock.in_flight = false;
+            }
+        }
+        for key in self.keys_of(space) {
+            self.reevaluate(&key, wall);
+        }
+        self.pump(now);
+    }
+
+    /// The plugin panels of `space` now. Panels that are gone are forgotten, with their queue
+    /// entries and results; an unknown space is added first.
+    pub fn set_panels(
+        &mut self,
+        space: &SpaceId,
+        panels: Vec<PluginPanelEntry>,
+        now: Millis,
+        wall: u64,
+    ) {
+        self.add_space(space);
+        let ids: BTreeSet<&str> = panels.iter().map(|entry| entry.id.as_str()).collect();
+        let gone: Vec<Key> = self
+            .keys_of(space)
+            .into_iter()
+            .filter(|(_, id)| !ids.contains(id.as_str()))
+            .collect();
+        for key in &gone {
+            self.remove_panel(key);
+        }
+        for entry in &panels {
+            let key = (space.clone(), entry.id.clone());
+            if let Some(sp) = self.spaces.get_mut(space) {
+                match sp.panels.get_mut(&entry.id) {
+                    Some(panel) => {
+                        panel.revision = entry.revision;
+                        panel.file = entry.file.clone();
+                    }
+                    None => {
+                        sp.panels.insert(
+                            entry.id.clone(),
+                            PanelSched {
+                                revision: entry.revision,
+                                file: entry.file.clone(),
+                                eval: None,
+                                generation: 0,
+                                queued: None,
+                                deferred: None,
+                                stamp: 0,
+                                running: None,
+                                due: None,
+                                last: None,
+                                last_good: None,
+                                ever_admitted: false,
+                                prev_runnable_hash: None,
+                            },
+                        );
+                    }
+                }
+            }
+            self.reevaluate(&key, wall);
+        }
+        self.pump(now);
+    }
+
+    fn remove_panel(&mut self, key: &Key) {
+        self.unqueue(key);
+        if let Some(sp) = self.spaces.get_mut(&key.0) {
+            sp.panels.remove(&key.1);
+            sp.marks.remove(&key.1);
+            sp.created.remove(&key.1);
+        }
+    }
+
+    /// The host's trust state changed: every panel is evaluated again.
+    pub fn trust_changed(&mut self, snapshot: HostTrustSnapshot, now: Millis, wall: u64) {
+        self.trust = snapshot;
+        let file = Arc::clone(&self.trust.file);
+        self.overlay.retain(|hash, _| file.approval(hash).is_none());
+        for key in self.all_keys() {
+            self.reevaluate(&key, wall);
+        }
+        self.pump(now);
+    }
+
+    /// An agent created the plugin panel `panel` at `revision`, resolving the plugin with hash
+    /// `plugin_hash`. Its first manifest may be approved by that write.
+    pub fn mark_agent_created(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        revision: u64,
+        plugin_hash: &str,
+        now: Millis,
+        wall: u64,
+    ) {
+        let Some(sp) = self.spaces.get_mut(space) else {
+            return;
+        };
+        sp.marks.insert(
+            panel.to_owned(),
+            AgentMark {
+                revision,
+                plugin_hash: plugin_hash.to_owned(),
+            },
+        );
+        sp.created.insert(panel.to_owned());
+        if sp.panels.get(panel).is_some_and(|p| p.revision == revision) {
+            self.reevaluate(&(space.clone(), panel.to_owned()), wall);
+        }
+        self.pump(now);
+    }
+
+    /// What `create_panel` checks before it writes a plugin panel; the plugin's hash.
+    pub fn check_create(
+        &self,
+        space: &SpaceId,
+        file: &PluginPanelFile,
+    ) -> Result<String, CreateRefusal> {
+        let refuse = |field: &'static str, message: String| CreateRefusal { field, message };
+        match resolve(
+            &file.reference,
+            &space.0,
+            &self.trust.plugins,
+            &LockInput::Missing,
+        ) {
+            Ok(resolved) => {
+                check_panel_params(&resolved.panel_type.params, &file.params)
+                    .map_err(|problem| refuse("params", problem.message))?;
+                Ok(resolved.plugin.hash.clone())
+            }
+            Err(stopped) => {
+                let (facts, problem) = *stopped;
+                match problem.code {
+                    ProblemCode::PluginUnavailable => Ok(facts.hash.unwrap_or_default()),
+                    _ => Err(refuse("plugin", problem.message)),
+                }
+            }
+        }
+    }
+
+    /// A request to run the panel's loader now.
+    pub fn refresh(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        now: Millis,
+    ) -> Result<Refreshed, RefreshRefusal> {
+        let sp = self
+            .spaces
+            .get(space)
+            .ok_or(RefreshRefusal::Api(PanelApiError::UnknownSpace))?;
+        let entry = sp.panels.get(panel).ok_or(RefreshRefusal::NotPluginPanel)?;
+        let eval = entry.eval.as_ref().filter(|eval| !eval.pending);
+        let eval = eval.ok_or(RefreshRefusal::Pending)?;
+        if let Some(problem) = &eval.problem {
+            let message = problem.message.clone();
+            return Err(match problem.code {
+                ProblemCode::Untrusted => RefreshRefusal::Untrusted,
+                ProblemCode::SettingsUnusable | ProblemCode::InvalidParams => {
+                    RefreshRefusal::InvalidParams(message)
+                }
+                _ => RefreshRefusal::PluginUnavailable(message),
+            });
+        }
+        let key = (space.clone(), panel.to_owned());
+        self.admit(&key, Priority::Jump);
+        self.pump(now);
+        let entry = self.panel(&key).ok_or(RefreshRefusal::NotPluginPanel)?;
+        Ok(Refreshed {
+            panel: key.1,
+            revision: entry.revision,
+            generation: entry.generation,
+        })
+    }
+
+    /// The scheduler's view of each plugin panel of `space`, by ID.
+    pub fn statuses(&self, space: &SpaceId, now: Millis) -> Vec<PluginPanelStatus> {
+        let Some(sp) = self.spaces.get(space) else {
+            return Vec::new();
+        };
+        sp.panels
+            .iter()
+            .map(|(id, panel)| status_of(id, panel, now))
+            .collect()
+    }
+
+    /// The panel's last good result, while it has one.
+    pub fn last_good(&self, space: &SpaceId, panel: &str) -> Option<&LastGood> {
+        self.spaces
+            .get(space)?
+            .panels
+            .get(panel)?
+            .last_good
+            .as_ref()
+    }
+
+    fn reevaluate(&mut self, key: &Key, wall: u64) {
+        let (space, id) = key;
+        let Some(sp) = self.spaces.get(space) else {
+            return;
+        };
+        let Some(panel) = sp.panels.get(id) else {
+            return;
+        };
+        let mut eval = evaluate(space, sp, &panel.file, &self.trust, &self.overlay);
+        let mark = sp.marks.get(id).cloned();
+        let mut drop_mark = mark.as_ref().is_some_and(|m| m.revision < panel.revision);
+        let mut earned = None;
+        // The mark is spent by the first evaluation of its revision that completes on current
+        // inputs, whether it yields a manifest or stops on a problem: only that evaluation's
+        // manifest can be approved by the create.
+        let first = mark
+            .as_ref()
+            .filter(|m| m.revision == panel.revision && !eval.pending && sp.inputs_current());
+        if let Some(mark) = first {
+            drop_mark = true;
+            if let Some(manifest) = &eval.manifest {
+                if eval.approved.is_none() {
+                    let view = TrustView {
+                        file: &self.trust.file,
+                        overlay: &self.overlay,
+                    };
+                    earned = agent_approval(manifest, id, &mark.plugin_hash, wall, &view);
+                }
+            }
+        }
+        if drop_mark {
+            if let Some(sp) = self.spaces.get_mut(space) {
+                sp.marks.remove(id);
+            }
+        }
+        if let Some(approval) = earned {
+            eval.approved = Some(Origin::Agent);
+            eval.problem = None;
+            eval.unapproved.clear();
+            self.effects.push(SchedulerEffect::Log(format!(
+                "trust space={} panel={} manifest={} origin=agent",
+                space.0, id, approval.hash
+            )));
+            self.effects
+                .push(SchedulerEffect::RecordApproval(approval.clone()));
+            self.overlay.insert(approval.hash.clone(), approval);
+            while self.overlay.len() > APPROVAL_OVERLAY_MAX {
+                let oldest = self
+                    .overlay
+                    .iter()
+                    .min_by(|a, b| (a.1.at_ms, a.0).cmp(&(b.1.at_ms, b.0)))
+                    .map(|(hash, _)| hash.clone());
+                match oldest {
+                    Some(hash) => self.overlay.remove(&hash),
+                    None => break,
+                };
+            }
+        }
+        self.apply_evaluation(key, eval);
+    }
+
+    fn apply_evaluation(&mut self, key: &Key, eval: Evaluation) {
+        let runnable = eval.runnable();
+        let hash = eval.hash.clone();
+        let created = self
+            .spaces
+            .get(&key.0)
+            .is_some_and(|sp| sp.created.contains(&key.1));
+        let Some(panel) = self.panel_mut(key) else {
+            return;
+        };
+        let prev_runnable = panel.eval.as_ref().is_some_and(Evaluation::runnable);
+        let prev_hash = panel.eval.as_ref().and_then(|prev| prev.hash.clone());
+        panel.eval = Some(eval);
+        if !runnable {
+            if prev_runnable || prev_hash != hash {
+                panel.generation += 1;
+            }
+            panel.due = None;
+            panel.last_good = None;
+            panel.prev_runnable_hash = None;
+            self.unqueue(key);
+            return;
+        }
+        if panel
+            .last_good
+            .as_ref()
+            .is_some_and(|good| Some(&good.manifest_hash) != hash.as_ref())
+        {
+            panel.last_good = None;
+        }
+        let admit = if !panel.ever_admitted {
+            Some(if created {
+                Priority::Jump
+            } else {
+                Priority::Initial
+            })
+        } else if panel.prev_runnable_hash != hash {
+            Some(Priority::Jump)
+        } else {
+            None
+        };
+        panel.prev_runnable_hash = hash;
+        if let Some(priority) = admit {
+            self.admit(key, priority);
+        }
+    }
+
+    fn unqueue(&mut self, key: &Key) {
+        let Some(panel) = self.panel_mut(key) else {
+            return;
+        };
+        let stamp = panel.stamp;
+        let queued = panel.queued.take();
+        let deferred = panel.deferred.take();
+        if let Some(priority) = queued {
+            self.queue[priority.index()].remove(&stamp);
+        }
+        if deferred.is_some() {
+            self.deferred.remove(&stamp);
+        }
+    }
+
+    fn queued_total(&self) -> usize {
+        self.queue.iter().map(BTreeMap::len).sum()
+    }
+
+    /// Defers the oldest runs of the lowest priority while the queue is over its limit.
+    fn overflow(&mut self) {
+        while self.queued_total() > self.limits.queue_max {
+            let Some((stamp, key)) = self
+                .queue
+                .iter_mut()
+                .find(|list| !list.is_empty())
+                .and_then(BTreeMap::pop_first)
+            else {
+                return;
+            };
+            if let Some(panel) = self.panel_mut(&key) {
+                panel.deferred = panel.queued.take();
+            }
+            self.deferred.insert(stamp, key);
+        }
+    }
+
+    /// Queues deferred runs again, oldest first, while the queue has room. A panel that stopped
+    /// being runnable is forgotten instead.
+    fn refill(&mut self) {
+        while self.queued_total() < self.limits.queue_max {
+            let Some((stamp, key)) = self.deferred.pop_first() else {
+                return;
+            };
+            let Some(panel) = self.panel_mut(&key) else {
+                continue;
+            };
+            let runnable = panel.eval.as_ref().is_some_and(Evaluation::runnable);
+            match panel.deferred.take() {
+                Some(level) if runnable => {
+                    panel.queued = Some(level);
+                    self.queue[level.index()].insert(stamp, key);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Queues a run of the panel at `priority`, or raises the run it has waiting. A run that
+    /// joins a priority takes a new stamp; one already waiting at that priority keeps its place.
+    fn admit(&mut self, key: &Key, priority: Priority) {
+        let fresh = self.next_stamp;
+        let Some(panel) = self.panel_mut(key) else {
+            return;
+        };
+        panel.ever_admitted = true;
+        panel.generation += 1;
+        panel.due = None;
+        let waiting = panel.queued.or(panel.deferred);
+        let was_deferred = panel.deferred.is_some();
+        let level = waiting.map_or(priority, |at| at.max(priority));
+        if waiting == Some(level) && !was_deferred {
+            return;
+        }
+        let old = panel.stamp;
+        let stamp = if waiting == Some(level) { old } else { fresh };
+        panel.queued = Some(level);
+        panel.deferred = None;
+        panel.stamp = stamp;
+        if stamp == fresh {
+            self.next_stamp += 1;
+        }
+        match waiting {
+            Some(_) if was_deferred => {
+                self.deferred.remove(&old);
+            }
+            Some(at) => {
+                self.queue[at.index()].remove(&old);
+            }
+            None => {}
+        }
+        self.queue[level.index()].insert(stamp, key.clone());
+        self.overflow();
+    }
+
+    /// Whether a run of the space may start now: a space permit is free and no change to its
+    /// settings or lockfile is known whose read hasn't landed, so a run never starts with inputs
+    /// the daemon knows are old.
+    fn space_ready(&self, space: &SpaceId) -> bool {
+        self.spaces
+            .get(space)
+            .is_some_and(|sp| sp.running < self.limits.space_permits && sp.inputs_current())
+    }
+
+    /// The next run of `priority` that may start, taken out of the queue or the deferred list,
+    /// with its stamp. The priority's spaces take turns in byte order after the one it served
+    /// last; in the chosen space its oldest run goes, queued or deferred.
+    fn take(&mut self, priority: Priority) -> Option<(Key, u64)> {
+        let mut ready: BTreeMap<SpaceId, bool> = BTreeMap::new();
+        let mut oldest: BTreeMap<SpaceId, (u64, bool)> = BTreeMap::new();
+        let queued = self.queue[priority.index()]
+            .iter()
+            .map(|(stamp, key)| (*stamp, key, false));
+        let deferred = self
+            .deferred
+            .iter()
+            .filter(|(_, key)| self.panel(key).and_then(|panel| panel.deferred) == Some(priority))
+            .map(|(stamp, key)| (*stamp, key, true));
+        for (stamp, (space, _), from_deferred) in queued.chain(deferred) {
+            let ok = *ready
+                .entry(space.clone())
+                .or_insert_with(|| self.space_ready(space));
+            if !ok {
+                continue;
+            }
+            let best = oldest
+                .entry(space.clone())
+                .or_insert((stamp, from_deferred));
+            if stamp < best.0 {
+                *best = (stamp, from_deferred);
+            }
+        }
+        let cursor = &self.cursors[priority.index()];
+        let (_, &(stamp, from_deferred)) = cursor
+            .as_ref()
+            .and_then(|last| oldest.iter().find(|(space, _)| *space > last))
+            .or_else(|| oldest.iter().next())?;
+        let key = if from_deferred {
+            self.deferred.remove(&stamp)?
+        } else {
+            self.queue[priority.index()].remove(&stamp)?
+        };
+        if let Some(panel) = self.panel_mut(&key) {
+            panel.queued = None;
+            panel.deferred = None;
+        }
+        Some((key, stamp))
+    }
+
+    /// The next run to dispatch, taken out of its list. Jumps go first, then interval refreshes,
+    /// then initial loads, except for a turn (D50, [`JUMP_STREAK_MAX`]): after three dispatches
+    /// since the last initial load, a waiting initial load goes next; else, after three jumps
+    /// since the last interval refresh, a waiting interval refresh goes next. Deferred runs
+    /// wait at their own priority beside the queued ones, so the queue cap never holds one
+    /// back.
+    fn pick(&mut self) -> Option<(Priority, Key, u64)> {
+        let mut order = Vec::with_capacity(5);
+        if self.since_initial >= JUMP_STREAK_MAX {
+            order.push(Priority::Initial);
+        }
+        if self.jumps_since_interval >= JUMP_STREAK_MAX {
+            order.push(Priority::Interval);
+        }
+        order.extend([Priority::Jump, Priority::Interval, Priority::Initial]);
+        order.into_iter().find_map(|priority| {
+            let (key, stamp) = self.take(priority)?;
+            Some((priority, key, stamp))
+        })
+    }
+
+    fn dispatch(&mut self, priority: Priority, key: Key, stamp: u64) {
+        let ticket = RunTicket(self.next_ticket);
+        let Some(sp) = self.spaces.get_mut(&key.0) else {
+            return;
+        };
+        let Some(panel) = sp.panels.get_mut(&key.1) else {
+            return;
+        };
+        panel.queued = None;
+        let Some((eval, launch)) = panel
+            .eval
+            .as_ref()
+            .and_then(|eval| Some((eval, eval.launch.as_ref()?)))
+            .filter(|(eval, _)| eval.runnable())
+        else {
+            return;
+        };
+        let manifest_hash = eval.hash.clone().unwrap_or_default();
+        let order = RunOrder {
+            ticket,
+            space: key.0.clone(),
+            panel: key.1.clone(),
+            generation: panel.generation,
+            manifest_hash: manifest_hash.clone(),
+            loader: Arc::clone(&launch.loader),
+            params: launch.params_json.clone(),
+            allowed_cli: launch.allowed_cli.clone(),
+            descriptor: launch.descriptor.clone(),
+        };
+        panel.running = Some((ticket, panel.generation));
+        let generation = panel.generation;
+        sp.running += 1;
+        self.next_ticket += 1;
+        self.running.insert(
+            ticket,
+            RunSlot {
+                space: key.0.clone(),
+                panel: key.1.clone(),
+                generation,
+                priority,
+                stamp,
+                manifest_hash,
+            },
+        );
+        match priority {
+            Priority::Initial => self.since_initial = 0,
+            Priority::Interval => {
+                self.since_initial = self.since_initial.saturating_add(1);
+                self.jumps_since_interval = 0;
+            }
+            Priority::Jump => {
+                self.since_initial = self.since_initial.saturating_add(1);
+                self.jumps_since_interval = self.jumps_since_interval.saturating_add(1);
+            }
+        }
+        self.cursors[priority.index()] = Some(key.0);
+        self.effects.push(SchedulerEffect::Run(order));
+    }
+
+    /// Refills the queue and dispatches until no permit is free or no waiting run may start:
+    /// a free permit is never left idle while a ready run waits, in any space.
+    fn pump(&mut self, now: Millis) {
+        loop {
+            self.refill();
+            let free = self.busy_until.is_none_or(|until| until <= now)
+                && self.running.len() < self.limits.host_permits;
+            if !free {
+                return;
+            }
+            let Some((priority, key, stamp)) = self.pick() else {
+                return;
+            };
+            self.dispatch(priority, key, stamp);
+        }
+    }
+
+    fn free_ticket(&mut self, ticket: RunTicket) -> Option<RunSlot> {
+        let slot = self.running.remove(&ticket)?;
+        if let Some(sp) = self.spaces.get_mut(&slot.space) {
+            sp.running = sp.running.saturating_sub(1);
+        }
+        Some(slot)
+    }
+
+    /// Whether `ticket` is the run its panel is waiting on, and no newer request has come.
+    fn holds(&mut self, slot: &RunSlot, ticket: RunTicket) -> bool {
+        let key = (slot.space.clone(), slot.panel.clone());
+        let Some(panel) = self.panel_mut(&key) else {
+            return false;
+        };
+        let own = panel.running.is_some_and(|(held, _)| held == ticket);
+        if own {
+            panel.running = None;
+        }
+        own && panel.generation == slot.generation
+    }
+
+    /// A run ended.
+    pub fn apply_run(&mut self, ticket: RunTicket, result: ScheduledResult, now: Millis) {
+        let Some(slot) = self.free_ticket(ticket) else {
+            return;
+        };
+        let key = (slot.space.clone(), slot.panel.clone());
+        if self.holds(&slot, ticket) {
+            let good = (result.outcome != RunOutcome::Failed).then(|| {
+                let text = result.text.clone().unwrap_or_else(|| Arc::from(""));
+                LastGood {
+                    generation: slot.generation,
+                    manifest_hash: slot.manifest_hash.clone(),
+                    finished_unix_ms: result.finished_unix_ms,
+                    finished_at: now,
+                    records: result.records,
+                    errors: result.errors,
+                    bytes: text.len(),
+                    text,
+                }
+            });
+            if let Some(panel) = self.panel_mut(&key) {
+                panel.last = Some(LastRun {
+                    generation: slot.generation,
+                    outcome: result.outcome,
+                    code: result.code,
+                    message: result.message,
+                    finished_unix_ms: result.finished_unix_ms,
+                    records: result.records,
+                    errors: result.errors,
+                });
+            }
+            if let Some(good) = good {
+                self.keep_last_good(&key, good);
+            }
+        }
+        if let Some(panel) = self.panel_mut(&key) {
+            let idle =
+                panel.queued.is_none() && panel.deferred.is_none() && panel.running.is_none();
+            let runnable = panel.eval.as_ref().is_some_and(Evaluation::runnable);
+            let policy = panel.eval.as_ref().and_then(|eval| eval.policy);
+            if let (true, true, Some(RefreshPolicy::Interval { secs })) = (idle, runnable, policy) {
+                panel.due = Some(now.saturating_add(Millis(u64::from(secs) * 1000)));
+            }
+        }
+        self.pump(now);
+    }
+
+    fn results_bytes(&self) -> usize {
+        self.spaces
+            .values()
+            .flat_map(|sp| sp.panels.values())
+            .filter_map(|panel| panel.last_good.as_ref())
+            .map(|good| good.bytes)
+            .sum()
+    }
+
+    fn keep_last_good(&mut self, key: &Key, good: LastGood) {
+        if let Some(panel) = self.panel_mut(key) {
+            panel.last_good = None;
+        }
+        let max = self.limits.results_max_bytes;
+        if good.bytes > max {
+            return;
+        }
+        while self.results_bytes() + good.bytes > max {
+            let oldest = self
+                .spaces
+                .iter()
+                .flat_map(|(space, sp)| {
+                    sp.panels.iter().filter_map(move |(id, panel)| {
+                        panel
+                            .last_good
+                            .as_ref()
+                            .map(|held| (held.finished_at, space.clone(), id.clone()))
+                    })
+                })
+                .min();
+            let Some((_, space, id)) = oldest else {
+                break;
+            };
+            if let Some(panel) = self.panel_mut(&(space, id)) {
+                panel.last_good = None;
+            }
+        }
+        if let Some(panel) = self.panel_mut(key) {
+            panel.last_good = Some(good);
+        }
+    }
+
+    /// The engine had no place for the run: it goes back after the retry delay.
+    pub fn apply_engine_busy(&mut self, ticket: RunTicket, now: Millis) {
+        let Some(slot) = self.free_ticket(ticket) else {
+            return;
+        };
+        self.busy_until = Some(now.saturating_add(Millis(self.timing.busy_retry_ms)));
+        let key = (slot.space.clone(), slot.panel.clone());
+        if self.holds(&slot, ticket) {
+            let waiting = self
+                .panel(&key)
+                .is_some_and(|panel| panel.queued.is_some() || panel.deferred.is_some());
+            if !waiting {
+                if let Some(panel) = self.panel_mut(&key) {
+                    panel.queued = Some(slot.priority);
+                    panel.stamp = slot.stamp;
+                }
+                self.queue[slot.priority.index()].insert(slot.stamp, key);
+                self.overflow();
+            }
+        }
+        self.pump(now);
+    }
+
+    /// Time has come to `now`: the busy pause ends and due interval runs are admitted.
+    pub fn tick(&mut self, now: Millis) {
+        if self.busy_until.is_some_and(|until| until <= now) {
+            self.busy_until = None;
+        }
+        let due: Vec<Key> = self
+            .spaces
+            .iter()
+            .flat_map(|(space, sp)| {
+                sp.panels
+                    .iter()
+                    .filter(|(_, panel)| {
+                        panel.due.is_some_and(|due| due <= now)
+                            && panel.queued.is_none()
+                            && panel.deferred.is_none()
+                            && panel.running.is_none()
+                            && panel.eval.as_ref().is_some_and(Evaluation::runnable)
+                    })
+                    .map(move |(id, _)| (space.clone(), id.clone()))
+            })
+            .collect();
+        for key in &due {
+            self.admit(key, Priority::Interval);
+        }
+        self.pump(now);
+    }
+
+    /// The earliest time `tick` has work to do.
+    pub fn next_deadline(&self) -> Option<Millis> {
+        self.spaces
+            .values()
+            .flat_map(|sp| sp.panels.values())
+            .filter_map(|panel| panel.due)
+            .chain(self.busy_until)
+            .min()
+    }
+
+    /// Whether every panel's flags and the lists agree, and the queue is within its limit.
+    pub fn queue_consistency(&self) -> Result<(), String> {
+        if self.queued_total() > self.limits.queue_max {
+            return Err(format!(
+                "the queue holds {} runs; the limit is {}",
+                self.queued_total(),
+                self.limits.queue_max
+            ));
+        }
+        let mut seen: BTreeSet<(Option<usize>, &Key)> = BTreeSet::new();
+        for (level, list) in self.queue.iter().enumerate() {
+            for (stamp, key) in list {
+                let panel = self.panel(key);
+                let flag = panel.and_then(|panel| panel.queued);
+                if flag.map(Priority::index) != Some(level) {
+                    return Err(format!(
+                        "{key:?} is in list {level} but its flag is {flag:?}"
+                    ));
+                }
+                if panel.map(|panel| panel.stamp) != Some(*stamp) {
+                    return Err(format!("{key:?} is in list {level} under another stamp"));
+                }
+                if !seen.insert((Some(level), key)) {
+                    return Err(format!("{key:?} is twice in list {level}"));
+                }
+            }
+        }
+        for (stamp, key) in &self.deferred {
+            let panel = self.panel(key);
+            if panel.and_then(|panel| panel.deferred).is_none() {
+                return Err(format!("{key:?} is on the deferred list without its flag"));
+            }
+            if panel.map(|panel| panel.stamp) != Some(*stamp) {
+                return Err(format!("{key:?} is deferred under another stamp"));
+            }
+            if !seen.insert((None, key)) {
+                return Err(format!("{key:?} is twice on the deferred list"));
+            }
+        }
+        for (space, sp) in &self.spaces {
+            for (id, panel) in &sp.panels {
+                let key = (space.clone(), id.clone());
+                if panel.queued.is_some() && panel.deferred.is_some() {
+                    return Err(format!("{key:?} is queued and deferred"));
+                }
+                if let Some(level) = panel.queued {
+                    if !seen.contains(&(Some(level.index()), &key)) {
+                        return Err(format!("{key:?} is flagged queued but isn't in its list"));
+                    }
+                }
+                if panel.deferred.is_some() && !seen.contains(&(None, &key)) {
+                    return Err(format!("{key:?} is flagged deferred but isn't on the list"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
+    let waiting = panel.queued.is_some() || panel.deferred.is_some() || panel.running.is_some();
+    let Some(eval) = panel.eval.as_ref().filter(|eval| !eval.pending) else {
+        return PluginPanelStatus {
+            panel: id.to_owned(),
+            revision: panel.revision,
+            state: PanelState::Validating,
+            plugin: Evaluation::pending(panel.file.reference.to_string()).facts,
+            params: None,
+            trust: None,
+            run: None,
+            problem: None,
+        };
+    };
+    let state = match &eval.problem {
+        Some(problem) if problem.code == ProblemCode::Untrusted => PanelState::Untrusted,
+        Some(_) => PanelState::Failed,
+        None if waiting => PanelState::Fetching,
+        None => match &panel.last {
+            Some(last) if last.outcome == RunOutcome::Failed => PanelState::Failed,
+            Some(_) => PanelState::Validated,
+            None => PanelState::Validating,
+        },
+    };
+    let trust = match (&eval.hash, &eval.manifest) {
+        (Some(hash), Some(manifest)) => Some(TrustStatus {
+            approved: eval.approved.is_some(),
+            manifest_hash: hash.clone(),
+            origin: eval.approved,
+            unapproved_settings: eval.unapproved.clone(),
+            manifest: manifest.canonical_json(),
+        }),
+        _ => None,
+    };
+    let run = eval.policy.map(|policy| RunStatus {
+        policy,
+        generation: panel.generation,
+        queued: panel.queued.is_some(),
+        deferred: panel.deferred.is_some(),
+        running: panel.running.is_some(),
+        last: panel.last.clone(),
+        last_good: panel.last_good.as_ref().map(|good| {
+            let failed = panel.last.as_ref().is_some_and(|last| {
+                last.outcome == RunOutcome::Failed && last.generation >= good.generation
+            });
+            let stale = waiting
+                || matches!(policy, RefreshPolicy::Interval { secs }
+                    if now.0.saturating_sub(good.finished_at.0) >= u64::from(secs) * 1000);
+            LastGoodStatus {
+                generation: good.generation,
+                finished_unix_ms: good.finished_unix_ms,
+                records: good.records,
+                errors: good.errors,
+                mark: if failed {
+                    LastGoodMark::Failed
+                } else if stale {
+                    LastGoodMark::Stale
+                } else {
+                    LastGoodMark::Current
+                },
+            }
+        }),
+    });
+    PluginPanelStatus {
+        panel: id.to_owned(),
+        revision: panel.revision,
+        state,
+        plugin: eval.facts.clone(),
+        params: eval.params.clone(),
+        trust,
+        run,
+        problem: eval.problem.clone(),
+    }
+}

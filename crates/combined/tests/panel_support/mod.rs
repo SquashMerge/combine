@@ -19,7 +19,7 @@ use combine_protocol::{
 use combine_protocol::{PanelState, Renderer};
 use combined::adapters::fs::file_store::FsFileStore;
 use combined::core::{PanelApiError, PanelCreate, PanelTiming, PanelView};
-use combined::model::{Lifetime, SpaceId};
+use combined::model::{Lifetime, PanelBody, SpaceId};
 use combined::ports::{
     DirListing, FileChange, FileStore, StoreError, StoreRevision, StoredFile, WriteOutcome,
 };
@@ -567,7 +567,7 @@ pub fn markdown(content: &str) -> PanelCreate {
     PanelCreate {
         id: None,
         lifetime: Lifetime::Persistent,
-        renderer: Renderer::Markdown,
+        body: PanelBody::Static(Renderer::Markdown),
         title: None,
         idempotency_key: None,
         created_by: None,
@@ -579,7 +579,7 @@ pub fn markdown(content: &str) -> PanelCreate {
 /// A persistent Mermaid panel with a daemon-made ID.
 pub fn mermaid(content: &str) -> PanelCreate {
     PanelCreate {
-        renderer: Renderer::Mermaid,
+        body: PanelBody::Static(Renderer::Mermaid),
         ..markdown(content)
     }
 }

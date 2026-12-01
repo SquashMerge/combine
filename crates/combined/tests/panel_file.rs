@@ -8,7 +8,7 @@ use combined::core::{
     content_file, encode_scratch_meta, encode_view_panel, panel_file_bound, panel_reply_len,
     parse_scratch_meta, parse_view_panel, PanelSkip, PANEL_MAX_BYTES,
 };
-use combined::model::{SpaceId, ViewPanelFile};
+use combined::model::{PanelBody, PluginPanelFile, PluginRef, SpaceId, ViewPanelFile};
 
 fn space() -> SpaceId {
     SpaceId("/work/app".to_owned())
@@ -51,7 +51,7 @@ fn a_204800_byte_control_source_does_not_fit_and_a_plain_one_does() {
 #[test]
 fn the_largest_view_panel_file_encodes_within_8192() {
     let file = ViewPanelFile {
-        renderer: Renderer::Markdown,
+        body: PanelBody::Static(Renderer::Markdown),
         title: Some("\"".repeat(1024)),
         idempotency_key: Some("\"".repeat(256)),
         created_by: Some(CreatedBy::Agent {
@@ -69,7 +69,7 @@ fn the_largest_view_panel_file_encodes_within_8192() {
 #[test]
 fn encode_writes_the_fields_in_order_with_a_trailing_newline() {
     let file = ViewPanelFile {
-        renderer: Renderer::Mermaid,
+        body: PanelBody::Static(Renderer::Mermaid),
         title: Some("Flow".to_owned()),
         idempotency_key: None,
         created_by: Some(CreatedBy::User),
@@ -90,7 +90,7 @@ fn encode_writes_the_fields_in_order_with_a_trailing_newline() {
 #[test]
 fn placement_round_trips_and_a_file_without_it_parses() {
     let file = ViewPanelFile {
-        renderer: Renderer::Markdown,
+        body: PanelBody::Static(Renderer::Markdown),
         title: None,
         idempotency_key: None,
         created_by: None,
@@ -223,4 +223,137 @@ fn files_and_bounds() {
     assert_eq!(panel_file_bound("panel.json"), 8_192);
     assert_eq!(panel_file_bound("scratch.json"), 8_192);
     assert_eq!(panel_file_bound("content.md"), 1_048_576);
+}
+
+fn plugin_file(params: &[(&str, serde_json::Value)]) -> ViewPanelFile {
+    ViewPanelFile {
+        body: PanelBody::Plugin(PluginPanelFile {
+            reference: PluginRef::parse("jira@1/issue-list").unwrap(),
+            params: params
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect(),
+        }),
+        title: Some("Issues".to_owned()),
+        idempotency_key: Some("k".to_owned()),
+        created_by: Some(CreatedBy::User),
+        placement: Some("main".to_owned()),
+    }
+}
+
+#[test]
+fn a_plugin_panel_file_round_trips_with_plugin_where_renderer_was() {
+    let file = plugin_file(&[
+        ("project", serde_json::json!("PROJ")),
+        ("limit", serde_json::json!(25)),
+        ("open", serde_json::json!(true)),
+    ]);
+    let bytes = encode_view_panel(&file);
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(text.ends_with("}\n"));
+    assert!(!text.contains("renderer"));
+    let at = |key: &str| text.find(&format!("\"{key}\"")).unwrap();
+    assert!(
+        at("version") < at("plugin")
+            && at("plugin") < at("params")
+            && at("params") < at("title")
+            && at("title") < at("idempotency_key")
+            && at("idempotency_key") < at("created_by")
+            && at("created_by") < at("placement")
+    );
+    assert!(text.contains("\"plugin\": \"jira@1/issue-list\""));
+    assert!(bytes.len() <= PANEL_MAX_BYTES as usize);
+    assert_eq!(parse_view_panel("p", &bytes), Ok(file.clone()));
+    assert_eq!(file.body.renderer(), None);
+}
+
+#[test]
+fn empty_params_are_not_written() {
+    let file = plugin_file(&[]);
+    let text = String::from_utf8(encode_view_panel(&file)).unwrap();
+    assert!(!text.contains("params"));
+    assert_eq!(parse_view_panel("p", text.as_bytes()), Ok(file));
+    let parsed = parse(r#"{"version":1,"plugin":"a@2/b-c","params":{}}"#).unwrap();
+    assert_eq!(
+        parsed.body,
+        PanelBody::Plugin(PluginPanelFile {
+            reference: PluginRef::parse("a@2/b-c").unwrap(),
+            params: Default::default(),
+        })
+    );
+}
+
+#[test]
+fn the_plugin_checks_run_in_order_with_their_texts() {
+    let reason = |json: &str| parse(json).unwrap_err().to_string();
+    assert_eq!(
+        parse(r#"{"version":1,"params":{}}"#),
+        Err(PanelSkip::NotView)
+    );
+    assert_eq!(
+        parse(r#"{"plugin":"a@1/b"}"#),
+        Err(PanelSkip::NoVersion),
+        "the version is checked before the plugin"
+    );
+    assert_eq!(
+        parse(r#"{"version":1,"id":"q","plugin":"nope"}"#),
+        Err(PanelSkip::IdMismatch),
+        "the id is checked before the plugin"
+    );
+    assert_eq!(
+        reason(r#"{"version":1,"renderer":"markdown","plugin":"nope"}"#),
+        "panel.json has both renderer and plugin; a panel is one or the other"
+    );
+    for plugin in ["nope", "a@x/b", "A@1/b", "a@1/", "a@1", "7"] {
+        assert_eq!(
+            reason(&format!(r#"{{"version":1,"plugin":"{plugin}"}}"#)),
+            "plugin must be <plugin>@<major>/<panel type>",
+            "{plugin}"
+        );
+    }
+    assert_eq!(
+        reason(r#"{"version":1,"plugin":7}"#),
+        "plugin must be <plugin>@<major>/<panel type>"
+    );
+    assert_eq!(
+        reason(r#"{"version":1,"renderer":"markdown","params":{}}"#),
+        "params goes only with plugin"
+    );
+    assert_eq!(
+        reason(r#"{"version":1,"plugin":"a@1/b","params":[]}"#),
+        "params must be an object"
+    );
+    let many: Vec<String> = (0..33).map(|n| format!("\"p{n}\":1")).collect();
+    assert_eq!(
+        reason(&format!(
+            r#"{{"version":1,"plugin":"a@1/b","params":{{{}}}}}"#,
+            many.join(",")
+        )),
+        "params holds 33 values; the limit is 32"
+    );
+    for name in ["Project", "1a", "a-b", "", &"a".repeat(65)] {
+        assert_eq!(
+            reason(&format!(
+                r#"{{"version":1,"plugin":"a@1/b","params":{{"{name}":1}}}}"#
+            )),
+            "params has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter",
+            "{name:?}"
+        );
+    }
+    for value in ["null", "[1]", r#"{"a":1}"#] {
+        assert_eq!(
+            reason(&format!(
+                r#"{{"version":1,"plugin":"a@1/b","params":{{"limit":{value}}}}}"#
+            )),
+            "params.limit must be a string, number or boolean",
+            "{value}"
+        );
+    }
+    assert_eq!(
+        reason(r#"{"version":1,"plugin":"a@1/b","title":""}"#),
+        format!(
+            "title {}",
+            "must be a string of 1 to 1024 bytes with no control characters"
+        )
+    );
 }

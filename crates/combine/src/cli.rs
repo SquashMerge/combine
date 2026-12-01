@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use combine_protocol::PROTOCOL_VERSION;
 
 use crate::approvals::{self, ApprovalsAction, TtyConfirm};
+use crate::trust::{self, TrustAction};
 use crate::{plugins, relay, settings, socket};
 
 pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
@@ -14,6 +15,8 @@ pub const USAGE: &str = "usage: combine mcp [--socket <path>] [--config <path>]
        combine approvals approve <label> [--config <path>]
        combine approvals revoke <label> [--config <path>]
        combine plugin install <dir> [--project <path>] [--config <path>]
+       combine trust list [--project <path>] [--socket <path>] [--config <path>]
+       combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]
        combine --version";
 
 /// What the command line asks for.
@@ -32,6 +35,12 @@ pub enum Invocation {
         project: Option<PathBuf>,
         config: Option<PathBuf>,
     },
+    Trust {
+        action: TrustAction,
+        project: Option<PathBuf>,
+        socket: Option<PathBuf>,
+        config: Option<PathBuf>,
+    },
     Version,
     Help,
 }
@@ -48,6 +57,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Invocation, String> {
         Some("mcp") => parse_mcp(args),
         Some("approvals") => parse_approvals(args),
         Some("plugin") => parse_plugin(args),
+        Some("trust") => parse_trust(args),
         _ => Err(format!("unknown subcommand {}", first.to_string_lossy())),
     }
 }
@@ -169,6 +179,57 @@ fn parse_plugin(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, 
     }
 }
 
+fn parse_trust(mut args: impl Iterator<Item = OsString>) -> Result<Invocation, String> {
+    let Some(action) = args.next() else {
+        return Err("trust needs list or approve <manifest hash>".to_string());
+    };
+    let takes_hash = match action.to_str() {
+        Some("list") => false,
+        Some("approve") => true,
+        _ => return Err(format!("unknown trust action {}", action.to_string_lossy())),
+    };
+    let mut hash: Option<String> = None;
+    let mut project = None;
+    let mut socket = None;
+    let mut config = None;
+    while let Some(arg) = args.next() {
+        let slot = match arg.to_str() {
+            Some("--project") => Some((&mut project, "--project")),
+            Some("--socket") => Some((&mut socket, "--socket")),
+            Some("--config") => Some((&mut config, "--config")),
+            _ => None,
+        };
+        if let Some((slot, name)) = slot {
+            if slot.is_some() {
+                return Err(format!("{name} was given twice"));
+            }
+            match args.next() {
+                Some(value) => *slot = Some(PathBuf::from(value)),
+                None => return Err(format!("{name} needs a value")),
+            }
+        } else if takes_hash && hash.is_none() && !arg.to_string_lossy().starts_with("--") {
+            let text = arg.to_string_lossy().into_owned();
+            if !trust::valid_hash(&text) {
+                return Err("a manifest hash is 64 lowercase hex digits".to_string());
+            }
+            hash = Some(text);
+        } else {
+            return Err(format!("unexpected argument {}", arg.to_string_lossy()));
+        }
+    }
+    let action = match (takes_hash, hash) {
+        (false, _) => TrustAction::List,
+        (true, Some(hash)) => TrustAction::Approve(hash),
+        (true, None) => return Err("trust needs list or approve <manifest hash>".to_string()),
+    };
+    Ok(Invocation::Trust {
+        action,
+        project,
+        socket,
+        config,
+    })
+}
+
 fn usage_error(reason: &str) -> ExitCode {
     eprintln!("combine: {reason}");
     eprintln!("{USAGE}");
@@ -224,6 +285,31 @@ pub fn main() -> ExitCode {
             ExitCode::from(plugins::run(
                 &dir,
                 project.as_deref(),
+                &trust_dir,
+                &mut TtyConfirm,
+                &mut std::io::stdout().lock(),
+                &mut std::io::stderr().lock(),
+            ))
+        }
+        Invocation::Trust {
+            action,
+            project,
+            socket: flag,
+            config,
+        } => {
+            let home = home();
+            let trust_dir = match plugins::trust_dir_path(config.clone(), home.as_deref()) {
+                Ok(path) => path,
+                Err(reason) => return usage_error(&reason),
+            };
+            let socket = match find_socket(flag, config, home.as_deref()) {
+                Ok(socket) => socket,
+                Err(e) => return usage_error(&e.to_string()),
+            };
+            ExitCode::from(trust::run(
+                &action,
+                project.as_deref(),
+                &socket,
                 &trust_dir,
                 &mut TtyConfirm,
                 &mut std::io::stdout().lock(),
@@ -295,8 +381,23 @@ mod tests {
         })
     }
 
+    fn trust_invocation(
+        action: TrustAction,
+        project: Option<&str>,
+        socket: Option<&str>,
+        config: Option<&str>,
+    ) -> Result<Invocation, String> {
+        Ok(Invocation::Trust {
+            action,
+            project: project.map(PathBuf::from),
+            socket: socket.map(PathBuf::from),
+            config: config.map(PathBuf::from),
+        })
+    }
+
     #[test]
     fn the_parse_table() {
+        let hash = "ab".repeat(32);
         let table: Vec<(Vec<&str>, Result<Invocation, String>)> =
             vec![
             (vec!["mcp"], mcp(None, None)),
@@ -440,6 +541,73 @@ mod tests {
                 vec!["plugin", "install", "a", "--config"],
                 Err("--config needs a value".into()),
             ),
+            (
+                vec!["trust"],
+                Err("trust needs list or approve <manifest hash>".into()),
+            ),
+            (
+                vec!["trust", "revoke"],
+                Err("unknown trust action revoke".into()),
+            ),
+            (
+                vec!["trust", "approve"],
+                Err("trust needs list or approve <manifest hash>".into()),
+            ),
+            (
+                vec!["trust", "approve", "--project", "/p"],
+                Err("trust needs list or approve <manifest hash>".into()),
+            ),
+            (
+                vec!["trust", "approve", "ABC"],
+                Err("a manifest hash is 64 lowercase hex digits".into()),
+            ),
+            (
+                vec!["trust", "list"],
+                trust_invocation(TrustAction::List, None, None, None),
+            ),
+            (
+                vec![
+                    "trust", "list", "--config", "/c/daemon.json", "--socket", "/s", "--project",
+                    "/p",
+                ],
+                trust_invocation(TrustAction::List, Some("/p"), Some("/s"), Some("/c/daemon.json")),
+            ),
+            (
+                vec!["trust", "approve", hash.as_str(), "--project", "/p"],
+                trust_invocation(TrustAction::Approve(hash.clone()), Some("/p"), None, None),
+            ),
+            (
+                vec!["trust", "list", hash.as_str()],
+                Err(format!("unexpected argument {hash}")),
+            ),
+            (
+                vec!["trust", "approve", hash.as_str(), "x"],
+                Err("unexpected argument x".into()),
+            ),
+            (
+                vec!["trust", "list", "--project", "/p", "--project", "/q"],
+                Err("--project was given twice".into()),
+            ),
+            (
+                vec!["trust", "list", "--socket", "/p", "--socket", "/q"],
+                Err("--socket was given twice".into()),
+            ),
+            (
+                vec!["trust", "list", "--config", "/p", "--config", "/q"],
+                Err("--config was given twice".into()),
+            ),
+            (
+                vec!["trust", "list", "--project"],
+                Err("--project needs a value".into()),
+            ),
+            (
+                vec!["trust", "list", "--socket"],
+                Err("--socket needs a value".into()),
+            ),
+            (
+                vec!["trust", "list", "--bogus"],
+                Err("unexpected argument --bogus".into()),
+            ),
         ];
         for (input, expected) in table {
             assert_eq!(parse(args(&input)), expected, "{input:?}");
@@ -454,10 +622,12 @@ mod tests {
             "combine approvals approve <label> [--config <path>]",
             "combine approvals revoke <label> [--config <path>]",
             "combine plugin install <dir> [--project <path>] [--config <path>]",
+            "combine trust list [--project <path>] [--socket <path>] [--config <path>]",
+            "combine trust approve <manifest hash> [--project <path>] [--socket <path>] [--config <path>]",
             "combine --version",
         ] {
             assert!(USAGE.contains(form), "{form}");
         }
-        assert_eq!(USAGE.lines().count(), 6);
+        assert_eq!(USAGE.lines().count(), 8);
     }
 }

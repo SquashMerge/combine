@@ -4,7 +4,7 @@ use combine_protocol::{DroppedNotice, TermId};
 
 use crate::core::{
     ClientRender, EmitRefusal, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    SubscribeRefusal, Subscribed, TopicList,
+    PluginPanelStatus, RefreshRefusal, Refreshed, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::model::EventCursor;
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
@@ -49,6 +49,16 @@ pub trait PanelApi {
     /// Ends the subscription of `terminal`, whichever channel made it: whether there was one.
     fn unsubscribe(&self, _terminal: &TermId) -> Result<bool, PanelApiError> {
         Err(PanelApiError::Stopped)
+    }
+    /// What the run scheduler knows of the space's plugin panels, by ID.
+    fn plugin_panels(&self) -> Result<Vec<PluginPanelStatus>, PanelApiError> {
+        Ok(Vec::new())
+    }
+    /// Asks the scheduler to run the plugin panel's loader now, ahead of interval refreshes.
+    fn refresh(&self, panel: &str) -> Result<Refreshed, RefreshRefusal> {
+        Err(RefreshRefusal::Api(PanelApiError::UnknownPanel {
+            id: panel.to_owned(),
+        }))
     }
     /// Runs one loader in the loader engine and waits for it; makes no panel.
     fn run_loader(&self, _request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {

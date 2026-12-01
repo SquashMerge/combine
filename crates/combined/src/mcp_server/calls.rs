@@ -1,5 +1,6 @@
-//! The twelve tools: their arguments, the wait for a verdict, the remove read-back, the event
-//! checks, the loader run, the source list, the subscriptions, the results and the audit lines.
+//! The thirteen tools: their arguments, the wait for a verdict, the remove read-back, the event
+//! checks, the loader run, the source list, the subscriptions, the plugin panel refresh, the
+//! results and the audit lines.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,18 +15,33 @@ use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
 use super::{tool_error_code, McpServer};
 use crate::core::{
     check_emit, check_patterns, finish_run, topics_dts, unverified_app_message, CallerMatch,
-    ClientRender, ColumnSpec, Descriptor, DescriptorSpec, EmitRefusal, EventLimits, PanelApiError,
-    PanelCreate, PanelUpdate, PanelView, PatternRefusal, RecordTypeRegistry, ResultOutcome,
-    RunFailure, RunReport, SubscribeRefusal, TopicInfo, TopicRefusal, ValidResult, BUILT_IN_TOPICS,
-    PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
+    ClientRender, ColumnSpec, Descriptor, DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus,
+    LastRun, PanelApiError, PanelCreate, PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus,
+    Problem, RecordTypeRegistry, RefreshRefusal, ResolvedParam, ResultOutcome, RunFailure,
+    RunOutcome, RunReport, RunStatus, SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus,
+    ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
 };
-use crate::model::{ArgWord, Lifetime, Slot};
+use crate::model::{
+    valid_param_name, ArgWord, Lifetime, PanelBody, PluginPanelFile, PluginRef, RefreshPolicy,
+    Slot, PARAMS_MAX,
+};
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderRequest, LoaderRun, RunErrorCode, SettingsState,
     SourceCatalog, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES,
 };
 
-const LATER_MILESTONES_SUFFIX: &str = "create_panel makes static Mermaid and Markdown panels";
+const LATER_MILESTONES_SUFFIX: &str =
+    "create_panel makes Mermaid and Markdown panels and plugin panels";
+const CREATE_ARGUMENTS: &str =
+    "create_panel takes renderer and content, or plugin with optional params";
+const PARAMS_NAME_RULE: &str =
+    "has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter";
+const REFRESH_ARGUMENTS: &str = "refresh_panel takes {panel}: a string, and no other field";
+const NOT_A_PLUGIN_PANEL: &str =
+    "the panel is a Mermaid or Markdown panel; only a plugin panel has a loader to run";
+const SPACE_LOADING: &str =
+    "the space's settings and plugin lockfile are still being read; try again";
+const UNTRUSTED: &str = "the execution manifest isn't approved on this host";
 const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, plugin}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, and no other field";
 /// The most bytes of the encoded `run_loader` tool result, MCP text wrapper included.
 const RUN_LOADER_REPLY_MAX: usize = 65_536;
@@ -53,6 +69,7 @@ pub(super) enum Tool {
     ListSources,
     Subscribe,
     Unsubscribe,
+    RefreshPanel,
 }
 
 impl Tool {
@@ -70,6 +87,7 @@ impl Tool {
             "list_sources" => Some(Tool::ListSources),
             "subscribe_events" => Some(Tool::Subscribe),
             "unsubscribe_events" => Some(Tool::Unsubscribe),
+            "refresh_panel" => Some(Tool::RefreshPanel),
             _ => None,
         }
     }
@@ -88,6 +106,7 @@ impl Tool {
             Tool::ListSources => "list_sources",
             Tool::Subscribe => "subscribe_events",
             Tool::Unsubscribe => "unsubscribe_events",
+            Tool::RefreshPanel => "refresh_panel",
         }
     }
 }
@@ -102,6 +121,7 @@ struct CreateArgs<'a> {
     lifetime: Option<String>,
     idempotency_key: Option<String>,
     placement: Option<String>,
+    plugin: Option<String>,
     #[serde(borrow, default, deserialize_with = "present")]
     kind: Option<&'a RawValue>,
     #[serde(borrow, default, deserialize_with = "present")]
@@ -164,6 +184,12 @@ struct UnsubscribeArgs {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RefreshArgs {
+    panel: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EmitArgs<'a> {
     topic: Option<String>,
     #[serde(borrow, default, deserialize_with = "present")]
@@ -213,7 +239,7 @@ struct PanelResult<'a> {
     revision: u64,
     state: PanelState,
     error: Option<&'a PanelError>,
-    renderer: Renderer,
+    renderer: Option<Renderer>,
     lifetime: &'static str,
     title: Option<&'a str>,
     placement: Option<&'a str>,
@@ -224,6 +250,118 @@ struct PanelResult<'a> {
     /// Set only by `panel_status`; every other tool's result omits it.
     #[serde(skip_serializing_if = "Option::is_none")]
     render_status: Option<Vec<RenderEntry<'a>>>,
+}
+
+/// A plugin panel as a tool result shows it: `PanelResult`'s fields, then the scheduler's.
+#[derive(Serialize)]
+struct PluginPanelResult<'a> {
+    panel: &'a str,
+    revision: u64,
+    state: PanelState,
+    error: Option<&'a PanelError>,
+    renderer: Option<Renderer>,
+    lifetime: &'static str,
+    title: Option<&'a str>,
+    placement: Option<&'a str>,
+    created_by: Option<&'a CreatedBy>,
+    file_error: Option<&'a str>,
+    read_only: bool,
+    superseded: bool,
+    plugin: PluginJson<'a>,
+    params: Option<Vec<ParamJson<'a>>>,
+    trust: Option<TrustJson<'a>>,
+    run: Option<RunJson<'a>>,
+    problem: Option<ProblemJson<'a>>,
+    /// Set only by `panel_status`; every other tool's result omits it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render_status: Option<Vec<RenderEntry<'a>>>,
+}
+
+/// Which plugin a panel names, and what became of it.
+#[derive(Serialize)]
+struct PluginJson<'a> {
+    #[serde(rename = "ref")]
+    reference: String,
+    availability: Option<&'static str>,
+    scope: Option<&'static str>,
+    release: Option<String>,
+    hash: Option<&'a str>,
+}
+
+/// One resolved parameter, with the level its value came from.
+struct ParamJson<'a>(&'a ResolvedParam);
+
+impl Serialize for ParamJson<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut param = serializer.serialize_struct("ParamJson", 4)?;
+        param.serialize_field("name", &self.0.name)?;
+        param.serialize_field("value", &self.0.value)?;
+        param.serialize_field("from", self.0.from.as_str())?;
+        param.serialize_field("setting", &self.0.setting)?;
+        param.end()
+    }
+}
+
+#[derive(Serialize)]
+struct TrustJson<'a> {
+    state: &'static str,
+    manifest_hash: &'a str,
+    origin: Option<&'static str>,
+    unapproved_settings: &'a [String],
+    /// Set only by `panel_status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct RunJson<'a> {
+    policy: &'static str,
+    interval_secs: Option<u32>,
+    generation: u64,
+    queued: bool,
+    deferred: bool,
+    running: bool,
+    last: Option<LastRunJson<'a>>,
+    last_good: Option<LastGoodJson>,
+}
+
+/// The last run, in the daemon's words: never the loader's own message or its records.
+#[derive(Serialize)]
+struct LastRunJson<'a> {
+    generation: u64,
+    outcome: &'static str,
+    code: Option<&'a str>,
+    message: Option<&'a str>,
+    finished_ms: u64,
+    records: Option<usize>,
+    errors: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct LastGoodJson {
+    generation: u64,
+    finished_ms: u64,
+    records: Option<usize>,
+    errors: Option<usize>,
+    mark: &'static str,
+}
+
+#[derive(Serialize)]
+struct ProblemJson<'a> {
+    code: &'static str,
+    message: &'a str,
+    param: Option<&'a str>,
+    level: Option<&'static str>,
+    setting: Option<&'a str>,
+}
+
+/// What `refresh_panel` answers.
+#[derive(Serialize)]
+struct RefreshedJson<'a> {
+    panel: &'a str,
+    revision: u64,
+    generation: u64,
 }
 
 /// What one client reported drawing of a panel.
@@ -279,31 +417,210 @@ fn state_name(state: PanelState) -> &'static str {
     }
 }
 
-fn panel_json(view: &PanelView, superseded: bool, renders: Option<&[ClientRender]>) -> String {
-    to_json(&PanelResult {
-        panel: &view.id,
-        revision: view.revision,
-        state: view.state,
-        error: view.error.as_ref(),
-        renderer: view.file.renderer,
-        lifetime: lifetime_name(view.lifetime),
-        title: view.file.title.as_deref(),
-        placement: view.file.placement.as_deref(),
-        created_by: view.file.created_by.as_ref(),
-        file_error: view.file_error.as_deref(),
-        read_only: view.read_only,
-        superseded,
-        render_status: renders.map(|renders| {
-            renders
-                .iter()
-                .map(|render| RenderEntry {
-                    revision: render.revision,
-                    status: render.status,
-                    error: render.error.as_ref(),
-                })
-                .collect()
+/// A panel as the tools show it: the store's view and, for a plugin panel, what the scheduler
+/// knows of it, if it knows it yet.
+struct Shown {
+    view: PanelView,
+    scheduled: Option<PluginPanelStatus>,
+}
+
+impl Shown {
+    fn of(view: PanelView) -> Shown {
+        Shown {
+            view,
+            scheduled: None,
+        }
+    }
+
+    /// The panel's state: a plugin panel's is the scheduler's, `validating` until it has one.
+    fn state(&self) -> PanelState {
+        match &self.view.file.body {
+            PanelBody::Plugin(_) if self.view.state != PanelState::Removed => self
+                .scheduled
+                .as_ref()
+                .map_or(PanelState::Validating, |status| status.state),
+            _ => self.view.state,
+        }
+    }
+}
+
+/// `view` with what the scheduler knows of it. A static or removed panel is shown as the store
+/// has it.
+fn shown(api: &dyn PanelApi, view: PanelView) -> Result<Shown, PanelApiError> {
+    if view.file.body.renderer().is_some() || view.state == PanelState::Removed {
+        return Ok(Shown::of(view));
+    }
+    let scheduled = api
+        .plugin_panels()?
+        .into_iter()
+        .find(|status| status.panel == view.id);
+    Ok(Shown { view, scheduled })
+}
+
+fn outcome_name(outcome: RunOutcome) -> &'static str {
+    match outcome {
+        RunOutcome::Ok => "ok",
+        RunOutcome::Partial => "partial",
+        RunOutcome::Failed => "failed",
+    }
+}
+
+fn last_run_json(last: &LastRun) -> LastRunJson<'_> {
+    LastRunJson {
+        generation: last.generation,
+        outcome: outcome_name(last.outcome),
+        code: last.code.as_deref(),
+        message: last.message.as_deref(),
+        finished_ms: last.finished_unix_ms,
+        records: last.records,
+        errors: last.errors,
+    }
+}
+
+fn last_good_json(good: &LastGoodStatus) -> LastGoodJson {
+    LastGoodJson {
+        generation: good.generation,
+        finished_ms: good.finished_unix_ms,
+        records: good.records,
+        errors: good.errors,
+        mark: good.mark.as_str(),
+    }
+}
+
+fn run_json(run: &RunStatus) -> RunJson<'_> {
+    let (policy, interval_secs) = match run.policy {
+        RefreshPolicy::Manual => ("manual", None),
+        RefreshPolicy::Interval { secs } => ("interval", Some(secs)),
+    };
+    RunJson {
+        policy,
+        interval_secs,
+        generation: run.generation,
+        queued: run.queued,
+        deferred: run.deferred,
+        running: run.running,
+        last: run.last.as_ref().map(last_run_json),
+        last_good: run.last_good.as_ref().map(last_good_json),
+    }
+}
+
+fn trust_json(trust: &TrustStatus, manifest: bool) -> TrustJson<'_> {
+    TrustJson {
+        state: if trust.approved {
+            "approved"
+        } else {
+            "untrusted"
+        },
+        manifest_hash: &trust.manifest_hash,
+        origin: trust.origin.map(|origin| origin.as_str()),
+        unapproved_settings: &trust.unapproved_settings,
+        manifest: manifest.then_some(trust.manifest.as_str()),
+    }
+}
+
+fn problem_json(problem: &Problem) -> ProblemJson<'_> {
+    ProblemJson {
+        code: problem.code.as_str(),
+        message: &problem.message,
+        param: problem.param.as_deref(),
+        level: problem.level.map(|level| level.as_str()),
+        setting: problem.setting.as_deref(),
+    }
+}
+
+fn plugin_json<'a>(
+    file: &PluginPanelFile,
+    scheduled: Option<&'a PluginPanelStatus>,
+) -> PluginJson<'a> {
+    match scheduled {
+        Some(status) => PluginJson {
+            reference: status.plugin.reference.clone(),
+            availability: status
+                .plugin
+                .availability
+                .map(|available| available.as_str()),
+            scope: status.plugin.scope.as_ref().map(|scope| scope.as_str()),
+            release: status.plugin.release.map(|release| release.to_string()),
+            hash: status.plugin.hash.as_deref(),
+        },
+        None => PluginJson {
+            reference: file.reference.to_string(),
+            availability: None,
+            scope: None,
+            release: None,
+            hash: None,
+        },
+    }
+}
+
+/// The result JSON of a panel. A static panel's is what it always was; a plugin panel's adds the
+/// scheduler's `plugin`, `params`, `trust`, `run` and `problem`, and `manifest` is shown only
+/// when `manifest` is set.
+fn panel_json(
+    shown: &Shown,
+    superseded: bool,
+    renders: Option<&[ClientRender]>,
+    manifest: bool,
+) -> String {
+    let view = &shown.view;
+    let render_status = renders.map(|renders| {
+        renders
+            .iter()
+            .map(|render| RenderEntry {
+                revision: render.revision,
+                status: render.status,
+                error: render.error.as_ref(),
+            })
+            .collect()
+    });
+    match &view.file.body {
+        PanelBody::Static(renderer) => to_json(&PanelResult {
+            panel: &view.id,
+            revision: view.revision,
+            state: view.state,
+            error: view.error.as_ref(),
+            renderer: Some(*renderer),
+            lifetime: lifetime_name(view.lifetime),
+            title: view.file.title.as_deref(),
+            placement: view.file.placement.as_deref(),
+            created_by: view.file.created_by.as_ref(),
+            file_error: view.file_error.as_deref(),
+            read_only: view.read_only,
+            superseded,
+            render_status,
         }),
-    })
+        PanelBody::Plugin(file) => {
+            let scheduled = shown.scheduled.as_ref();
+            to_json(&PluginPanelResult {
+                panel: &view.id,
+                revision: view.revision,
+                state: shown.state(),
+                error: None,
+                renderer: None,
+                lifetime: lifetime_name(view.lifetime),
+                title: view.file.title.as_deref(),
+                placement: view.file.placement.as_deref(),
+                created_by: view.file.created_by.as_ref(),
+                file_error: view.file_error.as_deref(),
+                read_only: view.read_only,
+                superseded,
+                plugin: plugin_json(file, scheduled),
+                params: scheduled
+                    .and_then(|status| status.params.as_ref())
+                    .map(|params| params.iter().map(ParamJson).collect()),
+                trust: scheduled
+                    .and_then(|status| status.trust.as_ref())
+                    .map(|trust| trust_json(trust, manifest)),
+                run: scheduled
+                    .and_then(|status| status.run.as_ref())
+                    .map(run_json),
+                problem: scheduled
+                    .and_then(|status| status.problem.as_ref())
+                    .map(problem_json),
+                render_status,
+            })
+        }
+    }
 }
 
 /// What a tool call answers: the text of the result and whether it is an error.
@@ -313,13 +630,9 @@ struct Reply {
 }
 
 impl Reply {
-    fn panel(view: &PanelView, superseded: bool) -> Reply {
-        Reply::panel_with(view, superseded, None)
-    }
-
-    fn panel_with(view: &PanelView, superseded: bool, renders: Option<&[ClientRender]>) -> Reply {
+    fn panel(shown: &Shown, superseded: bool) -> Reply {
         Reply {
-            text: panel_json(view, superseded, renders),
+            text: panel_json(shown, superseded, None, false),
             is_error: false,
         }
     }
@@ -359,6 +672,13 @@ impl ToolError {
         ToolError::new("not_supported", message)
     }
 
+    fn invalid_field(field: &'static str, message: impl Into<String>) -> ToolError {
+        ToolError {
+            field: Some(field),
+            ..ToolError::new("invalid_field", message)
+        }
+    }
+
     fn required(name: &str) -> ToolError {
         ToolError::invalid(format!("{name} is required"))
     }
@@ -368,7 +688,8 @@ impl ToolError {
             code: tool_error_code(error),
             message: error.to_string(),
             field: match error {
-                PanelApiError::InvalidField { field, .. } => Some(field),
+                PanelApiError::InvalidField { field, .. }
+                | PanelApiError::InvalidPluginField { field, .. } => Some(field),
                 _ => None,
             },
             conflict: None,
@@ -401,6 +722,7 @@ impl ToolError {
 /// How a mutating call ended, for its audit line.
 enum End {
     View { revision: u64, state: PanelState },
+    Refreshed { generation: u64 },
     Error(&'static str),
 }
 
@@ -420,22 +742,22 @@ fn refused(error: ToolError, panel: Option<String>) -> Outcome {
     (Some(error.reply()), entry)
 }
 
-fn entry_of(view: &PanelView) -> Entry {
+fn entry_of(shown: &Shown) -> Entry {
     Entry {
-        panel: Some(view.id.clone()),
+        panel: Some(shown.view.id.clone()),
         end: End::View {
-            revision: view.revision,
-            state: view.state,
+            revision: shown.view.revision,
+            state: shown.state(),
         },
     }
 }
 
-fn answered(view: &PanelView, superseded: bool) -> Outcome {
-    (Some(Reply::panel(view, superseded)), entry_of(view))
+fn answered(shown: &Shown, superseded: bool) -> Outcome {
+    (Some(Reply::panel(shown, superseded)), entry_of(shown))
 }
 
-fn interrupted(view: &PanelView) -> Outcome {
-    (None, entry_of(view))
+fn interrupted(shown: &Shown) -> Outcome {
+    (None, entry_of(shown))
 }
 
 fn parse_args<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Result<T, ToolError> {
@@ -447,8 +769,69 @@ fn parse_args<'a, T: Deserialize<'a>>(raw: Option<&'a RawValue>) -> Result<T, To
         .map_err(|error| ToolError::invalid(clip(&error.to_string(), SERDE_TEXT_MAX)))
 }
 
+/// The `plugin` and `params` of a plugin panel's create: the reference's grammar, and the shape of
+/// the values as a `panel.json` checks them. Which parameters the panel type declares is the
+/// daemon's check.
+fn plugin_body(
+    plugin: Option<&str>,
+    params: Option<&RawValue>,
+) -> Result<PluginPanelFile, ToolError> {
+    let reference = PluginRef::parse(plugin.unwrap_or_default())
+        .map_err(|why| ToolError::invalid_field("plugin", why))?;
+    let params = match params {
+        Some(raw) if raw.get().trim_start().starts_with('{') => serde_json::from_str(raw.get())
+            .map_err(|_| ToolError::invalid_field("params", "must be an object"))?,
+        Some(_) => return Err(ToolError::invalid_field("params", "must be an object")),
+        None => BTreeMap::new(),
+    };
+    let file = PluginPanelFile { reference, params };
+    if file.params.len() > PARAMS_MAX {
+        return Err(ToolError::invalid_field(
+            "params",
+            format!(
+                "params holds {} values; the limit is {PARAMS_MAX}",
+                file.params.len()
+            ),
+        ));
+    }
+    if file.params.keys().any(|name| !valid_param_name(name)) {
+        return Err(ToolError::invalid_field("params", PARAMS_NAME_RULE));
+    }
+    for (name, value) in &file.params {
+        if !(value.is_string() || value.is_number() || value.is_boolean()) {
+            return Err(ToolError::invalid_field(
+                "params",
+                format!("params.{name} must be a string, number or boolean"),
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// The tool error of a refused refresh. The scheduler's `Untrusted` carries no text: the message
+/// is the panel's problem, which the scheduler states.
+fn refresh_error(refusal: RefreshRefusal, panel: &str, api: &dyn PanelApi) -> ToolError {
+    match refusal {
+        RefreshRefusal::Api(error) => ToolError::api(&error),
+        RefreshRefusal::NotPluginPanel => ToolError::new("not_a_plugin_panel", NOT_A_PLUGIN_PANEL),
+        RefreshRefusal::Pending => ToolError::new("space_loading", SPACE_LOADING),
+        RefreshRefusal::Untrusted => {
+            let message = api.plugin_panels().ok().and_then(|statuses| {
+                statuses
+                    .into_iter()
+                    .find(|status| status.panel == panel)
+                    .and_then(|status| status.problem)
+                    .map(|problem| problem.message)
+            });
+            ToolError::new("untrusted", message.unwrap_or_else(|| UNTRUSTED.to_owned()))
+        }
+        RefreshRefusal::PluginUnavailable(message) => ToolError::new("plugin_unavailable", message),
+        RefreshRefusal::InvalidParams(message) => ToolError::new("invalid_params", message),
+    }
+}
+
 fn later_milestone(args: &CreateArgs<'_>) -> Option<ToolError> {
-    let refusals: [(bool, &str); 6] = [
+    let refusals: [(bool, &str); 5] = [
         (
             args.kind.is_some(),
             "kind panels come with milestone M4 (panel kinds and the view language)",
@@ -465,10 +848,6 @@ fn later_milestone(args: &CreateArgs<'_>) -> Option<ToolError> {
         (
             args.refresh.is_some(),
             "refresh policies come with milestone M3 (loaders and data panels)",
-        ),
-        (
-            args.params.is_some(),
-            "panel params come with milestone M3 (loaders and data panels)",
         ),
     ];
     refusals
@@ -499,6 +878,7 @@ impl McpServer {
             Tool::ListSources => return Some(self.list_sources(arguments, api, id)),
             Tool::Subscribe => return Some(self.subscribe_events(arguments, api)),
             Tool::Unsubscribe => return Some(self.unsubscribe_events(arguments, api)),
+            Tool::RefreshPanel => self.refresh_panel(arguments, api),
         };
         self.audit_call(tool, &entry);
         reply.map(|reply| reply.result())
@@ -518,6 +898,7 @@ impl McpServer {
             End::View { revision, state } => {
                 format!("revision={revision} state={}", state_name(*state))
             }
+            End::Refreshed { generation } => format!("generation={generation}"),
             End::Error(code) => format!("error={code}"),
         };
         self.audit.record(&format!(
@@ -541,13 +922,12 @@ impl McpServer {
         if let Some(error) = later_milestone(&args) {
             return refused(error, named);
         }
+        match (args.renderer.is_some(), args.plugin.is_some()) {
+            (true, false) => {}
+            (false, true) => return self.create_plugin(args, named, api, closed),
+            _ => return refused(ToolError::invalid(CREATE_ARGUMENTS), named),
+        }
         let renderer = match args.renderer.as_deref() {
-            None => {
-                return refused(
-                    ToolError::invalid(r#"renderer is required: "mermaid" or "markdown""#),
-                    named,
-                )
-            }
             Some("mermaid") => Renderer::Mermaid,
             Some("markdown") => Renderer::Markdown,
             Some("terminal") => {
@@ -558,7 +938,7 @@ impl McpServer {
                     named,
                 )
             }
-            Some(_) => {
+            _ => {
                 return refused(
                     ToolError::invalid(r#"renderer must be "mermaid" or "markdown""#),
                     named,
@@ -568,6 +948,9 @@ impl McpServer {
         let Some(content) = args.content else {
             return refused(ToolError::required("content"), named);
         };
+        if args.params.is_some() {
+            return refused(ToolError::invalid("params goes only with plugin"), named);
+        }
         let lifetime = match args.lifetime.as_deref() {
             None | Some("persistent") => Lifetime::Persistent,
             Some("scratch") => Lifetime::Scratch,
@@ -581,12 +964,64 @@ impl McpServer {
         let request = PanelCreate {
             id: args.id,
             lifetime,
-            renderer,
+            body: PanelBody::Static(renderer),
             title: args.title,
             idempotency_key: args.idempotency_key,
             created_by: Some(self.created_by()),
             placement: args.placement,
             content,
+        };
+        self.create_and_wait(request, named, api, closed)
+    }
+
+    /// The plugin form of `create_panel`: the checks of a plugin panel that the arguments alone
+    /// decide. Its plugin and params are checked against the installs when the daemon creates it.
+    fn create_plugin(
+        &self,
+        args: CreateArgs<'_>,
+        named: Option<String>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+    ) -> Outcome {
+        if args.content.is_some() {
+            return refused(ToolError::invalid("a plugin panel has no content"), named);
+        }
+        match args.lifetime.as_deref() {
+            None | Some("persistent") => {}
+            Some("scratch") => {
+                return refused(
+                    ToolError::invalid_field("lifetime", "a plugin panel is persistent"),
+                    named,
+                )
+            }
+            Some(_) => {
+                return refused(
+                    ToolError::invalid(r#"lifetime must be "persistent" or "scratch""#),
+                    named,
+                )
+            }
+        }
+        if args.placement.is_some() {
+            return refused(
+                ToolError::not_supported(
+                    "placing a plugin panel in a tile comes with the app's plugin panels",
+                ),
+                named,
+            );
+        }
+        let body = match plugin_body(args.plugin.as_deref(), args.params) {
+            Ok(body) => body,
+            Err(error) => return refused(error, named),
+        };
+        let request = PanelCreate {
+            id: args.id,
+            lifetime: Lifetime::Persistent,
+            body: PanelBody::Plugin(body),
+            title: args.title,
+            idempotency_key: args.idempotency_key,
+            created_by: Some(self.created_by()),
+            placement: None,
+            content: String::new(),
         };
         self.create_and_wait(request, named, api, closed)
     }
@@ -608,7 +1043,7 @@ impl McpServer {
         let request = PanelCreate {
             id: args.id,
             lifetime: Lifetime::Scratch,
-            renderer: Renderer::Mermaid,
+            body: PanelBody::Static(Renderer::Mermaid),
             title: args.title,
             idempotency_key: args.idempotency_key,
             created_by: Some(self.created_by()),
@@ -666,23 +1101,23 @@ impl McpServer {
     fn wait(&self, first: PanelView, api: &dyn PanelApi, closed: &AtomicBool) -> Outcome {
         let (id, revision) = (first.id.clone(), first.revision);
         let deadline = Instant::now() + self.options.wait;
-        let mut last = first;
+        let mut last = Shown::of(first);
         loop {
             if closed.load(Ordering::SeqCst) {
                 return interrupted(&last);
             }
-            let view = match api.status(&id) {
-                Ok(view) => view,
+            let seen = match api.status(&id).and_then(|view| shown(api, view)) {
+                Ok(seen) => seen,
                 Err(error) => return refused(ToolError::api(&error), Some(id)),
             };
-            if view.revision != revision {
-                return answered(&view, true);
+            if seen.view.revision != revision {
+                return answered(&seen, true);
             }
             let now = Instant::now();
-            if view.state != PanelState::Validating || now >= deadline {
-                return answered(&view, false);
+            if seen.state() != PanelState::Validating || now >= deadline {
+                return answered(&seen, false);
             }
-            last = view;
+            last = seen;
             if closed.load(Ordering::SeqCst) {
                 return interrupted(&last);
             }
@@ -708,14 +1143,14 @@ impl McpServer {
             Err(error) => return refused(ToolError::api(&error), Some(panel)),
         };
         if removed.lifetime == Lifetime::Scratch {
-            return answered(&removed, false);
+            return answered(&Shown::of(removed), false);
         }
         if closed.load(Ordering::SeqCst) {
-            return interrupted(&removed);
+            return interrupted(&Shown::of(removed));
         }
         match api.status(&panel) {
             Err(error) => refused(ToolError::api(&error), Some(panel)),
-            Ok(view) if view.state == PanelState::Removed => answered(&view, false),
+            Ok(view) if view.state == PanelState::Removed => answered(&Shown::of(view), false),
             Ok(view) => {
                 let mut error = ToolError::new("remove_conflict", REMOVE_CONFLICT);
                 error.conflict = Some((view.id.clone(), view.revision, view.state));
@@ -736,6 +1171,11 @@ impl McpServer {
             Ok(view) => view,
             Err(error) => return ToolError::api(&error).reply(),
         };
+        let seen = match shown(api, view) {
+            Ok(seen) => seen,
+            Err(error) => return ToolError::api(&error).reply(),
+        };
+        let view = &seen.view;
         match args.revision {
             Some(asked) if asked > view.revision => ToolError::new(
                 "unknown_revision",
@@ -746,11 +1186,15 @@ impl McpServer {
             )
             .reply(),
             asked => match api.render_status(&panel) {
-                Ok(renders) => Reply::panel_with(
-                    &view,
-                    asked.is_some_and(|asked| asked < view.revision),
-                    Some(&renders),
-                ),
+                Ok(renders) => Reply {
+                    text: panel_json(
+                        &seen,
+                        asked.is_some_and(|asked| asked < view.revision),
+                        Some(&renders),
+                        true,
+                    ),
+                    is_error: false,
+                },
                 Err(error) => ToolError::api(&error).reply(),
             },
         }
@@ -773,9 +1217,26 @@ impl McpServer {
         };
         let mut views: Vec<&PanelView> = list.panels.iter().collect();
         views.sort_by(|a, b| a.id.cmp(&b.id));
+        let scheduled = if views.iter().any(|view| view.file.body.renderer().is_none()) {
+            match api.plugin_panels() {
+                Ok(scheduled) => scheduled,
+                Err(error) => return ToolError::api(&error).reply().result(),
+            }
+        } else {
+            Vec::new()
+        };
         let panels: Vec<String> = views
             .iter()
-            .map(|view| panel_json(view, false, None))
+            .map(|view| {
+                let seen = Shown {
+                    view: (*view).clone(),
+                    scheduled: scheduled
+                        .iter()
+                        .find(|status| status.panel == view.id)
+                        .cloned(),
+                };
+                panel_json(&seen, false, None, false)
+            })
             .collect();
         let skipped = to_json(&list.skipped);
         let error = list
@@ -1003,6 +1464,41 @@ impl McpServer {
             self.audit_terminal()
         ));
         reply
+    }
+
+    /// The result JSON of `refresh_panel`: a request to run a plugin panel's loader now, answered
+    /// at once with the panel's revision and the run's generation.
+    fn refresh_panel(&self, arguments: Option<&RawValue>, api: &dyn PanelApi) -> Outcome {
+        let args: RefreshArgs = match parse_args(arguments) {
+            Ok(args) => args,
+            Err(_) => return refused(ToolError::invalid(REFRESH_ARGUMENTS), None),
+        };
+        let Some(panel) = args.panel else {
+            return refused(ToolError::required("panel"), None);
+        };
+        match api.refresh(&panel) {
+            Ok(refreshed) => {
+                let text = to_json(&RefreshedJson {
+                    panel: &refreshed.panel,
+                    revision: refreshed.revision,
+                    generation: refreshed.generation,
+                });
+                let entry = Entry {
+                    panel: Some(refreshed.panel),
+                    end: End::Refreshed {
+                        generation: refreshed.generation,
+                    },
+                };
+                (
+                    Some(Reply {
+                        text,
+                        is_error: false,
+                    }),
+                    entry,
+                )
+            }
+            Err(refusal) => refused(refresh_error(refusal, &panel, api), Some(panel)),
+        }
     }
 
     /// The result JSON of `run_loader`, with its audit line written.
