@@ -133,3 +133,57 @@ loader_bench metric=peak_heap input=cli_json_10mb unit=MiB value=34
 loader_bench metric=largest_peak_heap input=cli_json_2mb unit=MiB value=7
 loader_bench go=true cap_mib=16 largest_peak_heap_mib=7 rule_cap_mib=16
 ```
+
+## Re-run at the M3-L4 caps (run 157)
+
+The result is **go=true**. M3-L4 cut the result cap to 983,040 bytes (960 KiB), the record cap to 8,192 bytes, a table to 1,000 records and CLI output to 2,000,000 bytes, and added a 1,000-point series cap. The decision set is unchanged and the heap cap stays 16 MiB; only the two informational inputs moved to the new caps.
+
+- **Command:** `sh tools/loader-bench` (exit 0), run outside any heavy-run lease; it took the large tier itself.
+- **Commit:** 7639899 (the code with the new caps; the bench's own code is part of it).
+- **Date:** 2026-12-01.
+- **Machine:** Apple M5 Pro, 18 cores, 64 GiB, macOS 27.2, aarch64-apple-darwin; rustc 1.98.1 (48a229cea 2026-09-01); release profile.
+
+The informational inputs, replacing `log_8mb_result` and `cli_json_10mb`:
+
+| Input | Set | Records | Result bytes | CLI bytes | Final pad | Peak heap (MiB) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `log_result_cap` | informational | 953 | 952,891 | 0 | 915 | 3 |
+| `cli_json_cap` | informational | 1,985 | 569,733 | 1,985,001 | 732 | 7 |
+
+`log_result_cap` is within [95%, 100%] of `RESULT_MAX_BYTES` (983,040): 96.9%. `cli_json_cap` is within [99%, 100%] of `CLI_OUTPUT_MAX_BYTES` (2,000,000): 99.25%. The decision inputs and their peaks are identical to the run above (P = 7 MiB, from `cli_json_2mb`).
+
+Known limits, updated: at 16 MiB a result at the 960 KiB result cap needs 3 MiB, and CLI output at the 2 MB cap needs 7 MiB, so both fit with margin. The earlier limits (a result near 8 MiB needing 20 MiB, CLI output near 10 MB needing 34 MiB) no longer apply, because those inputs can't reach the loader any more.
+
+Every `loader_bench` line of the run, in order (the header's test-harness prefix left off):
+
+```
+loader_bench header engine=rquickjs profile=release ceiling_mib=256 resolution_mib=1 runs_per_trial=2
+loader_bench input name=minimal set=decision records=0 result_bytes=2 cli_bytes=0 pad=0
+loader_bench input name=issue_500 set=decision records=500 result_bytes=514953 cli_bytes=0 pad=530
+loader_bench input name=issue_1000 set=decision records=1000 result_bytes=1030454 cli_bytes=0 pad=530
+loader_bench input name=pull_request_500 set=decision records=500 result_bytes=516843 cli_bytes=0 pad=500
+loader_bench input name=pull_request_1000 set=decision records=1000 result_bytes=1034344 cli_bytes=0 pad=500
+loader_bench input name=row_500 set=decision records=500 result_bytes=498761 cli_bytes=0 pad=9
+loader_bench input name=row_1000 set=decision records=1000 result_bytes=1001261 cli_bytes=0 pad=9
+loader_bench input name=log_500 set=decision records=500 result_bytes=499891 cli_bytes=0 pad=915
+loader_bench input name=log_1000 set=decision records=1000 result_bytes=999891 cli_bytes=0 pad=915
+loader_bench input name=cli_json_1mb set=decision records=1000 result_bytes=287038 cli_bytes=1000001 pad=732
+loader_bench input name=cli_json_2mb set=decision records=2000 result_bytes=574038 cli_bytes=2000001 pad=732
+loader_bench input name=log_result_cap set=informational records=953 result_bytes=952891 cli_bytes=0 pad=915
+loader_bench input name=cli_json_cap set=informational records=1985 result_bytes=569733 cli_bytes=1985001 pad=732
+loader_bench metric=peak_heap input=minimal unit=MiB value=1
+loader_bench metric=peak_heap input=issue_500 unit=MiB value=2
+loader_bench metric=peak_heap input=issue_1000 unit=MiB value=4
+loader_bench metric=peak_heap input=pull_request_500 unit=MiB value=2
+loader_bench metric=peak_heap input=pull_request_1000 unit=MiB value=4
+loader_bench metric=peak_heap input=row_500 unit=MiB value=3
+loader_bench metric=peak_heap input=row_1000 unit=MiB value=5
+loader_bench metric=peak_heap input=log_500 unit=MiB value=2
+loader_bench metric=peak_heap input=log_1000 unit=MiB value=3
+loader_bench metric=peak_heap input=cli_json_1mb unit=MiB value=4
+loader_bench metric=peak_heap input=cli_json_2mb unit=MiB value=7
+loader_bench metric=peak_heap input=log_result_cap unit=MiB value=3
+loader_bench metric=peak_heap input=cli_json_cap unit=MiB value=7
+loader_bench metric=largest_peak_heap input=cli_json_2mb unit=MiB value=7
+loader_bench go=true cap_mib=16 largest_peak_heap_mib=7 rule_cap_mib=16
+```
