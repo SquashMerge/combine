@@ -356,5 +356,19 @@ describe('PanelParamsForm', () => {
     await act(async () => port.saves[0]?.resolve({ approved: true }));
     expect((field('alternate') as HTMLInputElement).value).toBe('acme');
     expect(place().getAttribute('aria-disabled')).toBe('false');
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ alternate: 'acme' });
+  });
+
+  it('a_twin_edited_back_to_the_opening_value_after_a_shared_save_is_sent_as_an_override', async () => {
+    const { port } = mount({ type: twinType({}), settings: settings() });
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    type_('org', 'work');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save gh.org for this space' })[0] as HTMLElement);
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    expect((field('alternate') as HTMLInputElement).value).toBe('work');
+    type_('alternate', 'acme');
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ alternate: 'acme' });
   });
 });

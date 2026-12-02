@@ -218,12 +218,36 @@ export function PanelParamsForm({
     }
   }
 
-  /** The edited other parameters that hold a value; a cleared field is left to its setting or default. */
-  function editedOthers(): { param: ParamListing; value: string }[] {
-    return others
-      .filter(({ param, prefill }) => param.constValue === null && raw[param.name] !== initial(param, prefill?.value ?? null))
-      .map(({ param }) => ({ param, value: raw[param.name] ?? '' }))
-      .filter(({ value }) => value !== '');
+  /**
+   * What the daemon resolves an other parameter to when the request leaves it out: the setting's
+   * current value (the saved one after a save) when it was bound to a setting at open or the setting
+   * has been saved since, else the default.
+   */
+  function resolvedValue(param: ParamListing, prefill: { from: string } | null): ScalarValue | null {
+    const key = param.setting;
+    const current = key === null ? null : (shown.get(key) ?? null);
+    if (key !== null && current !== null) {
+      const opened = settings.values.get(key) ?? null;
+      if (prefill?.from === 'setting' || opened === null || !sameScalar(current, opened)) return current;
+    }
+    return param.default;
+  }
+
+  /** The other parameters whose shown value the daemon wouldn't arrive at on its own, with what to send. */
+  function overriddenOthers(): { param: ParamListing; result: ReturnType<typeof parseField> }[] {
+    const out: { param: ParamListing; result: ReturnType<typeof parseField> }[] = [];
+    for (const { param, prefill } of others) {
+      const baseline = resolvedValue(param, prefill);
+      if (param.constValue !== null) {
+        if (baseline !== null && !sameScalar(baseline, param.constValue)) out.push({ param, result: { value: param.constValue } });
+        continue;
+      }
+      const text = raw[param.name] ?? '';
+      if (text === '') continue;
+      const result = parseField(param, text);
+      if ('error' in result || baseline === null || !sameScalar(baseline, result.value)) out.push({ param, result });
+    }
+    return out;
   }
 
   function params(): Record<string, ScalarValue> | null {
@@ -235,11 +259,8 @@ export function PanelParamsForm({
       if (state.kind === 'saved' && sameScalar(state.value, result.value)) continue;
       out[param.name] = result.value;
     }
-    for (const { param, value } of editedOthers()) {
-      const result = parseField(param, value);
+    for (const { param, result } of overriddenOthers()) {
       if ('error' in result) return null;
-      const state = saveState(param.name);
-      if (state.kind === 'saved' && sameScalar(state.value, result.value)) continue;
       out[param.name] = result.value;
     }
     return out;
