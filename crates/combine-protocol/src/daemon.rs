@@ -76,8 +76,8 @@ pub enum ErrorCode {
     /// The daemon couldn't decode a client frame. The daemon closes.
     Malformed,
     /// Sent in place of `attached` for a terminal the backend doesn't have, and
-    /// for an `end_terminal` or `remove_terminal` naming a terminal the space
-    /// doesn't list.
+    /// for an `end_terminal`, `remove_terminal` or `send_prompt` naming a
+    /// terminal the space or host doesn't list.
     UnknownTerminal,
     /// The backend couldn't attach. Sent in place of `attached`.
     AttachFailed,
@@ -128,6 +128,13 @@ pub enum ErrorCode {
     SettingConflict,
     /// Combine can't write the project's files, so a `save_setting` wrote nothing anywhere.
     ReadOnly,
+    /// A `send_prompt` the terminal's backend or agent can't take: the backend can't type a
+    /// prompt, or the agent isn't one verified to submit a multi-line paste once.
+    NotSupported,
+    /// A `send_prompt` naming a terminal that reports no agent status.
+    NoAgentStatus,
+    /// A `send_prompt` naming a terminal that already has a send in flight; nothing was typed.
+    TerminalBusy,
     /// Anything else.
     Internal,
 }
@@ -333,6 +340,26 @@ pub struct TerminalEnded {
     pub terminal: TermId,
 }
 
+/// What became of a `send_prompt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptOutcome {
+    /// The prompt was typed and submitted.
+    Sent,
+    /// The agent is waiting on something; nothing was typed.
+    Held,
+    /// The prompt was typed but not submitted.
+    Unsubmitted,
+}
+
+/// The prompt was handled, answering a `send_prompt` with that `request`. It
+/// is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptSent {
+    pub request: RequestId,
+    pub outcome: PromptOutcome,
+}
+
 /// The terminal was removed, answering a `remove_terminal` with that
 /// `request`. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +501,7 @@ pub enum DaemonMessage {
     PanelReopened(PanelReopened),
     TerminalEnded(TerminalEnded),
     TerminalRemoved(TerminalRemoved),
+    PromptSent(PromptSent),
     McpOpened(McpOpened),
     /// One JSON-RPC message from the daemon's MCP server.
     Mcp(Mcp),
@@ -514,6 +542,7 @@ impl DaemonMessage {
             Self::PanelReopened(_) => "panel_reopened",
             Self::TerminalEnded(_) => "terminal_ended",
             Self::TerminalRemoved(_) => "terminal_removed",
+            Self::PromptSent(_) => "prompt_sent",
             Self::McpOpened(_) => "mcp_opened",
             Self::Mcp(_) => "mcp",
             Self::Started(_) => "started",
@@ -555,7 +584,7 @@ impl DaemonMessage {
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
     /// `panels`, `panel`, `panel_result`, `execution_manifest`, `panel_approved`,
     /// `panel_created`, `setting_saved`, `space_plugins`, `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
-    /// `mcp_opened` and `mcp`) is queued ahead of output.
+    /// `prompt_sent`, `mcp_opened` and `mcp`) is queued ahead of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {
         match self {
             Self::Gap(gap) if gap.request.is_none() => Some(gap.attachment),
