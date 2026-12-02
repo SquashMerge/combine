@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "name": "pr-issues",
+  "release": "1.0.0",
+  "description": "Test fixture: pull requests joined to their Jira issues",
+  "capabilities": { "cli": ["gh-prs", "jira-issues"] },
+  "panels": {
+    "linked": {
+      "title": "Linked pull requests",
+      "produces": "combine/row@1",
+      "loader": "loader.js",
+      "columns": [
+        { "id": "pr", "label": "PR", "type": "text" },
+        { "id": "title", "label": "Title", "type": "text" },
+        { "id": "issue", "label": "Issue", "type": "text" },
+        { "id": "issue_state", "label": "Issue state", "type": "text" }
+      ],
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["project"],
+        "properties": {
+          "project": {
+            "type": "string",
+            "title": "Jira project",
+            "pattern": "^[A-Z][A-Z0-9_]{0,31}$",
+            "x-combine-setting": "jira.project"
+          }
+        }
+      }
+    }
+  }
+}
