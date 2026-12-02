@@ -484,6 +484,62 @@ describe('App tile chooser Describe', () => {
     expect(chooser()).toBeNull();
   });
 
+  describe('with two agent tiles', () => {
+    const CODEX = terminal('a2', 'codex', 'codex', 'idle', agent('idle'));
+    const bothAgents: LayoutNode = {
+      type: 'split',
+      dir: 'h',
+      ratio: 0.5,
+      a: t1,
+      b: { type: 'tile', id: 't2', panels: [pin('a2')], active: pin('a2') },
+    };
+    const two = () => ({ hosts: hostsOf({ terminals: [CLAUDE, SHELL, CODEX] }), root: bothAgents });
+
+    it('plus_on_one_agents_tile_after_clicking_the_other_names_and_sends_to_the_plus_tiles_agent', async () => {
+      const { promptPort } = await setup(two());
+      fireEvent.click(bodyOf('t2'));
+      fireEvent.click(plus('t1'));
+      expect(option('describe').textContent).toBe('Describe…Ask claude to build it');
+      await toDescribe();
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      await send();
+      expect(promptPort.calls.map((call) => call.terminal)).toEqual(['a1']);
+    });
+
+    it('the_first_open_after_a_click_on_the_agents_own_tile_has_describe_enabled', async () => {
+      await setup(two());
+      fireEvent.click(plus('t1'));
+      expect(isDisabled(option('describe'))).toBe(false);
+      expect(option('describe').textContent).toBe('Describe…Ask claude to build it');
+    });
+
+    it('split_on_an_agents_tile_makes_that_agent_the_recipient', async () => {
+      const { layoutPort, promptPort } = await setup(two());
+      fireEvent.click(bodyOf('t2'));
+      fireEvent.click(tile('t1').getByRole('button', { name: 'Split right' }));
+      expect(option('describe').textContent).toBe('Describe…Ask claude to build it');
+      act(() => layoutPort.push(HOST_A, layoutOf({ ...splitRoot, b: bothAgents.b }, '2')));
+      await toDescribe();
+      await send();
+      expect(promptPort.calls.map((call) => call.terminal)).toEqual(['a1']);
+    });
+
+    it('a_recipient_that_changes_while_the_chooser_is_open_is_shown_and_needs_a_fresh_send', async () => {
+      const { hostsPort, promptPort } = await setup(two());
+      fireEvent.click(plus('t1'));
+      await toDescribe();
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      act(() =>
+        hostsPort.push(hostsOf({ terminals: [CLAUDE, SHELL, CODEX], revision: '2', backend: { id: 'herdr-core', instance: 'core-b' } })),
+      );
+      await act(async () => {});
+      await send();
+      expect(promptPort.calls).toHaveLength(0);
+      expect(chooser()).not.toBeNull();
+      expect(screen.getByRole('alert')).toBeTruthy();
+    });
+  });
+
   it('an_unsubmitted_request_closes_the_chooser_and_says_so', async () => {
     const { promptPort } = await setup();
     promptPort.setOutcome('unsubmitted');

@@ -809,6 +809,30 @@ export function App({
     [openTerminal, viewed],
   );
 
+  // Remembers the agent a tile shows, as that tile gains the focus by a gesture. It reads the layout of
+  // this render, so a tab click records the tab it just showed. Only a terminal the space itself lists
+  // counts (a pinned tab can show another space's), and only while the backend instance is known. The
+  // ref is updated at once, so a chooser opened by the same gesture resolves its recipient from it.
+  const recordTileAgent = useCallback(
+    (tile: string) => {
+      if (selected === null) return;
+      if (shownLayout === null || restoredTiles === null || terminalTabs === null) return;
+      const instance = terminalTabs.backend?.instance ?? null;
+      if (instance === null) return;
+      const shown = shownTerminal(shownLayout.root, tile, restoredTiles.activeTabs, terminalTabs);
+      if (shown === null || !terminalTabs.spaceTerminals.some((terminal) => terminal.id === shown.id)) return;
+      const next = noteFocusedTerminal(lastAgentsRef.current, selected, shown, instance);
+      if (next === lastAgentsRef.current) return;
+      lastAgentsRef.current = next;
+      setLastAgents(next);
+    },
+    [restoredTiles, selected, shownLayout, terminalTabs],
+  );
+
+  useEffect(() => {
+    if (focusGesture !== null) recordTileAgent(focusGesture.tile);
+  }, [focusGesture]);
+
   // Opens the picker for a tile, only on a gesture and only over a live, writable layout. Only the
   // chooser's Plugin option calls it.
   const openPicker = useCallback(
@@ -822,13 +846,16 @@ export function App({
 
   // Opens the tile chooser for a tile, on the picker's terms.
   const openChooser = useCallback(
-    (space: SpaceKey, tile: string, keyHeld: boolean, awaitingSplit = false) => {
+    (space: SpaceKey, tile: string, keyHeld: boolean, awaitingSplit = false, gestureTile = tile) => {
       if (panelPort === undefined || !layoutEditable || selectedId === null) return;
       if (spaceKeyId(space) !== selectedId) return;
+      // The gesture's own tile is the last-focused one even when the click didn't focus anything
+      // (WKWebView doesn't focus a clicked button), so the recipient is settled before the chooser reads it.
+      recordTileAgent(gestureTile);
       setPicker(null);
       setChooser({ space, tile, keyHeld, awaitingSplit });
     },
-    [layoutEditable, panelPort, selectedId],
+    [layoutEditable, panelPort, recordTileAgent, selectedId],
   );
 
   const splitTile = useCallback(
@@ -841,7 +868,7 @@ export function App({
         setPicker((current) => (current !== null && current.tile === created ? null : current));
       });
       if (refused) return;
-      if (created !== null && selected !== null) openChooser(selected, created, enterDown.current, true);
+      if (created !== null && selected !== null) openChooser(selected, created, enterDown.current, true, tile);
     },
     [layout, openChooser, selected],
   );
@@ -865,19 +892,6 @@ export function App({
       current.hosts.length,
     );
   }, [chooser, promptPort]);
-
-  // A tile gained the focus by a gesture: remember its agent. It reads the layout of this render, so a
-  // tab click records the tab it just showed. Only a terminal the space itself lists counts (a pinned
-  // tab can show another space's), and only while the backend instance is known.
-  useEffect(() => {
-    if (focusGesture === null || selected === null) return;
-    if (shownLayout === null || restoredTiles === null || terminalTabs === null) return;
-    const instance = terminalTabs.backend?.instance ?? null;
-    if (instance === null) return;
-    const shown = shownTerminal(shownLayout.root, focusGesture.tile, restoredTiles.activeTabs, terminalTabs);
-    if (shown === null || !terminalTabs.spaceTerminals.some((terminal) => terminal.id === shown.id)) return;
-    setLastAgents((current) => noteFocusedTerminal(current, selected, shown, instance));
-  }, [focusGesture]);
 
   // A started terminal is pinned in its target tile once the host lists it, or opened as the rail's
   // Add terminal does when the space or the tile is no longer there.

@@ -450,6 +450,45 @@ describe('TileChooser Describe step', () => {
     expect(view.promptPort?.calls).toHaveLength(0);
   });
 
+  it('send_to_a_different_terminal_than_the_one_shown_updates_the_recipient_and_needs_a_fresh_send', async () => {
+    const view = await toDescribe();
+    type('a chart');
+    const other: DescribeOption = {
+      enabled: true,
+      agent: { ...AGENT, id: 'hc:other' as TermId, name: 'codex' },
+      session: SESSION,
+      label: 'codex',
+    };
+    view.describeNow.mockReturnValue(other);
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    expect(view.promptPort?.calls).toHaveLength(0);
+    expect(screen.getByText('Sends to codex')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('codex');
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    expect(view.promptPort?.calls).toEqual([
+      { hostId: HOST, terminal: 'hc:other', text: describeRequest('t1', 'a chart'), expected: SESSION },
+    ]);
+    expect(view.onSent).toHaveBeenCalledTimes(1);
+  });
+
+  it('send_on_a_new_backend_instance_than_the_one_shown_sends_nothing_until_confirmed', async () => {
+    const view = await toDescribe();
+    type('a chart');
+    const moved: ActionSession = { connectionNumber: '4' as DecimalU64, instance: 'core-2' };
+    view.describeNow.mockReturnValue({ ...ENABLED, session: moved });
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    expect(view.promptPort?.calls).toHaveLength(0);
+    expect(screen.getByRole('alert')).toBeTruthy();
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    expect(view.promptPort?.calls).toEqual([
+      { hostId: HOST, terminal: 'hc:agent', text: describeRequest('t1', 'a chart'), expected: moved },
+    ]);
+  });
+
   it('a_send_while_the_tile_is_awaited_does_nothing', async () => {
     const view = await toDescribe({ waiting: true });
     type('a chart');

@@ -4,6 +4,7 @@ import type { PromptPort, SpawnPort } from '../ipc/port';
 import type { HostId, TermId } from '../model/ids';
 import type { SpacePlugins } from '../model/panels';
 import type { SpaceKey } from '../model/space';
+import { sameSession } from '../model/terminalActions';
 import {
   DESCRIBE_MAX_LENGTH,
   type DescribeOption,
@@ -177,14 +178,15 @@ export function TileChooser({
   const [sending, setSending] = useState(false);
   const [text, setText] = useState('');
   const [failure, setFailure] = useState<string | null>(null);
-  // The Describe option as it stood when the chooser opened; Send reads it again.
-  const [opened] = useState(describeNow);
+  // The Describe option as shown: read when the chooser opens and replaced when Send finds the
+  // recipient changed, so what the user sees is always what Send would use.
+  const [shown, setShown] = useState(describeNow);
 
   const busy = starting || sending;
   const herdr = herdrOption(spawnPort !== undefined);
   const plugin = pluginOption(listing);
   const describe: DescribeOption =
-    promptPort === undefined ? { enabled: false, reason: NO_PROMPT_PORT } : opened;
+    promptPort === undefined ? { enabled: false, reason: NO_PROMPT_PORT } : shown;
   const request = describeRequest(tile, text);
   const sendDisabled = request === null || waiting || busy || !describe.enabled;
 
@@ -283,7 +285,15 @@ export function TileChooser({
     if (sendDisabled || promptPort === undefined) return;
     const now = describeNow();
     if (!now.enabled) {
+      setShown(now);
       setFailure(now.reason);
+      return;
+    }
+    // Only the recipient the dialog shows may receive the request: a different agent, or the same
+    // one on another backend instance, is shown first and needs a fresh Send.
+    if (!describe.enabled || now.agent.id !== describe.agent.id || !sameSession(now.session, describe.session)) {
+      setShown(now);
+      setFailure(`The agent for this request changed. It now goes to ${now.label}: press Send again to confirm.`);
       return;
     }
     const built = describeRequest(tile, text);
