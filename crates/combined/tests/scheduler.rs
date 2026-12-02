@@ -3573,7 +3573,8 @@ fn bad_topics_or_keep_are_invalid_params() {
         .map(|n| format!("agent/t{n}"))
         .collect::<Vec<_>>()
         .join(" ");
-    let cases: Vec<(&str, Vec<(&str, Value)>, Option<&str>)> = vec![
+    type Case<'a> = (&'a str, Vec<(&'a str, Value)>, Option<&'a str>);
+    let cases: Vec<Case<'_>> = vec![
         (
             "unknown",
             vec![("topics", json!("bogus.topic"))],
