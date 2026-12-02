@@ -35,6 +35,8 @@ interface Intent {
   ops: LayoutOp[];
   requires: Requirement[];
   stale: boolean;
+  /** Called when the intent is given up on instead of applied, after its notice. */
+  onRefused?: () => void;
 }
 
 interface InFlight {
@@ -75,15 +77,19 @@ export class LayoutQueue {
     this.newTileId = newTileId;
   }
 
-  enqueue(ops: LayoutOp[], requires: Requirement[] = []): void {
-    this.intents.push({ ops, requires, stale: false });
+  enqueue(ops: LayoutOp[], requires: Requirement[] = [], onRefused?: () => void): void {
+    this.intents.push({ ops, requires, stale: false, ...(onRefused === undefined ? {} : { onRefused }) });
     this.pump();
   }
 
-  split(tile: string, dir: SplitDirection, panel: string | null = null): void {
-    this.enqueue([
-      { op: 'split_tile', tile, dir, newTile: this.newTileId(), ratio: SPLIT_RATIO, panel },
-    ]);
+  /**
+   * Splits `tile` and returns the ID the new tile will have once the daemon applies it. `onRefused`
+   * runs if the split is given up on, so a caller waiting for the new tile can stop waiting.
+   */
+  split(tile: string, dir: SplitDirection, panel: string | null = null, onRefused?: () => void): string {
+    const newTile = this.newTileId();
+    this.enqueue([{ op: 'split_tile', tile, dir, newTile, ratio: SPLIT_RATIO, panel }], [], onRefused);
+    return newTile;
   }
 
   close(tile: string): void {
@@ -172,15 +178,20 @@ export class LayoutQueue {
     this.flight = null;
     if (reply.kind === 'ok') return;
     if (reply.code !== STALE_LAYOUT) {
-      this.onNotice(reply.message);
+      this.refuse(flight.intent, reply.message);
       return;
     }
     this.stale(flight);
   }
 
+  private refuse(intent: Intent, message: string): void {
+    this.onNotice(message);
+    intent.onRefused?.();
+  }
+
   private stale({ intent, base }: InFlight): void {
     if (intent.stale) {
-      this.onNotice(STALE_NOTICE);
+      this.refuse(intent, STALE_NOTICE);
       return;
     }
     intent.stale = true;
@@ -211,7 +222,7 @@ export class LayoutQueue {
       !intent.ops.every((op) => opTiles(op).every((tile) => tiles.has(tile))) ||
       !intent.requires.every(holds)
     ) {
-      this.onNotice(STALE_NOTICE);
+      this.refuse(intent, STALE_NOTICE);
       return;
     }
     const flight: InFlight = { intent, base: held.layoutRevision, request: null };
@@ -233,8 +244,9 @@ export class LayoutQueue {
         if (generation !== this.generation) return;
         this.flight = null;
         this.early.clear();
-        this.intents.length = 0;
-        this.onNotice(errorText(cause));
+        const dropped = this.intents.splice(0);
+        this.refuse(intent, errorText(cause));
+        for (const other of dropped) other.onRefused?.();
       },
     );
   }

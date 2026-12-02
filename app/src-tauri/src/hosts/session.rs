@@ -8,7 +8,7 @@ use std::thread;
 
 use combine_protocol::{
     read_message, write_message, ClientMessage, DaemonMessage, ErrorCode, HostId, LayoutSnapshot,
-    Panels, ReadError, RequestId, WatchTerminals,
+    Panels, ReadError, RequestId, SpacePlugins, WatchTerminals,
 };
 
 use super::attachments::Attachments;
@@ -27,6 +27,7 @@ pub trait LayoutSink: Send + Sync {
     fn layout_error(&self, host_id: &HostId, request: RequestId, code: ErrorCode, message: String);
     fn layout_disconnected(&self, host_id: &HostId);
     fn panels(&self, _host_id: &HostId, _panels: Panels) {}
+    fn space_plugins(&self, _host_id: &HostId, _plugins: SpacePlugins) {}
     fn panel_reply(&self, _host_id: &HostId, _reply: PanelReply) {}
     fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
 }
@@ -150,6 +151,9 @@ impl SessionPhase for LivePhase {
                             events.layout(host_id, reply.request, reply.layout);
                         }
                         DaemonMessage::Panels(panels) => events.panels(host_id, panels),
+                        DaemonMessage::SpacePlugins(plugins) => {
+                            events.space_plugins(host_id, plugins);
+                        }
                         DaemonMessage::Panel(panel) => {
                             events.panel_reply(host_id, PanelReply::Panel(panel));
                         }
@@ -170,6 +174,12 @@ impl SessionPhase for LivePhase {
                         }
                         DaemonMessage::PanelReopened(reopened) => {
                             events.panel_reply(host_id, PanelReply::Reopened(reopened));
+                        }
+                        DaemonMessage::PanelCreated(created) => {
+                            events.panel_reply(host_id, PanelReply::Created(created));
+                        }
+                        DaemonMessage::SettingSaved(saved) => {
+                            events.panel_reply(host_id, PanelReply::SettingSaved(saved));
                         }
                         DaemonMessage::TerminalEnded(ended) => {
                             events
@@ -278,6 +288,7 @@ mod tests {
         PanelPinned, PanelReopened, PanelResult, PanelState, PanelSummary, Renderer,
         ResultDescriptor, ResultJson,
     };
+    use combine_protocol::{PanelCreated, SettingSaved, SettingsListing, SettingsState};
 
     use super::super::attachments::StreamId;
     use super::super::link::{ticking_reader, Connector, Link};
@@ -780,6 +791,9 @@ mod tests {
         fn panels(&self, host_id: &HostId, panels: Panels) {
             self.0.panels(host_id, panels);
         }
+        fn space_plugins(&self, host_id: &HostId, plugins: SpacePlugins) {
+            self.0.space_plugins(host_id, plugins);
+        }
         fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {
             self.0.panel_reply(host_id, reply);
         }
@@ -1178,6 +1192,72 @@ mod tests {
                     message: "the space has no panel".to_string(),
                 }
             )
+        );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    fn space_plugins_message(request: Option<RequestId>) -> SpacePlugins {
+        SpacePlugins {
+            request,
+            space: "/work".to_string(),
+            plugins: Vec::new(),
+            skipped: Vec::new(),
+            settings: SettingsListing {
+                state: SettingsState::Missing,
+                values: BTreeMap::new(),
+                reason: None,
+            },
+        }
+    }
+
+    #[test]
+    fn space_plugins_reaches_the_layout_sink() {
+        let (mut rig, received) = layout_rig();
+        let host = host_id(HOST_A);
+        let answer = space_plugins_message(Some(RequestId(7)));
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::SpacePlugins(answer.clone()),
+        )
+        .expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::SpacePlugins(host.clone(), answer)
+        );
+        let push = space_plugins_message(None);
+        write_message(&mut rig.daemon, &DaemonMessage::SpacePlugins(push.clone())).expect("write");
+        assert_eq!(recv(&received), LayoutEvent::SpacePlugins(host, push));
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    #[test]
+    fn panel_created_and_setting_saved_reach_the_panel_sink() {
+        let (mut rig, received) = layout_rig();
+        let host = host_id(HOST_A);
+        let created = PanelCreated {
+            request: RequestId(21),
+            space: "/work".to_string(),
+            panel: "panel-3".to_string(),
+        };
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::PanelCreated(created.clone()),
+        )
+        .expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host.clone(), PanelReply::Created(created))
+        );
+        let saved = SettingSaved {
+            request: RequestId(22),
+            space: "/work".to_string(),
+            key: "gh.state".to_string(),
+            approved: true,
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::SettingSaved(saved.clone())).expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host, PanelReply::SettingSaved(saved))
         );
         assert_eq!(end_session(rig), SessionEnd::Closed);
     }

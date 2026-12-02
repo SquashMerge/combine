@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { HostsSnapshot } from '../../src/model/hosts';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import { PANELS_LOADING, type PanelList, type PanelsEvent } from '../../src/model/panels';
+import { PANELS_LOADING, type PanelList, type PanelsEvent, type SpacePlugins } from '../../src/model/panels';
 import type { SpaceKey } from '../../src/model/space';
 import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
@@ -44,6 +44,33 @@ const listEvent = (path: string, l: PanelList = list(path), hostId: HostId = HOS
   hostId,
   request: null,
   list: l,
+});
+
+function listing(path: string, release = '1.0.0'): SpacePlugins {
+  return {
+    space: path,
+    plugins: [
+      {
+        name: 'gh',
+        major: 1,
+        release,
+        scope: 'host',
+        description: null,
+        availability: 'available',
+        message: null,
+        types: [],
+      },
+    ],
+    skipped: [],
+    settings: { state: 'missing', values: new Map(), reason: null },
+  };
+}
+
+const pluginsEvent = (path: string, l: SpacePlugins = listing(path), hostId: HostId = HOST_A): PanelsEvent => ({
+  kind: 'space_plugins',
+  hostId,
+  request: null,
+  plugins: l,
 });
 
 function mount(layoutPort: MemoryLayoutPort, panelPort: MemoryPanelPort | undefined) {
@@ -176,5 +203,66 @@ describe('useSpaceLayout panels', () => {
     act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
     expect(view.result.current.currentPanels(ONE)).toBeNull();
     expect(view.result.current.currentSnapshot(ONE)).toBeNull();
+  });
+
+  it('holds the watched space plugin listing', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    expect(view.result.current.plugins).toBeNull();
+    act(() => panelPort.emit(pluginsEvent('/src/one')));
+    expect(view.result.current.plugins?.plugins[0]?.release).toBe('1.0.0');
+    act(() => panelPort.emit(pluginsEvent('/src/one', listing('/src/one', '1.1.0'))));
+    expect(view.result.current.plugins?.plugins[0]?.release).toBe('1.1.0');
+  });
+
+  it('ignores a listing for another space or host', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    act(() => panelPort.emit(pluginsEvent('/src/two')));
+    act(() => panelPort.emit(pluginsEvent('/src/one', listing('/src/one'), 'other-host' as HostId)));
+    expect(view.result.current.plugins).toBeNull();
+  });
+
+  it('has no listing without a panel port', async () => {
+    const view = mount(new MemoryLayoutPort(), undefined);
+    await settle();
+    expect(view.result.current.plugins).toBeNull();
+    expect(view.result.current.currentPlugins(ONE)).toBeNull();
+  });
+
+  it('drops the listing on a disconnect and on another space', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    act(() => panelPort.emit(pluginsEvent('/src/one')));
+    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    expect(view.result.current.plugins).toBeNull();
+    expect(view.result.current.currentPlugins(ONE)).toBeNull();
+    act(() => panelPort.emit(pluginsEvent('/src/one')));
+    expect(view.result.current.plugins).not.toBeNull();
+    view.rerender({ hosts: hosts(), selected: { hostId: HOST_A, path: '/src/two' } });
+    await settle();
+    expect(view.result.current.plugins).toBeNull();
+    view.rerender({ hosts: hosts(), selected: null });
+    expect(view.result.current.plugins).toBeNull();
+  });
+
+  it('currentPlugins returns a listing delivered before the next render', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    act(() => panelPort.emit(pluginsEvent('/src/one')));
+    const rendered = view.result.current;
+    const reactEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    reactEnvironment.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      panelPort.emit(pluginsEvent('/src/one', listing('/src/one', '2.0.0')));
+    } finally {
+      reactEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
+    }
+    expect(rendered.currentPlugins(ONE)?.plugins[0]?.release).toBe('2.0.0');
+    expect(rendered.currentPlugins({ hostId: HOST_A, path: '/src/two' })).toBeNull();
   });
 });

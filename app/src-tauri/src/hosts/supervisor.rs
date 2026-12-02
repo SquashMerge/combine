@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use combine_protocol::{
     read_message, DaemonMessage, ErrorCode, HostId, LayoutSnapshot, Panels, ReadError, RequestId,
+    SpacePlugins,
 };
 
 use super::backoff::Backoff;
@@ -152,6 +153,8 @@ pub trait HostEvents: Send + Sync {
     fn spawn_reply(&self, _host_id: &HostId, _reply: SpawnReply) {}
     /// A space's panel list: the reply to a layout watch, or a push after a change.
     fn panels(&self, _host_id: &HostId, _panels: Panels) {}
+    /// A space's plugin listing: the reply to a layout watch, or a push after a change.
+    fn space_plugins(&self, _host_id: &HostId, _plugins: SpacePlugins) {}
     /// A reply to a panel fetch, or the end of the session that could still answer one.
     fn panel_reply(&self, _host_id: &HostId, _reply: PanelReply) {}
     /// A reply to an end or remove request, or the end of the session that could still answer one.

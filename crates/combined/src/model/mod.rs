@@ -45,15 +45,16 @@ pub use plugin_manifest::{
 };
 pub use space::{RootKind, Space, SpaceId};
 pub use space_files::{
-    parse_plugin_lock, parse_space_settings, LockEntry, PluginLock, SpaceFile, SpaceSettings,
-    PLUGIN_LOCK_ENTRIES_MAX, PLUGIN_LOCK_MAX_BYTES, SPACE_SETTINGS_KEYS_MAX,
-    SPACE_SETTINGS_MAX_BYTES,
+    encode_space_settings, parse_plugin_lock, parse_space_settings, LockEntry, PluginLock,
+    SpaceFile, SpaceSettings, PLUGIN_LOCK_ENTRIES_MAX, PLUGIN_LOCK_MAX_BYTES,
+    SPACE_SETTINGS_KEYS_MAX, SPACE_SETTINGS_MAX_BYTES,
 };
 pub use strict_json::{parse_strict, StrictJsonError, StrictValue, STRICT_DEPTH_MAX};
 pub use terminal::{SpawnSpec, TermEvent, TermInfo, TermState};
 pub use time::Millis;
 pub use trust_file::{
     parse_trust_file, ManifestApproval, Origin, PluginInstall, Scope, TrustFile, TrustFileError,
-    TrustFileErrorKind, APPROVALS_PER_ORIGIN_MAX, APPROVAL_PANEL_MAX_BYTES, APPROVAL_SETTINGS_MAX,
-    INSTALLS_MAX, TRUST_MAX_BYTES, TRUST_PATH_MAX_BYTES, TRUST_VERSION,
+    TrustFileErrorKind, ValueApproval, APPROVALS_PER_ORIGIN_MAX, APPROVAL_PANEL_MAX_BYTES,
+    APPROVAL_SETTINGS_MAX, INSTALLS_MAX, TRUST_MAX_BYTES, TRUST_PATH_MAX_BYTES, TRUST_VERSION,
+    VALUE_APPROVALS_MAX, VALUE_APPROVAL_VALUE_MAX_BYTES,
 };

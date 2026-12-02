@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-use combine_protocol::{ClientMessage, ErrorCode, HostId, LayoutSnapshot, Panels, RequestId};
+use combine_protocol::{
+    ClientMessage, ErrorCode, HostId, LayoutSnapshot, Panels, RequestId, SpacePlugins,
+};
 
 use super::attachments::{Attachments, TerminalSink};
 use super::config::{HostConfig, HostsStore, Transport};
@@ -200,6 +202,10 @@ impl HostEvents for Inner {
 
     fn panels(&self, host_id: &HostId, panels: Panels) {
         self.deps.layout_sink.panels(host_id, panels);
+    }
+
+    fn space_plugins(&self, host_id: &HostId, plugins: SpacePlugins) {
+        self.deps.layout_sink.space_plugins(host_id, plugins);
     }
 
     fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {
@@ -645,7 +651,7 @@ mod tests {
     #[test]
     fn panel_events_reach_the_layout_sink() {
         use super::super::testing::LayoutEvent;
-        use combine_protocol::{Panel, PanelState, Renderer};
+        use combine_protocol::{Panel, PanelState, Renderer, SettingsListing, SettingsState};
 
         let dir = ShortTempDir::new();
         let (sink, snapshots) = RecordingSink::new();
@@ -682,11 +688,27 @@ mod tests {
             descriptor: None,
             result: None,
         };
+        let plugins = SpacePlugins {
+            request: None,
+            space: "/work".to_string(),
+            plugins: Vec::new(),
+            skipped: Vec::new(),
+            settings: SettingsListing {
+                state: SettingsState::Missing,
+                values: Default::default(),
+                reason: None,
+            },
+        };
         events.panels(&host, list.clone());
+        events.space_plugins(&host, plugins.clone());
         events.panel_reply(&host, PanelReply::Panel(panel.clone()));
         events.panel_reply(&host, PanelReply::Disconnected);
         let recv = |rx: &Receiver<LayoutEvent>| rx.recv_timeout(super::super::testing::WAIT);
         assert_eq!(recv(&received), Ok(LayoutEvent::Panels(host.clone(), list)));
+        assert_eq!(
+            recv(&received),
+            Ok(LayoutEvent::SpacePlugins(host.clone(), plugins))
+        );
         assert_eq!(
             recv(&received),
             Ok(LayoutEvent::PanelReply(

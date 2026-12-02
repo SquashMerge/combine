@@ -6,20 +6,33 @@ use std::collections::BTreeMap;
 use combine_protocol::{
     ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, ManifestParam, Panel,
     PanelError, PanelLifetime, PanelPinned, PanelRefresh, PanelResult, PanelState, PanelSummary,
-    Panels, ParamSource, PluginPanel, RefreshKind, Renderer, RequestId, ResultAnnouncement,
-    ResultJson, ResultMark, SkippedPanel, WireMessage,
+    PanelTypeListing, Panels, ParamListing, ParamSource, ParamType, PluginAvailability,
+    PluginEntry, PluginPanel, PluginScope, RefreshKind, Renderer, RequestId, ResultAnnouncement,
+    ResultJson, ResultMark, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
+    SkippedPlugin, SpacePlugins, StringFormat, WireMessage,
 };
 
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
 use crate::core::params::ParamLevel;
+use crate::core::plugin_listing::{
+    ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
+};
 use crate::core::records_panel::{records_parts, result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
-use crate::model::{Lifetime, PanelBody, RefreshPolicy, SpaceId};
+use crate::model::{
+    Lifetime, PanelBody, ParamFormat, ParamKind, ParamProperty, RefreshPolicy, Scope, SpaceId,
+};
 
 /// The `error` of a `panels` message for a space whose panels aren't read yet.
 pub const PANELS_LOADING: &str = "the space's panels are loading";
 /// The `reason` of a panel left out of a `panels` message so it fits one frame.
 pub const TRIMMED_REASON: &str = "the panel list is larger than one frame; this panel isn't listed";
+/// The `reason` of a plugin left out of a `space_plugins` message so it fits one frame.
+pub const PLUGINS_TRIMMED_REASON: &str =
+    "the plugin list is larger than one frame; this plugin isn't listed";
+/// What an `error` says in place of a `space_plugins` message that can't be framed at all.
+pub const PLUGINS_UNFRAMEABLE: &str = "the plugin list is larger than one frame";
+
 /// What a `panels` message's `error` says when closed panels were left out to fit one frame.
 pub const CLOSED_TRIMMED: &str =
     "the panel list is larger than one frame; some closed panels aren't listed";
@@ -452,4 +465,147 @@ fn merge_skipped(skipped: &[SkippedPanel], trimmed: &[PanelSummary]) -> Vec<Skip
         }
     }
     merged
+}
+
+fn scalar(value: &serde_json::Value) -> Option<ScalarValue> {
+    ScalarValue::try_from(value.clone()).ok()
+}
+
+fn param_listing(name: &str, prop: &ParamProperty, required: bool) -> ParamListing {
+    ParamListing {
+        name: name.to_owned(),
+        kind: match prop.kind {
+            ParamKind::String => ParamType::String,
+            ParamKind::Integer => ParamType::Integer,
+            ParamKind::Number => ParamType::Number,
+            ParamKind::Boolean => ParamType::Boolean,
+        },
+        title: prop.title.clone(),
+        description: prop.description.clone(),
+        required,
+        default: prop.default.as_ref().and_then(scalar),
+        enum_values: prop
+            .enum_values
+            .as_ref()
+            .map(|values| values.iter().filter_map(scalar).collect()),
+        const_value: prop.const_value.as_ref().and_then(scalar),
+        minimum: prop.minimum.clone(),
+        maximum: prop.maximum.clone(),
+        min_length: prop.min_length,
+        max_length: prop.max_length,
+        pattern: prop.pattern.as_ref().map(|pattern| pattern.text.clone()),
+        format: prop.format.map(|format| match format {
+            ParamFormat::DateTime => StringFormat::DateTime,
+            ParamFormat::Uri => StringFormat::Uri,
+        }),
+        setting: prop.setting.clone(),
+    }
+}
+
+fn type_listing(listed: &ListedType) -> PanelTypeListing {
+    PanelTypeListing {
+        reference: listed.reference.clone(),
+        panel_type: listed.panel_type.clone(),
+        title: listed.title.clone(),
+        produces: listed.produces.clone(),
+        params: listed
+            .params
+            .properties
+            .iter()
+            .map(|(name, prop)| param_listing(name, prop, listed.params.required.contains(name)))
+            .collect(),
+    }
+}
+
+fn plugin_entry(listed: &ListedPlugin) -> PluginEntry {
+    PluginEntry {
+        name: listed.name.clone(),
+        major: listed.major,
+        release: listed.release.to_string(),
+        scope: match listed.scope {
+            Scope::Host => PluginScope::Host,
+            Scope::Project(_) => PluginScope::Project,
+        },
+        description: listed.description.clone(),
+        availability: match listed.availability {
+            ListedAvailability::Available => PluginAvailability::Available,
+            ListedAvailability::PluginUnavailable => PluginAvailability::PluginUnavailable,
+            ListedAvailability::LockfileMismatch => PluginAvailability::LockfileMismatch,
+            ListedAvailability::LockfileUnusable => PluginAvailability::LockfileUnusable,
+        },
+        message: listed.message.clone(),
+        types: listed.types.iter().map(type_listing).collect(),
+    }
+}
+
+fn settings_listing(settings: &SettingsView) -> SettingsListing {
+    match settings {
+        SettingsView::Loading => SettingsListing {
+            state: SettingsState::Loading,
+            values: BTreeMap::new(),
+            reason: None,
+        },
+        SettingsView::Missing => SettingsListing {
+            state: SettingsState::Missing,
+            values: BTreeMap::new(),
+            reason: None,
+        },
+        SettingsView::Loaded(values) => SettingsListing {
+            state: SettingsState::Loaded,
+            values: values
+                .iter()
+                .filter_map(|(key, value)| Some((key.clone(), scalar(value)?)))
+                .collect(),
+            reason: None,
+        },
+        SettingsView::Unusable(reason) => SettingsListing {
+            state: SettingsState::Unusable,
+            values: BTreeMap::new(),
+            reason: Some(reason.clone()),
+        },
+    }
+}
+
+/// The `space_plugins` message for `listing`. When it passes one frame, the longest prefix of the
+/// plugins that fits is kept and each plugin after it is named in `skipped` with
+/// [`PLUGINS_TRIMMED_REASON`]; a message that still can't be framed is an `internal` error with
+/// [`PLUGINS_UNFRAMEABLE`] instead.
+pub fn space_plugins(
+    request: Option<RequestId>,
+    space: &SpaceId,
+    listing: &SpaceListing,
+) -> DaemonMessage {
+    let entries: Vec<PluginEntry> = listing.plugins.iter().map(plugin_entry).collect();
+    let settings = settings_listing(&listing.settings);
+    let body = |kept: usize| SpacePlugins {
+        request: Some(RequestId(u64::MAX)),
+        space: space.0.clone(),
+        plugins: entries[..kept].to_vec(),
+        skipped: entries[kept..]
+            .iter()
+            .map(|entry| SkippedPlugin {
+                plugin: format!("{}@{}", entry.name, entry.major),
+                reason: PLUGINS_TRIMMED_REASON.to_owned(),
+            })
+            .collect(),
+        settings: settings.clone(),
+    };
+    let fits = |kept: usize| DaemonMessage::SpacePlugins(body(kept)).encode().is_ok();
+    let kept = if fits(entries.len()) {
+        Some(entries.len())
+    } else {
+        largest_fitting(entries.len(), fits)
+    };
+    match kept {
+        Some(kept) => DaemonMessage::SpacePlugins(SpacePlugins {
+            request,
+            ..body(kept)
+        }),
+        None => DaemonMessage::Error(ErrorMessage {
+            code: ErrorCode::Internal,
+            message: PLUGINS_UNFRAMEABLE.to_owned(),
+            request,
+            attachment: None,
+        }),
+    }
 }

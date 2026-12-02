@@ -8,6 +8,7 @@ import type {
   PanelResultContent,
   PanelsEvent,
   RenderReport,
+  ScalarValue,
 } from '../model/panels';
 import type { SpawnSource, TemplateList } from '../model/spawn';
 import type { ActionSession } from '../model/terminalActions';
@@ -90,6 +91,23 @@ export interface PanelPort {
   pinPanel(hostId: HostId, space: string, panel: string): Promise<void>;
   /** Shows a closed panel again in `tile`, or where the daemon decides when null; resolves when the daemon says it is shown; rejects with PanelRequestError. */
   reopenPanel(hostId: HostId, space: string, panel: string, tile: string | null): Promise<void>;
+  /** Makes a panel from the plugin panel type `plugin` (`<plugin>@<major>/<panel type>`) and places it in `tile`, or where the daemon decides when null; resolves with the new panel's ID; rejects with PanelRequestError. */
+  createAndPlace(
+    hostId: HostId,
+    space: string,
+    plugin: string,
+    params: Readonly<Record<string, ScalarValue>>,
+    title: string | null,
+    tile: string | null,
+  ): Promise<string>;
+  /** Saves a space setting, as it was shown: `expected` is the value the form saw (null for a key not set). Resolves when the daemon says it is saved, with `approved` false when its approval was not recorded; rejects with PanelRequestError (code `setting_conflict` when the file moved on, `read_only` when Combine cannot write the project's files). */
+  saveSetting(
+    hostId: HostId,
+    space: string,
+    key: string,
+    value: ScalarValue,
+    expected: ScalarValue | null,
+  ): Promise<{ approved: boolean }>;
   /** Resolves true when the command was accepted, false otherwise; never rejects. */
   reportRender(hostId: HostId, report: RenderReport): Promise<boolean>;
 }

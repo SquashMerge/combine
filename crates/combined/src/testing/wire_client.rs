@@ -5,22 +5,31 @@ use std::io::Write;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
     read_message, write_message, Ack, AttachRequestOptions, AttachmentId, ClientMessage, Cursor,
-    DaemonMessage, Display, RequestId, TermId, Welcome,
+    DaemonMessage, Display, RequestId, SpacePlugins, TermId, Welcome,
 };
 
 /// How long a test waits for the daemon to send something before it fails.
 pub const RECV_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A client of the daemon's socket. A thread decodes the daemon's frames as they arrive.
+///
+/// The `space_plugins` messages a watch brings are set aside by default, so a test written
+/// before protocol 12 reads the stream it always read. Read them with
+/// [`WireClient::space_plugins`], or keep them in the stream with
+/// [`WireClient::keep_space_plugins_inline`].
 pub struct WireClient {
     stream: UnixStream,
     frames: mpsc::Receiver<(Instant, DaemonMessage)>,
+    listings: mpsc::Receiver<(Instant, SpacePlugins)>,
+    inline: Arc<AtomicBool>,
 }
 
 impl WireClient {
@@ -29,14 +38,29 @@ impl WireClient {
         let stream = UnixStream::connect(socket).unwrap();
         let mut reader = stream.try_clone().unwrap();
         let (sender, frames) = mpsc::channel();
+        let (listing_sender, listings) = mpsc::channel();
+        let inline = Arc::new(AtomicBool::new(false));
+        let keep_inline = Arc::clone(&inline);
         thread::spawn(move || {
             while let Ok(Some(message)) = read_message::<DaemonMessage, _>(&mut reader) {
-                if sender.send((Instant::now(), message)).is_err() {
+                let at = Instant::now();
+                let sent = match message {
+                    DaemonMessage::SpacePlugins(listing) if !keep_inline.load(Ordering::SeqCst) => {
+                        listing_sender.send((at, listing)).is_ok()
+                    }
+                    message => sender.send((at, message)).is_ok(),
+                };
+                if !sent {
                     break;
                 }
             }
         });
-        WireClient { stream, frames }
+        WireClient {
+            stream,
+            frames,
+            listings,
+            inline,
+        }
     }
 
     /// Connects and says `hello` at the current protocol version.
@@ -66,6 +90,22 @@ impl WireClient {
     pub fn try_send_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.stream.write_all(bytes)?;
         self.stream.flush()
+    }
+
+    /// From now on `space_plugins` messages arrive in the stream, in order with the rest, and
+    /// not apart.
+    pub fn keep_space_plugins_inline(&self) {
+        self.inline.store(true, Ordering::SeqCst);
+    }
+
+    /// The next `space_plugins` set aside, or `None` if none arrives within `wait`.
+    pub fn space_plugins(&self, wait: Duration) -> Option<SpacePlugins> {
+        self.space_plugins_timed(wait).map(|(_, listing)| listing)
+    }
+
+    /// [`WireClient::space_plugins`] with the instant the decoder thread read the message.
+    pub fn space_plugins_timed(&self, wait: Duration) -> Option<(Instant, SpacePlugins)> {
+        self.listings.recv_timeout(wait).ok()
     }
 
     /// Closes the write side, so the daemon reads end of stream after what was sent.

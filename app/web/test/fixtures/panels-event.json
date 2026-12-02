@@ -304,6 +304,126 @@
     "space": "/work",
     "panel": "old"
   },
+  "created": {
+    "kind": "created",
+    "hostId": "host-1",
+    "request": "18",
+    "space": "/work",
+    "panel": "panel-3"
+  },
+  "settingSaved": {
+    "kind": "setting_saved",
+    "hostId": "host-1",
+    "request": "19",
+    "space": "/work",
+    "key": "gh.state",
+    "approved": false
+  },
+  "spacePlugins": {
+    "kind": "space_plugins",
+    "hostId": "host-1",
+    "request": "17",
+    "plugins": {
+      "space": "/work",
+      "plugins": [
+        {
+          "name": "gh",
+          "major": 1,
+          "release": "1.2.0",
+          "scope": "host",
+          "description": "GitHub panels",
+          "availability": "available",
+          "message": null,
+          "types": [
+            {
+              "reference": "gh@1/prs",
+              "panelType": "prs",
+              "title": "Pull requests",
+              "produces": "combine/row@1",
+              "params": [
+                {
+                  "name": "state",
+                  "type": "string",
+                  "title": "State",
+                  "description": "Which pull requests",
+                  "required": true,
+                  "default": "open",
+                  "enum": ["open", "closed"],
+                  "const": null,
+                  "minimum": null,
+                  "maximum": null,
+                  "minLength": null,
+                  "maxLength": null,
+                  "pattern": null,
+                  "format": null,
+                  "setting": "gh.state"
+                },
+                {
+                  "name": "limit",
+                  "type": "integer",
+                  "title": null,
+                  "description": null,
+                  "required": false,
+                  "default": 30,
+                  "enum": null,
+                  "const": null,
+                  "minimum": 1,
+                  "maximum": 100,
+                  "minLength": null,
+                  "maxLength": null,
+                  "pattern": null,
+                  "format": null,
+                  "setting": null
+                },
+                {
+                  "name": "repo",
+                  "type": "string",
+                  "title": null,
+                  "description": null,
+                  "required": false,
+                  "default": null,
+                  "enum": null,
+                  "const": true,
+                  "minimum": null,
+                  "maximum": null,
+                  "minLength": 1,
+                  "maxLength": 64,
+                  "pattern": "^[a-z]+$",
+                  "format": "uri",
+                  "setting": null
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "old",
+          "major": 2,
+          "release": "2.0.0",
+          "scope": "project",
+          "description": null,
+          "availability": "lockfile_mismatch",
+          "message": "the lockfile names another release",
+          "types": []
+        }
+      ],
+      "skipped": [
+        {
+          "plugin": "big@1",
+          "reason": "the plugin list is larger than one frame; this plugin isn't listed"
+        }
+      ],
+      "settings": {
+        "state": "loaded",
+        "values": {
+          "gh.draft": false,
+          "gh.limit": 30,
+          "gh.state": "open"
+        },
+        "reason": null
+      }
+    }
+  },
   "disconnected": {
     "kind": "disconnected",
     "hostId": "host-1"

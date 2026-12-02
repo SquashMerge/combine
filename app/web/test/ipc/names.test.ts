@@ -5,6 +5,7 @@ import {
   APPROVE_PANEL_COMMAND,
   CLIENT_STATE_COMMAND,
   CLOSE_PANEL_COMMAND,
+  CREATE_AND_PLACE_COMMAND,
   CSP_PROBE_REPORT_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_PANEL_COMMAND,
@@ -19,6 +20,7 @@ import {
   REOPEN_PANEL_COMMAND,
   REPORT_RENDER_COMMAND,
   RETRY_HOST_COMMAND,
+  SAVE_SETTING_COMMAND,
   SET_CLIENT_SPACE_STATE_COMMAND,
   SET_LAST_SPACE_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
@@ -75,6 +77,8 @@ const contract = JSON.parse(
     closePanel: string;
     pinPanel: string;
     reopenPanel: string;
+    createAndPlace: string;
+    saveSetting: string;
     cspProbeReport: string;
   };
 };
@@ -113,5 +117,7 @@ it('matches the shared ipc contract fixture', () => {
   expect(CLOSE_PANEL_COMMAND).toBe(contract.commands.closePanel);
   expect(PIN_PANEL_COMMAND).toBe(contract.commands.pinPanel);
   expect(REOPEN_PANEL_COMMAND).toBe(contract.commands.reopenPanel);
+  expect(CREATE_AND_PLACE_COMMAND).toBe(contract.commands.createAndPlace);
+  expect(SAVE_SETTING_COMMAND).toBe(contract.commands.saveSetting);
   expect(CSP_PROBE_REPORT_COMMAND).toBe(contract.commands.cspProbeReport);
 });

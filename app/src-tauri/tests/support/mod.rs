@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 //! What the panel integration tests share: a scratch directory, an in-process daemon on the
 //! fake backend with its panel API, the hosts file, and a layout sink that records panel
-//! traffic. No ssh, no network listener and no herdr-core.
+//! and picker traffic. No ssh, no network listener and no herdr-core.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 use combine_app::hosts::local::{herdr_core_socket_refusal, SocketGuardEnv};
 use combine_app::hosts::panels::PanelReply;
 use combine_app::hosts::session::LayoutSink;
-use combine_protocol::{ErrorCode, HostId, LayoutSnapshot, Panels, RequestId, TermId};
+use combine_protocol::{
+    ErrorCode, HostId, LayoutSnapshot, Panels, RequestId, SpacePlugins, TermId,
+};
 use combined::adapters::fs::data_dir::DataDir;
 use combined::core::LayoutTiming;
 use combined::model::{Scope, SpaceId, SpawnSpec};
@@ -337,10 +339,11 @@ pub fn write_hosts(client_dir: &Path, hosts: serde_json::Value) -> Vec<u8> {
 pub enum PanelEvent {
     Layout(HostId, Option<RequestId>, LayoutSnapshot),
     Panels(HostId, Panels),
+    SpacePlugins(HostId, SpacePlugins),
     PanelReply(HostId, PanelReply),
 }
 
-/// A [`LayoutSink`] that sends the layout, panel list and panel reply events down a channel.
+/// A [`LayoutSink`] that sends the layout, panel list, plugin listing and panel reply events down a channel.
 pub struct RecordingPanels {
     events: Mutex<Sender<PanelEvent>>,
 }
@@ -372,6 +375,10 @@ impl LayoutSink for RecordingPanels {
 
     fn panels(&self, host_id: &HostId, panels: Panels) {
         self.record(PanelEvent::Panels(host_id.clone(), panels));
+    }
+
+    fn space_plugins(&self, host_id: &HostId, plugins: SpacePlugins) {
+        self.record(PanelEvent::SpacePlugins(host_id.clone(), plugins));
     }
 
     fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {

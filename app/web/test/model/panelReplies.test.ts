@@ -205,4 +205,59 @@ describe('PanelReplies', () => {
     });
     await expect(replies.waitDone('h1', req(2))).rejects.toBeInstanceOf(PanelRequestError);
   });
+
+  it('waitCreated resolves with the new panel ID, and rejects any other reply', async () => {
+    const replies = new PanelReplies();
+    const created = replies.waitCreated('h1', req(1));
+    replies.onEvent({ kind: 'created', hostId: 'h1', request: req(1), space: '/work', panel: 'panel-3' });
+    await expect(created).resolves.toBe('panel-3');
+    replies.onEvent(done('closed', 2));
+    await expect(replies.waitCreated('h1', req(2))).rejects.toMatchObject({
+      code: null,
+      message: 'The host sent an unexpected reply.',
+    });
+  });
+
+  it('waitCreated and waitSettingSaved reject with the daemon code of an error', async () => {
+    const replies = new PanelReplies();
+    const created = replies.waitCreated('h1', req(1));
+    replies.onEvent({ ...failure(1), code: 'panel_limit' } as PanelsChanged);
+    await expect(created).rejects.toMatchObject({ code: 'panel_limit' });
+    const saved = replies.waitSettingSaved('h1', req(2));
+    replies.onEvent({ ...failure(2), code: 'setting_conflict' } as PanelsChanged);
+    await expect(saved).rejects.toMatchObject({ code: 'setting_conflict' });
+  });
+
+  it('waitSettingSaved resolves with whether the approval was recorded', async () => {
+    const replies = new PanelReplies();
+    replies.onEvent({
+      kind: 'setting_saved',
+      hostId: 'h1',
+      request: req(3),
+      space: '/work',
+      key: 'gh.state',
+      approved: false,
+    });
+    await expect(replies.waitSettingSaved('h1', req(3))).resolves.toEqual({ approved: false });
+    replies.onEvent(panel(4));
+    await expect(replies.waitSettingSaved('h1', req(4))).rejects.toMatchObject({ code: null });
+  });
+
+  it('ignores a space_plugins event, and does not buffer it as a reply', async () => {
+    const replies = new PanelReplies();
+    const wait = replies.waitCreated('h1', req(1));
+    replies.onEvent({
+      kind: 'space_plugins',
+      hostId: 'h1',
+      request: req(1),
+      plugins: {
+        space: '/work',
+        plugins: [],
+        skipped: [],
+        settings: { state: 'missing', values: new Map(), reason: null },
+      },
+    });
+    replies.onEvent({ kind: 'created', hostId: 'h1', request: req(1), space: '/work', panel: 'p' });
+    await expect(wait).resolves.toBe('p');
+  });
 });

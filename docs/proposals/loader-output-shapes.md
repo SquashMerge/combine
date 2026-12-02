@@ -650,4 +650,4 @@ A space has one settings file of plain, non-secret, shareable values that its pa
 
 **Still open:**
 - **Starting values.** The exact field lists, the state enums, the default columns and the cap values, to settle before they go into SPEC with the M3 slices.
-- **Message shapes.** The exact shapes of the M3 protocol messages: the chunk pull, saving a setting, and create-and-place. They come with M3's protocol bump.
+- **Message shapes.** Settled by SPEC rev 65 (#158): `create_and_place`, `save_setting` and the `space_plugins` listing; the chunk pull was dropped in rev 63.

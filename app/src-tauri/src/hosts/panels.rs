@@ -1,8 +1,8 @@
-//! Where a host's panel traffic goes besides the list: get_panel, get_panel_result, get_execution_manifest, approve_panel, close_panel, pin_panel and reopen_panel replies, and refusals.
+//! Where a host's panel traffic goes besides the list: get_panel, get_panel_result, get_execution_manifest, approve_panel, close_panel, pin_panel, reopen_panel, create_and_place and save_setting replies, and refusals.
 
 use combine_protocol::{
-    ErrorCode, ExecutionManifest, Panel, PanelApproved, PanelClosed, PanelPinned, PanelReopened,
-    PanelResult, RequestId,
+    ErrorCode, ExecutionManifest, Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
+    PanelReopened, PanelResult, RequestId, SettingSaved,
 };
 
 /// One thing a host's daemon said about a panel request, or the end of the session that could
@@ -22,6 +22,10 @@ pub enum PanelReply {
     Pinned(PanelPinned),
     /// The daemon showed a closed panel again.
     Reopened(PanelReopened),
+    /// The daemon made a panel and placed it.
+    Created(PanelCreated),
+    /// The daemon saved a space setting.
+    SettingSaved(SettingSaved),
     /// The daemon refused a panel request. `message` is trimmed external text.
     Error {
         request: RequestId,
