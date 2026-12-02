@@ -205,6 +205,11 @@ export function PanelParamsForm({
         ...current,
         ...Object.fromEntries(bound.map((other) => [other.name, rawOf(value, other.kind)] as const)),
       }));
+      setTouched((current) => {
+        const next = new Set(current);
+        for (const other of bound) next.delete(other.name);
+        return next;
+      });
       setSaves((current) => ({
         ...current,
         ...Object.fromEntries(bound.map((other) => [other.name, { kind: 'saved', value, approved } as SaveState] as const)),
@@ -242,6 +247,8 @@ export function PanelParamsForm({
         if (baseline !== null && !sameScalar(baseline, param.constValue)) out.push({ param, result: { value: param.constValue } });
         continue;
       }
+      // An untouched control only shows the setting, the default or nothing; it is never user input.
+      if (!touched.has(param.name)) continue;
       const text = raw[param.name] ?? '';
       if (text === '') continue;
       const result = parseField(param, text);

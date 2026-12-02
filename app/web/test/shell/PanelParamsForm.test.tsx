@@ -371,4 +371,43 @@ describe('PanelParamsForm', () => {
     fireEvent.click(place());
     expect(port.creates[0]?.params).toEqual({ alternate: 'acme' });
   });
+
+  it('an_untouched_optional_boolean_is_not_sent', () => {
+    const flag: PanelTypeListing = { ...type, params: [param({ name: 'enabled', kind: 'boolean', required: false })] };
+    const { port } = mount({ type: flag, settings: settings([]) });
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({});
+  });
+
+  it('an_untouched_setting_resolved_string_that_parses_as_blank_neither_blocks_nor_is_sent', () => {
+    const blank: PanelTypeListing = { ...type, params: [param({ name: 'org', setting: 'gh.org' })] };
+    const { port } = mount({ type: blank, settings: settings([['gh.org', ' ']]) });
+    expect(place().getAttribute('aria-disabled')).toBe('false');
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({});
+  });
+
+  const cases: { name: string; constValue: string | null; setting: string | null; edit: string | null; sent: Record<string, string> }[] = [
+    { name: 'untouched editable, baseline present', constValue: null, setting: 'acme', edit: null, sent: {} },
+    { name: 'untouched editable, baseline absent', constValue: null, setting: null, edit: null, sent: {} },
+    { name: 'edited editable, differs from baseline', constValue: null, setting: 'acme', edit: 'other', sent: { p: 'other' } },
+    { name: 'edited editable, equals baseline', constValue: null, setting: 'acme', edit: 'acme', sent: {} },
+    { name: 'edited editable, baseline absent', constValue: null, setting: null, edit: 'other', sent: { p: 'other' } },
+    { name: 'const, differs from baseline', constValue: 'fixed', setting: 'acme', edit: null, sent: { p: 'fixed' } },
+    { name: 'const, equals baseline', constValue: 'acme', setting: 'acme', edit: null, sent: {} },
+    { name: 'const, baseline absent', constValue: 'fixed', setting: null, edit: null, sent: {} },
+  ];
+  it.each(cases)('place_payload: $name', ({ constValue, setting, edit, sent }) => {
+    const single: PanelTypeListing = {
+      ...type,
+      params: [param({ name: 'p', required: false, setting: 'k', constValue })],
+    };
+    const { port } = mount({ type: single, settings: settings(setting === null ? [] : [['k', setting]]) });
+    if (edit !== null) {
+      fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+      type_('p', edit);
+    }
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual(sent);
+  });
 });
