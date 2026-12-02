@@ -299,6 +299,7 @@ describe('DataPanel', () => {
       Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
       Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 });
       scroller.scrollTop = 100;
+      fireEvent.wheel(scroller);
       fireEvent.scroll(scroller);
     }
 
@@ -398,6 +399,26 @@ describe('DataPanel', () => {
       toggle(mounted.section()).click();
       await waitFor(() => expect(mounted.section().textContent).toContain('Some sources failed: jira (timeout).'));
       expect(mounted.section().textContent).not.toContain('Loading');
+    });
+
+    it('a_resume_that_adds_a_notice_follows_the_tail_and_is_not_paused_again', async () => {
+      const mounted = await shownLog(2);
+      toggle(mounted.section()).click();
+      mounted.rerender(pluginEntry('6'));
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+      act(() =>
+        mounted.port.resultSends[1]?.resolve(resultContent('6', 4, [{ source: 'jira', code: 'timeout', message: 'slow' }])),
+      );
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toContain('2 new'));
+      toggle(mounted.section()).click();
+      await waitFor(() => expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(4));
+      const scroller = mounted.section().querySelector('[role="log"]') as HTMLElement;
+      Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 172 });
+      scroller.scrollTop = 800;
+      fireEvent.scroll(scroller);
+      expect(toggle(mounted.section()).textContent).toBe('Pause');
+      expect(scroller.scrollTop).toBe(1000);
     });
 
     it('keeps_the_focus_on_the_pause_button_across_a_resume', async () => {

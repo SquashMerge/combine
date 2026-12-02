@@ -43,9 +43,19 @@ export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<Do
     scroller.append(row);
   }
 
+  // Only the user's scroll away from the tail pauses it. A scroll event our own jump to the tail
+  // set off can arrive after the layout has changed (a notice shortening the scroller), so it looks
+  // like a scroll away. `userScrolling` is set by input on the scroller and cleared by our jumps.
+  let userScrolling = false;
   const toEnd = (): void => {
+    userScrolling = false;
     scroller.scrollTop = scroller.scrollHeight;
   };
+  for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
+    scroller.addEventListener(type, () => {
+      userScrolling = true;
+    }, { passive: true });
+  }
   const view = {
     update(): void {
       if (pause.isPaused) {
@@ -80,8 +90,10 @@ export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<Do
     const distance = scroller.scrollHeight - scroller.clientHeight - top;
     const movedDown = top > lastTop;
     lastTop = top;
-    if (distance > TAIL_SLACK) pause.pause();
-    else if (movedDown) pause.resume();
+    if (distance > TAIL_SLACK) {
+      if (userScrolling) pause.pause();
+      else if (!pause.isPaused) toEnd();
+    } else if (movedDown) pause.resume();
   });
   toggle.addEventListener('click', () => {
     if (pause.isPaused) pause.resume();

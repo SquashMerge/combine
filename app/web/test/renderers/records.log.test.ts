@@ -31,6 +31,7 @@ function scrollTo(scroller: HTMLElement, top: number): void {
   Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
   Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 });
   scroller.scrollTop = top;
+  scroller.dispatchEvent(new Event('wheel'));
   scroller.dispatchEvent(new Event('scroll'));
 }
 
@@ -105,5 +106,25 @@ describe('the log', () => {
     scroller.scrollTop = 600;
     scroller.dispatchEvent(new Event('scroll'));
     expect(toggle.textContent).toBe('Pause');
+  });
+
+  it('does not pause on a scroll its own jump to the tail set off, after the layout changed', async () => {
+    const root = await draw(DESCRIPTOR, [{ at: '2026-12-01T09:00:00Z', text: 'a' }]);
+    const scroller = root.querySelector('[role="log"]') as HTMLElement;
+    const toggle = root.querySelector('.records-log-pause') as HTMLButtonElement;
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 });
+    toggle.click();
+    toggle.click();
+    expect(scroller.scrollTop).toBe(1000);
+    // A notice shortens the scroller by 28 px; the scroll event of the jump arrives after, with no input.
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 172 });
+    scroller.scrollTop = 800;
+    scroller.dispatchEvent(new Event('scroll'));
+    expect(toggle.textContent).toBe('Pause');
+    expect(scroller.scrollTop).toBe(1000);
+    // The user's own scroll away still pauses.
+    scrollTo(scroller, 100);
+    expect(toggle.textContent).toBe('Paused · Resume');
   });
 });
