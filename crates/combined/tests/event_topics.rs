@@ -4,9 +4,9 @@ use combine_protocol::{AgentKind, AgentState, PanelState};
 use std::collections::BTreeMap;
 
 use combined::core::{
-    merge_listened, payload_type, schema_ts, topic_list, topics_dts, topics_dts_typed,
-    ListenedTopic, Listeners, Schema, AGENT_TOPIC_DESCRIPTION, BUILT_IN_TOPICS, BUILT_IN_TYPES,
-    CTX_TYPES, TYPES_END,
+    merge_listened, payload_type, schema_ts, topic_list, topics_dts_typed, ListenedTopic,
+    Listeners, Schema, AGENT_TOPIC_DESCRIPTION, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES,
+    TYPES_END,
 };
 use combined::model::SpaceId;
 use serde_json::Value;
@@ -219,16 +219,17 @@ fn listened_agent_topics_follow_sorted_with_no_schema() {
 fn agent_topics_are_typed_unknown_with_json_quoted_names() {
     let plain = topic_list(&space(), &[]);
     assert_eq!(
-        topics_dts(&plain.topics),
-        format!("{BUILT_IN_TYPES}{TYPES_END}")
+        topics_dts_typed(&plain.topics, &plain.payload_types),
+        format!("{BUILT_IN_TYPES}{TYPES_END}{CTX_TYPES}")
     );
     let list = topic_list(&space(), &[listened("agent/x")]);
     assert_eq!(
-        topics_dts(&list.topics),
-        format!("{BUILT_IN_TYPES}  \"agent/x\": unknown;\n{TYPES_END}")
+        topics_dts_typed(&list.topics, &list.payload_types),
+        format!("{BUILT_IN_TYPES}  \"agent/x\": unknown;\n{TYPES_END}{CTX_TYPES}")
     );
     let quoted = topic_list(&space(), &[listened("agent/a\"b")]);
-    assert!(topics_dts(&quoted.topics).contains("  \"agent/a\\\"b\": unknown;\n"));
+    assert!(topics_dts_typed(&quoted.topics, &quoted.payload_types)
+        .contains("  \"agent/a\\\"b\": unknown;\n"));
 }
 
 #[test]
@@ -422,4 +423,21 @@ fn typed_dts_puts_each_agent_type_before_the_end_and_the_ctx_types_after() {
     );
     assert!(CTX_TYPES.starts_with("export type Provenance = "));
     assert!(CTX_TYPES.ends_with("BusEvent[] }\n"));
+}
+
+#[test]
+fn the_loader_isolate_hardcodes_the_event_limits_the_constants_name() {
+    use combined::model::{EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX, ON_EVENT_MAX};
+    assert_eq!(EVENTS_KEEP_DEFAULT, 50);
+    assert_eq!(EVENTS_KEEP_MAX, 200);
+    assert_eq!(ON_EVENT_MAX, 16);
+    let isolate = include_str!("../src/adapters/loader/loader_isolate.rs");
+    for needle in [
+        format!("topics.length > {ON_EVENT_MAX}"),
+        format!("limit = {EVENTS_KEEP_DEFAULT};"),
+        format!("limit > {EVENTS_KEEP_MAX}"),
+        format!("takes a list of 1 to {ON_EVENT_MAX} declared topics and an optional limit from 1 to {EVENTS_KEEP_MAX}"),
+    ] {
+        assert!(isolate.contains(&needle), "loader_isolate.rs lacks {needle}");
+    }
 }

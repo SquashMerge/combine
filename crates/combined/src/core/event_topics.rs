@@ -49,6 +49,9 @@ pub struct TopicInfo {
 pub struct TopicList {
     pub space: SpaceId,
     pub topics: Vec<TopicInfo>,
+    /// The TypeScript payload type of each `agent/` topic a trigger's schema types, by topic;
+    /// a topic without an entry is `unknown`.
+    pub payload_types: BTreeMap<String, String>,
 }
 
 /// What an `agent/` topic is.
@@ -196,21 +199,8 @@ pub fn topic_list(space: &SpaceId, listened: &[ListenedTopic]) -> TopicList {
     TopicList {
         space: space.clone(),
         topics,
+        payload_types: BTreeMap::new(),
     }
-}
-
-/// The `.d.ts` for `topics`: the fixed built-in types, a line typing each topic that isn't the
-/// daemon's as `unknown`, and the closing lines. It reads no schema.
-pub fn topics_dts(topics: &[TopicInfo]) -> String {
-    let mut text = BUILT_IN_TYPES.to_owned();
-    for topic in topics.iter().filter(|topic| topic.owner != "daemon") {
-        let name = serde_json::to_string(&topic.topic).unwrap_or_else(|_| "\"\"".to_owned());
-        text.push_str("  ");
-        text.push_str(&name);
-        text.push_str(": unknown;\n");
-    }
-    text.push_str(TYPES_END);
-    text
 }
 
 /// The `.d.ts` lines after [`TYPES_END`]: what a loader's `ctx.events` and a trigger's event look
