@@ -58,6 +58,11 @@ function isActivationKey(key: string): boolean {
   return key === 'Enter' || key === ' ';
 }
 
+/** A success never moves the focus into a terminal; Cancel still returns it to wherever it was. */
+function outsideTerminal(element: Element | null): Element | null {
+  return element?.closest('.terminal-view') ? null : element;
+}
+
 function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -125,7 +130,7 @@ function HerdrStep({
         onPick={(event, key, source) => {
           if (heldKeyClick(event)) return;
           sources.choose(key, source, (_space, terminal) => {
-            giveFocusTo(dialog.current, addButtonOf(tile) ?? opener.current);
+            giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current));
             onSpawned(terminal);
           });
         }}
@@ -191,9 +196,7 @@ export function TileChooser({
 
   useEffect(() => {
     mounted.current = true;
-    // Focus in a terminal at mount is never remembered: a sent request must not hand it back there.
-    const active = document.activeElement;
-    opener.current ??= active?.closest('.terminal-view') ? null : active;
+    opener.current ??= document.activeElement;
     (firstEnabledOption() ?? cancel.current)?.focus();
     return () => {
       mounted.current = false;
@@ -302,7 +305,7 @@ export function TileChooser({
       setFailure(`${now.label} is waiting on something; try again when it's idle.`);
       return;
     }
-    giveFocusTo(dialog.current, addButtonOf(tile) ?? opener.current);
+    giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current));
     if (outcome === 'sent') onSent();
     else onUnsubmitted(now.label);
   }

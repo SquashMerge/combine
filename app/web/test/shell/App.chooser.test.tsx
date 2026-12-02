@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ClientState, defaultClientState } from '../../src/model/clientState';
 import type { BackendView, HostsSnapshot } from '../../src/model/hosts';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
@@ -54,14 +54,16 @@ const CLAUDE = terminal('a1', 'claude', 'claude', 'idle', agent('idle'));
 const SHELL = terminal('sh1', 'zsh', 'zsh', 'idle');
 const OTHER_AGENT = terminal('o1', 'codex', 'codex', 'idle', agent('idle'));
 
-function hostsOf(over: { terminals?: ReturnType<typeof terminal>[]; second?: boolean; revision?: string } = {}) {
+function hostsOf(
+  over: { terminals?: ReturnType<typeof terminal>[]; second?: boolean; revision?: string; backend?: BackendView | null } = {},
+) {
   const hosts = [
     host(
       'mac',
       HOST_A,
       connected,
       [space(HOST_A, PATH, over.terminals ?? [CLAUDE, SHELL]), space(HOST_A, OTHER, [OTHER_AGENT])],
-      BACKEND,
+      over.backend === undefined ? BACKEND : over.backend,
     ),
   ];
   if (over.second === true) hosts.push(host('box', HOST_B, connected, [], BACKEND));
@@ -189,6 +191,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   document.body.innerHTML = '';
 });
 
@@ -268,6 +271,23 @@ describe('App tile chooser entries', () => {
     expect(panelPort.creates[0]?.tile).toBe('t2');
   });
 
+  it('the_chooser_is_dropped_on_a_space_change', async () => {
+    await setup();
+    fireEvent.click(plus('t2'));
+    expect(chooser()).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'other' }));
+    await waitFor(() => expect(chooser()).toBeNull());
+  });
+
+  it('the_chooser_is_dropped_when_the_host_disconnects', async () => {
+    const { hostsPort, layoutPort } = await setup();
+    fireEvent.click(plus('t2'));
+    expect(chooser()).not.toBeNull();
+    act(() => hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 }));
+    act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    await waitFor(() => expect(chooser()).toBeNull());
+  });
+
   it('a_split_chooser_hands_its_wait_to_the_picker_until_the_tile_is_acknowledged', async () => {
     const { layoutPort, panelPort } = await setup();
     fireEvent.click(tile('t1').getByRole('button', { name: 'Split down' }));
@@ -284,13 +304,16 @@ describe('App tile chooser entries', () => {
 });
 
 describe('App tile chooser Herdr terminal', () => {
-  async function spawnShell(over: Setup = {}) {
+  async function spawnShell(over: Setup = {}, fakeTimers = false, openFrom: () => void = () => fireEvent.click(plus('t2'))) {
     const view = await setup({ withSpawn: true, ...over });
     view.spawnPort.setSpawned('sh2' as TermId);
-    fireEvent.click(plus('t2'));
+    if (fakeTimers) vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    openFrom();
     fireEvent.click(option('herdr'), { detail: 1 });
     await act(async () => {});
-    const shell = await screen.findByRole('button', { name: /^Shell/ });
+    const shell = fakeTimers
+      ? screen.getByRole('button', { name: /^Shell/ })
+      : await screen.findByRole('button', { name: /^Shell/ });
     expect(view.spawnPort.listCalls()).toHaveLength(1);
     await act(async () => {
       fireEvent.click(shell, { detail: 1 });
@@ -324,6 +347,44 @@ describe('App tile chooser Herdr terminal', () => {
         ),
       ).toBe(true),
     );
+  });
+
+  it('herdr_pins_the_new_terminal_into_a_splits_new_tile', async () => {
+    const view = await setup({ withSpawn: true });
+    view.spawnPort.setSpawned('sh2' as TermId);
+    fireEvent.click(tile('t1').getByRole('button', { name: 'Split down' }));
+    act(() => view.layoutPort.push(HOST_A, layoutOf(splitRoot, '2'), '2' as DecimalU64));
+    await waitFor(() => expect(document.querySelector('[data-tile-id="t-new"]')).not.toBeNull());
+    fireEvent.click(option('herdr'), { detail: 1 });
+    await act(async () => {});
+    const shell = await screen.findByRole('button', { name: /^Shell/ });
+    await waitFor(() => expect(isDisabled(shell)).toBe(false));
+    await act(async () => {
+      fireEvent.click(shell, { detail: 1 });
+    });
+    act(() => view.hostsPort.push(withShell2()));
+    await waitFor(() =>
+      expect(view.layoutPort.calls.at(-1)).toMatchObject({
+        kind: 'mutate',
+        ops: [{ op: 'add_panel', panel: pin('sh2'), tile: 't-new' }],
+      }),
+    );
+  });
+
+  it('a_pin_the_host_never_lists_within_10_seconds_is_dropped', async () => {
+    const { hostsPort, layoutPort, clientStatePort } = await spawnShell({}, true);
+    const calls = layoutPort.calls.length;
+    const writes = clientStatePort.writes.length;
+    act(() => {
+      vi.advanceTimersByTime(10_001);
+    });
+    vi.useRealTimers();
+    act(() => hostsPort.push(withShell2()));
+    await act(async () => {});
+    expect(layoutPort.calls.slice(calls).some((call) => call.kind === 'mutate')).toBe(false);
+    expect(
+      clientStatePort.writes.slice(writes).some((write) => write.kind === 'space' && write.state.activeTerminal === 'sh2'),
+    ).toBe(false);
   });
 
   it('herdr_falls_back_to_the_active_terminal_when_the_tile_is_gone', async () => {
@@ -383,13 +444,25 @@ describe('App tile chooser Describe', () => {
       type: 'split',
       dir: 'h',
       ratio: 0.5,
-      a: { type: 'tile', id: 't1', panels: [pin('o1')], active: pin('o1') },
-      b: t2,
+      a: t1,
+      b: { type: 'tile', id: 't2', panels: [pin('o1')], active: pin('o1') },
     };
     await setup({ root: pinned });
     clickAgentTile();
+    fireEvent.click(bodyOf('t2'));
+    fireEvent.click(plus('t1'));
+    expect(isDisabled(option('describe'))).toBe(false);
+    expect(option('describe').textContent).toBe('Describe…Ask claude to build it');
+  });
+
+  it('nothing_is_recorded_while_the_backend_instance_is_unknown', async () => {
+    const { hostsPort } = await setup({ hosts: hostsOf({ backend: null }) });
+    clickAgentTile();
+    act(() => hostsPort.push(hostsOf({ revision: '2' })));
+    await act(async () => {});
     fireEvent.click(plus('t2'));
     expect(isDisabled(option('describe'))).toBe(true);
+    expect(within(chooser() as HTMLElement).getByText('Click an agent terminal first')).toBeTruthy();
   });
 
   it('describe_sends_the_request_for_the_target_tile_to_the_last_focused_agent', async () => {
@@ -500,6 +573,21 @@ describe('App tile chooser focus', () => {
     expect(chooser()).toBeNull();
     expect(document.activeElement).not.toBe(inTerminal);
     expect(document.querySelector('.terminal-view')?.contains(document.activeElement)).toBe(false);
+  });
+
+  it('cancel_returns_the_focus_to_a_terminal_the_palette_was_opened_from', async () => {
+    await setup();
+    await act(async () => {});
+    const inTerminal = document.createElement('button');
+    (document.querySelector('.terminal-view') as HTMLElement).append(inTerminal);
+    inTerminal.focus();
+    openPalette();
+    fireEvent.click(await screen.findByRole('option', { name: /Add panel…/ }));
+    const dialog = chooser() as HTMLElement;
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(chooser()).toBeNull();
+    expect(document.activeElement).toBe(inTerminal);
   });
 
   it('pushes_open_nothing_and_move_no_focus', async () => {
