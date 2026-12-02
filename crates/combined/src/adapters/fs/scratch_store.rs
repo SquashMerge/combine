@@ -28,6 +28,7 @@ use crate::ports::{
 const PANEL_FILE: &str = "panel.json";
 const MERMAID_FILE: &str = "diagram.mmd";
 const MARKDOWN_FILE: &str = "content.md";
+const RECORDS_FILE: &str = "records.json";
 const SCRATCH_FILE: &str = "scratch.json";
 
 /// Scratch panel folders under one root. The revision is one counter for the whole store: it
@@ -61,7 +62,7 @@ fn valid_panel(panel: &str) -> bool {
 fn valid_file(file: &str) -> bool {
     matches!(
         file,
-        PANEL_FILE | MERMAID_FILE | MARKDOWN_FILE | SCRATCH_FILE
+        PANEL_FILE | MERMAID_FILE | MARKDOWN_FILE | RECORDS_FILE | SCRATCH_FILE
     )
 }
 
