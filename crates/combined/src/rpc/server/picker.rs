@@ -197,8 +197,10 @@ impl Server {
         Ok((view.id, view.revision))
     }
 
-    /// Answers the creates the store has taken. It runs at an idle point, when each create's file
-    /// work has finished.
+    /// Settles the creates the store has taken and answers those whose client is still
+    /// connected. It runs at an idle point, when each create's file work has finished. A create
+    /// whose first write failed is withdrawn whether or not its client is still there, and one
+    /// that landed keeps its panel.
     pub(super) fn answer_client_creates(&mut self) {
         for answer in std::mem::take(&mut self.client_creates) {
             let ClientCreateAnswer {

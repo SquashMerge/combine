@@ -2043,7 +2043,6 @@ impl Server {
         });
         self.client_answers
             .retain(|answer| answer.call.conn != conn);
-        self.client_creates.retain(|answer| answer.conn != conn);
         if let Some(state) = self.conns.remove(&conn) {
             self.stats.removed();
             let _ = state.socket.shutdown(Shutdown::Both);

@@ -221,8 +221,9 @@ fn a_plugin_joining_two_approved_cli_sources_shows_live_and_again_after_a_restar
     drop(client);
     rig.restart();
     let mut client = rig.client();
-    let (_, panels) = watch_panels(&mut client, &rig.space, 1);
-    assert!(panels.panels.iter().any(|panel| panel.id == id));
+    // The first reply may be the documented "the space's panels are loading" one, so the panel
+    // is waited for in the announcements instead.
+    let _ = watch_panels(&mut client, &rig.space, 1);
     let again = announced(&client, &id);
     let announcement = again.plugin.unwrap().announcement.unwrap();
     assert_eq!(

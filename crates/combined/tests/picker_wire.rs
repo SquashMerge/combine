@@ -18,7 +18,7 @@ use combine_protocol::{
 use combined::model::{Origin, Scope};
 use combined::ports::{FileStore, StoreError};
 use combined::testing::MemoryFileStore;
-use panel_support::{watch_panels, PanelServerConfig, Race, RacingStore, WAIT};
+use panel_support::{watch_panels, PanelServerConfig, Race, RacingStore, StallingStore, WAIT};
 use picker_support::{Picker, LOADER, QUIET, SETTINGS, TWO_TILES};
 use serde_json::json;
 use std::sync::Arc;
@@ -356,6 +356,48 @@ fn a_create_whose_write_fails_is_refused_and_approves_nothing() {
     }
     assert!(picker.rig.bytes("panels/panel-1/panel.json").is_none());
     assert!(picker.trust.recorded().is_empty());
+}
+
+#[test]
+fn a_create_whose_write_fails_after_its_client_left_is_still_withdrawn() {
+    let memory = Arc::new(MemoryFileStore::new());
+    let stalling = Arc::new(StallingStore::new(Arc::clone(&memory)));
+    let served: Arc<dyn FileStore> = stalling.clone();
+    let mut picker = Picker::start_with(PanelServerConfig {
+        served: Some(served),
+        ..PanelServerConfig::default()
+    });
+    picker.rig.store = Arc::clone(&memory);
+    picker.watch();
+    picker.settled_listing();
+    let panel = "panels/panel-1/panel.json";
+    let hold = stalling.stall(&picker.space, panel);
+    picker.send_create("jira@1/log", json!({}), None, None);
+    let deadline = Instant::now() + WAIT;
+    while !stalling.entered() {
+        assert!(Instant::now() < deadline, "the create never read");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let Picker {
+        client,
+        rig,
+        trust,
+        space,
+        ..
+    } = picker;
+    drop(client);
+    std::thread::sleep(Duration::from_millis(300));
+    memory.fail_next_write(&space, StoreError::Unavailable("disk full".to_owned()));
+    hold.release();
+    let deadline = Instant::now() + WAIT;
+    while !rig.list_ids().is_empty() {
+        assert!(Instant::now() < deadline, "the refused panel stayed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(rig.list_ids().is_empty());
+    assert!(rig.bytes(panel).is_none());
+    assert!(trust.recorded().is_empty());
 }
 
 #[test]
