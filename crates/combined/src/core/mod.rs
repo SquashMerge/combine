@@ -52,8 +52,9 @@ pub use event_projection::{
     ProjectionLine, TopicsRefusal, LINE_TEXT_MAX_BYTES,
 };
 pub use event_topics::{
-    topic_list, topics_dts, BuiltInTopic, ListenedTopic, Listeners, TopicInfo, TopicList,
-    AGENT_TOPIC_DESCRIPTION, BUILT_IN_TOPICS, BUILT_IN_TYPES, TYPES_END,
+    merge_listened, payload_type, schema_ts, topic_list, topics_dts, topics_dts_typed,
+    BuiltInTopic, ListenedTopic, Listeners, TopicInfo, TopicList, AGENT_TOPIC_DESCRIPTION,
+    BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES, TYPES_END,
 };
 pub use event_triggers::{
     check_on_event, check_payload, classify_trigger_topic, compile_triggers, covering, covers,

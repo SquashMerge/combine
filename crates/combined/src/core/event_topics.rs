@@ -1,6 +1,11 @@
 //! The built-in space event topics: their descriptions, their schemas as fixed text, and the
 //! `.d.ts` that types them. No schema is parsed here; `list_event_topics` hands the text on.
 
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use super::records::Schema;
 use crate::model::SpaceId;
 
 /// One built-in topic, as `list_event_topics` lists it.
@@ -205,5 +210,180 @@ pub fn topics_dts(topics: &[TopicInfo]) -> String {
         text.push_str(": unknown;\n");
     }
     text.push_str(TYPES_END);
+    text
+}
+
+/// The `.d.ts` lines after [`TYPES_END`]: what a loader's `ctx.events` and a trigger's event look
+/// like.
+pub const CTX_TYPES: &str = r##"export type Provenance = "gesture" | "automatic" | "agent" | "backend" | "daemon";
+export interface BusEvent<T extends Topic = Topic> { seq: number; topic: T; v: number; time_ms: number; source: { type: string; [key: string]: unknown }; provenance: Provenance; cause: null; payload: Topics[T] }
+export interface TriggerEvent<T extends Topic = Topic> extends BusEvent<T> { coalesced: number }
+export interface CtxEvents { on<R>(topic: string, handler: (event: TriggerEvent) => R): R | undefined; recent(topics: string[], limit?: number): BusEvent[] }
+"##;
+
+/// The TypeScript type of a payload schema in the subset. `const` and `enum` become scalar
+/// literals, `type` names become a union, and anything the subset doesn't say is `unknown`.
+pub fn schema_ts(schema: &Value) -> String {
+    let Value::Object(node) = schema else {
+        return "unknown".to_owned();
+    };
+    if let Some(value) = node.get("const") {
+        return literal_ts(value).unwrap_or_else(|| "unknown".to_owned());
+    }
+    if let Some(Value::Array(members)) = node.get("enum") {
+        let literals: Option<Vec<String>> = members.iter().map(literal_ts).collect();
+        return match literals {
+            Some(literals) => union_ts(literals),
+            None => "unknown".to_owned(),
+        };
+    }
+    let names: Vec<&str> = match node.get("type") {
+        Some(Value::String(name)) => vec![name.as_str()],
+        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    if names.is_empty() {
+        return "unknown".to_owned();
+    }
+    union_ts(
+        names
+            .into_iter()
+            .map(|name| match name {
+                "string" => "string".to_owned(),
+                "integer" | "number" => "number".to_owned(),
+                "boolean" => "boolean".to_owned(),
+                "null" => "null".to_owned(),
+                "array" => match node.get("items") {
+                    Some(items) => format!("Array<{}>", schema_ts(items)),
+                    None => "unknown[]".to_owned(),
+                },
+                "object" => object_ts(node),
+                _ => "unknown".to_owned(),
+            })
+            .collect(),
+    )
+}
+
+fn literal_ts(value: &Value) -> Option<String> {
+    match value {
+        Value::String(_) | Value::Number(_) | Value::Bool(_) | Value::Null => {
+            serde_json::to_string(value).ok()
+        }
+        Value::Array(_) | Value::Object(_) => None,
+    }
+}
+
+fn union_ts(members: Vec<String>) -> String {
+    let mut distinct: Vec<String> = Vec::with_capacity(members.len());
+    for member in members {
+        if !distinct.contains(&member) {
+            distinct.push(member);
+        }
+    }
+    distinct.join(" | ")
+}
+
+fn object_ts(node: &serde_json::Map<String, Value>) -> String {
+    let required: Vec<&str> = match node.get("required") {
+        Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let mut entries: Vec<String> = Vec::new();
+    if let Some(Value::Object(properties)) = node.get("properties") {
+        let mut names: Vec<&String> = properties.keys().collect();
+        names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        for name in names {
+            let key = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_owned());
+            let mark = if required.contains(&name.as_str()) {
+                ""
+            } else {
+                "?"
+            };
+            entries.push(format!("{key}{mark}: {}", schema_ts(&properties[name])));
+        }
+    }
+    if node.get("additionalProperties") != Some(&Value::Bool(false)) {
+        entries.push("[key: string]: unknown".to_owned());
+    }
+    if entries.is_empty() {
+        "{}".to_owned()
+    } else {
+        format!("{{ {} }}", entries.join("; "))
+    }
+}
+
+/// The type of an `agent/` topic's payload: the intersection of `schema_ts` over the schemas of
+/// the triggers that match it, equal types listed once, or `unknown` when none has a schema.
+pub fn payload_type(schemas: &[&Schema]) -> String {
+    let mut distinct: Vec<String> = Vec::with_capacity(schemas.len());
+    for schema in schemas {
+        let text = schema_ts(schema.json());
+        if !distinct.contains(&text) {
+            distinct.push(text);
+        }
+    }
+    match distinct.len() {
+        0 => "unknown".to_owned(),
+        1 => distinct.remove(0),
+        _ => distinct
+            .iter()
+            .map(|text| format!("({text})"))
+            .collect::<Vec<_>>()
+            .join(" & "),
+    }
+}
+
+/// Two lists of listened topics as one: a topic in both has the union of its listeners, each list
+/// sorted in byte order without repeats, and the topics come out sorted by name.
+pub fn merge_listened(first: &[ListenedTopic], second: &[ListenedTopic]) -> Vec<ListenedTopic> {
+    let mut merged: BTreeMap<&str, Listeners> = BTreeMap::new();
+    for entry in first.iter().chain(second) {
+        let listeners = merged.entry(entry.topic.as_str()).or_default();
+        listeners
+            .panels
+            .extend(entry.listeners.panels.iter().cloned());
+        listeners
+            .loaders
+            .extend(entry.listeners.loaders.iter().cloned());
+        listeners
+            .agents
+            .extend(entry.listeners.agents.iter().cloned());
+    }
+    merged
+        .into_iter()
+        .map(|(topic, mut listeners)| {
+            for names in [
+                &mut listeners.panels,
+                &mut listeners.loaders,
+                &mut listeners.agents,
+            ] {
+                names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+                names.dedup();
+            }
+            ListenedTopic {
+                topic: topic.to_owned(),
+                listeners,
+            }
+        })
+        .collect()
+}
+
+/// The `.d.ts` for `topics` with each topic that isn't the daemon's typed from `payload_types`
+/// (`unknown` when it has no entry), then the closing lines and [`CTX_TYPES`].
+pub fn topics_dts_typed(topics: &[TopicInfo], payload_types: &BTreeMap<String, String>) -> String {
+    let mut text = BUILT_IN_TYPES.to_owned();
+    for topic in topics.iter().filter(|topic| topic.owner != "daemon") {
+        let name = serde_json::to_string(&topic.topic).unwrap_or_else(|_| "\"\"".to_owned());
+        let payload = payload_types
+            .get(&topic.topic)
+            .map_or("unknown", String::as_str);
+        text.push_str("  ");
+        text.push_str(&name);
+        text.push_str(": ");
+        text.push_str(payload);
+        text.push_str(";\n");
+    }
+    text.push_str(TYPES_END);
+    text.push_str(CTX_TYPES);
     text
 }

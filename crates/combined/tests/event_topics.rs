@@ -1,9 +1,12 @@
 //! The built-in topic catalogue, its schemas and the fixed `.d.ts` text, which must agree.
 
 use combine_protocol::{AgentKind, AgentState, PanelState};
+use std::collections::BTreeMap;
+
 use combined::core::{
-    topic_list, topics_dts, ListenedTopic, Listeners, AGENT_TOPIC_DESCRIPTION, BUILT_IN_TOPICS,
-    BUILT_IN_TYPES, TYPES_END,
+    merge_listened, payload_type, schema_ts, topic_list, topics_dts, topics_dts_typed,
+    ListenedTopic, Listeners, Schema, AGENT_TOPIC_DESCRIPTION, BUILT_IN_TOPICS, BUILT_IN_TYPES,
+    CTX_TYPES, TYPES_END,
 };
 use combined::model::SpaceId;
 use serde_json::Value;
@@ -259,4 +262,164 @@ fn a_listened_built_in_is_merged_not_listed_twice() {
     assert_eq!(status[0].owner, "daemon");
     assert_eq!(list.topics[14].topic, "agent/a");
     assert_eq!(list.topics[15].topic, "agent/b");
+}
+
+fn ts(text: &str) -> String {
+    schema_ts(&serde_json::from_str(text).unwrap())
+}
+
+fn loaded(text: &str) -> Schema {
+    Schema::load(text).unwrap()
+}
+
+#[test]
+fn schema_ts_types_scalars_and_arrays() {
+    assert_eq!(ts(r#"{"type":"string","minLength":1}"#), "string");
+    assert_eq!(ts(r#"{"type":"integer"}"#), "number");
+    assert_eq!(ts(r#"{"type":"number"}"#), "number");
+    assert_eq!(ts(r#"{"type":"boolean"}"#), "boolean");
+    assert_eq!(ts(r#"{"type":"null"}"#), "null");
+    assert_eq!(ts(r#"{"type":"array"}"#), "unknown[]");
+    assert_eq!(
+        ts(r#"{"type":"array","items":{"type":"string"}}"#),
+        "Array<string>"
+    );
+    assert_eq!(ts(r#"{"type":["string","null"]}"#), "string | null");
+    assert_eq!(ts(r#"{"type":["integer","number"]}"#), "number");
+}
+
+#[test]
+fn schema_ts_turns_const_and_enum_into_scalar_literals() {
+    assert_eq!(ts(r#"{"const":"a\"b"}"#), r#""a\"b""#);
+    assert_eq!(ts(r#"{"const":3}"#), "3");
+    assert_eq!(ts(r#"{"const":null}"#), "null");
+    assert_eq!(
+        ts(r#"{"enum":["a",1,true,null]}"#),
+        r#""a" | 1 | true | null"#
+    );
+    assert_eq!(ts(r#"{"const":{"a":1}}"#), "unknown");
+    assert_eq!(ts(r#"{"enum":["a",[1]]}"#), "unknown");
+    assert_eq!(ts(r#"{"enum":["a",{}]}"#), "unknown");
+}
+
+#[test]
+fn schema_ts_writes_objects_with_sorted_quoted_keys_and_required_marks() {
+    assert_eq!(
+        ts(
+            r#"{"type":"object","required":["b"],"properties":{"b":{"type":"string"},"a\"x":{"type":"integer"}}}"#
+        ),
+        r#"{ "a\"x"?: number; "b": string; [key: string]: unknown }"#
+    );
+    assert_eq!(
+        ts(
+            r#"{"type":"object","additionalProperties":false,"required":["k"],"properties":{"k":{"type":"null"}}}"#
+        ),
+        r#"{ "k": null }"#
+    );
+    assert_eq!(ts(r#"{"type":"object"}"#), "{ [key: string]: unknown }");
+    assert_eq!(
+        ts(r#"{"type":"object","additionalProperties":false}"#),
+        "{}"
+    );
+    assert_eq!(
+        ts(
+            r#"{"type":"object","properties":{"p":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{"q":{"enum":["x"]}}}}},"additionalProperties":false}"#
+        ),
+        r#"{ "p"?: Array<{ "q"?: "x" }> }"#
+    );
+}
+
+#[test]
+fn schema_ts_says_unknown_for_what_the_subset_doesnt_type() {
+    assert_eq!(ts("{}"), "unknown");
+    assert_eq!(ts(r#"{"minimum":1}"#), "unknown");
+    assert_eq!(ts(r#"{"type":"nope"}"#), "unknown");
+    assert_eq!(ts(r#"{"anyOf":[{"type":"string"}]}"#), "unknown");
+    assert_eq!(ts("true"), "unknown");
+    assert_eq!(
+        ts(r#"{"type":"object","additionalProperties":false,"properties":{"a":{}}}"#),
+        r#"{ "a"?: unknown }"#
+    );
+}
+
+#[test]
+fn payload_type_intersects_and_deduplicates() {
+    assert_eq!(payload_type(&[]), "unknown");
+    let a = loaded(
+        r#"{"type":"object","additionalProperties":false,"required":["a"],"properties":{"a":{"type":"string"}}}"#,
+    );
+    let b = loaded(
+        r#"{"type":"object","additionalProperties":false,"required":["b"],"properties":{"b":{"type":"integer"}}}"#,
+    );
+    let a_again = loaded(
+        r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}"#,
+    );
+    assert_eq!(payload_type(&[&a]), r#"{ "a": string }"#);
+    assert_eq!(
+        payload_type(&[&a, &b, &a_again]),
+        r#"({ "a": string }) & ({ "b": number })"#
+    );
+    assert_eq!(payload_type(&[&a, &a_again]), r#"{ "a": string }"#);
+}
+
+fn entry(topic: &str, panels: &[&str], loaders: &[&str], agents: &[&str]) -> ListenedTopic {
+    let own = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    ListenedTopic {
+        topic: topic.to_owned(),
+        listeners: Listeners {
+            panels: own(panels),
+            loaders: own(loaders),
+            agents: own(agents),
+        },
+    }
+}
+
+#[test]
+fn merge_listened_unions_and_sorts() {
+    let first = [
+        entry("agent/b", &["p2"], &["l@1/x"], &["z"]),
+        entry("agent/a", &["p1"], &[], &[]),
+    ];
+    let second = [
+        entry("agent/b", &["p1", "p2"], &["l@1/x", "k@1/y"], &["a"]),
+        entry("agent.status", &["p9"], &[], &[]),
+    ];
+    assert_eq!(
+        merge_listened(&first, &second),
+        [
+            entry("agent.status", &["p9"], &[], &[]),
+            entry("agent/a", &["p1"], &[], &[]),
+            entry("agent/b", &["p1", "p2"], &["k@1/y", "l@1/x"], &["a", "z"]),
+        ]
+    );
+    assert_eq!(merge_listened(&[], &[]), []);
+}
+
+#[test]
+fn typed_dts_puts_each_agent_type_before_the_end_and_the_ctx_types_after() {
+    let list = topic_list(
+        &space(),
+        &[
+            listened("agent/b"),
+            listened("agent/a"),
+            listened("agent/c"),
+        ],
+    );
+    let types = BTreeMap::from([
+        ("agent/a".to_owned(), r#"{ "n": number }"#.to_owned()),
+        ("agent/b".to_owned(), "(A) & (B)".to_owned()),
+    ]);
+    assert_eq!(
+        topics_dts_typed(&list.topics, &types),
+        format!(
+            "{BUILT_IN_TYPES}  \"agent/a\": {{ \"n\": number }};\n  \"agent/b\": (A) & (B);\n  \"agent/c\": unknown;\n{TYPES_END}{CTX_TYPES}"
+        )
+    );
+    let plain = topic_list(&space(), &[]);
+    assert_eq!(
+        topics_dts_typed(&plain.topics, &BTreeMap::new()),
+        format!("{BUILT_IN_TYPES}{TYPES_END}{CTX_TYPES}")
+    );
+    assert!(CTX_TYPES.starts_with("export type Provenance = "));
+    assert!(CTX_TYPES.ends_with("BusEvent[] }\n"));
 }
