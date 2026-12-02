@@ -7,6 +7,7 @@ use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, Te
 use crate::layout::LayoutOp;
 use crate::mcp::{Mcp, McpCaller};
 use crate::panels::{PanelError, RenderStatus};
+use crate::plugins::{CreateParams, ScalarValue};
 use crate::spawn::SpawnSource;
 
 /// The client's first frame. See the handshake in [`crate::client_handshake`].
@@ -215,6 +216,42 @@ pub struct ApprovePanel {
     pub manifest_hash: String,
 }
 
+/// Creates a persistent plugin panel for the user and places it in the layout. `plugin` is
+/// `<plugin>@<major>/<panel type>`; `params` holds at most 32 scalars, `{}` for none. `title` and
+/// `tile` are required and may be `null`: `tile` is the placement hint, and the panel goes in the
+/// first tile when it is gone. The daemon answers `panel_created` carrying this `request` once
+/// the create's file work has ended, or an `error` with `invalid_request` (a malformed plugin
+/// reference, parameter name or tile ID, a space the connection doesn't watch, a plugin or
+/// parameter problem, or a title the store refuses), `unknown_space` or `panel_limit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAndPlace {
+    pub request: RequestId,
+    pub space: String,
+    pub plugin: String,
+    pub params: CreateParams,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub title: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub tile: Option<String>,
+}
+
+/// Saves one space setting, compare before replace. `expected` is the value the client showed
+/// for `key`, or `null` when the key was absent: the daemon refuses with `setting_conflict` when
+/// the file holds another. The daemon answers `setting_saved` carrying this `request` once the
+/// file is written and the value is approved, or an `error` with `invalid_request` (4 saves
+/// already waiting, a key that isn't `<namespace>.<name>`, a reserved key, a string value over
+/// 4096 bytes, a space the connection doesn't watch, or a settings file that is unusable or would
+/// pass its limits), `unknown_space`, `setting_conflict`, `read_only` or `internal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveSetting {
+    pub request: RequestId,
+    pub space: String,
+    pub key: String,
+    pub value: ScalarValue,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub expected: Option<ScalarValue>,
+}
+
 /// Reports whether this client drew a panel's revision. `error` says why when
 /// `status` is `render_failed`. It has no `request` and gets no reply, not
 /// even an `error`.
@@ -342,6 +379,8 @@ pub enum ClientMessage {
     GetPanelResult(GetPanelResult),
     GetExecutionManifest(GetExecutionManifest),
     ApprovePanel(ApprovePanel),
+    CreateAndPlace(CreateAndPlace),
+    SaveSetting(SaveSetting),
     ReportRender(ReportRender),
     ClosePanel(ClosePanel),
     PinPanel(PinPanel),
@@ -381,6 +420,8 @@ impl ClientMessage {
             Self::GetPanelResult(_) => "get_panel_result",
             Self::GetExecutionManifest(_) => "get_execution_manifest",
             Self::ApprovePanel(_) => "approve_panel",
+            Self::CreateAndPlace(_) => "create_and_place",
+            Self::SaveSetting(_) => "save_setting",
             Self::ReportRender(_) => "report_render",
             Self::ClosePanel(_) => "close_panel",
             Self::PinPanel(_) => "pin_panel",
