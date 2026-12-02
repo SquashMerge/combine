@@ -21,6 +21,11 @@ pub(super) const SERDE_TEXT_MAX: usize = 256;
 pub(super) const NAME_TEXT_MAX: usize = 128;
 /// The most client text an error's `data` echoes: a requested version or a resource URI.
 pub(super) const DATA_TEXT_MAX: usize = 128;
+/// The most bytes of a `uri` that `skills/get` and `resources/read` accept, measured on the
+/// decoded string.
+pub(super) const URI_MAX_BYTES: usize = 1_024;
+/// The most URI text a `skills/get` not-found message echoes.
+pub(super) const URI_TEXT_MAX: usize = 256;
 
 /// What `handle` reads of a message first. Unknown fields and the bodies of the `RawValue`
 /// fields are skipped by serde_json without building anything.
