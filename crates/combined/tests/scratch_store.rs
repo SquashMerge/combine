@@ -74,6 +74,26 @@ fn write_then_read_round_trips() {
     ));
 }
 
+/// Every file the panel store keeps in a scratch folder: a records panel's `records.json` was
+/// once refused here as an invalid path, so its panel was never saved.
+#[test]
+fn every_file_the_panel_store_writes_round_trips() {
+    let (_scratch, store) = open();
+    let panel = dir('a', "p1");
+    for file in [
+        combined::core::MERMAID_FILE,
+        combined::core::MARKDOWN_FILE,
+        combined::core::RECORDS_FILE,
+        combined::core::SCRATCH_FILE,
+        "panel.json",
+    ] {
+        block_on(store.write(&panel, file, file.as_bytes().to_vec()))
+            .unwrap_or_else(|error| panic!("{file}: {error:?}"));
+        let read = block_on(store.read(&panel, file, BOUND)).unwrap().unwrap();
+        assert_eq!(read.bytes, file.as_bytes(), "{file}");
+    }
+}
+
 #[test]
 fn names_outside_the_rules_are_invalid() {
     let (scratch, store) = open();
