@@ -7,6 +7,12 @@ import {
   SPAWN_WAIT_TIMEOUT_MS,
 } from './spawn';
 
+/** What the host did with a prompt: typed and submitted, held back, or typed and not submitted. */
+export type PromptOutcome = 'sent' | 'held' | 'unsubmitted';
+
+/** How long a prompt's reply may take: the daemon's own send deadline is shorter. */
+export const PROMPT_WAIT_TIMEOUT_MS = 100_000;
+
 /** What a terminal row can do: end a running one, remove an exited one. */
 export type TerminalActionKind = 'end' | 'remove';
 
@@ -55,6 +61,7 @@ export function actionSessionOf(host: HostView): ActionSession | null {
 export type TerminalActionEvent =
   | { kind: 'ended'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
   | { kind: 'removed'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
+  | { kind: 'prompt_sent'; hostId: string; request: DecimalU64; outcome: PromptOutcome }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | { kind: 'disconnected'; hostId: string };
 
@@ -76,6 +83,13 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
         space: str(r['space'], 'terminal action event.space'),
         terminal: parseTermId(r['terminal'], 'terminal action event.terminal'),
       };
+    case 'prompt_sent': {
+      const outcome = r['outcome'];
+      if (outcome !== 'sent' && outcome !== 'held' && outcome !== 'unsubmitted') {
+        throw new ModelError('terminal action event.outcome must be "sent", "held" or "unsubmitted"');
+      }
+      return { kind: 'prompt_sent', hostId, request: parseDecimalU64(r['request']), outcome };
+    }
     case 'error':
       return {
         kind: 'error',
@@ -88,7 +102,7 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
       return { kind: 'disconnected', hostId };
     default:
       throw new ModelError(
-        'terminal action event.kind must be "ended", "removed", "error" or "disconnected"',
+        'terminal action event.kind must be "ended", "removed", "prompt_sent", "error" or "disconnected"',
       );
   }
 }
@@ -148,7 +162,11 @@ export class TerminalActionReplies {
     return { hostId, epoch: this.epochOf(hostId) };
   }
 
-  wait(call: StartedCall, request: DecimalU64): Promise<TerminalActionEvent> {
+  wait(
+    call: StartedCall,
+    request: DecimalU64,
+    timeoutMs: number = SPAWN_WAIT_TIMEOUT_MS,
+  ): Promise<TerminalActionEvent> {
     const { hostId, epoch } = call;
     const key = replyKey(hostId, epoch, request);
     const buffered = this.early.get(key);
@@ -162,8 +180,8 @@ export class TerminalActionReplies {
     return new Promise<TerminalActionEvent>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(key);
-        reject(new TerminalActionError(null, 'No reply from the host within 30 s.'));
-      }, SPAWN_WAIT_TIMEOUT_MS);
+        reject(new TerminalActionError(null, `No reply from the host within ${timeoutMs / 1000} s.`));
+      }, timeoutMs);
       this.pending.set(key, { hostId, epoch, resolve, reject, timer });
     });
   }

@@ -11,7 +11,7 @@ import type {
   ScalarValue,
 } from '../model/panels';
 import type { SpawnSource, TemplateList } from '../model/spawn';
-import type { ActionSession } from '../model/terminalActions';
+import type { ActionSession, PromptOutcome } from '../model/terminalActions';
 
 export type Unsubscribe = () => void;
 
@@ -62,6 +62,20 @@ export interface TerminalActionPort {
     terminal: TermId,
     expected: ActionSession,
   ): Promise<void>;
+}
+
+export interface PromptPort {
+  /**
+   * Types `text` into an agent's terminal as one prompt and submits it; resolves with what the
+   * host did, rejects with TerminalActionError. `expected` binds the call to a session as it does
+   * for `endTerminal`.
+   */
+  sendPrompt(
+    hostId: HostId,
+    terminal: TermId,
+    text: string,
+    expected: ActionSession,
+  ): Promise<PromptOutcome>;
 }
 
 export interface OpenUrlPort {

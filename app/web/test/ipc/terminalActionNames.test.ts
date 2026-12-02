@@ -4,6 +4,7 @@ import { expect, it } from 'vitest';
 import {
   END_TERMINAL_COMMAND,
   REMOVE_TERMINAL_COMMAND,
+  SEND_PROMPT_COMMAND,
   TERMINAL_ACTIONS_EVENT,
 } from '../../src/ipc/names';
 
@@ -11,11 +12,12 @@ const contract = JSON.parse(
   readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8'),
 ) as {
   terminalActionsEvent: string;
-  commands: { endTerminal: string; removeTerminal: string };
+  commands: { endTerminal: string; removeTerminal: string; sendPrompt: string };
 };
 
 it('matches the terminal action keys of the shared ipc contract fixture', () => {
   expect(TERMINAL_ACTIONS_EVENT).toBe(contract.terminalActionsEvent);
   expect(END_TERMINAL_COMMAND).toBe(contract.commands.endTerminal);
   expect(REMOVE_TERMINAL_COMMAND).toBe(contract.commands.removeTerminal);
+  expect(SEND_PROMPT_COMMAND).toBe(contract.commands.sendPrompt);
 });
