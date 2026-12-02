@@ -243,7 +243,7 @@ A plugin declares its events in its manifest, next to the panel types it provide
 
 - **Checked at emit.** The daemon checks every payload of a declared topic when it is emitted, before it enters the ring (or, for a group-local event, before it reaches the scheduler), as the selection contract does for `select` (Selection contract). That holds for every emitter: a view, a loader or an agent.
 - **Failures go back to the emitter.** A payload that fails is refused with `invalid_payload`: a view's panel shows it like a dropped selection value, a loader's `ctx.events.emit` rejects, and an agent's tool call fails.
-- **Where the check runs.** SPEC keeps schemas opaque to Rust ("Rust stays opaque", Validation pipeline), so the check is a `PayloadCheck` port whose adapter is the loader isolate, run off the server loop like a diagram check.
+- **Where the check runs.** Amended by #177 (owner, 2026-12-01): checked in Rust at ingest against every matching trigger's schema (the record schemas' subset); a failing payload is refused with `invalid_payload` naming the panel and enters no ring; there is no `PayloadCheck` port and nothing is counted on the panel.
 
 ### Triggers on `agent/` topics
 
@@ -253,7 +253,7 @@ An `agent/` topic has no declaration, so a panel trigger that listens to one dec
 "refresh": { "on_event": [ { "topic": "agent/handoff", "schema": { "type": "object", "required": ["task"] } } ] }
 ```
 
-- **Checked before it fires.** The daemon checks the payload against that schema (through `PayloadCheck`) before it admits the trigger. A payload that fails doesn't fire it. The panel counts it, and `panel_status` shows the count and the last failure.
+- **Checked before it fires.** Amended by #177 (owner, 2026-12-01): checked in Rust at ingest against every matching trigger's schema (the record schemas' subset); a failing payload is refused with `invalid_payload` naming the panel and enters no ring; there is no `PayloadCheck` port and nothing is counted on the panel.
 - **Required.** A trigger on an `agent/` topic or pattern without a schema is a validation error. Triggers on built-in and declared topics take their schema from the declaration and may not give their own.
 
 ### Size limits

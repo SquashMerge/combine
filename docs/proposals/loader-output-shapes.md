@@ -443,7 +443,7 @@ A plugin's manifest declares each panel type:
 }
 ```
 
-**The schema subset** applies to parameter schemas and to the record schemas Combine ships. It doesn't limit E3 or E4 event payload schemas, which `space-event-bus.md` governs. It is bounded and works offline, and the daemon checks a plugin's parameter schemas when the plugin is installed.
+**The schema subset** applies to parameter schemas, to the record schemas Combine ships and, since #177, to E3's `agent/` trigger schemas, checked in Rust when `emit_event` takes the payload; E4's declared event schemas are `space-event-bus.md`'s. It is bounded and works offline, and the daemon checks a plugin's parameter schemas when the plugin is installed.
 - **Allowed keywords:**
   - `type`, `properties`, `required`, `additionalProperties: false`;
   - `enum`, `const`, `default`, `title`, `description`;
@@ -618,7 +618,7 @@ A space has one settings file of plain, non-secret, shareable values that its pa
 
     For `agent.status` the projection is the state word, then `progress` as a percentage when present, then `msg`. For example, `working 40% — Building Z`. The terminal's title and other fields are left out.
   - A topic with no defined projection shows only its name.
-  - **`keep`.** It keeps E3's own cap of **256 matching events**, even when the ring holds more.
+  - **`keep`.** 1 to 200, default 50 (#177, owner 2026-12-01), so 200 lines of 4 KiB fit the result cap; it replaces the 256 first proposed.
   - **Ring only.** The projection reads only the space's ring.
   - **E4 group-local events never enter that ring,** so they never appear in `Events`. The connection and group restriction applies to the loader results such events trigger (section 8), not to this view.
   - **Memory only.** The projection lives only in memory and follows section 8's no-persistence rule.
