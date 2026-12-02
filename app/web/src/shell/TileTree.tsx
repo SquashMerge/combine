@@ -44,9 +44,11 @@ interface TileTreeProps {
   focusedTile: string | null;
   activeTabs: Readonly<Dict<string>>;
   onFocus: (tile: string) => void;
+  /** Called when the keyboard focus enters a tile, however it got there. */
+  onFocusIn?: (tile: string) => void;
   onSelectTab: (tile: string, panel: string) => void;
   onSplit: (tile: string, dir: SplitDirection) => void;
-  /** Opens the panel picker for the tile; the + after the tablist is drawn only with it and a panel port. */
+  /** Opens the tile chooser for the tile; the + after the tablist is drawn only with it and a panel port. */
   onAddPanel?: (tile: string) => void;
   onClose: (tile: string) => void;
   /** Sends a split's new ratio; the dividers are drawn without it, but do nothing. */
@@ -257,6 +259,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     focusedTile,
     activeTabs,
     onFocus,
+    onFocusIn,
     onSelectTab,
     onSplit,
     onAddPanel,
@@ -298,6 +301,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
       data-tile-id={node.id}
       aria-current={focused ? 'true' : undefined}
       onClick={() => onFocus(node.id)}
+      onFocus={() => onFocusIn?.(node.id)}
     >
       <div className="tile-bar">
         <div role="tablist" aria-label={`Panels of ${node.id}`}>
