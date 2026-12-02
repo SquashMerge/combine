@@ -108,6 +108,12 @@ impl Schema {
             pointer: String::new(),
             refusal: SchemaRefusal::NotJson,
         })?;
+        Schema::from_value(root)
+    }
+
+    /// Takes a schema already parsed as JSON and refuses anything outside the subset, as
+    /// [`Schema::load`] does for text.
+    pub fn from_value(root: Value) -> Result<Schema, SchemaError> {
         let mut patterns = BTreeMap::new();
         load_node(&root, "", &mut patterns)?;
         Ok(Schema { root, patterns })

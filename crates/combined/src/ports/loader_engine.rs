@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::model::{json_len, SpaceId};
+use crate::model::{json_len, EventCursor, SpaceId};
 use crate::ports::cli_sources::SourceCatalog;
 
 /// The most bytes of loader source a run takes.
@@ -77,6 +77,34 @@ impl RunFence {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst) == FENCE_CANCELLED
     }
+}
+
+/// The event a scheduled run was started for, as `ctx.event` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerContext {
+    pub topic: String,
+    /// The event as one JSON object, `BusEvent::to_json`'s text.
+    pub envelope: Arc<str>,
+    /// How many matching events were dropped since the panel's previous event run started.
+    pub coalesced: u32,
+}
+
+/// One ring event `ctx.events.recent` can read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentEvent {
+    pub topic: String,
+    /// The event as one JSON object, `BusEvent::to_json`'s text.
+    pub envelope: Arc<str>,
+}
+
+/// What a run may know of the space's events: the topics its panel declares, the event that
+/// started it, and the ring events up to `through`, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoaderEvents {
+    pub declared: Vec<String>,
+    pub trigger: Option<TriggerContext>,
+    pub recent: Vec<RecentEvent>,
+    pub through: Option<EventCursor>,
 }
 
 /// One loader run to make.

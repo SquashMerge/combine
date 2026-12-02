@@ -6,7 +6,9 @@ mod driver;
 mod effects;
 mod event_bus;
 mod event_delivery;
+mod event_projection;
 mod event_topics;
+mod event_triggers;
 mod layout;
 mod layout_sync;
 mod log;
@@ -45,9 +47,20 @@ pub use event_delivery::{
     SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX, PATTERN_MAX_BYTES,
     SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD, VERIFIED_APPS,
 };
+pub use event_projection::{
+    parse_topics_param, projection_line, render, select, Projection, ProjectionInput,
+    ProjectionLine, TopicsRefusal, LINE_TEXT_MAX_BYTES,
+};
 pub use event_topics::{
     topic_list, topics_dts, BuiltInTopic, ListenedTopic, Listeners, TopicInfo, TopicList,
     AGENT_TOPIC_DESCRIPTION, BUILT_IN_TOPICS, BUILT_IN_TYPES, TYPES_END,
+};
+pub use event_triggers::{
+    check_on_event, check_payload, classify_trigger_topic, compile_triggers, covering, covers,
+    loader_events, on_answer, payload_passes, select_recent, trigger_listeners, trigger_schemas,
+    CompiledTrigger, EventGate, GateDecision, OnAnswer, TableEntry, TriggerClass, TriggerCursor,
+    TriggerEvent, TriggerListeners, TriggerRejection, Undeclared, EVENT_RUN_GAP_MS,
+    REJECTION_MAX_BYTES, REJECTION_MESSAGE_MAX_BYTES, REJECTION_POINTER_MAX_BYTES,
 };
 pub use layout::{
     apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,
