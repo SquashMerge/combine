@@ -38,6 +38,8 @@ export interface SpaceLayoutView {
   openBeside: (tile: string, panel: string) => void;
   /** Adds `next` to the tile, then removes `previous`. */
   replacePanel: (previous: string, next: string, tile: string) => void;
+  /** Sets the ratio of the split over the tiles; `onRefused` runs if the change is given up on. */
+  setRatio: (leaves: string[], ratio: number, onRefused?: () => void) => void;
   /** Moves the panel to the tile at the index. */
   movePanelTo: (panel: string, toTile: string, index: number) => void;
   /**
@@ -347,6 +349,10 @@ export function useSpaceLayout(
     (previous: string, next: string, tile: string) => queue.current?.replacePanel(previous, next, tile),
     [],
   );
+  const setRatio = useCallback(
+    (leaves: string[], ratio: number, onRefused?: () => void) => queue.current?.setRatio(leaves, ratio, onRefused),
+    [],
+  );
   const movePanelTo = useCallback(
     (panel: string, toTile: string, index: number) => queue.current?.movePanelTo(panel, toTile, index),
     [],
@@ -424,6 +430,7 @@ export function useSpaceLayout(
       addPanelTo,
       openBeside,
       replacePanel,
+      setRatio,
       movePanelTo,
       currentPanels,
       currentPlugins,
@@ -443,6 +450,7 @@ export function useSpaceLayout(
       addPanelTo,
       openBeside,
       replacePanel,
+      setRatio,
       movePanelTo,
       currentPanels,
       currentPlugins,

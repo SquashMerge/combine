@@ -132,6 +132,14 @@ export class LayoutQueue {
     );
   }
 
+  /**
+   * Sets the ratio of the split over `leaves`, every tile under it. `onRefused` runs if the change
+   * is given up on, so a caller showing the ratio meanwhile can fall back to the layout's.
+   */
+  setRatio(leaves: string[], ratio: number, onRefused?: () => void): void {
+    this.enqueue([{ op: 'set_ratio', leaves, ratio }], [], onRefused);
+  }
+
   movePanelTo(panel: string, toTile: string, index: number): void {
     this.enqueue([{ op: 'move_panel', panel, toTile, index }]);
   }

@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { useSplitResize, type SetRatio } from './useSplitResize';
 import type { Dict } from '../model/dict';
 import type { TermId } from '../model/ids';
 import { type LayoutNode, type LayoutSnapshot, type SplitDirection, layoutTiles, shownTab } from '../model/layout';
@@ -48,6 +49,8 @@ interface TileTreeProps {
   /** Opens the panel picker for the tile; the + after the tablist is drawn only with it and a panel port. */
   onAddPanel?: (tile: string) => void;
   onClose: (tile: string) => void;
+  /** Sends a split's new ratio; the dividers are drawn without it, but do nothing. */
+  onSetRatio?: SetRatio;
   terminalPort: TerminalPort;
   /** What the terminal tabs of this space resolve against; null when the host isn't known. */
   terminalTabs?: TerminalTabsContext | null;
@@ -201,18 +204,54 @@ function TerminalTabBody({
   );
 }
 
+/** The title of a divider while the layout is offline or read-only. */
+function dividerTitle(offline: OfflineReason | null, readOnly: boolean): string | undefined {
+  return offline !== null ? OFFLINE_TITLE[offline] : readOnly ? READ_ONLY_TITLE : undefined;
+}
+
+function SplitView({
+  node,
+  closable,
+  openTabs,
+  ...rest
+}: NodeProps & { node: Extract<LayoutNode, { type: 'split' }> }) {
+  const { offline = null, readOnly, onSetRatio } = rest;
+  const disabled = offline !== null || readOnly;
+  const leaves = useMemo(() => [...layoutTiles(node).keys()], [node]);
+  const { ratio, dragging, handle } = useSplitResize({
+    dir: node.dir,
+    pushed: node.ratio,
+    leaves,
+    disabled,
+    onSetRatio,
+  });
+  return (
+    <div className="split" data-dir={node.dir}>
+      <div className="split-pane" style={{ flex: `${ratio} 1 0px` }}>
+        <Node node={node.a} closable={closable} openTabs={openTabs} {...rest} />
+      </div>
+      <div
+        className="split-divider"
+        role="separator"
+        aria-label="Resize split"
+        aria-orientation={node.dir === 'h' ? 'vertical' : 'horizontal'}
+        aria-valuenow={Math.round(ratio * 100)}
+        aria-disabled={disabled ? 'true' : undefined}
+        tabIndex={disabled ? undefined : 0}
+        data-dragging={dragging ? 'true' : undefined}
+        title={dividerTitle(offline, readOnly)}
+        {...handle}
+      />
+      <div className="split-pane" style={{ flex: `${1 - ratio} 1 0px` }}>
+        <Node node={node.b} closable={closable} openTabs={openTabs} {...rest} />
+      </div>
+    </div>
+  );
+}
+
 function Node({ node, closable, openTabs, ...rest }: NodeProps) {
   if (node.type === 'split') {
-    return (
-      <div className="split" data-dir={node.dir}>
-        <div className="split-pane" style={{ flex: `${node.ratio} 1 0px` }}>
-          <Node node={node.a} closable={closable} openTabs={openTabs} {...rest} />
-        </div>
-        <div className="split-pane" style={{ flex: `${1 - node.ratio} 1 0px` }}>
-          <Node node={node.b} closable={closable} openTabs={openTabs} {...rest} />
-        </div>
-      </div>
-    );
+    return <SplitView node={node} closable={closable} openTabs={openTabs} {...rest} />;
   }
   const {
     focusedTile,

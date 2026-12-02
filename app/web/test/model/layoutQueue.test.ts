@@ -165,6 +165,27 @@ describe('LayoutQueue', () => {
     expect(sent.map((s) => s.ops[0])).toEqual([...setActive('t1'), ...setActive('t2')]);
   });
 
+  it('sends set_ratio over the leaves of a split, and runs onRefused when it is refused', async () => {
+    const { queue, sent, notices } = setup();
+    let refused = 0;
+    queue.onSnapshot(null, snap('5'));
+    queue.setRatio(['t1', 't2'], 0.3, () => (refused += 1));
+    await flush();
+    expect(sent.map((s) => s.ops)).toEqual([[{ op: 'set_ratio', leaves: ['t1', 't2'], ratio: 0.3 }]]);
+    queue.onError(rid(1), 'invalid_request', 'no such split');
+    expect(notices).toEqual(['no such split']);
+    expect(refused).toBe(1);
+  });
+
+  it('drops a set_ratio whose tiles are gone', async () => {
+    const { queue, sent, notices } = setup();
+    queue.onSnapshot(null, snap('5'));
+    queue.setRatio(['t1', 'gone'], 0.3);
+    await flush();
+    expect(sent).toEqual([]);
+    expect(notices).toEqual([STALE_NOTICE]);
+  });
+
   it('disconnect clears queue', async () => {
     const { queue, sent } = setup();
     queue.onSnapshot(null, snap('5'));

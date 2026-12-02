@@ -1065,6 +1065,7 @@ export function App({
           onSplit={splitTile}
           onAddPanel={(tile) => selected !== null && openPicker(selected, tile, enterDown.current)}
           onClose={layout.close}
+          onSetRatio={layout.setRatio}
           terminalPort={terminalPort}
           terminalTabs={terminalTabs}
           onSelectActiveTerminal={selectActiveTerminal}

@@ -491,7 +491,6 @@ button[aria-current="true"] .read-only {
 
 .split {
   display: flex;
-  gap: 8px;
 }
 
 .split[data-dir="h"] {
@@ -500,6 +499,65 @@ button[aria-current="true"] .read-only {
 
 .split[data-dir="v"] {
   flex-direction: column;
+}
+
+.split-divider {
+  position: relative;
+  flex: none;
+  touch-action: none;
+}
+
+.split[data-dir="h"] > .split-divider {
+  width: 8px;
+  cursor: col-resize;
+}
+
+.split[data-dir="v"] > .split-divider {
+  height: 8px;
+  cursor: row-resize;
+}
+
+.split-divider::before {
+  content: "";
+  position: absolute;
+  background: var(--raised);
+  border-radius: 2px;
+}
+
+.split[data-dir="h"] > .split-divider::before {
+  inset: 0 3px;
+}
+
+.split[data-dir="v"] > .split-divider::before {
+  inset: 3px 0;
+}
+
+.split-divider::after {
+  content: "";
+  position: absolute;
+  z-index: 1;
+}
+
+.split[data-dir="h"] > .split-divider::after {
+  inset: 0 -4px;
+}
+
+.split[data-dir="v"] > .split-divider::after {
+  inset: -4px 0;
+}
+
+.split-divider:hover::before,
+.split-divider:focus-visible::before,
+.split-divider[data-dragging="true"]::before {
+  background: var(--purple);
+}
+
+.split-divider[aria-disabled="true"] {
+  cursor: not-allowed;
+}
+
+.split-divider[aria-disabled="true"]:hover::before {
+  background: var(--raised);
 }
 
 .split-pane {
