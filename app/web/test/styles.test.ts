@@ -70,6 +70,18 @@ describe('base', () => {
   });
 });
 
+describe('split dividers', () => {
+  it('shows a disabled divider with the not-allowed cursor on both axes, over the axis cursors', () => {
+    const axis = { h: 'col-resize', v: 'row-resize' };
+    for (const dir of ['h', 'v'] as const) {
+      expect(declarations(`.split[data-dir="${dir}"] > .split-divider`).cursor).toBe(axis[dir]);
+      expect(declarations(`.split[data-dir="${dir}"] > .split-divider[aria-disabled="true"]`).cursor).toBe(
+        'not-allowed',
+      );
+    }
+  });
+});
+
 describe('fonts', () => {
   const fontDeclarations = rules
     .filter((r) => r.file !== TOKEN_CSS)
