@@ -24,7 +24,7 @@ use combined::ports::{
     DirListing, FileChange, FileStore, StoreError, StoreRevision, StoredFile, WriteOutcome,
 };
 use combined::rpc::ServeOptions;
-use combined::testing::MemoryFileStore;
+use combined::testing::{FakeConfig, MemoryFileStore};
 use futures::stream::{BoxStream, StreamExt};
 
 #[allow(unused_imports)]
@@ -470,6 +470,13 @@ impl PanelRig {
     pub fn with_config(config: PanelServerConfig) -> PanelRig {
         PanelRig {
             inner: PanelServer::start(config),
+        }
+    }
+
+    /// [`PanelRig::with_config`] on a fake backend built from `backend`.
+    pub fn with_config_and_backend(config: PanelServerConfig, backend: FakeConfig) -> PanelRig {
+        PanelRig {
+            inner: PanelServer::start_with_backend(config, backend),
         }
     }
 

@@ -9,6 +9,7 @@ use combine_protocol::{
 use serde::Serialize;
 
 use super::event_topics::{topic_list, ListenedTopic, TopicList};
+use super::event_triggers::TriggerRejection;
 use super::panel_store::IdSource;
 use super::terminal_list::agent_info;
 use crate::model::{
@@ -168,12 +169,17 @@ pub enum TopicRefusal {
 }
 
 /// Why `emit_event` refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmitRefusal {
-    TooLarge { bytes: usize, max: usize },
+    TooLarge {
+        bytes: usize,
+        max: usize,
+    },
     NotJson,
     NotAnObject,
     Topic(TopicRefusal),
+    /// The payload failed the schema of a trigger that matches the topic.
+    Rejected(Box<TriggerRejection>),
     RateLimited,
 }
 

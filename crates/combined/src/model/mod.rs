@@ -3,6 +3,7 @@
 mod agent;
 mod cli_settings;
 mod content_hash;
+mod event_trigger;
 mod events;
 mod layout;
 mod panel;
@@ -26,6 +27,9 @@ pub use cli_settings::{
     SETTINGS_VERSION,
 };
 pub use content_hash::ContentHash;
+pub use event_trigger::{
+    parse_on_event, EventTrigger, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX, ON_EVENT_MAX,
+};
 pub use events::{BusEvent, EventCursor, EventSource, Provenance};
 pub use layout::{
     InvalidId, LayoutRevision, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId,

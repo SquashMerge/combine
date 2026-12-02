@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::model::{json_len, SpaceId};
+use crate::model::{json_len, EventCursor, SpaceId};
 use crate::ports::cli_sources::SourceCatalog;
 
 /// The most bytes of loader source a run takes.
@@ -79,6 +79,34 @@ impl RunFence {
     }
 }
 
+/// The event a scheduled run was started for, as `ctx.event` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerContext {
+    pub topic: String,
+    /// The event as one JSON object, `BusEvent::to_json`'s text.
+    pub envelope: Arc<str>,
+    /// How many matching events were dropped since the panel's previous event run started.
+    pub coalesced: u32,
+}
+
+/// One ring event `ctx.events.recent` can read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentEvent {
+    pub topic: String,
+    /// The event as one JSON object, `BusEvent::to_json`'s text.
+    pub envelope: Arc<str>,
+}
+
+/// What a run may know of the space's events: the topics its panel declares, the event that
+/// started it, and the ring events up to `through`, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoaderEvents {
+    pub declared: Vec<String>,
+    pub trigger: Option<TriggerContext>,
+    pub recent: Vec<RecentEvent>,
+    pub through: Option<EventCursor>,
+}
+
 /// One loader run to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoaderRequest {
@@ -88,6 +116,9 @@ pub struct LoaderRequest {
     /// The CLI source labels the run may call: `None` filters nothing, `Some` answers every
     /// other label as not approved, before the sources hear of it.
     pub allowed_cli: Option<Vec<String>>,
+    /// What `ctx.event` and `ctx.events` show: the topics the panel declares, the event that
+    /// started the run and the ring events before it.
+    pub events: LoaderEvents,
 }
 
 /// Why a run failed. [`RunErrorCode::as_str`] is its stable spelling on the wire.
@@ -248,6 +279,15 @@ impl TraceEntry {
             kind: TraceKind::File,
             label: "project file".to_owned(),
             outcome,
+        }
+    }
+
+    /// A `ctx.events.recent` read of the declared topic `label`, the manifest's own text.
+    pub fn event(label: &str) -> TraceEntry {
+        TraceEntry {
+            kind: TraceKind::Event,
+            label: label.to_owned(),
+            outcome: TraceOutcome::Ok,
         }
     }
 

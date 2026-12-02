@@ -9,17 +9,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::event_bus::EventBus;
+use super::event_delivery::pattern_matches;
+use super::event_projection::parse_topics_param;
+use super::event_triggers::{
+    check_payload, compile_triggers, payload_passes, trigger_listeners, CompiledTrigger, EventGate,
+    GateDecision, TableEntry, TriggerCursor, TriggerEvent, TriggerListeners, TriggerRejection,
+};
 use super::panel_store::{PanelApiError, PluginPanelEntry};
-use super::params::{check_panel_params, resolve_params, ResolvedParam, SettingsInput};
+use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
 use super::plugin_listing::{list_plugins, SettingsView, SpaceListing};
-use super::plugins::{panel_descriptor, resolve, LockInput, PluginFacts};
-use super::records::{descriptor_hash, Descriptor, TABLE_RECORDS_MAX};
+use super::plugins::{
+    events_descriptor, events_facts, events_param_schema, events_params_digest,
+    is_events_reference, panel_descriptor, resolve, Availability, LockInput, PluginFacts,
+};
+use super::records::{descriptor_hash, Descriptor, Schema, TABLE_RECORDS_MAX};
 use super::trust::{
     creation_approval, user_approval, ExecutionManifest, Problem, ProblemCode, TrustView,
 };
+use crate::model::EventTrigger;
 use crate::model::{
-    parse_plugin_lock, parse_space_settings, ContentHash, ManifestApproval, Millis, Origin,
-    PluginLock, PluginPanelFile, RefreshPolicy, SpaceFile, SpaceId, SpaceSettings,
+    parse_plugin_lock, parse_space_settings, ContentHash, EventCursor, ManifestApproval, Millis,
+    Origin, PluginLock, PluginPanelFile, Provenance, RefreshPolicy, SpaceFile, SpaceId,
+    SpaceSettings,
 };
 use crate::ports::{HostTrustSnapshot, StoreError, StoredFile, ENGINE_CONCURRENCY};
 use combine_protocol::PanelState;
@@ -121,6 +133,35 @@ pub struct RunOrder {
     /// The CLI labels the plugin declares.
     pub allowed_cli: Vec<String>,
     pub descriptor: Descriptor,
+    /// The event that started the run, with the envelope captured when it was admitted; `None`
+    /// for an initial load, an interval refresh or a request. Boxed so a [`SchedulerEffect`]
+    /// stays small.
+    pub trigger: Option<Box<TriggerEvent>>,
+    /// The panel's trigger topics, in manifest order; empty for a panel with no `on_event`.
+    pub declared: Arc<[String]>,
+    /// The space's ring head when the run was dispatched: the newest event `ctx.events.recent`
+    /// may read. `None` while the space had no bus.
+    pub recent_through: Option<EventCursor>,
+}
+
+/// An Events panel's projection to make.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectOrder {
+    pub space: SpaceId,
+    pub panel: String,
+    pub generation: u64,
+    /// Which projection this is, unique across the scheduler: [`Scheduler::apply_projection`]
+    /// keeps a result only from the projection its panel's entry waits on, so a panel removed
+    /// and added again under the same ID is never given its predecessor's result.
+    pub ticket: u64,
+    /// What the result is drawn by: `combine/log@1`.
+    pub descriptor: Descriptor,
+    /// The panel's topic patterns.
+    pub patterns: Arc<[String]>,
+    /// How many matching events the projection keeps.
+    pub keep: usize,
+    /// The event that started it; `None` for a first projection, a request or a changed param.
+    pub trigger: Option<EventCursor>,
 }
 
 /// What the caller is to do for the scheduler.
@@ -130,6 +171,9 @@ pub enum SchedulerEffect {
     ReadSpaceFile { space: SpaceId, file: SpaceFile },
     /// Run this loader and answer with a [`RunDone`].
     Run(RunOrder),
+    /// Read the ring, make the Events panel's lines off the server loop and answer with
+    /// [`Scheduler::apply_projection`]. It needs no permit and never queues.
+    Project(ProjectOrder),
     /// The run is no longer wanted: its panel changed, lost its approval, stopped being
     /// runnable, was asked for again or is gone. If the engine hasn't started it, it mustn't;
     /// it is answered [`RunDone::Skipped`]. A run already going finishes, and its result is
@@ -189,6 +233,10 @@ pub struct LastRun {
     pub finished_unix_ms: u64,
     pub records: Option<usize>,
     pub errors: Option<usize>,
+    /// The event that started the run.
+    pub event: Option<EventCursor>,
+    /// The ring head the run could read up to.
+    pub recent_through: Option<EventCursor>,
 }
 
 /// The last result of a panel that was `ok` or `partial`, held in memory only.
@@ -209,6 +257,10 @@ pub struct LastGood {
     /// What the result is drawn by, and its hash.
     pub descriptor: Arc<Descriptor>,
     pub descriptor_hash: String,
+    /// The event that started the run that made the result.
+    pub event: Option<EventCursor>,
+    /// The ring head that run could read up to.
+    pub recent_through: Option<EventCursor>,
 }
 
 /// How the last good result stands against the panel's latest run.
@@ -238,6 +290,8 @@ pub struct LastGoodStatus {
     pub records: Option<usize>,
     pub errors: Option<usize>,
     pub mark: LastGoodMark,
+    pub event: Option<EventCursor>,
+    pub recent_through: Option<EventCursor>,
 }
 
 /// Where a panel's runs stand.
@@ -249,6 +303,8 @@ pub struct RunStatus {
     /// Taken out of the full queue; queued again when there is room.
     pub deferred: bool,
     pub running: bool,
+    /// The matching events dropped since the panel's last event run started.
+    pub dropped: u32,
     pub last: Option<LastRun>,
     pub last_good: Option<LastGoodStatus>,
 }
@@ -395,6 +451,10 @@ pub enum ApproveRefusal {
 /// manifest is made of.
 pub const MANIFEST_STILL_READING: &str = "its plugin and parameters are still being read";
 
+/// Why the built-in Events panel has no manifest to show or approve.
+const NO_MANIFEST_BUILT_IN: &str =
+    "the built-in Events panel runs no code and has no execution manifest";
+
 /// Why a plugin panel's manifest isn't shown while a known change to its space's settings or
 /// lockfile is being read: the manifest last evaluated may already be stale.
 const MANIFEST_INPUTS_READING: &str =
@@ -444,12 +504,29 @@ struct CreationMark {
     origin: Origin,
 }
 
-/// What a panel's loader runs with, once its evaluation is runnable.
+/// What a runnable panel does when it is due.
+enum LaunchKind {
+    /// Runs the plugin's loader.
+    Loader {
+        loader: Arc<str>,
+        allowed_cli: Vec<String>,
+        params_json: String,
+    },
+    /// The built-in Events panel: reads the ring for `patterns` and keeps the last `keep`.
+    Projection {
+        patterns: Arc<[String]>,
+        keep: usize,
+    },
+}
+
+/// What a panel does when it is due, once its evaluation is runnable.
 struct Launch {
     descriptor: Descriptor,
-    loader: Arc<str>,
-    allowed_cli: Vec<String>,
-    params_json: String,
+    kind: LaunchKind,
+    /// The panel's `on_event` triggers with their schemas loaded; empty for any other policy.
+    triggers: Arc<[CompiledTrigger]>,
+    /// The trigger topics in manifest order.
+    declared: Arc<[String]>,
 }
 
 struct Evaluation {
@@ -523,6 +600,40 @@ struct PanelSched {
     last_good: Option<LastGood>,
     ever_admitted: bool,
     prev_runnable_hash: Option<String>,
+    /// Admission of matching events: the last event run's start and the drops since.
+    gate: EventGate,
+    /// The event the panel's waiting run was admitted for.
+    trigger: Option<TriggerEvent>,
+    /// An Events panel's projection: wanted, or being made off the server loop.
+    projection: ProjectionState,
+}
+
+/// Where an Events panel's projection stands. A request that comes while one is being made
+/// sets `wanted`, so exactly one more is ordered when it lands.
+#[derive(Default)]
+struct ProjectionState {
+    wanted: bool,
+    /// The ticket of the projection being made.
+    in_flight: Option<u64>,
+}
+
+impl ProjectionState {
+    fn busy(&self) -> bool {
+        self.wanted || self.in_flight.is_some()
+    }
+}
+
+impl PanelSched {
+    /// The panel's compiled triggers while it is runnable and declares any.
+    fn listening(&self) -> Option<&[CompiledTrigger]> {
+        let launch = self
+            .eval
+            .as_ref()
+            .filter(|eval| eval.runnable())?
+            .launch
+            .as_ref()?;
+        (!launch.triggers.is_empty()).then_some(&launch.triggers[..])
+    }
 }
 
 struct SpaceSched {
@@ -534,6 +645,19 @@ struct SpaceSched {
     created: BTreeSet<String>,
     /// The hash of the settings.json bytes last applied, by a read or by a save.
     settings_hash: Option<ContentHash>,
+    /// Where `pull_events` has read this space's ring to.
+    events: TriggerCursor,
+    /// The ring head at the last `pull_events`.
+    ring_head: Option<EventCursor>,
+}
+
+/// What one run, or projection, was made from.
+struct Ran {
+    generation: u64,
+    manifest_hash: String,
+    descriptor: Arc<Descriptor>,
+    event: Option<EventCursor>,
+    recent_through: Option<EventCursor>,
 }
 
 struct RunSlot {
@@ -547,6 +671,9 @@ struct RunSlot {
     descriptor: Arc<Descriptor>,
     /// Whether [`SchedulerEffect::Cancel`] went out for it.
     withdrawn: bool,
+    /// The event the run was admitted for, kept for a push-back.
+    trigger: Option<TriggerEvent>,
+    recent_through: Option<EventCursor>,
 }
 
 /// The run scheduler. See the module docs.
@@ -569,11 +696,14 @@ pub struct Scheduler {
     running: BTreeMap<RunTicket, RunSlot>,
     busy_until: Option<Millis>,
     next_ticket: u64,
+    next_projection: u64,
     trust: HostTrustSnapshot,
     overlay: BTreeMap<String, ManifestApproval>,
     effects: Vec<SchedulerEffect>,
     /// The next result ID; counted from 1.
     next_result_id: u64,
+    /// The Events panels with a projection wanted, ordered by the next `pump`.
+    projections: BTreeSet<Key>,
     /// What each space's plugin panels last announced.
     announced: BTreeMap<SpaceId, BTreeMap<String, PanelAnnouncement>>,
     /// The spaces whose announcements changed since `take_wire_changes`.
@@ -613,6 +743,9 @@ fn evaluate(
     trust: &HostTrustSnapshot,
     overlay: &BTreeMap<String, ManifestApproval>,
 ) -> Evaluation {
+    if is_events_reference(&file.reference) {
+        return evaluate_events(file);
+    }
     if sp.settings.unread() || sp.lock.unread() {
         return Evaluation::pending(file.reference.to_string());
     }
@@ -624,7 +757,7 @@ fn evaluate(
             return Evaluation::stopped(facts, None, problem);
         }
     };
-    let policy = Some(resolved.panel_type.refresh);
+    let policy = Some(resolved.panel_type.refresh.clone());
     let settings = settings_input(&sp.settings);
     let resolution = match resolve_params(&resolved.panel_type.params, &file.params, settings) {
         Ok(resolution) => resolution,
@@ -651,6 +784,23 @@ fn evaluate(
             return Evaluation::stopped(resolved.facts, policy, problem);
         }
     };
+    let (triggers, declared): (Arc<[CompiledTrigger]>, Arc<[String]>) =
+        match &resolved.panel_type.refresh {
+            RefreshPolicy::OnEvent { triggers } => match compile_triggers(triggers) {
+                Ok(compiled) => (
+                    compiled.into(),
+                    triggers
+                        .iter()
+                        .map(|trigger| trigger.topic.clone())
+                        .collect(),
+                ),
+                Err(error) => {
+                    let problem = unusable(error.to_string());
+                    return Evaluation::stopped(resolved.facts, policy, problem);
+                }
+            },
+            _ => (Arc::from(Vec::new()), Arc::from(Vec::new())),
+        };
     let Some(loader) = resolved.plugin.loaders.get(&resolved.panel_type.loader) else {
         let problem = unusable(format!(
             "its loader {} isn't in the approved copy",
@@ -680,12 +830,93 @@ fn evaluate(
         problem,
         launch: Some(Launch {
             descriptor,
-            loader: Arc::clone(loader),
-            allowed_cli: manifest.capabilities.clone(),
-            params_json: resolution.json,
+            kind: LaunchKind::Loader {
+                loader: Arc::clone(loader),
+                allowed_cli: manifest.capabilities.clone(),
+                params_json: resolution.json,
+            },
+            triggers,
+            declared,
         }),
     }
 }
+
+/// The built-in Events panel: runnable as soon as its params are valid, with no plugin, no
+/// manifest and no approval. Its hash slot holds the params digest.
+fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
+    let facts = events_facts();
+    let resolution =
+        match resolve_params(&events_param_schema(), &file.params, SettingsInput::Missing) {
+            Ok(resolution) => resolution,
+            Err(problem) => return Evaluation::stopped(facts, None, problem),
+        };
+    let value_of = |name: &str| {
+        resolution
+            .params
+            .iter()
+            .find(|param| param.name == name)
+            .map(|param| &param.value)
+    };
+    let patterns = value_of("topics")
+        .and_then(|value| value.as_str())
+        .and_then(|text| parse_topics_param(text).ok());
+    let (Some(patterns), Some(keep)) = (patterns, value_of("keep").and_then(|v| v.as_u64())) else {
+        let problem = Problem {
+            code: ProblemCode::InvalidParams,
+            message: TOPICS_REFUSAL.to_owned(),
+            param: Some("topics".to_owned()),
+            level: Some(ParamLevel::Panel),
+            setting: None,
+        };
+        return Evaluation::stopped(facts, None, problem);
+    };
+    let triggers: Vec<EventTrigger> = patterns
+        .iter()
+        .map(|topic| EventTrigger {
+            topic: topic.clone(),
+            schema: None,
+        })
+        .collect();
+    let compiled = match compile_triggers(&triggers) {
+        Ok(compiled) => compiled,
+        Err(error) => {
+            let problem = Problem::new(ProblemCode::PluginUnavailable, error.to_string());
+            return Evaluation::stopped(facts, None, problem);
+        }
+    };
+    let descriptor = match events_descriptor() {
+        Ok(descriptor) => descriptor,
+        Err(error) => {
+            let problem = Problem::new(ProblemCode::PluginUnavailable, error.detail);
+            return Evaluation::stopped(facts, None, problem);
+        }
+    };
+    Evaluation {
+        pending: false,
+        facts,
+        policy: Some(RefreshPolicy::OnEvent {
+            triggers: triggers.into(),
+        }),
+        params: Some(resolution.params),
+        manifest: None,
+        hash: Some(events_params_digest(&resolution.json)),
+        approved: None,
+        unapproved: Vec::new(),
+        problem: None,
+        launch: Some(Launch {
+            descriptor,
+            kind: LaunchKind::Projection {
+                keep: usize::try_from(keep).unwrap_or(usize::MAX),
+                patterns: Arc::from(patterns.clone()),
+            },
+            triggers: compiled.into(),
+            declared: Arc::from(patterns),
+        }),
+    }
+}
+
+/// Why an Events panel's `topics` is refused.
+const TOPICS_REFUSAL: &str = "topics must be 1 to 16 topics separated by single spaces, each a built-in topic, an agent/<name> topic, or a prefix of them ending in .* or /*";
 
 impl Scheduler {
     /// A scheduler with no spaces, no installs and nothing approved.
@@ -703,10 +934,12 @@ impl Scheduler {
             running: BTreeMap::new(),
             busy_until: None,
             next_ticket: 1,
+            next_projection: 1,
             trust: HostTrustSnapshot::missing(),
             overlay: BTreeMap::new(),
             effects: Vec::new(),
             next_result_id: 1,
+            projections: BTreeSet::new(),
             announced: BTreeMap::new(),
             wire_changed: BTreeSet::new(),
             listing_changed: BTreeSet::new(),
@@ -809,6 +1042,8 @@ impl Scheduler {
                 marks: BTreeMap::new(),
                 created: BTreeSet::new(),
                 settings_hash: None,
+                events: TriggerCursor::default(),
+                ring_head: None,
             },
         );
         self.listing_changed.insert(space.clone());
@@ -982,6 +1217,9 @@ impl Scheduler {
                                 last_good: None,
                                 ever_admitted: false,
                                 prev_runnable_hash: None,
+                                gate: EventGate::default(),
+                                trigger: None,
+                                projection: ProjectionState::default(),
                             },
                         );
                     }
@@ -995,6 +1233,7 @@ impl Scheduler {
 
     fn remove_panel(&mut self, key: &Key) {
         self.unqueue(key);
+        self.projections.remove(key);
         if let Some(sp) = self.spaces.get_mut(&key.0) {
             sp.panels.remove(&key.1);
             sp.marks.remove(&key.1);
@@ -1077,6 +1316,19 @@ impl Scheduler {
         file: &PluginPanelFile,
     ) -> Result<String, CreateRefusal> {
         let refuse = |field: &'static str, message: String| CreateRefusal { field, message };
+        if is_events_reference(&file.reference) {
+            let params =
+                resolve_params(&events_param_schema(), &file.params, SettingsInput::Missing)
+                    .map_err(|problem| refuse("params", problem.message))?;
+            let topics = params
+                .params
+                .iter()
+                .find(|param| param.name == "topics")
+                .and_then(|param| param.value.as_str())
+                .unwrap_or_default();
+            parse_topics_param(topics).map_err(|_| refuse("params", TOPICS_REFUSAL.to_owned()))?;
+            return Ok(String::new());
+        }
         match resolve(
             &file.reference,
             &space.0,
@@ -1131,6 +1383,121 @@ impl Scheduler {
             revision: entry.revision,
             generation: entry.generation,
         })
+    }
+
+    /// The panels of `space` whose triggers the ingest check, firing and `listeners` read: those
+    /// whose evaluation is runnable (approved, resolved, with a loader) and that declare at
+    /// least one trigger, in byte order.
+    fn trigger_table(&self, space: &SpaceId) -> Vec<TableEntry<'_>> {
+        let Some(sp) = self.spaces.get(space) else {
+            return Vec::new();
+        };
+        sp.panels
+            .iter()
+            .filter_map(|(id, panel)| {
+                let triggers = panel.listening()?;
+                let eval = panel.eval.as_ref()?;
+                let runs_loader = matches!(eval.launch.as_ref()?.kind, LaunchKind::Loader { .. });
+                Some(TableEntry {
+                    panel: id,
+                    loader: runs_loader.then_some(eval.facts.reference.as_str()),
+                    triggers,
+                })
+            })
+            .collect()
+    }
+
+    /// The ingest check for an `agent/` payload in `space`: the first trigger schema, panels in
+    /// byte order, that matches `topic` and rejects it.
+    pub fn check_payload(
+        &self,
+        space: &SpaceId,
+        topic: &str,
+        payload: &str,
+    ) -> Result<(), TriggerRejection> {
+        check_payload(&self.trigger_table(space), topic, payload)
+    }
+
+    /// The panels and loaders whose triggers match `topic` in `space`.
+    pub fn listened(&self, space: &SpaceId, topic: &str) -> TriggerListeners {
+        trigger_listeners(&self.trigger_table(space), topic)
+    }
+
+    /// The topic of every trigger of the space's runnable panels: the table ingest and firing
+    /// use, so an unapproved panel's topics are not in it.
+    pub fn trigger_topics(&self, space: &SpaceId) -> BTreeSet<String> {
+        self.trigger_table(space)
+            .iter()
+            .flat_map(|entry| entry.triggers.iter())
+            .map(|trigger| trigger.topic.clone())
+            .collect()
+    }
+
+    /// The schemas of every trigger in `space` that matches `topic`, panels in byte order.
+    pub fn trigger_schemas(&self, space: &SpaceId, topic: &str) -> Vec<&Schema> {
+        let Some(sp) = self.spaces.get(space) else {
+            return Vec::new();
+        };
+        sp.panels
+            .values()
+            .filter_map(PanelSched::listening)
+            .flatten()
+            .filter(|trigger| pattern_matches(&trigger.topic, topic))
+            .filter_map(|trigger| trigger.schema.as_ref())
+            .collect()
+    }
+
+    /// Reads the events each space's ring took since the last call and admits each to every
+    /// panel with a matching trigger, then dispatches what can start.
+    ///
+    /// The first call after a space becomes known only anchors at its ring head. A matching
+    /// event is dropped, and counted on the panel, while the panel has a run queued, deferred or
+    /// running or a projection wanted or in flight, and, for an `agent` or `automatic` event, within [`EVENT_RUN_GAP_MS`] of the
+    /// start of its last event run. A drop changes nothing else: it never bumps a generation or
+    /// withdraws a run. An admitted event captures its envelope now and queues a jump.
+    ///
+    /// [`EVENT_RUN_GAP_MS`]: super::event_triggers::EVENT_RUN_GAP_MS
+    pub fn pull_events(&mut self, bus: &EventBus, now: Millis) {
+        let spaces: Vec<SpaceId> = self.spaces.keys().cloned().collect();
+        for space in &spaces {
+            let Some(sp) = self.spaces.get_mut(space) else {
+                continue;
+            };
+            sp.ring_head = bus.head(space);
+            for (cursor, event) in sp.events.advance(bus, space) {
+                let mut admitted = Vec::new();
+                if let Some(sp) = self.spaces.get_mut(space) {
+                    for (id, panel) in &mut sp.panels {
+                        let Some(triggers) = panel.listening() else {
+                            continue;
+                        };
+                        if !triggers
+                            .iter()
+                            .any(|trigger| pattern_matches(&trigger.topic, &event.topic))
+                        {
+                            continue;
+                        }
+                        if event.provenance == Provenance::Agent
+                            && !payload_passes(triggers, &event.topic, &event.payload)
+                        {
+                            continue;
+                        }
+                        let pending = panel.queued.is_some()
+                            || panel.deferred.is_some()
+                            || panel.running.is_some()
+                            || panel.projection.busy();
+                        if panel.gate.offer(event.provenance, pending, now) == GateDecision::Admit {
+                            panel.trigger = Some(TriggerEvent::of(cursor.epoch, event));
+                            admitted.push(id.clone());
+                        }
+                    }
+                }
+                for id in admitted {
+                    self.admit(&(space.clone(), id), Priority::Jump);
+                }
+            }
+        }
+        self.pump(now);
     }
 
     /// The scheduler's view of each plugin panel of `space`, by ID.
@@ -1367,6 +1734,9 @@ impl Scheduler {
             panel.due = None;
             panel.last_good = None;
             panel.prev_runnable_hash = None;
+            panel.trigger = None;
+            panel.projection.wanted = false;
+            self.projections.remove(key);
             self.unqueue(key);
             return;
         }
@@ -1455,6 +1825,9 @@ impl Scheduler {
     /// Queues a run of the panel at `priority`, or raises the run it has waiting. A run that
     /// joins a priority takes a new stamp; one already waiting at that priority keeps its place.
     fn admit(&mut self, key: &Key, priority: Priority) {
+        if self.admit_projection(key) {
+            return;
+        }
         let fresh = self.next_stamp;
         let Some(panel) = self.panel_mut(key) else {
             return;
@@ -1487,6 +1860,81 @@ impl Scheduler {
         }
         self.queue[level.index()].insert(stamp, key.clone());
         self.overflow();
+    }
+
+    /// Asks for a projection of an Events panel, which never queues and takes no permit: the
+    /// next `pump` orders it, or, while one is in flight, once it lands. Returns whether the
+    /// panel is an Events panel.
+    fn admit_projection(&mut self, key: &Key) -> bool {
+        let Some(panel) = self.panel_mut(key) else {
+            return false;
+        };
+        let projects = panel
+            .eval
+            .as_ref()
+            .filter(|eval| eval.runnable())
+            .and_then(|eval| eval.launch.as_ref())
+            .is_some_and(|launch| matches!(launch.kind, LaunchKind::Projection { .. }));
+        if !projects {
+            return false;
+        }
+        panel.ever_admitted = true;
+        panel.generation += 1;
+        panel.due = None;
+        panel.projection.wanted = true;
+        self.projections.insert(key.clone());
+        self.unqueue(key);
+        true
+    }
+
+    /// Orders the projections that are wanted and not in flight.
+    fn dispatch_projections(&mut self, now: Millis) {
+        for key in std::mem::take(&mut self.projections) {
+            let ticket = self.next_projection;
+            let Some(panel) = self.panel_mut(&key) else {
+                continue;
+            };
+            if !panel.projection.wanted {
+                continue;
+            }
+            if panel.projection.in_flight.is_some() {
+                self.projections.insert(key);
+                continue;
+            }
+            panel.projection.wanted = false;
+            let Some((descriptor, patterns, keep)) = panel
+                .eval
+                .as_ref()
+                .filter(|eval| eval.runnable())
+                .and_then(|eval| eval.launch.as_ref())
+                .and_then(|launch| match &launch.kind {
+                    LaunchKind::Projection { patterns, keep } => {
+                        Some((launch.descriptor.clone(), Arc::clone(patterns), *keep))
+                    }
+                    LaunchKind::Loader { .. } => None,
+                })
+            else {
+                continue;
+            };
+            let trigger = panel.trigger.take().map(|trigger| {
+                panel.gate.started(now);
+                trigger.cursor
+            });
+            panel.projection.in_flight = Some(ticket);
+            let generation = panel.generation;
+            self.next_projection += 1;
+            let order = ProjectOrder {
+                space: key.0,
+                panel: key.1,
+                generation,
+                ticket,
+                descriptor,
+                patterns,
+                keep,
+                trigger,
+            };
+            self.effects.push(SchedulerEffect::Project(order));
+        }
     }
 
     /// Whether a run of the space may start now: a space permit is free and no change to its
@@ -1564,7 +2012,7 @@ impl Scheduler {
         })
     }
 
-    fn dispatch(&mut self, priority: Priority, key: Key, stamp: u64) {
+    fn dispatch(&mut self, priority: Priority, key: Key, stamp: u64, now: Millis) {
         let ticket = RunTicket(self.next_ticket);
         let Some(sp) = self.spaces.get_mut(&key.0) else {
             return;
@@ -1581,17 +2029,33 @@ impl Scheduler {
         else {
             return;
         };
+        let LaunchKind::Loader {
+            loader,
+            allowed_cli,
+            params_json,
+        } = &launch.kind
+        else {
+            return;
+        };
         let manifest_hash = eval.hash.clone().unwrap_or_default();
+        let trigger = panel.trigger.take().map(|mut trigger| {
+            trigger.coalesced = trigger.coalesced.saturating_add(panel.gate.started(now));
+            trigger
+        });
+        let recent_through = sp.ring_head;
         let order = RunOrder {
             ticket,
             space: key.0.clone(),
             panel: key.1.clone(),
             generation: panel.generation,
             manifest_hash: manifest_hash.clone(),
-            loader: Arc::clone(&launch.loader),
-            params: launch.params_json.clone(),
-            allowed_cli: launch.allowed_cli.clone(),
+            loader: Arc::clone(loader),
+            params: params_json.clone(),
+            allowed_cli: allowed_cli.clone(),
             descriptor: launch.descriptor.clone(),
+            trigger: trigger.clone().map(Box::new),
+            declared: Arc::clone(&launch.declared),
+            recent_through,
         };
         panel.running = Some((ticket, panel.generation));
         let generation = panel.generation;
@@ -1608,6 +2072,8 @@ impl Scheduler {
                 manifest_hash,
                 descriptor: Arc::new(launch.descriptor.clone()),
                 withdrawn: false,
+                trigger,
+                recent_through,
             },
         );
         match priority {
@@ -1628,6 +2094,7 @@ impl Scheduler {
     /// Refills the queue and dispatches until no permit is free or no waiting run may start:
     /// a free permit is never left idle while a ready run waits, in any space.
     fn pump(&mut self, now: Millis) {
+        self.dispatch_projections(now);
         loop {
             self.refill();
             let free = self.busy_until.is_none_or(|until| until <= now)
@@ -1638,7 +2105,7 @@ impl Scheduler {
             let Some((priority, key, stamp)) = self.pick() else {
                 return;
             };
-            self.dispatch(priority, key, stamp);
+            self.dispatch(priority, key, stamp, now);
         }
     }
 
@@ -1695,9 +2162,92 @@ impl Scheduler {
         if let Some(panel) = self.panel_mut(&key) {
             panel.queued = Some(slot.priority);
             panel.stamp = slot.stamp;
+            panel.trigger = slot.trigger.clone();
         }
         self.queue[slot.priority.index()].insert(slot.stamp, key);
         self.overflow();
+    }
+
+    /// Keeps what a run that its panel still waited on came to: its last run and, unless it
+    /// failed, its last good result.
+    fn record_result(&mut self, key: &Key, ran: Ran, result: ScheduledResult, now: Millis) {
+        let good = (result.outcome != RunOutcome::Failed).then(|| {
+            let text = result.text.clone().unwrap_or_else(|| Arc::from(""));
+            LastGood {
+                result_id: 0,
+                generation: ran.generation,
+                manifest_hash: ran.manifest_hash.clone(),
+                finished_unix_ms: result.finished_unix_ms,
+                finished_at: now,
+                as_of_unix_ms: result.as_of_unix_ms.unwrap_or(result.finished_unix_ms),
+                records: result.records,
+                errors: result.errors,
+                bytes: text.len(),
+                text,
+                descriptor_hash: descriptor_hash(&ran.descriptor),
+                descriptor: Arc::clone(&ran.descriptor),
+                event: ran.event,
+                recent_through: ran.recent_through,
+            }
+        });
+        if let Some(panel) = self.panel_mut(key) {
+            panel.last = Some(LastRun {
+                generation: ran.generation,
+                outcome: result.outcome,
+                code: result.code,
+                message: result.message,
+                finished_unix_ms: result.finished_unix_ms,
+                records: result.records,
+                errors: result.errors,
+                event: ran.event,
+                recent_through: ran.recent_through,
+            });
+        }
+        if let Some(good) = good {
+            for space in self.keep_last_good(key, good) {
+                self.note_space(&space);
+            }
+        }
+        self.note_space(&key.0);
+    }
+
+    /// An Events panel's projection landed: `through` is the ring head it read to. It counts
+    /// only if the panel's entry still waits on the order's ticket, so one for a panel since
+    /// removed, even if the ID is back, is dropped. It is kept if the panel's generation is
+    /// still the order's; a request or a changed param since has moved it on, and the one more
+    /// projection that asked for is ordered now.
+    pub fn apply_projection(
+        &mut self,
+        order: &ProjectOrder,
+        result: ScheduledResult,
+        through: Option<EventCursor>,
+        now: Millis,
+    ) {
+        let key = (order.space.clone(), order.panel.clone());
+        let Some(panel) = self.panel_mut(&key) else {
+            return;
+        };
+        if panel.projection.in_flight != Some(order.ticket) {
+            return;
+        }
+        panel.projection.in_flight = None;
+        let current = panel.generation == order.generation;
+        let hash = panel
+            .eval
+            .as_ref()
+            .filter(|eval| eval.runnable())
+            .and_then(|eval| eval.hash.clone());
+        if let (true, Some(manifest_hash)) = (current, hash) {
+            let ran = Ran {
+                generation: order.generation,
+                manifest_hash,
+                descriptor: Arc::new(order.descriptor.clone()),
+                event: order.trigger,
+                recent_through: through,
+            };
+            self.record_result(&key, ran, result, now);
+        }
+        self.pump(now);
     }
 
     /// Frees the run's permits, once, and records `result` if the panel still waits on it.
@@ -1708,47 +2258,22 @@ impl Scheduler {
         let key = (slot.space.clone(), slot.panel.clone());
         let holds = self.holds(&slot, ticket);
         if holds {
-            let good = (result.outcome != RunOutcome::Failed).then(|| {
-                let text = result.text.clone().unwrap_or_else(|| Arc::from(""));
-                LastGood {
-                    result_id: 0,
-                    generation: slot.generation,
-                    manifest_hash: slot.manifest_hash.clone(),
-                    finished_unix_ms: result.finished_unix_ms,
-                    finished_at: now,
-                    as_of_unix_ms: result.as_of_unix_ms.unwrap_or(result.finished_unix_ms),
-                    records: result.records,
-                    errors: result.errors,
-                    bytes: text.len(),
-                    text,
-                    descriptor_hash: descriptor_hash(&slot.descriptor),
-                    descriptor: Arc::clone(&slot.descriptor),
-                }
-            });
-            if let Some(panel) = self.panel_mut(&key) {
-                panel.last = Some(LastRun {
-                    generation: slot.generation,
-                    outcome: result.outcome,
-                    code: result.code,
-                    message: result.message,
-                    finished_unix_ms: result.finished_unix_ms,
-                    records: result.records,
-                    errors: result.errors,
-                });
-            }
-            if let Some(good) = good {
-                for space in self.keep_last_good(&key, good) {
-                    self.note_space(&space);
-                }
-            }
-            self.note_space(&slot.space);
+            let ran = Ran {
+                generation: slot.generation,
+                manifest_hash: slot.manifest_hash.clone(),
+                descriptor: Arc::clone(&slot.descriptor),
+                event: slot.trigger.as_ref().map(|trigger| trigger.cursor),
+                recent_through: slot.recent_through,
+            };
+            self.record_result(&key, ran, result, now);
         }
         if let Some(panel) = self.panel_mut(&key) {
             let idle =
                 panel.queued.is_none() && panel.deferred.is_none() && panel.running.is_none();
             let runnable = panel.eval.as_ref().is_some_and(Evaluation::runnable);
-            let policy = panel.eval.as_ref().and_then(|eval| eval.policy);
-            if let (true, true, Some(RefreshPolicy::Interval { secs })) = (idle, runnable, policy) {
+            let policy = panel.eval.as_ref().and_then(|eval| eval.policy.as_ref());
+            if let (true, true, Some(&RefreshPolicy::Interval { secs })) = (idle, runnable, policy)
+            {
                 panel.due = Some(now.saturating_add(Millis(u64::from(secs) * 1000)));
             }
         }
@@ -1914,7 +2439,10 @@ impl Scheduler {
 }
 
 fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
-    let waiting = panel.queued.is_some() || panel.deferred.is_some() || panel.running.is_some();
+    let waiting = panel.queued.is_some()
+        || panel.deferred.is_some()
+        || panel.running.is_some()
+        || panel.projection.busy();
     let Some(eval) = panel.eval.as_ref().filter(|eval| !eval.pending) else {
         return PluginPanelStatus {
             panel: id.to_owned(),
@@ -1941,18 +2469,20 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
         }),
         _ => None,
     };
-    let run = eval.policy.map(|policy| RunStatus {
-        policy,
+    let run = eval.policy.clone().map(|policy| RunStatus {
+        policy: policy.clone(),
         generation: panel.generation,
         queued: panel.queued.is_some(),
         deferred: panel.deferred.is_some(),
-        running: panel.running.is_some(),
+        running: panel.running.is_some() || panel.projection.in_flight.is_some(),
+        dropped: panel.gate.dropped(),
         last: panel.last.clone(),
         last_good: panel.last_good.as_ref().map(|good| {
             let failed = panel.last.as_ref().is_some_and(|last| {
                 last.outcome == RunOutcome::Failed && last.generation >= good.generation
             });
             let stale = waiting
+                || matches!(policy, RefreshPolicy::OnEvent { .. } if panel.gate.dropped() > 0)
                 || matches!(policy, RefreshPolicy::Interval { secs }
                     if now.0.saturating_sub(good.finished_at.0) >= u64::from(secs) * 1000);
             LastGoodStatus {
@@ -1960,6 +2490,8 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
                 finished_unix_ms: good.finished_unix_ms,
                 records: good.records,
                 errors: good.errors,
+                event: good.event,
+                recent_through: good.recent_through,
                 mark: if failed {
                     LastGoodMark::Failed
                 } else if stale {
@@ -2005,7 +2537,13 @@ fn manifest_of(panel: &PanelSched) -> Result<(&Evaluation, &ExecutionManifest, &
     match (&eval.manifest, &eval.hash) {
         (Some(manifest), Some(hash)) => Ok((eval, manifest, hash)),
         _ => Err(eval.problem.as_ref().map_or_else(
-            || MANIFEST_STILL_READING.to_owned(),
+            || {
+                if eval.facts.availability == Some(Availability::BuiltIn) {
+                    NO_MANIFEST_BUILT_IN.to_owned()
+                } else {
+                    MANIFEST_STILL_READING.to_owned()
+                }
+            },
             |problem| problem.message.clone(),
         )),
     }
@@ -2050,8 +2588,10 @@ fn announcement_of(id: &str, panel: &PanelSched) -> PanelAnnouncement {
             || panel.file.reference.to_string(),
             |eval| eval.facts.reference.clone(),
         ),
-        policy: eval.and_then(|eval| eval.policy),
-        manifest_hash: eval.and_then(|eval| eval.hash.clone()),
+        policy: eval.and_then(|eval| eval.policy.clone()),
+        manifest_hash: eval
+            .filter(|eval| eval.facts.availability != Some(Availability::BuiltIn))
+            .and_then(|eval| eval.hash.clone()),
         result,
     }
 }

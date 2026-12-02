@@ -29,6 +29,7 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
 "panels":{
  "list":{"title":"List","produces":"combine/log@1","loader":"l.js"},
  "tick":{"title":"Tick","produces":"combine/log@1","loader":"l.js","refresh":{"interval_secs":30}},
+   "ev":{"title":"Ev","produces":"combine/log@1","loader":"l.js","refresh":{"on_event":[{"topic":"terminal.*"}]}},
  "baddef":{"title":"Bad default","produces":"combine/log@1","loader":"l.js",
   "params":{"type":"object","additionalProperties":false,"properties":{
     "n":{"type":"integer","minimum":1,"default":0}}}},
@@ -651,6 +652,12 @@ fn list_panels_and_panel_status_show_ref_params_levels_run_generation_policy(era
     let tick = world.wait_state("t1", "untrusted");
     assert_eq!(tick["run"]["policy"], "interval");
     assert_eq!(tick["run"]["interval_secs"], 30);
+
+    // An on_event panel shows its policy and no interval.
+    world.panel("e1", &panel_json("jira@1/ev"));
+    let ev = world.wait_state("e1", "untrusted");
+    assert_eq!(ev["run"]["policy"], "on_event");
+    assert_eq!(ev["run"]["interval_secs"], Value::Null);
 }
 
 both_eras!(list_panels_and_panel_status_show_ref_params_levels_run_generation_policy);
@@ -1362,6 +1369,7 @@ fn hold_workers(
                         source: r#"export default async function load(ctx) { try { await ctx.cli.run("w"); } catch (e) {} return []; }"#.to_owned(),
                         params: "{}".to_owned(),
                         allowed_cli: None,
+                        events: combined::ports::LoaderEvents::default(),
                     },
                 ))
             })

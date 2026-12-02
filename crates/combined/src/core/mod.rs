@@ -6,7 +6,9 @@ mod driver;
 mod effects;
 mod event_bus;
 mod event_delivery;
+mod event_projection;
 mod event_topics;
+mod event_triggers;
 mod layout;
 mod layout_sync;
 mod log;
@@ -48,9 +50,21 @@ pub use event_delivery::{
     SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX, PATTERN_MAX_BYTES,
     SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD, VERIFIED_APPS,
 };
+pub use event_projection::{
+    parse_topics_param, projection_line, render, select, Projection, ProjectionInput,
+    ProjectionLine, TopicsRefusal, LINE_TEXT_MAX_BYTES,
+};
 pub use event_topics::{
-    topic_list, topics_dts, BuiltInTopic, ListenedTopic, Listeners, TopicInfo, TopicList,
-    AGENT_TOPIC_DESCRIPTION, BUILT_IN_TOPICS, BUILT_IN_TYPES, TYPES_END,
+    merge_listened, payload_type, schema_ts, topic_list, topics_dts_typed, BuiltInTopic,
+    ListenedTopic, Listeners, TopicInfo, TopicList, AGENT_TOPIC_DESCRIPTION, BUILT_IN_TOPICS,
+    BUILT_IN_TYPES, CTX_TYPES, TYPES_END,
+};
+pub use event_triggers::{
+    check_on_event, check_payload, classify_trigger_topic, compile_triggers, covering, covers,
+    loader_events, on_answer, payload_passes, select_recent, trigger_listeners, trigger_schemas,
+    CompiledTrigger, EventGate, GateDecision, OnAnswer, TableEntry, TriggerClass, TriggerCursor,
+    TriggerEvent, TriggerListeners, TriggerRejection, Undeclared, EVENT_RUN_GAP_MS,
+    REJECTION_MAX_BYTES, REJECTION_MESSAGE_MAX_BYTES, REJECTION_POINTER_MAX_BYTES,
 };
 pub use layout::{
     apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,
@@ -98,8 +112,9 @@ pub use plugin_listing::{
     list_plugins, ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
 };
 pub use plugins::{
-    check_plugin, chosen_install, panel_descriptor, resolve, usable_install, Availability,
-    LockInput, PluginFacts, Resolved,
+    check_plugin, chosen_install, events_descriptor, events_facts, events_param_schema,
+    events_params_digest, is_events_reference, panel_descriptor, resolve, usable_install,
+    Availability, LockInput, PluginFacts, Resolved, EVENTS_REFERENCE,
 };
 pub use records::{
     check_result, descriptor_canonical, descriptor_hash, finish_run, format_rfc3339_ms,
@@ -121,11 +136,11 @@ pub use render_status::{
 pub use scheduler::{
     AnnouncedResult, ApproveRefusal, CreateRefusal, LastGood, LastGoodMark, LastGoodStatus,
     LastRun, ManifestRefusal, ManifestView, PanelAnnouncement, PluginPanelStatus, Priority,
-    RefreshRefusal, Refreshed, ResultRefusal, RunDone, RunOrder, RunOutcome, RunStatus, RunTicket,
-    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
-    SchedulerTiming, TrustStatus, UserApproval, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS,
-    JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
-    SPEC_SPACE_RUNS,
+    ProjectOrder, RefreshRefusal, Refreshed, ResultRefusal, RunDone, RunOrder, RunOutcome,
+    RunStatus, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
+    SchedulerSettings, SchedulerTiming, TrustStatus, UserApproval, APPROVAL_OVERLAY_MAX,
+    BUSY_RETRY_MS, JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES,
+    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 pub use settings_edit::{
     check_setting, edit_setting, same_setting_value, SaveRefusal, SettingEdit,

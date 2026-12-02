@@ -5,16 +5,19 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use combine_protocol::PanelState;
+use combine_protocol::{HostId, PanelState, TermId};
 use combined::core::PluginPanelEntry;
 use combined::core::{
-    descriptor_hash, ApproveRefusal, ManifestRefusal, PluginPanelStatus, ProblemCode,
+    descriptor_hash, render, select, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, EventBus,
+    EventLimits, IdSource, ManifestRefusal, PluginPanelStatus, ProblemCode, ProjectOrder,
     RefreshRefusal, ResultRefusal, RunOrder, RunOutcome, RunTicket, ScheduledResult, Scheduler,
     SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming, UserApproval,
-    JUMP_STREAK_MAX, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
+    SPEC_SPACE_RUNS,
 };
 use combined::model::{
-    ContentHash, Millis, Origin, PluginPanelFile, PluginRef, Scope, SpaceFile, SpaceId,
+    ContentHash, EventCursor, Millis, Origin, PluginPanelFile, PluginRef, Provenance, Scope,
+    SpaceFile, SpaceId,
 };
 use combined::ports::{StoreError, StoreRevision, StoredFile, ENGINE_CONCURRENCY, LOADER_WORKERS};
 use combined::testing::FixedHostTrust;
@@ -26,6 +29,10 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
 "panels":{
  "list":{"title":"List","produces":"combine/issue@1","loader":"l.js","paging":{"mode":"snapshot","key":"/ref"}},
  "tick":{"title":"Tick","produces":"combine/issue@1","loader":"l.js","refresh":{"interval_secs":30},"paging":{"mode":"snapshot","key":"/ref"}},
+   "ev":{"title":"Ev","produces":"combine/issue@1","loader":"l.js","refresh":{"on_event":[{"topic":"terminal.*"}]},"paging":{"mode":"snapshot","key":"/ref"}},
+ "pn":{"title":"Pn","produces":"combine/issue@1","loader":"l.js","refresh":{"on_event":[{"topic":"panel.*"}]},"paging":{"mode":"snapshot","key":"/ref"}},
+ "ag":{"title":"Ag","produces":"combine/issue@1","loader":"l.js","refresh":{"on_event":[{"topic":"agent/build","schema":{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}}]},"paging":{"mode":"snapshot","key":"/ref"}},
+ "agm":{"title":"Agm","produces":"combine/issue@1","loader":"l.js","refresh":{"on_event":[{"topic":"agent/build","schema":{"type":"object","required":["m"],"properties":{"m":{"type":"integer"}}}}]},"paging":{"mode":"snapshot","key":"/ref"}},
  "proj":{"title":"Proj","produces":"combine/issue@1","loader":"l.js","paging":{"mode":"snapshot","key":"/ref"},
   "params":{"type":"object","additionalProperties":false,"required":["project"],"properties":{
     "project":{"type":"string","pattern":"^[A-Z0-9]+$","x-combine-setting":"jira.project"},
@@ -102,8 +109,26 @@ fn failed_result(finished: u64) -> ScheduledResult {
 
 type Params<'a> = &'a [(&'a str, Value)];
 
+struct Ids(u64);
+
+impl IdSource for Ids {
+    fn take_id(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+}
+
+fn at(t: u64) -> AppendTime {
+    AppendTime {
+        now: Millis(t),
+        time_ms: t,
+    }
+}
+
 struct Rig {
     sched: Scheduler,
+    bus: EventBus,
+    ids: Ids,
     trust: FixedHostTrust,
     plugin_hash: String,
     now: u64,
@@ -111,6 +136,7 @@ struct Rig {
     revision: u64,
     spaces: Vec<SpaceId>,
     runs: Vec<RunOrder>,
+    projects: Vec<ProjectOrder>,
     other: Vec<SchedulerEffect>,
 }
 
@@ -120,6 +146,8 @@ impl Rig {
         let plugin_hash = trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
         let mut rig = Rig {
             sched: Scheduler::new(settings),
+            bus: EventBus::new(HostId("host".to_owned()), EventLimits::default()),
+            ids: Ids(100),
             trust,
             plugin_hash,
             now: 1_000,
@@ -127,6 +155,7 @@ impl Rig {
             revision: 0,
             spaces: Vec::new(),
             runs: Vec::new(),
+            projects: Vec::new(),
             other: Vec::new(),
         };
         rig.sync_trust();
@@ -145,6 +174,7 @@ impl Rig {
         for effect in self.sched.drain_effects() {
             match effect {
                 SchedulerEffect::Run(order) => self.runs.push(order),
+                SchedulerEffect::Project(order) => self.projects.push(order),
                 other => self.other.push(other),
             }
         }
@@ -273,6 +303,21 @@ impl Rig {
         self.step();
     }
 
+    fn take_projects(&mut self) -> Vec<ProjectOrder> {
+        std::mem::take(&mut self.projects)
+    }
+
+    /// A projection lands as the server makes it: the ring's last matching events as lines.
+    fn project(&mut self, order: &ProjectOrder) {
+        let input = select(&self.bus, &order.space, &order.patterns, order.keep);
+        let projection = render(&input);
+        let mut result = ok_result(&projection.text, self.wall);
+        result.records = Some(projection.records);
+        self.sched
+            .apply_projection(order, result, input.through, Millis(self.now));
+        self.step();
+    }
+
     fn take_runs(&mut self) -> Vec<RunOrder> {
         std::mem::take(&mut self.runs)
     }
@@ -320,6 +365,65 @@ impl Rig {
         let result = self.sched.refresh(space, id, Millis(self.now));
         self.step();
         result.map(|refreshed| refreshed.generation)
+    }
+
+    /// An agent's event at the rig's time, appended without the ingest check.
+    fn emit(&mut self, space: &SpaceId, topic: &str, payload: &str) {
+        let now = at(self.now);
+        self.bus
+            .emit(space, topic, payload, None, now, &mut self.ids)
+            .unwrap();
+    }
+
+    fn publish(&mut self, space: &SpaceId, event: BuiltIn) {
+        let note = BuiltInNote {
+            space: space.clone(),
+            event,
+        };
+        self.bus.publish(note, at(self.now), &mut self.ids);
+    }
+
+    /// A `backend` event of the topic `terminal.finished`.
+    fn finished(&mut self, space: &SpaceId) {
+        self.publish(
+            space,
+            BuiltIn::TerminalFinished {
+                terminal: TermId("t1".to_owned()),
+                exit_code: Some(0),
+            },
+        );
+    }
+
+    /// A `daemon` event of the topic `panel.closed`.
+    fn closed(&mut self, space: &SpaceId) {
+        self.publish(
+            space,
+            BuiltIn::PanelClosed {
+                panel: "x".to_owned(),
+                revision: 1,
+            },
+        );
+    }
+
+    /// An `automatic` event of the topic `panel.rendered`.
+    fn rendered(&mut self, space: &SpaceId) {
+        self.publish(
+            space,
+            BuiltIn::PanelRendered {
+                panel: "x".to_owned(),
+                revision: 1,
+                connection: 1,
+            },
+        );
+    }
+
+    fn pull(&mut self) {
+        self.sched.pull_events(&self.bus, Millis(self.now));
+        self.step();
+    }
+
+    fn head(&self, space: &SpaceId) -> Option<EventCursor> {
+        self.bus.head(space)
     }
 
     /// Finishes runs one at a time until none is in flight; the order they were dispatched in.
@@ -734,6 +838,27 @@ fn interval_reruns_on_its_period() {
     rig.now = 40_000;
     rig.finish(&second[0]);
     assert_eq!(rig.sched.next_deadline(), Some(Millis(70_000)));
+}
+
+#[test]
+fn an_on_event_panel_arms_no_interval_timer() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/ev", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    rig.now = 4_000;
+    rig.finish(&first);
+    assert_eq!(rig.sched.next_deadline(), None);
+    rig.tick(10_000_000);
+    assert!(rig.runs.is_empty());
+    assert_eq!(rig.status(&a, "p").state, PanelState::Validated);
+    let generation = rig.refresh(&a, "p").unwrap();
+    let runs = rig.take_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].generation, generation);
+    rig.finish(&runs[0]);
+    assert_eq!(rig.sched.next_deadline(), None);
 }
 
 #[test]
@@ -2230,6 +2355,496 @@ fn a_superseded_file_read_changes_nothing() {
     assert!(rig.sched.last_good(&a, "p").is_some());
 }
 
+/// A rig with `list` panels (`id`, panel type) of space `/work/a`, approved, their initial runs
+/// finished and the space's event cursor anchored: the next event is a new one.
+fn armed(settings: SchedulerSettings, list: &[(&str, &str)]) -> (Rig, SpaceId) {
+    let mut rig = Rig::new(settings);
+    let a = rig.open("/work/a");
+    let panels: Vec<(&str, String, Params<'static>)> = list
+        .iter()
+        .map(|(id, kind)| (*id, format!("jira@1/{kind}"), NONE))
+        .collect();
+    let refs: Vec<(&str, &str, Params<'_>)> = panels
+        .iter()
+        .map(|(id, reference, params)| (*id, reference.as_str(), *params))
+        .collect();
+    rig.panels(&a, &refs);
+    rig.approve_all();
+    rig.drain_runs();
+    rig.pull();
+    (rig, a)
+}
+
+fn generation(rig: &Rig, space: &SpaceId, id: &str) -> u64 {
+    rig.status(space, id).run.unwrap().generation
+}
+
+fn dropped(rig: &Rig, space: &SpaceId, id: &str) -> u32 {
+    rig.status(space, id).run.unwrap().dropped
+}
+
+#[test]
+fn a_matching_event_admits_a_jump_with_its_envelope() {
+    let (mut rig, a) = armed(spec(), &[("p", "ev")]);
+    let before = generation(&rig, &a, "p");
+    rig.now = 5_000;
+    rig.finished(&a);
+    rig.pull();
+    let runs = rig.take_runs();
+    assert_eq!(runs.len(), 1);
+    let order = &runs[0];
+    let event = rig.bus.event(&a, 1).unwrap();
+    let trigger = order
+        .trigger
+        .as_ref()
+        .expect("an event run carries its event");
+    assert_eq!(trigger.cursor, rig.head(&a).unwrap());
+    assert_eq!(trigger.cursor.seq, event.seq);
+    assert_eq!(trigger.topic, "terminal.finished");
+    assert_eq!(trigger.provenance, Provenance::Backend);
+    assert_eq!(&*trigger.envelope, event.to_json().as_str());
+    assert_eq!(trigger.coalesced, 0);
+    assert_eq!(&*order.declared, ["terminal.*".to_owned()]);
+    assert_eq!(order.recent_through, rig.head(&a));
+    assert_eq!(order.generation, before + 1);
+    assert!(rig.cancels().is_empty());
+}
+
+#[test]
+fn a_non_matching_event_starts_nothing() {
+    let (mut rig, a) = armed(spec(), &[("p", "ev"), ("m", "list")]);
+    let before = generation(&rig, &a, "p");
+    rig.closed(&a);
+    rig.emit(&a, "agent/build", r#"{"n":1}"#);
+    rig.pull();
+    assert!(rig.runs.is_empty());
+    assert_eq!(generation(&rig, &a, "p"), before);
+    assert_eq!(dropped(&rig, &a, "p"), 0);
+    assert_eq!(rig.sched.next_deadline(), None);
+}
+
+#[test]
+fn a_built_in_event_matches_a_prefix_trigger() {
+    let (mut rig, a) = armed(spec(), &[("e", "ev"), ("n", "pn")]);
+    rig.publish(
+        &a,
+        BuiltIn::TerminalLost {
+            terminal: TermId("t1".to_owned()),
+        },
+    );
+    rig.pull();
+    assert_eq!(ids(&rig.take_runs()), ["e"]);
+    rig.closed(&a);
+    rig.pull();
+    let runs = rig.take_runs();
+    assert_eq!(ids(&runs), ["n"]);
+    assert_eq!(runs[0].trigger.as_ref().unwrap().topic, "panel.closed");
+    assert_eq!(
+        runs[0].trigger.as_ref().unwrap().provenance,
+        Provenance::Daemon
+    );
+}
+
+#[test]
+fn an_event_while_queued_deferred_or_running_is_dropped_without_a_generation_bump_or_cancel() {
+    // One permit and a queue of one, so a panel can be running, queued or deferred.
+    let (mut rig, a) = armed(
+        limits(1, 1, 1),
+        &[("x", "list"), ("y", "list"), ("e", "ev")],
+    );
+
+    // Running.
+    rig.finished(&a);
+    rig.pull();
+    let first = rig.take_runs().remove(0);
+    assert_eq!(first.panel, "e");
+    let running = generation(&rig, &a, "e");
+    rig.finished(&a);
+    rig.finished(&a);
+    rig.pull();
+    assert!(rig.runs.is_empty());
+    assert_eq!(generation(&rig, &a, "e"), running);
+    assert_eq!(dropped(&rig, &a, "e"), 2);
+    assert!(rig.status(&a, "e").run.unwrap().running);
+    assert!(rig.cancels().is_empty());
+    rig.finish(&first);
+
+    // Queued: another panel holds the one permit.
+    rig.refresh(&a, "x").unwrap();
+    let held = rig.take_runs().remove(0);
+    rig.finished(&a);
+    rig.pull();
+    let status = rig.status(&a, "e").run.unwrap();
+    assert!(status.queued);
+    let queued = status.generation;
+    rig.finished(&a);
+    rig.pull();
+    assert_eq!(generation(&rig, &a, "e"), queued);
+    assert_eq!(dropped(&rig, &a, "e"), 3);
+    assert!(rig.cancels().is_empty());
+
+    // Deferred: a newer run of another panel pushes the queue's oldest past its limit of one.
+    rig.refresh(&a, "y").unwrap();
+    let status = rig.status(&a, "e").run.unwrap();
+    assert!(status.deferred && !status.queued);
+    let deferred = status.generation;
+    rig.finished(&a);
+    rig.pull();
+    assert_eq!(generation(&rig, &a, "e"), deferred);
+    assert_eq!(dropped(&rig, &a, "e"), 4);
+    assert!(rig.cancels().is_empty());
+
+    // The held run goes on, and the event run it waited for still has its first event and
+    // counts every drop since the last event run started.
+    rig.finish(&held);
+    let runs = rig.drain_runs();
+    let event_run = runs.iter().find(|order| order.panel == "e").unwrap();
+    assert_eq!(event_run.trigger.as_ref().unwrap().coalesced, 4);
+}
+
+#[test]
+fn agent_and_automatic_events_in_the_gap_are_dropped() {
+    let (mut rig, a) = armed(spec(), &[("g", "ag"), ("n", "pn")]);
+    rig.now = 10_000;
+    rig.emit(&a, "agent/build", r#"{"n":1}"#);
+    rig.rendered(&a);
+    rig.pull();
+    let runs = rig.take_runs();
+    assert_eq!(ids(&runs), ["g", "n"]);
+    rig.now = 10_100;
+    for order in &runs {
+        rig.finish(order);
+    }
+    for at in [10_500, EVENT_RUN_GAP_MS + 10_000 - 1] {
+        rig.now = at;
+        rig.emit(&a, "agent/build", r#"{"n":2}"#);
+        rig.rendered(&a);
+        rig.pull();
+        assert!(rig.runs.is_empty(), "an event at {at} started a run");
+    }
+    assert_eq!(dropped(&rig, &a, "g"), 2);
+    assert_eq!(dropped(&rig, &a, "n"), 2);
+    // The gap is over exactly 2,000 ms after the start.
+    rig.now = 10_000 + EVENT_RUN_GAP_MS;
+    rig.emit(&a, "agent/build", r#"{"n":3}"#);
+    rig.rendered(&a);
+    rig.pull();
+    let runs = rig.take_runs();
+    assert_eq!(ids(&runs), ["g", "n"]);
+    for order in &runs {
+        assert_eq!(order.trigger.as_ref().unwrap().coalesced, 2);
+    }
+}
+
+#[test]
+fn gesture_backend_and_daemon_events_ignore_the_gap() {
+    // No built-in is a `gesture` event on the bus, so the gap's other side is the backend and
+    // the daemon: neither is held to it, and a drop is only for a pending panel.
+    let (mut rig, a) = armed(spec(), &[("e", "ev"), ("n", "pn")]);
+    rig.now = 10_000;
+    rig.finished(&a);
+    rig.closed(&a);
+    rig.pull();
+    let runs = rig.take_runs();
+    assert_eq!(ids(&runs), ["e", "n"]);
+    for order in &runs {
+        rig.finish(order);
+    }
+    rig.now = 10_001;
+    rig.finished(&a);
+    rig.closed(&a);
+    rig.pull();
+    let runs = rig.take_runs();
+    assert_eq!(ids(&runs), ["e", "n"]);
+    assert_eq!(
+        runs[0].trigger.as_ref().unwrap().provenance,
+        Provenance::Backend
+    );
+    assert_eq!(
+        runs[1].trigger.as_ref().unwrap().provenance,
+        Provenance::Daemon
+    );
+    assert_eq!(dropped(&rig, &a, "e"), 0);
+    assert_eq!(dropped(&rig, &a, "n"), 0);
+}
+
+#[test]
+fn coalesced_counts_the_drops_since_the_previous_event_run_started() {
+    let (mut rig, a) = armed(spec(), &[("e", "ev")]);
+    rig.finished(&a);
+    rig.pull();
+    let first = rig.take_runs().remove(0);
+    assert_eq!(first.trigger.as_ref().unwrap().coalesced, 0);
+    for _ in 0..3 {
+        rig.finished(&a);
+    }
+    rig.pull();
+    assert_eq!(dropped(&rig, &a, "e"), 3);
+    rig.finish(&first);
+    rig.finished(&a);
+    rig.pull();
+    let second = rig.take_runs().remove(0);
+    assert_eq!(second.trigger.as_ref().unwrap().coalesced, 3);
+    assert_eq!(dropped(&rig, &a, "e"), 0);
+    rig.finish(&second);
+    rig.finished(&a);
+    rig.pull();
+    let third = rig.take_runs().remove(0);
+    assert_eq!(third.trigger.as_ref().unwrap().coalesced, 0);
+}
+
+#[test]
+fn an_event_run_pushed_back_or_skipped_keeps_its_trigger() {
+    let (mut rig, a) = armed(spec(), &[("e", "ev")]);
+    rig.now = 5_000;
+    rig.finished(&a);
+    rig.pull();
+    let first = rig.take_runs().remove(0);
+    let trigger = first.trigger.clone().unwrap();
+
+    // The engine is busy: the run goes back after the retry delay, with its event, and an
+    // event meanwhile is a drop that its next start counts.
+    rig.busy(&first);
+    rig.finished(&a);
+    rig.pull();
+    assert!(rig.runs.is_empty());
+    rig.tick(6_000);
+    let second = rig.take_runs().remove(0);
+    let again = second.trigger.clone().unwrap();
+    assert_eq!(again.cursor, trigger.cursor);
+    assert_eq!(again.envelope, trigger.envelope);
+    assert_eq!(again.coalesced, 1);
+
+    // A known change to the space's files withdraws it; the skip puts it back with its event.
+    rig.now = 7_000;
+    rig.sched.space_file_changed(&a, SpaceFile::Settings);
+    rig.step();
+    assert_eq!(rig.cancels(), [second.ticket]);
+    rig.skip(&second);
+    rig.settings_file(&a, None);
+    let third = rig.take_runs().remove(0);
+    let kept = third.trigger.unwrap();
+    assert_eq!(kept.cursor, trigger.cursor);
+    assert_eq!(kept.coalesced, 1);
+}
+
+#[test]
+fn the_initial_load_and_refresh_have_no_trigger() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/ev", NONE)]);
+    rig.approve_all();
+    let initial = rig.take_runs().remove(0);
+    assert!(initial.trigger.is_none());
+    assert_eq!(initial.recent_through, None);
+    assert_eq!(&*initial.declared, ["terminal.*".to_owned()]);
+    rig.finish(&initial);
+    assert_eq!(rig.status(&a, "p").run.unwrap().last.unwrap().event, None);
+    rig.pull();
+    rig.finished(&a);
+    rig.pull();
+    let event_run = rig.take_runs().remove(0);
+    rig.finish(&event_run);
+    rig.refresh(&a, "p").unwrap();
+    let refreshed = rig.take_runs().remove(0);
+    assert!(refreshed.trigger.is_none());
+    assert_eq!(refreshed.recent_through, rig.head(&a));
+    assert_eq!(dropped(&rig, &a, "p"), 0);
+}
+
+#[test]
+fn a_request_merging_with_a_queued_event_run_keeps_its_trigger() {
+    let (mut rig, a) = armed(limits(1, 1, QUEUE_MAX), &[("x", "list"), ("e", "ev")]);
+    rig.refresh(&a, "x").unwrap();
+    let held = rig.take_runs().remove(0);
+    rig.finished(&a);
+    rig.pull();
+    assert!(rig.status(&a, "e").run.unwrap().queued);
+    rig.refresh(&a, "e").unwrap();
+    rig.finish(&held);
+    let order = rig.take_runs().remove(0);
+    assert_eq!(order.panel, "e");
+    assert_eq!(order.trigger.unwrap().cursor.seq, 1);
+}
+
+#[test]
+fn an_on_event_panel_runs_nothing_on_its_own_after_an_event_run() {
+    let (mut rig, a) = armed(spec(), &[("e", "ev")]);
+    rig.finished(&a);
+    rig.pull();
+    let run = rig.take_runs().remove(0);
+    rig.now = 9_000;
+    rig.finish(&run);
+    assert_eq!(rig.sched.next_deadline(), None);
+    rig.tick(10_000_000);
+    assert!(rig.runs.is_empty());
+}
+
+#[test]
+fn last_and_last_good_carry_event_and_recent_through() {
+    let (mut rig, a) = armed(spec(), &[("e", "ev")]);
+    rig.finished(&a);
+    rig.pull();
+    let first = rig.take_runs().remove(0);
+    let one = rig.head(&a);
+    rig.finish(&first);
+    let run = rig.status(&a, "e").run.unwrap();
+    let last = run.last.unwrap();
+    assert_eq!(last.event, one);
+    assert_eq!(last.recent_through, one);
+    let good = run.last_good.unwrap();
+    assert_eq!(good.event, one);
+    assert_eq!(good.recent_through, one);
+    let kept = rig.sched.last_good(&a, "e").unwrap();
+    assert_eq!((kept.event, kept.recent_through), (one, one));
+
+    // A failed second event run replaces `last` and leaves the last good result alone.
+    rig.finished(&a);
+    rig.pull();
+    let second = rig.take_runs().remove(0);
+    let two = rig.head(&a);
+    assert_ne!(one, two);
+    rig.finish_with(&second, failed_result(rig.wall));
+    let run = rig.status(&a, "e").run.unwrap();
+    let last = run.last.unwrap();
+    assert_eq!((last.event, last.recent_through), (two, two));
+    assert_eq!(run.last_good.unwrap().event, one);
+
+    // A request has no event, and sees the ring up to its dispatch.
+    rig.closed(&a);
+    rig.pull();
+    rig.refresh(&a, "e").unwrap();
+    let third = rig.take_runs().remove(0);
+    rig.finish(&third);
+    let last = rig.status(&a, "e").run.unwrap().last.unwrap();
+    assert_eq!(last.event, None);
+    assert_eq!(last.recent_through, rig.head(&a));
+    assert!(last.recent_through.unwrap().seq > two.unwrap().seq);
+}
+
+#[test]
+fn the_stale_mark_follows_the_drops_of_an_on_event_panel() {
+    let (mut rig, a) = armed(spec(), &[("e", "ev")]);
+    rig.finished(&a);
+    rig.pull();
+    let first = rig.take_runs().remove(0);
+    rig.finish(&first);
+    let mark = |rig: &Rig| rig.status(&a, "e").run.unwrap().last_good.unwrap().mark;
+    assert_eq!(mark(&rig).as_str(), "current");
+    rig.finished(&a);
+    rig.pull();
+    let second = rig.take_runs().remove(0);
+    rig.finished(&a);
+    rig.pull();
+    assert_eq!(mark(&rig).as_str(), "stale");
+    rig.finish(&second);
+    assert_eq!(mark(&rig).as_str(), "stale");
+    rig.finished(&a);
+    rig.pull();
+    let third = rig.take_runs().remove(0);
+    rig.finish(&third);
+    assert_eq!(mark(&rig).as_str(), "current");
+}
+
+#[test]
+fn an_agent_payload_failing_the_trigger_schema_at_the_pull_is_skipped_and_not_counted() {
+    let (mut rig, a) = armed(spec(), &[("g", "ag")]);
+    rig.emit(&a, "agent/build", r#"{"q":1}"#);
+    rig.pull();
+    assert!(rig.runs.is_empty());
+    assert_eq!(dropped(&rig, &a, "g"), 0);
+    rig.now = 100;
+    rig.emit(&a, "agent/build", r#"{"n":4}"#);
+    rig.pull();
+    assert_eq!(ids(&rig.take_runs()), ["g"]);
+}
+
+#[test]
+fn check_payload_refuses_with_the_first_failing_panel_in_byte_order() {
+    let (rig, a) = armed(spec(), &[("b", "ag"), ("a", "agm"), ("c", "ev")]);
+    let refused = |payload: &str| rig.sched.check_payload(&a, "agent/build", payload);
+    let rejection = refused(r#"{"q":1}"#).unwrap_err();
+    assert_eq!(rejection.panel, "a");
+    assert_eq!(rejection.topic, "agent/build");
+    assert!(rejection
+        .message()
+        .starts_with(r#"the payload fails panel "a"'s trigger on agent/build: "#));
+    assert_eq!(refused(r#"{"m":1}"#).unwrap_err().panel, "b");
+    assert_eq!(refused(r#"{"n":1}"#).unwrap_err().panel, "a");
+    assert!(refused(r#"{"n":1,"m":1}"#).is_ok());
+    assert!(rig
+        .sched
+        .check_payload(&a, "agent/other", r#"{"q":1}"#)
+        .is_ok());
+    assert!(rig
+        .sched
+        .check_payload(&space("/work/unknown"), "agent/build", r#"{"q":1}"#)
+        .is_ok());
+}
+
+#[test]
+fn untrusted_panels_are_not_in_the_trigger_table() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("g", "jira@1/ag", NONE), ("e", "jira@1/ev", NONE)]);
+    rig.pull();
+    assert_eq!(
+        rig.status(&a, "g").problem.unwrap().code,
+        ProblemCode::Untrusted
+    );
+    assert!(rig
+        .sched
+        .check_payload(&a, "agent/build", r#"{"q":1}"#)
+        .is_ok());
+    assert!(rig
+        .sched
+        .listened(&a, "terminal.finished")
+        .panels
+        .is_empty());
+    assert!(rig.sched.trigger_schemas(&a, "agent/build").is_empty());
+    rig.finished(&a);
+    rig.pull();
+    assert!(rig.runs.is_empty());
+    assert_eq!(dropped(&rig, &a, "e"), 0);
+    rig.approve_all();
+    assert_eq!(rig.sched.trigger_schemas(&a, "agent/build").len(), 1);
+    assert!(rig
+        .sched
+        .check_payload(&a, "agent/build", r#"{"q":1}"#)
+        .is_err());
+    assert_eq!(rig.sched.listened(&a, "terminal.finished").panels, ["e"]);
+}
+
+#[test]
+fn listened_names_panels_and_loaders() {
+    let (rig, a) = armed(
+        spec(),
+        &[
+            ("p2", "ev"),
+            ("p1", "ev"),
+            ("p3", "pn"),
+            ("p4", "list"),
+            ("p5", "ag"),
+            ("p6", "agm"),
+        ],
+    );
+    let finished = rig.sched.listened(&a, "terminal.finished");
+    assert_eq!(finished.panels, ["p1", "p2"]);
+    assert_eq!(finished.loaders, ["jira@1/ev"]);
+    let closed = rig.sched.listened(&a, "panel.closed");
+    assert_eq!(closed.panels, ["p3"]);
+    assert_eq!(closed.loaders, ["jira@1/pn"]);
+    let agent = rig.sched.listened(&a, "agent/build");
+    assert_eq!(agent.panels, ["p5", "p6"]);
+    assert_eq!(agent.loaders, ["jira@1/ag", "jira@1/agm"]);
+    assert!(rig.sched.listened(&a, "layout.changed").panels.is_empty());
+    assert_eq!(rig.sched.trigger_schemas(&a, "agent/build").len(), 2);
+    assert!(rig
+        .sched
+        .trigger_schemas(&a, "terminal.finished")
+        .is_empty());
+}
+
 /// A small seeded generator for the simulation: the same seed gives the same run.
 struct Lcg(u64);
 
@@ -2251,19 +2866,45 @@ impl Lcg {
 const MOST_SKIPPED: usize = 5;
 
 /// Each space's panels: ten manual, ten interval and five that read a space setting, so three
-/// spaces hold more runs than the queue's 64.
+/// spaces hold more runs than the queue's 64, then one panel per event kind: `terminal.*`,
+/// `agent/build` with a schema, and `panel.*`.
 fn sim_panels() -> Vec<(String, &'static str)> {
-    (0..25)
+    (0..28)
         .map(|n| match n {
             0..=9 => (format!("m{n:02}"), "jira@1/list"),
             10..=19 => (format!("t{n:02}"), "jira@1/tick"),
-            _ => (format!("p{n:02}"), "jira@1/proj"),
+            20..=24 => (format!("p{n:02}"), "jira@1/proj"),
+            25 => (format!("e{n:02}"), "jira@1/ev"),
+            26 => (format!("g{n:02}"), "jira@1/ag"),
+            _ => (format!("n{n:02}"), "jira@1/pn"),
         })
         .collect()
 }
 
-/// Runs the simulation; how many withdrawn runs the engine skipped.
-fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
+/// The first event panel's index in `sim_panels`, and how many there are.
+const EVENT_PANELS: std::ops::Range<usize> = 25..28;
+
+/// Whether the event panel `index` listens to `topic`.
+fn sim_listens(index: usize, topic: &str) -> bool {
+    match index {
+        25 => topic.starts_with("terminal."),
+        26 => topic == "agent/build",
+        _ => topic.starts_with("panel."),
+    }
+}
+
+/// What the simulation expects of one event panel's gate: the start of its last event run, the
+/// drops since, and the event its last dispatch carried with the `coalesced` it had.
+#[derive(Default)]
+struct EventModel {
+    last_start: Option<u64>,
+    drops: u32,
+    last: Option<(EventCursor, u32)>,
+}
+
+/// Runs the simulation; how many withdrawn runs the engine skipped, how many event runs started
+/// and how many of those counted a drop.
+fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> (usize, usize, usize) {
     let limits = settings.limits;
     let mut rng = Lcg(seed);
     let mut rig = Rig::new(settings);
@@ -2308,7 +2949,10 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
     let mut busy_until = 0u64;
     let mut withdrawn: std::collections::BTreeSet<RunTicket> = std::collections::BTreeSet::new();
     let mut skipped = 0;
+    let (mut event_runs, mut coalescing) = (0, 0);
     let mut waited: BTreeMap<(SpaceId, String), (u64, usize)> = BTreeMap::new();
+    let mut model: BTreeMap<(usize, usize), EventModel> = BTreeMap::new();
+    rig.pull();
     let bound = (MOST_SKIPPED + 1) * spaces.len() * all.len();
     let fail = |step: usize, what: String| -> ! {
         panic!("seed {seed}, step {step}, limits {limits:?}: {what}")
@@ -2337,8 +2981,91 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
         }
         let s = rng.below(spaces.len());
         let space = spaces[s].clone();
-        let action = rng.below(14);
+        let action = rng.below(19);
         match action {
+            14..=17 => {
+                // An event of each provenance the bus has, some time after the last.
+                rig.now += rng.below(3_000) as u64;
+                let valid = rng.below(4) != 0;
+                let (topic, provenance) = match action {
+                    14 => {
+                        rig.emit(
+                            &space,
+                            "agent/build",
+                            if valid { r#"{"n":1}"# } else { r#"{"q":1}"# },
+                        );
+                        ("agent/build", Provenance::Agent)
+                    }
+                    15 => {
+                        rig.finished(&space);
+                        ("terminal.finished", Provenance::Backend)
+                    }
+                    16 => {
+                        rig.rendered(&space);
+                        ("panel.rendered", Provenance::Automatic)
+                    }
+                    _ => {
+                        rig.closed(&space);
+                        ("panel.closed", Provenance::Daemon)
+                    }
+                };
+                let statuses = rig.sched.statuses(&space, Millis(rig.now));
+                for index in EVENT_PANELS.filter(|index| sim_listens(*index, topic)) {
+                    let id = &all[index].0;
+                    let Some(status) = statuses.iter().find(|status| status.panel == *id) else {
+                        continue;
+                    };
+                    let (Some(run), true) = (&status.run, status.problem.is_none()) else {
+                        continue;
+                    };
+                    if status.trust.is_none() || (index == 26 && !valid) {
+                        continue;
+                    }
+                    let pending = run.queued || run.deferred || run.running;
+                    let entry = model.entry((s, index)).or_default();
+                    let in_gap = matches!(provenance, Provenance::Agent | Provenance::Automatic)
+                        && entry
+                            .last_start
+                            .is_some_and(|start| rig.now < start + EVENT_RUN_GAP_MS);
+                    if pending || in_gap {
+                        entry.drops += 1;
+                    }
+                }
+                let generations = |rig: &Rig| -> BTreeMap<(SpaceId, String), u64> {
+                    spaces
+                        .iter()
+                        .flat_map(|space| {
+                            rig.sched
+                                .statuses(space, Millis(rig.now))
+                                .into_iter()
+                                .filter_map(move |status| {
+                                    let run = status.run?;
+                                    (run.queued || run.deferred || run.running)
+                                        .then(|| ((space.clone(), status.panel), run.generation))
+                                })
+                        })
+                        .collect()
+                };
+                let cancels = |rig: &Rig| {
+                    rig.other
+                        .iter()
+                        .filter(|effect| matches!(effect, SchedulerEffect::Cancel(_)))
+                        .count()
+                };
+                rig.step();
+                let (pending_before, cancels_before) = (generations(&rig), cancels(&rig));
+                rig.pull();
+                if cancels(&rig) != cancels_before {
+                    fail(step, "a pull withdrew a run".to_owned());
+                }
+                let pending_after = generations(&rig);
+                for (key, generation) in &pending_before {
+                    if pending_after.get(key).is_some_and(|now| now != generation) {
+                        fail(step, format!("a pull changed the generation of {key:?}"));
+                    }
+                }
+            }
+            18 => rig.pull(),
             0..=2 => {
                 let ids = list_of(&present[s]);
                 let (id, _, _) = ids[rng.below(ids.len())];
@@ -2420,6 +3147,9 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
             _ => {
                 let which = 1 + rng.below(all.len() - 1);
                 present[s][which] = !present[s][which];
+                if !present[s][which] {
+                    model.remove(&(s, which));
+                }
                 rig.panels(&space, &list_of(&present[s]));
             }
         }
@@ -2476,6 +3206,97 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
                         order.panel, order.space
                     ),
                 );
+            }
+        }
+        // An event run starts with the event it was admitted for, inside the ring it can read, and
+        // only after the gap its provenance allows; it counts exactly the drops since the
+        // previous event run started.
+        for order in rig
+            .runs
+            .iter()
+            .filter(|o| !tickets_before.contains(&o.ticket))
+        {
+            let at = spaces
+                .iter()
+                .position(|known| *known == order.space)
+                .unwrap();
+            let Some(index) = EVENT_PANELS
+                .clone()
+                .find(|index| all[*index].0 == order.panel)
+            else {
+                continue;
+            };
+            let Some(trigger) = &order.trigger else {
+                continue;
+            };
+            let entry = model.entry((at, index)).or_default();
+            match order.recent_through {
+                Some(through) if trigger.cursor.seq <= through.seq => {}
+                other => fail(
+                    step,
+                    format!(
+                        "{} ran on {:?} reading only {other:?}",
+                        order.panel, trigger.cursor
+                    ),
+                ),
+            }
+            let redispatch = entry
+                .last
+                .is_some_and(|(cursor, _)| cursor == trigger.cursor);
+            let timed = matches!(
+                trigger.provenance,
+                Provenance::Agent | Provenance::Automatic
+            );
+            if !redispatch
+                && timed
+                && entry
+                    .last_start
+                    .is_some_and(|start| rig.now < start + EVENT_RUN_GAP_MS)
+            {
+                fail(
+                    step,
+                    format!(
+                        "{} started on a {:?} event {} ms after its last event run",
+                        order.panel,
+                        trigger.provenance,
+                        rig.now - entry.last_start.unwrap_or(0)
+                    ),
+                );
+            }
+            let carried = entry.last.filter(|_| redispatch).map_or(0, |(_, n)| n);
+            if trigger.coalesced != carried + entry.drops {
+                fail(
+                    step,
+                    format!(
+                        "{} coalesced {}; the model dropped {} after {carried}",
+                        order.panel, trigger.coalesced, entry.drops
+                    ),
+                );
+            }
+            event_runs += 1;
+            coalescing += usize::from(trigger.coalesced > 0);
+            entry.drops = 0;
+            entry.last_start = Some(rig.now);
+            entry.last = Some((trigger.cursor, trigger.coalesced));
+        }
+        for (at, space) in spaces.iter().enumerate() {
+            for index in EVENT_PANELS {
+                let Some(run) = present[at][index]
+                    .then(|| rig.status(space, &all[index].0).run)
+                    .flatten()
+                else {
+                    continue;
+                };
+                let expected = model.get(&(at, index)).map_or(0, |entry| entry.drops);
+                if run.dropped != expected {
+                    fail(
+                        step,
+                        format!(
+                            "{} counts {} drops; the model counts {expected}",
+                            all[index].0, run.dropped
+                        ),
+                    );
+                }
             }
         }
         // Never more in flight than the permits allow, on the host or in a space.
@@ -2538,7 +3359,7 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> usize {
         }
         waited = next;
     }
-    skipped
+    (skipped, event_runs, coalescing)
 }
 
 fn lock_text_for(hash: &str) -> String {
@@ -2547,11 +3368,367 @@ fn lock_text_for(hash: &str) -> String {
 
 #[test]
 fn a_seeded_simulation_keeps_every_invariant_and_bound() {
-    let mut skipped = 0;
+    let mut total = (0, 0, 0);
     for seed in 1..=6u64 {
-        skipped += simulate(SchedulerSettings::production(), seed, 3_000);
-        skipped += simulate(spec(), seed, 3_000);
-        skipped += simulate(limits(2, 1, 4), seed, 3_000);
+        for settings in [SchedulerSettings::production(), spec(), limits(2, 1, 4)] {
+            let (skipped, event_runs, coalescing) = simulate(settings, seed, 3_000);
+            total = (
+                total.0 + skipped,
+                total.1 + event_runs,
+                total.2 + coalescing,
+            );
+        }
     }
-    assert!(skipped > 0, "no withdrawn run was skipped");
+    assert!(total.0 > 0, "no withdrawn run was skipped");
+    assert!(total.1 > 0, "no event run started");
+    assert!(total.2 > 0, "no event run counted a drop");
+}
+
+const EVENTS: &str = "combine@1/events";
+
+fn events_panel(rig: &mut Rig, space: &SpaceId, topics: &str, extra: Params<'_>) {
+    let mut params = vec![("topics", json!(topics))];
+    params.extend(extra.iter().cloned());
+    rig.panels(space, &[("e", EVENTS, &params)]);
+    rig.pull();
+}
+
+#[test]
+fn an_events_panel_needs_no_approval_and_projects_on_its_first_evaluation() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    events_panel(&mut rig, &a, "terminal.*", NONE);
+    let status = rig.status(&a, "e");
+    assert!(status.problem.is_none());
+    assert!(status.trust.is_none(), "no manifest, so nothing to approve");
+    assert_eq!(status.plugin.reference, EVENTS);
+    assert_eq!(status.plugin.availability.unwrap().as_str(), "built_in");
+    assert!(status.plugin.scope.is_none());
+    assert!(status.plugin.release.is_none());
+    assert!(status.plugin.hash.is_none());
+    assert!(matches!(
+        status.run.as_ref().unwrap().policy,
+        combined::model::RefreshPolicy::OnEvent { .. }
+    ));
+    assert!(rig.runs.is_empty(), "no loader runs");
+    let orders = rig.take_projects();
+    assert_eq!(orders.len(), 1);
+    let order = &orders[0];
+    assert_eq!(&*order.patterns, ["terminal.*".to_owned()]);
+    assert_eq!(order.keep, 50, "keep defaults to 50");
+    assert_eq!(order.trigger, None);
+    assert_eq!(order.descriptor.record_type.name(), "combine/log@1");
+    assert!(status.run.as_ref().unwrap().running);
+    rig.project(order);
+    let status = rig.status(&a, "e");
+    assert_eq!(status.state, PanelState::Validated);
+    let last = status.run.unwrap().last.unwrap();
+    assert_eq!(last.outcome, RunOutcome::Ok);
+    assert_eq!(last.generation, order.generation);
+    let announced = &rig.sched.announcements(&a)["e"];
+    assert_eq!(announced.state, PanelState::Validated);
+    assert_eq!(announced.reference, EVENTS);
+    assert_eq!(announced.manifest_hash, None);
+    assert_eq!(
+        announced.result.as_ref().unwrap().record_type,
+        "combine/log@1"
+    );
+    assert!(matches!(
+        rig.sched.execution_manifest(&a, "e"),
+        Err(ManifestRefusal::NoManifest(_))
+    ));
+}
+
+#[test]
+fn a_matching_event_orders_a_projection_without_queue_or_permits() {
+    let mut rig = Rig::new(one_permit());
+    let a = rig.open("/work/a");
+    rig.panels(
+        &a,
+        &[
+            ("l", "jira@1/list", NONE),
+            ("e", EVENTS, &[("topics", json!("terminal.*"))]),
+        ],
+    );
+    rig.approve_all();
+    let held = rig.take_runs();
+    assert_eq!(ids(&held), ["l"], "the loader holds the only permit");
+    let first = rig.take_projects().remove(0);
+    rig.project(&first);
+    rig.pull();
+    rig.now = 5_000;
+    rig.finished(&a);
+    rig.pull();
+    assert!(rig.runs.is_empty(), "no loader was ordered");
+    let orders = rig.take_projects();
+    assert_eq!(orders.len(), 1, "ordered while the permit is taken");
+    let order = &orders[0];
+    assert_eq!(order.trigger, rig.head(&a));
+    assert_eq!(order.generation, first.generation + 1);
+    let run = rig.status(&a, "e").run.unwrap();
+    assert!(!run.queued && !run.deferred);
+    rig.project(order);
+    let good = rig.sched.last_good(&a, "e").unwrap();
+    assert_eq!(good.event, rig.head(&a));
+    assert_eq!(good.records, Some(1));
+    assert!(good.text.contains("terminal.finished"));
+    assert!(rig.runs.is_empty());
+}
+
+#[test]
+fn events_while_a_projection_is_in_flight_are_dropped() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    events_panel(&mut rig, &a, "terminal.*", NONE);
+    let first = rig.take_projects().remove(0);
+    let before = generation(&rig, &a, "e");
+    rig.now = 5_000;
+    rig.finished(&a);
+    rig.finished(&a);
+    rig.pull();
+    assert!(rig.projects.is_empty());
+    assert_eq!(dropped(&rig, &a, "e"), 2);
+    assert_eq!(generation(&rig, &a, "e"), before, "a drop bumps nothing");
+    rig.project(&first);
+    assert!(rig.projects.is_empty(), "a drop orders nothing later");
+    assert_eq!(
+        rig.sched.last_good(&a, "e").unwrap().records,
+        Some(2),
+        "the lines read the ring as it is when they are made"
+    );
+    rig.now = 6_000;
+    rig.finished(&a);
+    rig.pull();
+    assert_eq!(rig.take_projects().len(), 1);
+}
+
+#[test]
+fn a_late_projection_of_a_removed_panel_never_replaces_its_replacements_result() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    events_panel(&mut rig, &a, "terminal.*", NONE);
+    let old = rig.take_projects().remove(0);
+    rig.now = 5_000;
+    rig.finished(&a);
+    rig.panels(&a, &[]);
+    rig.pull();
+    events_panel(&mut rig, &a, "agent/new", NONE);
+    let replacement = rig.take_projects().remove(0);
+    assert_eq!(
+        replacement.generation, old.generation,
+        "the same ID starts again at the same generation"
+    );
+    assert_ne!(replacement.ticket, old.ticket);
+    rig.project(&replacement);
+    let good = rig.sched.last_good(&a, "e").unwrap();
+    assert_eq!(good.records, Some(0));
+    rig.project(&old);
+    let good = rig.sched.last_good(&a, "e").unwrap();
+    assert_eq!(good.records, Some(0), "the old rows didn't replace it");
+    assert!(!good.text.contains("terminal.finished"));
+    assert!(!rig.status(&a, "e").run.unwrap().running);
+}
+
+#[test]
+fn refresh_while_in_flight_orders_exactly_one_more() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    events_panel(&mut rig, &a, "terminal.*", NONE);
+    let first = rig.take_projects().remove(0);
+    let one = rig.refresh(&a, "e").unwrap();
+    let two = rig.refresh(&a, "e").unwrap();
+    assert_eq!((one, two), (first.generation + 1, first.generation + 2));
+    assert!(
+        rig.projects.is_empty(),
+        "nothing is ordered while one is in flight"
+    );
+    rig.project(&first);
+    assert!(
+        rig.status(&a, "e").run.unwrap().last.is_none(),
+        "the stale result is ignored"
+    );
+    let orders = rig.take_projects();
+    assert_eq!(orders.len(), 1, "exactly one more");
+    assert_eq!(orders[0].generation, two);
+    rig.project(&orders[0]);
+    assert!(rig.projects.is_empty());
+    assert_eq!(
+        rig.status(&a, "e").run.unwrap().last.unwrap().generation,
+        two
+    );
+    let three = rig.refresh(&a, "e").unwrap();
+    assert_eq!(
+        rig.take_projects().len(),
+        1,
+        "at once when none is in flight"
+    );
+    assert_eq!(three, two + 1);
+}
+
+#[test]
+fn agent_events_in_the_gap_after_a_projection_are_dropped() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    events_panel(&mut rig, &a, "agent/build terminal.*", NONE);
+    let first = rig.take_projects().remove(0);
+    rig.project(&first);
+    rig.now = 10_000;
+    rig.emit(&a, "agent/build", r#"{"n":1}"#);
+    rig.pull();
+    let order = rig.take_projects().remove(0);
+    rig.project(&order);
+    for at in [10_500, 10_000 + EVENT_RUN_GAP_MS - 1] {
+        rig.now = at;
+        rig.emit(&a, "agent/build", r#"{"n":2}"#);
+        rig.pull();
+        assert!(rig.projects.is_empty(), "an event at {at} was ordered");
+    }
+    assert_eq!(dropped(&rig, &a, "e"), 2);
+    rig.now = 10_600;
+    rig.finished(&a);
+    rig.pull();
+    assert_eq!(
+        rig.take_projects().len(),
+        1,
+        "a backend event ignores the gap"
+    );
+}
+
+#[test]
+fn bad_topics_or_keep_are_invalid_params() {
+    let seventeen = (0..17)
+        .map(|n| format!("agent/t{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    type Case<'a> = (&'a str, Vec<(&'a str, Value)>, Option<&'a str>);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "unknown",
+            vec![("topics", json!("bogus.topic"))],
+            Some("topics"),
+        ),
+        (
+            "double space",
+            vec![("topics", json!("agent/a  agent/b"))],
+            Some("topics"),
+        ),
+        ("empty", vec![("topics", json!(""))], Some("topics")),
+        (
+            "trailing space",
+            vec![("topics", json!("agent/a "))],
+            Some("topics"),
+        ),
+        (
+            "seventeen",
+            vec![("topics", json!(seventeen))],
+            Some("topics"),
+        ),
+        (
+            "midway star",
+            vec![("topics", json!("agent/*/a"))],
+            Some("topics"),
+        ),
+        ("topics missing", vec![("keep", json!(5))], Some("topics")),
+        ("not a string", vec![("topics", json!(5))], Some("topics")),
+        (
+            "keep zero",
+            vec![("topics", json!("agent/a")), ("keep", json!(0))],
+            Some("keep"),
+        ),
+        (
+            "keep over the cap",
+            vec![("topics", json!("agent/a")), ("keep", json!(201))],
+            Some("keep"),
+        ),
+        (
+            "keep not an integer",
+            vec![("topics", json!("agent/a")), ("keep", json!("5"))],
+            Some("keep"),
+        ),
+        (
+            "undeclared",
+            vec![("topics", json!("agent/a")), ("limit", json!(5))],
+            None,
+        ),
+    ];
+    for (name, params, param) in cases {
+        let mut rig = Rig::new(spec());
+        let a = rig.open("/work/a");
+        rig.panels(&a, &[("e", EVENTS, &params)]);
+        let status = rig.status(&a, "e");
+        let problem = status
+            .problem
+            .unwrap_or_else(|| panic!("{name}: no problem"));
+        assert_eq!(problem.code, ProblemCode::InvalidParams, "{name}");
+        assert_eq!(problem.param.as_deref(), param, "{name}");
+        assert_eq!(status.state, PanelState::Failed, "{name}");
+        assert!(rig.projects.is_empty() && rig.runs.is_empty(), "{name}");
+        let file = PluginPanelFile {
+            reference: PluginRef::parse(EVENTS).unwrap(),
+            params: params
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), value.clone()))
+                .collect(),
+        };
+        let refused = rig.sched.check_create(&a, &file).expect_err(name);
+        assert_eq!(refused.field, "params", "{name}");
+        assert!(
+            matches!(rig.refresh(&a, "e"), Err(RefreshRefusal::InvalidParams(_))),
+            "{name}"
+        );
+    }
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    events_panel(&mut rig, &a, "agent/a", &[("keep", json!(200))]);
+    assert_eq!(rig.take_projects()[0].keep, 200);
+}
+
+#[test]
+fn only_combine_at_1_events_is_built_in() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    let topics = [("topics", json!("agent/a"))];
+    rig.panels(
+        &a,
+        &[
+            ("e1", "combine@1/events", &topics),
+            ("e2", "combine@2/events", &topics),
+            ("e3", "combine@1/other", &topics),
+            ("e4", "jira@1/events", &topics),
+        ],
+    );
+    assert_eq!(
+        rig.status(&a, "e1").plugin.availability.unwrap().as_str(),
+        "built_in"
+    );
+    for (id, code) in [
+        ("e2", ProblemCode::PluginMissing),
+        ("e3", ProblemCode::PluginMissing),
+        ("e4", ProblemCode::UnknownPanelType),
+    ] {
+        let status = rig.status(&a, id);
+        assert_eq!(status.problem.unwrap().code, code, "{id}");
+        assert_ne!(
+            status.plugin.availability.unwrap().as_str(),
+            "built_in",
+            "{id}"
+        );
+    }
+    let orders = rig.take_projects();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].panel, "e1");
+    for id in ["e2", "e3"] {
+        let file = PluginPanelFile {
+            reference: PluginRef::parse(&format!(
+                "combine@{}",
+                if id == "e2" { "2/events" } else { "1/other" }
+            ))
+            .unwrap(),
+            params: BTreeMap::new(),
+        };
+        assert_eq!(
+            rig.sched.check_create(&a, &file).unwrap_err().field,
+            "plugin"
+        );
+    }
 }

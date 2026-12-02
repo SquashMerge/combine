@@ -20,7 +20,7 @@ use combined::model::{
 use combined::rpc::ServeOptions;
 use combined::testing::{FakeConfig, PanelServer, PanelServerConfig, WireClient, START_WALL_MS};
 use daemon_support::wait_until;
-use panel_support::{markdown, mermaid, named, scratch, WAIT};
+use panel_support::{markdown, mermaid, named, scratch, watch_panels, WAIT};
 use serde_json::{json, Value};
 
 fn agent_config() -> FakeConfig {
@@ -254,6 +254,11 @@ fn panel_render_and_layout_events_are_appended() {
     let created = of_topic(&events, "panel.created")[0];
     assert_eq!(payload(created)["created_by"], Value::Null);
     assert_eq!(payload(created)["panel"], "notes");
+    // `layout.changed` is only for a revision above the one the first layout read left, and a
+    // placement made before that read is part of it. A watch is answered once that read has
+    // landed, so the placement of `notes2` is always after it.
+    let (mut watcher, _) = WireClient::open(&server.socket);
+    watch_panels(&mut watcher, &space, 800);
     server
         .panels
         .create(&space, named("notes2", markdown("two")))

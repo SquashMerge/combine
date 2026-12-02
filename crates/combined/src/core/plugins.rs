@@ -2,15 +2,20 @@
 //! plugin reference resolves against the installs and the project's lockfile (SPEC.md, Plugins).
 //! Pure: no I/O.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Number, Value};
+use sha2::{Digest, Sha256};
 
+use super::event_delivery::{PATTERNS_MAX, PATTERN_MAX_BYTES};
+use super::event_triggers::check_on_event;
 use super::records::{ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry};
 use super::trust::{Problem, ProblemCode};
 use crate::model::{
-    ApprovedPlugin, ManifestError, ManifestErrorKind, PanelType, PluginInstall, PluginLock,
-    PluginManifest, PluginRef, Release, Scope,
+    ApprovedPlugin, ContentHash, ManifestError, ManifestErrorKind, PanelType, ParamKind,
+    ParamProperty, ParamSchema, PluginInstall, PluginLock, PluginManifest, PluginRef,
+    RefreshPolicy, Release, Scope, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX,
 };
 use crate::ports::LoadedPlugin;
 
@@ -38,6 +43,9 @@ pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
             )));
         }
         panel_descriptor(&manifest.name, t, panel)?;
+        if let RefreshPolicy::OnEvent { triggers } = &panel.refresh {
+            check_on_event(t, triggers)?;
+        }
     }
     Ok(())
 }
@@ -110,6 +118,8 @@ pub enum Availability {
     UnknownPanelType,
     LockfileMismatch,
     Unavailable,
+    /// Part of the daemon: the Events panel, which has no install.
+    BuiltIn,
 }
 
 impl Availability {
@@ -122,6 +132,7 @@ impl Availability {
             Availability::UnknownPanelType => "unknown_panel_type",
             Availability::LockfileMismatch => "lockfile_mismatch",
             Availability::Unavailable => "unavailable",
+            Availability::BuiltIn => "built_in",
         }
     }
 }
@@ -360,4 +371,80 @@ fn not_installed(
             ),
         ),
     )
+}
+
+/// The reference of the built-in Events panel.
+pub const EVENTS_REFERENCE: &str = "combine@1/events";
+
+/// Whether `reference` is the built-in Events panel: the plugin name `combine` is reserved, so
+/// no install can stand in for it, and any other `combine@N/x` is an ordinary missing plugin.
+pub fn is_events_reference(reference: &PluginRef) -> bool {
+    reference.to_string() == EVENTS_REFERENCE
+}
+
+/// The Events panel's parameters: `topics`, a string of 1 to [`PATTERNS_MAX`] patterns separated
+/// by single spaces, and `keep`, an integer from 1 to [`EVENTS_KEEP_MAX`], the maximum `ctx.events.recent`'s limit shares.
+pub fn events_param_schema() -> ParamSchema {
+    let property = |kind: ParamKind| ParamProperty {
+        kind,
+        title: None,
+        description: None,
+        enum_values: None,
+        const_value: None,
+        default: None,
+        min_length: None,
+        max_length: None,
+        minimum: None,
+        maximum: None,
+        pattern: None,
+        format: None,
+        setting: None,
+    };
+    let topics = ParamProperty {
+        min_length: Some(1),
+        max_length: Some((PATTERNS_MAX * (PATTERN_MAX_BYTES + 1) - 1) as u64),
+        ..property(ParamKind::String)
+    };
+    let keep = ParamProperty {
+        minimum: Some(Number::from(1)),
+        maximum: Some(Number::from(EVENTS_KEEP_MAX as u64)),
+        default: Some(Value::from(EVENTS_KEEP_DEFAULT as u64)),
+        ..property(ParamKind::Integer)
+    };
+    ParamSchema {
+        title: None,
+        description: None,
+        required: BTreeSet::from(["topics".to_owned()]),
+        properties: BTreeMap::from([("topics".to_owned(), topics), ("keep".to_owned(), keep)]),
+    }
+}
+
+/// What the Events panel's plugin is: built in, with no scope, release or hash.
+pub fn events_facts() -> PluginFacts {
+    PluginFacts {
+        reference: EVENTS_REFERENCE.to_owned(),
+        availability: Some(Availability::BuiltIn),
+        scope: None,
+        release: None,
+        hash: None,
+    }
+}
+
+/// The Events panel's stand-in for a manifest hash: SHA-256 hex of its reference and resolved
+/// params, so a changed param changes it.
+pub fn events_params_digest(params_json: &str) -> String {
+    let text = format!("{EVENTS_REFERENCE}\n{params_json}");
+    ContentHash(Sha256::digest(text.as_bytes()).into()).to_hex()
+}
+
+/// The descriptor an Events panel's lines are drawn by: a `combine/log@1` log.
+pub fn events_descriptor() -> Result<Descriptor, ManifestError> {
+    Descriptor::check(&DescriptorSpec {
+        record_type: "combine/log@1",
+        paging: None,
+        columns: None,
+        x_axis: None,
+        plugin: Some("combine"),
+    })
+    .map_err(|refusal| refuse(refusal.message()))
 }

@@ -90,12 +90,13 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
 fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
     PluginPanel {
         reference: announced.reference.clone(),
-        refresh: announced.policy.map(|policy| match policy {
+        refresh: announced.policy.as_ref().map(|policy| match policy {
             RefreshPolicy::Interval { secs } => PanelRefresh {
                 policy: RefreshKind::Interval,
-                interval_secs: Some(secs),
+                interval_secs: Some(*secs),
             },
-            RefreshPolicy::Manual => PanelRefresh {
+            // The wire's refresh kinds are closed; part B adds an event kind with its protocol bump.
+            RefreshPolicy::Manual | RefreshPolicy::OnEvent { .. } => PanelRefresh {
                 policy: RefreshKind::Manual,
                 interval_secs: None,
             },

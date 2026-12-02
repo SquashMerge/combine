@@ -5,7 +5,10 @@
 
 use std::collections::BTreeMap;
 
-use combine_cli::{plugin_manifest as cli, strict_json as cli_json, trust_file as cli_trust};
+use combine_cli::{
+    event_trigger as cli_event, plugin_manifest as cli, strict_json as cli_json,
+    trust_file as cli_trust,
+};
 use combined::model as daemon;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -223,9 +226,15 @@ fn rows() -> Vec<Row> {
         no("a produces that isn't a string", with(|v| panel(v)["produces"] = json!(3)), "panel", format!("{issue}.produces must be a string")),
         no("a negative min_minor", with(|v| panel(v)["min_minor"] = json!(-1)), "panel", format!("{issue}.min_minor must be an integer of at least 0")),
         no("a bad loader", with(|v| panel(v)["loader"] = json!("../x.js")), "panel", format!("{issue}.loader must be a relative path of 1 to 512 bytes and at most 8 segments of 1 to 128 bytes of A-Z, a-z, 0-9, _, . and -, none starting with .")),
-        no("a refresh with another field", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 120, "x": 1 })), "panel", format!("{issue}.refresh must be an object with interval_secs only")),
+        no("a refresh with another field", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 120, "x": 1 })), "panel", format!("{issue}.refresh must be an object with interval_secs only or on_event only")),
         no("a refresh under 10", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 9 })), "panel", format!("{issue}.refresh.interval_secs must be from 10 to 86400")),
         no("a refresh over a day", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 86401 })), "panel", format!("{issue}.refresh.interval_secs must be from 10 to 86400")),
+        ok("an on_event refresh", with(|v| panel(v)["refresh"] = json!({ "on_event": [{ "topic": "terminal.*" }, { "topic": "agent/build", "schema": { "type": "object" } }] }))),
+        no("an on_event refresh with 17 entries", with(|v| panel(v)["refresh"] = json!({ "on_event": (0..17).map(|i| json!({ "topic": format!("agent/t{i}"), "schema": { "type": "object" } })).collect::<Vec<_>>() })), "panel", format!("{issue}.refresh.on_event must be a list of 1 to 16 triggers")),
+        no("an on_event agent topic without a schema", with(|v| panel(v)["refresh"] = json!({ "on_event": [{ "topic": "agent/build" }] })), "panel", format!("{issue}.refresh.on_event[0] listens to agent/ topics, so it must give the schema their payloads must pass")),
+        no("an on_event built-in topic with a schema", with(|v| panel(v)["refresh"] = json!({ "on_event": [{ "topic": "terminal.*", "schema": { "type": "object" } }] })), "panel", format!("{issue}.refresh.on_event[0] listens to built-in topics, whose payloads are fixed, so it must not give a schema")),
+        no("both refresh keys", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 120, "on_event": [{ "topic": "terminal.*" }] })), "panel", format!("{issue}.refresh must be an object with interval_secs only or on_event only")),
+        no("the reserved plugin name", with(|v| v["name"] = json!("combine")), "plugin", "name combine is reserved for Combine's built-in panel types"),
         no(
             "title, produces, min_minor and loader all wrong",
             with(|v| {
@@ -1431,6 +1440,282 @@ fn both_accept_and_refuse_the_same_store_folders() {
                 assert_eq!(got, reason, "{}", case.what);
             }
         }
+    }
+}
+
+fn daemon_on_event(text: &str) -> Outcome {
+    let fail = |e: daemon::ManifestError| (e.kind.as_str().to_owned(), e.detail);
+    let value = daemon::parse_strict(text.as_bytes()).expect("the row is JSON");
+    let triggers = daemon::parse_on_event("issue-list", &value).map_err(fail)?;
+    combined::core::check_on_event("issue-list", &triggers).map_err(fail)?;
+    Ok(format!("{triggers:?}"))
+}
+
+fn cli_on_event(text: &str) -> Outcome {
+    let fail = |e: cli::ManifestError| (e.kind.as_str().to_owned(), e.detail);
+    let value = cli_json::parse_strict(text.as_bytes()).expect("the row is JSON");
+    let triggers = cli_event::parse_on_event("issue-list", &value).map_err(fail)?;
+    cli_event::check_on_event("issue-list", &triggers).map_err(fail)?;
+    Ok(format!("{triggers:?}"))
+}
+
+/// One `on_event` value, as JSON text, and what both crates must answer: `None` for accepted,
+/// else the detail of a `panel` refusal.
+struct EventRow {
+    what: &'static str,
+    value: String,
+    refusal: Option<String>,
+}
+
+fn event_ok(what: &'static str, value: Value) -> EventRow {
+    EventRow {
+        what,
+        value: value.to_string(),
+        refusal: None,
+    }
+}
+
+fn event_no(what: &'static str, value: Value, detail: impl Into<String>) -> EventRow {
+    EventRow {
+        what,
+        value: value.to_string(),
+        refusal: Some(detail.into()),
+    }
+}
+
+/// A trigger whose schema is `schema`, refused with `tail` after `on_event[0].schema`.
+fn schema_no(what: &'static str, schema: Value, tail: &str) -> EventRow {
+    event_no(
+        what,
+        json!([{ "topic": "agent/x", "schema": schema }]),
+        format!("panels.issue-list.refresh.on_event[0].schema{tail}"),
+    )
+}
+
+fn event_rows() -> Vec<EventRow> {
+    let at = |i: usize| format!("panels.issue-list.refresh.on_event[{i}]");
+    let shape = |i: usize| {
+        format!(
+            "{} must be an object with a string topic and an optional schema",
+            at(i)
+        )
+    };
+    let list = "panels.issue-list.refresh.on_event must be a list of 1 to 16 triggers";
+    let grammar = |i: usize| {
+        format!("{}.topic must be 1 to 128 bytes of a-z, 0-9, _, ., - and /, starting with a letter or digit: an exact topic, or a prefix ending in .* or /*", at(i))
+    };
+    let names_none = |i: usize| {
+        format!("{}.topic names no topic: give a built-in topic, an agent/<name> topic, or a prefix of them ending in .* or /*", at(i))
+    };
+    let ob = || json!({ "type": "object" });
+    vec![
+        event_ok("an exact built-in", json!([{ "topic": "agent.status" }])),
+        event_ok("agent.*", json!([{ "topic": "agent.*" }])),
+        event_ok("terminal.*", json!([{ "topic": "terminal.*" }])),
+        event_ok("panel.*", json!([{ "topic": "panel.*" }])),
+        event_ok("layout.*", json!([{ "topic": "layout.*" }])),
+        event_ok("exact agent/x", json!([{ "topic": "agent/x", "schema": ob() }])),
+        event_ok("exact agent/build.", json!([{ "topic": "agent/build.", "schema": ob() }])),
+        event_ok("agent/*", json!([{ "topic": "agent/*", "schema": ob() }])),
+        event_ok("agent/build.*", json!([{ "topic": "agent/build.*", "schema": ob() }])),
+        event_ok(
+            "16 entries",
+            json!((0..16).map(|i| json!({ "topic": format!("agent/t{i}"), "schema": ob() })).collect::<Vec<_>>()),
+        ),
+        event_ok(
+            "a schema with every keyword",
+            json!([{ "topic": "agent/x", "schema": {
+                "type": "object", "title": "T", "description": "d", "required": ["a"],
+                "additionalProperties": false,
+                "properties": {
+                    "a": { "type": ["string", "null"], "enum": ["x"], "const": "x", "default": "x",
+                        "minLength": 0, "maxLength": 9, "pattern": "a+", "format": "uri" },
+                    "b": { "type": "number", "minimum": -1.5, "maximum": 2 },
+                    "c": { "type": "array", "items": { "type": "integer" }, "minItems": 0, "maxItems": 3 }
+                } } }]),
+        ),
+        // Phase 1.
+        event_no("no entries", json!([]), list),
+        event_no("17 entries", json!((0..17).map(|i| json!({ "topic": format!("agent/t{i}") })).collect::<Vec<_>>()), list),
+        event_no("not an array", json!({ "topic": "agent.status" }), list),
+        event_no("a string", json!("agent.status"), list),
+        event_no("an entry that isn't an object", json!([{ "topic": "agent.status" }, "agent.turn"]), shape(1)),
+        event_no("an unknown key", json!([{ "topic": "agent.status", "x": 1 }]), shape(0)),
+        event_no("no topic", json!([{ "schema": ob() }]), shape(0)),
+        event_no("a topic that isn't a string", json!([{ "topic": 5 }]), shape(0)),
+        event_no(
+            "a schema that isn't an object",
+            json!([{ "topic": "agent/x", "schema": "object" }]),
+            format!("{}.schema must be an object", at(0)),
+        ),
+        event_no(
+            "a schema list",
+            json!([{ "topic": "agent/x", "schema": [] }]),
+            format!("{}.schema must be an object", at(0)),
+        ),
+        event_no(
+            "a duplicate",
+            json!([{ "topic": "agent.status" }, { "topic": "agent.status" }]),
+            format!("{}.topic repeats on_event[0]", at(1)),
+        ),
+        event_no(
+            "a duplicate of the second entry",
+            json!([{ "topic": "agent.turn" }, { "topic": "agent.status" }, { "topic": "agent.status" }]),
+            format!("{}.topic repeats on_event[1]", at(2)),
+        ),
+        event_no(
+            "a shape error before a duplicate",
+            json!([{ "topic": "a.b" }, { "topic": "a.b", "x": 1 }]),
+            shape(1),
+        ),
+        event_no(
+            "a bad schema shape before a bad grammar",
+            json!([{ "topic": "", "schema": 1 }]),
+            format!("{}.schema must be an object", at(0)),
+        ),
+        // Phase 2.
+        event_no("an empty topic", json!([{ "topic": "" }]), grammar(0)),
+        event_no("a 129 byte topic", json!([{ "topic": "a".repeat(129) }]), grammar(0)),
+        event_no("an uppercase topic", json!([{ "topic": "Agent.status" }]), grammar(0)),
+        event_no(".*", json!([{ "topic": ".*" }]), grammar(0)),
+        event_no("*", json!([{ "topic": "*" }]), grammar(0)),
+        event_no("a leading dot", json!([{ "topic": ".agent" }]), grammar(0)),
+        event_no("an exact topic ending in /", json!([{ "topic": "agent/" }]), grammar(0)),
+        event_no("a space in a topic", json!([{ "topic": "agent status" }]), grammar(0)),
+        event_no("a second entry's grammar", json!([{ "topic": "agent.status" }, { "topic": "A" }]), grammar(1)),
+        event_no("a star inside a name", json!([{ "topic": "terminal.cr*" }]), grammar(0)),
+        event_no("an exact name cut short", json!([{ "topic": "terminal.cr" }]), names_none(0)),
+        event_no("foo.bar", json!([{ "topic": "foo.bar" }]), names_none(0)),
+        event_no("space.*", json!([{ "topic": "space.*" }]), names_none(0)),
+        event_no("plugin/x/y", json!([{ "topic": "plugin/x/y" }]), names_none(0)),
+        event_no("foo/*", json!([{ "topic": "foo/*" }]), names_none(0)),
+        event_no("a built-in name with a tail", json!([{ "topic": "agent.status.x.*" }]), names_none(0)),
+        event_no("the whole of a built-in as a prefix", json!([{ "topic": "agent.status.*" }]), names_none(0)),
+        event_no(
+            "agent/x without a schema",
+            json!([{ "topic": "agent/x" }]),
+            format!("{} listens to agent/ topics, so it must give the schema their payloads must pass", at(0)),
+        ),
+        event_no(
+            "agent/* without a schema",
+            json!([{ "topic": "agent/*" }]),
+            format!("{} listens to agent/ topics, so it must give the schema their payloads must pass", at(0)),
+        ),
+        event_no(
+            "a built-in with a schema",
+            json!([{ "topic": "agent.status", "schema": ob() }]),
+            format!("{} listens to built-in topics, whose payloads are fixed, so it must not give a schema", at(0)),
+        ),
+        event_no(
+            "a built-in prefix with a schema",
+            json!([{ "topic": "panel.*", "schema": ob() }]),
+            format!("{} listens to built-in topics, whose payloads are fixed, so it must not give a schema", at(0)),
+        ),
+        event_no(
+            "a root without type object",
+            json!([{ "topic": "agent/x", "schema": { "properties": {} } }]),
+            format!("{}.schema must have \"type\": \"object\" at its root: an event payload is a JSON object", at(0)),
+        ),
+        event_no(
+            "a root of type string",
+            json!([{ "topic": "agent/x", "schema": { "type": "string" } }]),
+            format!("{}.schema must have \"type\": \"object\" at its root: an event payload is a JSON object", at(0)),
+        ),
+        event_no(
+            "a root type list",
+            json!([{ "topic": "agent/x", "schema": { "type": ["object"] } }]),
+            format!("{}.schema must have \"type\": \"object\" at its root: an event payload is a JSON object", at(0)),
+        ),
+        event_no(
+            "the subset load before the root type",
+            json!([{ "topic": "agent/x", "schema": { "enum": [] } }]),
+            format!("{}.schema: enum has a value the subset refuses", at(0)),
+        ),
+        event_no(
+            "the first entry's refusal wins",
+            json!([{ "topic": "agent/a" }, { "topic": "foo.bar" }]),
+            format!("{} listens to agent/ topics, so it must give the schema their payloads must pass", at(0)),
+        ),
+        // Every schema refusal.
+        schema_no("a nested non-object", json!({ "type": "object", "properties": { "a": 1 } }), "/properties/a: isn't an object"),
+        schema_no("a $ref", json!({ "type": "object", "properties": { "a": { "$ref": "#/x" } } }), "/properties/a: $ref isn't in the schema subset"),
+        schema_no("anyOf", json!({ "type": "object", "anyOf": [] }), ": anyOf isn't in the schema subset"),
+        schema_no("the first unknown key in byte order", json!({ "type": "object", "oneOf": [], "allOf": [] }), ": allOf isn't in the schema subset"),
+        schema_no("a bad type", json!({ "type": "object", "properties": { "a": { "type": "date" } } }), "/properties/a: type has a value the subset refuses"),
+        schema_no("a type that isn't text", json!({ "type": 1 }), ": type has a value the subset refuses"),
+        schema_no("an empty type list", json!({ "type": [] }), ": type has a value the subset refuses"),
+        schema_no("a duplicate type", json!({ "type": "object", "properties": { "a": { "type": ["string", "string"] } } }), "/properties/a: type has a value the subset refuses"),
+        schema_no("properties that isn't an object", json!({ "type": "object", "properties": [] }), ": properties has a value the subset refuses"),
+        schema_no("a bad required", json!({ "type": "object", "required": "a" }), ": required has a value the subset refuses"),
+        schema_no("a required that repeats", json!({ "type": "object", "required": ["a", "a"] }), ": required has a value the subset refuses"),
+        schema_no("a required with a number", json!({ "type": "object", "required": [1] }), ": required has a value the subset refuses"),
+        schema_no("additionalProperties true", json!({ "type": "object", "additionalProperties": true }), ": additionalProperties has a value the subset refuses"),
+        schema_no("an empty enum", json!({ "type": "object", "properties": { "a": { "enum": [] } } }), "/properties/a: enum has a value the subset refuses"),
+        schema_no("an enum that isn't a list", json!({ "type": "object", "enum": "a" }), ": enum has a value the subset refuses"),
+        schema_no("a non-string title", json!({ "type": "object", "title": 1 }), ": title has a value the subset refuses"),
+        schema_no("a non-string description", json!({ "type": "object", "description": [] }), ": description has a value the subset refuses"),
+        schema_no("maxLength -1", json!({ "type": "object", "properties": { "a": { "maxLength": -1 } } }), "/properties/a: maxLength has a value the subset refuses"),
+        schema_no("a fractional minLength", json!({ "type": "object", "minLength": 1.5 }), ": minLength has a value the subset refuses"),
+        schema_no("a negative minItems", json!({ "type": "object", "minItems": -1 }), ": minItems has a value the subset refuses"),
+        schema_no("a string maxItems", json!({ "type": "object", "maxItems": "1" }), ": maxItems has a value the subset refuses"),
+        schema_no("a non-number minimum", json!({ "type": "object", "properties": { "a": { "minimum": "1" } } }), "/properties/a: minimum has a value the subset refuses"),
+        schema_no("a non-number maximum", json!({ "type": "object", "maximum": null }), ": maximum has a value the subset refuses"),
+        schema_no("a pattern that isn't text", json!({ "type": "object", "pattern": 1 }), ": pattern has a value the subset refuses"),
+        schema_no("the pattern (?=x)", json!({ "type": "object", "properties": { "a": { "pattern": "(?=x)" } } }), "/properties/a: pattern doesn't compile: regex parse error:\n    (?=x)\n    ^^^\nerror: look-around, including look-ahead and look-behind, is not supported"),
+        schema_no("format email", json!({ "type": "object", "properties": { "a": { "format": "email" } } }), "/properties/a: format has a value the subset refuses"),
+        schema_no("an array items", json!({ "type": "object", "properties": { "a": { "items": [] } } }), "/properties/a: items has a value the subset refuses"),
+        schema_no("an items that isn't an object", json!({ "type": "object", "properties": { "a": { "items": 1 } } }), "/properties/a/items: isn't an object"),
+        schema_no("a pointer that escapes ~ and /", json!({ "type": "object", "properties": { "a/b~c": { "$ref": "x" } } }), "/properties/a~1b~0c: $ref isn't in the schema subset"),
+    ]
+}
+
+#[test]
+fn both_check_event_triggers_alike() {
+    let rows = event_rows();
+    assert!(rows.len() >= 80, "{} rows", rows.len());
+    for row in rows {
+        let daemon = daemon_on_event(&row.value);
+        let cli = cli_on_event(&row.value);
+        assert_eq!(cli, daemon, "{}: {}", row.what, row.value);
+        match (&row.refusal, &cli) {
+            (None, Ok(_)) => {}
+            (Some(detail), Err((kind, got))) => {
+                assert_eq!(kind, "panel", "{}", row.what);
+                assert_eq!(got, detail, "{}", row.what);
+            }
+            (want, got) => panic!("{}: wanted {want:?}, both gave {got:?}", row.what),
+        }
+    }
+}
+
+#[test]
+fn both_know_every_built_in_topic() {
+    let names: Vec<&str> = combined::core::BUILT_IN_TOPICS
+        .iter()
+        .map(|known| known.topic)
+        .collect();
+    assert_eq!(
+        names.len(),
+        14,
+        "a topic added to the daemon needs the CLI's copy"
+    );
+    for name in names {
+        let plain = json!([{ "topic": name }]).to_string();
+        let daemon = daemon_on_event(&plain);
+        assert!(daemon.is_ok(), "{name}: {daemon:?}");
+        assert_eq!(cli_on_event(&plain), daemon, "{name}");
+
+        let typed = json!([{ "topic": name, "schema": { "type": "object" } }]).to_string();
+        let daemon = daemon_on_event(&typed);
+        assert_eq!(
+            daemon,
+            Err((
+                "panel".to_owned(),
+                "panels.issue-list.refresh.on_event[0] listens to built-in topics, whose payloads are fixed, so it must not give a schema".to_owned()
+            )),
+            "{name}"
+        );
+        assert_eq!(cli_on_event(&typed), daemon, "{name}");
     }
 }
 

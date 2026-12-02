@@ -15,18 +15,18 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ClientMessage, ClosePanel, DaemonMessage, ErrorCode, ErrorMessage, GetPanel, Layout,
-    PanelLifetime, PanelState, Panels, PinPanel, RenderStatus, Renderer, ReopenPanel, ReportRender,
-    RequestId,
+    PanelLifetime, PanelState, Panels, PinPanel, RefreshKind, RenderStatus, Renderer, ReopenPanel,
+    ReportRender, RequestId,
 };
 use combined::core::{LayoutTiming, PanelCreate, PanelUpdate, LAYOUT_FILE};
 use combined::model::{
-    BusEvent, Lifetime, PanelBody, PluginPanelFile, PluginRef, ACTIVE_TERMINAL_TAB,
+    BusEvent, Lifetime, PanelBody, PluginPanelFile, PluginRef, Scope, ACTIVE_TERMINAL_TAB,
 };
 use daemon_support::{wait_until, WireClient};
 use panel_support::{
     markdown, named, next_panels, watch_panels, PanelRig, PanelServerConfig, WAIT,
 };
-use plugin_support::World;
+use plugin_support::{World, LOADER};
 use serde_json::{json, Value};
 
 /// How long a test waits to be sure nothing is sent.
@@ -334,6 +334,55 @@ fn report_render_of_a_plugin_panel_is_ignored() {
         rig.panels.render_status(&rig.space, "plug").unwrap(),
         Vec::new()
     );
+}
+
+#[test]
+fn an_on_event_panel_is_announced_with_refresh_manual() {
+    let mut world = World::start();
+    let plugin = r#"{"version":1,"name":"evt","release":"1.0.0","panels":{
+ "ev":{"title":"Ev","produces":"combine/log@1","loader":"l.js","refresh":{"on_event":[{"topic":"terminal.*"}]}},
+ "tick":{"title":"Tick","produces":"combine/log@1","loader":"l.js","refresh":{"interval_secs":30}}}}"#;
+    world
+        .trust
+        .install(Scope::Host, &[("plugin.json", plugin), ("l.js", LOADER)]);
+    world.panel("e", "evt@1/ev");
+    world.panel("t", "evt@1/tick");
+
+    let on_event = world.watch_entry("e", |panel| panel.plugin.is_some());
+    let refresh = on_event.plugin.unwrap().refresh.unwrap();
+    assert_eq!(refresh.policy, RefreshKind::Manual);
+    assert_eq!(refresh.interval_secs, None);
+    let tick = world.watch_entry("t", |panel| panel.plugin.is_some());
+    let refresh = tick.plugin.unwrap().refresh.unwrap();
+    assert_eq!(refresh.policy, RefreshKind::Interval);
+    assert_eq!(refresh.interval_secs, Some(30));
+}
+
+#[test]
+fn the_events_panel_is_announced_never_untrusted_with_refresh_manual_and_the_log_type() {
+    let mut world = World::start();
+    world.write(
+        &plugin_support::panel_path("ev"),
+        &json!({"version": 1, "plugin": "combine@1/events", "params": {"topics": "terminal.*"}})
+            .to_string(),
+    );
+    let announced = world.watch_entry("ev", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.announcement.is_some())
+    });
+    assert_ne!(announced.state, PanelState::Untrusted);
+    assert_eq!(announced.state, PanelState::Validated);
+    assert_eq!(announced.renderer, Renderer::Records);
+    let plugin = announced.plugin.unwrap();
+    assert_eq!(plugin.reference, "combine@1/events");
+    assert_eq!(plugin.manifest_hash, None);
+    let refresh = plugin.refresh.unwrap();
+    assert_eq!(refresh.policy, RefreshKind::Manual);
+    assert_eq!(refresh.interval_secs, None);
+    assert_eq!(plugin.announcement.unwrap().record_type, "combine/log@1");
+    assert_eq!(world.engine.runs(), 0);
 }
 
 #[test]

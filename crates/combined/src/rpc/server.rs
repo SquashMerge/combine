@@ -38,19 +38,21 @@ use super::panel_lane::{LaneOutcome, PanelIo};
 use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
-    dropped_notice, execution_manifest_reply, finish_run, layout_snapshot, ops_from_wire,
-    panel_error_code, panel_folder_refusal, panel_reply, panel_result, panels_loading,
-    panels_message, parse_rfc3339_ms, pin_answer, resolve_caller, space_plugins, status_push,
-    ActionEffect, ActionFacts, ActionTicket, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote,
-    ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts,
-    Descriptor, Driver, EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts,
-    ListChange, ManifestRefusal, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent,
-    PanelList, PanelStore, PanelView, PluginPanelStatus, RecordTypeRegistry, RefreshRefusal,
+    check_emit, classify_topic, dropped_notice, execution_manifest_reply, finish_run,
+    layout_snapshot, loader_events, merge_listened, ops_from_wire, panel_error_code,
+    panel_folder_refusal, panel_reply, panel_result, panels_loading, panels_message,
+    parse_rfc3339_ms, payload_type, pin_answer, render, resolve_caller, select, space_plugins,
+    status_push, ActionEffect, ActionFacts, ActionTicket, AppendTime, ApproveRefusal, BuiltIn,
+    BuiltInNote, ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect,
+    DeliveryFacts, Descriptor, Driver, EmitRefusal, EventBus, EventDelivery, LayoutEffect,
+    LayoutOp, Layouts, ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError,
+    PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore, PanelView,
+    PluginPanelStatus, ProjectOrder, ProjectionInput, RecordTypeRegistry, RefreshRefusal,
     Refreshed, RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDone, RunOrder,
     RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SendTicket,
     SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush, SubscribeRefusal, SubscribeRequest,
     Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList, UserApproval, WatchError,
-    LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
+    BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
 };
 use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
 use crate::model::{
@@ -59,8 +61,9 @@ use crate::model::{
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
-    PromptOutcome, RunFence, StoreError, TerminalBackend, TrustWriteError, WallClock,
+    FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
+    LoaderRequest, LoaderRun, PromptOutcome, RunFence, StoreError, TerminalBackend, Trace,
+    TrustWriteError, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -231,6 +234,8 @@ enum Wake {
     Delivered(SendTicket, Result<BackendResult<PromptOutcome>, Aborted>),
     /// A scheduled loader run ended, or the engine had no place for it.
     RunDone(RunDone),
+    /// An Events panel's projection was made.
+    Projected(Projected),
     /// The host's trust.json or plugin store changed.
     TrustChanged,
     /// A user's approval was written, or refused.
@@ -244,6 +249,13 @@ enum Wake {
     SetupDone(Result<WatchSetup, JoinError>),
     Housekeeping,
     WatchRetry,
+}
+
+/// An Events panel's projection, made off the loop: `through` is the ring head it was read at.
+struct Projected {
+    order: ProjectOrder,
+    result: ScheduledResult,
+    through: Option<EventCursor>,
 }
 
 /// A diagram check that finished, for the panel it was started for.
@@ -452,6 +464,9 @@ struct Server {
     /// How a spawned loader run reports back; the loop keeps a sender so the receiver stays open.
     runs_tx: mpsc::UnboundedSender<RunDone>,
     runs: mpsc::UnboundedReceiver<RunDone>,
+    /// How a projection made on a blocking thread reports back.
+    projections_tx: mpsc::UnboundedSender<Projected>,
+    projections: mpsc::UnboundedReceiver<Projected>,
     /// Each scheduled run in flight's fence, cancelled when the scheduler withdraws the run.
     run_fences: BTreeMap<RunTicket, RunFence>,
     /// The host trust's hook leaves a token here when trust.json or the plugin store changed.
@@ -625,6 +640,7 @@ pub async fn serve_watched(
         let _ = trust_tx.try_send(());
     }));
     let (runs_tx, runs) = mpsc::unbounded_channel();
+    let (projections_tx, projections) = mpsc::unbounded_channel();
     let (approvals_tx, approvals) = mpsc::unbounded_channel();
     let (inbox_tx, inbox) = mpsc::channel(INBOX);
     let event_host = host_id.clone();
@@ -670,6 +686,8 @@ pub async fn serve_watched(
         scheduler: Scheduler::new(scheduler_settings),
         runs_tx,
         runs,
+        projections_tx,
+        projections,
         run_fences: BTreeMap::new(),
         trust_wake,
         approvals_tx,
@@ -795,6 +813,7 @@ async fn run_order(
     engine: &dyn LoaderEngine,
     wall: &dyn WallClock,
     order: RunOrder,
+    events: LoaderEvents,
     fence: RunFence,
 ) -> RunDone {
     let RunOrder {
@@ -810,6 +829,7 @@ async fn run_order(
         source: loader.to_string(),
         params,
         allowed_cli: Some(allowed_cli),
+        events,
     };
     match engine.run_scheduled(space, request, fence).await {
         Ok(run) => RunDone::Finished {
@@ -831,6 +851,22 @@ async fn run_order(
                 text: None,
             },
         },
+    }
+}
+
+/// Makes an Events panel's lines from what the loop read of the ring, and checks them as a
+/// loader's result is checked.
+fn project(wall: &dyn WallClock, order: ProjectOrder, input: ProjectionInput) -> Projected {
+    let projection = render(&input);
+    let run = LoaderRun {
+        output: LoaderOutput::Returned(projection.text),
+        trace: Trace::new(),
+        finished_ms: wall.now_unix_ms(),
+    };
+    Projected {
+        result: scheduled_result(&order.descriptor, &run),
+        through: input.through,
+        order,
     }
 }
 
@@ -939,6 +975,7 @@ impl Server {
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
+                Some(done) = self.projections.recv() => Wake::Projected(done),
                 Some(()) = self.trust_wake.recv() => Wake::TrustChanged,
                 Some(done) = self.approvals.recv() => Wake::Approved(done),
                 () = &mut self.scheduler_timer, if self.scheduler_armed => Wake::SchedulerTick,
@@ -1050,6 +1087,14 @@ impl Server {
                             self.scheduler.apply_skipped(ticket, now);
                         }
                     }
+                }
+                Wake::Projected(Projected {
+                    order,
+                    result,
+                    through,
+                }) => {
+                    self.scheduler
+                        .apply_projection(&order, result, through, self.clock.now());
                 }
                 Wake::TrustChanged => {
                     let snapshot = self.host_trust.current();
@@ -2536,8 +2581,23 @@ impl Server {
                     let wall = Arc::clone(&self.wall);
                     let done = self.runs_tx.clone();
                     let fence = fence_for(&mut self.run_fences, order.ticket);
+                    let events = loader_events(
+                        &self.bus,
+                        &order.space,
+                        &order.declared,
+                        order.recent_through,
+                        order.trigger.as_deref(),
+                    );
                     tokio::spawn(async move {
-                        let _ = done.send(run_order(&*engine, &*wall, order, fence).await);
+                        let _ = done.send(run_order(&*engine, &*wall, order, events, fence).await);
+                    });
+                }
+                SchedulerEffect::Project(order) => {
+                    let input = select(&self.bus, &order.space, &order.patterns, order.keep);
+                    let wall = Arc::clone(&self.wall);
+                    let done = self.projections_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = done.send(project(&*wall, order, input));
                     });
                 }
                 SchedulerEffect::Cancel(ticket) => cancel_fence(&self.run_fences, ticket),
@@ -2699,19 +2759,31 @@ impl Server {
                 reply,
             } => {
                 let at = self.append_time();
-                let result = self.bus.emit(
-                    &space,
-                    &topic,
-                    &payload,
-                    terminal,
-                    at,
-                    self.driver.core_mut(),
-                );
+                self.sync_scheduler_space(&space);
+                let refused = check_emit(&topic, &payload, self.bus.limits())
+                    .err()
+                    .or_else(|| {
+                        self.scheduler
+                            .check_payload(&space, &topic, &payload)
+                            .err()
+                            .map(|rejection| EmitRefusal::Rejected(Box::new(rejection)))
+                    });
+                let result = match refused {
+                    Some(refusal) => Err(refusal),
+                    None => self.bus.emit(
+                        &space,
+                        &topic,
+                        &payload,
+                        terminal,
+                        at,
+                        self.driver.core_mut(),
+                    ),
+                };
                 PanelAnswer::Emitted(reply, Ok(result))
             }
             PanelCall::ListTopics { space, reply } => {
-                let listened = self.delivery.listened(&space);
-                PanelAnswer::Topics(reply, Ok(self.bus.topics_with(&space, &listened)))
+                self.sync_scheduler_space(&space);
+                PanelAnswer::Topics(reply, Ok(self.topic_list(&space)))
             }
             PanelCall::Subscribe {
                 space,
@@ -2840,6 +2912,51 @@ impl Server {
     }
 
     /// Tells the scheduler of the space's plugin panels now, if they changed since it was told.
+    /// The space's topics with who listens to them, agents by subscription and panels and
+    /// loaders by trigger, and the payload type each trigger schema gives an `agent/` topic.
+    fn topic_list(&self, space: &SpaceId) -> TopicList {
+        let mut candidates: BTreeSet<String> = self
+            .scheduler
+            .trigger_topics(space)
+            .into_iter()
+            .filter(|topic| classify_topic(topic).is_ok())
+            .collect();
+        let subscribed = self.delivery.listened_with(space, &candidates);
+        candidates.extend(
+            BUILT_IN_TOPICS
+                .iter()
+                .map(|built_in| built_in.topic.to_owned()),
+        );
+        candidates.extend(subscribed.iter().map(|entry| entry.topic.clone()));
+        let triggered: Vec<ListenedTopic> = candidates
+            .into_iter()
+            .filter_map(|topic| {
+                let listeners = self.scheduler.listened(space, &topic);
+                if listeners.panels.is_empty() {
+                    return None;
+                }
+                Some(ListenedTopic {
+                    topic,
+                    listeners: Listeners {
+                        panels: listeners.panels,
+                        loaders: listeners.loaders,
+                        agents: Vec::new(),
+                    },
+                })
+            })
+            .collect();
+        let listened = merge_listened(&subscribed, &triggered);
+        let mut list = self.bus.topics_with(space, &listened);
+        for info in list.topics.iter().filter(|info| info.owner == "agent") {
+            let schemas = self.scheduler.trigger_schemas(space, &info.topic);
+            if !schemas.is_empty() {
+                list.payload_types
+                    .insert(info.topic.clone(), payload_type(&schemas));
+            }
+        }
+        list
+    }
+
     fn sync_scheduler_space(&mut self, space: &SpaceId) {
         if self.scheduler_dirty.remove(space) {
             let panels = self.panels.plugin_panels(space);
@@ -3226,6 +3343,7 @@ impl Server {
                 self.remove(conn);
             }
             self.pump_deliveries();
+            self.scheduler.pull_events(&self.bus, self.clock.now());
             self.pump_scheduler();
             // Panel calls and answers place and unplace panels, and an unwatch flushes. Run that
             // layout work in this pass, so it is read and written without waiting for another
@@ -3718,6 +3836,9 @@ mod tests {
                 plugin: None,
             })
             .expect("a descriptor"),
+            trigger: None,
+            declared: Arc::from(Vec::<String>::new()),
+            recent_through: None,
         }
     }
 

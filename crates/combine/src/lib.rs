@@ -6,6 +6,7 @@
 pub mod approvals;
 pub mod cli;
 pub mod daemon_tools;
+pub mod event_trigger;
 pub mod host_files;
 pub mod plugin_manifest;
 pub mod plugin_store;

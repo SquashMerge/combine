@@ -12,7 +12,7 @@ use combine_protocol::TermId;
 use combined::core::{
     topic_list, unverified_app_message, CallerMatch, EmitRefusal, EventLimits, ListenedTopic,
     Listeners, PanelApiError, PatternRefusal, ResolvedCaller, SubscribeRefusal, Subscribed,
-    TopicList, BUILT_IN_TOPICS, BUILT_IN_TYPES, VERIFIED_APPS,
+    TopicList, TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES, VERIFIED_APPS,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{EventCursor, SpaceId};
@@ -306,11 +306,18 @@ fn the_event_tool_descriptions_state_their_limits_and_that_payloads_are_untruste
         "untrusted data",
         "forbidden_topic",
         "payload_too_large",
+        "invalid_payload naming the panel",
     ] {
         assert!(emit.contains(needle), "{needle}");
     }
     let list = description("list_event_topics");
-    for needle in ["768 KiB", "untrusted data", "truncated"] {
+    for needle in [
+        "768 KiB",
+        "untrusted data",
+        "truncated",
+        "listeners.panels",
+        "ctx.events",
+    ] {
         assert!(list.contains(needle), "{needle}");
     }
 }
@@ -408,6 +415,23 @@ fn emit_refusals_map_to_their_codes(era: Era) {
 }
 
 both_eras!(emit_refusals_map_to_their_codes);
+
+fn a_trigger_rejection_is_invalid_payload_with_its_message(era: Era) {
+    let (server, _) = server();
+    let rejection = TriggerRejection {
+        panel: "p\"1".to_owned(),
+        topic: "agent/build".to_owned(),
+        pointer: "/n".to_owned(),
+        violation: "must be an integer".to_owned(),
+    };
+    let expected = rejection.message();
+    let api = EventsApi::answering(Ok(Err(EmitRefusal::Rejected(Box::new(rejection)))));
+    let refused = emit(era, &server, &api, "agent/build", r#"{"n":"x"}"#);
+    assert_eq!(code(&refused), "invalid_payload");
+    assert_eq!(message(&refused), expected);
+}
+
+both_eras!(a_trigger_rejection_is_invalid_payload_with_its_message);
 
 fn emit_argument_refusals_are_invalid_arguments(era: Era) {
     let (server, _) = server();
@@ -680,6 +704,7 @@ fn typescript_adds_types_after_truncated(era: Era) {
     let list: Value = serde_json::from_str(inner).unwrap();
     let types = list["types"].as_str().unwrap();
     assert!(types.starts_with(BUILT_IN_TYPES));
+    assert!(types.ends_with(CTX_TYPES));
     let plain = tool(
         era,
         &server,
