@@ -1,0 +1,345 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { HostId } from '../../src/model/ids';
+import { PanelRequestError } from '../../src/model/panels';
+import type { ParamListing, PanelTypeListing, PluginEntry, SettingsListing, SpacePlugins } from '../../src/model/panels';
+import { PanelPicker } from '../../src/shell/PanelPicker';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+
+const HOST = 'host-1' as HostId;
+
+function param(change: Partial<ParamListing> & { name: string }): ParamListing {
+  return {
+    kind: 'string',
+    title: null,
+    description: null,
+    required: true,
+    default: null,
+    enumValues: null,
+    constValue: null,
+    minimum: null,
+    maximum: null,
+    minLength: null,
+    maxLength: null,
+    pattern: null,
+    format: null,
+    setting: null,
+    ...change,
+  };
+}
+
+const type = (panelType: string, title: string, produces: string, params: ParamListing[] = []): PanelTypeListing => ({
+  reference: `gh@1/${panelType}`,
+  panelType,
+  title,
+  produces,
+  params,
+});
+
+const entry = (change: Partial<PluginEntry> = {}): PluginEntry => ({
+  name: 'gh',
+  major: 1,
+  release: '1.0.0',
+  scope: 'host',
+  description: 'GitHub panels',
+  availability: 'available',
+  message: null,
+  types: [type('prs', 'Pull requests', 'table'), type('issues', 'Issues', 'log')],
+  ...change,
+});
+
+const loaded: SettingsListing = { state: 'loaded', values: new Map(), reason: null };
+
+const listingOf = (plugins: PluginEntry[], over: Partial<SpacePlugins> = {}): SpacePlugins => ({
+  space: '/work',
+  plugins,
+  skipped: [],
+  settings: loaded,
+  ...over,
+});
+
+function mount(listing: SpacePlugins | null, over: { keyHeld?: boolean; port?: MemoryPanelPort } = {}) {
+  const port = over.port ?? new MemoryPanelPort();
+  const onPlaced = vi.fn();
+  const onClose = vi.fn();
+  const view = render(
+    <PanelPicker
+      hostId={HOST}
+      space="/work"
+      tile="t1"
+      listing={listing}
+      port={port}
+      keyHeld={over.keyHeld}
+      onPlaced={onPlaced}
+      onClose={onClose}
+    />,
+  );
+  return { port, onPlaced, onClose, ...view };
+}
+
+const option = (name: RegExp | string) => screen.getByRole('button', { name });
+const disabled = (el: HTMLElement) => el.getAttribute('aria-disabled') === 'true';
+
+afterEach(() => {
+  document.body.innerHTML = '';
+});
+
+describe('PanelPicker list', () => {
+  it('groups_types_by_plugin_with_title_and_produces', () => {
+    mount(listingOf([entry(), entry({ name: 'jira', description: null, types: [type('board', 'Board', 'chart')] })]));
+    const gh = screen.getByRole('group', { name: 'gh' });
+    expect(gh.textContent).toContain('GitHub panels');
+    expect(gh.querySelectorAll('[data-picker-option]')).toHaveLength(2);
+    expect(option('Pull requests table')).toBeTruthy();
+    expect(option('Issues log')).toBeTruthy();
+    expect(screen.getByRole('group', { name: 'jira' }).textContent).toContain('Board');
+    expect(disabled(option('Board chart'))).toBe(false);
+  });
+
+  it('unavailable_and_skipped_plugins_are_disabled_with_their_reason', () => {
+    mount(
+      listingOf([entry({ availability: 'lockfile_mismatch', message: 'the lockfile differs' })], {
+        skipped: [{ plugin: 'big@1', reason: "the plugin list is larger than one frame" }],
+      }),
+    );
+    expect(disabled(option('Pull requests table'))).toBe(true);
+    expect(screen.getByText('the lockfile differs')).toBeTruthy();
+    expect(option('Pull requests table').getAttribute('aria-describedby')).toBe(
+      screen.getByText('the lockfile differs').id,
+    );
+    expect(screen.getByRole('group', { name: 'big@1' }).textContent).toContain('the plugin list is larger than one frame');
+  });
+
+  it('says_no_plugins_installed_when_empty', () => {
+    mount(listingOf([]));
+    expect(screen.getByText('No plugins installed. Install one with combine plugin install.')).toBeTruthy();
+  });
+
+  it('disables every option while the settings are loading, and reads the listing', () => {
+    mount(listingOf([entry()], { settings: { state: 'loading', values: new Map(), reason: null } }));
+    expect(screen.getByText("Reading the space's plugins and settings…")).toBeTruthy();
+    expect(disabled(option('Pull requests table'))).toBe(true);
+    expect(disabled(option('Issues log'))).toBe(true);
+  });
+
+  it('shows the reading note, not the empty note, before a listing arrives', () => {
+    mount(null);
+    expect(screen.getByText("Reading the space's plugins and settings…")).toBeTruthy();
+    expect(screen.queryByText(/No plugins installed/)).toBeNull();
+  });
+
+  it('a disabled option picks nothing', () => {
+    const { port } = mount(listingOf([entry({ availability: 'plugin_unavailable', message: 'gone' })]));
+    fireEvent.click(option('Issues log'));
+    expect(port.creates).toHaveLength(0);
+  });
+});
+
+describe('PanelPicker placing', () => {
+  it('places_directly_when_nothing_is_needed', async () => {
+    const { port, onPlaced } = mount(listingOf([entry()]));
+    fireEvent.click(option('Issues log'));
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(port.creates).toHaveLength(1);
+    expect(port.creates[0]).toMatchObject({
+      hostId: HOST,
+      space: '/work',
+      plugin: 'gh@1/issues',
+      params: {},
+      title: 'Issues',
+      tile: 't1',
+    });
+    expect(screen.getByText('Placing…')).toBeTruthy();
+    expect(disabled(option('Pull requests table'))).toBe(true);
+    await act(async () => port.creates[0]?.resolve('p1'));
+    expect(onPlaced).toHaveBeenCalledWith('p1');
+  });
+
+  it('shows a failed placement and returns to the list', async () => {
+    const { port, onPlaced } = mount(listingOf([entry()]));
+    fireEvent.click(option('Issues log'));
+    await act(async () => port.creates[0]?.reject(new PanelRequestError('panel_limit', 'too many panels')));
+    expect(screen.getByRole('alert').textContent).toBe("Couldn't place Issues: too many panels");
+    expect(disabled(option('Issues log'))).toBe(false);
+    expect(onPlaced).not.toHaveBeenCalled();
+  });
+
+  it('opens the form when a type needs a parameter, and Back returns to the list', () => {
+    const { port } = mount(
+      listingOf([entry({ types: [type('prs', 'Pull requests', 'table', [param({ name: 'repo' })])] })]),
+    );
+    fireEvent.click(option('Pull requests table'));
+    expect(port.creates).toHaveLength(0);
+    expect(screen.getByRole('textbox', { name: 'repo' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    expect(option('Pull requests table')).toBeTruthy();
+    expect(document.activeElement).toBe(option('Pull requests table'));
+  });
+
+  it('refuses Cancel and Escape while a request is in flight', () => {
+    const { onClose } = mount(listingOf([entry()]));
+    fireEvent.click(option('Issues log'));
+    expect(disabled(screen.getByRole('button', { name: 'Cancel' }))).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('the form shows a newer listing that disables the chosen type', () => {
+    const typed = type('prs', 'Pull requests', 'table', [param({ name: 'repo' })]);
+    const { rerender, port } = mount(listingOf([entry({ types: [typed] })]));
+    fireEvent.click(option('Pull requests table'));
+    rerender(
+      <PanelPicker
+        hostId={HOST}
+        space="/work"
+        tile="t1"
+        listing={listingOf([entry({ types: [typed], availability: 'plugin_unavailable', message: 'removed' })])}
+        port={port}
+        onPlaced={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole('alert').textContent).toBe('This panel type is no longer available: removed');
+  });
+});
+
+describe('PanelPicker focus', () => {
+  function opener(): HTMLButtonElement {
+    const button = document.createElement('button');
+    button.textContent = 'opener';
+    document.body.append(button);
+    button.focus();
+    return button;
+  }
+
+  it('focuses the first enabled option on open', () => {
+    opener();
+    mount(listingOf([entry({ availability: 'plugin_unavailable', message: 'x' }), entry({ name: 'jira', types: [type('board', 'Board', 'chart')] })]));
+    expect(document.activeElement).toBe(option('Board chart'));
+  });
+
+  it('focuses Cancel when no option is enabled', () => {
+    opener();
+    mount(listingOf([]));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' }));
+  });
+
+  it('moves between options with the arrow keys and traps Tab', () => {
+    opener();
+    mount(listingOf([entry()]));
+    const dialog = screen.getByRole('dialog');
+    fireEvent.keyDown(dialog, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(option('Issues log'));
+    fireEvent.keyDown(dialog, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(option('Pull requests table'));
+    fireEvent.keyDown(dialog, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(option('Issues log'));
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    cancel.focus();
+    fireEvent.keyDown(cancel, { key: 'Tab' });
+    expect(document.activeElement).toBe(option('Pull requests table'));
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(cancel);
+  });
+
+  it.each([
+    ['Cancel', () => fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))],
+    ['Escape', () => fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })],
+    ['a backdrop click', () => fireEvent.click(screen.getByRole('dialog').parentElement as HTMLElement)],
+  ])('returns the focus to the opener after %s', (_name, close) => {
+    const from = opener();
+    const { onClose } = mount(listingOf([entry()]));
+    close();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(from);
+  });
+
+  it('does not move the focus on close when it is somewhere else', () => {
+    opener();
+    mount(listingOf([entry()]));
+    const elsewhere = document.createElement('input');
+    document.body.append(elsewhere);
+    elsewhere.focus();
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(document.activeElement).toBe(elsewhere);
+  });
+
+  function withTile(): HTMLButtonElement {
+    const tile = document.createElement('div');
+    tile.dataset['tileId'] = 't1';
+    const add = document.createElement('button');
+    add.className = 'tile-add';
+    tile.append(add);
+    document.body.append(tile);
+    return add;
+  }
+
+  it('moves the focus to the target tile + when the placement reply arrives', async () => {
+    const from = opener();
+    const add = withTile();
+    const { port, onPlaced } = mount(listingOf([entry()]));
+    fireEvent.click(option('Issues log'));
+    expect(document.activeElement).not.toBe(add);
+    await act(async () => port.creates[0]?.resolve('p1'));
+    expect(document.activeElement).toBe(add);
+    expect(document.activeElement).not.toBe(from);
+    expect(onPlaced).toHaveBeenCalledWith('p1');
+  });
+
+  it('falls back to the opener after a placement when the tile + is gone or disabled', async () => {
+    const from = opener();
+    const add = withTile();
+    add.disabled = true;
+    const { port } = mount(listingOf([entry()]));
+    fireEvent.click(option('Issues log'));
+    await act(async () => port.creates[0]?.resolve('p1'));
+    expect(document.activeElement).toBe(from);
+  });
+
+  it('leaves the focus alone after a placement when the user moved it elsewhere', async () => {
+    opener();
+    withTile();
+    const { port } = mount(listingOf([entry()]));
+    fireEvent.click(option('Issues log'));
+    const elsewhere = document.createElement('input');
+    document.body.append(elsewhere);
+    elsewhere.focus();
+    await act(async () => port.creates[0]?.resolve('p1'));
+    expect(document.activeElement).toBe(elsewhere);
+  });
+
+  it('takes no focus when a listing arrives after it opened', () => {
+    opener();
+    const { rerender, port } = mount(null);
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    expect(document.activeElement).toBe(cancel);
+    rerender(
+      <PanelPicker hostId={HOST} space="/work" tile="t1" listing={listingOf([entry()])} port={port} onPlaced={vi.fn()} onClose={vi.fn()} />,
+    );
+    expect(document.activeElement).toBe(cancel);
+  });
+});
+
+describe('PanelPicker held Enter', () => {
+  it('a_held_enter_from_the_palette_does_not_pick', () => {
+    const { port } = mount(listingOf([entry()]), { keyHeld: true });
+    const first = option('Pull requests table');
+    expect(fireEvent.keyDown(first, { key: 'Enter', repeat: true })).toBe(false);
+    fireEvent.click(first, { detail: 0 });
+    expect(port.creates).toHaveLength(0);
+  });
+
+  it('after Enter is released a keyboard click picks, and a pointer click always does', () => {
+    const { port } = mount(listingOf([entry()]), { keyHeld: true });
+    fireEvent.click(option('Pull requests table'), { detail: 1 });
+    expect(port.creates).toHaveLength(1);
+  });
+
+  it('a released Enter ends the hold', () => {
+    const { port } = mount(listingOf([entry()]), { keyHeld: true });
+    fireEvent.keyUp(document.body, { key: 'Enter' });
+    fireEvent.click(option('Pull requests table'), { detail: 0 });
+    expect(port.creates).toHaveLength(1);
+  });
+});

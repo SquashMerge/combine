@@ -1,0 +1,245 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import type { HostId } from '../../src/model/ids';
+import { PanelRequestError } from '../../src/model/panels';
+import type { ParamListing, PanelTypeListing, SettingsListing } from '../../src/model/panels';
+import { PanelParamsForm } from '../../src/shell/PanelParamsForm';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+
+function param(change: Partial<ParamListing> & { name: string }): ParamListing {
+  return {
+    kind: 'string',
+    title: null,
+    description: null,
+    required: true,
+    default: null,
+    enumValues: null,
+    constValue: null,
+    minimum: null,
+    maximum: null,
+    minLength: null,
+    maxLength: null,
+    pattern: null,
+    format: null,
+    setting: null,
+    ...change,
+  };
+}
+
+const HOST = 'host-1' as HostId;
+
+const type: PanelTypeListing = {
+  reference: 'gh@1/prs',
+  panelType: 'prs',
+  title: 'Pull requests',
+  produces: 'table',
+  params: [
+    param({ name: 'repo', title: 'Repository', setting: 'gh.repo' }),
+    param({ name: 'org', setting: 'gh.org' }),
+    param({ name: 'state', required: false, default: 'open' }),
+    param({ name: 'label', required: false }),
+  ],
+};
+
+const settings = (values: [string, string][] = [['gh.org', 'acme']], state: SettingsListing['state'] = 'loaded'): SettingsListing => ({
+  state,
+  values: new Map(values),
+  reason: null,
+});
+
+function mount(over: { settings?: SettingsListing; unavailable?: string | null } = {}) {
+  const port = new MemoryPanelPort();
+  const onPlaced = vi.fn();
+  const onBack = vi.fn();
+  const onBusy = vi.fn();
+  render(
+    <PanelParamsForm
+      hostId={HOST}
+      space="/work"
+      tile="t1"
+      type={type}
+      settings={over.settings ?? settings()}
+      port={port}
+      unavailable={over.unavailable ?? null}
+      onPlaced={onPlaced}
+      onBack={onBack}
+      onBusy={onBusy}
+    />,
+  );
+  return { port, onPlaced, onBack, onBusy };
+}
+
+const field = (name: string) => screen.getByRole('textbox', { name });
+const save = (key: string) => screen.getByRole('button', { name: `Save ${key} for this space` });
+const place = () => screen.getByRole('button', { name: /^Plac/ });
+const type_ = (name: string, value: string) => fireEvent.change(field(name), { target: { value } });
+
+describe('PanelParamsForm', () => {
+  it('asks_only_required_unresolved_params', () => {
+    mount();
+    expect(field('Repository')).toBeTruthy();
+    expect(screen.queryByRole('textbox', { name: 'org' })).toBeNull();
+    expect(screen.queryByRole('textbox', { name: 'state' })).toBeNull();
+    expect(screen.queryByRole('textbox', { name: 'label' })).toBeNull();
+  });
+
+  it('focuses the first field', () => {
+    mount();
+    expect(document.activeElement).toBe(field('Repository'));
+  });
+
+  it('other_parameters_are_prefilled_from_settings_and_defaults_and_settings_resolved_params_are_not_asked', () => {
+    mount();
+    expect(screen.queryByText('from space setting gh.org')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    expect((field('org') as HTMLInputElement).value).toBe('acme');
+    expect(screen.getByText('from space setting gh.org')).toBeTruthy();
+    expect((field('state') as HTMLInputElement).value).toBe('open');
+    expect(screen.getByText('default')).toBeTruthy();
+    expect((field('label') as HTMLInputElement).value).toBe('');
+    expect(screen.getByText('not set')).toBeTruthy();
+  });
+
+  it('save_and_place_are_separate_buttons', async () => {
+    const { port, onPlaced } = mount();
+    type_('Repository', 'acme/app');
+    fireEvent.click(save('gh.repo'));
+    expect(port.saves).toHaveLength(1);
+    expect(port.saves[0]).toMatchObject({ key: 'gh.repo', value: 'acme/app', expected: null });
+    expect(port.creates).toHaveLength(0);
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    expect(screen.getByText('Saved for this space')).toBeTruthy();
+    expect(port.creates).toHaveLength(0);
+    expect(onPlaced).not.toHaveBeenCalled();
+    fireEvent.click(place());
+    expect(port.creates).toHaveLength(1);
+    expect(port.saves).toHaveLength(1);
+  });
+
+  it('a_saved_param_is_omitted_from_params', async () => {
+    const { port } = mount();
+    type_('Repository', 'acme/app');
+    fireEvent.click(save('gh.repo'));
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    fireEvent.click(place());
+    expect(port.creates[0]).toMatchObject({ plugin: 'gh@1/prs', params: {}, title: 'Pull requests', tile: 't1', space: '/work' });
+  });
+
+  it('a_saved_param_edited_again_goes_as_a_panel_param', async () => {
+    const { port } = mount();
+    type_('Repository', 'acme/app');
+    fireEvent.click(save('gh.repo'));
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    type_('Repository', 'acme/other');
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ repo: 'acme/other' });
+  });
+
+  it('a_failed_save_does_not_block_place_and_the_value_goes_as_a_panel_param', async () => {
+    const { port } = mount();
+    type_('Repository', 'acme/app');
+    fireEvent.click(save('gh.repo'));
+    await act(async () => port.saves[0]?.reject(new PanelRequestError('internal', 'disk full')));
+    expect(screen.getByRole('alert').textContent).toBe("Couldn't save gh.repo: disk full");
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ repo: 'acme/app' });
+  });
+
+  it('a_failed_place_after_a_save_keeps_saved_and_shows_the_error', async () => {
+    const { port, onPlaced } = mount();
+    type_('Repository', 'acme/app');
+    fireEvent.click(save('gh.repo'));
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    fireEvent.click(place());
+    await act(async () => port.creates[0]?.reject(new PanelRequestError('panel_limit', 'too many panels')));
+    expect(screen.getByText("Couldn't place the panel: too many panels")).toBeTruthy();
+    expect(screen.getByText('Saved for this space')).toBeTruthy();
+    expect(onPlaced).not.toHaveBeenCalled();
+    fireEvent.click(place());
+    expect(port.creates).toHaveLength(2);
+    expect(port.creates[1]?.params).toEqual({});
+  });
+
+  it('sends the value the form saw as expected, and the saved one after a save', async () => {
+    const { port } = mount({ settings: settings([]) });
+    type_('Repository', 'a');
+    fireEvent.click(save('gh.repo'));
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    type_('Repository', 'b');
+    fireEvent.click(save('gh.repo'));
+    expect(port.saves[1]).toMatchObject({ value: 'b', expected: 'a' });
+  });
+
+  it('setting_conflict_shows_under_the_field', async () => {
+    const { port } = mount({ settings: settings([]) });
+    type_('Repository', 'a');
+    fireEvent.click(save('gh.repo'));
+    await act(async () =>
+      port.saves[0]?.reject(new PanelRequestError('setting_conflict', 'gh.repo changed since it was read')),
+    );
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toBe("Couldn't save gh.repo: gh.repo changed since it was read");
+    expect(alert.closest('[data-param="repo"]')).not.toBeNull();
+  });
+
+  it('read_only_shows_under_the_field', async () => {
+    const { port } = mount({ settings: settings([]) });
+    type_('Repository', 'a');
+    fireEvent.click(save('gh.repo'));
+    await act(async () =>
+      port.saves[0]?.reject(new PanelRequestError('read_only', "Combine can't write this project's files")),
+    );
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain("Combine can't write this project's files");
+    expect(alert.closest('[data-param="repo"]')).not.toBeNull();
+  });
+
+  it('sends only edited other parameters', () => {
+    const { port } = mount({ settings: settings([]) });
+    type_('Repository', 'a');
+    type_('org', 'acme');
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    type_('label', 'bug');
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ repo: 'a', org: 'acme', label: 'bug' });
+  });
+
+  it('keeps Save and Place disabled until the field parses, and Save while settings are unusable', () => {
+    mount({ settings: settings([], 'unusable') });
+    expect(save('gh.repo').getAttribute('aria-disabled')).toBe('true');
+    expect(place().getAttribute('aria-disabled')).toBe('true');
+    type_('Repository', 'a');
+    expect(save('gh.repo').getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('disables Place with the reason when the type is no longer available', () => {
+    mount({ unavailable: 'lock differs' });
+    expect(screen.getByRole('alert').textContent).toBe('This panel type is no longer available: lock differs');
+    expect(place().getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('reports busy while a request is in flight and refuses a second one', async () => {
+    const { port, onBusy } = mount({ settings: settings([]) });
+    type_('Repository', 'a');
+    fireEvent.click(save('gh.repo'));
+    await waitFor(() => expect(onBusy).toHaveBeenLastCalledWith(true));
+    fireEvent.click(place());
+    fireEvent.click(save('gh.repo'));
+    expect(port.creates).toHaveLength(0);
+    expect(port.saves).toHaveLength(1);
+    await act(async () => port.saves[0]?.resolve({ approved: false }));
+    expect(onBusy).toHaveBeenLastCalledWith(false);
+    expect(screen.getByText(/approval couldn't be recorded/)).toBeTruthy();
+  });
+
+  it('calls onPlaced with the new panel and Back when idle', async () => {
+    const { port, onPlaced, onBack } = mount({ settings: settings([]) });
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    expect(onBack).toHaveBeenCalled();
+    type_('Repository', 'a');
+    type_('org', 'acme');
+    fireEvent.click(place());
+    await act(async () => port.creates[0]?.resolve('p9'));
+    expect(onPlaced).toHaveBeenCalledWith('p9');
+  });
+});
