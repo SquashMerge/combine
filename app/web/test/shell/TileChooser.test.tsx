@@ -1,0 +1,472 @@
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
+import type { PluginEntry, SpacePlugins } from '../../src/model/panels';
+import type { SpaceKey } from '../../src/model/space';
+import type { TemplateList } from '../../src/model/spawn';
+import { type DescribeOption, describeRequest } from '../../src/model/tileChooser';
+import type { ActionSession } from '../../src/model/terminalActions';
+import { TileChooser } from '../../src/shell/TileChooser';
+import { MemoryPromptPort } from '../support/memoryPromptPort';
+import { MemorySpawnPort } from '../support/memorySpawnPort';
+
+const HOST = 'host-1' as HostId;
+const SPACE: SpaceKey = { hostId: HOST, path: '/work' };
+const SESSION: ActionSession = { connectionNumber: '3' as DecimalU64, instance: 'core-1' };
+const AGENT = {
+  id: 'hc:agent' as TermId,
+  name: 'claude',
+  command: 'claude',
+  state: 'running' as const,
+  agent: null,
+};
+const ENABLED: DescribeOption = { enabled: true, agent: AGENT, session: SESSION, label: 'claude' };
+
+const plugin = (): PluginEntry => ({
+  name: 'gh',
+  major: 1,
+  release: '1.0.0',
+  scope: 'host',
+  description: null,
+  availability: 'available',
+  message: null,
+  types: [{ reference: 'gh@1/prs', panelType: 'prs', title: 'PRs', produces: 'table', params: [] }],
+});
+const LISTING: SpacePlugins = {
+  space: '/work',
+  plugins: [plugin()],
+  skipped: [],
+  settings: { state: 'loaded', values: new Map(), reason: null },
+};
+
+const templates = (): TemplateList => ({
+  space: '/work',
+  templates: [
+    {
+      panel: 'claude',
+      title: 'Claude',
+      slot: 'claude',
+      argv: ['claude'],
+      env: {} as never,
+      cwd: '',
+      hash: 'h1',
+    },
+  ],
+  skipped: [{ panel: 'broken', reason: 'bad manifest' }],
+  error: 'one file unreadable',
+});
+
+interface Over {
+  listing?: SpacePlugins | null;
+  spawnPort?: MemorySpawnPort | null;
+  promptPort?: MemoryPromptPort | null;
+  describe?: DescribeOption;
+  keyHeld?: boolean;
+  waiting?: boolean;
+}
+
+function mount(over: Over = {}) {
+  const spawnPort = over.spawnPort === null ? undefined : (over.spawnPort ?? new MemorySpawnPort());
+  const promptPort = over.promptPort === null ? undefined : (over.promptPort ?? new MemoryPromptPort());
+  const describeNow = vi.fn(() => over.describe ?? ENABLED);
+  const handlers = {
+    onPlugin: vi.fn(),
+    onSpawned: vi.fn(),
+    onSent: vi.fn(),
+    onUnsubmitted: vi.fn(),
+    onClose: vi.fn(),
+  };
+  render(
+    <TileChooser
+      hostId={HOST}
+      space={SPACE}
+      tile="t1"
+      connected
+      listing={over.listing === undefined ? LISTING : over.listing}
+      spawnPort={spawnPort}
+      promptPort={promptPort}
+      describeNow={describeNow}
+      keyHeld={over.keyHeld ?? false}
+      waiting={over.waiting ?? false}
+      {...handlers}
+    />,
+  );
+  return { spawnPort, promptPort, describeNow, ...handlers };
+}
+
+const option = (key: string) => document.querySelector<HTMLElement>(`[data-chooser-option="${key}"]`) as HTMLElement;
+const button = (name: string) => screen.getByRole('button', { name });
+const isDisabled = (el: HTMLElement) => el.getAttribute('aria-disabled') === 'true';
+
+async function toDescribe(over: Over = {}) {
+  const view = mount(over);
+  fireEvent.click(option('describe'), { detail: 1 });
+  return view;
+}
+
+function type(value: string) {
+  fireEvent.change(screen.getByRole('textbox', { name: 'Describe the panel you want' }), {
+    target: { value },
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  document.body.innerHTML = '';
+});
+
+describe('TileChooser choices', () => {
+  it('shows_the_three_options_with_their_details_and_focuses_the_first', () => {
+    mount();
+    const dialog = screen.getByRole('dialog', { name: 'Add to this tile' });
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    expect(option('herdr').textContent).toBe("Herdr terminalA shell or an agent from this space's templates");
+    expect(option('plugin').textContent).toBe('PluginA panel from an installed plugin');
+    expect(option('describe').textContent).toBe('Describe…Ask claude to build it');
+    expect(document.activeElement).toBe(option('herdr'));
+  });
+
+  it('a_disabled_option_shows_its_reason_stays_focusable_and_does_nothing', () => {
+    const { onPlugin, spawnPort } = mount({
+      spawnPort: null,
+      listing: { ...LISTING, plugins: [] },
+      describe: { enabled: false, reason: 'No agent terminal in this space' },
+    });
+    const reasons: Record<string, string> = {
+      herdr: "Terminals can't be started here",
+      plugin: 'No plugins installed',
+      describe: 'No agent terminal in this space',
+    };
+    for (const [key, reason] of Object.entries(reasons)) {
+      const el = option(key);
+      expect(isDisabled(el)).toBe(true);
+      const note = document.getElementById(el.getAttribute('aria-describedby') ?? '');
+      expect(note?.textContent).toBe(reason);
+      expect(note?.className).toBe('panel-picker-reason');
+      el.focus();
+      expect(document.activeElement).toBe(el);
+      fireEvent.click(el);
+    }
+    expect(onPlugin).not.toHaveBeenCalled();
+    expect(spawnPort).toBeUndefined();
+    expect(screen.getByRole('dialog').textContent).toContain('Add to this tile');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    expect(document.activeElement).toBe(option('describe'));
+  });
+
+  it('focuses_cancel_when_no_option_is_enabled', () => {
+    mount({
+      spawnPort: null,
+      promptPort: null,
+      listing: { ...LISTING, plugins: [] },
+    });
+    expect(document.activeElement).toBe(button('Cancel'));
+  });
+
+  it('the_chooser_names_the_receiving_agent', async () => {
+    await toDescribe({ describe: { ...ENABLED, label: 'claude on Laptop' } });
+    expect(screen.getByText('Sends to claude on Laptop')).toBeTruthy();
+    cleanup();
+    mount({ describe: { ...ENABLED, label: 'claude on Laptop' } });
+    expect(option('describe').textContent).toContain('Ask claude on Laptop to build it');
+  });
+
+  it('plugin_calls_on_plugin_with_the_opener_and_nothing_else', () => {
+    const outside = document.createElement('button');
+    document.body.append(outside);
+    outside.focus();
+    const view = mount();
+    fireEvent.click(option('plugin'), { detail: 1 });
+    expect(view.onPlugin).toHaveBeenCalledWith(false, outside);
+    fireEvent.click(option('plugin'), { detail: 0 });
+    expect(view.onPlugin).toHaveBeenLastCalledWith(true, outside);
+    expect(view.onClose).not.toHaveBeenCalled();
+    expect(view.onSpawned).not.toHaveBeenCalled();
+  });
+
+  it('arrow_keys_move_between_options_and_tab_stays_in_the_dialog', () => {
+    mount();
+    const dialog = screen.getByRole('dialog');
+    fireEvent.keyDown(dialog, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(option('plugin'));
+    fireEvent.keyDown(dialog, { key: 'ArrowUp' });
+    fireEvent.keyDown(dialog, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(option('describe'));
+    button('Cancel').focus();
+    fireEvent.keyDown(dialog, { key: 'Tab' });
+    expect(document.activeElement).toBe(option('herdr'));
+  });
+
+  it('escape_cancel_and_the_backdrop_close_and_return_the_focus_to_the_opener', () => {
+    const outside = document.createElement('button');
+    document.body.append(outside);
+    outside.focus();
+    const view = mount();
+    expect(document.activeElement).toBe(option('herdr'));
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(view.onClose).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(outside);
+    fireEvent.click(button('Cancel'));
+    fireEvent.click(document.querySelector('.confirm-backdrop') as HTMLElement);
+    expect(view.onClose).toHaveBeenCalledTimes(3);
+  });
+
+  it('a_key_held_from_the_opening_gesture_does_not_pick_until_it_is_released', () => {
+    const view = mount({ keyHeld: true });
+    fireEvent.click(option('plugin'), { detail: 0 });
+    expect(view.onPlugin).not.toHaveBeenCalled();
+    fireEvent.keyUp(document, { key: 'Enter' });
+    fireEvent.click(option('plugin'), { detail: 0 });
+    expect(view.onPlugin).toHaveBeenCalledTimes(1);
+  });
+
+  it('an_auto_repeated_enter_on_an_option_is_refused', () => {
+    mount();
+    const notPrevented = fireEvent.keyDown(option('plugin'), { key: 'Enter', repeat: true });
+    expect(notPrevented).toBe(false);
+  });
+});
+
+describe('TileChooser Herdr step', () => {
+  function pageWithPlus() {
+    const holder = document.createElement('div');
+    holder.setAttribute('data-tile-id', 't1');
+    const plus = document.createElement('button');
+    plus.className = 'tile-add';
+    holder.append(plus);
+    document.body.append(holder);
+    return plus;
+  }
+
+  it('herdr_shows_skipped_errors_and_refusals_and_cannot_close_while_starting', async () => {
+    const plus = pageWithPlus();
+    const spawnPort = new MemorySpawnPort();
+    spawnPort.setList(templates());
+    spawnPort.deferSpawn();
+    const view = mount({ spawnPort });
+    fireEvent.click(option('herdr'));
+    await act(async () => {});
+    expect(spawnPort.listCalls()).toHaveLength(1);
+    expect(document.activeElement).toBe(option('shell'));
+    expect(option('template:claude').textContent).toContain('Claude');
+    expect(screen.getByText('bad manifest', { exact: false }).className).toBe('panel-picker-reason');
+    expect(screen.getByText('one file unreadable')).toBeTruthy();
+
+    fireEvent.click(option('shell'));
+    expect(spawnPort.spawnCalls()).toHaveLength(1);
+    expect(option('shell').textContent).toContain('Starting…');
+    expect(isDisabled(option('template:claude'))).toBe(true);
+    fireEvent.click(option('template:claude'));
+    expect(spawnPort.spawnCalls()).toHaveLength(1);
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    fireEvent.click(button('Cancel'));
+    fireEvent.click(button('Back'));
+    fireEvent.click(document.querySelector('.confirm-backdrop') as HTMLElement);
+    expect(view.onClose).not.toHaveBeenCalled();
+    expect(option('shell')).toBeTruthy();
+
+    await act(async () => {
+      spawnPort.rejectSpawn('no room');
+    });
+    expect(screen.getByText("Couldn't add the terminal: no room")).toBeTruthy();
+    expect(isDisabled(option('shell'))).toBe(false);
+
+    fireEvent.click(option('shell'));
+    await act(async () => {
+      spawnPort.resolveSpawn('hc:t9' as TermId);
+    });
+    expect(view.onSpawned).toHaveBeenCalledWith('hc:t9');
+    expect(document.activeElement).toBe(plus);
+  });
+
+  it('is_disabled_while_the_new_tile_is_awaited', async () => {
+    const spawnPort = new MemorySpawnPort();
+    const view = mount({ spawnPort, waiting: true });
+    fireEvent.click(option('herdr'));
+    await act(async () => {});
+    expect(screen.getByText('Waiting for the new tile…')).toBeTruthy();
+    expect(isDisabled(option('shell'))).toBe(true);
+    fireEvent.click(option('shell'));
+    expect(spawnPort.spawnCalls()).toHaveLength(0);
+    expect(view.onSpawned).not.toHaveBeenCalled();
+  });
+
+  it('back_returns_to_the_choices_with_the_focus_on_herdr', async () => {
+    mount();
+    fireEvent.click(option('herdr'));
+    await act(async () => {});
+    fireEvent.click(button('Back'));
+    expect(document.activeElement).toBe(option('herdr'));
+  });
+
+  it('a_spawn_never_moves_the_focus_into_a_terminal', async () => {
+    const terminal = document.createElement('div');
+    terminal.tabIndex = 0;
+    document.body.append(terminal);
+    const view = mount();
+    fireEvent.click(option('herdr'));
+    await act(async () => {});
+    terminal.focus();
+    fireEvent.click(option('shell'));
+    await act(async () => {});
+    expect(view.onSpawned).toHaveBeenCalled();
+    expect(document.activeElement).toBe(terminal);
+  });
+});
+
+describe('TileChooser Describe step', () => {
+  it('describe_shows_a_text_box_with_a_4000_counter', async () => {
+    await toDescribe({ waiting: true });
+    const box = screen.getByRole('textbox', { name: 'Describe the panel you want' }) as HTMLTextAreaElement;
+    expect(box.maxLength).toBe(4000);
+    expect(document.activeElement).toBe(box);
+    expect(screen.getByText('0 / 4000')).toBeTruthy();
+    type('a chart');
+    expect(screen.getByText('7 / 4000')).toBeTruthy();
+    expect(screen.getByText('Waiting for the new tile…')).toBeTruthy();
+    expect(screen.getByText('Sends to claude')).toBeTruthy();
+    expect(button('Back')).toBeTruthy();
+    expect(button('Send').className).not.toContain('button-primary');
+    expect(isDisabled(button('Send'))).toBe(true);
+    expect(button('Cancel')).toBeTruthy();
+  });
+
+  it('ignores_an_auto_repeated_enter_until_the_first_non_repeat_keydown', async () => {
+    await toDescribe({ keyHeld: true });
+    const box = screen.getByRole('textbox');
+    expect(fireEvent.keyDown(box, { key: 'Enter', repeat: true })).toBe(false);
+    expect(fireEvent.keyDown(box, { key: 'a' })).toBe(true);
+    expect(fireEvent.keyDown(box, { key: 'Enter', repeat: true })).toBe(true);
+  });
+
+  it('a_repeated_enter_that_chose_describe_by_keyboard_is_ignored_until_a_non_repeat_key', async () => {
+    mount();
+    fireEvent.click(option('describe'), { detail: 0 });
+    const box = screen.getByRole('textbox');
+    expect(fireEvent.keyDown(box, { key: 'Enter', repeat: true })).toBe(false);
+    expect(fireEvent.keyDown(box, { key: 'a' })).toBe(true);
+    expect(fireEvent.keyDown(box, { key: 'Enter', repeat: true })).toBe(true);
+  });
+
+  it('send_is_disabled_for_blank_text_and_back_returns_to_describe', async () => {
+    await toDescribe();
+    expect(isDisabled(button('Send'))).toBe(true);
+    type('   ');
+    expect(isDisabled(button('Send'))).toBe(true);
+    type('x');
+    expect(isDisabled(button('Send'))).toBe(false);
+    fireEvent.click(button('Back'));
+    expect(document.activeElement).toBe(option('describe'));
+  });
+
+  it('sent_sends_the_request_for_the_tile_and_closes_with_the_focus_on_the_plus', async () => {
+    const holder = document.createElement('div');
+    holder.setAttribute('data-tile-id', 't1');
+    const plus = document.createElement('button');
+    plus.className = 'tile-add';
+    holder.append(plus);
+    document.body.append(holder);
+    const view = await toDescribe();
+    type('a chart');
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    expect(view.promptPort?.calls).toEqual([
+      { hostId: HOST, terminal: 'hc:agent', text: describeRequest('t1', 'a chart'), expected: SESSION },
+    ]);
+    expect(view.describeNow).toHaveBeenCalledTimes(2);
+    expect(view.onSent).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(plus);
+  });
+
+  it('while_a_request_is_out_the_text_is_read_only_and_nothing_closes', async () => {
+    const promptPort = new MemoryPromptPort();
+    promptPort.defer();
+    const view = await toDescribe({ promptPort });
+    type('a chart');
+    fireEvent.click(button('Send'));
+    expect(button('Sending…')).toBeTruthy();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).readOnly).toBe(true);
+    fireEvent.click(button('Sending…'));
+    fireEvent.click(button('Cancel'));
+    fireEvent.click(button('Back'));
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    fireEvent.click(document.querySelector('.confirm-backdrop') as HTMLElement);
+    expect(view.onClose).not.toHaveBeenCalled();
+    expect(promptPort.calls).toHaveLength(1);
+    await act(async () => promptPort.resolve('sent'));
+    expect(view.onSent).toHaveBeenCalledTimes(1);
+  });
+
+  it('held_stays_open_with_the_text_kept_and_says_so', async () => {
+    const promptPort = new MemoryPromptPort();
+    promptPort.setOutcome('held');
+    const view = await toDescribe({ promptPort });
+    type('a chart');
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    expect(screen.getByRole('alert').textContent).toBe("claude is waiting on something; try again when it's idle.");
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a chart');
+    expect(isDisabled(button('Send'))).toBe(false);
+    expect(view.onSent).not.toHaveBeenCalled();
+    expect(view.onUnsubmitted).not.toHaveBeenCalled();
+    expect(view.onClose).not.toHaveBeenCalled();
+  });
+
+  it('unsubmitted_closes_with_the_label_and_the_focus_on_the_opener', async () => {
+    const outside = document.createElement('button');
+    document.body.append(outside);
+    outside.focus();
+    const promptPort = new MemoryPromptPort();
+    promptPort.setOutcome('unsubmitted');
+    const view = await toDescribe({ promptPort });
+    type('a chart');
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    expect(view.onUnsubmitted).toHaveBeenCalledWith('claude');
+    expect(view.onSent).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(outside);
+  });
+
+  it('a_rejection_stays_open_with_the_text_kept_and_the_message', async () => {
+    const promptPort = new MemoryPromptPort();
+    promptPort.fail('not an agent');
+    const view = await toDescribe({ promptPort });
+    type('a chart');
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    expect(screen.getByRole('alert').textContent).toBe("Couldn't send to claude: not an agent");
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a chart');
+    expect(view.onSent).not.toHaveBeenCalled();
+    expect(view.onClose).not.toHaveBeenCalled();
+  });
+
+  it('send_rereads_describe_and_sends_nothing_when_it_is_no_longer_enabled', async () => {
+    const view = await toDescribe();
+    type('a chart');
+    view.describeNow.mockReturnValue({ enabled: false, reason: 'Click an agent terminal first' });
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    expect(screen.getByRole('alert').textContent).toBe('Click an agent terminal first');
+    expect(view.promptPort?.calls).toHaveLength(0);
+  });
+
+  it('a_send_while_the_tile_is_awaited_does_nothing', async () => {
+    const view = await toDescribe({ waiting: true });
+    type('a chart');
+    fireEvent.click(button('Send'));
+    expect(view.promptPort?.calls).toHaveLength(0);
+  });
+
+  it('send_never_moves_the_focus_into_a_terminal', async () => {
+    const terminal = document.createElement('div');
+    terminal.tabIndex = 0;
+    document.body.append(terminal);
+    const view = await toDescribe();
+    type('a chart');
+    terminal.focus();
+    fireEvent.click(button('Send'));
+    await act(async () => {});
+    expect(view.onSent).toHaveBeenCalled();
+    expect(document.activeElement).toBe(terminal);
+  });
+});

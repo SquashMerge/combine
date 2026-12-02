@@ -1,0 +1,486 @@
+import { useEffect, useId, useRef, useState } from 'react';
+import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
+import type { PromptPort, SpawnPort } from '../ipc/port';
+import type { HostId, TermId } from '../model/ids';
+import type { SpacePlugins } from '../model/panels';
+import type { SpaceKey } from '../model/space';
+import {
+  DESCRIBE_MAX_LENGTH,
+  type DescribeOption,
+  NO_PROMPT_PORT,
+  describeRequest,
+  herdrOption,
+  pluginOption,
+} from '../model/tileChooser';
+import { SpawnSourceItems } from './SpawnSourceItems';
+import { addButtonOf, giveFocusTo } from './dialogFocus';
+import { useSpawnSources } from './useSpawnSources';
+import './panelPicker.css';
+
+interface TileChooserProps {
+  hostId: HostId;
+  space: SpaceKey;
+  /** The target tile. */
+  tile: string;
+  /** The host is connected, for the Herdr step's listing. */
+  connected: boolean;
+  /** The space's listing as the host last sent it; null until it has. */
+  listing: SpacePlugins | null;
+  /** Absent when the app can't start terminals: the Herdr option is disabled. */
+  spawnPort?: SpawnPort;
+  /** Absent when the app can't send a prompt: the Describe option is disabled. */
+  promptPort?: PromptPort;
+  /** The Describe option as it stands now; read when the chooser opens and again at Send. */
+  describeNow: () => DescribeOption;
+  /**
+   * Whether Enter was down when the chooser opened: the palette runs its entry on Enter, and Enter
+   * on a focused button clicks it, so the key may still be held.
+   */
+  keyHeld: boolean;
+  /** The target tile is a split the daemon has not acknowledged yet. */
+  waiting: boolean;
+  /** Plugin was chosen: the caller closes the chooser and opens the picker. `byKey` says the keyboard chose it. */
+  onPlugin: (byKey: boolean, opener: Element | null) => void;
+  onSpawned: (terminal: TermId) => void;
+  onSent: () => void;
+  onUnsubmitted: (label: string) => void;
+  onClose: () => void;
+}
+
+type Step = 'choices' | 'herdr' | 'describe';
+type OptionKey = 'herdr' | 'plugin' | 'describe';
+
+const FOCUSABLE =
+  'button, input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled])';
+const WAITING_NOTE = 'Waiting for the new tile…';
+
+function isActivationKey(key: string): boolean {
+  return key === 'Enter' || key === ' ';
+}
+
+function failureText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+interface HerdrStepProps {
+  space: SpaceKey;
+  tile: string;
+  connected: boolean;
+  spawnPort: SpawnPort;
+  waiting: boolean;
+  dialog: RefObject<HTMLDivElement | null>;
+  opener: RefObject<Element | null>;
+  heldKeyClick: (event: MouseEvent<HTMLButtonElement>) => boolean;
+  onItemKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
+  onBusy: (busy: boolean) => void;
+  onSpawned: (terminal: TermId) => void;
+}
+
+/** The Shell and the space's templates, as the rail's Add terminal menu lists them. */
+function HerdrStep({
+  space,
+  tile,
+  connected,
+  spawnPort,
+  waiting,
+  dialog,
+  opener,
+  heldKeyClick,
+  onItemKeyDown,
+  onBusy,
+  onSpawned,
+}: HerdrStepProps) {
+  const sources = useSpawnSources(spawnPort, space, connected, true);
+  const { starting } = sources;
+  const shell = useRef<HTMLButtonElement>(null);
+
+  // The hook returns new functions each render, so the mount and unmount work reads the latest
+  // ones through a ref instead of listing them as dependencies.
+  const latest = useRef(sources);
+  latest.current = sources;
+  useEffect(() => {
+    latest.current.clearError();
+    latest.current.load();
+    shell.current?.focus();
+    return () => {
+      latest.current.stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    onBusy(starting !== null);
+    return () => onBusy(false);
+  }, [starting]);
+
+  return (
+    <>
+      {waiting && <p className="panel-picker-note">{WAITING_NOTE}</p>}
+      <SpawnSourceItems
+        space={space}
+        sources={sources}
+        variant="dialog"
+        disabled={starting !== null || waiting}
+        firstItemRef={shell}
+        onItemKeyDown={onItemKeyDown}
+        onPick={(event, key, source) => {
+          if (heldKeyClick(event)) return;
+          sources.choose(key, source, (_space, terminal) => {
+            giveFocusTo(dialog.current, addButtonOf(tile) ?? opener.current);
+            onSpawned(terminal);
+          });
+        }}
+      />
+    </>
+  );
+}
+
+/**
+ * The "Add to this tile" dialog: Herdr terminal, Plugin or Describe for one tile. It takes the
+ * focus only when a gesture opens it, and gives it back on close.
+ */
+export function TileChooser({
+  hostId,
+  space,
+  tile,
+  connected,
+  listing,
+  spawnPort,
+  promptPort,
+  describeNow,
+  keyHeld,
+  waiting,
+  onPlugin,
+  onSpawned,
+  onSent,
+  onUnsubmitted,
+  onClose,
+}: TileChooserProps) {
+  const titleId = useId();
+  const dialog = useRef<HTMLDivElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const opener = useRef<Element | null>(null);
+  const mounted = useRef(true);
+  const enteredFrom = useRef<OptionKey | null>(null);
+  const heldKey = useRef(keyHeld);
+  // The Enter that chose Describe may still be down: its auto-repeats must not type line feeds.
+  // Armed on each entry to the step, disarmed by the text box's first non-repeat keydown.
+  const textGuard = useRef(false);
+  const [holding, setHolding] = useState(keyHeld);
+  const [step, setStep] = useState<Step>('choices');
+  const [starting, setStarting] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [text, setText] = useState('');
+  const [failure, setFailure] = useState<string | null>(null);
+  // The Describe option as it stood when the chooser opened; Send reads it again.
+  const [opened] = useState(describeNow);
+
+  const busy = starting || sending;
+  const herdr = herdrOption(spawnPort !== undefined);
+  const plugin = pluginOption(listing);
+  const describe: DescribeOption =
+    promptPort === undefined ? { enabled: false, reason: NO_PROMPT_PORT } : opened;
+  const request = describeRequest(tile, text);
+  const sendDisabled = request === null || waiting || busy || !describe.enabled;
+
+  function firstEnabledOption(): HTMLElement | null {
+    return (
+      dialog.current?.querySelector<HTMLElement>('[data-chooser-option]:not([aria-disabled="true"])') ?? null
+    );
+  }
+
+  useEffect(() => {
+    mounted.current = true;
+    opener.current ??= document.activeElement;
+    (firstEnabledOption() ?? cancel.current)?.focus();
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // Entering Describe puts the focus in its text box; Back lands on the option the step was
+  // entered from.
+  useEffect(() => {
+    if (step === 'describe') {
+      textGuard.current = true;
+      textarea.current?.focus();
+      return;
+    }
+    if (step !== 'choices' || enteredFrom.current === null) return;
+    const from = dialog.current?.querySelector<HTMLElement>(`[data-chooser-option="${enteredFrom.current}"]`);
+    enteredFrom.current = null;
+    (from ?? firstEnabledOption() ?? cancel.current)?.focus();
+  }, [step]);
+
+  function endHold() {
+    heldKey.current = false;
+    setHolding(false);
+  }
+
+  // The release of Enter, or a fresh press of an activation key (not an auto-repeat), ends the hold;
+  // other keys, such as a modifier let go, don't. Capture runs before a focused button turns the
+  // keydown into a click.
+  useEffect(() => {
+    if (!holding) return;
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (!event.repeat && isActivationKey(event.key)) endHold();
+    }
+    function onKeyUp(event: globalThis.KeyboardEvent) {
+      if (event.key === 'Enter') endHold();
+    }
+    window.addEventListener('blur', endHold);
+    document.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('keyup', onKeyUp, true);
+    return () => {
+      window.removeEventListener('blur', endHold);
+      document.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('keyup', onKeyUp, true);
+    };
+  }, [holding]);
+
+  function cancelChooser() {
+    if (busy) return;
+    giveFocusTo(dialog.current, opener.current);
+    onClose();
+  }
+
+  function enter(next: Exclude<Step, 'choices'>) {
+    enteredFrom.current = next;
+    setFailure(null);
+    setStep(next);
+  }
+
+  function back() {
+    if (busy) return;
+    setFailure(null);
+    setStep('choices');
+  }
+
+  /** A click the keyboard made (`detail` 0) while the opening key is still held is not an answer. */
+  function heldKeyClick(event: MouseEvent<HTMLButtonElement>): boolean {
+    return heldKey.current && event.detail === 0;
+  }
+
+  /** An auto-repeated activation key never answers: an answer takes its own press. */
+  function onButtonKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.repeat && isActivationKey(event.key)) event.preventDefault();
+  }
+
+  function onTextKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (!event.repeat) {
+      textGuard.current = false;
+      return;
+    }
+    if (event.key === 'Enter' && textGuard.current) event.preventDefault();
+  }
+
+  async function send() {
+    if (sendDisabled || promptPort === undefined) return;
+    const now = describeNow();
+    if (!now.enabled) {
+      setFailure(now.reason);
+      return;
+    }
+    const built = describeRequest(tile, text);
+    if (built === null) return;
+    setFailure(null);
+    setSending(true);
+    let outcome: Awaited<ReturnType<PromptPort['sendPrompt']>>;
+    try {
+      outcome = await promptPort.sendPrompt(hostId, now.agent.id, built, now.session);
+    } catch (error) {
+      if (!mounted.current) return;
+      setSending(false);
+      setFailure(`Couldn't send to ${now.label}: ${failureText(error)}`);
+      return;
+    }
+    if (!mounted.current) return;
+    if (outcome === 'held') {
+      setSending(false);
+      setFailure(`${now.label} is waiting on something; try again when it's idle.`);
+      return;
+    }
+    giveFocusTo(dialog.current, addButtonOf(tile) ?? opener.current);
+    if (outcome === 'sent') onSent();
+    else onUnsubmitted(now.label);
+  }
+
+  function onKeyDown(event: KeyboardEvent) {
+    const root = dialog.current;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      cancelChooser();
+      return;
+    }
+    if (root === null) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      const options = [...root.querySelectorAll<HTMLElement>('[data-chooser-option]')];
+      const at = options.indexOf(document.activeElement as HTMLElement);
+      if (options.length === 0 || at < 0) return;
+      event.preventDefault();
+      const next = (at + (event.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length;
+      options[next]?.focus();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const stops = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.tabIndex >= 0);
+    if (stops.length === 0) return;
+    event.preventDefault();
+    const at = stops.indexOf(document.activeElement as HTMLElement);
+    const delta = event.shiftKey ? -1 : 1;
+    const next = at < 0 ? (event.shiftKey ? stops.length - 1 : 0) : (at + delta + stops.length) % stops.length;
+    stops[next]?.focus();
+  }
+
+  const options: {
+    key: OptionKey;
+    title: string;
+    detail: string;
+    reason: string | null;
+    pick: (event: MouseEvent<HTMLButtonElement>) => void;
+  }[] = [
+    {
+      key: 'herdr',
+      title: 'Herdr terminal',
+      detail: "A shell or an agent from this space's templates",
+      reason: herdr.enabled ? null : herdr.reason,
+      pick: () => enter('herdr'),
+    },
+    {
+      key: 'plugin',
+      title: 'Plugin',
+      detail: 'A panel from an installed plugin',
+      reason: plugin.enabled ? null : plugin.reason,
+      pick: (event) => onPlugin(event.detail === 0, opener.current),
+    },
+    {
+      key: 'describe',
+      title: 'Describe…',
+      detail: describe.enabled ? `Ask ${describe.label} to build it` : 'Ask an agent to build it',
+      reason: describe.enabled ? null : describe.reason,
+      pick: () => enter('describe'),
+    },
+  ];
+
+  return (
+    <div
+      className="confirm-backdrop"
+      onKeyDown={onKeyDown}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) cancelChooser();
+      }}
+    >
+      <div ref={dialog} className="panel-picker" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+        <h2 id={titleId}>Add to this tile</h2>
+        {step === 'choices' &&
+          options.map((option) => {
+            const reasonId = `${titleId}-${option.key}-reason`;
+            return (
+              <div key={option.key} className="panel-picker-group">
+                <button
+                  type="button"
+                  className="panel-picker-option"
+                  data-chooser-option={option.key}
+                  aria-disabled={option.reason !== null}
+                  aria-describedby={option.reason === null ? undefined : reasonId}
+                  onKeyDown={onButtonKeyDown}
+                  onClick={(event) => {
+                    if (option.reason !== null || heldKeyClick(event)) return;
+                    option.pick(event);
+                  }}
+                >
+                  <span className="panel-picker-title">{option.title}</span>
+                  <span className="panel-picker-description">{option.detail}</span>
+                </button>
+                {option.reason !== null && (
+                  <p id={reasonId} className="panel-picker-reason">
+                    {option.reason}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        {step === 'herdr' && spawnPort !== undefined && (
+          <HerdrStep
+            space={space}
+            tile={tile}
+            connected={connected}
+            spawnPort={spawnPort}
+            waiting={waiting}
+            dialog={dialog}
+            opener={opener}
+            heldKeyClick={heldKeyClick}
+            onItemKeyDown={onButtonKeyDown}
+            onBusy={setStarting}
+            onSpawned={onSpawned}
+          />
+        )}
+        {step === 'describe' && (
+          <div className="panel-picker-describe">
+            <label htmlFor={`${titleId}-text`}>Describe the panel you want</label>
+            <textarea
+              id={`${titleId}-text`}
+              ref={textarea}
+              maxLength={DESCRIBE_MAX_LENGTH}
+              readOnly={sending}
+              value={text}
+              onKeyDown={onTextKeyDown}
+              onChange={(event) => setText(event.target.value)}
+            />
+            <span className="panel-picker-counter">
+              {text.length} / {DESCRIBE_MAX_LENGTH}
+            </span>
+            {describe.enabled && <p className="panel-picker-note">Sends to {describe.label}</p>}
+            {!describe.enabled && <p className="panel-picker-reason">{describe.reason}</p>}
+            {waiting && <p className="panel-picker-note">{WAITING_NOTE}</p>}
+            {failure !== null && (
+              <p className="panel-params-error" role="alert">
+                {failure}
+              </p>
+            )}
+          </div>
+        )}
+        <div className="confirm-actions">
+          {step !== 'choices' && (
+            <button
+              type="button"
+              aria-disabled={busy}
+              onKeyDown={onButtonKeyDown}
+              onClick={(event) => {
+                if (heldKeyClick(event)) return;
+                back();
+              }}
+            >
+              Back
+            </button>
+          )}
+          {step === 'describe' && (
+            <button
+              type="button"
+              aria-disabled={sendDisabled}
+              onKeyDown={onButtonKeyDown}
+              onClick={(event) => {
+                if (heldKeyClick(event)) return;
+                void send();
+              }}
+            >
+              {sending ? 'Sending…' : 'Send'}
+            </button>
+          )}
+          <button
+            ref={cancel}
+            type="button"
+            aria-disabled={busy}
+            onKeyDown={onButtonKeyDown}
+            onClick={(event) => {
+              if (heldKeyClick(event)) return;
+              cancelChooser();
+            }}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

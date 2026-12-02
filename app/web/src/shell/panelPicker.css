@@ -75,3 +75,30 @@
   outline: 2px solid var(--lavender);
   outline-offset: -2px;
 }
+
+.panel-picker .command {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.panel-picker-describe {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.panel-picker textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 120px;
+  resize: vertical;
+}
+
+.panel-picker-counter {
+  align-self: flex-end;
+  color: var(--text-muted);
+}
