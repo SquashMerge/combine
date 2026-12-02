@@ -76,7 +76,7 @@ A panel type's `params` declares the values a panel may give its loader. It is a
 
 Every runnable panel's loader runs once after the daemon starts, and again at once when its execution manifest changes or is approved. Without `refresh`, it has no periodic run after that and refreshes only on request. With it, it also runs every `interval_secs`, 10 to 86,400.
 
-`refresh_panel` with `panel` runs the loader now. It answers at once with `panel`, `revision` and `generation`. Follow the run with `panel_status`. It is refused with `not_a_plugin_panel`, `space_loading`, `untrusted`, `plugin_unavailable` or `invalid_params`.
+`refresh_panel` with `panel` asks for a run at high priority; it can still wait in the queue behind running loaders. It answers at once with `panel`, `revision` and `generation`. Follow the run with `panel_status`. It is refused with `not_a_plugin_panel`, `space_loading`, `untrusted`, `plugin_unavailable` or `invalid_params`.
 
 ## Install
 

@@ -58,7 +58,7 @@ Return `ok(...)`, or a bare array of records when there is no paging.
 
 - `paging` is `{mode, key}`. The `mode` is `append` or `snapshot`, and the `key` is `/key` for rows and `/ref` for issues, pull requests and checks. It makes `page` required. Logs and series take no paging.
 - `plugin` names the one `ext` key that records may carry. Without it, records carry no `ext`.
-- Caps: 960 KiB (983,040 bytes) per result, 8 KiB per record, 1,000 records in a table and 1,000 points per series. A result over a cap is refused with `invalid_output`.
+- Caps: 960 KiB (983,040 bytes) per result, 8 KiB per record, 1,000 records in a table and 1,000 points in a series result, across all its series. A result over a cap is refused with `invalid_output`.
 - Ask the source for one page and only the fields the panel shows, such as `gh ... --limit` and `--json number,title`.
 - Every record is checked against its type's schema.
 

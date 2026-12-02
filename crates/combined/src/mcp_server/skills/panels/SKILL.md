@@ -35,7 +35,7 @@ update_panel {"panel": "panel-1", "content": "flowchart TD\n  A[Start] --> B[Fin
 `create_panel` with `renderer` "records" and `records` shows data you already have.
 
 - `records` is a result envelope, `{type, records, as_of, errors}`, of a record type Combine ships, the shape a loader returns. `combine/row@1` also needs `columns` and `combine/series@1` needs `x_axis`, declared as for `run_loader`. The optional `title`, `id` and `idempotency_key` work as for any panel. See `skill://combine/loaders/SKILL.md` for the record types and their schemas.
-- The records are checked as a loader's result is: 960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points per series. A refusal is `invalid_field` with field `records`, `columns` or `x_axis`. Ask the source for one page and only the fields you show.
+- The records are checked as a loader's result is: 960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points in a series result, across all its series. A refusal is `invalid_field` with field `records`, `columns` or `x_axis`. Ask the source for one page and only the fields you show.
 - The panel is `validated` at once. It is always scratch, so `lifetime` "persistent" is refused with `invalid_field`, and it is never placed in a tile, so `placement` is refused with `invalid_field`. `content` and `params` are refused.
 - The app shows it in a window over the app: rows, issues, pull requests and checks as a table, logs as a log and series as a chart. The user closes it, which deletes it, or pins it, which keeps it in the project and puts it in the focused tile. Until then it expires 7 days after its last change, like any scratch panel.
 - `update_panel` changes only its title. To show other records, create a new panel.
