@@ -91,7 +91,7 @@ static SKILLS: [Skill; 4] = [
     Skill {
         path: "combine/panels",
         name: "panels",
-        description: "Show Mermaid diagrams and Markdown notes as Combine panels next to this terminal, and fix a failed diagram with update_panel until it is validated. Use it to draw a diagram, keep a note beside the code, or repair, place or remove a panel.",
+        description: "Show Mermaid diagrams and Markdown notes as Combine panels next to this terminal, fix a failed diagram with update_panel until it is validated, and show records as a table, log or chart in a window over the app. Use it to draw a diagram, keep a note beside the code, show data, or repair, place or remove a panel.",
         files: &PANELS,
     },
     Skill {
@@ -109,7 +109,7 @@ static SKILLS: [Skill; 4] = [
     Skill {
         path: "combine/plugins",
         name: "plugins",
-        description: "Write a Combine plugin (plugin.json, panel types, loaders, parameters and space settings), install it with combine plugin install, and make its panels with create_panel. Use it to turn a tested loader into a panel type a project can reuse.",
+        description: "Write a Combine plugin (plugin.json, panel types, loaders, parameters and space settings), install it with combine plugin install, and make its panels with create_panel, which the app draws as tables, logs or charts. Use it to turn a tested loader into a panel type a project can reuse.",
         files: &PLUGINS,
     },
 ];

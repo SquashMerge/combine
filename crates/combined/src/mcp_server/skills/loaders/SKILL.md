@@ -26,6 +26,7 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 `ctx.cli.run(label, args)` runs an approved CLI source of this host's allowlist, in this space's folder, with `args` an object of the source's slots (omit it for a source with none).
 
 - It returns `{text}`, or the parsed value for a source whose output is `json`.
+- A command's output is at most 2 MB (2,000,000 bytes). Past that its output is refused and the call throws `source_failed`.
 - A result is cached for the source's `ttl_ms`, and a source that failed backs off.
 - It throws a `SourceError` whose code is `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`. An uncaught `not_approved` fails the run with `not_approved`.
 - A command is stopped after its `timeout_ms`, at most 8 seconds. No command starts in the run's last 500 ms.
@@ -57,7 +58,8 @@ Return `ok(...)`, or a bare array of records when there is no paging.
 
 - `paging` is `{mode, key}`. The `mode` is `append` or `snapshot`, and the `key` is `/key` for rows and `/ref` for issues, pull requests and checks. It makes `page` required. Logs and series take no paging.
 - `plugin` names the one `ext` key that records may carry. Without it, records carry no `ext`.
-- Caps: 8 MiB per result, 16 KiB per record, 10,000 records in a table.
+- Caps: 960 KiB (983,040 bytes) per result, 8 KiB per record, 1,000 records in a table and 1,000 points per series. A result over a cap is refused with `invalid_output`.
+- Ask the source for one page and only the fields the panel shows, such as `gh ... --limit` and `--json number,title`.
 - Every record is checked against its type's schema.
 
 ```
@@ -74,18 +76,20 @@ Here `issues` is a `json` source from `list_sources`, and a row record is `{key,
 
 ## Test with `run_loader`
 
-`run_loader` runs a loader once. It makes no panel and changes nothing. Its input is `source` (at most 204,800 bytes) and `type`, with the optional `params`, `paging`, `columns`, `x_axis` and `plugin` that a panel type's manifest would declare.
+`run_loader` runs a loader once. It makes no panel, but it is not a dry run: a `ctx.cli.run` call runs the approved CLI source for real, in this space's folder, so a command that writes files or changes anything elsewhere does so. Its input is `source` (at most 204,800 bytes) and `type`, with the optional `params`, `paging`, `columns`, `x_axis` and `plugin` that a panel type's manifest would declare.
 
 It returns `outcome`, `type`, `error`, `counts`, `page`, `as_of`, `trace`, `shown`, `records` and `errors`.
 
 - `outcome` is `ok`, `partial` (records, with source errors) or `failed`.
 - A failed run's `error` has a code: `loader_error`, `time_limit`, `memory_limit`, `invalid_output` (with the record index and a JSON pointer to the problem), `not_approved` or `empty_with_errors`. It also holds the daemon's message and the loader's own message, at most 1 KiB.
-- `records` and `errors` show the first 20 and 5 only, and `shown` counts them.
+- `records` and `errors` show at most the first 20 and 5, and `shown` counts them. The reply is kept under 64 KiB, so large records can leave fewer shown: `counts` has the totals.
 - `trace` lists each `ctx.cli.run` call with its source's label and outcome.
 - `as_of` defaults to the oldest fetch time of the CLI results the run used.
 - Up to 4 loaders run at once on a host, and up to 8 `run_loader` calls may be running or waiting. Past that the call fails with `busy`.
 
 The loop: run, fix what the pointer names, run again.
+
+To show records to the user without a plugin, `create_panel` with `renderer` "records" takes a result envelope of the same types and caps: see `skill://combine/panels/SKILL.md`.
 
 ## CLI sources and approval
 
