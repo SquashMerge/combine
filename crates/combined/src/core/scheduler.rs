@@ -438,7 +438,7 @@ impl SpaceSched {
 
 /// What a create promised: the panel's revision, the plugin it resolved and who made it.
 #[derive(Clone)]
-struct AgentMark {
+struct CreationMark {
     revision: u64,
     plugin_hash: String,
     origin: Origin,
@@ -530,7 +530,7 @@ struct SpaceSched {
     lock: FileSlot<PluginLock>,
     panels: BTreeMap<String, PanelSched>,
     running: usize,
-    marks: BTreeMap<String, AgentMark>,
+    marks: BTreeMap<String, CreationMark>,
     created: BTreeSet<String>,
     /// The hash of the settings.json bytes last applied, by a read or by a save.
     settings_hash: Option<ContentHash>,
@@ -1056,7 +1056,7 @@ impl Scheduler {
         };
         sp.marks.insert(
             panel.to_owned(),
-            AgentMark {
+            CreationMark {
                 revision,
                 plugin_hash: plugin_hash.to_owned(),
                 origin,

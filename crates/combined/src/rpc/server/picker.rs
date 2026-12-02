@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::{ConnectionId, Deferred, PanelOut, PendingCreate, Server, SETTING_SAVES_MAX};
 use crate::core::SaveRefusal;
-use crate::core::{check_setting, PanelApiError, PanelCreate};
+use crate::core::{check_setting, CreateLanding, PanelApiError, PanelCreate};
 use crate::model::{
     valid_param_name, Lifetime, PanelBody, PluginPanelFile, PluginRef, SpaceId, TileId,
 };
@@ -35,8 +35,9 @@ pub(super) struct ClientCreateAnswer {
     pub(super) conn: ConnectionId,
     request: RequestId,
     space: SpaceId,
-    /// The new panel's ID, or the code and text the create was refused with.
-    result: Result<String, (ErrorCode, String)>,
+    /// The new panel's ID and the revision the create made it at, or the code and text the
+    /// create was refused with.
+    result: Result<(String, u64), (ErrorCode, String)>,
 }
 
 impl ClientCreateCall {
@@ -133,7 +134,10 @@ impl Server {
 
     /// The checks of a create and then the create itself. Each refusal is one of the three codes
     /// a `create_and_place` answers with.
-    fn create_for_user(&mut self, call: ClientCreateCall) -> Result<String, (ErrorCode, String)> {
+    fn create_for_user(
+        &mut self,
+        call: ClientCreateCall,
+    ) -> Result<(String, u64), (ErrorCode, String)> {
         let ClientCreateCall {
             conn,
             space,
@@ -190,7 +194,7 @@ impl Server {
             );
             self.removals.push((space, view.id.clone()));
         }
-        Ok(view.id)
+        Ok((view.id, view.revision))
     }
 
     /// Answers the creates the store has taken. It runs at an idle point, when each create's file
@@ -203,6 +207,21 @@ impl Server {
                 space,
                 result,
             } = answer;
+            let result = result.and_then(|(panel, revision)| {
+                match self.panels.create_landing(&space, &panel, revision) {
+                    CreateLanding::Landed => Ok(panel),
+                    CreateLanding::Lost => Err(not_created()),
+                    CreateLanding::Writing => {
+                        // The write failed and waits to be retried: the create is withdrawn, so
+                        // the panel doesn't appear, or take an approval, after the refusal.
+                        self.pending_creates.remove(&(space.clone(), panel.clone()));
+                        let now = self.clock.now();
+                        let _ = self.panels.remove(&space, &panel, now);
+                        self.unplace(&space, &panel);
+                        Err(not_created())
+                    }
+                }
+            });
             let out = match result {
                 Ok(panel) => PanelOut::Answer(DaemonMessage::PanelCreated(PanelCreated {
                     request,
@@ -344,4 +363,13 @@ fn refusal_of(error: &PanelApiError) -> (ErrorCode, String) {
         _ => ErrorCode::InvalidRequest,
     };
     (code, error.to_string())
+}
+
+/// The refusal of a create whose panel never reached its file.
+fn not_created() -> (ErrorCode, String) {
+    (
+        ErrorCode::InvalidRequest,
+        "the panel wasn't created: its file couldn't be written, or another panel took its place"
+            .to_owned(),
+    )
 }

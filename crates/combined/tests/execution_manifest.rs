@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use combined::core::{
     agent_approval, resolve, resolve_params, ExecutionManifest, LockInput, ParamLevel,
-    ResolvedParam, SettingsInput, TrustView,
+    ResolvedParam, SettingsInput, TrustView, VALUE_DERIVE_CANDIDATES_MAX,
 };
 use combined::model::{
     check_loader_files, parse_plugin_manifest, parse_space_settings, plugin_hash, ApprovedPlugin,
@@ -680,8 +680,7 @@ fn only_the_newest_candidates_are_tried() {
     let overlay = BTreeMap::new();
     let (earlier, _) = with_project("PROJ");
     let (changed, params) = with_project("NEW");
-    // `VALUE_DERIVE_CANDIDATES_MAX`, which `core` re-exports in a later slice.
-    let cap = 16u64;
+    let cap = VALUE_DERIVE_CANDIDATES_MAX as u64;
     // The match is the oldest record; newer records of the same keys never match.
     let mut file = TrustFile::empty()
         .with_approval(approved_with_project(

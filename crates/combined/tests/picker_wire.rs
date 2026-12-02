@@ -16,9 +16,12 @@ use combine_protocol::{
     PanelLifetime, ParamSource, PluginAvailability, RequestId, SettingsState, SpacePlugins,
 };
 use combined::model::{Origin, Scope};
-use panel_support::{watch_panels, WAIT};
+use combined::ports::{FileStore, StoreError};
+use combined::testing::MemoryFileStore;
+use panel_support::{watch_panels, PanelServerConfig, Race, RacingStore, WAIT};
 use picker_support::{Picker, LOADER, QUIET, SETTINGS, TWO_TILES};
 use serde_json::json;
+use std::sync::Arc;
 
 use combined::core::LAYOUT_FILE;
 
@@ -334,6 +337,51 @@ fn next_listing(client: &combined::testing::WireClient, within: Duration) -> Opt
             return Some(listing);
         }
     }
+}
+
+#[test]
+fn a_create_whose_write_fails_is_refused_and_approves_nothing() {
+    let mut picker = ready();
+    picker.rig.store.fail_next_write(
+        &picker.space,
+        StoreError::Unavailable("disk full".to_owned()),
+    );
+    let error = picker.create("jira@1/log", json!({}), None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.message.starts_with("the panel wasn't created"));
+    let deadline = Instant::now() + WAIT;
+    while !picker.rig.list_ids().is_empty() {
+        assert!(Instant::now() < deadline, "the refused panel stayed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(picker.rig.bytes("panels/panel-1/panel.json").is_none());
+    assert!(picker.trust.recorded().is_empty());
+}
+
+#[test]
+fn a_create_that_gives_way_to_an_outside_panel_is_refused_and_approves_nothing() {
+    let memory = Arc::new(MemoryFileStore::new());
+    let racing = Arc::new(RacingStore::new(Arc::clone(&memory)));
+    let served: Arc<dyn FileStore> = racing.clone();
+    let mut picker = Picker::start_with(PanelServerConfig {
+        served: Some(served),
+        ..PanelServerConfig::default()
+    });
+    picker.rig.store = memory;
+    picker.watch();
+    picker.settled_listing();
+    let panel = format!("panels/{}/panel.json", "panel-1");
+    racing.arm(
+        &picker.space,
+        &panel,
+        Race::BeforeCompare,
+        br#"{"version":1,"renderer":"markdown"}"#.to_vec(),
+    );
+    let error = picker.create("jira@1/log", json!({}), None).unwrap_err();
+    assert!(!racing.armed(), "the create never compared the file");
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.message.starts_with("the panel wasn't created"));
+    assert!(picker.trust.recorded().is_empty());
 }
 
 #[test]

@@ -36,21 +36,36 @@ pub fn check_setting(key: &str, value: &Value) -> Result<(), String> {
     }
 }
 
-/// Whether two setting values are the same. Strings and booleans by equality; numbers as integers
-/// when both are, else as floating point, so `1` and `1.0` are the same; values of different kinds
-/// never are.
+/// Whether two setting values are the same. Strings and booleans by equality; numbers by value,
+/// exactly, so `1` and `1.0` are the same but `9007199254740992.0` and `9007199254740993` are not;
+/// values of different kinds never are.
 pub fn same_setting_value(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::String(a), Value::String(b)) => a == b,
         (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::Number(a), Value::Number(b)) => {
-            let integers = (a.is_i64() || a.is_u64()) && (b.is_i64() || b.is_u64());
-            if integers {
-                a.as_i64() == b.as_i64() && a.as_u64() == b.as_u64()
-            } else {
-                a.as_f64() == b.as_f64()
-            }
-        }
+        (Value::Number(a), Value::Number(b)) => match (integer_of(a), integer_of(b)) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => a.as_f64() == b.as_f64(),
+            (Some(int), None) => float_is_integer(b.as_f64(), int),
+            (None, Some(int)) => float_is_integer(a.as_f64(), int),
+        },
+        _ => false,
+    }
+}
+
+/// The number as an integer, when the file's text had no fraction or exponent.
+fn integer_of(number: &serde_json::Number) -> Option<i128> {
+    number
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| number.as_u64().map(i128::from))
+}
+
+/// Whether the float is exactly the integer. A float outside the range of `i128` or with a
+/// fraction is not, and the cast back is exact for an integral float in range.
+fn float_is_integer(float: Option<f64>, int: i128) -> bool {
+    match float {
+        Some(float) if float.fract() == 0.0 && float.abs() < 1.0e30 => float as i128 == int,
         _ => false,
     }
 }

@@ -1076,6 +1076,20 @@ mod settings_edit {
     }
 
     #[test]
+    fn an_integer_and_a_float_are_the_same_only_when_exactly_equal() {
+        let float = json!(9007199254740992.0);
+        assert!(!same_setting_value(&float, &json!(9007199254740993_u64)));
+        assert!(!same_setting_value(&json!(9007199254740993_u64), &float));
+        assert!(same_setting_value(&float, &json!(9007199254740992_u64)));
+        assert!(same_setting_value(&json!(-3), &json!(-3.0)));
+        assert!(!same_setting_value(&json!(1), &json!(1.5)));
+        assert!(!same_setting_value(
+            &json!(u64::MAX),
+            &json!(1.8446744073709552e19)
+        ));
+    }
+
+    #[test]
     fn a_save_into_a_missing_file_needs_an_absent_expected() {
         let edit = edit_setting(&Ok(None), "jira.project", &json!("ABC"), None).unwrap();
         let bytes = edit.bytes.unwrap();

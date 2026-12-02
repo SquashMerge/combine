@@ -2545,14 +2545,15 @@ impl Server {
                 SchedulerEffect::RecordApproval(approval) => {
                     let trust = Arc::clone(&self.host_trust);
                     tokio::task::spawn_blocking(move || {
-                        let (space, panel, hash) = (
+                        let (space, panel, hash, origin) = (
                             approval.space.clone(),
                             approval.panel.clone(),
                             approval.hash.clone(),
+                            approval.origin.as_str(),
                         );
                         match trust.record(approval) {
                             Ok(()) => eprintln!(
-                                "combined: trust space={space:?} panel={panel:?} manifest={hash} origin=agent"
+                                "combined: trust space={space:?} panel={panel:?} manifest={hash} origin={origin}"
                             ),
                             Err(error) => eprintln!(
                                 "combined: couldn't record the approval of panel {panel:?} in trust.json ({error}); it lasts until the daemon stops"
