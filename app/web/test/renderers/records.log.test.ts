@@ -86,4 +86,24 @@ describe('the log', () => {
     scrollTo(scroller, 798);
     expect(root.querySelector('.records-log-pause')?.textContent).toBe('Pause');
   });
+
+  it('stays paused when a resize clamps the scroll position to the new end', async () => {
+    const root = await draw(DESCRIPTOR, [{ at: '2026-12-01T09:00:00Z', text: 'a' }]);
+    const scroller = root.querySelector('[role="log"]') as HTMLElement;
+    const toggle = root.querySelector('.records-log-pause') as HTMLButtonElement;
+    scrollTo(scroller, 800);
+    toggle.click();
+    expect(toggle.textContent).toBe('Paused · Resume');
+    // The window grows: the end moves up, the browser clamps the position and fires `scroll`.
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 400 });
+    scroller.scrollTop = 600;
+    scroller.dispatchEvent(new Event('scroll'));
+    expect(toggle.textContent).toBe('Paused · Resume');
+    // A deliberate scroll down to the end still resumes.
+    scrollTo(scroller, 400);
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 400 });
+    scroller.scrollTop = 600;
+    scroller.dispatchEvent(new Event('scroll'));
+    expect(toggle.textContent).toBe('Pause');
+  });
 });

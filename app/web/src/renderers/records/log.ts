@@ -14,7 +14,7 @@ function pausedLabel(newLines: number): string {
 /**
  * The lines of a log, tailing the newest. Pausing, by the button or by scrolling up, freezes it
  * until it is resumed or scrolled back to the end. The pause lives in `pause`, which outlives this
- * drawing: a result that arrives while paused is held there, not drawn.
+ * drawing: a result drawn while paused is held there until resume.
  */
 export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<DocumentFragment>): HTMLElement {
   const pause = panelPause ?? new LogPause<DocumentFragment>();
@@ -22,6 +22,7 @@ export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<Do
   const toolbar = el('div', 'records-toolbar');
   const toggle = el('button', 'records-log-pause', PAUSE_LABEL);
   toggle.type = 'button';
+  toggle.dataset.focusId = 'log-toggle';
   toggle.setAttribute('aria-label', 'Pause log');
   toolbar.append(toggle);
   const scroller = el('div', 'records-log-scroller');
@@ -29,6 +30,7 @@ export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<Do
   scroller.setAttribute('aria-live', 'off');
   scroller.setAttribute('aria-label', 'Log');
   scroller.tabIndex = 0;
+  scroller.dataset.focusId = 'log-scroller';
 
   for (const record of records) {
     const line = logLine(record);
@@ -70,10 +72,16 @@ export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<Do
     pause.arrive(own);
   }
 
+  // A resize clamps the scroll position to the new end and fires `scroll` too, but moving up; only
+  // a scroll down to the end is the user's way back to the tail.
+  let lastTop = 0;
   scroller.addEventListener('scroll', () => {
-    const distance = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+    const top = scroller.scrollTop;
+    const distance = scroller.scrollHeight - scroller.clientHeight - top;
+    const movedDown = top > lastTop;
+    lastTop = top;
     if (distance > TAIL_SLACK) pause.pause();
-    else pause.resume();
+    else if (movedDown) pause.resume();
   });
   toggle.addEventListener('click', () => {
     if (pause.isPaused) pause.resume();

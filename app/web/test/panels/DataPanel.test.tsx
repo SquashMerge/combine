@@ -364,5 +364,59 @@ describe('DataPanel', () => {
       fireEvent.scroll(scroller);
       expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(4);
     });
+
+    it('keeps_the_header_notices_on_the_shown_result_until_resume', async () => {
+      const mounted = await shownLog(2);
+      toggle(mounted.section()).click();
+      mounted.rerender(pluginEntry('6'));
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+      act(() =>
+        mounted.port.resultSends[1]?.resolve(resultContent('6', 4, [{ source: 'jira', code: 'timeout', message: 'slow' }])),
+      );
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toBe('Paused · 2 new · Resume'));
+      expect(mounted.section().textContent).not.toContain('Some sources failed');
+      toggle(mounted.section()).click();
+      await waitFor(() => expect(mounted.section().textContent).toContain('Some sources failed: jira (timeout).'));
+      expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(4);
+    });
+
+    it('keeps_the_focus_on_the_pause_button_across_a_resume', async () => {
+      const mounted = await shownLog(2);
+      toggle(mounted.section()).focus();
+      toggle(mounted.section()).click();
+      await newerResult(mounted, '6', 4);
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toContain('2 new'));
+      toggle(mounted.section()).focus();
+      toggle(mounted.section()).click();
+      await waitFor(() => expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(4));
+      expect(document.activeElement).toBe(toggle(mounted.section()));
+    });
+
+    it('does_not_take_the_focus_on_a_resume_when_it_was_elsewhere', async () => {
+      const mounted = await shownLog(2);
+      const other = document.createElement('input');
+      document.body.append(other);
+      toggle(mounted.section()).click();
+      await newerResult(mounted, '6', 4);
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toContain('2 new'));
+      other.focus();
+      toggle(mounted.section()).click();
+      await waitFor(() => expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(4));
+      expect(document.activeElement).toBe(other);
+      other.remove();
+    });
+
+    it('keeps_the_focus_on_the_scroller_when_scrolling_back_to_the_end', async () => {
+      const mounted = await shownLog(2);
+      const scroller = mounted.section().querySelector('[role="log"]') as HTMLElement;
+      scrollUp(scroller);
+      await newerResult(mounted, '6', 4);
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toContain('2 new'));
+      scroller.focus();
+      scroller.scrollTop = 800;
+      fireEvent.scroll(scroller);
+      await waitFor(() => expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(4));
+      expect(document.activeElement).toBe(mounted.section().querySelector('[role="log"]'));
+    });
   });
 });

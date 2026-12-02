@@ -72,10 +72,7 @@ export function DataPanel({
   const content = useRef<HTMLDivElement>(null);
   // A log's pause outlives each drawing of it: a result that arrives while paused is held here.
   const logPause = useRef<LogPause<DocumentFragment> | null>(null);
-  if (logPause.current === null) {
-    logPause.current = new LogPause<DocumentFragment>();
-    logPause.current.onResume((fragment) => content.current?.replaceChildren(fragment));
-  }
+  if (logPause.current === null) logPause.current = new LogPause<DocumentFragment>();
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
@@ -85,6 +82,16 @@ export function DataPanel({
     current.current = decision.state;
     setState(decision.state);
     for (const effect of decision.effects) run(effect);
+
+    /** Replaces what is drawn, keeping the focus on the equivalent control when it was inside. */
+    function replaceContent(fragment: DocumentFragment): void {
+      const root = content.current;
+      if (root === null) return;
+      const active = document.activeElement;
+      const focusId = active !== null && root.contains(active) ? active.getAttribute('data-focus-id') : null;
+      root.replaceChildren(fragment);
+      if (focusId !== null) root.querySelector<HTMLElement>(`[data-focus-id="${focusId}"]`)?.focus();
+    }
 
     function run(effect: Effect): void {
       const { hostId, space, panelId, port, draw, openUrlPort, now } = live.current;
@@ -118,7 +125,12 @@ export function DataPanel({
                   nowMs: now(),
                   ...(logPause.current === null ? {} : { logPause: logPause.current }),
                 });
-          void drawn.then((outcome) => dispatch({ kind: 'rendered', token: effect.token, outcome }));
+          void drawn.then((outcome) => {
+            const presented = (): void => dispatch({ kind: 'rendered', token: effect.token, outcome });
+            // A paused log holds the result: the header, the shown revision and the rows change together, on resume.
+            if (outcome.ok && logPause.current?.hold(outcome.fragment, presented)) return;
+            presented();
+          });
           return;
         }
         case 'report':
@@ -145,8 +157,8 @@ export function DataPanel({
             content.current?.replaceChildren();
             return;
           }
-          const shown = logPause.current === null ? effect.fragment : logPause.current.arrive(effect.fragment);
-          if (shown !== null) content.current?.replaceChildren(shown);
+          logPause.current?.arrive(effect.fragment);
+          replaceContent(effect.fragment);
         }
       }
     }

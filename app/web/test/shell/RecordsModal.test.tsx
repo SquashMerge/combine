@@ -22,9 +22,10 @@ function summary(revision: string, title: string | null = null): PanelSummary {
   };
 }
 
-function content(revision: string): PanelContent {
+function content(revision: string, lines = 1): PanelContent {
   const descriptor = parseDescriptor({ record_type: 'combine/log@1' });
-  const result = parseResult({ type: 'combine/log@1', records: [{ at: '10:00:00', title: 't', level: 'info', text: 'hello' }] });
+  const records = Array.from({ length: lines }, () => ({ at: '10:00:00', title: 't', level: 'info', text: 'hello' }));
+  const result = parseResult({ type: 'combine/log@1', records });
   return { space: '/work', id: 'rec', revision: revision as DecimalU64, renderer: 'records', source: '', state: 'validated', error: null, descriptor, result };
 }
 
@@ -98,6 +99,27 @@ describe('RecordsModal', () => {
     rerender(summary('4', 'Findings'));
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(onClose).toHaveBeenCalledWith('3');
+  });
+
+  it('modal_close_stays_on_the_shown_revision_while_a_log_is_paused', async () => {
+    const { port, onClose, rerender } = mount();
+    await waitFor(() => expect(port.sends).toHaveLength(1));
+    act(() => port.sends[0]?.resolve(content('3')));
+    await waitFor(() => expect(document.querySelector('[data-view-state="current"]')).not.toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Pause log' }));
+    rerender(summary('4', 'Findings'));
+    await waitFor(() => expect(port.sends).toHaveLength(2));
+    act(() => port.sends[1]?.resolve(content('4', 3)));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Resume log, 2 new lines' })).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onClose).toHaveBeenLastCalledWith('3');
+    const resume = screen.getByRole('button', { name: 'Resume log, 2 new lines' });
+    resume.focus();
+    fireEvent.click(resume);
+    await waitFor(() => expect(document.querySelectorAll('.records-log-line')).toHaveLength(3));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Pause log' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onClose).toHaveBeenLastCalledWith('4');
   });
 
   it('Escape and the backdrop do nothing, since Close deletes', () => {

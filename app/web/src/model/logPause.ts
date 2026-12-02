@@ -3,30 +3,25 @@ export interface LogPauseView {
   update(): void;
 }
 
-interface Drawn<T> {
+interface Drawn {
   lines: number;
   view: LogPauseView;
-  payload: T | null;
+  /** Shows the held result: commits it as the one presented. */
+  release: (() => void) | null;
 }
 
 /**
  * The pause of one panel's log, kept outside the drawn log because each result draws a new one.
- * Pausing by the button and by scrolling up are this one state. While paused, a newly drawn result
- * is held instead of shown, and resuming shows the latest held one. `T` is what a drawn result is
- * shown as.
+ * Pausing by the button and by scrolling up are this one state. While paused, a result that is
+ * drawn is held: the panel does not commit it as the one presented until `resume`. `T` is what a
+ * drawn result is shown as.
  */
 export class LogPause<T> {
-  private shown: Drawn<T> | null = null;
-  private held: Drawn<T> | null = null;
-  private pending: Drawn<T> | null = null;
-  private bound = new WeakMap<object, Drawn<T>>();
-  private showHeld: ((payload: T) => void) | null = null;
+  private shown: Drawn | null = null;
+  private held: Drawn | null = null;
+  private pending: Drawn | null = null;
+  private bound = new WeakMap<object, Drawn>();
   private paused = false;
-
-  /** Told what to show when a held result is resumed. */
-  onResume(show: (payload: T) => void): void {
-    this.showHeld = show;
-  }
 
   get isPaused(): boolean {
     return this.paused;
@@ -43,10 +38,10 @@ export class LogPause<T> {
 
   /** A log drew `lines` lines; `bind` ties it to what it is shown as. */
   drawn(lines: number, view: LogPauseView): void {
-    this.pending = { lines, view, payload: null };
+    this.pending = { lines, view, release: null };
   }
 
-  /** Ties the log just drawn to `payload`, so `arrive` of it shows or holds that log. Call it right after `drawn`. */
+  /** Ties the log just drawn to `payload`, so `hold` and `arrive` of it find that log. Call it right after `drawn`. */
   bind(payload: T & object): void {
     if (this.pending !== null) this.bound.set(payload, this.pending);
     this.pending = null;
@@ -59,38 +54,43 @@ export class LogPause<T> {
     this.shown.view.update();
   }
 
-  /** Unfreezes: shows the held result, if any, and follows the tail. */
+  /** Unfreezes: presents the held result, if any, through its `release`, and follows the tail. */
   resume(): void {
     if (!this.paused) return;
     this.paused = false;
     const held = this.held;
     this.held = null;
-    if (held === null || held.payload === null || this.showHeld === null) {
+    if (held?.release == null) {
       this.shown?.view.update();
       return;
     }
-    this.shown = held;
-    this.showHeld(held.payload);
+    held.release();
     held.view.update();
   }
 
-  /** A result is ready to show. Returns it to show now, or null when it is held. */
-  arrive(payload: T): T | null {
+  /**
+   * Offers a drawn result while paused. Returns true when it is held, to be presented by `release`
+   * on resume (a newer held result replaces it); false when it should be presented now.
+   */
+  hold(payload: T, release: () => void): boolean {
+    const drawn = typeof payload === 'object' && payload !== null ? this.bound.get(payload) : undefined;
+    if (drawn === undefined || !this.paused || this.shown === null) return false;
+    drawn.release = release;
+    this.held = drawn;
+    this.shown.view.update();
+    return true;
+  }
+
+  /** A result is now presented: it is the one on screen. */
+  arrive(payload: T): void {
     const drawn = typeof payload === 'object' && payload !== null ? this.bound.get(payload) : undefined;
     if (drawn === undefined) {
       this.clear();
-      return payload;
-    }
-    drawn.payload = payload;
-    if (this.paused && this.shown !== null) {
-      this.held = drawn;
-      this.shown.view.update();
-      return null;
+      return;
     }
     this.shown = drawn;
     this.held = null;
     this.paused = false;
-    return payload;
   }
 
   /** What was shown is gone. */
