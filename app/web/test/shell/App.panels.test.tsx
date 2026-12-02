@@ -949,8 +949,27 @@ describe('App records modal and approval', () => {
     await waitFor(() => expect(dialog()).toBeTruthy());
     fireEvent.click(screen.getByRole('button', { name: 'Pin' }));
     await act(async () => panelPort.actions[0]?.reject(new PanelRequestError('pin_failed', 'disk full')));
-    expect((await screen.findByText("Couldn't pin Findings a: disk full")).getAttribute('role')).toBe('alert');
+    // In the modal, not on the tiles' error line behind it.
+    const alert = await within(dialog()).findByText("Couldn't pin Findings a: disk full");
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(screen.getAllByText("Couldn't pin Findings a: disk full")).toHaveLength(1);
     expect(layoutPort.calls.filter((call) => call.kind === 'mutate')).toEqual([]);
+  });
+
+  it('a failed close shows its error in the modal, and the next try clears it', async () => {
+    const { panelPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await act(async () => panelPort.actions[0]?.reject(new PanelRequestError(null, 'No reply from the host within 30 s.')));
+    const alert = await within(dialog()).findByText("Couldn't close Findings a: No reply from the host within 30 s.");
+    expect(alert.getAttribute('role')).toBe('alert');
+    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(within(dialog()).queryByRole('alert')).toBeNull();
+    await act(async () => panelPort.actions[1]?.resolve());
+    emitList(panelPort, [base()]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
   });
 
   it('Review and approve opens the sheet, which approves the hash it shows', async () => {

@@ -506,6 +506,8 @@ export function App({
       panel: string,
       label: string,
       onDone?: () => void,
+      // A caller that shows the error itself, such as the records modal, which covers the tiles.
+      onFailed?: (message: string) => void,
     ) => {
       if (panelPort === undefined) return;
       const spaceId = spaceKeyId(space);
@@ -525,7 +527,9 @@ export function App({
           (cause: unknown) => {
             if (!mounted.current || selectedIdRef.current !== spaceId) return;
             const verb = action.kind === 'close' ? 'close' : 'pin';
-            setPanelActionError(`Couldn't ${verb} ${label}: ${errorText(cause)}`);
+            const message = `Couldn't ${verb} ${label}: ${errorText(cause)}`;
+            if (onFailed === undefined) setPanelActionError(message);
+            else onFailed(message);
           },
         )
         .finally(() => {
@@ -579,10 +583,29 @@ export function App({
     [layoutEditable, panelList, sendPanelAction],
   );
 
+  // The modal's own action error: the tiles' error line is hidden behind the modal.
+  const [modalError, setModalError] = useState<{ key: string; message: string } | null>(null);
+  const failInModal = useCallback(
+    (space: SpaceKey, panel: string) => (message: string) => {
+      if (mounted.current) setModalError({ key: `${spaceKeyId(space)}/${panel}`, message });
+    },
+    [],
+  );
+
+  // The modal's Close deletes the panel; a refusal shows in the modal.
+  const closeFromModal = useCallback(
+    (space: SpaceKey, panel: string, revision: DecimalU64) => {
+      setModalError(null);
+      sendPanelAction({ kind: 'close', revision }, space, panel, tabLabel(panelList, panel), undefined, failInModal(space, panel));
+    },
+    [failInModal, panelList, sendPanelAction],
+  );
+
   // The modal's Pin keeps the panel, then puts it in the tile that has the focus.
   const pinFromModal = useCallback(
     (space: SpaceKey, panel: string) => {
       if (!layoutEditable) return;
+      setModalError(null);
       const focusedId = restoredTiles?.focusedTile ?? null;
       sendPanelAction({ kind: 'pin' }, space, panel, tabLabel(panelList, panel), () => {
         const current = layout.currentSnapshot(space);
@@ -593,9 +616,9 @@ export function App({
         } else {
           layout.addPanel(panel);
         }
-      });
+      }, failInModal(space, panel));
     },
-    [layout, layoutEditable, panelList, restoredTiles, sendPanelAction],
+    [failInModal, layout, layoutEditable, panelList, restoredTiles, sendPanelAction],
   );
 
   const reopenPanel = useCallback(
@@ -1060,9 +1083,10 @@ export function App({
           busy={busyPanels.has(modalPanel.id)}
           // Pin changes the layout; Close of a scratch panel doesn't, so it works in a read-only one.
           pinBlocked={layoutEditable ? null : READ_ONLY_TITLE}
-          onClose={(revision) =>
-            sendPanelAction({ kind: 'close', revision }, selected, modalPanel.id, tabLabel(panelList, modalPanel.id))
+          actionError={
+            modalError !== null && modalError.key === `${spaceKeyId(selected)}/${modalPanel.id}` ? modalError.message : null
           }
+          onClose={(revision) => closeFromModal(selected, modalPanel.id, revision)}
           onPin={() => pinFromModal(selected, modalPanel.id)}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
         />
