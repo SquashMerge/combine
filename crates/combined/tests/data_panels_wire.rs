@@ -175,17 +175,23 @@ fn an_evicted_result_clears_its_announcement() {
     let one = log_result(2).len();
     let mut world = World::holding(one + one / 2);
     world.panel("p", "jira@1/log");
-    world.panel("q", "jira@1/log");
     world.watch();
     world.run_to_result("p", 0, &log_result(2));
     announced(&world, "p");
+    // q shares p's manifest, so p's approval would make both runnable at once and their runs
+    // reach the engine in either order. Writing q only now makes its run the engine's second.
+    world.panel("q", "jira@1/log");
     world.run_to_result("q", 1, &log_result(2));
 
+    // A push from before q was written has no entry for it, so look q up without `entry`.
     let panels = world.panels_until(|panels| {
-        entry(panels, "q")
-            .plugin
-            .as_ref()
-            .is_some_and(|plugin| plugin.announcement.is_some())
+        panels.panels.iter().any(|panel| {
+            panel.id == "q"
+                && panel
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.announcement.is_some())
+        })
     });
     let evicted = entry(&panels, "p");
     assert_eq!(evicted.state, PanelState::Validated);
