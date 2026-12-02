@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type DecimalU64, ModelError } from '../../src/model/ids';
 import {
+  PROMPT_WAIT_TIMEOUT_MS,
   TerminalActionError,
   type TerminalActionEvent,
   TerminalActionReplies,
@@ -52,6 +53,23 @@ describe('parseTerminalActionEvent', () => {
     });
   });
 
+  it('reads a prompt_sent event and rejects any other outcome', () => {
+    expect(parseTerminalActionEvent(fixture['prompt_sent'])).toEqual({
+      kind: 'prompt_sent',
+      hostId: 'host-1',
+      request: '9007199254740997',
+      outcome: 'sent',
+    });
+    for (const outcome of ['held', 'unsubmitted']) {
+      expect(parseTerminalActionEvent({ ...fixture['prompt_sent'], outcome })).toMatchObject({ outcome });
+    }
+    for (const outcome of ['typed', undefined, 3]) {
+      expect(() => parseTerminalActionEvent({ ...fixture['prompt_sent'], outcome })).toThrow(
+        'terminal action event.outcome must be "sent", "held" or "unsubmitted"',
+      );
+    }
+  });
+
   it('keeps request IDs above 2^53 exact', () => {
     const ended = parseTerminalActionEvent(fixture['ended']);
     expect(ended.kind === 'ended' && ended.request).toBe('9007199254740993');
@@ -82,7 +100,7 @@ describe('parseTerminalActionEvent', () => {
       expect(message).not.toContain(secret);
     }
     expect(() => parseTerminalActionEvent({ kind: 'x', hostId: 'h' })).toThrow(
-      'terminal action event.kind must be "ended", "removed", "error" or "disconnected"',
+      'terminal action event.kind must be "ended", "removed", "prompt_sent", "error" or "disconnected"',
     );
   });
 });
@@ -154,6 +172,16 @@ describe('TerminalActionReplies', () => {
     const waiting = replies.wait(replies.begin('h'), req('3'));
     replies.onMalformed('h', req('3'));
     await expect(waiting).resolves.toMatchObject({ kind: 'error', code: 'malformed' });
+  });
+
+  it('names a custom timeout in its message', async () => {
+    vi.useFakeTimers();
+    const replies = new TerminalActionReplies();
+    const result = expect(
+      replies.wait(replies.begin('h'), req('1'), PROMPT_WAIT_TIMEOUT_MS),
+    ).rejects.toMatchObject({ message: 'No reply from the host within 100 s.' });
+    await vi.advanceTimersByTimeAsync(PROMPT_WAIT_TIMEOUT_MS);
+    await result;
   });
 
   it('gives up after 30 s', async () => {

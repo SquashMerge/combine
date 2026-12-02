@@ -4,18 +4,26 @@ import { parseDecimalU64 } from '../model/ids';
 import { malformedReplyOf } from '../model/spawn';
 import {
   type ActionSession,
+  PROMPT_WAIT_TIMEOUT_MS,
+  type PromptOutcome,
   TerminalActionError,
+  type TerminalActionEvent,
   TerminalActionReplies,
   parseTerminalActionEvent,
 } from '../model/terminalActions';
-import { END_TERMINAL_COMMAND, REMOVE_TERMINAL_COMMAND, TERMINAL_ACTIONS_EVENT } from './names';
-import type { TerminalActionPort } from './port';
+import {
+  END_TERMINAL_COMMAND,
+  REMOVE_TERMINAL_COMMAND,
+  SEND_PROMPT_COMMAND,
+  TERMINAL_ACTIONS_EVENT,
+} from './names';
+import type { PromptPort, TerminalActionPort } from './port';
 
 function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function createTauriTerminalActionPort(): TerminalActionPort {
+export function createTauriTerminalActionPort(): TerminalActionPort & PromptPort {
   const replies = new TerminalActionReplies();
   let listening: Promise<unknown> | null = null;
 
@@ -43,13 +51,12 @@ export function createTauriTerminalActionPort(): TerminalActionPort {
     return listening;
   }
 
-  async function act(
+  async function request(
     command: string,
     hostId: string,
-    space: string,
-    terminal: string,
-    expected: ActionSession,
-  ) {
+    args: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<TerminalActionEvent> {
     try {
       await ensureListening();
     } catch (error) {
@@ -62,17 +69,45 @@ export function createTauriTerminalActionPort(): TerminalActionPort {
     const call = replies.begin(hostId);
     let id;
     try {
-      id = parseDecimalU64(await invoke(command, { hostId, space, terminal, expected }));
+      id = parseDecimalU64(await invoke(command, args));
     } catch (error) {
       throw new TerminalActionError(null, failureText(error));
     }
-    const reply = await replies.wait(call, id);
+    return replies.wait(call, id, timeoutMs);
+  }
+
+  async function act(
+    command: string,
+    hostId: string,
+    space: string,
+    terminal: string,
+    expected: ActionSession,
+  ) {
+    const reply = await request(command, hostId, { hostId, space, terminal, expected });
     if (reply.kind === 'ended' || reply.kind === 'removed') return;
     if (reply.kind === 'error') throw new TerminalActionError(reply.code, reply.message);
     throw new TerminalActionError(null, 'Unexpected reply from the host.');
   }
 
+  async function sendPrompt(
+    hostId: string,
+    terminal: string,
+    text: string,
+    expected: ActionSession,
+  ): Promise<PromptOutcome> {
+    const reply = await request(
+      SEND_PROMPT_COMMAND,
+      hostId,
+      { hostId, terminal, text, expected },
+      PROMPT_WAIT_TIMEOUT_MS,
+    );
+    if (reply.kind === 'prompt_sent') return reply.outcome;
+    if (reply.kind === 'error') throw new TerminalActionError(reply.code, reply.message);
+    throw new TerminalActionError(null, 'Unexpected reply from the host.');
+  }
+
   return {
+    sendPrompt,
     endTerminal: (hostId, space, terminal, expected) =>
       act(END_TERMINAL_COMMAND, hostId, space, terminal, expected),
     removeTerminal: (hostId, space, terminal, expected) =>
