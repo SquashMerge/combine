@@ -21,6 +21,8 @@ interface PanelPickerProps {
    * the hold to end.
    */
   keyHeld?: boolean;
+  /** Why nothing can be placed yet, such as a tile still being split off; null when placing is fine. */
+  waiting?: string | null;
   onPlaced: (panel: string) => void;
   onClose: () => void;
 }
@@ -64,6 +66,7 @@ export function PanelPicker({
   listing,
   port,
   keyHeld = false,
+  waiting = null,
   onPlaced,
   onClose,
 }: PanelPickerProps) {
@@ -157,6 +160,7 @@ export function PanelPicker({
       setStep({ kind: 'form', type, settings });
       return;
     }
+    if (waiting !== null) return;
     setPlacing(type.title);
     try {
       const panel = await port.createAndPlace(hostId, space, type.reference, {}, type.title, tile);
@@ -231,6 +235,7 @@ export function PanelPicker({
             settings={step.settings}
             port={port}
             unavailable={refusalFor(listing, step.type.reference)}
+            waiting={waiting}
             onPlaced={placed}
             onBack={() => {
               backed.current = true;
@@ -244,6 +249,7 @@ export function PanelPicker({
             {listing !== null && groups.length === 0 && (
               <p className="panel-picker-note">No plugins installed. Install one with combine plugin install.</p>
             )}
+            {waiting !== null && <p className="panel-picker-note">{waiting}</p>}
             {placing !== null && <p className="panel-picker-note">Placing…</p>}
             {failure !== null && (
               <p className="panel-params-error" role="alert">
@@ -266,7 +272,8 @@ export function PanelPicker({
                   </p>
                 )}
                 {group.types.map((type) => {
-                  const disabled = !group.enabled || loading || busy;
+                  const blocked = waiting !== null && listing !== null && neededParams(type, listing.settings).length === 0;
+                  const disabled = !group.enabled || loading || busy || blocked;
                   return (
                     <button
                       key={type.reference}

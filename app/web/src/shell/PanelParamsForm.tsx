@@ -14,6 +14,8 @@ interface PanelParamsFormProps {
   port: PanelPort;
   /** Why the type can no longer be placed, when a newer listing says so. */
   unavailable: string | null;
+  /** Why Place must wait, such as a tile the daemon hasn't acknowledged yet; null when it needn't. */
+  waiting?: string | null;
   onPlaced: (panel: string) => void;
   onBack: () => void;
   onBusy: (busy: boolean) => void;
@@ -51,6 +53,7 @@ function sourceText(from: { from: 'setting'; key: string } | { from: 'default' }
 }
 
 interface FieldProps {
+  id: string;
   param: ParamListing;
   raw: string;
   label: string;
@@ -60,9 +63,9 @@ interface FieldProps {
 }
 
 /** The control for one parameter: a select for an enum, a checkbox for a boolean, else an input. */
-function Control({ param, raw, label, describedBy, disabled, onChange }: FieldProps) {
+function Control({ id, param, raw, label, describedBy, disabled, onChange }: FieldProps) {
   const fixed = param.constValue !== null;
-  const common = { 'aria-label': label, 'aria-describedby': describedBy, 'aria-disabled': fixed || disabled };
+  const common = { id, 'aria-label': label, 'aria-describedby': describedBy, 'aria-disabled': fixed || disabled };
   if (param.kind === 'boolean') {
     return (
       <input
@@ -119,6 +122,7 @@ export function PanelParamsForm({
   settings,
   port,
   unavailable,
+  waiting = null,
   onPlaced,
   onBack,
   onBusy,
@@ -218,13 +222,15 @@ export function PanelParamsForm({
     for (const { param, value } of editedOthers()) {
       const result = parseField(param, value);
       if ('error' in result) return null;
+      const state = saveState(param.name);
+      if (state.kind === 'saved' && sameScalar(state.value, result.value)) continue;
       out[param.name] = result.value;
     }
     return out;
   }
 
   const ready = params() !== null;
-  const canPlace = ready && !busy && unavailable === null;
+  const canPlace = ready && !busy && unavailable === null && waiting === null;
 
   async function placePanel() {
     const sent = params();
@@ -264,6 +270,7 @@ export function PanelParamsForm({
       <div key={param.name} className="panel-params-field" data-param={param.name}>
         <label htmlFor={id}>{label}</label>
         <Control
+          id={id}
           param={param}
           raw={raw[param.name] ?? ''}
           label={label}
@@ -342,12 +349,13 @@ export function PanelParamsForm({
           {showOthers && (
             <div id={`${idBase}-others`}>
               {others.map(({ param, prefill }) =>
-                field(param, { saveable: false, source: sourceText(prefill) }),
+                field(param, { saveable: param.setting !== null && param.constValue === null, source: sourceText(prefill) }),
               )}
             </div>
           )}
         </div>
       )}
+      {waiting !== null && <p className="panel-params-hint">{waiting}</p>}
       {place.kind === 'failed' && (
         <p className="panel-params-error" role="alert">
           {place.message}

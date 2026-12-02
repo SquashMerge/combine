@@ -96,6 +96,23 @@ async function setup(options: { readOnly?: boolean } = {}) {
   return { panelPort, layoutPort };
 }
 
+function splitLayout(): LayoutSnapshot {
+  const root: LayoutNode = {
+    type: 'split',
+    dir: 'h',
+    ratio: 0.5,
+    a: {
+      type: 'split',
+      dir: 'v',
+      ratio: 0.5,
+      a: { type: 'tile', id: 't1', panels: ['p1'], active: 'p1' },
+      b: { type: 'tile', id: 't-new', panels: [], active: null },
+    },
+    b: { type: 'tile', id: 't2', panels: ['p2'], active: 'p2' },
+  };
+  return { ...layoutOf(false, root), layoutRevision: '2' as DecimalU64 };
+}
+
 const tile = (id: string) => within(document.querySelector(`[data-tile-id="${id}"]`) as HTMLElement);
 const picker = () => screen.queryByRole('dialog', { name: 'Add a panel' });
 const plus = (id: string) => tile(id).getByRole('button', { name: 'Add panel' }) as HTMLButtonElement;
@@ -123,9 +140,38 @@ describe('App panel picker entries', () => {
     fireEvent.click(tile('t1').getByRole('button', { name: 'Split down' }));
     const dialog = picker() as HTMLElement;
     expect(dialog).not.toBeNull();
+    act(() => layoutPort.push(HOST_A, splitLayout(), '2' as DecimalU64));
+    await waitFor(() => expect(within(dialog).queryByText(/Waiting for the new tile/)).toBeNull());
     fireEvent.click(within(dialog).getByRole('button', { name: /Pull requests/ }));
     await waitFor(() => expect(panelPort.creates).toHaveLength(1));
     expect(panelPort.creates[0]?.tile).toBe('t-new');
+  });
+
+  it('a_split_picker_places_nothing_until_the_new_tile_is_in_the_acknowledged_layout', async () => {
+    const { layoutPort, panelPort } = await setup();
+    fireEvent.click(tile('t1').getByRole('button', { name: 'Split down' }));
+    const dialog = picker() as HTMLElement;
+    expect(within(dialog).getByText(/Waiting for the new tile/)).toBeTruthy();
+    const option = within(dialog).getByRole('button', { name: /Pull requests/ });
+    expect(option.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(option);
+    expect(panelPort.creates).toHaveLength(0);
+    act(() => layoutPort.push(HOST_A, splitLayout(), '2' as DecimalU64));
+    await waitFor(() => expect(option.getAttribute('aria-disabled')).toBe('false'));
+    fireEvent.click(option);
+    await waitFor(() => expect(panelPort.creates).toHaveLength(1));
+  });
+
+  it('a_refused_split_closes_the_picker_with_the_notice', async () => {
+    const { layoutPort, panelPort } = await setup();
+    fireEvent.click(tile('t1').getByRole('button', { name: 'Split down' }));
+    expect(picker()).not.toBeNull();
+    act(() =>
+      layoutPort.emit({ kind: 'error', hostId: HOST_A, request: '2' as DecimalU64, code: 'invalid_request', message: 'cannot split' }),
+    );
+    await waitFor(() => expect(picker()).toBeNull());
+    expect(screen.getByText('cannot split')).toBeTruthy();
+    expect(panelPort.creates).toHaveLength(0);
   });
 
   it('the_plus_opens_the_picker_for_its_tile', async () => {

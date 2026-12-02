@@ -22,8 +22,11 @@ export interface SpaceLayoutView {
   /** The selected space's panels; null without a panel port. */
   panels: SpacePanelsView | null;
   readOnlySpaces: ReadonlySet<string>;
-  /** Splits the tile and returns the new tile's ID, or null when there is no watch to send it on. */
-  split: (tile: string, dir: SplitDirection) => string | null;
+  /**
+   * Splits the tile and returns the new tile's ID, or null when there is no watch to send it on.
+   * `onRefused` runs if the split is given up on.
+   */
+  split: (tile: string, dir: SplitDirection, onRefused?: () => void) => string | null;
   close: (tile: string) => void;
   /** Puts the panel in a tile of the daemon's choosing. */
   addPanel: (panel: string) => void;
@@ -325,7 +328,8 @@ export function useSpaceLayout(
   }, [panelPort, updatePanelsHeld, updatePluginsHeld]);
 
   const split = useCallback(
-    (tile: string, dir: SplitDirection): string | null => queue.current?.split(tile, dir) ?? null,
+    (tile: string, dir: SplitDirection, onRefused?: () => void): string | null =>
+      queue.current?.split(tile, dir, null, onRefused) ?? null,
     [],
   );
   const close = useCallback((tile: string) => queue.current?.close(tile), []);

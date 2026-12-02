@@ -139,7 +139,7 @@ export function App({
   const [busyActions, setBusyActions] = useState<ReadonlySet<string>>(new Set());
   const [confirmClose, setConfirmClose] = useState<ConfirmClose | null>(null);
   const [confirmEnd, setConfirmEnd] = useState<ConfirmEnd | null>(null);
-  const [picker, setPicker] = useState<{ space: SpaceKey; tile: string; keyHeld: boolean } | null>(null);
+  const [picker, setPicker] = useState<{ space: SpaceKey; tile: string; keyHeld: boolean; awaitingSplit: boolean } | null>(null);
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
   const [busyTerminals, setBusyTerminals] = useState<ReadonlySet<string>>(new Set());
   const statesRef = useRef<ClientStates>(new Map());
@@ -483,6 +483,17 @@ export function App({
     if (!layoutEditable) setPicker(null);
   }, [layoutEditable]);
 
+  // A split's new tile is only a proposed ID until the daemon's layout holds it; placing into it
+  // before then would reach the daemon as a tile that doesn't exist yet.
+  const pickerTileAcknowledged =
+    shownPicker !== null && layout.snapshot !== null && layoutTiles(layout.snapshot.root).has(shownPicker.tile);
+  const pickerWaiting = shownPicker !== null && shownPicker.awaitingSplit && !pickerTileAcknowledged;
+  useEffect(() => {
+    if (pickerTileAcknowledged) {
+      setPicker((current) => (current !== null && current.awaitingSplit ? { ...current, awaitingSplit: false } : current));
+    }
+  }, [pickerTileAcknowledged]);
+
   const shownQuestion =
     confirmClose !== null && layoutEditable && questionStillMatches(panelList, confirmClose)
       ? confirmClose
@@ -748,18 +759,20 @@ export function App({
 
   // Opens the picker for a tile, only on a gesture and only over a live, writable layout.
   const openPicker = useCallback(
-    (space: SpaceKey, tile: string, keyHeld: boolean) => {
+    (space: SpaceKey, tile: string, keyHeld: boolean, awaitingSplit = false) => {
       if (panelPort === undefined || !layoutEditable || selectedId === null) return;
       if (spaceKeyId(space) !== selectedId) return;
-      setPicker({ space, tile, keyHeld });
+      setPicker({ space, tile, keyHeld, awaitingSplit });
     },
     [layoutEditable, panelPort, selectedId],
   );
 
   const splitTile = useCallback(
     (tile: string, dir: SplitDirection) => {
-      const created = layout.split(tile, dir);
-      if (created !== null && selected !== null) openPicker(selected, created, enterDown.current);
+      const created = layout.split(tile, dir, () =>
+        setPicker((current) => (current !== null && current.tile === created ? null : current)),
+      );
+      if (created !== null && selected !== null) openPicker(selected, created, enterDown.current, true);
     },
     [layout, openPicker, selected],
   );
@@ -1154,6 +1167,7 @@ export function App({
           listing={layout.plugins}
           port={panelPort}
           keyHeld={shownPicker.keyHeld}
+          waiting={pickerWaiting ? 'Waiting for the new tile to be created…' : null}
           onPlaced={(panel) => {
             const { space } = shownPicker;
             const wanted = { space: spaceKeyId(space), panel };

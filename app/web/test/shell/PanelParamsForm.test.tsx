@@ -47,7 +47,7 @@ const settings = (values: [string, string][] = [['gh.org', 'acme']], state: Sett
   reason: null,
 });
 
-function mount(over: { settings?: SettingsListing; unavailable?: string | null } = {}) {
+function mount(over: { settings?: SettingsListing; unavailable?: string | null; type?: PanelTypeListing } = {}) {
   const port = new MemoryPanelPort();
   const onPlaced = vi.fn();
   const onBack = vi.fn();
@@ -57,7 +57,7 @@ function mount(over: { settings?: SettingsListing; unavailable?: string | null }
       hostId={HOST}
       space="/work"
       tile="t1"
-      type={type}
+      type={over.type ?? type}
       settings={over.settings ?? settings()}
       port={port}
       unavailable={over.unavailable ?? null}
@@ -241,5 +241,66 @@ describe('PanelParamsForm', () => {
     fireEvent.click(place());
     await act(async () => port.creates[0]?.resolve('p9'));
     expect(onPlaced).toHaveBeenCalledWith('p9');
+  });
+
+  it('a_resolved_setting_field_under_other_parameters_has_its_own_save_with_its_value_as_expected', async () => {
+    const { port } = mount();
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    type_('org', 'globex');
+    expect(save('gh.org').getAttribute('aria-disabled')).toBe('false');
+    fireEvent.click(save('gh.org'));
+    expect(port.saves).toHaveLength(1);
+    expect(port.saves[0]).toMatchObject({ key: 'gh.org', value: 'globex', expected: 'acme' });
+    expect(port.creates).toHaveLength(0);
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    expect(screen.getByText('Saved for this space')).toBeTruthy();
+    type_('Repository', 'acme/app');
+    fireEvent.click(place());
+    expect(port.creates[0]).toMatchObject({ params: { repo: 'acme/app' } });
+    expect(port.creates[0]?.params).not.toHaveProperty('org');
+  });
+
+  it('an_unresolved_setting_field_under_other_parameters_saves_with_a_null_expected', () => {
+    const optional: PanelTypeListing = {
+      ...type,
+      params: [param({ name: 'author', required: false, setting: 'gh.author' })],
+    };
+    const { port } = mount({ type: optional });
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    type_('author', 'ada');
+    fireEvent.click(save('gh.author'));
+    expect(port.saves[0]).toMatchObject({ key: 'gh.author', value: 'ada', expected: null });
+    expect(port.creates).toHaveLength(0);
+  });
+
+  it('clicking_a_label_focuses_its_control', () => {
+    mount();
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    for (const name of ['Repository', 'org', 'state']) {
+      const label = screen.getByText(name, { selector: 'label' }) as HTMLLabelElement;
+      expect(label.control).toBe(field(name));
+    }
+  });
+
+  it('place_waits_with_a_reason_while_waiting_is_set', () => {
+    const port = new MemoryPanelPort();
+    render(
+      <PanelParamsForm
+        hostId={HOST}
+        space="/work"
+        tile="t1"
+        type={{ ...type, params: [] }}
+        settings={settings()}
+        port={port}
+        unavailable={null}
+        waiting="Waiting for the new tile"
+        onPlaced={vi.fn()}
+        onBack={vi.fn()}
+        onBusy={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('Waiting for the new tile')).toBeTruthy();
+    fireEvent.click(place());
+    expect(port.creates).toHaveLength(0);
   });
 });
