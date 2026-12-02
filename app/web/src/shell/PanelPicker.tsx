@@ -5,6 +5,7 @@ import type { PanelTypeListing, SettingsListing, SpacePlugins } from '../model/p
 import { neededParams, pickerGroups } from '../model/pluginPicker';
 import type { PanelPort } from '../ipc/port';
 import { PanelParamsForm } from './PanelParamsForm';
+import { addButtonOf, giveFocusTo } from './dialogFocus';
 import './panelPicker.css';
 
 interface PanelPickerProps {
@@ -12,6 +13,8 @@ interface PanelPickerProps {
   space: string;
   /** The tile the panel is placed in. */
   tile: string;
+  /** The element that had the focus before the dialog was asked for; the focus returns to it on cancel. Defaults to the focused element at mount. */
+  opener?: Element | null;
   /** The space's listing as the host last sent it; null until it has. */
   listing: SpacePlugins | null;
   port: PanelPort;
@@ -40,11 +43,6 @@ function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function addButtonOf(tile: string): HTMLElement | null {
-  const found = document.querySelector<HTMLElement>(`[data-tile-id="${CSS.escape(tile)}"] .tile-add`);
-  return found !== null && found.isConnected && !(found as HTMLButtonElement).disabled ? found : null;
-}
-
 /** Where a type of the dialog's plugins stands in the latest listing: its refusal, or null when it can be placed. */
 function refusalFor(listing: SpacePlugins | null, reference: string): string | null {
   for (const plugin of listing?.plugins ?? []) {
@@ -63,6 +61,7 @@ export function PanelPicker({
   hostId,
   space,
   tile,
+  opener: openerProp,
   listing,
   port,
   keyHeld = false,
@@ -73,7 +72,7 @@ export function PanelPicker({
   const titleId = useId();
   const dialog = useRef<HTMLDivElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
-  const opener = useRef<Element | null>(null);
+  const opener = useRef<Element | null>(openerProp ?? null);
   const mounted = useRef(true);
   const backed = useRef(false);
   const heldKey = useRef(keyHeld);
@@ -130,25 +129,15 @@ export function PanelPicker({
     };
   }, [holding]);
 
-  /**
-   * Moves the keyboard focus to `target` when it is still in the dialog or on the body, and
-   * nowhere else: the user may have gone elsewhere since the gesture.
-   */
-  function giveFocusTo(target: Element | null) {
-    const active = document.activeElement;
-    const mine = active === null || active === document.body || dialog.current?.contains(active) === true;
-    if (mine && target instanceof HTMLElement && target.isConnected) target.focus();
-  }
-
   function cancelPicker() {
     if (busy) return;
-    giveFocusTo(opener.current);
+    giveFocusTo(dialog.current, opener.current);
     onClose();
   }
 
   function placed(panel: string) {
     if (!mounted.current) return;
-    giveFocusTo(addButtonOf(tile) ?? opener.current);
+    giveFocusTo(dialog.current, addButtonOf(tile) ?? opener.current);
     onPlaced(panel);
   }
 

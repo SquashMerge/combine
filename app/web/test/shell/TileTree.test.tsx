@@ -103,6 +103,28 @@ describe('TileTree', () => {
     expect(onFocus).toHaveBeenCalledWith('t1');
   });
 
+  it('focus_entering_a_tile_calls_on_focus_in', () => {
+    const onFocusIn = vi.fn();
+    const layout = fixtureLayout({ error: null, dropped: null });
+    render(
+      <TileTree
+        layout={layout}
+        notice={null}
+        error={null}
+        focusedTile="t1"
+        activeTabs={{ t1: 'p1' }}
+        onFocus={vi.fn()}
+        onFocusIn={onFocusIn}
+        onSelectTab={vi.fn()}
+        onSplit={vi.fn()}
+        onClose={vi.fn()}
+        terminalPort={new MemoryTerminalPort()}
+      />,
+    );
+    fireEvent.focus(tile('t2').getByRole('button', { name: 'Split down' }));
+    expect(onFocusIn.mock.calls).toEqual([['t2']]);
+  });
+
   it('cannot close the only tile', () => {
     mount(fixtureLayout({ root: { type: 'tile', id: 't1', panels: [], active: null }, error: null }));
     expect((screen.getByRole('button', { name: 'Close tile' }) as HTMLButtonElement).disabled).toBe(true);
