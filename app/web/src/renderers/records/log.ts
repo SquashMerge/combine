@@ -1,22 +1,36 @@
 import { logLine } from '../../model/records';
+import { LogPause } from '../../model/logPause';
 import type { JsonObject } from '../../model/records';
 import { el, stateNode } from './dom';
 
 /** Within this many pixels of the end, the log is following its tail. */
 const TAIL_SLACK = 4;
-const JUMP_LABEL = 'Paused · Jump to latest';
+const PAUSE_LABEL = 'Pause';
 
-/** The lines of a log, tailing the newest; scrolling up pauses it until the user jumps back. */
-export function drawLog(records: readonly JsonObject[]): HTMLElement {
+function pausedLabel(newLines: number): string {
+  return newLines > 0 ? `Paused · ${newLines} new · Resume` : 'Paused · Resume';
+}
+
+/**
+ * The lines of a log, tailing the newest. Pausing, by the button or by scrolling up, freezes it
+ * until it is resumed or scrolled back to the end. The pause lives in `pause`, which outlives this
+ * drawing: a result drawn while paused is held there until resume.
+ */
+export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<DocumentFragment>): HTMLElement {
+  const pause = panelPause ?? new LogPause<DocumentFragment>();
   const root = el('div', 'records-log');
+  const toolbar = el('div', 'records-toolbar');
+  const toggle = el('button', 'records-log-pause', PAUSE_LABEL);
+  toggle.type = 'button';
+  toggle.dataset.focusId = 'log-toggle';
+  toggle.setAttribute('aria-label', 'Pause log');
+  toolbar.append(toggle);
   const scroller = el('div', 'records-log-scroller');
   scroller.setAttribute('role', 'log');
   scroller.setAttribute('aria-live', 'off');
   scroller.setAttribute('aria-label', 'Log');
   scroller.tabIndex = 0;
-  const jump = el('button', 'records-log-jump', JUMP_LABEL);
-  jump.type = 'button';
-  jump.hidden = true;
+  scroller.dataset.focusId = 'log-scroller';
 
   for (const record of records) {
     const line = logLine(record);
@@ -29,33 +43,75 @@ export function drawLog(records: readonly JsonObject[]): HTMLElement {
     scroller.append(row);
   }
 
-  let paused = false;
+  // Only the user's scroll away from the tail pauses it. A scroll event our own jump to the tail
+  // set off can arrive after the layout has changed (a notice shortening the scroller), so it looks
+  // like a scroll away. `userScrolling` is set by input on the scroller and cleared by our jumps.
+  let userScrolling = false;
   const toEnd = (): void => {
+    userScrolling = false;
     scroller.scrollTop = scroller.scrollHeight;
   };
+  for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
+    scroller.addEventListener(type, () => {
+      userScrolling = true;
+    }, { passive: true });
+  }
+  const view = {
+    update(): void {
+      if (pause.isPaused) {
+        const count = pause.newLines;
+        toggle.textContent = pausedLabel(count);
+        toggle.setAttribute(
+          'aria-label',
+          count > 0 ? `Resume log, ${count} new ${count === 1 ? 'line' : 'lines'}` : 'Resume log',
+        );
+        toggle.dataset.paused = 'true';
+      } else {
+        toggle.textContent = PAUSE_LABEL;
+        toggle.setAttribute('aria-label', 'Pause log');
+        delete toggle.dataset.paused;
+        toEnd();
+      }
+    },
+  };
+  pause.drawn(records.length, view);
+  // Drawn on its own, with no panel to hold results, it is its own shown log.
+  if (panelPause === undefined) {
+    const own = document.createDocumentFragment();
+    pause.bind(own);
+    pause.arrive(own);
+  }
+
+  // A resize clamps the scroll position to the new end and fires `scroll` too, but moving up; only
+  // a scroll down to the end is the user's way back to the tail.
+  let lastTop = 0;
   scroller.addEventListener('scroll', () => {
-    const distance = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
-    paused = distance > TAIL_SLACK;
-    jump.hidden = !paused;
+    const top = scroller.scrollTop;
+    const distance = scroller.scrollHeight - scroller.clientHeight - top;
+    const movedDown = top > lastTop;
+    lastTop = top;
+    if (distance > TAIL_SLACK) {
+      if (userScrolling) pause.pause();
+      else if (!pause.isPaused) toEnd();
+    } else if (movedDown) pause.resume();
   });
-  jump.addEventListener('click', () => {
-    paused = false;
-    jump.hidden = true;
-    toEnd();
+  toggle.addEventListener('click', () => {
+    if (pause.isPaused) pause.resume();
+    else pause.pause();
   });
 
   // The log is attached after it is drawn, so the tail is found once it has a size.
   if (typeof requestAnimationFrame === 'function') {
     requestAnimationFrame(() => {
-      if (!paused) toEnd();
+      if (!pause.isPaused) toEnd();
     });
   }
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(() => {
-      if (!paused) toEnd();
+      if (!pause.isPaused) toEnd();
     }).observe(scroller);
   }
 
-  root.append(scroller, jump);
+  root.append(toolbar, scroller);
   return root;
 }

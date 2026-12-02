@@ -94,7 +94,7 @@
 .records-header:focus-visible,
 .records-filter:focus-visible,
 .records-log-scroller:focus-visible,
-.records-log-jump:focus-visible {
+.records-log-pause:focus-visible {
   outline: 2px solid var(--lavender);
   outline-offset: -2px;
 }
@@ -181,10 +181,7 @@
   overflow-wrap: anywhere;
 }
 
-.records-log-jump {
-  position: absolute;
-  right: 12px;
-  bottom: 12px;
+.records-log-pause {
   background: var(--raised);
   color: var(--text);
   border: 1px solid var(--control-border);
