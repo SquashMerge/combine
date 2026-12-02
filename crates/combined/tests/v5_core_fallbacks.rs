@@ -197,6 +197,26 @@ fn v10_end_and_remove_get_invalid_request_from_core() {
 }
 
 #[test]
+fn v13_send_prompt_gets_invalid_request_from_core() {
+    let prompt = wire::ClientMessage::SendPrompt(wire::SendPrompt {
+        request: wire::RequestId(41),
+        terminal: wire::TermId("fake:t1".to_string()),
+        text: "hello".to_string(),
+    });
+    let mut core = core();
+    let connection = core.connect();
+    core.client_message(connection, prompt, Millis(0));
+    assert_eq!(
+        core.pull(connection, usize::MAX, Millis(0)),
+        vec![error(
+            "send_prompt is answered by the server, not by core",
+            41
+        )]
+    );
+    assert!(core.take_effects().is_empty());
+}
+
+#[test]
 fn v11_result_manifest_and_approval_requests_get_invalid_request_from_core() {
     let requests = [
         (

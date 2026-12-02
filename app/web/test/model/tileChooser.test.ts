@@ -1,0 +1,135 @@
+import { describe, expect, it } from 'vitest';
+import type { DecimalU64, TermId } from '../../src/model/ids';
+import type { LayoutSnapshot } from '../../src/model/layout';
+import type { LastAgent } from '../../src/model/lastAgent';
+import type { PluginEntry, SpacePlugins } from '../../src/model/panels';
+import {
+  DESCRIBE_MAX_LENGTH,
+  NO_AGENT_TERMINAL,
+  NO_FOCUSED_AGENT,
+  NO_PLUGINS,
+  NO_PROMPT_PORT,
+  NO_SPAWN,
+  cleanDescription,
+  describeOption,
+  describeRequest,
+  herdrOption,
+  pinTarget,
+  pluginOption,
+} from '../../src/model/tileChooser';
+import { agent, terminal } from '../support/snapshots';
+
+const listing = (plugins: PluginEntry[], skipped: SpacePlugins['skipped'] = []): SpacePlugins => ({
+  space: '/work',
+  plugins,
+  skipped,
+  settings: { state: 'loaded', values: new Map(), reason: null },
+});
+
+const plugin: PluginEntry = {
+  name: 'gh',
+  major: 1,
+  release: '1.0.0',
+  scope: 'host',
+  description: null,
+  availability: 'available',
+  message: null,
+  types: [],
+};
+
+describe('pluginOption', () => {
+  it('plugin_option_is_disabled_only_for_an_arrived_empty_listing', () => {
+    expect(pluginOption(null)).toEqual({ enabled: true });
+    expect(pluginOption(listing([]))).toEqual({ enabled: false, reason: NO_PLUGINS });
+    expect(pluginOption(listing([plugin]))).toEqual({ enabled: true });
+    expect(pluginOption(listing([], [{ plugin: 'old', reason: 'bad' }]))).toEqual({ enabled: true });
+    expect(NO_PLUGINS).toBe('No plugins installed');
+  });
+});
+
+describe('herdrOption', () => {
+  it('is_disabled_without_a_spawn_port', () => {
+    expect(herdrOption(true)).toEqual({ enabled: true });
+    expect(herdrOption(false)).toEqual({ enabled: false, reason: "Terminals can't be started here" });
+    expect(NO_SPAWN).toBe("Terminals can't be started here");
+  });
+});
+
+describe('describeOption', () => {
+  const claude = terminal('hc:t1', 'claude', 'claude', 'running', agent('idle'));
+  const shell = terminal('hc:t2', 'shell');
+  const gone = terminal('hc:t3', 'old', 'old', 'exited', agent('done'));
+  const last: LastAgent = { terminal: claude, session: { connectionNumber: '3' as DecimalU64, instance: 'core-a' } };
+
+  it('describe_option_reasons_in_order', () => {
+    const reason = (option: ReturnType<typeof describeOption>) => (option.enabled ? null : option.reason);
+    expect(reason(describeOption(false, [], null, 'mac', 1))).toBe(NO_PROMPT_PORT);
+    expect(reason(describeOption(false, [claude], last, 'mac', 1))).toBe('Not available');
+    expect(reason(describeOption(true, [shell, gone], last, 'mac', 1))).toBe(NO_AGENT_TERMINAL);
+    expect(reason(describeOption(true, [shell], null, 'mac', 1))).toBe('No agent terminal in this space');
+    expect(reason(describeOption(true, [claude], null, 'mac', 1))).toBe(NO_FOCUSED_AGENT);
+    expect(NO_FOCUSED_AGENT).toBe('Click an agent terminal first');
+  });
+
+  it('labels_the_agent_with_the_host_only_when_several_hosts_are_configured', () => {
+    expect(describeOption(true, [claude], last, 'mac', 1)).toEqual({
+      enabled: true,
+      agent: claude,
+      session: last.session,
+      label: 'claude',
+    });
+    const several = describeOption(true, [claude], last, 'mac', 2);
+    expect(several.enabled && several.label).toBe('claude on mac');
+  });
+});
+
+describe('describeRequest', () => {
+  it('describe_request_is_the_template_with_the_tile_quoted_and_controls_removed', () => {
+    expect(describeRequest('t7', 'a board\nof PRs\tby author')).toBe(
+      'Please build a Combine panel for this space and show it in tile "t7": call create_panel (or create a plugin panel) with placement "t7". What the user asked for:\na board\nof PRs\tby author',
+    );
+    expect(describeRequest('t7', 'x\u001b[31m\u0000y\u007f\u0085z')).toMatch(/:\nx\[31myz$/);
+    expect(cleanDescription('a\u0008b\u000bc\u001fd\u009fe\nf\tg')).toBe('abcde\nf\tg');
+    expect(describeRequest('t7', '  \n\t ')).toBeNull();
+    expect(describeRequest('t7', '\u001b\u0000')).toBeNull();
+    expect(describeRequest('t7', 'a'.repeat(DESCRIBE_MAX_LENGTH))).not.toBeNull();
+    expect(describeRequest('t7', 'a'.repeat(DESCRIBE_MAX_LENGTH + 1))).toBeNull();
+    expect(describeRequest('t7', `${'a'.repeat(DESCRIBE_MAX_LENGTH)}\u001b`)).not.toBeNull();
+  });
+});
+
+describe('pinTarget', () => {
+  const layout = (over: Partial<LayoutSnapshot> = {}): LayoutSnapshot => ({
+    space: '/work',
+    layoutRevision: '1' as DecimalU64,
+    root: {
+      type: 'split',
+      dir: 'h',
+      ratio: 0.5,
+      a: { type: 'tile', id: 't1', panels: ['.terminal/core-a/hc:t9'], active: null },
+      b: { type: 'tile', id: 't2', panels: [], active: null },
+    },
+    readOnly: false,
+    error: null,
+    dropped: null,
+    ...over,
+  });
+  const term = (id: string) => id as TermId;
+
+  it('pin_target_pins_into_a_writable_layout_holding_the_tile', () => {
+    expect(pinTarget(layout(), 't2', 'core-a', term('hc:t8'))).toEqual({
+      kind: 'pin',
+      tab: '.terminal/core-a/hc:t8',
+    });
+  });
+
+  it('pin_target_falls_back_when_any_condition_fails', () => {
+    const fallback = { kind: 'fallback' };
+    expect(pinTarget(null, 't2', 'core-a', term('hc:t8'))).toEqual(fallback);
+    expect(pinTarget(layout({ readOnly: true }), 't2', 'core-a', term('hc:t8'))).toEqual(fallback);
+    expect(pinTarget(layout(), 't9', 'core-a', term('hc:t8'))).toEqual(fallback);
+    expect(pinTarget(layout(), 't2', null, term('hc:t8'))).toEqual(fallback);
+    expect(pinTarget(layout(), 't2', 'bad/instance', term('hc:t8'))).toEqual(fallback);
+    expect(pinTarget(layout(), 't2', 'core-a', term('hc:t9'))).toEqual(fallback);
+  });
+});

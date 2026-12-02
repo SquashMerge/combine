@@ -1,6 +1,6 @@
-//! Where a host's end and remove traffic goes: ended and removed terminals, refusals, and the end of the session.
+//! Where a host's end, remove and prompt traffic goes: ended and removed terminals, sent prompts, refusals, and the end of the session.
 
-use combine_protocol::{ErrorCode, RequestId, TerminalEnded, TerminalRemoved};
+use combine_protocol::{ErrorCode, PromptSent, RequestId, TerminalEnded, TerminalRemoved};
 
 /// One thing a host's daemon said about an end or remove request, or the end of the session
 /// that could still answer one.
@@ -10,6 +10,8 @@ pub enum TerminalActionReply {
     Ended(TerminalEnded),
     /// The daemon removed a terminal from the host's list.
     Removed(TerminalRemoved),
+    /// The daemon typed, held or left unsubmitted a prompt.
+    PromptSent(PromptSent),
     /// The daemon refused the request. `message` is trimmed external text.
     Error {
         request: RequestId,

@@ -61,17 +61,74 @@ describe('createTauriTerminalActionPort', () => {
 
   it('sends exactly the arguments in terminal-action-args.json, which the Rust side is invoked with', async () => {
     invoke.mockImplementation(async (command: string) => {
-      queueMicrotask(() => reply({ ...fixture[command === 'end_terminal' ? 'ended' : 'removed'], request: '6' }));
+      const kind = command === 'end_terminal' ? 'ended' : command === 'send_prompt' ? 'prompt_sent' : 'removed';
+      queueMicrotask(() => reply({ ...fixture[kind], request: '6' }));
       return '6';
     });
     const port = createTauriTerminalActionPort();
     for (const [command, spec] of Object.entries(args.commands)) {
-      const a = spec.args as { hostId: HostId; space: string; terminal: TermId; expected: typeof SESSION };
-      const call = command === 'end_terminal' ? port.endTerminal : port.removeTerminal;
-      await call(a.hostId, a.space, a.terminal, a.expected);
+      if (command === 'send_prompt') {
+        const a = spec.args as { hostId: HostId; terminal: TermId; text: string; expected: typeof SESSION };
+        await port.sendPrompt(a.hostId, a.terminal, a.text, a.expected);
+      } else {
+        const a = spec.args as { hostId: HostId; space: string; terminal: TermId; expected: typeof SESSION };
+        const call = command === 'end_terminal' ? port.endTerminal : port.removeTerminal;
+        await call(a.hostId, a.space, a.terminal, a.expected);
+      }
       expect(invoke).toHaveBeenLastCalledWith(command, spec.args);
     }
-    expect(Object.keys(args.commands).sort()).toEqual(['end_terminal', 'remove_terminal']);
+    expect(Object.keys(args.commands).sort()).toEqual(['end_terminal', 'remove_terminal', 'send_prompt']);
+  });
+
+  it('send_prompt_invokes_with_the_webview_arguments_and_resolves_the_outcome', async () => {
+    invoke.mockImplementation(async () => {
+      queueMicrotask(() => reply({ ...fixture['prompt_sent'], request: '8', outcome: 'held' }));
+      return '8';
+    });
+    const port = createTauriTerminalActionPort();
+    await expect(port.sendPrompt(hostId, terminal, 'do it', SESSION)).resolves.toBe('held');
+    expect(invoke).toHaveBeenCalledWith('send_prompt', { hostId, terminal, text: 'do it', expected: SESSION });
+  });
+
+  it('a prompt error reply rejects with its code, and an unrelated reply is unexpected', async () => {
+    invoke.mockImplementation(async () => {
+      reply({ ...fixture['error'], code: 'terminal_busy', message: 'busy', request: '9' });
+      return '9';
+    });
+    const port = createTauriTerminalActionPort();
+    await expect(port.sendPrompt(hostId, terminal, 'x', SESSION)).rejects.toMatchObject({
+      code: 'terminal_busy',
+      message: 'busy',
+    });
+    invoke.mockImplementation(async () => {
+      reply({ ...fixture['ended'], request: '10' });
+      return '10';
+    });
+    await expect(port.sendPrompt(hostId, terminal, 'x', SESSION)).rejects.toMatchObject({
+      code: null,
+      message: 'Unexpected reply from the host.',
+    });
+  });
+
+  it('a prompt waits 100 s for its reply and says so', async () => {
+    vi.useFakeTimers();
+    try {
+      invoke.mockResolvedValue('11');
+      const call = createTauriTerminalActionPort()
+        .sendPrompt(hostId, terminal, 'x', SESSION)
+        .catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(99_999);
+      let settled = false;
+      void call.then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await call).toMatchObject({ message: 'No reply from the host within 100 s.' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('matches a reply to its call by the exact request ID, above 2^53', async () => {

@@ -58,7 +58,10 @@ const listingOf = (plugins: PluginEntry[], over: Partial<SpacePlugins> = {}): Sp
   ...over,
 });
 
-function mount(listing: SpacePlugins | null, over: { keyHeld?: boolean; port?: MemoryPanelPort } = {}) {
+function mount(
+  listing: SpacePlugins | null,
+  over: { keyHeld?: boolean; port?: MemoryPanelPort; opener?: Element | null } = {},
+) {
   const port = over.port ?? new MemoryPanelPort();
   const onPlaced = vi.fn();
   const onClose = vi.fn();
@@ -67,6 +70,7 @@ function mount(listing: SpacePlugins | null, over: { keyHeld?: boolean; port?: M
       hostId={HOST}
       space="/work"
       tile="t1"
+      opener={over.opener}
       listing={listing}
       port={port}
       keyHeld={over.keyHeld}
@@ -212,6 +216,16 @@ describe('PanelPicker focus', () => {
     button.focus();
     return button;
   }
+
+  it('the_opener_prop_receives_the_focus_on_cancel', () => {
+    const given = document.createElement('button');
+    given.textContent = 'given';
+    document.body.append(given);
+    opener();
+    mount(listingOf([entry()]), { opener: given });
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(document.activeElement).toBe(given);
+  });
 
   it('focuses the first enabled option on open', () => {
     opener();

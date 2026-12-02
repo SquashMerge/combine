@@ -68,8 +68,10 @@ use crate::ports::{
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
 use picker::{ClientCreateAnswer, ClientCreateCall};
+use prompt::PromptCall;
 
 mod picker;
+mod prompt;
 
 /// Messages the connection threads may queue before they block.
 const INBOX: usize = 256;
@@ -84,6 +86,8 @@ const RESULT_REQUESTS_MAX: usize = 4;
 const APPROVALS_MAX: usize = 4;
 /// How many `save_setting` requests a connection may have waiting for the layout lane.
 const SETTING_SAVES_MAX: usize = 4;
+/// How many `send_prompt` requests a connection may have running.
+const PROMPT_REQUESTS_MAX: usize = 4;
 
 /// Why the server stopped.
 #[derive(Debug)]
@@ -150,6 +154,8 @@ struct ConnState {
     results_unwritten: Arc<AtomicUsize>,
     /// The `approve_panel` requests whose trust write is running, at most [`APPROVALS_MAX`].
     approvals: usize,
+    /// The `send_prompt` requests whose send is running, at most [`PROMPT_REQUESTS_MAX`].
+    prompts: usize,
     /// The `save_setting` requests not answered yet, at most [`SETTING_SAVES_MAX`].
     saves: usize,
     /// The plugin listing of the watched space may have changed since the connection's last
@@ -458,6 +464,8 @@ struct Server {
     delivering: Delivering,
     /// How to cancel each send in `delivering`.
     send_aborts: BTreeMap<SendTicket, AbortHandle>,
+    /// The `send_prompt` requests whose send is running, to answer when it ends.
+    prompt_calls: BTreeMap<SendTicket, PromptCall>,
     host_trust: Arc<dyn HostTrust>,
     /// Which plugin panels' loaders run, when and with what: core decides, this loop runs them.
     scheduler: Scheduler,
@@ -682,6 +690,7 @@ pub async fn serve_watched(
         delivery,
         delivering: FuturesUnordered::new(),
         send_aborts: BTreeMap::new(),
+        prompt_calls: BTreeMap::new(),
         host_trust,
         scheduler: Scheduler::new(scheduler_settings),
         runs_tx,
@@ -1066,6 +1075,9 @@ impl Server {
                 }
                 Wake::Delivered(ticket, result) => {
                     self.send_aborts.remove(&ticket);
+                    if let Some(call) = self.prompt_calls.remove(&ticket) {
+                        self.prompt_outcome(call, &result);
+                    }
                     if let Ok(result) = result {
                         let at = self.append_time();
                         self.delivery.outcome(ticket, result, at);
@@ -1203,6 +1215,7 @@ impl Server {
                 result_out: VecDeque::new(),
                 results_unwritten,
                 approvals: 0,
+                prompts: 0,
                 saves: 0,
                 plugins_stale: false,
                 plugins_sent: None,
@@ -1328,6 +1341,7 @@ impl Server {
                         terminal,
                         TerminalAction::Remove,
                     ),
+                    ClientMessage::SendPrompt(prompt) => self.send_prompt(conn, prompt),
                     ClientMessage::ReportRender(report) => self.report_render(conn, report),
                     ClientMessage::McpOpen(open) => self.mcp_open(conn, open),
                     ClientMessage::Mcp(mcp) => self.mcp_message(conn, mcp.message),

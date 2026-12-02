@@ -310,6 +310,15 @@ pub struct EndTerminal {
     pub terminal: TermId,
 }
 
+/// Types `text` into an agent's terminal as one pasted prompt and submits it.
+/// Answered `prompt_sent` or `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendPrompt {
+    pub request: RequestId,
+    pub terminal: TermId,
+    pub text: String,
+}
+
 /// Takes an exited terminal off the host's list. The daemon answers
 /// `terminal_removed` carrying this `request`, or an `error` with
 /// `unknown_space`, `invalid_request`, `unknown_terminal`, `still_running`,
@@ -386,6 +395,7 @@ pub enum ClientMessage {
     PinPanel(PinPanel),
     ReopenPanel(ReopenPanel),
     EndTerminal(EndTerminal),
+    SendPrompt(SendPrompt),
     RemoveTerminal(RemoveTerminal),
     McpOpen(McpOpen),
     /// One JSON-RPC message for the daemon's MCP server, after `mcp_opened`.
@@ -427,6 +437,7 @@ impl ClientMessage {
             Self::PinPanel(_) => "pin_panel",
             Self::ReopenPanel(_) => "reopen_panel",
             Self::EndTerminal(_) => "end_terminal",
+            Self::SendPrompt(_) => "send_prompt",
             Self::RemoveTerminal(_) => "remove_terminal",
             Self::McpOpen(_) => "mcp_open",
             Self::Mcp(_) => "mcp",

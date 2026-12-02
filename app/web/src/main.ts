@@ -20,6 +20,8 @@ import { renderAfterFonts } from './shell/fontLoad';
 // from an earlier document's (SPEC, terminal panels, page loads).
 const terminalPage = startTerminalPage();
 const panelPort = withCspProbe(createTauriPanelPort());
+// One port answers both: it is the terminal-action port and the prompt port.
+const terminalActions = createTauriTerminalActionPort();
 const root = document.getElementById('root');
 if (root === null) throw new Error('missing #root');
 // Not wrapped in React.StrictMode: a terminal panel's controller is created once and stop() is permanent.
@@ -31,7 +33,8 @@ void renderAfterFonts(document.fonts, () => {
       clientStatePort: createTauriClientStatePort(),
       layoutPort: createTauriLayoutPort(),
       spawnPort: createTauriSpawnPort(),
-      terminalActionPort: createTauriTerminalActionPort(),
+      terminalActionPort: terminalActions,
+      promptPort: terminalActions,
       terminalPort: createTauriTerminalPort(terminalPage),
       panelPort,
       openUrlPort: createTauriOpenUrlPort(),

@@ -1,12 +1,13 @@
-//! Tauri commands and the event for ending and removing a terminal: the two requests, and the
-//! `terminal-actions` event that carries their answers, refusals and the end of the session.
+//! Tauri commands and the event for ending and removing a terminal and sending it a prompt: the
+//! three requests, and the `terminal-actions` event that carries their answers, refusals and the end of the session.
 //! Request IDs cross as `DecimalU64`.
 //!
 //! Space and terminal IDs cross unchanged, because the webview names them back to the daemon.
 //! A refusal's text is trimmed.
 
 use combine_protocol::{
-    ClientMessage, EndTerminal, ErrorCode, HostId, RemoveTerminal, RequestId, TermId,
+    ClientMessage, EndTerminal, ErrorCode, HostId, PromptOutcome, RemoveTerminal, RequestId,
+    SendPrompt, TermId,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -40,6 +41,11 @@ pub enum IpcTerminalActionEvent {
         space: String,
         terminal: String,
     },
+    PromptSent {
+        host_id: String,
+        request: DecimalU64,
+        outcome: PromptOutcome,
+    },
     Error {
         host_id: String,
         request: DecimalU64,
@@ -65,6 +71,11 @@ pub fn reply_event(host_id: &HostId, reply: TerminalActionReply) -> IpcTerminalA
             request: removed.request.into(),
             space: removed.space,
             terminal: removed.terminal.0,
+        },
+        TerminalActionReply::PromptSent(sent) => IpcTerminalActionEvent::PromptSent {
+            host_id,
+            request: sent.request.into(),
+            outcome: sent.outcome,
         },
         TerminalActionReply::Error {
             request,
@@ -102,6 +113,16 @@ fn remove_message(space: String, terminal: String) -> impl FnOnce(RequestId) -> 
             request,
             space,
             terminal: TermId(terminal),
+        })
+    }
+}
+
+fn prompt_message(terminal: String, text: String) -> impl FnOnce(RequestId) -> ClientMessage {
+    move |request| {
+        ClientMessage::SendPrompt(SendPrompt {
+            request,
+            terminal: TermId(terminal),
+            text,
         })
     }
 }
@@ -155,12 +176,26 @@ pub fn remove_terminal(
     )
 }
 
+/// Asks a host to type `text` into an agent's terminal as one prompt and submit it, on the same
+/// terms as `end_terminal`. The answer arrives as a `terminal-actions` event: `prompt_sent` with
+/// its outcome, or a refusal.
+#[tauri::command]
+pub fn send_prompt(
+    service: State<'_, HostsService>,
+    host_id: String,
+    terminal: String,
+    text: String,
+    expected: ExpectedSession,
+) -> Result<DecimalU64, String> {
+    act(&service, host_id, &expected, prompt_message(terminal, text))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
     use std::sync::Arc;
 
-    use combine_protocol::{RequestId, TerminalEnded, TerminalRemoved};
+    use combine_protocol::{PromptSent, RequestId, TerminalEnded, TerminalRemoved};
     use serde_json::Value;
 
     use super::*;
@@ -185,6 +220,7 @@ mod tests {
             contract["commands"]["removeTerminal"],
             stringify!(remove_terminal)
         );
+        assert_eq!(contract["commands"]["sendPrompt"], stringify!(send_prompt));
     }
 
     #[test]
@@ -215,6 +251,16 @@ mod tests {
                 ),
             ),
             (
+                "prompt_sent",
+                reply_event(
+                    &host,
+                    TerminalActionReply::PromptSent(PromptSent {
+                        request: RequestId(9_007_199_254_740_997),
+                        outcome: PromptOutcome::Sent,
+                    }),
+                ),
+            ),
+            (
                 "error",
                 reply_event(
                     &host,
@@ -239,7 +285,10 @@ mod tests {
         }
         let mut names: Vec<&String> = fixture.as_object().expect("object").keys().collect();
         names.sort();
-        assert_eq!(names, ["disconnected", "ended", "error", "removed"]);
+        assert_eq!(
+            names,
+            ["disconnected", "ended", "error", "prompt_sent", "removed"]
+        );
     }
 
     #[test]
@@ -279,6 +328,29 @@ mod tests {
                     terminal: TermId("hc:t2".to_string()),
                 }
             )))
+        );
+    }
+
+    #[test]
+    fn send_prompt_builds_its_request() {
+        let outbound = Arc::new(Outbound::default());
+        let (tx, rx) = mpsc::channel();
+        let host = HostId("h".to_string());
+        let _registration = outbound.register(&host, tx);
+        let sent = outbound
+            .send(
+                &host,
+                RequestKind::TerminalAction,
+                prompt_message("hc:t1".to_string(), "line one\nline two".to_string()),
+            )
+            .expect("sent");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::SendPrompt(SendPrompt {
+                request: sent,
+                terminal: TermId("hc:t1".to_string()),
+                text: "line one\nline two".to_string(),
+            })))
         );
     }
 
@@ -356,7 +428,11 @@ mod tests {
                 Arc::new(Ignore),
             );
             let app = mock_builder()
-                .invoke_handler(tauri::generate_handler![end_terminal, remove_terminal])
+                .invoke_handler(tauri::generate_handler![
+                    end_terminal,
+                    remove_terminal,
+                    send_prompt
+                ])
                 .build(mock_context(noop_assets()))
                 .expect("a mock app");
             app.manage(service);
@@ -390,7 +466,7 @@ mod tests {
             let commands = fixture["commands"].as_object().expect("commands");
             let mut names: Vec<&String> = commands.keys().collect();
             names.sort();
-            assert_eq!(names, ["end_terminal", "remove_terminal"]);
+            assert_eq!(names, ["end_terminal", "remove_terminal", "send_prompt"]);
             let refused = json!(SessionSendError::SessionChanged.to_string());
             for (command, spec) in commands {
                 assert_eq!(

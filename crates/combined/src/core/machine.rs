@@ -38,6 +38,7 @@ const UNEXPECTED_SPAWN: &str = "unexpected spawn message";
 const UNEXPECTED_PANEL: &str = "panel requests are answered by the server, not by core";
 const UNEXPECTED_TERMINAL_ACTION: &str =
     "end and remove requests are answered by the server, not by core";
+const UNEXPECTED_PROMPT: &str = "send_prompt is answered by the server, not by core";
 const UNKNOWN_TERMINAL: &str = "unknown terminal";
 const ATTACH_FAILED: &str = "the backend could not attach";
 const REFUSED_INPUT: &str = "the backend refused input for this attachment";
@@ -562,6 +563,13 @@ impl Core {
                 ErrorCode::InvalidRequest,
                 UNEXPECTED_TERMINAL_ACTION,
                 Some(end.request),
+                None,
+            ),
+            ClientMessage::SendPrompt(prompt) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PROMPT,
+                Some(prompt.request),
                 None,
             ),
             ClientMessage::RemoveTerminal(remove) => self.send_error(

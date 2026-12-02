@@ -38,15 +38,16 @@ pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
     CreateAndPlace, Detach, EndTerminal, Focus, GetExecutionManifest, GetPanel, GetPanelResult,
     Hello, Input, ListTemplates, McpOpen, MutateLayout, PinPanel, RemoveTerminal, ReopenPanel,
-    ReportRender, RequestOwnership, Resize, Resume, SaveSetting, SetDisplay, SpawnTerminal,
-    UnwatchLayout, WatchLayout, WatchTerminals,
+    ReportRender, RequestOwnership, Resize, Resume, SaveSetting, SendPrompt, SetDisplay,
+    SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, ExecutionManifest,
     Facts, Fidelity, Gap, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed,
-    PanelCreated, PanelPinned, PanelReopened, PanelResult, Panels, Resized, Resumed, Resynced,
-    SettingSaved, Spawned, Started, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    PanelCreated, PanelPinned, PanelReopened, PanelResult, Panels, PromptOutcome, PromptSent,
+    Resized, Resumed, Resynced, SettingSaved, Spawned, Started, Templates, TerminalEnded,
+    TerminalRemoved, Terminals, Welcome,
 };
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
