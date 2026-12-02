@@ -115,6 +115,11 @@ function splitLayout(): LayoutSnapshot {
 
 const tile = (id: string) => within(document.querySelector(`[data-tile-id="${id}"]`) as HTMLElement);
 const picker = () => screen.queryByRole('dialog', { name: 'Add a panel' });
+const chooser = () => screen.queryByRole('dialog', { name: 'Add to this tile' });
+// Every entry opens the tile chooser first; its Plugin option is the way into the picker.
+function choosePlugin() {
+  fireEvent.click(within(chooser() as HTMLElement).getByRole('button', { name: /^Plugin/ }));
+}
 const plus = (id: string) => tile(id).getByRole('button', { name: 'Add panel' }) as HTMLButtonElement;
 
 function openPalette() {
@@ -125,19 +130,23 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('App panel picker entries', () => {
+describe('App panel picker entries through the chooser', () => {
   it('split_right_and_split_down_open_the_picker_for_the_new_tile', async () => {
     const { layoutPort, panelPort } = await setup();
     expect(picker()).toBeNull();
     fireEvent.click(tile('t2').getByRole('button', { name: 'Split right' }));
-    expect(picker()).not.toBeNull();
+    expect(chooser()).not.toBeNull();
+    expect(picker()).toBeNull();
     expect(layoutPort.calls.at(-1)).toMatchObject({
       kind: 'mutate',
       ops: [{ op: 'split_tile', tile: 't2', dir: 'h', newTile: 't-new' }],
     });
-    fireEvent.click(within(picker() as HTMLElement).getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(within(chooser() as HTMLElement).getByRole('button', { name: 'Cancel' }));
+    expect(chooser()).toBeNull();
     expect(picker()).toBeNull();
     fireEvent.click(tile('t1').getByRole('button', { name: 'Split down' }));
+    choosePlugin();
+    expect(chooser()).toBeNull();
     const dialog = picker() as HTMLElement;
     expect(dialog).not.toBeNull();
     act(() => layoutPort.push(HOST_A, splitLayout(), '2' as DecimalU64));
@@ -150,6 +159,7 @@ describe('App panel picker entries', () => {
   it('a_split_picker_places_nothing_until_the_new_tile_is_in_the_acknowledged_layout', async () => {
     const { layoutPort, panelPort } = await setup();
     fireEvent.click(tile('t1').getByRole('button', { name: 'Split down' }));
+    choosePlugin();
     const dialog = picker() as HTMLElement;
     expect(within(dialog).getByText(/Waiting for the new tile/)).toBeTruthy();
     const option = within(dialog).getByRole('button', { name: /Pull requests/ });
@@ -169,20 +179,24 @@ describe('App panel picker entries', () => {
     // Pushed outside act, so the old DOM is still there when the click arrives, as before a commit.
     layoutPort.push(HOST_A, { ...layoutOf(false, without), layoutRevision: '2' as DecimalU64 });
     fireEvent.click(split);
+    expect(chooser()).toBeNull();
     expect(picker()).toBeNull();
     expect(panelPort.creates).toHaveLength(0);
     await waitFor(() => expect(document.body.textContent).toMatch(/changed|stale|layout/i));
+    expect(chooser()).toBeNull();
     expect(picker()).toBeNull();
   });
 
   it('a_refused_split_closes_the_picker_with_the_notice', async () => {
     const { layoutPort, panelPort } = await setup();
     fireEvent.click(tile('t1').getByRole('button', { name: 'Split down' }));
+    choosePlugin();
     expect(picker()).not.toBeNull();
     act(() =>
       layoutPort.emit({ kind: 'error', hostId: HOST_A, request: '2' as DecimalU64, code: 'invalid_request', message: 'cannot split' }),
     );
     await waitFor(() => expect(picker()).toBeNull());
+    expect(chooser()).toBeNull();
     expect(screen.getByText('cannot split')).toBeTruthy();
     expect(panelPort.creates).toHaveLength(0);
   });
@@ -193,6 +207,7 @@ describe('App panel picker entries', () => {
     expect(add.className).toBe('tile-add');
     expect(add.disabled).toBe(false);
     fireEvent.click(add);
+    choosePlugin();
     const dialog = picker() as HTMLElement;
     expect(dialog).not.toBeNull();
     fireEvent.click(within(dialog).getByRole('button', { name: /Pull requests/ }));
@@ -206,6 +221,8 @@ describe('App panel picker entries', () => {
     const option = await screen.findByRole('option', { name: /Add panel…/ });
     expect(option.getAttribute('data-palette-entry')).toBe('add-panel');
     fireEvent.click(option);
+    expect(picker()).toBeNull();
+    choosePlugin();
     const dialog = picker() as HTMLElement;
     expect(dialog).not.toBeNull();
     fireEvent.click(within(dialog).getByRole('button', { name: /Pull requests/ }));
@@ -230,12 +247,13 @@ describe('App panel picker entries', () => {
     expect(screen.queryByRole('option', { name: /Add panel…/ })).toBeNull();
   });
 
-  it('split_in_a_read_only_layout_splits_without_a_picker', async () => {
+  it('split_in_a_read_only_layout_splits_without_a_chooser_or_picker', async () => {
     const { layoutPort } = await setup({ readOnly: true });
     const before = layoutPort.calls.length;
     fireEvent.click(tile('t2').getByRole('button', { name: 'Split right' }));
     expect(layoutPort.calls.length).toBe(before + 1);
     expect(layoutPort.calls.at(-1)).toMatchObject({ kind: 'mutate', ops: [{ op: 'split_tile', tile: 't2' }] });
+    expect(chooser()).toBeNull();
     expect(picker()).toBeNull();
   });
 });
@@ -246,6 +264,7 @@ describe('App panel picker focus', () => {
     const add = plus('t1');
     add.focus();
     act(() => panelPort.emitSpacePlugins(HOST_A, { ...listing, release: undefined } as SpacePlugins));
+    expect(chooser()).toBeNull();
     expect(picker()).toBeNull();
     expect(document.activeElement).toBe(add);
   });
@@ -256,6 +275,7 @@ describe('App panel picker focus', () => {
     const add = plus('t2');
     add.focus();
     fireEvent.click(add);
+    choosePlugin();
     const dialog = picker() as HTMLElement;
     expect(dialog.contains(document.activeElement)).toBe(true);
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
@@ -268,6 +288,7 @@ describe('App panel picker focus', () => {
     const add = plus('t2');
     add.focus();
     fireEvent.click(add);
+    choosePlugin();
     fireEvent.click(within(picker() as HTMLElement).getByRole('button', { name: /Pull requests/ }));
     await waitFor(() => expect(panelPort.creates).toHaveLength(1));
     fireEvent.click(tile('t1').getByRole('tab'));
@@ -291,6 +312,7 @@ describe('App panel picker focus', () => {
     const add = plus('t2');
     add.focus();
     fireEvent.click(add);
+    choosePlugin();
     fireEvent.click(within(picker() as HTMLElement).getByRole('button', { name: /Pull requests/ }));
     await waitFor(() => expect(panelPort.creates).toHaveLength(1));
     fireEvent.click(tile('t1').getByRole('tab'));
@@ -311,6 +333,7 @@ describe('App panel picker focus', () => {
   it('cmd_k_does_not_open_the_palette_over_the_picker', async () => {
     await setup();
     fireEvent.click(plus('t1'));
+    choosePlugin();
     expect(picker()).not.toBeNull();
     openPalette();
     expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();

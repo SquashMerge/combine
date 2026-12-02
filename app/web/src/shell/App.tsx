@@ -19,6 +19,7 @@ import type {
   LayoutPort,
   OpenUrlPort,
   PanelPort,
+  PromptPort,
   SpawnPort,
   TerminalActionPort,
 } from '../ipc/port';
@@ -36,7 +37,9 @@ import {
   shownTab,
   tileHolding,
 } from '../model/layout';
+import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
 import { closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
+import { type DescribeOption, describeOption, pinTarget } from '../model/tileChooser';
 import { type ActionSession, type TerminalActionKind, sameSession } from '../model/terminalActions';
 import {
   ACTIVE_TERMINAL_TAB,
@@ -63,6 +66,7 @@ import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
 import { Notices } from './Notices';
 import { PanelPicker } from './PanelPicker';
+import { TileChooser } from './TileChooser';
 import { RecordsModal } from './RecordsModal';
 import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
 import { SpaceRail } from './SpaceRail';
@@ -72,6 +76,7 @@ import { useSpaceLayout } from './useSpaceLayout';
 import { useAgentStatus } from './useAgentStatus';
 import { useAutoOpenTerminal } from './useAutoOpenTerminal';
 import { useHostsSnapshot } from './useHostsSnapshot';
+import { usePinWhenListed } from './usePinWhenListed';
 import './shell.css';
 
 interface AppProps {
@@ -81,6 +86,7 @@ interface AppProps {
   spawnPort?: SpawnPort;
   panelPort?: PanelPort;
   terminalActionPort?: TerminalActionPort;
+  promptPort?: PromptPort;
   openUrlPort?: OpenUrlPort;
   terminalPort: TerminalPort;
   createAdapter?: XtermAdapterFactory;
@@ -123,6 +129,7 @@ export function App({
   spawnPort,
   panelPort,
   terminalActionPort,
+  promptPort,
   openUrlPort,
   terminalPort,
   createAdapter,
@@ -139,7 +146,18 @@ export function App({
   const [busyActions, setBusyActions] = useState<ReadonlySet<string>>(new Set());
   const [confirmClose, setConfirmClose] = useState<ConfirmClose | null>(null);
   const [confirmEnd, setConfirmEnd] = useState<ConfirmEnd | null>(null);
-  const [picker, setPicker] = useState<{ space: SpaceKey; tile: string; keyHeld: boolean; awaitingSplit: boolean } | null>(null);
+  const [picker, setPicker] = useState<{
+    space: SpaceKey;
+    tile: string;
+    keyHeld: boolean;
+    awaitingSplit: boolean;
+    opener: Element | null;
+  } | null>(null);
+  const [chooser, setChooser] = useState<{ space: SpaceKey; tile: string; keyHeld: boolean; awaitingSplit: boolean } | null>(null);
+  // Per space, the terminal of the last tile that gained the focus while showing an agent. In memory only.
+  const [lastAgents, setLastAgents] = useState<LastAgents>(new Map());
+  // A tile gained the focus by a click or the keyboard; `n` makes a repeat on the same tile a new gesture.
+  const [focusGesture, setFocusGesture] = useState<{ tile: string; n: number } | null>(null);
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
   const [busyTerminals, setBusyTerminals] = useState<ReadonlySet<string>>(new Set());
   const statesRef = useRef<ClientStates>(new Map());
@@ -161,11 +179,16 @@ export function App({
   const previousRoot = useRef<{ space: string; root: LayoutNode } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const busyTerminalsRef = useRef<ReadonlySet<string>>(new Set());
+  const lastAgentsRef = useRef<LastAgents>(lastAgents);
+  // Whether the chooser or the picker is shown: focus entering a tile then is the dialog handing it
+  // back, not the user choosing an agent.
+  const dialogShown = useRef(false);
   // Whether Enter is down now. A question asked for by a key (not the pointer) while Enter is down
   // was opened by that Enter, which may still be held.
   const enterDown = useRef(false);
 
   snapshotRef.current = snapshot;
+  lastAgentsRef.current = lastAgents;
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -423,14 +446,26 @@ export function App({
 
   const autoOpen = useAutoOpenTerminal(snapshot, selected, states, changeSpaceState);
 
+  const noteTileFocus = useCallback((tile: string) => {
+    setFocusGesture((current) => ({ tile, n: (current?.n ?? 0) + 1 }));
+  }, []);
+
+  const noteFocusIn = useCallback(
+    (tile: string) => {
+      if (!dialogShown.current) noteTileFocus(tile);
+    },
+    [noteTileFocus],
+  );
+
   const focusTile = useCallback(
     (tile: string) => {
+      noteTileFocus(tile);
       if (selected === null) return;
       changeSpaceState(selected, (state) =>
         state.focusedTile === tile ? state : { ...state, focusedTile: tile },
       );
     },
-    [changeSpaceState, selected],
+    [changeSpaceState, noteTileFocus, selected],
   );
 
   const selectTab = useCallback(
@@ -465,6 +500,7 @@ export function App({
     setConfirmEnd(null);
     setApproveTarget(null);
     setPicker(null);
+    setChooser(null);
   }, [selectedId]);
 
   // The question is dropped, as a Cancel, once the layout stops being live and writable: offline, or
@@ -480,7 +516,10 @@ export function App({
   const shownPicker =
     picker !== null && layoutEditable && selected !== null && sameSpace(picker.space, selected) ? picker : null;
   useEffect(() => {
-    if (!layoutEditable) setPicker(null);
+    if (!layoutEditable) {
+      setPicker(null);
+      setChooser(null);
+    }
   }, [layoutEditable]);
 
   // A split's new tile is only a proposed ID until the daemon's layout holds it; placing into it
@@ -493,6 +532,19 @@ export function App({
       setPicker((current) => (current !== null && current.awaitingSplit ? { ...current, awaitingSplit: false } : current));
     }
   }, [pickerTileAcknowledged]);
+
+  // The chooser follows the picker's rules: dropped as a Cancel, and holding for a split's new tile.
+  const shownChooser =
+    chooser !== null && layoutEditable && selected !== null && sameSpace(chooser.space, selected) ? chooser : null;
+  const chooserTileAcknowledged =
+    shownChooser !== null && layout.snapshot !== null && layoutTiles(layout.snapshot.root).has(shownChooser.tile);
+  const chooserWaiting = shownChooser !== null && shownChooser.awaitingSplit && !chooserTileAcknowledged;
+  useEffect(() => {
+    if (chooserTileAcknowledged) {
+      setChooser((current) => (current !== null && current.awaitingSplit ? { ...current, awaitingSplit: false } : current));
+    }
+  }, [chooserTileAcknowledged]);
+  dialogShown.current = shownChooser !== null || shownPicker !== null;
 
   const shownQuestion =
     confirmClose !== null && layoutEditable && questionStillMatches(panelList, confirmClose)
@@ -757,29 +809,97 @@ export function App({
     [openTerminal, viewed],
   );
 
-  // Opens the picker for a tile, only on a gesture and only over a live, writable layout.
+  // Opens the picker for a tile, only on a gesture and only over a live, writable layout. Only the
+  // chooser's Plugin option calls it.
   const openPicker = useCallback(
+    (space: SpaceKey, tile: string, keyHeld: boolean, awaitingSplit: boolean, opener: Element | null) => {
+      if (panelPort === undefined || !layoutEditable || selectedId === null) return;
+      if (spaceKeyId(space) !== selectedId) return;
+      setPicker({ space, tile, keyHeld, awaitingSplit, opener });
+    },
+    [layoutEditable, panelPort, selectedId],
+  );
+
+  // Opens the tile chooser for a tile, on the picker's terms.
+  const openChooser = useCallback(
     (space: SpaceKey, tile: string, keyHeld: boolean, awaitingSplit = false) => {
       if (panelPort === undefined || !layoutEditable || selectedId === null) return;
       if (spaceKeyId(space) !== selectedId) return;
-      setPicker({ space, tile, keyHeld, awaitingSplit });
+      setPicker(null);
+      setChooser({ space, tile, keyHeld, awaitingSplit });
     },
     [layoutEditable, panelPort, selectedId],
   );
 
   const splitTile = useCallback(
     (tile: string, dir: SplitDirection) => {
-      // A split can be refused while it is enqueued, before there is a picker to close.
+      // A split can be refused while it is enqueued, before there is a chooser to close.
       let refused = false;
       const created = layout.split(tile, dir, () => {
         refused = true;
+        setChooser((current) => (current !== null && current.tile === created ? null : current));
         setPicker((current) => (current !== null && current.tile === created ? null : current));
       });
       if (refused) return;
-      if (created !== null && selected !== null) openPicker(selected, created, enterDown.current, true);
+      if (created !== null && selected !== null) openChooser(selected, created, enterDown.current, true);
     },
-    [layout, openPicker, selected],
+    [layout, openChooser, selected],
   );
+
+  // The Describe option as it stands now, from the newest snapshot: the chooser reads it when it
+  // opens and again at Send.
+  const describeNow = useCallback((): DescribeOption => {
+    const space = chooser?.space;
+    const current = snapshotRef.current;
+    const host =
+      space === undefined ? undefined : current?.hosts.find((candidate) => candidate.hostId === space.hostId);
+    if (space === undefined || current === null || host === undefined) {
+      return describeOption(promptPort !== undefined, [], null, '', 0);
+    }
+    const terminals = host.spaces.find((candidate) => sameSpace(candidate.key, space))?.terminals ?? [];
+    return describeOption(
+      promptPort !== undefined,
+      terminals,
+      currentLastAgent(lastAgentsRef.current, space, host),
+      host.name,
+      current.hosts.length,
+    );
+  }, [chooser, promptPort]);
+
+  // A tile gained the focus by a gesture: remember its agent. It reads the layout of this render, so a
+  // tab click records the tab it just showed. Only a terminal the space itself lists counts (a pinned
+  // tab can show another space's), and only while the backend instance is known.
+  useEffect(() => {
+    if (focusGesture === null || selected === null) return;
+    if (shownLayout === null || restoredTiles === null || terminalTabs === null) return;
+    const instance = terminalTabs.backend?.instance ?? null;
+    if (instance === null) return;
+    const shown = shownTerminal(shownLayout.root, focusGesture.tile, restoredTiles.activeTabs, terminalTabs);
+    if (shown === null || !terminalTabs.spaceTerminals.some((terminal) => terminal.id === shown.id)) return;
+    setLastAgents((current) => noteFocusedTerminal(current, selected, shown, instance));
+  }, [focusGesture]);
+
+  // A started terminal is pinned in its target tile once the host lists it, or opened as the rail's
+  // Add terminal does when the space or the tile is no longer there.
+  const pinWhenListed = usePinWhenListed(snapshot, (pin) => {
+    const { space, tile, terminal } = pin;
+    const instance =
+      snapshotRef.current?.hosts.find((host) => host.hostId === space.hostId)?.backend?.instance ?? null;
+    const target =
+      selectedIdRef.current === spaceKeyId(space)
+        ? pinTarget(layout.currentSnapshot(space), tile, instance, terminal)
+        : ({ kind: 'fallback' } as const);
+    if (target.kind === 'fallback') {
+      autoOpen.activateWhenListed(space, terminal);
+      return;
+    }
+    layout.addPanelTo(target.tab, tile);
+    changeSpaceState(space, (state) => ({
+      ...state,
+      focusedTile: tile,
+      activeTabs: dictWith(state.activeTabs, tile, target.tab),
+    }));
+  });
 
   const repinTerminal = useCallback(
     (previous: string, next: string, tile: string) => layout.replacePanel(previous, next, tile),
@@ -1061,9 +1181,10 @@ export function App({
           focusedTile={restoredTiles.focusedTile}
           activeTabs={restoredTiles.activeTabs}
           onFocus={focusTile}
+          onFocusIn={noteFocusIn}
           onSelectTab={selectTab}
           onSplit={splitTile}
-          onAddPanel={(tile) => selected !== null && openPicker(selected, tile, enterDown.current)}
+          onAddPanel={(tile) => selected !== null && openChooser(selected, tile, enterDown.current)}
           onClose={layout.close}
           onSetRatio={layout.setRatio}
           terminalPort={terminalPort}
@@ -1096,12 +1217,12 @@ export function App({
         onShowActiveTerminal={showActiveTerminalHere}
         addTerminal={addTerminalSpace}
         onAddTerminal={openAddTerminal}
-        onAddPanel={(space, tile, opener) => openPicker(space, tile, opener === 'key' && enterDown.current)}
+        onAddPanel={(space, tile, opener) => openChooser(space, tile, opener === 'key' && enterDown.current)}
         terminalActions={terminalActionSpace}
         onEndTerminal={askEnd}
         onRemoveTerminal={removeTerminal}
         blocked={
-          shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null || modalPanel !== null || shownPicker !== null
+          shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
         }
       />
       {shownEndQuestion !== null && (
@@ -1163,6 +1284,35 @@ export function App({
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
         />
       )}
+      {shownChooser !== null && (
+        <TileChooser
+          key={`${spaceKeyId(shownChooser.space)}/${shownChooser.tile}`}
+          hostId={shownChooser.space.hostId}
+          space={shownChooser.space}
+          tile={shownChooser.tile}
+          connected={hostConnected}
+          listing={layout.plugins}
+          describeNow={describeNow}
+          keyHeld={shownChooser.keyHeld}
+          waiting={chooserWaiting}
+          onPlugin={(byKey, opener) => {
+            setChooser(null);
+            openPicker(shownChooser.space, shownChooser.tile, byKey && enterDown.current, shownChooser.awaitingSplit, opener);
+          }}
+          onSpawned={(terminal) => {
+            setChooser(null);
+            pinWhenListed({ space: shownChooser.space, tile: shownChooser.tile, terminal });
+          }}
+          onSent={() => setChooser(null)}
+          onUnsubmitted={(label) => {
+            setChooser(null);
+            setPanelActionError(`Pasted into ${label} but not submitted: press Enter there.`);
+          }}
+          onClose={() => setChooser(null)}
+          {...(spawnPort === undefined ? {} : { spawnPort })}
+          {...(promptPort === undefined ? {} : { promptPort })}
+        />
+      )}
       {shownPicker !== null && panelPort !== undefined && (
         <PanelPicker
           key={`${spaceKeyId(shownPicker.space)}/${shownPicker.tile}`}
@@ -1172,6 +1322,7 @@ export function App({
           listing={layout.plugins}
           port={panelPort}
           keyHeld={shownPicker.keyHeld}
+          opener={shownPicker.opener}
           waiting={pickerWaiting ? 'Waiting for the new tile to be created…' : null}
           onPlaced={(panel) => {
             const { space } = shownPicker;
