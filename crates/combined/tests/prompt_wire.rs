@@ -119,6 +119,9 @@ fn expect_error(message: DaemonMessage, code: ErrorCode, text: &str) {
     }
 }
 
+/// What a send's answer becomes: the outcome, or the error code and text.
+type Expected = Result<PromptOutcome, (ErrorCode, String)>;
+
 fn subscriber(server: &PanelServer, term: &TermId) -> McpWire {
     McpWire::open(server, terminal_caller(server, term), Era::Legacy)
 }
@@ -335,7 +338,7 @@ fn backend_outcomes_and_failures_map_to_their_answers() {
     let term = agent(&server, AgentState::Idle);
     let mut client = WireClient::open(&server.socket).0;
     let failed = BackendError::Failed("the connection closed before the reply".to_owned());
-    let cases: Vec<(FakeSendAnswer, Result<PromptOutcome, (ErrorCode, String)>)> = vec![
+    let cases: Vec<(FakeSendAnswer, Expected)> = vec![
         (FakeSendAnswer::Sent { turn: 3 }, Ok(PromptOutcome::Sent)),
         (FakeSendAnswer::Blocked, Ok(PromptOutcome::Held)),
         (FakeSendAnswer::Unsubmitted, Ok(PromptOutcome::Unsubmitted)),
