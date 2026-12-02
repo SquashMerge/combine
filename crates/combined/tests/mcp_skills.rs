@@ -41,11 +41,12 @@ const HIDDEN_TOOLS: [&str; 5] = [
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 43] = [
+const NOT_TOOLS: [&str; 48] = [
     "approve_panel",
     "as_of",
     "bad_args",
     "caller_not_terminal",
+    "create_and_place",
     "empty_with_errors",
     "forbidden_topic",
     "id_taken",
@@ -55,6 +56,7 @@ const NOT_TOOLS: [&str; 43] = [
     "invalid_field",
     "invalid_output",
     "invalid_params",
+    "invalid_payload",
     "loader_error",
     "lockfile_mismatch",
     "lockfile_unusable",
@@ -64,6 +66,7 @@ const NOT_TOOLS: [&str; 43] = [
     "not_a_plugin_panel",
     "not_approved",
     "not_supported",
+    "on_event",
     "panel_limit",
     "payload_too_large",
     "plugin_missing",
@@ -74,6 +77,7 @@ const NOT_TOOLS: [&str; 43] = [
     "remove_conflict",
     "render_failed",
     "render_status",
+    "save_setting",
     "settings_unusable",
     "source_failed",
     "source_timeout",
@@ -81,6 +85,7 @@ const NOT_TOOLS: [&str; 43] = [
     "time_limit",
     "timeout_ms",
     "ttl_ms",
+    "undeclared_topic",
     "unknown_panel_type",
     "unknown_topic",
     "validated_parser_only",

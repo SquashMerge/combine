@@ -6,7 +6,7 @@ description: Emit, list and receive events on this terminal's Combine space even
 
 ## The bus
 
-Each space has one event bus. Agents emit events on it. In this release only agents that called `subscribe_events` receive events: panels and loaders don't listen yet, and a loader that reads `ctx.event` or `ctx.events` throws. The daemon stamps every event with a `source`, a `provenance` (`agent` for an event you emit) and a `cause` (null). The emitter can't set them.
+Each space has one event bus. Agents emit events on it. Three kinds of listener receive events: agents that called `subscribe_events`, plugin panels whose `refresh` has `on_event` triggers (see `skill://combine/plugins/SKILL.md`), and built-in Events panels. A loader reads the event that ran it as `ctx.event` (see `skill://combine/loaders/SKILL.md`). The daemon stamps every event with a `source`, a `provenance` (`agent` for an event you emit) and a `cause` (null). The emitter can't set them.
 
 ## Emit
 
@@ -15,6 +15,8 @@ Each space has one event bus. Agents emit events on it. In this release only age
 - `topic` is `agent/<name>` (a malformed one is `invalid_arguments`), where the name is 1 to 64 bytes of a-z, 0-9, `_`, `.` and `-`.
 - Dotted topics (`agent.*`, `terminal.*`, `panel.*`, `layout.*`, `space.*`) belong to the daemon and are refused with `forbidden_topic`. Any other topic that contains a `/` is refused with `unknown_topic`.
 - `payload` is a JSON object of at most 16,384 bytes of JSON text. A larger one is refused whole with `payload_too_large`, never cut.
+- A payload that fails the schema of a panel trigger listening to the topic is refused with `invalid_payload`. List the topic's schema first with `list_event_topics`.
+- A panel whose trigger matches re-runs. It drops an event while it is already running or queued, and an `agent` event within 2 seconds of its last event run.
 - The rate is 10 calls a second per connection (burst 20) and 200 events a second per space (burst 400). Past either, the call fails with `rate_limited`.
 - It returns `space` and `cursor`, which holds `epoch` and `seq`.
 
@@ -27,9 +29,13 @@ emit_event {"topic": "agent/handoff", "payload": {"step": "review", "ready": tru
 `list_event_topics` takes an optional `typescript` boolean.
 
 - It lists the built-in topics, with a JSON Schema and a description each: `agent.status`, `agent.turn`, `terminal.*`, `panel.*` and `layout.changed`.
-- It then lists each `agent/` topic that a subscription names exactly, with `listeners` holding `panels`, `loaders` and `agents`. `panels` and `loaders` stay empty in this release, and `agents` names the terminals whose subscription matches the topic.
-- With `typescript` true it adds a `.d.ts` text of the topics' payload types.
+- It then lists each `agent/` topic that a subscription or a panel trigger names exactly, with `listeners` holding `panels` (panel ids, Events panels included), `loaders` (the `<plugin>@<major>/<panel type>` references of panels that run a loader) and `agents` (the terminals whose subscription matches the topic).
+- With `typescript` true it adds a `.d.ts` text of the topics' payload types. An `agent/` topic is typed from the schemas of the triggers that match it, else `unknown`.
 - The reply stays under 768 KiB. Past that, the last `agent/` topics are left out and `truncated` is true.
+
+## Events panel
+
+The built-in Events panel shows the latest events of chosen topics. The user or an agent makes it with `create_panel` and `plugin` `combine@1/events`: see `skill://combine/panels/SKILL.md`.
 
 ## Receive events as prompts
 

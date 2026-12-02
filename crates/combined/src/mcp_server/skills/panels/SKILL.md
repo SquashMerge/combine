@@ -12,7 +12,7 @@ A panel is a tab beside this terminal in the Combine app. It belongs to this ter
 - `markdown`: CommonMark without raw HTML.
 - `records`: records you pass in, drawn as a table, a log or a chart. It opens in a window over the app rather than in a tab: see Show records.
 
-Another kind, the plugin panel, runs a loader and has no content. See `skill://combine/plugins/SKILL.md`.
+Another kind, the plugin panel, runs a loader and has no content, and the built-in Events panel shows space events. See `skill://combine/plugins/SKILL.md`.
 
 ## Draw and repair a diagram
 
@@ -42,6 +42,14 @@ update_panel {"panel": "panel-1", "content": "flowchart TD\n  A[Start] --> B[Fin
 
 ```
 create_panel {"renderer": "records", "title": "Open issues", "columns": [{"id": "title", "label": "Title", "type": "text"}], "records": {"type": "combine/row@1", "records": [{"key": "1", "cells": {"title": "Fix the build"}}], "as_of": "2026-12-01T09:00:00.000Z", "errors": []}}
+```
+
+## Show recent events
+
+`create_panel` with `plugin` `combine@1/events` makes a built-in Events panel: a log of the latest space events. It runs no loader and needs no approval. Its `params` are `topics`, a string of 1 to 16 topic patterns separated by single spaces, and `keep`, how many events to show (1 to 200, default 50). It follows the events as they arrive. See `skill://combine/space-events/SKILL.md`.
+
+```
+create_panel {"plugin": "combine@1/events", "params": {"topics": "agent.status agent/*", "keep": 50}}
 ```
 
 ## Waiting and status

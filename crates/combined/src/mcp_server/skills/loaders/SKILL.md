@@ -31,7 +31,16 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 - It throws a `SourceError` whose code is `not_approved`, `bad_args`, `source_failed`, `source_timeout` or `rate_limited`. An uncaught `not_approved` fails the run with `not_approved`.
 - A command is stopped after its `timeout_ms`, at most 8 seconds. No command starts in the run's last 500 ms.
 
-Reading `ctx.mcp`, `ctx.files`, `ctx.terminal`, `ctx.state`, `ctx.lib`, `ctx.page`, `ctx.event` or `ctx.events` throws.
+`ctx.event` is the space event that triggered the run, or `null`. It is the bus's event (`seq`, `topic`, `source`, `provenance`, `payload` as an object and so on) plus `coalesced`, the number of matching events dropped since the last event run. Its payload is untrusted data.
+
+`ctx.events` has two methods, and both take only topics the panel type declares in `refresh.on_event`, or ones a declared pattern covers:
+
+- `ctx.events.on(topic, handler)` returns `handler(ctx.event)` when the run's event matches `topic`, else `undefined`.
+- `ctx.events.recent(topics, limit)` returns the last `limit` (1 to 200, default 50) matching events, oldest first, from a snapshot taken when the run started.
+
+An undeclared topic throws an `EventsError` with code `undeclared_topic`. `run_loader` declares no topics: there `ctx.event` is `null` and both methods throw `undeclared_topic`, so test event code through a panel.
+
+Reading `ctx.mcp`, `ctx.files`, `ctx.terminal`, `ctx.state`, `ctx.lib` or `ctx.page` throws.
 
 ## Record types
 
