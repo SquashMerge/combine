@@ -402,6 +402,53 @@ describe('App tile chooser Herdr terminal', () => {
   });
 });
 
+describe('App tile chooser pin and the backend instance', () => {
+  const CORE_B: BackendView = { id: 'herdr-core', instance: 'core-b' };
+
+  async function spawnOnCoreA() {
+    const view = await setup({ withSpawn: true });
+    view.spawnPort.setSpawned('sh2' as TermId);
+    fireEvent.click(plus('t2'));
+    fireEvent.click(option('herdr'), { detail: 1 });
+    await act(async () => {});
+    const shell = await screen.findByRole('button', { name: /^Shell/ });
+    await act(async () => {
+      fireEvent.click(shell, { detail: 1 });
+    });
+    expect(view.spawnPort.spawnCalls()).toHaveLength(1);
+    return view;
+  }
+
+  const reusedOnCoreB = () =>
+    hostsOf({ terminals: [CLAUDE, SHELL, terminal('sh2', 'zsh', 'zsh')], revision: '2', backend: CORE_B });
+
+  it('a_pin_is_dropped_when_a_reconnect_lists_the_id_on_another_backend_instance', async () => {
+    const { hostsPort, layoutPort, clientStatePort } = await spawnOnCoreA();
+    const calls = layoutPort.calls.length;
+    const writes = clientStatePort.writes.length;
+    act(() => hostsPort.push(reusedOnCoreB()));
+    await act(async () => {});
+    expect(layoutPort.calls.slice(calls).some((call) => call.kind === 'mutate')).toBe(false);
+    expect(clientStatePort.writes.slice(writes)).toEqual([]);
+    // Listed again later on the same other instance: still nothing.
+    act(() => hostsPort.push({ ...reusedOnCoreB(), revision: '3' as DecimalU64 }));
+    await act(async () => {});
+    expect(layoutPort.calls.slice(calls).some((call) => call.kind === 'mutate')).toBe(false);
+  });
+
+  it('the_rail_fallback_is_dropped_too_on_another_backend_instance', async () => {
+    const { hostsPort, layoutPort, clientStatePort } = await spawnOnCoreA();
+    act(() => layoutPort.push(HOST_A, layoutOf(t1, '2')));
+    await waitFor(() => expect(document.querySelector('[data-tile-id="t2"]')).toBeNull());
+    const writes = clientStatePort.writes.length;
+    act(() => hostsPort.push(reusedOnCoreB()));
+    await act(async () => {});
+    expect(
+      clientStatePort.writes.slice(writes).some((write) => write.kind === 'space' && write.state.activeTerminal === 'sh2'),
+    ).toBe(false);
+  });
+});
+
 describe('App tile chooser Describe', () => {
   it('describe_is_disabled_until_an_agent_tile_is_focused_by_click_or_keyboard', async () => {
     await setup();

@@ -896,9 +896,7 @@ export function App({
   // A started terminal is pinned in its target tile once the host lists it, or opened as the rail's
   // Add terminal does when the space or the tile is no longer there.
   const pinWhenListed = usePinWhenListed(snapshot, (pin) => {
-    const { space, tile, terminal } = pin;
-    const instance =
-      snapshotRef.current?.hosts.find((host) => host.hostId === space.hostId)?.backend?.instance ?? null;
+    const { space, tile, terminal, instance } = pin;
     const target =
       selectedIdRef.current === spaceKeyId(space)
         ? pinTarget(layout.currentSnapshot(space), tile, instance, terminal)
@@ -1315,7 +1313,13 @@ export function App({
           }}
           onSpawned={(terminal) => {
             setChooser(null);
-            pinWhenListed({ space: shownChooser.space, tile: shownChooser.tile, terminal });
+            pinWhenListed({
+              space: shownChooser.space,
+              tile: shownChooser.tile,
+              terminal,
+              instance:
+                snapshotRef.current?.hosts.find((host) => host.hostId === shownChooser.space.hostId)?.backend?.instance ?? null,
+            });
           }}
           onSent={() => setChooser(null)}
           onUnsubmitted={(label) => {
