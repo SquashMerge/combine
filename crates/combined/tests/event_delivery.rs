@@ -8,11 +8,12 @@ use std::collections::BTreeMap;
 
 use combine_protocol::{HostId, TermId};
 use combined::core::{
-    check_emit, check_patterns, classify_topic, escape_text, event_line, one_line_json,
-    pattern_matches, prompt_header, unverified_app_message, AppendTime, BuiltIn, BuiltInNote,
-    ConnectionId, DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport, EventBus,
-    EventDelivery, EventLimits, IdSource, PatternRefusal, SendTicket, StatusChange,
-    SubscribeRefusal, SubscribeRequest, TerminalList, UNREADABLE_PAYLOAD, VERIFIED_APPS,
+    check_emit, check_patterns, check_prompt_text, classify_topic, escape_text, event_line,
+    one_line_json, pattern_matches, prompt_header, unverified_app_message, AppendTime, BuiltIn,
+    BuiltInNote, ConnectionId, DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport,
+    EventBus, EventDelivery, EventLimits, IdSource, PatternRefusal, PromptRefusal, PromptStart,
+    SendTicket, StatusChange, SubscribeRefusal, SubscribeRequest, TerminalList, UNREADABLE_PAYLOAD,
+    VERIFIED_APPS,
 };
 use combined::model::{
     AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Millis, Provenance, SpaceId,
@@ -181,6 +182,24 @@ impl Rig {
     fn pump(&mut self, t: u64) -> Vec<DeliveryEffect> {
         self.d.pump(&self.bus, &self.list, at(t));
         self.d.take_effects()
+    }
+
+    fn prompt(&mut self, name: &str, t: u64) -> Result<PromptStart, PromptRefusal> {
+        self.prompt_with(name, caps(true, true), t)
+    }
+
+    fn prompt_with(
+        &mut self,
+        name: &str,
+        capabilities: Capabilities,
+        t: u64,
+    ) -> Result<PromptStart, PromptRefusal> {
+        let facts = DeliveryFacts {
+            terminals: &self.list,
+            capabilities,
+        };
+        self.d
+            .start_prompt(&term(name), "hello".to_owned(), facts, at(t))
     }
 
     fn pending(&self) -> usize {
@@ -1532,4 +1551,145 @@ fn the_grammar_still_refuses_what_no_agent_can_emit() {
     for ok in ["agent.*", "agent/*", "agent/build.*", "plugin/p/*"] {
         assert_eq!(check_patterns(&pats(&[ok])), Ok(()), "{ok}");
     }
+}
+
+#[test]
+fn start_prompt_checks_in_order() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.prompt("a", 0), Err(PromptRefusal::UnknownTerminal));
+
+    rig.status("a", Some(AgentState::Working));
+    rig.list.apply_event(&combined::model::TermEvent::Exited {
+        id: term("a"),
+        exit_code: Some(0),
+    });
+    assert_eq!(
+        rig.prompt_with("a", caps(false, false), 0),
+        Err(PromptRefusal::Exited)
+    );
+
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Working));
+    for (agent_state, prompt_delivery) in [(false, true), (true, false), (false, false)] {
+        assert_eq!(
+            rig.prompt_with("a", caps(agent_state, prompt_delivery), 0),
+            Err(PromptRefusal::Unsupported)
+        );
+    }
+
+    rig.status("b", None);
+    assert_eq!(rig.prompt("b", 0), Err(PromptRefusal::NoAgentStatus));
+
+    rig.app("a", Some("other"));
+    assert_eq!(rig.prompt("a", 0), Err(PromptRefusal::UnverifiedApp));
+    rig.app("a", None);
+    assert_eq!(rig.prompt("a", 0), Err(PromptRefusal::UnverifiedApp));
+    rig.app("a", Some("combinetest"));
+
+    rig.status("a", Some(AgentState::Blocked));
+    assert_eq!(rig.prompt("a", 0), Ok(PromptStart::Held));
+    assert!(rig.d.view().slots.is_empty());
+    assert!(rig.d.take_effects().is_empty());
+
+    rig.status("a", Some(AgentState::Idle));
+    let Ok(PromptStart::Started(ticket)) = rig.prompt("a", 5) else {
+        panic!("expected a started prompt");
+    };
+    assert_eq!(
+        rig.d.take_effects(),
+        [DeliveryEffect::Send {
+            ticket,
+            terminal: term("a"),
+            text: "hello".to_owned()
+        }]
+    );
+    assert_eq!(rig.d.view().sends_started, 1);
+    assert_eq!(rig.prompt("a", 6), Err(PromptRefusal::Busy));
+    // Busy is checked before blocked.
+    rig.status("a", Some(AgentState::Blocked));
+    assert_eq!(rig.prompt("a", 7), Err(PromptRefusal::Busy));
+}
+
+#[test]
+fn a_prompt_holds_the_slot_and_a_subscription_waits() {
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Working));
+    rig.sub("a", &["agent/*"]);
+    let Ok(PromptStart::Started(ticket)) = rig.prompt("a", 0) else {
+        panic!("expected a started prompt");
+    };
+    rig.d.take_effects();
+    assert_eq!(rig.d.view().slots.len(), 1);
+    rig.emit("agent/x", "{\"n\":1}", 1);
+    assert!(rig.pump(20_000).is_empty());
+    assert_eq!(rig.pending(), 1);
+    rig.d.outcome(ticket, sent(), at(20_001));
+    assert!(rig.d.view().slots.is_empty());
+    assert!(rig.d.take_reports().is_empty());
+    let (_, text) = one_send(&rig.pump(20_002));
+    assert!(text.contains("#1 "));
+}
+
+#[test]
+fn a_subscription_send_makes_a_prompt_busy() {
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Working));
+    rig.sub("a", &["agent/*"]);
+    rig.emit("agent/x", "{\"n\":1}", 1);
+    let (ticket, _) = one_send(&rig.pump(1_000));
+    assert_eq!(rig.prompt("a", 1_001), Err(PromptRefusal::Busy));
+    rig.d.outcome(ticket, sent(), at(1_002));
+    assert!(matches!(
+        rig.prompt("a", 1_003),
+        Ok(PromptStart::Started(_))
+    ));
+}
+
+#[test]
+fn an_expired_prompt_slot_is_cancelled() {
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Working));
+    let Ok(PromptStart::Started(ticket)) = rig.prompt("a", 1_000) else {
+        panic!("expected a started prompt");
+    };
+    rig.d.take_effects();
+    assert!(rig.pump(90_999).is_empty());
+    assert_eq!(rig.d.view().slots.len(), 1);
+    assert_eq!(rig.pump(91_000), [DeliveryEffect::Cancel { ticket }]);
+    assert!(rig.d.view().slots.is_empty());
+    assert!(rig.d.take_reports().is_empty());
+    rig.d.outcome(ticket, sent(), at(91_001));
+    assert!(matches!(
+        rig.prompt("a", 91_002),
+        Ok(PromptStart::Started(_))
+    ));
+}
+
+#[test]
+fn check_prompt_text_bounds() {
+    assert_eq!(
+        check_prompt_text("", 100),
+        Err("the prompt is empty".to_owned())
+    );
+    assert_eq!(check_prompt_text(&"a".repeat(100), 100), Ok(()));
+    assert_eq!(
+        check_prompt_text(&"a".repeat(101), 100),
+        Err("the prompt is 101 bytes; the limit is 100".to_owned())
+    );
+    assert_eq!(
+        check_prompt_text("é", 1),
+        Err("the prompt is 2 bytes; the limit is 1".to_owned())
+    );
+    assert_eq!(check_prompt_text("one\ntwo\tthree é", 100), Ok(()));
+    let control = "the prompt holds a control character other than line feed or tab";
+    for code in (0..=0x1F).chain([0x7F]).chain(0x80..=0x9F) {
+        let text = format!("a{}b", ch(code));
+        let expected = if code == 0x09 || code == 0x0A {
+            Ok(())
+        } else {
+            Err(control.to_owned())
+        };
+        assert_eq!(check_prompt_text(&text, 100), expected, "{code:#x}");
+    }
+    assert_eq!(check_prompt_text("a\u{A0}b", 100), Ok(()));
 }

@@ -115,6 +115,9 @@ fn code_name(code: ErrorCode) -> &'static str {
         ErrorCode::ManifestChanged => "manifest_changed",
         ErrorCode::SettingConflict => "setting_conflict",
         ErrorCode::ReadOnly => "read_only",
+        ErrorCode::NotSupported => "not_supported",
+        ErrorCode::NoAgentStatus => "no_agent_status",
+        ErrorCode::TerminalBusy => "terminal_busy",
         ErrorCode::Internal => "internal",
     }
 }
@@ -242,6 +245,9 @@ mod tests {
             (ErrorCode::RemoteTerminal, "remote_terminal"),
             (ErrorCode::ResultGone, "result_gone"),
             (ErrorCode::ManifestChanged, "manifest_changed"),
+            (ErrorCode::NotSupported, "not_supported"),
+            (ErrorCode::NoAgentStatus, "no_agent_status"),
+            (ErrorCode::TerminalBusy, "terminal_busy"),
             (ErrorCode::Internal, "internal"),
         ];
         for (code, name) in codes {
@@ -276,6 +282,17 @@ mod tests {
         assert_eq!(code_name(ErrorCode::SettingConflict), "setting_conflict");
         assert_eq!(code_name(ErrorCode::ReadOnly), "read_only");
         for name in ["setting_conflict", "read_only"] {
+            let code: ErrorCode = serde_json::from_str(&format!("\"{name}\"")).expect("decode");
+            assert_eq!(code_name(code), name);
+        }
+    }
+
+    #[test]
+    fn the_v13_codes_have_their_wire_names() {
+        assert_eq!(code_name(ErrorCode::NotSupported), "not_supported");
+        assert_eq!(code_name(ErrorCode::NoAgentStatus), "no_agent_status");
+        assert_eq!(code_name(ErrorCode::TerminalBusy), "terminal_busy");
+        for name in ["not_supported", "no_agent_status", "terminal_busy"] {
             let code: ErrorCode = serde_json::from_str(&format!("\"{name}\"")).expect("decode");
             assert_eq!(code_name(code), name);
         }

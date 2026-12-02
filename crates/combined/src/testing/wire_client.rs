@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     read_message, write_message, Ack, AttachRequestOptions, AttachmentId, ClientMessage, Cursor,
-    DaemonMessage, Display, RequestId, SpacePlugins, TermId, Welcome,
+    DaemonMessage, Display, RequestId, SendPrompt, SpacePlugins, TermId, Welcome,
 };
 
 /// How long a test waits for the daemon to send something before it fails.
@@ -78,6 +78,15 @@ impl WireClient {
     pub fn send(&mut self, message: &ClientMessage) {
         write_message(&mut self.stream, message).unwrap();
         self.stream.flush().unwrap();
+    }
+
+    /// Sends a `send_prompt` for `terminal`.
+    pub fn send_prompt(&mut self, request: RequestId, terminal: TermId, text: &str) {
+        self.send(&ClientMessage::SendPrompt(SendPrompt {
+            request,
+            terminal,
+            text: text.to_owned(),
+        }));
     }
 
     pub fn send_bytes(&mut self, bytes: &[u8]) {
