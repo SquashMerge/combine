@@ -108,7 +108,7 @@ pub use params::{
 pub use plugins::{
     check_plugin, events_descriptor, events_facts, events_param_schema, events_params_digest,
     is_events_reference, panel_descriptor, resolve, Availability, LockInput, PluginFacts, Resolved,
-    EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX, EVENTS_REFERENCE,
+    EVENTS_REFERENCE,
 };
 pub use records::{
     check_result, descriptor_canonical, descriptor_hash, finish_run, format_rfc3339_ms,

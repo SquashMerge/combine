@@ -15,7 +15,7 @@ use super::trust::{Problem, ProblemCode};
 use crate::model::{
     ApprovedPlugin, ContentHash, ManifestError, ManifestErrorKind, PanelType, ParamKind,
     ParamProperty, ParamSchema, PluginInstall, PluginLock, PluginManifest, PluginRef,
-    RefreshPolicy, Release, Scope,
+    RefreshPolicy, Release, Scope, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX,
 };
 use crate::ports::LoadedPlugin;
 
@@ -331,10 +331,6 @@ fn not_installed(
 
 /// The reference of the built-in Events panel.
 pub const EVENTS_REFERENCE: &str = "combine@1/events";
-/// The most events an Events panel keeps.
-pub const EVENTS_KEEP_MAX: u64 = 200;
-/// How many events an Events panel keeps when its `keep` is unset.
-pub const EVENTS_KEEP_DEFAULT: u64 = 50;
 
 /// Whether `reference` is the built-in Events panel: the plugin name `combine` is reserved, so
 /// no install can stand in for it, and any other `combine@N/x` is an ordinary missing plugin.
@@ -343,7 +339,7 @@ pub fn is_events_reference(reference: &PluginRef) -> bool {
 }
 
 /// The Events panel's parameters: `topics`, a string of 1 to [`PATTERNS_MAX`] patterns separated
-/// by single spaces, and `keep`, an integer from 1 to [`EVENTS_KEEP_MAX`].
+/// by single spaces, and `keep`, an integer from 1 to [`EVENTS_KEEP_MAX`], the maximum `ctx.events.recent`'s limit shares.
 pub fn events_param_schema() -> ParamSchema {
     let property = |kind: ParamKind| ParamProperty {
         kind,
@@ -367,8 +363,8 @@ pub fn events_param_schema() -> ParamSchema {
     };
     let keep = ParamProperty {
         minimum: Some(Number::from(1)),
-        maximum: Some(Number::from(EVENTS_KEEP_MAX)),
-        default: Some(Value::from(EVENTS_KEEP_DEFAULT)),
+        maximum: Some(Number::from(EVENTS_KEEP_MAX as u64)),
+        default: Some(Value::from(EVENTS_KEEP_DEFAULT as u64)),
         ..property(ParamKind::Integer)
     };
     ParamSchema {

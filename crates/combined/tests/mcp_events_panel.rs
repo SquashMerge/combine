@@ -205,3 +205,33 @@ fn the_events_panel_is_listed_under_panels_only() {
     }
     assert_eq!(entry("terminal.finished")["listeners"]["panels"], json!([]));
 }
+
+const MARKER: &str = "zq7-marker-4471";
+
+fn holds(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            holds(&path)
+        } else {
+            std::fs::read(&path).is_ok_and(|bytes| {
+                bytes
+                    .windows(MARKER.len())
+                    .any(|window| window == MARKER.as_bytes())
+            })
+        }
+    })
+}
+
+#[test]
+fn no_event_payload_reaches_disk_after_the_events_panel_projects() {
+    let mut world = World::start();
+    world.watch();
+    world.emit("agent/build", json!({"note": MARKER}));
+    let id = world.events_panel(json!({"topics": "agent/build"}));
+    assert_eq!(world.lines(&id, 1).len(), 1);
+    assert!(!holds(world.rig.dir.path()));
+}
