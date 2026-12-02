@@ -120,10 +120,47 @@ fn the_daemon_accepts_the_shipped_manifest() {
         let repo = &panel.params.properties["repo"];
         assert_eq!(repo.setting.as_deref(), Some("github.repo"), "{name}");
         assert!(repo.default.is_none(), "{name}");
-        for good in ["", "SquashMerge/combine", "a/b", "my-org/repo.name_2"] {
+        let longest_owner = format!("{}/b", "o".repeat(39));
+        let longest_name = format!("a/{}", "n".repeat(100));
+        let longest_dotted = format!("a/.{}", "n".repeat(99));
+        let good_values = [
+            "",
+            "SquashMerge/combine",
+            "a/b",
+            "my-org/repo.name_2",
+            "github/.github",
+            "a/.b",
+            "a/..b",
+            "a/_",
+            &longest_owner,
+            &longest_name,
+            &longest_dotted,
+        ];
+        for good in good_values {
             assert_eq!(check_value(repo, &json!(good)), Ok(()), "{name}: {good:?}");
         }
-        for bad in ["combine", "-x/y", "a/b/c", "a/.b", "a b/c", "a/b;rm", "/a"] {
+        // GitHub refuses `.` and `..` as names, and a name over 100 or an owner over 39
+        // characters; a space or a third segment isn't owner/name.
+        let too_long_owner = format!("{}/b", "o".repeat(40));
+        let too_long_name = format!("a/{}", "n".repeat(101));
+        let too_long_dotted = format!("a/.{}", "n".repeat(100));
+        let bad_values = [
+            "combine",
+            "-x/y",
+            "a/-b",
+            "a/b/c",
+            "owner/.",
+            "owner/..",
+            "a b/c",
+            "a/b c",
+            "a/b;rm",
+            "/a",
+            "a/",
+            &too_long_owner,
+            &too_long_name,
+            &too_long_dotted,
+        ];
+        for bad in bad_values {
             assert!(check_value(repo, &json!(bad)).is_err(), "{name}: {bad:?}");
         }
         let columns = panel.columns.as_ref().unwrap().as_array().unwrap();
@@ -465,6 +502,74 @@ async fn the_pull_requests_loader_makes_rows_from_gh_pr_list() {
     );
 }
 
+/// The Checks word for one pull request's rollup, classified as `gh pr checks` does.
+#[tokio::test]
+async fn the_checks_rollup_passes_only_known_passing_states() {
+    let missing_conclusion = json!({"__typename": "CheckRun", "name": "x", "status": "COMPLETED"});
+    let no_state = json!({"__typename": "StatusContext", "context": "ci"});
+    let cases = [
+        (json!([]), "None"),
+        (json!(null), "None"),
+        (
+            json!([
+                check_run("COMPLETED", "SUCCESS"),
+                check_run("COMPLETED", "NEUTRAL"),
+                check_run("COMPLETED", "SKIPPED"),
+                status_context("SUCCESS")
+            ]),
+            "Passing",
+        ),
+        (json!([check_run("COMPLETED", "STALE")]), "Pending"),
+        (json!([check_run("COMPLETED", "SOMETHING_NEW")]), "Pending"),
+        (json!([check_run("COMPLETED", "")]), "Pending"),
+        (json!([missing_conclusion]), "Pending"),
+        (json!([no_state]), "Pending"),
+        (json!([status_context("EXPECTED")]), "Pending"),
+        (json!([check_run("WAITING", "")]), "Pending"),
+        (
+            json!([
+                check_run("COMPLETED", "SUCCESS"),
+                check_run("COMPLETED", "STALE")
+            ]),
+            "Pending",
+        ),
+        (
+            json!([
+                check_run("COMPLETED", "STALE"),
+                check_run("COMPLETED", "FAILURE")
+            ]),
+            "Failing",
+        ),
+        (json!([check_run("COMPLETED", "TIMED_OUT")]), "Failing"),
+        (
+            json!([check_run("COMPLETED", "ACTION_REQUIRED")]),
+            "Failing",
+        ),
+        (
+            json!([check_run("COMPLETED", "STARTUP_FAILURE")]),
+            "Failing",
+        ),
+        (json!([status_context("FAILURE")]), "Failing"),
+        (json!([null, check_run("COMPLETED", "SUCCESS")]), "Passing"),
+    ];
+    let prs: Vec<Value> = cases
+        .iter()
+        .enumerate()
+        .map(|(n, (rollup, _))| pull(n as u64 + 1, false, "", rollup.clone()))
+        .collect();
+    let (report, _) = run_panel(
+        "pull-requests",
+        json!({}),
+        gh_json("github-prs", &json!(prs)),
+    )
+    .await;
+    let valid = valid_of(report);
+    for ((rollup, word), record) in cases.iter().zip(&valid.records) {
+        assert_eq!(record["cells"]["checks"], *word, "{rollup}");
+    }
+    assert_eq!(valid.records.len(), cases.len());
+}
+
 #[tokio::test]
 async fn the_action_runs_loader_makes_rows_from_gh_run_list() {
     let gh = json!([
@@ -766,6 +871,15 @@ fn the_readme_allowlist_entries_parse_and_match_the_manifest() {
             i.map(|i| words[i + 1].clone())
         };
         assert_eq!(at("--limit").as_deref(), Some("50"), "{label}");
+        let base = label.strip_suffix("-repo").unwrap_or(label);
+        let (command, state) = match base {
+            "github-issues" => (["issue", "list"], Some("open")),
+            "github-prs" => (["pr", "list"], Some("open")),
+            "github-runs" => (["run", "list"], None),
+            other => panic!("an unexpected label {other}"),
+        };
+        assert_eq!(words[..2], command, "{label}: the subcommand");
+        assert_eq!(at("--state").as_deref(), state, "{label}");
         let json_fields = at("--json").unwrap_or_else(|| panic!("{label} asks for --json"));
         if let Some(base) = label.strip_suffix("-repo") {
             assert_eq!(at("--repo").as_deref(), Some("{repo}"), "{label}");

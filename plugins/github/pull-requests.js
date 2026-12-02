@@ -13,9 +13,12 @@ const REVIEWS = {
   REVIEW_REQUIRED: "Review required",
 };
 
-// Check run conclusions and status context states that fail a pull request's checks.
+// A check's state is a check run's conclusion once it has completed, else its status, or a
+// commit status context's state. As `gh pr checks` classifies them (api/queries_pr.go): these
+// pass, these fail, and any other state, such as STALE, an unknown word or none, is pending.
+// One difference: gh counts STARTUP_FAILURE as pending; a run that couldn't start fails here.
+const PASSING = ["SUCCESS", "NEUTRAL", "SKIPPED"];
 const FAILING = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
-const PENDING = ["PENDING", "EXPECTED"];
 
 export default async function load(ctx) {
   const repo = repoOf(ctx.params);
@@ -43,21 +46,25 @@ export default async function load(ctx) {
   }));
 }
 
-// One word for a pull request's checks: Failing when any failed, else Pending when any hasn't
-// finished, else Passing; None when it has none.
+// One word for a pull request's checks: Failing when any failed, else Pending when any isn't
+// known to pass, else Passing; None when it has none.
 function checksOf(rollup) {
   if (!Array.isArray(rollup) || rollup.length === 0) return "None";
   let pending = false;
   for (const check of rollup) {
     if (!check) continue;
-    // A check run has a status and a conclusion; a commit status context has a state.
-    const state = text(check.state).toUpperCase();
-    const conclusion = text(check.conclusion).toUpperCase();
-    const status = text(check.status).toUpperCase();
-    if (FAILING.includes(conclusion) || FAILING.includes(state)) return "Failing";
-    if (PENDING.includes(state) || (status !== "" && status !== "COMPLETED")) pending = true;
+    const state = stateOf(check);
+    if (FAILING.includes(state)) return "Failing";
+    if (!PASSING.includes(state)) pending = true;
   }
   return pending ? "Pending" : "Passing";
+}
+
+// A check run has a status, and a conclusion once COMPLETED; a status context has a state.
+function stateOf(check) {
+  const status = text(check.status).toUpperCase();
+  if (status === "") return text(check.state).toUpperCase();
+  return status === "COMPLETED" ? text(check.conclusion).toUpperCase() : status;
 }
 
 // --- The same helpers in every loader of this plugin: a loader may import only
