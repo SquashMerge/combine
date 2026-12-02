@@ -4,15 +4,19 @@
 use std::collections::BTreeMap;
 
 use combine_protocol::{
-    CreatedBy, DaemonMessage, ErrorCode, PanelError, PanelLifetime, PanelState, Panels, Renderer,
-    RequestId, SkippedPanel, WireMessage,
+    CreatedBy, DaemonMessage, ErrorCode, PanelError, PanelLifetime, PanelState, Panels, ParamType,
+    PluginAvailability, PluginScope, Renderer, RequestId, ScalarValue, SettingsState, SkippedPanel,
+    StringFormat, WireMessage,
 };
 use combined::core::{
     closed_summary, panel_reply, panel_summary, panels_loading, panels_message, pin_answer,
-    PanelApiError, PanelList, PanelView, CLOSED_TRIMMED, PANELS_LOADING, PIN_UNDONE,
-    SKIPPED_TRIMMED, TRIMMED_REASON,
+    space_plugins, ListedAvailability, ListedPlugin, ListedType, PanelApiError, PanelList,
+    PanelView, SettingsView, SpaceListing, CLOSED_TRIMMED, PANELS_LOADING, PIN_UNDONE,
+    PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED, TRIMMED_REASON,
 };
-use combined::model::{Lifetime, PanelBody, SpaceId, ViewPanelFile};
+use combined::model::{
+    parse_plugin_manifest, Lifetime, PanelBody, Release, Scope, SpaceId, ViewPanelFile,
+};
 
 fn view(space: &SpaceId, id: &str, state: PanelState) -> PanelView {
     PanelView {
@@ -537,5 +541,199 @@ fn pin_answer_maps_every_outcome() {
             error_of(pin_answer(request, &space, "p", Err(error))),
             (code, text)
         );
+    }
+}
+
+const RICH_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0","capabilities":{"cli":[]},
+"panels":{"issues":{"title":"Issues","produces":"combine/issue@1","loader":"l.js",
+ "params":{"type":"object","additionalProperties":false,"required":["project"],"properties":{
+  "project":{"type":"string","title":"Project","description":"The key","pattern":"^[A-Z]+$",
+   "minLength":2,"maxLength":8,"x-combine-setting":"jira.project"},
+  "since":{"type":"string","format":"date-time"},
+  "home":{"type":"string","format":"uri","enum":["https://a.example","https://b.example"]},
+  "limit":{"type":"integer","minimum":1,"maximum":500,"default":100},
+  "ratio":{"type":"number","const":0.5},
+  "live":{"type":"boolean","default":true}}}}}}"#;
+
+fn listed_type() -> ListedType {
+    let manifest = parse_plugin_manifest(RICH_PLUGIN.as_bytes()).unwrap();
+    let panel = &manifest.panels["issues"];
+    ListedType {
+        reference: "jira@1/issues".to_owned(),
+        panel_type: "issues".to_owned(),
+        title: panel.title.clone(),
+        produces: panel.produces.clone(),
+        params: panel.params.clone(),
+    }
+}
+
+fn listed_plugin(name: &str, types: Vec<ListedType>) -> ListedPlugin {
+    ListedPlugin {
+        name: name.to_owned(),
+        major: 1,
+        release: Release {
+            major: 1,
+            minor: 2,
+            patch: 0,
+        },
+        scope: Scope::Host,
+        description: Some("about it".to_owned()),
+        availability: ListedAvailability::Available,
+        message: None,
+        types,
+    }
+}
+
+fn listing(plugins: Vec<ListedPlugin>) -> SpaceListing {
+    SpaceListing {
+        plugins,
+        settings: SettingsView::Loaded(BTreeMap::from([(
+            "jira.project".to_owned(),
+            serde_json::json!("ABC"),
+        )])),
+    }
+}
+
+fn plugins_of(message: DaemonMessage) -> combine_protocol::SpacePlugins {
+    match message {
+        DaemonMessage::SpacePlugins(plugins) => plugins,
+        other => panic!("not a space_plugins: {other:?}"),
+    }
+}
+
+#[test]
+fn space_plugins_maps_the_listing_and_its_parameters() {
+    let space = SpaceId("/work/p".to_owned());
+    let message = space_plugins(
+        Some(RequestId(7)),
+        &space,
+        &listing(vec![listed_plugin("jira", vec![listed_type()])]),
+    );
+    assert!(message.encode().is_ok());
+    let plugins = plugins_of(message);
+    assert_eq!(plugins.request, Some(RequestId(7)));
+    assert_eq!(plugins.space, "/work/p");
+    assert!(plugins.skipped.is_empty());
+    assert_eq!(plugins.settings.state, SettingsState::Loaded);
+    assert_eq!(
+        plugins.settings.values["jira.project"],
+        ScalarValue::String("ABC".to_owned())
+    );
+    let entry = &plugins.plugins[0];
+    assert_eq!(
+        (entry.name.as_str(), entry.major, entry.release.as_str()),
+        ("jira", 1, "1.2.0")
+    );
+    assert_eq!(entry.scope, PluginScope::Host);
+    assert_eq!(entry.availability, PluginAvailability::Available);
+    assert_eq!(entry.message, None);
+    let kind = &entry.types[0];
+    assert_eq!(kind.reference, "jira@1/issues");
+    let names: Vec<&str> = kind.params.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["home", "limit", "live", "project", "ratio", "since"]
+    );
+    let param = |name: &str| kind.params.iter().find(|p| p.name == name).unwrap();
+    let project = param("project");
+    assert!(project.required);
+    assert_eq!(project.kind, ParamType::String);
+    assert_eq!(project.setting.as_deref(), Some("jira.project"));
+    assert_eq!(project.pattern.as_deref(), Some("^[A-Z]+$"));
+    assert_eq!((project.min_length, project.max_length), (Some(2), Some(8)));
+    assert_eq!(project.title.as_deref(), Some("Project"));
+    assert!(!param("limit").required);
+    assert_eq!(
+        param("limit").default,
+        Some(ScalarValue::Number(100.into()))
+    );
+    assert_eq!(param("since").format, Some(StringFormat::DateTime));
+    assert_eq!(param("home").format, Some(StringFormat::Uri));
+    assert_eq!(param("home").enum_values.as_ref().map(Vec::len), Some(2));
+    assert!(param("ratio").const_value.is_some());
+    assert_eq!(param("live").kind, ParamType::Boolean);
+}
+
+#[test]
+fn space_plugins_says_why_the_settings_are_not_loaded() {
+    let space = SpaceId("/work/p".to_owned());
+    let state = |settings| {
+        let plugins = plugins_of(space_plugins(
+            None,
+            &space,
+            &SpaceListing {
+                plugins: Vec::new(),
+                settings,
+            },
+        ));
+        (plugins.settings.state, plugins.settings.reason)
+    };
+    assert_eq!(state(SettingsView::Loading), (SettingsState::Loading, None));
+    assert_eq!(state(SettingsView::Missing), (SettingsState::Missing, None));
+    assert_eq!(
+        state(SettingsView::Unusable("bad".to_owned())),
+        (SettingsState::Unusable, Some("bad".to_owned()))
+    );
+}
+
+fn crowded(count: usize) -> SpaceListing {
+    let kind = listed_type();
+    // One long description per plugin makes the list pass one frame at a few dozen plugins.
+    let long = "d".repeat(40_000);
+    let mut plugins = Vec::new();
+    for n in 0..count {
+        let mut plugin = listed_plugin(&format!("plug{n:03}"), vec![kind.clone()]);
+        plugin.description = Some(long.clone());
+        plugins.push(plugin);
+    }
+    listing(plugins)
+}
+
+#[test]
+fn a_list_over_one_frame_keeps_the_longest_prefix_and_names_the_rest() {
+    let space = SpaceId("/work/p".to_owned());
+    let all = crowded(64);
+    let plugins = plugins_of(space_plugins(Some(RequestId(3)), &space, &all));
+    assert!(!plugins.plugins.is_empty() && plugins.plugins.len() < 64);
+    assert_eq!(plugins.request, Some(RequestId(3)));
+    let kept = plugins.plugins.len();
+    assert_eq!(plugins.skipped.len(), 64 - kept);
+    for (offset, skipped) in plugins.skipped.iter().enumerate() {
+        assert_eq!(skipped.plugin, format!("plug{:03}@1", kept + offset));
+        assert_eq!(skipped.reason, PLUGINS_TRIMMED_REASON);
+    }
+    let message = DaemonMessage::SpacePlugins(plugins.clone());
+    assert!(message.encode().is_ok());
+    // One more plugin would not have fitted.
+    let mut more = plugins.clone();
+    more.plugins.push(
+        plugins_of(space_plugins(None, &space, &crowded(1)))
+            .plugins
+            .remove(0),
+    );
+    more.skipped.remove(0);
+    assert!(DaemonMessage::SpacePlugins(more).encode().is_err());
+}
+
+#[test]
+fn a_list_that_fits_has_nothing_skipped() {
+    let space = SpaceId("/work/p".to_owned());
+    let plugins = plugins_of(space_plugins(None, &space, &crowded(3)));
+    assert_eq!(plugins.plugins.len(), 3);
+    assert!(plugins.skipped.is_empty());
+}
+
+#[test]
+fn a_message_that_cannot_be_framed_at_all_is_an_internal_error() {
+    let space = SpaceId("/work/p".to_owned());
+    let mut huge = listing(Vec::new());
+    huge.settings = SettingsView::Unusable("x".repeat(1_100_000));
+    match space_plugins(Some(RequestId(9)), &space, &huge) {
+        DaemonMessage::Error(error) => {
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert_eq!(error.message, PLUGINS_UNFRAMEABLE);
+            assert_eq!(error.request, Some(RequestId(9)));
+        }
+        other => panic!("not an error: {other:?}"),
     }
 }

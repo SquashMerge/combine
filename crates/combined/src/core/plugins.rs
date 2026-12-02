@@ -183,6 +183,88 @@ fn facts_of(
     }
 }
 
+/// The project's install of `name` for `space` and the host's, if there are any.
+fn installs_named<'a>(
+    name: &str,
+    space: &str,
+    plugins: &'a [LoadedPlugin],
+) -> (Option<&'a LoadedPlugin>, Option<&'a LoadedPlugin>) {
+    let named = |loaded: &&LoadedPlugin| loaded.install.name == name;
+    let project = plugins
+        .iter()
+        .filter(named)
+        .find(|loaded| matches!(&loaded.install.scope, Scope::Project(path) if path == space));
+    let host = plugins
+        .iter()
+        .filter(named)
+        .find(|loaded| loaded.install.scope == Scope::Host);
+    (project, host)
+}
+
+/// The install of `name` at `major` that serves `space`: the project's when its major matches,
+/// else the host's.
+pub fn chosen_install<'a>(
+    name: &str,
+    major: u32,
+    space: &str,
+    plugins: &'a [LoadedPlugin],
+) -> Option<&'a LoadedPlugin> {
+    let (project, host) = installs_named(name, space, plugins);
+    [project, host]
+        .into_iter()
+        .flatten()
+        .find(|loaded| loaded.install.release.major == major)
+}
+
+/// The approved copy of a chosen install when it can be used: its files verified, and the
+/// lockfile, if it pins the plugin, agreeing with it. The error is what stops it and the problem
+/// to show.
+pub fn usable_install<'a>(
+    loaded: &'a LoadedPlugin,
+    lock: &LockInput<'_>,
+) -> Result<&'a Arc<ApprovedPlugin>, Box<(Availability, Problem)>> {
+    let install = &loaded.install;
+    let name = install.name.as_str();
+    let word = scope_word(&install.scope);
+    let plugin = match &loaded.approved {
+        Ok(plugin) => plugin,
+        Err(reason) => {
+            return Err(Box::new((
+                Availability::Unavailable,
+                Problem::new(
+                    ProblemCode::PluginUnavailable,
+                    format!(
+                        "{name} {} ({word}) can't be used: {reason}",
+                        install.release
+                    ),
+                ),
+            )));
+        }
+    };
+    if let LockInput::Loaded(pinned) = lock {
+        let mismatch = pinned
+            .entries
+            .get(name)
+            .filter(|entry| entry.release != install.release || entry.hash != install.hash);
+        if let Some(entry) = mismatch {
+            return Err(Box::new((
+                Availability::LockfileMismatch,
+                Problem::new(
+                    ProblemCode::LockfileMismatch,
+                    format!(
+                        "the project's plugins.lock.json pins {name} {} with plugin hash {}\u{2026}, but the installed {name} is {} with plugin hash {}\u{2026} ({word})",
+                        entry.release,
+                        short(&entry.hash),
+                        install.release,
+                        short(&install.hash),
+                    ),
+                ),
+            )));
+        }
+    }
+    Ok(plugin)
+}
+
 /// Resolves `reference` for the space `space`: the project's install if its major matches, else
 /// the host's. Then, in order: the install's files usable, the lockfile agreeing, the panel type
 /// existing. An unusable lockfile stops every reference before that.
@@ -202,60 +284,22 @@ pub fn resolve<'a>(
             ),
         )));
     }
-    let named = |loaded: &&LoadedPlugin| loaded.install.name == name;
-    let project = plugins
-        .iter()
-        .filter(named)
-        .find(|loaded| matches!(&loaded.install.scope, Scope::Project(path) if path == space));
-    let host = plugins
-        .iter()
-        .filter(named)
-        .find(|loaded| loaded.install.scope == Scope::Host);
-    let chosen = [project, host]
-        .into_iter()
-        .flatten()
-        .find(|loaded| loaded.install.release.major == reference.major);
-    let Some(loaded) = chosen else {
+    let Some(loaded) = chosen_install(name, reference.major, space, plugins) else {
+        let (project, host) = installs_named(name, space, plugins);
         return Err(Box::new(not_installed(reference, project, host)));
     };
     let install = &loaded.install;
     let word = scope_word(&install.scope);
-    let plugin = match &loaded.approved {
+    let plugin = match usable_install(loaded, lock) {
         Ok(plugin) => plugin,
-        Err(reason) => {
+        Err(stopped) => {
+            let (availability, problem) = *stopped;
             return Err(Box::new((
-                facts_of(reference, Availability::Unavailable, Some(install)),
-                Problem::new(
-                    ProblemCode::PluginUnavailable,
-                    format!(
-                        "{name} {} ({word}) can't be used: {reason}",
-                        install.release
-                    ),
-                ),
+                facts_of(reference, availability, Some(install)),
+                problem,
             )));
         }
     };
-    if let LockInput::Loaded(pinned) = lock {
-        let mismatch = pinned
-            .entries
-            .get(name)
-            .filter(|entry| entry.release != install.release || entry.hash != install.hash);
-        if let Some(entry) = mismatch {
-            return Err(Box::new((
-                facts_of(reference, Availability::LockfileMismatch, Some(install)),
-                Problem::new(
-                    ProblemCode::LockfileMismatch,
-                    format!(
-                        "the project's plugins.lock.json pins {name} {} with plugin hash {}\u{2026}, but the installed {name} is {} with plugin hash {}\u{2026} ({word})",
-                        entry.release,
-                        short(&entry.hash),
-                        install.release,
-                        short(&install.hash),
-                    ),
-                ),
-            )));
-        }
-    }
     let Some(panel_type) = plugin.manifest.panels.get(&reference.panel_type) else {
         return Err(Box::new((
             facts_of(reference, Availability::UnknownPanelType, Some(install)),
