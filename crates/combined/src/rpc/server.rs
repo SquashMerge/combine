@@ -50,9 +50,9 @@ use crate::core::{
     PluginPanelStatus, ProjectOrder, ProjectionInput, RecordTypeRegistry, RefreshRefusal,
     Refreshed, RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDone, RunOrder,
     RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SendTicket,
-    SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush, SubscribeRefusal,
-    SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList,
-    UserApproval, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
+    SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush, SubscribeRefusal, SubscribeRequest,
+    Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList, UserApproval, WatchError,
+    BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
 };
 use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
 use crate::model::{
@@ -2915,12 +2915,7 @@ impl Server {
     /// The space's topics with who listens to them, agents by subscription and panels and
     /// loaders by trigger, and the payload type each trigger schema gives an `agent/` topic.
     fn topic_list(&self, space: &SpaceId, now: Millis) -> TopicList {
-        let subscribed = self.delivery.listened(space);
-        let mut candidates: BTreeSet<String> = BUILT_IN_TOPICS
-            .iter()
-            .map(|built_in| built_in.topic.to_owned())
-            .collect();
-        candidates.extend(subscribed.iter().map(|entry| entry.topic.clone()));
+        let mut candidates: BTreeSet<String> = BTreeSet::new();
         for status in self.scheduler.statuses(space, now) {
             if let Some(RefreshPolicy::OnEvent { triggers }) =
                 status.run.as_ref().map(|run| &run.policy)
@@ -2933,6 +2928,13 @@ impl Server {
                 );
             }
         }
+        let subscribed = self.delivery.listened_with(space, &candidates);
+        candidates.extend(
+            BUILT_IN_TOPICS
+                .iter()
+                .map(|built_in| built_in.topic.to_owned()),
+        );
+        candidates.extend(subscribed.iter().map(|entry| entry.topic.clone()));
         let triggered: Vec<ListenedTopic> = candidates
             .into_iter()
             .filter_map(|topic| {

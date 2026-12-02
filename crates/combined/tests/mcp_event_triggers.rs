@@ -15,10 +15,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use combined::model::{Scope, SpaceId};
-use combined::testing::{FixedHostTrust, HeldLoaderEngine};
+use combine_protocol::TermId;
+use combined::model::{AgentState, AgentStatus, Scope, SpaceId};
+use combined::rpc::ServeOptions;
+use combined::testing::{FakeConfig, FixedHostTrust, HeldLoaderEngine};
 use mcp_era::Era;
-use mcp_support::{cwd_caller, wire_options, McpWire, ToolResult};
+use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire, ToolResult};
 use panel_support::{PanelRig, PanelServerConfig, START_WALL_MS};
 use serde_json::{json, Value};
 
@@ -31,6 +33,7 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
  "plain":{"title":"Plain","produces":"combine/log@1","loader":"l.js"}}}"#;
 const LOADER: &str = "export default function load(ctx) { return []; }";
 const WAIT: Duration = Duration::from_secs(5);
+const APP: &str = "combinetest";
 const MARKER: &str = "zq7-marker-4471";
 
 fn panel_json(plugin: &str) -> String {
@@ -47,22 +50,28 @@ struct World {
     trust: Arc<FixedHostTrust>,
     engine: HeldLoaderEngine,
     wire: McpWire,
+    terminal: TermId,
     space: SpaceId,
     era: Era,
 }
 
 impl World {
     fn start(era: Era) -> World {
+        World::start_on(era, FakeConfig::default(), wire_options())
+    }
+
+    fn start_on(era: Era, backend: FakeConfig, options: ServeOptions) -> World {
         let trust = Arc::new(FixedHostTrust::new());
         trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
         let engine = HeldLoaderEngine::new();
-        let rig = PanelRig::with_config(PanelServerConfig {
-            options: wire_options(),
+        let config = PanelServerConfig {
+            options,
             host_trust: Some(trust.clone()),
             loader_engine: Some(Arc::new(engine.clone())),
             ..PanelServerConfig::default()
-        });
-        rig.spawn_terminal();
+        };
+        let rig = PanelRig::with_config_and_backend(config, backend);
+        let terminal = rig.spawn_terminal();
         let mut wire = McpWire::open(&rig, cwd_caller(&rig), era);
         wire.wait_loaded();
         let space = rig.space.clone();
@@ -71,6 +80,7 @@ impl World {
             trust,
             engine,
             wire,
+            terminal,
             space,
             era,
         }
@@ -382,6 +392,46 @@ fn list_event_topics_lists_panels_and_loaders_and_types_agent_topics_from_trigge
 }
 
 both_eras!(list_event_topics_lists_panels_and_loaders_and_types_agent_topics_from_trigger_schemas);
+
+fn list_event_topics_lists_a_prefix_subscriber_on_a_topic_only_a_panel_introduces(era: Era) {
+    let mut backend = FakeConfig::default();
+    backend.capabilities.agent_state = true;
+    backend.capabilities.prompt_delivery = true;
+    let options = ServeOptions {
+        extra_verified_apps: vec![APP.to_owned()],
+        ..wire_options()
+    };
+    let mut world = World::start_on(era, backend, options);
+    world.rig.control.set_agent(
+        &world.terminal,
+        Some(AgentStatus {
+            app: Some(APP.to_owned()),
+            ..AgentStatus::new(AgentState::Working)
+        }),
+    );
+    let mut agent = McpWire::open(
+        &world.rig,
+        terminal_caller(&world.rig, &world.terminal),
+        era,
+    );
+    agent.wait_loaded();
+    let subscribed = agent.tool("subscribe_events", json!({"topics": ["agent/*"]}));
+    assert!(!subscribed.is_error, "{}", subscribed.body);
+    let terminal = subscribed.body["terminal"].clone();
+    world.approved("p1", "jira@1/build", 0);
+
+    let listed = world.wire.tool("list_event_topics", json!({}));
+    assert!(!listed.is_error, "{}", listed.body);
+    let topics = listed.body["topics"].as_array().unwrap();
+    let build = topics
+        .iter()
+        .find(|topic| topic["topic"] == "agent/build")
+        .unwrap();
+    assert_eq!(build["listeners"]["panels"], json!(["p1"]));
+    assert_eq!(build["listeners"]["agents"], json!([terminal]), "{build}");
+}
+
+both_eras!(list_event_topics_lists_a_prefix_subscriber_on_a_topic_only_a_panel_introduces);
 
 fn panel_status_shows_on_event_dropped_and_run_cursors(era: Era) {
     let mut world = World::start(era);

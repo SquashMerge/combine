@@ -3503,6 +3503,33 @@ fn events_while_a_projection_is_in_flight_are_dropped() {
 }
 
 #[test]
+fn a_late_projection_of_a_removed_panel_never_replaces_its_replacements_result() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    events_panel(&mut rig, &a, "terminal.*", NONE);
+    let old = rig.take_projects().remove(0);
+    rig.now = 5_000;
+    rig.finished(&a);
+    rig.panels(&a, &[]);
+    rig.pull();
+    events_panel(&mut rig, &a, "agent/new", NONE);
+    let replacement = rig.take_projects().remove(0);
+    assert_eq!(
+        replacement.generation, old.generation,
+        "the same ID starts again at the same generation"
+    );
+    assert_ne!(replacement.ticket, old.ticket);
+    rig.project(&replacement);
+    let good = rig.sched.last_good(&a, "e").unwrap();
+    assert_eq!(good.records, Some(0));
+    rig.project(&old);
+    let good = rig.sched.last_good(&a, "e").unwrap();
+    assert_eq!(good.records, Some(0), "the old rows didn't replace it");
+    assert!(!good.text.contains("terminal.finished"));
+    assert!(!rig.status(&a, "e").run.unwrap().running);
+}
+
+#[test]
 fn refresh_while_in_flight_orders_exactly_one_more() {
     let mut rig = Rig::new(spec());
     let a = rig.open("/work/a");

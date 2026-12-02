@@ -1266,6 +1266,12 @@ impl EventDelivery {
     /// own topic; a prefix pattern adds its terminal to every listed topic it matches and lists
     /// none of its own.
     pub fn listened(&self, space: &SpaceId) -> Vec<ListenedTopic> {
+        self.listened_with(space, &BTreeSet::new())
+    }
+
+    /// [`Self::listened`], also looking up the terminals of every valid topic in `extra`, the
+    /// topics other listeners introduce, so a prefix pattern is matched against them too.
+    pub fn listened_with(&self, space: &SpaceId, extra: &BTreeSet<String>) -> Vec<ListenedTopic> {
         let subs: Vec<&Sub> = self
             .subs
             .values()
@@ -1275,6 +1281,12 @@ impl EventDelivery {
             .iter()
             .map(|built_in| built_in.topic.to_owned())
             .collect();
+        topics.extend(
+            extra
+                .iter()
+                .filter(|topic| classify_topic(topic).is_ok())
+                .cloned(),
+        );
         for sub in &subs {
             for pattern in &sub.patterns {
                 if !is_prefix_pattern(pattern) && classify_topic(pattern).is_ok() {

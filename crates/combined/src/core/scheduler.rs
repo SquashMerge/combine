@@ -150,6 +150,10 @@ pub struct ProjectOrder {
     pub space: SpaceId,
     pub panel: String,
     pub generation: u64,
+    /// Which projection this is, unique across the scheduler: [`Scheduler::apply_projection`]
+    /// keeps a result only from the projection its panel's entry waits on, so a panel removed
+    /// and added again under the same ID is never given its predecessor's result.
+    pub ticket: u64,
     /// What the result is drawn by: `combine/log@1`.
     pub descriptor: Descriptor,
     /// The panel's topic patterns.
@@ -609,12 +613,13 @@ struct PanelSched {
 #[derive(Default)]
 struct ProjectionState {
     wanted: bool,
-    in_flight: bool,
+    /// The ticket of the projection being made.
+    in_flight: Option<u64>,
 }
 
 impl ProjectionState {
     fn busy(&self) -> bool {
-        self.wanted || self.in_flight
+        self.wanted || self.in_flight.is_some()
     }
 }
 
@@ -691,6 +696,7 @@ pub struct Scheduler {
     running: BTreeMap<RunTicket, RunSlot>,
     busy_until: Option<Millis>,
     next_ticket: u64,
+    next_projection: u64,
     trust: HostTrustSnapshot,
     overlay: BTreeMap<String, ManifestApproval>,
     effects: Vec<SchedulerEffect>,
@@ -928,6 +934,7 @@ impl Scheduler {
             running: BTreeMap::new(),
             busy_until: None,
             next_ticket: 1,
+            next_projection: 1,
             trust: HostTrustSnapshot::missing(),
             overlay: BTreeMap::new(),
             effects: Vec::new(),
@@ -1873,13 +1880,14 @@ impl Scheduler {
     /// Orders the projections that are wanted and not in flight.
     fn dispatch_projections(&mut self, now: Millis) {
         for key in std::mem::take(&mut self.projections) {
+            let ticket = self.next_projection;
             let Some(panel) = self.panel_mut(&key) else {
                 continue;
             };
             if !panel.projection.wanted {
                 continue;
             }
-            if panel.projection.in_flight {
+            if panel.projection.in_flight.is_some() {
                 self.projections.insert(key);
                 continue;
             }
@@ -1902,11 +1910,14 @@ impl Scheduler {
                 panel.gate.started(now);
                 trigger.cursor
             });
-            panel.projection.in_flight = true;
+            panel.projection.in_flight = Some(ticket);
+            let generation = panel.generation;
+            self.next_projection += 1;
             let order = ProjectOrder {
                 space: key.0,
                 panel: key.1,
-                generation: panel.generation,
+                generation,
+                ticket,
                 descriptor,
                 patterns,
                 keep,
@@ -2190,9 +2201,11 @@ impl Scheduler {
         self.note_space(&key.0);
     }
 
-    /// An Events panel's projection landed: `through` is the ring head it read to. It is kept
-    /// if the panel's generation is still the order's; a request or a changed param since has
-    /// moved it on, and the one more projection that asked for is ordered now.
+    /// An Events panel's projection landed: `through` is the ring head it read to. It counts
+    /// only if the panel's entry still waits on the order's ticket, so one for a panel since
+    /// removed, even if the ID is back, is dropped. It is kept if the panel's generation is
+    /// still the order's; a request or a changed param since has moved it on, and the one more
+    /// projection that asked for is ordered now.
     pub fn apply_projection(
         &mut self,
         order: &ProjectOrder,
@@ -2204,7 +2217,10 @@ impl Scheduler {
         let Some(panel) = self.panel_mut(&key) else {
             return;
         };
-        panel.projection.in_flight = false;
+        if panel.projection.in_flight != Some(order.ticket) {
+            return;
+        }
+        panel.projection.in_flight = None;
         let current = panel.generation == order.generation;
         let hash = panel
             .eval
@@ -2448,7 +2464,7 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
         generation: panel.generation,
         queued: panel.queued.is_some(),
         deferred: panel.deferred.is_some(),
-        running: panel.running.is_some() || panel.projection.in_flight,
+        running: panel.running.is_some() || panel.projection.in_flight.is_some(),
         dropped: panel.gate.dropped(),
         last: panel.last.clone(),
         last_good: panel.last_good.as_ref().map(|good| {
