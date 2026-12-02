@@ -12,6 +12,9 @@ import {
 /** How long a run of key nudges waits before it is sent as one `set_ratio`. */
 export const NUDGE_DEBOUNCE_MS = 300;
 
+/** How far a press must move before it is a drag. */
+const DRAG_THRESHOLD_PX = 2;
+
 /** A ratio this close to the pushed one is the same ratio. */
 const SAME_RATIO = 1e-9;
 
@@ -134,12 +137,11 @@ export function useSplitResize({ dir, pushed, leaves, disabled, onSetRatio }: Op
   const onPointerDown = (event: PointerEvent<HTMLDivElement>): void => {
     if (disabled || event.button !== 0) return;
     event.preventDefault();
-    stopTimer();
+    // A press is a new edit only once it moves: until then an earlier edit's pending nudge and
+    // its refusal are left alone.
     if (typeof event.currentTarget.setPointerCapture === 'function') {
       event.currentTarget.setPointerCapture(event.pointerId);
     }
-    chosen.current = ratio;
-    edit.current += 1;
     drag.current = {
       pointer: event.pointerId,
       from: dir === 'h' ? event.clientX : event.clientY,
@@ -147,7 +149,6 @@ export function useSplitResize({ dir, pushed, leaves, disabled, onSetRatio }: Op
       available: measure(),
       moved: false,
     };
-    holding.current = true;
     setDragging(true);
   };
 
@@ -155,7 +156,14 @@ export function useSplitResize({ dir, pushed, leaves, disabled, onSetRatio }: Op
     const current = drag.current;
     if (current === null || current.pointer !== event.pointerId || !(current.available > 0)) return;
     const at = dir === 'h' ? event.clientX : event.clientY;
-    current.moved = true;
+    if (!current.moved) {
+      if (Math.abs(at - current.from) < DRAG_THRESHOLD_PX) return;
+      current.moved = true;
+      current.startRatio = holding.current ? chosen.current : latest.current.ratio;
+      stopTimer();
+      edit.current += 1;
+      holding.current = true;
+    }
     preview(
       clampRatio(current.startRatio + (at - current.from) / current.available, ratioLimits(dir, current.available)),
     );
@@ -170,7 +178,6 @@ export function useSplitResize({ dir, pushed, leaves, disabled, onSetRatio }: Op
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     if (current.moved) send(chosen.current);
-    else holding.current = false;
   };
 
   const onPointerCancel = (event: PointerEvent<HTMLDivElement>): void => {

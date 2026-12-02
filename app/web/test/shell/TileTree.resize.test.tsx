@@ -213,6 +213,20 @@ describe('split divider', () => {
       expect(flexes()[0]).toBe('0.25 1 0px');
     });
 
+    it('lets a refusal that arrives during a press that never moves put the pushed ratio back', () => {
+      const { divider, onSetRatio, flexes } = mount({ ratio: 0.5 });
+      down(divider, 100);
+      move(divider, 172);
+      up(divider, 172);
+      expect(flexes()[0]).toBe('0.59 1 0px');
+      const refuse = onSetRatio.mock.calls[0]?.[2] as () => void;
+      down(divider, 172);
+      act(() => refuse());
+      up(divider, 172);
+      expect(flexes()[0]).toBe('0.5 1 0px');
+      expect(onSetRatio).toHaveBeenCalledTimes(1);
+    });
+
     it('cancels a drag, sending nothing, when the split it addresses changes', () => {
       const { divider, onSetRatio, flexes, rerenderRoot } = mount({ ratio: 0.25 });
       down(divider, 100);
@@ -269,6 +283,16 @@ describe('split divider', () => {
       act(() => vi.advanceTimersByTime(NUDGE_DEBOUNCE_MS));
       expect(onSetRatio).toHaveBeenCalledTimes(1);
       expect(onSetRatio.mock.calls[0]?.slice(0, 2)).toEqual([['t1', 't2'], expect.closeTo(0.6, 10)]);
+    });
+
+    it('still sends a pending nudge when a press on the divider never moves', () => {
+      const { divider, onSetRatio } = mount({ ratio: 0.48 });
+      fireEvent.keyDown(divider, { key: 'ArrowRight' });
+      down(divider, 100);
+      up(divider, 100);
+      act(() => vi.advanceTimersByTime(NUDGE_DEBOUNCE_MS));
+      expect(onSetRatio).toHaveBeenCalledTimes(1);
+      expect(onSetRatio.mock.calls[0]?.slice(0, 2)).toEqual([['t1', 't2'], expect.closeTo(0.5, 10)]);
     });
 
     it('moves a stacked split with Up and Down only', () => {
