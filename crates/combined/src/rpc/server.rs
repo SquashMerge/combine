@@ -3580,6 +3580,9 @@ mod tests {
                 plugin: None,
             })
             .expect("a descriptor"),
+            trigger: None,
+            declared: Arc::from(Vec::<String>::new()),
+            recent_through: None,
         }
     }
 

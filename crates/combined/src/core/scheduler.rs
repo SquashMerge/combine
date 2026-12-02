@@ -9,16 +9,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::event_bus::EventBus;
+use super::event_delivery::pattern_matches;
+use super::event_triggers::{
+    check_payload, compile_triggers, payload_passes, trigger_listeners, CompiledTrigger, EventGate,
+    GateDecision, TableEntry, TriggerCursor, TriggerEvent, TriggerListeners, TriggerRejection,
+};
 use super::panel_store::{PanelApiError, PluginPanelEntry};
 use super::params::{check_panel_params, resolve_params, ResolvedParam, SettingsInput};
 use super::plugins::{panel_descriptor, resolve, LockInput, PluginFacts};
-use super::records::{descriptor_hash, Descriptor, TABLE_RECORDS_MAX};
+use super::records::{descriptor_hash, Descriptor, Schema, TABLE_RECORDS_MAX};
 use super::trust::{
     agent_approval, user_approval, ExecutionManifest, Problem, ProblemCode, TrustView,
 };
 use crate::model::{
-    parse_plugin_lock, parse_space_settings, ManifestApproval, Millis, Origin, PluginLock,
-    PluginPanelFile, RefreshPolicy, SpaceFile, SpaceId, SpaceSettings,
+    parse_plugin_lock, parse_space_settings, EventCursor, ManifestApproval, Millis, Origin,
+    PluginLock, PluginPanelFile, Provenance, RefreshPolicy, SpaceFile, SpaceId, SpaceSettings,
 };
 use crate::ports::{HostTrustSnapshot, StoreError, StoredFile, ENGINE_CONCURRENCY};
 use combine_protocol::PanelState;
@@ -120,6 +126,15 @@ pub struct RunOrder {
     /// The CLI labels the plugin declares.
     pub allowed_cli: Vec<String>,
     pub descriptor: Descriptor,
+    /// The event that started the run, with the envelope captured when it was admitted; `None`
+    /// for an initial load, an interval refresh or a request. Boxed so a [`SchedulerEffect`]
+    /// stays small.
+    pub trigger: Option<Box<TriggerEvent>>,
+    /// The panel's trigger topics, in manifest order; empty for a panel with no `on_event`.
+    pub declared: Arc<[String]>,
+    /// The space's ring head when the run was dispatched: the newest event `ctx.events.recent`
+    /// may read. `None` while the space had no bus.
+    pub recent_through: Option<EventCursor>,
 }
 
 /// What the caller is to do for the scheduler.
@@ -188,6 +203,10 @@ pub struct LastRun {
     pub finished_unix_ms: u64,
     pub records: Option<usize>,
     pub errors: Option<usize>,
+    /// The event that started the run.
+    pub event: Option<EventCursor>,
+    /// The ring head the run could read up to.
+    pub recent_through: Option<EventCursor>,
 }
 
 /// The last result of a panel that was `ok` or `partial`, held in memory only.
@@ -208,6 +227,10 @@ pub struct LastGood {
     /// What the result is drawn by, and its hash.
     pub descriptor: Arc<Descriptor>,
     pub descriptor_hash: String,
+    /// The event that started the run that made the result.
+    pub event: Option<EventCursor>,
+    /// The ring head that run could read up to.
+    pub recent_through: Option<EventCursor>,
 }
 
 /// How the last good result stands against the panel's latest run.
@@ -237,6 +260,8 @@ pub struct LastGoodStatus {
     pub records: Option<usize>,
     pub errors: Option<usize>,
     pub mark: LastGoodMark,
+    pub event: Option<EventCursor>,
+    pub recent_through: Option<EventCursor>,
 }
 
 /// Where a panel's runs stand.
@@ -248,6 +273,8 @@ pub struct RunStatus {
     /// Taken out of the full queue; queued again when there is room.
     pub deferred: bool,
     pub running: bool,
+    /// The matching events dropped since the panel's last event run started.
+    pub dropped: u32,
     pub last: Option<LastRun>,
     pub last_good: Option<LastGoodStatus>,
 }
@@ -448,6 +475,10 @@ struct Launch {
     loader: Arc<str>,
     allowed_cli: Vec<String>,
     params_json: String,
+    /// The panel's `on_event` triggers with their schemas loaded; empty for any other policy.
+    triggers: Arc<[CompiledTrigger]>,
+    /// The trigger topics in manifest order.
+    declared: Arc<[String]>,
 }
 
 struct Evaluation {
@@ -521,6 +552,23 @@ struct PanelSched {
     last_good: Option<LastGood>,
     ever_admitted: bool,
     prev_runnable_hash: Option<String>,
+    /// Admission of matching events: the last event run's start and the drops since.
+    gate: EventGate,
+    /// The event the panel's waiting run was admitted for.
+    trigger: Option<TriggerEvent>,
+}
+
+impl PanelSched {
+    /// The panel's compiled triggers while it is runnable and declares any.
+    fn listening(&self) -> Option<&[CompiledTrigger]> {
+        let launch = self
+            .eval
+            .as_ref()
+            .filter(|eval| eval.runnable())?
+            .launch
+            .as_ref()?;
+        (!launch.triggers.is_empty()).then_some(&launch.triggers[..])
+    }
 }
 
 struct SpaceSched {
@@ -530,6 +578,10 @@ struct SpaceSched {
     running: usize,
     marks: BTreeMap<String, AgentMark>,
     created: BTreeSet<String>,
+    /// Where `pull_events` has read this space's ring to.
+    events: TriggerCursor,
+    /// The ring head at the last `pull_events`.
+    ring_head: Option<EventCursor>,
 }
 
 struct RunSlot {
@@ -543,6 +595,9 @@ struct RunSlot {
     descriptor: Arc<Descriptor>,
     /// Whether [`SchedulerEffect::Cancel`] went out for it.
     withdrawn: bool,
+    /// The event the run was admitted for, kept for a push-back.
+    trigger: Option<TriggerEvent>,
+    recent_through: Option<EventCursor>,
 }
 
 /// The run scheduler. See the module docs.
@@ -636,6 +691,23 @@ fn evaluate(
             return Evaluation::stopped(resolved.facts, policy, problem);
         }
     };
+    let (triggers, declared): (Arc<[CompiledTrigger]>, Arc<[String]>) =
+        match &resolved.panel_type.refresh {
+            RefreshPolicy::OnEvent { triggers } => match compile_triggers(triggers) {
+                Ok(compiled) => (
+                    compiled.into(),
+                    triggers
+                        .iter()
+                        .map(|trigger| trigger.topic.clone())
+                        .collect(),
+                ),
+                Err(error) => {
+                    let problem = unusable(error.to_string());
+                    return Evaluation::stopped(resolved.facts, policy, problem);
+                }
+            },
+            _ => (Arc::from(Vec::new()), Arc::from(Vec::new())),
+        };
     let Some(loader) = resolved.plugin.loaders.get(&resolved.panel_type.loader) else {
         let problem = unusable(format!(
             "its loader {} isn't in the approved copy",
@@ -666,6 +738,8 @@ fn evaluate(
             loader: Arc::clone(loader),
             allowed_cli: manifest.capabilities.clone(),
             params_json: resolution.json,
+            triggers,
+            declared,
         }),
     }
 }
@@ -790,6 +864,8 @@ impl Scheduler {
                 running: 0,
                 marks: BTreeMap::new(),
                 created: BTreeSet::new(),
+                events: TriggerCursor::default(),
+                ring_head: None,
             },
         );
     }
@@ -952,6 +1028,8 @@ impl Scheduler {
                                 last_good: None,
                                 ever_admitted: false,
                                 prev_runnable_hash: None,
+                                gate: EventGate::default(),
+                                trigger: None,
                             },
                         );
                     }
@@ -1077,6 +1155,109 @@ impl Scheduler {
             revision: entry.revision,
             generation: entry.generation,
         })
+    }
+
+    /// The panels of `space` whose triggers the ingest check, firing and `listeners` read: those
+    /// whose evaluation is runnable (approved, resolved, with a loader) and that declare at
+    /// least one trigger, in byte order.
+    fn trigger_table(&self, space: &SpaceId) -> Vec<TableEntry<'_>> {
+        let Some(sp) = self.spaces.get(space) else {
+            return Vec::new();
+        };
+        sp.panels
+            .iter()
+            .filter_map(|(id, panel)| {
+                let triggers = panel.listening()?;
+                let eval = panel.eval.as_ref()?;
+                Some(TableEntry {
+                    panel: id,
+                    loader: Some(eval.facts.reference.as_str()),
+                    triggers,
+                })
+            })
+            .collect()
+    }
+
+    /// The ingest check for an `agent/` payload in `space`: the first trigger schema, panels in
+    /// byte order, that matches `topic` and rejects it.
+    pub fn check_payload(
+        &self,
+        space: &SpaceId,
+        topic: &str,
+        payload: &str,
+    ) -> Result<(), TriggerRejection> {
+        check_payload(&self.trigger_table(space), topic, payload)
+    }
+
+    /// The panels and loaders whose triggers match `topic` in `space`.
+    pub fn listened(&self, space: &SpaceId, topic: &str) -> TriggerListeners {
+        trigger_listeners(&self.trigger_table(space), topic)
+    }
+
+    /// The schemas of every trigger in `space` that matches `topic`, panels in byte order.
+    pub fn trigger_schemas(&self, space: &SpaceId, topic: &str) -> Vec<&Schema> {
+        let Some(sp) = self.spaces.get(space) else {
+            return Vec::new();
+        };
+        sp.panels
+            .values()
+            .filter_map(PanelSched::listening)
+            .flatten()
+            .filter(|trigger| pattern_matches(&trigger.topic, topic))
+            .filter_map(|trigger| trigger.schema.as_ref())
+            .collect()
+    }
+
+    /// Reads the events each space's ring took since the last call and admits each to every
+    /// panel with a matching trigger, then dispatches what can start.
+    ///
+    /// The first call after a space becomes known only anchors at its ring head. A matching
+    /// event is dropped, and counted on the panel, while the panel has a run queued, deferred or
+    /// running, and, for an `agent` or `automatic` event, within [`EVENT_RUN_GAP_MS`] of the
+    /// start of its last event run. A drop changes nothing else: it never bumps a generation or
+    /// withdraws a run. An admitted event captures its envelope now and queues a jump.
+    ///
+    /// [`EVENT_RUN_GAP_MS`]: super::event_triggers::EVENT_RUN_GAP_MS
+    pub fn pull_events(&mut self, bus: &EventBus, now: Millis) {
+        let spaces: Vec<SpaceId> = self.spaces.keys().cloned().collect();
+        for space in &spaces {
+            let Some(sp) = self.spaces.get_mut(space) else {
+                continue;
+            };
+            sp.ring_head = bus.head(space);
+            for (cursor, event) in sp.events.advance(bus, space) {
+                let mut admitted = Vec::new();
+                if let Some(sp) = self.spaces.get_mut(space) {
+                    for (id, panel) in &mut sp.panels {
+                        let Some(triggers) = panel.listening() else {
+                            continue;
+                        };
+                        if !triggers
+                            .iter()
+                            .any(|trigger| pattern_matches(&trigger.topic, &event.topic))
+                        {
+                            continue;
+                        }
+                        if event.provenance == Provenance::Agent
+                            && !payload_passes(triggers, &event.topic, &event.payload)
+                        {
+                            continue;
+                        }
+                        let pending = panel.queued.is_some()
+                            || panel.deferred.is_some()
+                            || panel.running.is_some();
+                        if panel.gate.offer(event.provenance, pending, now) == GateDecision::Admit {
+                            panel.trigger = Some(TriggerEvent::of(cursor.epoch, event));
+                            admitted.push(id.clone());
+                        }
+                    }
+                }
+                for id in admitted {
+                    self.admit(&(space.clone(), id), Priority::Jump);
+                }
+            }
+        }
+        self.pump(now);
     }
 
     /// The scheduler's view of each plugin panel of `space`, by ID.
@@ -1303,6 +1484,7 @@ impl Scheduler {
             panel.due = None;
             panel.last_good = None;
             panel.prev_runnable_hash = None;
+            panel.trigger = None;
             self.unqueue(key);
             return;
         }
@@ -1500,7 +1682,7 @@ impl Scheduler {
         })
     }
 
-    fn dispatch(&mut self, priority: Priority, key: Key, stamp: u64) {
+    fn dispatch(&mut self, priority: Priority, key: Key, stamp: u64, now: Millis) {
         let ticket = RunTicket(self.next_ticket);
         let Some(sp) = self.spaces.get_mut(&key.0) else {
             return;
@@ -1518,6 +1700,11 @@ impl Scheduler {
             return;
         };
         let manifest_hash = eval.hash.clone().unwrap_or_default();
+        let trigger = panel.trigger.take().map(|mut trigger| {
+            trigger.coalesced = trigger.coalesced.saturating_add(panel.gate.started(now));
+            trigger
+        });
+        let recent_through = sp.ring_head;
         let order = RunOrder {
             ticket,
             space: key.0.clone(),
@@ -1528,6 +1715,9 @@ impl Scheduler {
             params: launch.params_json.clone(),
             allowed_cli: launch.allowed_cli.clone(),
             descriptor: launch.descriptor.clone(),
+            trigger: trigger.clone().map(Box::new),
+            declared: Arc::clone(&launch.declared),
+            recent_through,
         };
         panel.running = Some((ticket, panel.generation));
         let generation = panel.generation;
@@ -1544,6 +1734,8 @@ impl Scheduler {
                 manifest_hash,
                 descriptor: Arc::new(launch.descriptor.clone()),
                 withdrawn: false,
+                trigger,
+                recent_through,
             },
         );
         match priority {
@@ -1574,7 +1766,7 @@ impl Scheduler {
             let Some((priority, key, stamp)) = self.pick() else {
                 return;
             };
-            self.dispatch(priority, key, stamp);
+            self.dispatch(priority, key, stamp, now);
         }
     }
 
@@ -1631,6 +1823,7 @@ impl Scheduler {
         if let Some(panel) = self.panel_mut(&key) {
             panel.queued = Some(slot.priority);
             panel.stamp = slot.stamp;
+            panel.trigger = slot.trigger.clone();
         }
         self.queue[slot.priority.index()].insert(slot.stamp, key);
         self.overflow();
@@ -1659,6 +1852,8 @@ impl Scheduler {
                     text,
                     descriptor_hash: descriptor_hash(&slot.descriptor),
                     descriptor: Arc::clone(&slot.descriptor),
+                    event: slot.trigger.as_ref().map(|trigger| trigger.cursor),
+                    recent_through: slot.recent_through,
                 }
             });
             if let Some(panel) = self.panel_mut(&key) {
@@ -1670,6 +1865,8 @@ impl Scheduler {
                     finished_unix_ms: result.finished_unix_ms,
                     records: result.records,
                     errors: result.errors,
+                    event: slot.trigger.as_ref().map(|trigger| trigger.cursor),
+                    recent_through: slot.recent_through,
                 });
             }
             if let Some(good) = good {
@@ -1884,12 +2081,14 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
         queued: panel.queued.is_some(),
         deferred: panel.deferred.is_some(),
         running: panel.running.is_some(),
+        dropped: panel.gate.dropped(),
         last: panel.last.clone(),
         last_good: panel.last_good.as_ref().map(|good| {
             let failed = panel.last.as_ref().is_some_and(|last| {
                 last.outcome == RunOutcome::Failed && last.generation >= good.generation
             });
             let stale = waiting
+                || matches!(policy, RefreshPolicy::OnEvent { .. } if panel.gate.dropped() > 0)
                 || matches!(policy, RefreshPolicy::Interval { secs }
                     if now.0.saturating_sub(good.finished_at.0) >= u64::from(secs) * 1000);
             LastGoodStatus {
@@ -1897,6 +2096,8 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
                 finished_unix_ms: good.finished_unix_ms,
                 records: good.records,
                 errors: good.errors,
+                event: good.event,
+                recent_through: good.recent_through,
                 mark: if failed {
                     LastGoodMark::Failed
                 } else if stale {
