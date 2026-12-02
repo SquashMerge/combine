@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ClientMessage, CreateAndPlace, CreateParams, DaemonMessage, GetPanelResult, PanelState,
-    PanelSummary, PluginAvailability, RequestId, SaveSetting, ScalarValue, SettingsState,
+    PanelSummary, Panels, PluginAvailability, RequestId, SaveSetting, ScalarValue, SettingsState,
 };
 use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::sources::CliRunner;
@@ -113,21 +113,26 @@ fn next<T>(client: &WireClient, mut pick: impl FnMut(&DaemonMessage) -> Option<T
     }
 }
 
+/// The summary of `id` in `panels` when it has validated and announced its result.
+fn announced_in(panels: &Panels, id: &str) -> Option<PanelSummary> {
+    panels
+        .panels
+        .iter()
+        .find(|panel| {
+            panel.id == id
+                && panel.state == PanelState::Validated
+                && panel
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.announcement.is_some())
+        })
+        .cloned()
+}
+
 /// The summary of `id` once it has validated and announced its result.
 fn announced(client: &WireClient, id: &str) -> PanelSummary {
     next(client, |message| match message {
-        DaemonMessage::Panels(panels) => panels
-            .panels
-            .iter()
-            .find(|panel| {
-                panel.id == id
-                    && panel.state == PanelState::Validated
-                    && panel
-                        .plugin
-                        .as_ref()
-                        .is_some_and(|plugin| plugin.announcement.is_some())
-            })
-            .cloned(),
+        DaemonMessage::Panels(panels) => announced_in(panels, id),
         _ => None,
     })
 }
@@ -221,10 +226,11 @@ fn a_plugin_joining_two_approved_cli_sources_shows_live_and_again_after_a_restar
     drop(client);
     rig.restart();
     let mut client = rig.client();
-    // The first reply may be the documented "the space's panels are loading" one, so the panel
-    // is waited for in the announcements instead.
-    let _ = watch_panels(&mut client, &rig.space, 1);
-    let again = announced(&client, &id);
+    // The first reply may already hold the announcement, when the result landed before the
+    // client connected, or be the documented "the space's panels are loading" one; only then is a
+    // push waited for.
+    let (_, first) = watch_panels(&mut client, &rig.space, 1);
+    let again = announced_in(&first, &id).unwrap_or_else(|| announced(&client, &id));
     let announcement = again.plugin.unwrap().announcement.unwrap();
     assert_eq!(
         pulled_records(&mut client, &rig, &id, announcement.result_id),
