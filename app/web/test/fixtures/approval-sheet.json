@@ -177,6 +177,41 @@
     ]
   },
   {
+    "name": "shortest_decimals",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "26837dec3739045b6be799bdcacb0436d885e2f94e8ce17fdf919d7b8fc73156",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{\"ratio\":1.3663405394252965},\"plugin\":{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{\"jira.near\":1.3663405394252963,\"jira.ratio\":1.3663405394252965},\"space\":\"/work/p\",\"version\":1}",
+      "params": [
+        {
+          "name": "ratio",
+          "value": 1.3663405394252965,
+          "from": "setting",
+          "setting": "jira.ratio"
+        }
+      ],
+      "unapprovedSettings": [
+        "jira.near"
+      ],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, jira@1/log",
+      "  space: /work/p",
+      "  plugin: jira 1.2.0 for this host, plugin hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "  capabilities: cli jira-search",
+      "  paging: none",
+      "  params:",
+      "    ratio = 1.3663405394252965 (setting jira.ratio)",
+      "  space settings read:",
+      "    jira.near = 1.3663405394252963 (not approved yet)",
+      "    jira.ratio = 1.3663405394252965 (approved)",
+      "  manifest hash: 26837dec3739045b6be799bdcacb0436d885e2f94e8ce17fdf919d7b8fc73156"
+    ]
+  },
+  {
     "name": "unreadable",
     "input": {
       "space": "/work/p",

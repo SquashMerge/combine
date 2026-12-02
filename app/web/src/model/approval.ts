@@ -21,8 +21,10 @@ const MAX_DEPTH = 127;
 
 /**
  * The JSON text as exact values, or undefined when serde_json would refuse it: the grammar of RFC
- * 8259, no lone surrogate in an escape, and no more than serde_json's nesting. A repeated key
- * keeps its last value, as serde_json's map does.
+ * 8259, no lone surrogate in an escape, no more than serde_json's nesting, and no number whose
+ * nearest double is infinite (serde_json refuses `1e999` as out of range; a number too small for
+ * a double, such as `1e-999`, it reads as 0 and keeps). A repeated key keeps its last value, as
+ * serde_json's map does.
  */
 export function parseExact(text: string): ExactValue | undefined {
   let at = 0;
@@ -157,7 +159,7 @@ export function parseExact(text: string): ExactValue | undefined {
     const number = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y;
     number.lastIndex = at;
     const found = number.exec(text);
-    if (found === null) return fail();
+    if (found === null || !Number.isFinite(Number(found[0]))) return fail();
     at += found[0].length;
     return new ExactNumber(found[0]);
   };

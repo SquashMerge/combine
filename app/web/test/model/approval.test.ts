@@ -131,8 +131,18 @@ describe('parseExact', () => {
     ['trailing text', '1 2'],
     ['nesting serde_json refuses', `${'['.repeat(128)}${']'.repeat(128)}`],
     ['nothing', ''],
+    ['a number too large for a double', '1e999'],
+    ['a negative number too large for a double', '[-1e999]'],
+    ['an integer too large for a double', `1${'0'.repeat(400)}`],
+    ['a decimal past the largest double', '1.797693134862315808e308'],
   ])('refuses_%s', (_name, text) => {
     expect(parseExact(text)).toBeUndefined();
+  });
+
+  it('keeps_the_numbers_serde_json_reads_at_the_ends_of_a_double', () => {
+    for (const token of ['1.7976931348623158e308', '1e-999', '-5e-324']) {
+      expect(parseExact(token)).toEqual(new ExactNumber(token));
+    }
   });
 
   it('reads_the_deepest_nesting_serde_json_reads', () => {

@@ -17,16 +17,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    read_message, write_message, Attach, AttachRequestOptions, ClientMessage, DaemonMessage,
-    Display, ErrorCode, ErrorMessage, GetPanelResult, PanelLifetime, PanelState, ParamSource,
-    RefreshKind, Renderer, RequestId, ResultMark, TermId, WatchLayout, WireMessage,
+    read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, ClientMessage,
+    DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetPanelResult,
+    PanelLifetime, PanelState, ParamSource, RefreshKind, Renderer, RequestId, ResultMark, TermId,
+    WatchLayout, WireMessage,
 };
+use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::core::{
     descriptor_hash, panel_result, records_file, ColumnSpec, Descriptor, DescriptorSpec, LastGood,
-    PanelCreate, RecordTypeRegistry, RESULT_MAX_BYTES,
+    PanelCreate, RecordTypeRegistry, TrustView, RESULT_MAX_BYTES,
 };
-use combined::model::{Lifetime, Millis, Origin, PanelBody, SpaceId};
-use combined::testing::attach;
+use combined::model::{
+    parse_space_settings, plugin_hash, Lifetime, Millis, Origin, PanelBody, PluginInstall, Release,
+    Scope, SpaceId, TrustFile,
+};
+use combined::ports::HostTrust;
+use combined::testing::{attach, HeldLoaderEngine, ShortTempDir, WireClient};
 use panel_support::{markdown, named, WAIT};
 use plugin_support::{
     as_of_ms, entry, finished_ms, layout_names, log_result, row_result, settings_text, World,
@@ -997,4 +1003,155 @@ fn approve_is_refused_for_what_cant_be_approved() {
     );
     expect_error(world.approve_with("nobody", &hash), ErrorCode::UnknownPanel);
     assert!(world.trust.recorded().is_empty());
+}
+
+/// A plugin whose one panel reads a number from the space's settings.
+const RATIO_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
+"panels":{"ratio":{"title":"Ratio","produces":"combine/log@1","loader":"l.js",
+  "params":{"type":"object","additionalProperties":false,"required":["ratio"],"properties":{
+    "ratio":{"type":"number","x-combine-setting":"jira.ratio"}}}}}}"#;
+
+/// The settings.json of a space whose `jira.ratio` is the JSON number `token`, as written.
+fn ratio_settings(token: &str) -> String {
+    format!(r#"{{"version":1,"settings":{{"jira.ratio":{token}}}}}"#)
+}
+
+/// The value `jira.ratio` has when settings.json holds `token`, read as the daemon reads it.
+fn ratio_read(token: &str) -> serde_json::Value {
+    parse_space_settings(ratio_settings(token).as_bytes())
+        .expect("the settings are valid")
+        .values["jira.ratio"]
+        .clone()
+}
+
+/// Whether `trust`, as it last read trust.json, approves `value` as the space's `jira.ratio`.
+fn ratio_approved(trust: &FsHostTrust, space: &str, value: &serde_json::Value) -> bool {
+    let snapshot = trust.current();
+    let overlay = BTreeMap::new();
+    TrustView {
+        file: &snapshot.file,
+        overlay: &overlay,
+    }
+    .value_approved(space, "jira.ratio", value)
+}
+
+/// A decimal setting approved on the wire survives trust.json: the filesystem trust writes the
+/// value and reads it back as the same number, so the value the user approved is the one known
+/// as approved, and its neighbouring double isn't.
+#[test]
+fn an_approved_decimal_setting_survives_trust_json() {
+    const READ: &str = "1.36634053942529654080e0";
+    const NEIGHBOUR: &str = "1.3663405394252963";
+    let config = ShortTempDir::new();
+    let files = [
+        ("plugin.json", RATIO_PLUGIN),
+        ("l.js", plugin_support::LOADER),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, t)| (*p, t.as_bytes())).collect();
+    let hash = plugin_hash(&refs);
+    for (path, text) in files {
+        let target = config.path().join("plugins").join(&hash).join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, text).unwrap();
+    }
+    let installed = TrustFile::empty()
+        .with_install(PluginInstall {
+            scope: Scope::Host,
+            name: "jira".to_owned(),
+            release: Release::parse("1.2.0").unwrap(),
+            hash,
+            at_ms: 1,
+        })
+        .unwrap();
+    std::fs::write(config.path().join("trust.json"), installed.encode()).unwrap();
+    let quiet: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_: &str| {});
+    let trust = FsHostTrust::unwatched(config.path(), quiet.clone());
+
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        options: mcp_support::wire_options(),
+        host_trust: Some(trust.clone()),
+        loader_engine: Some(Arc::new(HeldLoaderEngine::new())),
+        ..panel_support::PanelServerConfig::default()
+    });
+    rig.spawn_terminal();
+    let mut mcp =
+        mcp_support::McpWire::open(&rig, mcp_support::cwd_caller(&rig), mcp_era::Era::Legacy);
+    mcp.wait_loaded();
+    let space = rig.space.0.clone();
+    rig.store
+        .write_outside(&rig.space, SETTINGS, ratio_settings(READ).into_bytes());
+    rig.store.write_outside(
+        &rig.space,
+        &plugin_support::panel_path("r"),
+        plugin_support::panel_json("jira@1/ratio").into_bytes(),
+    );
+    let mut client = rig.client();
+    panel_support::watch_panels(&mut client, &rig.space, 1);
+
+    let answer = |client: &mut WireClient, message: ClientMessage, request: RequestId| {
+        client.send(&message);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let found = client.recv_within(left).expect("an answer");
+            let answers = match &found {
+                DaemonMessage::ExecutionManifest(manifest) => manifest.request == request,
+                DaemonMessage::PanelApproved(approved) => approved.request == request,
+                DaemonMessage::Error(error) => error.request == Some(request),
+                _ => false,
+            };
+            if answers {
+                return found;
+            }
+        }
+    };
+    let deadline = Instant::now() + WAIT;
+    let mut request = 100;
+    let manifest = loop {
+        request += 1;
+        let ask = ClientMessage::GetExecutionManifest(GetExecutionManifest {
+            request: RequestId(request),
+            space: space.clone(),
+            panel: "r".to_owned(),
+        });
+        match answer(&mut client, ask, RequestId(request)) {
+            DaemonMessage::ExecutionManifest(manifest) => break manifest,
+            other => assert!(Instant::now() < deadline, "no manifest: {other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        manifest
+            .manifest
+            .contains(r#""jira.ratio":1.3663405394252965"#),
+        "{}",
+        manifest.manifest
+    );
+    assert_eq!(manifest.unapproved_settings, ["jira.ratio"]);
+    let read = ratio_read(READ);
+    let neighbour = ratio_read(NEIGHBOUR);
+    assert_ne!(read, neighbour);
+    assert!(!ratio_approved(&trust, &space, &read));
+
+    request += 1;
+    let approve = ClientMessage::ApprovePanel(ApprovePanel {
+        request: RequestId(request),
+        space: space.clone(),
+        panel: "r".to_owned(),
+        manifest_hash: manifest.manifest_hash.clone(),
+    });
+    match answer(&mut client, approve, RequestId(request)) {
+        DaemonMessage::PanelApproved(approved) => {
+            assert_eq!(approved.manifest_hash, manifest.manifest_hash)
+        }
+        other => panic!("expected panel_approved, got {other:?}"),
+    }
+    let written = std::fs::read_to_string(config.path().join("trust.json")).unwrap();
+    assert!(written.contains("1.3663405394252965"), "{written}");
+
+    assert!(ratio_approved(&trust, &space, &read));
+    assert!(!ratio_approved(&trust, &space, &neighbour));
+    let reopened = FsHostTrust::unwatched(config.path(), quiet);
+    assert!(ratio_approved(&reopened, &space, &read));
+    assert!(!ratio_approved(&reopened, &space, &neighbour));
 }
