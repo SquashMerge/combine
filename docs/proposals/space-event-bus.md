@@ -243,7 +243,7 @@ A plugin declares its events in its manifest, next to the panel types it provide
 
 - **Checked at emit.** The daemon checks every payload of a declared topic when it is emitted, before it enters the ring (or, for a group-local event, before it reaches the scheduler), as the selection contract does for `select` (Selection contract). That holds for every emitter: a view, a loader or an agent.
 - **Failures go back to the emitter.** A payload that fails is refused with `invalid_payload`: a view's panel shows it like a dropped selection value, a loader's `ctx.events.emit` rejects, and an agent's tool call fails.
-- **Where the check runs.** SPEC keeps schemas opaque to Rust ("Rust stays opaque", Validation pipeline), so the check is a `PayloadCheck` port whose adapter is the loader isolate, run off the server loop like a diagram check.
+- **Where the check runs.** Amended by #177 (owner, 2026-12-01): checked in Rust at ingest against every matching trigger's schema (the record schemas' subset); a failing payload is refused with `invalid_payload` naming the panel and enters no ring; there is no `PayloadCheck` port and nothing is counted on the panel.
 
 ### Triggers on `agent/` topics
 
@@ -253,7 +253,7 @@ An `agent/` topic has no declaration, so a panel trigger that listens to one dec
 "refresh": { "on_event": [ { "topic": "agent/handoff", "schema": { "type": "object", "required": ["task"] } } ] }
 ```
 
-- **Checked before it fires.** The daemon checks the payload against that schema (through `PayloadCheck`) before it admits the trigger. A payload that fails doesn't fire it. The panel counts it, and `panel_status` shows the count and the last failure.
+- **Checked before it fires.** Amended by #177 (owner, 2026-12-01): checked in Rust at ingest against every matching trigger's schema (the record schemas' subset); a failing payload is refused with `invalid_payload` naming the panel and enters no ring; there is no `PayloadCheck` port and nothing is counted on the panel.
 - **Required.** A trigger on an `agent/` topic or pattern without a schema is a validation error. Triggers on built-in and declared topics take their schema from the declaration and may not give their own.
 
 ### Size limits
@@ -310,7 +310,7 @@ Panels, loaders and agents can now cause each other's events, so the bus bounds 
 **Views consume events as data or as triggers,** never as a new view-language mechanism:
 
 - an `OnEvent` refresh policy naming topics (above);
-- a new `Events` source, `{ topics, keep }`, whose records are the last `keep` events (at most 256) matching the topics, refreshed on those topics. The view binds them like any records, and they go through the validation pipeline. "A panel shows agent progress" is an `agent-status` kind over `Events { topics: ["agent.status"] }`. A panel shown live this way needs no loader run per event.
+- a new `Events` source, `{ topics, keep }`, whose records are the last `keep` events (at most 256) matching the topics, refreshed on those topics. (Amended by #177: `keep` is at most 200, default 50.) The view binds them like any records, and they go through the validation pipeline. "A panel shows agent progress" is an `agent-status` kind over `Events { topics: ["agent.status"] }`. A panel shown live this way needs no loader run per event.
 
 **CustomHtml gets events only through its loader's output.** A CustomHtml panel may not use an `Events` source, and the SDK gains no event channel: no raw event ever crosses `postMessage` into the sandbox. A CustomHtml panel that needs events has a loader that reacts to them and returns records, and those reach the iframe as `combine.data`, after the validation pipeline.
 
@@ -710,7 +710,7 @@ The owner decided every open question on 2026-11-26, and revised delivery and to
 3. **A `done` badge clears** when the user views that terminal on that client, per client and in memory.
 4. **Notifications: in-app notices, plus a macOS dock badge.** The badge counts agents currently `blocked` (any kind) across every connected host and space, from the host-wide snapshots; `done` and `error` don't count. The app sets it from Rust with Tauri 2's `set_badge_count`, so the webview gains no capability. System notification banners stay out of scope, for a later setting.
 5. **`emit` and `OnEvent` are generalized into the bus,** with `to: "group"` as the default keeping today's group-local, per-client meaning, and `to: "space"` declared by a plugin and approved with it.
-6. **Payload schemas are checked in the loader isolate behind a `PayloadCheck` port, off the server loop.** It keeps "Rust stays opaque" and reuses the validator kinds already need.
+6. **Payload schemas are checked in the loader isolate behind a `PayloadCheck` port, off the server loop.** It keeps "Rust stays opaque" and reuses the validator kinds already need. (Amended by #177: payloads are checked in Rust at ingest, not by a `PayloadCheck` port.)
 7. **Loaders subscribe and emit; views emit on user interaction.** This replaces the first draft's "not in M3". A loader declares the topics it reacts to, is re-run (coalesced) when one arrives, reads it as `ctx.event`, and emits through `ctx.events.emit`. The guards:
    - loaders emit only topics their plugin declares with a schema and with `loader` among the emitters, and payloads are checked at emit;
    - every event carries a cause chain, and past 4 hops the daemon drops it and logs the chain;
@@ -1042,7 +1042,7 @@ with:
 
 **Data sources, the table.** Add after `Pushed`:
 
-> | `Events` | Topics + `keep` (at most 256) | The space's last `keep` events matching the topics, newest last; refreshed by those topics. Not for CustomHtml panels |
+> | `Events` | Topics + `keep` (at most 256; amended by #177: at most 200, default 50) | The space's last `keep` events matching the topics, newest last; refreshed by those topics. Not for CustomHtml panels |
 
 **Data sources, "Refresh and cache".** Replace:
 
