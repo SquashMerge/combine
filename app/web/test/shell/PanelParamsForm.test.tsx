@@ -327,4 +327,34 @@ describe('PanelParamsForm', () => {
     fireEvent.click(place());
     expect(port.creates[0]?.params).toEqual({});
   });
+
+  const twinType = (alternate: Partial<ParamListing>): PanelTypeListing => ({
+    ...type,
+    params: [
+      param({ name: 'org', setting: 'gh.org' }),
+      param({ name: 'alternate', required: false, setting: 'gh.org', ...alternate }),
+    ],
+  });
+
+  it('saving_a_shared_setting_keeps_an_edited_twins_draft_and_place_sends_it', async () => {
+    const { port } = mount({ type: twinType({}), settings: settings([]) });
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    type_('alternate', 'sandbox');
+    type_('org', 'work');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save gh.org for this space' })[0] as HTMLElement);
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    expect((field('alternate') as HTMLInputElement).value).toBe('sandbox');
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ alternate: 'sandbox' });
+  });
+
+  it('saving_a_shared_setting_leaves_a_const_twin_alone_and_place_stays_enabled', async () => {
+    const { port } = mount({ type: twinType({ required: true, constValue: 'acme' }), settings: settings() });
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    type_('org', 'work');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save gh.org for this space' })[0] as HTMLElement);
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    expect((field('alternate') as HTMLInputElement).value).toBe('acme');
+    expect(place().getAttribute('aria-disabled')).toBe('false');
+  });
 });

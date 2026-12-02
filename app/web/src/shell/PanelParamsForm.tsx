@@ -187,14 +187,20 @@ export function PanelParamsForm({
     const result = parsed(param);
     if (key === null || 'error' in result || !canSave(param)) return;
     const { value } = result;
+    const before = shown.get(key) ?? null;
     setSaves((current) => ({ ...current, [param.name]: { kind: 'saving' } }));
     try {
       const { approved } = await port.saveSetting(hostId, space, key, value, shown.get(key) ?? null);
       if (!mounted.current) return;
       setShown((current) => new Map(current).set(key, value));
-      // Every field bound to the key now shows the saved value, so none of them reads as unsaved or
-      // is sent as an override of what the setting says.
-      const bound = [...needed, ...others.map((other) => other.param)].filter((other) => other.setting === key);
+      // The saved field and the fields still following the setting (showing its old value) now show
+      // the saved value, so none of them reads as unsaved or is sent as an override. A draft that
+      // differs from the old value, and a fixed value, are the user's or the type's own and stay.
+      const bound = [...needed, ...others.map((other) => other.param)].filter(
+        (other) =>
+          other.setting === key &&
+          (other.name === param.name || (other.constValue === null && raw[other.name] === rawOf(before, other.kind))),
+      );
       setRaw((current) => ({
         ...current,
         ...Object.fromEntries(bound.map((other) => [other.name, rawOf(value, other.kind)] as const)),
