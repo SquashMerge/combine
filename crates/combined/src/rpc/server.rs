@@ -56,8 +56,8 @@ use crate::core::{
 };
 use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
 use crate::model::{
-    EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, RefreshPolicy, SpaceFile,
-    SpaceId, TermEvent, TermInfo, TileId,
+    EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, SpaceFile, SpaceId,
+    TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
@@ -2783,7 +2783,7 @@ impl Server {
             }
             PanelCall::ListTopics { space, reply } => {
                 self.sync_scheduler_space(&space);
-                PanelAnswer::Topics(reply, Ok(self.topic_list(&space, now)))
+                PanelAnswer::Topics(reply, Ok(self.topic_list(&space)))
             }
             PanelCall::Subscribe {
                 space,
@@ -2914,20 +2914,13 @@ impl Server {
     /// Tells the scheduler of the space's plugin panels now, if they changed since it was told.
     /// The space's topics with who listens to them, agents by subscription and panels and
     /// loaders by trigger, and the payload type each trigger schema gives an `agent/` topic.
-    fn topic_list(&self, space: &SpaceId, now: Millis) -> TopicList {
-        let mut candidates: BTreeSet<String> = BTreeSet::new();
-        for status in self.scheduler.statuses(space, now) {
-            if let Some(RefreshPolicy::OnEvent { triggers }) =
-                status.run.as_ref().map(|run| &run.policy)
-            {
-                candidates.extend(
-                    triggers
-                        .iter()
-                        .filter(|trigger| classify_topic(&trigger.topic).is_ok())
-                        .map(|trigger| trigger.topic.clone()),
-                );
-            }
-        }
+    fn topic_list(&self, space: &SpaceId) -> TopicList {
+        let mut candidates: BTreeSet<String> = self
+            .scheduler
+            .trigger_topics(space)
+            .into_iter()
+            .filter(|topic| classify_topic(topic).is_ok())
+            .collect();
         let subscribed = self.delivery.listened_with(space, &candidates);
         candidates.extend(
             BUILT_IN_TOPICS

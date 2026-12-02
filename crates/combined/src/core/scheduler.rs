@@ -1423,6 +1423,16 @@ impl Scheduler {
         trigger_listeners(&self.trigger_table(space), topic)
     }
 
+    /// The topic of every trigger of the space's runnable panels: the table ingest and firing
+    /// use, so an unapproved panel's topics are not in it.
+    pub fn trigger_topics(&self, space: &SpaceId) -> BTreeSet<String> {
+        self.trigger_table(space)
+            .iter()
+            .flat_map(|entry| entry.triggers.iter())
+            .map(|trigger| trigger.topic.clone())
+            .collect()
+    }
+
     /// The schemas of every trigger in `space` that matches `topic`, panels in byte order.
     pub fn trigger_schemas(&self, space: &SpaceId, topic: &str) -> Vec<&Schema> {
         let Some(sp) = self.spaces.get(space) else {

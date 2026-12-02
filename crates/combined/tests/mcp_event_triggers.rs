@@ -114,6 +114,11 @@ impl World {
     /// load to be held, which is run `runs_before`.
     fn approved(&mut self, id: &str, plugin: &str, runs_before: usize) {
         self.panel(id, plugin);
+        self.approve_pending(id, runs_before);
+    }
+
+    /// Approves the manifest of the panel just made, and waits for its initial load to be held.
+    fn approve_pending(&mut self, id: &str, runs_before: usize) {
         let body = self.status(id, |body| body["trust"].is_object());
         let hash = body["trust"]["manifest_hash"].as_str().unwrap().to_owned();
         self.trust
@@ -393,7 +398,7 @@ fn list_event_topics_lists_panels_and_loaders_and_types_agent_topics_from_trigge
 
 both_eras!(list_event_topics_lists_panels_and_loaders_and_types_agent_topics_from_trigger_schemas);
 
-fn list_event_topics_lists_a_prefix_subscriber_on_a_topic_only_a_panel_introduces(era: Era) {
+fn list_event_topics_lists_a_prefix_subscriber_on_a_runnable_panels_topic_only(era: Era) {
     let mut backend = FakeConfig::default();
     backend.capabilities.agent_state = true;
     backend.capabilities.prompt_delivery = true;
@@ -418,7 +423,17 @@ fn list_event_topics_lists_a_prefix_subscriber_on_a_topic_only_a_panel_introduce
     let subscribed = agent.tool("subscribe_events", json!({"topics": ["agent/*"]}));
     assert!(!subscribed.is_error, "{}", subscribed.body);
     let terminal = subscribed.body["terminal"].clone();
-    world.approved("p1", "jira@1/build", 0);
+    world.panel("p1", "jira@1/build");
+    world.status("p1", |body| body["trust"].is_object());
+    let listed = world.wire.tool("list_event_topics", json!({}));
+    assert!(!listed.is_error, "{}", listed.body);
+    let topics = listed.body["topics"].as_array().unwrap();
+    assert!(
+        topics.iter().all(|topic| topic["topic"] != "agent/build"),
+        "an unapproved panel's topic is not listed: {}",
+        listed.body
+    );
+    world.approve_pending("p1", 0);
 
     let listed = world.wire.tool("list_event_topics", json!({}));
     assert!(!listed.is_error, "{}", listed.body);
@@ -431,7 +446,7 @@ fn list_event_topics_lists_a_prefix_subscriber_on_a_topic_only_a_panel_introduce
     assert_eq!(build["listeners"]["agents"], json!([terminal]), "{build}");
 }
 
-both_eras!(list_event_topics_lists_a_prefix_subscriber_on_a_topic_only_a_panel_introduces);
+both_eras!(list_event_topics_lists_a_prefix_subscriber_on_a_runnable_panels_topic_only);
 
 fn panel_status_shows_on_event_dropped_and_run_cursors(era: Era) {
     let mut world = World::start(era);
