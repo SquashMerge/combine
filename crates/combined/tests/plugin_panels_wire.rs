@@ -359,6 +359,33 @@ fn an_on_event_panel_is_announced_with_refresh_manual() {
 }
 
 #[test]
+fn the_events_panel_is_announced_never_untrusted_with_refresh_manual_and_the_log_type() {
+    let mut world = World::start();
+    world.write(
+        &plugin_support::panel_path("ev"),
+        &json!({"version": 1, "plugin": "combine@1/events", "params": {"topics": "terminal.*"}})
+            .to_string(),
+    );
+    let announced = world.watch_entry("ev", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.announcement.is_some())
+    });
+    assert_ne!(announced.state, PanelState::Untrusted);
+    assert_eq!(announced.state, PanelState::Validated);
+    assert_eq!(announced.renderer, Renderer::Records);
+    let plugin = announced.plugin.unwrap();
+    assert_eq!(plugin.reference, "combine@1/events");
+    assert_eq!(plugin.manifest_hash, None);
+    let refresh = plugin.refresh.unwrap();
+    assert_eq!(refresh.policy, RefreshKind::Manual);
+    assert_eq!(refresh.interval_secs, None);
+    assert_eq!(plugin.announcement.unwrap().record_type, "combine/log@1");
+    assert_eq!(world.engine.runs(), 0);
+}
+
+#[test]
 fn an_agent_plugin_panel_is_placed() {
     let mut world = World::start();
     let made = world.mcp.tool(

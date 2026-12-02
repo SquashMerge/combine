@@ -106,7 +106,9 @@ pub use params::{
     ResolvedParam, SettingsInput, RESOLVED_PARAMS_MAX_BYTES,
 };
 pub use plugins::{
-    check_plugin, panel_descriptor, resolve, Availability, LockInput, PluginFacts, Resolved,
+    check_plugin, events_descriptor, events_facts, events_param_schema, events_params_digest,
+    is_events_reference, panel_descriptor, resolve, Availability, LockInput, PluginFacts, Resolved,
+    EVENTS_REFERENCE,
 };
 pub use records::{
     check_result, descriptor_canonical, descriptor_hash, finish_run, format_rfc3339_ms,
@@ -128,11 +130,11 @@ pub use render_status::{
 pub use scheduler::{
     AnnouncedResult, ApproveRefusal, CreateRefusal, LastGood, LastGoodMark, LastGoodStatus,
     LastRun, ManifestRefusal, ManifestView, PanelAnnouncement, PluginPanelStatus, Priority,
-    RefreshRefusal, Refreshed, ResultRefusal, RunDone, RunOrder, RunOutcome, RunStatus, RunTicket,
-    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
-    SchedulerTiming, TrustStatus, UserApproval, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS,
-    JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
-    SPEC_SPACE_RUNS,
+    ProjectOrder, RefreshRefusal, Refreshed, ResultRefusal, RunDone, RunOrder, RunOutcome,
+    RunStatus, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
+    SchedulerSettings, SchedulerTiming, TrustStatus, UserApproval, APPROVAL_OVERLAY_MAX,
+    BUSY_RETRY_MS, JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES,
+    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 pub use sources::{
     SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
