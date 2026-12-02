@@ -38,6 +38,15 @@ impl PanelBody {
             PanelBody::Plugin(_) => None,
         }
     }
+
+    /// The renderer a client is told: `records` for a plugin panel, which a client draws as
+    /// records.
+    pub fn wire_renderer(&self) -> Renderer {
+        match self {
+            PanelBody::Static(renderer) => *renderer,
+            PanelBody::Plugin(_) => Renderer::Records,
+        }
+    }
 }
 
 /// The fields of a view panel's `panel.json`.

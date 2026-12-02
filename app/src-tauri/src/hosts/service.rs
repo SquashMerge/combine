@@ -679,6 +679,8 @@ mod tests {
             source: String::new(),
             state: PanelState::Validated,
             error: None,
+            descriptor: None,
+            result: None,
         };
         events.panels(&host, list.clone());
         events.panel_reply(&host, PanelReply::Panel(panel.clone()));

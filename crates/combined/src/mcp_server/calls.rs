@@ -15,12 +15,13 @@ use super::era::{Caching, Era};
 use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
 use super::{tool_error_code, McpServer};
 use crate::core::{
-    check_emit, check_patterns, finish_run, topics_dts, unverified_app_message, CallerMatch,
-    ClientRender, ColumnSpec, Descriptor, DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus,
-    LastRun, PanelApiError, PanelCreate, PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus,
-    Problem, RecordTypeRegistry, RefreshRefusal, ResolvedParam, ResultOutcome, RunFailure,
-    RunOutcome, RunReport, RunStatus, SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus,
-    ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
+    check_emit, check_patterns, finish_run, records_file, topics_dts, unverified_app_message,
+    CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec,
+    EmitRefusal, EventLimits, LastGoodStatus, LastRun, PanelApiError, PanelCreate, PanelUpdate,
+    PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal,
+    ResolvedParam, ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SubscribeRefusal,
+    TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES,
+    TOPIC_MAX_BYTES, VERIFIED_APPS,
 };
 use crate::model::{
     valid_param_name, ArgWord, Lifetime, PanelBody, PluginPanelFile, PluginRef, RefreshPolicy,
@@ -32,9 +33,15 @@ use crate::ports::{
 };
 
 const LATER_MILESTONES_SUFFIX: &str =
-    "create_panel makes Mermaid and Markdown panels and plugin panels";
+    "create_panel makes Mermaid, Markdown and records panels and plugin panels";
 const CREATE_ARGUMENTS: &str =
     "create_panel takes renderer and content, or plugin with optional params";
+const RECORDS_FIELDS_RULE: &str = "records, columns and x_axis go only with renderer records";
+const RECORDS_PLACEMENT_RULE: &str = "a records panel opens over the window, not in a tile";
+const RECORDS_LIFETIME_RULE: &str =
+    "a records panel is a scratch panel; the user pins it to keep it";
+const RECORDS_ENVELOPE_RULE: &str =
+    "records must be a result envelope {type, records, as_of, errors}";
 const PARAMS_NAME_RULE: &str =
     "has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter";
 const REFRESH_ARGUMENTS: &str = "refresh_panel takes {panel}: a string, and no other field";
@@ -123,6 +130,10 @@ struct CreateArgs<'a> {
     idempotency_key: Option<String>,
     placement: Option<String>,
     plugin: Option<String>,
+    #[serde(borrow, default, deserialize_with = "present")]
+    records: Option<&'a RawValue>,
+    columns: Option<Vec<ColumnArgs>>,
+    x_axis: Option<String>,
     #[serde(borrow, default, deserialize_with = "present")]
     kind: Option<&'a RawValue>,
     #[serde(borrow, default, deserialize_with = "present")]
@@ -832,6 +843,70 @@ fn refresh_error(refusal: RefreshRefusal, panel: &str, api: &dyn PanelApi) -> To
     }
 }
 
+/// The text of the records file a records panel's arguments make: the descriptor from the
+/// envelope's type, `columns` and `x_axis`, and the envelope checked as a loader's result is.
+fn records_content(args: &CreateArgs<'_>) -> Result<String, ToolError> {
+    let envelope = || ToolError::invalid_field("records", RECORDS_ENVELOPE_RULE);
+    let records = args.records.ok_or_else(envelope)?.get();
+    if !records.starts_with('{') {
+        return Err(envelope());
+    }
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(rename = "type")]
+        record_type: Option<&'a str>,
+    }
+    let record_type = serde_json::from_str::<Envelope<'_>>(records)
+        .ok()
+        .and_then(|envelope| envelope.record_type)
+        .ok_or_else(envelope)?;
+    let columns = args.columns.as_ref().map(|columns| {
+        columns
+            .iter()
+            .map(|column| ColumnSpec {
+                id: &column.id,
+                label: &column.label,
+                column_type: &column.column_type,
+            })
+            .collect()
+    });
+    let descriptor = Descriptor::check(&DescriptorSpec {
+        record_type,
+        paging: None,
+        columns,
+        x_axis: args.x_axis.as_deref(),
+        plugin: None,
+    })
+    .map_err(|refusal| {
+        let field = match refusal {
+            DescriptorRefusal::UnknownType => "records",
+            DescriptorRefusal::XAxisMissing
+            | DescriptorRefusal::XAxisNotSeries
+            | DescriptorRefusal::XAxisValue => "x_axis",
+            _ => "columns",
+        };
+        ToolError::invalid_field(field, refusal.message())
+    })?;
+    let registry = RecordTypeRegistry::shipped().map_err(|error| {
+        ToolError::new(
+            "loader_unavailable",
+            format!("the record types failed to load: {error}"),
+        )
+    })?;
+    records_file(registry, &descriptor, records).map_err(|refusal| {
+        let summary = match refusal.index {
+            Some(index) if !refusal.pointer.is_empty() => {
+                format!("record {index} at {}: {}", refusal.pointer, refusal.summary)
+            }
+            None if !refusal.pointer.is_empty() => {
+                format!("{}: {}", refusal.pointer, refusal.summary)
+            }
+            _ => refusal.summary,
+        };
+        ToolError::invalid_field("records", summary)
+    })
+}
+
 fn later_milestone(args: &CreateArgs<'_>) -> Option<ToolError> {
     let refusals: [(bool, &str); 5] = [
         (
@@ -933,6 +1008,7 @@ impl McpServer {
         let renderer = match args.renderer.as_deref() {
             Some("mermaid") => Renderer::Mermaid,
             Some("markdown") => Renderer::Markdown,
+            Some("records") => return self.create_records(args, named, api, closed),
             Some("terminal") => {
                 return refused(
                     ToolError::not_supported(
@@ -943,7 +1019,7 @@ impl McpServer {
             }
             _ => {
                 return refused(
-                    ToolError::invalid(r#"renderer must be "mermaid" or "markdown""#),
+                    ToolError::invalid(r#"renderer must be "mermaid", "markdown" or "records""#),
                     named,
                 )
             }
@@ -953,6 +1029,9 @@ impl McpServer {
         };
         if args.params.is_some() {
             return refused(ToolError::invalid("params goes only with plugin"), named);
+        }
+        if args.records.is_some() || args.columns.is_some() || args.x_axis.is_some() {
+            return refused(ToolError::invalid(RECORDS_FIELDS_RULE), named);
         }
         let lifetime = match args.lifetime.as_deref() {
             None | Some("persistent") => Lifetime::Persistent,
@@ -977,6 +1056,62 @@ impl McpServer {
         self.create_and_wait(request, named, api, closed)
     }
 
+    /// The records form of `create_panel`: the checks of a records panel that the arguments alone
+    /// decide, then the records file, built and checked as a loader's result is.
+    fn create_records(
+        &self,
+        args: CreateArgs<'_>,
+        named: Option<String>,
+        api: &dyn PanelApi,
+        closed: &AtomicBool,
+    ) -> Outcome {
+        if args.content.is_some() {
+            return refused(
+                ToolError::invalid("a records panel takes records, not content"),
+                named,
+            );
+        }
+        if args.params.is_some() {
+            return refused(ToolError::invalid("params goes only with plugin"), named);
+        }
+        if args.placement.is_some() {
+            return refused(
+                ToolError::invalid_field("placement", RECORDS_PLACEMENT_RULE),
+                named,
+            );
+        }
+        match args.lifetime.as_deref() {
+            None | Some("scratch") => {}
+            Some("persistent") => {
+                return refused(
+                    ToolError::invalid_field("lifetime", RECORDS_LIFETIME_RULE),
+                    named,
+                )
+            }
+            Some(_) => {
+                return refused(
+                    ToolError::invalid(r#"lifetime must be "persistent" or "scratch""#),
+                    named,
+                )
+            }
+        }
+        let content = match records_content(&args) {
+            Ok(content) => content,
+            Err(error) => return refused(error, named),
+        };
+        let request = PanelCreate {
+            id: args.id,
+            lifetime: Lifetime::Scratch,
+            body: PanelBody::Static(Renderer::Records),
+            title: args.title,
+            idempotency_key: args.idempotency_key,
+            created_by: Some(self.created_by()),
+            placement: None,
+            content,
+        };
+        self.create_and_wait(request, named, api, closed)
+    }
+
     /// The plugin form of `create_panel`: the checks of a plugin panel that the arguments alone
     /// decide. Its plugin and params are checked against the installs when the daemon creates it.
     fn create_plugin(
@@ -988,6 +1123,9 @@ impl McpServer {
     ) -> Outcome {
         if args.content.is_some() {
             return refused(ToolError::invalid("a plugin panel has no content"), named);
+        }
+        if args.records.is_some() || args.columns.is_some() || args.x_axis.is_some() {
+            return refused(ToolError::invalid(RECORDS_FIELDS_RULE), named);
         }
         match args.lifetime.as_deref() {
             None | Some("persistent") => {}
@@ -1004,14 +1142,6 @@ impl McpServer {
                 )
             }
         }
-        if args.placement.is_some() {
-            return refused(
-                ToolError::not_supported(
-                    "placing a plugin panel in a tile comes with the app's plugin panels",
-                ),
-                named,
-            );
-        }
         let body = match plugin_body(args.plugin.as_deref(), args.params) {
             Ok(body) => body,
             Err(error) => return refused(error, named),
@@ -1023,7 +1153,7 @@ impl McpServer {
             title: args.title,
             idempotency_key: args.idempotency_key,
             created_by: Some(self.created_by()),
-            placement: None,
+            placement: args.placement,
             content: String::new(),
         };
         self.create_and_wait(request, named, api, closed)

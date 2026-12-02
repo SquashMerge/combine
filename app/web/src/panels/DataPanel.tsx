@@ -1,0 +1,193 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { OpenUrlPort, PanelPort } from '../ipc/port';
+import type { DecimalU64, HostId } from '../model/ids';
+import { type PanelEntry, PanelRequestError } from '../model/panels';
+import type { RecordsDescriptor, RecordsResult } from '../model/records';
+import type { RenderOutcome } from '../model/render';
+import { failure } from '../renderers/outcome';
+import { renderRecords } from '../renderers/lazy';
+import { MarkedTextView } from './MarkedTextView';
+import { StateGlyph } from './StateGlyph';
+import {
+  type DataState,
+  type Effect,
+  type Input,
+  decide,
+  initialState,
+} from './dataPanelMachine';
+import { dataView } from './dataPanelView';
+import { useNow } from './useNow';
+import { INERT_OPEN_URL } from './ViewPanel';
+import './dataPanel.css';
+
+export type DrawRecords = (
+  descriptor: RecordsDescriptor,
+  result: RecordsResult,
+  options: { onOpen: (url: string) => void; nowMs: number },
+) => Promise<RenderOutcome>;
+
+export interface DataPanelProps {
+  hostId: HostId;
+  space: string;
+  panelId: string;
+  focused: boolean;
+  entry: PanelEntry;
+  session: number;
+  connected: boolean;
+  port: PanelPort;
+  openUrlPort?: OpenUrlPort;
+  /** Asked for by the Review and approve button of an untrusted panel. */
+  onReviewApprove?: (panel: string) => void;
+  /** Told the revision a static panel shows, or null while it shows none. */
+  onShownRevision?: (revision: DecimalU64 | null) => void;
+  now?: () => number;
+  draw?: DrawRecords;
+}
+
+const NO_RECORDS = "The host sent no records for this panel.";
+
+/**
+ * Draws a records panel, plugin or static: a header saying in a glyph and a word what state it is
+ * in, then its result as a table, a log or a chart. `hostId`, `space` and `panelId` are fixed for
+ * its lifetime: key it by `${hostId}/${space}/${panelId}`.
+ */
+export function DataPanel({
+  hostId,
+  space,
+  panelId,
+  focused,
+  entry,
+  session,
+  connected,
+  port,
+  openUrlPort,
+  onReviewApprove,
+  onShownRevision,
+  now = Date.now,
+  draw = renderRecords,
+}: DataPanelProps) {
+  const [state, setState] = useState<DataState>(initialState);
+  const current = useRef(state);
+  const content = useRef<HTMLDivElement>(null);
+  const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
+  live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
+  const nowMs = useNow(now);
+
+  const dispatch = useCallback((input: Input): void => {
+    const decision = decide(current.current, input);
+    current.current = decision.state;
+    setState(decision.state);
+    for (const effect of decision.effects) run(effect);
+
+    function run(effect: Effect): void {
+      const { hostId, space, panelId, port, draw, openUrlPort, now } = live.current;
+      const failed = (token: number) => (cause: unknown) =>
+        dispatch({
+          kind: 'fetchFailed',
+          token,
+          message: cause instanceof Error ? cause.message : String(cause),
+          code: cause instanceof PanelRequestError ? cause.code : null,
+        });
+      switch (effect.kind) {
+        case 'fetchPanel':
+          port.fetchPanel(hostId, space, panelId, effect.urgent).then(
+            (fetched) => dispatch({ kind: 'fetched', token: effect.token, content: fetched }),
+            failed(effect.token),
+          );
+          return;
+        case 'fetchResult':
+          port.fetchResult(hostId, space, panelId, effect.resultId, effect.urgent).then(
+            (fetched) => dispatch({ kind: 'fetched', token: effect.token, content: fetched }),
+            failed(effect.token),
+          );
+          return;
+        case 'render': {
+          const { descriptor, result } = effect;
+          const drawn =
+            descriptor === null || result === null
+              ? Promise.resolve(failure(NO_RECORDS))
+              : draw(descriptor, result, {
+                  onOpen: (url) => void (openUrlPort ?? INERT_OPEN_URL).openUrl(url),
+                  nowMs: now(),
+                });
+          void drawn.then((outcome) => dispatch({ kind: 'rendered', token: effect.token, outcome }));
+          return;
+        }
+        case 'report':
+          port
+            .reportRender(hostId, {
+              space,
+              panel: panelId,
+              revision: effect.shown.revision,
+              status: effect.shown.status,
+              error: effect.shown.error,
+            })
+            .then(
+              (sent) => dispatch({ kind: 'reportDone', sent }),
+              () => dispatch({ kind: 'reportDone', sent: false }),
+            );
+          return;
+        case 'clear':
+          content.current?.replaceChildren();
+          return;
+        case 'show':
+          if (effect.fragment === null) content.current?.replaceChildren();
+          else content.current?.replaceChildren(effect.fragment);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    dispatch({ kind: 'sync', entry, session, connected, focused });
+  }, [dispatch, entry, session, connected, focused]);
+
+  useEffect(() => () => dispatch({ kind: 'unmount' }), [dispatch]);
+
+  const shownRevision = state.view.shown?.revision ?? null;
+  useEffect(() => {
+    onShownRevision?.(shownRevision);
+  }, [onShownRevision, shownRevision]);
+
+  const view = dataView(state, entry, panelId, nowMs);
+  return (
+    <section className="data-panel" data-panel-id={panelId} data-view-state={view.state}>
+      {view.word !== null && (
+        <p className="data-panel-header">
+          <StateGlyph shape={view.glyph} />
+          <span className="data-panel-word">{view.word}</span>
+          {view.detail !== null && <span className="data-panel-detail">{view.detail}</span>}
+          {view.reviewable && (
+            <button
+              type="button"
+              className="data-panel-review"
+              disabled={onReviewApprove === undefined || !connected}
+              onClick={() => onReviewApprove?.(panelId)}
+            >
+              Review and approve
+            </button>
+          )}
+        </p>
+      )}
+      {view.lines.map((line, index) => (
+        <p
+          key={index}
+          className={line.alert ? 'data-panel-error' : 'data-panel-status'}
+          role={line.alert ? 'alert' : 'status'}
+        >
+          <MarkedTextView text={line.text} />
+        </p>
+      ))}
+      {view.notices.map((notice) => (
+        <p key={notice} className="data-panel-status" role="status">
+          {notice}
+        </p>
+      ))}
+      <div
+        className="data-panel-content"
+        ref={content}
+        hidden={!view.content}
+        data-greyed={view.greyed ? 'true' : undefined}
+      />
+    </section>
+  );
+}

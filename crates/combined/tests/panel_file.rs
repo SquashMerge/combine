@@ -1,12 +1,12 @@
 //! `panel.json`, `scratch.json` and the encoded size of a `panel` reply.
 
 use combine_protocol::{
-    CreatedBy, DaemonMessage, Panel, PanelError, PanelState, Renderer, RequestId, WireMessage,
-    MAX_FRAME_LEN,
+    CreatedBy, DaemonMessage, Panel, PanelError, PanelState, Renderer, RequestId, ResultDescriptor,
+    ResultJson, WireMessage, MAX_FRAME_LEN,
 };
 use combined::core::{
     content_file, encode_scratch_meta, encode_view_panel, panel_file_bound, panel_reply_len,
-    parse_scratch_meta, parse_view_panel, PanelSkip, PANEL_MAX_BYTES,
+    parse_scratch_meta, parse_view_panel, PanelSkip, PANEL_MAX_BYTES, RECORDS_FILE,
 };
 use combined::model::{PanelBody, PluginPanelFile, PluginRef, SpaceId, ViewPanelFile};
 
@@ -32,11 +32,64 @@ fn panel_reply_len_matches_the_encoded_frame() {
             column: Some(u32::MAX),
             snippet: Some("\u{1}".repeat(1024)),
         }),
+        descriptor: None,
+        result: None,
     });
     let frame = reply.encode().unwrap();
     assert_eq!(
         panel_reply_len(&space(), "flow", Renderer::Mermaid, &source),
         frame.len() - 4
+    );
+}
+
+#[test]
+fn a_records_panels_reply_is_measured_with_its_descriptor_and_raw_result() {
+    let result = format!(
+        r#"{{"type":"combine/log@1","records":[{}]}}"#,
+        r#"{"text":"line"},"#.repeat(40) + r#"{"text":"end"}"#
+    );
+    let file = format!(
+        r#"{{"descriptor":{{"record_type":"combine/log@1","columns":null,"x_axis":null}},"result":{result}}}"#
+    );
+    let reply = DaemonMessage::Panel(Panel {
+        request: RequestId(u64::MAX),
+        space: space().0,
+        id: "log".to_owned(),
+        revision: u64::MAX,
+        renderer: Renderer::Records,
+        source: String::new(),
+        state: PanelState::ValidatedParserOnly,
+        error: Some(PanelError {
+            code: "unsupported_diagram".to_owned(),
+            message: "\u{1}".repeat(1024),
+            line: Some(u32::MAX),
+            column: Some(u32::MAX),
+            snippet: Some("\u{1}".repeat(1024)),
+        }),
+        descriptor: Some(Box::new(ResultDescriptor {
+            record_type: "combine/log@1".to_owned(),
+            columns: None,
+            x_axis: None,
+        })),
+        result: Some(Box::new(ResultJson::new(result).unwrap())),
+    });
+    let frame = reply.encode().unwrap();
+    assert_eq!(
+        panel_reply_len(&space(), "log", Renderer::Records, &file),
+        frame.len() - 4
+    );
+    let unreadable = panel_reply_len(&space(), "log", Renderer::Records, "");
+    assert!(unreadable < frame.len() - 4);
+}
+
+#[test]
+fn the_records_file_is_records_json_and_the_renderer_parses() {
+    assert_eq!(content_file(Renderer::Records), RECORDS_FILE);
+    assert_eq!(RECORDS_FILE, "records.json");
+    assert_eq!(panel_file_bound(RECORDS_FILE), 1_048_576);
+    assert_eq!(
+        parse(r#"{"version":1,"renderer":"records"}"#).unwrap().body,
+        PanelBody::Static(Renderer::Records)
     );
 }
 
@@ -136,7 +189,7 @@ fn view_panel_parse_checks_run_in_order_with_their_texts() {
         parse(r#"{"version":1,"renderer":"nope"}"#)
             .unwrap_err()
             .to_string(),
-        "renderer must be \"mermaid\" or \"markdown\""
+        "renderer must be \"mermaid\", \"markdown\" or \"records\""
     );
     assert_eq!(
         parse(r#"{"version":1,"renderer":"markdown","title":""}"#)

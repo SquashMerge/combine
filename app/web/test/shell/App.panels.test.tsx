@@ -15,6 +15,7 @@ import { App } from '../../src/shell/App';
 import { MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { parseDescriptor, parseResult } from '../../src/model/records';
 import { MemoryPanelPort, loadPanelsEventFixture } from '../support/memoryPanelPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space } from '../support/snapshots';
@@ -57,12 +58,16 @@ function layoutOf(root: LayoutNode): LayoutSnapshot {
   return { space: PATH, layoutRevision: '1' as DecimalU64, root, readOnly: false, error: null, dropped: null };
 }
 
-async function mount(panelPort: MemoryPanelPort) {
+function hostsPortOf(): MemoryHostsPort {
+  return new MemoryHostsPort(snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH), space(HOST_A, '/src/beta')])]));
+}
+
+async function mount(panelPort: MemoryPanelPort, hostsPort: MemoryHostsPort = hostsPortOf()) {
   const layoutPort = new MemoryLayoutPort();
   render(
     <App
       terminalPort={new MemoryTerminalPort()}
-      port={new MemoryHostsPort(snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH), space(HOST_A, '/src/beta')])]))}
+      port={hostsPort}
       clientStatePort={new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, saved()]]))}
       layoutPort={layoutPort}
       panelPort={panelPort}
@@ -771,5 +776,229 @@ describe('App panel placement and close', () => {
       await waitFor(() => expect(focused()).toBe('t2'));
       expect(selectedTab('t2')).toBe('old');
     });
+  });
+});
+
+describe('App records modal and approval', () => {
+  const records = (id: string, revision = '1'): PanelSummary => ({
+    id,
+    title: `Findings ${id}`,
+    renderer: 'records',
+    revision: revision as DecimalU64,
+    state: 'validated',
+    error: null,
+    createdBy: { type: 'agent', slot: null },
+    lifetime: 'scratch',
+    plugin: null,
+  });
+  const recordsContent = (id: string, revision = '1'): PanelContent => ({
+    space: PATH,
+    id,
+    revision: revision as DecimalU64,
+    renderer: 'records',
+    source: '',
+    state: 'validated',
+    error: null,
+    descriptor: parseDescriptor({ record_type: 'combine/log@1' }),
+    result: parseResult({ type: 'combine/log@1', records: [{ at: '10:00:00', title: 't', level: 'info', text: 'hello' }] }),
+  });
+  const emitList = (panelPort: MemoryPanelPort, panels: PanelSummary[]) =>
+    act(() =>
+      panelPort.emit({
+        kind: 'list',
+        hostId: HOST_A,
+        request: null,
+        list: { space: PATH, panels, closedPanels: [], skipped: [], error: null },
+      }),
+    );
+
+  const modalRoot: LayoutNode = {
+    type: 'split',
+    dir: 'h',
+    ratio: 0.5,
+    a: { type: 'tile', id: 't1', panels: ['p0'], active: 'p0' },
+    b: { type: 'tile', id: 't2', panels: [], active: null },
+  };
+
+  async function setup() {
+    const panelPort = new MemoryPanelPort();
+    panelPort.autoAnswer((panel) => (panel === 'p0' ? content('p0') : recordsContent(panel, '3')));
+    const hostsPort = hostsPortOf();
+    const layoutPort = await mount(panelPort, hostsPort);
+    act(() => layoutPort.push(HOST_A, layoutOf(modalRoot)));
+    return { panelPort, layoutPort, hostsPort };
+  }
+  const base = (): PanelSummary => ({ ...summary('p0'), lifetime: 'persistent' });
+  const dialog = () => screen.getByRole('dialog');
+
+  it('opens a scratch records panel that no tile holds in the modal, newest first', async () => {
+    const { panelPort } = await setup();
+    emitList(panelPort, [base(), records('a')]);
+    await waitFor(() => expect(dialog().textContent).toContain('Findings a'));
+    emitList(panelPort, [base(), records('a'), records('b')]);
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Findings b' })).toBeTruthy());
+    expect(screen.getByText('1 more waiting')).toBeTruthy();
+    await waitFor(() => expect(dialog().querySelector('[data-view-state="current"]')).not.toBeNull());
+    expect(dialog().textContent).toContain('hello');
+  });
+
+  it('modal_close_sends_the_revision_shown', async () => {
+    const { panelPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog().querySelector('[data-view-state="current"]')).not.toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }), { detail: 1 });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(panelPort.actions.map((a) => [a.kind, a.panel, a.revision])).toEqual([['close', 'a', '3']]);
+    await act(async () => panelPort.actions[0]?.resolve());
+    emitList(panelPort, [base()]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('modal_pin_places_the_panel_in_the_focused_tile', async () => {
+    const { panelPort, layoutPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    expect(document.querySelector('[data-tile-id][aria-current="true"]')?.getAttribute('data-tile-id')).toBe('t1');
+    fireEvent.click(screen.getByRole('button', { name: 'Pin' }));
+    expect(panelPort.actions.map((a) => [a.kind, a.panel])).toEqual([['pin', 'a']]);
+    await act(async () => panelPort.actions[0]?.resolve());
+    await waitFor(() =>
+      expect(
+        layoutPort.calls.filter((call) => call.kind === 'mutate').flatMap((call) => (call.kind === 'mutate' ? call.ops : [])),
+      ).toEqual([{ op: 'add_panel', panel: 'a', tile: 't1' }]),
+    );
+  });
+
+  it('the modal opening leaves the focus where it was, and typed Enter or Space does nothing to it', async () => {
+    const { panelPort } = await setup();
+    const input = document.createElement('textarea');
+    document.body.append(input);
+    input.focus();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    expect(document.activeElement).toBe(input);
+    for (const key of ['Enter', ' ']) {
+      fireEvent.keyDown(input, { key });
+      fireEvent.keyUp(input, { key });
+    }
+    expect(document.activeElement).toBe(input);
+    expect(panelPort.actions).toEqual([]);
+    expect(dialog()).toBeTruthy();
+    // Cmd+K doesn't open the palette over the modal: it moves the focus into the modal.
+    fireEvent.keyDown(input, { key: 'k', metaKey: true });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    expect(document.activeElement).toBe(dialog());
+    input.remove();
+  });
+
+  it('the modal is not drawn while the host is offline, and comes back on reconnect', async () => {
+    const { panelPort, layoutPort, hostsPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    act(() => {
+      layoutPort.emit({ kind: 'disconnected', hostId: HOST_A });
+      panelPort.emit({ kind: 'disconnected', hostId: HOST_A });
+      hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 });
+    });
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.querySelector('.records-modal-backdrop')).toBeNull();
+    // Nothing blocks the palette any more.
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(screen.getByRole('dialog', { name: 'Command palette' })).not.toBeNull();
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+    act(() => hostsPort.setConnection('mac', { kind: 'connected' }));
+    await waitFor(() => expect(layoutPort.calls.filter((c) => c.kind === 'watch')).toHaveLength(2));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    act(() => layoutPort.push(HOST_A, { ...layoutOf(modalRoot), layoutRevision: '2' as DecimalU64 }));
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Findings a' })).toBeTruthy());
+    expect(panelPort.actions).toEqual([]);
+  });
+
+  it('the modal is not drawn over an offline layout while the host still reads connected', async () => {
+    const { panelPort, layoutPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('in a read-only layout, Close works and Pin is disabled with the reason', async () => {
+    const { panelPort, layoutPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog().querySelector('[data-view-state="current"]')).not.toBeNull());
+    act(() => layoutPort.push(HOST_A, { ...layoutOf(modalRoot), layoutRevision: '2' as DecimalU64, readOnly: true }));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Pin' }) as HTMLButtonElement).disabled).toBe(true));
+    const pin = screen.getByRole('button', { name: 'Pin' }) as HTMLButtonElement;
+    expect(pin.title).toBe('This layout is read-only');
+    expect(within(dialog()).getByText('This layout is read-only')).toBeTruthy();
+    fireEvent.click(pin);
+    expect(panelPort.actions).toEqual([]);
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(panelPort.actions.map((a) => [a.kind, a.panel, a.revision])).toEqual([['close', 'a', '3']]);
+    await act(async () => panelPort.actions[0]?.resolve());
+    emitList(panelPort, [base()]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(layoutPort.calls.filter((call) => call.kind === 'mutate')).toEqual([]);
+  });
+
+  it('a failed pin shows its error and places nothing', async () => {
+    const { panelPort, layoutPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Pin' }));
+    await act(async () => panelPort.actions[0]?.reject(new PanelRequestError('pin_failed', 'disk full')));
+    expect((await screen.findByText("Couldn't pin Findings a: disk full")).getAttribute('role')).toBe('alert');
+    expect(layoutPort.calls.filter((call) => call.kind === 'mutate')).toEqual([]);
+  });
+
+  it('Review and approve opens the sheet, which approves the hash it shows', async () => {
+    const panelPort = new MemoryPanelPort();
+    const layoutPort = await mount(panelPort);
+    act(() =>
+      layoutPort.push(
+        HOST_A,
+        layoutOf({ type: 'tile', id: 't1', panels: ['plug'], active: 'plug' }),
+      ),
+    );
+    const untrusted: PanelSummary = {
+      ...records('plug'),
+      lifetime: 'persistent',
+      state: 'untrusted',
+      plugin: { reference: 'jira@1/log', refresh: null, manifestHash: 'h', announcement: null },
+    };
+    emitList(panelPort, [untrusted]);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(await screen.findByRole('button', { name: 'Review and approve' }));
+    expect(screen.getByText('Reading the execution manifest…')).toBeTruthy();
+    expect(panelPort.manifestSends.map((m) => [m.hostId, m.space, m.panel])).toEqual([[HOST_A, PATH, 'plug']]);
+    const hash = 'ef'.repeat(32);
+    act(() =>
+      panelPort.manifestSends[0]?.resolve({
+        space: PATH,
+        panel: 'plug',
+        manifestHash: hash,
+        approved: false,
+        manifest: JSON.stringify({
+          capabilities: { cli: [] },
+          paging: null,
+          panel_type: 'log',
+          params: {},
+          plugin: { hash: 'cc'.repeat(32), name: 'jira', release: '1.0.0', scope: 'host' },
+          selection: null,
+          settings: {},
+          space: PATH,
+          version: 1,
+        }),
+        params: [],
+        unapprovedSettings: [],
+        also: [],
+      }),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+    expect(panelPort.actions.map((a) => [a.kind, a.panel, a.manifestHash])).toEqual([['approve', 'plug', hash]]);
+    await act(async () => panelPort.actions[0]?.resolve());
+    await waitFor(() => expect(screen.queryByText('Approve panel')).toBeNull());
   });
 });

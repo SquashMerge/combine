@@ -1,0 +1,272 @@
+.combine-records {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.combine-records > * {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.records-table,
+.records-log,
+.records-chart {
+  display: flex;
+  flex-direction: column;
+}
+
+.records-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px;
+}
+
+.records-filter {
+  flex: 0 1 240px;
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font: inherit;
+}
+
+.records-count {
+  color: var(--text-muted);
+}
+
+.records-scroller {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.records-grid {
+  min-width: max-content;
+}
+
+.records-head,
+.records-row {
+  display: grid;
+  grid-template-columns: repeat(var(--records-columns), minmax(8rem, 1fr));
+  height: 28px;
+  align-items: center;
+}
+
+.records-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--raised);
+  border-bottom: 1px solid var(--control-border);
+}
+
+.records-header {
+  display: flex;
+  gap: 4px;
+  padding: 0 8px;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+}
+
+.records-body {
+  position: relative;
+}
+
+.records-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-bottom: 1px solid var(--control-border);
+}
+
+.records-row-link {
+  cursor: pointer;
+}
+
+.records-row:focus-visible,
+.records-header:focus-visible,
+.records-filter:focus-visible,
+.records-log-scroller:focus-visible,
+.records-log-jump:focus-visible {
+  outline: 2px solid var(--lavender);
+  outline-offset: -2px;
+}
+
+.records-cell {
+  padding: 0 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.records-cell-number {
+  text-align: right;
+}
+
+.records-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.records-glyph {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
+.records-state-detail {
+  color: var(--text-muted);
+}
+
+.records-tone-neutral {
+  color: var(--text);
+}
+
+.records-tone-muted {
+  color: var(--text-muted);
+}
+
+.records-tone-success {
+  color: var(--success);
+}
+
+.records-tone-danger {
+  color: var(--danger);
+}
+
+.records-tone-amber {
+  color: var(--amber);
+}
+
+.records-empty,
+.records-note {
+  margin: 0;
+  padding: 8px;
+  color: var(--text-muted);
+}
+
+.records-log {
+  position: relative;
+}
+
+.records-log-scroller {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  font-family: var(--font-mono);
+}
+
+.records-log-line {
+  display: flex;
+  gap: 8px;
+  padding: 1px 8px;
+  align-items: baseline;
+}
+
+.records-log-time {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.records-log-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.records-log-jump {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.records-chart {
+  overflow: auto;
+}
+
+.records-chart-svg {
+  width: 100%;
+  max-height: 100%;
+}
+
+.records-grid-line {
+  stroke: var(--control-border);
+  stroke-width: 1;
+}
+
+.records-axis-label {
+  fill: var(--text-muted);
+  font-size: 11px;
+}
+
+.records-line {
+  stroke: var(--series);
+  stroke-width: 2;
+}
+
+.records-dot,
+.records-bar,
+.records-swatch {
+  fill: var(--series);
+}
+
+.records-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--series);
+}
+
+.records-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 8px;
+  list-style: none;
+}
+
+.records-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.records-series-0 {
+  --series: var(--purple);
+}
+
+.records-series-1 {
+  --series: var(--amber);
+}
+
+.records-series-2 {
+  --series: var(--success);
+}
+
+.records-series-3 {
+  --series: var(--danger);
+}
+
+.records-series-4 {
+  --series: var(--lavender);
+}
+
+.records-series-5 {
+  --series: var(--text-muted);
+}

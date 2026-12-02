@@ -270,6 +270,8 @@ The client draws a panel from its record type and the panel type's **descriptor*
 
 ## 5. Limits on what reaches the client
 
+> **Superseded by SPEC rev 63 (#157).** The caps, the one-frame pull and the memory budgets below are replaced by SPEC's Loader output (Caps), Limits and Version 11 messages. The values here are history.
+
 - **One result.** At most 8 MiB encoded. A bigger one is `invalid_output`, with the size.
 - **One record.** At most 16 KiB encoded.
 - **Every table result sent.** A `row`, `issue`, `pull_request` or `check` result sent to a client holds at most 10,000 records (SPEC's "Table rows sent to a client"). That applies whether the panel pages or not.
@@ -370,6 +372,8 @@ This is SPEC's model, applied to results:
   - A later milestone that wants results on disk needs a durable result identity: the plugin bytes, config, schema, space, effective parameters, source approval and cursor. It also needs a trust recheck before serving.
 
 ## 9. Getting a result to the client: bounded pull (owner, 2026-11-29: results over 1 MiB are paged over the wire)
+
+> **Superseded by SPEC rev 63 (#157).** The chunked pull is dropped: a client pulls a result with `get_panel_result` and gets one `panel_result` frame, and `result_gone` stays as an error code. See SPEC's Version 11 messages.
 
 A result is cached whole in the daemon, up to 8 MiB. The client pulls it in chunks, so a large result can't crowd out terminal output:
 
@@ -631,7 +635,7 @@ A space has one settings file of plain, non-secret, shareable values that its pa
 6. **There is no git-remote default.** Parameters cover only what the space doesn't imply.
 7. **Space settings live in `.workspace/settings.json`.** Parameters default from it, the app asks once, and a panel can override.
 8. **Applying a group** resolves parameters through the space settings. The group may fix values, and the app asks only for what's missing. This ships in M4.
-9. **Results over 1 MiB are paged over the wire,** by bounded client pull (section 9).
+9. **Results over 1 MiB are paged over the wire,** by bounded client pull (section 9). *(Superseded by SPEC rev 63 (#157): a result is at most 960 KiB and crosses in one frame.)*
 10. **Approval reuses SPEC's repo-origin approval,** with no per-space scope system.
     - Committed settings and group values are approved once on each host.
     - A save through the app approves only the values it writes; pending outside values and code changes stay unapproved.

@@ -1,4 +1,4 @@
-export type RendererName = 'mermaid' | 'markdown';
+export type RendererName = 'mermaid' | 'markdown' | 'records';
 
 /** `line` and `column` are 1-based and left out when unknown. */
 export interface RenderError {

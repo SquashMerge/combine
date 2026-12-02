@@ -147,4 +147,43 @@ describe('TileTree panel tabs', () => {
     mount(['a'], view([summary('a')], [], 'panels/ could not be read'));
     expect(screen.getByText('panels/ could not be read').getAttribute('role')).toBe('alert');
   });
+
+  it('a_records_panel_is_drawn_by_the_data_panel', () => {
+    const onReviewApprove = vi.fn();
+    const records: PanelSummary = {
+      ...summary('rec', null, 'untrusted'),
+      renderer: 'records',
+      plugin: { reference: 'jira@1/log', refresh: null, manifestHash: 'h', announcement: null },
+    };
+    render(
+      <TileTree
+        layout={layout(['rec', 'doc'])}
+        notice={null}
+        error={null}
+        focusedTile="t2"
+        activeTabs={{}}
+        onFocus={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSplit={vi.fn()}
+        onClose={vi.fn()}
+        terminalPort={new MemoryTerminalPort()}
+        createAdapter={fakeXtermFactory().factory}
+        space={SPACE}
+        panels={view([records, summary('doc')])}
+        panelPort={new MemoryPanelPort()}
+        onReviewApprove={onReviewApprove}
+      />,
+    );
+    const panel = body().querySelector('section.data-panel') as HTMLElement;
+    expect(panel.getAttribute('data-view-state')).toBe('untrusted');
+    expect(body().querySelector('section.view-panel')).toBeNull();
+    screen.getByRole('button', { name: 'Review and approve' }).click();
+    expect(onReviewApprove).toHaveBeenCalledWith('rec');
+  });
+
+  it('a markdown panel is still drawn by the view panel', () => {
+    mount(['a'], view([summary('a')]));
+    expect(section().getAttribute('data-view-state')).toBe('validating');
+    expect(body().querySelector('section.data-panel')).toBeNull();
+  });
 });

@@ -443,7 +443,7 @@ fn decoding_stays_within_its_allocation_bounds() {
     // Version 5 messages. Each case asserts the smallest tier that is at least 1.25 times what
     // was measured; a "measured" note gives the slice decode's largest allocation and live peak.
     // A JSON tree of an `mcp` message would hold far more than its text.
-    let entry = r#"{"id":"p","title":null,"renderer":"mermaid","revision":1,"state":"validated","error":null,"created_by":{"type":"agent","slot":null},"lifetime":"persistent"}"#;
+    let entry = r#"{"id":"p","title":null,"renderer":"mermaid","revision":1,"state":"validated","error":null,"created_by":{"type":"agent","slot":null},"lifetime":"persistent","plugin":null}"#;
     let panels = full_control_frame(
         r#"{"type":"panels","request":null,"space":"s","closed":[],"skipped":[],"error":null,"panels":["#,
         |_| format!("{entry},"),
@@ -453,8 +453,8 @@ fn decoding_stays_within_its_allocation_bounds() {
         Ok((DaemonMessage::Panels(list), _)) => assert!(list.panels.len() > 5_000),
         other => panic!("expected panels, got {other:?}"),
     }
-    // measured: largest 1441792, live 2166792
-    bounded::<DaemonMessage>("panels", &panels, 2 * frame_cap, 32 * frame_cap);
+    // measured: largest 2883584
+    bounded::<DaemonMessage>("panels", &panels, 4 * frame_cap, 32 * frame_cap);
 
     let closed_entry = r#"{"id":"p","title":null,"renderer":"mermaid"}"#;
     let closed = full_control_frame(
@@ -495,7 +495,7 @@ fn decoding_stays_within_its_allocation_bounds() {
 
     // Unknown keys are skipped, never stored.
     let created_by_keys = full_control_frame(
-        r#"{"type":"panels","request":null,"space":"s","closed":[],"skipped":[],"error":null,"panels":[{"id":"p","renderer":"mermaid","revision":1,"state":"validated","lifetime":"persistent","created_by":{"type":"user","#,
+        r#"{"type":"panels","request":null,"space":"s","closed":[],"skipped":[],"error":null,"panels":[{"id":"p","renderer":"mermaid","revision":1,"state":"validated","lifetime":"persistent","plugin":null,"created_by":{"type":"user","#,
         |i| format!(r#""u{i}":0,"#),
         r#""last":0}}]"#,
     );
@@ -581,7 +581,7 @@ fn escaped_unknown_keys_stay_within_the_live_bound() {
 #[test]
 fn the_largest_kept_strings_stay_within_the_live_bound() {
     let frame_cap = FRAME_CAP;
-    let panel = r#"{"type":"panel","request":1,"space":"s","id":"p","revision":1,"renderer":"mermaid","state":"validated","error":null,"source":""#;
+    let panel = r#"{"type":"panel","request":1,"space":"s","id":"p","revision":1,"renderer":"mermaid","state":"validated","error":null,"descriptor":null,"result":null,"source":""#;
     for (case, fill) in [
         ("plain source", &b"x"[..]),
         ("quote escapes", br#"\""#),
@@ -597,6 +597,25 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
         let usage = bounded::<DaemonMessage>(case, &wire, frame_cap, 2 * frame_cap);
         assert!(usage.retained <= frame_cap as isize, "{case}: {usage:?}");
     }
+
+    // A result is kept as raw text, so a result as long as the frame costs its text once, plus the
+    // frame's own bytes: no tree, and no escaping of the text.
+    let panel_result = full_control_frame(
+        r#"{"type":"panel_result","request":1,"space":"s","panel":"p","result_id":1,"descriptor_hash":"h","descriptor":{"record_type":"combine/log@1","columns":null,"x_axis":null},"result":["#,
+        |_| "0,".to_owned(),
+        "0]",
+    );
+    match DaemonMessage::decode(&panel_result) {
+        Ok((DaemonMessage::PanelResult(reply), _)) => {
+            assert!(reply.result.as_str().len() > 1_000_000)
+        }
+        other => panic!("expected panel_result, got {other:?}"),
+    }
+    let usage = bounded::<DaemonMessage>("panel_result", &panel_result, frame_cap, 2 * frame_cap);
+    assert!(
+        usage.retained <= frame_cap as isize,
+        "panel_result: {usage:?}"
+    );
 
     let error = one_long_value(
         r#"{"type":"error","code":"internal","request":null,"attachment":null,"message":""#,

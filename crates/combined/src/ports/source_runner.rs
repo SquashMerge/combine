@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// The most bytes of stdout a command may print.
-pub const CLI_OUTPUT_MAX_BYTES: usize = 10_000_000;
+pub const CLI_OUTPUT_MAX_BYTES: usize = 2_000_000;
 
 /// How long past a command's `timeout_ms` a caller waits for the runner to report `TimedOut`:
 /// the kill and the reap. A runner reports `TimedOut` within this time.

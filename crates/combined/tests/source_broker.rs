@@ -188,7 +188,7 @@ fn assert_summary(answer: &CliAnswer, code: CliErrorCode, message: &str, trace: 
 #[test]
 fn the_pools_and_caps_are_pinned() {
     assert_eq!(SOURCE_PERMITS, 8);
-    assert_eq!(SOURCE_CACHE_MAX_BYTES, 134_217_728);
+    assert_eq!(SOURCE_CACHE_MAX_BYTES, 67_108_864);
     assert_eq!(BACKOFF_FIRST_MS, 10_000);
     assert_eq!(BACKOFF_MAX_MS, 600_000);
     assert_eq!(BACKOFF_FORGET_MS, 600_000);
@@ -227,7 +227,7 @@ fn every_failure_is_a_daemon_summary() {
             "arg",
             CommandEnd::Failed(CommandFailure::TooLarge),
             CliErrorCode::SourceFailed,
-            "arg: the command wrote more than 10000000 bytes; its output was refused".to_owned(),
+            "arg: the command wrote more than 2000000 bytes; its output was refused".to_owned(),
             "failed",
         ),
         (

@@ -1,0 +1,54 @@
+.data-panel {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+}
+
+.data-panel-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 4px 8px;
+  color: var(--text);
+}
+
+.data-panel-detail {
+  color: var(--text-muted);
+}
+
+.data-panel-review {
+  margin-left: auto;
+}
+
+.data-panel-status,
+.data-panel-error {
+  flex: none;
+  margin: 0;
+  padding: 4px 8px;
+}
+
+.data-panel-status {
+  color: var(--text-muted);
+}
+
+.data-panel-error {
+  color: var(--danger);
+}
+
+.data-panel-content {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.data-panel-content[hidden] {
+  display: none;
+}
+
+.data-panel-content[data-greyed] {
+  opacity: var(--disabled-opacity);
+}

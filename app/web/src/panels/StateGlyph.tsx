@@ -1,16 +1,9 @@
+import { GLYPH_PARTS, type GlyphShape } from '../model/glyphs';
 import type { AgentState } from '../model/hosts';
 import type { PanelStatus } from './attachmentMachine';
 import './stateGlyph.css';
 
-export type GlyphShape =
-  | 'filled-dot'
-  | 'half-ring'
-  | 'ring'
-  | 'square'
-  | 'dashed-ring'
-  | 'cross'
-  | 'check'
-  | 'bang';
+export type { GlyphShape };
 
 /** Shape for a terminal's state word; `null` for a state with no glyph. */
 export function terminalStateShape(state: string): GlyphShape | null {
@@ -69,50 +62,25 @@ interface StateGlyphProps {
   shape: GlyphShape | null;
 }
 
+/** React spells SVG attributes in camel case: `stroke-width` is `strokeWidth`. */
+function reactAttrs(attrs: Readonly<Record<string, string>>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(attrs).map(([name, value]) => [
+      name.replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase()),
+      value,
+    ]),
+  );
+}
+
 function Drawing({ shape }: { shape: GlyphShape }) {
-  switch (shape) {
-    case 'filled-dot':
-      return <circle cx="6" cy="6" r="5" stroke="none" />;
-    case 'half-ring':
-      return (
-        <>
-          <circle cx="6" cy="6" r="4" fill="none" strokeWidth="2" />
-          <path d="M6 2a4 4 0 0 1 0 8z" stroke="none" />
-        </>
-      );
-    case 'ring':
-      return <circle cx="6" cy="6" r="4" fill="none" strokeWidth="2" />;
-    case 'square':
-      return <rect x="2" y="2" width="8" height="8" rx="1" stroke="none" />;
-    case 'dashed-ring':
-      return <circle cx="6" cy="6" r="4" fill="none" strokeWidth="2" strokeDasharray="2 2" />;
-    case 'cross':
-      return (
-        <path
-          d="M2.5 2.5l7 7M9.5 2.5l-7 7"
-          fill="none"
-          strokeWidth="2"
-          strokeLinecap="round"
-        />
-      );
-    case 'bang':
-      return (
-        <>
-          <path d="M6 2v5" fill="none" strokeWidth="2" strokeLinecap="round" />
-          <circle cx="6" cy="9.75" r="1.25" stroke="none" />
-        </>
-      );
-    case 'check':
-      return (
-        <path
-          d="M2 6.5l3 3 5-6"
-          fill="none"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        />
-      );
-  }
+  return (
+    <>
+      {GLYPH_PARTS[shape].map((part, index) => {
+        const Tag = part.tag;
+        return <Tag key={index} {...reactAttrs(part.attrs)} />;
+      })}
+    </>
+  );
 }
 
 /** A decorative 12×12 shape beside a state word, so colour is never the only cue. */

@@ -12,6 +12,7 @@ use crate::ids::{
 use crate::layout::LayoutSnapshot;
 use crate::mcp::Mcp;
 use crate::panels::{ClosedPanel, PanelError, PanelState, PanelSummary, Renderer};
+use crate::results::{ManifestParam, ResultDescriptor, ResultJson};
 use crate::spawn::{SkippedPanel, TemplateInfo};
 use crate::terminals::{BackendInfo, SpaceInfo, TerminalInfo};
 
@@ -117,6 +118,11 @@ pub enum ErrorCode {
     StillRunning,
     /// The backend refused an end_terminal or remove_terminal because the terminal is another machine's.
     RemoteTerminal,
+    /// A `get_panel_result` named a result that is no longer the panel's current one.
+    ResultGone,
+    /// An `approve_panel` named a manifest hash that isn't the panel's current one; nothing was
+    /// approved.
+    ManifestChanged,
     /// Anything else.
     Internal,
 }
@@ -204,7 +210,9 @@ pub struct Panels {
 
 /// One panel's current revision, answering a `get_panel` with that `request`.
 /// `source` is the revision's full text; `error` is set while `state` is
-/// `failed`. It is control traffic.
+/// `failed`. `descriptor` and `result` are set only for a validated records
+/// panel, whose `source` is then `""`; they are boxed so a `panel` stays no larger than the other
+/// messages. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Panel {
     pub request: RequestId,
@@ -215,6 +223,53 @@ pub struct Panel {
     pub source: String,
     pub state: PanelState,
     pub error: Option<PanelError>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub descriptor: Option<Box<ResultDescriptor>>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub result: Option<Box<ResultJson>>,
+}
+
+/// A plugin panel's current result, answering a `get_panel_result` with that `request`.
+/// `descriptor_hash` is the hash its `panels` entry announced for `descriptor`, and `result` is
+/// the envelope object or bare array of records the loader returned, as exact JSON text. It is
+/// control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelResult {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub result_id: u64,
+    pub descriptor_hash: String,
+    pub descriptor: ResultDescriptor,
+    pub result: ResultJson,
+}
+
+/// A plugin panel's execution manifest, answering a `get_execution_manifest` with that `request`.
+/// `manifest` is the canonical manifest text and `manifest_hash` its hash; `approved` says whether
+/// any approval covers it. `params` are its resolved parameters, `unapproved_settings` the space
+/// settings it reads that no approval covers, and `also` the other panels of the space with the
+/// same hash, sorted. It is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionManifest {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub manifest_hash: String,
+    pub approved: bool,
+    pub manifest: String,
+    pub params: Vec<ManifestParam>,
+    pub unapproved_settings: Vec<String>,
+    pub also: Vec<String>,
+}
+
+/// The approval is recorded, answering an `approve_panel` with that `request`. It is control
+/// traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelApproved {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+    pub manifest_hash: String,
 }
 
 /// The panel is closed, answering a `close_panel` with that `request`. It is
@@ -383,6 +438,9 @@ pub enum DaemonMessage {
     Spawned(Spawned),
     Panels(Panels),
     Panel(Panel),
+    PanelResult(PanelResult),
+    ExecutionManifest(ExecutionManifest),
+    PanelApproved(PanelApproved),
     PanelClosed(PanelClosed),
     PanelPinned(PanelPinned),
     PanelReopened(PanelReopened),
@@ -417,6 +475,9 @@ impl DaemonMessage {
             Self::Spawned(_) => "spawned",
             Self::Panels(_) => "panels",
             Self::Panel(_) => "panel",
+            Self::PanelResult(_) => "panel_result",
+            Self::ExecutionManifest(_) => "execution_manifest",
+            Self::PanelApproved(_) => "panel_approved",
             Self::PanelClosed(_) => "panel_closed",
             Self::PanelPinned(_) => "panel_pinned",
             Self::PanelReopened(_) => "panel_reopened",
@@ -461,8 +522,8 @@ impl DaemonMessage {
     /// in-order `gap { request: None }` after the last of them. Control
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
-    /// `panels`, `panel`, `panel_closed`, `panel_pinned`, `panel_reopened`,
-    /// `terminal_ended`, `terminal_removed`,
+    /// `panels`, `panel`, `panel_result`, `execution_manifest`, `panel_approved`,
+    /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
     /// `mcp_opened` and `mcp`) is queued ahead of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {
         match self {

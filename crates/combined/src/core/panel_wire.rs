@@ -1,13 +1,20 @@
 //! A space's panels and one panel as `panels` and `panel` messages. Pure: it encodes only to measure
 //! whether a list fits one frame.
 
+use std::collections::BTreeMap;
+
 use combine_protocol::{
-    ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, Panel, PanelLifetime, PanelPinned,
-    PanelState, PanelSummary, Panels, RequestId, SkippedPanel, WireMessage,
+    ClosedPanel, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest, ManifestParam, Panel,
+    PanelError, PanelLifetime, PanelPinned, PanelRefresh, PanelResult, PanelState, PanelSummary,
+    Panels, ParamSource, PluginPanel, RefreshKind, Renderer, RequestId, ResultAnnouncement,
+    ResultJson, ResultMark, SkippedPanel, WireMessage,
 };
 
 use crate::core::panel_store::{PanelApiError, PanelList, PanelView};
-use crate::model::{Lifetime, SpaceId};
+use crate::core::params::ParamLevel;
+use crate::core::records_panel::{records_parts, result_descriptor};
+use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
+use crate::model::{Lifetime, PanelBody, RefreshPolicy, SpaceId};
 
 /// The `error` of a `panels` message for a space whose panels aren't read yet.
 pub const PANELS_LOADING: &str = "the space's panels are loading";
@@ -20,54 +27,126 @@ pub const CLOSED_TRIMMED: &str =
 pub const SKIPPED_TRIMMED: &str =
     "the panel list is larger than one frame; some skipped folders aren't listed";
 
-/// The entry `panels` lists for `view`; `error` is set only while the panel is `failed`, and `lifetime` is
-/// always the view's. A plugin panel has no entry: the client never sees one.
-pub fn panel_summary(view: &PanelView) -> Option<PanelSummary> {
-    Some(PanelSummary {
+/// The entry `panels` lists for `view`; `error` is set only while a static panel is `failed`, and
+/// `lifetime` is always the view's. A plugin panel is listed with renderer `records`, and with its
+/// state, error and `plugin` from `announcement`, the scheduler's view of it: while the scheduler
+/// doesn't know the panel yet it is `validating`, with only its reference.
+pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>) -> PanelSummary {
+    let (state, error, plugin) = match &view.file.body {
+        PanelBody::Static(_) => (view.state, failed_error(view), None),
+        PanelBody::Plugin(file) => match announcement {
+            Some(announced) => (
+                announced.state,
+                announced.error.as_ref().map(|(code, message)| PanelError {
+                    code: code.clone(),
+                    message: message.clone(),
+                    line: None,
+                    column: None,
+                    snippet: None,
+                }),
+                Some(plugin_panel(announced)),
+            ),
+            None => (
+                PanelState::Validating,
+                None,
+                Some(PluginPanel {
+                    reference: file.reference.to_string(),
+                    refresh: None,
+                    manifest_hash: None,
+                    announcement: None,
+                }),
+            ),
+        },
+    };
+    PanelSummary {
         id: view.id.clone(),
         title: view.file.title.clone(),
-        renderer: view.file.body.renderer()?,
+        renderer: view.file.body.wire_renderer(),
         revision: view.revision,
-        state: view.state,
-        error: failed_error(view),
+        state,
+        error,
         created_by: view.file.created_by.clone(),
         lifetime: match view.lifetime {
             Lifetime::Persistent => PanelLifetime::Persistent,
             Lifetime::Scratch => PanelLifetime::Scratch,
         },
-    })
+        plugin,
+    }
 }
 
-/// The entry `panels` lists under `closed` for `view`, or none for a plugin panel.
-pub fn closed_summary(view: &PanelView) -> Option<ClosedPanel> {
-    Some(ClosedPanel {
+fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
+    PluginPanel {
+        reference: announced.reference.clone(),
+        refresh: announced.policy.map(|policy| match policy {
+            RefreshPolicy::Interval { secs } => PanelRefresh {
+                policy: RefreshKind::Interval,
+                interval_secs: Some(secs),
+            },
+            RefreshPolicy::Manual => PanelRefresh {
+                policy: RefreshKind::Manual,
+                interval_secs: None,
+            },
+        }),
+        manifest_hash: announced.manifest_hash.clone(),
+        announcement: announced.result.as_ref().map(result_announcement),
+    }
+}
+
+fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
+    ResultAnnouncement {
+        result_id: result.result_id,
+        generation: result.generation,
+        descriptor_hash: result.descriptor_hash.clone(),
+        record_type: result.record_type.clone(),
+        bytes: result.bytes,
+        records: result.records,
+        errors: result.errors,
+        records_capped: result.records_capped,
+        as_of_ms: result.as_of_unix_ms,
+        finished_ms: result.finished_unix_ms,
+        mark: if result.failed {
+            ResultMark::Failed
+        } else {
+            ResultMark::Current
+        },
+    }
+}
+
+/// The entry `panels` lists under `closed` for `view`; a plugin panel's renderer is `records`.
+pub fn closed_summary(view: &PanelView) -> ClosedPanel {
+    ClosedPanel {
         id: view.id.clone(),
         title: view.file.title.clone(),
-        renderer: view.file.body.renderer()?,
-    })
+        renderer: view.file.body.wire_renderer(),
+    }
 }
 
 /// The `panels` message for `list`: every panel that isn't `removed`, sorted by ID, and the closed
-/// panels, sorted by ID. A plugin panel is in neither. A list too large for one frame is trimmed, deterministically:
+/// panels, sorted by ID, with `announcements` the scheduler's view of the plugin panels. A list too large for one frame is trimmed, deterministically:
 /// - first the closed panels, to the largest ID-order prefix that fits with every panel and
 ///   skipped folder, adding [`CLOSED_TRIMMED`] to `error`;
 /// - then, if that isn't enough, the closed panels all go, keeping that text, and the panels are
 ///   trimmed to the largest ID-order prefix that fits; the panels left out move to `skipped` with
 ///   [`TRIMMED_REASON`].
-pub fn panels_message(request: Option<RequestId>, space: &SpaceId, list: PanelList) -> Panels {
+pub fn panels_message(
+    request: Option<RequestId>,
+    space: &SpaceId,
+    list: PanelList,
+    announcements: &BTreeMap<String, PanelAnnouncement>,
+) -> Panels {
     let mut views: Vec<&PanelView> = list
         .panels
         .iter()
         .filter(|view| view.state != PanelState::Removed)
         .collect();
     views.sort_by(|a, b| a.id.cmp(&b.id));
-    let panels: Vec<PanelSummary> = views.into_iter().filter_map(panel_summary).collect();
+    let panels: Vec<PanelSummary> = views
+        .into_iter()
+        .map(|view| panel_summary(view, announcements.get(&view.id)))
+        .collect();
     let mut closed_views: Vec<&PanelView> = list.closed.iter().collect();
     closed_views.sort_by(|a, b| a.id.cmp(&b.id));
-    let closed: Vec<ClosedPanel> = closed_views
-        .into_iter()
-        .filter_map(closed_summary)
-        .collect();
+    let closed: Vec<ClosedPanel> = closed_views.into_iter().map(closed_summary).collect();
     let space = space.0.clone();
     let body = |panels: Vec<PanelSummary>,
                 closed: Vec<ClosedPanel>,
@@ -162,18 +241,87 @@ pub fn panels_loading(request: Option<RequestId>, space: &SpaceId) -> Panels {
 }
 
 /// The `panel` reply for `view` with its `source`; `error` is set only while the panel is `failed`.
-/// A plugin panel has no reply: a request for one is answered as for an ID the space doesn't have.
+/// A validated records panel's reply carries the descriptor and raw result of its records file
+/// instead, and its `source` is empty. A plugin panel has no reply: a request for one is answered
+/// as for an ID the space doesn't have.
 pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Option<Panel> {
+    let renderer = view.file.body.renderer()?;
+    let (source, descriptor, result) = match renderer {
+        Renderer::Records => {
+            match records_parts(source).filter(|_| view.state == PanelState::Validated) {
+                Some((descriptor, result)) => {
+                    ("", Some(Box::new(descriptor)), Some(Box::new(result)))
+                }
+                None => ("", None, None),
+            }
+        }
+        Renderer::Mermaid | Renderer::Markdown => (source, None, None),
+    };
     Some(Panel {
         request,
         space: view.space.0.clone(),
         id: view.id.clone(),
         revision: view.revision,
-        renderer: view.file.body.renderer()?,
+        renderer,
         source: source.to_owned(),
         state: view.state,
         error: failed_error(view),
+        descriptor,
+        result,
     })
+}
+
+/// The `panel_result` for the panel's last good result: its text exactly as the loader returned it.
+/// The reason is given when the text can't be framed as a result.
+pub fn panel_result(
+    request: RequestId,
+    space: &SpaceId,
+    panel: &str,
+    good: &LastGood,
+) -> Result<PanelResult, String> {
+    let result = ResultJson::new(good.text.to_string()).map_err(|error| error.to_string())?;
+    Ok(PanelResult {
+        request,
+        space: space.0.clone(),
+        panel: panel.to_owned(),
+        result_id: good.result_id,
+        descriptor_hash: good.descriptor_hash.clone(),
+        descriptor: result_descriptor(&good.descriptor),
+        result,
+    })
+}
+
+/// The `execution_manifest` message for what the scheduler holds of the panel's manifest.
+pub fn execution_manifest_reply(
+    request: RequestId,
+    space: &SpaceId,
+    panel: &str,
+    view: ManifestView,
+) -> ExecutionManifest {
+    ExecutionManifest {
+        request,
+        space: space.0.clone(),
+        panel: panel.to_owned(),
+        manifest_hash: view.hash,
+        approved: view.approved,
+        manifest: view.text,
+        params: view
+            .params
+            .into_iter()
+            .map(|param| ManifestParam {
+                name: param.name,
+                value: param.value,
+                from: match param.from {
+                    ParamLevel::Panel => ParamSource::Panel,
+                    ParamLevel::Setting => ParamSource::Setting,
+                    ParamLevel::Default => ParamSource::Default,
+                },
+                setting: param.setting,
+            })
+            .collect(),
+        unapproved_settings: view.unapproved,
+        also: view.also,
+    }
 }
 
 /// The error code of a refused panel request. Every variant is named, so a new one is a compile

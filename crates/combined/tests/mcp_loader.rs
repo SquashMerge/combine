@@ -502,13 +502,13 @@ fn row_args() -> String {
     .to_string()
 }
 
-/// A row of four 3,900-byte cells: about 15.7 KiB of JSON text.
+/// A row of four 1,950-byte cells: about 7.85 KiB of JSON text.
 fn fat_row(n: usize) -> Value {
     let cells: serde_json::Map<String, Value> = (0..4)
         .map(|c| {
             (
                 format!("c{c}"),
-                Value::String(format!("{}{n}", "a".repeat(3_899))),
+                Value::String(format!("{}{n}", "a".repeat(1_949))),
             )
         })
         .collect();
@@ -520,7 +520,7 @@ fn the_reply_stays_within_64_kib_and_keeps_whole_records(era: Era) {
     let records: Vec<Value> = (0..20).map(fat_row).collect();
     for record in &records {
         let size = record.to_string().len();
-        assert!((15_600..16_384).contains(&size), "{size}");
+        assert!((7_700..8_192).contains(&size), "{size}");
     }
     let output = LoaderOutput::Returned(Value::Array(records.clone()).to_string());
     let api = LoaderApi::returning(output);
@@ -603,13 +603,23 @@ fn a_reply_at_every_cap_still_fits(era: Era) {
 
 both_eras!(a_reply_at_every_cap_still_fits);
 
-/// Four rows of four cells, every cell grown by an equal share of `pad` bytes and the last one
-/// by what is left over, so that no row passes the 16,384 byte record limit.
+/// How many rows the padded replies hold: enough to reach 64 KiB with rows under the 8,192-byte
+/// record limit.
+const PADDED_ROWS: usize = 8;
+
+/// [`PADDED_ROWS`] rows of four cells, every cell grown by an equal share of `pad` bytes and the
+/// last one by what is left over, so that no row passes the 8,192 byte record limit.
 fn padded_rows(pad: usize) -> LoaderOutput {
-    let mut records: Vec<Value> = (0..4).map(fat_row).collect();
+    let cells = PADDED_ROWS * 4;
+    let mut records: Vec<Value> = (0..PADDED_ROWS).map(fat_row).collect();
     for (n, record) in records.iter_mut().enumerate() {
         for c in 0..4 {
-            let extra = pad / 16 + if n * 4 + c == 15 { pad % 16 } else { 0 };
+            let rest = if n * 4 + c == cells - 1 {
+                pad % cells
+            } else {
+                0
+            };
+            let extra = pad / cells + rest;
             let cell = record["cells"][format!("c{c}")]
                 .as_str()
                 .unwrap()
@@ -617,7 +627,7 @@ fn padded_rows(pad: usize) -> LoaderOutput {
             record["cells"][format!("c{c}")] =
                 Value::String(format!("{cell}{}", "a".repeat(extra)));
         }
-        assert!(record.to_string().len() < 16_384);
+        assert!(record.to_string().len() < 8_192);
     }
     LoaderOutput::Returned(Value::Array(records).to_string())
 }
@@ -629,9 +639,9 @@ fn padded_reply(era: Era, pad: usize) -> String {
 }
 
 fn the_64_kib_cap_is_measured_on_each_eras_encoding(era: Era) {
-    // The cells are padded until the legacy result of all four rows is exactly the cap. The
-    // modern result of the same rows is longer by its wrapper, so the fourth row stays only in
-    // the legacy reply.
+    // The cells are padded until the legacy result of all the rows is exactly the cap. The
+    // modern result of the same rows is longer by its wrapper, so the last row stays only in the
+    // legacy reply.
     let pad = REPLY_MAX - result_len(&padded_reply(Era::Legacy, 0));
     assert_eq!(result_len(&padded_reply(Era::Legacy, pad)), REPLY_MAX);
     let modern_whole = result_len(&padded_reply(Era::Modern, 0)) + pad;
@@ -642,15 +652,15 @@ fn the_64_kib_cap_is_measured_on_each_eras_encoding(era: Era) {
     let reply: Value = serde_json::from_str(&raw).unwrap();
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
     let reply: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(reply["counts"]["records"], 4);
+    assert_eq!(reply["counts"]["records"], PADDED_ROWS);
     match era {
         Era::Legacy => {
             assert_eq!(len, REPLY_MAX);
-            assert_eq!(reply["shown"]["records"], 4);
+            assert_eq!(reply["shown"]["records"], PADDED_ROWS);
         }
         Era::Modern => {
             assert!(len <= REPLY_MAX, "{len}");
-            assert_eq!(reply["shown"]["records"], 3);
+            assert_eq!(reply["shown"]["records"], PADDED_ROWS - 1);
         }
     }
 }
