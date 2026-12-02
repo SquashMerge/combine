@@ -192,7 +192,17 @@ export function PanelParamsForm({
       const { approved } = await port.saveSetting(hostId, space, key, value, shown.get(key) ?? null);
       if (!mounted.current) return;
       setShown((current) => new Map(current).set(key, value));
-      setSaves((current) => ({ ...current, [param.name]: { kind: 'saved', value, approved } }));
+      // Every field bound to the key now shows the saved value, so none of them reads as unsaved or
+      // is sent as an override of what the setting says.
+      const bound = [...needed, ...others.map((other) => other.param)].filter((other) => other.setting === key);
+      setRaw((current) => ({
+        ...current,
+        ...Object.fromEntries(bound.map((other) => [other.name, rawOf(value, other.kind)] as const)),
+      }));
+      setSaves((current) => ({
+        ...current,
+        ...Object.fromEntries(bound.map((other) => [other.name, { kind: 'saved', value, approved } as SaveState] as const)),
+      }));
     } catch (error) {
       if (!mounted.current) return;
       setSaves((current) => ({

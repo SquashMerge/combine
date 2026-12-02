@@ -303,4 +303,28 @@ describe('PanelParamsForm', () => {
     fireEvent.click(place());
     expect(port.creates).toHaveLength(0);
   });
+
+  it('saving_one_field_updates_every_field_bound_to_the_same_setting', async () => {
+    const twin: PanelTypeListing = {
+      ...type,
+      params: [
+        param({ name: 'org', setting: 'gh.org' }),
+        param({ name: 'alternate', required: false, setting: 'gh.org' }),
+      ],
+    };
+    const { port } = mount({ type: twin, settings: settings([]) });
+    type_('org', 'first');
+    fireEvent.click(save('gh.org'));
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    expect((field('alternate') as HTMLInputElement).value).toBe('first');
+    type_('alternate', 'second');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save gh.org for this space' })[1] as HTMLElement);
+    expect(port.saves[1]).toMatchObject({ key: 'gh.org', value: 'second', expected: 'first' });
+    await act(async () => port.saves[1]?.resolve({ approved: true }));
+    expect((field('org') as HTMLInputElement).value).toBe('second');
+    expect((field('alternate') as HTMLInputElement).value).toBe('second');
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({});
+  });
 });
