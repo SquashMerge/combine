@@ -36,9 +36,9 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 `ctx.events` has two methods, and both take only topics the panel type declares in `refresh.on_event`, or ones a declared pattern covers:
 
 - `ctx.events.on(topic, handler)` returns `handler(ctx.event)` when the run's event matches `topic`, else `undefined`.
-- `ctx.events.recent(topics, limit)` returns the last `limit` (1 to 200, default 50) matching events, oldest first, from a snapshot taken when the run started.
+- `ctx.events.recent(topics, limit)` takes a list of 1 to 16 topics and returns the last `limit` (1 to 200, default 50) matching events, oldest first, from a snapshot taken when the run started.
 
-An undeclared topic throws an `EventsError` with code `undeclared_topic`. `run_loader` declares no topics: there `ctx.event` is `null` and both methods throw `undeclared_topic`, so test event code through a panel.
+A topic that is not a string, a handler that is not a function, or a list or limit out of range throws a `TypeError` first. Only then does an undeclared topic throw an `EventsError` with code `undeclared_topic`. `run_loader` declares no topics: there `ctx.event` is `null` and both methods throw `undeclared_topic`, so test event code through a panel.
 
 Reading `ctx.mcp`, `ctx.files`, `ctx.terminal`, `ctx.state`, `ctx.lib` or `ctx.page` throws.
 

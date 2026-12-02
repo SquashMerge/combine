@@ -15,8 +15,8 @@ Each space has one event bus. Agents emit events on it. Three kinds of listener 
 - `topic` is `agent/<name>` (a malformed one is `invalid_arguments`), where the name is 1 to 64 bytes of a-z, 0-9, `_`, `.` and `-`.
 - Dotted topics (`agent.*`, `terminal.*`, `panel.*`, `layout.*`, `space.*`) belong to the daemon and are refused with `forbidden_topic`. Any other topic that contains a `/` is refused with `unknown_topic`.
 - `payload` is a JSON object of at most 16,384 bytes of JSON text. A larger one is refused whole with `payload_too_large`, never cut.
-- A payload that fails the schema of a panel trigger listening to the topic is refused with `invalid_payload`. List the topic's schema first with `list_event_topics`.
-- A panel whose trigger matches re-runs. It drops an event while it is already running or queued, and an `agent` event within 2 seconds of its last event run.
+- A payload that fails the schema of a panel trigger listening to the topic is refused with `invalid_payload`. An `agent/` topic's entry in `list_event_topics` has `schema` null. Call it with `typescript` true to see the payload type of a listed topic, an intersection of its matching triggers' schemas. A topic only a prefix trigger covers is not listed, so read the trigger's declaration in the plugin for the real constraints.
+- A panel whose trigger matches re-runs. It drops an event while it is already running or queued, and an `agent` or `automatic` event within 2 seconds of the start of its last event run.
 - The rate is 10 calls a second per connection (burst 20) and 200 events a second per space (burst 400). Past either, the call fails with `rate_limited`.
 - It returns `space` and `cursor`, which holds `epoch` and `seq`.
 

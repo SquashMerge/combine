@@ -77,9 +77,9 @@ A panel type's `params` declares the values a panel may give its loader. It is a
 Every runnable panel's loader runs once after the daemon starts, and again at once when its execution manifest changes or is approved. Without `refresh`, it has no periodic run after that and refreshes only on request. `refresh` holds exactly one of two keys:
 
 - `interval_secs`, 10 to 86,400: the loader also runs on that period.
-- `on_event`: a list of 1 to 16 triggers, `{ "topic": "agent/review", "schema": {...} }`. The loader runs when a space event matches a trigger. A `topic` is a built-in topic or an `agent/<name>` topic, or a prefix ending in `.*` or `/*`. An `agent/` trigger needs a `schema`, a JSON Schema with `"type": "object"` at the root; a built-in topic takes none. `emit_event` refuses a payload that fails the schema with `invalid_payload`. The loader reads the event as `ctx.event` and `ctx.events`: see `skill://combine/loaders/SKILL.md`.
+- `on_event`: a list of 1 to 16 triggers, `{ "topic": "agent/review", "schema": {...} }`. The loader runs when a space event matches a trigger. A `topic` is a built-in topic or an `agent/<name>` topic, or a prefix ending in `.*` or `/*`. An `agent/` trigger needs a `schema`; a built-in topic takes none. The schema has `"type": "object"` at the root and uses only these keywords: `type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `default`, `title`, `description`, `minLength`, `maxLength`, `minimum`, `maximum`, `pattern`, `format`, `items`, `minItems` and `maxItems`. Any other keyword, `$ref` included, is refused at install. `emit_event` refuses a payload that fails the schema with `invalid_payload`. The loader reads the event as `ctx.event` and `ctx.events`: see `skill://combine/loaders/SKILL.md`.
 
-A matching event is dropped, not queued, while the panel has a run queued or running or is reloading. An `agent` event is also dropped within 2 seconds of the panel's last event run. The next run's `ctx.event.coalesced` counts the drops.
+A matching event is dropped, not queued, while the panel has a run queued or running or is reloading. An `agent` or `automatic` event (`panel.rendered` and `panel.render_failed` are automatic) is also dropped within 2 seconds of the start of the panel's last event run. The next event run's `ctx.event.coalesced` counts the drops; a run that an ordinary refresh starts has no `ctx.event`.
 
 `refresh_panel` with `panel` asks for a run at high priority; it can still wait in the queue behind running loaders. It answers at once with `panel`, `revision` and `generation`. Follow the run with `panel_status`. It is refused with `not_a_plugin_panel`, `space_loading`, `untrusted`, `plugin_unavailable` or `invalid_params`.
 
@@ -110,12 +110,12 @@ These are facts about who approves what.
 - A plugin panel runs only once its execution manifest is approved.
 - The user approves in one of two places. In their own terminal, `combine trust list` shows the pending manifests and `combine trust approve <manifest hash>` approves one. In the app, an untrusted panel's header has a Review and approve button: it shows the execution manifest, and the user's Approve sends `approve_panel`, a request of the app and not an MCP tool, with that manifest's hash. The daemon refuses it when the manifest changed since it was shown.
 - Either way, the user's approval also approves every space-settings value the manifest reads.
-- A setting value the user saves in the app (`save_setting`, a client request and not an MCP tool) is a value approval for that key and value.
-- A panel whose manifest differs from an approved one only in values the user approved stays approved and runs again.
-- A panel the user places from the app's panel picker (`create_and_place`) is approved by that request.
-- An agent's `create_panel` with `plugin` is approved by that call, for its first manifest, when the manifest's plugin hash is the one the call resolved and every space-settings value it reads is already approved by the user for that space. Otherwise the panel waits for the user's approval.
+- A setting value the user saves in the app (`save_setting`, a client request and not an MCP tool) is a value approval for that key and value. If the daemon can't record the approval, the save still lands and the app is told the value is not approved.
+- A panel stays approved when its manifest, in the same space, differs from an approved one only in setting values the user approved, for the same setting keys.
+- A panel the user places from the app's panel picker (`create_and_place`) gets a user approval from that request only when its plugin hash is the one the request resolved and every setting value it reads is already user-approved for that space. Otherwise the panel is created, stays `untrusted` and runs nothing until the user approves it.
+- An agent's `create_panel` with `plugin` earns an approval recorded as an agent's, never the user's, for its first manifest when the manifest's plugin hash is the one the call resolved and every space-settings value it reads is already approved by the user for that space. Otherwise the panel waits for the user's approval.
 - `update_panel` and a repeated `create_panel` approve nothing.
-- No tool approves a repo panel, a setting value or a plugin install. Approval stays with the user; an agent approves nothing.
+- No tool approves a repo panel, a setting value or a plugin install. The user's approval stays with the user: an agent can't grant it or approve anything else.
 - A changed plugin, params or setting value the user has not approved makes a new manifest, which is `untrusted` until approved.
 
 ## Untrusted data

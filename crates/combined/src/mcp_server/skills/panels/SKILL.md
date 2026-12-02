@@ -46,7 +46,7 @@ create_panel {"renderer": "records", "title": "Open issues", "columns": [{"id": 
 
 ## Show recent events
 
-`create_panel` with `plugin` `combine@1/events` makes a built-in Events panel: a log of the latest space events. It runs no loader and needs no approval. Its `params` are `topics`, a string of 1 to 16 topic patterns separated by single spaces, and `keep`, how many events to show (1 to 200, default 50). It follows the events as they arrive. See `skill://combine/space-events/SKILL.md`.
+`create_panel` with `plugin` `combine@1/events` makes a built-in Events panel: a log of the latest space events. It runs no loader and needs no approval. Its `params` are `topics`, a string of 1 to 16 topic patterns separated by single spaces, and `keep`, how many events to show (1 to 200, default 50). It re-reads the events when one is admitted. An event that matches while a projection is in flight can leave the view behind until another event is admitted or `refresh_panel` re-projects it. See `skill://combine/space-events/SKILL.md`.
 
 ```
 create_panel {"plugin": "combine@1/events", "params": {"topics": "agent.status agent/*", "keep": 50}}
