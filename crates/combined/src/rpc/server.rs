@@ -59,8 +59,9 @@ use crate::model::{
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
-    FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderOutput, LoaderRequest, LoaderRun,
-    PromptOutcome, RunFence, StoreError, TerminalBackend, TrustWriteError, WallClock,
+    FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
+    LoaderRequest, LoaderRun, PromptOutcome, RunFence, StoreError, TerminalBackend,
+    TrustWriteError, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
@@ -791,6 +792,7 @@ async fn run_order(
         source: loader.to_string(),
         params,
         allowed_cli: Some(allowed_cli),
+        events: LoaderEvents::default(),
     };
     match engine.run_scheduled(space, request, fence).await {
         Ok(run) => RunDone::Finished {

@@ -116,6 +116,9 @@ pub struct LoaderRequest {
     /// The CLI source labels the run may call: `None` filters nothing, `Some` answers every
     /// other label as not approved, before the sources hear of it.
     pub allowed_cli: Option<Vec<String>>,
+    /// What `ctx.event` and `ctx.events` show: the topics the panel declares, the event that
+    /// started the run and the ring events before it.
+    pub events: LoaderEvents,
 }
 
 /// Why a run failed. [`RunErrorCode::as_str`] is its stable spelling on the wire.
@@ -276,6 +279,15 @@ impl TraceEntry {
             kind: TraceKind::File,
             label: "project file".to_owned(),
             outcome,
+        }
+    }
+
+    /// A `ctx.events.recent` read of the declared topic `label`, the manifest's own text.
+    pub fn event(label: &str) -> TraceEntry {
+        TraceEntry {
+            kind: TraceKind::Event,
+            label: label.to_owned(),
+            outcome: TraceOutcome::Ok,
         }
     }
 

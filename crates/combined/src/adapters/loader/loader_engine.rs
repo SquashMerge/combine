@@ -799,6 +799,7 @@ mod tests {
     use super::super::loader_isolate::native_stall;
     use super::super::serial;
     use super::*;
+    use crate::ports::LoaderEvents;
 
     /// The loader `export default async function load(ctx) { <body> }`.
     fn loader(body: &str) -> LoaderRequest {
@@ -806,6 +807,7 @@ mod tests {
             source: format!("export default async function load(ctx) {{ {body} }}"),
             params: "{}".to_owned(),
             allowed_cli: None,
+            events: LoaderEvents::default(),
         }
     }
 
@@ -1145,6 +1147,7 @@ mod tests {
             source: String::new(),
             params: "{}".to_owned(),
             allowed_cli: None,
+            events: LoaderEvents::default(),
         }
     }
 

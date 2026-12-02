@@ -1369,6 +1369,7 @@ fn hold_workers(
                         source: r#"export default async function load(ctx) { try { await ctx.cli.run("w"); } catch (e) {} return []; }"#.to_owned(),
                         params: "{}".to_owned(),
                         allowed_cli: None,
+                        events: combined::ports::LoaderEvents::default(),
                     },
                 ))
             })
