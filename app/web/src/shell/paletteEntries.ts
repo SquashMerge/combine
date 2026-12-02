@@ -20,6 +20,7 @@ export type PaletteAction =
   | { kind: 'pin-panel'; space: SpaceKey; panel: string }
   | { kind: 'reopen-panel'; space: SpaceKey; panel: string; tile: string | null }
   | { kind: 'show-active-terminal'; space: SpaceKey; tile: string }
+  | { kind: 'add-panel'; space: SpaceKey; tile: string }
   | { kind: 'add-terminal'; space: SpaceKey }
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession };
@@ -43,6 +44,8 @@ export interface PaletteHandlers {
   onReopenPanel?: (space: SpaceKey, panel: string, tile: string | null) => void;
   onShowActiveTerminal?: (space: SpaceKey, tile: string) => void;
   onAddTerminal?: (space: SpaceKey) => void;
+  /** Opens the panel picker for the tile; `opener` says whether Enter ran the entry. */
+  onAddPanel?: (space: SpaceKey, tile: string, opener: CloseOpener) => void;
   /** `origin` is the session of the list the entry was built from, which the action must still match. */
   onEndTerminal?: (
     space: SpaceKey,
@@ -107,6 +110,15 @@ function panelActionEntries(panels: PalettePanels): PaletteEntry[] {
     }
   }
   const focusedTile = panels.focusedTile ?? focused?.tile ?? null;
+  if (focusedTile !== null) {
+    entries.push({
+      id: `add-panel:${key}:${focusedTile}`,
+      group: GROUP_PANEL_ACTION,
+      label: 'Add panel…',
+      ...described(['in ', { code: folder }]),
+      action: { kind: 'add-panel', space, tile: focusedTile },
+    });
+  }
   if (focusedTile !== null && focused?.panel !== ACTIVE_TERMINAL_TAB) {
     entries.push({
       id: `show-active-terminal:${key}:${focusedTile}`,
@@ -307,6 +319,9 @@ export function runPaletteAction(
       return;
     case 'show-active-terminal':
       handlers.onShowActiveTerminal?.(action.space, action.tile);
+      return;
+    case 'add-panel':
+      handlers.onAddPanel?.(action.space, action.tile, opener);
       return;
     case 'add-terminal':
       handlers.onAddTerminal?.(action.space);
