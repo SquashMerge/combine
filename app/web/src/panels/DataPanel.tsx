@@ -127,8 +127,12 @@ export function DataPanel({
                 });
           void drawn.then((outcome) => {
             const presented = (): void => dispatch({ kind: 'rendered', token: effect.token, outcome });
-            // A paused log holds the result: the header, the shown revision and the rows change together, on resume.
-            if (outcome.ok && logPause.current?.hold(outcome.fragment, presented)) return;
+            // A paused log holds the result: the header, the shown revision and the rows change together, on resume,
+            // and until then the panel is not loading it.
+            if (outcome.ok && logPause.current?.hold(outcome.fragment, presented)) {
+              dispatch({ kind: 'held', token: effect.token });
+              return;
+            }
             presented();
           });
           return;

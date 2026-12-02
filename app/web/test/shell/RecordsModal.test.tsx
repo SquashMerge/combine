@@ -22,10 +22,10 @@ function summary(revision: string, title: string | null = null): PanelSummary {
   };
 }
 
-function content(revision: string, lines = 1): PanelContent {
+function content(revision: string, lines = 1, errors: unknown[] = []): PanelContent {
   const descriptor = parseDescriptor({ record_type: 'combine/log@1' });
   const records = Array.from({ length: lines }, () => ({ at: '10:00:00', title: 't', level: 'info', text: 'hello' }));
-  const result = parseResult({ type: 'combine/log@1', records });
+  const result = parseResult({ type: 'combine/log@1', records, errors });
   return { space: '/work', id: 'rec', revision: revision as DecimalU64, renderer: 'records', source: '', state: 'validated', error: null, descriptor, result };
 }
 
@@ -118,6 +118,30 @@ describe('RecordsModal', () => {
     fireEvent.click(resume);
     await waitFor(() => expect(document.querySelectorAll('.records-log-line')).toHaveLength(3));
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Pause log' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onClose).toHaveBeenLastCalledWith('4');
+  });
+
+  it('a_completed_hold_keeps_the_modal_header_and_notices_on_the_shown_result', async () => {
+    const { port, onClose, rerender } = mount();
+    await waitFor(() => expect(port.sends).toHaveLength(1));
+    act(() => port.sends[0]?.resolve(content('3')));
+    const dialog = screen.getByRole('dialog');
+    await waitFor(() => expect(dialog.querySelector('[data-view-state="current"]')).not.toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Pause log' }));
+    rerender(summary('4', 'Findings'));
+    await waitFor(() => expect(port.sends).toHaveLength(2));
+    act(() => port.sends[1]?.resolve(content('4', 3, [{ source: 'review-source', code: 'failed', message: 'x' }])));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Resume log, 2 new lines' })).toBeTruthy());
+    expect(dialog.querySelector('[data-view-state="current"]')).not.toBeNull();
+    expect(dialog.textContent).not.toContain('Loading');
+    expect(dialog.textContent).not.toContain('Some sources failed');
+    expect(document.querySelectorAll('.records-log-line')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onClose).toHaveBeenLastCalledWith('3');
+    fireEvent.click(screen.getByRole('button', { name: 'Resume log, 2 new lines' }));
+    await waitFor(() => expect(dialog.textContent).toContain('Some sources failed: review-source (failed).'));
+    expect(document.querySelectorAll('.records-log-line')).toHaveLength(3);
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect(onClose).toHaveBeenLastCalledWith('4');
   });

@@ -380,6 +380,26 @@ describe('DataPanel', () => {
       expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(4);
     });
 
+    it('a_completed_hold_leaves_the_header_on_the_shown_result_and_is_not_loading', async () => {
+      const mounted = await shownLog(2);
+      toggle(mounted.section()).click();
+      mounted.rerender(pluginEntry('6'));
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+      // While the newer result is pulled, the panel says so.
+      expect(mounted.section().textContent).toContain('Loading a newer result');
+      act(() =>
+        mounted.port.resultSends[1]?.resolve(resultContent('6', 4, [{ source: 'jira', code: 'timeout', message: 'slow' }])),
+      );
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toBe('Paused · 2 new · Resume'));
+      const text = mounted.section().textContent ?? '';
+      expect(state(mounted.section())).toBe('current');
+      expect(text).not.toContain('Loading');
+      expect(text).not.toContain('Some sources failed');
+      toggle(mounted.section()).click();
+      await waitFor(() => expect(mounted.section().textContent).toContain('Some sources failed: jira (timeout).'));
+      expect(mounted.section().textContent).not.toContain('Loading');
+    });
+
     it('keeps_the_focus_on_the_pause_button_across_a_resume', async () => {
       const mounted = await shownLog(2);
       toggle(mounted.section()).focus();
