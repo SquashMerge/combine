@@ -15,7 +15,7 @@ use super::era::{Caching, Era};
 use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
 use super::{tool_error_code, McpServer};
 use crate::core::{
-    check_emit, check_patterns, finish_run, records_file, topics_dts, unverified_app_message,
+    check_emit, check_patterns, finish_run, records_file, topics_dts_typed, unverified_app_message,
     CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec,
     EmitRefusal, EventLimits, LastGoodStatus, LastRun, PanelApiError, PanelCreate, PanelUpdate,
     PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal,
@@ -24,8 +24,8 @@ use crate::core::{
     TOPIC_MAX_BYTES, VERIFIED_APPS,
 };
 use crate::model::{
-    valid_param_name, ArgWord, Lifetime, PanelBody, PluginPanelFile, PluginRef, RefreshPolicy,
-    Slot, PARAMS_MAX,
+    valid_param_name, ArgWord, EventCursor, Lifetime, PanelBody, PluginPanelFile, PluginRef,
+    RefreshPolicy, Slot, PARAMS_MAX,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, RunErrorCode,
@@ -330,10 +330,12 @@ struct TrustJson<'a> {
 struct RunJson<'a> {
     policy: &'static str,
     interval_secs: Option<u32>,
+    on_event: Option<Vec<&'a str>>,
     generation: u64,
     queued: bool,
     deferred: bool,
     running: bool,
+    dropped: u32,
     last: Option<LastRunJson<'a>>,
     last_good: Option<LastGoodJson>,
 }
@@ -348,6 +350,8 @@ struct LastRunJson<'a> {
     finished_ms: u64,
     records: Option<usize>,
     errors: Option<usize>,
+    event: Option<CursorJson>,
+    recent_through: Option<CursorJson>,
 }
 
 #[derive(Serialize)]
@@ -357,6 +361,22 @@ struct LastGoodJson {
     records: Option<usize>,
     errors: Option<usize>,
     mark: &'static str,
+    event: Option<CursorJson>,
+    recent_through: Option<CursorJson>,
+}
+
+/// A position in a space's event ring.
+#[derive(Serialize)]
+struct CursorJson {
+    epoch: u64,
+    seq: u64,
+}
+
+fn cursor_json(cursor: Option<EventCursor>) -> Option<CursorJson> {
+    cursor.map(|cursor| CursorJson {
+        epoch: cursor.epoch,
+        seq: cursor.seq,
+    })
 }
 
 #[derive(Serialize)]
@@ -486,6 +506,8 @@ fn last_run_json(last: &LastRun) -> LastRunJson<'_> {
         finished_ms: last.finished_unix_ms,
         records: last.records,
         errors: last.errors,
+        event: cursor_json(last.event),
+        recent_through: cursor_json(last.recent_through),
     }
 }
 
@@ -496,6 +518,8 @@ fn last_good_json(good: &LastGoodStatus) -> LastGoodJson {
         records: good.records,
         errors: good.errors,
         mark: good.mark.as_str(),
+        event: cursor_json(good.event),
+        recent_through: cursor_json(good.recent_through),
     }
 }
 
@@ -505,13 +529,24 @@ fn run_json(run: &RunStatus) -> RunJson<'_> {
         RefreshPolicy::Interval { secs } => ("interval", Some(*secs)),
         RefreshPolicy::OnEvent { .. } => ("on_event", None),
     };
+    let on_event = match &run.policy {
+        RefreshPolicy::OnEvent { triggers } => Some(
+            triggers
+                .iter()
+                .map(|trigger| trigger.topic.as_str())
+                .collect(),
+        ),
+        _ => None,
+    };
     RunJson {
         policy,
         interval_secs,
+        on_event,
         generation: run.generation,
         queued: run.queued,
         deferred: run.deferred,
         running: run.running,
+        dropped: run.dropped,
         last: run.last.as_ref().map(last_run_json),
         last_good: run.last_good.as_ref().map(last_good_json),
     }
@@ -1864,7 +1899,7 @@ impl McpServer {
             if typescript {
                 text.push_str(&format!(
                     r#","types":{}"#,
-                    quoted(&topics_dts(&list.topics[..kept]))
+                    quoted(&topics_dts_typed(&list.topics[..kept], &list.payload_types))
                 ));
             }
             text.push('}');
@@ -1896,9 +1931,11 @@ impl McpServer {
 const EMIT_ARGUMENTS: &str = "emit_event takes {topic, payload}: topic a string and payload a JSON object, and no other field";
 
 /// The tool error of a refused event. The text is fixed and holds numbers only: never the topic
-/// or any payload byte.
+/// or any payload byte, except a refusal by a panel's trigger, which names the panel, the topic
+/// and the pointer to the failing node, whose key can come from the payload.
 fn emit_refusal(refusal: EmitRefusal, events: &EventLimits) -> ToolError {
     match refusal {
+        EmitRefusal::Rejected(rejection) => ToolError::new("invalid_payload", rejection.message()),
         EmitRefusal::TooLarge { bytes, max } => ToolError::new(
             "payload_too_large",
             format!("the payload is {bytes} bytes of JSON text; the limit is {max}"),

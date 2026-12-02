@@ -38,24 +38,25 @@ use super::panel_lane::{LaneOutcome, PanelIo};
 use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
-    dropped_notice, execution_manifest_reply, finish_run, layout_snapshot, ops_from_wire,
-    panel_error_code, panel_folder_refusal, panel_reply, panel_result, panels_loading,
-    panels_message, parse_rfc3339_ms, pin_answer, resolve_caller, status_push, ActionEffect,
+    check_emit, classify_topic, dropped_notice, execution_manifest_reply, finish_run,
+    layout_snapshot, loader_events, merge_listened, ops_from_wire, panel_error_code,
+    panel_folder_refusal, panel_reply, panel_result, panels_loading, panels_message,
+    parse_rfc3339_ms, payload_type, pin_answer, resolve_caller, status_push, ActionEffect,
     ActionFacts, ActionTicket, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ClientRender,
     ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Descriptor, Driver,
     EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange,
-    ManifestRefusal, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
-    PanelStore, PanelView, PluginPanelStatus, RecordTypeRegistry, RefreshRefusal, Refreshed,
-    RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDone, RunOrder, RunOutcome,
-    RunReport, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpawnEffect,
-    SpawnTicket, Spawns, StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed,
-    TerminalAction, TerminalActions, TerminalList, TopicList, UserApproval, WatchError,
-    LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
+    ListenedTopic, Listeners, ManifestRefusal, MutateError, PanelApiError, PanelCreate,
+    PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PluginPanelStatus,
+    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
+    ResultRefusal, RunDone, RunOrder, RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler,
+    SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket, Spawns, StatusPush, SubscribeRefusal,
+    SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList,
+    UserApproval, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
 };
 use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
 use crate::model::{
-    EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, SpaceFile, SpaceId,
-    TermEvent, TermInfo, TileId,
+    EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, RefreshPolicy, SpaceFile,
+    SpaceId, TermEvent, TermInfo, TileId,
 };
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
@@ -777,6 +778,7 @@ async fn run_order(
     engine: &dyn LoaderEngine,
     wall: &dyn WallClock,
     order: RunOrder,
+    events: LoaderEvents,
     fence: RunFence,
 ) -> RunDone {
     let RunOrder {
@@ -792,7 +794,7 @@ async fn run_order(
         source: loader.to_string(),
         params,
         allowed_cli: Some(allowed_cli),
-        events: LoaderEvents::default(),
+        events,
     };
     match engine.run_scheduled(space, request, fence).await {
         Ok(run) => RunDone::Finished {
@@ -2477,8 +2479,15 @@ impl Server {
                     let wall = Arc::clone(&self.wall);
                     let done = self.runs_tx.clone();
                     let fence = fence_for(&mut self.run_fences, order.ticket);
+                    let events = loader_events(
+                        &self.bus,
+                        &order.space,
+                        &order.declared,
+                        order.recent_through,
+                        order.trigger.as_deref(),
+                    );
                     tokio::spawn(async move {
-                        let _ = done.send(run_order(&*engine, &*wall, order, fence).await);
+                        let _ = done.send(run_order(&*engine, &*wall, order, events, fence).await);
                     });
                 }
                 SchedulerEffect::Cancel(ticket) => cancel_fence(&self.run_fences, ticket),
@@ -2636,19 +2645,31 @@ impl Server {
                 reply,
             } => {
                 let at = self.append_time();
-                let result = self.bus.emit(
-                    &space,
-                    &topic,
-                    &payload,
-                    terminal,
-                    at,
-                    self.driver.core_mut(),
-                );
+                self.sync_scheduler_space(&space);
+                let refused = check_emit(&topic, &payload, self.bus.limits())
+                    .err()
+                    .or_else(|| {
+                        self.scheduler
+                            .check_payload(&space, &topic, &payload)
+                            .err()
+                            .map(|rejection| EmitRefusal::Rejected(Box::new(rejection)))
+                    });
+                let result = match refused {
+                    Some(refusal) => Err(refusal),
+                    None => self.bus.emit(
+                        &space,
+                        &topic,
+                        &payload,
+                        terminal,
+                        at,
+                        self.driver.core_mut(),
+                    ),
+                };
                 PanelAnswer::Emitted(reply, Ok(result))
             }
             PanelCall::ListTopics { space, reply } => {
-                let listened = self.delivery.listened(&space);
-                PanelAnswer::Topics(reply, Ok(self.bus.topics_with(&space, &listened)))
+                self.sync_scheduler_space(&space);
+                PanelAnswer::Topics(reply, Ok(self.topic_list(&space, now)))
             }
             PanelCall::Subscribe {
                 space,
@@ -2776,6 +2797,56 @@ impl Server {
     }
 
     /// Tells the scheduler of the space's plugin panels now, if they changed since it was told.
+    /// The space's topics with who listens to them, agents by subscription and panels and
+    /// loaders by trigger, and the payload type each trigger schema gives an `agent/` topic.
+    fn topic_list(&self, space: &SpaceId, now: Millis) -> TopicList {
+        let subscribed = self.delivery.listened(space);
+        let mut candidates: BTreeSet<String> = BUILT_IN_TOPICS
+            .iter()
+            .map(|built_in| built_in.topic.to_owned())
+            .collect();
+        candidates.extend(subscribed.iter().map(|entry| entry.topic.clone()));
+        for status in self.scheduler.statuses(space, now) {
+            if let Some(RefreshPolicy::OnEvent { triggers }) =
+                status.run.as_ref().map(|run| &run.policy)
+            {
+                candidates.extend(
+                    triggers
+                        .iter()
+                        .filter(|trigger| classify_topic(&trigger.topic).is_ok())
+                        .map(|trigger| trigger.topic.clone()),
+                );
+            }
+        }
+        let triggered: Vec<ListenedTopic> = candidates
+            .into_iter()
+            .filter_map(|topic| {
+                let listeners = self.scheduler.listened(space, &topic);
+                if listeners.panels.is_empty() {
+                    return None;
+                }
+                Some(ListenedTopic {
+                    topic,
+                    listeners: Listeners {
+                        panels: listeners.panels,
+                        loaders: listeners.loaders,
+                        agents: Vec::new(),
+                    },
+                })
+            })
+            .collect();
+        let listened = merge_listened(&subscribed, &triggered);
+        let mut list = self.bus.topics_with(space, &listened);
+        for info in list.topics.iter().filter(|info| info.owner == "agent") {
+            let schemas = self.scheduler.trigger_schemas(space, &info.topic);
+            if !schemas.is_empty() {
+                list.payload_types
+                    .insert(info.topic.clone(), payload_type(&schemas));
+            }
+        }
+        list
+    }
+
     fn sync_scheduler_space(&mut self, space: &SpaceId) {
         if self.scheduler_dirty.remove(space) {
             let panels = self.panels.plugin_panels(space);
@@ -3151,6 +3222,7 @@ impl Server {
                 self.remove(conn);
             }
             self.pump_deliveries();
+            self.scheduler.pull_events(&self.bus, self.clock.now());
             self.pump_scheduler();
             // Panel calls and answers place and unplace panels, and an unwatch flushes. Run that
             // layout work in this pass, so it is read and written without waiting for another
