@@ -410,4 +410,38 @@ describe('PanelParamsForm', () => {
     fireEvent.click(place());
     expect(port.creates[0]?.params).toEqual(sent);
   });
+
+  it('the_first_save_updates_an_untouched_default_backed_follower_and_shows_the_setting_as_its_source', async () => {
+    const twin: PanelTypeListing = {
+      ...type,
+      params: [
+        param({ name: 'org', setting: 'gh.org' }),
+        param({ name: 'alternate', required: false, setting: 'gh.org', default: 'acme' }),
+      ],
+    };
+    const { port } = mount({ type: twin, settings: settings([]) });
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    expect((field('alternate') as HTMLInputElement).value).toBe('acme');
+    expect(screen.getByText('default')).toBeTruthy();
+    type_('org', 'work');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save gh.org for this space' })[0] as HTMLElement);
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    expect((field('alternate') as HTMLInputElement).value).toBe('work');
+    expect(screen.getByText('from space setting gh.org')).toBeTruthy();
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({});
+  });
+
+  it('an_edit_that_returns_to_an_exact_baseline_that_fails_to_parse_neither_blocks_nor_is_sent', () => {
+    const separator: PanelTypeListing = { ...type, params: [param({ name: 'sep', setting: 'fmt.sep' })] };
+    const { port } = mount({ type: separator, settings: settings([['fmt.sep', ' ']]) });
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    type_('sep', '-');
+    expect(place().getAttribute('aria-disabled')).toBe('false');
+    type_('sep', ' ');
+    expect(place().getAttribute('aria-disabled')).toBe('false');
+    expect(screen.queryByText('Enter a value.')).toBeNull();
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({});
+  });
 });

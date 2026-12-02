@@ -47,7 +47,13 @@ function hint(param: ParamListing): string | null {
   return null;
 }
 
-function sourceText(from: { from: 'setting'; key: string } | { from: 'default' } | null): string {
+type Source = { from: 'setting'; key: string } | { from: 'default' } | null;
+interface Resolution {
+  value: ScalarValue | null;
+  from: Source;
+}
+
+function sourceText(from: Source): string {
   if (from === null) return 'not set';
   return from.from === 'setting' ? `from space setting ${from.key}` : 'default';
 }
@@ -193,13 +199,15 @@ export function PanelParamsForm({
       const { approved } = await port.saveSetting(hostId, space, key, value, shown.get(key) ?? null);
       if (!mounted.current) return;
       setShown((current) => new Map(current).set(key, value));
-      // The saved field and the fields still following the setting (showing its old value) now show
-      // the saved value, so none of them reads as unsaved or is sent as an override. A draft that
-      // differs from the old value, and a fixed value, are the user's or the type's own and stay.
+      // The saved field and the fields still following the setting (untouched, or showing its old
+      // value) now show the saved value, so none of them reads as unsaved or is sent as an override.
+      // A draft that differs from the old value, and a fixed value, are the user's or the type's own.
       const bound = [...needed, ...others.map((other) => other.param)].filter(
         (other) =>
           other.setting === key &&
-          (other.name === param.name || (other.constValue === null && raw[other.name] === rawOf(before, other.kind))),
+          (other.name === param.name ||
+            (other.constValue === null &&
+              (!touched.has(other.name) || raw[other.name] === rawOf(before, other.kind)))),
       );
       setRaw((current) => ({
         ...current,
@@ -224,31 +232,39 @@ export function PanelParamsForm({
   }
 
   /**
-   * What the daemon resolves an other parameter to when the request leaves it out: the setting's
-   * current value (the saved one after a save) when it was bound to a setting at open or the setting
-   * has been saved since, else the default.
+   * What the daemon resolves an other parameter to when the request leaves it out, and where that
+   * comes from: the setting's current value (the saved one after a save) when it was bound to a
+   * setting at open or the setting has been saved since, else the default.
    */
-  function resolvedValue(param: ParamListing, prefill: { from: string } | null): ScalarValue | null {
+  function resolution(param: ParamListing, prefill: { from: string } | null): Resolution {
     const key = param.setting;
     const current = key === null ? null : (shown.get(key) ?? null);
     if (key !== null && current !== null) {
       const opened = settings.values.get(key) ?? null;
-      if (prefill?.from === 'setting' || opened === null || !sameScalar(current, opened)) return current;
+      if (prefill?.from === 'setting' || opened === null || !sameScalar(current, opened)) {
+        return { value: current, from: { from: 'setting', key } };
+      }
     }
-    return param.default;
+    return param.default === null ? { value: null, from: null } : { value: param.default, from: { from: 'default' } };
+  }
+
+  /** An edited control showing exactly its baseline is as good as untouched: it is neither checked nor sent. */
+  function atBaseline(param: ParamListing, prefill: { from: string } | null): boolean {
+    const { value } = resolution(param, prefill);
+    return value !== null && (raw[param.name] ?? '') === rawOf(value, param.kind);
   }
 
   /** The other parameters whose shown value the daemon wouldn't arrive at on its own, with what to send. */
   function overriddenOthers(): { param: ParamListing; result: ReturnType<typeof parseField> }[] {
     const out: { param: ParamListing; result: ReturnType<typeof parseField> }[] = [];
     for (const { param, prefill } of others) {
-      const baseline = resolvedValue(param, prefill);
+      const baseline = resolution(param, prefill).value;
       if (param.constValue !== null) {
         if (baseline !== null && !sameScalar(baseline, param.constValue)) out.push({ param, result: { value: param.constValue } });
         continue;
       }
       // An untouched control only shows the setting, the default or nothing; it is never user input.
-      if (!touched.has(param.name)) continue;
+      if (!touched.has(param.name) || atBaseline(param, prefill)) continue;
       const text = raw[param.name] ?? '';
       if (text === '') continue;
       const result = parseField(param, text);
@@ -292,6 +308,8 @@ export function PanelParamsForm({
 
   function problem(param: ParamListing): string | null {
     if (!touched.has(param.name)) return null;
+    const other = others.find((candidate) => candidate.param === param);
+    if (other !== undefined && atBaseline(param, other.prefill)) return null;
     const result = parsed(param);
     return 'error' in result ? result.error : null;
   }
@@ -393,7 +411,7 @@ export function PanelParamsForm({
           {showOthers && (
             <div id={`${idBase}-others`}>
               {others.map(({ param, prefill }) =>
-                field(param, { saveable: param.setting !== null && param.constValue === null, source: sourceText(prefill) }),
+                field(param, { saveable: param.setting !== null && param.constValue === null, source: sourceText(resolution(param, prefill).from) }),
               )}
             </div>
           )}
