@@ -29,7 +29,7 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "github".to_owned(),
-        release: Release::parse("1.0.0").unwrap(),
+        release: Release::parse("1.1.0").unwrap(),
         hash: plugin_hash(&refs),
         at_ms: 1,
     };
@@ -37,6 +37,26 @@ fn the_cli_checks_accept_the_shipped_plugin_folder() {
         .unwrap_or_else(|refusal| panic!("{}", refusal.reason(&install)));
     assert_eq!(stored.files, files);
     assert_eq!(stored.manifest.name, "github");
+    assert_eq!(stored.manifest.release, Release::parse("1.1.0").unwrap());
+    assert_eq!(
+        stored.manifest.capabilities,
+        [
+            "github-issues",
+            "github-issues-assigned",
+            "github-issues-assigned-repo",
+            "github-issues-repo",
+            "github-issues-unassigned",
+            "github-issues-unassigned-repo",
+            "github-prs",
+            "github-prs-assigned",
+            "github-prs-assigned-repo",
+            "github-prs-repo",
+            "github-prs-unassigned",
+            "github-prs-unassigned-repo",
+            "github-runs",
+            "github-runs-repo"
+        ]
+    );
     let types: Vec<&str> = stored.manifest.panels.keys().map(String::as_str).collect();
     assert_eq!(types, ["action-runs", "issues", "pull-requests"]);
 }

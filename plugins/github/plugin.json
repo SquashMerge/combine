@@ -1,14 +1,22 @@
 {
   "version": 1,
   "name": "github",
-  "release": "1.0.0",
-  "description": "Open issues, open pull requests and recent Actions runs of the space's GitHub repository, through gh",
+  "release": "1.1.0",
+  "description": "Open issues, open pull requests and recent Actions runs of the space's GitHub repository, through gh; issues and pull requests can be filtered by assignee",
   "capabilities": {
     "cli": [
       "github-issues",
+      "github-issues-assigned",
+      "github-issues-assigned-repo",
       "github-issues-repo",
+      "github-issues-unassigned",
+      "github-issues-unassigned-repo",
       "github-prs",
+      "github-prs-assigned",
+      "github-prs-assigned-repo",
       "github-prs-repo",
+      "github-prs-unassigned",
+      "github-prs-unassigned-repo",
       "github-runs",
       "github-runs-repo"
     ]
@@ -38,6 +46,14 @@
             "maxLength": 140,
             "pattern": "^(|[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98}))$",
             "x-combine-setting": "github.repo"
+          },
+          "assignee": {
+            "type": "string",
+            "title": "Assignee",
+            "description": "Whose items to show: leave it empty for anyone's, @me for yours, none for unassigned ones, or a GitHub login.",
+            "maxLength": 39,
+            "pattern": "^(|none|@me|[A-Za-z0-9][A-Za-z0-9-]{0,38})$",
+            "x-combine-setting": "github.assignee"
           }
         }
       }
@@ -51,6 +67,7 @@
         { "id": "number", "label": "#", "type": "number" },
         { "id": "title", "label": "Title", "type": "text" },
         { "id": "author", "label": "Author", "type": "user" },
+        { "id": "assignees", "label": "Assignees", "type": "tags" },
         { "id": "draft", "label": "Draft", "type": "state" },
         { "id": "review", "label": "Review", "type": "state" },
         { "id": "checks", "label": "Checks", "type": "state" },
@@ -68,6 +85,14 @@
             "maxLength": 140,
             "pattern": "^(|[A-Za-z0-9][A-Za-z0-9-]{0,38}/([A-Za-z0-9_][A-Za-z0-9._-]{0,99}|\\.[A-Za-z0-9_-][A-Za-z0-9._-]{0,98}|\\.\\.[A-Za-z0-9._-]{1,98}))$",
             "x-combine-setting": "github.repo"
+          },
+          "assignee": {
+            "type": "string",
+            "title": "Assignee",
+            "description": "Whose items to show: leave it empty for anyone's, @me for yours, none for unassigned ones, or a GitHub login.",
+            "maxLength": 39,
+            "pattern": "^(|none|@me|[A-Za-z0-9][A-Za-z0-9-]{0,38})$",
+            "x-combine-setting": "github.assignee"
           }
         }
       }
