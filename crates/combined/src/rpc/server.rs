@@ -41,17 +41,18 @@ use crate::core::{
     check_emit, classify_topic, dropped_notice, execution_manifest_reply, finish_run,
     layout_snapshot, loader_events, merge_listened, ops_from_wire, panel_error_code,
     panel_folder_refusal, panel_reply, panel_result, panels_loading, panels_message,
-    parse_rfc3339_ms, payload_type, pin_answer, resolve_caller, status_push, ActionEffect,
-    ActionFacts, ActionTicket, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ClientRender,
-    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Descriptor, Driver,
-    EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange,
-    ListenedTopic, Listeners, ManifestRefusal, MutateError, PanelApiError, PanelCreate,
-    PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PluginPanelStatus,
-    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
-    ResultRefusal, RunDone, RunOrder, RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler,
-    SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket, Spawns, StatusPush, SubscribeRefusal,
-    SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList,
-    UserApproval, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
+    parse_rfc3339_ms, payload_type, pin_answer, render, resolve_caller, select, status_push,
+    ActionEffect, ActionFacts, ActionTicket, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote,
+    ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts,
+    Descriptor, Driver, EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts,
+    ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError, PanelApiError, PanelCreate,
+    PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PluginPanelStatus, ProjectOrder,
+    ProjectionInput, RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses,
+    ResultOutcome, ResultRefusal, RunDone, RunOrder, RunOutcome, RunReport, RunTicket,
+    ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpawnEffect, SpawnTicket, Spawns,
+    StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions,
+    TerminalList, TopicList, UserApproval, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE,
+    MANIFEST_STILL_READING, PANELS_DIR,
 };
 use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
 use crate::model::{
@@ -61,7 +62,7 @@ use crate::model::{
 use crate::ports::{
     BackendResult, CallerIdentity, DiagramCheck, DiagramCheckError, DiagramVerdict, FileChange,
     FileMark, HostTrust, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderOutput,
-    LoaderRequest, LoaderRun, PromptOutcome, RunFence, StoreError, TerminalBackend,
+    LoaderRequest, LoaderRun, PromptOutcome, RunFence, StoreError, TerminalBackend, Trace,
     TrustWriteError, WallClock,
 };
 use crate::wiring::clock::MonotonicClock;
@@ -221,6 +222,8 @@ enum Wake {
     Delivered(SendTicket, Result<BackendResult<PromptOutcome>, Aborted>),
     /// A scheduled loader run ended, or the engine had no place for it.
     RunDone(RunDone),
+    /// An Events panel's projection was made.
+    Projected(Projected),
     /// The host's trust.json or plugin store changed.
     TrustChanged,
     /// A user's approval was written, or refused.
@@ -234,6 +237,13 @@ enum Wake {
     SetupDone(Result<WatchSetup, JoinError>),
     Housekeeping,
     WatchRetry,
+}
+
+/// An Events panel's projection, made off the loop: `through` is the ring head it was read at.
+struct Projected {
+    order: ProjectOrder,
+    result: ScheduledResult,
+    through: Option<EventCursor>,
 }
 
 /// A diagram check that finished, for the panel it was started for.
@@ -439,6 +449,9 @@ struct Server {
     /// How a spawned loader run reports back; the loop keeps a sender so the receiver stays open.
     runs_tx: mpsc::UnboundedSender<RunDone>,
     runs: mpsc::UnboundedReceiver<RunDone>,
+    /// How a projection made on a blocking thread reports back.
+    projections_tx: mpsc::UnboundedSender<Projected>,
+    projections: mpsc::UnboundedReceiver<Projected>,
     /// Each scheduled run in flight's fence, cancelled when the scheduler withdraws the run.
     run_fences: BTreeMap<RunTicket, RunFence>,
     /// The host trust's hook leaves a token here when trust.json or the plugin store changed.
@@ -609,6 +622,7 @@ pub async fn serve_watched(
         let _ = trust_tx.try_send(());
     }));
     let (runs_tx, runs) = mpsc::unbounded_channel();
+    let (projections_tx, projections) = mpsc::unbounded_channel();
     let (approvals_tx, approvals) = mpsc::unbounded_channel();
     let (inbox_tx, inbox) = mpsc::channel(INBOX);
     let event_host = host_id.clone();
@@ -654,6 +668,8 @@ pub async fn serve_watched(
         scheduler: Scheduler::new(scheduler_settings),
         runs_tx,
         runs,
+        projections_tx,
+        projections,
         run_fences: BTreeMap::new(),
         trust_wake,
         approvals_tx,
@@ -819,6 +835,22 @@ async fn run_order(
     }
 }
 
+/// Makes an Events panel's lines from what the loop read of the ring, and checks them as a
+/// loader's result is checked.
+fn project(wall: &dyn WallClock, order: ProjectOrder, input: ProjectionInput) -> Projected {
+    let projection = render(&input);
+    let run = LoaderRun {
+        output: LoaderOutput::Returned(projection.text),
+        trace: Trace::new(),
+        finished_ms: wall.now_unix_ms(),
+    };
+    Projected {
+        result: scheduled_result(&order.descriptor, &run),
+        through: input.through,
+        order,
+    }
+}
+
 /// What a finished run came to, in the daemon's own words: the loader's message never leaves
 /// the engine's reply.
 fn scheduled_result(descriptor: &Descriptor, run: &LoaderRun) -> ScheduledResult {
@@ -924,6 +956,7 @@ impl Server {
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
+                Some(done) = self.projections.recv() => Wake::Projected(done),
                 Some(()) = self.trust_wake.recv() => Wake::TrustChanged,
                 Some(done) = self.approvals.recv() => Wake::Approved(done),
                 () = &mut self.scheduler_timer, if self.scheduler_armed => Wake::SchedulerTick,
@@ -1035,6 +1068,14 @@ impl Server {
                             self.scheduler.apply_skipped(ticket, now);
                         }
                     }
+                }
+                Wake::Projected(Projected {
+                    order,
+                    result,
+                    through,
+                }) => {
+                    self.scheduler
+                        .apply_projection(&order, result, through, self.clock.now());
                 }
                 Wake::TrustChanged => {
                     let snapshot = self.host_trust.current();
@@ -2488,6 +2529,14 @@ impl Server {
                     );
                     tokio::spawn(async move {
                         let _ = done.send(run_order(&*engine, &*wall, order, events, fence).await);
+                    });
+                }
+                SchedulerEffect::Project(order) => {
+                    let input = select(&self.bus, &order.space, &order.patterns, order.keep);
+                    let wall = Arc::clone(&self.wall);
+                    let done = self.projections_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = done.send(project(&*wall, order, input));
                     });
                 }
                 SchedulerEffect::Cancel(ticket) => cancel_fence(&self.run_fences, ticket),
