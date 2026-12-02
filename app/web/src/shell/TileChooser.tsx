@@ -191,7 +191,9 @@ export function TileChooser({
 
   useEffect(() => {
     mounted.current = true;
-    opener.current ??= document.activeElement;
+    // Focus in a terminal at mount is never remembered: a sent request must not hand it back there.
+    const active = document.activeElement;
+    opener.current ??= active?.closest('.terminal-view') ? null : active;
     (firstEnabledOption() ?? cancel.current)?.focus();
     return () => {
       mounted.current = false;
