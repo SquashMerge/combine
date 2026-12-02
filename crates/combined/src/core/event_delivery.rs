@@ -96,6 +96,32 @@ pub enum SubscribeRefusal {
     UnverifiedApp,
 }
 
+/// Why a client's prompt was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptRefusal {
+    /// The host lists no such terminal.
+    UnknownTerminal,
+    /// The terminal's program has exited.
+    Exited,
+    /// The backend reports no agent status or takes no prompts.
+    Unsupported,
+    /// The terminal has no agent status.
+    NoAgentStatus,
+    /// The terminal's agent isn't a verified one.
+    UnverifiedApp,
+    /// The terminal already has a send in flight.
+    Busy,
+}
+
+/// What became of a prompt that passed its checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptStart {
+    /// The send is queued as an effect and holds the terminal's slot.
+    Started(SendTicket),
+    /// The agent is blocked: nothing is sent and no slot is taken.
+    Held,
+}
+
 /// A subscription to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubscribeRequest {
@@ -279,6 +305,43 @@ pub fn unverified_app_message(apps: &[&str]) -> String {
             apps.join(", ")
         )
     }
+}
+
+/// The text of a refusal for a prompt typed into an agent that isn't verified.
+pub fn prompt_unverified_message() -> String {
+    format!(
+        "prompts can be typed only into agents verified to submit a multi-line paste once ({}); this terminal's agent isn't one of them",
+        VERIFIED_APPS.join(", ")
+    )
+}
+
+/// The text of the answer to a prompt whose send passed its slot's deadline.
+pub fn prompt_timeout_message(limits: &DeliveryLimits) -> String {
+    format!(
+        "the terminal didn't answer within {}; the prompt may have been typed",
+        duration_text(limits.send_timeout_ms)
+    )
+}
+
+/// Why `text` can't be typed as a prompt: empty, longer than `max_bytes`, or holding a control
+/// character other than line feed and tab (C0, DEL and C1).
+pub fn check_prompt_text(text: &str, max_bytes: usize) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("the prompt is empty".to_owned());
+    }
+    if text.len() > max_bytes {
+        return Err(format!(
+            "the prompt is {} bytes; the limit is {max_bytes}",
+            text.len()
+        ));
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err("the prompt holds a control character other than line feed or tab".to_owned());
+    }
+    Ok(())
 }
 
 fn needs_hex(c: char) -> bool {
@@ -733,6 +796,8 @@ struct Slot {
     owner: Option<u64>,
     deadline: Millis,
     cancelled: bool,
+    /// Held by a client's prompt: no subscription owns it.
+    prompt: bool,
 }
 
 /// Every subscription of the host, at most one per terminal.
@@ -829,6 +894,56 @@ impl EventDelivery {
         })
     }
 
+    /// Starts typing a client's prompt into the terminal, taking the terminal's send slot, which
+    /// subscriptions share. The caller has checked the text ([`check_prompt_text`]).
+    pub fn start_prompt(
+        &mut self,
+        terminal: &TermId,
+        text: String,
+        facts: DeliveryFacts<'_>,
+        at: AppendTime,
+    ) -> Result<PromptStart, PromptRefusal> {
+        match facts.terminals.terminal_state(terminal) {
+            None => return Err(PromptRefusal::UnknownTerminal),
+            Some(TermState::Exited { .. }) => return Err(PromptRefusal::Exited),
+            Some(TermState::Running) => {}
+        }
+        if !(facts.capabilities.agent_state && facts.capabilities.prompt_delivery) {
+            return Err(PromptRefusal::Unsupported);
+        }
+        let Some(status) = facts.terminals.terminal_agent(terminal) else {
+            return Err(PromptRefusal::NoAgentStatus);
+        };
+        if !self.app_allowed(status.app.as_deref()) {
+            return Err(PromptRefusal::UnverifiedApp);
+        }
+        if self.slots.contains_key(&terminal.0) {
+            return Err(PromptRefusal::Busy);
+        }
+        if status.state == AgentState::Blocked {
+            return Ok(PromptStart::Held);
+        }
+        let ticket = SendTicket(self.next_ticket);
+        self.next_ticket += 1;
+        self.slots.insert(
+            terminal.0.clone(),
+            Slot {
+                ticket,
+                owner: None,
+                deadline: at.now.saturating_add(Millis(self.limits.send_timeout_ms)),
+                cancelled: false,
+                prompt: true,
+            },
+        );
+        self.sends_started += 1;
+        self.effects.push(DeliveryEffect::Send {
+            ticket,
+            terminal: terminal.clone(),
+            text,
+        });
+        Ok(PromptStart::Started(ticket))
+    }
+
     /// Ends the terminal's subscription. Whether it had one.
     pub fn unsubscribe(&mut self, terminal: &TermId) -> bool {
         self.end_sub(&terminal.0)
@@ -915,6 +1030,12 @@ impl EventDelivery {
                 continue;
             };
             if slot.cancelled {
+                continue;
+            }
+            if slot.prompt {
+                self.effects.push(DeliveryEffect::Cancel {
+                    ticket: slot.ticket,
+                });
                 continue;
             }
             let spacing = Millis(self.limits.spacing_ms);
@@ -1093,6 +1214,7 @@ impl EventDelivery {
                 owner: Some(sub.id),
                 deadline: at.now.saturating_add(Millis(self.limits.send_timeout_ms)),
                 cancelled: false,
+                prompt: false,
             },
         );
         self.sends_started += 1;

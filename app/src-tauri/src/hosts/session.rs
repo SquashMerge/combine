@@ -191,6 +191,12 @@ impl SessionPhase for LivePhase {
                                 TerminalActionReply::Removed(removed),
                             );
                         }
+                        DaemonMessage::PromptSent(sent) => {
+                            events.terminal_action_reply(
+                                host_id,
+                                TerminalActionReply::PromptSent(sent),
+                            );
+                        }
                         DaemonMessage::Templates(templates) => {
                             events.spawn_reply(host_id, SpawnReply::Templates(templates));
                         }
@@ -307,7 +313,9 @@ mod tests {
     };
     use super::*;
     use combine_protocol::{AgentInfo, AgentKind, AgentState, TerminalInfo, TerminalState};
-    use combine_protocol::{EndTerminal, TerminalEnded, TerminalRemoved};
+    use combine_protocol::{
+        EndTerminal, PromptOutcome, PromptSent, TerminalEnded, TerminalRemoved,
+    };
 
     struct Rig {
         outbound: Arc<Outbound>,
@@ -1378,6 +1386,23 @@ mod tests {
         fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
             self.0.terminal_action_reply(host_id, reply);
         }
+    }
+
+    #[test]
+    fn prompt_sent_reaches_the_terminal_action_sink() {
+        let (sink, received) = RecordingLayoutSink::new();
+        let mut rig = start(Arc::new(ActionEvents(sink)));
+        read_client(&mut rig.daemon);
+        let sent = PromptSent {
+            request: RequestId(31),
+            outcome: PromptOutcome::Held,
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::PromptSent(sent.clone())).expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::TerminalAction(host_id(HOST_A), TerminalActionReply::PromptSent(sent))
+        );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
     }
 
     #[test]

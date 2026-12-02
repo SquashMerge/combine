@@ -27,7 +27,7 @@ pub enum RequestKind {
     Attach,
     Resume,
     Panel,
-    /// `end_terminal` and `remove_terminal`.
+    /// `end_terminal`, `remove_terminal` and `send_prompt`.
     TerminalAction,
 }
 

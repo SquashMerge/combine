@@ -1,5 +1,5 @@
 {
-  "note": "The arguments the webview sends to end_terminal and remove_terminal, by their camelCase names. terminalActions.test.ts checks the web sends exactly these; app/src-tauri's commands::terminal_actions tests invoke each command with them through Tauri's mock runtime, and with a wrongly typed `expected` to prove the command reads it.",
+  "note": "The arguments the webview sends to end_terminal, remove_terminal and send_prompt, by their camelCase names. terminalActions.test.ts checks the web sends exactly these; app/src-tauri's commands::terminal_actions tests invoke each command with them through Tauri's mock runtime, and with a wrongly typed `expected` to prove the command reads it.",
   "commands": {
     "end_terminal": {
       "args": {
@@ -15,6 +15,14 @@
         "space": "/work",
         "terminal": "hc:t12",
         "expected": { "connectionNumber": "2", "instance": null }
+      }
+    },
+    "send_prompt": {
+      "args": {
+        "hostId": "host-1",
+        "terminal": "hc:t12",
+        "text": "Add a panel that shows the build queue.",
+        "expected": { "connectionNumber": "3", "instance": "core-a" }
       }
     }
   }

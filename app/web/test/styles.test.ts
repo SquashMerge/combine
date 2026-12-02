@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   cssFiles,
@@ -6,6 +7,7 @@ import {
   read,
   relativeToWeb,
   srcRoot,
+  webRoot,
   stripComments,
   type CssRule,
 } from './support/css';
@@ -294,6 +296,17 @@ describe('tabs and tiles', () => {
       background: 'var(--raised)',
       'border-left-color': 'var(--lavender)',
     });
+  });
+});
+
+describe('dialog stacking', () => {
+  it('stacks the dialog backdrop above every xterm layer, so a click never reaches a terminal canvas', () => {
+    const xtermCss = read(join(webRoot, 'node_modules/@xterm/xterm/css/xterm.css'));
+    const layers = [...stripComments(xtermCss).matchAll(/z-index:\s*(\d+)/g)].map((match) => Number(match[1]));
+    expect(layers.length).toBeGreaterThan(0);
+    const backdrop = declarations('.confirm-backdrop');
+    expect(backdrop.position).toBe('fixed');
+    expect(Number(backdrop['z-index'])).toBeGreaterThan(Math.max(...layers));
   });
 });
 

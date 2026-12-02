@@ -50,7 +50,8 @@ macro_rules! with_commands {
             panels::save_setting,
             panels::report_render,
             terminal_actions::end_terminal,
-            terminal_actions::remove_terminal
+            terminal_actions::remove_terminal,
+            terminal_actions::send_prompt
             $($extra)*
         )
     };
