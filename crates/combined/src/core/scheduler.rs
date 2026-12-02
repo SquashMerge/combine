@@ -605,7 +605,7 @@ fn evaluate(
             return Evaluation::stopped(facts, None, problem);
         }
     };
-    let policy = Some(resolved.panel_type.refresh);
+    let policy = Some(resolved.panel_type.refresh.clone());
     let settings = match &sp.settings.state {
         SlotState::Loaded(settings) => SettingsInput::Loaded(settings),
         SlotState::Unusable(reason) => SettingsInput::Unusable(reason),
@@ -1683,8 +1683,9 @@ impl Scheduler {
             let idle =
                 panel.queued.is_none() && panel.deferred.is_none() && panel.running.is_none();
             let runnable = panel.eval.as_ref().is_some_and(Evaluation::runnable);
-            let policy = panel.eval.as_ref().and_then(|eval| eval.policy);
-            if let (true, true, Some(RefreshPolicy::Interval { secs })) = (idle, runnable, policy) {
+            let policy = panel.eval.as_ref().and_then(|eval| eval.policy.as_ref());
+            if let (true, true, Some(&RefreshPolicy::Interval { secs })) = (idle, runnable, policy)
+            {
                 panel.due = Some(now.saturating_add(Millis(u64::from(secs) * 1000)));
             }
         }
@@ -1877,8 +1878,8 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
         }),
         _ => None,
     };
-    let run = eval.policy.map(|policy| RunStatus {
-        policy,
+    let run = eval.policy.clone().map(|policy| RunStatus {
+        policy: policy.clone(),
         generation: panel.generation,
         queued: panel.queued.is_some(),
         deferred: panel.deferred.is_some(),
@@ -1986,7 +1987,7 @@ fn announcement_of(id: &str, panel: &PanelSched) -> PanelAnnouncement {
             || panel.file.reference.to_string(),
             |eval| eval.facts.reference.clone(),
         ),
-        policy: eval.and_then(|eval| eval.policy),
+        policy: eval.and_then(|eval| eval.policy.clone()),
         manifest_hash: eval.and_then(|eval| eval.hash.clone()),
         result,
     }

@@ -26,6 +26,7 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
 "panels":{
  "list":{"title":"List","produces":"combine/issue@1","loader":"l.js","paging":{"mode":"snapshot","key":"/ref"}},
  "tick":{"title":"Tick","produces":"combine/issue@1","loader":"l.js","refresh":{"interval_secs":30},"paging":{"mode":"snapshot","key":"/ref"}},
+   "ev":{"title":"Ev","produces":"combine/issue@1","loader":"l.js","refresh":{"on_event":[{"topic":"terminal.*"}]},"paging":{"mode":"snapshot","key":"/ref"}},
  "proj":{"title":"Proj","produces":"combine/issue@1","loader":"l.js","paging":{"mode":"snapshot","key":"/ref"},
   "params":{"type":"object","additionalProperties":false,"required":["project"],"properties":{
     "project":{"type":"string","pattern":"^[A-Z0-9]+$","x-combine-setting":"jira.project"},
@@ -734,6 +735,27 @@ fn interval_reruns_on_its_period() {
     rig.now = 40_000;
     rig.finish(&second[0]);
     assert_eq!(rig.sched.next_deadline(), Some(Millis(70_000)));
+}
+
+#[test]
+fn an_on_event_panel_arms_no_interval_timer() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/ev", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    rig.now = 4_000;
+    rig.finish(&first);
+    assert_eq!(rig.sched.next_deadline(), None);
+    rig.tick(10_000_000);
+    assert!(rig.runs.is_empty());
+    assert_eq!(rig.status(&a, "p").state, PanelState::Validated);
+    let generation = rig.refresh(&a, "p").unwrap();
+    let runs = rig.take_runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].generation, generation);
+    rig.finish(&runs[0]);
+    assert_eq!(rig.sched.next_deadline(), None);
 }
 
 #[test]

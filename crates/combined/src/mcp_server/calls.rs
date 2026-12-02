@@ -500,9 +500,10 @@ fn last_good_json(good: &LastGoodStatus) -> LastGoodJson {
 }
 
 fn run_json(run: &RunStatus) -> RunJson<'_> {
-    let (policy, interval_secs) = match run.policy {
+    let (policy, interval_secs) = match &run.policy {
         RefreshPolicy::Manual => ("manual", None),
-        RefreshPolicy::Interval { secs } => ("interval", Some(secs)),
+        RefreshPolicy::Interval { secs } => ("interval", Some(*secs)),
+        RefreshPolicy::OnEvent { .. } => ("on_event", None),
     };
     RunJson {
         policy,

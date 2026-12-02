@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use super::event_triggers::check_on_event;
 use super::records::{ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry};
 use super::trust::{Problem, ProblemCode};
 use crate::model::{
     ApprovedPlugin, ManifestError, ManifestErrorKind, PanelType, PluginInstall, PluginLock,
-    PluginManifest, PluginRef, Release, Scope,
+    PluginManifest, PluginRef, RefreshPolicy, Release, Scope,
 };
 use crate::ports::LoadedPlugin;
 
@@ -38,6 +39,9 @@ pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
             )));
         }
         panel_descriptor(&manifest.name, t, panel)?;
+        if let RefreshPolicy::OnEvent { triggers } = &panel.refresh {
+            check_on_event(t, triggers)?;
+        }
     }
     Ok(())
 }
