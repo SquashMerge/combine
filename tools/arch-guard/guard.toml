@@ -133,9 +133,13 @@ in = ["app/web/src/**"]
 forbid_extensions = [".js", ".jsx", ".mjs", ".cjs"]
 reason = "Frontend sources are TypeScript, so trellis's TypeScript selectors see every import."
 
-# --- Production code never reaches spike, test or test-support paths, in any app.
-# Checks Cargo path dependencies, Rust `#[path]` and `include!`-family macros (normal and
-# raw string literals), and relative frontend imports, including a directory's index.
+# --- Production code never reaches spike, test or test-support paths, or the first-party
+# plugins, in any app. Checks Cargo path dependencies, Rust `#[path]` and `include!`-family
+# macros (normal and raw string literals), and relative frontend imports, including a
+# directory's index. `plugins/**` is banned as a target only, not listed in `non_production`:
+# its loaders are still read by the other rules. trellis checks the same boundary inside
+# `combined` (the hidden layer `plugins`); this rule covers every app (SPEC.md, architecture
+# table).
 
 [[path_ban]]
 id = "no-production-dependency-on-non-production"
@@ -146,5 +150,6 @@ to = [
   "crates/combined/src/testing.rs",
   "crates/combined/src/testing/**",
   "app/web/test/**",
+  "plugins/**",
 ]
-reason = "The spike is disposable and tests are not product code."
+reason = "The spike is disposable, tests are not product code, and a first-party plugin is data a host installs, not part of any app's build."
