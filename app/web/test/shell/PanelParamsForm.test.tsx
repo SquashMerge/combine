@@ -444,4 +444,47 @@ describe('PanelParamsForm', () => {
     fireEvent.click(place());
     expect(port.creates[0]?.params).toEqual({});
   });
+
+  it('a_touched_sibling_at_its_default_follows_the_first_save', async () => {
+    const twin: PanelTypeListing = {
+      ...type,
+      params: [
+        param({ name: 'org', setting: 'gh.org' }),
+        param({ name: 'alternate', required: false, setting: 'gh.org', default: 'acme' }),
+      ],
+    };
+    const { port } = mount({ type: twin, settings: settings([]) });
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    type_('alternate', 'other');
+    type_('alternate', 'acme');
+    type_('org', 'work');
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save gh.org for this space' })[0] as HTMLElement);
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    expect((field('alternate') as HTMLInputElement).value).toBe('work');
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({});
+  });
+
+  it('a_toggled_back_checkbox_draft_survives_a_save_of_the_shared_setting', async () => {
+    const twin: PanelTypeListing = {
+      ...type,
+      params: [
+        param({ name: 'org', setting: 'gh.flag', kind: 'boolean', required: true }),
+        param({ name: 'alternate', required: false, setting: 'gh.flag', kind: 'boolean' }),
+      ],
+    };
+    const { port } = mount({ type: twin, settings: settings([]) });
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    const boxes = screen.getAllByRole('checkbox');
+    const alternate = boxes[1] as HTMLInputElement;
+    fireEvent.click(alternate);
+    fireEvent.click(alternate);
+    expect(alternate.checked).toBe(false);
+    fireEvent.click(boxes[0] as HTMLElement);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save gh.flag for this space' })[0] as HTMLElement);
+    await act(async () => port.saves[0]?.resolve({ approved: true }));
+    expect(alternate.checked).toBe(false);
+    fireEvent.click(place());
+    expect(port.creates[0]?.params).toEqual({ alternate: false });
+  });
 });

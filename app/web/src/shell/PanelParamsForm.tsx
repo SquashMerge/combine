@@ -193,22 +193,26 @@ export function PanelParamsForm({
     const result = parsed(param);
     if (key === null || 'error' in result || !canSave(param)) return;
     const { value } = result;
-    const before = shown.get(key) ?? null;
     setSaves((current) => ({ ...current, [param.name]: { kind: 'saving' } }));
     try {
       const { approved } = await port.saveSetting(hostId, space, key, value, shown.get(key) ?? null);
       if (!mounted.current) return;
       setShown((current) => new Map(current).set(key, value));
-      // The saved field and the fields still following the setting (untouched, or showing its old
-      // value) now show the saved value, so none of them reads as unsaved or is sent as an override.
-      // A draft that differs from the old value, and a fixed value, are the user's or the type's own.
-      const bound = [...needed, ...others.map((other) => other.param)].filter(
-        (other) =>
-          other.setting === key &&
-          (other.name === param.name ||
-            (other.constValue === null &&
-              (!touched.has(other.name) || raw[other.name] === rawOf(before, other.kind)))),
-      );
+      // The saved field and the fields still following the setting (untouched, or at their baseline
+      // before this save) now show the saved value, so none of them reads as unsaved or is sent as an
+      // override. A draft away from its baseline, and a fixed value, are the user's or the type's own.
+      const followers = [
+        ...needed.map((other) => ({ param: other, prefill: null })),
+        ...others,
+      ];
+      const bound = followers
+        .filter(
+          ({ param: other, prefill }) =>
+            other.setting === key &&
+            (other.name === param.name ||
+              (other.constValue === null && (!touched.has(other.name) || atBaseline(other, prefill)))),
+        )
+        .map(({ param: other }) => other);
       setRaw((current) => ({
         ...current,
         ...Object.fromEntries(bound.map((other) => [other.name, rawOf(value, other.kind)] as const)),
