@@ -139,7 +139,7 @@ impl Rig {
         match &event {
             PanelEvent::Layout(_, _, snapshot) => self.layout = Some(snapshot.root.clone()),
             PanelEvent::Panels(_, panels) => self.panels = Some(panels.clone()),
-            PanelEvent::PanelReply(..) => {}
+            PanelEvent::SpacePlugins(..) | PanelEvent::PanelReply(..) => {}
         }
         event
     }
