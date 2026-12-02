@@ -3,9 +3,11 @@ import { resolve } from 'node:path';
 import type { PanelPort, Unsubscribe } from '../../src/ipc/port';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import {
+  type ExecutionManifest,
   type PanelContent,
   PanelRequestError,
   PanelFetchQueue,
+  type PanelResultContent,
   type PanelsChanged,
   type PanelsEvent,
   type RenderReport,
@@ -21,9 +23,28 @@ export interface RawSend {
   reject: (error: PanelRequestError) => void;
 }
 
-/** One `close_panel`, `pin_panel` or `reopen_panel` call, left unanswered until the test settles it. */
+/** One `get_panel_result` send, left unanswered until the test settles it. */
+export interface ResultSend {
+  hostId: HostId;
+  space: string;
+  panel: string;
+  resultId: DecimalU64;
+  resolve: (content: PanelResultContent) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
+/** One `get_execution_manifest` call, left unanswered until the test settles it. */
+export interface ManifestSend {
+  hostId: HostId;
+  space: string;
+  panel: string;
+  resolve: (manifest: ExecutionManifest) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
+/** One `close_panel`, `pin_panel`, `reopen_panel` or `approve_panel` call, left unanswered until the test settles it. */
 export interface PanelAction {
-  kind: 'close' | 'pin' | 'reopen';
+  kind: 'close' | 'pin' | 'reopen' | 'approve';
   hostId: HostId;
   space: string;
   panel: string;
@@ -31,6 +52,8 @@ export interface PanelAction {
   revision?: DecimalU64;
   /** The tile a reopen named; null when it named none. */
   tile?: string | null;
+  /** The hash an approval named. */
+  manifestHash?: string;
   resolve: () => void;
   reject: (error: PanelRequestError) => void;
 }
@@ -38,6 +61,8 @@ export interface PanelAction {
 /** A panel port over a real PanelFetchQueue, with a raw `get_panel` send the test can answer. */
 export class MemoryPanelPort implements PanelPort {
   readonly sends: RawSend[] = [];
+  readonly resultSends: ResultSend[] = [];
+  readonly manifestSends: ManifestSend[] = [];
   readonly actions: PanelAction[] = [];
   readonly reports: { hostId: HostId; report: RenderReport }[] = [];
   reportResult = true;
@@ -50,10 +75,18 @@ export class MemoryPanelPort implements PanelPort {
   maxOutstanding = 0;
   private readonly listeners = new Set<Listener>();
   private readonly queue: PanelFetchQueue;
+  private readonly resultQueue: PanelFetchQueue<PanelResultContent, DecimalU64>;
   private answers: ((panel: string) => PanelContent | undefined) | null = null;
 
   constructor(limit?: number) {
     this.queue = new PanelFetchQueue((hostId, space, panel) => this.rawSend(hostId, space, panel), limit);
+    this.resultQueue = new PanelFetchQueue<PanelResultContent, DecimalU64>(
+      (hostId, space, panel, resultId) =>
+        new Promise<PanelResultContent>((resolve, reject) => {
+          this.resultSends.push({ hostId, space, panel, resultId, resolve, reject });
+        }),
+      4,
+    );
   }
 
   autoAnswer(answers: Record<string, PanelContent> | ((panel: string) => PanelContent | undefined)): void {
@@ -72,6 +105,26 @@ export class MemoryPanelPort implements PanelPort {
 
   fetchPanel(hostId: HostId, space: string, panel: string, urgent: boolean): Promise<PanelContent> {
     return this.queue.fetch(hostId, space, panel, urgent);
+  }
+
+  fetchResult(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    resultId: DecimalU64,
+    urgent: boolean,
+  ): Promise<PanelResultContent> {
+    return this.resultQueue.fetch(hostId, space, panel, urgent, resultId);
+  }
+
+  fetchExecutionManifest(hostId: HostId, space: string, panel: string): Promise<ExecutionManifest> {
+    return new Promise<ExecutionManifest>((resolve, reject) => {
+      this.manifestSends.push({ hostId, space, panel, resolve, reject });
+    });
+  }
+
+  approvePanel(hostId: HostId, space: string, panel: string, manifestHash: string): Promise<void> {
+    return this.act({ kind: 'approve', hostId, space, panel, manifestHash });
   }
 
   closePanel(hostId: HostId, space: string, panel: string, revision: DecimalU64): Promise<void> {
@@ -94,6 +147,10 @@ export class MemoryPanelPort implements PanelPort {
   emit(event: PanelsEvent): void {
     if (event.kind === 'disconnected') {
       this.queue.disconnected(event.hostId as HostId);
+      this.resultQueue.disconnected(event.hostId as HostId);
+      for (const send of this.resultSends.filter((s) => s.hostId === event.hostId)) {
+        send.reject(new PanelRequestError(null, 'The host disconnected.'));
+      }
       for (const send of this.sends.filter((s) => s.hostId === event.hostId)) {
         send.reject(new PanelRequestError(null, 'The host disconnected.'));
       }
@@ -105,7 +162,9 @@ export class MemoryPanelPort implements PanelPort {
     return this.listeners.size;
   }
 
-  private act(call: Pick<PanelAction, 'kind' | 'hostId' | 'space' | 'panel' | 'revision' | 'tile'>): Promise<void> {
+  private act(
+    call: Pick<PanelAction, 'kind' | 'hostId' | 'space' | 'panel' | 'revision' | 'tile' | 'manifestHash'>,
+  ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       this.actions.push({ ...call, resolve, reject });
     });
@@ -145,7 +204,22 @@ export class MemoryPanelPort implements PanelPort {
   }
 }
 
-export type PanelsFixture = Record<'list' | 'push' | 'loading' | 'panel' | 'closed' | 'pinned' | 'reopened' | 'error' | 'disconnected', Record<string, unknown>>;
+export type PanelsFixture = Record<
+  | 'list'
+  | 'push'
+  | 'plugins'
+  | 'loading'
+  | 'panel'
+  | 'result'
+  | 'manifest'
+  | 'approved'
+  | 'closed'
+  | 'pinned'
+  | 'reopened'
+  | 'error'
+  | 'disconnected',
+  Record<string, unknown>
+>;
 
 export function loadPanelsEventFixture(): PanelsFixture {
   const file = resolve(import.meta.dirname, '..', 'fixtures', 'panels-event.json');

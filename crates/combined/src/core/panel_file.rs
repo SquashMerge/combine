@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 use crate::core::panels::{PanelSkip, PANEL_FILE, PANEL_MAX_BYTES, SLOT_RULE};
+use crate::core::records_panel::records_parts;
 use crate::model::{
     valid_param_name, PanelBody, PanelId, PluginPanelFile, PluginRef, SpaceId, TileId,
     ViewPanelFile, PARAMS_MAX,
@@ -16,6 +17,7 @@ use crate::model::{
 
 pub const MERMAID_FILE: &str = "diagram.mmd";
 pub const MARKDOWN_FILE: &str = "content.md";
+pub const RECORDS_FILE: &str = "records.json";
 pub const SCRATCH_FILE: &str = "scratch.json";
 pub const DS_STORE: &str = ".DS_Store";
 /// The largest source the daemon validates.
@@ -31,7 +33,7 @@ pub const SCRATCH_FILE_MAX_BYTES: usize = 8_192;
 pub(crate) const TITLE_RULE: &str =
     "must be a string of 1 to 1024 bytes with no control characters";
 pub(crate) const KEY_RULE: &str = "must be a string of 1 to 256 bytes with no control characters";
-const RENDERER_RULE: &str = "must be \"mermaid\" or \"markdown\"";
+const RENDERER_RULE: &str = "must be \"mermaid\", \"markdown\" or \"records\"";
 const PARAMS_NAME_RULE: &str =
     "has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter";
 const CREATED_BY_RULE: &str =
@@ -42,6 +44,7 @@ pub fn content_file(renderer: Renderer) -> &'static str {
     match renderer {
         Renderer::Mermaid => MERMAID_FILE,
         Renderer::Markdown => MARKDOWN_FILE,
+        Renderer::Records => RECORDS_FILE,
     }
 }
 
@@ -182,6 +185,7 @@ pub fn parse_view_panel(folder: &str, bytes: &[u8]) -> Result<ViewPanelFile, Pan
             PanelBody::Static(match renderer.and_then(Value::as_str) {
                 Some("mermaid") => Renderer::Mermaid,
                 Some("markdown") => Renderer::Markdown,
+                Some("records") => Renderer::Records,
                 Some(_) | None => return Err(field("renderer", RENDERER_RULE)),
             })
         }
@@ -322,7 +326,17 @@ pub fn encode_scratch_meta(space: &SpaceId, changed_at_ms: u64) -> Vec<u8> {
 /// The length of the `panel` frame (kind byte and payload) that would carry `source` for this
 /// panel at its worst: the longest code, the largest numbers and a full-size, fully escaped
 /// error. A source fits one frame when this is at most `MAX_FRAME_LEN`.
+///
+/// A records panel's reply carries its file's descriptor and raw result and an empty `source`; a
+/// file that holds neither is measured as a reply with only the error.
 pub fn panel_reply_len(space: &SpaceId, id: &str, renderer: Renderer, source: &str) -> usize {
+    let (source, descriptor, result) = match renderer {
+        Renderer::Records => match records_parts(source) {
+            Some((descriptor, result)) => ("", Some(Box::new(descriptor)), Some(Box::new(result))),
+            None => ("", None, None),
+        },
+        Renderer::Mermaid | Renderer::Markdown => (source, None, None),
+    };
     let reply = DaemonMessage::Panel(Panel {
         request: RequestId(u64::MAX),
         space: space.0.clone(),
@@ -338,6 +352,8 @@ pub fn panel_reply_len(space: &SpaceId, id: &str, renderer: Renderer, source: &s
             column: Some(u32::MAX),
             snippet: Some("\u{1}".repeat(PANEL_ERROR_TEXT_MAX)),
         }),
+        descriptor,
+        result,
     });
     match reply.encode() {
         Ok(frame) => frame.len().saturating_sub(4),

@@ -2,10 +2,13 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import {
+  APPROVE_PANEL_COMMAND,
   CLIENT_STATE_COMMAND,
   CLOSE_PANEL_COMMAND,
   CSP_PROBE_REPORT_COMMAND,
+  GET_EXECUTION_MANIFEST_COMMAND,
   GET_PANEL_COMMAND,
+  GET_PANEL_RESULT_COMMAND,
   HOSTS_EVENT,
   HOSTS_SNAPSHOT_COMMAND,
   LAYOUT_EVENT,
@@ -65,6 +68,9 @@ const contract = JSON.parse(
     terminalAutomaticReply: string;
     openUrl: string;
     getPanel: string;
+    getPanelResult: string;
+    getExecutionManifest: string;
+    approvePanel: string;
     reportRender: string;
     closePanel: string;
     pinPanel: string;
@@ -100,6 +106,9 @@ it('matches the shared ipc contract fixture', () => {
   expect(OPEN_URL_COMMAND).toBe(contract.commands.openUrl);
   expect(PANELS_EVENT).toBe(contract.panelsEvent);
   expect(GET_PANEL_COMMAND).toBe(contract.commands.getPanel);
+  expect(GET_PANEL_RESULT_COMMAND).toBe(contract.commands.getPanelResult);
+  expect(GET_EXECUTION_MANIFEST_COMMAND).toBe(contract.commands.getExecutionManifest);
+  expect(APPROVE_PANEL_COMMAND).toBe(contract.commands.approvePanel);
   expect(REPORT_RENDER_COMMAND).toBe(contract.commands.reportRender);
   expect(CLOSE_PANEL_COMMAND).toBe(contract.commands.closePanel);
   expect(PIN_PANEL_COMMAND).toBe(contract.commands.pinPanel);

@@ -12,7 +12,7 @@ csp-probe = []
 [dependencies]
 combine-protocol = { path = "../../crates/combine-protocol" }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 tauri = { version = "=2.12.7", features = [] }
 url = "=2.5.9"
 

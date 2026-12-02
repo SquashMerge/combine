@@ -21,6 +21,7 @@ mod panels;
 mod params;
 mod plugins;
 mod records;
+mod records_panel;
 mod render_status;
 mod scheduler;
 mod sources;
@@ -80,8 +81,8 @@ pub use panel_file::{
     clip_text, content_file, created_by_refusal, encode_scratch_meta, encode_view_panel,
     panel_file_bound, panel_reply_len, parse_scratch_meta, parse_view_panel, valid_idempotency_key,
     valid_placement, valid_slot, valid_title, ScratchMeta, CONTENT_READ_MAX_BYTES, DS_STORE,
-    IDEMPOTENCY_KEY_MAX_BYTES, MARKDOWN_FILE, MERMAID_FILE, PANEL_ERROR_TEXT_MAX, SCRATCH_FILE,
-    SCRATCH_FILE_MAX_BYTES, SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
+    IDEMPOTENCY_KEY_MAX_BYTES, MARKDOWN_FILE, MERMAID_FILE, PANEL_ERROR_TEXT_MAX, RECORDS_FILE,
+    SCRATCH_FILE, SCRATCH_FILE_MAX_BYTES, SOURCE_MAX_BYTES, TITLE_MAX_BYTES,
 };
 pub use panel_store::{
     CreateLanding, CreateOutcome, DeleteFailure, FileWrite, IdSource, PanelApiError, PanelCreate,
@@ -90,8 +91,9 @@ pub use panel_store::{
     MAX_CHECKS_IN_FLIGHT, REMOVED_IDS_MAX, SCRATCH_ID_OPEN, SCRATCH_LIST_MAX, SCRATCH_TTL_MS,
 };
 pub use panel_wire::{
-    closed_summary, panel_error_code, panel_reply, panel_summary, panels_loading, panels_message,
-    pin_answer, CLOSED_TRIMMED, PANELS_LOADING, PIN_UNDONE, SKIPPED_TRIMMED, TRIMMED_REASON,
+    closed_summary, execution_manifest_reply, panel_error_code, panel_reply, panel_result,
+    panel_summary, panels_loading, panels_message, pin_answer, CLOSED_TRIMMED, PANELS_LOADING,
+    PIN_UNDONE, SKIPPED_TRIMMED, TRIMMED_REASON,
 };
 pub use panels::{
     normalize_cwd, panel_folder_refusal, parse_terminal_panel, shell_spec, template_info,
@@ -107,24 +109,30 @@ pub use plugins::{
     check_plugin, panel_descriptor, resolve, Availability, LockInput, PluginFacts, Resolved,
 };
 pub use records::{
-    check_result, finish_run, format_rfc3339_ms, parse_rfc3339_ms, valid_url, Column, ColumnSpec,
-    ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode,
-    RecordType, RecordTypeRegistry, ResultOutcome, RunFailure, RunReport, Schema, SchemaError,
-    SchemaRefusal, ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES, CHECK_STATES,
-    EXT_MAX_BYTES, ISSUE_STATES, POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES,
-    RESULT_MAX_BYTES, RESULT_MAX_DEPTH, SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX,
-    TAG_MAX_BYTES,
+    check_result, descriptor_canonical, descriptor_hash, finish_run, format_rfc3339_ms,
+    parse_rfc3339_ms, valid_url, Column, ColumnSpec, ColumnType, Descriptor, DescriptorRefusal,
+    DescriptorSpec, InvalidOutput, Paging, PagingMode, RecordType, RecordTypeRegistry,
+    ResultOutcome, RunFailure, RunReport, Schema, SchemaError, SchemaRefusal, ValidResult,
+    Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES, CHECK_STATES, EXT_MAX_BYTES, ISSUE_STATES,
+    POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES, RESULT_MAX_BYTES, RESULT_MAX_DEPTH,
+    SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX, TAG_MAX_BYTES,
+};
+pub use records_panel::{
+    check_records_file, records_file, records_parts, result_descriptor,
+    RECORDS_PANEL_AS_OF_BOUND_MS,
 };
 pub use render_status::{
     ClientRender, RenderRecorded, RenderStatuses, RENDER_ERROR_CODE_MAX,
     RENDER_STATUS_MAX_PER_CONNECTION,
 };
 pub use scheduler::{
-    CreateRefusal, LastGood, LastGoodMark, LastGoodStatus, LastRun, PluginPanelStatus, Priority,
-    RefreshRefusal, Refreshed, RunDone, RunOrder, RunOutcome, RunStatus, RunTicket,
+    AnnouncedResult, ApproveRefusal, CreateRefusal, LastGood, LastGoodMark, LastGoodStatus,
+    LastRun, ManifestRefusal, ManifestView, PanelAnnouncement, PluginPanelStatus, Priority,
+    RefreshRefusal, Refreshed, ResultRefusal, RunDone, RunOrder, RunOutcome, RunStatus, RunTicket,
     ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
-    SchedulerTiming, TrustStatus, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS, JUMP_STREAK_MAX, QUEUE_MAX,
-    RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    SchedulerTiming, TrustStatus, UserApproval, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS,
+    JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
+    SPEC_SPACE_RUNS,
 };
 pub use sources::{
     SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
@@ -140,5 +148,6 @@ pub use terminal_actions::{
 };
 pub use terminal_list::{ListChange, TerminalList};
 pub use trust::{
-    agent_approval, ExecutionManifest, Problem, ProblemCode, TrustView, EXECUTION_MANIFEST_VERSION,
+    agent_approval, user_approval, ExecutionManifest, Problem, ProblemCode, TrustView,
+    EXECUTION_MANIFEST_VERSION,
 };

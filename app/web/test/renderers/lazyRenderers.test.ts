@@ -8,11 +8,12 @@ const srcRoot = resolve(import.meta.dirname, '../../src');
 const LAZY_DIRS = [
   'renderers/mermaid/',
   'renderers/markdown/',
+  'renderers/records/',
   'renderers/sanitize/',
 ];
 const RENDERER_LIBRARIES = ['pele', 'markdown-it', 'highlight.js', 'dompurify'];
 const LAZY_ENTRY = 'renderers/lazy.ts';
-const ALLOWED_DYNAMIC = ['./mermaid/render', './markdown/render'];
+const ALLOWED_DYNAMIC = ['./mermaid/render', './markdown/render', './records/render'];
 const ENTRY = 'main.ts';
 
 type FileMap = ReadonlyMap<string, string>;
@@ -250,7 +251,7 @@ const CLEAN_MAP: [string, string][] = [
   ],
   [
     'renderers/lazy.ts',
-    "export async function f() {\n  await import('./mermaid/render');\n  await import('./markdown/render');\n}\n",
+    "export async function f() {\n  await import('./mermaid/render');\n  await import('./markdown/render');\n  await import('./records/render');\n}\n",
   ],
   [
     'renderers/mermaid/render.ts',
@@ -260,6 +261,7 @@ const CLEAN_MAP: [string, string][] = [
     'renderers/markdown/render.ts',
     "import MarkdownIt from 'markdown-it';\nimport hljs from 'highlight.js/lib/core';\n",
   ],
+  ['renderers/records/render.ts', "import { x } from '../outcome';\n"],
   ['renderers/sanitize/sanitize.ts', "import DOMPurify from 'dompurify';\n"],
 ];
 
@@ -385,7 +387,7 @@ describe('lazy renderer chunking', () => {
           ...CLEAN_MAP.filter(([path]) => path !== LAZY_ENTRY),
           [
             LAZY_ENTRY,
-            "const a = import('./mermaid/render');\nconst b = import('./markdown/render');\nconst c = import('./sanitize/sanitize');\nconst d = import(name);\n",
+            "const a = import('./mermaid/render');\nconst b = import('./markdown/render');\nconst r = import('./records/render');\nconst c = import('./sanitize/sanitize');\nconst d = import(name);\n",
           ],
         ]),
       );
@@ -405,7 +407,7 @@ describe('lazy renderer chunking', () => {
       const found = lazyCheck(
         new Map([
           ...CLEAN_MAP.filter(([path]) => path !== LAZY_ENTRY),
-          [LAZY_ENTRY, "const a = import('./mermaid/render');\n"],
+          [LAZY_ENTRY, "const a = import('./mermaid/render');\nconst r = import('./records/render');\n"],
         ]),
       );
       expect(found).toContainEqual({

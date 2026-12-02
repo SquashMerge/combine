@@ -7,6 +7,9 @@ pub const DISPLAY_JSON: &str = r##"{"foreground":"#ddeeff","background":"#112233
 pub const SPACE: &str = "/Users/me/src/trellis";
 pub const MCP_CLIENT_MESSAGE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"show_diagram","arguments":{"source":"classDiagram\n  Animal <|-- Duck\n"}}}"#;
 pub const MCP_DAEMON_MESSAGE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"classes: validated at revision 7"}],"isError":false}}"#;
+pub const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub const ISSUES_RESULT: &str =
+    r#"{"type":"combine/issue@1","records":[],"as_of":"2026-12-01T09:00:00.000Z"}"#;
 pub const CLASS_SOURCE: &str = "classDiagram\n  Animal <|-- Duck\n";
 
 pub fn s(text: &str) -> String {
@@ -239,6 +242,41 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             control_frame(
                 r#"{"type":"get_panel","request":12,"space":"/Users/me/src/trellis","panel":"classes"}"#,
             ),
+        ),
+        (
+            "get_panel_result",
+            ClientMessage::GetPanelResult(GetPanelResult {
+                request: RequestId(21),
+                space: s(SPACE),
+                panel: s("issues"),
+                result_id: 7,
+            }),
+            control_frame(
+                r#"{"type":"get_panel_result","request":21,"space":"/Users/me/src/trellis","panel":"issues","result_id":7}"#,
+            ),
+        ),
+        (
+            "get_execution_manifest",
+            ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                request: RequestId(22),
+                space: s(SPACE),
+                panel: s("issues"),
+            }),
+            control_frame(
+                r#"{"type":"get_execution_manifest","request":22,"space":"/Users/me/src/trellis","panel":"issues"}"#,
+            ),
+        ),
+        (
+            "approve_panel",
+            ClientMessage::ApprovePanel(ApprovePanel {
+                request: RequestId(23),
+                space: s(SPACE),
+                panel: s("issues"),
+                manifest_hash: s(HASH),
+            }),
+            control_frame(&format!(
+                r#"{{"type":"approve_panel","request":23,"space":"/Users/me/src/trellis","panel":"issues","manifest_hash":"{HASH}"}}"#
+            )),
         ),
         (
             "report_render",
@@ -568,6 +606,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                             slot: Some(s("claude")),
                         }),
                         lifetime: PanelLifetime::Persistent,
+                        plugin: None,
                     },
                     PanelSummary {
                         id: s("flow"),
@@ -584,6 +623,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         }),
                         created_by: Some(CreatedBy::User),
                         lifetime: PanelLifetime::Scratch,
+                        plugin: None,
                     },
                 ],
                 closed: vec![ClosedPanel {
@@ -595,7 +635,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 error: None,
             }),
             control_frame(
-                r#"{"type":"panels","request":5,"space":"/Users/me/src/trellis","panels":[{"id":"classes","title":"Class diagram","renderer":"mermaid","revision":7,"state":"validated","error":null,"created_by":{"type":"agent","slot":"claude"},"lifetime":"persistent"},{"id":"flow","title":null,"renderer":"mermaid","revision":9,"state":"failed","error":{"code":"parse_error","message":"unexpected token","line":2,"column":11,"snippet":"  A -> B"},"created_by":{"type":"user"},"lifetime":"scratch"}],"closed":[{"id":"notes","title":"Notes","renderer":"markdown"}],"skipped":[],"error":null}"#,
+                r#"{"type":"panels","request":5,"space":"/Users/me/src/trellis","panels":[{"id":"classes","title":"Class diagram","renderer":"mermaid","revision":7,"state":"validated","error":null,"created_by":{"type":"agent","slot":"claude"},"lifetime":"persistent","plugin":null},{"id":"flow","title":null,"renderer":"mermaid","revision":9,"state":"failed","error":{"code":"parse_error","message":"unexpected token","line":2,"column":11,"snippet":"  A -> B"},"created_by":{"type":"user"},"lifetime":"scratch","plugin":null}],"closed":[{"id":"notes","title":"Notes","renderer":"markdown"}],"skipped":[],"error":null}"#,
             ),
         ),
         (
@@ -642,6 +682,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     error: None,
                     created_by: None,
                     lifetime: PanelLifetime::Scratch,
+                    plugin: None,
                 }],
                 closed: vec![],
                 skipped: vec![SkippedPanel {
@@ -651,7 +692,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 error: None,
             }),
             control_frame(
-                r#"{"type":"panels","request":null,"space":"/Users/me/src/trellis","panels":[{"id":"notes","title":"Notes","renderer":"markdown","revision":3,"state":"validating","error":null,"created_by":null,"lifetime":"scratch"}],"closed":[],"skipped":[{"panel":"build","reason":"not a view panel"}],"error":null}"#,
+                r#"{"type":"panels","request":null,"space":"/Users/me/src/trellis","panels":[{"id":"notes","title":"Notes","renderer":"markdown","revision":3,"state":"validating","error":null,"created_by":null,"lifetime":"scratch","plugin":null}],"closed":[],"skipped":[{"panel":"build","reason":"not a view panel"}],"error":null}"#,
             ),
         ),
         (
@@ -665,9 +706,96 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 source: s(CLASS_SOURCE),
                 state: PanelState::Validated,
                 error: None,
+                descriptor: None,
+                result: None,
             }),
             control_frame(
-                r#"{"type":"panel","request":12,"space":"/Users/me/src/trellis","id":"classes","revision":7,"renderer":"mermaid","source":"classDiagram\n  Animal <|-- Duck\n","state":"validated","error":null}"#,
+                r#"{"type":"panel","request":12,"space":"/Users/me/src/trellis","id":"classes","revision":7,"renderer":"mermaid","source":"classDiagram\n  Animal <|-- Duck\n","state":"validated","error":null,"descriptor":null,"result":null}"#,
+            ),
+        ),
+        (
+            "panel_result",
+            DaemonMessage::PanelResult(PanelResult {
+                request: RequestId(21),
+                space: s(SPACE),
+                panel: s("issues"),
+                result_id: 7,
+                descriptor_hash: s(HASH),
+                descriptor: ResultDescriptor {
+                    record_type: s("combine/issue@1"),
+                    columns: None,
+                    x_axis: None,
+                },
+                result: ResultJson::new(s(ISSUES_RESULT)).unwrap(),
+            }),
+            control_frame(&format!(
+                r#"{{"type":"panel_result","request":21,"space":"/Users/me/src/trellis","panel":"issues","result_id":7,"descriptor_hash":"{HASH}","descriptor":{{"record_type":"combine/issue@1","columns":null,"x_axis":null}},"result":{ISSUES_RESULT}}}"#
+            )),
+        ),
+        (
+            "execution_manifest",
+            DaemonMessage::ExecutionManifest(ExecutionManifest {
+                request: RequestId(22),
+                space: s(SPACE),
+                panel: s("issues"),
+                manifest_hash: s(HASH),
+                approved: false,
+                manifest: s(r#"{"version":1}"#),
+                params: vec![
+                    ManifestParam {
+                        name: s("project"),
+                        value: serde_json::json!("TRL"),
+                        from: ParamSource::Setting,
+                        setting: Some(s("jira.project")),
+                    },
+                    ManifestParam {
+                        name: s("limit"),
+                        value: serde_json::json!(50),
+                        from: ParamSource::Default,
+                        setting: None,
+                    },
+                ],
+                unapproved_settings: vec![s("jira.project")],
+                also: vec![s("mine")],
+            }),
+            control_frame(&format!(
+                r#"{{"type":"execution_manifest","request":22,"space":"/Users/me/src/trellis","panel":"issues","manifest_hash":"{HASH}","approved":false,"manifest":"{{\"version\":1}}","params":[{{"name":"project","value":"TRL","from":"setting","setting":"jira.project"}},{{"name":"limit","value":50,"from":"default","setting":null}}],"unapproved_settings":["jira.project"],"also":["mine"]}}"#
+            )),
+        ),
+        (
+            "panel_approved",
+            DaemonMessage::PanelApproved(PanelApproved {
+                request: RequestId(23),
+                space: s(SPACE),
+                panel: s("issues"),
+                manifest_hash: s(HASH),
+            }),
+            control_frame(&format!(
+                r#"{{"type":"panel_approved","request":23,"space":"/Users/me/src/trellis","panel":"issues","manifest_hash":"{HASH}"}}"#
+            )),
+        ),
+        (
+            "result_gone_error",
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::ResultGone,
+                message: s("the result 7 is no longer the panel's current result"),
+                request: Some(RequestId(21)),
+                attachment: None,
+            }),
+            control_frame(
+                r#"{"type":"error","code":"result_gone","message":"the result 7 is no longer the panel's current result","request":21,"attachment":null}"#,
+            ),
+        ),
+        (
+            "manifest_changed_error",
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::ManifestChanged,
+                message: s("the execution manifest of panel issues changed since it was shown; review it again"),
+                request: Some(RequestId(23)),
+                attachment: None,
+            }),
+            control_frame(
+                r#"{"type":"error","code":"manifest_changed","message":"the execution manifest of panel issues changed since it was shown; review it again","request":23,"attachment":null}"#,
             ),
         ),
         (

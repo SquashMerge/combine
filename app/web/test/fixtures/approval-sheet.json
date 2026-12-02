@@ -1,0 +1,228 @@
+[
+  {
+    "name": "full",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "4a9e5aece1cf3e469c7ea54513e3d2f6fb05e5253e076ca64a04dacdec90a9ee",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\",\"gh\"]},\"paging\":{\"key\":\"next\",\"mode\":\"cursor\"},\"panel_type\":\"log\",\"params\":{\"label\":\"a \\\"b\\\"\\n\",\"limit\":50,\"opts\":{\"a\":[1,2],\"b\":1},\"project\":\"APP\"},\"plugin\":{\"hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{\"jira.project\":\"APP\",\"jira.site\":\"é\"},\"space\":\"/work/p\",\"version\":1}",
+      "params": [
+        {
+          "name": "limit",
+          "value": 50,
+          "from": "default",
+          "setting": null
+        },
+        {
+          "name": "project",
+          "value": "APP",
+          "from": "setting",
+          "setting": "jira.project"
+        },
+        {
+          "name": "label",
+          "value": "a \"b\"\n",
+          "from": "panel",
+          "setting": null
+        },
+        {
+          "name": "opts",
+          "value": {
+            "a": [
+              1,
+              2
+            ],
+            "b": 1
+          },
+          "from": "panel",
+          "setting": null
+        }
+      ],
+      "unapprovedSettings": [
+        "jira.site"
+      ],
+      "also": [
+        "p2",
+        "p3"
+      ]
+    },
+    "lines": [
+      "p1: untrusted, jira@1/log",
+      "  space: /work/p",
+      "  plugin: jira 1.2.0 for this host, plugin hash cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "  capabilities: cli jira-search, gh",
+      "  paging: mode \"cursor\", key \"next\"",
+      "  params:",
+      "    label = \"a \\\"b\\\"\\n\" (panel)",
+      "    limit = 50 (default)",
+      "    opts = {\"a\":[1,2],\"b\":1} (panel)",
+      "    project = \"APP\" (setting jira.project)",
+      "  space settings read:",
+      "    jira.project = \"APP\" (approved)",
+      "    jira.site = \"\\u{00E9}\" (not approved yet)",
+      "  also: p2, p3",
+      "  manifest hash: 4a9e5aece1cf3e469c7ea54513e3d2f6fb05e5253e076ca64a04dacdec90a9ee"
+    ]
+  },
+  {
+    "name": "minimal",
+    "input": {
+      "space": "/my work/é",
+      "panel": "my panel",
+      "manifestHash": "1eec2ec5b1a7ee1d921ed08ae94b912a6a909915c4d6098ce10ccac8be9c968a",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[]},\"paging\":null,\"panel_type\":\"x y\",\"params\":{},\"plugin\":{\"hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"name\":\"it's\",\"release\":\"2.0.1\",\"scope\":\"project\"},\"selection\":null,\"settings\":{},\"space\":\"/my work/é\",\"version\":1}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": [
+      "\"my panel\": untrusted, \"it's\"@2/\"x y\"",
+      "  space: \"/my work/\\u{00E9}\"",
+      "  plugin: \"it's\" 2.0.1 for this project, plugin hash dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "  capabilities: none",
+      "  paging: none",
+      "  params: none",
+      "  space settings read: none",
+      "  manifest hash: 1eec2ec5b1a7ee1d921ed08ae94b912a6a909915c4d6098ce10ccac8be9c968a"
+    ]
+  },
+  {
+    "name": "level_unknown",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "e0fead770ccecc74b59e61b329d30e4252a48cb54d137b498844103212fe2008",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[\"a\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{\"n\":1,\"s\":\"x\"},\"plugin\":{\"hash\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"name\":\"jira\",\"release\":\"1.0.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{},\"space\":\"/work/p\",\"version\":1}",
+      "params": [
+        {
+          "name": "n",
+          "value": 2,
+          "from": "default",
+          "setting": null
+        },
+        {
+          "name": "s",
+          "value": "x",
+          "from": "setting",
+          "setting": null
+        }
+      ],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, jira@1/log",
+      "  space: /work/p",
+      "  plugin: jira 1.0.0 for this host, plugin hash eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "  capabilities: cli a",
+      "  paging: none",
+      "  params:",
+      "    n = 1 (level unknown)",
+      "    s = \"x\" (level unknown)",
+      "  space settings read: none",
+      "  manifest hash: e0fead770ccecc74b59e61b329d30e4252a48cb54d137b498844103212fe2008"
+    ]
+  },
+  {
+    "name": "exact_numbers",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "ab6b80eee2cff657a35db6788fc91a90cac5a3784de6b05058edfc1b5947d7c4",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{\"big\":9007199254740993,\"ratio\":1.0,\"tiny\":1e-7},\"plugin\":{\"hash\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{\"jira.limit\":9007199254740993,\"jira.range\":{\"hi\":9007199254740993,\"lo\":-9007199254740993,\"step\":1.0},\"jira.tiny\":1e-7},\"space\":\"/work/p\",\"version\":1}",
+      "params": [
+        {
+          "name": "big",
+          "value": 9007199254740993,
+          "from": "panel",
+          "setting": null
+        },
+        {
+          "name": "ratio",
+          "value": 1.0,
+          "from": "default",
+          "setting": null
+        },
+        {
+          "name": "tiny",
+          "value": 1e-7,
+          "from": "setting",
+          "setting": "jira.tiny"
+        }
+      ],
+      "unapprovedSettings": [
+        "jira.limit"
+      ],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, jira@1/log",
+      "  space: /work/p",
+      "  plugin: jira 1.2.0 for this host, plugin hash ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "  capabilities: cli jira-search",
+      "  paging: none",
+      "  params:",
+      "    big = 9007199254740993 (panel)",
+      "    ratio = 1.0 (default)",
+      "    tiny = 1e-7 (setting jira.tiny)",
+      "  space settings read:",
+      "    jira.limit = 9007199254740993 (not approved yet)",
+      "    jira.range = {\"hi\":9007199254740993,\"lo\":-9007199254740993,\"step\":1.0} (approved)",
+      "    jira.tiny = 1e-7 (approved)",
+      "  manifest hash: ab6b80eee2cff657a35db6788fc91a90cac5a3784de6b05058edfc1b5947d7c4"
+    ]
+  },
+  {
+    "name": "shortest_decimals",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "26837dec3739045b6be799bdcacb0436d885e2f94e8ce17fdf919d7b8fc73156",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{\"ratio\":1.3663405394252965},\"plugin\":{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{\"jira.near\":1.3663405394252963,\"jira.ratio\":1.3663405394252965},\"space\":\"/work/p\",\"version\":1}",
+      "params": [
+        {
+          "name": "ratio",
+          "value": 1.3663405394252965,
+          "from": "setting",
+          "setting": "jira.ratio"
+        }
+      ],
+      "unapprovedSettings": [
+        "jira.near"
+      ],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, jira@1/log",
+      "  space: /work/p",
+      "  plugin: jira 1.2.0 for this host, plugin hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "  capabilities: cli jira-search",
+      "  paging: none",
+      "  params:",
+      "    ratio = 1.3663405394252965 (setting jira.ratio)",
+      "  space settings read:",
+      "    jira.near = 1.3663405394252963 (not approved yet)",
+      "    jira.ratio = 1.3663405394252965 (approved)",
+      "  manifest hash: 26837dec3739045b6be799bdcacb0436d885e2f94e8ce17fdf919d7b8fc73156"
+    ]
+  },
+  {
+    "name": "unreadable",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "732322c128ed67841ef5aa42c7cd04ffcd74a61b2d17d710cd502b713d62930d",
+      "approved": false,
+      "manifest": "{\"version\":2}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": null
+  }
+]

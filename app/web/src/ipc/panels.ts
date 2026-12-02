@@ -2,15 +2,20 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { type DecimalU64, type HostId, parseDecimalU64 } from '../model/ids';
 import {
+  type ExecutionManifest,
   PanelRequestError,
   PanelFetchQueue,
   PanelReplies,
+  type PanelResultContent,
   type PanelsEvent,
   parsePanelsChanged,
 } from '../model/panels';
 import {
+  APPROVE_PANEL_COMMAND,
   CLOSE_PANEL_COMMAND,
+  GET_EXECUTION_MANIFEST_COMMAND,
   GET_PANEL_COMMAND,
+  GET_PANEL_RESULT_COMMAND,
   PANELS_EVENT,
   PIN_PANEL_COMMAND,
   REOPEN_PANEL_COMMAND,
@@ -21,6 +26,9 @@ import type { PanelPort } from './port';
 function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/** The daemon tolerates 4 unanswered `get_panel_result` requests per connection. */
+export const RESULT_FETCHES_IN_FLIGHT = 4;
 
 export function createTauriPanelPort(): PanelPort {
   const replies = new PanelReplies();
@@ -44,6 +52,37 @@ export function createTauriPanelPort(): PanelPort {
     return replies.wait(hostId, id);
   });
 
+  const resultQueue = new PanelFetchQueue<PanelResultContent, DecimalU64>(
+    async (hostId, space, panel, resultId) => {
+      await ensureListening();
+      const started = generation(hostId);
+      let id;
+      try {
+        id = parseDecimalU64(
+          await invoke(GET_PANEL_RESULT_COMMAND, { hostId, space, panel, resultId }),
+        );
+      } catch (error) {
+        throw new PanelRequestError(null, failureText(error));
+      }
+      if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
+      return replies.waitResult(hostId, id);
+    },
+    RESULT_FETCHES_IN_FLIGHT,
+  );
+
+  async function fetchManifest(hostId: HostId, space: string, panel: string): Promise<ExecutionManifest> {
+    await ensureListening();
+    const started = generation(hostId);
+    let id;
+    try {
+      id = parseDecimalU64(await invoke(GET_EXECUTION_MANIFEST_COMMAND, { hostId, space, panel }));
+    } catch (error) {
+      throw new PanelRequestError(null, failureText(error));
+    }
+    if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
+    return replies.waitManifest(hostId, id);
+  }
+
   async function act(command: string, hostId: HostId, args: Record<string, unknown>): Promise<void> {
     await ensureListening();
     const started = generation(hostId);
@@ -65,6 +104,7 @@ export function createTauriPanelPort(): PanelPort {
         if (parsed.kind === 'disconnected') {
           generations.set(parsed.hostId, generation(parsed.hostId) + 1);
           queue.disconnected(parsed.hostId as HostId);
+          resultQueue.disconnected(parsed.hostId as HostId);
         }
         if (parsed.kind === 'list' || parsed.kind === 'disconnected') {
           for (const listener of [...listeners]) listener(parsed);
@@ -87,6 +127,11 @@ export function createTauriPanelPort(): PanelPort {
       };
     },
     fetchPanel: (hostId, space, panel, urgent) => queue.fetch(hostId, space, panel, urgent),
+    fetchResult: (hostId, space, panel, resultId, urgent) =>
+      resultQueue.fetch(hostId, space, panel, urgent, resultId),
+    fetchExecutionManifest: fetchManifest,
+    approvePanel: (hostId, space, panel, manifestHash) =>
+      act(APPROVE_PANEL_COMMAND, hostId, { hostId, space, panel, manifestHash }),
     closePanel: (hostId, space, panel, revision: DecimalU64) =>
       act(CLOSE_PANEL_COMMAND, hostId, { hostId, space, panel, revision }),
     pinPanel: (hostId, space, panel) => act(PIN_PANEL_COMMAND, hostId, { hostId, space, panel }),
