@@ -359,7 +359,6 @@ export function PanelParamsForm({
         </button>
         <button
           type="button"
-          className="button-primary"
           aria-disabled={!canPlace}
           onClick={() => void placePanel()}
         >
