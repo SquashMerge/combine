@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "name": "github",
+  "release": "1.0.0",
+  "description": "Open issues, open pull requests and recent Actions runs of the space's GitHub repository, through gh",
+  "capabilities": {
+    "cli": [
+      "github-issues",
+      "github-issues-repo",
+      "github-prs",
+      "github-prs-repo",
+      "github-runs",
+      "github-runs-repo"
+    ]
+  },
+  "panels": {
+    "issues": {
+      "title": "Issues",
+      "produces": "combine/row@1",
+      "loader": "issues.js",
+      "refresh": { "interval_secs": 60 },
+      "columns": [
+        { "id": "number", "label": "#", "type": "number" },
+        { "id": "title", "label": "Title", "type": "text" },
+        { "id": "labels", "label": "Labels", "type": "tags" },
+        { "id": "assignees", "label": "Assignees", "type": "tags" },
+        { "id": "updated", "label": "Updated", "type": "time" },
+        { "id": "link", "label": "Link", "type": "url" }
+      ],
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repository",
+            "description": "owner/name of the GitHub repository to show. Leave it empty to show the repository of the space's folder.",
+            "maxLength": 140,
+            "pattern": "^(|[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9._-]{0,99})$",
+            "x-combine-setting": "github.repo"
+          }
+        }
+      }
+    },
+    "pull-requests": {
+      "title": "Pull requests",
+      "produces": "combine/row@1",
+      "loader": "pull-requests.js",
+      "refresh": { "interval_secs": 60 },
+      "columns": [
+        { "id": "number", "label": "#", "type": "number" },
+        { "id": "title", "label": "Title", "type": "text" },
+        { "id": "author", "label": "Author", "type": "user" },
+        { "id": "draft", "label": "Draft", "type": "state" },
+        { "id": "review", "label": "Review", "type": "state" },
+        { "id": "checks", "label": "Checks", "type": "state" },
+        { "id": "updated", "label": "Updated", "type": "time" },
+        { "id": "link", "label": "Link", "type": "url" }
+      ],
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repository",
+            "description": "owner/name of the GitHub repository to show. Leave it empty to show the repository of the space's folder.",
+            "maxLength": 140,
+            "pattern": "^(|[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9._-]{0,99})$",
+            "x-combine-setting": "github.repo"
+          }
+        }
+      }
+    },
+    "action-runs": {
+      "title": "Action runs",
+      "produces": "combine/row@1",
+      "loader": "action-runs.js",
+      "refresh": { "interval_secs": 60 },
+      "columns": [
+        { "id": "workflow", "label": "Workflow", "type": "text" },
+        { "id": "branch", "label": "Branch", "type": "text" },
+        { "id": "event", "label": "Event", "type": "text" },
+        { "id": "status", "label": "Status", "type": "state" },
+        { "id": "started", "label": "Started", "type": "time" },
+        { "id": "link", "label": "Link", "type": "url" }
+      ],
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "repo": {
+            "type": "string",
+            "title": "Repository",
+            "description": "owner/name of the GitHub repository to show. Leave it empty to show the repository of the space's folder.",
+            "maxLength": 140,
+            "pattern": "^(|[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_][A-Za-z0-9._-]{0,99})$",
+            "x-combine-setting": "github.repo"
+          }
+        }
+      }
+    }
+  }
+}
