@@ -100,7 +100,7 @@ printf '\000\000\000\047\001{"type":"hello","protocol_version":12}' \
   | ssh -T -o BatchMode=yes localhost /opt/homebrew/bin/combined connect | xxd | head
 ```
 
-Use the absolute path of `combined` on that machine in place of `<path>`. The frame is a 4-byte big-endian length (39), the kind byte (1, control) and a 38-byte JSON payload `{"type":"hello","protocol_version":12}`. The reply is a control frame holding `{"type":"welcome","protocol_version":11,"host_id":"..."}`, and the `host_id` is this host's ID, the one in `host.json`.
+Use the absolute path of `combined` on that machine in place of `<path>`. The frame is a 4-byte big-endian length (39), the kind byte (1, control) and a 38-byte JSON payload `{"type":"hello","protocol_version":12}`. The reply is a control frame holding `{"type":"welcome","protocol_version":12,"host_id":"..."}`, and the `host_id` is this host's ID, the one in `host.json`.
 
 ## Which ssh to use for the bridge
 
