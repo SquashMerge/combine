@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use combined::core::{
-    agent_approval, resolve, resolve_params, ExecutionManifest, LockInput, SettingsInput, TrustView,
+    agent_approval, resolve, resolve_params, ExecutionManifest, LockInput, ParamLevel,
+    ResolvedParam, SettingsInput, TrustView,
 };
 use combined::model::{
     check_loader_files, parse_plugin_manifest, parse_space_settings, plugin_hash, ApprovedPlugin,
-    ManifestApproval, Origin, PluginInstall, PluginRef, Release, Scope, TrustFile,
+    ManifestApproval, Origin, PluginInstall, PluginRef, Release, Scope, TrustFile, ValueApproval,
 };
 use combined::ports::LoadedPlugin;
 use serde_json::{json, Value};
@@ -449,4 +450,307 @@ fn an_agent_approval_needs_the_same_plugin_and_approved_values() {
     };
     let made = agent_approval(&m, "issues", &"a".repeat(64), 7, &view).unwrap();
     assert_eq!(made.settings, m.settings);
+}
+
+fn project_param() -> Vec<ResolvedParam> {
+    let param = |name: &str, value: Value, from, setting: Option<&str>| ResolvedParam {
+        name: name.to_owned(),
+        value,
+        from,
+        setting: setting.map(str::to_owned),
+    };
+    vec![
+        param(
+            "jql",
+            json!("statusCategory != Done"),
+            ParamLevel::Default,
+            None,
+        ),
+        param("limit", json!(100), ParamLevel::Default, None),
+        param(
+            "project",
+            json!("PROJ"),
+            ParamLevel::Setting,
+            Some("jira.project"),
+        ),
+    ]
+}
+
+/// `manifest()` with the project setting (and the parameter that reads it) set to `project`.
+fn with_project(project: &str) -> (ExecutionManifest, Vec<ResolvedParam>) {
+    let mut m = manifest();
+    m.settings.insert("jira.project".into(), json!(project));
+    m.params.insert("project".into(), json!(project));
+    let mut params = project_param();
+    params[2].value = json!(project);
+    (m, params)
+}
+
+fn approved_with_project(project: &str, hash: String, at_ms: u64, panel: &str) -> ManifestApproval {
+    ManifestApproval {
+        hash,
+        space: "/work/p".into(),
+        panel: panel.into(),
+        origin: Origin::User,
+        at_ms,
+        settings: BTreeMap::from([("jira.project".to_owned(), json!(project))]),
+    }
+}
+
+fn value_approval(space: &str, key: &str, value: Value) -> ValueApproval {
+    ValueApproval {
+        space: space.into(),
+        key: key.into(),
+        value,
+        at_ms: 1,
+    }
+}
+
+#[test]
+fn a_value_approval_counts_as_an_approved_value() {
+    let overlay = BTreeMap::new();
+    let file =
+        TrustFile::empty().with_value(value_approval("/work/p", "jira.project", json!("NEW")));
+    let view = TrustView {
+        file: &file,
+        overlay: &overlay,
+    };
+    assert!(view.value_approved("/work/p", "jira.project", &json!("NEW")));
+    assert!(!view.value_approved("/work/p", "jira.project", &json!("OLD")));
+    assert!(!view.value_approved("/work/p", "jira.other", &json!("NEW")));
+    assert!(!view.value_approved("/work/q", "jira.project", &json!("NEW")));
+    let (m, _) = with_project("NEW");
+    assert!(view.unapproved_settings(&m).is_empty());
+}
+
+#[test]
+fn a_changed_value_a_user_approved_follows_the_earlier_approval() {
+    let overlay = BTreeMap::new();
+    let (earlier, _) = with_project("PROJ");
+    let (changed, params) = with_project("NEW");
+    let file = TrustFile::empty().with_approval(approved_with_project(
+        "PROJ",
+        earlier.manifest_hash(),
+        5,
+        "issues",
+    ));
+
+    let none = TrustView {
+        file: &file,
+        overlay: &overlay,
+    };
+    assert_eq!(none.approval(&changed.manifest_hash()), None);
+    assert_eq!(
+        none.value_derived_approval(&changed, "issues", &params),
+        None
+    );
+
+    let file = file.with_value(value_approval("/work/p", "jira.project", json!("NEW")));
+    let view = TrustView {
+        file: &file,
+        overlay: &overlay,
+    };
+    assert_eq!(
+        view.value_derived_approval(&changed, "issues", &params),
+        Some(Origin::User)
+    );
+    // It is a rule: nothing was recorded and the changed manifest has no approval of its own.
+    assert_eq!(view.approval(&changed.manifest_hash()), None);
+    // Another panel of the space follows it too.
+    assert_eq!(
+        view.value_derived_approval(&changed, "other", &params),
+        Some(Origin::User)
+    );
+}
+
+#[test]
+fn a_value_no_one_approved_is_never_derived() {
+    let overlay = BTreeMap::new();
+    let (earlier, _) = with_project("PROJ");
+    let (changed, params) = with_project("NEW");
+    // Approved: the value "OTHER" and "NEW" for another key and another space, not "NEW" here.
+    let file = TrustFile::empty()
+        .with_approval(approved_with_project(
+            "PROJ",
+            earlier.manifest_hash(),
+            5,
+            "issues",
+        ))
+        .with_value(value_approval("/work/p", "jira.project", json!("OTHER")))
+        .with_value(value_approval("/work/p", "jira.other", json!("NEW")))
+        .with_value(value_approval("/work/q", "jira.project", json!("NEW")));
+    let view = TrustView {
+        file: &file,
+        overlay: &overlay,
+    };
+    assert_eq!(
+        view.value_derived_approval(&changed, "issues", &params),
+        None
+    );
+}
+
+#[test]
+fn a_changed_plugin_or_parameter_is_never_derived() {
+    let overlay = BTreeMap::new();
+    let (earlier, _) = with_project("PROJ");
+    let file = TrustFile::empty()
+        .with_approval(approved_with_project(
+            "PROJ",
+            earlier.manifest_hash(),
+            5,
+            "issues",
+        ))
+        .with_value(value_approval("/work/p", "jira.project", json!("NEW")));
+    let view = TrustView {
+        file: &file,
+        overlay: &overlay,
+    };
+    let (changed, params) = with_project("NEW");
+    assert!(view
+        .value_derived_approval(&changed, "issues", &params)
+        .is_some());
+
+    let mut plugin = changed.clone();
+    plugin.plugin_hash = "b".repeat(64);
+    assert_eq!(
+        view.value_derived_approval(&plugin, "issues", &params),
+        None
+    );
+    let mut release = changed.clone();
+    release.plugin_release.patch = 1;
+    assert_eq!(
+        view.value_derived_approval(&release, "issues", &params),
+        None
+    );
+    let mut limit = changed.clone();
+    limit.params.insert("limit".into(), json!(101));
+    assert_eq!(view.value_derived_approval(&limit, "issues", &params), None);
+    let mut capability = changed.clone();
+    capability.capabilities.push("gh".into());
+    assert_eq!(
+        view.value_derived_approval(&capability, "issues", &params),
+        None
+    );
+    let mut moved = changed.clone();
+    moved.space = "/work/q".into();
+    assert_eq!(view.value_derived_approval(&moved, "issues", &params), None);
+
+    // A parameter that doesn't read the setting stays as it is, so the hash differs.
+    let mut unbound = params.clone();
+    unbound[2].setting = None;
+    assert_eq!(
+        view.value_derived_approval(&changed, "issues", &unbound),
+        None
+    );
+}
+
+#[test]
+fn a_manifest_with_no_changed_value_or_other_keys_is_not_derived() {
+    let overlay = BTreeMap::new();
+    let (earlier, params) = with_project("PROJ");
+    let file = TrustFile::empty()
+        .with_approval(approved_with_project(
+            "PROJ",
+            earlier.manifest_hash(),
+            5,
+            "issues",
+        ))
+        .with_value(value_approval("/work/p", "jira.project", json!("PROJ")));
+    let view = TrustView {
+        file: &file,
+        overlay: &overlay,
+    };
+    // The same values: the approval itself covers it, the rule has no value that differs.
+    assert_eq!(
+        view.value_derived_approval(&earlier, "issues", &params),
+        None
+    );
+    // No settings at all.
+    let mut bare = earlier.clone();
+    bare.settings.clear();
+    assert_eq!(view.value_derived_approval(&bare, "issues", &params), None);
+    // Another set of keys.
+    let (mut more, params) = with_project("NEW");
+    more.settings.insert("jira.extra".into(), json!(1));
+    assert_eq!(view.value_derived_approval(&more, "issues", &params), None);
+}
+
+#[test]
+fn only_the_newest_candidates_are_tried() {
+    let overlay = BTreeMap::new();
+    let (earlier, _) = with_project("PROJ");
+    let (changed, params) = with_project("NEW");
+    // `VALUE_DERIVE_CANDIDATES_MAX`, which `core` re-exports in a later slice.
+    let cap = 16u64;
+    // The match is the oldest record; newer records of the same keys never match.
+    let mut file = TrustFile::empty()
+        .with_approval(approved_with_project(
+            "PROJ",
+            earlier.manifest_hash(),
+            1,
+            "issues",
+        ))
+        .with_value(value_approval("/work/p", "jira.project", json!("NEW")));
+    for n in 0..cap - 1 {
+        file = file.with_approval(approved_with_project(
+            &format!("X{n}"),
+            format!("{:064x}", n + 1_000),
+            100 + n,
+            "issues",
+        ));
+    }
+    let view = TrustView {
+        file: &file,
+        overlay: &overlay,
+    };
+    assert_eq!(
+        view.value_derived_approval(&changed, "issues", &params),
+        Some(Origin::User),
+        "the 16th candidate is tried"
+    );
+    let file = file.with_approval(approved_with_project(
+        "Y",
+        format!("{:064x}", 9_999),
+        500,
+        "issues",
+    ));
+    let view = TrustView {
+        file: &file,
+        overlay: &overlay,
+    };
+    assert_eq!(
+        view.value_derived_approval(&changed, "issues", &params),
+        None,
+        "the 17th is not"
+    );
+    // The records of the panel come first: under "issues" the oldest match is tried first,
+    // under "other" the sixteen newer records of that panel use up the candidates.
+    let mut file = TrustFile::empty()
+        .with_approval(approved_with_project(
+            "PROJ",
+            earlier.manifest_hash(),
+            1,
+            "issues",
+        ))
+        .with_value(value_approval("/work/p", "jira.project", json!("NEW")));
+    for n in 0..cap {
+        file = file.with_approval(approved_with_project(
+            &format!("X{n}"),
+            format!("{:064x}", n + 2_000),
+            100 + n,
+            "other",
+        ));
+    }
+    let view = TrustView {
+        file: &file,
+        overlay: &overlay,
+    };
+    assert_eq!(
+        view.value_derived_approval(&changed, "issues", &params),
+        Some(Origin::User)
+    );
+    assert_eq!(
+        view.value_derived_approval(&changed, "other", &params),
+        None
+    );
 }

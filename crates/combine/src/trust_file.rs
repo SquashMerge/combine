@@ -20,6 +20,10 @@ pub const TRUST_MAX_BYTES: usize = 8_388_608;
 pub const INSTALLS_MAX: usize = 64;
 /// The most approvals of each origin.
 pub const APPROVALS_PER_ORIGIN_MAX: usize = 4_096;
+/// The most value approvals.
+pub const VALUE_APPROVALS_MAX: usize = 4_096;
+/// The most bytes of a value approval's string value, as JSON.
+pub const VALUE_APPROVAL_VALUE_MAX_BYTES: usize = 4_096;
 /// The most settings an approval records.
 pub const APPROVAL_SETTINGS_MAX: usize = 32;
 /// The most bytes of a project path or a space.
@@ -37,6 +41,7 @@ pub enum TrustFileErrorKind {
     Schema,
     Install,
     Approval,
+    Value,
 }
 
 impl TrustFileErrorKind {
@@ -50,6 +55,7 @@ impl TrustFileErrorKind {
             TrustFileErrorKind::Schema => "schema",
             TrustFileErrorKind::Install => "install",
             TrustFileErrorKind::Approval => "approval",
+            TrustFileErrorKind::Value => "value",
         }
     }
 }
@@ -133,11 +139,25 @@ pub struct ManifestApproval {
     pub settings: BTreeMap<String, Value>,
 }
 
+/// One approved settings value: `value` is approved for `key` in `space`, and for nothing else.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueApproval {
+    pub space: String,
+    pub key: String,
+    pub value: Value,
+    pub at_ms: u64,
+}
+
 /// A parsed trust.json, its installs and approvals in the order the file encodes them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrustFile {
     plugins: Vec<PluginInstall>,
     manifests: Vec<ManifestApproval>,
+    values: Vec<ValueApproval>,
+}
+
+fn value_key(record: &ValueApproval) -> (&str, &str, String) {
+    (&record.space, &record.key, record.value.to_string())
 }
 
 fn install_key(install: &PluginInstall) -> (u8, &str, &str) {
@@ -163,6 +183,11 @@ impl TrustFile {
         &self.manifests
     }
 
+    /// The value approvals, by space, key and value.
+    pub fn values(&self) -> &[ValueApproval] {
+        &self.values
+    }
+
     /// The approval of `hash`, if there is one.
     pub fn approval(&self, hash: &str) -> Option<&ManifestApproval> {
         self.manifests.iter().find(|record| record.hash == hash)
@@ -172,6 +197,10 @@ impl TrustFile {
         self.plugins
             .sort_by(|a, b| install_key(a).cmp(&install_key(b)));
         self.manifests.sort_by(|a, b| a.hash.cmp(&b.hash));
+        self.values.sort_by_cached_key(|record| {
+            let (space, key, value) = value_key(record);
+            (space.to_owned(), key.to_owned(), value)
+        });
         self
     }
 
@@ -196,8 +225,8 @@ impl TrustFile {
 
     /// The file with `approval` in it. A hash already there leaves the file as it is. Past
     /// [`APPROVALS_PER_ORIGIN_MAX`] records of the origin, the oldest of that origin goes; past
-    /// [`TRUST_MAX_BYTES`] of encoding, the oldest agent record goes, and the oldest user record
-    /// only once no agent record is left.
+    /// [`TRUST_MAX_BYTES`] of encoding, the oldest agent approval goes, then the oldest value
+    /// approval, and the oldest user approval only once neither is left.
     pub fn with_approval(&self, approval: ManifestApproval) -> TrustFile {
         if self.approval(&approval.hash).is_some() {
             return self.clone();
@@ -212,17 +241,64 @@ impl TrustFile {
         while count(&next, origin) > APPROVALS_PER_ORIGIN_MAX {
             next.evict_oldest(Some(origin));
         }
-        while next.encoded_len_over_max() {
-            let from = if count(&next, Origin::Agent) > 0 {
-                Origin::Agent
+        next.shrink();
+        next
+    }
+
+    /// The file with `approval` in it. The same space, key and value already there takes the
+    /// newer `at_ms`. Past [`VALUE_APPROVALS_MAX`] records, the oldest goes; past
+    /// [`TRUST_MAX_BYTES`] of encoding, records go as [`TrustFile::with_approval`] says.
+    pub fn with_value(&self, approval: ValueApproval) -> TrustFile {
+        let mut next = self.clone();
+        let same = |other: &ValueApproval| {
+            other.space == approval.space
+                && other.key == approval.key
+                && other.value == approval.value
+        };
+        match next.values.iter().position(same) {
+            Some(at) => next.values[at].at_ms = next.values[at].at_ms.max(approval.at_ms),
+            None => next.values.push(approval),
+        }
+        next = next.sorted();
+        while next.values.len() > VALUE_APPROVALS_MAX {
+            next.evict_oldest_value();
+        }
+        next.shrink();
+        next
+    }
+
+    /// The shared shrink rule: while the encoding passes [`TRUST_MAX_BYTES`], the oldest agent
+    /// approval goes, then the oldest value approval, then the oldest user approval.
+    fn shrink(&mut self) {
+        while self.encoded_len_over_max() {
+            let has = |origin: Origin| self.manifests.iter().any(|r| r.origin == origin);
+            let evicted = if has(Origin::Agent) {
+                self.evict_oldest(Some(Origin::Agent))
+            } else if !self.values.is_empty() {
+                self.evict_oldest_value()
             } else {
-                Origin::User
+                self.evict_oldest(Some(Origin::User))
             };
-            if !next.evict_oldest(Some(from)) {
+            if !evicted {
                 break;
             }
         }
-        next
+    }
+
+    fn evict_oldest_value(&mut self) -> bool {
+        let oldest = self
+            .values
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, record)| record.at_ms)
+            .map(|(at, _)| at);
+        match oldest {
+            Some(at) => {
+                self.values.remove(at);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether the encoding passes [`TRUST_MAX_BYTES`]. A cheap upper bound answers when it can,
@@ -257,7 +333,18 @@ impl TrustFile {
                 400 + json_len(&record.space) + json_len(&record.panel) + settings
             })
             .sum();
-        installs + approvals > TRUST_MAX_BYTES && self.encode().len() > TRUST_MAX_BYTES
+        let values: usize = self
+            .values
+            .iter()
+            .map(|record| {
+                let value = match &record.value {
+                    Value::String(text) => json_len(text) + 2,
+                    _ => 40,
+                };
+                200 + json_len(&record.space) + json_len(&record.key) + value
+            })
+            .sum();
+        installs + approvals + values > TRUST_MAX_BYTES && self.encode().len() > TRUST_MAX_BYTES
     }
 
     fn evict_oldest(&mut self, origin: Option<Origin>) -> bool {
@@ -300,10 +387,19 @@ impl TrustFile {
             settings: &'a BTreeMap<String, Value>,
         }
         #[derive(Serialize)]
+        struct ValueRecord<'a> {
+            space: &'a str,
+            key: &'a str,
+            value: &'a Value,
+            at_ms: u64,
+        }
+        #[derive(Serialize)]
         struct File<'a> {
             version: u64,
             plugins: Vec<Install<'a>>,
             manifests: Vec<Approval<'a>>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            values: Vec<ValueRecord<'a>>,
         }
         let file = File {
             version: TRUST_VERSION,
@@ -332,6 +428,16 @@ impl TrustFile {
                     origin: record.origin.as_str(),
                     at_ms: record.at_ms,
                     settings: &record.settings,
+                })
+                .collect(),
+            values: self
+                .values
+                .iter()
+                .map(|record| ValueRecord {
+                    space: &record.space,
+                    key: &record.key,
+                    value: &record.value,
+                    at_ms: record.at_ms,
                 })
                 .collect(),
         };
@@ -394,7 +500,7 @@ pub fn parse_trust_file(bytes: &[u8]) -> Result<TrustFile, TrustFileError> {
     };
     if top
         .iter()
-        .any(|(key, _)| !matches!(key.as_str(), "version" | "plugins" | "manifests"))
+        .any(|(key, _)| !matches!(key.as_str(), "version" | "plugins" | "manifests" | "values"))
     {
         return Err(fail(
             TrustFileErrorKind::Schema,
@@ -410,9 +516,16 @@ pub fn parse_trust_file(bytes: &[u8]) -> Result<TrustFile, TrustFileError> {
         }
     };
     let (plugin_items, manifest_items) = (list("plugins")?, list("manifests")?);
+    let value_items = list("values")?;
     let plugins = parse_installs(plugin_items)?;
     let manifests = parse_approvals(manifest_items)?;
-    Ok(TrustFile { plugins, manifests }.sorted())
+    let values = parse_values(value_items)?;
+    Ok(TrustFile {
+        plugins,
+        manifests,
+        values,
+    }
+    .sorted())
 }
 
 fn object_fields<'a>(
@@ -631,4 +744,69 @@ fn parse_approval_settings(
         settings.insert(key.clone(), value);
     }
     Ok(settings)
+}
+
+fn parse_values(items: &[StrictValue]) -> Result<Vec<ValueApproval>, TrustFileError> {
+    let bad = |detail: String| fail(TrustFileErrorKind::Value, detail);
+    if items.len() > VALUE_APPROVALS_MAX {
+        return Err(bad(format!(
+            "values holds more than {VALUE_APPROVALS_MAX} records"
+        )));
+    }
+    let mut values: Vec<ValueApproval> = Vec::with_capacity(items.len());
+    for (i, item) in items.iter().enumerate() {
+        let label = format!("values[{i}]");
+        let entries = object_fields(
+            item,
+            &["space", "key", "value", "at_ms"],
+            &label,
+            TrustFileErrorKind::Value,
+            "a value approval",
+        )?;
+        for name in ["space", "key", "value", "at_ms"] {
+            if lookup(entries, name).is_none() {
+                return Err(bad(format!("{label}.{name} is missing")));
+            }
+        }
+        let space = lookup(entries, "space")
+            .and_then(StrictValue::as_str)
+            .filter(|space| is_absolute_path(space))
+            .ok_or_else(|| bad(format!("{label}.space must be an absolute path")))?;
+        let key = lookup(entries, "key")
+            .and_then(StrictValue::as_str)
+            .filter(|key| valid_settings_key(key))
+            .ok_or_else(|| bad(format!("{label}.key isn't a settings key")))?;
+        let value = lookup(entries, "value")
+            .map(StrictValue::to_value)
+            .filter(|value| match value {
+                Value::String(text) => json_len(text) <= VALUE_APPROVAL_VALUE_MAX_BYTES,
+                Value::Number(_) | Value::Bool(_) => true,
+                _ => false,
+            })
+            .ok_or_else(|| {
+                bad(format!(
+                    "{label}.value must be a string of at most {VALUE_APPROVAL_VALUE_MAX_BYTES} JSON bytes, a number or a boolean"
+                ))
+            })?;
+        let at_ms = lookup(entries, "at_ms")
+            .and_then(StrictValue::as_number)
+            .and_then(Number::as_u64)
+            .ok_or_else(|| {
+                bad(format!(
+                    "{label}.at_ms must be a whole number of at least 0"
+                ))
+            })?;
+        if let Some(j) = values.iter().position(|earlier| {
+            earlier.space == space && earlier.key == key && earlier.value == value
+        }) {
+            return Err(bad(format!("{label} repeats values[{j}]")));
+        }
+        values.push(ValueApproval {
+            space: space.to_owned(),
+            key: key.to_owned(),
+            value,
+            at_ms,
+        });
+    }
+    Ok(values)
 }

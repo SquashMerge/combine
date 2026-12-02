@@ -8,13 +8,14 @@ use serde_json::Value;
 
 use crate::model::{
     parse_plugin_manifest, plugin_hash, ApprovedPlugin, ManifestApproval, Origin, PluginInstall,
-    Scope, TrustFile,
+    Scope, TrustFile, ValueApproval,
 };
 use crate::ports::{HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError};
 
 struct State {
     snapshot: HostTrustSnapshot,
     recorded: Vec<ManifestApproval>,
+    recorded_values: Vec<ValueApproval>,
     fail_records: bool,
     hooks: Vec<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -37,6 +38,7 @@ impl FixedHostTrust {
             state: Mutex::new(State {
                 snapshot: HostTrustSnapshot::missing(),
                 recorded: Vec::new(),
+                recorded_values: Vec::new(),
                 fail_records: false,
                 hooks: Vec::new(),
             }),
@@ -158,7 +160,12 @@ impl FixedHostTrust {
         self.state().recorded.clone()
     }
 
-    /// While set, [`HostTrust::record`] fails.
+    /// The value approvals written through [`HostTrust::record_value`], in order.
+    pub fn recorded_values(&self) -> Vec<ValueApproval> {
+        self.state().recorded_values.clone()
+    }
+
+    /// While set, [`HostTrust::record`] and [`HostTrust::record_value`] fail.
     pub fn fail_records(&self, fail: bool) {
         self.state().fail_records = fail;
     }
@@ -181,6 +188,18 @@ impl HostTrust for FixedHostTrust {
             state.recorded.push(approval.clone());
             state.snapshot.state = TrustState::Loaded;
             state.snapshot.file = Arc::new(state.snapshot.file.with_approval(approval));
+        });
+        Ok(())
+    }
+
+    fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError> {
+        if self.state().fail_records {
+            return Err(TrustWriteError::Io("a scripted failure".to_string()));
+        }
+        self.update(|state| {
+            state.recorded_values.push(approval.clone());
+            state.snapshot.state = TrustState::Loaded;
+            state.snapshot.file = Arc::new(state.snapshot.file.with_value(approval));
         });
         Ok(())
     }
