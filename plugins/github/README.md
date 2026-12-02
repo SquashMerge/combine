@@ -135,7 +135,7 @@ A new panel is untrusted until you approve its execution manifest: use **Review 
 
 ## When gh fails
 
-A panel whose `gh` call fails shows the failure and keeps its last good rows. The run's error names the entry and one of these codes:
+When a panel's `gh` call fails, the loader reports it as one loader error with no records. The panel shows that the run failed (the daemon's summary, `the loader returned no records and 1 errors`) and keeps its last good rows; it doesn't show the error itself (#206). The error names the entry, one of the codes below, and a message that says what to check, with the daemon's own words in brackets. To read it, run the panel's loader with `run_loader`.
 
 | Code | Cause |
 | --- | --- |
@@ -144,4 +144,4 @@ A panel whose `gh` call fails shows the failure and keeps its last good rows. Th
 | `source_timeout` | `gh` took longer than `timeout_ms`. |
 | `rate_limited` | The call failed recently and waits out its backoff (10 s, doubling up to 10 min). |
 
-A panel whose entry isn't approved fails with the run code `not_approved` instead. `run_loader` with the panel's loader shows the error's message.
+A panel whose entry isn't approved fails with the run code `not_approved` instead, and its header says the loader called a CLI source that isn't approved on this host.

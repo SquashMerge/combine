@@ -223,6 +223,17 @@ display = "hidden"
 order = 0
 paths = ["app/web/test/**"]
 
+# First-party plugins: plugin.json, loaders and docs that `combine plugin install` copies into
+# a host's store and the daemon's loader isolate runs. Part of no app's build, and no production
+# code may depend on them. A loader's only import is the daemon's built-in `@combine/loader`,
+# which no package declares, so trellis reports it `unknown`, reviewed (SPEC.md, Data sources,
+# The github plugin).
+[layers.plugins]
+app = "combined"
+display = "hidden"
+order = 0
+paths = ["plugins/**"]
+
 # M0 is disposable and lives outside the Cargo workspace; nothing may depend on it.
 [layers.spike]
 app = "combined"
