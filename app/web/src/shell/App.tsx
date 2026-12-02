@@ -149,8 +149,10 @@ export function App({
   // When each space's scratch records panel first waited for the modal, so the newest opens first.
   const firstSeen = useRef(new Map<string, FirstSeen>());
   // Each time a panel starts waiting for the records modal it gets a new number, keyed by
-  // `<space>/<panel>`: a failure is shown only on the showing it came from, so a panel removed and
-  // made again under the same ID starts clean, and a late reply for the old one is dropped.
+  // `<space>/<panel>`, which it keeps until it leaves the list or is removed. A failure is shown only
+  // on the showing it came from, so a panel removed and made again under the same ID starts clean
+  // and a late reply for the old one is dropped. A panel that only stops waiting for a moment keeps
+  // its number: a failed pin turns the panel persistent and then back to scratch.
   const modalShowings = useRef(new Map<string, number>());
   const nextShowing = useRef(0);
   const previousRoot = useRef<{ space: string; root: LayoutNode } | null>(null);
@@ -941,8 +943,11 @@ export function App({
     for (const id of seen.keys()) {
       if (!modalShowings.current.has(prefix + id)) modalShowings.current.set(prefix + id, ++nextShowing.current);
     }
-    for (const key of [...modalShowings.current.keys()]) {
-      if (key.startsWith(prefix) && !seen.has(key.slice(prefix.length))) modalShowings.current.delete(key);
+    if (panelList !== null) {
+      const live = new Set(panelList.panels.filter((panel) => panel.state !== 'removed').map((panel) => panel.id));
+      for (const key of [...modalShowings.current.keys()]) {
+        if (key.startsWith(prefix) && !live.has(key.slice(prefix.length))) modalShowings.current.delete(key);
+      }
     }
     return recordsModalQueue(panelList, inLayout, seen);
   }, [selectedId, shownLayout, panelList, now]);

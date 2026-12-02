@@ -970,6 +970,21 @@ describe('App records modal and approval', () => {
     expect(within(dialog()).queryByRole('alert')).toBeNull();
   });
 
+  it('a pin that fails after the panel turned persistent and back shows its error', async () => {
+    const { panelPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Pin' }));
+    // The daemon publishes the pin before its write lands, then rolls the same panel back.
+    emitList(panelPort, [base(), { ...records('a', '3'), lifetime: 'persistent' }]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    await act(async () => panelPort.actions[0]?.reject(new PanelRequestError('pin_conflict', 'a file is in the way')));
+    const alert = await within(dialog()).findByText("Couldn't pin Findings a: a file is in the way");
+    expect(alert.getAttribute('role')).toBe('alert');
+  });
+
   it('a late failure for a panel that has gone is dropped', async () => {
     const { panelPort } = await setup();
     emitList(panelPort, [base(), records('a', '3')]);

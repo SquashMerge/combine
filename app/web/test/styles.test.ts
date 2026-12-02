@@ -367,6 +367,7 @@ describe('hidden buttons and the records modal', () => {
 
   it('the records modal leaves the scrolling to the drawn view', () => {
     expect(declarations('.records-modal-body')).toMatchObject({
+      'min-height': 'min(240px, 30vh)',
       display: 'flex',
       'flex-direction': 'column',
       overflow: 'hidden',
