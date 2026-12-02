@@ -229,6 +229,32 @@ class GuardTest(unittest.TestCase):
             ("no-production-dependency-on-non-production", "app/web/src/main.ts"),
         )
 
+    def test_production_never_reaches_a_first_party_plugin(self):
+        # The hidden trellis layer `plugins` belongs to `combined`, so another app's import of a
+        # plugin file is only `unknown (cross_app)` there; the path ban covers every app.
+        self.assertFlags(
+            {
+                "plugins/github/issues.js": 'import { ok } from "@combine/loader";\nexport default async () => ok("combine/row@1", []);\n',
+                "plugins/github/plugin.json": "{}\n",
+                "app/web/src/main.ts": "import load from '../../../plugins/github/issues.js';\n",
+                "crates/combined/src/main.rs": 'const M: &str = include_str!("../../../plugins/github/plugin.json");\nfn main() {}\n',
+                "app/src-tauri/src/main.rs": '#[path = "../../../plugins/github/x.rs"]\nmod x;\nfn main() {}\n',
+            },
+            ("no-production-dependency-on-non-production", "app/web/src/main.ts"),
+            ("no-production-dependency-on-non-production", "crates/combined/src/main.rs"),
+            ("no-production-dependency-on-non-production", "app/src-tauri/src/main.rs"),
+        )
+
+    def test_tests_may_read_a_first_party_plugin(self):
+        self.assertFlags(
+            {
+                "plugins/github/issues.js": 'import { ok } from "@combine/loader";\nexport default async () => ok("combine/row@1", []);\n',
+                "plugins/github/plugin.json": "{}\n",
+                "crates/combined/tests/github_plugin.rs": 'const M: &str = include_str!("../../../plugins/github/plugin.json");\n',
+                "app/web/test/plugin.test.ts": "import load from '../../../plugins/github/issues.js';\n",
+            },
+        )
+
     def test_commented_import_and_tests_are_ignored(self):
         self.assertFlags(
             {
