@@ -11,6 +11,8 @@ import {
   type PanelsChanged,
   type PanelsEvent,
   type RenderReport,
+  type ScalarValue,
+  type SpacePlugins,
 } from '../../src/model/panels';
 
 type Listener = (event: PanelsEvent) => void;
@@ -58,12 +60,38 @@ export interface PanelAction {
   reject: (error: PanelRequestError) => void;
 }
 
+/** One `create_and_place` call, left unanswered until the test settles it. */
+export interface CreateSend {
+  hostId: HostId;
+  space: string;
+  plugin: string;
+  params: Readonly<Record<string, ScalarValue>>;
+  title: string | null;
+  tile: string | null;
+  /** Answers with the new panel's ID. */
+  resolve: (panel: string) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
+/** One `save_setting` call, left unanswered until the test settles it. */
+export interface SaveSend {
+  hostId: HostId;
+  space: string;
+  key: string;
+  value: ScalarValue;
+  expected: ScalarValue | null;
+  resolve: (saved: { approved: boolean }) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
 /** A panel port over a real PanelFetchQueue, with a raw `get_panel` send the test can answer. */
 export class MemoryPanelPort implements PanelPort {
   readonly sends: RawSend[] = [];
   readonly resultSends: ResultSend[] = [];
   readonly manifestSends: ManifestSend[] = [];
   readonly actions: PanelAction[] = [];
+  readonly creates: CreateSend[] = [];
+  readonly saves: SaveSend[] = [];
   readonly reports: { hostId: HostId; report: RenderReport }[] = [];
   reportResult = true;
   /** When set, `onPanelsEvent` registers its listener only once this resolves, as Tauri's async `listen` does. */
@@ -137,6 +165,36 @@ export class MemoryPanelPort implements PanelPort {
 
   reopenPanel(hostId: HostId, space: string, panel: string, tile: string | null): Promise<void> {
     return this.act({ kind: 'reopen', hostId, space, panel, tile });
+  }
+
+  createAndPlace(
+    hostId: HostId,
+    space: string,
+    plugin: string,
+    params: Readonly<Record<string, ScalarValue>>,
+    title: string | null,
+    tile: string | null,
+  ): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      this.creates.push({ hostId, space, plugin, params, title, tile, resolve, reject });
+    });
+  }
+
+  saveSetting(
+    hostId: HostId,
+    space: string,
+    key: string,
+    value: ScalarValue,
+    expected: ScalarValue | null,
+  ): Promise<{ approved: boolean }> {
+    return new Promise<{ approved: boolean }>((resolve, reject) => {
+      this.saves.push({ hostId, space, key, value, expected, resolve, reject });
+    });
+  }
+
+  /** Delivers a space's plugin listing to the listeners, as the host's `space_plugins` push does. */
+  emitSpacePlugins(hostId: HostId, plugins: SpacePlugins, request: DecimalU64 | null = null): void {
+    this.emit({ kind: 'space_plugins', hostId, request, plugins });
   }
 
   reportRender(hostId: HostId, report: RenderReport): Promise<boolean> {
@@ -216,6 +274,9 @@ export type PanelsFixture = Record<
   | 'closed'
   | 'pinned'
   | 'reopened'
+  | 'created'
+  | 'settingSaved'
+  | 'spacePlugins'
   | 'error'
   | 'disconnected',
   Record<string, unknown>

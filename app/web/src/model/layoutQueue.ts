@@ -80,10 +80,11 @@ export class LayoutQueue {
     this.pump();
   }
 
-  split(tile: string, dir: SplitDirection, panel: string | null = null): void {
-    this.enqueue([
-      { op: 'split_tile', tile, dir, newTile: this.newTileId(), ratio: SPLIT_RATIO, panel },
-    ]);
+  /** Splits `tile` and returns the ID the new tile will have once the daemon applies it. */
+  split(tile: string, dir: SplitDirection, panel: string | null = null): string {
+    const newTile = this.newTileId();
+    this.enqueue([{ op: 'split_tile', tile, dir, newTile, ratio: SPLIT_RATIO, panel }]);
+    return newTile;
   }
 
   close(tile: string): void {

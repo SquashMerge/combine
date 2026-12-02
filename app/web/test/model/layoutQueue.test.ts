@@ -203,6 +203,15 @@ describe('LayoutQueue', () => {
     ]);
   });
 
+  it('split returns the ID of the tile it creates', async () => {
+    const { queue, sent } = setup(() => 't-new');
+    queue.onSnapshot(null, snap('5'));
+    expect(queue.split('t1', 'h')).toBe('t-new');
+    await flush();
+    const op = sent[0]?.ops[0];
+    expect(op?.op === 'split_tile' && op.newTile).toBe('t-new');
+  });
+
   it('defaults the new tile id to t- plus a uuid', async () => {
     const { queue, sent } = setup();
     queue.onSnapshot(null, snap('5'));
