@@ -134,6 +134,98 @@ describe('createTauriPanelPort', () => {
     );
   });
 
+  it('delivers space_plugins to listeners, parsed', async () => {
+    const port = createTauriPanelPort();
+    const seen: PanelsEvent[] = [];
+    await port.onPanelsEvent((event) => seen.push(event));
+    emit(fixture.spacePlugins);
+    emit(fixture.created);
+    emit(fixture.settingSaved);
+    expect(seen.map((event) => event.kind)).toEqual(['space_plugins']);
+    const [first] = seen;
+    if (first?.kind !== 'space_plugins') throw new Error('space_plugins');
+    expect(first.plugins.settings.values.get('gh.state')).toBe('open');
+  });
+
+  it('createAndPlace invokes create_and_place and resolves with the panel ID', async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      order.push(`invoke:${cmd}`);
+      queueMicrotask(() => emit(fixture.created));
+      return '18';
+    });
+    const port = createTauriPanelPort();
+    await expect(
+      port.createAndPlace(host, '/work', 'gh@1/prs', { state: 'open' }, 'Pull requests', null),
+    ).resolves.toBe('panel-3');
+    expect(order).toEqual(['listen:panels-changed', 'listen-resolved', 'invoke:create_and_place']);
+    expect(invoke).toHaveBeenCalledWith('create_and_place', {
+      hostId: host,
+      space: '/work',
+      plugin: 'gh@1/prs',
+      params: { state: 'open' },
+      title: 'Pull requests',
+      tile: null,
+    });
+  });
+
+  it('createAndPlace rejects with the daemon code of a refusal', async () => {
+    invoke.mockImplementation(async () => {
+      queueMicrotask(() =>
+        emit({ ...fixture.error, request: '18', code: 'panel_limit', message: 'the space already has 100 panels' }),
+      );
+      return '18';
+    });
+    const port = createTauriPanelPort();
+    await expect(port.createAndPlace(host, '/work', 'gh@1/prs', {}, null, null)).rejects.toMatchObject({
+      code: 'panel_limit',
+    });
+  });
+
+  it('saveSetting invokes save_setting and resolves with the approval', async () => {
+    invoke.mockImplementation(async () => {
+      queueMicrotask(() => emit(fixture.settingSaved));
+      return '19';
+    });
+    const port = createTauriPanelPort();
+    await expect(port.saveSetting(host, '/work', 'gh.state', 'closed', 'open')).resolves.toEqual({
+      approved: false,
+    });
+    expect(invoke).toHaveBeenCalledWith('save_setting', {
+      hostId: host,
+      space: '/work',
+      key: 'gh.state',
+      value: 'closed',
+      expected: 'open',
+    });
+  });
+
+  it('saveSetting rejects with setting_conflict and read_only', async () => {
+    const port = createTauriPanelPort();
+    for (const code of ['setting_conflict', 'read_only']) {
+      invoke.mockImplementationOnce(async () => {
+        queueMicrotask(() => emit({ ...fixture.error, request: '19', code, message: 'no' }));
+        return '19';
+      });
+      await expect(port.saveSetting(host, '/work', 'gh.state', 'closed', null)).rejects.toMatchObject({ code });
+    }
+  });
+
+  it('createAndPlace rejects when the invoke fails or the host disconnects meanwhile', async () => {
+    const port = createTauriPanelPort();
+    invoke.mockRejectedValueOnce('not connected');
+    await expect(port.createAndPlace(host, '/work', 'gh@1/prs', {}, null, null)).rejects.toMatchObject({
+      code: null,
+      message: 'not connected',
+    });
+    invoke.mockImplementationOnce(async () => {
+      emit(fixture.disconnected);
+      return '20';
+    });
+    await expect(port.saveSetting(host, '/work', 'gh.state', 'x', null)).rejects.toMatchObject({
+      message: 'The host disconnected.',
+    });
+  });
+
   it('reopenPanel invokes reopen_panel and waits for reopened', async () => {
     let answered = false;
     invoke.mockImplementation(async (cmd: string) => {

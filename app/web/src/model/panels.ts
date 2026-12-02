@@ -141,6 +141,85 @@ export interface RenderReport {
   error: PanelError | null;
 }
 
+/** A parameter value or setting value: a string, a finite number or a boolean. */
+export type ScalarValue = string | number | boolean;
+
+export type ParamType = 'string' | 'integer' | 'number' | 'boolean';
+
+export type StringFormat = 'date_time' | 'uri';
+
+/** One parameter of a panel type. `type` of the wire is `kind` here; `enum` is `enumValues` and `const` is `constValue`. */
+export interface ParamListing {
+  name: string;
+  kind: ParamType;
+  title: string | null;
+  description: string | null;
+  required: boolean;
+  default: ScalarValue | null;
+  enumValues: ScalarValue[] | null;
+  constValue: ScalarValue | null;
+  minimum: number | null;
+  maximum: number | null;
+  minLength: number | null;
+  maxLength: number | null;
+  pattern: string | null;
+  format: StringFormat | null;
+  /** The space setting key that gives this parameter a value, if it names one. */
+  setting: string | null;
+}
+
+/** `reference` is `<plugin>@<major>/<panel type>`. */
+export interface PanelTypeListing {
+  reference: string;
+  panelType: string;
+  title: string;
+  produces: string;
+  params: ParamListing[];
+}
+
+export type PluginScope = 'host' | 'project';
+
+export type PluginAvailability =
+  | 'available'
+  | 'plugin_unavailable'
+  | 'lockfile_mismatch'
+  | 'lockfile_unusable';
+
+/** `message` is null exactly when the plugin is available. */
+export interface PluginEntry {
+  name: string;
+  major: number;
+  release: string;
+  scope: PluginScope;
+  description: string | null;
+  availability: PluginAvailability;
+  message: string | null;
+  types: PanelTypeListing[];
+}
+
+export interface SkippedPlugin {
+  /** `<name>@<major>`. */
+  plugin: string;
+  reason: string;
+}
+
+export type SettingsState = 'loading' | 'missing' | 'loaded' | 'unusable';
+
+/** `values` is empty unless the state is `loaded`; `reason` is set exactly when it is `unusable`. */
+export interface SettingsListing {
+  state: SettingsState;
+  values: ReadonlyMap<string, ScalarValue>;
+  reason: string | null;
+}
+
+/** The plugins a space can place and its setting values, as the host last listed them. */
+export interface SpacePlugins {
+  space: string;
+  plugins: PluginEntry[];
+  skipped: SkippedPlugin[];
+  settings: SettingsListing;
+}
+
 export type PanelsChanged =
   | { kind: 'list'; hostId: string; request: DecimalU64 | null; list: PanelList }
   | { kind: 'panel'; hostId: string; request: DecimalU64; panel: PanelContent }
@@ -148,10 +227,13 @@ export type PanelsChanged =
   | { kind: 'manifest'; hostId: string; request: DecimalU64; manifest: ExecutionManifest }
   | { kind: 'approved'; hostId: string; request: DecimalU64; space: string; panel: string; manifestHash: string }
   | { kind: 'closed' | 'pinned' | 'reopened'; hostId: string; request: DecimalU64; space: string; panel: string }
+  | { kind: 'space_plugins'; hostId: string; request: DecimalU64 | null; plugins: SpacePlugins }
+  | { kind: 'created'; hostId: string; request: DecimalU64; space: string; panel: string }
+  | { kind: 'setting_saved'; hostId: string; request: DecimalU64; space: string; key: string; approved: boolean }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | { kind: 'disconnected'; hostId: string };
 
-export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'disconnected' }>;
+export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' }>;
 
 /** What the host sends for a space whose panels it has not read yet. */
 export const PANELS_LOADING = "the space's panels are loading";
@@ -413,6 +495,137 @@ function parseExecutionManifest(value: unknown): ExecutionManifest {
   };
 }
 
+function scalar(value: unknown, what: string): ScalarValue {
+  if (typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  throw new ModelError(`${what} must be a string, a finite number or a boolean`);
+}
+
+function nullableScalar(value: unknown, what: string): ScalarValue | null {
+  return value === null ? null : scalar(value, what);
+}
+
+function nullableNumber(value: unknown, what: string): number | null {
+  if (value === null) return null;
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new ModelError(`${what} must be a finite number or null`);
+  }
+  return value;
+}
+
+function paramType(value: unknown, what: string): ParamType {
+  if (value !== 'string' && value !== 'integer' && value !== 'number' && value !== 'boolean') {
+    throw new ModelError(`${what} must be "string", "integer", "number" or "boolean"`);
+  }
+  return value;
+}
+
+function stringFormat(value: unknown, what: string): StringFormat | null {
+  if (value === null) return null;
+  if (value !== 'date_time' && value !== 'uri') {
+    throw new ModelError(`${what} must be "date_time", "uri" or null`);
+  }
+  return value;
+}
+
+function parseParamListing(value: unknown, what: string): ParamListing {
+  const r = asRecord(value, what);
+  const enumValues = r['enum'];
+  return {
+    name: str(r['name'], `${what}.name`),
+    kind: paramType(r['type'], `${what}.type`),
+    title: nullableStr(r['title'], `${what}.title`),
+    description: nullableStr(r['description'], `${what}.description`),
+    required: bool(r['required'], `${what}.required`),
+    default: nullableScalar(r['default'], `${what}.default`),
+    enumValues:
+      enumValues === null
+        ? null
+        : array(enumValues, `${what}.enum`).map((item, i) => scalar(item, `${what}.enum[${i}]`)),
+    constValue: nullableScalar(r['const'], `${what}.const`),
+    minimum: nullableNumber(r['minimum'], `${what}.minimum`),
+    maximum: nullableNumber(r['maximum'], `${what}.maximum`),
+    minLength: nullableCount(r['minLength'], `${what}.minLength`),
+    maxLength: nullableCount(r['maxLength'], `${what}.maxLength`),
+    pattern: nullableStr(r['pattern'], `${what}.pattern`),
+    format: stringFormat(r['format'], `${what}.format`),
+    setting: nullableStr(r['setting'], `${what}.setting`),
+  };
+}
+
+function parsePanelType(value: unknown, what: string): PanelTypeListing {
+  const r = asRecord(value, what);
+  return {
+    reference: str(r['reference'], `${what}.reference`),
+    panelType: str(r['panelType'], `${what}.panelType`),
+    title: str(r['title'], `${what}.title`),
+    produces: str(r['produces'], `${what}.produces`),
+    params: array(r['params'], `${what}.params`).map((p, i) =>
+      parseParamListing(p, `${what}.params[${i}]`),
+    ),
+  };
+}
+
+function parsePluginEntry(value: unknown, what: string): PluginEntry {
+  const r = asRecord(value, what);
+  const scope = r['scope'];
+  if (scope !== 'host' && scope !== 'project') {
+    throw new ModelError(`${what}.scope must be "host" or "project"`);
+  }
+  const availability = r['availability'];
+  if (
+    availability !== 'available' &&
+    availability !== 'plugin_unavailable' &&
+    availability !== 'lockfile_mismatch' &&
+    availability !== 'lockfile_unusable'
+  ) {
+    throw new ModelError(
+      `${what}.availability must be "available", "plugin_unavailable", "lockfile_mismatch" or "lockfile_unusable"`,
+    );
+  }
+  return {
+    name: str(r['name'], `${what}.name`),
+    major: count(r['major'], `${what}.major`),
+    release: str(r['release'], `${what}.release`),
+    scope,
+    description: nullableStr(r['description'], `${what}.description`),
+    availability,
+    message: nullableStr(r['message'], `${what}.message`),
+    types: array(r['types'], `${what}.types`).map((t, i) => parsePanelType(t, `${what}.types[${i}]`)),
+  };
+}
+
+function parseSettingsListing(value: unknown, what: string): SettingsListing {
+  const r = asRecord(value, what);
+  const state = r['state'];
+  if (state !== 'loading' && state !== 'missing' && state !== 'loaded' && state !== 'unusable') {
+    throw new ModelError(`${what}.state must be "loading", "missing", "loaded" or "unusable"`);
+  }
+  const values = new Map<string, ScalarValue>();
+  for (const [key, setting] of Object.entries(asRecord(r['values'], `${what}.values`))) {
+    values.set(key, scalar(setting, `${what}.values.${key}`));
+  }
+  return { state, values, reason: nullableStr(r['reason'], `${what}.reason`) };
+}
+
+function parseSpacePlugins(value: unknown): SpacePlugins {
+  const r = asRecord(value, 'space plugins');
+  return {
+    space: str(r['space'], 'space plugins.space'),
+    plugins: array(r['plugins'], 'space plugins.plugins').map((p, i) =>
+      parsePluginEntry(p, `space plugins.plugins[${i}]`),
+    ),
+    skipped: array(r['skipped'], 'space plugins.skipped').map((s, i) => {
+      const skipped = asRecord(s, `space plugins.skipped[${i}]`);
+      return {
+        plugin: str(skipped['plugin'], `space plugins.skipped[${i}].plugin`),
+        reason: str(skipped['reason'], `space plugins.skipped[${i}].reason`),
+      };
+    }),
+    settings: parseSettingsListing(r['settings'], 'space plugins.settings'),
+  };
+}
+
 export function parsePanelsChanged(json: unknown): PanelsChanged {
   const r = asRecord(json, 'panels event');
   const hostId = str(r['hostId'], 'panels event.hostId');
@@ -464,6 +677,30 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         space: str(r['space'], 'panels event.space'),
         panel: str(r['panel'], 'panels event.panel'),
       };
+    case 'space_plugins':
+      return {
+        kind: 'space_plugins',
+        hostId,
+        request: r['request'] === null ? null : parseDecimalU64(r['request']),
+        plugins: parseSpacePlugins(r['plugins']),
+      };
+    case 'created':
+      return {
+        kind: 'created',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        space: str(r['space'], 'panels event.space'),
+        panel: str(r['panel'], 'panels event.panel'),
+      };
+    case 'setting_saved':
+      return {
+        kind: 'setting_saved',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        space: str(r['space'], 'panels event.space'),
+        key: str(r['key'], 'panels event.key'),
+        approved: bool(r['approved'], 'panels event.approved'),
+      };
     case 'error':
       return {
         kind: 'error',
@@ -475,7 +712,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
     case 'disconnected':
       return { kind: 'disconnected', hostId };
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "result", "manifest", "approved", "closed", "pinned", "reopened", "error" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "setting_saved", "error" or "disconnected"');
   }
 }
 
@@ -527,7 +764,7 @@ export interface SpacePanelsView {
   list: PanelList | null;
 }
 
-/** A failed panel call: a fetch, a close, a pin or a reopen. `code` is the daemon's error code, if it sent one. */
+/** A failed panel call: a fetch, a close, a pin, a reopen, a create or a setting save. `code` is the daemon's error code, if it sent one. */
 export class PanelRequestError extends Error {
   readonly code: string | null;
 
@@ -541,7 +778,7 @@ export class PanelRequestError extends Error {
 export const PANEL_FETCH_TIMEOUT_MS = 30_000;
 export const EARLY_PANEL_REPLY_LIMIT = 32;
 
-type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'disconnected' }>;
+type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' }>;
 
 interface PendingWait {
   hostId: string;
@@ -556,7 +793,7 @@ function replyKey(hostId: string, request: DecimalU64): string {
 
 /**
  * Matches each reply to a `get_panel`, `get_panel_result`, `get_execution_manifest`, `approve_panel`,
- * `close_panel`, `pin_panel` or `reopen_panel` request to the call that waits for it, whichever of the two comes first.
+ * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place` or `save_setting` request to the call that waits for it, whichever of the two comes first.
  */
 export class PanelReplies {
   private readonly pending = new Map<string, PendingWait>();
@@ -597,6 +834,20 @@ export class PanelReplies {
     throw unexpectedReply();
   }
 
+  /** Resolves with the ID of the panel a `create_and_place` request made. */
+  async waitCreated(hostId: HostId | string, request: DecimalU64): Promise<string> {
+    const event = await this.waitEvent(hostId, request);
+    if (event.kind === 'created') return event.panel;
+    throw unexpectedReply();
+  }
+
+  /** Resolves when a `save_setting` request is answered; `approved` is false when the value was saved but its approval was not recorded. */
+  async waitSettingSaved(hostId: HostId | string, request: DecimalU64): Promise<{ approved: boolean }> {
+    const event = await this.waitEvent(hostId, request);
+    if (event.kind === 'setting_saved') return { approved: event.approved };
+    throw unexpectedReply();
+  }
+
   private waitEvent(hostId: HostId | string, request: DecimalU64): Promise<ReplyEvent> {
     const key = replyKey(hostId, request);
     const buffered = this.early.get(key);
@@ -620,7 +871,7 @@ export class PanelReplies {
   }
 
   onEvent(event: PanelsChanged): void {
-    if (event.kind === 'list') return;
+    if (event.kind === 'list' || event.kind === 'space_plugins') return;
     if (event.kind === 'disconnected') {
       for (const [key, wait] of [...this.pending]) {
         if (wait.hostId !== event.hostId) continue;

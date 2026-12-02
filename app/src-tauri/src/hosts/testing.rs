@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     daemon_handshake, read_message, write_message, ClientMessage, DaemonMessage, ErrorCode,
-    ErrorMessage, HostId, LayoutSnapshot, Panels, RequestId, Welcome, WireMessage,
+    ErrorMessage, HostId, LayoutSnapshot, Panels, RequestId, SpacePlugins, Welcome, WireMessage,
 };
 
 use super::attachments::{StreamDelivery, StreamId, TerminalSink};
@@ -561,6 +561,7 @@ pub enum Event {
     Connection(String, ConnectionState),
     HostId(String, HostId),
     Spaces(HostId, Vec<SpaceView>, BackendView),
+    SpacePlugins(HostId, SpacePlugins),
 }
 
 /// Sends every [`HostEvents`] call to a channel.
@@ -591,6 +592,10 @@ impl HostEvents for RecordingEvents {
     fn spaces(&self, host_id: &HostId, spaces: Vec<SpaceView>, backend: BackendView) {
         self.send(Event::Spaces(host_id.clone(), spaces, backend));
     }
+
+    fn space_plugins(&self, host_id: &HostId, plugins: SpacePlugins) {
+        self.send(Event::SpacePlugins(host_id.clone(), plugins));
+    }
 }
 
 /// What a [`RecordingLayoutSink`] was told.
@@ -600,6 +605,7 @@ pub enum LayoutEvent {
     Error(HostId, RequestId, ErrorCode, String),
     Disconnected(HostId),
     Panels(HostId, Panels),
+    SpacePlugins(HostId, SpacePlugins),
     PanelReply(HostId, PanelReply),
     TerminalAction(HostId, TerminalActionReply),
 }
@@ -635,6 +641,10 @@ impl LayoutSink for RecordingLayoutSink {
 
     fn panels(&self, host_id: &HostId, panels: Panels) {
         self.send(LayoutEvent::Panels(host_id.clone(), panels));
+    }
+
+    fn space_plugins(&self, host_id: &HostId, plugins: SpacePlugins) {
+        self.send(LayoutEvent::SpacePlugins(host_id.clone(), plugins));
     }
 
     fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {

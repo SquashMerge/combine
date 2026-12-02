@@ -126,6 +126,9 @@ describe('parsePanelsChanged', () => {
       'closed',
       'pinned',
       'reopened',
+      'created',
+      'settingSaved',
+      'spacePlugins',
       'disconnected',
     ]);
     const listed = parsePanelsChanged(fixture.list);

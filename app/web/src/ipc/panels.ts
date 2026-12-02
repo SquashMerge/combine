@@ -8,11 +8,13 @@ import {
   PanelReplies,
   type PanelResultContent,
   type PanelsEvent,
+  type ScalarValue,
   parsePanelsChanged,
 } from '../model/panels';
 import {
   APPROVE_PANEL_COMMAND,
   CLOSE_PANEL_COMMAND,
+  CREATE_AND_PLACE_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_PANEL_COMMAND,
   GET_PANEL_RESULT_COMMAND,
@@ -20,6 +22,7 @@ import {
   PIN_PANEL_COMMAND,
   REOPEN_PANEL_COMMAND,
   REPORT_RENDER_COMMAND,
+  SAVE_SETTING_COMMAND,
 } from './names';
 import type { PanelPort } from './port';
 
@@ -96,6 +99,19 @@ export function createTauriPanelPort(): PanelPort {
     await replies.waitDone(hostId, id);
   }
 
+  async function send(command: string, hostId: HostId, args: Record<string, unknown>): Promise<DecimalU64> {
+    await ensureListening();
+    const started = generation(hostId);
+    let id;
+    try {
+      id = parseDecimalU64(await invoke(command, args));
+    } catch (error) {
+      throw new PanelRequestError(null, failureText(error));
+    }
+    if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
+    return id;
+  }
+
   function ensureListening(): Promise<unknown> {
     if (listening === null) {
       const started = listen(PANELS_EVENT, (event) => {
@@ -106,7 +122,7 @@ export function createTauriPanelPort(): PanelPort {
           queue.disconnected(parsed.hostId as HostId);
           resultQueue.disconnected(parsed.hostId as HostId);
         }
-        if (parsed.kind === 'list' || parsed.kind === 'disconnected') {
+        if (parsed.kind === 'list' || parsed.kind === 'space_plugins' || parsed.kind === 'disconnected') {
           for (const listener of [...listeners]) listener(parsed);
         }
       });
@@ -137,6 +153,14 @@ export function createTauriPanelPort(): PanelPort {
     pinPanel: (hostId, space, panel) => act(PIN_PANEL_COMMAND, hostId, { hostId, space, panel }),
     reopenPanel: (hostId, space, panel, tile) =>
       act(REOPEN_PANEL_COMMAND, hostId, { hostId, space, panel, tile }),
+    async createAndPlace(hostId, space, plugin, params, title, tile) {
+      const id = await send(CREATE_AND_PLACE_COMMAND, hostId, { hostId, space, plugin, params, title, tile });
+      return replies.waitCreated(hostId, id);
+    },
+    async saveSetting(hostId, space, key, value, expected) {
+      const id = await send(SAVE_SETTING_COMMAND, hostId, { hostId, space, key, value, expected });
+      return replies.waitSettingSaved(hostId, id);
+    },
     async reportRender(hostId, report) {
       try {
         await invoke(REPORT_RENDER_COMMAND, { hostId, report });

@@ -4,7 +4,13 @@ import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
 import type { LayoutEvent, LayoutSnapshot, SplitDirection } from '../model/layout';
 import { LayoutQueue } from '../model/layoutQueue';
-import { type PanelList, type PanelsEvent, type SpacePanelsView, isLoadingList } from '../model/panels';
+import {
+  type PanelList,
+  type PanelsEvent,
+  type SpacePanelsView,
+  type SpacePlugins,
+  isLoadingList,
+} from '../model/panels';
 import { type SpaceKey, spaceKeyId } from '../model/space';
 
 const NOT_CONNECTED = 'not connected';
@@ -16,7 +22,8 @@ export interface SpaceLayoutView {
   /** The selected space's panels; null without a panel port. */
   panels: SpacePanelsView | null;
   readOnlySpaces: ReadonlySet<string>;
-  split: (tile: string, dir: SplitDirection) => void;
+  /** Splits the tile and returns the new tile's ID, or null when there is no watch to send it on. */
+  split: (tile: string, dir: SplitDirection) => string | null;
   close: (tile: string) => void;
   /** Puts the panel in a tile of the daemon's choosing. */
   addPanel: (panel: string) => void;
@@ -35,6 +42,10 @@ export interface SpaceLayoutView {
    * null while the space isn't the watched one, the host isn't connected or no list has come.
    */
   currentPanels: (space: SpaceKey) => PanelList | null;
+  /** The selected space's plugin listing; null without a panel port, while the host is not connected or before one has come. */
+  plugins: SpacePlugins | null;
+  /** The newest plugin listing received for the space, under the same conditions as `currentPanels`. */
+  currentPlugins: (space: SpaceKey) => SpacePlugins | null;
   /** The newest layout received for the space, under the same conditions as `currentPanels`. */
   currentSnapshot: (space: SpaceKey) => LayoutSnapshot | null;
 }
@@ -48,6 +59,13 @@ interface PanelsHeld {
   hostId: HostId;
   space: string;
   list: PanelList | null;
+  connected: boolean;
+}
+
+interface PluginsHeld {
+  hostId: HostId;
+  space: string;
+  listing: SpacePlugins | null;
   connected: boolean;
 }
 
@@ -76,6 +94,7 @@ export function useSpaceLayout(
   // click handler sees what has been received even before React renders it.
   const heldRef = useRef<Held | null>(null);
   const panelsHeldRef = useRef<PanelsHeld | null>(null);
+  const pluginsHeldRef = useRef<PluginsHeld | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [readOnly, setReadOnly] = useState<ReadonlySet<string>>(new Set());
@@ -84,6 +103,7 @@ export function useSpaceLayout(
   const [listening, setListening] = useState<LayoutPort | null>(null);
   const [panelsListening, setPanelsListening] = useState<PanelPort | null>(null);
   const [panelsHeld, setPanelsHeld] = useState<PanelsHeld | null>(null);
+  const [pluginsHeld, setPluginsHeld] = useState<PluginsHeld | null>(null);
   const updateHeld = useCallback((change: (current: Held | null) => Held | null) => {
     heldRef.current = change(heldRef.current);
     setHeld(heldRef.current);
@@ -91,6 +111,10 @@ export function useSpaceLayout(
   const updatePanelsHeld = useCallback((change: (current: PanelsHeld | null) => PanelsHeld | null) => {
     panelsHeldRef.current = change(panelsHeldRef.current);
     setPanelsHeld(panelsHeldRef.current);
+  }, []);
+  const updatePluginsHeld = useCallback((change: (current: PluginsHeld | null) => PluginsHeld | null) => {
+    pluginsHeldRef.current = change(pluginsHeldRef.current);
+    setPluginsHeld(pluginsHeldRef.current);
   }, []);
   // Goes up each time the watched host's connection ends; the view panel hosts report again on it.
   const [panelsSession, setPanelsSession] = useState(0);
@@ -129,6 +153,13 @@ export function useSpaceLayout(
             : current
           : { hostId: next.hostId, space: next.path, list: null, connected: false },
       );
+      updatePluginsHeld((current) =>
+        current !== null && current.hostId === next.hostId && current.space === next.path
+          ? current.connected
+            ? { ...current, connected: false }
+            : current
+          : { hostId: next.hostId, space: next.path, listing: null, connected: false },
+      );
       queue.current = new LayoutQueue({
         send: (base, ops) => port.mutateLayout(next.hostId, next.path, base, ops),
         onNotice: setNotice,
@@ -162,8 +193,11 @@ export function useSpaceLayout(
       updatePanelsHeld((current) =>
         current === null || !current.connected ? current : { ...current, connected: false },
       );
+      updatePluginsHeld((current) =>
+        current === null || !current.connected ? current : { ...current, connected: false },
+      );
     }
-  }, [port, watchHost, watchPath, newTileId, updateHeld, updatePanelsHeld]);
+  }, [port, watchHost, watchPath, newTileId, updateHeld, updatePanelsHeld, updatePluginsHeld]);
 
   useEffect(
     () => () => {
@@ -249,6 +283,21 @@ export function useSpaceLayout(
             ? { ...current, connected: false }
             : current,
         );
+        updatePluginsHeld((current) =>
+          current !== null && current.hostId === target.hostId && current.connected
+            ? { ...current, connected: false }
+            : current,
+        );
+        return;
+      }
+      if (event.kind === 'space_plugins') {
+        if (event.plugins.space !== target.path) return;
+        updatePluginsHeld(() => ({
+          hostId: target.hostId,
+          space: target.path,
+          listing: event.plugins,
+          connected: true,
+        }));
         return;
       }
       if (event.list.space !== target.path) return;
@@ -273,10 +322,10 @@ export function useSpaceLayout(
       active = false;
       unsubscribe?.();
     };
-  }, [panelPort, updatePanelsHeld]);
+  }, [panelPort, updatePanelsHeld, updatePluginsHeld]);
 
   const split = useCallback(
-    (tile: string, dir: SplitDirection) => queue.current?.split(tile, dir),
+    (tile: string, dir: SplitDirection): string | null => queue.current?.split(tile, dir) ?? null,
     [],
   );
   const close = useCallback((tile: string) => queue.current?.close(tile), []);
@@ -322,6 +371,16 @@ export function useSpaceLayout(
       : null;
   }, []);
 
+  const currentPlugins = useCallback((space: SpaceKey): SpacePlugins | null => {
+    const current = pluginsHeldRef.current;
+    return current !== null &&
+      current.connected &&
+      current.hostId === space.hostId &&
+      current.space === space.path
+      ? current.listing
+      : null;
+  }, []);
+
   const snapshot =
     held !== null && selected !== null && held.hostId === selected.hostId && held.snapshot.space === selected.path
       ? held.snapshot
@@ -336,12 +395,23 @@ export function useSpaceLayout(
     return { session: panelsSession, connected: held?.connected ?? false, list: held?.list ?? null };
   }, [panelPort, selected, panelsHeld, panelsSession]);
 
+  const plugins = useMemo<SpacePlugins | null>(() => {
+    if (panelPort === undefined || selected === null) return null;
+    return pluginsHeld !== null &&
+      pluginsHeld.connected &&
+      pluginsHeld.hostId === selected.hostId &&
+      pluginsHeld.space === selected.path
+      ? pluginsHeld.listing
+      : null;
+  }, [panelPort, selected, pluginsHeld]);
+
   return useMemo(
     () => ({
       snapshot,
       notice,
       error,
       panels,
+      plugins,
       readOnlySpaces: readOnly,
       split,
       close,
@@ -352,6 +422,7 @@ export function useSpaceLayout(
       replacePanel,
       movePanelTo,
       currentPanels,
+      currentPlugins,
       currentSnapshot,
     }),
     [
@@ -359,6 +430,7 @@ export function useSpaceLayout(
       notice,
       error,
       panels,
+      plugins,
       readOnly,
       split,
       close,
@@ -369,6 +441,7 @@ export function useSpaceLayout(
       replacePanel,
       movePanelTo,
       currentPanels,
+      currentPlugins,
       currentSnapshot,
     ],
   );
