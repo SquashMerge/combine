@@ -1681,3 +1681,34 @@ fn both_check_event_triggers_alike() {
         }
     }
 }
+
+#[test]
+fn both_know_every_built_in_topic() {
+    let names: Vec<&str> = combined::core::BUILT_IN_TOPICS
+        .iter()
+        .map(|known| known.topic)
+        .collect();
+    assert_eq!(
+        names.len(),
+        14,
+        "a topic added to the daemon needs the CLI's copy"
+    );
+    for name in names {
+        let plain = json!([{ "topic": name }]).to_string();
+        let daemon = daemon_on_event(&plain);
+        assert!(daemon.is_ok(), "{name}: {daemon:?}");
+        assert_eq!(cli_on_event(&plain), daemon, "{name}");
+
+        let typed = json!([{ "topic": name, "schema": { "type": "object" } }]).to_string();
+        let daemon = daemon_on_event(&typed);
+        assert_eq!(
+            daemon,
+            Err((
+                "panel".to_owned(),
+                "panels.issue-list.refresh.on_event[0] listens to built-in topics, whose payloads are fixed, so it must not give a schema".to_owned()
+            )),
+            "{name}"
+        );
+        assert_eq!(cli_on_event(&typed), daemon, "{name}");
+    }
+}
