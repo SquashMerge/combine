@@ -28,7 +28,7 @@ pub fn build_with_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::{LoaderEngineError, LoaderOutput, LoaderRequest};
+    use crate::ports::{LoaderEngineError, LoaderEvents, LoaderOutput, LoaderRequest};
     use futures::executor::block_on;
 
     struct Fixed;
@@ -44,6 +44,7 @@ mod tests {
             source: source.to_owned(),
             params: "{}".to_owned(),
             allowed_cli: None,
+            events: LoaderEvents::default(),
         }
     }
 

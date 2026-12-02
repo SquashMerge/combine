@@ -156,6 +156,7 @@ impl Input {
             source: self.source.to_owned(),
             params: json!({ "n": self.records, "pad": self.pad }).to_string(),
             allowed_cli: None,
+            events: combined::ports::LoaderEvents::default(),
         }
     }
 

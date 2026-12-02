@@ -18,15 +18,19 @@ use rquickjs::{Context, Ctx, Error, FromJs, Function, Module, Object, Promise, R
 use super::combine_loader::{COMBINE_LOADER_NAME, COMBINE_LOADER_SOURCE};
 use super::engine::{JS_STACK_LIMIT, OOM_MARGIN};
 use super::loader_engine::{classify, Caught, Ending, LoaderLimits, Raw, Settled, Stage};
+use crate::core::{on_answer, select_recent, OnAnswer};
 use crate::model::SpaceId;
 use crate::ports::{
     CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError,
-    LoaderOutput, LoaderRequest, RunFence, Trace, RUN_MARGIN_MS,
+    LoaderEvents, LoaderOutput, LoaderRequest, RunFence, Trace, TraceEntry, RUN_MARGIN_MS,
 };
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
-/// It gives `load` a `ctx` of a frozen copy of `params` and a frozen `cli`, whose `run` calls
-/// the host function `cliHost(label, argsText)`. The runner answers a promise of the loader's
+/// It gives `load` a `ctx` of a frozen copy of `params`, a frozen `cli`, whose `run` calls the
+/// host function `cliHost(label, argsText)`, the run's triggering `event` (deep-frozen, or `null`)
+/// and a frozen `events`, whose `on` and `recent` call the host functions `eventsOn(topic)` and
+/// `eventsRecent(topicsText, limit)`. The limits in `events.recent` are `EVENTS_KEEP_DEFAULT`,
+/// `EVENTS_KEEP_MAX` and `ON_EVENT_MAX`. The runner answers a promise of the loader's
 /// result as JSON text: `undefined` for no value, `null` when writing it ran out of stack,
 /// `false` for anything else JSON can't hold.
 ///
@@ -74,7 +78,8 @@ const RUNNER_SOURCE: &str = r#"(function () {
   });
   const ErrorOf = Error;
   const isArray = Array.isArray;
-  const ABSENT = freeze({ mcp: true, files: true, terminal: true, state: true, lib: true, page: true, event: true, events: true });
+  const ABSENT = freeze({ mcp: true, files: true, terminal: true, state: true, lib: true, page: true });
+  const isInteger = Number.isInteger;
   function deepFreeze(value) {
     if (value !== null && typeof value === "object") {
       const names = keys(value);
@@ -111,12 +116,52 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
-  return function run(load, paramsText, cliHost) {
-    const ctx = new ProxyOf(freeze({ params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost) }), {
+  const BAD_ON = "ctx.events.on takes a declared topic and a handler function";
+  const BAD_RECENT = "ctx.events.recent takes a list of 1 to 16 declared topics and an optional limit from 1 to 200";
+  const UNDECLARED = "ctx.events takes only topics this panel's on_event declares, or ones they cover";
+  function eventsError() {
+    const error = new ErrorOf(UNDECLARED);
+    defineProperty(error, "name", { value: "EventsError", writable: true, enumerable: false, configurable: true });
+    defineProperty(error, "code", { value: "undeclared_topic", writable: true, enumerable: false, configurable: true });
+    return error;
+  }
+  function eventsOf(event, eventsOn, eventsRecent) {
+    return freeze({
+      on: function on(topic, handler) {
+        if (typeof topic !== "string" || typeof handler !== "function") throw new Type(BAD_ON);
+        const answer = eventsOn(topic);
+        if (answer === "undeclared") throw eventsError();
+        return answer === "match" ? handler(event) : undefined;
+      },
+      recent: function recent(topics, limit) {
+        if (!isArray(topics) || topics.length < 1 || topics.length > 16) throw new Type(BAD_RECENT);
+        const names = [];
+        for (let i = 0; i < topics.length; i += 1) {
+          if (typeof topics[i] !== "string") throw new Type(BAD_RECENT);
+          names.push(topics[i]);
+        }
+        if (limit === undefined) limit = 50;
+        if (!isInteger(limit) || limit < 1 || limit > 200) throw new Type(BAD_RECENT);
+        const answer = eventsRecent(stringify(names), limit);
+        if (typeof answer !== "string") throw eventsError();
+        return deepFreeze(parse(answer));
+      },
+    });
+  }
+  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent) {
+    const triggered = parse(eventText);
+    let event = null;
+    if (triggered !== null) {
+      event = triggered.event;
+      event.coalesced = triggered.coalesced;
+      deepFreeze(event);
+    }
+    const members = { params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost), event, events: eventsOf(event, eventsOn, eventsRecent) };
+    const ctx = new ProxyOf(freeze(members), {
       __proto__: null,
       get(target, key, receiver) {
         if (typeof key === "string" && apply(hasOwn, ABSENT, [key])) {
-          throw new Type("ctx." + key + " isn't available: in this release a loader's ctx has only params and cli");
+          throw new Type("ctx." + key + " isn't available: in this release a loader's ctx has only params, cli, event and events");
         }
         return get(target, key, receiver);
       },
@@ -430,6 +475,56 @@ impl CliHost {
     }
 }
 
+/// The host side of `ctx.events`: the run's declared topics and the ring events it may read.
+struct EventsHost {
+    events: LoaderEvents,
+    /// The run's record, where each `recent` call leaves its trace entries.
+    record: Rc<RefCell<CliRecord>>,
+}
+
+impl EventsHost {
+    /// `ctx.event`'s text for the runner: `null`, or `{"coalesced":..,"event":<envelope>}`.
+    fn event_text(&self) -> String {
+        match &self.events.trigger {
+            Some(trigger) => format!(
+                r#"{{"coalesced":{},"event":{}}}"#,
+                trigger.coalesced, trigger.envelope
+            ),
+            None => "null".to_owned(),
+        }
+    }
+
+    /// Answers `ctx.events.on(topic, …)`: `undeclared`, `match` or `no_match`.
+    fn on(&self, topic: &str) -> &'static str {
+        match on_answer(&self.events, topic) {
+            OnAnswer::Undeclared => "undeclared",
+            OnAnswer::Match => "match",
+            OnAnswer::NoMatch => "no_match",
+        }
+    }
+
+    /// Answers `ctx.events.recent(topics, limit)`: the JSON array of the matching envelopes, or
+    /// `None` when a topic isn't covered by a declared one. Each topic leaves a trace entry
+    /// labelled with the declared topic that covers it.
+    fn recent(&self, topics: &str, limit: usize) -> Option<String> {
+        let topics: Vec<String> = serde_json::from_str(topics).ok()?;
+        let (picked, labels) = select_recent(&self.events, &topics, limit).ok()?;
+        let mut record = self.record.borrow_mut();
+        for label in &labels {
+            record.trace.record(TraceEntry::event(label));
+        }
+        let mut text = String::from("[");
+        for (index, envelope) in picked.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(envelope);
+        }
+        text.push(']');
+        Some(text)
+    }
+}
+
 fn json_string(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
 }
@@ -437,7 +532,7 @@ fn json_string(text: &str) -> String {
 /// All the JS work of one run, inside the deadline. Setup evaluates the runner and declares
 /// `@combine/loader`; Compile declares the loader, which resolves its static imports; Load
 /// evaluates its top level; Run calls `load(ctx)`.
-fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest, host: CliHost) -> Raw {
+fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest, host: CliHost, events: EventsHost) -> Raw {
     let mut options = EvalOptions::default();
     options.global = true;
     options.strict = true;
@@ -449,6 +544,22 @@ fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest, host: CliHost) -> Raw {
         host.call(label, args)
     }) {
         Ok(cli) => cli,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+    };
+    let events = Rc::new(events);
+    let event_text = events.event_text();
+    let on = match Function::new(ctx.clone(), {
+        let events = Rc::clone(&events);
+        move |topic: String| -> &'static str { events.on(&topic) }
+    }) {
+        Ok(on) => on,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+    };
+    let recent = match Function::new(ctx.clone(), {
+        let events = Rc::clone(&events);
+        move |topics: String, limit: usize| -> Option<String> { events.recent(&topics, limit) }
+    }) {
+        Ok(recent) => recent,
         Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
     };
     #[cfg(test)]
@@ -484,7 +595,14 @@ fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest, host: CliHost) -> Raw {
         },
         Err(error) => return Raw::Threw(Stage::Load, caught_from(ctx, error)),
     };
-    let promise = match runner.call::<_, Promise>((load, request.params.as_str(), cli)) {
+    let promise = match runner.call::<_, Promise>((
+        load,
+        request.params.as_str(),
+        event_text,
+        cli,
+        on,
+        recent,
+    )) {
         Ok(promise) => promise,
         Err(error) => return Raw::Threw(Stage::Run, caught_from(ctx, error)),
     };
@@ -565,7 +683,11 @@ impl IsolateState {
             origin: runtime.origin,
             record: Rc::clone(&record),
         };
-        let mut raw = context.with(|ctx| run_in(&ctx, request, host));
+        let events = EventsHost {
+            events: request.events.clone(),
+            record: Rc::clone(&record),
+        };
+        let mut raw = context.with(|ctx| run_in(&ctx, request, host, events));
         let record = std::mem::take(&mut *record.borrow_mut());
         if let Raw::Threw(_, caught) = &mut raw {
             if !record.refused_not_approved {
@@ -604,6 +726,7 @@ mod tests {
             source: source.to_owned(),
             params: "{}".to_owned(),
             allowed_cli: None,
+            events: LoaderEvents::default(),
         }
     }
 

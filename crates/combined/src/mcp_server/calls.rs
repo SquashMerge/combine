@@ -28,8 +28,8 @@ use crate::model::{
     Slot, PARAMS_MAX,
 };
 use crate::ports::{
-    CatalogEntry, LoaderEngineError, LoaderRequest, LoaderRun, RunErrorCode, SettingsState,
-    SourceCatalog, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES,
+    CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, RunErrorCode,
+    SettingsState, SourceCatalog, LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES,
 };
 
 const LATER_MILESTONES_SUFFIX: &str =
@@ -1730,6 +1730,7 @@ impl McpServer {
                 source,
                 params: params.to_owned(),
                 allowed_cli: None,
+                events: LoaderEvents::default(),
             })
             .map_err(|error| loader_engine_error(&error))?;
         Ok(loader_reply(

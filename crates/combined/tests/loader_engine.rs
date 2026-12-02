@@ -9,8 +9,9 @@ use combined::adapters::loader::{
     DiagramLimits, LoaderLimits, PeleDiagramCheck, QuickJsLoaderEngine, LOADER_QUEUE,
 };
 use combined::ports::{
-    DiagramCheck, DiagramVerdict, LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput,
-    LoaderRequest, RunErrorCode, RunFence, WallClock, ENGINE_CONCURRENCY, LOADER_WORKERS,
+    DiagramCheck, DiagramVerdict, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure,
+    LoaderOutput, LoaderRequest, RecentEvent, RunErrorCode, RunFence, TriggerContext, WallClock,
+    ENGINE_CONCURRENCY, LOADER_WORKERS,
 };
 use serde_json::{json, Value};
 
@@ -48,6 +49,7 @@ fn request(source: &str, params: &str) -> LoaderRequest {
         source: source.to_owned(),
         params: params.to_owned(),
         allowed_cli: None,
+        events: combined::ports::LoaderEvents::default(),
     }
 }
 
@@ -205,7 +207,7 @@ return {
 }
 
 #[tokio::test]
-async fn params_and_cli_are_the_ctx_members() {
+async fn params_cli_event_and_events_are_the_ctx_members() {
     let source = body(
         r#"const before = { keys: Object.keys(ctx), cli: "cli" in ctx, params: "params" in ctx, mcp: "mcp" in ctx, foo: ctx.foo === undefined, then: ctx.then === undefined, json: ctx.toJSON === undefined };
 Object.prototype.has = () => true;
@@ -217,17 +219,15 @@ return { before, after };"#,
     assert_eq!(
         result,
         json!({
-            "before": { "keys": ["params", "cli"], "cli": true, "params": true, "mcp": false, "foo": true, "then": true, "json": true },
-            "after": { "keys": ["params", "cli"], "cli": true },
+            "before": { "keys": ["params", "cli", "event", "events"], "cli": true, "params": true, "mcp": false, "foo": true, "then": true, "json": true },
+            "after": { "keys": ["params", "cli", "event", "events"], "cli": true },
         })
     );
 }
 
 #[tokio::test]
 async fn every_absent_member_throws_a_clear_error() {
-    let names = [
-        "mcp", "files", "terminal", "state", "lib", "page", "event", "events",
-    ];
+    let names = ["mcp", "files", "terminal", "state", "lib", "page"];
     for name in names {
         let failure = failure(output(&body(&format!("return ctx.{name};"))).await);
         assert_eq!(failure.code, RunErrorCode::LoaderError, "{name}");
@@ -235,11 +235,296 @@ async fn every_absent_member_throws_a_clear_error() {
         let message = failure.loader_message.expect("a loader message");
         assert!(
             message.starts_with(&format!(
-                "TypeError: ctx.{name} isn't available: in this release a loader's ctx has only params and cli"
+                "TypeError: ctx.{name} isn't available: in this release a loader's ctx has only params, cli, event and events"
             )),
             "{message}"
         );
     }
+}
+
+fn envelope(seq: u64, topic: &str, payload: &Value) -> Arc<str> {
+    let envelope = json!({
+        "seq": seq, "topic": topic, "v": 1, "time_ms": 1_700_000_000_000_u64 + seq,
+        "source": { "type": "daemon" }, "provenance": "daemon", "cause": null,
+        "payload": payload,
+    });
+    Arc::from(envelope.to_string())
+}
+
+fn recent(seq: u64, topic: &str) -> RecentEvent {
+    RecentEvent {
+        topic: topic.to_owned(),
+        envelope: envelope(seq, topic, &json!({ "n": seq })),
+    }
+}
+
+fn triggered(topic: &str, payload: &Value, coalesced: u32) -> TriggerContext {
+    TriggerContext {
+        topic: topic.to_owned(),
+        envelope: envelope(7, topic, payload),
+        coalesced,
+    }
+}
+
+fn events_of(
+    declared: &[&str],
+    trigger: Option<TriggerContext>,
+    recent: Vec<RecentEvent>,
+) -> LoaderEvents {
+    LoaderEvents {
+        declared: declared.iter().map(|topic| (*topic).to_owned()).collect(),
+        trigger,
+        recent,
+        through: None,
+    }
+}
+
+async fn run_with_events(events: LoaderEvents, source: &str) -> combined::ports::LoaderRun {
+    let mut request = request(source, "{}");
+    request.events = events;
+    engine().run(request).await.expect("the engine answers")
+}
+
+async fn value_with_events(events: LoaderEvents, source: &str) -> Value {
+    serde_json::from_str(&text(run_with_events(events, source).await.output))
+        .expect("the result is JSON")
+}
+
+#[tokio::test]
+async fn a_run_no_event_started_has_a_null_event() {
+    let result = value_with_events(
+        events_of(&["agent/*"], None, Vec::new()),
+        &body("return { event: ctx.event, on: ctx.events.on('agent/x', () => 1) === undefined };"),
+    )
+    .await;
+    assert_eq!(result, json!({ "event": null, "on": true }));
+}
+
+#[tokio::test]
+async fn ctx_event_is_the_envelope_with_its_payload_parsed_and_coalesced() {
+    let events = events_of(
+        &["agent/*"],
+        Some(triggered(
+            "agent/build",
+            &json!({ "ok": [1, { "a": "b" }] }),
+            3,
+        )),
+        Vec::new(),
+    );
+    let result = value_with_events(events, &body("return ctx.event;")).await;
+    assert_eq!(
+        result,
+        json!({
+            "seq": 7, "topic": "agent/build", "v": 1, "time_ms": 1_700_000_000_007_u64,
+            "source": { "type": "daemon" }, "provenance": "daemon", "cause": null,
+            "payload": { "ok": [1, { "a": "b" }] }, "coalesced": 3,
+        })
+    );
+}
+
+#[tokio::test]
+async fn ctx_event_is_deep_frozen() {
+    let events = events_of(
+        &["agent/*"],
+        Some(triggered("agent/build", &json!({ "a": { "b": [1] } }), 0)),
+        vec![recent(1, "agent/build")],
+    );
+    let source = body(
+        r#"const e = ctx.event;
+let top = false;
+let nested = false;
+let listed = false;
+try { e.topic = "x"; } catch (x) { top = x instanceof TypeError; }
+try { e.payload.a.b.push(2); } catch (x) { nested = x instanceof TypeError; }
+try { ctx.events.recent(["agent/*"])[0].payload.n = 9; } catch (x) { listed = x instanceof TypeError; }
+return { top, nested, listed, frozen: [Object.isFrozen(e), Object.isFrozen(e.source), Object.isFrozen(e.payload.a.b)], topic: e.topic };"#,
+    );
+    let result = value_with_events(events, &source).await;
+    assert_eq!(
+        result,
+        json!({ "top": true, "nested": true, "listed": true, "frozen": [true, true, true], "topic": "agent/build" })
+    );
+}
+
+#[tokio::test]
+async fn events_on_calls_the_handler_for_a_covered_matching_topic() {
+    let events = events_of(
+        &["agent.*"],
+        Some(triggered("agent.status", &json!({ "state": "idle" }), 2)),
+        Vec::new(),
+    );
+    let result = value_with_events(
+        events,
+        &body("return ctx.events.on('agent.status', (event) => [event.topic, event.coalesced, event.payload.state]);"),
+    )
+    .await;
+    assert_eq!(result, json!(["agent.status", 2, "idle"]));
+}
+
+#[tokio::test]
+async fn events_on_returns_undefined_when_the_event_doesnt_match() {
+    let events = events_of(
+        &["agent.*", "agent/*"],
+        Some(triggered("agent/build", &json!({}), 0)),
+        Vec::new(),
+    );
+    let result = value_with_events(
+        events,
+        &body("let called = false; const r = ctx.events.on('agent.status', () => { called = true; return 1; }); return { r: r === undefined, called };"),
+    )
+    .await;
+    assert_eq!(result, json!({ "r": true, "called": false }));
+}
+
+fn error_of(failure: &LoaderFailure) -> &str {
+    failure.loader_message.as_deref().expect("a loader message")
+}
+
+const UNDECLARED: &str =
+    "ctx.events takes only topics this panel's on_event declares, or ones they cover";
+
+#[tokio::test]
+async fn events_on_throws_undeclared_topic() {
+    let events = events_of(&["agent/build"], None, Vec::new());
+    let result = value_with_events(
+        events.clone(),
+        &body("try { ctx.events.on('agent/other', () => 1); } catch (e) { return [e.name, e.code, e.message, e instanceof Error]; } return null;"),
+    )
+    .await;
+    assert_eq!(
+        result,
+        json!(["EventsError", "undeclared_topic", UNDECLARED, true])
+    );
+    let failed = failure(
+        run_with_events(events, &body("ctx.events.on('agent/other', () => 1);"))
+            .await
+            .output,
+    );
+    assert_eq!(failed.code, RunErrorCode::LoaderError);
+    assert!(error_of(&failed).starts_with("EventsError: "), "{failed:?}");
+    let bad = value_with_events(
+        events_of(&["agent/build"], None, Vec::new()),
+        &body("const out = []; for (const args of [[1, () => 1], ['agent/build', 1], ['agent/build']]) { try { ctx.events.on(...args); } catch (e) { out.push([e.name, e.message]); } } return out;"),
+    )
+    .await;
+    let message = "ctx.events.on takes a declared topic and a handler function";
+    assert_eq!(
+        bad,
+        json!([
+            ["TypeError", message],
+            ["TypeError", message],
+            ["TypeError", message]
+        ])
+    );
+}
+
+#[tokio::test]
+async fn events_recent_returns_the_last_matching_events_oldest_first_50_by_default() {
+    let ring: Vec<RecentEvent> = (1..=60)
+        .map(|seq| recent(seq, if seq % 2 == 0 { "agent/a" } else { "agent/b" }))
+        .collect();
+    let events = events_of(&["agent/*"], None, ring);
+    let result = value_with_events(
+        events,
+        &body("const all = ctx.events.recent(['agent/a', 'agent/b']); const some = ctx.events.recent(['agent/a'], 3); return { n: all.length, first: all[0].seq, last: all[49].seq, some: some.map((e) => e.seq), payload: some[0].payload };"),
+    )
+    .await;
+    assert_eq!(
+        result,
+        json!({ "n": 50, "first": 11, "last": 60, "some": [56, 58, 60], "payload": { "n": 56 } })
+    );
+}
+
+#[tokio::test]
+async fn events_recent_accepts_a_topic_a_declared_pattern_covers() {
+    let events = events_of(
+        &["agent/*"],
+        None,
+        vec![
+            recent(1, "agent/build"),
+            recent(2, "agent/test"),
+            recent(3, "agent/build"),
+        ],
+    );
+    let result = value_with_events(
+        events,
+        &body("return ctx.events.recent(['agent/build']).map((e) => e.seq);"),
+    )
+    .await;
+    assert_eq!(result, json!([1, 3]));
+}
+
+#[tokio::test]
+async fn events_recent_refuses_a_limit_outside_1_to_200() {
+    let events = events_of(
+        &["agent/*"],
+        Some(triggered("agent/a", &json!({}), 0)),
+        vec![recent(1, "agent/a")],
+    );
+    let result = value_with_events(
+        events,
+        &body(
+            r#"const out = [];
+const cases = [[["agent/a"], 0], [["agent/a"], 201], [["agent/a"], 1.5], [["agent/a"], "5"], [[], 5], [Array(17).fill("agent/a"), 5], [[1], 5], ["agent/a", 5]];
+for (const args of cases) { try { ctx.events.recent(...args); out.push("ok"); } catch (e) { out.push(e.name + ": " + e.message); } }
+return [out, ctx.events.recent(["agent/a"], 1).length, ctx.events.recent(["agent/a"], 200).length];"#,
+        ),
+    )
+    .await;
+    let message = "TypeError: ctx.events.recent takes a list of 1 to 16 declared topics and an optional limit from 1 to 200";
+    assert_eq!(
+        result,
+        json!([
+            [message, message, message, message, message, message, message, message],
+            1,
+            1
+        ])
+    );
+}
+
+#[tokio::test]
+async fn events_recent_labels_its_trace_entries_with_the_covering_declared_topic() {
+    let events = events_of(
+        &["agent.*", "agent/*", "agent/build"],
+        None,
+        vec![recent(1, "agent/build")],
+    );
+    let run = run_with_events(
+        events,
+        &body("ctx.events.recent(['agent/build', 'agent.status']); return [];"),
+    )
+    .await;
+    assert_eq!(
+        run.trace.to_json(),
+        r#"{"entries":[{"kind":"event","label":"agent/*","outcome":"ok"},{"kind":"event","label":"agent.*","outcome":"ok"}],"dropped":0}"#
+    );
+}
+
+#[tokio::test]
+async fn events_recent_throws_undeclared_topic() {
+    let events = events_of(&["agent/build"], None, vec![recent(1, "agent/build")]);
+    let run = run_with_events(
+        events,
+        &body("try { ctx.events.recent(['agent/build', 'agent/other']); } catch (e) { return [e.name, e.code, e.message]; } return null;"),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&text(run.output)).expect("JSON"),
+        json!(["EventsError", "undeclared_topic", UNDECLARED])
+    );
+    assert_eq!(run.trace.to_json(), r#"{"entries":[],"dropped":0}"#);
+}
+
+#[tokio::test]
+async fn run_loader_runs_declare_no_topics() {
+    let result = value(&body(
+        "const out = [ctx.event]; for (const call of [() => ctx.events.on('agent/x', () => 1), () => ctx.events.recent(['agent/x'])]) { try { call(); } catch (e) { out.push(e.code); } } return out;",
+    ))
+    .await;
+    assert_eq!(
+        result,
+        json!([null, "undeclared_topic", "undeclared_topic"])
+    );
 }
 
 #[tokio::test]

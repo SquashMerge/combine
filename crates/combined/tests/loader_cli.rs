@@ -92,6 +92,7 @@ fn request(body: &str) -> LoaderRequest {
         source: format!("export default async function load(ctx) {{ {body} }}"),
         params: "{}".to_owned(),
         allowed_cli: None,
+        events: combined::ports::LoaderEvents::default(),
     }
 }
 
@@ -305,7 +306,7 @@ return { present: "cli" in ctx, keys: Object.keys(ctx), frozen: Object.isFrozen(
         value(run.output),
         json!({
             "present": true,
-            "keys": ["params", "cli"],
+            "keys": ["params", "cli", "event", "events"],
             "frozen": true,
             "kind": "function",
             "assigned": "TypeError",
@@ -393,6 +394,7 @@ return [];"#,
 fn request_allowing(body: &str, labels: &[&str]) -> LoaderRequest {
     LoaderRequest {
         allowed_cli: Some(labels.iter().map(|label| (*label).to_owned()).collect()),
+        events: combined::ports::LoaderEvents::default(),
         ..request(body)
     }
 }
