@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import { type PanelEntry, PanelRequestError } from '../model/panels';
+import { LogPause } from '../model/logPause';
 import type { RecordsDescriptor, RecordsResult } from '../model/records';
 import type { RenderOutcome } from '../model/render';
 import { failure } from '../renderers/outcome';
@@ -23,7 +24,7 @@ import './dataPanel.css';
 export type DrawRecords = (
   descriptor: RecordsDescriptor,
   result: RecordsResult,
-  options: { onOpen: (url: string) => void; nowMs: number },
+  options: { onOpen: (url: string) => void; nowMs: number; logPause?: LogPause<DocumentFragment> },
 ) => Promise<RenderOutcome>;
 
 export interface DataPanelProps {
@@ -69,6 +70,9 @@ export function DataPanel({
   const [state, setState] = useState<DataState>(initialState);
   const current = useRef(state);
   const content = useRef<HTMLDivElement>(null);
+  // A log's pause outlives each drawing of it: a result that arrives while paused is held here.
+  const logPause = useRef<LogPause<DocumentFragment> | null>(null);
+  if (logPause.current === null) logPause.current = new LogPause<DocumentFragment>();
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
@@ -78,6 +82,16 @@ export function DataPanel({
     current.current = decision.state;
     setState(decision.state);
     for (const effect of decision.effects) run(effect);
+
+    /** Replaces what is drawn, keeping the focus on the equivalent control when it was inside. */
+    function replaceContent(fragment: DocumentFragment): void {
+      const root = content.current;
+      if (root === null) return;
+      const active = document.activeElement;
+      const focusId = active !== null && root.contains(active) ? active.getAttribute('data-focus-id') : null;
+      root.replaceChildren(fragment);
+      if (focusId !== null) root.querySelector<HTMLElement>(`[data-focus-id="${focusId}"]`)?.focus();
+    }
 
     function run(effect: Effect): void {
       const { hostId, space, panelId, port, draw, openUrlPort, now } = live.current;
@@ -109,8 +123,18 @@ export function DataPanel({
               : draw(descriptor, result, {
                   onOpen: (url) => void (openUrlPort ?? INERT_OPEN_URL).openUrl(url),
                   nowMs: now(),
+                  ...(logPause.current === null ? {} : { logPause: logPause.current }),
                 });
-          void drawn.then((outcome) => dispatch({ kind: 'rendered', token: effect.token, outcome }));
+          void drawn.then((outcome) => {
+            const presented = (): void => dispatch({ kind: 'rendered', token: effect.token, outcome });
+            // A paused log holds the result: the header, the shown revision and the rows change together, on resume,
+            // and until then the panel is not loading it.
+            if (outcome.ok && logPause.current?.hold(outcome.fragment, presented)) {
+              dispatch({ kind: 'held', token: effect.token });
+              return;
+            }
+            presented();
+          });
           return;
         }
         case 'report':
@@ -128,11 +152,18 @@ export function DataPanel({
             );
           return;
         case 'clear':
+          logPause.current?.clear();
           content.current?.replaceChildren();
           return;
-        case 'show':
-          if (effect.fragment === null) content.current?.replaceChildren();
-          else content.current?.replaceChildren(effect.fragment);
+        case 'show': {
+          if (effect.fragment === null) {
+            logPause.current?.clear();
+            content.current?.replaceChildren();
+            return;
+          }
+          logPause.current?.arrive(effect.fragment);
+          replaceContent(effect.fragment);
+        }
       }
     }
   }, []);

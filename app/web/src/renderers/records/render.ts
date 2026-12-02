@@ -1,3 +1,4 @@
+import type { LogPause } from '../../model/logPause';
 import type { RenderOutcome } from '../../model/render';
 import {
   displayCell,
@@ -17,6 +18,8 @@ interface RecordsOptions {
   /** Called with a URL that passed `openableUrl`, on a click or Enter only. */
   onOpen: (url: string) => void;
   nowMs: number;
+  /** Where a log's pause lives, so it outlasts this drawing. */
+  logPause?: LogPause<DocumentFragment>;
 }
 
 /** Draws a result by its record type: Table, Log or Chart. Every string is drawn as text. */
@@ -36,7 +39,7 @@ export async function renderRecords(
         break;
       }
       case 'log':
-        content = drawLog(result.records);
+        content = drawLog(result.records, options.logPause);
         break;
       case 'chart':
         content = drawChart(descriptor.xAxis, result.records);
@@ -46,7 +49,9 @@ export async function renderRecords(
     }
     const fragment = document.createDocumentFragment();
     fragment.append(content);
-    return { ok: true, fragment: wrapFragment('combine-records', fragment) };
+    const wrapped = wrapFragment('combine-records', fragment);
+    options.logPause?.bind(wrapped);
+    return { ok: true, fragment: wrapped };
   } catch (e) {
     return failureFrom(e);
   }

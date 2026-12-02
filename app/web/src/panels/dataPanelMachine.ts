@@ -56,6 +56,13 @@ export interface DataState {
   plugin: PluginState;
   /** A static records panel's result being drawn or drawn last; a plugin panel's is `plugin.drawn`. */
   meta: ResultMeta | null;
+  /** The meta of the static result being drawn: `meta` becomes it when it is shown. */
+  pendingMeta: ResultMeta | null;
+  /**
+   * A drawn result held back because the log on screen is paused: its draw is complete, so the panel
+   * is no longer loading it, but it is not the presented result until it is released.
+   */
+  held: { token: number; plugin: PluginState['rendering']; view: ViewMachineState['rendering'] } | null;
   /** One counter for both kinds, so a token names one request whichever kind sent it. */
   nextToken: number;
   session: number;
@@ -68,6 +75,8 @@ export type Input =
   | { kind: 'fetched'; token: number; content: PanelContent | PanelResultContent }
   | { kind: 'fetchFailed'; token: number; message: string; code: string | null }
   | { kind: 'rendered'; token: number; outcome: RenderOutcome }
+  /** The draw named by `token` finished and is held: `rendered` of the same token presents it. */
+  | { kind: 'held'; token: number }
   | { kind: 'reportDone'; sent: boolean }
   | { kind: 'unmount' };
 
@@ -97,6 +106,8 @@ export function initialState(): DataState {
     view: initialViewState(),
     plugin: initialPlugin(),
     meta: null,
+    pendingMeta: null,
+    held: null,
     nextToken: 1,
     session: 0,
     connected: false,
@@ -131,7 +142,7 @@ function isResult(content: PanelContent | PanelResultContent): content is PanelR
 /** Runs the view panel's machine for a static records panel, in this machine's terms. */
 function viaView(state: DataState, input: ViewInput, content: PanelContent | null): Decision {
   const inner = decideView({ ...state.view, nextToken: state.nextToken }, input);
-  let meta = state.meta;
+  let pendingMeta = state.pendingMeta;
   const effects = inner.effects.map((effect): Effect => {
     switch (effect.kind) {
       case 'fetch':
@@ -139,15 +150,22 @@ function viaView(state: DataState, input: ViewInput, content: PanelContent | nul
       case 'render': {
         const descriptor = content?.descriptor ?? null;
         const result = content?.result ?? null;
-        meta = metaOf(descriptor, result);
+        pendingMeta = metaOf(descriptor, result);
         return { kind: 'render', token: effect.token, descriptor, result };
       }
       default:
         return effect;
     }
   });
+  const presented = input.kind === 'rendered' && state.view.rendering?.token === input.token;
   return {
-    state: { ...state, view: inner.state, nextToken: inner.state.nextToken, meta },
+    state: {
+      ...state,
+      view: inner.state,
+      nextToken: inner.state.nextToken,
+      pendingMeta,
+      meta: presented ? pendingMeta : state.meta,
+    },
     effects,
   };
 }
@@ -159,7 +177,7 @@ function pluginSync(state: DataState, summary: PanelSummary, plugin: PluginPanel
     // A revoked or never-run panel shows no result.
     if (isEmpty(state.plugin)) return { state, effects };
     effects.push({ kind: 'clear' });
-    return { state: { ...state, plugin: initialPlugin(), meta: null }, effects };
+    return { state: { ...state, plugin: initialPlugin(), meta: null, pendingMeta: null, held: null }, effects };
   }
   if (!state.connected) return { state, effects };
   const { resultId } = announcement;
@@ -251,6 +269,31 @@ function ownsToken(plugin: PluginState, token: number): boolean {
   return plugin.fetching?.token === token || plugin.rendering?.token === token;
 }
 
+/** Moves the draw named by `token` out of `rendering`: it finished, so nothing is loading. */
+function holdDraw(state: DataState, token: number): Decision {
+  if (state.plugin.rendering?.token === token) {
+    const held = { token, plugin: state.plugin.rendering, view: null };
+    return { state: { ...state, held, plugin: { ...state.plugin, rendering: null } }, effects: [] };
+  }
+  if (state.view.rendering?.token === token) {
+    const held = { token, plugin: null, view: state.view.rendering };
+    return { state: { ...state, held, view: { ...state.view, rendering: null } }, effects: [] };
+  }
+  return { state, effects: [] };
+}
+
+/** Puts a held draw back as the one in progress, to be presented by its `rendered`. */
+function releaseHeld(state: DataState): DataState {
+  const { held } = state;
+  if (held === null) return state;
+  return {
+    ...state,
+    held: null,
+    plugin: held.plugin === null ? state.plugin : { ...state.plugin, rendering: held.plugin },
+    view: held.view === null ? state.view : { ...state.view, rendering: held.view },
+  };
+}
+
 /** The data panel's state machine, as a pure function: results of plugin panels and records of static ones. */
 export function decide(state: DataState, input: Input): Decision {
   if (state.closed) return { state, effects: [] };
@@ -263,7 +306,7 @@ export function decide(state: DataState, input: Input): Decision {
       }
       const decision = viaView(synced, input, null);
       if (entry.kind === 'missing' || entry.kind === 'skipped') {
-        return { ...decision, state: { ...decision.state, plugin: initialPlugin(), meta: null } };
+        return { ...decision, state: { ...decision.state, plugin: initialPlugin(), meta: null, pendingMeta: null, held: null } };
       }
       return decision;
     }
@@ -277,9 +320,13 @@ export function decide(state: DataState, input: Input): Decision {
         return pluginFetchFailed(state, input.token, input.message, input.code);
       }
       return viaView(state, { kind: 'fetchFailed', token: input.token, message: input.message }, null);
-    case 'rendered':
+    case 'held':
+      return holdDraw(state, input.token);
+    case 'rendered': {
+      if (state.held?.token === input.token) return decide(releaseHeld(state), input);
       if (ownsToken(state.plugin, input.token)) return pluginRendered(state, input.token, input.outcome);
       return viaView(state, input, null);
+    }
     case 'reportDone':
       return viaView(state, input, null);
     case 'unmount':
