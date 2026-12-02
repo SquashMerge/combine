@@ -163,6 +163,9 @@ export function TileChooser({
   const mounted = useRef(true);
   const enteredFrom = useRef<OptionKey | null>(null);
   const heldKey = useRef(keyHeld);
+  // The Enter that chose Describe may still be down: its auto-repeats must not type line feeds.
+  // Armed on each entry to the step, disarmed by the text box's first non-repeat keydown.
+  const textGuard = useRef(false);
   const [holding, setHolding] = useState(keyHeld);
   const [step, setStep] = useState<Step>('choices');
   const [starting, setStarting] = useState(false);
@@ -199,6 +202,7 @@ export function TileChooser({
   // entered from.
   useEffect(() => {
     if (step === 'describe') {
+      textGuard.current = true;
       textarea.current?.focus();
       return;
     }
@@ -264,10 +268,10 @@ export function TileChooser({
 
   function onTextKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (!event.repeat) {
-      if (heldKey.current) endHold();
+      textGuard.current = false;
       return;
     }
-    if (event.key === 'Enter' && heldKey.current) event.preventDefault();
+    if (event.key === 'Enter' && textGuard.current) event.preventDefault();
   }
 
   async function send() {

@@ -339,6 +339,15 @@ describe('TileChooser Describe step', () => {
     expect(fireEvent.keyDown(box, { key: 'Enter', repeat: true })).toBe(true);
   });
 
+  it('a_repeated_enter_that_chose_describe_by_keyboard_is_ignored_until_a_non_repeat_key', async () => {
+    mount();
+    fireEvent.click(option('describe'), { detail: 0 });
+    const box = screen.getByRole('textbox');
+    expect(fireEvent.keyDown(box, { key: 'Enter', repeat: true })).toBe(false);
+    expect(fireEvent.keyDown(box, { key: 'a' })).toBe(true);
+    expect(fireEvent.keyDown(box, { key: 'Enter', repeat: true })).toBe(true);
+  });
+
   it('send_is_disabled_for_blank_text_and_back_returns_to_describe', async () => {
     await toDescribe();
     expect(isDisabled(button('Send'))).toBe(true);
