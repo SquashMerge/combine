@@ -11,6 +11,7 @@ vi.mock('@tauri-apps/api/event', () => ({ listen }));
 const fixture = loadPanelsEventFixture();
 const host = 'host-1' as HostId;
 const REVISION = '9007199254740993' as DecimalU64;
+const RESULT = '9007199254740993' as DecimalU64;
 
 type Handler = (event: { payload: unknown }) => void;
 let handler: Handler | null;
@@ -325,6 +326,97 @@ describe('createTauriPanelPort', () => {
       await new Promise((r) => setTimeout(r, 0));
       emit(panelReply('3', 'a'));
       await expect(again).resolves.toMatchObject({ id: 'a' });
+    });
+  });
+
+  describe('data panels', () => {
+    it('fetchResult invokes get_panel_result with the result ID and resolves with the result', async () => {
+      invoke.mockImplementation(async () => {
+        queueMicrotask(() => emit(fixture.result));
+        return '14';
+      });
+      const port = createTauriPanelPort();
+      const result = await port.fetchResult(host, '/work', 'prs', RESULT, true);
+      expect(result).toMatchObject({ panel: 'prs', resultId: RESULT });
+      expect(invoke).toHaveBeenCalledWith('get_panel_result', {
+        hostId: host,
+        space: '/work',
+        panel: 'prs',
+        resultId: RESULT,
+      });
+    });
+
+    it('keeps at most 4 result requests unanswered per host, apart from panel fetches', async () => {
+      const ids = new Map<string, string>();
+      invoke.mockImplementation(async (cmd: string, args: { panel: string }) => {
+        ids.set(`${cmd}:${args.panel}`, String(ids.size + 20));
+        return String(ids.size + 19);
+      });
+      const port = createTauriPanelPort();
+      const results = Array.from({ length: 6 }, (_, n) =>
+        port.fetchResult(host, '/work', `r${n}`, RESULT, false),
+      );
+      port.fetchPanel(host, '/work', 'doc', false).catch(() => undefined);
+      await vi.waitFor(() => expect(ids.has('get_panel:doc')).toBe(true));
+      await vi.waitFor(() =>
+        expect([...ids.keys()].filter((key) => key.startsWith('get_panel_result:'))).toHaveLength(4),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+      expect([...ids.keys()].filter((key) => key.startsWith('get_panel_result:'))).toHaveLength(4);
+      emit(fixture.disconnected);
+      await expect(Promise.allSettled(results)).resolves.toHaveLength(6);
+    });
+
+    it('a result_gone refusal rejects with its code', async () => {
+      invoke.mockImplementationOnce(async () => {
+        queueMicrotask(() => emit({ ...fixture.error, request: '14', code: 'result_gone' }));
+        return '14';
+      });
+      const port = createTauriPanelPort();
+      await expect(port.fetchResult(host, '/work', 'prs', RESULT, false)).rejects.toMatchObject({
+        code: 'result_gone',
+      });
+    });
+
+    it('fetchExecutionManifest invokes get_execution_manifest and resolves with the manifest', async () => {
+      invoke.mockImplementation(async () => {
+        queueMicrotask(() => emit(fixture.manifest));
+        return '15';
+      });
+      const port = createTauriPanelPort();
+      const manifest = await port.fetchExecutionManifest(host, '/work', 'prs');
+      expect(manifest).toMatchObject({ panel: 'prs', manifestHash: 'cd'.repeat(32), approved: false });
+      expect(invoke).toHaveBeenCalledWith('get_execution_manifest', {
+        hostId: host,
+        space: '/work',
+        panel: 'prs',
+      });
+    });
+
+    it('approvePanel sends the hash it was given and resolves on approved', async () => {
+      invoke.mockImplementation(async () => {
+        queueMicrotask(() => emit(fixture.approved));
+        return '16';
+      });
+      const port = createTauriPanelPort();
+      await expect(port.approvePanel(host, '/work', 'prs', 'cd'.repeat(32))).resolves.toBeUndefined();
+      expect(invoke).toHaveBeenCalledWith('approve_panel', {
+        hostId: host,
+        space: '/work',
+        panel: 'prs',
+        manifestHash: 'cd'.repeat(32),
+      });
+    });
+
+    it('approvePanel rejects with manifest_changed', async () => {
+      invoke.mockImplementationOnce(async () => {
+        queueMicrotask(() => emit({ ...fixture.error, request: '16', code: 'manifest_changed' }));
+        return '16';
+      });
+      const port = createTauriPanelPort();
+      await expect(port.approvePanel(host, '/work', 'prs', 'cd'.repeat(32))).rejects.toMatchObject({
+        code: 'manifest_changed',
+      });
     });
   });
 });

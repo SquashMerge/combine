@@ -153,6 +153,15 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::Panel(panel) => {
                             events.panel_reply(host_id, PanelReply::Panel(panel));
                         }
+                        DaemonMessage::PanelResult(result) => {
+                            events.panel_reply(host_id, PanelReply::Result(result));
+                        }
+                        DaemonMessage::ExecutionManifest(manifest) => {
+                            events.panel_reply(host_id, PanelReply::Manifest(manifest));
+                        }
+                        DaemonMessage::PanelApproved(approved) => {
+                            events.panel_reply(host_id, PanelReply::Approved(approved));
+                        }
                         DaemonMessage::PanelClosed(closed) => {
                             events.panel_reply(host_id, PanelReply::Closed(closed));
                         }
@@ -265,8 +274,9 @@ mod tests {
         WatchLayout,
     };
     use combine_protocol::{
-        CreatedBy, GetPanel, Panel, PanelClosed, PanelLifetime, PanelPinned, PanelReopened,
-        PanelState, PanelSummary, Renderer,
+        CreatedBy, ExecutionManifest, GetPanel, Panel, PanelApproved, PanelClosed, PanelLifetime,
+        PanelPinned, PanelReopened, PanelResult, PanelState, PanelSummary, Renderer,
+        ResultDescriptor, ResultJson,
     };
 
     use super::super::attachments::StreamId;
@@ -1098,6 +1108,8 @@ mod tests {
             source: "# Notes\n".to_string(),
             state: PanelState::Validated,
             error: None,
+            descriptor: None,
+            result: None,
         }
     }
 
@@ -1117,6 +1129,7 @@ mod tests {
                 error: None,
                 created_by: Some(CreatedBy::User),
                 lifetime: PanelLifetime::Scratch,
+                plugin: None,
             }],
             closed: Vec::new(),
             skipped: Vec::new(),
@@ -1192,6 +1205,66 @@ mod tests {
         assert_eq!(
             recv(&received),
             LayoutEvent::PanelReply(host, PanelReply::Pinned(pinned))
+        );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    #[test]
+    fn panel_result_manifest_and_approval_reach_the_panel_sink() {
+        let (mut rig, received) = layout_rig();
+        let host = host_id(HOST_A);
+        let result = PanelResult {
+            request: RequestId(14),
+            space: "/work".to_string(),
+            panel: "prs".to_string(),
+            result_id: 3,
+            descriptor_hash: "ab".repeat(32),
+            descriptor: ResultDescriptor {
+                record_type: "combine/row@1".to_string(),
+                columns: None,
+                x_axis: None,
+            },
+            result: ResultJson::new("[]".to_string()).expect("result"),
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::PanelResult(result.clone())).expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host.clone(), PanelReply::Result(result))
+        );
+        let manifest = ExecutionManifest {
+            request: RequestId(15),
+            space: "/work".to_string(),
+            panel: "prs".to_string(),
+            manifest_hash: "cd".repeat(32),
+            approved: false,
+            manifest: "{}".to_string(),
+            params: Vec::new(),
+            unapproved_settings: Vec::new(),
+            also: Vec::new(),
+        };
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::ExecutionManifest(manifest.clone()),
+        )
+        .expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host.clone(), PanelReply::Manifest(manifest))
+        );
+        let approved = PanelApproved {
+            request: RequestId(16),
+            space: "/work".to_string(),
+            panel: "prs".to_string(),
+            manifest_hash: "cd".repeat(32),
+        };
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::PanelApproved(approved.clone()),
+        )
+        .expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host, PanelReply::Approved(approved))
         );
         assert_eq!(end_session(rig), SessionEnd::Closed);
     }

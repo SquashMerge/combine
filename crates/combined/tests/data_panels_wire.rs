@@ -1,0 +1,1163 @@
+#![cfg(feature = "test-support")]
+//! Data panels on the client wire: a plugin panel's result announced in `panels`, pulled in one
+//! frame with `get_panel_result`, its execution manifest and the user's approval, and the scratch
+//! records panel the daemon never places. Over the running server with a held loader engine.
+
+mod common;
+mod daemon_support;
+mod mcp_era;
+mod mcp_support;
+mod panel_support;
+mod plugin_support;
+
+use std::collections::BTreeMap;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use combine_protocol::{
+    read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, ClientMessage,
+    DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetPanelResult,
+    PanelLifetime, PanelState, ParamSource, RefreshKind, Renderer, RequestId, ResultMark, TermId,
+    WatchLayout, WireMessage,
+};
+use combined::adapters::fs::host_trust::FsHostTrust;
+use combined::core::{
+    descriptor_hash, panel_result, records_file, ColumnSpec, Descriptor, DescriptorSpec, LastGood,
+    PanelCreate, RecordTypeRegistry, TrustView, RESULT_MAX_BYTES,
+};
+use combined::model::{
+    parse_space_settings, plugin_hash, Lifetime, Millis, Origin, PanelBody, PluginInstall, Release,
+    Scope, SpaceId, TrustFile,
+};
+use combined::ports::HostTrust;
+use combined::testing::{attach, HeldLoaderEngine, ShortTempDir, WireClient};
+use panel_support::{markdown, named, WAIT};
+use plugin_support::{
+    as_of_ms, entry, finished_ms, layout_names, log_result, row_result, settings_text, World,
+    QUIET, SETTINGS,
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+fn announced(world: &World, id: &str) -> combine_protocol::ResultAnnouncement {
+    world
+        .entry_until(id, |panel| {
+            panel
+                .plugin
+                .as_ref()
+                .is_some_and(|plugin| plugin.announcement.is_some())
+        })
+        .plugin
+        .unwrap()
+        .announcement
+        .unwrap()
+}
+
+fn is_hex(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn expect_error(result: Result<impl std::fmt::Debug, ErrorMessage>, code: ErrorCode) -> String {
+    match result {
+        Err(error) => {
+            assert_eq!(error.code, code, "{error:?}");
+            error.message
+        }
+        Ok(answer) => panic!("expected {code:?}, got {answer:?}"),
+    }
+}
+
+#[test]
+fn a_finished_run_is_announced_in_the_panels_push() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    let untrusted = world.watch_entry("p", |panel| panel.state == PanelState::Untrusted);
+    assert_eq!(untrusted.renderer, Renderer::Records);
+    assert_eq!(untrusted.lifetime, PanelLifetime::Persistent);
+    let plugin = untrusted.plugin.unwrap();
+    assert_eq!(plugin.reference, "jira@1/log");
+    assert!(plugin.announcement.is_none());
+
+    world.approve_directly("p");
+    assert!(world.engine.wait_for_runs(1));
+    let text = log_result(3);
+    world.finish(0, &text);
+
+    let done = world.entry_until("p", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.announcement.is_some())
+    });
+    assert_eq!(done.state, PanelState::Validated);
+    assert_eq!(done.error, None);
+    let plugin = done.plugin.unwrap();
+    assert_eq!(plugin.refresh.unwrap().policy, RefreshKind::Manual);
+    assert!(is_hex(&plugin.manifest_hash.unwrap()));
+    let announcement = plugin.announcement.unwrap();
+    assert_eq!(announcement.result_id, 1);
+    assert!(announcement.generation >= 1);
+    assert!(is_hex(&announcement.descriptor_hash));
+    assert_eq!(announcement.record_type, "combine/log@1");
+    assert_eq!(announcement.bytes, text.len() as u64);
+    assert_eq!(
+        (
+            announcement.records,
+            announcement.errors,
+            announcement.records_capped
+        ),
+        (3, 0, false)
+    );
+    assert_eq!(announcement.as_of_ms, as_of_ms());
+    assert_eq!(announcement.finished_ms, finished_ms());
+    assert_eq!(announcement.mark, ResultMark::Current);
+}
+
+#[test]
+fn a_run_pushes_panels_without_a_timer() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch_entry("p", |panel| panel.state == PanelState::Untrusted);
+    world.approve_directly("p");
+    let running = world.entry_until("p", |panel| panel.state == PanelState::Validating);
+    assert!(running.plugin.unwrap().announcement.is_none());
+    assert!(world.engine.wait_for_runs(1));
+
+    // The run is queued, then running: neither is shown, so nothing is pushed.
+    assert_eq!(world.quiet_panels(), None);
+    world.finish(0, &log_result(1));
+    announced(&world, "p");
+    assert_eq!(world.quiet_panels(), None);
+}
+
+#[test]
+fn revocation_clears_the_announcement_at_once() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &log_result(1));
+    announced(&world, "p");
+
+    world
+        .trust
+        .break_plugin(&world.plugin_hash.clone(), "files changed");
+    let revoked = world.entry_until("p", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.announcement.is_none())
+    });
+    assert_eq!(revoked.state, PanelState::Failed);
+    assert_eq!(revoked.error.unwrap().code, "plugin_unavailable");
+}
+
+#[test]
+fn a_manifest_change_clears_the_announcement() {
+    let mut world = World::start();
+    world.write(SETTINGS, &settings_text("PROJ"));
+    world.panel("p", "jira@1/proj");
+    world.watch();
+    world.run_to_result("p", 0, &log_result(1));
+    announced(&world, "p");
+
+    world.write(SETTINGS, &settings_text("OTHER"));
+    let changed = world.entry_until("p", |panel| panel.state == PanelState::Untrusted);
+    assert!(changed.plugin.unwrap().announcement.is_none());
+}
+
+#[test]
+fn an_evicted_result_clears_its_announcement() {
+    let one = log_result(2).len();
+    let mut world = World::holding(one + one / 2);
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &log_result(2));
+    announced(&world, "p");
+    // q shares p's manifest, so p's approval would make both runnable at once and their runs
+    // reach the engine in either order. Writing q only now makes its run the engine's second.
+    world.panel("q", "jira@1/log");
+    world.run_to_result("q", 1, &log_result(2));
+
+    // A push from before q was written has no entry for it, so look q up without `entry`.
+    let panels = world.panels_until(|panels| {
+        panels.panels.iter().any(|panel| {
+            panel.id == "q"
+                && panel
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.announcement.is_some())
+        })
+    });
+    let evicted = entry(&panels, "p");
+    assert_eq!(evicted.state, PanelState::Validated);
+    assert!(evicted.plugin.as_ref().unwrap().announcement.is_none());
+}
+
+#[test]
+fn the_result_is_pulled_in_one_frame_byte_for_byte() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    // Spaces, escapes and a solidus the loader wrote that a re-encoding would change.
+    let first = r#"{"at":"2023-11-14T22:13:20.000Z","text":"caf\u00e9 \"q\" \/ end"}"#;
+    let line = format!(
+        r#"{{"at":"2023-11-14T22:13:20.000Z","text":"{}"}}"#,
+        "z".repeat(3_000)
+    );
+    let rest = vec![line; 100].join(" , ");
+    let text = format!(
+        r#"{{"type":"combine/log@1", "records":[ {first} , {rest} ],"as_of":"2023-11-14T22:13:20.500Z"}}"#
+    );
+    assert!(text.len() > 300_000);
+    world.run_to_result("p", 0, &text);
+    let announcement = announced(&world, "p");
+
+    let result = world.result("p", announcement.result_id).unwrap();
+    assert_eq!(result.result.as_str(), text);
+    assert_eq!(result.result_id, announcement.result_id);
+    assert_eq!(result.descriptor_hash, announcement.descriptor_hash);
+    assert_eq!(result.descriptor.record_type, "combine/log@1");
+    assert_eq!(result.descriptor.columns, None);
+    assert_eq!(result.descriptor.x_axis, None);
+    let frame = DaemonMessage::PanelResult(result).encode().unwrap();
+    assert!(
+        frame
+            .windows(text.len())
+            .any(|window| window == text.as_bytes()),
+        "the frame doesn't carry the result's text as it was"
+    );
+}
+
+#[test]
+fn a_superseded_result_is_result_gone() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &log_result(1));
+    let first = announced(&world, "p");
+    world.refresh("p");
+    assert!(world.engine.wait_for_runs(2));
+    world.finish(1, &log_result(2));
+    let second = world
+        .entry_until("p", |panel| {
+            panel
+                .plugin
+                .as_ref()
+                .and_then(|plugin| plugin.announcement.as_ref())
+                .is_some_and(|announcement| announcement.result_id > first.result_id)
+        })
+        .plugin
+        .unwrap()
+        .announcement
+        .unwrap();
+    assert_eq!(second.result_id, first.result_id + 1);
+
+    let message = expect_error(world.result("p", first.result_id), ErrorCode::ResultGone);
+    assert_eq!(
+        message,
+        format!(
+            "the result {} is no longer the panel's current result",
+            first.result_id
+        )
+    );
+    assert!(world.result("p", second.result_id).is_ok());
+    expect_error(world.result("p", 999), ErrorCode::ResultGone);
+}
+
+#[test]
+fn a_fifth_result_request_in_flight_is_refused() {
+    let mut world = World::flushing(Duration::from_millis(300));
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &log_result(1));
+    let id = announced(&world, "p").result_id;
+
+    // The push that carried the announcement was the last flush: these five arrive inside the
+    // next flush's wait, so four are unanswered when the fifth comes.
+    let asked: Vec<RequestId> = (0..5).map(|_| world.send_result_request("p", id)).collect();
+    let mut results = Vec::new();
+    let mut refused = Vec::new();
+    let deadline = Instant::now() + WAIT;
+    while results.len() + refused.len() < 5 && Instant::now() < deadline {
+        match world.client.recv_within(Duration::from_millis(100)) {
+            Some(DaemonMessage::PanelResult(result)) => results.push(result.request),
+            Some(DaemonMessage::Error(error)) => refused.push(error),
+            _ => {}
+        }
+    }
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].code, ErrorCode::InvalidRequest);
+    assert_eq!(refused[0].request, Some(asked[4]));
+    assert_eq!(
+        refused[0].message,
+        "too many result requests in flight; the limit is 4"
+    );
+    assert_eq!(results, asked[..4]);
+}
+
+/// A log result of about 840 KB, far more than a socket buffers.
+fn big_log_result() -> String {
+    let line = format!(
+        r#"{{"at":"2023-11-14T22:13:20.000Z","text":"{}"}}"#,
+        "w".repeat(3_000)
+    );
+    let text = format!(
+        r#"{{"type":"combine/log@1","records":[{}],"as_of":"2023-11-14T22:13:20.500Z"}}"#,
+        vec![line; 280].join(",")
+    );
+    assert!(text.len() > 800_000 && text.len() <= RESULT_MAX_BYTES);
+    text
+}
+
+/// A client that reads only when asked: until then the daemon's writes to it pile up, and a
+/// frame larger than the socket buffers stays partly written.
+struct PausedClient {
+    stream: UnixStream,
+    space: String,
+    /// The byte read to see that the daemon had started writing.
+    ahead: Vec<u8>,
+}
+
+impl PausedClient {
+    /// Connected, watching the world's space, with the watch's answer read.
+    fn watching(world: &World) -> PausedClient {
+        let stream = daemon_support::connect_and_never_read(&world.rig.socket);
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        let mut client = PausedClient {
+            stream,
+            space: world.space.0.clone(),
+            ahead: Vec::new(),
+        };
+        client.send(&[ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(1),
+            space: client.space.clone(),
+        })]);
+        loop {
+            if let DaemonMessage::Panels(panels) = client.recv() {
+                if panels.request == Some(RequestId(1)) {
+                    break;
+                }
+            }
+        }
+        client
+    }
+
+    /// Attached to `term`, with everything up to `started` and the screen that follows it read.
+    fn attach(&mut self, term: &TermId) {
+        self.send(&[ClientMessage::Attach(Attach {
+            request: RequestId(2),
+            terminal: term.clone(),
+            options: AttachRequestOptions {
+                cols: 80,
+                rows: 24,
+                display: Display {
+                    foreground: "#d4d4d4".to_string(),
+                    background: "#1e1e1e".to_string(),
+                    cursor_color: "#ffffff".to_string(),
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                observe: false,
+                history: 0,
+            },
+            instance: None,
+        })]);
+        while !matches!(self.recv(), DaemonMessage::Started(_)) {}
+        while !matches!(self.recv(), DaemonMessage::Data(_)) {}
+    }
+
+    fn pull(&self, request: u64, result_id: u64) -> ClientMessage {
+        ClientMessage::GetPanelResult(GetPanelResult {
+            request: RequestId(request),
+            space: self.space.clone(),
+            panel: "p".to_owned(),
+            result_id,
+        })
+    }
+
+    /// Sends `messages` in one write.
+    fn send(&mut self, messages: &[ClientMessage]) {
+        let mut bytes = Vec::new();
+        for message in messages {
+            write_message(&mut bytes, message).unwrap();
+        }
+        self.stream.write_all(&bytes).unwrap();
+        self.stream.flush().unwrap();
+    }
+
+    /// Waits, still not reading what follows, until the daemon has written something.
+    fn wait_for_bytes(&mut self) {
+        assert!(self.ahead.is_empty());
+        self.stream.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + WAIT;
+        let mut byte = [0u8; 1];
+        loop {
+            match self.stream.read(&mut byte) {
+                Ok(1) => break,
+                Ok(_) => panic!("the daemon closed the connection"),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "the daemon never wrote");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        self.stream.set_nonblocking(false).unwrap();
+        self.ahead.push(byte[0]);
+    }
+
+    fn recv(&mut self) -> DaemonMessage {
+        let ahead = std::mem::take(&mut self.ahead);
+        let mut reader = ahead.as_slice().chain(&self.stream);
+        read_message::<DaemonMessage, _>(&mut reader)
+            .unwrap()
+            .expect("a message")
+    }
+}
+
+/// An answer the writer is still writing is unanswered: with one result partly written to a
+/// client that has stopped reading, only three more pulls are taken, so at most four results
+/// are outstanding end to end.
+#[test]
+fn a_result_still_being_written_counts_toward_the_limit() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &big_log_result());
+    let id = announced(&world, "p").result_id;
+    let mut paused = PausedClient::watching(&world);
+
+    paused.send(&[paused.pull(10, id)]);
+    paused.wait_for_bytes();
+    let more: Vec<ClientMessage> = (11..16).map(|request| paused.pull(request, id)).collect();
+    paused.send(&more);
+
+    let mut results = Vec::new();
+    let mut refused = Vec::new();
+    while results.len() + refused.len() < 6 {
+        match paused.recv() {
+            DaemonMessage::PanelResult(result) => results.push(result.request.0),
+            DaemonMessage::Error(error) => refused.push(error),
+            _ => {}
+        }
+    }
+    assert_eq!(results, [10, 11, 12, 13]);
+    let refused: Vec<(Option<RequestId>, ErrorCode, &str)> = refused
+        .iter()
+        .map(|error| (error.request, error.code, error.message.as_str()))
+        .collect();
+    let message = "too many result requests in flight; the limit is 4";
+    assert_eq!(
+        refused,
+        [
+            (Some(RequestId(14)), ErrorCode::InvalidRequest, message),
+            (Some(RequestId(15)), ErrorCode::InvalidRequest, message),
+        ]
+    );
+}
+
+/// The writer may still be writing a batch it has taken: a second result isn't handed to it
+/// behind the first, so terminal output that arises meanwhile waits behind one result frame,
+/// not two.
+#[test]
+fn output_waits_behind_one_result_while_the_writer_is_busy() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &big_log_result());
+    let id = announced(&world, "p").result_id;
+    let term = world.term.clone();
+    let mut paused = PausedClient::watching(&world);
+    paused.attach(&term);
+
+    paused.send(&[paused.pull(10, id)]);
+    paused.wait_for_bytes();
+    // A second pull while the first frame is going out, then a few flushes for it.
+    paused.send(&[paused.pull(11, id)]);
+    std::thread::sleep(Duration::from_millis(100));
+    world.rig.control.emit(&term, b"output behind one frame");
+    std::thread::sleep(Duration::from_millis(100));
+    paused.send(&[paused.pull(12, id)]);
+
+    let mut seen = Vec::new();
+    let mut output = Vec::new();
+    while !seen.contains(&"result 12") {
+        match paused.recv() {
+            DaemonMessage::PanelResult(result) => seen.push(match result.request.0 {
+                10 => "result 10",
+                11 => "result 11",
+                12 => "result 12",
+                other => panic!("an answer to {other}"),
+            }),
+            DaemonMessage::Data(data) => {
+                output.extend_from_slice(&data.bytes);
+                if seen.last() != Some(&"data") {
+                    seen.push("data");
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["result 10", "data", "result 11", "result 12"],
+        "{:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert!(output.ends_with(b"output behind one frame"));
+}
+
+#[test]
+fn a_result_is_written_after_the_output_queued_with_it() {
+    let mut world = World::flushing(Duration::from_millis(500));
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &log_result(1));
+    let id = announced(&world, "p").result_id;
+    let term = world.term.clone();
+    attach(&mut world.client, &term);
+    // A flush of its own, so what follows waits for the next one.
+    world.wait_manifest("p");
+
+    world
+        .rig
+        .control
+        .emit(&term, b"output queued with the result");
+    world.send_result_request("p", id);
+    world.send_result_request("p", id);
+
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + WAIT;
+    while seen.iter().filter(|(kind, _)| *kind == "result").count() < 2 && Instant::now() < deadline
+    {
+        if let Some((at, message)) = world.client.recv_timed(Duration::from_millis(100)) {
+            match message {
+                DaemonMessage::Data(_) => seen.push(("data", at)),
+                DaemonMessage::PanelResult(_) => seen.push(("result", at)),
+                _ => {}
+            }
+        }
+    }
+    let kinds: Vec<&str> = seen.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(kinds, ["data", "result", "result"], "{kinds:?}");
+    // At most one per flush: the second waits for the next one.
+    let gap = seen[2].1.duration_since(seen[1].1);
+    assert!(gap >= Duration::from_millis(300), "gap {gap:?}");
+}
+
+#[test]
+fn only_a_watching_connection_gets_a_result() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &log_result(1));
+    let id = announced(&world, "p").result_id;
+
+    let mut stranger = world.rig.client();
+    stranger.send(&combine_protocol::ClientMessage::GetPanelResult(
+        combine_protocol::GetPanelResult {
+            request: RequestId(1),
+            space: world.space.0.clone(),
+            panel: "p".to_owned(),
+            result_id: id,
+        },
+    ));
+    match stranger.recv() {
+        DaemonMessage::Error(error) => {
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+            assert_eq!(error.message, "the connection isn't watching that space");
+            assert_eq!(error.request, Some(RequestId(1)));
+        }
+        other => panic!("expected an error, got {other:?}"),
+    }
+
+    stranger.send(&combine_protocol::ClientMessage::GetPanelResult(
+        combine_protocol::GetPanelResult {
+            request: RequestId(2),
+            space: "/nowhere".to_owned(),
+            panel: "p".to_owned(),
+            result_id: id,
+        },
+    ));
+    match stranger.recv() {
+        DaemonMessage::Error(error) => assert_eq!(error.code, ErrorCode::UnknownSpace),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    assert!(world.result("p", id).is_ok());
+}
+
+#[test]
+fn the_largest_result_reply_fits_one_frame() {
+    // The worst case of Sizes: a result at the cap, 32 columns of 612 bytes, a space of control
+    // characters and a panel ID of escaped characters.
+    let columns: Vec<(String, String)> = (0..32)
+        .map(|n| (format!("c{n:02}{}", "a".repeat(61)), "\u{1}".repeat(85)))
+        .collect();
+    let specs: Vec<ColumnSpec<'_>> = columns
+        .iter()
+        .map(|(id, label)| ColumnSpec {
+            id,
+            label,
+            column_type: "text",
+        })
+        .collect();
+    let descriptor = Descriptor::check(&DescriptorSpec {
+        record_type: "combine/row@1",
+        paging: None,
+        columns: Some(specs),
+        x_axis: None,
+        plugin: None,
+    })
+    .unwrap();
+    let text = format!(r#"{{"x":"{}"}}"#, "a".repeat(RESULT_MAX_BYTES - 8));
+    assert_eq!(text.len(), RESULT_MAX_BYTES);
+    let good = LastGood {
+        result_id: u64::MAX,
+        generation: u64::MAX,
+        manifest_hash: "0".repeat(64),
+        finished_unix_ms: u64::MAX,
+        finished_at: Millis(0),
+        as_of_unix_ms: u64::MAX,
+        records: Some(0),
+        errors: Some(0),
+        bytes: text.len(),
+        text: Arc::from(text.as_str()),
+        descriptor_hash: descriptor_hash(&descriptor),
+        descriptor: Arc::new(descriptor),
+    };
+    let space = SpaceId("\u{1}".repeat(4_096));
+    let panel = "\"".repeat(255);
+    let message = panel_result(RequestId(u64::MAX), &space, &panel, &good).unwrap();
+    let frame = DaemonMessage::PanelResult(message).encode().unwrap();
+    assert!(frame.len() > 1_000_000, "{}", frame.len());
+}
+
+#[test]
+fn a_failed_run_marks_the_kept_result_failed() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.run_to_result("p", 0, &log_result(1));
+    let first = announced(&world, "p");
+    assert_eq!(first.mark, ResultMark::Current);
+
+    world.refresh("p");
+    assert!(world.engine.wait_for_runs(2));
+    world.engine.finish(
+        1,
+        Ok(combined::ports::LoaderRun {
+            output: combined::ports::LoaderOutput::Failed(combined::ports::LoaderFailure {
+                code: combined::ports::RunErrorCode::LoaderError,
+                summary: "the loader threw".to_owned(),
+                loader_message: Some("secret".to_owned()),
+            }),
+            trace: combined::ports::Trace::new(),
+            finished_ms: finished_ms(),
+        }),
+    );
+    let failed = world.entry_until("p", |panel| panel.state == PanelState::Failed);
+    let error = failed.error.unwrap();
+    assert_eq!(error.code, "loader_error");
+    assert!(!error.message.contains("secret"));
+    assert_eq!(
+        (error.line, error.column, error.snippet),
+        (None, None, None)
+    );
+    let kept = failed.plugin.unwrap().announcement.unwrap();
+    assert_eq!(kept.result_id, first.result_id);
+    assert_eq!(kept.mark, ResultMark::Failed);
+    assert!(world.result("p", first.result_id).is_ok());
+}
+
+#[test]
+fn records_capped_at_the_table_cap() {
+    let mut world = World::start();
+    world.panel("r", "jira@1/rows");
+    world.watch();
+    world.run_to_result("r", 0, &row_result(1_000));
+    let full = announced(&world, "r");
+    assert_eq!(full.records, 1_000);
+    assert!(full.records_capped);
+
+    world.refresh("r");
+    assert!(world.engine.wait_for_runs(2));
+    world.finish(1, &row_result(999));
+    let short = world
+        .entry_until("r", |panel| {
+            panel
+                .plugin
+                .as_ref()
+                .and_then(|plugin| plugin.announcement.as_ref())
+                .is_some_and(|announcement| announcement.result_id > full.result_id)
+        })
+        .plugin
+        .unwrap()
+        .announcement
+        .unwrap();
+    assert_eq!(short.records, 999);
+    assert!(!short.records_capped);
+}
+
+#[test]
+fn an_unapproved_panel_is_untrusted_with_its_hash() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    let untrusted = world.watch_entry("p", |panel| panel.state == PanelState::Untrusted);
+    assert_eq!(untrusted.error.unwrap().code, "untrusted");
+    let plugin = untrusted.plugin.unwrap();
+    let hash = plugin.manifest_hash.unwrap();
+    assert!(is_hex(&hash));
+    assert_eq!(world.wait_manifest("p").manifest_hash, hash);
+    assert!(plugin.announcement.is_none());
+    assert_eq!(world.engine.runs(), 0);
+}
+
+#[test]
+fn a_missing_plugin_is_failed_with_plugin_missing() {
+    let mut world = World::start();
+    world.panel("ghost", "nope@1/log");
+    let failed = world.watch_entry("ghost", |panel| panel.state == PanelState::Failed);
+    assert_eq!(failed.error.unwrap().code, "plugin_missing");
+    assert_eq!(failed.renderer, Renderer::Records);
+    let plugin = failed.plugin.unwrap();
+    assert_eq!(plugin.reference, "nope@1/log");
+    assert_eq!(plugin.refresh, None);
+    assert_eq!(plugin.manifest_hash, None);
+    assert_eq!(plugin.announcement, None);
+}
+
+#[test]
+fn a_scratch_records_panel_is_never_placed() {
+    let mut world = World::start();
+    let registry = RecordTypeRegistry::shipped().unwrap();
+    let descriptor = Descriptor::check(&DescriptorSpec {
+        record_type: "combine/log@1",
+        paging: None,
+        columns: None,
+        x_axis: None,
+        plugin: None,
+    })
+    .unwrap();
+    let file = records_file(registry, &descriptor, &log_result(2)).unwrap();
+    world
+        .rig
+        .create(PanelCreate {
+            id: Some("rec".to_owned()),
+            lifetime: Lifetime::Scratch,
+            body: PanelBody::Static(Renderer::Records),
+            title: None,
+            idempotency_key: None,
+            created_by: None,
+            placement: None,
+            content: file,
+        })
+        .unwrap();
+    world.rig.wait_state("rec", PanelState::Validated);
+    let doc = world.rig.create(named("doc", markdown("# one"))).unwrap();
+    world.rig.wait_state(&doc.id, PanelState::Validated);
+
+    assert_eq!(world.placed(1), ["doc"]);
+    std::thread::sleep(QUIET);
+    let panels = world.watch();
+    let listed = entry(&panels, "rec");
+    assert_eq!(listed.renderer, Renderer::Records);
+    assert_eq!(listed.lifetime, PanelLifetime::Scratch);
+    assert_eq!(listed.state, PanelState::Validated);
+    assert!(listed.plugin.is_none());
+    let (layout, _) = panel_support::watch_panels(&mut world.client, &world.space, 3);
+    assert_eq!(layout_names(&layout), ["doc"]);
+}
+
+#[test]
+fn get_execution_manifest_shows_what_the_cli_shows() {
+    let mut world = World::start();
+    world.write(SETTINGS, &settings_text("PROJ"));
+    world.panel("a", "jira@1/proj");
+    world.panel("b", "jira@1/proj");
+    world.panel("c", "jira@1/log");
+    world.watch();
+
+    let manifest = world.wait_manifest("a");
+    let status = world.mcp.tool("panel_status", json!({"panel": "a"}));
+    assert!(!status.is_error, "{:?}", status.body);
+    let trust = &status.body["trust"];
+    assert_eq!(manifest.manifest, trust["manifest"].as_str().unwrap());
+    assert_eq!(
+        manifest.manifest_hash,
+        trust["manifest_hash"].as_str().unwrap()
+    );
+    assert_eq!(
+        manifest.manifest_hash,
+        combined::model::ContentHash(Sha256::digest(manifest.manifest.as_bytes()).into()).to_hex()
+    );
+    assert!(!manifest.approved);
+    assert_eq!(manifest.also, ["b"]);
+    assert_eq!(
+        json!(manifest.unapproved_settings),
+        trust["unapproved_settings"]
+    );
+    assert_eq!(manifest.unapproved_settings, ["jira.project"]);
+    assert_eq!(manifest.params.len(), 1);
+    let param = &manifest.params[0];
+    assert_eq!(
+        (param.name.as_str(), param.from),
+        ("project", ParamSource::Setting)
+    );
+    assert_eq!(param.value, json!("PROJ"));
+    assert_eq!(param.setting.as_deref(), Some("jira.project"));
+    let shown = &status.body["params"][0];
+    assert_eq!(shown["name"], "project");
+    assert_eq!(shown["value"], param.value);
+    assert_eq!(shown["from"], "setting");
+    assert_eq!(shown["setting"], "jira.project");
+
+    let other = world.wait_manifest("c");
+    assert_ne!(other.manifest_hash, manifest.manifest_hash);
+    assert!(other.also.is_empty());
+}
+
+#[test]
+fn approve_records_a_user_approval_and_the_panel_runs() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    let hash = world.wait_manifest("p").manifest_hash;
+    assert_eq!(world.engine.runs(), 0);
+
+    assert_eq!(world.approve_with("p", &hash).unwrap(), hash);
+    let recorded = world.trust.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].origin, Origin::User);
+    assert_eq!(recorded[0].hash, hash);
+    assert_eq!(recorded[0].panel, "p");
+    assert_eq!(recorded[0].space, world.space.0);
+    assert!(world.engine.wait_for_runs(1));
+    world.finish(0, &log_result(1));
+    announced(&world, "p");
+}
+
+#[test]
+fn approve_also_approves_the_settings_values_read() {
+    let mut world = World::start();
+    world.write(SETTINGS, &settings_text("PROJ"));
+    world.panel("a", "jira@1/proj");
+    world.watch();
+    let manifest = world.wait_manifest("a");
+    assert_eq!(manifest.unapproved_settings, ["jira.project"]);
+
+    world.approve_with("a", &manifest.manifest_hash).unwrap();
+    let recorded = world.trust.recorded();
+    assert_eq!(
+        recorded[0].settings,
+        BTreeMap::from([("jira.project".to_owned(), json!("PROJ"))])
+    );
+    let after = world.wait_manifest("a");
+    assert!(after.approved);
+    assert!(after.unapproved_settings.is_empty());
+}
+
+/// A change to the settings is known while its read is held: the manifest last evaluated may be
+/// stale, so it is neither shown nor approved, and nothing is written to trust.json.
+#[test]
+fn a_held_settings_read_shows_and_approves_no_manifest() {
+    let (mut world, store) = World::stalling();
+    world.write(SETTINGS, &settings_text("PROJ"));
+    world.panel("a", "jira@1/proj");
+    world.watch();
+    let shown = world.wait_manifest("a").manifest_hash;
+
+    let stall = store.stall(&world.space, SETTINGS);
+    world.write(SETTINGS, &settings_text("OTHER"));
+    let deadline = Instant::now() + WAIT;
+    while !store.entered() {
+        assert!(Instant::now() < deadline, "the settings read never started");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        expect_error(world.manifest("a"), ErrorCode::InvalidRequest),
+        "the panel a has no execution manifest yet: a change to the space's settings or plugin \
+         lockfile is still being read"
+    );
+    assert_eq!(
+        expect_error(world.approve_with("a", &shown), ErrorCode::ManifestChanged),
+        "the execution manifest of panel a changed since it was shown; review it again"
+    );
+    assert!(world.trust.recorded().is_empty());
+
+    stall.release();
+    let deadline = Instant::now() + WAIT;
+    let fresh = loop {
+        if let Ok(manifest) = world.manifest("a") {
+            if manifest.manifest_hash != shown {
+                break manifest;
+            }
+        }
+        assert!(Instant::now() < deadline, "the manifest never changed");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    expect_error(world.approve_with("a", &shown), ErrorCode::ManifestChanged);
+    assert!(world.trust.recorded().is_empty());
+    assert_eq!(world.engine.runs(), 0);
+    assert_eq!(
+        world.approve_with("a", &fresh.manifest_hash).unwrap(),
+        fresh.manifest_hash
+    );
+    let recorded = world.trust.recorded();
+    assert_eq!(
+        recorded[0].settings,
+        BTreeMap::from([("jira.project".to_owned(), json!("OTHER"))])
+    );
+}
+
+#[test]
+fn a_changed_manifest_is_manifest_changed() {
+    let mut world = World::start();
+    world.write(SETTINGS, &settings_text("PROJ"));
+    world.panel("a", "jira@1/proj");
+    world.watch();
+    let shown = world.wait_manifest("a").manifest_hash;
+
+    world.write(SETTINGS, &settings_text("OTHER"));
+    let deadline = Instant::now() + WAIT;
+    while world.wait_manifest("a").manifest_hash == shown {
+        assert!(Instant::now() < deadline, "the manifest never changed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let message = expect_error(world.approve_with("a", &shown), ErrorCode::ManifestChanged);
+    assert_eq!(
+        message,
+        "the execution manifest of panel a changed since it was shown; review it again"
+    );
+    assert!(world.trust.recorded().is_empty());
+    assert_eq!(world.engine.runs(), 0);
+}
+
+#[test]
+fn a_failed_trust_write_is_internal_and_approves_nothing() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    let hash = world.wait_manifest("p").manifest_hash;
+
+    world.trust.fail_records(true);
+    let message = expect_error(world.approve_with("p", &hash), ErrorCode::Internal);
+    assert!(
+        message.starts_with("couldn't record the approval in trust.json: ")
+            && message.ends_with("; nothing was approved"),
+        "{message}"
+    );
+    assert!(world.trust.recorded().is_empty());
+    assert!(!world.wait_manifest("p").approved);
+    std::thread::sleep(QUIET);
+    assert_eq!(world.engine.runs(), 0);
+
+    world.trust.fail_records(false);
+    assert_eq!(world.approve_with("p", &hash).unwrap(), hash);
+    assert!(world.engine.wait_for_runs(1));
+}
+
+#[test]
+fn an_approved_panel_is_answered_without_a_write() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    let hash = world.approve_directly("p");
+    assert!(world.engine.wait_for_runs(1));
+
+    assert_eq!(world.approve_with("p", &hash).unwrap(), hash);
+    assert!(world.trust.recorded().is_empty());
+}
+
+#[test]
+fn approve_is_refused_for_what_cant_be_approved() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.panel("ghost", "nope@1/log");
+    let doc = world.rig.create(named("doc", markdown("# one"))).unwrap();
+    world.rig.wait_state(&doc.id, PanelState::Validated);
+    world.watch();
+    let hash = world.wait_manifest("p").manifest_hash;
+
+    for bad in ["", "abc", &hash.to_uppercase(), &format!("{hash}0")] {
+        expect_error(world.approve_with("p", bad), ErrorCode::InvalidRequest);
+    }
+    assert_eq!(
+        expect_error(world.approve_with("doc", &hash), ErrorCode::InvalidRequest),
+        "the panel doc runs no code; there is nothing to approve"
+    );
+    assert_eq!(
+        expect_error(world.manifest("doc"), ErrorCode::InvalidRequest),
+        "the panel doc runs no code; it has no execution manifest"
+    );
+    assert_eq!(
+        expect_error(world.result("doc", 1), ErrorCode::InvalidRequest),
+        "the panel doc has no loader result; get_panel fetches it"
+    );
+    let message = expect_error(world.manifest("ghost"), ErrorCode::InvalidRequest);
+    assert!(
+        message.starts_with("the panel ghost has no execution manifest yet: "),
+        "{message}"
+    );
+    expect_error(
+        world.approve_with("ghost", &hash),
+        ErrorCode::InvalidRequest,
+    );
+    expect_error(world.approve_with("nobody", &hash), ErrorCode::UnknownPanel);
+    assert!(world.trust.recorded().is_empty());
+}
+
+/// A plugin whose one panel reads a number from the space's settings.
+const RATIO_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
+"panels":{"ratio":{"title":"Ratio","produces":"combine/log@1","loader":"l.js",
+  "params":{"type":"object","additionalProperties":false,"required":["ratio"],"properties":{
+    "ratio":{"type":"number","x-combine-setting":"jira.ratio"}}}}}}"#;
+
+/// The settings.json of a space whose `jira.ratio` is the JSON number `token`, as written.
+fn ratio_settings(token: &str) -> String {
+    format!(r#"{{"version":1,"settings":{{"jira.ratio":{token}}}}}"#)
+}
+
+/// The value `jira.ratio` has when settings.json holds `token`, read as the daemon reads it.
+fn ratio_read(token: &str) -> serde_json::Value {
+    parse_space_settings(ratio_settings(token).as_bytes())
+        .expect("the settings are valid")
+        .values["jira.ratio"]
+        .clone()
+}
+
+/// Whether `trust`, as it last read trust.json, approves `value` as the space's `jira.ratio`.
+fn ratio_approved(trust: &FsHostTrust, space: &str, value: &serde_json::Value) -> bool {
+    let snapshot = trust.current();
+    let overlay = BTreeMap::new();
+    TrustView {
+        file: &snapshot.file,
+        overlay: &overlay,
+    }
+    .value_approved(space, "jira.ratio", value)
+}
+
+/// A decimal setting approved on the wire survives trust.json: the filesystem trust writes the
+/// value and reads it back as the same number, so the value the user approved is the one known
+/// as approved, and its neighbouring double isn't.
+#[test]
+fn an_approved_decimal_setting_survives_trust_json() {
+    const READ: &str = "1.36634053942529654080e0";
+    const NEIGHBOUR: &str = "1.3663405394252963";
+    let config = ShortTempDir::new();
+    let files = [
+        ("plugin.json", RATIO_PLUGIN),
+        ("l.js", plugin_support::LOADER),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, t)| (*p, t.as_bytes())).collect();
+    let hash = plugin_hash(&refs);
+    for (path, text) in files {
+        let target = config.path().join("plugins").join(&hash).join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, text).unwrap();
+    }
+    let installed = TrustFile::empty()
+        .with_install(PluginInstall {
+            scope: Scope::Host,
+            name: "jira".to_owned(),
+            release: Release::parse("1.2.0").unwrap(),
+            hash,
+            at_ms: 1,
+        })
+        .unwrap();
+    std::fs::write(config.path().join("trust.json"), installed.encode()).unwrap();
+    let quiet: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_: &str| {});
+    let trust = FsHostTrust::unwatched(config.path(), quiet.clone());
+
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        options: mcp_support::wire_options(),
+        host_trust: Some(trust.clone()),
+        loader_engine: Some(Arc::new(HeldLoaderEngine::new())),
+        ..panel_support::PanelServerConfig::default()
+    });
+    rig.spawn_terminal();
+    let mut mcp =
+        mcp_support::McpWire::open(&rig, mcp_support::cwd_caller(&rig), mcp_era::Era::Legacy);
+    mcp.wait_loaded();
+    let space = rig.space.0.clone();
+    rig.store
+        .write_outside(&rig.space, SETTINGS, ratio_settings(READ).into_bytes());
+    rig.store.write_outside(
+        &rig.space,
+        &plugin_support::panel_path("r"),
+        plugin_support::panel_json("jira@1/ratio").into_bytes(),
+    );
+    let mut client = rig.client();
+    panel_support::watch_panels(&mut client, &rig.space, 1);
+
+    let answer = |client: &mut WireClient, message: ClientMessage, request: RequestId| {
+        client.send(&message);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let found = client.recv_within(left).expect("an answer");
+            let answers = match &found {
+                DaemonMessage::ExecutionManifest(manifest) => manifest.request == request,
+                DaemonMessage::PanelApproved(approved) => approved.request == request,
+                DaemonMessage::Error(error) => error.request == Some(request),
+                _ => false,
+            };
+            if answers {
+                return found;
+            }
+        }
+    };
+    let deadline = Instant::now() + WAIT;
+    let mut request = 100;
+    let manifest = loop {
+        request += 1;
+        let ask = ClientMessage::GetExecutionManifest(GetExecutionManifest {
+            request: RequestId(request),
+            space: space.clone(),
+            panel: "r".to_owned(),
+        });
+        match answer(&mut client, ask, RequestId(request)) {
+            DaemonMessage::ExecutionManifest(manifest) => break manifest,
+            other => assert!(Instant::now() < deadline, "no manifest: {other:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        manifest
+            .manifest
+            .contains(r#""jira.ratio":1.3663405394252965"#),
+        "{}",
+        manifest.manifest
+    );
+    assert_eq!(manifest.unapproved_settings, ["jira.ratio"]);
+    let read = ratio_read(READ);
+    let neighbour = ratio_read(NEIGHBOUR);
+    assert_ne!(read, neighbour);
+    assert!(!ratio_approved(&trust, &space, &read));
+
+    request += 1;
+    let approve = ClientMessage::ApprovePanel(ApprovePanel {
+        request: RequestId(request),
+        space: space.clone(),
+        panel: "r".to_owned(),
+        manifest_hash: manifest.manifest_hash.clone(),
+    });
+    match answer(&mut client, approve, RequestId(request)) {
+        DaemonMessage::PanelApproved(approved) => {
+            assert_eq!(approved.manifest_hash, manifest.manifest_hash)
+        }
+        other => panic!("expected panel_approved, got {other:?}"),
+    }
+    let written = std::fs::read_to_string(config.path().join("trust.json")).unwrap();
+    assert!(written.contains("1.3663405394252965"), "{written}");
+
+    assert!(ratio_approved(&trust, &space, &read));
+    assert!(!ratio_approved(&trust, &space, &neighbour));
+    let reopened = FsHostTrust::unwatched(config.path(), quiet);
+    assert!(ratio_approved(&reopened, &space, &read));
+    assert!(!ratio_approved(&reopened, &space, &neighbour));
+}

@@ -485,6 +485,8 @@ fn error_codes_encode_as_snake_case() {
         (ErrorCode::UnknownCaller, "unknown_caller"),
         (ErrorCode::PanelLimit, "panel_limit"),
         (ErrorCode::BackendMismatch, "backend_mismatch"),
+        (ErrorCode::ResultGone, "result_gone"),
+        (ErrorCode::ManifestChanged, "manifest_changed"),
         (ErrorCode::Internal, "internal"),
     ];
     for (code, name) in codes {
@@ -566,6 +568,9 @@ fn cursor_helper_names_each_event_cursor() {
         ("panels", None),
         ("panels_push", None),
         ("panel", None),
+        ("panel_result", None),
+        ("execution_manifest", None),
+        ("panel_approved", None),
         ("panel_closed", None),
         ("panel_pinned", None),
         ("panel_reopened", None),
@@ -573,6 +578,8 @@ fn cursor_helper_names_each_event_cursor() {
         ("mcp_daemon", None),
         ("error_unknown_panel", None),
         ("stale_panel_error", None),
+        ("result_gone_error", None),
+        ("manifest_changed_error", None),
         ("error_unknown_caller", None),
         ("error_panel_limit", None),
     ];

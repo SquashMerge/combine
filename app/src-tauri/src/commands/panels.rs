@@ -1,15 +1,23 @@
 //! Tauri commands and the event for a space's panels: the list that rides the layout watch,
-//! fetched panel sources, closing, pinning and reopening a panel, and the render status the webview
-//! reports back. Request IDs and revisions cross as `DecimalU64`.
+//! fetched panel sources, pulled results and execution manifests, approvals, closing, pinning and
+//! reopening a panel, and the render status the webview reports back. Request IDs, revisions,
+//! result IDs and generations cross as `DecimalU64`.
+//!
+//! A loader's result and a records panel's descriptor and result cross unchanged, as the raw JSON
+//! the daemon sent (descriptors keep their snake_case names), which the webview draws as text.
+//! An execution manifest's text, parameters, IDs and keys cross unchanged too, because the
+//! webview shows them as written and names the hash back in `approve_panel`.
 //!
 //! Panel IDs, space IDs and panel sources cross unchanged, because the webview names them back
 //! to the daemon and draws the source as written. An error's snippet is a piece of that source,
 //! so it keeps its indentation too. Every other text from a daemon is trimmed.
 
 use combine_protocol::{
-    ClientMessage, ClosePanel, ClosedPanel, CreatedBy, ErrorCode, GetPanel, HostId, Panel,
-    PanelError, PanelLifetime, PanelState, PanelSummary, Panels, PinPanel, RenderStatus, Renderer,
-    ReopenPanel, ReportRender, SkippedPanel,
+    ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreatedBy, ErrorCode, ExecutionManifest,
+    GetExecutionManifest, GetPanel, GetPanelResult, HostId, ManifestParam, Panel, PanelError,
+    PanelLifetime, PanelRefresh, PanelResult, PanelState, PanelSummary, Panels, PinPanel,
+    PluginPanel, RefreshKind, RenderStatus, Renderer, ReopenPanel, ReportRender,
+    ResultAnnouncement, ResultDescriptor, ResultJson, ResultMark, SkippedPanel,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -71,6 +79,78 @@ impl From<CreatedBy> for IpcCreatedBy {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IpcPanelRefresh {
+    pub policy: RefreshKind,
+    pub interval_secs: Option<u32>,
+}
+
+impl From<PanelRefresh> for IpcPanelRefresh {
+    fn from(refresh: PanelRefresh) -> Self {
+        IpcPanelRefresh {
+            policy: refresh.policy,
+            interval_secs: refresh.interval_secs,
+        }
+    }
+}
+
+/// What a plugin panel's entry says about its current result. The IDs cross as `DecimalU64`; the
+/// counts and times are far below 2^53.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcResultAnnouncement {
+    pub result_id: DecimalU64,
+    pub generation: DecimalU64,
+    pub descriptor_hash: String,
+    pub record_type: String,
+    pub bytes: u64,
+    pub records: u64,
+    pub errors: u64,
+    pub records_capped: bool,
+    pub as_of_ms: u64,
+    pub finished_ms: u64,
+    pub mark: ResultMark,
+}
+
+impl From<ResultAnnouncement> for IpcResultAnnouncement {
+    fn from(announcement: ResultAnnouncement) -> Self {
+        IpcResultAnnouncement {
+            result_id: DecimalU64(announcement.result_id),
+            generation: DecimalU64(announcement.generation),
+            descriptor_hash: display_text(&announcement.descriptor_hash),
+            record_type: display_text(&announcement.record_type),
+            bytes: announcement.bytes,
+            records: announcement.records,
+            errors: announcement.errors,
+            records_capped: announcement.records_capped,
+            as_of_ms: announcement.as_of_ms,
+            finished_ms: announcement.finished_ms,
+            mark: announcement.mark,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcPluginPanel {
+    pub reference: String,
+    pub refresh: Option<IpcPanelRefresh>,
+    pub manifest_hash: Option<String>,
+    pub announcement: Option<IpcResultAnnouncement>,
+}
+
+impl From<PluginPanel> for IpcPluginPanel {
+    fn from(plugin: PluginPanel) -> Self {
+        IpcPluginPanel {
+            reference: display_text(&plugin.reference),
+            refresh: plugin.refresh.map(Into::into),
+            manifest_hash: plugin.manifest_hash.map(|hash| display_text(&hash)),
+            announcement: plugin.announcement.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IpcPanelSummary {
     pub id: String,
     pub title: Option<String>,
@@ -80,6 +160,7 @@ pub struct IpcPanelSummary {
     pub error: Option<IpcPanelError>,
     pub created_by: Option<IpcCreatedBy>,
     pub lifetime: PanelLifetime,
+    pub plugin: Option<IpcPluginPanel>,
 }
 
 impl From<PanelSummary> for IpcPanelSummary {
@@ -96,6 +177,7 @@ impl From<PanelSummary> for IpcPanelSummary {
             error: summary.error.map(Into::into),
             created_by: summary.created_by.map(Into::into),
             lifetime: summary.lifetime,
+            plugin: summary.plugin.map(Into::into),
         }
     }
 }
@@ -163,6 +245,8 @@ pub struct IpcPanelContent {
     pub source: String,
     pub state: PanelState,
     pub error: Option<IpcPanelError>,
+    pub descriptor: Option<Box<ResultDescriptor>>,
+    pub result: Option<Box<ResultJson>>,
 }
 
 impl From<Panel> for IpcPanelContent {
@@ -175,6 +259,62 @@ impl From<Panel> for IpcPanelContent {
             source: panel.source,
             state: panel.state,
             error: panel.error.map(Into::into),
+            descriptor: panel.descriptor,
+            result: panel.result,
+        }
+    }
+}
+
+/// A plugin panel's current result, as a pull answers it. The result is raw JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcPanelResult {
+    pub space: String,
+    pub panel: String,
+    pub result_id: DecimalU64,
+    pub descriptor_hash: String,
+    pub descriptor: ResultDescriptor,
+    pub result: ResultJson,
+}
+
+impl From<PanelResult> for IpcPanelResult {
+    fn from(result: PanelResult) -> Self {
+        IpcPanelResult {
+            space: result.space,
+            panel: result.panel,
+            result_id: DecimalU64(result.result_id),
+            descriptor_hash: display_text(&result.descriptor_hash),
+            descriptor: result.descriptor,
+            result: result.result,
+        }
+    }
+}
+
+/// A plugin panel's execution manifest. The text, the parameters and the IDs cross unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcExecutionManifest {
+    pub space: String,
+    pub panel: String,
+    pub manifest_hash: String,
+    pub approved: bool,
+    pub manifest: String,
+    pub params: Vec<ManifestParam>,
+    pub unapproved_settings: Vec<String>,
+    pub also: Vec<String>,
+}
+
+impl From<ExecutionManifest> for IpcExecutionManifest {
+    fn from(manifest: ExecutionManifest) -> Self {
+        IpcExecutionManifest {
+            space: manifest.space,
+            panel: manifest.panel,
+            manifest_hash: manifest.manifest_hash,
+            approved: manifest.approved,
+            manifest: manifest.manifest,
+            params: manifest.params,
+            unapproved_settings: manifest.unapproved_settings,
+            also: manifest.also,
         }
     }
 }
@@ -196,6 +336,23 @@ pub enum IpcPanelsEvent {
         host_id: String,
         request: DecimalU64,
         panel: IpcPanelContent,
+    },
+    Result {
+        host_id: String,
+        request: DecimalU64,
+        result: IpcPanelResult,
+    },
+    Manifest {
+        host_id: String,
+        request: DecimalU64,
+        manifest: IpcExecutionManifest,
+    },
+    Approved {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        panel: String,
+        manifest_hash: String,
     },
     Closed {
         host_id: String,
@@ -241,6 +398,23 @@ pub fn reply_event(host_id: &HostId, reply: PanelReply) -> IpcPanelsEvent {
             host_id,
             request: panel.request.into(),
             panel: panel.into(),
+        },
+        PanelReply::Result(result) => IpcPanelsEvent::Result {
+            host_id,
+            request: result.request.into(),
+            result: result.into(),
+        },
+        PanelReply::Manifest(manifest) => IpcPanelsEvent::Manifest {
+            host_id,
+            request: manifest.request.into(),
+            manifest: manifest.into(),
+        },
+        PanelReply::Approved(approved) => IpcPanelsEvent::Approved {
+            host_id,
+            request: approved.request.into(),
+            space: approved.space,
+            panel: approved.panel,
+            manifest_hash: approved.manifest_hash,
         },
         PanelReply::Closed(closed) => IpcPanelsEvent::Closed {
             host_id,
@@ -328,6 +502,64 @@ fn get(
                 request,
                 space,
                 panel,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn get_result(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    result_id: DecimalU64,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::GetPanelResult(GetPanelResult {
+                request,
+                space,
+                panel,
+                result_id: result_id.0,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn get_manifest(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                request,
+                space,
+                panel,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn approve(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    panel: String,
+    manifest_hash: String,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::ApprovePanel(ApprovePanel {
+                request,
+                space,
+                panel,
+                manifest_hash,
             })
         })
         .map(Into::into)
@@ -423,6 +655,44 @@ pub fn get_panel(
     get(&service.outbound(), host_id, space, panel)
 }
 
+/// Asks a host for a plugin panel's current result, as announced under `result_id`. The result
+/// arrives as a `panels-changed` event; the return value is the request ID it carries.
+#[tauri::command]
+pub fn get_panel_result(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    result_id: DecimalU64,
+) -> Result<DecimalU64, String> {
+    get_result(&service.outbound(), host_id, space, panel, result_id)
+}
+
+/// Asks a host what approving a plugin panel would approve. The manifest arrives as a
+/// `panels-changed` event; the return value is the request ID it carries.
+#[tauri::command]
+pub fn get_execution_manifest(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+) -> Result<DecimalU64, String> {
+    get_manifest(&service.outbound(), host_id, space, panel)
+}
+
+/// Approves a plugin panel's manifest as the user, naming the hash the approval sheet showed.
+/// The answer arrives as a `panels-changed` event; the return value is the request ID it carries.
+#[tauri::command]
+pub fn approve_panel(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    panel: String,
+    manifest_hash: String,
+) -> Result<DecimalU64, String> {
+    approve(&service.outbound(), host_id, space, panel, manifest_hash)
+}
+
 /// Asks a host to close a panel, as it was when the user was asked: the daemon refuses the close
 /// if the panel has changed since `revision`. The answer arrives as a `panels-changed` event; the
 /// result is the request ID it carries.
@@ -477,7 +747,10 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::Arc;
 
-    use combine_protocol::{PanelClosed, PanelPinned, PanelReopened, RequestId};
+    use combine_protocol::{
+        ColumnKind, PanelApproved, PanelClosed, PanelPinned, PanelReopened, ParamSource, RequestId,
+        ResultColumn,
+    };
     use serde_json::{json, Value};
 
     use super::*;
@@ -508,6 +781,7 @@ mod tests {
                     slot: Some("claude".to_string()),
                 }),
                 lifetime: PanelLifetime::Persistent,
+                plugin: None,
             },
             PanelSummary {
                 id: "notes".to_string(),
@@ -518,6 +792,7 @@ mod tests {
                 error: None,
                 created_by: Some(CreatedBy::User),
                 lifetime: PanelLifetime::Scratch,
+                plugin: None,
             },
         ]
     }
@@ -550,6 +825,120 @@ mod tests {
             source: "# Notes\n".to_string(),
             state: PanelState::Validated,
             error: None,
+            descriptor: None,
+            result: None,
+        }
+    }
+
+    fn plugin_list() -> Panels {
+        let summary = |id: &str, title: Option<&str>, revision, state, plugin| PanelSummary {
+            id: id.to_string(),
+            title: title.map(str::to_string),
+            renderer: Renderer::Records,
+            revision,
+            state,
+            error: None,
+            created_by: Some(CreatedBy::User),
+            lifetime: PanelLifetime::Persistent,
+            plugin: Some(plugin),
+        };
+        Panels {
+            request: None,
+            space: "/work".to_string(),
+            panels: vec![
+                summary(
+                    "prs",
+                    Some("Pull requests"),
+                    3,
+                    PanelState::Validated,
+                    PluginPanel {
+                        reference: "gh@1/prs".to_string(),
+                        refresh: Some(PanelRefresh {
+                            policy: RefreshKind::Interval,
+                            interval_secs: Some(60),
+                        }),
+                        manifest_hash: Some("cd".repeat(32)),
+                        announcement: Some(ResultAnnouncement {
+                            result_id: 9_007_199_254_740_993,
+                            generation: 4,
+                            descriptor_hash: "ab".repeat(32),
+                            record_type: "combine/row@1".to_string(),
+                            bytes: 2048,
+                            records: 12,
+                            errors: 1,
+                            records_capped: false,
+                            as_of_ms: 1_767_225_600_000,
+                            finished_ms: 1_767_225_601_500,
+                            mark: ResultMark::Current,
+                        }),
+                    },
+                ),
+                summary(
+                    "fresh",
+                    None,
+                    1,
+                    PanelState::Untrusted,
+                    PluginPanel {
+                        reference: "gh@1/issues".to_string(),
+                        refresh: None,
+                        manifest_hash: None,
+                        announcement: None,
+                    },
+                ),
+            ],
+            closed: Vec::new(),
+            skipped: Vec::new(),
+            error: None,
+        }
+    }
+
+    fn pulled_result() -> PanelResult {
+        PanelResult {
+            request: RequestId(14),
+            space: "/work".to_string(),
+            panel: "prs".to_string(),
+            result_id: 9_007_199_254_740_993,
+            descriptor_hash: "ab".repeat(32),
+            descriptor: ResultDescriptor {
+                record_type: "combine/row@1".to_string(),
+                columns: Some(vec![
+                    ResultColumn {
+                        id: "title".to_string(),
+                        label: "Title".to_string(),
+                        kind: ColumnKind::Text,
+                    },
+                    ResultColumn {
+                        id: "state".to_string(),
+                        label: "State".to_string(),
+                        kind: ColumnKind::State,
+                    },
+                ]),
+                x_axis: None,
+            },
+            result: ResultJson::new(
+                r#"{"schema":"combine/row@1","records":[{"title":"Fix it","state":"open"}],"errors":[]}"#
+                    .to_string(),
+            )
+            .expect("result"),
+        }
+    }
+
+    fn pulled_manifest() -> ExecutionManifest {
+        ExecutionManifest {
+            request: RequestId(15),
+            space: "/work".to_string(),
+            panel: "prs".to_string(),
+            manifest_hash: "cd".repeat(32),
+            approved: false,
+            manifest: r#"{"version":1}"#.to_string(),
+            params: vec![ManifestParam {
+                name: "state".to_string(),
+                value: json!("open"),
+                from: ParamSource::Setting,
+                setting: Some("gh.state".to_string()),
+            }],
+            unapproved_settings: vec!["gh.state".to_string()],
+            also: vec!["issues".to_string()],
         }
     }
 
@@ -561,6 +950,18 @@ mod tests {
         assert_eq!(
             contract["commands"]["reportRender"],
             stringify!(report_render)
+        );
+        assert_eq!(
+            contract["commands"]["getPanelResult"],
+            stringify!(get_panel_result)
+        );
+        assert_eq!(
+            contract["commands"]["getExecutionManifest"],
+            stringify!(get_execution_manifest)
+        );
+        assert_eq!(
+            contract["commands"]["approvePanel"],
+            stringify!(approve_panel)
         );
         assert_eq!(contract["commands"]["closePanel"], stringify!(close_panel));
         assert_eq!(contract["commands"]["pinPanel"], stringify!(pin_panel));
@@ -585,6 +986,7 @@ mod tests {
         let events = [
             ("list", list_event(&host, list(Some(7)))),
             ("push", list_event(&host, list(None))),
+            ("plugins", list_event(&host, plugin_list())),
             ("loading", list_event(&host, loading)),
             ("panel", reply_event(&host, PanelReply::Panel(notes(9)))),
             (
@@ -631,6 +1033,26 @@ mod tests {
                     }),
                 ),
             ),
+            (
+                "result",
+                reply_event(&host, PanelReply::Result(pulled_result())),
+            ),
+            (
+                "manifest",
+                reply_event(&host, PanelReply::Manifest(pulled_manifest())),
+            ),
+            (
+                "approved",
+                reply_event(
+                    &host,
+                    PanelReply::Approved(PanelApproved {
+                        request: RequestId(16),
+                        space: "/work".to_string(),
+                        panel: "prs".to_string(),
+                        manifest_hash: "cd".repeat(32),
+                    }),
+                ),
+            ),
             ("disconnected", reply_event(&host, PanelReply::Disconnected)),
         ];
         for (name, event) in events {
@@ -645,15 +1067,19 @@ mod tests {
         assert_eq!(
             names,
             [
+                "approved",
                 "closed",
                 "disconnected",
                 "error",
                 "list",
                 "loading",
+                "manifest",
                 "panel",
                 "pinned",
+                "plugins",
                 "push",
-                "reopened"
+                "reopened",
+                "result"
             ]
         );
     }
@@ -678,6 +1104,7 @@ mod tests {
                 slot: Some("sl\not".to_string()),
             }),
             lifetime: PanelLifetime::Scratch,
+            plugin: None,
         };
         let panels: IpcPanelList = Panels {
             request: None,
@@ -875,6 +1302,86 @@ mod tests {
             })))
         );
         for request in [RequestId(1), RequestId(2), RequestId(3), RequestId(4)] {
+            assert_eq!(
+                outbound.kind_of(&HostId("h".to_string()), request),
+                Some(RequestKind::Panel)
+            );
+        }
+    }
+
+    #[test]
+    fn get_panel_result_sends_its_request() {
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        let id = get_result(
+            &outbound,
+            "h".to_string(),
+            "/work".to_string(),
+            "prs".to_string(),
+            DecimalU64(9_007_199_254_740_993),
+        )
+        .expect("sent");
+        assert_eq!(id, DecimalU64(1));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::GetPanelResult(
+                GetPanelResult {
+                    request: RequestId(1),
+                    space: "/work".to_string(),
+                    panel: "prs".to_string(),
+                    result_id: 9_007_199_254_740_993,
+                }
+            )))
+        );
+        assert_eq!(
+            outbound.kind_of(&HostId("h".to_string()), RequestId(1)),
+            Some(RequestKind::Panel)
+        );
+    }
+
+    #[test]
+    fn approve_and_manifest_send_their_requests() {
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        let hash = "cd".repeat(32);
+        let manifest = get_manifest(
+            &outbound,
+            "h".to_string(),
+            "/work".to_string(),
+            "prs".to_string(),
+        )
+        .expect("sent");
+        let approved = approve(
+            &outbound,
+            "h".to_string(),
+            "/work".to_string(),
+            "prs".to_string(),
+            hash.clone(),
+        )
+        .expect("sent");
+        assert_eq!((manifest, approved), (DecimalU64(1), DecimalU64(2)));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::GetExecutionManifest(
+                GetExecutionManifest {
+                    request: RequestId(1),
+                    space: "/work".to_string(),
+                    panel: "prs".to_string(),
+                }
+            )))
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::ApprovePanel(
+                ApprovePanel {
+                    request: RequestId(2),
+                    space: "/work".to_string(),
+                    panel: "prs".to_string(),
+                    manifest_hash: hash,
+                }
+            )))
+        );
+        for request in [RequestId(1), RequestId(2)] {
             assert_eq!(
                 outbound.kind_of(&HostId("h".to_string()), request),
                 Some(RequestKind::Panel)

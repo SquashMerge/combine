@@ -15,9 +15,13 @@ import { beforeAll, describe, expect, it } from 'vitest';
 const webRoot = resolve(import.meta.dirname, '../..');
 const srcRoot = resolve(webRoot, 'src') + sep;
 
-const LAZY_DIRS = ['renderers/mermaid/', 'renderers/markdown/', 'renderers/sanitize/'];
+const LAZY_DIRS = ['renderers/mermaid/', 'renderers/markdown/', 'renderers/records/', 'renderers/sanitize/'];
 const RENDERER_LIBRARIES = ['pele', 'markdown-it', 'highlight.js', 'dompurify'];
-const RENDERERS = ['renderers/mermaid/render.ts', 'renderers/markdown/render.ts'];
+const RENDERERS = [
+  'renderers/mermaid/render.ts',
+  'renderers/markdown/render.ts',
+  'renderers/records/render.ts',
+];
 
 /** The parts of a Rolldown chunk the checks read. */
 interface Chunk {

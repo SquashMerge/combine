@@ -20,6 +20,7 @@ import { GoneTerminal } from '../panels/GoneTerminal';
 import { MarkedTextView } from '../panels/MarkedTextView';
 import { goneMarked } from '../panels/panelText';
 import { TerminalPanel } from '../panels/TerminalPanel';
+import { DataPanel } from '../panels/DataPanel';
 import { ViewPanel } from '../panels/ViewPanel';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
@@ -59,6 +60,8 @@ interface TileTreeProps {
   openUrlPort?: OpenUrlPort;
   onCloseTab?: (tile: string, panel: string, opener?: CloseOpener) => void;
   onPinPanel?: (panel: string) => void;
+  /** Asked for by the Review and approve button of an untrusted plugin panel. */
+  onReviewApprove?: (panel: string) => void;
   /** Panels with a close or pin in flight. */
   busyPanels?: ReadonlySet<string>;
   /** Why the tree is the last layout seen, if it is; its edit controls are disabled. */
@@ -227,6 +230,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     openUrlPort,
     onCloseTab,
     onPinPanel,
+    onReviewApprove,
     busyPanels,
     offline = null,
     readOnly,
@@ -383,18 +387,30 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
         ) : panelPort === undefined || space === null ? (
           <code>{active}</code>
         ) : (
-          <ViewPanel
-            key={`${space.hostId}/${space.path}/${active}`}
-            hostId={space.hostId}
-            space={space.path}
-            panelId={active}
-            focused={focused}
-            entry={panelEntry(list, active)}
-            session={panels?.session ?? 0}
-            connected={panels?.connected ?? false}
-            port={panelPort}
-            {...(openUrlPort === undefined ? {} : { openUrlPort })}
-          />
+          (() => {
+            const entry = panelEntry(list, active);
+            const key = `${space.hostId}/${space.path}/${active}`;
+            const common = {
+              hostId: space.hostId,
+              space: space.path,
+              panelId: active,
+              focused,
+              entry,
+              session: panels?.session ?? 0,
+              connected: panels?.connected ?? false,
+              port: panelPort,
+              ...(openUrlPort === undefined ? {} : { openUrlPort }),
+            };
+            return entry.kind === 'listed' && entry.summary.renderer === 'records' ? (
+              <DataPanel
+                key={key}
+                {...common}
+                {...(onReviewApprove === undefined ? {} : { onReviewApprove })}
+              />
+            ) : (
+              <ViewPanel key={key} {...common} />
+            );
+          })()
         )}
       </div>
     </div>

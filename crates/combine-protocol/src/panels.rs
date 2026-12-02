@@ -5,12 +5,16 @@
 
 use serde::{Deserialize, Serialize};
 
-/// How a panel's source is drawn.
+use crate::results::ResultAnnouncement;
+
+/// How a panel's source is drawn. `records` is a panel of typed records: a plugin panel's
+/// loader result, or a static panel's records file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Renderer {
     Mermaid,
     Markdown,
+    Records,
 }
 
 /// Where a panel's revision is in the daemon's checks. `validated_parser_only`
@@ -96,9 +100,42 @@ pub struct ClosedPanel {
     pub renderer: Renderer,
 }
 
+/// How often a plugin panel's loader runs: `interval` every `interval_secs`
+/// seconds, `manual` only when asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshKind {
+    Interval,
+    Manual,
+}
+
+/// A plugin panel's refresh policy. `interval_secs` is set exactly when `policy`
+/// is `interval`; both fields are always present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelRefresh {
+    pub policy: RefreshKind,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub interval_secs: Option<u32>,
+}
+
+/// What a plugin panel adds to its `panels` entry. `reference` is
+/// `<plugin>@<major>/<panel type>`. `refresh` and `manifest_hash` are `null`
+/// until the daemon has read the panel's plugin, and `announcement` is `null`
+/// while the panel has no last good result. Every field is always present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPanel {
+    pub reference: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub refresh: Option<PanelRefresh>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub manifest_hash: Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub announcement: Option<ResultAnnouncement>,
+}
+
 /// One panel of a space, as `panels` lists it: its current revision, and that
 /// revision's state. `error` is set while `state` is `failed`. `lifetime` says
-/// where the panel lives.
+/// where the panel lives. `plugin` is `null` for a static panel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelSummary {
     pub id: String,
@@ -109,4 +146,6 @@ pub struct PanelSummary {
     pub error: Option<PanelError>,
     pub created_by: Option<CreatedBy>,
     pub lifetime: PanelLifetime,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub plugin: Option<PluginPanel>,
 }

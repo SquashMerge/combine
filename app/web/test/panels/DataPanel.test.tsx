@@ -1,0 +1,296 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { HostId } from '../../src/model/ids';
+import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
+import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { PanelRequestError } from '../../src/model/panels';
+import type { DecimalU64 } from '../../src/model/ids';
+import type {
+  PanelContent,
+  PanelEntry,
+  PanelResultContent,
+  PanelState,
+  PanelSummary,
+  PluginPanel,
+  ResultAnnouncement,
+} from '../../src/model/panels';
+import { parseDescriptor, parseResult } from '../../src/model/records';
+
+const NOW = Date.parse('2026-12-01T12:00:00Z');
+
+function descriptor(recordType = 'combine/log@1') {
+  const parsed = parseDescriptor({ record_type: recordType });
+  if (parsed === null) throw new Error('bad descriptor');
+  return parsed;
+}
+
+function logResult(count = 2, errors: unknown[] = [], recordType = 'combine/log@1') {
+  const records = Array.from({ length: count }, (_, i) => ({
+    at: `10:00:0${i % 10}`,
+    title: `t${i}`,
+    level: 'info',
+    text: `line ${i}`,
+  }));
+  const parsed = parseResult({ type: recordType, records, errors, as_of: new Date(NOW - 5_000).toISOString() });
+  if (parsed === null) throw new Error('bad result');
+  return parsed;
+}
+
+function announcement(resultId: string, overrides: Partial<ResultAnnouncement> = {}): ResultAnnouncement {
+  return {
+    resultId: resultId as DecimalU64,
+    generation: '1' as DecimalU64,
+    descriptorHash: 'h',
+    recordType: 'combine/log@1',
+    bytes: 10,
+    records: 2,
+    errors: 0,
+    recordsCapped: false,
+    asOfMs: NOW - 5_000,
+    finishedMs: NOW - 5_000,
+    mark: 'current',
+    ...overrides,
+  };
+}
+
+function pluginSummary(
+  resultId: string | null,
+  options: {
+    state?: PanelState;
+    error?: PanelSummary['error'];
+    plugin?: Partial<PluginPanel>;
+    announce?: Partial<ResultAnnouncement>;
+  } = {},
+): PanelSummary {
+  return {
+    id: 'p',
+    title: null,
+    renderer: 'records',
+    revision: '1' as DecimalU64,
+    state: options.state ?? 'validated',
+    error: options.error ?? null,
+    createdBy: null,
+    lifetime: 'persistent',
+    plugin: {
+      reference: 'jira@1/log',
+      refresh: { policy: 'interval', intervalSecs: 60 },
+      manifestHash: 'abc',
+      announcement: resultId === null ? null : announcement(resultId, options.announce),
+      ...options.plugin,
+    },
+  };
+}
+
+function pluginEntry(resultId: string | null, options: Parameters<typeof pluginSummary>[1] = {}): PanelEntry {
+  return { kind: 'listed', summary: pluginSummary(resultId, options) };
+}
+
+function resultContent(
+  resultId: string,
+  count = 2,
+  errors: unknown[] = [],
+  recordType = 'combine/log@1',
+): PanelResultContent {
+  return {
+    space: '/work',
+    panel: 'p',
+    resultId: resultId as DecimalU64,
+    descriptorHash: 'h',
+    descriptor: descriptor(recordType),
+    result: logResult(count, errors, recordType),
+  };
+}
+
+function staticSummary(revision: string, overrides: Partial<PanelSummary> = {}): PanelSummary {
+  return {
+    id: 'p',
+    title: null,
+    renderer: 'records',
+    revision: revision as DecimalU64,
+    state: 'validated',
+    error: null,
+    createdBy: { type: 'agent', slot: null },
+    lifetime: 'scratch',
+    plugin: null,
+    ...overrides,
+  };
+}
+
+function staticContent(revision: string): PanelContent {
+  return {
+    space: '/work',
+    id: 'p',
+    revision: revision as DecimalU64,
+    renderer: 'records',
+    source: '',
+    state: 'validated',
+    error: null,
+    descriptor: descriptor(),
+    result: logResult(),
+  };
+}
+
+
+const HOST = 'host-1' as HostId;
+
+function rowResult(resultId: string, urls: (string | undefined)[]): PanelResultContent {
+  const descriptor = parseDescriptor({
+    record_type: 'combine/row@1',
+    columns: [{ id: 'name', label: 'Name', type: 'text' }],
+  });
+  const result = parseResult({
+    type: 'combine/row@1',
+    records: urls.map((url, i) => ({ key: `k${i}`, ...(url === undefined ? {} : { url }), cells: { name: `item ${i}` } })),
+  });
+  if (descriptor === null || result === null) throw new Error('bad fixture');
+  return { ...resultContent(resultId), descriptor, result };
+}
+
+function mount(entry: PanelEntry, overrides: Partial<DataPanelProps> = {}) {
+  const port = overrides.port instanceof MemoryPanelPort ? overrides.port : new MemoryPanelPort();
+  const props = (next: PanelEntry): DataPanelProps => ({
+    hostId: HOST,
+    space: '/work',
+    panelId: 'p',
+    focused: false,
+    entry: next,
+    session: 1,
+    connected: true,
+    now: () => NOW,
+    ...overrides,
+    port,
+  });
+  const view = render(<DataPanel {...props(entry)} />);
+  return {
+    port,
+    rerender: (next: PanelEntry) => view.rerender(<DataPanel {...props(next)} />),
+    section: () => view.container.querySelector('section.data-panel') as HTMLElement,
+  };
+}
+
+const state = (section: HTMLElement) => section.getAttribute('data-view-state');
+
+afterEach(() => vi.useRealTimers());
+
+describe('DataPanel', () => {
+  it('draws_a_plugin_result_by_record_type', async () => {
+    const { port, section } = mount(pluginEntry('5'));
+    await waitFor(() => expect(port.resultSends).toHaveLength(1));
+    expect(port.resultSends[0]).toMatchObject({ hostId: HOST, space: '/work', panel: 'p', resultId: '5' });
+    act(() => port.resultSends[0]?.resolve(resultContent('5')));
+    await waitFor(() => expect(state(section())).toBe('current'));
+    expect(section().querySelector('.records-log')).not.toBeNull();
+    expect(section().textContent).toContain('line 1');
+    expect(section().textContent).toContain('Current');
+    expect(section().textContent).toContain('· updated just now');
+    expect(port.sends).toHaveLength(0);
+  });
+
+  it('a_row_click_reaches_open_url', async () => {
+    const open = new MemoryOpenUrlPort();
+    const { port, section } = mount(pluginEntry('5'), { openUrlPort: open });
+    await waitFor(() => expect(port.resultSends).toHaveLength(1));
+    act(() =>
+      port.resultSends[0]?.resolve(rowResult('5', ['https://example.com/a', undefined, 'javascript:alert(1)'])),
+    );
+    await waitFor(() => expect(state(section())).toBe('current'));
+    const rows = [...section().querySelectorAll<HTMLElement>('[role="row"][data-position]')];
+    expect(rows).toHaveLength(3);
+    fireEvent.click(rows[0] as HTMLElement);
+    fireEvent.click(rows[1] as HTMLElement);
+    fireEvent.click(rows[2] as HTMLElement);
+    expect(open.urls).toEqual(['https://example.com/a']);
+  });
+
+  it('untrusted_shows_review_and_approve', () => {
+    const onReviewApprove = vi.fn();
+    const { section } = mount(pluginEntry(null, { state: 'untrusted' }), { onReviewApprove });
+    expect(state(section())).toBe('untrusted');
+    expect(section().textContent).toContain('Untrusted');
+    expect(section().textContent).toContain("This panel's loader isn't approved on this host.");
+    fireEvent.click(screen.getByRole('button', { name: 'Review and approve' }));
+    expect(onReviewApprove).toHaveBeenCalledWith('p');
+  });
+
+  it('shows the partial notice and the first 1,000 as status lines', async () => {
+    const { port, section } = mount(pluginEntry('5'));
+    await waitFor(() => expect(port.resultSends).toHaveLength(1));
+    const content = resultContent('5', 2, [{ source: 'jira', code: 'timeout', message: 'slow' }]);
+    act(() => port.resultSends[0]?.resolve(content));
+    await waitFor(() => expect(state(section())).toBe('current'));
+    const status = screen.getByText('Some sources failed: jira (timeout).');
+    expect(status.getAttribute('role')).toBe('status');
+  });
+
+  it('keeps the last good result greyed when the last run failed', async () => {
+    const { port, section, rerender } = mount(pluginEntry('5'));
+    await waitFor(() => expect(port.resultSends).toHaveLength(1));
+    act(() => port.resultSends[0]?.resolve(resultContent('5')));
+    await waitFor(() => expect(state(section())).toBe('current'));
+    rerender(
+      pluginEntry('5', {
+        state: 'failed',
+        error: { code: 'loader_error', message: 'the loader threw', line: null, column: null, snippet: null },
+        announce: { mark: 'failed' },
+      }),
+    );
+    expect(state(section())).toBe('last-run-failed');
+    expect(section().textContent).toContain("Couldn't refresh: the loader threw");
+    const content = section().querySelector('.data-panel-content') as HTMLElement;
+    expect(content.getAttribute('data-greyed')).toBe('true');
+    expect(content.hidden).toBe(false);
+    expect(port.resultSends).toHaveLength(1);
+  });
+
+  it('clears the result when the announcement goes', async () => {
+    const { port, section, rerender } = mount(pluginEntry('5'));
+    await waitFor(() => expect(port.resultSends).toHaveLength(1));
+    act(() => port.resultSends[0]?.resolve(resultContent('5')));
+    await waitFor(() => expect(state(section())).toBe('current'));
+    rerender(pluginEntry(null, { state: 'untrusted' }));
+    expect(state(section())).toBe('untrusted');
+    expect(section().querySelector('.records-log')).toBeNull();
+  });
+
+  it('shows the dropped copy after result_gone and fetches the next announcement', async () => {
+    const { port, section, rerender } = mount(pluginEntry('5'));
+    await waitFor(() => expect(port.resultSends).toHaveLength(1));
+    act(() => port.resultSends[0]?.reject(new PanelRequestError('result_gone', 'replaced')));
+    await waitFor(() => expect(state(section())).toBe('dropped'));
+    expect(port.resultSends).toHaveLength(1);
+    rerender(pluginEntry('6'));
+    await waitFor(() => expect(port.resultSends).toHaveLength(2));
+  });
+
+  it('the age moves on a 30 s client-only timer', async () => {
+    vi.useFakeTimers();
+    let now = NOW;
+    const { port, section } = mount(pluginEntry('5'), { now: () => now });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    act(() => port.resultSends[0]?.resolve(resultContent('5')));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(section().textContent).toContain('updated just now');
+    now = NOW + 90_000;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(section().textContent).toContain('updated 1 min ago');
+    expect(state(section())).toBe('stale');
+    expect(port.resultSends).toHaveLength(1);
+  });
+
+  it('draws a static records panel and reports the render', async () => {
+    const entry: PanelEntry = { kind: 'listed', summary: staticSummary('3') };
+    const { port, section } = mount(entry);
+    await waitFor(() => expect(port.sends).toHaveLength(1));
+    act(() => port.sends[0]?.resolve(staticContent('3')));
+    await waitFor(() => expect(state(section())).toBe('current'));
+    await waitFor(() => expect(port.reports).toHaveLength(1));
+    expect(port.reports[0]?.report).toMatchObject({ panel: 'p', revision: '3', status: 'rendered' });
+  });
+});

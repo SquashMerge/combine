@@ -80,7 +80,7 @@ impl RecordType {
         }
     }
 
-    /// Whether a result of this type is a table, so it holds at most 10,000 records.
+    /// Whether a result of this type is a table, so it holds at most 1,000 records.
     pub fn is_table(self) -> bool {
         matches!(
             self,

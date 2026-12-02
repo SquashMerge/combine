@@ -767,12 +767,6 @@ fn create_panel_refuses_bad_references_and_params(era: Era) {
     );
     refused(
         &mut world,
-        json!({"plugin": "jira@1/list", "placement": "main"}),
-        "not_supported",
-        None,
-    );
-    refused(
-        &mut world,
         json!({"plugin": "jira"}),
         "invalid_field",
         Some("plugin"),
@@ -830,6 +824,20 @@ fn create_panel_refuses_bad_references_and_params(era: Era) {
 }
 
 both_eras!(create_panel_refuses_bad_references_and_params);
+
+fn create_panel_accepts_placement_for_a_plugin_panel(era: Era) {
+    let mut world = World::start(era);
+    let created = world.wire.tool(
+        "create_panel",
+        json!({"plugin": "jira@1/list", "id": "placed", "placement": "main"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    let listed = world.wire.tool("list_panels", json!({}));
+    assert_eq!(listed.body["panels"][0]["panel"], "placed");
+    assert_eq!(listed.body["panels"][0]["placement"], "main");
+}
+
+both_eras!(create_panel_accepts_placement_for_a_plugin_panel);
 
 fn an_agent_create_approves_its_own_first_manifest_only(era: Era) {
     let mut world = World::start(era);

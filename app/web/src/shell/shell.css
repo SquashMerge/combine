@@ -778,3 +778,66 @@ li[data-dimmed="true"] > .terminal-entry .name {
   font-size: 14px;
   line-height: 20px;
 }
+
+.records-modal {
+  display: flex;
+  flex-direction: column;
+  width: min(960px, 90vw);
+  max-height: 80vh;
+  padding: 20px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 12px;
+}
+
+.records-modal-backdrop {
+  padding-top: 8vh;
+}
+
+.records-modal h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+  line-height: 26px;
+}
+
+.records-modal-body {
+  flex: 1 1 auto;
+  min-height: 240px;
+  overflow: auto;
+}
+
+.records-modal-footer {
+  display: flex;
+  flex: none;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.records-modal-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.records-modal-waiting {
+  color: var(--text-muted);
+}
+
+.approve-sheet {
+  width: min(720px, 90vw);
+}
+
+.approve-sheet-lines {
+  max-height: 50vh;
+  margin: 0 0 16px;
+  padding: 8px 12px;
+  overflow: auto;
+  background: var(--ink);
+  border-radius: 8px;
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

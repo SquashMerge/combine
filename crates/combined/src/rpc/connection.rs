@@ -4,6 +4,8 @@
 use std::io::{self, BufWriter, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,7 +37,12 @@ pub(super) enum ConnEvent {
 /// What the server tells a connection's writer.
 #[derive(Debug)]
 pub(super) enum WriterCmd {
-    Batch(Vec<DaemonMessage>),
+    /// Messages to write in order. `results` of them answer `get_panel_result`s: the writer
+    /// takes them off the connection's [`Spawn::results_unwritten`] once the batch is written.
+    Batch {
+        messages: Vec<DaemonMessage>,
+        results: usize,
+    },
     /// Writes the message if there is one, then closes the socket.
     Close(Option<DaemonMessage>),
 }
@@ -49,6 +56,9 @@ pub(super) struct Spawn {
     pub handshake_timeout: Duration,
     /// When the server took the connection: the hello deadline counts from here.
     pub admitted: Instant,
+    /// The connection's result answers the server has handed the writer and the writer hasn't
+    /// written yet. They count as unanswered until their frames are on the socket.
+    pub results_unwritten: Arc<AtomicUsize>,
 }
 
 pub(super) fn spawn(parts: Spawn) -> std::io::Result<()> {
@@ -102,6 +112,7 @@ fn read_side(parts: Spawn) {
         host_id,
         handshake_timeout,
         admitted,
+        results_unwritten,
     } = parts;
     let Ok(mut write_half) = stream.try_clone() else {
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -141,7 +152,9 @@ fn read_side(parts: Spawn) {
     let writer_inbox = inbox.clone();
     let spawned = thread::Builder::new()
         .name(format!("combined-write-{}", conn.0))
-        .spawn(move || write_side(conn, write_half, commands, writer_inbox));
+        .spawn(move || {
+            write_side(conn, write_half, commands, writer_inbox, &results_unwritten);
+        });
     if spawned.is_err() {
         let _ = stream.shutdown(Shutdown::Both);
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -183,6 +196,12 @@ fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), Write
                 }
                 DaemonMessage::Panels(panels) => ("the panel list".to_string(), panels.request),
                 DaemonMessage::Panel(panel) => ("the panel".to_string(), Some(panel.request)),
+                DaemonMessage::PanelResult(result) => {
+                    ("the result".to_string(), Some(result.request))
+                }
+                DaemonMessage::ExecutionManifest(manifest) => {
+                    ("the execution manifest".to_string(), Some(manifest.request))
+                }
                 other => (format!("a {} message", other.type_name()), None),
             };
             write_message(
@@ -204,6 +223,7 @@ fn write_side(
     stream: UnixStream,
     mut commands: mpsc::Receiver<WriterCmd>,
     inbox: mpsc::Sender<ConnEvent>,
+    results_unwritten: &AtomicUsize,
 ) {
     let Ok(socket) = stream.try_clone() else {
         let _ = inbox.blocking_send(ConnEvent::Closed(conn));
@@ -212,10 +232,14 @@ fn write_side(
     let mut out = BufWriter::with_capacity(WRITE_BUFFER, stream);
     loop {
         let result = match commands.blocking_recv() {
-            Some(WriterCmd::Batch(messages)) => messages
+            Some(WriterCmd::Batch { messages, results }) => messages
                 .iter()
                 .try_for_each(|message| write_one(&mut out, message))
-                .and_then(|()| out.flush().map_err(WriteError::from)),
+                .and_then(|()| out.flush().map_err(WriteError::from))
+                .map(|()| {
+                    // Only now are the batch's result frames on the socket, answered.
+                    results_unwritten.fetch_sub(results, Ordering::SeqCst);
+                }),
             Some(WriterCmd::Close(message)) => {
                 if let Some(message) = message {
                     let _ = write_one(&mut out, &message);
@@ -243,7 +267,8 @@ fn write_side(
 mod tests {
     use super::*;
     use combine_protocol::{
-        read_message, Panel, PanelState, Panels, Renderer, RequestId, SkippedPanel,
+        read_message, ExecutionManifest, Panel, PanelResult, PanelState, Panels, Renderer,
+        RequestId, ResultDescriptor, ResultJson, SkippedPanel,
     };
 
     /// Writes `message`, which is too large for a frame, and reads back what was written.
@@ -297,11 +322,55 @@ mod tests {
             source: "\u{1}".repeat(300_000),
             state: PanelState::Validated,
             error: None,
+            descriptor: None,
+            result: None,
         };
         expect_internal(
             written(DaemonMessage::Panel(big)),
             "the panel",
             RequestId(9),
+        );
+    }
+
+    #[test]
+    fn write_one_names_the_request_of_an_oversize_result() {
+        let big = PanelResult {
+            request: RequestId(10),
+            space: "/s".to_string(),
+            panel: "p".to_string(),
+            result_id: 1,
+            descriptor_hash: "h".to_string(),
+            descriptor: ResultDescriptor {
+                record_type: "combine/log@1".to_string(),
+                columns: None,
+                x_axis: None,
+            },
+            result: ResultJson::new(format!("[\"{}\"]", "x".repeat(2_000_000))).unwrap(),
+        };
+        expect_internal(
+            written(DaemonMessage::PanelResult(big)),
+            "the result",
+            RequestId(10),
+        );
+    }
+
+    #[test]
+    fn write_one_names_the_request_of_an_oversize_execution_manifest() {
+        let big = ExecutionManifest {
+            request: RequestId(11),
+            space: "/s".to_string(),
+            panel: "p".to_string(),
+            manifest_hash: "h".to_string(),
+            approved: false,
+            manifest: "x".repeat(2_000_000),
+            params: Vec::new(),
+            unapproved_settings: Vec::new(),
+            also: Vec::new(),
+        };
+        expect_internal(
+            written(DaemonMessage::ExecutionManifest(big)),
+            "the execution manifest",
+            RequestId(11),
         );
     }
 }

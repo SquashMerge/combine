@@ -1,5 +1,8 @@
 import DOMPurify from 'dompurify';
+import { openableUrl } from '../../model/urls';
 import { OPEN_URL_ATTRIBUTE } from '../links';
+
+export { openableUrl } from '../../model/urls';
 
 export type SanitizeProfile = 'svg' | 'html';
 
@@ -9,17 +12,6 @@ const purifier = DOMPurify(window);
 
 /** The raw href of each `a`, read before DOMPurify trims it, for the post-pass. */
 const openable = new WeakMap<Element, string>();
-
-/** The normalized URL of an absolute http(s) link, or null when it isn't one. */
-export function openableUrl(raw: string | null): string | null {
-  if (!raw || /^\s|\s$/u.test(raw) || /[\u0000-\u001f]/u.test(raw)) return null;
-  try {
-    const url = new URL(raw);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
-  } catch {
-    return null;
-  }
-}
 
 export function isAllowedDataImage(value: string): boolean {
   return /^data:image\/(png|jpeg|gif|webp)[;,]/.test(value);

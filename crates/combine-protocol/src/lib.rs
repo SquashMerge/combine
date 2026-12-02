@@ -28,22 +28,24 @@ mod ids;
 mod layout;
 mod mcp;
 mod panels;
+mod results;
 mod spawn;
 mod stream;
 mod terminals;
 
 pub use client::{
-    Ack, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel, Detach,
-    EndTerminal, Focus, GetPanel, Hello, Input, ListTemplates, McpOpen, MutateLayout, PinPanel,
-    RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, Resize, Resume, SetDisplay,
-    SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
+    Detach, EndTerminal, Focus, GetExecutionManifest, GetPanel, GetPanelResult, Hello, Input,
+    ListTemplates, McpOpen, MutateLayout, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
+    RequestOwnership, Resize, Resume, SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout,
+    WatchTerminals,
 };
 pub use codec::WireMessage;
 pub use daemon::{
-    Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, Facts, Fidelity,
-    Gap, Layout, Lost, McpOpened, Ownership, Panel, PanelClosed, PanelPinned, PanelReopened,
-    Panels, Resized, Resumed, Resynced, Spawned, Started, Templates, TerminalEnded,
-    TerminalRemoved, Terminals, Welcome,
+    Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, ExecutionManifest,
+    Facts, Fidelity, Gap, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed,
+    PanelPinned, PanelReopened, PanelResult, Panels, Resized, Resumed, Resynced, Spawned, Started,
+    Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
@@ -61,8 +63,12 @@ pub use ids::{
 pub use layout::{DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, Ratio, SplitDirection};
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
 pub use panels::{
-    ClosedPanel, CreatedBy, PanelError, PanelLifetime, PanelState, PanelSummary, RenderStatus,
-    Renderer,
+    ClosedPanel, CreatedBy, PanelError, PanelLifetime, PanelRefresh, PanelState, PanelSummary,
+    PluginPanel, RefreshKind, RenderStatus, Renderer,
+};
+pub use results::{
+    ColumnKind, ManifestParam, ParamSource, ResultAnnouncement, ResultColumn, ResultDescriptor,
+    ResultJson, ResultMark, XAxis,
 };
 pub use spawn::{SkippedPanel, SpawnSource, TemplateInfo};
 pub use stream::{read_message, write_message};
