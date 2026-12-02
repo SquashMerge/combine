@@ -222,17 +222,17 @@ describe('RecordsModal', () => {
     input.remove();
   });
 
-  it("Tab's loop includes a drawn log's scroller, in both directions", async () => {
+  it("Tab's loop starts at a drawn log's pause button", async () => {
     const { input, dialog } = await loaded(content('3'));
-    const scroller = screen.getByRole('log', { name: 'Log' });
+    const pause = screen.getByRole('button', { name: 'Pause log' });
     const close = screen.getByRole('button', { name: 'Close' });
     fireEvent.keyDown(input, { key: 'k', metaKey: true });
     fireEvent.keyDown(dialog, { key: 'Tab' });
-    expect(document.activeElement).toBe(scroller);
-    fireEvent.keyDown(scroller, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(pause);
+    fireEvent.keyDown(pause, { key: 'Tab', shiftKey: true });
     expect(document.activeElement).toBe(close);
     fireEvent.keyDown(close, { key: 'Tab' });
-    expect(document.activeElement).toBe(scroller);
+    expect(document.activeElement).toBe(pause);
     input.remove();
   });
 

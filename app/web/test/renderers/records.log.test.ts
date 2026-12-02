@@ -54,24 +54,36 @@ describe('the log', () => {
     expect(lines[1]?.querySelector('.records-state')).toBeNull();
   });
 
-  it('pauses when scrolled up and jumps back to the latest', async () => {
+  it('pauses by the button and resumes by it, following the tail again', async () => {
     const root = await draw(DESCRIPTOR, [{ at: '2026-12-01T09:00:00Z', text: 'a' }]);
     const scroller = root.querySelector('[role="log"]') as HTMLElement;
-    const jump = root.querySelector('.records-log-jump') as HTMLButtonElement;
-    expect(jump.hidden).toBe(true);
-    scrollTo(scroller, 100);
-    expect(jump.hidden).toBe(false);
-    expect(jump.textContent).toBe('Paused · Jump to latest');
-    jump.click();
-    expect(jump.hidden).toBe(true);
+    const toggle = root.querySelector('.records-log-pause') as HTMLButtonElement;
+    expect(toggle.textContent).toBe('Pause');
+    expect(toggle.getAttribute('aria-label')).toBe('Pause log');
+    toggle.click();
+    expect(toggle.textContent).toBe('Paused · Resume');
+    expect(toggle.getAttribute('aria-label')).toBe('Resume log');
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
+    toggle.click();
+    expect(toggle.textContent).toBe('Pause');
     expect(scroller.scrollTop).toBe(1000);
   });
 
-  it('is not paused at the end', async () => {
+  it('pauses when scrolled up and resumes at the end', async () => {
+    const root = await draw(DESCRIPTOR, [{ at: '2026-12-01T09:00:00Z', text: 'a' }]);
+    const scroller = root.querySelector('[role="log"]') as HTMLElement;
+    const toggle = root.querySelector('.records-log-pause') as HTMLButtonElement;
+    scrollTo(scroller, 100);
+    expect(toggle.textContent).toBe('Paused · Resume');
+    scrollTo(scroller, 800);
+    expect(toggle.textContent).toBe('Pause');
+  });
+
+  it('is not paused near the end', async () => {
     const root = await draw(DESCRIPTOR, [{ at: '2026-12-01T09:00:00Z', text: 'a' }]);
     const scroller = root.querySelector('[role="log"]') as HTMLElement;
     scrollTo(scroller, 100);
     scrollTo(scroller, 798);
-    expect(root.querySelector<HTMLElement>('.records-log-jump')?.hidden).toBe(true);
+    expect(root.querySelector('.records-log-pause')?.textContent).toBe('Pause');
   });
 });

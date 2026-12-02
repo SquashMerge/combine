@@ -293,4 +293,76 @@ describe('DataPanel', () => {
     await waitFor(() => expect(port.reports).toHaveLength(1));
     expect(port.reports[0]?.report).toMatchObject({ panel: 'p', revision: '3', status: 'rendered' });
   });
+
+  describe('a log pause', () => {
+    function scrollUp(scroller: HTMLElement) {
+      Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
+      Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 200 });
+      scroller.scrollTop = 100;
+      fireEvent.scroll(scroller);
+    }
+
+    async function shownLog(count: number) {
+      const mounted = mount(pluginEntry('5'));
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(1));
+      act(() => mounted.port.resultSends[0]?.resolve(resultContent('5', count)));
+      await waitFor(() => expect(state(mounted.section())).toBe('current'));
+      return mounted;
+    }
+
+    async function newerResult(mounted: Awaited<ReturnType<typeof shownLog>>, id: string, count: number) {
+      mounted.rerender(pluginEntry(id));
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(Number(id) / 3));
+      act(() => mounted.port.resultSends[Number(id) / 3 - 1]?.resolve(resultContent(id, count)));
+    }
+
+    const toggle = (section: HTMLElement) =>
+      section.querySelector('.records-log-pause') as HTMLButtonElement;
+
+    it('holds_a_new_result_while_paused_and_counts_its_new_lines', async () => {
+      const mounted = await shownLog(2);
+      const log = mounted.section().querySelector('.records-log') as HTMLElement;
+      toggle(mounted.section()).click();
+      await newerResult(mounted, '6', 5);
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toBe('Paused · 3 new · Resume'));
+      expect(mounted.section().querySelector('.records-log')).toBe(log);
+      expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(2);
+      expect(toggle(mounted.section()).getAttribute('aria-label')).toBe('Resume log, 3 new lines');
+    });
+
+    it('holds_a_new_result_while_paused_by_scrolling', async () => {
+      const mounted = await shownLog(2);
+      scrollUp(mounted.section().querySelector('[role="log"]') as HTMLElement);
+      await newerResult(mounted, '6', 4);
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toBe('Paused · 2 new · Resume'));
+      expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(2);
+    });
+
+    it('resume_draws_the_latest_held_result_and_follows_the_tail', async () => {
+      const mounted = await shownLog(2);
+      toggle(mounted.section()).click();
+      await newerResult(mounted, '6', 4);
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toContain('2 new'));
+      await newerResult(mounted, '9', 7);
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toContain('5 new'));
+      toggle(mounted.section()).click();
+      expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(7);
+      expect(toggle(mounted.section()).textContent).toBe('Pause');
+      const scroller = mounted.section().querySelector('[role="log"]') as HTMLElement;
+      Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 1000 });
+      await newerResult(mounted, '12', 8);
+      await waitFor(() => expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(8));
+    });
+
+    it('scrolling_back_to_the_end_draws_the_held_result', async () => {
+      const mounted = await shownLog(2);
+      const scroller = mounted.section().querySelector('[role="log"]') as HTMLElement;
+      scrollUp(scroller);
+      await newerResult(mounted, '6', 4);
+      await waitFor(() => expect(toggle(mounted.section()).textContent).toContain('2 new'));
+      scroller.scrollTop = 800;
+      fireEvent.scroll(scroller);
+      expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(4);
+    });
+  });
 });
