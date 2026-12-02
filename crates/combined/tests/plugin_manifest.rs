@@ -98,6 +98,74 @@ fn a_valid_manifest_parses_every_field() {
     assert!(minimal.panels["p"].params.properties.is_empty());
 }
 
+#[test]
+fn an_on_event_refresh_parses_checks_and_refuses_as_d2_says() {
+    let on_event = json!([
+        { "topic": "terminal.*" },
+        { "topic": "agent/build", "schema": { "type": "object" } }
+    ]);
+    let manifest = parse(&with(|v| {
+        panel(v)["refresh"] = json!({ "on_event": on_event })
+    }))
+    .unwrap();
+    let RefreshPolicy::OnEvent { triggers } = &manifest.panels["issue-list"].refresh else {
+        panic!("expected an on_event policy");
+    };
+    assert_eq!(triggers.len(), 2);
+    assert_eq!(triggers[0].topic, "terminal.*");
+    assert!(triggers[0].schema.is_none());
+    assert_eq!(triggers[1].schema, Some(json!({ "type": "object" })));
+    check_plugin(&manifest).unwrap();
+
+    let refused = |on_event: Value| {
+        let manifest = parse(&with(|v| {
+            panel(v)["refresh"] = json!({ "on_event": on_event })
+        }))
+        .unwrap();
+        let error = check_plugin(&manifest).unwrap_err();
+        (error.kind, error.detail)
+    };
+    assert_eq!(
+        refused(json!([{ "topic": "agent/build" }])),
+        (ManifestErrorKind::Panel, "panels.issue-list.refresh.on_event[0] listens to agent/ topics, so it must give the schema their payloads must pass".to_owned())
+    );
+    assert_eq!(
+        refused(json!([{ "topic": "terminal.*", "schema": { "type": "object" } }])),
+        (ManifestErrorKind::Panel, "panels.issue-list.refresh.on_event[0] listens to built-in topics, whose payloads are fixed, so it must not give a schema".to_owned())
+    );
+
+    let both = with(|v| {
+        panel(v)["refresh"] =
+            json!({ "interval_secs": 120, "on_event": [{ "topic": "terminal.*" }] });
+    });
+    assert_eq!(
+        parse(&both).unwrap_err(),
+        (
+            ManifestErrorKind::Panel,
+            "panels.issue-list.refresh must be an object with interval_secs only or on_event only"
+                .to_owned()
+        )
+    );
+    assert_eq!(
+        parse(&with(|v| panel(v)["refresh"] = json!({ "on_event": [] }))).unwrap_err(),
+        (
+            ManifestErrorKind::Panel,
+            "panels.issue-list.refresh.on_event must be a list of 1 to 16 triggers".to_owned()
+        )
+    );
+}
+
+#[test]
+fn the_name_combine_is_reserved() {
+    assert_eq!(
+        parse(&with(|v| v["name"] = json!("combine"))).unwrap_err(),
+        (
+            ManifestErrorKind::Plugin,
+            "name combine is reserved for Combine's built-in panel types".to_owned()
+        )
+    );
+}
+
 fn long(n: usize) -> String {
     "x".repeat(n)
 }
@@ -150,7 +218,7 @@ fn each_refusal_has_its_kind_and_message() {
         (with(|v| panel(v)["loader"] = json!("../x.js")), Panel,
             "panels.issue-list.loader must be a relative path of 1 to 512 bytes and at most 8 segments of 1 to 128 bytes of A-Z, a-z, 0-9, _, . and -, none starting with .".into()),
         (with(|v| panel(v)["refresh"] = json!({ "interval_secs": 120, "x": 1 })), Panel,
-            "panels.issue-list.refresh must be an object with interval_secs only".into()),
+            "panels.issue-list.refresh must be an object with interval_secs only or on_event only".into()),
         (with(|v| panel(v)["refresh"] = json!({ "interval_secs": 9 })), Panel,
             "panels.issue-list.refresh.interval_secs must be from 10 to 86400".into()),
         (with(|v| panel(v)["refresh"] = json!({ "interval_secs": 86401 })), Panel,

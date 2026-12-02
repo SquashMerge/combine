@@ -226,9 +226,15 @@ fn rows() -> Vec<Row> {
         no("a produces that isn't a string", with(|v| panel(v)["produces"] = json!(3)), "panel", format!("{issue}.produces must be a string")),
         no("a negative min_minor", with(|v| panel(v)["min_minor"] = json!(-1)), "panel", format!("{issue}.min_minor must be an integer of at least 0")),
         no("a bad loader", with(|v| panel(v)["loader"] = json!("../x.js")), "panel", format!("{issue}.loader must be a relative path of 1 to 512 bytes and at most 8 segments of 1 to 128 bytes of A-Z, a-z, 0-9, _, . and -, none starting with .")),
-        no("a refresh with another field", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 120, "x": 1 })), "panel", format!("{issue}.refresh must be an object with interval_secs only")),
+        no("a refresh with another field", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 120, "x": 1 })), "panel", format!("{issue}.refresh must be an object with interval_secs only or on_event only")),
         no("a refresh under 10", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 9 })), "panel", format!("{issue}.refresh.interval_secs must be from 10 to 86400")),
         no("a refresh over a day", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 86401 })), "panel", format!("{issue}.refresh.interval_secs must be from 10 to 86400")),
+        ok("an on_event refresh", with(|v| panel(v)["refresh"] = json!({ "on_event": [{ "topic": "terminal.*" }, { "topic": "agent/build", "schema": { "type": "object" } }] }))),
+        no("an on_event refresh with 17 entries", with(|v| panel(v)["refresh"] = json!({ "on_event": (0..17).map(|i| json!({ "topic": format!("agent/t{i}"), "schema": { "type": "object" } })).collect::<Vec<_>>() })), "panel", format!("{issue}.refresh.on_event must be a list of 1 to 16 triggers")),
+        no("an on_event agent topic without a schema", with(|v| panel(v)["refresh"] = json!({ "on_event": [{ "topic": "agent/build" }] })), "panel", format!("{issue}.refresh.on_event[0] listens to agent/ topics, so it must give the schema their payloads must pass")),
+        no("an on_event built-in topic with a schema", with(|v| panel(v)["refresh"] = json!({ "on_event": [{ "topic": "terminal.*", "schema": { "type": "object" } }] })), "panel", format!("{issue}.refresh.on_event[0] listens to built-in topics, whose payloads are fixed, so it must not give a schema")),
+        no("both refresh keys", with(|v| panel(v)["refresh"] = json!({ "interval_secs": 120, "on_event": [{ "topic": "terminal.*" }] })), "panel", format!("{issue}.refresh must be an object with interval_secs only or on_event only")),
+        no("the reserved plugin name", with(|v| v["name"] = json!("combine")), "plugin", "name combine is reserved for Combine's built-in panel types"),
         no(
             "title, produces, min_minor and loader all wrong",
             with(|v| {

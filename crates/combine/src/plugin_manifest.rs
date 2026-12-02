@@ -14,6 +14,7 @@ use regex::Regex;
 use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
 
+use crate::event_trigger::{check_on_event, parse_on_event, EventTrigger};
 use crate::strict_json::{parse_strict, StrictJsonError, StrictValue, STRICT_DEPTH_MAX};
 
 /// The most bytes plugin.json may hold.
@@ -46,6 +47,8 @@ pub const CAPABILITIES_MAX: usize = 64;
 pub const INTERVAL_MIN_SECS: u32 = 10;
 /// The longest `refresh.interval_secs`.
 pub const INTERVAL_MAX_SECS: u32 = 86_400;
+/// The plugin name Combine keeps for its built-in panel types.
+pub const BUILT_IN_PLUGIN: &str = "combine";
 /// The most bytes of a string parameter value.
 pub const PARAM_STRING_MAX_BYTES: usize = 4_096;
 
@@ -155,10 +158,16 @@ impl fmt::Display for Release {
 }
 
 /// How often a panel type's loader runs by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefreshPolicy {
     Manual,
-    Interval { secs: u32 },
+    Interval {
+        secs: u32,
+    },
+    /// Runs when a space event matches one of the triggers, and on request.
+    OnEvent {
+        triggers: Vec<EventTrigger>,
+    },
 }
 
 /// The type of a parameter.
@@ -463,6 +472,12 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
             "name must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter",
         ));
     }
+    if name == BUILT_IN_PLUGIN {
+        return Err(fail(
+            ManifestErrorKind::Plugin,
+            "name combine is reserved for Combine's built-in panel types",
+        ));
+    }
     let release_text = field(top, "release")
         .and_then(StrictValue::as_str)
         .unwrap_or("");
@@ -630,26 +645,34 @@ fn parse_panel_type(t: &str, value: &StrictValue) -> Result<PanelType, ManifestE
     let refresh = match field(entries, "refresh") {
         None => RefreshPolicy::Manual,
         Some(value) => {
-            let interval = value
+            let only = value
                 .as_object()
                 .filter(|entries| entries.len() == 1)
-                .and_then(|entries| field(entries, "interval_secs"))
+                .map(|entries| &entries[0])
+                .filter(|(key, _)| key == "interval_secs" || key == "on_event")
                 .ok_or_else(|| {
                     panel(format!(
-                        "panels.{t}.refresh must be an object with interval_secs only"
+                        "panels.{t}.refresh must be an object with interval_secs only or on_event only"
                     ))
                 })?;
-            let secs = interval
-                .as_number()
-                .and_then(Number::as_u64)
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|n| (INTERVAL_MIN_SECS..=INTERVAL_MAX_SECS).contains(n))
-                .ok_or_else(|| {
-                    panel(format!(
-                        "panels.{t}.refresh.interval_secs must be from {INTERVAL_MIN_SECS} to {INTERVAL_MAX_SECS}"
-                    ))
-                })?;
-            RefreshPolicy::Interval { secs }
+            if only.0 == "on_event" {
+                RefreshPolicy::OnEvent {
+                    triggers: parse_on_event(t, &only.1)?,
+                }
+            } else {
+                let interval = &only.1;
+                let secs = interval
+                    .as_number()
+                    .and_then(Number::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| (INTERVAL_MIN_SECS..=INTERVAL_MAX_SECS).contains(n))
+                    .ok_or_else(|| {
+                        panel(format!(
+                            "panels.{t}.refresh.interval_secs must be from {INTERVAL_MIN_SECS} to {INTERVAL_MAX_SECS}"
+                        ))
+                    })?;
+                RefreshPolicy::Interval { secs }
+            }
         }
     };
     let params = match field(entries, "params") {
@@ -1089,6 +1112,9 @@ pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
             )));
         }
         check_descriptor(&manifest.name, t, panel)?;
+        if let RefreshPolicy::OnEvent { triggers } = &panel.refresh {
+            check_on_event(t, triggers)?;
+        }
     }
     Ok(())
 }

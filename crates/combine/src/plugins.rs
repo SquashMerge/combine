@@ -403,10 +403,20 @@ fn escape_controls(json: &str) -> String {
     text
 }
 
-fn refresh_text(refresh: RefreshPolicy) -> String {
+fn refresh_text(refresh: &RefreshPolicy) -> String {
     match refresh {
         RefreshPolicy::Manual => "refresh on request".to_owned(),
         RefreshPolicy::Interval { secs } => format!("refresh every {secs} s"),
+        RefreshPolicy::OnEvent { triggers } => {
+            let topics: Vec<String> = triggers
+                .iter()
+                .map(|trigger| match trigger.schema {
+                    Some(_) => format!("{} (with schema)", trigger.topic),
+                    None => trigger.topic.clone(),
+                })
+                .collect();
+            format!("on events: {}", topics.join(", "))
+        }
     }
 }
 
@@ -440,7 +450,7 @@ fn fresh_display(scope: &Scope, new: &Checked, tree: &Tree) -> String {
             "    {name}: {}, loader {}, {}\n      params: {}\n",
             panel.produces,
             panel.loader,
-            refresh_text(panel.refresh),
+            refresh_text(&panel.refresh),
             params_line(&panel.params)
         ));
     }

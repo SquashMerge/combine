@@ -625,6 +625,68 @@ fn a_malformed_manifest_is_refused_with_its_message() {
 }
 
 #[test]
+fn install_shows_the_on_event_triggers() {
+    let scene = Scene::new();
+    scene.write(
+        "plugin.json",
+        &manifest("1.2.0").replace(
+            r#"{"interval_secs":120}"#,
+            r#"{"on_event":[{"topic":"terminal.*"},{"topic":"agent/build","schema":{"type":"object"}}]}"#,
+        ),
+    );
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert!(
+        confirm.shown[0].contains(
+            "loader panels/issue-list/loader.js, on events: terminal.*, agent/build (with schema)\n"
+        ),
+        "{}",
+        confirm.shown[0]
+    );
+}
+
+#[test]
+fn install_refuses_the_on_event_checks_and_the_reserved_name() {
+    let scene = Scene::new();
+    for (text, expected) in [
+        (
+            manifest("1.2.0").replace(
+                r#"{"interval_secs":120}"#,
+                r#"{"on_event":[{"topic":"agent/build"}]}"#,
+            ),
+            "panel: panels.issue-list.refresh.on_event[0] listens to agent/ topics, so it must give the schema their payloads must pass",
+        ),
+        (
+            manifest("1.2.0").replace(
+                r#"{"interval_secs":120}"#,
+                r#"{"interval_secs":120,"on_event":[{"topic":"terminal.*"}]}"#,
+            ),
+            "panel: panels.issue-list.refresh must be an object with interval_secs only or on_event only",
+        ),
+        (
+            manifest("1.2.0").replace("jira", "combine"),
+            "plugin: name combine is reserved for Combine's built-in panel types",
+        ),
+    ] {
+        scene.write("plugin.json", &text);
+        let mut confirm = Scripted::answering(true);
+        let outcome = scene.install(None, &mut confirm);
+        let (kind, detail) = expected.split_once(": ").unwrap();
+        assert_eq!(
+            outcome.err,
+            format!(
+                "combine: {}/plugin.json can't be used ({kind}): {detail}\n",
+                scene.plugin().display()
+            )
+        );
+        assert_eq!(outcome.code, 1);
+        assert!(confirm.shown.is_empty());
+    }
+    assert!(!scene.cfg().exists());
+}
+
+#[test]
 fn walk_refusals_exit_1_with_their_detail() {
     let scene = Scene::new();
     let refusal = |scene: &Scene| scene.install(None, &mut Scripted::answering(true));
