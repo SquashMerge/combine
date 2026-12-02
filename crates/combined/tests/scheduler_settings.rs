@@ -846,3 +846,377 @@ fn setting_saved_ignores_a_space_it_does_not_track() {
         SettingsView::Loading
     );
 }
+
+mod plugin_listing {
+    use std::sync::Arc;
+
+    use combined::core::{list_plugins, ListedAvailability, LockInput};
+    use combined::model::{
+        parse_plugin_manifest, ApprovedPlugin, LockEntry, PluginInstall, PluginLock, Scope,
+    };
+    use combined::ports::LoadedPlugin;
+    use std::collections::BTreeMap;
+
+    fn manifest(name: &str, release: &str, panels: &str) -> String {
+        format!(
+            r#"{{"version":1,"name":"{name}","release":"{release}","description":"about {name}",
+"capabilities":{{"cli":[]}},"panels":{panels}}}"#
+        )
+    }
+
+    const PANELS: &str = r#"{
+ "zeta":{"title":"Zeta","produces":"combine/issue@1","loader":"l.js"},
+ "alpha":{"title":"Alpha","produces":"combine/issue@1","loader":"l.js",
+  "params":{"type":"object","additionalProperties":false,"required":["project"],"properties":{
+   "project":{"type":"string","x-combine-setting":"jira.project"},
+   "limit":{"type":"integer","default":100}}}}}"#;
+
+    fn loaded(scope: Scope, text: &str, hash: &str) -> LoadedPlugin {
+        let manifest = parse_plugin_manifest(text.as_bytes()).unwrap();
+        LoadedPlugin {
+            install: PluginInstall {
+                scope,
+                name: manifest.name.clone(),
+                release: manifest.release,
+                hash: hash.to_owned(),
+                at_ms: 0,
+            },
+            approved: Ok(Arc::new(ApprovedPlugin {
+                manifest,
+                hash: hash.to_owned(),
+                loaders: BTreeMap::new(),
+            })),
+        }
+    }
+
+    fn project(path: &str) -> Scope {
+        Scope::Project(path.to_owned())
+    }
+
+    #[test]
+    fn plugins_are_sorted_by_name_and_major_and_types_by_panel_type() {
+        let plugins = vec![
+            loaded(Scope::Host, &manifest("zed", "1.0.0", PANELS), "z1"),
+            loaded(project("/p"), &manifest("jira", "2.0.0", PANELS), "j2"),
+            loaded(Scope::Host, &manifest("jira", "1.4.0", PANELS), "j1"),
+        ];
+        let listing = list_plugins("/p", &plugins, &LockInput::Missing);
+        let names: Vec<(&str, u32)> = listing
+            .iter()
+            .map(|plugin| (plugin.name.as_str(), plugin.major))
+            .collect();
+        assert_eq!(names, [("jira", 1), ("jira", 2), ("zed", 1)]);
+        let jira = &listing[0];
+        assert_eq!(jira.availability, ListedAvailability::Available);
+        assert_eq!(jira.message, None);
+        assert_eq!(jira.description.as_deref(), Some("about jira"));
+        assert_eq!(jira.release.to_string(), "1.4.0");
+        let types: Vec<&str> = jira.types.iter().map(|t| t.reference.as_str()).collect();
+        assert_eq!(types, ["jira@1/alpha", "jira@1/zeta"]);
+        assert!(jira.types[0].params.required.contains("project"));
+    }
+
+    #[test]
+    fn a_project_install_wins_for_its_own_space_only() {
+        let plugins = vec![
+            loaded(Scope::Host, &manifest("jira", "1.0.0", PANELS), "host"),
+            loaded(project("/p"), &manifest("jira", "1.1.0", PANELS), "proj"),
+        ];
+        let own = list_plugins("/p", &plugins, &LockInput::Missing);
+        assert_eq!(own.len(), 1);
+        assert_eq!(own[0].scope, project("/p"));
+        assert_eq!(own[0].release.to_string(), "1.1.0");
+        let other = list_plugins("/q", &plugins, &LockInput::Missing);
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].scope, Scope::Host);
+    }
+
+    #[test]
+    fn a_project_install_of_another_major_lists_beside_the_hosts() {
+        let plugins = vec![
+            loaded(Scope::Host, &manifest("jira", "1.0.0", PANELS), "host"),
+            loaded(project("/p"), &manifest("jira", "2.0.0", PANELS), "proj"),
+        ];
+        let listing = list_plugins("/p", &plugins, &LockInput::Missing);
+        let seen: Vec<(u32, Scope)> = listing
+            .iter()
+            .map(|plugin| (plugin.major, plugin.scope.clone()))
+            .collect();
+        assert_eq!(seen, [(1, Scope::Host), (2, project("/p"))]);
+    }
+
+    #[test]
+    fn an_install_whose_files_cant_be_used_is_unavailable_with_no_types() {
+        let mut broken = loaded(Scope::Host, &manifest("jira", "1.0.0", PANELS), "h");
+        broken.approved = Err("a file changed".to_owned());
+        let listing = list_plugins("/p", &[broken], &LockInput::Missing);
+        assert_eq!(
+            listing[0].availability,
+            ListedAvailability::PluginUnavailable
+        );
+        assert_eq!(
+            listing[0].message.as_deref(),
+            Some("jira 1.0.0 (for this host) can't be used: a file changed")
+        );
+        assert!(listing[0].types.is_empty());
+        assert_eq!(listing[0].description, None);
+    }
+
+    #[test]
+    fn a_lockfile_that_pins_another_copy_is_a_mismatch_that_keeps_the_types() {
+        let plugin = loaded(
+            Scope::Host,
+            &manifest("jira", "1.0.0", PANELS),
+            &"a".repeat(64),
+        );
+        let lock = PluginLock {
+            entries: BTreeMap::from([(
+                "jira".to_owned(),
+                LockEntry {
+                    release: plugin.install.release,
+                    hash: "b".repeat(64),
+                },
+            )]),
+        };
+        let listing = list_plugins(
+            "/p",
+            std::slice::from_ref(&plugin),
+            &LockInput::Loaded(&lock),
+        );
+        assert_eq!(
+            listing[0].availability,
+            ListedAvailability::LockfileMismatch
+        );
+        assert!(listing[0].message.as_deref().is_some_and(
+            |text| text.starts_with("the project's plugins.lock.json pins jira 1.0.0")
+        ));
+        assert_eq!(listing[0].types.len(), 2);
+        let lock = PluginLock {
+            entries: BTreeMap::from([(
+                "jira".to_owned(),
+                LockEntry {
+                    release: plugin.install.release,
+                    hash: "a".repeat(64),
+                },
+            )]),
+        };
+        let listing = list_plugins("/p", &[plugin], &LockInput::Loaded(&lock));
+        assert_eq!(listing[0].availability, ListedAvailability::Available);
+    }
+
+    #[test]
+    fn an_unusable_lockfile_marks_every_plugin_and_lists_the_loaded_types() {
+        let good = loaded(Scope::Host, &manifest("jira", "1.0.0", PANELS), "a");
+        let mut broken = loaded(Scope::Host, &manifest("zed", "1.0.0", PANELS), "z");
+        broken.approved = Err("gone".to_owned());
+        let listing = list_plugins("/p", &[good, broken], &LockInput::Unusable("bad json"));
+        for plugin in &listing {
+            assert_eq!(plugin.availability, ListedAvailability::LockfileUnusable);
+            assert_eq!(
+                plugin.message.as_deref(),
+                Some("the plugin lockfile can't be used: bad json")
+            );
+        }
+        assert_eq!(listing[0].types.len(), 2);
+        assert!(listing[1].types.is_empty());
+    }
+}
+
+mod settings_edit {
+    use combine_protocol::ErrorCode;
+    use combined::core::{check_setting, edit_setting, same_setting_value, SaveRefusal};
+    use combined::model::{
+        parse_space_settings, ContentHash, SPACE_SETTINGS_KEYS_MAX, SPACE_SETTINGS_MAX_BYTES,
+    };
+    use combined::ports::{StoreError, StoreRevision, StoredFile};
+    use serde_json::json;
+
+    const FALLBACK_IN_USE: &str = "the daemon's fallback copy of settings.json is in use";
+
+    fn stored(text: &str, read_only: bool) -> Result<Option<StoredFile>, StoreError> {
+        Ok(Some(StoredFile {
+            bytes: text.as_bytes().to_vec(),
+            revision: StoreRevision(1),
+            hash: ContentHash([0; 32]),
+            read_only,
+        }))
+    }
+
+    const FILE: &str = r#"{"version":1,"settings":{"jira.project":"ABC","jira.limit":5}}"#;
+
+    #[test]
+    fn check_setting_gives_the_arrival_texts() {
+        assert_eq!(check_setting("jira.project", &json!("x")), Ok(()));
+        assert_eq!(
+            check_setting("Jira", &json!(1)).unwrap_err(),
+            "the settings key isn't <namespace>.<name> in lower case, at most 128 bytes"
+        );
+        assert_eq!(
+            check_setting("combine.x", &json!(1)).unwrap_err(),
+            "the settings key is in the reserved combine. namespace"
+        );
+        assert_eq!(
+            check_setting("jira.p", &json!("a".repeat(4_097))).unwrap_err(),
+            "the value of jira.p is a string over 4096 bytes"
+        );
+        assert!(check_setting("jira.p", &json!(null)).is_err());
+        assert!(check_setting("jira.p", &json!([1])).is_err());
+    }
+
+    #[test]
+    fn one_and_one_point_zero_are_the_same_value() {
+        assert!(same_setting_value(&json!(1), &json!(1.0)));
+        assert!(same_setting_value(&json!(2.5), &json!(2.5)));
+        assert!(!same_setting_value(&json!(1), &json!(2)));
+        assert!(!same_setting_value(&json!(-1), &json!(u64::MAX)));
+        assert!(!same_setting_value(&json!("1"), &json!(1)));
+        assert!(!same_setting_value(&json!(true), &json!(1)));
+        assert!(same_setting_value(&json!(true), &json!(true)));
+        assert!(same_setting_value(&json!("a"), &json!("a")));
+    }
+
+    #[test]
+    fn a_save_into_a_missing_file_needs_an_absent_expected() {
+        let edit = edit_setting(&Ok(None), "jira.project", &json!("ABC"), None).unwrap();
+        let bytes = edit.bytes.unwrap();
+        assert_eq!(parse_space_settings(&bytes).unwrap(), edit.settings);
+        assert_eq!(edit.settings.values["jira.project"], json!("ABC"));
+        let conflict = edit_setting(&Ok(None), "jira.project", &json!("ABC"), Some(&json!("x")));
+        assert_eq!(conflict, Err(SaveRefusal::Conflict));
+    }
+
+    #[test]
+    fn a_save_keeps_the_other_keys_and_round_trips() {
+        let edit = edit_setting(
+            &stored(FILE, false),
+            "jira.project",
+            &json!("XYZ"),
+            Some(&json!("ABC")),
+        )
+        .unwrap();
+        assert_eq!(edit.settings.values["jira.project"], json!("XYZ"));
+        assert_eq!(edit.settings.values["jira.limit"], json!(5));
+        let bytes = edit.bytes.unwrap();
+        assert_eq!(parse_space_settings(&bytes).unwrap(), edit.settings);
+        assert!(bytes.ends_with(b"\n"));
+    }
+
+    #[test]
+    fn a_mismatched_expected_is_a_conflict() {
+        let read = stored(FILE, false);
+        let refused = edit_setting(&read, "jira.project", &json!("XYZ"), Some(&json!("nope")));
+        assert_eq!(refused, Err(SaveRefusal::Conflict));
+        let refused = edit_setting(&read, "jira.project", &json!("XYZ"), None);
+        assert_eq!(refused, Err(SaveRefusal::Conflict));
+        let refused = edit_setting(&read, "jira.new", &json!("XYZ"), Some(&json!("a")));
+        assert_eq!(refused, Err(SaveRefusal::Conflict));
+    }
+
+    #[test]
+    fn a_value_the_file_already_holds_writes_nothing() {
+        let edit = edit_setting(
+            &stored(FILE, false),
+            "jira.limit",
+            &json!(5.0),
+            Some(&json!(5)),
+        )
+        .unwrap();
+        assert_eq!(edit.bytes, None);
+        assert_eq!(edit.settings.values["jira.limit"], json!(5));
+    }
+
+    #[test]
+    fn a_fallback_copy_is_read_only_and_a_bad_file_is_never_replaced() {
+        assert_eq!(
+            edit_setting(&stored(FILE, true), "jira.project", &json!("x"), None),
+            Err(SaveRefusal::ReadOnly(FALLBACK_IN_USE.to_owned()))
+        );
+        let broken = edit_setting(&stored("{", false), "jira.project", &json!("x"), None);
+        assert!(matches!(broken, Err(SaveRefusal::Unusable(_))));
+        let large = Err(StoreError::TooLarge {
+            size: 99_999,
+            read_only: false,
+        });
+        assert_eq!(
+            edit_setting(&large, "jira.project", &json!("x"), None),
+            Err(SaveRefusal::Unusable(
+                "settings.json is over 16384 bytes".to_owned()
+            ))
+        );
+        let failed = Err(StoreError::Unavailable("disk".to_owned()));
+        assert!(matches!(
+            edit_setting(&failed, "jira.project", &json!("x"), None),
+            Err(SaveRefusal::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn the_size_and_key_limits_refuse_the_save() {
+        let mut values = serde_json::Map::new();
+        for i in 0..SPACE_SETTINGS_KEYS_MAX {
+            values.insert(format!("a.k{i:03}"), json!(i));
+        }
+        let text = json!({"version": 1, "settings": values}).to_string();
+        let keys = edit_setting(&stored(&text, false), "b.extra", &json!(1), None);
+        assert_eq!(
+            keys,
+            Err(SaveRefusal::TooManyKeys(SPACE_SETTINGS_KEYS_MAX + 1))
+        );
+
+        let mut values = serde_json::Map::new();
+        for i in 0..4 {
+            values.insert(format!("a.k{i}"), json!("x".repeat(3_900)));
+        }
+        let text = json!({"version": 1, "settings": values}).to_string();
+        let size = edit_setting(
+            &stored(&text, false),
+            "b.big",
+            &json!("y".repeat(3_900)),
+            None,
+        );
+        assert!(matches!(size, Err(SaveRefusal::TooLarge(n)) if n > SPACE_SETTINGS_MAX_BYTES));
+    }
+
+    #[test]
+    fn each_refusal_has_its_code_and_text() {
+        let wire = |refusal: SaveRefusal| refusal.wire("jira.project");
+        assert_eq!(
+            wire(SaveRefusal::Conflict),
+            (
+                ErrorCode::SettingConflict,
+                "the setting jira.project changed since it was shown, so it wasn't saved"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            wire(SaveRefusal::ReadOnly("no".to_owned())),
+            (
+                ErrorCode::ReadOnly,
+                "Combine can't write the project's files, so jira.project wasn't saved: no"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            wire(SaveRefusal::Failed("disk".to_owned())),
+            (
+                ErrorCode::Internal,
+                "couldn't save jira.project (disk); nothing was saved".to_owned()
+            )
+        );
+        assert_eq!(
+            wire(SaveRefusal::TooLarge(20_000)).1,
+            "saving jira.project would make settings.json 20000 bytes; the limit is 16384"
+        );
+        assert_eq!(
+            wire(SaveRefusal::TooManyKeys(257)).1,
+            "saving jira.project would make settings.json hold 257 keys; the limit is 256"
+        );
+        assert_eq!(
+            wire(SaveRefusal::Unusable("bad".to_owned())),
+            (
+                ErrorCode::InvalidRequest,
+                "the space settings can't be used, so jira.project wasn't saved: bad".to_owned()
+            )
+        );
+    }
+}
