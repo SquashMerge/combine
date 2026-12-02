@@ -358,3 +358,34 @@ describe('focus and opacity', () => {
     );
   });
 });
+
+describe('hidden buttons and the records modal', () => {
+  it('a hidden button stays hidden although buttons are inline-flex', () => {
+    expect(declarations('button')).toMatchObject({ display: 'inline-flex' });
+    expect(declarations('button[hidden]')).toMatchObject({ display: 'none' });
+  });
+
+  it('the records modal leaves the scrolling to the drawn view', () => {
+    expect(declarations('.records-modal-body')).toMatchObject({
+      'min-height': 'min(240px, 30vh)',
+      display: 'flex',
+      'flex-direction': 'column',
+      overflow: 'hidden',
+    });
+    expect(declarations('.records-modal-body > .data-panel')).toMatchObject({ flex: '0 1 auto', height: 'auto' });
+    expect(declarations('.records-modal-body .data-panel-content:not([hidden])')).toMatchObject({
+      display: 'flex',
+      'flex-direction': 'column',
+    });
+    expect(declarations('.records-modal-body .combine-records')).toMatchObject({ flex: '0 1 auto', height: 'auto' });
+  });
+
+  it('a long error in the modal wraps and scrolls, and the buttons keep their room', () => {
+    expect(declarations('.records-modal-notes')).toMatchObject({
+      'min-width': '0',
+      'overflow-wrap': 'anywhere',
+      'overflow-y': 'auto',
+    });
+    expect(declarations('.records-modal-footer .confirm-actions')).toMatchObject({ flex: 'none' });
+  });
+});

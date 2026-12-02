@@ -19,8 +19,10 @@ pub const MODERN_VERSIONS: [&str; 1] = ["2026-07-28"];
 /// The documented bound on a protocol version's length. No supported version is longer, so a
 /// longer string is always unsupported.
 pub const PROTOCOL_VERSION_MAX_BYTES: usize = 64;
-/// How long a client may cache a result that carries caching hints.
+/// How long a client may cache `server/discover` and `tools/list`.
 const CACHE_TTL_MS: u64 = 3_600_000;
+/// How long a client may cache the skills and resources, which change only with a release.
+const STATIC_TTL_MS: u64 = 300_000;
 
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -36,7 +38,10 @@ pub(super) enum Era {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Caching {
     Uncached,
+    /// The discovery and tool lists.
     Public,
+    /// The skills and resources: the built-in, static text.
+    Static,
 }
 
 impl Era {
@@ -56,6 +61,9 @@ impl Era {
             Caching::Uncached => String::new(),
             Caching::Public => {
                 format!(r#","ttlMs":{CACHE_TTL_MS},"cacheScope":"public""#)
+            }
+            Caching::Static => {
+                format!(r#","ttlMs":{STATIC_TTL_MS},"cacheScope":"public""#)
             }
         };
         format!(
@@ -171,12 +179,12 @@ pub(super) fn read(id: &str, params: Option<&RawValue>) -> EraRead {
     }
 }
 
-/// The `server/discover` result.
-pub(super) fn discover_result(id: &str, resources: bool, instructions: &str) -> JsonRpcMessage {
+/// The `server/discover` result. The server offers tools, resources and the skills extension
+/// unconditionally, and reads no client capability.
+pub(super) fn discover_result(id: &str, instructions: &str) -> JsonRpcMessage {
     let supported: Vec<String> = MODERN_VERSIONS.iter().map(|v| quoted(v)).collect();
-    let resources = if resources { r#","resources":{}"# } else { "" };
     let body = format!(
-        r#"{{"supportedVersions":[{}],"capabilities":{{"tools":{{}}{resources}}},"instructions":{}}}"#,
+        r#"{{"supportedVersions":[{}],"capabilities":{{"tools":{{}},"resources":{{}},"extensions":{{"io.modelcontextprotocol/skills":{{}}}}}},"instructions":{}}}"#,
         supported.join(","),
         quoted(instructions)
     );

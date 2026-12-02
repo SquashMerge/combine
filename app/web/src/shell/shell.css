@@ -77,6 +77,11 @@ button {
   cursor: pointer;
 }
 
+/* The display above would otherwise show a button that has the hidden attribute. */
+button[hidden] {
+  display: none;
+}
+
 button:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--raised);
 }
@@ -802,9 +807,32 @@ li[data-dimmed="true"] > .terminal-entry .name {
 }
 
 .records-modal-body {
+  display: flex;
   flex: 1 1 auto;
-  min-height: 240px;
-  overflow: auto;
+  flex-direction: column;
+  /* Less in a short window, so a footer holding an error keeps Pin and Close in view. */
+  min-height: min(240px, 30vh);
+  overflow: hidden;
+}
+
+/*
+ * The modal sizes to its content up to 80vh, so it has no definite height for the panel's
+ * height: 100% to fill. Each level shrinks instead, which leaves the scrolling to the drawn
+ * view: a log keeps following its newest line and a table keeps drawing only the rows in view.
+ */
+.records-modal-body > .data-panel {
+  flex: 0 1 auto;
+  height: auto;
+}
+
+.records-modal-body .data-panel-content:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+}
+
+.records-modal-body .combine-records {
+  flex: 0 1 auto;
+  height: auto;
 }
 
 .records-modal-footer {
@@ -818,12 +846,27 @@ li[data-dimmed="true"] > .terminal-entry .name {
 
 .records-modal-notes {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 4px;
+  /* A long refusal, such as one naming a 255-byte panel ID, wraps and scrolls here, so Pin and
+     Close stay in view: the modal has no other way out. */
+  min-width: 0;
+  max-height: 80px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.records-modal-footer .confirm-actions {
+  flex: none;
 }
 
 .records-modal-waiting {
   color: var(--text-muted);
+}
+
+.records-modal-error {
+  color: var(--danger);
 }
 
 .approve-sheet {

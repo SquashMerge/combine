@@ -30,6 +30,8 @@ interface RecordsModalProps {
   busy: boolean;
   /** Why Pin is unavailable, such as a read-only layout, or null. Closing a scratch panel never needs the layout. */
   pinBlocked: string | null;
+  /** Why the last Close or Pin failed, shown here because the modal covers the tiles' error line. */
+  actionError?: string | null;
   onClose: (revision: DecimalU64) => void;
   onPin: () => void;
 }
@@ -54,6 +56,7 @@ export function RecordsModal({
   openUrlPort,
   busy,
   pinBlocked,
+  actionError = null,
   onClose,
   onPin,
 }: RecordsModalProps) {
@@ -131,8 +134,13 @@ export function RecordsModal({
           />
         </div>
         <div className="records-modal-footer">
-          {(waiting > 0 || pinBlocked !== null) && (
+          {(waiting > 0 || pinBlocked !== null || actionError !== null) && (
             <div className="records-modal-notes">
+              {actionError !== null && (
+                <span className="records-modal-error" role="alert">
+                  {actionError}
+                </span>
+              )}
               {waiting > 0 && <span className="records-modal-waiting">{waiting} more waiting</span>}
               {pinBlocked !== null && (
                 <span id="records-modal-pin-blocked" className="records-modal-waiting">
