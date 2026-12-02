@@ -228,6 +228,7 @@ describe('paletteEntries', () => {
       expect(kinds).toEqual([
         'close-panel',
         'pin-panel',
+        'add-panel',
         'show-active-terminal',
         'switch-space',
         'switch-space',
@@ -244,6 +245,30 @@ describe('paletteEntries', () => {
         action: { kind: 'close-panel', space: alpha, panel: 'wip' },
       });
       expect(entries[1]).toMatchObject({ label: 'Pin panel', action: { kind: 'pin-panel', panel: 'wip' } });
+    });
+
+    it('offers Add panel for the focused tile, even one that shows nothing', () => {
+      const entry = (p: PalettePanels) => buildPaletteEntries(sample(), p).find((e) => e.action.kind === 'add-panel');
+      expect(entry(panels())).toMatchObject({
+        label: 'Add panel…',
+        detail: 'in alpha',
+        action: { kind: 'add-panel', space: alpha, tile: 'tile-1' },
+      });
+      expect(entry(panels({ focused: null, focusedTile: 'tile-2' }))?.action).toEqual({
+        kind: 'add-panel',
+        space: alpha,
+        tile: 'tile-2',
+      });
+      expect(entry(panels({ focused: null, focusedTile: null }))).toBeUndefined();
+    });
+
+    it('runs Add panel on its handler with the opener', () => {
+      const calls: [string, string][] = [];
+      const base = { onSelectSpace: () => {}, onSelectTerminal: () => {}, onRetryHost: () => {} };
+      const action = { kind: 'add-panel', space: alpha, tile: 'tile-1' } as const;
+      runPaletteAction(action, { ...base, onAddPanel: (_space, tile, opener) => calls.push([tile, opener]) }, 'key');
+      runPaletteAction(action, base);
+      expect(calls).toEqual([['tile-1', 'key']]);
     });
 
     it('offers Pin panel only for a scratch panel', () => {
@@ -264,6 +289,7 @@ describe('paletteEntries', () => {
       const kinds = entries.map((e) => e.action.kind);
       expect(kinds).not.toContain('close-panel');
       expect(kinds).not.toContain('pin-panel');
+      expect(kinds).not.toContain('add-panel');
       expect(entries.filter((e) => e.action.kind === 'show-panel').map((e) => e.label)).toEqual(['Notes', 'Wip']);
     });
 

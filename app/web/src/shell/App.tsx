@@ -30,6 +30,7 @@ import {
   type LayoutNode,
   type LayoutSnapshot,
   firstTileId,
+  type SplitDirection,
   layoutTiles,
   newlyActiveTiles,
   shownTab,
@@ -61,6 +62,7 @@ import {
 import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
 import { Notices } from './Notices';
+import { PanelPicker } from './PanelPicker';
 import { RecordsModal } from './RecordsModal';
 import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
 import { SpaceRail } from './SpaceRail';
@@ -137,6 +139,7 @@ export function App({
   const [busyActions, setBusyActions] = useState<ReadonlySet<string>>(new Set());
   const [confirmClose, setConfirmClose] = useState<ConfirmClose | null>(null);
   const [confirmEnd, setConfirmEnd] = useState<ConfirmEnd | null>(null);
+  const [picker, setPicker] = useState<{ space: SpaceKey; tile: string; keyHeld: boolean } | null>(null);
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
   const [busyTerminals, setBusyTerminals] = useState<ReadonlySet<string>>(new Set());
   const statesRef = useRef<ClientStates>(new Map());
@@ -461,6 +464,7 @@ export function App({
     setConfirmClose(null);
     setConfirmEnd(null);
     setApproveTarget(null);
+    setPicker(null);
   }, [selectedId]);
 
   // The question is dropped, as a Cancel, once the layout stops being live and writable: offline, or
@@ -472,6 +476,13 @@ export function App({
   // It is also dropped once the list no longer shows its panel with the same lifetime and revision:
   // the panel went, or its ID came back as another panel. The render checks the same thing, so a
   // stale question is never drawn while the effect is pending.
+  // The picker is dropped, as a Cancel, on the same terms.
+  const shownPicker =
+    picker !== null && layoutEditable && selected !== null && sameSpace(picker.space, selected) ? picker : null;
+  useEffect(() => {
+    if (!layoutEditable) setPicker(null);
+  }, [layoutEditable]);
+
   const shownQuestion =
     confirmClose !== null && layoutEditable && questionStillMatches(panelList, confirmClose)
       ? confirmClose
@@ -733,6 +744,24 @@ export function App({
       openTerminal(space, id);
     },
     [openTerminal, viewed],
+  );
+
+  // Opens the picker for a tile, only on a gesture and only over a live, writable layout.
+  const openPicker = useCallback(
+    (space: SpaceKey, tile: string, keyHeld: boolean) => {
+      if (panelPort === undefined || !layoutEditable || selectedId === null) return;
+      if (spaceKeyId(space) !== selectedId) return;
+      setPicker({ space, tile, keyHeld });
+    },
+    [layoutEditable, panelPort, selectedId],
+  );
+
+  const splitTile = useCallback(
+    (tile: string, dir: SplitDirection) => {
+      const created = layout.split(tile, dir);
+      if (created !== null && selected !== null) openPicker(selected, created, enterDown.current);
+    },
+    [layout, openPicker, selected],
   );
 
   const repinTerminal = useCallback(
@@ -1016,7 +1045,8 @@ export function App({
           activeTabs={restoredTiles.activeTabs}
           onFocus={focusTile}
           onSelectTab={selectTab}
-          onSplit={layout.split}
+          onSplit={splitTile}
+          onAddPanel={(tile) => selected !== null && openPicker(selected, tile, enterDown.current)}
           onClose={layout.close}
           terminalPort={terminalPort}
           terminalTabs={terminalTabs}
@@ -1048,11 +1078,12 @@ export function App({
         onShowActiveTerminal={showActiveTerminalHere}
         addTerminal={addTerminalSpace}
         onAddTerminal={openAddTerminal}
+        onAddPanel={(space, tile, opener) => openPicker(space, tile, opener === 'key' && enterDown.current)}
         terminalActions={terminalActionSpace}
         onEndTerminal={askEnd}
         onRemoveTerminal={removeTerminal}
         blocked={
-          shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null || modalPanel !== null
+          shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null || modalPanel !== null || shownPicker !== null
         }
       />
       {shownEndQuestion !== null && (
@@ -1112,6 +1143,36 @@ export function App({
           onClose={(revision) => closeFromModal(selected, modalPanel.id, revision)}
           onPin={() => pinFromModal(selected, modalPanel.id)}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
+        />
+      )}
+      {shownPicker !== null && panelPort !== undefined && (
+        <PanelPicker
+          key={`${spaceKeyId(shownPicker.space)}/${shownPicker.tile}`}
+          hostId={shownPicker.space.hostId}
+          space={shownPicker.space.path}
+          tile={shownPicker.tile}
+          listing={layout.plugins}
+          port={panelPort}
+          keyHeld={shownPicker.keyHeld}
+          onPlaced={(panel) => {
+            const { space } = shownPicker;
+            const wanted = { space: spaceKeyId(space), panel };
+            pendingFocus.current = wanted;
+            setPicker(null);
+            // The layout the daemon sent before its reply may not have rendered yet: a tile that
+            // already holds the panel takes the focus and shows it at once; otherwise the focus
+            // follows the layout.
+            const current = layout.currentSnapshot(space);
+            const holder = current === null ? null : tileHolding(current.root, panel);
+            if (holder === null) return;
+            if (pendingFocus.current === wanted) pendingFocus.current = null;
+            changeSpaceState(space, (state) => ({
+              ...state,
+              focusedTile: holder,
+              activeTabs: dictWith(state.activeTabs, holder, panel),
+            }));
+          }}
+          onClose={() => setPicker(null)}
         />
       )}
       {approveTarget !== null && panelPort !== undefined && selected !== null && sameSpace(approveTarget.space, selected) && (
