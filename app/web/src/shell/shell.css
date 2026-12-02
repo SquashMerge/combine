@@ -824,7 +824,7 @@ li[data-dimmed="true"] > .terminal-entry .name {
   height: auto;
 }
 
-.records-modal-body .data-panel-content {
+.records-modal-body .data-panel-content:not([hidden]) {
   display: flex;
   flex-direction: column;
 }
@@ -845,8 +845,19 @@ li[data-dimmed="true"] > .terminal-entry .name {
 
 .records-modal-notes {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 4px;
+  /* A long refusal, such as one naming a 255-byte panel ID, wraps and scrolls here, so Pin and
+     Close stay in view: the modal has no other way out. */
+  min-width: 0;
+  max-height: 80px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.records-modal-footer .confirm-actions {
+  flex: none;
 }
 
 .records-modal-waiting {

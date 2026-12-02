@@ -956,6 +956,34 @@ describe('App records modal and approval', () => {
     expect(layoutPort.calls.filter((call) => call.kind === 'mutate')).toEqual([]);
   });
 
+  it('a panel made again under the same ID starts without the old error', async () => {
+    const { panelPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    await act(async () => panelPort.actions[0]?.reject(new PanelRequestError(null, 'refused')));
+    expect(await within(dialog()).findByRole('alert')).toBeTruthy();
+    emitList(panelPort, [base()]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    emitList(panelPort, [base(), records('a', '9')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    expect(within(dialog()).queryByRole('alert')).toBeNull();
+  });
+
+  it('a late failure for a panel that has gone is dropped', async () => {
+    const { panelPort } = await setup();
+    emitList(panelPort, [base(), records('a', '3')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'Pin' }));
+    emitList(panelPort, [base()]);
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    emitList(panelPort, [base(), records('a', '9')]);
+    await waitFor(() => expect(dialog()).toBeTruthy());
+    await act(async () => panelPort.actions[0]?.reject(new PanelRequestError(null, 'late')));
+    expect(within(dialog()).queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(/: late$/)).toBeNull();
+  });
+
   it('a failed close shows its error in the modal, and the next try clears it', async () => {
     const { panelPort } = await setup();
     emitList(panelPort, [base(), records('a', '3')]);
