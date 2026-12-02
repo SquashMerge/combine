@@ -522,6 +522,20 @@ impl Core {
                 Some(approve.request),
                 None,
             ),
+            ClientMessage::CreateAndPlace(create) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(create.request),
+                None,
+            ),
+            ClientMessage::SaveSetting(save) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(save.request),
+                None,
+            ),
             ClientMessage::ClosePanel(close) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

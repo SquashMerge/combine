@@ -1718,3 +1718,145 @@ fn both_know_every_built_in_topic() {
         assert_eq!(cli_on_event(&typed), daemon, "{name}");
     }
 }
+
+// --- Value approvals: both crates parse, add, shed and encode them alike.
+
+fn value_json(n: u64, key: &str, value: Value) -> Value {
+    json!({ "space": "/Users/u/proj", "key": key, "value": value, "at_ms": n })
+}
+
+fn trust_with_values(values: Vec<Value>) -> Vec<u8> {
+    trust_with(|file| file["values"] = Value::Array(values))
+}
+
+#[test]
+fn both_handle_value_approvals_alike() {
+    let ok = trust_with_values(vec![
+        value_json(3, "a.b", json!("x")),
+        value_json(1, "a.b", json!(5)),
+        value_json(2, "a.a", json!(true)),
+    ]);
+    let (parsed, text) = cli_trust_parse(&ok).unwrap();
+    assert_eq!(daemon_trust(&ok).unwrap(), (parsed.clone(), text.clone()));
+    assert!(text.contains("\"values\": ["));
+    assert_eq!(cli_trust_parse(text.as_bytes()).unwrap().1, text);
+    assert_eq!(daemon_trust(text.as_bytes()).unwrap().1, text);
+    // Keys in the order the format shows, after the manifests.
+    let value_at = text.find("\"values\"").unwrap();
+    assert!(text.find("\"manifests\"").unwrap() < value_at);
+    assert!(
+        text[value_at..].find("\"space\"").unwrap() < text[value_at..].find("\"key\"").unwrap()
+    );
+
+    let good = || value_json(1, "a.b", json!("x"));
+    let broken = |edit: &dyn Fn(&mut Value)| {
+        let mut item = good();
+        edit(&mut item);
+        trust_with_values(vec![item])
+    };
+    let rows: Vec<(&str, Vec<u8>)> = vec![
+        ("values not a list", trust_with(|f| f["values"] = json!({}))),
+        ("item not an object", trust_with_values(vec![json!(1)])),
+        ("relative space", broken(&|i| i["space"] = json!("rel"))),
+        ("bad key", broken(&|i| i["key"] = json!("Nope"))),
+        ("null value", broken(&|i| i["value"] = json!(null))),
+        ("array value", broken(&|i| i["value"] = json!([1]))),
+        (
+            "long value",
+            broken(&|i| i["value"] = json!("x".repeat(4_097))),
+        ),
+        (
+            "edge value",
+            broken(&|i| i["value"] = json!("x".repeat(4_096))),
+        ),
+        ("negative at_ms", broken(&|i| i["at_ms"] = json!(-1))),
+        ("extra field", broken(&|i| i["extra"] = json!(1))),
+        (
+            "missing field",
+            broken(&|i| {
+                i.as_object_mut().unwrap().remove("key");
+            }),
+        ),
+        ("repeated triple", trust_with_values(vec![good(), good()])),
+        (
+            "too many",
+            trust_with_values(
+                (0..=4_096)
+                    .map(|n| value_json(1, "a.b", json!(n)))
+                    .collect(),
+            ),
+        ),
+        (
+            "at the cap",
+            trust_with_values((0..4_096).map(|n| value_json(1, "a.b", json!(n))).collect()),
+        ),
+    ];
+    let mut refused = 0;
+    for (what, bytes) in rows {
+        let (daemon, cli) = (daemon_trust(&bytes), cli_trust_parse(&bytes));
+        assert_eq!(cli, daemon, "{what}");
+        if let Err((kind, _)) = &cli {
+            refused += 1;
+            if what != "values not a list" {
+                assert_eq!(kind, "value", "{what}");
+            }
+        }
+    }
+    assert_eq!(refused, 12);
+
+    // Adding: the newer time wins, order is by space, key and value, and the cap sheds the oldest.
+    let (mut d, mut c) = (daemon::TrustFile::empty(), cli_trust::TrustFile::empty());
+    for (n, key, value) in [
+        (10, "b.k", json!("v")),
+        (20, "a.k", json!(2)),
+        (30, "b.k", json!("v")),
+        (5, "a.k", json!(1)),
+    ] {
+        d = d.with_value(daemon::ValueApproval {
+            space: "/Users/u/proj".to_owned(),
+            key: key.to_owned(),
+            value: value.clone(),
+            at_ms: n,
+        });
+        c = c.with_value(cli_trust::ValueApproval {
+            space: "/Users/u/proj".to_owned(),
+            key: key.to_owned(),
+            value,
+            at_ms: n,
+        });
+    }
+    assert_eq!(c.encode(), d.encode());
+    assert_eq!(c.values().len(), 3);
+    assert_eq!(c.values()[2].at_ms, 30);
+
+    let full = trust_with_values(
+        (0..4_096)
+            .map(|n| value_json(100 + n, "a.b", json!(n)))
+            .collect(),
+    );
+    let extra = |n: u64| ("a.b".to_owned(), json!("new"), n);
+    let (key, value, at_ms) = extra(9_999);
+    let d_after = daemon::parse_trust_file(&full)
+        .unwrap()
+        .with_value(daemon::ValueApproval {
+            space: "/Users/u/proj".to_owned(),
+            key: key.clone(),
+            value: value.clone(),
+            at_ms,
+        });
+    let c_after =
+        cli_trust::parse_trust_file(&full)
+            .unwrap()
+            .with_value(cli_trust::ValueApproval {
+                space: "/Users/u/proj".to_owned(),
+                key,
+                value,
+                at_ms,
+            });
+    assert_eq!(c_after.encode(), d_after.encode());
+    assert_eq!(c_after.values().len(), 4_096);
+    assert!(!c_after.values().iter().any(|v| v.at_ms == 100));
+
+    // Existing approvals and installs keep their bytes: a file with no values encodes none.
+    assert!(!build_cli(&spec()).encode().contains("values"));
+}

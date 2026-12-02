@@ -46,6 +46,8 @@ macro_rules! with_commands {
             panels::close_panel,
             panels::pin_panel,
             panels::reopen_panel,
+            panels::create_and_place,
+            panels::save_setting,
             panels::report_render,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal

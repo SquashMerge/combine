@@ -12,6 +12,7 @@ use crate::ids::{
 use crate::layout::LayoutSnapshot;
 use crate::mcp::Mcp;
 use crate::panels::{ClosedPanel, PanelError, PanelState, PanelSummary, Renderer};
+use crate::plugins::SpacePlugins;
 use crate::results::{ManifestParam, ResultDescriptor, ResultJson};
 use crate::spawn::{SkippedPanel, TemplateInfo};
 use crate::terminals::{BackendInfo, SpaceInfo, TerminalInfo};
@@ -123,6 +124,10 @@ pub enum ErrorCode {
     /// An `approve_panel` named a manifest hash that isn't the panel's current one; nothing was
     /// approved.
     ManifestChanged,
+    /// A `save_setting` whose `expected` value isn't the one the file holds; nothing was written.
+    SettingConflict,
+    /// Combine can't write the project's files, so a `save_setting` wrote nothing anywhere.
+    ReadOnly,
     /// Anything else.
     Internal,
 }
@@ -270,6 +275,26 @@ pub struct PanelApproved {
     pub space: String,
     pub panel: String,
     pub manifest_hash: String,
+}
+
+/// The panel is created and placed, answering a `create_and_place` with that `request`. `panel`
+/// is the daemon-made panel ID. It is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelCreated {
+    pub request: RequestId,
+    pub space: String,
+    pub panel: String,
+}
+
+/// The setting is saved, answering a `save_setting` with that `request`. `approved` is false
+/// only when the file holds the value but `trust.json` refused its approval. It is control
+/// traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingSaved {
+    pub request: RequestId,
+    pub space: String,
+    pub key: String,
+    pub approved: bool,
 }
 
 /// The panel is closed, answering a `close_panel` with that `request`. It is
@@ -441,6 +466,9 @@ pub enum DaemonMessage {
     PanelResult(PanelResult),
     ExecutionManifest(ExecutionManifest),
     PanelApproved(PanelApproved),
+    PanelCreated(PanelCreated),
+    SettingSaved(SettingSaved),
+    SpacePlugins(SpacePlugins),
     PanelClosed(PanelClosed),
     PanelPinned(PanelPinned),
     PanelReopened(PanelReopened),
@@ -478,6 +506,9 @@ impl DaemonMessage {
             Self::PanelResult(_) => "panel_result",
             Self::ExecutionManifest(_) => "execution_manifest",
             Self::PanelApproved(_) => "panel_approved",
+            Self::PanelCreated(_) => "panel_created",
+            Self::SettingSaved(_) => "setting_saved",
+            Self::SpacePlugins(_) => "space_plugins",
             Self::PanelClosed(_) => "panel_closed",
             Self::PanelPinned(_) => "panel_pinned",
             Self::PanelReopened(_) => "panel_reopened",
@@ -523,7 +554,7 @@ impl DaemonMessage {
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
     /// `panels`, `panel`, `panel_result`, `execution_manifest`, `panel_approved`,
-    /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
+    /// `panel_created`, `setting_saved`, `space_plugins`, `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
     /// `mcp_opened` and `mcp`) is queued ahead of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {
         match self {

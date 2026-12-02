@@ -12,6 +12,87 @@ pub const ISSUES_RESULT: &str =
     r#"{"type":"combine/issue@1","records":[],"as_of":"2026-12-01T09:00:00.000Z"}"#;
 pub const CLASS_SOURCE: &str = "classDiagram\n  Animal <|-- Duck\n";
 
+pub const SPACE_PLUGINS: &str = r#"{"type":"space_plugins","request":null,"space":"/Users/me/src/trellis","plugins":[{"name":"jira","major":1,"release":"1.4.0","scope":"host","description":"Jira issues","availability":"available","message":null,"types":[{"reference":"jira@1/issue-list","panel_type":"issue-list","title":"Issues","produces":"combine/issue@1","params":[{"name":"limit","type":"integer","title":null,"description":"How many","required":false,"default":50,"enum":null,"const":null,"minimum":1,"maximum":200,"min_length":null,"max_length":null,"pattern":null,"format":null,"setting":null},{"name":"project","type":"string","title":"Project","description":null,"required":true,"default":null,"enum":null,"const":null,"minimum":null,"maximum":null,"min_length":1,"max_length":32,"pattern":"^[A-Z]+$","format":null,"setting":"jira.project"}]}]},{"name":"wiki","major":2,"release":"2.0.1","scope":"project","description":null,"availability":"plugin_unavailable","message":"the plugin wiki isn't installed on this host","types":[]}],"skipped":[{"plugin":"docs@1","reason":"the plugin list is larger than one frame; this plugin isn't listed"}],"settings":{"state":"loaded","values":{"jira.project":"TRL"},"reason":null}}"#;
+
+pub fn space_plugins() -> SpacePlugins {
+    SpacePlugins {
+        request: None,
+        space: s(SPACE),
+        plugins: vec![
+            PluginEntry {
+                name: s("jira"),
+                major: 1,
+                release: s("1.4.0"),
+                scope: PluginScope::Host,
+                description: Some(s("Jira issues")),
+                availability: PluginAvailability::Available,
+                message: None,
+                types: vec![PanelTypeListing {
+                    reference: s("jira@1/issue-list"),
+                    panel_type: s("issue-list"),
+                    title: s("Issues"),
+                    produces: s("combine/issue@1"),
+                    params: vec![
+                        ParamListing {
+                            name: s("limit"),
+                            kind: ParamType::Integer,
+                            title: None,
+                            description: Some(s("How many")),
+                            required: false,
+                            default: Some(ScalarValue::Number(50.into())),
+                            enum_values: None,
+                            const_value: None,
+                            minimum: Some(1.into()),
+                            maximum: Some(200.into()),
+                            min_length: None,
+                            max_length: None,
+                            pattern: None,
+                            format: None,
+                            setting: None,
+                        },
+                        ParamListing {
+                            name: s("project"),
+                            kind: ParamType::String,
+                            title: Some(s("Project")),
+                            description: None,
+                            required: true,
+                            default: None,
+                            enum_values: None,
+                            const_value: None,
+                            minimum: None,
+                            maximum: None,
+                            min_length: Some(1),
+                            max_length: Some(32),
+                            pattern: Some(s("^[A-Z]+$")),
+                            format: None,
+                            setting: Some(s("jira.project")),
+                        },
+                    ],
+                }],
+            },
+            PluginEntry {
+                name: s("wiki"),
+                major: 2,
+                release: s("2.0.1"),
+                scope: PluginScope::Project,
+                description: None,
+                availability: PluginAvailability::PluginUnavailable,
+                message: Some(s("the plugin wiki isn't installed on this host")),
+                types: vec![],
+            },
+        ],
+        skipped: vec![SkippedPlugin {
+            plugin: s("docs@1"),
+            reason: s("the plugin list is larger than one frame; this plugin isn't listed"),
+        }],
+        settings: SettingsListing {
+            state: SettingsState::Loaded,
+            values: [(s("jira.project"), ScalarValue::String(s("TRL")))].into(),
+            reason: None,
+        },
+    }
+}
+
 pub fn s(text: &str) -> String {
     text.to_owned()
 }
@@ -277,6 +358,40 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             control_frame(&format!(
                 r#"{{"type":"approve_panel","request":23,"space":"/Users/me/src/trellis","panel":"issues","manifest_hash":"{HASH}"}}"#
             )),
+        ),
+        (
+            "create_and_place",
+            ClientMessage::CreateAndPlace(CreateAndPlace {
+                request: RequestId(24),
+                space: s(SPACE),
+                plugin: s("jira@1/issue-list"),
+                params: CreateParams(
+                    [
+                        (s("limit"), ScalarValue::Number(50.into())),
+                        (s("mine"), ScalarValue::Bool(true)),
+                        (s("project"), ScalarValue::String(s("TRL"))),
+                    ]
+                    .into(),
+                ),
+                title: None,
+                tile: Some(s("a")),
+            }),
+            control_frame(
+                r#"{"type":"create_and_place","request":24,"space":"/Users/me/src/trellis","plugin":"jira@1/issue-list","params":{"limit":50,"mine":true,"project":"TRL"},"title":null,"tile":"a"}"#,
+            ),
+        ),
+        (
+            "save_setting",
+            ClientMessage::SaveSetting(SaveSetting {
+                request: RequestId(25),
+                space: s(SPACE),
+                key: s("jira.project"),
+                value: ScalarValue::String(s("TRL")),
+                expected: None,
+            }),
+            control_frame(
+                r#"{"type":"save_setting","request":25,"space":"/Users/me/src/trellis","key":"jira.project","value":"TRL","expected":null}"#,
+            ),
         ),
         (
             "report_render",
@@ -796,6 +911,58 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"error","code":"manifest_changed","message":"the execution manifest of panel issues changed since it was shown; review it again","request":23,"attachment":null}"#,
+            ),
+        ),
+        (
+            "panel_created",
+            DaemonMessage::PanelCreated(PanelCreated {
+                request: RequestId(24),
+                space: s(SPACE),
+                panel: s("panel-7"),
+            }),
+            control_frame(
+                r#"{"type":"panel_created","request":24,"space":"/Users/me/src/trellis","panel":"panel-7"}"#,
+            ),
+        ),
+        (
+            "setting_saved",
+            DaemonMessage::SettingSaved(SettingSaved {
+                request: RequestId(25),
+                space: s(SPACE),
+                key: s("jira.project"),
+                approved: true,
+            }),
+            control_frame(
+                r#"{"type":"setting_saved","request":25,"space":"/Users/me/src/trellis","key":"jira.project","approved":true}"#,
+            ),
+        ),
+        (
+            "space_plugins",
+            DaemonMessage::SpacePlugins(space_plugins()),
+            control_frame(SPACE_PLUGINS),
+        ),
+        (
+            "setting_conflict_error",
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::SettingConflict,
+                message: s("the setting jira.project changed since it was shown, so it wasn't saved"),
+                request: Some(RequestId(25)),
+                attachment: None,
+            }),
+            control_frame(
+                r#"{"type":"error","code":"setting_conflict","message":"the setting jira.project changed since it was shown, so it wasn't saved","request":25,"attachment":null}"#,
+            ),
+        ),
+        (
+            "read_only_error",
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::ReadOnly,
+                message: s("Combine can't write the project's files, so jira.project wasn't saved: the folder is read only"),
+                request: Some(RequestId(25)),
+                attachment: None,
+            }),
+            control_frame(
+                r#"{"type":"error","code":"read_only","message":"Combine can't write the project's files, so jira.project wasn't saved: the folder is read only","request":25,"attachment":null}"#,
             ),
         ),
         (

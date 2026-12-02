@@ -112,6 +112,23 @@ describe('withCspProbe', () => {
     await expect(Promise.all([closed, pinned])).resolves.toEqual([undefined, undefined]);
   });
 
+  it('forwards_create_and_save_to_the_wrapped_port', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const created = port.createAndPlace(host, '/work', 'gh@1/prs', { state: 'open' }, 'Pull requests', 't1');
+    const saved = port.saveSetting(host, '/work', 'gh.state', 'closed', null);
+    expect(inner.creates).toMatchObject([
+      { hostId: host, space: '/work', plugin: 'gh@1/prs', params: { state: 'open' }, title: 'Pull requests', tile: 't1' },
+    ]);
+    expect(inner.saves).toMatchObject([
+      { hostId: host, space: '/work', key: 'gh.state', value: 'closed', expected: null },
+    ]);
+    inner.creates.forEach((send) => send.resolve('panel-3'));
+    inner.saves.forEach((send) => send.resolve({ approved: true }));
+    await expect(created).resolves.toBe('panel-3');
+    await expect(saved).resolves.toEqual({ approved: true });
+  });
+
   it('reports_timed_out_at_the_deadline', async () => {
     const probe: Probe = { panels: 2, violations: [], count: 0, notify: null };
     const port = withCspProbe(new MemoryPanelPort(), install(probe));

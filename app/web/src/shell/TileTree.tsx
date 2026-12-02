@@ -45,6 +45,8 @@ interface TileTreeProps {
   onFocus: (tile: string) => void;
   onSelectTab: (tile: string, panel: string) => void;
   onSplit: (tile: string, dir: SplitDirection) => void;
+  /** Opens the panel picker for the tile; the + after the tablist is drawn only with it and a panel port. */
+  onAddPanel?: (tile: string) => void;
   onClose: (tile: string) => void;
   terminalPort: TerminalPort;
   /** What the terminal tabs of this space resolve against; null when the host isn't known. */
@@ -218,6 +220,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onFocus,
     onSelectTab,
     onSplit,
+    onAddPanel,
     onClose,
     terminalPort,
     terminalTabs = null,
@@ -347,6 +350,18 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
             );
           })}
         </div>
+        {panelPort !== undefined && onAddPanel !== undefined && (
+          <button
+            type="button"
+            className="tile-add"
+            aria-label="Add panel"
+            title={tabLockTitle ?? 'Add panel'}
+            disabled={tabLocked}
+            onClick={() => onAddPanel(node.id)}
+          >
+            +
+          </button>
+        )}
         <button type="button" disabled={offline !== null} title={offlineTitle} onClick={() => onSplit(node.id, 'h')}>
           Split right
         </button>

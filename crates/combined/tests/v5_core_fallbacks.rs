@@ -234,3 +234,37 @@ fn v11_result_manifest_and_approval_requests_get_invalid_request_from_core() {
         assert!(core.take_effects().is_empty());
     }
 }
+
+#[test]
+fn v12_create_and_save_requests_get_invalid_request_from_core() {
+    let requests = [
+        (
+            wire::ClientMessage::CreateAndPlace(wire::CreateAndPlace {
+                request: wire::RequestId(41),
+                space: "/work/repo".to_string(),
+                plugin: "issues@1/list".to_string(),
+                params: wire::CreateParams::default(),
+                title: None,
+                tile: None,
+            }),
+            error(PANEL, 41),
+        ),
+        (
+            wire::ClientMessage::SaveSetting(wire::SaveSetting {
+                request: wire::RequestId(42),
+                space: "/work/repo".to_string(),
+                key: "issues.repo".to_string(),
+                value: wire::ScalarValue::String("combine".to_string()),
+                expected: None,
+            }),
+            error(PANEL, 42),
+        ),
+    ];
+    for (message, reply) in requests {
+        let mut core = core();
+        let connection = core.connect();
+        core.client_message(connection, message, Millis(0));
+        assert_eq!(core.pull(connection, usize::MAX, Millis(0)), vec![reply]);
+        assert!(core.take_effects().is_empty());
+    }
+}

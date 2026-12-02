@@ -202,6 +202,9 @@ fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), Write
                 DaemonMessage::ExecutionManifest(manifest) => {
                     ("the execution manifest".to_string(), Some(manifest.request))
                 }
+                DaemonMessage::SpacePlugins(plugins) => {
+                    ("the plugin list".to_string(), plugins.request)
+                }
                 other => (format!("a {} message", other.type_name()), None),
             };
             write_message(

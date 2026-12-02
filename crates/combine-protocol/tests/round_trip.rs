@@ -300,6 +300,26 @@ fn missing_optional_fields_decode_as_none() {
 }
 
 #[test]
+fn create_and_place_round_trips() {
+    round_trip!(
+        client_goldens(),
+        "create_and_place",
+        "create_and_place",
+        ClientMessage
+    );
+}
+
+#[test]
+fn save_setting_round_trips() {
+    round_trip!(
+        client_goldens(),
+        "save_setting",
+        "save_setting",
+        ClientMessage
+    );
+}
+
+#[test]
 fn get_panel_round_trips() {
     round_trip!(client_goldens(), "get_panel", "get_panel", ClientMessage);
 }
@@ -400,6 +420,36 @@ fn panel_round_trips() {
 }
 
 #[test]
+fn panel_created_round_trips() {
+    round_trip!(
+        daemon_goldens(),
+        "panel_created",
+        "panel_created",
+        DaemonMessage
+    );
+}
+
+#[test]
+fn setting_saved_round_trips() {
+    round_trip!(
+        daemon_goldens(),
+        "setting_saved",
+        "setting_saved",
+        DaemonMessage
+    );
+}
+
+#[test]
+fn space_plugins_round_trips() {
+    round_trip!(
+        daemon_goldens(),
+        "space_plugins",
+        "space_plugins",
+        DaemonMessage
+    );
+}
+
+#[test]
 fn panel_closed_round_trips() {
     round_trip!(
         daemon_goldens(),
@@ -487,6 +537,8 @@ fn error_codes_encode_as_snake_case() {
         (ErrorCode::BackendMismatch, "backend_mismatch"),
         (ErrorCode::ResultGone, "result_gone"),
         (ErrorCode::ManifestChanged, "manifest_changed"),
+        (ErrorCode::SettingConflict, "setting_conflict"),
+        (ErrorCode::ReadOnly, "read_only"),
         (ErrorCode::Internal, "internal"),
     ];
     for (code, name) in codes {
@@ -571,6 +623,11 @@ fn cursor_helper_names_each_event_cursor() {
         ("panel_result", None),
         ("execution_manifest", None),
         ("panel_approved", None),
+        ("panel_created", None),
+        ("setting_saved", None),
+        ("space_plugins", None),
+        ("setting_conflict_error", None),
+        ("read_only_error", None),
         ("panel_closed", None),
         ("panel_pinned", None),
         ("panel_reopened", None),

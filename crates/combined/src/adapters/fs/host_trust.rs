@@ -35,7 +35,8 @@ use crate::core::check_plugin;
 use crate::model::{
     check_loader_files, parse_plugin_manifest, parse_trust_file, plugin_hash, valid_plugin_path,
     ApprovedPlugin, ManifestApproval, PluginInstall, TrustFile, TrustFileError, TrustFileErrorKind,
-    PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, TRUST_MAX_BYTES,
+    ValueApproval, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
+    TRUST_MAX_BYTES,
 };
 use crate::ports::{HostTrust, HostTrustSnapshot, LoadedPlugin, TrustState, TrustWriteError};
 
@@ -228,7 +229,13 @@ impl HostTrust for FsHostTrust {
     }
 
     fn record(&self, approval: ManifestApproval) -> Result<(), TrustWriteError> {
-        let result = self.inner.write_approval(approval);
+        let result = self.inner.write_with(|file| file.with_approval(approval));
+        self.inner.reread();
+        result
+    }
+
+    fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError> {
+        let result = self.inner.write_with(|file| file.with_value(approval));
         self.inner.reread();
         result
     }
@@ -394,8 +401,11 @@ impl Inner {
         plugins
     }
 
-    /// Adds `approval` to the file under its lock.
-    fn write_approval(&self, approval: ManifestApproval) -> Result<(), TrustWriteError> {
+    /// Writes the file `edit` makes of the current one, under the file's lock.
+    fn write_with(
+        &self,
+        edit: impl FnOnce(&TrustFile) -> TrustFile,
+    ) -> Result<(), TrustWriteError> {
         let io_error = |error: io::Error| TrustWriteError::Io(format!("{:?}", error.kind()));
         fs::DirBuilder::new()
             .recursive(true)
@@ -418,7 +428,7 @@ impl Inner {
             Found::Unreadable(detail) => return Err(TrustWriteError::Io(detail.clone())),
             Found::Bytes(bytes) => parse_trust_file(bytes).map_err(TrustWriteError::Invalid)?,
         };
-        let next = current.with_approval(approval);
+        let next = edit(&current);
         let encoded = next.encode();
         if encoded == current.encode() {
             return Ok(());

@@ -53,6 +53,25 @@ pub struct SpaceSettings {
     pub values: BTreeMap<String, Value>,
 }
 
+/// The one encoding the daemon writes settings.json in: `{"version":1,"settings":{…}}` as pretty
+/// JSON with the keys in byte order, and a newline. Every key is kept, those no parameter binds
+/// included; the source's formatting and number spelling aren't. It parses back, with
+/// [`parse_space_settings`], to an equal [`SpaceSettings`].
+pub fn encode_space_settings(settings: &SpaceSettings) -> String {
+    #[derive(serde::Serialize)]
+    struct File<'a> {
+        version: u64,
+        settings: &'a BTreeMap<String, Value>,
+    }
+    let file = File {
+        version: 1,
+        settings: &settings.values,
+    };
+    let mut text = serde_json::to_string_pretty(&file).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
 fn strict(bytes: &[u8], file: &str) -> Result<StrictValue, String> {
     parse_strict(bytes).map_err(|error| match error {
         StrictJsonError::Json { line, column } => {

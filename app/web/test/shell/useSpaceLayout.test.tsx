@@ -157,6 +157,23 @@ describe('useSpaceLayout', () => {
     expect(call?.kind === 'mutate' && call.ops[0]?.op).toBe('split_tile');
   });
 
+  it('split returns the new tile ID, or null with no watch', async () => {
+    const port = new MemoryLayoutPort();
+    const view = mount(port, hosts(), key(HOST_A, '/src/one'));
+    await waitFor(() => expect(port.calls).toHaveLength(1));
+    act(() => port.push(HOST_A, layout('/src/one', '5')));
+    let tile: string | null = null;
+    act(() => {
+      tile = view.result.current.split('t1', 'h');
+    });
+    expect(tile).toBe('t-new');
+    view.rerender({ hosts: hosts(), selected: null });
+    act(() => {
+      tile = view.result.current.split('t1', 'h');
+    });
+    expect(tile).toBeNull();
+  });
+
   async function watching() {
     const port = new MemoryLayoutPort();
     const view = mount(port, hosts(), key(HOST_A, '/src/one'));

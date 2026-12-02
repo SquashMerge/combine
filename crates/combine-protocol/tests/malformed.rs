@@ -251,6 +251,8 @@ fn v5_message_types_keep_their_direction() {
         "pin_panel",
         "reopen_panel",
         "mcp_open",
+        "create_and_place",
+        "save_setting",
     ] {
         let frame = client_goldens()
             .into_iter()
@@ -270,6 +272,9 @@ fn v5_message_types_keep_their_direction() {
         "panel_pinned",
         "panel_reopened",
         "mcp_opened",
+        "panel_created",
+        "setting_saved",
+        "space_plugins",
     ] {
         let frame = daemon_goldens()
             .into_iter()

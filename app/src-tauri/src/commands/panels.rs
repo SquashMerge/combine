@@ -1,6 +1,7 @@
 //! Tauri commands and the event for a space's panels: the list that rides the layout watch,
 //! fetched panel sources, pulled results and execution manifests, approvals, closing, pinning and
-//! reopening a panel, and the render status the webview reports back. Request IDs, revisions,
+//! reopening a panel, creating and placing one, saving a space setting, the space's plugin
+//! listing, and the render status the webview reports back. Request IDs, revisions,
 //! result IDs and generations cross as `DecimalU64`.
 //!
 //! A loader's result and a records panel's descriptor and result cross unchanged, as the raw JSON
@@ -13,13 +14,17 @@
 //! so it keeps its indentation too. Every other text from a daemon is trimmed.
 
 use combine_protocol::{
-    ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreatedBy, ErrorCode, ExecutionManifest,
-    GetExecutionManifest, GetPanel, GetPanelResult, HostId, ManifestParam, Panel, PanelError,
-    PanelLifetime, PanelRefresh, PanelResult, PanelState, PanelSummary, Panels, PinPanel,
-    PluginPanel, RefreshKind, RenderStatus, Renderer, ReopenPanel, ReportRender,
-    ResultAnnouncement, ResultDescriptor, ResultJson, ResultMark, SkippedPanel,
+    ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
+    ErrorCode, ExecutionManifest, GetExecutionManifest, GetPanel, GetPanelResult, HostId,
+    ManifestParam, Panel, PanelError, PanelLifetime, PanelRefresh, PanelResult, PanelState,
+    PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability,
+    PluginEntry, PluginPanel, PluginScope, RefreshKind, RenderStatus, Renderer, ReopenPanel,
+    ReportRender, ResultAnnouncement, ResultDescriptor, ResultJson, ResultMark, SaveSetting,
+    ScalarValue, SettingsListing, SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins,
+    StringFormat,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Number;
 use tauri::{AppHandle, Emitter, State};
 
 use super::spawn::IpcSkippedPanel;
@@ -319,6 +324,158 @@ impl From<ExecutionManifest> for IpcExecutionManifest {
     }
 }
 
+/// One parameter of a panel type, as the picker's form needs it. Plugin text crosses unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcParamListing {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: ParamType,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub required: bool,
+    pub default: Option<ScalarValue>,
+    #[serde(rename = "enum")]
+    pub enum_values: Option<Vec<ScalarValue>>,
+    #[serde(rename = "const")]
+    pub const_value: Option<ScalarValue>,
+    pub minimum: Option<Number>,
+    pub maximum: Option<Number>,
+    pub min_length: Option<u64>,
+    pub max_length: Option<u64>,
+    pub pattern: Option<String>,
+    pub format: Option<StringFormat>,
+    pub setting: Option<String>,
+}
+
+impl From<ParamListing> for IpcParamListing {
+    fn from(param: ParamListing) -> Self {
+        IpcParamListing {
+            name: param.name,
+            kind: param.kind,
+            title: param.title,
+            description: param.description,
+            required: param.required,
+            default: param.default,
+            enum_values: param.enum_values,
+            const_value: param.const_value,
+            minimum: param.minimum,
+            maximum: param.maximum,
+            min_length: param.min_length,
+            max_length: param.max_length,
+            pattern: param.pattern,
+            format: param.format,
+            setting: param.setting,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcPanelTypeListing {
+    pub reference: String,
+    pub panel_type: String,
+    pub title: String,
+    pub produces: String,
+    pub params: Vec<IpcParamListing>,
+}
+
+impl From<PanelTypeListing> for IpcPanelTypeListing {
+    fn from(listing: PanelTypeListing) -> Self {
+        IpcPanelTypeListing {
+            reference: listing.reference,
+            panel_type: listing.panel_type,
+            title: listing.title,
+            produces: listing.produces,
+            params: listing.params.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// An installed plugin and the panel types it offers in a space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcPluginEntry {
+    pub name: String,
+    pub major: u32,
+    pub release: String,
+    pub scope: PluginScope,
+    pub description: Option<String>,
+    pub availability: PluginAvailability,
+    pub message: Option<String>,
+    pub types: Vec<IpcPanelTypeListing>,
+}
+
+impl From<PluginEntry> for IpcPluginEntry {
+    fn from(entry: PluginEntry) -> Self {
+        IpcPluginEntry {
+            name: entry.name,
+            major: entry.major,
+            release: entry.release,
+            scope: entry.scope,
+            description: entry.description,
+            availability: entry.availability,
+            message: entry.message,
+            types: entry.types.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcSkippedPlugin {
+    pub plugin: String,
+    pub reason: String,
+}
+
+impl From<SkippedPlugin> for IpcSkippedPlugin {
+    fn from(skipped: SkippedPlugin) -> Self {
+        IpcSkippedPlugin {
+            plugin: skipped.plugin,
+            reason: skipped.reason,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcSettingsListing {
+    pub state: SettingsState,
+    pub values: std::collections::BTreeMap<String, ScalarValue>,
+    pub reason: Option<String>,
+}
+
+impl From<SettingsListing> for IpcSettingsListing {
+    fn from(settings: SettingsListing) -> Self {
+        IpcSettingsListing {
+            state: settings.state,
+            values: settings.values,
+            reason: settings.reason,
+        }
+    }
+}
+
+/// A space's plugin listing: what the picker offers, and the space's setting values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcSpacePlugins {
+    pub space: String,
+    pub plugins: Vec<IpcPluginEntry>,
+    pub skipped: Vec<IpcSkippedPlugin>,
+    pub settings: IpcSettingsListing,
+}
+
+impl From<SpacePlugins> for IpcSpacePlugins {
+    fn from(plugins: SpacePlugins) -> Self {
+        IpcSpacePlugins {
+            space: plugins.space,
+            plugins: plugins.plugins.into_iter().map(Into::into).collect(),
+            skipped: plugins.skipped.into_iter().map(Into::into).collect(),
+            settings: plugins.settings.into(),
+        }
+    }
+}
+
 /// What `panels-changed` carries, tagged by `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(
@@ -372,6 +529,24 @@ pub enum IpcPanelsEvent {
         space: String,
         panel: String,
     },
+    SpacePlugins {
+        host_id: String,
+        request: Option<DecimalU64>,
+        plugins: IpcSpacePlugins,
+    },
+    Created {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        panel: String,
+    },
+    SettingSaved {
+        host_id: String,
+        request: DecimalU64,
+        space: String,
+        key: String,
+        approved: bool,
+    },
     Error {
         host_id: String,
         request: DecimalU64,
@@ -388,6 +563,14 @@ pub fn list_event(host_id: &HostId, panels: Panels) -> IpcPanelsEvent {
         host_id: host_id.0.clone(),
         request: panels.request.map(Into::into),
         list: panels.into(),
+    }
+}
+
+pub fn space_plugins_event(host_id: &HostId, plugins: SpacePlugins) -> IpcPanelsEvent {
+    IpcPanelsEvent::SpacePlugins {
+        host_id: host_id.0.clone(),
+        request: plugins.request.map(Into::into),
+        plugins: plugins.into(),
     }
 }
 
@@ -433,6 +616,19 @@ pub fn reply_event(host_id: &HostId, reply: PanelReply) -> IpcPanelsEvent {
             request: reopened.request.into(),
             space: reopened.space,
             panel: reopened.panel,
+        },
+        PanelReply::Created(created) => IpcPanelsEvent::Created {
+            host_id,
+            request: created.request.into(),
+            space: created.space,
+            panel: created.panel,
+        },
+        PanelReply::SettingSaved(saved) => IpcPanelsEvent::SettingSaved {
+            host_id,
+            request: saved.request.into(),
+            space: saved.space,
+            key: saved.key,
+            approved: saved.approved,
         },
         PanelReply::Error {
             request,
@@ -624,6 +820,52 @@ fn reopen(
         .map_err(|err| err.to_string())
 }
 
+fn create_place(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    plugin: String,
+    params: CreateParams,
+    title: Option<String>,
+    tile: Option<String>,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::CreateAndPlace(CreateAndPlace {
+                request,
+                space,
+                plugin,
+                params,
+                title,
+                tile,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
+fn save(
+    outbound: &Outbound,
+    host_id: String,
+    space: String,
+    key: String,
+    value: ScalarValue,
+    expected: Option<ScalarValue>,
+) -> Result<DecimalU64, String> {
+    outbound
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::SaveSetting(SaveSetting {
+                request,
+                space,
+                key,
+                value,
+                expected,
+            })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
 fn report(outbound: &Outbound, host_id: String, report: IpcRenderReport) -> Result<(), String> {
     let error = match report.status {
         RenderStatus::Rendered => None,
@@ -732,6 +974,45 @@ pub fn reopen_panel(
     reopen(&service.outbound(), host_id, space, panel, tile)
 }
 
+/// Asks a host to make a panel from a plugin's panel type and place it in `tile` (or wherever the
+/// daemon picks when the webview names none). The answer arrives as a `panels-changed` event; the
+/// result is the request ID it carries.
+#[tauri::command]
+pub fn create_and_place(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    plugin: String,
+    params: CreateParams,
+    title: Option<String>,
+    tile: Option<String>,
+) -> Result<DecimalU64, String> {
+    create_place(
+        &service.outbound(),
+        host_id,
+        space,
+        plugin,
+        params,
+        title,
+        tile,
+    )
+}
+
+/// Asks a host to save one of a space's settings, as it was shown: the daemon refuses the save if
+/// the file's value is no longer `expected` (`None` means the key is absent). The answer arrives
+/// as a `panels-changed` event; the result is the request ID it carries.
+#[tauri::command]
+pub fn save_setting(
+    service: State<'_, HostsService>,
+    host_id: String,
+    space: String,
+    key: String,
+    value: ScalarValue,
+    expected: Option<ScalarValue>,
+) -> Result<DecimalU64, String> {
+    save(&service.outbound(), host_id, space, key, value, expected)
+}
+
 /// Tells the host whether this client drew a panel's revision. The daemon doesn't answer.
 #[tauri::command]
 pub fn report_render(
@@ -748,8 +1029,8 @@ mod tests {
     use std::sync::Arc;
 
     use combine_protocol::{
-        ColumnKind, PanelApproved, PanelClosed, PanelPinned, PanelReopened, ParamSource, RequestId,
-        ResultColumn,
+        ColumnKind, PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelReopened,
+        ParamSource, RequestId, ResultColumn, SettingSaved,
     };
     use serde_json::{json, Value};
 
@@ -969,6 +1250,115 @@ mod tests {
             contract["commands"]["reopenPanel"],
             stringify!(reopen_panel)
         );
+        assert_eq!(
+            contract["commands"]["createAndPlace"],
+            stringify!(create_and_place)
+        );
+        assert_eq!(
+            contract["commands"]["saveSetting"],
+            stringify!(save_setting)
+        );
+    }
+
+    fn space_plugins() -> SpacePlugins {
+        let param = |name: &str, kind: ParamType| ParamListing {
+            name: name.to_string(),
+            kind,
+            title: None,
+            description: None,
+            required: false,
+            default: None,
+            enum_values: None,
+            const_value: None,
+            minimum: None,
+            maximum: None,
+            min_length: None,
+            max_length: None,
+            pattern: None,
+            format: None,
+            setting: None,
+        };
+        SpacePlugins {
+            request: Some(RequestId(17)),
+            space: "/work".to_string(),
+            plugins: vec![
+                PluginEntry {
+                    name: "gh".to_string(),
+                    major: 1,
+                    release: "1.2.0".to_string(),
+                    scope: PluginScope::Host,
+                    description: Some("GitHub panels".to_string()),
+                    availability: PluginAvailability::Available,
+                    message: None,
+                    types: vec![PanelTypeListing {
+                        reference: "gh@1/prs".to_string(),
+                        panel_type: "prs".to_string(),
+                        title: "Pull requests".to_string(),
+                        produces: "combine/row@1".to_string(),
+                        params: vec![
+                            ParamListing {
+                                title: Some("State".to_string()),
+                                description: Some("Which pull requests".to_string()),
+                                required: true,
+                                default: Some(ScalarValue::String("open".to_string())),
+                                enum_values: Some(vec![
+                                    ScalarValue::String("open".to_string()),
+                                    ScalarValue::String("closed".to_string()),
+                                ]),
+                                setting: Some("gh.state".to_string()),
+                                ..param("state", ParamType::String)
+                            },
+                            ParamListing {
+                                minimum: Some(Number::from(1)),
+                                maximum: Some(Number::from(100)),
+                                default: Some(ScalarValue::Number(Number::from(30))),
+                                ..param("limit", ParamType::Integer)
+                            },
+                            ParamListing {
+                                min_length: Some(1),
+                                max_length: Some(64),
+                                pattern: Some("^[a-z]+$".to_string()),
+                                format: Some(StringFormat::Uri),
+                                const_value: Some(ScalarValue::Bool(true)),
+                                ..param("repo", ParamType::String)
+                            },
+                        ],
+                    }],
+                },
+                PluginEntry {
+                    name: "old".to_string(),
+                    major: 2,
+                    release: "2.0.0".to_string(),
+                    scope: PluginScope::Project,
+                    description: None,
+                    availability: PluginAvailability::LockfileMismatch,
+                    message: Some("the lockfile names another release".to_string()),
+                    types: Vec::new(),
+                },
+            ],
+            skipped: vec![SkippedPlugin {
+                plugin: "big@1".to_string(),
+                reason: "the plugin list is larger than one frame; this plugin isn't listed"
+                    .to_string(),
+            }],
+            settings: SettingsListing {
+                state: SettingsState::Loaded,
+                values: [
+                    (
+                        "gh.state".to_string(),
+                        ScalarValue::String("open".to_string()),
+                    ),
+                    (
+                        "gh.limit".to_string(),
+                        ScalarValue::Number(Number::from(30)),
+                    ),
+                    ("gh.draft".to_string(), ScalarValue::Bool(false)),
+                ]
+                .into_iter()
+                .collect(),
+                reason: None,
+            },
+        }
     }
 
     #[test]
@@ -1053,6 +1443,30 @@ mod tests {
                     }),
                 ),
             ),
+            (
+                "created",
+                reply_event(
+                    &host,
+                    PanelReply::Created(PanelCreated {
+                        request: RequestId(18),
+                        space: "/work".to_string(),
+                        panel: "panel-3".to_string(),
+                    }),
+                ),
+            ),
+            (
+                "settingSaved",
+                reply_event(
+                    &host,
+                    PanelReply::SettingSaved(SettingSaved {
+                        request: RequestId(19),
+                        space: "/work".to_string(),
+                        key: "gh.state".to_string(),
+                        approved: false,
+                    }),
+                ),
+            ),
+            ("spacePlugins", space_plugins_event(&host, space_plugins())),
             ("disconnected", reply_event(&host, PanelReply::Disconnected)),
         ];
         for (name, event) in events {
@@ -1069,6 +1483,7 @@ mod tests {
             [
                 "approved",
                 "closed",
+                "created",
                 "disconnected",
                 "error",
                 "list",
@@ -1079,7 +1494,9 @@ mod tests {
                 "plugins",
                 "push",
                 "reopened",
-                "result"
+                "result",
+                "settingSaved",
+                "spacePlugins"
             ]
         );
     }
@@ -1337,6 +1754,66 @@ mod tests {
             outbound.kind_of(&HostId("h".to_string()), RequestId(1)),
             Some(RequestKind::Panel)
         );
+    }
+
+    #[test]
+    fn create_and_place_and_save_setting_send_their_requests() {
+        let outbound = Arc::new(Outbound::default());
+        let (rx, _registration) = registered(&outbound);
+        let params = CreateParams(
+            [("state".to_string(), ScalarValue::String("open".to_string()))]
+                .into_iter()
+                .collect(),
+        );
+        let created = create_place(
+            &outbound,
+            "h".to_string(),
+            "/work".to_string(),
+            "gh@1/prs".to_string(),
+            params.clone(),
+            Some("Pull requests".to_string()),
+            None,
+        )
+        .expect("sent");
+        let saved = save(
+            &outbound,
+            "h".to_string(),
+            "/work".to_string(),
+            "gh.state".to_string(),
+            ScalarValue::String("closed".to_string()),
+            None,
+        )
+        .expect("sent");
+        assert_eq!((created, saved), (DecimalU64(1), DecimalU64(2)));
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::CreateAndPlace(
+                CreateAndPlace {
+                    request: RequestId(1),
+                    space: "/work".to_string(),
+                    plugin: "gh@1/prs".to_string(),
+                    params,
+                    title: Some("Pull requests".to_string()),
+                    tile: None,
+                }
+            )))
+        );
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Outgoing::Message(ClientMessage::SaveSetting(SaveSetting {
+                request: RequestId(2),
+                space: "/work".to_string(),
+                key: "gh.state".to_string(),
+                value: ScalarValue::String("closed".to_string()),
+                expected: None,
+            })))
+        );
+        for request in [RequestId(1), RequestId(2)] {
+            assert_eq!(
+                outbound.kind_of(&HostId("h".to_string()), request),
+                Some(RequestKind::Panel)
+            );
+        }
     }
 
     #[test]

@@ -18,18 +18,20 @@ use super::event_triggers::{
 };
 use super::panel_store::{PanelApiError, PluginPanelEntry};
 use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
+use super::plugin_listing::{list_plugins, SettingsView, SpaceListing};
 use super::plugins::{
     events_descriptor, events_facts, events_param_schema, events_params_digest,
     is_events_reference, panel_descriptor, resolve, Availability, LockInput, PluginFacts,
 };
 use super::records::{descriptor_hash, Descriptor, Schema, TABLE_RECORDS_MAX};
 use super::trust::{
-    agent_approval, user_approval, ExecutionManifest, Problem, ProblemCode, TrustView,
+    creation_approval, user_approval, ExecutionManifest, Problem, ProblemCode, TrustView,
 };
 use crate::model::EventTrigger;
 use crate::model::{
-    parse_plugin_lock, parse_space_settings, EventCursor, ManifestApproval, Millis, Origin,
-    PluginLock, PluginPanelFile, Provenance, RefreshPolicy, SpaceFile, SpaceId, SpaceSettings,
+    parse_plugin_lock, parse_space_settings, ContentHash, EventCursor, ManifestApproval, Millis,
+    Origin, PluginLock, PluginPanelFile, Provenance, RefreshPolicy, SpaceFile, SpaceId,
+    SpaceSettings,
 };
 use crate::ports::{HostTrustSnapshot, StoreError, StoredFile, ENGINE_CONCURRENCY};
 use combine_protocol::PanelState;
@@ -490,11 +492,12 @@ impl SpaceSched {
     }
 }
 
-/// What an agent's create promised: the panel's revision and the plugin it resolved.
+/// What a create promised: the panel's revision, the plugin it resolved and who made it.
 #[derive(Clone)]
-struct AgentMark {
+struct CreationMark {
     revision: u64,
     plugin_hash: String,
+    origin: Origin,
 }
 
 /// What a runnable panel does when it is due.
@@ -633,8 +636,10 @@ struct SpaceSched {
     lock: FileSlot<PluginLock>,
     panels: BTreeMap<String, PanelSched>,
     running: usize,
-    marks: BTreeMap<String, AgentMark>,
+    marks: BTreeMap<String, CreationMark>,
     created: BTreeSet<String>,
+    /// The hash of the settings.json bytes last applied, by a read or by a save.
+    settings_hash: Option<ContentHash>,
     /// Where `pull_events` has read this space's ring to.
     events: TriggerCursor,
     /// The ring head at the last `pull_events`.
@@ -697,6 +702,8 @@ pub struct Scheduler {
     announced: BTreeMap<SpaceId, BTreeMap<String, PanelAnnouncement>>,
     /// The spaces whose announcements changed since `take_wire_changes`.
     wire_changed: BTreeSet<SpaceId>,
+    /// The spaces whose plugin listing may have changed since `take_listing_changes`.
+    listing_changed: BTreeSet<SpaceId>,
 }
 
 /// What a space with no plugin panels announces.
@@ -706,8 +713,25 @@ fn not_absolute(space: &SpaceId) -> String {
     format!("the space {} is not an absolute folder", space.0)
 }
 
+fn lock_input(slot: &FileSlot<PluginLock>) -> LockInput<'_> {
+    match &slot.state {
+        SlotState::Loaded(lock) => LockInput::Loaded(lock),
+        SlotState::Unusable(reason) => LockInput::Unusable(reason),
+        SlotState::Unread | SlotState::Missing => LockInput::Missing,
+    }
+}
+
+fn settings_input(slot: &FileSlot<SpaceSettings>) -> SettingsInput<'_> {
+    match &slot.state {
+        SlotState::Loaded(settings) => SettingsInput::Loaded(settings),
+        SlotState::Unusable(reason) => SettingsInput::Unusable(reason),
+        SlotState::Unread | SlotState::Missing => SettingsInput::Missing,
+    }
+}
+
 fn evaluate(
     space: &SpaceId,
+    panel: &str,
     sp: &SpaceSched,
     file: &PluginPanelFile,
     trust: &HostTrustSnapshot,
@@ -719,11 +743,7 @@ fn evaluate(
     if sp.settings.unread() || sp.lock.unread() {
         return Evaluation::pending(file.reference.to_string());
     }
-    let lock = match &sp.lock.state {
-        SlotState::Loaded(lock) => LockInput::Loaded(lock),
-        SlotState::Unusable(reason) => LockInput::Unusable(reason),
-        SlotState::Unread | SlotState::Missing => LockInput::Missing,
-    };
+    let lock = lock_input(&sp.lock);
     let resolved = match resolve(&file.reference, &space.0, &trust.plugins, &lock) {
         Ok(resolved) => resolved,
         Err(stopped) => {
@@ -732,11 +752,7 @@ fn evaluate(
         }
     };
     let policy = Some(resolved.panel_type.refresh.clone());
-    let settings = match &sp.settings.state {
-        SlotState::Loaded(settings) => SettingsInput::Loaded(settings),
-        SlotState::Unusable(reason) => SettingsInput::Unusable(reason),
-        SlotState::Unread | SlotState::Missing => SettingsInput::Missing,
-    };
+    let settings = settings_input(&sp.settings);
     let resolution = match resolve_params(&resolved.panel_type.params, &file.params, settings) {
         Ok(resolution) => resolution,
         Err(problem) => return Evaluation::stopped(resolved.facts, policy, problem),
@@ -792,7 +808,9 @@ fn evaluate(
         file: &trust.file,
         overlay,
     };
-    let approved = view.approval(&hash);
+    let approved = view
+        .approval(&hash)
+        .or_else(|| view.value_derived_approval(&execution, panel, &resolution.params));
     let problem = approved.is_none().then(|| Problem::untrusted(&hash));
     Evaluation {
         pending: false,
@@ -917,6 +935,7 @@ impl Scheduler {
             projections: BTreeSet::new(),
             announced: BTreeMap::new(),
             wire_changed: BTreeSet::new(),
+            listing_changed: BTreeSet::new(),
         }
     }
 
@@ -1015,10 +1034,12 @@ impl Scheduler {
                 running: 0,
                 marks: BTreeMap::new(),
                 created: BTreeSet::new(),
+                settings_hash: None,
                 events: TriggerCursor::default(),
                 ring_head: None,
             },
         );
+        self.listing_changed.insert(space.clone());
     }
 }
 
@@ -1100,17 +1121,26 @@ impl Scheduler {
         let unusable = |why: String| format!("{} {why}", file.path());
         match file {
             SpaceFile::Settings => {
-                sp.settings.state = match read {
-                    Ok(None) => SlotState::Missing,
-                    Ok(Some(stored)) => match parse_space_settings(&stored.bytes) {
-                        Ok(settings) => SlotState::Loaded(settings),
-                        Err(reason) => SlotState::Unusable(reason),
-                    },
-                    Err(StoreError::TooLarge { .. }) => {
-                        SlotState::Unusable(unusable(format!("is over {} bytes", file.max_bytes())))
-                    }
-                    Err(error) => SlotState::Unusable(error.to_string()),
+                let echo = matches!(&read, Ok(Some(stored)) if Some(stored.hash) == sp.settings_hash)
+                    && matches!(sp.settings.state, SlotState::Loaded(_));
+                sp.settings_hash = match &read {
+                    Ok(Some(stored)) => Some(stored.hash),
+                    _ => None,
                 };
+                if !echo {
+                    sp.settings.state = match read {
+                        Ok(None) => SlotState::Missing,
+                        Ok(Some(stored)) => match parse_space_settings(&stored.bytes) {
+                            Ok(settings) => SlotState::Loaded(settings),
+                            Err(reason) => SlotState::Unusable(reason),
+                        },
+                        Err(StoreError::TooLarge { .. }) => SlotState::Unusable(unusable(format!(
+                            "is over {} bytes",
+                            file.max_bytes()
+                        ))),
+                        Err(error) => SlotState::Unusable(error.to_string()),
+                    };
+                }
                 sp.settings.in_flight = false;
             }
             SpaceFile::Lock => {
@@ -1128,6 +1158,7 @@ impl Scheduler {
                 sp.lock.in_flight = false;
             }
         }
+        self.listing_changed.insert(space.clone());
         for key in self.keys_of(space) {
             self.reevaluate(&key, wall);
         }
@@ -1213,6 +1244,7 @@ impl Scheduler {
         }
         self.pump(now);
         let spaces: Vec<SpaceId> = self.spaces.keys().cloned().collect();
+        self.listing_changed.extend(spaces.iter().cloned());
         for space in &spaces {
             self.note_space(space);
         }
@@ -1229,14 +1261,37 @@ impl Scheduler {
         now: Millis,
         wall: u64,
     ) {
+        self.mark_created(
+            space,
+            panel,
+            revision,
+            plugin_hash,
+            Origin::Agent,
+            now,
+            wall,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mark_created(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        revision: u64,
+        plugin_hash: &str,
+        origin: Origin,
+        now: Millis,
+        wall: u64,
+    ) {
         let Some(sp) = self.spaces.get_mut(space) else {
             return;
         };
         sp.marks.insert(
             panel.to_owned(),
-            AgentMark {
+            CreationMark {
                 revision,
                 plugin_hash: plugin_hash.to_owned(),
+                origin,
             },
         );
         sp.created.insert(panel.to_owned());
@@ -1579,7 +1634,7 @@ impl Scheduler {
         let Some(panel) = sp.panels.get(id) else {
             return;
         };
-        let mut eval = evaluate(space, sp, &panel.file, &self.trust, &self.overlay);
+        let mut eval = evaluate(space, id, sp, &panel.file, &self.trust, &self.overlay);
         let mark = sp.marks.get(id).cloned();
         let mut drop_mark = mark.as_ref().is_some_and(|m| m.revision < panel.revision);
         let mut earned = None;
@@ -1597,7 +1652,14 @@ impl Scheduler {
                         file: &self.trust.file,
                         overlay: &self.overlay,
                     };
-                    earned = agent_approval(manifest, id, &mark.plugin_hash, wall, &view);
+                    earned = creation_approval(
+                        manifest,
+                        id,
+                        &mark.plugin_hash,
+                        mark.origin,
+                        wall,
+                        &view,
+                    );
                 }
             }
         }
@@ -1607,12 +1669,15 @@ impl Scheduler {
             }
         }
         if let Some(approval) = earned {
-            eval.approved = Some(Origin::Agent);
+            eval.approved = Some(approval.origin);
             eval.problem = None;
             eval.unapproved.clear();
             self.effects.push(SchedulerEffect::Log(format!(
-                "trust space={} panel={} manifest={} origin=agent",
-                space.0, id, approval.hash
+                "trust space={} panel={} manifest={} origin={}",
+                space.0,
+                id,
+                approval.hash,
+                approval.origin.as_str()
             )));
             self.effects
                 .push(SchedulerEffect::RecordApproval(approval.clone()));
@@ -2502,5 +2567,117 @@ fn announcement_of(id: &str, panel: &PanelSched) -> PanelAnnouncement {
             .filter(|eval| eval.facts.availability != Some(Availability::BuiltIn))
             .and_then(|eval| eval.hash.clone()),
         result,
+    }
+}
+
+/// What a refused `check_place` says while the space's files haven't had their first read.
+const PLACE_STILL_READING: &str =
+    "the space's settings and plugin lockfile are still being read; try again";
+
+impl Scheduler {
+    /// A user placed the plugin panel `panel` at `revision` from the picker, resolving the plugin
+    /// with hash `plugin_hash`. Its first manifest may be approved by that write, with origin
+    /// `user`.
+    pub fn mark_user_created(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        revision: u64,
+        plugin_hash: &str,
+        now: Millis,
+        wall: u64,
+    ) {
+        self.mark_created(space, panel, revision, plugin_hash, Origin::User, now, wall);
+    }
+
+    /// What `create_and_place` checks before it writes a plugin panel: stricter than
+    /// [`Scheduler::check_create`]. The plugin must resolve against the space's lockfile and the
+    /// parameters against its settings, both as last read, so the panel is runnable as created
+    /// bar its approval; the plugin's hash. A read in flight doesn't change that, and a space
+    /// whose files haven't had a first read is refused.
+    pub fn check_place(
+        &self,
+        space: &SpaceId,
+        file: &PluginPanelFile,
+    ) -> Result<String, CreateRefusal> {
+        let refuse = |field: &'static str, message: String| CreateRefusal { field, message };
+        let sp = self
+            .spaces
+            .get(space)
+            .filter(|sp| !sp.settings.unread() && !sp.lock.unread())
+            .ok_or_else(|| refuse("plugin", PLACE_STILL_READING.to_owned()))?;
+        let resolved = resolve(
+            &file.reference,
+            &space.0,
+            &self.trust.plugins,
+            &lock_input(&sp.lock),
+        )
+        .map_err(|stopped| refuse("plugin", stopped.1.message))?;
+        resolve_params(
+            &resolved.panel_type.params,
+            &file.params,
+            settings_input(&sp.settings),
+        )
+        .map_err(|problem| refuse("params", problem.message))?;
+        Ok(resolved.plugin.hash.clone())
+    }
+
+    /// A save of a space setting landed: the file now holds `settings`, whose bytes hash to
+    /// `hash`, and `trust` is the trust state after the value's approval, when it was recorded.
+    /// Every panel of the space is evaluated again, and one whose manifest changed and still runs
+    /// is queued as a jump whatever its refresh policy. A read in flight still lands and still
+    /// counts.
+    pub fn setting_saved(
+        &mut self,
+        space: &SpaceId,
+        settings: SpaceSettings,
+        hash: ContentHash,
+        trust: Option<HostTrustSnapshot>,
+        now: Millis,
+        wall: u64,
+    ) {
+        if let Some(sp) = self.spaces.get_mut(space) {
+            sp.settings.state = SlotState::Loaded(settings);
+            sp.settings_hash = Some(hash);
+        }
+        self.listing_changed.insert(space.clone());
+        match trust {
+            Some(snapshot) => self.trust_changed(snapshot, now, wall),
+            None => {
+                for key in self.keys_of(space) {
+                    self.reevaluate(&key, wall);
+                }
+                self.pump(now);
+                self.note_space(space);
+            }
+        }
+    }
+
+    /// The plugins `space` offers and its settings, as last read. The settings are `Loading`
+    /// until both the settings and the lockfile have had their first read, and a lockfile that
+    /// is unread or missing pins nothing.
+    pub fn plugin_listing(&self, space: &SpaceId) -> SpaceListing {
+        let sp = self.spaces.get(space);
+        let lock = sp.map_or(LockInput::Missing, |sp| lock_input(&sp.lock));
+        let settings = match sp {
+            Some(sp) if !sp.settings.unread() && !sp.lock.unread() => match &sp.settings.state {
+                SlotState::Missing => SettingsView::Missing,
+                SlotState::Loaded(settings) => SettingsView::Loaded(settings.values.clone()),
+                SlotState::Unusable(reason) => SettingsView::Unusable(reason.clone()),
+                SlotState::Unread => SettingsView::Loading,
+            },
+            _ => SettingsView::Loading,
+        };
+        SpaceListing {
+            plugins: list_plugins(&space.0, &self.trust.plugins, &lock),
+            settings,
+        }
+    }
+
+    /// The spaces whose plugin listing may have changed since the last call.
+    pub fn take_listing_changes(&mut self) -> Vec<SpaceId> {
+        std::mem::take(&mut self.listing_changed)
+            .into_iter()
+            .collect()
     }
 }

@@ -502,6 +502,70 @@ fn decoding_stays_within_its_allocation_bounds() {
     // measured: largest 704, live 712
     bounded::<DaemonMessage>("created_by keys", &created_by_keys, 2 * frame_cap, SLACK);
 
+    // Version 12. A `create_and_place` holds at most 32 values, and one string value takes the
+    // rest of the frame.
+    let long_params = {
+        let fill = "x".repeat(32_000);
+        let params: Vec<String> = (0..32).map(|i| format!(r#""p{i:02}":"{fill}""#)).collect();
+        format!(
+            r#"{{"type":"create_and_place","request":1,"space":"s","plugin":"a@1/b","params":{{{}}},"title":null,"tile":null}}"#,
+            params.join(",")
+        )
+    };
+    // measured: largest 32000, live 1026934
+    bounded::<ClientMessage>(
+        "create_and_place params",
+        &frame(1, long_params.as_bytes()),
+        frame_cap,
+        2 * frame_cap,
+    );
+    let one_long_param = one_long_value(
+        r#"{"type":"create_and_place","request":1,"space":"s","plugin":"a@1/b","params":{"p":""#,
+        b"x",
+        r#""},"title":null,"tile":null"#,
+    );
+    // measured: largest 1048464, live 1049031
+    bounded::<ClientMessage>(
+        "create_and_place one long param",
+        &one_long_param,
+        2 * frame_cap,
+        2 * frame_cap,
+    );
+    let save_long = one_long_value(
+        r#"{"type":"save_setting","request":1,"space":"s","key":"a.b","expected":null,"value":""#,
+        b"x",
+        "\"",
+    );
+    // measured: largest 1048489, live 1048505
+    bounded::<ClientMessage>(
+        "save_setting value",
+        &save_long,
+        2 * frame_cap,
+        2 * frame_cap,
+    );
+
+    let param = r#"{"name":"p","type":"string","title":null,"description":null,"required":false,"default":null,"enum":null,"const":null,"minimum":null,"maximum":null,"min_length":null,"max_length":null,"pattern":null,"format":null,"setting":null}"#;
+    let panel_type = format!(
+        r#"{{"reference":"a@1/b","panel_type":"b","title":"B","produces":"combine/issue@1","params":[{param}]}}"#
+    );
+    let listing = full_control_frame(
+        r#"{"type":"space_plugins","request":null,"space":"s","skipped":[],"settings":{"state":"missing","values":{},"reason":null},"plugins":["#,
+        |_| {
+            format!(
+                r#"{{"name":"a","major":1,"release":"1","scope":"host","description":null,"availability":"available","message":null,"types":[{panel_type}]}},"#
+            )
+        },
+        &format!(
+            r#"{{"name":"a","major":1,"release":"1","scope":"host","description":null,"availability":"available","message":null,"types":[{panel_type}]}}]"#
+        ),
+    );
+    match DaemonMessage::decode(&listing) {
+        Ok((DaemonMessage::SpacePlugins(list), _)) => assert!(list.plugins.len() > 1_000),
+        other => panic!("expected space_plugins, got {other:?}"),
+    }
+    // measured: largest 524288, live 4226994
+    bounded::<DaemonMessage>("space_plugins", &listing, frame_cap, 8 * frame_cap);
+
     let get_panel_keys = full_control_frame(
         r#"{"type":"get_panel","request":1,"space":"s","panel":"p","#,
         |i| format!(r#""u{i}":0,"#),

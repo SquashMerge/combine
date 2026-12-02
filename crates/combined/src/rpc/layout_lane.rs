@@ -3,18 +3,48 @@
 //! layout, template or space file never holds the server loop. The loop applies each outcome
 //! before the next item starts. A space's watch setups run on their own blocking thread, one at a
 //! time, so a slow setup holds neither the loop nor the lane.
+//!
+//! A space setting's save runs here too: one read of `settings.json` decides it, the write goes
+//! through `write_project` (never the fallback copy), and the value's approval is recorded on the
+//! same blocking thread, so the outcome the loop applies already holds all three.
 
 use std::sync::Arc;
 
+use combine_protocol::RequestId;
 use futures::future::BoxFuture;
+use serde_json::Value;
 use tokio::task::JoinError;
 
 use crate::core::{
-    LayoutRead, LayoutWritten, PanelRead, SpawnTicket, LAYOUT_FILE, LAYOUT_MAX_BYTES, PANELS_DIR,
-    PANEL_FILE, PANEL_LIST_MAX, PANEL_MAX_BYTES,
+    edit_setting, ConnectionId, LayoutRead, LayoutWritten, PanelRead, SaveRefusal, SpawnTicket,
+    LAYOUT_FILE, LAYOUT_MAX_BYTES, PANELS_DIR, PANEL_FILE, PANEL_LIST_MAX, PANEL_MAX_BYTES,
 };
-use crate::model::{SpaceFile, SpaceId};
-use crate::ports::{DirListing, FileMark, FileStore, StoreError, StoredFile};
+use crate::model::{ContentHash, SpaceFile, SpaceId, SpaceSettings, ValueApproval};
+use crate::ports::{
+    DirListing, FileMark, FileStore, HostTrust, StoreError, StoredFile, TrustWriteError,
+};
+
+/// A `save_setting` the layout lane has been asked to run.
+pub(super) struct SaveJob {
+    pub conn: ConnectionId,
+    pub request: RequestId,
+    pub space: SpaceId,
+    pub key: String,
+    pub value: Value,
+    pub expected: Option<Value>,
+    /// The wall time the value's approval is stamped with.
+    pub at_ms: u64,
+}
+
+/// A save that wrote (or found) the value in the file.
+pub(super) struct SavedSetting {
+    /// The settings as the file now holds them.
+    pub settings: SpaceSettings,
+    /// The hash of the file's bytes.
+    pub hash: ContentHash,
+    /// Whether `trust.json` took the value's approval.
+    pub approved: Result<(), TrustWriteError>,
+}
 
 /// Layout and template work the server has asked for and not started. A write carries no bytes:
 /// they are taken from the layouts when it starts.
@@ -35,6 +65,8 @@ pub(super) enum LayoutQueued {
         space: SpaceId,
         file: SpaceFile,
     },
+    /// A client's `save_setting`.
+    SaveSetting(SaveJob),
 }
 
 /// One item of work for the lane's thread.
@@ -61,6 +93,7 @@ pub(super) enum LayoutWork {
         space: SpaceId,
         file: SpaceFile,
     },
+    SaveSetting(SaveJob),
 }
 
 /// What one item found, for the layouts' or the spawns' `apply_*` call.
@@ -91,6 +124,10 @@ pub(super) enum LayoutOutcome {
         file: SpaceFile,
         read: Result<Option<StoredFile>, StoreError>,
     },
+    SettingSaved {
+        job: SaveJob,
+        outcome: Result<SavedSetting, SaveRefusal>,
+    },
 }
 
 /// What a watch setup found, for the server's `watched` call.
@@ -102,11 +139,12 @@ pub(super) struct WatchSetup {
 /// The store the lane's work uses.
 pub(super) struct LayoutIo {
     store: Arc<dyn FileStore>,
+    trust: Arc<dyn HostTrust>,
 }
 
 impl LayoutIo {
-    pub(super) fn new(store: Arc<dyn FileStore>) -> LayoutIo {
-        LayoutIo { store }
+    pub(super) fn new(store: Arc<dyn FileStore>, trust: Arc<dyn HostTrust>) -> LayoutIo {
+        LayoutIo { store, trust }
     }
 
     /// Starts `work` on a blocking thread, which drives the store's futures to the end.
@@ -117,7 +155,8 @@ impl LayoutIo {
         work: LayoutWork,
     ) -> BoxFuture<'static, Result<LayoutOutcome, JoinError>> {
         let store = Arc::clone(&self.store);
-        let work = async move { run(&*store, work).await };
+        let trust = Arc::clone(&self.trust);
+        let work = async move { run(&*store, &*trust, work).await };
         let handle = tokio::runtime::Handle::current();
         Box::pin(tokio::task::spawn_blocking(move || handle.block_on(work)))
     }
@@ -139,7 +178,7 @@ impl LayoutIo {
     }
 }
 
-async fn run(store: &dyn FileStore, work: LayoutWork) -> LayoutOutcome {
+async fn run(store: &dyn FileStore, trust: &dyn HostTrust, work: LayoutWork) -> LayoutOutcome {
     match work {
         LayoutWork::Read { space } => {
             let read = layout_read(store.read(&space, LAYOUT_FILE, LAYOUT_MAX_BYTES).await);
@@ -188,7 +227,55 @@ async fn run(store: &dyn FileStore, work: LayoutWork) -> LayoutOutcome {
             let read = store.read(&space, file.path(), file.max_bytes() + 1).await;
             LayoutOutcome::SpaceFile { space, file, read }
         }
+        LayoutWork::SaveSetting(job) => {
+            let outcome = save_setting(store, trust, &job).await;
+            LayoutOutcome::SettingSaved { job, outcome }
+        }
     }
+}
+
+/// Saves `job`'s value. The one read of `settings.json` here is the comparing read: the edit is
+/// decided on it, and a read of the fallback copy is refused, so nothing is decided on one. The
+/// window between that read and the write's rename can't be closed: an outside write landing in
+/// it is overwritten. The write never goes to the fallback copy.
+async fn save_setting(
+    store: &dyn FileStore,
+    trust: &dyn HostTrust,
+    job: &SaveJob,
+) -> Result<SavedSetting, SaveRefusal> {
+    let file = SpaceFile::Settings;
+    let read = store
+        .read(&job.space, file.path(), file.max_bytes() + 1)
+        .await;
+    let edit = edit_setting(&read, &job.key, &job.value, job.expected.as_ref())?;
+    let hash = match edit.bytes {
+        Some(bytes) => match store.write_project(&job.space, file.path(), bytes).await {
+            Ok(written) => written.hash,
+            Err(StoreError::ReadOnly(detail)) => return Err(SaveRefusal::ReadOnly(detail)),
+            Err(error) => return Err(SaveRefusal::Failed(error.to_string())),
+        },
+        None => match read {
+            Ok(Some(found)) => found.hash,
+            _ => return Err(SaveRefusal::Failed("settings.json is gone".to_owned())),
+        },
+    };
+    let value = edit
+        .settings
+        .values
+        .get(&job.key)
+        .cloned()
+        .unwrap_or_else(|| job.value.clone());
+    let approved = trust.record_value(ValueApproval {
+        space: job.space.0.clone(),
+        key: job.key.clone(),
+        value,
+        at_ms: job.at_ms,
+    });
+    Ok(SavedSetting {
+        settings: edit.settings,
+        hash,
+        approved,
+    })
 }
 
 fn layout_read(read: Result<Option<StoredFile>, StoreError>) -> LayoutRead {

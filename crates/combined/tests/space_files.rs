@@ -1,6 +1,9 @@
 //! The space settings and the plugin lockfile: their strict parses and reasons.
 
-use combined::model::{parse_plugin_lock, parse_space_settings, Release, SpaceFile};
+use combined::model::{
+    encode_space_settings, parse_plugin_lock, parse_space_settings, Release, SpaceFile,
+    SpaceSettings,
+};
 use serde_json::json;
 
 fn settings(text: &str) -> Result<combined::model::SpaceSettings, String> {
@@ -204,4 +207,49 @@ fn space_files_name_their_paths_and_limits() {
     assert_eq!(SpaceFile::Lock.path(), "plugins.lock.json");
     assert_eq!(SpaceFile::Settings.max_bytes(), 16_384);
     assert_eq!(SpaceFile::Lock.max_bytes(), 65_536);
+}
+
+#[test]
+fn encoded_settings_parse_back_equal() {
+    let empty = SpaceSettings::default();
+    assert_eq!(
+        encode_space_settings(&empty),
+        "{\n  \"version\": 1,\n  \"settings\": {}\n}\n"
+    );
+    assert_eq!(
+        parse_space_settings(encode_space_settings(&empty).as_bytes()),
+        Ok(empty)
+    );
+
+    let mut settings = SpaceSettings::default();
+    for (key, value) in [
+        ("z.last", json!("tail")),
+        ("jira.project", json!("PROJ \"quoted\" \u{e9}")),
+        ("gh.limit", json!(5)),
+        ("x.ratio", json!(1.5)),
+        ("x.on", json!(false)),
+        ("unbound.key", json!("kept")),
+    ] {
+        settings.values.insert(key.to_owned(), value);
+    }
+    let text = encode_space_settings(&settings);
+    assert!(text.ends_with("}\n"));
+    let order: Vec<_> = [
+        "gh.limit",
+        "jira.project",
+        "unbound.key",
+        "x.on",
+        "x.ratio",
+        "z.last",
+    ]
+    .iter()
+    .map(|key| text.find(&format!("\"{key}\"")).unwrap())
+    .collect();
+    assert!(
+        order.windows(2).all(|w| w[0] < w[1]),
+        "keys are in byte order"
+    );
+    assert!(text.starts_with("{\n  \"version\": 1,\n  \"settings\": {\n    \"gh.limit\": 5,"));
+    assert_eq!(parse_space_settings(text.as_bytes()), Ok(settings.clone()));
+    assert_eq!(encode_space_settings(&settings), text);
 }
