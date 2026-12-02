@@ -1,0 +1,422 @@
+#![cfg(feature = "test-support")]
+//! `create_and_place` on the client wire: the daemon creates a persistent plugin panel for the
+//! user, places it, checks the plugin and its parameters as the evaluation does, and answers with
+//! one of three error codes. And the `space_plugins` listing a watch is sent and kept current.
+//! Over the running server with in-memory stores.
+
+mod common;
+mod daemon_support;
+mod panel_support;
+mod picker_support;
+
+use std::time::{Duration, Instant};
+
+use combine_protocol::{
+    ApprovePanel, ClientMessage, CreateAndPlace, CreatedBy, DaemonMessage, ErrorCode,
+    PanelLifetime, ParamSource, PluginAvailability, RequestId, SettingsState, SpacePlugins,
+};
+use combined::model::{Origin, Scope};
+use panel_support::{watch_panels, WAIT};
+use picker_support::{Picker, LOADER, QUIET, SETTINGS, TWO_TILES};
+use serde_json::json;
+
+use combined::core::LAYOUT_FILE;
+
+/// A picker whose first reads have landed.
+fn ready() -> Picker {
+    let mut picker = Picker::start();
+    picker.watch();
+    picker.settled_listing();
+    picker
+}
+
+fn ready_with(setup: impl FnOnce(&Picker)) -> Picker {
+    let mut picker = Picker::start();
+    setup(&picker);
+    picker.watch();
+    picker.settled_listing();
+    picker
+}
+
+/// Reads listings until one satisfies `until`.
+fn listing_until(picker: &Picker, until: impl Fn(&SpacePlugins) -> bool) -> SpacePlugins {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let listing = picker
+            .client
+            .space_plugins(left)
+            .expect("the listing never matched");
+        if until(&listing) {
+            return listing;
+        }
+    }
+}
+
+#[test]
+fn creates_a_persistent_user_panel_and_places_it_in_the_tile_hint() {
+    let mut picker = Picker::start();
+    picker.write(LAYOUT_FILE, TWO_TILES);
+    picker.watch();
+    picker.settled_listing();
+
+    let id = picker
+        .create("jira@1/log", json!({}), Some("side"))
+        .unwrap();
+    assert!(id.starts_with("panel-"), "{id}");
+    picker.wait_placed(&id, "side");
+
+    let (_, panels) = watch_panels(&mut picker.client, &picker.space, 2);
+    let entry = panels.panels.iter().find(|panel| panel.id == id).unwrap();
+    assert_eq!(entry.created_by, Some(CreatedBy::User));
+    assert_eq!(entry.lifetime, PanelLifetime::Persistent);
+    assert_eq!(picker.rig.list_ids(), [id]);
+}
+
+#[test]
+fn a_vanished_tile_falls_back_to_the_first_tile() {
+    let mut picker = Picker::start();
+    picker.write(LAYOUT_FILE, TWO_TILES);
+    picker.watch();
+    picker.settled_listing();
+
+    let id = picker
+        .create("jira@1/log", json!({}), Some("nowhere"))
+        .unwrap();
+    picker.wait_placed(&id, "main");
+}
+
+#[test]
+fn refuses_an_unresolved_required_param_naming_it() {
+    let mut picker = ready();
+    let error = picker.create("jira@1/proj", json!({}), None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "params.project is required and neither the panel, a space setting nor a default gives it"
+    );
+    assert!(picker.rig.list_ids().is_empty());
+}
+
+#[test]
+fn refuses_a_value_failing_the_schema() {
+    let mut picker = ready();
+    let error = picker
+        .create("jira@1/proj", json!({"project": "lower"}), None)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(
+        error.message.starts_with("params.project ") && error.message.ends_with("(from the panel)"),
+        "{}",
+        error.message
+    );
+    let error = picker
+        .create("jira@1/log", json!({"extra": 1}), None)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(picker.rig.list_ids().is_empty());
+}
+
+#[test]
+fn refuses_malformed_requests_on_arrival() {
+    let mut picker = ready();
+    let error = picker.create("jira/log", json!({}), None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "plugin must be <plugin>@<major>/<panel type>"
+    );
+    let error = picker
+        .create("jira@1/log", json!({"Bad Name": 1}), None)
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "params has a name that isn't a parameter name"
+    );
+    let error = picker
+        .create("jira@1/log", json!({}), Some(""))
+        .unwrap_err();
+    assert!(
+        error.message.starts_with("the tile ID isn't valid: "),
+        "{}",
+        error.message
+    );
+    assert!(picker.rig.list_ids().is_empty());
+}
+
+#[test]
+fn refuses_a_lockfile_mismatch_and_an_unavailable_plugin() {
+    let mut picker = ready_with(|picker| {
+        let lock = json!({"version": 1, "plugins": {"jira": {"release": "1.2.0", "hash": "a".repeat(64)}}});
+        picker.write("plugins.lock.json", &lock.to_string());
+    });
+    let mismatch = picker.create("jira@1/log", json!({}), None).unwrap_err();
+    assert_eq!(mismatch.code, ErrorCode::InvalidRequest);
+    assert!(
+        mismatch.message.contains("plugins.lock.json pins jira"),
+        "{}",
+        mismatch.message
+    );
+
+    let error = picker.create("nope@1/log", json!({}), None).unwrap_err();
+    assert!(
+        error.message.contains("isn't installed"),
+        "{}",
+        error.message
+    );
+
+    picker
+        .trust
+        .break_plugin(&picker.plugin_hash, "its files changed");
+    listing_until(&picker, |listing| {
+        listing.plugins[0].availability == PluginAvailability::PluginUnavailable
+    });
+    let error = picker.create("jira@1/log", json!({}), None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.message.contains("can't be used"), "{}", error.message);
+    assert!(picker.rig.list_ids().is_empty());
+}
+
+/// `create_and_place` sent by `client`, which may not watch, and the answer it gets.
+fn send_from(
+    client: &mut combined::testing::WireClient,
+    space: &str,
+    request: u64,
+) -> combine_protocol::ErrorMessage {
+    client.send(&ClientMessage::CreateAndPlace(CreateAndPlace {
+        request: RequestId(request),
+        space: space.to_owned(),
+        plugin: "jira@1/log".to_owned(),
+        params: Default::default(),
+        title: None,
+        tile: None,
+    }));
+    loop {
+        match client.recv() {
+            DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                return error
+            }
+            DaemonMessage::PanelCreated(created) => panic!("created {created:?}"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn refuses_a_space_not_watched() {
+    let picker = ready();
+    let mut other = picker.rig.client();
+    let error = send_from(&mut other, &picker.space.0, 7);
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the connection isn't watching that space");
+
+    let mut watching = picker.rig.client();
+    let error = send_from(&mut watching, "/no/such/space", 8);
+    assert_eq!(error.code, ErrorCode::UnknownSpace);
+    assert_eq!(error.message, "the host lists no such space");
+    assert!(picker.rig.list_ids().is_empty());
+}
+
+#[test]
+fn answers_panel_limit_for_the_101st() {
+    let mut picker = ready();
+    for _ in 0..100 {
+        picker.create("jira@1/log", json!({}), None).unwrap();
+    }
+    let error = picker.create("jira@1/log", json!({}), None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::PanelLimit);
+    assert_eq!(
+        error.message,
+        "the space already has 100 panels; the limit is 100"
+    );
+    assert_eq!(picker.rig.list_ids().len(), 100);
+}
+
+#[test]
+fn resolves_from_settings_then_defaults_as_the_evaluation_does() {
+    let mut picker = ready_with(|picker| {
+        picker.write(
+            SETTINGS,
+            &picker_support::settings_text(json!({"jira.project": "SET"})),
+        );
+    });
+    let from_setting = picker.create("jira@1/proj", json!({}), None).unwrap();
+    let from_default = picker.create("jira@1/limited", json!({}), None).unwrap();
+    let from_panel = picker
+        .create("jira@1/proj", json!({"project": "OWN"}), None)
+        .unwrap();
+
+    let source = |manifest: &combine_protocol::ExecutionManifest| {
+        let param = &manifest.params[0];
+        (param.from, param.value.clone())
+    };
+    assert_eq!(
+        source(&picker.wait_manifest(&from_setting)),
+        (ParamSource::Setting, json!("SET"))
+    );
+    assert_eq!(
+        source(&picker.wait_manifest(&from_default)),
+        (ParamSource::Default, json!(5))
+    );
+    assert_eq!(
+        source(&picker.wait_manifest(&from_panel)),
+        (ParamSource::Panel, json!("OWN"))
+    );
+}
+
+#[test]
+fn space_plugins_follows_panels_and_is_pushed_on_install_and_settings_change_only_when_it_differs()
+{
+    let picker = Picker::start();
+    let mut client = picker.rig.client();
+    client.keep_space_plugins_inline();
+    let (_, panels) = watch_panels(&mut client, &picker.space, 5);
+    assert_eq!(panels.request, Some(RequestId(5)));
+    let answer = match client.recv() {
+        DaemonMessage::SpacePlugins(listing) => listing,
+        other => panic!("expected space_plugins right after the panels, got {other:?}"),
+    };
+    assert_eq!(answer.request, Some(RequestId(5)));
+    assert_eq!(answer.space, picker.space.0);
+
+    // The first reads land: a push, never an answer.
+    let mut latest = answer;
+    let deadline = Instant::now() + WAIT;
+    while latest.settings.state == SettingsState::Loading {
+        assert!(Instant::now() < deadline, "the settings were never read");
+        if let Some(DaemonMessage::SpacePlugins(push)) = client.recv_within(WAIT) {
+            assert_eq!(push.request, None);
+            latest = push;
+        }
+    }
+    assert_eq!(latest.plugins.len(), 1);
+    assert_eq!(latest.plugins[0].name, "jira");
+    assert_eq!(
+        latest.plugins[0].availability,
+        PluginAvailability::Available
+    );
+
+    let other = r#"{"version":1,"name":"other","release":"1.0.0",
+        "panels":{"log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#;
+    picker
+        .trust
+        .install(Scope::Host, &[("plugin.json", other), ("l.js", LOADER)]);
+    let push = next_listing(&client, WAIT).expect("no push for the install");
+    assert_eq!(push.request, None);
+    assert_eq!(
+        push.plugins
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["jira", "other"]
+    );
+
+    picker.write(
+        SETTINGS,
+        &picker_support::settings_text(json!({"jira.project": "A"})),
+    );
+    let push = next_listing(&client, WAIT).expect("no push for the settings");
+    assert_eq!(push.settings.state, SettingsState::Loaded);
+
+    // The same settings written again change nothing the client is shown.
+    picker.write(
+        SETTINGS,
+        &picker_support::settings_text(json!({"jira.project": "A"})),
+    );
+    assert!(next_listing(&client, QUIET).is_none());
+}
+
+fn next_listing(client: &combined::testing::WireClient, within: Duration) -> Option<SpacePlugins> {
+    let deadline = Instant::now() + within;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let DaemonMessage::SpacePlugins(listing) = client.recv_within(left)? {
+            return Some(listing);
+        }
+    }
+}
+
+#[test]
+fn a_failed_create_leaves_the_saved_setting() {
+    let mut picker = ready();
+    assert!(picker.save("jira.project", json!("PROJ"), None).unwrap());
+    let error = picker.create("jira@1/pair", json!({}), None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert!(error.message.starts_with("params.board is required"));
+    let listing = listing_until(&picker, |listing| {
+        listing.settings.values.contains_key("jira.project")
+    });
+    assert_eq!(
+        listing.settings.values["jira.project"],
+        picker_support::scalar(json!("PROJ"))
+    );
+    assert!(picker.settings_bytes().is_some());
+    assert!(picker.rig.list_ids().is_empty());
+}
+
+#[test]
+fn a_created_panel_is_approved_by_its_creation_only_when_its_setting_values_are_user_approved() {
+    let mut picker = ready();
+    assert!(picker.save("jira.project", json!("PROJ"), None).unwrap());
+    let id = picker.create("jira@1/proj", json!({}), None).unwrap();
+
+    assert!(picker.engine.wait_for_runs(1));
+    let manifest = picker.manifest_until(&id, |manifest| manifest.approved);
+    assert!(manifest.unapproved_settings.is_empty());
+    let recorded = picker.trust.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].origin, Origin::User);
+    assert_eq!(recorded[0].panel, id);
+    assert_eq!(recorded[0].hash, manifest.manifest_hash);
+}
+
+#[test]
+fn otherwise_it_is_untrusted_and_approve_panel_approves_it() {
+    let mut picker = ready_with(|picker| {
+        picker.write(
+            SETTINGS,
+            &picker_support::settings_text(json!({"jira.project": "OUT"})),
+        );
+    });
+    let id = picker.create("jira@1/proj", json!({}), None).unwrap();
+    let manifest = picker.wait_manifest(&id);
+    assert!(!manifest.approved);
+    assert_eq!(manifest.unapproved_settings, ["jira.project"]);
+    std::thread::sleep(QUIET);
+    assert_eq!(picker.engine.runs(), 0);
+    assert!(picker.trust.recorded().is_empty());
+
+    let request = picker.request();
+    picker
+        .client
+        .send(&ClientMessage::ApprovePanel(ApprovePanel {
+            request,
+            space: picker.space.0.clone(),
+            panel: id.clone(),
+            manifest_hash: manifest.manifest_hash.clone(),
+        }));
+    assert!(matches!(
+        picker.answer(request),
+        DaemonMessage::PanelApproved(_)
+    ));
+    assert_eq!(picker.trust.recorded()[0].origin, Origin::User);
+    assert!(picker.engine.wait_for_runs(1));
+}
+
+#[test]
+fn save_setting_approves_no_plugin_or_manifest() {
+    let mut picker = Picker::start();
+    picker.panel("x", "jira@1/log");
+    picker.watch();
+    picker.settled_listing();
+    let before = picker.wait_manifest("x");
+    assert!(!before.approved);
+
+    assert!(picker.save("jira.project", json!("PROJ"), None).unwrap());
+    assert!(picker.trust.recorded().is_empty());
+    assert_eq!(picker.trust.recorded_values().len(), 1);
+    let after = picker.wait_manifest("x");
+    assert!(!after.approved);
+    std::thread::sleep(QUIET);
+    assert_eq!(picker.engine.runs(), 0);
+}

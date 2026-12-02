@@ -19,7 +19,7 @@ use combine_protocol::{
     ErrorCode, ErrorMessage, GetExecutionManifest, GetPanel, GetPanelResult, HostId,
     JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelApproved, PanelClosed, PanelReopened,
     PanelState, Panels, PinPanel, RemoveTerminal, RenderStatus, Renderer, ReopenPanel,
-    ReportRender, RequestId, TermId,
+    ReportRender, RequestId, SpacePlugins, TermId,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -40,16 +40,16 @@ use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     dropped_notice, execution_manifest_reply, finish_run, layout_snapshot, ops_from_wire,
     panel_error_code, panel_folder_refusal, panel_reply, panel_result, panels_loading,
-    panels_message, parse_rfc3339_ms, pin_answer, resolve_caller, status_push, ActionEffect,
-    ActionFacts, ActionTicket, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ClientRender,
-    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Descriptor, Driver,
-    EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange,
-    ManifestRefusal, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
-    PanelStore, PanelView, PluginPanelStatus, RecordTypeRegistry, RefreshRefusal, Refreshed,
-    RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDone, RunOrder, RunOutcome,
-    RunReport, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpawnEffect,
-    SpawnTicket, Spawns, StatusPush, SubscribeRefusal, SubscribeRequest, Subscribed,
-    TerminalAction, TerminalActions, TerminalList, TopicList, UserApproval, WatchError,
+    panels_message, parse_rfc3339_ms, pin_answer, resolve_caller, space_plugins, status_push,
+    ActionEffect, ActionFacts, ActionTicket, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote,
+    ClientRender, ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts,
+    Descriptor, Driver, EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts,
+    ListChange, ManifestRefusal, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent,
+    PanelList, PanelStore, PanelView, PluginPanelStatus, RecordTypeRegistry, RefreshRefusal,
+    Refreshed, RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDone, RunOrder,
+    RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SendTicket,
+    SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush, SubscribeRefusal, SubscribeRequest,
+    Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList, UserApproval, WatchError,
     LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
 };
 use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
@@ -64,6 +64,9 @@ use crate::ports::{
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
+use picker::{ClientCreateAnswer, ClientCreateCall};
+
+mod picker;
 
 /// Messages the connection threads may queue before they block.
 const INBOX: usize = 256;
@@ -76,6 +79,8 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const RESULT_REQUESTS_MAX: usize = 4;
 /// How many `approve_panel` requests a connection may have waiting for their write.
 const APPROVALS_MAX: usize = 4;
+/// How many `save_setting` requests a connection may have waiting for the layout lane.
+const SETTING_SAVES_MAX: usize = 4;
 
 /// Why the server stopped.
 #[derive(Debug)]
@@ -142,6 +147,13 @@ struct ConnState {
     results_unwritten: Arc<AtomicUsize>,
     /// The `approve_panel` requests whose trust write is running, at most [`APPROVALS_MAX`].
     approvals: usize,
+    /// The `save_setting` requests not answered yet, at most [`SETTING_SAVES_MAX`].
+    saves: usize,
+    /// The plugin listing of the watched space may have changed since the connection's last
+    /// `space_plugins`.
+    plugins_stale: bool,
+    /// The connection's last `space_plugins`, so a push that says the same is not sent.
+    plugins_sent: Option<SpacePlugins>,
     /// The panels of the watched space changed since the connection's last `panels` message.
     panels_stale: bool,
     /// The connection's last `panels` message was the loading form, so it is owed another once
@@ -248,6 +260,7 @@ enum Deferred {
     Check(CheckDone),
     AddSpaces,
     Client(ClientPanelCall),
+    ClientCreate(ClientCreateCall),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -269,6 +282,8 @@ struct PendingCreate {
     revision: u64,
     /// The plugin hash an agent's create resolved; `None` when no agent made it.
     agent_plugin_hash: Option<String>,
+    /// The plugin hash a user's `create_and_place` resolved; `None` when no user made it.
+    user_plugin_hash: Option<String>,
 }
 
 /// A `close_panel`, `pin_panel` or `reopen_panel` a client sent.
@@ -481,6 +496,8 @@ struct Server {
     delete_failures: Vec<DeleteFailure>,
     /// Client close and pin calls the store has taken, answered at the next idle point.
     client_answers: Vec<ClientAnswer>,
+    /// Client creates the store has taken, answered at the next idle point.
+    client_creates: Vec<ClientCreateAnswer>,
     render: RenderStatuses,
     diagram_check: Arc<dyn DiagramCheck>,
     wall: Arc<dyn WallClock>,
@@ -581,6 +598,7 @@ pub async fn serve_watched(
     } = parts;
     let Watched { watch, list } = watched;
     let file_store_for_lane = Arc::clone(&file_store);
+    let lane_trust = Arc::clone(&host_trust);
     let instance = driver.backend().instance();
     driver.core_mut().set_backend_instance(instance);
     terminals.apply_list(&list);
@@ -661,7 +679,7 @@ pub async fn serve_watched(
         scheduler_dirty: BTreeSet::new(),
         pending_creates: BTreeMap::new(),
         panels: PanelStore::new(panel_timing),
-        layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane)),
+        layout_io: LayoutIo::new(Arc::clone(&file_store_for_lane), lane_trust),
         layout_running: None,
         layout_queue: VecDeque::new(),
         setup_running: None,
@@ -675,6 +693,7 @@ pub async fn serve_watched(
         removals: Vec::new(),
         delete_failures: Vec::new(),
         client_answers: Vec::new(),
+        client_creates: Vec::new(),
         render: RenderStatuses::new(),
         diagram_check,
         wall: wall_clock,
@@ -1139,6 +1158,9 @@ impl Server {
                 result_out: VecDeque::new(),
                 results_unwritten,
                 approvals: 0,
+                saves: 0,
+                plugins_stale: false,
+                plugins_sent: None,
                 panels_stale: false,
                 panels_loading_sent: false,
                 watch_unanswered: None,
@@ -1202,6 +1224,8 @@ impl Server {
                         self.get_execution_manifest(conn, get)
                     }
                     ClientMessage::ApprovePanel(approve) => self.approve_panel(conn, approve),
+                    ClientMessage::CreateAndPlace(create) => self.create_and_place(conn, create),
+                    ClientMessage::SaveSetting(save) => self.save_setting(conn, save),
                     ClientMessage::ClosePanel(ClosePanel {
                         request,
                         space,
@@ -1290,6 +1314,8 @@ impl Server {
                 state.panel_out.clear();
                 state.result_out.clear();
                 state.approvals = 0;
+                state.plugins_stale = false;
+                state.plugins_sent = None;
                 state.panels_stale = false;
                 state.panels_loading_sent = false;
                 state.watch_unanswered = None;
@@ -1465,8 +1491,16 @@ impl Server {
         if let Some(state) = self.conns.get_mut(&conn) {
             state.watch_unanswered = Some(request);
         }
+        let watched = space.clone();
         match self.layouts.watch(conn, space, request.0, known, now) {
-            Ok(()) => self.check_layout_backlog(conn),
+            Ok(()) => {
+                self.scheduler.add_space(&watched);
+                if let Some(state) = self.conns.get_mut(&conn) {
+                    state.plugins_sent = None;
+                    state.plugins_stale = false;
+                }
+                self.check_layout_backlog(conn)
+            }
             Err(WatchError::UnknownSpace) => {
                 if let Some(state) = self.conns.get_mut(&conn) {
                     state.watch_unanswered = None;
@@ -1864,20 +1898,28 @@ impl Server {
 
     /// The panel replies `conn` is owed or has left unread.
     fn client_replies_held(&self, conn: ConnectionId) -> usize {
-        let unread = self
-            .conns
-            .get(&conn)
-            .map_or(0, |state| state.panel_out.len() + state.approvals);
+        let unread = self.conns.get(&conn).map_or(0, |state| {
+            state.panel_out.len() + state.approvals + state.saves
+        });
         let waiting = self
             .panel_deferred
             .iter()
-            .filter(|item| matches!(item, Deferred::Client(call) if call.conn == conn))
+            .filter(|item| match item {
+                Deferred::Client(call) => call.conn == conn,
+                Deferred::ClientCreate(call) => call.conn() == conn,
+                _ => false,
+            })
             .count();
         let running = self
             .client_answers
             .iter()
             .filter(|answer| answer.call.conn == conn)
-            .count();
+            .count()
+            + self
+                .client_creates
+                .iter()
+                .filter(|answer| answer.conn == conn)
+                .count();
         unread + waiting + running
     }
 
@@ -1994,10 +2036,14 @@ impl Server {
         self.terminal_actions.disconnect(conn);
         self.delivery.end_channel(conn);
         self.render.disconnect(conn);
-        self.panel_deferred
-            .retain(|item| !matches!(item, Deferred::Client(call) if call.conn == conn));
+        self.panel_deferred.retain(|item| match item {
+            Deferred::Client(call) => call.conn != conn,
+            Deferred::ClientCreate(call) => call.conn() != conn,
+            _ => true,
+        });
         self.client_answers
             .retain(|answer| answer.call.conn != conn);
+        self.client_creates.retain(|answer| answer.conn != conn);
         if let Some(state) = self.conns.remove(&conn) {
             self.stats.removed();
             let _ = state.socket.shutdown(Shutdown::Both);
@@ -2043,6 +2089,7 @@ impl Server {
                 || !state.panel_out.is_empty()
                 || !state.result_out.is_empty()
                 || (state.panels_stale && state.watch_unanswered.is_none())
+                || (state.plugins_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
         })
     }
@@ -2239,6 +2286,7 @@ impl Server {
                     }
                 }
                 LayoutQueued::SpaceFile { space, file } => LayoutWork::SpaceFile { space, file },
+                LayoutQueued::SaveSetting(job) => LayoutWork::SaveSetting(job),
             };
             self.layout_running = Some(self.layout_io.start(work));
         }
@@ -2264,10 +2312,14 @@ impl Server {
                 self.scheduler
                     .apply_space_file(&space, file, read, now, wall);
             }
+            LayoutOutcome::SettingSaved { job, outcome } => {
+                self.setting_saved_outcome(job, outcome)
+            }
         }
     }
 
-    /// Runs the layouts' last flush at shutdown: queued template and space file work is dropped,
+    /// Runs the layouts' last flush at shutdown: queued template, space file and setting save work
+    /// is dropped,
     /// and the lane's running and queued reads and writes are run dry first, so a write still in
     /// flight doesn't hold its space out of the flush. Then two passes flush the pending ops and
     /// run the lane dry: a write that found an outside edit is rebased by the conflict and
@@ -2461,6 +2513,16 @@ impl Server {
                     self.wall.now_unix_ms(),
                 );
             }
+            if let Some(hash) = &pending.user_plugin_hash {
+                self.scheduler.mark_user_created(
+                    &space,
+                    &id,
+                    pending.revision,
+                    hash,
+                    self.clock.now(),
+                    self.wall.now_unix_ms(),
+                );
+            }
         }
         let effects = withdraw_first(self.scheduler.drain_effects(), &mut self.run_fences);
         for effect in effects {
@@ -2505,6 +2567,9 @@ impl Server {
         // client is shown, never a clock.
         for space in self.scheduler.take_wire_changes() {
             self.mark_panel_watchers(&space);
+        }
+        for space in self.scheduler.take_listing_changes() {
+            self.mark_plugin_watchers(&space);
         }
         match self.scheduler.next_deadline() {
             Some(at) => {
@@ -2745,6 +2810,7 @@ impl Server {
                         PendingCreate {
                             revision: outcome.view.revision,
                             agent_plugin_hash: plugin_hash,
+                            user_plugin_hash: None,
                         },
                     );
                 }
@@ -2838,6 +2904,7 @@ impl Server {
                 self.unplace(&space, &panel);
             }
         }
+        self.answer_client_creates();
         for ClientAnswer { call, refused } in std::mem::take(&mut self.client_answers) {
             let refused = refused.or_else(|| match call.kind {
                 ClientPanelKind::Close { .. } => {
@@ -3028,6 +3095,7 @@ impl Server {
             Deferred::Check(done) => self.apply_check(done),
             Deferred::AddSpaces => self.add_terminal_spaces(self.clock.now()),
             Deferred::Client(call) => self.run_client_panel_call(call),
+            Deferred::ClientCreate(call) => self.run_client_create(call),
         }
     }
 
@@ -3075,6 +3143,15 @@ impl Server {
         for conn in self.layouts.subscribers(space) {
             if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
                 state.panels_stale = true;
+            }
+        }
+    }
+
+    /// Marks the watchers of `space`, so each is sent its plugin listing if it changed.
+    fn mark_plugin_watchers(&mut self, space: &SpaceId) {
+        for conn in self.layouts.subscribers(space) {
+            if let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) {
+                state.plugins_stale = true;
             }
         }
     }
@@ -3191,6 +3268,8 @@ impl Server {
         let conns: Vec<ConnectionId> = self.conns.keys().copied().collect();
         // Each space's `panels` body is built once per pass and given each connection's request.
         let mut bodies: BTreeMap<SpaceId, (Panels, bool)> = BTreeMap::new();
+        // Each space's plugin listing is built once per pass too.
+        let mut listings: BTreeMap<SpaceId, SpaceListing> = BTreeMap::new();
         for conn in conns {
             let Some(state) = self.conns.get_mut(&conn) else {
                 continue;
@@ -3217,6 +3296,7 @@ impl Server {
             state.stale = false;
             let mut answered = false;
             let mut panels_answered = false;
+            let mut plugins_answered = false;
             for item in std::mem::take(&mut state.layout_out) {
                 match item {
                     LayoutOut::Answer(request, space) => {
@@ -3237,6 +3317,15 @@ impl Server {
                                     &space,
                                     Some(request),
                                 )));
+                                plugins_answered = true;
+                                let message = plugins_message(
+                                    &self.scheduler,
+                                    &mut listings,
+                                    &space,
+                                    Some(request),
+                                );
+                                state.plugins_sent = sent_listing(&message);
+                                batch.push(message);
                             }
                         }
                     }
@@ -3268,8 +3357,19 @@ impl Server {
                     )));
                 }
             }
+            if state.plugins_stale && state.watch_unanswered.is_none() && !plugins_answered {
+                if let Some(space) = watched {
+                    let push = plugins_message(&self.scheduler, &mut listings, space, None);
+                    let sent = sent_listing(&push);
+                    if sent.is_none() || !same_listing(sent.as_ref(), state.plugins_sent.as_ref()) {
+                        state.plugins_sent = sent;
+                        batch.push(push);
+                    }
+                }
+            }
             if state.watch_unanswered.is_none() {
                 state.panels_stale = false;
+                state.plugins_stale = false;
             }
             batch.extend(state.spawn_out.drain(..));
             batch.extend(state.terminal_out.drain(..));
@@ -3494,6 +3594,44 @@ fn panels_push_due(
     watching: bool,
 ) -> bool {
     stale && watch_unanswered.is_none() && !answered_now && watching
+}
+
+/// The `space_plugins` message for `space` with `request`, from the pass's cached listing.
+fn plugins_message(
+    scheduler: &Scheduler,
+    listings: &mut BTreeMap<SpaceId, SpaceListing>,
+    space: &SpaceId,
+    request: Option<RequestId>,
+) -> DaemonMessage {
+    let listing = listings
+        .entry(space.clone())
+        .or_insert_with(|| scheduler.plugin_listing(space));
+    space_plugins(request, space, listing)
+}
+
+/// The listing a message carries, if it is one rather than the error that replaces an
+/// unframeable one.
+fn sent_listing(message: &DaemonMessage) -> Option<SpacePlugins> {
+    match message {
+        DaemonMessage::SpacePlugins(plugins) => Some(plugins.clone()),
+        _ => None,
+    }
+}
+
+/// Whether two listings say the same, whatever request each answers.
+fn same_listing(a: Option<&SpacePlugins>, b: Option<&SpacePlugins>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            SpacePlugins {
+                request: None,
+                ..a.clone()
+            } == SpacePlugins {
+                request: None,
+                ..b.clone()
+            }
+        }
+        _ => false,
+    }
 }
 
 /// The `panels` message for `space` with `request`, and whether it is the loading form, which
