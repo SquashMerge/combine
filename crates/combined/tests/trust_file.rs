@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use combined::model::{
     parse_trust_file, ManifestApproval, Origin, PluginInstall, Release, Scope, TrustFile,
-    TrustFileErrorKind, APPROVALS_PER_ORIGIN_MAX, INSTALLS_MAX,
+    TrustFileErrorKind, ValueApproval, APPROVALS_PER_ORIGIN_MAX, INSTALLS_MAX, VALUE_APPROVALS_MAX,
 };
 use serde_json::json;
 
@@ -348,4 +348,193 @@ fn each_refusal_has_its_kind() {
         .join(",");
     let error = parse_trust_file(install(&many).as_bytes()).unwrap_err();
     assert_eq!(error.detail, "plugins holds 65 installs; the limit is 64");
+}
+
+fn value(space: &str, key: &str, value: serde_json::Value, at_ms: u64) -> ValueApproval {
+    ValueApproval {
+        space: space.to_owned(),
+        key: key.to_owned(),
+        value,
+        at_ms,
+    }
+}
+
+#[test]
+fn value_approvals_are_added_sorted_and_encoded_after_the_manifests() {
+    let empty = TrustFile::empty();
+    assert!(
+        !empty.encode().contains("values"),
+        "empty values are omitted"
+    );
+    let file = empty
+        .with_approval(approval(1, Origin::User, 5))
+        .with_value(value("/work/p", "jira.project", json!("PROJ"), 10))
+        .with_value(value("/work/a", "jira.project", json!("OTHER"), 20))
+        .with_value(value("/work/p", "gh.limit", json!(5), 30));
+    let spaces: Vec<_> = file
+        .values()
+        .iter()
+        .map(|v| (v.space.as_str(), v.key.as_str()))
+        .collect();
+    assert_eq!(
+        spaces,
+        [
+            ("/work/a", "jira.project"),
+            ("/work/p", "gh.limit"),
+            ("/work/p", "jira.project")
+        ]
+    );
+    let text = file.encode();
+    assert!(text.find("\"manifests\"").unwrap() < text.find("\"values\"").unwrap());
+    assert!(text.contains(
+        "    {\n      \"space\": \"/work/a\",\n      \"key\": \"jira.project\",\n      \"value\": \"OTHER\",\n      \"at_ms\": 20\n    }"
+    ));
+    assert_eq!(parse_trust_file(text.as_bytes()).unwrap(), file);
+}
+
+#[test]
+fn a_repeated_value_approval_takes_the_newer_time() {
+    let file = TrustFile::empty().with_value(value("/work/p", "a.b", json!("x"), 10));
+    let newer = file.with_value(value("/work/p", "a.b", json!("x"), 99));
+    assert_eq!(newer.values().len(), 1);
+    assert_eq!(newer.values()[0].at_ms, 99);
+    let older = newer.with_value(value("/work/p", "a.b", json!("x"), 1));
+    assert_eq!(older, newer);
+    let other = newer.with_value(value("/work/p", "a.b", json!("y"), 1));
+    assert_eq!(other.values().len(), 2);
+}
+
+#[test]
+fn past_the_value_cap_the_oldest_value_goes() {
+    let mut file = TrustFile::empty();
+    for i in 0..VALUE_APPROVALS_MAX as u64 {
+        file = file.with_value(value("/work/p", "a.b", json!(i), 100 + i));
+    }
+    assert_eq!(file.values().len(), VALUE_APPROVALS_MAX);
+    let file = file.with_value(value("/work/p", "a.b", json!("new"), 10_000));
+    assert_eq!(file.values().len(), VALUE_APPROVALS_MAX);
+    assert!(!file.values().iter().any(|v| v.value == json!(0)));
+    assert!(file.values().iter().any(|v| v.value == json!("new")));
+}
+
+#[test]
+fn values_are_shed_after_agent_approvals_and_before_user_approvals() {
+    let mut settings = BTreeMap::new();
+    for i in 0..32 {
+        settings.insert(format!("a.k{i}"), json!("v".repeat(4_000)));
+    }
+    let fat = |n: u64, origin, at_ms| ManifestApproval {
+        settings: settings.clone(),
+        ..approval(n, origin, at_ms)
+    };
+    let mut records: Vec<_> = (0..30u64).map(|i| fat(i, Origin::User, 10 + i)).collect();
+    records.extend((0..30u64).map(|i| fat(100 + i, Origin::Agent, 1_000 + i)));
+    let mut file = file_of(&records);
+    for i in 0..3u64 {
+        file = file.with_value(value(
+            "/work/p",
+            "a.b",
+            json!(format!("{i}{}", "v".repeat(3_990))),
+            50 + i,
+        ));
+    }
+    assert_eq!(file.values().len(), 3);
+    // Grow with agent approvals until the file is over the cap: agent records go first.
+    for i in 0..10u64 {
+        file = file.with_approval(fat(300 + i, Origin::Agent, 2_000 + i));
+    }
+    assert!(file.encode().len() <= 8 * 1024 * 1024);
+    assert_eq!(file.values().len(), 3, "a value outlives agent approvals");
+    // With no agent record left, the next growth sheds values before user approvals.
+    let user_only = file_of(
+        &(0..60u64)
+            .map(|i| fat(i, Origin::User, 10 + i))
+            .collect::<Vec<_>>(),
+    );
+    let mut grown = user_only;
+    for i in 0..3u64 {
+        grown = grown.with_value(value(
+            "/work/p",
+            "a.b",
+            json!(format!("{i}{}", "v".repeat(3_990))),
+            50 + i,
+        ));
+    }
+    for i in 0..10u64 {
+        grown = grown.with_approval(fat(400 + i, Origin::User, 3_000 + i));
+    }
+    assert!(grown.encode().len() <= 8 * 1024 * 1024);
+    assert!(grown.values().is_empty(), "values go before user approvals");
+    assert!(
+        grown
+            .manifests()
+            .iter()
+            .filter(|r| r.origin == Origin::User)
+            .count()
+            >= 30
+    );
+}
+
+#[test]
+fn values_parse_strictly() {
+    let ok = json!({ "version": 1, "values": [
+        { "space": "/work/p", "key": "a.b", "value": "x", "at_ms": 1 },
+        { "space": "/work/p", "key": "a.b", "value": 5, "at_ms": 2 },
+        { "space": "/work/p", "key": "a.b", "value": false, "at_ms": 3 } ] });
+    let file = parse_trust_file(ok.to_string().as_bytes()).unwrap();
+    assert_eq!(file.values().len(), 3);
+
+    let one = |item: serde_json::Value| json!({ "version": 1, "values": [item] }).to_string();
+    let bad = |text: String| {
+        let error = parse_trust_file(text.as_bytes()).unwrap_err();
+        assert_eq!(error.kind, TrustFileErrorKind::Value, "{error}");
+        assert_eq!(error.kind.as_str(), "value");
+        error.detail
+    };
+    let good = || json!({ "space": "/work/p", "key": "a.b", "value": "x", "at_ms": 1 });
+    let with = |field: &str, v: serde_json::Value| {
+        let mut item = good();
+        item[field] = v;
+        item
+    };
+    for (field, wrong) in [
+        ("space", json!("relative")),
+        ("space", json!(5)),
+        ("key", json!("NoNamespace")),
+        ("value", json!(null)),
+        ("value", json!(["x"])),
+        ("value", json!({ "a": 1 })),
+        ("value", json!("x".repeat(4_097))),
+        ("at_ms", json!(-1)),
+        ("at_ms", json!("1")),
+        ("extra", json!(1)),
+    ] {
+        bad(one(with(field, wrong)));
+    }
+    let mut missing = good();
+    missing.as_object_mut().unwrap().remove("value");
+    assert_eq!(bad(one(missing)), "values[0].value is missing");
+    assert_eq!(
+        bad(json!({ "version": 1, "values": [good(), good()] }).to_string()),
+        "values[1] repeats values[0]"
+    );
+    let not_a_list = parse_trust_file(json!({ "version": 1, "values": {} }).to_string().as_bytes());
+    assert_eq!(not_a_list.unwrap_err().kind, TrustFileErrorKind::Schema);
+    assert!(parse_trust_file(one(with("value", json!("x".repeat(4_096)))).as_bytes()).is_ok());
+    let many: Vec<_> = (0..=VALUE_APPROVALS_MAX)
+        .map(|i| json!({ "space": "/work/p", "key": "a.b", "value": i, "at_ms": 1 }))
+        .collect();
+    assert_eq!(
+        bad(json!({ "version": 1, "values": many }).to_string()),
+        "values holds more than 4096 records"
+    );
+}
+
+#[test]
+fn existing_encodings_stay_byte_identical() {
+    let text = file_of(&[approval(1, Origin::User, 5)]).encode();
+    assert!(!text.contains("values"));
+    let reparsed = parse_trust_file(text.as_bytes()).unwrap();
+    assert_eq!(reparsed.encode(), text);
+    assert!(reparsed.values().is_empty());
 }

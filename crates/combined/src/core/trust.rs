@@ -7,12 +7,14 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::params::{compact_json, ParamLevel, ParamResolution};
+use super::params::{compact_json, ParamLevel, ParamResolution, ResolvedParam};
 use super::plugins::Resolved;
 use crate::model::{ContentHash, ManifestApproval, Origin, Release, Scope, TrustFile};
 
 /// The one execution manifest version.
 pub const EXECUTION_MANIFEST_VERSION: u64 = 1;
+/// The most earlier approvals [`TrustView::value_derived_approval`] tries.
+pub const VALUE_DERIVE_CANDIDATES_MAX: usize = 16;
 
 /// Why a plugin panel doesn't run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,12 +183,68 @@ impl TrustView<'_> {
             .min()
     }
 
-    /// Whether a user approved `value` for `key` in `space`. Agent records approve no value.
+    /// Whether a user approved `value` for `key` in `space`, by an approval of a manifest that
+    /// read it or by a value approval. Agent records approve no value.
     pub fn value_approved(&self, space: &str, key: &str, value: &Value) -> bool {
         self.records().any(|record| {
             record.origin == Origin::User
                 && record.space == space
                 && record.settings.get(key) == Some(value)
+        }) || self
+            .file
+            .values()
+            .iter()
+            .any(|record| record.space == space && record.key == key && record.value == *value)
+    }
+
+    /// The origin of an earlier approval the manifest follows by value alone: one of the same
+    /// space whose manifest matches this one in every respect except the setting values, where
+    /// every value that differs is one a user approved. It is a rule, not a record, and writes
+    /// nothing. At most [`VALUE_DERIVE_CANDIDATES_MAX`] earlier approvals are tried: those of
+    /// `panel` first, then the others, newest first in each group.
+    pub fn value_derived_approval(
+        &self,
+        manifest: &ExecutionManifest,
+        panel: &str,
+        params: &[ResolvedParam],
+    ) -> Option<Origin> {
+        if manifest.settings.is_empty() {
+            return None;
+        }
+        let mut candidates: Vec<&ManifestApproval> = self
+            .records()
+            .filter(|record| {
+                record.space == manifest.space
+                    && record.settings.keys().eq(manifest.settings.keys())
+            })
+            .collect();
+        candidates.sort_by_key(|record| (record.panel != panel, std::cmp::Reverse(record.at_ms)));
+        candidates.truncate(VALUE_DERIVE_CANDIDATES_MAX);
+        candidates.into_iter().find_map(|record| {
+            let differing: Vec<&String> = manifest
+                .settings
+                .iter()
+                .filter(|(key, value)| record.settings.get(*key) != Some(*value))
+                .map(|(key, _)| key)
+                .collect();
+            if differing.is_empty()
+                || !differing
+                    .iter()
+                    .all(|key| self.value_approved(&manifest.space, key, &manifest.settings[*key]))
+            {
+                return None;
+            }
+            let mut derived = manifest.clone();
+            for key in differing {
+                let earlier = &record.settings[key];
+                derived.settings.insert(key.clone(), earlier.clone());
+                for param in params {
+                    if param.from == ParamLevel::Setting && param.setting.as_ref() == Some(key) {
+                        derived.params.insert(param.name.clone(), earlier.clone());
+                    }
+                }
+            }
+            (derived.manifest_hash() == record.hash).then_some(record.origin)
         })
     }
 
@@ -201,13 +259,14 @@ impl TrustView<'_> {
     }
 }
 
-/// The approval a panel an agent created earns by that write: only when the manifest's plugin is
-/// the one the create resolved, every setting value it read is one a user approved, and no
-/// approval of its hash exists.
-pub fn agent_approval(
+/// The approval a panel earns by the write that created it, with `origin`: only when the
+/// manifest's plugin is the one the create resolved, every setting value it read is one a user
+/// approved, and no approval of its hash exists.
+pub fn creation_approval(
     manifest: &ExecutionManifest,
     panel: &str,
     mark_plugin_hash: &str,
+    origin: Origin,
     wall_ms: u64,
     view: &TrustView<'_>,
 ) -> Option<ManifestApproval> {
@@ -219,10 +278,28 @@ pub fn agent_approval(
         hash,
         space: manifest.space.clone(),
         panel: panel.to_owned(),
-        origin: Origin::Agent,
+        origin,
         at_ms: wall_ms,
         settings: manifest.settings.clone(),
     })
+}
+
+/// The approval a panel an agent created earns by that write.
+pub fn agent_approval(
+    manifest: &ExecutionManifest,
+    panel: &str,
+    mark_plugin_hash: &str,
+    wall_ms: u64,
+    view: &TrustView<'_>,
+) -> Option<ManifestApproval> {
+    creation_approval(
+        manifest,
+        panel,
+        mark_plugin_hash,
+        Origin::Agent,
+        wall_ms,
+        view,
+    )
 }
 
 /// The approval a user gives the panel's manifest from the app: it approves every space-settings
@@ -235,5 +312,101 @@ pub fn user_approval(manifest: &ExecutionManifest, panel: &str, wall_ms: u64) ->
         origin: Origin::User,
         at_ms: wall_ms,
         settings: manifest.settings.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn manifest() -> ExecutionManifest {
+        ExecutionManifest {
+            space: "/work/p".into(),
+            plugin_name: "jira".into(),
+            plugin_release: Release {
+                major: 1,
+                minor: 2,
+                patch: 0,
+            },
+            scope: Scope::Host,
+            plugin_hash: "a".repeat(64),
+            panel_type: "issue-list".into(),
+            capabilities: Vec::new(),
+            paging: None,
+            params: BTreeMap::new(),
+            settings: BTreeMap::new(),
+        }
+    }
+
+    fn view<'a>(
+        file: &'a TrustFile,
+        overlay: &'a BTreeMap<String, ManifestApproval>,
+    ) -> TrustView<'a> {
+        TrustView { file, overlay }
+    }
+
+    #[test]
+    fn a_creation_approval_carries_the_origin_of_the_create() {
+        let (file, overlay) = (TrustFile::empty(), BTreeMap::new());
+        let m = manifest();
+        for origin in [Origin::User, Origin::Agent] {
+            let made = creation_approval(
+                &m,
+                "issues",
+                &m.plugin_hash,
+                origin,
+                9,
+                &view(&file, &overlay),
+            )
+            .expect("a create earns an approval");
+            assert_eq!(made.origin, origin);
+            assert_eq!((made.at_ms, made.panel.as_str()), (9, "issues"));
+        }
+        let other = "b".repeat(64);
+        assert!(creation_approval(
+            &m,
+            "issues",
+            &other,
+            Origin::User,
+            9,
+            &view(&file, &overlay)
+        )
+        .is_none());
+        let agent =
+            agent_approval(&m, "issues", &m.plugin_hash, 9, &view(&file, &overlay)).unwrap();
+        assert_eq!(agent.origin, Origin::Agent);
+    }
+
+    #[test]
+    fn a_creation_approval_needs_every_setting_value_approved() {
+        let overlay = BTreeMap::new();
+        let mut m = manifest();
+        m.settings.insert("jira.project".into(), json!("PROJ"));
+        let file = TrustFile::empty();
+        assert!(creation_approval(
+            &m,
+            "p",
+            &m.plugin_hash,
+            Origin::User,
+            1,
+            &view(&file, &overlay)
+        )
+        .is_none());
+        let file = file.with_value(crate::model::ValueApproval {
+            space: "/work/p".into(),
+            key: "jira.project".into(),
+            value: json!("PROJ"),
+            at_ms: 1,
+        });
+        let made = creation_approval(
+            &m,
+            "p",
+            &m.plugin_hash,
+            Origin::User,
+            1,
+            &view(&file, &overlay),
+        );
+        assert_eq!(made.map(|a| a.hash), Some(m.manifest_hash()));
     }
 }

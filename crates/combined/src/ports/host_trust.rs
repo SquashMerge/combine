@@ -4,7 +4,9 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::model::{ApprovedPlugin, ManifestApproval, PluginInstall, TrustFile, TrustFileError};
+use crate::model::{
+    ApprovedPlugin, ManifestApproval, PluginInstall, TrustFile, TrustFileError, ValueApproval,
+};
 
 /// What the last read of trust.json found.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -95,6 +97,9 @@ pub trait HostTrust: Send + Sync {
 
     /// Blocking: adds an approval under the file's lock, after which the snapshot holds it.
     fn record(&self, approval: ManifestApproval) -> Result<(), TrustWriteError>;
+
+    /// Blocking: adds a value approval under the file's lock, after which the snapshot holds it.
+    fn record_value(&self, approval: ValueApproval) -> Result<(), TrustWriteError>;
 }
 
 /// No trust file: every read answers [`HostTrustSnapshot::missing`] and nothing can be recorded.
@@ -109,6 +114,10 @@ impl HostTrust for NoHostTrust {
     fn on_change(&self, _wake: Box<dyn Fn() + Send + Sync>) {}
 
     fn record(&self, _approval: ManifestApproval) -> Result<(), TrustWriteError> {
+        Err(TrustWriteError::NoFile)
+    }
+
+    fn record_value(&self, _approval: ValueApproval) -> Result<(), TrustWriteError> {
         Err(TrustWriteError::NoFile)
     }
 }
