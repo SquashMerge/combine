@@ -148,6 +148,13 @@ export function App({
   const pendingFocus = useRef<{ space: string; panel: string } | null>(null);
   // When each space's scratch records panel first waited for the modal, so the newest opens first.
   const firstSeen = useRef(new Map<string, FirstSeen>());
+  // Each time a panel starts waiting for the records modal it gets a new number, keyed by
+  // `<space>/<panel>`, which it keeps until it leaves the list or is removed. A failure is shown only
+  // on the showing it came from, so a panel removed and made again under the same ID starts clean
+  // and a late reply for the old one is dropped. A panel that only stops waiting for a moment keeps
+  // its number: a failed pin turns the panel persistent and then back to scratch.
+  const modalShowings = useRef(new Map<string, number>());
+  const nextShowing = useRef(0);
   const previousRoot = useRef<{ space: string; root: LayoutNode } | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   const busyTerminalsRef = useRef<ReadonlySet<string>>(new Set());
@@ -506,6 +513,8 @@ export function App({
       panel: string,
       label: string,
       onDone?: () => void,
+      // A caller that shows the error itself, such as the records modal, which covers the tiles.
+      onFailed?: (message: string) => void,
     ) => {
       if (panelPort === undefined) return;
       const spaceId = spaceKeyId(space);
@@ -525,7 +534,9 @@ export function App({
           (cause: unknown) => {
             if (!mounted.current || selectedIdRef.current !== spaceId) return;
             const verb = action.kind === 'close' ? 'close' : 'pin';
-            setPanelActionError(`Couldn't ${verb} ${label}: ${errorText(cause)}`);
+            const message = `Couldn't ${verb} ${label}: ${errorText(cause)}`;
+            if (onFailed === undefined) setPanelActionError(message);
+            else onFailed(message);
           },
         )
         .finally(() => {
@@ -579,10 +590,31 @@ export function App({
     [layoutEditable, panelList, sendPanelAction],
   );
 
+  // The modal's own action error: the tiles' error line is hidden behind the modal.
+  const [modalError, setModalError] = useState<{ key: string; showing: number; message: string } | null>(null);
+  const failInModal = useCallback((space: SpaceKey, panel: string) => {
+    const key = `${spaceKeyId(space)}/${panel}`;
+    const showing = modalShowings.current.get(key);
+    return (message: string) => {
+      if (!mounted.current || showing === undefined || modalShowings.current.get(key) !== showing) return;
+      setModalError({ key, showing, message });
+    };
+  }, []);
+
+  // The modal's Close deletes the panel; a refusal shows in the modal.
+  const closeFromModal = useCallback(
+    (space: SpaceKey, panel: string, revision: DecimalU64) => {
+      setModalError(null);
+      sendPanelAction({ kind: 'close', revision }, space, panel, tabLabel(panelList, panel), undefined, failInModal(space, panel));
+    },
+    [failInModal, panelList, sendPanelAction],
+  );
+
   // The modal's Pin keeps the panel, then puts it in the tile that has the focus.
   const pinFromModal = useCallback(
     (space: SpaceKey, panel: string) => {
       if (!layoutEditable) return;
+      setModalError(null);
       const focusedId = restoredTiles?.focusedTile ?? null;
       sendPanelAction({ kind: 'pin' }, space, panel, tabLabel(panelList, panel), () => {
         const current = layout.currentSnapshot(space);
@@ -593,9 +625,9 @@ export function App({
         } else {
           layout.addPanel(panel);
         }
-      });
+      }, failInModal(space, panel));
     },
-    [layout, layoutEditable, panelList, restoredTiles, sendPanelAction],
+    [failInModal, layout, layoutEditable, panelList, restoredTiles, sendPanelAction],
   );
 
   const reopenPanel = useCallback(
@@ -907,6 +939,16 @@ export function App({
       firstSeen.current.set(selectedId, seen);
     }
     noteFirstSeen(seen, panelList, inLayout, now());
+    const prefix = `${selectedId}/`;
+    for (const id of seen.keys()) {
+      if (!modalShowings.current.has(prefix + id)) modalShowings.current.set(prefix + id, ++nextShowing.current);
+    }
+    if (panelList !== null) {
+      const live = new Set(panelList.panels.filter((panel) => panel.state !== 'removed').map((panel) => panel.id));
+      for (const key of [...modalShowings.current.keys()]) {
+        if (key.startsWith(prefix) && !live.has(key.slice(prefix.length))) modalShowings.current.delete(key);
+      }
+    }
     return recordsModalQueue(panelList, inLayout, seen);
   }, [selectedId, shownLayout, panelList, now]);
   // The modal is drawn only over a live layout of a connected host: offline, its scrim would cover
@@ -1060,9 +1102,14 @@ export function App({
           busy={busyPanels.has(modalPanel.id)}
           // Pin changes the layout; Close of a scratch panel doesn't, so it works in a read-only one.
           pinBlocked={layoutEditable ? null : READ_ONLY_TITLE}
-          onClose={(revision) =>
-            sendPanelAction({ kind: 'close', revision }, selected, modalPanel.id, tabLabel(panelList, modalPanel.id))
+          actionError={
+            modalError !== null &&
+            modalError.key === `${spaceKeyId(selected)}/${modalPanel.id}` &&
+            modalShowings.current.get(modalError.key) === modalError.showing
+              ? modalError.message
+              : null
           }
+          onClose={(revision) => closeFromModal(selected, modalPanel.id, revision)}
           onPin={() => pinFromModal(selected, modalPanel.id)}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
         />
