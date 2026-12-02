@@ -629,6 +629,8 @@ fn the_largest_result_reply_fits_one_frame() {
         text: Arc::from(text.as_str()),
         descriptor_hash: descriptor_hash(&descriptor),
         descriptor: Arc::new(descriptor),
+        event: None,
+        recent_through: None,
     };
     let space = SpaceId("\u{1}".repeat(4_096));
     let panel = "\"".repeat(255);
