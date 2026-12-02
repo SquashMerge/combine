@@ -769,9 +769,13 @@ export function App({
 
   const splitTile = useCallback(
     (tile: string, dir: SplitDirection) => {
-      const created = layout.split(tile, dir, () =>
-        setPicker((current) => (current !== null && current.tile === created ? null : current)),
-      );
+      // A split can be refused while it is enqueued, before there is a picker to close.
+      let refused = false;
+      const created = layout.split(tile, dir, () => {
+        refused = true;
+        setPicker((current) => (current !== null && current.tile === created ? null : current));
+      });
+      if (refused) return;
       if (created !== null && selected !== null) openPicker(selected, created, enterDown.current, true);
     },
     [layout, openPicker, selected],

@@ -162,6 +162,19 @@ describe('App panel picker entries', () => {
     await waitFor(() => expect(panelPort.creates).toHaveLength(1));
   });
 
+  it('a_split_refused_while_it_is_enqueued_opens_no_picker_and_shows_the_notice', async () => {
+    const { layoutPort, panelPort } = await setup();
+    const split = tile('t2').getByRole('button', { name: 'Split right' });
+    const without: LayoutNode = { type: 'tile', id: 't1', panels: ['p1'], active: 'p1' };
+    // Pushed outside act, so the old DOM is still there when the click arrives, as before a commit.
+    layoutPort.push(HOST_A, { ...layoutOf(false, without), layoutRevision: '2' as DecimalU64 });
+    fireEvent.click(split);
+    expect(picker()).toBeNull();
+    expect(panelPort.creates).toHaveLength(0);
+    await waitFor(() => expect(document.body.textContent).toMatch(/changed|stale|layout/i));
+    expect(picker()).toBeNull();
+  });
+
   it('a_refused_split_closes_the_picker_with_the_notice', async () => {
     const { layoutPort, panelPort } = await setup();
     fireEvent.click(tile('t1').getByRole('button', { name: 'Split down' }));
