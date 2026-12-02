@@ -227,6 +227,28 @@ describe('App panel picker focus', () => {
     expect(document.activeElement).toBe(plus('t2'));
   });
 
+  it('after_placement_with_the_layout_already_pushed_the_tile_takes_the_focus_and_shows_the_panel', async () => {
+    const { panelPort, layoutPort } = await setup();
+    const add = plus('t2');
+    add.focus();
+    fireEvent.click(add);
+    fireEvent.click(within(picker() as HTMLElement).getByRole('button', { name: /Pull requests/ }));
+    await waitFor(() => expect(panelPort.creates).toHaveLength(1));
+    fireEvent.click(tile('t1').getByRole('tab'));
+    const focusedTile = () => document.querySelector('[data-tile-id][aria-current="true"]')?.getAttribute('data-tile-id');
+    expect(focusedTile()).toBe('t1');
+    const root: LayoutNode = {
+      ...twoTiles,
+      b: { type: 'tile', id: 't2', panels: ['p2', 'gh-prs'], active: 'p2' },
+    } as LayoutNode;
+    act(() => layoutPort.push(HOST_A, { ...layoutOf(false, root), layoutRevision: '2' as DecimalU64 }));
+    await act(async () => panelPort.creates[0]?.resolve('gh-prs'));
+    expect(picker()).toBeNull();
+    expect(focusedTile()).toBe('t2');
+    expect(tile('t2').getByRole('tab', { selected: true }).getAttribute('data-panel-id')).toBe('gh-prs');
+    expect(document.activeElement).toBe(plus('t2'));
+  });
+
   it('cmd_k_does_not_open_the_palette_over_the_picker', async () => {
     await setup();
     fireEvent.click(plus('t1'));

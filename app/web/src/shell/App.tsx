@@ -1155,8 +1155,22 @@ export function App({
           port={panelPort}
           keyHeld={shownPicker.keyHeld}
           onPlaced={(panel) => {
-            pendingFocus.current = { space: spaceKeyId(shownPicker.space), panel };
+            const { space } = shownPicker;
+            const wanted = { space: spaceKeyId(space), panel };
+            pendingFocus.current = wanted;
             setPicker(null);
+            // The layout the daemon sent before its reply may not have rendered yet: a tile that
+            // already holds the panel takes the focus and shows it at once; otherwise the focus
+            // follows the layout.
+            const current = layout.currentSnapshot(space);
+            const holder = current === null ? null : tileHolding(current.root, panel);
+            if (holder === null) return;
+            if (pendingFocus.current === wanted) pendingFocus.current = null;
+            changeSpaceState(space, (state) => ({
+              ...state,
+              focusedTile: holder,
+              activeTabs: dictWith(state.activeTabs, holder, panel),
+            }));
           }}
           onClose={() => setPicker(null)}
         />
