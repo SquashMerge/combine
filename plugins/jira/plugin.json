@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "name": "jira",
+  "release": "1.0.0",
+  "description": "Open work items of a Jira project, through the Atlassian CLI (acli), optionally filtered by assignee",
+  "capabilities": {
+    "cli": ["jira-issues"]
+  },
+  "panels": {
+    "open-issues": {
+      "title": "Open issues",
+      "produces": "combine/row@1",
+      "loader": "open-issues.js",
+      "refresh": { "interval_secs": 60 },
+      "columns": [
+        { "id": "key", "label": "Key", "type": "text" },
+        { "id": "type", "label": "Type", "type": "text" },
+        { "id": "summary", "label": "Summary", "type": "text" },
+        { "id": "status", "label": "Status", "type": "state" },
+        { "id": "priority", "label": "Priority", "type": "text" },
+        { "id": "assignee", "label": "Assignee", "type": "user" },
+        { "id": "link", "label": "Link", "type": "url" }
+      ],
+      "params": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["project", "site"],
+        "properties": {
+          "project": {
+            "type": "string",
+            "title": "Project",
+            "description": "The key of the Jira project to show, such as PROJ.",
+            "maxLength": 10,
+            "pattern": "^[A-Z][A-Z0-9_]{1,9}$",
+            "x-combine-setting": "jira.project"
+          },
+          "site": {
+            "type": "string",
+            "title": "Jira site",
+            "description": "The host name of the Jira site, such as your-company.atlassian.net, for each row's link.",
+            "maxLength": 253,
+            "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$",
+            "x-combine-setting": "jira.site"
+          },
+          "assignee": {
+            "type": "string",
+            "title": "Assignee",
+            "description": "Whose work items to show: leave it empty for anyone's, @me for yours, none for unassigned ones, or a Jira user's email address or account id.",
+            "maxLength": 254,
+            "pattern": "^(|@me|none|[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\\.[A-Za-z0-9-]{1,63}){1,8}|[0-9a-f]{24}|[0-9]{1,10}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+            "x-combine-setting": "jira.assignee"
+          }
+        }
+      }
+    }
+  }
+}
