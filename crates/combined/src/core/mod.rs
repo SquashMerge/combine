@@ -17,11 +17,13 @@ mod panel_store;
 mod panel_wire;
 mod panels;
 mod params;
+mod plugin_listing;
 mod plugins;
 mod records;
 mod records_panel;
 mod render_status;
 mod scheduler;
+mod settings_edit;
 mod sources;
 mod spaces;
 mod spawn;
@@ -78,8 +80,9 @@ pub use panel_store::{
 };
 pub use panel_wire::{
     closed_summary, execution_manifest_reply, panel_error_code, panel_reply, panel_result,
-    panel_summary, panels_loading, panels_message, pin_answer, CLOSED_TRIMMED, PANELS_LOADING,
-    PIN_UNDONE, SKIPPED_TRIMMED, TRIMMED_REASON,
+    panel_summary, panels_loading, panels_message, pin_answer, space_plugins, CLOSED_TRIMMED,
+    PANELS_LOADING, PIN_UNDONE, PLUGINS_TRIMMED_REASON, PLUGINS_UNFRAMEABLE, SKIPPED_TRIMMED,
+    TRIMMED_REASON,
 };
 pub use panels::{
     normalize_cwd, panel_folder_refusal, parse_terminal_panel, shell_spec, template_info,
@@ -91,8 +94,12 @@ pub use params::{
     check_panel_params, check_value, resolve_params, ParamLevel, ParamResolution, ParamsProblem,
     ResolvedParam, SettingsInput, RESOLVED_PARAMS_MAX_BYTES,
 };
+pub use plugin_listing::{
+    list_plugins, ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
+};
 pub use plugins::{
-    check_plugin, panel_descriptor, resolve, Availability, LockInput, PluginFacts, Resolved,
+    check_plugin, chosen_install, panel_descriptor, resolve, usable_install, Availability,
+    LockInput, PluginFacts, Resolved,
 };
 pub use records::{
     check_result, descriptor_canonical, descriptor_hash, finish_run, format_rfc3339_ms,
@@ -120,6 +127,9 @@ pub use scheduler::{
     JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
     SPEC_SPACE_RUNS,
 };
+pub use settings_edit::{
+    check_setting, edit_setting, same_setting_value, SaveRefusal, SettingEdit,
+};
 pub use sources::{
     SourceBroker, SourceLimits, SourceParts, BACKOFF_FIRST_MS, BACKOFF_FORGET_MS, BACKOFF_MAX_MS,
     SOURCE_BACKOFF_MAX_KEYS, SOURCE_CACHE_ENTRY_OVERHEAD_BYTES, SOURCE_CACHE_MAX_BYTES,
@@ -134,6 +144,6 @@ pub use terminal_actions::{
 };
 pub use terminal_list::{ListChange, TerminalList};
 pub use trust::{
-    agent_approval, user_approval, ExecutionManifest, Problem, ProblemCode, TrustView,
-    EXECUTION_MANIFEST_VERSION,
+    agent_approval, creation_approval, user_approval, ExecutionManifest, Problem, ProblemCode,
+    TrustView, EXECUTION_MANIFEST_VERSION, VALUE_DERIVE_CANDIDATES_MAX,
 };
