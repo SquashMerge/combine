@@ -232,7 +232,7 @@ fn run_loader_states_the_result_caps_and_asks_for_one_page(era: Era) {
         .and_then(|tool| tool["description"].as_str())
         .expect("run_loader is listed");
     assert!(description.contains(
-        "960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points per series"
+        "960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points in a series result, across all its series"
     ));
     assert!(description.contains("one page (gh ... --limit, JQL maxResults)"));
     assert!(description.contains("only the fields you show (gh ... --json number,title,...)"));
@@ -273,7 +273,7 @@ fn create_panel_states_the_records_form(era: Era) {
         "a modal in the app",
         "always scratch",
         "expires 7 days after its last change",
-        "960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points per series",
+        "960 KiB per result, 8 KiB per record, 1,000 records in a table and 1,000 points in a series result, across all its series",
         "one page (gh ... --limit, JQL maxResults)",
         "only the fields you show (gh ... --json number,title,...)",
         "takes placement like any panel",
