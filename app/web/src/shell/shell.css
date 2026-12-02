@@ -552,7 +552,8 @@ button[aria-current="true"] .read-only {
   background: var(--purple);
 }
 
-.split-divider[aria-disabled="true"] {
+.split[data-dir="h"] > .split-divider[aria-disabled="true"],
+.split[data-dir="v"] > .split-divider[aria-disabled="true"] {
   cursor: not-allowed;
 }
 

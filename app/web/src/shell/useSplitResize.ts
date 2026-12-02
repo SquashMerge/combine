@@ -72,6 +72,11 @@ export function useSplitResize({ dir, pushed, leaves, disabled, onSetRatio }: Op
   latest.current = { ratio, pushed, leaves, onSetRatio };
   // The ratio the user last chose; `ratio` lags it by a render.
   const chosen = useRef(ratio);
+  // Counts the drags, nudges and resets started, so a refusal undoes only the edit it answers.
+  const edit = useRef(0);
+  // Which split this hook addresses: the axis and the tiles under it. A different one is a
+  // different split, whatever its ratio.
+  const identity = `${dir}\u0000${leaves.join('\u0000')}`;
 
   const stopTimer = useCallback(() => {
     if (timer.current === null) return;
@@ -94,12 +99,17 @@ export function useSplitResize({ dir, pushed, leaves, disabled, onSetRatio }: Op
       setLocal(null);
       return;
     }
-    set(under, value, () => setLocal(null));
+    const mine = edit.current;
+    set(under, value, () => {
+      if (edit.current === mine) setLocal(null);
+    });
   }, []);
 
   useEffect(() => {
     if (!holding.current) setLocal(null);
   }, [pushed]);
+
+  useEffect(() => abandon, [identity, abandon]);
 
   useEffect(() => {
     if (disabled) abandon();
@@ -129,6 +139,7 @@ export function useSplitResize({ dir, pushed, leaves, disabled, onSetRatio }: Op
       event.currentTarget.setPointerCapture(event.pointerId);
     }
     chosen.current = ratio;
+    edit.current += 1;
     drag.current = {
       pointer: event.pointerId,
       from: dir === 'h' ? event.clientX : event.clientY,
@@ -177,6 +188,7 @@ export function useSplitResize({ dir, pushed, leaves, disabled, onSetRatio }: Op
     else if (event.key === 'End') next = limits.max;
     else return;
     event.preventDefault();
+    if (!holding.current) edit.current += 1;
     // Keep a nudge toward a limit from coming back past it, and a Home or End from moving off it.
     preview(clampRatio(next, limits));
     holding.current = true;
@@ -191,6 +203,7 @@ export function useSplitResize({ dir, pushed, leaves, disabled, onSetRatio }: Op
     if (disabled) return;
     stopTimer();
     drag.current = null;
+    edit.current += 1;
     preview(DEFAULT_RATIO);
     send(DEFAULT_RATIO);
   };

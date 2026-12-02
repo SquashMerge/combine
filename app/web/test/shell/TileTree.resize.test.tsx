@@ -71,6 +71,7 @@ function mount({ ratio = 0.25, dir = 'h', readOnly = false, offline = null }: Mo
     flexes,
     rerender: (next: number, flags?: Pick<MountOptions, 'readOnly' | 'offline'>) =>
       view.rerender(tree(split(next, dir), flags)),
+    rerenderRoot: (root: LayoutNode) => view.rerender(tree(root)),
   };
 }
 
@@ -192,6 +193,50 @@ describe('split divider', () => {
       act(() => onRefused());
       expect(flexes()[0]).toBe('0.25 1 0px');
       expect(divider.getAttribute('aria-valuenow')).toBe('25');
+    });
+
+    it('keeps a newer drag preview when an earlier change is refused', () => {
+      const { divider, onSetRatio, flexes } = mount({ ratio: 0.25 });
+      down(divider, 100);
+      move(divider, 300);
+      up(divider, 300);
+      const refuseFirst = onSetRatio.mock.calls[0]?.[2] as () => void;
+      down(divider, 300);
+      move(divider, 380);
+      expect(flexes()[0]).toBe('0.6 1 0px');
+      act(() => refuseFirst());
+      expect(flexes()[0]).toBe('0.6 1 0px');
+      up(divider, 380);
+      expect(onSetRatio).toHaveBeenCalledTimes(2);
+      const refuseSecond = onSetRatio.mock.calls[1]?.[2] as () => void;
+      act(() => refuseSecond());
+      expect(flexes()[0]).toBe('0.25 1 0px');
+    });
+
+    it('cancels a drag, sending nothing, when the split it addresses changes', () => {
+      const { divider, onSetRatio, flexes, rerenderRoot } = mount({ ratio: 0.25 });
+      down(divider, 100);
+      move(divider, 300);
+      rerenderRoot({
+        type: 'split',
+        dir: 'v',
+        ratio: 0.4,
+        a: split(0.25),
+        b: { type: 'tile', id: 't3', panels: [], active: null },
+      });
+      expect(divider.getAttribute('aria-orientation')).toBe('horizontal');
+      expect(flexes()[0]).toBe('0.4 1 0px');
+      up(divider, 300);
+      expect(onSetRatio).not.toHaveBeenCalled();
+    });
+
+    it('does not cancel a drag for a push that changes only the ratio', () => {
+      const { divider, onSetRatio, rerender } = mount({ ratio: 0.25 });
+      down(divider, 100);
+      move(divider, 300);
+      rerender(0.3);
+      up(divider, 300);
+      expect(onSetRatio).toHaveBeenCalledWith(['t1', 't2'], 0.5, expect.any(Function));
     });
 
     it('uses the vertical axis for a stacked split', () => {
