@@ -6,7 +6,7 @@
 //! checks accept, within the caps; acli failures become the loader contract's errors; and the
 //! allowlist entry in the plugin's README parses as host settings, matches the manifest, and
 //! admits exactly the queries the loader builds. Nothing here runs `acli`. The acli output below
-//! is synthetic, shaped like `acli jira workitem search --json` 1.3.17's.
+//! is synthetic, shaped like `acli jira workitem search --json`'s (1.3.17 and 1.3.42 alike).
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs;
@@ -483,7 +483,7 @@ fn params(project: &str, assignee: Option<&str>) -> Value {
     params
 }
 
-/// A person as acli 1.3.17 gives one.
+/// A person as acli gives one.
 fn person(account_id: &str, name: &str) -> Value {
     let avatar = format!("https://avatar.example.com/{account_id}/48");
     json!({
@@ -498,7 +498,7 @@ fn person(account_id: &str, name: &str) -> Value {
     })
 }
 
-/// A work item as `acli jira workitem search --json` 1.3.17 gives one, with only the fields the
+/// A work item as `acli jira workitem search --json` gives one, with only the fields the
 /// entry asks for. Its `self` URLs name an internal API host, not the site.
 fn work_item(
     id: u64,

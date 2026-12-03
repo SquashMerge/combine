@@ -251,7 +251,7 @@ combine approvals approve github-prs-unassigned-repo
 
 `combine approvals list` shows each entry's state. An entry you edit later is `changed` and runs again only once you approve it again.
 
-Upgrading from 1.0.0 keeps four approvals and needs six or more new ones: see Upgrading from 1.0.0.
+Upgrading from 1.0.0 keeps the approvals of the four unchanged entries. With only the default panels, the one entry to approve again is `github-prs`. `github-prs-repo` needs approving again only if a panel names a repository, and each new `-assigned` or `-unassigned` entry needs approving only if a panel uses that filter, in that repository form. See Upgrading from 1.0.0.
 
 ### 3. Install the plugin
 

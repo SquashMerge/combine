@@ -9,7 +9,7 @@ A first-party Combine plugin with one table panel: the open work items of a Jira
 The panel asks `acli` for 50 work items at most, and only for the fields it shows. Clicking a row opens the work item on the Jira site.
 
 - **Hidden:** work items whose status is in the Done category (`statusCategory != Done`), whatever the status is called.
-- **Order:** most recently updated first (`ORDER BY updated DESC`). There is no Updated column: `acli` 1.3.17 refuses `updated` (and `created`) in `--fields` ("field 'updated' is not allowed"), so it can't report the time.
+- **Order:** most recently updated first (`ORDER BY updated DESC`). There is no Updated column: `acli` refuses `updated` (and `created`) in `--fields` ("field 'updated' is not allowed"), in 1.3.17 and 1.3.42 alike, so it can't report the time.
 - **Assignee** is the assignee's display name, empty when nobody is assigned. **Priority** is empty when the work item has none.
 
 ## Space settings

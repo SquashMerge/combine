@@ -10,7 +10,7 @@ const LABEL = "github-issues";
 const TITLE_BYTES = 1024;
 
 export default async function load(ctx) {
-  const { label, slots } = entryOf(LABEL, ctx.params);
+  const { label, slots } = entryOf(LABEL, ctx.params, true);
   let issues;
   try {
     issues = await ctx.cli.run(label, slots);
@@ -39,11 +39,12 @@ const TAGS_MAX = 16;
 const TAG_BYTES = 64;
 
 // The allowlist entry a panel calls, and its slot values. `base` runs in the space's folder; a
-// repo parameter adds -repo and the repo slot. An assignee parameter (Issues and Pull requests
-// only) adds -unassigned for none, else -assigned and the assignee slot (@me or a login).
-function entryOf(base, params) {
+// repo parameter adds -repo and the repo slot. For a panel type that filters by assignee
+// (Issues and Pull requests, not Action runs, which has no such entries), an assignee
+// parameter adds -unassigned for none, else -assigned and the assignee slot (@me or a login).
+function entryOf(base, params, byAssignee) {
   const repo = stringParam(params, "repo");
-  const assignee = stringParam(params, "assignee");
+  const assignee = byAssignee ? stringParam(params, "assignee") : "";
   const slots = {};
   let label = base;
   if (assignee === "none") {

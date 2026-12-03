@@ -796,17 +796,35 @@ async fn an_assignee_picks_the_assigned_or_unassigned_entry() {
     assert_eq!(valid.records[0]["cells"]["assignees"], json!(["octocat"]));
 }
 
-/// The action-runs entries take no assignee: its loader calls github-runs whatever else the
-/// params hold.
+/// The action-runs entries take no assignee: whatever assignee the params hold, its loader calls
+/// github-runs, or github-runs-repo with a repository, never an -assigned or -unassigned label
+/// the plugin doesn't ship.
 #[tokio::test]
 async fn action_runs_has_no_assignee_form() {
-    let (_, calls) = run_panel(
-        "action-runs",
-        json!({"repo": ""}),
-        gh_json("github-runs", &json!([])),
-    )
-    .await;
-    assert_eq!(calls, [("github-runs".to_owned(), None)]);
+    let cases = [
+        (json!({"repo": ""}), "github-runs", None),
+        (json!({"assignee": "@me"}), "github-runs", None),
+        (json!({"assignee": "octocat"}), "github-runs", None),
+        (json!({"assignee": "none"}), "github-runs", None),
+        (
+            json!({"repo": "acme/widgets", "assignee": "@me"}),
+            "github-runs-repo",
+            Some(json!({"repo": "acme/widgets"})),
+        ),
+        (
+            json!({"repo": "acme/widgets", "assignee": "none"}),
+            "github-runs-repo",
+            Some(json!({"repo": "acme/widgets"})),
+        ),
+    ];
+    let manifest = manifest();
+    for (params, label, slots) in cases {
+        assert!(manifest.capabilities.iter().any(|c| c == label));
+        let (report, calls) =
+            run_panel("action-runs", params.clone(), gh_json(label, &json!([]))).await;
+        assert!(matches!(report, RunReport::Valid(_)), "{params}");
+        assert_eq!(calls, [(label.to_owned(), slots)], "{params}");
+    }
 }
 
 /// 50 items (the entries' `--limit`) at the most each field can hold on GitHub, and past it:
