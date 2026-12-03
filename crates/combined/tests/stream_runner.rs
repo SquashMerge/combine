@@ -645,3 +645,182 @@ fn the_reader_lets_go_when_a_process_outside_the_group_holds_stdout() {
     let outsider_pid = read_pid(&outsider).expect("the child wrote its pid");
     assert!(alive(&outsider_pid));
 }
+
+#[test]
+fn a_last_line_without_an_end_counts_when_the_drain_gives_up() {
+    let rig = Rig::new();
+    let pids = rig.scratch.path().join("pids");
+    fs::create_dir(&pids).unwrap();
+    let outsider = pids.join("outsider");
+    // A child outside the group holds stdout, so the drain ends at its deadline, not at the end
+    // of stdout; the leader's last line has no end.
+    let program = rig.script(
+        "unterminated.sh",
+        &format!(
+            "/usr/bin/perl -e 'setpgrp(0, 0); open(my $f, \">\", \"$ARGV[0].tmp\") or die; print $f \"$$\\n\"; close($f); rename(\"$ARGV[0].tmp\", $ARGV[0]); exec(\"/bin/sleep\", \"300\")' {o} &\nwhile [ ! -f {o} ]; do /bin/sleep 0.05; done\nprintf 'ready\\nlast line'",
+            o = outsider.display()
+        ),
+    );
+    let _reap_outsider = Reaper(outsider.clone());
+    let heard = rig.run(rig.command(&program, &[]));
+    assert_eq!(
+        heard,
+        [
+            line("ready"),
+            line("last line"),
+            Heard::End(StreamEnd::Exited(0))
+        ],
+        "the last line was lost at the drain's deadline"
+    );
+}
+
+/// A supervisor hold: the runner's cancel hook says when a supervisor has received a cancel,
+/// and keeps it there, before it acts, until the test lets it go.
+struct CancelHold {
+    entered: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+fn held_runner() -> (StreamCliRunner, CancelHold) {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let entered_tx = Mutex::new(entered_tx);
+    let release_rx = Mutex::new(release_rx);
+    let hook = Arc::new(move || {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(BOUND);
+    });
+    (
+        runner().with_cancel_hook(hook),
+        CancelHold { entered, release },
+    )
+}
+
+/// Starts a command that prints `ready`, then `partial` with no end, then sleeps, under a held
+/// runner; gives the handle, what the sink hears, the hold and the command's pid.
+fn partial_line(rig: &Rig) -> (Box<dyn RunningCommand>, Heards, CancelHold, String, Reaper) {
+    let pid = rig.scratch.path().join("pid");
+    let program = rig.script(
+        "partial.sh",
+        &format!(
+            "echo $$ > {p}.tmp; mv {p}.tmp {p}\nprintf 'ready\\npartial'\nexec /bin/sleep 300",
+            p = pid.display()
+        ),
+    );
+    let reaper = Reaper(pid.clone());
+    let (runner, hold) = held_runner();
+    let (tx, rx) = mpsc::channel();
+    let running = runner.start(
+        rig.space(),
+        rig.command(&program, &[]),
+        Arc::new(Channel(std::sync::Mutex::new(tx))),
+    );
+    let heards = Heards(rx);
+    assert_eq!(heards.next(), line("ready"));
+    assert!(wait_until(BOUND, || read_pid(&pid).is_some()));
+    // The reader has the partial line by now.
+    std::thread::sleep(Duration::from_millis(200));
+    (running, heards, hold, read_pid(&pid).unwrap(), reaper)
+}
+
+/// With the supervisor held before it acts on the cancel, the command dies and stdout ends:
+/// the reader reaches the end of stdout with the partial line, and must drop it.
+fn assert_partial_dropped(heards: &Heards, hold: &CancelHold, pid: &str) {
+    assert!(
+        wait_until(BOUND, || !alive(pid)),
+        "the command outlived its kill"
+    );
+    if let Ok(heard) = heards.0.recv_timeout(Duration::from_millis(500)) {
+        panic!("the reader gave {heard:?} at the end of stdout after a cancel");
+    }
+    hold.release.send(()).unwrap();
+    assert_eq!(heards.until_end(), [Heard::End(StreamEnd::Stopped)]);
+}
+
+#[test]
+fn a_cancel_drops_a_last_line_without_an_end() {
+    let rig = Rig::new();
+    let (running, heards, hold, pid, _reaper) = partial_line(&rig);
+    running.cancel();
+    hold.entered
+        .recv_timeout(BOUND)
+        .expect("the supervisor got the cancel");
+    // The kill the supervisor would make, made while it is held: stdout ends at once.
+    let _ = Command::new("/bin/kill").args(["-KILL", &pid]).output();
+    assert_partial_dropped(&heards, &hold, &pid);
+}
+
+#[test]
+fn kill_now_drops_a_last_line_without_an_end_before_the_supervisor_acts() {
+    let rig = Rig::new();
+    let (running, heards, hold, pid, _reaper) = partial_line(&rig);
+    running.kill_now();
+    hold.entered
+        .recv_timeout(BOUND)
+        .expect("the supervisor got the cancel");
+    assert_partial_dropped(&heards, &hold, &pid);
+}
+
+/// The environment variable that makes [`kill_now_then_exit`] a helper process's body: the
+/// folder it works in.
+const KILL_NOW_HELPER: &str = "COMBINE_STREAM_KILL_NOW_HELPER";
+
+/// In a helper process only: starts a quiet command, kills it with `kill_now` and exits the
+/// process at once, as a stopping daemon does. Elsewhere it does nothing.
+#[test]
+fn kill_now_then_exit() {
+    let Some(dir) = std::env::var_os(KILL_NOW_HELPER) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let cwd = dir.join("space");
+    fs::create_dir_all(&cwd).unwrap();
+    let pid = dir.join("pid");
+    let program = dir.join("quiet.sh");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho $$ > {p}.tmp; mv {p}.tmp {p}\necho ready\nexec /bin/sleep 300\n",
+            p = pid.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let running = runner().start(
+        SpaceId(cwd.to_str().unwrap().to_string()),
+        StreamCommand {
+            program: program.to_str().unwrap().to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: cwd.to_str().unwrap().to_string(),
+        },
+        Arc::new(Channel(std::sync::Mutex::new(tx))),
+    );
+    assert_eq!(Heards(rx).next(), line("ready"));
+    running.kill_now();
+    std::process::exit(0);
+}
+
+#[test]
+fn kill_now_kills_the_group_before_a_daemon_that_exits_next_is_gone() {
+    let scratch = ShortTempDir::new();
+    let pid = scratch.path().join("pid");
+    let _reap = Reaper(pid.clone());
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "kill_now_then_exit",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(KILL_NOW_HELPER, scratch.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "the helper process failed: {status}");
+    let pid = read_pid(&pid).expect("the command wrote its pid");
+    assert!(
+        wait_until(Duration::from_secs(3), || !alive(&pid)),
+        "the command outlived the process that killed it with kill_now"
+    );
+}

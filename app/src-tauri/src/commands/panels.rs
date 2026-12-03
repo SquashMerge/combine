@@ -25,7 +25,7 @@ use combine_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Runtime, State};
 
 use super::spawn::IpcSkippedPanel;
 use crate::hosts::model::DecimalU64;
@@ -704,7 +704,7 @@ pub fn reply_event(host_id: &HostId, reply: PanelReply) -> IpcPanelsEvent {
     }
 }
 
-pub(super) fn emit(handle: &AppHandle, event: IpcPanelsEvent) {
+pub(super) fn emit<R: Runtime>(handle: &AppHandle<R>, event: IpcPanelsEvent) {
     if let Err(err) = handle.emit(PANELS_EVENT, event) {
         eprintln!("could not emit {PANELS_EVENT}: {err}");
     }

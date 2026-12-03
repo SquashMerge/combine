@@ -19,6 +19,8 @@ struct World {
     watched: RefCell<BTreeSet<StreamKey>>,
     last_good: RefCell<BTreeMap<StreamKey, u64>>,
     approved: Cell<bool>,
+    /// The entry's label is approved under a hash the stream's run didn't see.
+    relabeled: Cell<bool>,
 }
 
 impl World {
@@ -27,6 +29,7 @@ impl World {
             watched: RefCell::new(BTreeSet::new()),
             last_good: RefCell::new(BTreeMap::new()),
             approved: Cell::new(true),
+            relabeled: Cell::new(false),
         }
     }
 
@@ -55,6 +58,9 @@ impl StreamWorld for World {
     }
     fn approves(&self, _spec: &StreamSpec) -> bool {
         self.approved.get()
+    }
+    fn approves_label(&self, _spec: &StreamSpec) -> bool {
+        self.approved.get() || self.relabeled.get()
     }
 }
 
@@ -1104,4 +1110,296 @@ fn the_start_carries_its_spec_and_removed_panels_leave_nothing_kept() {
         ));
         assert!(streams.is_empty(), "round {round} kept {}", streams.len());
     }
+}
+
+fn reloads(effects: &[StreamEffect]) -> Vec<&StreamKey> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            StreamEffect::Reload { key } => Some(key),
+            _ => None,
+        })
+        .collect()
+}
+
+fn starts(effects: &[StreamEffect]) -> Vec<&StreamKey> {
+    effects
+        .iter()
+        .filter_map(|e| match e {
+            StreamEffect::Start { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Streams landed in order while unapproved, none started: then approved.
+fn waiting(limits: StreamLimits, count: u32) -> (Vec<StreamKey>, Streams, World) {
+    let world = World::new();
+    world.approved.set(false);
+    let mut streams = Streams::new(limits);
+    let keys: Vec<StreamKey> = (0..count).map(key).collect();
+    for (n, key) in keys.iter().enumerate() {
+        world.watch(key, true);
+        world.base(key, Some(n as u64 + 1));
+        land(
+            &mut streams,
+            key,
+            n as u64 + 1,
+            "[]",
+            spec("tail"),
+            false,
+            Millis(0),
+            &world,
+        );
+    }
+    assert!(streams.take_effects().is_empty());
+    world.approved.set(true);
+    (keys, streams, world)
+}
+
+#[test]
+fn a_failed_reload_asks_again_after_the_restart_backoff() {
+    let (keys, mut streams, world) = waiting(StreamLimits::production(), 1);
+    let key = &keys[0];
+    streams.sync(Millis(100), &world);
+    assert_eq!(reloads(&streams.take_effects()), [key]);
+    let mut now = 100;
+    for (generation, wait) in [(1, 1_000), (2, 2_000), (3, 4_000)] {
+        // The scheduler takes the reload at `generation`; that run ends with no new result.
+        streams.reload_asked(key, generation);
+        streams.reload_failed(key, generation, Millis(now));
+        streams.sync(Millis(now), &world);
+        assert!(streams.take_effects().is_empty());
+        assert_eq!(streams.next_deadline(), Some(Millis(now + wait)));
+        streams.tick(Millis(now + wait - 1), &world);
+        assert!(streams.take_effects().is_empty());
+        now += wait;
+        streams.tick(Millis(now), &world);
+        assert_eq!(
+            reloads(&streams.take_effects()),
+            [key],
+            "no reload {wait} ms after a failed one"
+        );
+    }
+    // The reload lands: the stream starts, and a later failure waits 1 s again.
+    world.base(key, Some(9));
+    land(
+        &mut streams,
+        key,
+        9,
+        "[]",
+        spec("tail"),
+        false,
+        Millis(now),
+        &world,
+    );
+    let effects = streams.take_effects();
+    let [StreamEffect::Start { gen, .. }] = effects[..] else {
+        panic!("expected a start, got {effects:?}");
+    };
+    world.approved.set(false);
+    streams.sync(Millis(now + 1), &world);
+    streams.ended(key, gen, StreamEnd::Stopped, Millis(now + 1), &world);
+    streams.take_effects();
+    world.approved.set(true);
+    streams.sync(Millis(now + 2), &world);
+    assert_eq!(reloads(&streams.take_effects()), [key]);
+    // A refusal fails the reload too.
+    streams.reload_refused(key, Millis(now + 2));
+    assert_eq!(streams.next_deadline(), Some(Millis(now + 1_002)));
+}
+
+#[test]
+fn a_pending_reload_holds_its_place_and_a_failed_one_gives_it_back() {
+    let limits = StreamLimits {
+        streams_max: 1,
+        ..StreamLimits::production()
+    };
+    let (keys, mut streams, world) = waiting(limits, 2);
+    let (older, younger) = (&keys[0], &keys[1]);
+    streams.sync(Millis(10), &world);
+    assert_eq!(reloads(&streams.take_effects()), [older]);
+
+    // The younger stream's result lands (an interval run, say) while the older one's reload is
+    // pending: the place is the older one's.
+    world.base(younger, Some(5));
+    land(
+        &mut streams,
+        younger,
+        5,
+        "[]",
+        spec("tail"),
+        false,
+        Millis(20),
+        &world,
+    );
+    streams.sync(Millis(20), &world);
+    let effects = streams.take_effects();
+    assert!(
+        starts(&effects).is_empty() && reloads(&effects).is_empty(),
+        "a younger stream took the place of a pending reload: {effects:?}"
+    );
+
+    // The older one's reload fails: its place goes to the younger one at once.
+    streams.reload_asked(older, 3);
+    streams.reload_failed(older, 3, Millis(30));
+    streams.sync(Millis(30), &world);
+    assert_eq!(reloads(&streams.take_effects()), [younger]);
+    // Its wait over, the older one finds no place and waits, asking nothing.
+    streams.tick(Millis(1_030), &world);
+    assert!(streams.take_effects().is_empty());
+    assert_eq!(streams.next_deadline(), None);
+
+    world.base(younger, Some(6));
+    land(
+        &mut streams,
+        younger,
+        6,
+        "[]",
+        spec("tail"),
+        false,
+        Millis(1_040),
+        &world,
+    );
+    let effects = streams.take_effects();
+    assert_eq!(starts(&effects), [younger]);
+    let StreamEffect::Start { gen, .. } = effects[0] else {
+        unreachable!();
+    };
+    // The younger one stops: the older one, first in line, asks for its reload.
+    world.watch(younger, false);
+    streams.ended(younger, gen, StreamEnd::Stopped, Millis(1_050), &world);
+    assert_eq!(reloads(&streams.take_effects()), [older]);
+}
+
+#[test]
+fn an_entry_approved_again_under_a_new_hash_asks_for_one_reload() {
+    // A running stream whose entry is edited and approved in one write: the process stops and
+    // the stream asks for the `load` that resolves the new entry.
+    let (key, mut streams, world, gen, _inbox) = started(false, "[]");
+    world.approved.set(false);
+    world.relabeled.set(true);
+    streams.sync(Millis(10), &world);
+    let effects = streams.take_effects();
+    assert!(
+        matches!(effects[..], [StreamEffect::Stop { gen: g, .. }, StreamEffect::Reload { .. }] if g == gen),
+        "expected a stop and one reload, got {effects:?}"
+    );
+    streams.sync(Millis(20), &world);
+    assert!(streams.take_effects().is_empty(), "a second reload");
+
+    // A stopped stream whose entry was edited, unapproved, then approved under the new hash.
+    let (key2, mut streams2, world2, _, _) = started(false, "[]");
+    world2.approved.set(false);
+    streams2.sync(Millis(10), &world2);
+    assert!(matches!(
+        streams2.take_effects()[..],
+        [StreamEffect::Stop { .. }]
+    ));
+    world2.relabeled.set(true);
+    streams2.sync(Millis(20), &world2);
+    assert_eq!(reloads(&streams2.take_effects()), [&key2]);
+
+    // The reload lands under the old hash, as a run that saw the settings before the edit
+    // would: the stream doesn't start, and asks again only after the backoff, not at once.
+    world.base(&key, Some(8));
+    land(
+        &mut streams,
+        &key,
+        8,
+        "[]",
+        spec("tail"),
+        false,
+        Millis(30),
+        &world,
+    );
+    streams.sync(Millis(30), &world);
+    assert!(streams.take_effects().is_empty());
+    assert_eq!(streams.next_deadline(), Some(Millis(1_030)));
+    streams.tick(Millis(1_030), &world);
+    assert_eq!(reloads(&streams.take_effects()), [&key]);
+}
+
+#[test]
+fn a_stream_that_never_starts_keeps_no_ring() {
+    let limits = StreamLimits {
+        streams_max: 1,
+        ..StreamLimits::production()
+    };
+    let world = World::new();
+    let mut streams = Streams::new(limits);
+    let (first, second) = (key(1), key(2));
+    for (id, key) in [(1, &first), (2, &second)] {
+        world.watch(key, true);
+        world.base(key, Some(id));
+        land(
+            &mut streams,
+            key,
+            id,
+            r#"{"type":"combine/log@1","records":[{"text":"base"}]}"#,
+            spec("tail"),
+            false,
+            Millis(0),
+            &world,
+        );
+    }
+    assert_eq!(starts(&streams.take_effects()), [&first]);
+    assert!(streams.result(&first, 1).is_some());
+    assert!(
+        streams.result(&second, 2).is_none(),
+        "a stream with no place keeps a second copy of its base"
+    );
+    // The first one stops; the second's fresh result starts it, and it has a ring then.
+    world.watch(&first, false);
+    streams.sync(Millis(1), &world);
+    streams.tick(Millis(10_001), &world);
+    assert_eq!(reloads(&streams.take_effects()), [&second]);
+    world.base(&second, Some(3));
+    land(
+        &mut streams,
+        &second,
+        3,
+        r#"{"type":"combine/log@1","records":[{"text":"base"}]}"#,
+        spec("tail"),
+        false,
+        Millis(10_002),
+        &world,
+    );
+    assert_eq!(starts(&streams.take_effects()), [&second]);
+    let result = streams
+        .result(&second, 3)
+        .expect("a running stream's result");
+    assert!(result.text.contains("base"));
+}
+
+#[test]
+fn an_older_run_ending_leaves_a_pending_reload_and_its_place() {
+    let limits = StreamLimits {
+        streams_max: 1,
+        ..StreamLimits::production()
+    };
+    let (keys, mut streams, world) = waiting(limits, 2);
+    let (older, younger) = (&keys[0], &keys[1]);
+    streams.sync(Millis(10), &world);
+    assert_eq!(reloads(&streams.take_effects()), [older]);
+    // A run of the panel ends with no new result before the scheduler has taken the reload,
+    // then one ordered before the reload's generation: neither answers it.
+    streams.reload_failed(older, 4, Millis(15));
+    streams.reload_asked(older, 5);
+    streams.reload_failed(older, 4, Millis(20));
+    streams.sync(Millis(20), &world);
+    assert!(
+        streams.take_effects().is_empty(),
+        "an older run released the pending reload's place"
+    );
+    assert_eq!(streams.next_deadline(), None, "a retry was scheduled");
+    streams.tick(Millis(5_000), &world);
+    assert!(
+        streams.take_effects().is_empty(),
+        "the reload was asked again"
+    );
+    // The reload's own run, or a newer one, does answer it.
+    streams.reload_failed(older, 5, Millis(5_010));
+    streams.sync(Millis(5_010), &world);
+    assert_eq!(reloads(&streams.take_effects()), [younger]);
 }

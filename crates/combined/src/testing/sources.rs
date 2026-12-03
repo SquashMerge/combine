@@ -122,11 +122,16 @@ struct StreamState {
 
 struct StreamHandle {
     cancels: Arc<AtomicUsize>,
+    kills: Arc<AtomicUsize>,
 }
 
 impl RunningCommand for StreamHandle {
     fn cancel(&self) {
         self.cancels.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn kill_now(&self) {
+        self.kills.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -137,6 +142,7 @@ pub struct FakeStreamRunner {
     state: Mutex<StreamState>,
     changed: Condvar,
     cancels: Arc<AtomicUsize>,
+    kills: Arc<AtomicUsize>,
 }
 
 impl FakeStreamRunner {
@@ -182,6 +188,11 @@ impl FakeStreamRunner {
         self.cancels.load(Ordering::SeqCst)
     }
 
+    /// How many times a started command was killed at once, as a stopping daemon kills them.
+    pub fn kills(&self) -> usize {
+        self.kills.load(Ordering::SeqCst)
+    }
+
     /// Gives the `i`th command's sink a line, on the calling thread. Panics when there is no
     /// such start.
     pub fn feed(&self, i: usize, line: StreamLine) {
@@ -216,6 +227,7 @@ impl StreamRunner for FakeStreamRunner {
         self.changed.notify_all();
         Box::new(StreamHandle {
             cancels: Arc::clone(&self.cancels),
+            kills: Arc::clone(&self.kills),
         })
     }
 }

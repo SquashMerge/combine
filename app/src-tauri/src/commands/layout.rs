@@ -9,7 +9,7 @@ use combine_protocol::{
     UnwatchLayout, WatchLayout,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Runtime, State, Wry};
 
 use super::{panels, terminal_actions};
 use crate::hosts::model::DecimalU64;
@@ -198,8 +198,9 @@ pub enum IpcLayoutEvent {
     },
 }
 
-/// Publishes layout traffic to the webview as `layout-changed` events.
-pub struct TauriLayoutSink(pub AppHandle);
+/// Publishes layout traffic to the webview as `layout-changed` events. Generic over the runtime
+/// only so tests can run it on Tauri's mock runtime; the app uses the default.
+pub struct TauriLayoutSink<R: Runtime = Wry>(pub AppHandle<R>);
 
 fn snapshot_event(
     host_id: &HostId,
@@ -233,7 +234,7 @@ fn disconnected_event(host_id: &HostId) -> IpcLayoutEvent {
     }
 }
 
-impl TauriLayoutSink {
+impl<R: Runtime> TauriLayoutSink<R> {
     fn emit(&self, event: IpcLayoutEvent) {
         if let Err(err) = self.0.emit(LAYOUT_EVENT, event) {
             eprintln!("could not emit {LAYOUT_EVENT}: {err}");
@@ -241,7 +242,7 @@ impl TauriLayoutSink {
     }
 }
 
-impl LayoutSink for TauriLayoutSink {
+impl<R: Runtime> LayoutSink for TauriLayoutSink<R> {
     fn layout(&self, host_id: &HostId, request: Option<RequestId>, snapshot: LayoutSnapshot) {
         self.emit(snapshot_event(host_id, request, snapshot));
     }
@@ -581,5 +582,74 @@ mod tests {
                 }
             )))
         );
+    }
+
+    /// The sink on Tauri's mock runtime: what it emits is what a webview listener gets.
+    mod emitted {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use combine_protocol::{PanelResultAppend, RecordsJson};
+        use serde_json::Value;
+        use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+        use tauri::{App, Listener};
+
+        use super::super::{panels, TauriLayoutSink, LAYOUT_EVENT};
+        use crate::hosts::session::LayoutSink;
+        use combine_protocol::HostId;
+
+        fn app() -> App<MockRuntime> {
+            mock_builder()
+                .build(mock_context(noop_assets()))
+                .expect("a mock app")
+        }
+
+        /// The payloads of `event` the app emits from now on.
+        fn heard(app: &App<MockRuntime>, event: &str) -> mpsc::Receiver<Value> {
+            let (tx, rx) = mpsc::channel();
+            app.listen_any(event, move |event| {
+                let payload = serde_json::from_str(event.payload()).expect("a JSON payload");
+                let _ = tx.send(payload);
+            });
+            rx
+        }
+
+        #[test]
+        fn an_append_is_emitted_as_a_panels_event() {
+            let app = app();
+            let events = heard(&app, panels::PANELS_EVENT);
+            let host = HostId("host-1".to_string());
+            let append = PanelResultAppend {
+                space: "/work".to_string(),
+                panel: "log".to_string(),
+                result_id: 9_007_199_254_740_993,
+                from_seq: 4,
+                records: RecordsJson::new(r#"[{"text":"tail"}]"#.to_string()).expect("records"),
+                lines_dropped: 2,
+            };
+            TauriLayoutSink(app.handle().clone()).panel_result_append(&host, &append);
+            let payload = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the append was emitted");
+            let expected = serde_json::to_value(panels::append_event(&host, append)).expect("json");
+            assert_eq!(payload, expected);
+            assert_eq!(payload["kind"], "append");
+            assert_eq!(payload["resultId"], "9007199254740993");
+        }
+
+        #[test]
+        fn a_disconnect_is_emitted_as_a_layout_event() {
+            let app = app();
+            let events = heard(&app, LAYOUT_EVENT);
+            let host = HostId("host-1".to_string());
+            TauriLayoutSink(app.handle().clone()).layout_disconnected(&host);
+            let payload = events
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the disconnect was emitted");
+            assert_eq!(
+                payload,
+                serde_json::json!({ "kind": "disconnected", "hostId": "host-1" })
+            );
+        }
     }
 }

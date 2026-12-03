@@ -221,9 +221,10 @@ pub enum RunDone {
     Finished {
         ticket: RunTicket,
         result: Box<ScheduledResult>,
-        /// The panel the run was for.
+        /// The panel the run was for, and its generation when the run was ordered.
         space: SpaceId,
         panel: String,
+        generation: u64,
         /// What the run asked to stream (`ctx.cli.stream`), if it did.
         stream: Option<StreamRequest>,
         /// What a stream's lines runs need of the run.
@@ -1531,6 +1532,13 @@ impl Scheduler {
             .get(panel)?
             .last_good
             .as_ref()
+    }
+
+    /// The panel's generation: every request for a run moves it on, and a run is ordered at the
+    /// generation of the moment, so a run of an older one was overtaken by a newer request.
+    pub fn panel_generation(&self, space: &SpaceId, panel: &str) -> Option<u64> {
+        self.panel(&(space.clone(), panel.to_owned()))
+            .map(|entry| entry.generation)
     }
 
     /// The result ID of the panel's last good result, while it has one.

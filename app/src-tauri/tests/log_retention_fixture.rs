@@ -42,6 +42,9 @@ impl StreamWorld for World {
     fn approves(&self, _spec: &StreamSpec) -> bool {
         true
     }
+    fn approves_label(&self, _spec: &StreamSpec) -> bool {
+        true
+    }
 }
 
 /// The record the web suite rebuilds for line `n`: the same text, `at` and numbers.
