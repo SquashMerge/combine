@@ -608,3 +608,40 @@ fn a_cancel_while_admission_waits_starts_nothing_and_reaps_the_keeper() {
         "a keeper was left unreaped"
     );
 }
+
+#[test]
+fn the_reader_lets_go_when_a_process_outside_the_group_holds_stdout() {
+    let rig = Rig::new();
+    let pids = rig.scratch.path().join("pids");
+    fs::create_dir(&pids).unwrap();
+    let outsider = pids.join("outsider");
+    // The child leaves the stream's process group, records its pid, then sleeps holding stdout.
+    let program = rig.script(
+        "outsider.sh",
+        &format!(
+            "/usr/bin/perl -e 'setpgrp(0, 0); open(my $f, \">\", \"$ARGV[0].tmp\") or die; print $f \"$$\\n\"; close($f); rename(\"$ARGV[0].tmp\", $ARGV[0]); exec(\"/bin/sleep\", \"300\")' {o} &\nwhile [ ! -f {o} ]; do /bin/sleep 0.05; done\necho ready",
+            o = outsider.display()
+        ),
+    );
+    let _reap_outsider = Reaper(outsider.clone());
+    let (tx, rx) = mpsc::channel();
+    let sink = Arc::new(Channel(std::sync::Mutex::new(tx)));
+    let running = runner().start(
+        rig.space(),
+        rig.command(&program, &[]),
+        Arc::clone(&sink) as Arc<dyn StreamSink>,
+    );
+    let heards = Heards(rx);
+    assert_eq!(
+        heards.until_end(),
+        [line("ready"), Heard::End(StreamEnd::Exited(0))]
+    );
+    drop(running);
+    assert!(
+        wait_until(Duration::from_secs(5), || Arc::strong_count(&sink) == 1),
+        "the reader kept the sink (and stdout) after the end"
+    );
+    // A process outside the stream's group is not the daemon's to kill.
+    let outsider_pid = read_pid(&outsider).expect("the child wrote its pid");
+    assert!(alive(&outsider_pid));
+}
