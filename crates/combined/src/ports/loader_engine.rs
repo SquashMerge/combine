@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::model::{json_len, EventCursor, SpaceId};
-use crate::ports::cli_sources::SourceCatalog;
+use crate::ports::cli_sources::{SourceCatalog, StreamSpec};
 
 /// The most bytes of loader source a run takes.
 pub const LOADER_SOURCE_MAX_BYTES: usize = 204_800;
@@ -29,6 +29,18 @@ pub const ENGINE_CONCURRENCY: usize = LOADER_WORKERS;
 
 /// How many loaders the engine runs at once, each on a worker with a runtime of its own.
 pub const LOADER_WORKERS: usize = 4;
+
+/// How many `run_lines` mappings run at once on a stream lane.
+pub const LINES_WORKERS: usize = 4;
+
+/// How many `run_lines` mappings a stream lane admits, running and waiting.
+pub const LINES_PLACES: usize = 8;
+
+/// The time limit of one `run_lines` mapping, in milliseconds.
+pub const LINES_TIME_LIMIT_MS: u64 = 100;
+
+/// The most records one `run_lines` mapping may return.
+pub const LINES_RECORDS_MAX: usize = 100;
 
 /// Withdraws a scheduled run the engine hasn't started. The scheduler's caller cancels it when
 /// the run is no longer wanted as ordered. The worker claims the fence as it starts the run;
@@ -119,6 +131,15 @@ pub struct LoaderRequest {
     /// What `ctx.event` and `ctx.events` show: the topics the panel declares, the event that
     /// started the run and the ring events before it.
     pub events: LoaderEvents,
+    /// The loader may ask to stream: a `stream` in its result is honoured.
+    pub may_stream: bool,
+}
+
+/// What a loader asked to stream: the resolved entry, and whether it maps lines itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRequest {
+    pub spec: StreamSpec,
+    pub on_lines: bool,
 }
 
 /// Why a run failed. [`RunErrorCode::as_str`] is its stable spelling on the wire.
@@ -396,6 +417,8 @@ pub struct LoaderRun {
     pub trace: Trace,
     /// The wall clock when the run finished, in milliseconds since the epoch.
     pub finished_ms: u64,
+    /// The stream the loader asked for, if any.
+    pub stream: Option<StreamRequest>,
 }
 
 /// Why no run was made.
@@ -461,6 +484,18 @@ pub trait LoaderEngine: Send + Sync {
             return Err(LoaderEngineError::Cancelled);
         }
         self.run_in(space, request).await
+    }
+
+    /// Maps stream lines to records. `lines` is the JSON text of the `{at,text}` array. The
+    /// default has no stream lane.
+    async fn run_lines(
+        &self,
+        _request: LoaderRequest,
+        _lines: String,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        Err(LoaderEngineError::Unavailable(
+            "this engine has no stream lane".into(),
+        ))
     }
 
     /// The CLI sources this engine's loaders may call.

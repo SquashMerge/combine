@@ -112,6 +112,7 @@ fn run_of(output: LoaderOutput) -> LoaderRun {
         output,
         trace: Trace::new(),
         finished_ms: NOW,
+        stream: None,
     }
 }
 
@@ -373,6 +374,7 @@ fn a_valid_run_answers_ok_with_counts_and_a_sample(era: Era) {
             params: r#"{"a":1}"#.to_owned(),
             allowed_cli: None,
             events: combined::ports::LoaderEvents::default(),
+            may_stream: false,
         }]
     );
     let api = LoaderApi::returning(logs(0));

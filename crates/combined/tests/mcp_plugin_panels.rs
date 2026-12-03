@@ -203,6 +203,7 @@ fn failed_run(message: &str) -> LoaderRun {
         }),
         trace: Trace::new(),
         finished_ms: START_WALL_MS + 2_000,
+        stream: None,
     }
 }
 
@@ -1370,6 +1371,7 @@ fn hold_workers(
                         params: "{}".to_owned(),
                         allowed_cli: None,
                         events: combined::ports::LoaderEvents::default(),
+                        may_stream: false,
                     },
                 ))
             })

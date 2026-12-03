@@ -367,6 +367,7 @@ fn answer(
         output,
         trace,
         finished_ms: wall.now_unix_ms(),
+        stream: None,
     });
     drop(ticket);
     let _ = reply.send(run);
@@ -808,6 +809,7 @@ mod tests {
             params: "{}".to_owned(),
             allowed_cli: None,
             events: LoaderEvents::default(),
+            may_stream: false,
         }
     }
 
@@ -1148,6 +1150,7 @@ mod tests {
             params: "{}".to_owned(),
             allowed_cli: None,
             events: LoaderEvents::default(),
+            may_stream: false,
         }
     }
 

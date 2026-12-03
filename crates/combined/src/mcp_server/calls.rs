@@ -1766,6 +1766,7 @@ impl McpServer {
                 params: params.to_owned(),
                 allowed_cli: None,
                 events: LoaderEvents::default(),
+                may_stream: false,
             })
             .map_err(|error| loader_engine_error(&error))?;
         Ok(loader_reply(

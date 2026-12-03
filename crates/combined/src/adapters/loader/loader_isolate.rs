@@ -727,6 +727,7 @@ mod tests {
             params: "{}".to_owned(),
             allowed_cli: None,
             events: LoaderEvents::default(),
+            may_stream: false,
         }
     }
 

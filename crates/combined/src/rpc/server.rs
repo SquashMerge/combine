@@ -839,6 +839,7 @@ async fn run_order(
         params,
         allowed_cli: Some(allowed_cli),
         events,
+        may_stream: false,
     };
     match engine.run_scheduled(space, request, fence).await {
         Ok(run) => RunDone::Finished {
@@ -871,6 +872,7 @@ fn project(wall: &dyn WallClock, order: ProjectOrder, input: ProjectionInput) ->
         output: LoaderOutput::Returned(projection.text),
         trace: Trace::new(),
         finished_ms: wall.now_unix_ms(),
+        stream: None,
     };
     Projected {
         result: scheduled_result(&order.descriptor, &run),
