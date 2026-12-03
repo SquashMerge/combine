@@ -892,6 +892,9 @@ export function App({
       current.hosts.length,
     );
   }, [chooser, promptPort]);
+  // The same, recomputed when the snapshot or the agent records change: the chooser follows it while
+  // it shows no recipient.
+  const describeLatest = useMemo(() => describeNow(), [describeNow, snapshot, lastAgents]);
 
   // A started terminal is pinned in its target tile once the host lists it, or opened as the rail's
   // Add terminal does when the space or the tile is no longer there.
@@ -1305,6 +1308,7 @@ export function App({
           connected={hostConnected}
           listing={layout.plugins}
           describeNow={describeNow}
+          describeLatest={describeLatest}
           keyHeld={shownChooser.keyHeld}
           waiting={chooserWaiting}
           onPlugin={(byKey, opener) => {

@@ -4,14 +4,16 @@ import type { PromptPort, SpawnPort } from '../ipc/port';
 import type { HostId, TermId } from '../model/ids';
 import type { SpacePlugins } from '../model/panels';
 import type { SpaceKey } from '../model/space';
-import { sameSession } from '../model/terminalActions';
 import {
   DESCRIBE_MAX_LENGTH,
   type DescribeOption,
   NO_PROMPT_PORT,
+  changedRecipientText,
   describeRequest,
   herdrOption,
   pluginOption,
+  sameDescribe,
+  sameRecipient,
 } from '../model/tileChooser';
 import { SpawnSourceItems } from './SpawnSourceItems';
 import { addButtonOf, giveFocusTo } from './dialogFocus';
@@ -33,6 +35,11 @@ interface TileChooserProps {
   promptPort?: PromptPort;
   /** The Describe option as it stands now; read when the chooser opens and again at Send. */
   describeNow: () => DescribeOption;
+  /**
+   * The Describe option from the newest snapshot and agent records. While the dialog shows no
+   * recipient, it follows this, so an agent that comes back is shown again without a reopen.
+   */
+  describeLatest: DescribeOption;
   /**
    * Whether Enter was down when the chooser opened: the palette runs its entry on Enter, and Enter
    * on a focused button clicks it, so the key may still be held.
@@ -153,6 +160,7 @@ export function TileChooser({
   spawnPort,
   promptPort,
   describeNow,
+  describeLatest,
   keyHeld,
   waiting,
   onPlugin,
@@ -181,6 +189,9 @@ export function TileChooser({
   // The Describe option as shown: read when the chooser opens and replaced when Send finds the
   // recipient changed, so what the user sees is always what Send would use.
   const [shown, setShown] = useState(describeNow);
+  // The last recipient the dialog showed, to tell a returning agent from a different one.
+  const lastRecipient = useRef(shown.enabled ? shown : null);
+  if (shown.enabled) lastRecipient.current = shown;
 
   const busy = starting || sending;
   const herdr = herdrOption(spawnPort !== undefined);
@@ -218,6 +229,22 @@ export function TileChooser({
     enteredFrom.current = null;
     (from ?? firstEnabledOption() ?? cancel.current)?.focus();
   }, [step]);
+
+  // While the dialog shows a reason instead of a recipient, it follows the newest option: an agent
+  // whose status was lost for a moment comes back with the draft kept. Send stays disabled until a
+  // recipient is shown, so the one that appears takes a fresh press; a different agent than the one
+  // shown before says so. A recipient that is shown changes only at Send.
+  useEffect(() => {
+    if (shown.enabled || sameDescribe(shown, describeLatest)) return;
+    const was = shown.reason;
+    const before = lastRecipient.current;
+    setShown(describeLatest);
+    setFailure((current) => {
+      if (current !== was) return current;
+      if (!describeLatest.enabled) return describeLatest.reason;
+      return before === null || sameRecipient(before, describeLatest) ? null : changedRecipientText(describeLatest.label);
+    });
+  }, [describeLatest]);
 
   function endHold() {
     heldKey.current = false;
@@ -291,9 +318,9 @@ export function TileChooser({
     }
     // Only the recipient the dialog shows may receive the request: a different agent, or the same
     // one on another backend instance, is shown first and needs a fresh Send.
-    if (!describe.enabled || now.agent.id !== describe.agent.id || !sameSession(now.session, describe.session)) {
+    if (!describe.enabled || !sameRecipient(now, describe)) {
       setShown(now);
-      setFailure(`The agent for this request changed. It now goes to ${now.label}: press Send again to confirm.`);
+      setFailure(changedRecipientText(now.label));
       return;
     }
     const built = describeRequest(tile, text);

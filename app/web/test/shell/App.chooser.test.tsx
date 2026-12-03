@@ -585,6 +585,57 @@ describe('App tile chooser Describe', () => {
       expect(chooser()).not.toBeNull();
       expect(screen.getByRole('alert')).toBeTruthy();
     });
+
+    it('a_draft_survives_a_brief_loss_of_the_agents_status_and_sends_once_it_is_back', async () => {
+      const { hostsPort, promptPort } = await setup(two());
+      fireEvent.click(plus('t1'));
+      await toDescribe();
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      // Claude's status drops for a moment, and Send finds it gone.
+      const bare = terminal('a1', 'claude', 'claude', 'idle');
+      act(() => hostsPort.push(hostsOf({ terminals: [bare, SHELL, CODEX], revision: '2' })));
+      await act(async () => {});
+      await send();
+      expect(promptPort.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toBe('Click an agent terminal first');
+      const sendButton = () => within(chooser() as HTMLElement).getByRole('button', { name: 'Send' });
+      expect(isDisabled(sendButton())).toBe(true);
+      // It comes back while the chooser is open: the same agent, the draft kept, Send works again.
+      act(() => hostsPort.push(hostsOf({ terminals: [CLAUDE, SHELL, CODEX], revision: '3' })));
+      await act(async () => {});
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a burndown chart');
+      expect(isDisabled(sendButton())).toBe(false);
+      expect(promptPort.calls).toHaveLength(0);
+      await send();
+      expect(promptPort.calls).toEqual([
+        {
+          hostId: HOST_A,
+          terminal: 'a1',
+          text: describeRequest('t1', 'a burndown chart'),
+          expected: { connectionNumber: '1', instance: INSTANCE },
+        },
+      ]);
+      expect(chooser()).toBeNull();
+    });
+
+    it('a_shown_recipient_lost_on_another_backend_instance_stays_unsent_when_the_listing_moves_on', async () => {
+      const { hostsPort, promptPort } = await setup(two());
+      fireEvent.click(plus('t1'));
+      await toDescribe();
+      const coreB = { id: 'herdr-core', instance: 'core-b' };
+      act(() => hostsPort.push(hostsOf({ terminals: [CLAUDE, SHELL, CODEX], revision: '2', backend: coreB })));
+      await act(async () => {});
+      await send();
+      expect(screen.getByRole('alert').textContent).toBe('Click an agent terminal first');
+      // The remembered agent was on core-a: a later listing on core-b brings no recipient back.
+      act(() => hostsPort.push(hostsOf({ terminals: [CLAUDE, SHELL, CODEX], revision: '3', backend: coreB })));
+      await act(async () => {});
+      await send();
+      expect(promptPort.calls).toHaveLength(0);
+      expect(screen.queryByText('Sends to claude')).toBeNull();
+    });
   });
 
   it('an_unsubmitted_request_closes_the_chooser_and_says_so', async () => {

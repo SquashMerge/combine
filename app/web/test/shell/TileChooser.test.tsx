@@ -76,7 +76,7 @@ function mount(over: Over = {}) {
     onUnsubmitted: vi.fn(),
     onClose: vi.fn(),
   };
-  render(
+  const chooser = (latest: DescribeOption) => (
     <TileChooser
       hostId={HOST}
       space={SPACE}
@@ -86,12 +86,19 @@ function mount(over: Over = {}) {
       spawnPort={spawnPort}
       promptPort={promptPort}
       describeNow={describeNow}
+      describeLatest={latest}
       keyHeld={over.keyHeld ?? false}
       waiting={over.waiting ?? false}
       {...handlers}
-    />,
+    />
   );
-  return { spawnPort, promptPort, describeNow, ...handlers };
+  const { rerender } = render(chooser(over.describe ?? ENABLED));
+  /** A new snapshot: the option as it stands now, both at Send and as the newest option. */
+  const live = (option: DescribeOption) => {
+    describeNow.mockReturnValue(option);
+    rerender(chooser({ ...option }));
+  };
+  return { spawnPort, promptPort, describeNow, live, ...handlers };
 }
 
 const option = (key: string) => document.querySelector<HTMLElement>(`[data-chooser-option="${key}"]`) as HTMLElement;
@@ -507,5 +514,102 @@ describe('TileChooser Describe step', () => {
     await act(async () => {});
     expect(view.onSent).toHaveBeenCalled();
     expect(document.activeElement).toBe(terminal);
+  });
+
+  describe('a recipient lost and back again', () => {
+    const LOST: DescribeOption = { enabled: false, reason: 'Click an agent terminal first' };
+
+    it('send_after_a_brief_loss_of_status_works_again_for_the_same_agent_with_the_draft_kept', async () => {
+      const view = await toDescribe();
+      type('a chart');
+      // The status drops, and Send finds it gone.
+      view.live(LOST);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toBe('Click an agent terminal first');
+      expect(isDisabled(button('Send'))).toBe(true);
+      // The status returns while the chooser is open.
+      view.live(ENABLED);
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      expect(screen.queryByText('Click an agent terminal first')).toBeNull();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a chart');
+      expect(isDisabled(button('Send'))).toBe(false);
+      expect(view.promptPort?.calls).toHaveLength(0);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(view.promptPort?.calls).toEqual([
+        { hostId: HOST, terminal: 'hc:agent', text: describeRequest('t1', 'a chart'), expected: SESSION },
+      ]);
+      expect(view.onSent).toHaveBeenCalledTimes(1);
+    });
+
+    it('a_different_agent_that_appears_is_shown_as_a_change_and_sent_only_on_a_fresh_send', async () => {
+      const view = await toDescribe();
+      type('a chart');
+      view.live(LOST);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      const other: DescribeOption = {
+        enabled: true,
+        agent: { ...AGENT, id: 'hc:other' as TermId, name: 'codex' },
+        session: SESSION,
+        label: 'codex',
+      };
+      view.live(other);
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByText('Sends to codex')).toBeTruthy();
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to codex');
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:other']);
+    });
+
+    it('the_same_agent_back_on_another_backend_session_is_shown_as_a_change', async () => {
+      const view = await toDescribe();
+      type('a chart');
+      view.live(LOST);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      const moved: ActionSession = { connectionNumber: '4' as DecimalU64, instance: 'core-2' };
+      view.live({ ...ENABLED, session: moved });
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to claude');
+      expect(view.promptPort?.calls).toHaveLength(0);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.expected)).toEqual([moved]);
+    });
+
+    it('a_shown_recipient_is_not_replaced_by_a_newer_option_before_send', async () => {
+      const view = await toDescribe();
+      type('a chart');
+      const other: DescribeOption = {
+        enabled: true,
+        agent: { ...AGENT, id: 'hc:other' as TermId, name: 'codex' },
+        session: SESSION,
+        label: 'codex',
+      };
+      view.live(other);
+      // Still shows claude: the change is found and shown at Send, which sends nothing.
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByText('Sends to codex')).toBeTruthy();
+    });
+
+    it('a_lost_recipient_follows_a_changed_reason_and_comes_back_on_the_choices_step_too', async () => {
+      const view = mount({ describe: { enabled: false, reason: 'No agent terminal in this space' } });
+      expect(isDisabled(option('describe'))).toBe(true);
+      const focused = document.activeElement;
+      view.live(LOST);
+      expect(screen.getByText('Click an agent terminal first')).toBeTruthy();
+      view.live(ENABLED);
+      expect(isDisabled(option('describe'))).toBe(false);
+      expect(option('describe').textContent).toBe('Describe…Ask claude to build it');
+      // Nothing moves the focus.
+      expect(document.activeElement).toBe(focused);
+    });
   });
 });
