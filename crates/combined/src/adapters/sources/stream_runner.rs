@@ -60,11 +60,29 @@ enum Event {
 pub struct StreamCliRunner {
     home: Option<PathBuf>,
     dirs: Arc<dyn ProjectDirs>,
+    /// Called by a supervisor that has received a cancel, before it acts on it. Only tests set
+    /// it, to hold the supervisor there.
+    cancel_hook: Option<CancelHook>,
 }
+
+/// What a supervisor calls on receiving a cancel, before acting on it.
+type CancelHook = Arc<dyn Fn() + Send + Sync>;
 
 impl StreamCliRunner {
     pub fn new(home: Option<PathBuf>, dirs: Arc<dyn ProjectDirs>) -> StreamCliRunner {
-        StreamCliRunner { home, dirs }
+        StreamCliRunner {
+            home,
+            dirs,
+            cancel_hook: None,
+        }
+    }
+
+    /// The runner whose supervisors call `hook` on receiving a cancel, before acting on it, so a
+    /// test can hold one there.
+    #[cfg(feature = "test-support")]
+    pub fn with_cancel_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> StreamCliRunner {
+        self.cancel_hook = Some(hook);
+        self
     }
 }
 
@@ -86,10 +104,15 @@ fn lock_group(group: &SharedGroup) -> std::sync::MutexGuard<'_, Group> {
 struct Handle {
     events: Option<mpsc::Sender<Event>>,
     group: SharedGroup,
+    /// The reader's rule for a last line without an end.
+    last: Arc<AtomicU8>,
 }
 
 impl RunningCommand for Handle {
+    /// Tells the reader to drop a last line without an end before anything is killed, so the
+    /// end of stdout that the kill brings never delivers it, then tells the supervisor.
     fn cancel(&self) {
+        self.last.store(LAST_DROPPED, Ordering::SeqCst);
         if let Some(events) = &self.events {
             let _ = events.send(Event::Cancel);
         }
@@ -151,10 +174,13 @@ impl StreamRunner for StreamCliRunner {
         let home = self.home.clone();
         let dirs = Arc::clone(&self.dirs);
         let group = SharedGroup::default();
+        let last = Arc::new(AtomicU8::new(LAST_AT_EOF));
+        let cancel_hook = self.cancel_hook.clone();
         let supervisor = {
             let gate = Arc::clone(&gate);
             let events_tx = events_tx.clone();
             let group = Arc::clone(&group);
+            let last = Arc::clone(&last);
             thread::Builder::new()
                 .name("combined-stream".to_string())
                 .spawn(move || {
@@ -164,6 +190,8 @@ impl StreamRunner for StreamCliRunner {
                         dirs: &*dirs,
                         gate: &gate,
                         group: &group,
+                        last,
+                        cancel_hook,
                     };
                     let end = supervise(parts, command, events_tx, &events_rx);
                     gate.end(end);
@@ -174,11 +202,13 @@ impl StreamRunner for StreamCliRunner {
             return Box::new(Handle {
                 events: None,
                 group,
+                last,
             });
         }
         Box::new(Handle {
             events: Some(events_tx),
             group,
+            last,
         })
     }
 }
@@ -190,6 +220,9 @@ struct Supervised<'a> {
     dirs: &'a dyn ProjectDirs,
     gate: &'a Arc<Gate>,
     group: &'a SharedGroup,
+    /// The reader's rule for a last line without an end, which a cancel sets too.
+    last: Arc<AtomicU8>,
+    cancel_hook: Option<CancelHook>,
 }
 
 fn supervise(
@@ -204,6 +237,8 @@ fn supervise(
         dirs,
         gate,
         group,
+        last,
+        cancel_hook,
     } = parts;
     if dirs.check_dir(space, "").is_err() {
         return StreamEnd::Spawn;
@@ -255,7 +290,7 @@ fn supervise(
         .stdout
         .take()
         .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
-        .and_then(|stdout| Reader::start(stdout, Arc::clone(gate), events_tx.clone()));
+        .and_then(|stdout| Reader::start(stdout, Arc::clone(gate), last, events_tx.clone()));
     let waiter = thread::Builder::new()
         .name("combined-stream-wait".to_string())
         .spawn(move || {
@@ -274,7 +309,7 @@ fn supervise(
         }
     };
 
-    let end = watch(&keeper, events, &reader);
+    let end = watch(&keeper, events, &reader, cancel_hook.as_deref());
     // The reader lets go of stdout and the sink whoever still holds the pipe's other end.
     reader.stop();
     keeper.end();
@@ -296,6 +331,7 @@ impl Reader {
     fn start(
         stdout: ChildStdout,
         gate: Arc<Gate>,
+        last: Arc<AtomicU8>,
         events: mpsc::Sender<Event>,
     ) -> io::Result<Reader> {
         let poll = Poll::new()?;
@@ -305,7 +341,6 @@ impl Reader {
         poll.registry()
             .register(&mut stdout, STDOUT, Interest::READABLE)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let last = Arc::new(AtomicU8::new(LAST_AT_EOF));
         let thread = {
             let stop = Arc::clone(&stop);
             let last = Arc::clone(&last);
@@ -328,7 +363,10 @@ impl Reader {
     /// The process exited and the drain gave up: the stop gives the sink the last line without
     /// an end, as the end of stdout would have.
     fn keep_last(&self) {
-        self.last.store(LAST_KEPT, Ordering::SeqCst);
+        // A cancel that came first keeps the line dropped.
+        let _ =
+            self.last
+                .compare_exchange(LAST_AT_EOF, LAST_KEPT, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     /// The stream is cancelled: a last line without an end is dropped, even at the end of
@@ -350,7 +388,12 @@ impl Reader {
 /// stdout is open: a process it left in the group may hold stdout, so the group is killed then,
 /// and the output already written is read to its end, for at most [`DRAIN_WAIT`]. A cancel
 /// drops the last line without an end.
-fn watch(keeper: &Keeper, events: &mpsc::Receiver<Event>, reader: &Reader) -> StreamEnd {
+fn watch(
+    keeper: &Keeper,
+    events: &mpsc::Receiver<Event>,
+    reader: &Reader,
+    cancel_hook: Option<&(dyn Fn() + Send + Sync)>,
+) -> StreamEnd {
     let group = keeper.group();
     let mut eof = false;
     loop {
@@ -369,6 +412,9 @@ fn watch(keeper: &Keeper, events: &mpsc::Receiver<Event>, reader: &Reader) -> St
                 return drain(events, end, reader);
             }
             Ok(Event::Cancel) => {
+                if let Some(hook) = cancel_hook {
+                    hook();
+                }
                 reader.drop_last();
                 return stop(group, false, events, StreamEnd::Stopped);
             }

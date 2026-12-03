@@ -674,19 +674,91 @@ fn a_last_line_without_an_end_counts_when_the_drain_gives_up() {
     );
 }
 
+/// A supervisor hold: the runner's cancel hook says when a supervisor has received a cancel,
+/// and keeps it there, before it acts, until the test lets it go.
+struct CancelHold {
+    entered: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+}
+
+fn held_runner() -> (StreamCliRunner, CancelHold) {
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let entered_tx = Mutex::new(entered_tx);
+    let release_rx = Mutex::new(release_rx);
+    let hook = Arc::new(move || {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(BOUND);
+    });
+    (
+        runner().with_cancel_hook(hook),
+        CancelHold { entered, release },
+    )
+}
+
+/// Starts a command that prints `ready`, then `partial` with no end, then sleeps, under a held
+/// runner; gives the handle, what the sink hears, the hold and the command's pid.
+fn partial_line(rig: &Rig) -> (Box<dyn RunningCommand>, Heards, CancelHold, String, Reaper) {
+    let pid = rig.scratch.path().join("pid");
+    let program = rig.script(
+        "partial.sh",
+        &format!(
+            "echo $$ > {p}.tmp; mv {p}.tmp {p}\nprintf 'ready\\npartial'\nexec /bin/sleep 300",
+            p = pid.display()
+        ),
+    );
+    let reaper = Reaper(pid.clone());
+    let (runner, hold) = held_runner();
+    let (tx, rx) = mpsc::channel();
+    let running = runner.start(
+        rig.space(),
+        rig.command(&program, &[]),
+        Arc::new(Channel(std::sync::Mutex::new(tx))),
+    );
+    let heards = Heards(rx);
+    assert_eq!(heards.next(), line("ready"));
+    assert!(wait_until(BOUND, || read_pid(&pid).is_some()));
+    // The reader has the partial line by now.
+    std::thread::sleep(Duration::from_millis(200));
+    (running, heards, hold, read_pid(&pid).unwrap(), reaper)
+}
+
+/// With the supervisor held before it acts on the cancel, the command dies and stdout ends:
+/// the reader reaches the end of stdout with the partial line, and must drop it.
+fn assert_partial_dropped(heards: &Heards, hold: &CancelHold, pid: &str) {
+    assert!(
+        wait_until(BOUND, || !alive(pid)),
+        "the command outlived its kill"
+    );
+    if let Ok(heard) = heards.0.recv_timeout(Duration::from_millis(500)) {
+        panic!("the reader gave {heard:?} at the end of stdout after a cancel");
+    }
+    hold.release.send(()).unwrap();
+    assert_eq!(heards.until_end(), [Heard::End(StreamEnd::Stopped)]);
+}
+
 #[test]
 fn a_cancel_drops_a_last_line_without_an_end() {
     let rig = Rig::new();
-    let program = rig.script(
-        "partial.sh",
-        "printf 'ready\\npartial'\nexec /bin/sleep 300",
-    );
-    let (running, heards) = rig.start(rig.command(&program, &[]));
-    assert_eq!(heards.next(), line("ready"));
-    // The reader has the partial line by now.
-    std::thread::sleep(Duration::from_millis(300));
+    let (running, heards, hold, pid, _reaper) = partial_line(&rig);
     running.cancel();
-    assert_eq!(heards.until_end(), [Heard::End(StreamEnd::Stopped)]);
+    hold.entered
+        .recv_timeout(BOUND)
+        .expect("the supervisor got the cancel");
+    // The kill the supervisor would make, made while it is held: stdout ends at once.
+    let _ = Command::new("/bin/kill").args(["-KILL", &pid]).output();
+    assert_partial_dropped(&heards, &hold, &pid);
+}
+
+#[test]
+fn kill_now_drops_a_last_line_without_an_end_before_the_supervisor_acts() {
+    let rig = Rig::new();
+    let (running, heards, hold, pid, _reaper) = partial_line(&rig);
+    running.kill_now();
+    hold.entered
+        .recv_timeout(BOUND)
+        .expect("the supervisor got the cancel");
+    assert_partial_dropped(&heards, &hold, &pid);
 }
 
 /// The environment variable that makes [`kill_now_then_exit`] a helper process's body: the

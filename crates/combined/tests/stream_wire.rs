@@ -397,6 +397,92 @@ fn a_failed_reload_is_asked_for_again_after_the_backoff() {
 }
 
 #[test]
+fn an_older_run_ending_keeps_the_reload_in_flight() {
+    let limits = StreamLimits {
+        restart_first_ms: 200,
+        ..short_grace()
+    };
+    let mut rig = Rig::start(&approve_all(ENTRY), limits);
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    // A manual refresh, held.
+    let refreshed = rig
+        .mcp
+        .tool("refresh_panel", json!({"panel": rig.panel.clone()}));
+    assert!(!refreshed.is_error, "{:?}", refreshed.body);
+    assert!(rig.engine.wait_for_runs(2), "the refresh run never arrived");
+    // The stream stops on unwatch; watching again starts its reload beside the held refresh.
+    rig.unwatch_until_stopped(1);
+    rig.rewatch();
+    assert!(rig.engine.wait_for_runs(3), "no reload on watching again");
+
+    // The older refresh completes: a newer request overtook it, so it records nothing, and it
+    // answers nothing either. The reload keeps its place, and nothing asks again.
+    rig.finish_with_stream(1, false);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        rig.engine.runs(),
+        3,
+        "the older run's completion released the reload in flight"
+    );
+    assert_eq!(rig.runner.starts().len(), 1);
+    rig.finish_with_stream(2, false);
+    assert!(rig.runner.wait_for_starts(2), "the reload started nothing");
+    std::thread::sleep(QUIET);
+    assert_eq!(rig.engine.runs(), 3);
+}
+
+#[test]
+fn a_reload_overtaken_by_a_newer_refresh_is_answered_by_the_newer_run() {
+    let limits = StreamLimits {
+        restart_first_ms: 200,
+        ..short_grace()
+    };
+    let mut rig = Rig::start(&approve_all(ENTRY), limits);
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.unwatch_until_stopped(1);
+    rig.rewatch();
+    assert!(rig.engine.wait_for_runs(2), "no reload on watching again");
+    // A manual refresh overtakes the reload's run while it is held.
+    let refreshed = rig
+        .mcp
+        .tool("refresh_panel", json!({"panel": rig.panel.clone()}));
+    assert!(!refreshed.is_error, "{:?}", refreshed.body);
+    assert!(rig.engine.wait_for_runs(3), "the refresh run never arrived");
+
+    // The reload's own run ends, overtaken: it records nothing, and the newer run answers the
+    // reload, so nothing asks again meanwhile.
+    rig.finish_with_stream(1, false);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(
+        rig.engine.runs(),
+        3,
+        "an overtaken run's completion failed the reload"
+    );
+    rig.finish_with_stream(2, false);
+    assert!(
+        rig.runner.wait_for_starts(2),
+        "the newer run started nothing"
+    );
+}
+
+#[test]
+fn shutdown_kills_a_stream_whose_stop_is_still_pending() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    // The fake runner sees the cancel and sends no end: the stop is still pending.
+    rig.unwatch_until_stopped(1);
+    assert!(rig.rig.server.shutdown().is_none());
+    assert_eq!(
+        rig.runner.kills(),
+        1,
+        "shutdown left a stopping stream's group to its asynchronous stop"
+    );
+}
+
+#[test]
 fn an_entry_approved_again_under_a_new_hash_reloads_and_restarts() {
     let mut rig = Rig::approved();
     rig.land(false);

@@ -258,7 +258,8 @@ pub enum StreamEffect {
     },
     /// Tells every client watching the space.
     Append(Arc<Append>),
-    /// Re-runs the panel's `load`, as a refresh does.
+    /// Re-runs the panel's `load`, as a refresh does, and answers with `reload_asked` (the
+    /// scheduler's generation for it) or `reload_refused`.
     Reload { key: StreamKey },
 }
 
@@ -280,8 +281,10 @@ enum Run {
 enum Reload {
     /// None asked for.
     Idle,
-    /// Asked for and not yet answered; it holds one of the host's places.
-    Pending,
+    /// Asked for and not yet answered; it holds one of the host's places. `generation` is the
+    /// panel's scheduler generation the refresh was given, once the server has asked: a run of
+    /// an older generation doesn't answer it.
+    Pending { generation: Option<u64> },
     /// The last one failed or was refused; the next may be asked for at `until`. It holds no
     /// place meanwhile.
     Waiting { until: Millis },
@@ -518,14 +521,42 @@ impl Streams {
         self.entries.insert(key, entry);
     }
 
-    /// The fresh `load` a stopped stream asked for failed, was refused or was superseded: it
-    /// asks again after the restart backoff, and gives its place back meanwhile.
-    pub fn reload_failed(&mut self, key: &StreamKey, now: Millis) {
+    /// The scheduler took the reload `key` asked for: the run that answers it is of
+    /// `generation` or newer.
+    pub fn reload_asked(&mut self, key: &StreamKey, generation: u64) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            if entry.run == Run::Down && entry.reload == (Reload::Pending { generation: None }) {
+                entry.reload = Reload::Pending {
+                    generation: Some(generation),
+                };
+            }
+        }
+    }
+
+    /// The scheduler refused the reload `key` asked for: it asks again after the restart
+    /// backoff, and gives its place back meanwhile.
+    pub fn reload_refused(&mut self, key: &StreamKey, now: Millis) {
+        self.fail_reload(key, now, |asked| asked.is_none());
+    }
+
+    /// The panel's newest run, of `generation`, ended with no new result. If it answers the
+    /// reload `key` waits on (its generation is the reload's or newer), the reload failed: the
+    /// stream asks again after the restart backoff, and gives its place back meanwhile. An older
+    /// run, one started before the reload was asked for, changes nothing.
+    pub fn reload_failed(&mut self, key: &StreamKey, generation: u64, now: Millis) {
+        self.fail_reload(key, now, |asked| {
+            asked.is_some_and(|asked| generation >= asked)
+        });
+    }
+
+    fn fail_reload(&mut self, key: &StreamKey, now: Millis, answers: impl Fn(Option<u64>) -> bool) {
         let Some(mut entry) = self.entries.remove(key) else {
             return;
         };
-        if entry.run == Run::Down && entry.reload == Reload::Pending {
-            self.wait_for_reload(&mut entry, now);
+        if let (Run::Down, Reload::Pending { generation }) = (entry.run, entry.reload) {
+            if answers(generation) {
+                self.wait_for_reload(&mut entry, now);
+            }
         }
         self.entries.insert(key.clone(), entry);
     }
@@ -690,7 +721,9 @@ impl Streams {
     fn holding(&self) -> usize {
         self.entries
             .values()
-            .filter(|entry| entry.run != Run::Down || entry.reload == Reload::Pending)
+            .filter(|entry| {
+                entry.run != Run::Down || matches!(entry.reload, Reload::Pending { .. })
+            })
             .count()
     }
 
@@ -785,7 +818,7 @@ impl Streams {
             }
             let due = match entry.reload {
                 Reload::Idle => true,
-                Reload::Pending => false,
+                Reload::Pending { .. } => false,
                 Reload::Waiting { until } => now >= until,
             };
             if !due {
@@ -793,7 +826,7 @@ impl Streams {
             }
             if free > 0 {
                 free -= 1;
-                entry.reload = Reload::Pending;
+                entry.reload = Reload::Pending { generation: None };
                 self.effects.push(StreamEffect::Reload { key: key.clone() });
             } else {
                 // Its wait is over: it waits for a place like any other.

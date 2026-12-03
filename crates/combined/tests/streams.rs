@@ -1164,8 +1164,10 @@ fn a_failed_reload_asks_again_after_the_restart_backoff() {
     streams.sync(Millis(100), &world);
     assert_eq!(reloads(&streams.take_effects()), [key]);
     let mut now = 100;
-    for wait in [1_000, 2_000, 4_000] {
-        streams.reload_failed(key, Millis(now));
+    for (generation, wait) in [(1, 1_000), (2, 2_000), (3, 4_000)] {
+        // The scheduler takes the reload at `generation`; that run ends with no new result.
+        streams.reload_asked(key, generation);
+        streams.reload_failed(key, generation, Millis(now));
         streams.sync(Millis(now), &world);
         assert!(streams.take_effects().is_empty());
         assert_eq!(streams.next_deadline(), Some(Millis(now + wait)));
@@ -1202,7 +1204,8 @@ fn a_failed_reload_asks_again_after_the_restart_backoff() {
     world.approved.set(true);
     streams.sync(Millis(now + 2), &world);
     assert_eq!(reloads(&streams.take_effects()), [key]);
-    streams.reload_failed(key, Millis(now + 2));
+    // A refusal fails the reload too.
+    streams.reload_refused(key, Millis(now + 2));
     assert_eq!(streams.next_deadline(), Some(Millis(now + 1_002)));
 }
 
@@ -1238,7 +1241,8 @@ fn a_pending_reload_holds_its_place_and_a_failed_one_gives_it_back() {
     );
 
     // The older one's reload fails: its place goes to the younger one at once.
-    streams.reload_failed(older, Millis(30));
+    streams.reload_asked(older, 3);
+    streams.reload_failed(older, 3, Millis(30));
     streams.sync(Millis(30), &world);
     assert_eq!(reloads(&streams.take_effects()), [younger]);
     // Its wait over, the older one finds no place and waits, asking nothing.
@@ -1366,4 +1370,36 @@ fn a_stream_that_never_starts_keeps_no_ring() {
         .result(&second, 3)
         .expect("a running stream's result");
     assert!(result.text.contains("base"));
+}
+
+#[test]
+fn an_older_run_ending_leaves_a_pending_reload_and_its_place() {
+    let limits = StreamLimits {
+        streams_max: 1,
+        ..StreamLimits::production()
+    };
+    let (keys, mut streams, world) = waiting(limits, 2);
+    let (older, younger) = (&keys[0], &keys[1]);
+    streams.sync(Millis(10), &world);
+    assert_eq!(reloads(&streams.take_effects()), [older]);
+    // A run of the panel ends with no new result before the scheduler has taken the reload,
+    // then one ordered before the reload's generation: neither answers it.
+    streams.reload_failed(older, 4, Millis(15));
+    streams.reload_asked(older, 5);
+    streams.reload_failed(older, 4, Millis(20));
+    streams.sync(Millis(20), &world);
+    assert!(
+        streams.take_effects().is_empty(),
+        "an older run released the pending reload's place"
+    );
+    assert_eq!(streams.next_deadline(), None, "a retry was scheduled");
+    streams.tick(Millis(5_000), &world);
+    assert!(
+        streams.take_effects().is_empty(),
+        "the reload was asked again"
+    );
+    // The reload's own run, or a newer one, does answer it.
+    streams.reload_failed(older, 5, Millis(5_010));
+    streams.sync(Millis(5_010), &world);
+    assert_eq!(reloads(&streams.take_effects()), [younger]);
 }

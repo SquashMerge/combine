@@ -872,6 +872,7 @@ async fn run_order(
         ticket,
         space,
         panel,
+        generation,
         loader,
         params,
         allowed_cli,
@@ -896,6 +897,7 @@ async fn run_order(
             result: Box::new(scheduled_result(&descriptor, &run)),
             space,
             panel,
+            generation,
             stream: run.stream.clone(),
             inputs: Box::new(inputs),
         },
@@ -905,6 +907,7 @@ async fn run_order(
             ticket,
             space,
             panel,
+            generation,
             stream: None,
             inputs: Box::new(inputs),
             result: Box::new(ScheduledResult {
@@ -1152,6 +1155,7 @@ impl Server {
                             result,
                             space,
                             panel,
+                            generation,
                             stream,
                             inputs,
                         } => {
@@ -1159,16 +1163,22 @@ impl Server {
                             let before = self.scheduler.last_good_id(&space, &panel);
                             self.scheduler.apply_run(ticket, *result, now);
                             let after = self.scheduler.last_good_id(&space, &panel);
+                            // A run a newer request overtook answers nothing: the newer run will.
+                            let newest =
+                                self.scheduler.panel_generation(&space, &panel) == Some(generation);
                             if let Ok(panel) = PanelId::new(panel) {
                                 let key = StreamKey { space, panel };
                                 match (before != after, after) {
                                     (true, Some(id)) => {
                                         self.stream_result_landed(key, id, stream, *inputs)
                                     }
-                                    // No new result: a reload the panel's stream waits on
-                                    // failed (or was overtaken), and is asked for again later.
-                                    (false, _) => self.stream_reload_failed(&key),
-                                    (true, None) => {}
+                                    // The panel's newest run brought no new result: a reload
+                                    // of this generation or older that its stream waits on
+                                    // failed, and is asked for again later.
+                                    (false, _) if newest => {
+                                        self.stream_reload_failed(&key, generation)
+                                    }
+                                    _ => {}
                                 }
                             }
                         }

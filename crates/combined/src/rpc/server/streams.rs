@@ -63,6 +63,9 @@ pub(super) struct StreamHost {
     monotonic: Arc<dyn Monotonic>,
     wall: Arc<dyn WallClock>,
     running: BTreeMap<StreamKey, (u64, Box<dyn RunningCommand>)>,
+    /// The processes cancelled whose end hasn't come yet, by stream and generation, so a
+    /// stopping daemon can still kill them.
+    stopping: BTreeMap<(StreamKey, u64), Box<dyn RunningCommand>>,
 }
 
 impl StreamHost {
@@ -79,6 +82,7 @@ impl StreamHost {
             monotonic,
             wall,
             running: BTreeMap::new(),
+            stopping: BTreeMap::new(),
         }
     }
 
@@ -111,9 +115,9 @@ impl StreamHost {
         self.streams.sync(now, world);
     }
 
-    /// The reload asked for `key` came to no new result, or was refused.
-    pub(super) fn reload_failed(&mut self, key: &StreamKey, now: Millis) {
-        self.streams.reload_failed(key, now);
+    /// The panel's newest run, of `generation`, came to no new result.
+    pub(super) fn reload_failed(&mut self, key: &StreamKey, generation: u64, now: Millis) {
+        self.streams.reload_failed(key, generation, now);
     }
 
     pub(super) fn on_wake(&mut self, wake: StreamWake, now: Millis, world: &dyn StreamWorld) {
@@ -123,6 +127,7 @@ impl StreamHost {
                 if self.running.get(&key).is_some_and(|(held, _)| *held == gen) {
                     self.running.remove(&key);
                 }
+                self.stopping.remove(&(key.clone(), gen));
                 self.streams.ended(&key, gen, end, now, world);
             }
             StreamWake::Mapped { key, batch, run } => {
@@ -186,14 +191,18 @@ impl StreamHost {
                             self.parts
                                 .runner
                                 .start(key.space.clone(), command, Arc::new(sink));
-                        if let Some((_, old)) = self.running.insert(key, (gen, handle)) {
+                        if let Some((old_gen, old)) =
+                            self.running.insert(key.clone(), (gen, handle))
+                        {
                             old.cancel();
+                            self.stopping.insert((key, old_gen), old);
                         }
                     }
                     StreamEffect::Stop { key, gen } => {
                         if self.running.get(&key).is_some_and(|(held, _)| *held == gen) {
                             if let Some((_, handle)) = self.running.remove(&key) {
                                 handle.cancel();
+                                self.stopping.insert((key, gen), handle);
                             }
                         }
                     }
@@ -221,12 +230,16 @@ impl StreamHost {
         }
     }
 
-    /// Kills every process and forgets every stream. Each process group has been sent SIGKILL
-    /// by the time this returns, so nothing a stream started outlives a daemon that exits next.
+    /// Kills every process, running or still stopping, and forgets every stream. Each process
+    /// group has been sent SIGKILL by the time this returns, so nothing in a stream's group
+    /// outlives a daemon that exits next.
     pub(super) fn stop_all(&mut self) {
         self.streams.stop_all();
         drop(self.streams.take_effects());
         for (_, (_, handle)) in std::mem::take(&mut self.running) {
+            handle.kill_now();
+        }
+        for (_, handle) in std::mem::take(&mut self.stopping) {
             handle.kill_now();
         }
     }
@@ -380,12 +393,12 @@ impl Server {
         host.tick(now, &world);
     }
 
-    /// A finished run of the panel left its last good result as it was: a reload its stream
-    /// asked for failed.
-    pub(super) fn stream_reload_failed(&mut self, key: &StreamKey) {
+    /// The panel's newest run, of `generation`, left its last good result as it was: a reload
+    /// its stream asked for at that generation or before failed.
+    pub(super) fn stream_reload_failed(&mut self, key: &StreamKey, generation: u64) {
         let now = self.clock.now();
         if let Some(host) = self.stream_host.as_mut() {
-            host.reload_failed(key, now);
+            host.reload_failed(key, generation, now);
         }
     }
 
@@ -440,16 +453,18 @@ impl Server {
         let now = self.clock.now();
         let (mut asked, mut refused) = (false, false);
         for key in reloads {
-            if self
-                .scheduler
-                .refresh(&key.space, key.panel.as_str(), now)
-                .is_ok()
-            {
-                asked = true;
-            } else {
-                refused = true;
-                if let Some(host) = self.stream_host.as_mut() {
-                    host.reload_failed(&key, now);
+            let refreshed = self.scheduler.refresh(&key.space, key.panel.as_str(), now);
+            let Some(host) = self.stream_host.as_mut() else {
+                continue;
+            };
+            match refreshed {
+                Ok(refreshed) => {
+                    asked = true;
+                    host.streams.reload_asked(&key, refreshed.generation);
+                }
+                Err(_) => {
+                    refused = true;
+                    host.streams.reload_refused(&key, now);
                 }
             }
         }
