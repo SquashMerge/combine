@@ -1,7 +1,14 @@
+import { LOG_RETENTION_LINES, LogRetention, recordBytes } from './logRetention';
 import type { JsonObject } from './records';
 
-/** The most lines a drawn log keeps; the oldest go first. */
-export const LOG_RETENTION_LINES = 5000;
+export { LOG_RETENTION_LINES } from './logRetention';
+
+/**
+ * Draws appended records onto a log, keeping its retention. `olderOut` says records between those
+ * drawn and these left retention, so every line drawn before them is out too. It may return how
+ * many lines the log then holds.
+ */
+export type LogAppender = (records: readonly JsonObject[], olderOut: boolean) => number | void;
 
 /** Which result a drawn log shows, and how many appended records it has taken from the stream. */
 export interface LogMark {
@@ -18,7 +25,7 @@ interface Drawn {
   lines: number;
   view: LogPauseView;
   /** Draws appended records onto this log; null when it cannot take any. */
-  appender: ((records: readonly JsonObject[]) => void) | null;
+  appender: LogAppender | null;
   mark: LogMark | null;
   /** Shows the held result: commits it as the one presented. */
   release: (() => void) | null;
@@ -39,6 +46,11 @@ export class LogPause<T> {
   private fromHeld = 0;
   private heldFor: number | null = null;
   private heldRecords: JsonObject[] = [];
+  /**
+   * The held records' retention, with a bare result's envelope: it keeps no fewer of them than the
+   * log they join would. When it drops any, every line on that log is out too (`resume`).
+   */
+  private heldRetention = new LogRetention();
   private heldCount = 0;
   private dropped = 0;
 
@@ -64,7 +76,7 @@ export class LogPause<T> {
   }
 
   /** A log drew `lines` lines; `bind` ties it to what it is shown as. `append` draws more records onto it. */
-  drawn(lines: number, view: LogPauseView, append?: (records: readonly JsonObject[]) => void): void {
+  drawn(lines: number, view: LogPauseView, append?: LogAppender): void {
     this.pending = { lines, view, appender: append ?? null, mark: null, release: null };
   }
 
@@ -84,25 +96,20 @@ export class LogPause<T> {
     if (!this.paused) {
       const shown = this.shown;
       if (shown?.mark?.resultId === resultId && shown.appender !== null) {
-        shown.appender(records);
-        shown.lines = Math.min(LOG_RETENTION_LINES, shown.lines + n);
+        appendTo(shown, records, false);
         shown.mark.appended += n;
       } else {
         this.onResync?.();
       }
       return;
     }
-    if (this.heldFor === null || this.heldFor === resultId) {
-      this.heldRecords.push(...records);
-      this.heldCount += n;
-    } else {
-      this.heldRecords = [...records];
-      this.heldCount = n;
-    }
+    if (this.heldFor !== null && this.heldFor !== resultId) this.clearHeldRecords();
     this.heldFor = resultId;
-    if (this.heldRecords.length > LOG_RETENTION_LINES) {
-      this.heldRecords = this.heldRecords.slice(-LOG_RETENTION_LINES);
-    }
+    // The count is every held append; only the records kept are trimmed, as the log they join would trim them.
+    this.heldCount += n;
+    this.heldRecords.push(...records);
+    const out = this.heldRetention.push(records.map(recordBytes));
+    if (out > 0) this.heldRecords.splice(0, out);
     this.shown?.view.update();
   }
 
@@ -112,17 +119,21 @@ export class LogPause<T> {
     this.shown?.view.update();
   }
 
-  private resetHeldAppendsKeepingFrom(mark: LogMark | null): void {
+  private clearHeldRecords(): void {
     this.heldRecords = [];
+    this.heldRetention = new LogRetention();
     this.heldCount = 0;
+  }
+
+  private resetHeldAppendsKeepingFrom(mark: LogMark | null): void {
+    this.clearHeldRecords();
     this.heldFor = mark?.resultId ?? null;
   }
 
   private resetHeldAppends(): void {
     this.fromHeld = 0;
     this.heldFor = null;
-    this.heldRecords = [];
-    this.heldCount = 0;
+    this.clearHeldRecords();
   }
 
   /** Ties the log just drawn to `payload`, so `hold` and `arrive` of it find that log. Call it right after `drawn`. */
@@ -152,8 +163,8 @@ export class LogPause<T> {
     const shown = this.shown;
     if (count > 0) {
       if (shown?.mark?.resultId === heldFor && shown.appender !== null) {
-        shown.appender(records);
-        shown.lines = Math.min(LOG_RETENTION_LINES, shown.lines + records.length);
+        // Held records that left retention came after every line drawn, so those are out as well.
+        appendTo(shown, records, records.length < count);
         shown.mark.appended += count;
       } else {
         this.onResync?.();
@@ -202,4 +213,12 @@ export class LogPause<T> {
     this.paused = false;
     this.resetHeldAppends();
   }
+}
+
+/** Draws `records` onto `drawn` and keeps its line count: what the appender says, else at most the line cap. */
+function appendTo(drawn: Drawn, records: readonly JsonObject[], olderOut: boolean): void {
+  if (drawn.appender === null) return;
+  const lines = drawn.appender(records, olderOut);
+  const before = olderOut ? 0 : drawn.lines;
+  drawn.lines = typeof lines === 'number' ? lines : Math.min(LOG_RETENTION_LINES, before + records.length);
 }

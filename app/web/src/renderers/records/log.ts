@@ -1,5 +1,6 @@
 import { logLine } from '../../model/records';
-import { LOG_RETENTION_LINES, LogPause } from '../../model/logPause';
+import { LogPause } from '../../model/logPause';
+import { BARE_ENVELOPE_BYTES, LogRetention, recordBytes } from '../../model/logRetention';
 import type { JsonObject } from '../../model/records';
 import { el, stateNode } from './dom';
 
@@ -30,9 +31,15 @@ function droppedLabel(n: number): string {
 /**
  * The lines of a log, tailing the newest. Pausing, by the button or by scrolling up, freezes it
  * until it is resumed or scrolled back to the end. The pause lives in `pause`, which outlives this
- * drawing: a result drawn while paused is held there until resume.
+ * drawing: a result drawn while paused is held there until resume. Appends keep log retention as
+ * the daemon does, counting the result text's `envelope` bytes outside its records, so the rows
+ * kept are the ones a re-pull would show.
  */
-export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<DocumentFragment>): HTMLElement {
+export function drawLog(
+  records: readonly JsonObject[],
+  panelPause?: LogPause<DocumentFragment>,
+  envelope: number = BARE_ENVELOPE_BYTES,
+): HTMLElement {
   const pause = panelPause ?? new LogPause<DocumentFragment>();
   const root = el('div', 'records-log');
   const toolbar = el('div', 'records-toolbar');
@@ -90,14 +97,22 @@ export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<Do
       }
     },
   };
-  // Appended rows join the end of the existing ones, which are never rebuilt. Only the scroll
-  // position moves: nothing here takes focus.
-  const append = (more: readonly JsonObject[]): void => {
+  // Appended rows join the end of the existing ones, which are never rebuilt; the oldest leave past
+  // retention. Only the scroll position moves: nothing here takes focus.
+  let retention = new LogRetention(envelope, records.map(recordBytes));
+  const append = (more: readonly JsonObject[], olderOut: boolean): number => {
+    if (olderOut) {
+      scroller.replaceChildren();
+      retention = new LogRetention(envelope);
+    }
+    const out = retention.push(more.map(recordBytes));
+    const kept = out > scroller.childElementCount ? more.slice(out - scroller.childElementCount) : more;
+    for (let i = Math.min(out, scroller.childElementCount); i > 0; i--) scroller.firstElementChild?.remove();
     const rows = document.createDocumentFragment();
-    for (const record of more) rows.append(lineRow(record));
+    for (const record of kept) rows.append(lineRow(record));
     scroller.append(rows);
-    while (scroller.childElementCount > LOG_RETENTION_LINES) scroller.firstElementChild?.remove();
     toEnd();
+    return retention.count;
   };
   pause.drawn(records.length, view, append);
   // Drawn on its own, with no panel to hold results, it is its own shown log.
