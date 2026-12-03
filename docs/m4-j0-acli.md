@@ -92,7 +92,7 @@ Example `comment list --json`, trimmed, with synthetic values (the shape and the
 
 | Command | Default | Flags | What happens |
 | --- | --- | --- | --- |
-| `workitem search` | 30 (no `--limit`, or `--limit 0`) | `--limit N`, `--paginate` | Limits tried: 10, 50, 100, 101, 500 and 5000, each returning that many items or, for 5000, all 1,302 matches. That shows no cap at or below 5000 for this query, not that there is no maximum. `--paginate` returned all 1,302; `--paginate --limit 10` returned 10, so `--limit` still caps it. Every run printed one JSON array |
+| `workitem search` | 30 (no `--limit`, or `--limit 0`) | `--limit N`, `--paginate` | Limits tried: 10, 50, 100, 101, 500 and 5000, each returning that many items or, for 5000, all 1,302 matches. That shows the flag was accepted and returned the full matching set; it cannot rule out a cap between 1,302 and 5,000 on a larger query, or any maximum. `--paginate` returned all 1,302; `--paginate --limit 10` returned 10, so `--limit` still caps it. Every run printed one JSON array |
 | `workitem comment list` | 50 | `--limit N`, `--paginate` | `--limit` 1 to 50 is one page and one JSON object. `--limit` over 50, or `--paginate`, prints one JSON object per page of 50, concatenated, so stdout is not one JSON value (with 2 comments: the page, then an empty page with `startAt` 50 and `isLast` true). `--limit 0` or `-1` means 50. `isLast` is `false` on a single page that holds every comment |
 | `view --fields comment` | one embedded page | none | A page with `startAt`, `maxResults` and `total`; in the only sample both were 2, so its page size and completeness on larger work items are unknown |
 | `project list` | 30 | `--limit N`, `--paginate` (ignores `--limit`, per `--help`) | |
