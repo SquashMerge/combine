@@ -24,7 +24,7 @@ use super::plugins::{
     is_events_reference, panel_descriptor, resolve, Availability, LockInput, PluginFacts,
 };
 use super::records::{descriptor_hash, Descriptor, Schema, TABLE_RECORDS_MAX};
-use super::streams::RunInputs;
+use super::streams::{RunInputs, StreamStatus};
 use super::trust::{
     creation_approval, user_approval, ExecutionManifest, Problem, ProblemCode, TrustView,
 };
@@ -320,6 +320,9 @@ pub struct RunStatus {
     pub dropped: u32,
     pub last: Option<LastRun>,
     pub last_good: Option<LastGoodStatus>,
+    /// The panel's stream, when its last good result asked for one. The scheduler knows no
+    /// stream: it leaves this `None`, and the server fills it from the streams.
+    pub stream: Option<StreamStatus>,
 }
 
 /// The approval of a panel's execution manifest.
@@ -2526,6 +2529,7 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
                 },
             }
         }),
+        stream: None,
     });
     PluginPanelStatus {
         panel: id.to_owned(),

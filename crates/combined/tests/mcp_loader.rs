@@ -226,9 +226,13 @@ fn run_loader_is_described_with_its_limits(era: Era) {
         "busy",
         "makes no panel",
         "untrusted data",
+        "onLines(ctx, lines)",
+        "1 to 100 strings with no CR or LF",
+        "100 ms and a 16 MiB heap",
     ] {
         assert!(description.contains(needle), "{needle}");
     }
+    assert_eq!(tool["inputSchema"]["properties"]["lines"]["maxItems"], 100);
     assert_eq!(tool["inputSchema"]["additionalProperties"], false);
     assert_eq!(tool["inputSchema"]["required"], json!(["source", "type"]));
 }
@@ -236,7 +240,8 @@ fn run_loader_is_described_with_its_limits(era: Era) {
 both_eras!(run_loader_is_described_with_its_limits);
 
 fn argument_refusals_use_fixed_texts(era: Era) {
-    let arguments_text = "run_loader takes {source, type, params, paging, columns, x_axis, plugin}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, and no other field";
+    let arguments_text = "run_loader takes {source, type, params, paging, columns, x_axis, plugin, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, lines an array of strings, and no other field";
+    let many_lines = json!({"source": "x", "type": "combine/log@1", "lines": vec!["l"; 101]});
     let long_source = "x".repeat(204_801);
     let long_params = format!(r#"{{"a":"{}"}}"#, "x".repeat(16_400));
     let params_len = long_params.len();
@@ -311,6 +316,35 @@ fn argument_refusals_use_fixed_texts(era: Era) {
             r#"{"source":"x","type":"combine/log@1","plugin":"Bad Name"}"#.to_owned(),
             "invalid_arguments",
             "plugin is 1 to 64 bytes of a-z, 0-9, _, . and -".to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/log@1","lines":[1]}"#.to_owned(),
+            "invalid_arguments",
+            arguments_text.to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/series@1","x_axis":"time","lines":["a"]}"#
+                .to_owned(),
+            "invalid_arguments",
+            "lines goes only with type combine/log@1: it tests a streaming log loader's onLines"
+                .to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/log@1","lines":[]}"#.to_owned(),
+            "invalid_arguments",
+            "lines holds 0 lines; onLines maps 1 to 100 at a time".to_owned(),
+        ),
+        (
+            many_lines.to_string(),
+            "invalid_arguments",
+            "lines holds 101 lines; onLines maps 1 to 100 at a time".to_owned(),
+        ),
+        (
+            r#"{"source":"x","type":"combine/log@1","lines":["a","b\r\nc"]}"#.to_owned(),
+            "invalid_arguments",
+            "lines[1] holds a line end (CR or LF); a stream ends a line there, so give each \
+             line as its own string"
+                .to_owned(),
         ),
     ];
     for (arguments, code, message) in cases {

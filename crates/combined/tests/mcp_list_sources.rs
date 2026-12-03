@@ -24,7 +24,7 @@ use combined::core::{
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::{
-    ArgWord, EntryState, OutputFormat, SettingsError, SettingsErrorKind, Slot, SpaceId,
+    ArgWord, EntryState, OutputFormat, SettingsError, SettingsErrorKind, Slot, SourceMode, SpaceId,
 };
 use combined::ports::{
     CacheState, CatalogEntry, CliSources, SettingsState, SettingsWatch, SourceCatalog,
@@ -171,6 +171,7 @@ fn entry(label: &str) -> CatalogEntry {
         args: Vec::new(),
         slots: Vec::new(),
         env_names: Vec::new(),
+        mode: SourceMode::Run,
         output: OutputFormat::Text,
         timeout_ms: 8_000,
         ttl_ms: 10_000,
@@ -215,6 +216,9 @@ fn list_sources_is_described(era: Era) {
         "Nothing here shows a command's output",
         "768 KiB",
         "truncated",
+        "ctx.cli.stream(label, args)",
+        "mode (run:",
+        "null for a stream source",
     ] {
         assert!(description.contains(needle), "{needle}");
     }
@@ -262,7 +266,9 @@ fn the_reply_lists_each_source_in_order_with_env_names_only(era: Era) {
     };
     let mut pending = entry("plain");
     pending.state = EntryState::Pending;
-    let api = ListSourcesApi::listing(catalog(vec![full, pending]));
+    let mut stream = entry("tail-log");
+    stream.mode = SourceMode::Stream;
+    let api = ListSourcesApi::listing(catalog(vec![full, pending, stream]));
     let (server, _) = server();
 
     let (text, is_error) = call_text(&server, &api, "{}", era);
@@ -282,14 +288,20 @@ fn the_reply_lists_each_source_in_order_with_env_names_only(era: Era) {
                         "limit": {"type": "integer", "min": 1, "max": 50},
                         "repo": {"type": "one_of", "values": ["a/b", "c/d"]},
                     },
-                    "env": ["GH_HOST", "GH_TOKEN"],
+                    "env": ["GH_HOST", "GH_TOKEN"], "mode": "run",
                     "output": "json", "timeout_ms": 5_000, "ttl_ms": 60_000,
                     "cache": {"fresh": 2, "fetching": 1, "backing_off": 1, "retry_in_ms": 4_000},
                 },
                 {
                     "label": "plain", "kind": "cli", "state": "pending",
                     "program": "/usr/bin/plain", "args": [], "slots": {}, "env": [],
-                    "output": "text", "timeout_ms": 8_000, "ttl_ms": 10_000,
+                    "mode": "run", "output": "text", "timeout_ms": 8_000, "ttl_ms": 10_000,
+                    "cache": {"fresh": 0, "fetching": 0, "backing_off": 0, "retry_in_ms": null},
+                },
+                {
+                    "label": "tail-log", "kind": "cli", "state": "approved",
+                    "program": "/usr/bin/tail-log", "args": [], "slots": {}, "env": [],
+                    "mode": "stream", "output": null, "timeout_ms": null, "ttl_ms": null,
                     "cache": {"fresh": 0, "fetching": 0, "backing_off": 0, "retry_in_ms": null},
                 },
             ],
@@ -309,6 +321,7 @@ fn the_reply_lists_each_source_in_order_with_env_names_only(era: Era) {
                 "args",
                 "slots",
                 "env",
+                "mode",
                 "output",
                 "timeout_ms",
                 "ttl_ms",
@@ -533,6 +546,7 @@ fn list_sources_reports_states_and_cache_through_the_channel(era: Era) {
             {"label": "fixture-fail", "program": fail},
             {"label": "fixture-pending", "program": "/usr/bin/true", "output": "json"},
             {"label": "fixture-changed", "program": "/usr/bin/true"},
+            {"label": "fixture-stream", "program": "/usr/bin/tail", "mode": "stream"},
         ]})
         .to_string(),
     );
@@ -583,14 +597,31 @@ export default async function load(ctx) {
             "fixture-fine",
             "fixture-fail",
             "fixture-pending",
-            "fixture-changed"
+            "fixture-changed",
+            "fixture-stream"
         ]
     );
     let states: Vec<&str> = sources
         .iter()
         .map(|s| s["state"].as_str().unwrap())
         .collect();
-    assert_eq!(states, ["approved", "approved", "pending", "changed"]);
+    assert_eq!(
+        states,
+        ["approved", "approved", "pending", "changed", "approved"]
+    );
+    let modes: Vec<&str> = sources
+        .iter()
+        .map(|s| s["mode"].as_str().unwrap())
+        .collect();
+    assert_eq!(modes, ["run", "run", "run", "run", "stream"]);
+    assert_eq!(
+        (
+            &sources[4]["output"],
+            &sources[4]["timeout_ms"],
+            &sources[4]["ttl_ms"]
+        ),
+        (&Value::Null, &Value::Null, &Value::Null)
+    );
 
     let fine = &sources[0];
     assert_eq!(fine["args"], json!(["{repo}", "{n}", "{kind}"]));

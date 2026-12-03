@@ -78,6 +78,23 @@ impl Default for LoaderLimits {
     }
 }
 
+impl LoaderLimits {
+    /// The caps of a run: an `onLines` run gets at most the stream lane's time limit, in the
+    /// stream lane or on the loader pool for `run_loader`, and the same heap cap.
+    pub(super) fn for_run(self, lines: bool) -> LoaderLimits {
+        if lines {
+            LoaderLimits {
+                time_limit: self
+                    .time_limit
+                    .min(Duration::from_millis(LINES_TIME_LIMIT_MS)),
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+}
+
 /// How big an engine is: its workers, the places each class of run may take, and its caps.
 /// [`EngineShape::loaders`] is the loader pool; [`EngineShape::stream_lane`] is the lane that
 /// runs only `onLines` mappings.
@@ -407,6 +424,24 @@ impl LoaderEngine for QuickJsLoaderEngine {
             .await
     }
 
+    /// Maps `lines` through the loader's `onLines` export for `run_loader`: on `run_loader`'s
+    /// places and the loader pool, never the stream lane's, under the lane's time limit. The
+    /// run is never allowed a CLI source, a stream or an event.
+    async fn run_loader_lines(
+        &self,
+        request: LoaderRequest,
+        lines: String,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        let request = LoaderRequest {
+            allowed_cli: Some(Vec::new()),
+            events: LoaderEvents::default(),
+            may_stream: false,
+            ..request
+        };
+        self.submit(Admission::RunLoader, None, request, None, Some(lines))
+            .await
+    }
+
     fn list_sources(&self) -> SourceCatalog {
         self.sources.list_sources()
     }
@@ -472,6 +507,8 @@ fn spawn_worker(
 /// A worker serving a run, and the run's caller.
 struct Running {
     worker: Worker,
+    /// The caps the run went under, for the summary of a run given up on.
+    limits: LoaderLimits,
     /// When the run is given up, or `None` if that instant can't be represented.
     due: Option<Instant>,
     reply: oneshot::Sender<Result<LoaderRun, LoaderEngineError>>,
@@ -551,6 +588,7 @@ impl Supervisor<'_> {
             if self.running[at].due.is_some_and(|due| due <= now) {
                 let Running {
                     worker,
+                    limits,
                     reply,
                     ticket,
                     ..
@@ -558,11 +596,7 @@ impl Supervisor<'_> {
                 self.given_up.push(Arc::clone(&worker.ended));
                 drop(worker);
                 let abandoned = (
-                    failed(
-                        RunErrorCode::TimeLimit,
-                        abandoned_summary(&self.limits),
-                        None,
-                    ),
+                    failed(RunErrorCode::TimeLimit, abandoned_summary(&limits), None),
                     Trace::new(),
                     None,
                 );
@@ -652,6 +686,7 @@ impl Supervisor<'_> {
                 fence,
                 lines,
             } = job;
+            let limits = self.limits.for_run(lines.is_some());
             if worker
                 .requests
                 .send(WorkerRequest {
@@ -665,9 +700,10 @@ impl Supervisor<'_> {
                 answer(reply, ticket, Err(stopped()), self.wall);
                 continue;
             }
-            let wait = self.limits.time_limit.saturating_add(self.limits.grace);
+            let wait = limits.time_limit.saturating_add(limits.grace);
             self.running.push(Running {
                 worker,
+                limits,
                 due: Instant::now().checked_add(wait),
                 reply,
                 ticket,

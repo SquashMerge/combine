@@ -693,6 +693,11 @@ fn list_panels_and_panel_status_show_ref_params_levels_run_generation_policy(era
     assert_eq!(status["run"]["last"]["outcome"], "ok");
     assert_eq!(status["run"]["last"]["records"], 0);
     assert_eq!(status["run"]["last_good"]["mark"], "current");
+    assert_eq!(
+        status["run"].get("stream"),
+        Some(&Value::Null),
+        "a panel that doesn't stream says so"
+    );
 
     let listed = world.wire.tool("list_panels", json!({}));
     assert_eq!(listed.body["count"], 1);

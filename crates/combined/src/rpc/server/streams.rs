@@ -10,10 +10,10 @@ use tokio::sync::mpsc;
 
 use super::Server;
 use crate::core::{
-    line_text, Append, Layouts, Line, RunInputs, Scheduler, StreamEffect, StreamInbox, StreamKey,
-    StreamLimits, StreamResult, StreamWorld, Streams,
+    line_text, Append, Layouts, Line, PluginPanelStatus, RunInputs, Scheduler, StreamEffect,
+    StreamInbox, StreamKey, StreamLimits, StreamResult, StreamWorld, Streams,
 };
-use crate::model::{EntryState, Millis, SourceMode};
+use crate::model::{EntryState, Millis, PanelId, SourceMode, SpaceId};
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderRun, Monotonic, RunningCommand, SettingsSnapshot,
     SettingsWatch, StreamEnd, StreamLine, StreamRequest, StreamRunner, StreamSink, StreamSpec,
@@ -485,6 +485,34 @@ impl Server {
                 self.stream_armed = true;
             }
             None => self.stream_armed = false,
+        }
+    }
+
+    /// Fills in the stream of each of `space`'s plugin panel statuses that has one: where it
+    /// stands now, read from the streams without changing them.
+    pub(super) fn add_stream_status(&self, space: &SpaceId, statuses: &mut [PluginPanelStatus]) {
+        let Some(host) = self.stream_host.as_ref() else {
+            return;
+        };
+        let now = self.clock.now();
+        let wall_now_ms = self.wall.now_unix_ms();
+        let world = ServerWorld {
+            layouts: &self.layouts,
+            scheduler: &self.scheduler,
+            settings: host.settings(),
+        };
+        for status in statuses {
+            let Some(run) = status.run.as_mut() else {
+                continue;
+            };
+            let Ok(panel) = PanelId::new(status.panel.as_str()) else {
+                continue;
+            };
+            let key = StreamKey {
+                space: space.clone(),
+                panel,
+            };
+            run.stream = host.streams.status(&key, now, wall_now_ms, &world);
         }
     }
 

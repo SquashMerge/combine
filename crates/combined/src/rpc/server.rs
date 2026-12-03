@@ -1575,6 +1575,7 @@ impl Server {
             inbox: self.inbox_tx.clone(),
             audit: Arc::clone(&self.audit),
             loader: Arc::clone(&self.loader_engine),
+            wall: Arc::clone(&self.wall),
             options: McpOptions {
                 wait: self.options.mcp_wait,
                 poll: self.options.mcp_poll,
@@ -2954,7 +2955,9 @@ impl Server {
             }
             PanelCall::PluginPanels { space, reply } => {
                 self.sync_scheduler_space(&space);
-                PanelAnswer::PluginPanels(reply, Ok(self.scheduler.statuses(&space, now)))
+                let mut statuses = self.scheduler.statuses(&space, now);
+                self.add_stream_status(&space, &mut statuses);
+                PanelAnswer::PluginPanels(reply, Ok(statuses))
             }
             PanelCall::Refresh {
                 space,

@@ -66,6 +66,17 @@ pub trait PanelApi {
             "this panel API runs no loader engine".to_owned(),
         ))
     }
+    /// Maps sample lines through a loader's `onLines`, as a stream's batch would be, and waits
+    /// for it; `texts` are the lines' text, read now.
+    fn run_lines(
+        &self,
+        _request: LoaderRequest,
+        _texts: &[String],
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        Err(LoaderEngineError::Unavailable(
+            "this panel API runs no loader engine".to_owned(),
+        ))
+    }
     /// The CLI sources a loader may call; an API with none lists none.
     fn list_sources(&self) -> SourceCatalog {
         SourceCatalog::default()

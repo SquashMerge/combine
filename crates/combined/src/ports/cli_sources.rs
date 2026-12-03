@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::model::{ArgWord, EntryState, OutputFormat, Slot, SpaceId};
+use crate::model::{ArgWord, EntryState, OutputFormat, Slot, SourceMode, SpaceId};
 use crate::ports::loader_engine::{TraceEntry, TraceKind, TraceOutcome};
 use crate::ports::settings_watch::SettingsState;
 
@@ -147,6 +147,8 @@ pub struct CatalogEntry {
     pub args: Vec<ArgWord>,
     pub slots: Vec<(String, Slot)>,
     pub env_names: Vec<String>,
+    /// `Run` for `ctx.cli.run`, `Stream` for `ctx.cli.stream`.
+    pub mode: SourceMode,
     pub output: OutputFormat,
     pub timeout_ms: u64,
     pub ttl_ms: u64,

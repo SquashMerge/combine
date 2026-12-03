@@ -652,6 +652,88 @@ fn shutdown_kills_every_stream_before_it_returns() {
     );
 }
 
+/// The panel's `run.stream` in `panel_status`, polled until `done` holds.
+fn stream_status(rig: &mut Rig, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = rig
+            .mcp
+            .tool("panel_status", json!({"panel": rig.panel.clone()}));
+        assert!(!status.is_error, "{:?}", status.body);
+        let stream = status.body["run"]["stream"].clone();
+        if done(&stream) {
+            return stream;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stream never got to it: {stream}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn panel_status_shows_where_the_stream_stands() {
+    let limits = StreamLimits {
+        restart_first_ms: 60_000,
+        ..short_grace()
+    };
+    let mut rig = Rig::start(&approve_all(ENTRY), limits);
+    let listed = rig.mcp.call("tools/list", json!({}));
+    let described = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "panel_status")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for needle in [
+        "run.stream",
+        "reload_backoff",
+        "waiting_for_place",
+        "lines_dropped",
+    ] {
+        assert!(described.contains(needle), "{needle}");
+    }
+    rig.place_and_approve();
+    let before = rig
+        .mcp
+        .tool("panel_status", json!({"panel": rig.panel.clone()}));
+    assert!(before.body["run"].is_object(), "{:?}", before.body);
+    assert_eq!(
+        before.body["run"]["stream"],
+        Value::Null,
+        "a panel with no stream yet"
+    );
+
+    rig.finish_with_stream(0, false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.feed_lines(3);
+    rig.appends(3);
+    let running = stream_status(&mut rig, |stream| stream["appended"] == 3);
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["label"], "tail");
+    assert!(running["started_ms"].is_u64(), "{running}");
+    assert_eq!(running["retry_in_ms"], Value::Null);
+    assert_eq!(running["lines_dropped"], 0);
+    assert_eq!(running.as_object().unwrap().len(), 6, "{running}");
+
+    rig.runner.end(0, StreamEnd::Exited(1));
+    let restarting = stream_status(&mut rig, |stream| stream["state"] != "running");
+    assert_eq!(restarting["state"], "restarting");
+    let retry = restarting["retry_in_ms"].as_u64().expect("a wait left");
+    assert!((1..=60_000).contains(&retry), "{retry}");
+    assert_eq!(restarting["started_ms"], Value::Null);
+
+    rig.client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    let stopped = stream_status(&mut rig, |stream| stream["state"] != "restarting");
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["appended"], 0);
+}
+
 #[test]
 fn an_ended_process_is_restarted_after_its_backoff() {
     let mut rig = Rig::approved();

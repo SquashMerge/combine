@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use super::descriptor::{ColumnType, Descriptor, XAxis};
@@ -12,7 +13,7 @@ use super::schema::{child, valid_url, Violation};
 use super::time::{format_rfc3339_ms, parse_rfc3339, parse_rfc3339_ms};
 use crate::core::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
 use crate::model::json_len;
-use crate::ports::{LoaderOutput, LoaderRun, RunErrorCode, Trace, NOT_APPROVED};
+use crate::ports::{LoaderOutput, LoaderRun, RunErrorCode, Trace, LINES_RECORDS_MAX, NOT_APPROVED};
 
 pub const RESULT_MAX_BYTES: usize = 983_040;
 pub const RESULT_MAX_DEPTH: usize = 32;
@@ -132,6 +133,51 @@ pub fn finish_run(
             }
         }
     }
+}
+
+/// Reports what an `onLines` run came to, by the stream's rules: `undefined` is no records, an
+/// array of at most [`LINES_RECORDS_MAX`] records is checked as a bare-array result is, and
+/// anything else is `invalid_output`. A stream appends the records of a valid report and drops
+/// the batch's lines otherwise; `run_loader` shows the report.
+pub fn finish_lines_run(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    run: &LoaderRun,
+) -> RunReport {
+    let invalid = |summary: String| {
+        RunReport::Failed(RunFailure {
+            code: RunErrorCode::InvalidOutput,
+            summary,
+            loader_message: None,
+            index: None,
+            pointer: None,
+        })
+    };
+    let count = match &run.output {
+        LoaderOutput::NoValue => {
+            let none = LoaderRun {
+                output: LoaderOutput::Returned("[]".to_owned()),
+                ..run.clone()
+            };
+            return finish_run(registry, descriptor, &none);
+        }
+        LoaderOutput::Returned(text) => match serde_json::from_str::<Vec<&RawValue>>(text) {
+            Ok(records) => records.len(),
+            Err(_) => {
+                return invalid(format!(
+                    "onLines must return an array of at most {LINES_RECORDS_MAX} records, or \
+                     undefined for none"
+                ))
+            }
+        },
+        _ => return finish_run(registry, descriptor, run),
+    };
+    if count > LINES_RECORDS_MAX {
+        return invalid(format!(
+            "onLines returned {count} records; a batch maps to at most {LINES_RECORDS_MAX}"
+        ));
+    }
+    finish_run(registry, descriptor, run)
 }
 
 /// The most characters of the first loader error's message an `empty_with_errors` summary keeps.

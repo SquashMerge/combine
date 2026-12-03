@@ -161,3 +161,103 @@ fn a_result_nested_too_deep_to_write_says_so_not_a_cycle(era: Era) {
 }
 
 both_eras!(a_result_nested_too_deep_to_write_says_so_not_a_cycle);
+
+const ON_LINES: &str = r#"export default async function load(ctx) { throw new Error("load ran"); }
+export async function onLines(ctx, lines) {
+  return lines.map(line => ({ at: line.at, text: ctx.params.prefix + line.text, level: "info" }));
+}"#;
+
+fn lines_arguments(source: &str, lines: Value) -> Value {
+    json!({"source": source, "type": "combine/log@1", "params": {"prefix": "> "}, "lines": lines})
+}
+
+fn run_loader_maps_sample_lines_through_on_lines(era: Era) {
+    let (rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let run = wire.tool(
+        "run_loader",
+        lines_arguments(ON_LINES, json!(["one", "two\u{1b}[0m"])),
+    );
+    assert!(!run.is_error, "{:?}", run.body);
+    assert_eq!(run.body["outcome"], "ok", "{:?}", run.body);
+    assert_eq!(run.body["counts"], json!({"records": 2, "errors": 0}));
+    assert_eq!(
+        run.body["records"],
+        json!([
+            {"at": "2023-11-14T22:13:20.000Z", "text": "> one", "level": "info"},
+            {"at": "2023-11-14T22:13:20.000Z", "text": "> two\\u001B[0m", "level": "info"},
+        ])
+    );
+    assert_eq!(run.body["trace"], json!({"entries": [], "dropped": 0}));
+    assert!(rig.list_ids().is_empty());
+}
+
+both_eras!(run_loader_maps_sample_lines_through_on_lines);
+
+fn run_loader_lines_answer_as_a_stream_would_take_them(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let mapper = |body: &str| format!("export async function onLines(ctx, lines) {{ {body} }}");
+    let none = wire.tool(
+        "run_loader",
+        lines_arguments(&mapper("return undefined;"), json!(["a"])),
+    );
+    assert_eq!(none.body["outcome"], "ok", "{:?}", none.body);
+    assert_eq!(none.body["counts"], json!({"records": 0, "errors": 0}));
+
+    let at = r#"{ at: "2023-11-14T22:00:00Z", text: "x" }"#;
+    for (body, message) in [
+        (
+            format!("return Array.from({{ length: 101 }}, () => ({at}));"),
+            "onLines returned 101 records; a batch maps to at most 100",
+        ),
+        (
+            format!("return {{ records: [{at}] }};"),
+            "onLines must return an array of at most 100 records, or undefined for none",
+        ),
+    ] {
+        let run = wire.tool("run_loader", lines_arguments(&mapper(&body), json!(["a"])));
+        assert_eq!(run.body["outcome"], "failed", "{:?}", run.body);
+        assert_eq!(run.body["error"]["code"], "invalid_output");
+        assert_eq!(run.body["error"]["message"], message);
+    }
+
+    let bad = wire.tool(
+        "run_loader",
+        lines_arguments(&mapper(r#"return [{ text: "no at" }];"#), json!(["a"])),
+    );
+    assert_eq!(
+        bad.body["error"]["code"], "invalid_output",
+        "{:?}",
+        bad.body
+    );
+
+    let missing = wire.tool("run_loader", lines_arguments(LOG_LOADER, json!(["a"])));
+    assert_eq!(missing.body["error"]["code"], "loader_error");
+    assert_eq!(
+        missing.body["error"]["message"],
+        "the loader exports no onLines function"
+    );
+}
+
+both_eras!(run_loader_lines_answer_as_a_stream_would_take_them);
+
+fn run_loader_lines_have_the_stream_lanes_time_limit(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let spin = "export async function onLines(ctx, lines) { for (;;) {} }";
+    let started = std::time::Instant::now();
+    let run = wire.tool("run_loader", lines_arguments(spin, json!(["a"])));
+    assert_eq!(run.body["outcome"], "failed", "{:?}", run.body);
+    assert_eq!(run.body["error"]["code"], "time_limit");
+    assert_eq!(
+        run.body["error"]["message"],
+        "the loader ran past the time limit (100ms) and was stopped"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let next = wire.tool("run_loader", log_arguments(LOG_LOADER));
+    assert_eq!(next.body["outcome"], "ok", "{:?}", next.body);
+}
+
+both_eras!(run_loader_lines_have_the_stream_lanes_time_limit);

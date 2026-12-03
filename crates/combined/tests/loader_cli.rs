@@ -11,7 +11,7 @@ use combined::core::{
     empty_with_errors_summary, finish_run, Descriptor, DescriptorSpec, RecordTypeRegistry,
     RunReport,
 };
-use combined::model::{EntryState, OutputFormat, SpaceId};
+use combined::model::{EntryState, OutputFormat, SourceMode, SpaceId};
 use combined::ports::{
     CatalogEntry, CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, LoaderEngine,
     LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun, RunErrorCode, SettingsState,
@@ -348,6 +348,7 @@ async fn list_sources_comes_from_the_sources() {
             args: Vec::new(),
             slots: Vec::new(),
             env_names: vec!["TOKEN".to_owned()],
+            mode: SourceMode::Run,
             output: OutputFormat::Text,
             timeout_ms: 8_000,
             ttl_ms: 10_000,
