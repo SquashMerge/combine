@@ -147,6 +147,12 @@ impl StreamInbox {
         self.lock().gen = gen;
     }
 
+    /// Whether `gen` is the process generation the inbox keeps lines of: false once a stop
+    /// cleared it or a newer process began.
+    pub fn is_current(&self, gen: u64) -> bool {
+        self.lock().gen == gen
+    }
+
     /// Keeps the line if the rate bucket has a token and the inbox has room, else counts it
     /// dropped. A line of another generation is ignored. True when the loop should be woken:
     /// the inbox went from empty to non-empty, or reached a batch.
@@ -229,10 +235,12 @@ pub trait StreamWorld {
 /// What the server does for the streams.
 #[derive(Debug)]
 pub enum StreamEffect {
-    /// Starts the process; `inbox.begin(gen)` first.
+    /// Starts the process; `inbox.begin(gen)` first. `spec` is the entry the stream's run
+    /// resolved, for the approval check just before the spawn.
     Start {
         key: StreamKey,
         gen: u64,
+        spec: StreamSpec,
         command: StreamCommand,
         inbox: Arc<StreamInbox>,
     },
@@ -609,6 +617,16 @@ impl Streams {
         })
     }
 
+    /// How many streams are kept, running or not.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// No stream is kept.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Stops every stream and forgets them all.
     pub fn stop_all(&mut self) {
         for (key, entry) in std::mem::take(&mut self.entries) {
@@ -662,16 +680,17 @@ impl Streams {
         entry.reload_pending = false;
     }
 
-    /// Starts the process of `entry`, which is out of the map or a map entry's twin.
+    /// Starts the process of `entry`, which is out of the map or a map entry's twin. The watch
+    /// grace is the stream's, not the process's: a restart while unwatched keeps its deadline.
     fn start(&mut self, key: &StreamKey, entry: &mut Entry, now: Millis) {
         let gen = self.next_gen;
         self.next_gen += 1;
         entry.gen = gen;
         entry.run = Run::Running { since: now };
-        entry.unwatched_since = None;
         self.effects.push(StreamEffect::Start {
             key: key.clone(),
             gen,
+            spec: entry.spec.clone(),
             command: StreamCommand {
                 program: entry.spec.program.clone(),
                 args: entry.spec.args.clone(),
@@ -752,7 +771,8 @@ impl Streams {
 
     /// Cuts every batch of `key`'s inbox that is due at `now`: the oldest line has waited its
     /// window, or a whole batch waits. A stream that maps lines itself has one batch in
-    /// flight, and cuts the next when its answer lands.
+    /// flight, and cuts the next when its answer lands. With no line waiting, it announces
+    /// the lines dropped since the last append.
     fn pump(&mut self, key: &StreamKey, now: Millis) {
         let limits = &self.limits;
         let Some(entry) = self.entries.get_mut(key) else {
@@ -767,6 +787,12 @@ impl Streams {
             }
             let (waiting, oldest) = entry.inbox.waiting();
             let Some(oldest) = oldest else {
+                // No line waits, so no batch will carry lines dropped meanwhile: they go out now,
+                // in an append with no records, on whatever pass finds them (at the latest the
+                // housekeeping tick).
+                let (_, dropped) = entry.inbox.take(0);
+                entry.lines_dropped = entry.lines_dropped.saturating_add(dropped);
+                emit(key, entry, Vec::new(), limits, &mut self.effects);
                 return;
             };
             let window_over = now >= oldest.saturating_add(Millis(limits.batch_window_ms));

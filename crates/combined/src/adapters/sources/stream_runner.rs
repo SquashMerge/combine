@@ -68,6 +68,10 @@ impl Gate {
         }
     }
 
+    fn admits(&self) -> bool {
+        self.sink.admits()
+    }
+
     fn end(&self, end: StreamEnd) {
         let mut closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
         if !*closed {
@@ -124,6 +128,11 @@ fn supervise(
     if dirs.check_dir(space, "").is_err() {
         return StreamEnd::Spawn;
     }
+    // The folder check can block. A cancel or a lost approval that came meanwhile is seen here,
+    // just before the spawn, so it never starts the command. Nothing else is sent before then.
+    if matches!(events.try_recv(), Ok(Event::Cancel)) || !gate.admits() {
+        return StreamEnd::Stopped;
+    }
     let mut process = command_setup(
         &command.program,
         &command.args,
@@ -165,6 +174,10 @@ fn supervise(
     loop {
         if eof {
             if let Some(code) = exit {
+                // The leader is gone and stdout closed, but what it started in its group, with
+                // its own output elsewhere, may live on; the handle goes with this end, so the
+                // group goes now.
+                kill_group(pid);
                 return match code {
                     Some(code) => StreamEnd::Exited(code),
                     None => StreamEnd::Signal,

@@ -310,6 +310,36 @@ fn drops_reach_the_next_append() {
     assert_eq!(streams.result(&key, 7).unwrap().lines_dropped, 20);
 }
 
+#[test]
+fn drops_into_an_empty_inbox_reach_clients_on_the_next_tick() {
+    let (key, mut streams, world, gen, inbox) = started(false, "[]");
+    // The burst goes in a batch at a time, each drained at once.
+    for batch in 0..4 {
+        push_lines(&inbox, gen, batch * 100, 100, 0);
+        streams.lines_waiting(&key, gen, Millis(0));
+    }
+    let sent = appends(streams.take_effects());
+    assert_eq!(sent.iter().map(|a| a.records.len()).sum::<usize>(), 400);
+    assert!(sent.iter().all(|a| a.lines_dropped == 0));
+    assert_eq!(inbox.waiting().0, 0);
+    // The bucket is empty: these are dropped, none waits, and no wake is asked for.
+    assert!(!push_lines(&inbox, gen, 400, 25, 0));
+    assert_eq!(inbox.waiting().0, 0);
+    // The housekeeping tick.
+    streams.tick(Millis(1), &world);
+    let sent = appends(streams.take_effects());
+    let [append] = &sent[..] else {
+        panic!("expected one append, got {sent:?}");
+    };
+    assert!(append.records.is_empty());
+    assert_eq!(append.from_seq, 400);
+    assert_eq!(append.lines_dropped, 25);
+    assert_eq!(streams.result(&key, 7).unwrap().lines_dropped, 25);
+    // Told once.
+    streams.tick(Millis(2), &world);
+    assert!(streams.take_effects().is_empty());
+}
+
 // batching with onLines
 
 #[test]
@@ -756,6 +786,30 @@ fn an_unwatched_stream_stops_after_the_grace_unless_watched_again() {
 }
 
 #[test]
+fn a_restart_during_the_watch_grace_keeps_its_deadline() {
+    let (key, mut streams, world, gen, _inbox) = started(false, "[]");
+    world.watch(&key, false);
+    streams.sync(Millis(100), &world);
+    assert_eq!(streams.next_deadline(), Some(Millis(10_100)));
+    streams.ended(&key, gen, StreamEnd::Exited(0), Millis(7_000), &world);
+    streams.tick(Millis(8_000), &world);
+    let effects = streams.take_effects();
+    let [StreamEffect::Start { gen: restarted, .. }] = effects[..] else {
+        panic!("expected a restart, got {effects:?}");
+    };
+    assert_eq!(streams.next_deadline(), Some(Millis(10_100)));
+    streams.tick(Millis(10_099), &world);
+    assert!(streams.take_effects().is_empty());
+    streams.tick(Millis(10_100), &world);
+    let effects = streams.take_effects();
+    assert!(
+        matches!(effects[..], [StreamEffect::Stop { gen: g, .. }] if g == restarted),
+        "expected the restarted process stopped at 10,100 ms, got {effects:?}"
+    );
+    assert!(streams.result(&key, 7).is_none());
+}
+
+#[test]
 fn eight_streams_run_per_host_and_the_rest_wait_oldest_first() {
     let world = World::new();
     let mut streams = Streams::new(StreamLimits::production());
@@ -953,4 +1007,48 @@ fn stop_all_stops_every_running_stream() {
     streams.stop_all();
     assert!(matches!(streams.take_effects()[..], [StreamEffect::Stop { gen: g, .. }] if g == gen));
     assert_eq!(streams.next_deadline(), None);
+}
+
+#[test]
+fn the_start_carries_its_spec_and_removed_panels_leave_nothing_kept() {
+    let world = World::new();
+    let mut streams = Streams::new(StreamLimits::production());
+    let mut id = 0;
+    for round in 0..50u32 {
+        let key = key(round);
+        id += 1;
+        world.watch(&key, true);
+        world.base(&key, Some(id));
+        let program = format!("tail-{round}");
+        land(
+            &mut streams,
+            &key,
+            id,
+            "[]",
+            spec(&program),
+            false,
+            Millis(u64::from(round)),
+            &world,
+        );
+        let effects = streams.take_effects();
+        let [StreamEffect::Start {
+            key: started,
+            spec: carried,
+            ..
+        }] = &effects[..]
+        else {
+            panic!("expected one start, got {effects:?}");
+        };
+        assert_eq!(started, &key);
+        assert_eq!(carried, &spec(&program));
+        // The panel goes: its last good result is dropped.
+        world.watch(&key, false);
+        world.base(&key, None);
+        streams.sync(Millis(u64::from(round)), &world);
+        assert!(matches!(
+            streams.take_effects()[..],
+            [StreamEffect::Stop { .. }]
+        ));
+        assert!(streams.is_empty(), "round {round} kept {}", streams.len());
+    }
 }

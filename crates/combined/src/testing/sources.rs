@@ -188,6 +188,12 @@ impl FakeStreamRunner {
         self.sink(i).line(line);
     }
 
+    /// What the `i`th command's sink answers when a runner asks, just before a spawn, whether
+    /// it may start. Panics when there is no such start.
+    pub fn admits(&self, i: usize) -> bool {
+        self.sink(i).admits()
+    }
+
     /// Ends the `i`th command with `end`, on the calling thread. Panics when there is no such
     /// start.
     pub fn end(&self, i: usize, end: StreamEnd) {

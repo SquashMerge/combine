@@ -63,8 +63,6 @@ pub(super) struct StreamHost {
     monotonic: Arc<dyn Monotonic>,
     wall: Arc<dyn WallClock>,
     running: BTreeMap<StreamKey, (u64, Box<dyn RunningCommand>)>,
-    /// The entry each stream's last run resolved, for the approval check before a start.
-    specs: BTreeMap<StreamKey, StreamSpec>,
 }
 
 impl StreamHost {
@@ -81,7 +79,6 @@ impl StreamHost {
             monotonic,
             wall,
             running: BTreeMap::new(),
-            specs: BTreeMap::new(),
         }
     }
 
@@ -106,14 +103,6 @@ impl StreamHost {
         now: Millis,
         world: &dyn StreamWorld,
     ) {
-        match &request {
-            Some(request) => {
-                self.specs.insert(key.clone(), request.spec.clone());
-            }
-            None => {
-                self.specs.remove(&key);
-            }
-        }
         self.streams
             .result_landed(key, base_id, base_text, request, inputs, now, world);
     }
@@ -166,16 +155,13 @@ impl StreamHost {
                     StreamEffect::Start {
                         key,
                         gen,
+                        spec,
                         command,
                         inbox,
                     } => {
                         // The entry is checked once more against the settings of this moment,
                         // so a command whose approval went never starts.
-                        let approved = self
-                            .specs
-                            .get(&key)
-                            .is_some_and(|spec| approves(&self.parts.settings.current(), spec));
-                        if !approved {
+                        if !approves(&self.parts.settings.current(), &spec) {
                             self.streams
                                 .ended(&key, gen, StreamEnd::Stopped, now, world);
                             continue;
@@ -184,6 +170,8 @@ impl StreamHost {
                         let sink = InboxSink {
                             key: key.clone(),
                             gen,
+                            spec,
+                            settings: Arc::clone(&self.parts.settings),
                             inbox,
                             wake: self.wake.clone(),
                             monotonic: Arc::clone(&self.monotonic),
@@ -235,7 +223,6 @@ impl StreamHost {
         for (_, (_, handle)) in std::mem::take(&mut self.running) {
             handle.cancel();
         }
-        self.specs.clear();
     }
 }
 
@@ -252,6 +239,9 @@ fn approves(settings: &SettingsSnapshot, spec: &StreamSpec) -> bool {
 struct InboxSink {
     key: StreamKey,
     gen: u64,
+    /// The entry the stream's run resolved, and the allowlist to check it against at the spawn.
+    spec: StreamSpec,
+    settings: Arc<dyn SettingsWatch>,
     inbox: Arc<StreamInbox>,
     wake: mpsc::UnboundedSender<StreamWake>,
     monotonic: Arc<dyn Monotonic>,
@@ -271,6 +261,12 @@ impl StreamSink for InboxSink {
                 gen: self.gen,
             });
         }
+    }
+
+    /// Still this stream's current process (no stop or newer start since), and its entry still
+    /// approved with the hash its run saw, in the newest settings.
+    fn admits(&self) -> bool {
+        self.inbox.is_current(self.gen) && approves(&self.settings.current(), &self.spec)
     }
 
     fn ended(&self, end: StreamEnd) {
