@@ -149,7 +149,10 @@ fn the_client_has_two_new_requests() {
         .map(|(_, message, _)| message.type_name())
         .filter(|name| !v11_requests.contains(name) && !["input", "automatic_reply"].contains(name))
         .collect();
-    assert_eq!(decoded, ["create_and_place", "save_setting"]);
+    assert_eq!(
+        decoded,
+        ["create_and_place", "save_setting", "end_subscription"]
+    );
 }
 
 #[test]
