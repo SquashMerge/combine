@@ -15,10 +15,14 @@ use combine_protocol::{
     ApprovePanel, ClientMessage, CreateAndPlace, CreatedBy, DaemonMessage, ErrorCode,
     PanelLifetime, ParamSource, PluginAvailability, RequestId, SettingsState, SpacePlugins,
 };
-use combined::model::{Origin, Scope};
+use combined::model::{Origin, Scope, SpaceId};
 use combined::ports::{FileStore, StoreError};
+use combined::rpc::ServeOptions;
 use combined::testing::MemoryFileStore;
-use panel_support::{watch_panels, PanelServerConfig, Race, RacingStore, StallingStore, WAIT};
+use daemon_support::wait_until;
+use panel_support::{
+    watch_panels, PanelServerConfig, Race, RacingStore, StallingStore, StoreOp, WAIT,
+};
 use picker_support::{Outside, Picker, LOADER, QUIET, SETTINGS, TWO_TILES};
 use serde_json::json;
 use std::sync::Arc;
@@ -327,6 +331,134 @@ fn space_plugins_follows_panels_and_is_pushed_on_install_and_settings_change_onl
         &picker_support::settings_text(json!({"jira.project": "A"})),
     );
     assert!(next_listing(&client, QUIET).is_none());
+}
+
+/// How many reads of `path` the store has seen.
+fn reads_of(store: &StallingStore, path: &str) -> usize {
+    store
+        .log()
+        .iter()
+        .filter(|op| **op == StoreOp::Read(path.to_owned()))
+        .count()
+}
+
+const LOCK: &str = "plugins.lock.json";
+
+/// Edits the space's settings and pins jira to another hash, raising no change event.
+fn edit_settings_and_lock(store: &MemoryFileStore, space: &SpaceId) {
+    store.write_quiet(
+        space,
+        SETTINGS,
+        picker_support::settings_text(json!({"jira.project": "A"})).into_bytes(),
+    );
+    let lock =
+        json!({"version": 1, "plugins": {"jira": {"release": "1.2.0", "hash": "a".repeat(64)}}});
+    store.write_quiet(space, LOCK, lock.to_string().into_bytes());
+}
+
+fn shows_the_edits(listing: &SpacePlugins) -> bool {
+    listing.settings.state == SettingsState::Loaded
+        && listing.plugins[0].availability == PluginAvailability::LockfileMismatch
+}
+
+/// A picker over a [`StallingStore`], built from `options`, with `setup` run on it before the
+/// project becomes a space, and the memory store under it.
+fn stalling_picker(
+    options: ServeOptions,
+    setup: impl FnOnce(&StallingStore, &MemoryFileStore, &SpaceId),
+) -> (Picker, Arc<StallingStore>, Arc<MemoryFileStore>) {
+    let memory = Arc::new(MemoryFileStore::new());
+    let stalling = Arc::new(StallingStore::new(Arc::clone(&memory)));
+    let served: Arc<dyn FileStore> = stalling.clone();
+    let mut picker = Picker::start_after(
+        PanelServerConfig {
+            served: Some(served),
+            options,
+            ..PanelServerConfig::default()
+        },
+        |outside| setup(&stalling, &memory, outside.space()),
+    );
+    picker.rig.store = Arc::clone(&memory);
+    (picker, stalling, memory)
+}
+
+#[test]
+fn settings_and_lock_edited_before_the_space_is_first_watched_are_read_once_it_is() {
+    let mut held = None;
+    let (mut picker, stalling, memory) =
+        stalling_picker(ServeOptions::default(), |stalling, _, space| {
+            held = Some(stalling.stall_watch(space));
+        });
+    assert!(
+        wait_until(WAIT, || stalling.entered()),
+        "the space's first watch never started"
+    );
+    assert!(
+        wait_until(WAIT, || reads_of(&stalling, SETTINGS) >= 1
+            && reads_of(&stalling, LOCK) >= 1),
+        "the space's first reads never ran"
+    );
+
+    // Edits made before the watch is in place raise no event.
+    edit_settings_and_lock(&memory, &picker.space);
+    held.expect("a held watch").release();
+
+    picker.watch();
+    let listing = listing_until(&picker, shows_the_edits);
+    assert_eq!(listing.settings.values.len(), 1);
+}
+
+/// A picker whose space's watches are refused until the memory store's refusal is cleared,
+/// retried every 100 ms.
+fn refused_picker() -> (Picker, Arc<StallingStore>, Arc<MemoryFileStore>) {
+    stalling_picker(
+        ServeOptions {
+            watch_retry: Duration::from_millis(100),
+            ..ServeOptions::default()
+        },
+        |_, memory, space| {
+            memory.fail_watch(space, Some(StoreError::Unavailable("refused".to_owned())));
+        },
+    )
+}
+
+#[test]
+fn settings_and_lock_edited_while_the_space_is_unwatched_are_read_when_its_watch_recovers() {
+    let (mut picker, _stalling, memory) = refused_picker();
+    picker.watch();
+    let first = picker.settled_listing();
+    assert_eq!(first.settings.state, SettingsState::Missing);
+
+    edit_settings_and_lock(&memory, &picker.space);
+    assert!(
+        picker.client.space_plugins(QUIET).is_none(),
+        "the edits were seen while the space was unwatched"
+    );
+
+    memory.fail_watch(&picker.space, None);
+    let listing = listing_until(&picker, shows_the_edits);
+    assert_eq!(listing.request, None);
+}
+
+#[test]
+fn a_watch_that_recovers_and_finds_the_settings_and_lock_unchanged_pushes_nothing() {
+    let (mut picker, stalling, memory) = refused_picker();
+    picker.watch();
+    picker.settled_listing();
+    assert!(picker.client.space_plugins(QUIET).is_none());
+    let settings = reads_of(&stalling, SETTINGS);
+    let lock = reads_of(&stalling, LOCK);
+
+    memory.fail_watch(&picker.space, None);
+    assert!(
+        wait_until(WAIT, || reads_of(&stalling, SETTINGS) > settings
+            && reads_of(&stalling, LOCK) > lock),
+        "the settings and the lock were never read again once the watch recovered"
+    );
+    assert!(
+        picker.client.space_plugins(QUIET).is_none(),
+        "a read that found nothing new was pushed"
+    );
 }
 
 fn next_listing(client: &combined::testing::WireClient, within: Duration) -> Option<SpacePlugins> {
