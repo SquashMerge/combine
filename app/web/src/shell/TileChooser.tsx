@@ -71,6 +71,18 @@ function outsideTerminal(element: Element | null): Element | null {
   return element?.closest('.terminal-view') ? null : element;
 }
 
+/** A press of Send: the version of Send's state when it began. */
+interface Press {
+  version: number;
+}
+
+/** Retires `press` after the current task, unless a newer press has taken its place by then. */
+function retireLater(record: { current: Press | null }, press: Press) {
+  setTimeout(() => {
+    if (record.current === press) record.current = null;
+  }, 0);
+}
+
 function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -211,9 +223,43 @@ export function TileChooser({
   if (sendVersion.current.state !== sendState) {
     sendVersion.current = { state: sendState, version: sendVersion.current.version + 1 };
   }
-  // The version at which the last press of Send began; null when no press was seen, such as a click
-  // from assistive technology, which then counts as begun now.
-  const pressedAt = useRef<number | null>(null);
+  // The press of Send under way, one record per input: a pointer click (`detail` above 0) is checked
+  // against the pointer press and a keyboard click (`detail` 0) against the key press, so one input
+  // never vouches for the other. A press that ends without a click is retired, and a click with no
+  // press seen, such as one from assistive technology, counts as begun now.
+  const pointerPress = useRef<Press | null>(null);
+  const keyPress = useRef<Press | null>(null);
+
+  // A pointer press ends at the pointer's release, wherever that is: a click on Send follows the
+  // release in the same task, so the record is retired just after, whether a click came or not.
+  useEffect(() => {
+    function release() {
+      const press = pointerPress.current;
+      if (press !== null) retireLater(pointerPress, press);
+    }
+    function cancelPress() {
+      pointerPress.current = null;
+    }
+    window.addEventListener('pointerup', release, true);
+    window.addEventListener('pointercancel', cancelPress, true);
+    return () => {
+      window.removeEventListener('pointerup', release, true);
+      window.removeEventListener('pointercancel', cancelPress, true);
+    };
+  }, []);
+
+  /** The click on Send: it sends only if the press that made it began at Send's current state. */
+  function onSendClick(event: MouseEvent<HTMLButtonElement>) {
+    const record = event.detail > 0 ? pointerPress : keyPress;
+    const press = record.current;
+    record.current = null;
+    if (heldKeyClick(event)) return;
+    if (press !== null && press.version !== sendVersion.current.version) {
+      staleSend();
+      return;
+    }
+    void send();
+  }
 
   function firstEnabledOption(): HTMLElement | null {
     return (
@@ -522,22 +568,21 @@ export function TileChooser({
               type="button"
               aria-disabled={sendDisabled}
               onPointerDown={() => {
-                pressedAt.current = sendVersion.current.version;
+                pointerPress.current = { version: sendVersion.current.version };
               }}
               onKeyDown={(event) => {
-                if (!event.repeat && isActivationKey(event.key)) pressedAt.current = sendVersion.current.version;
+                if (!event.repeat && isActivationKey(event.key)) keyPress.current = { version: sendVersion.current.version };
                 onButtonKeyDown(event);
               }}
-              onClick={(event) => {
-                const began = pressedAt.current;
-                pressedAt.current = null;
-                if (heldKeyClick(event)) return;
-                if (began !== null && began !== sendVersion.current.version) {
-                  staleSend();
-                  return;
-                }
-                void send();
+              onKeyUp={() => {
+                // Space clicks on its release, in the same task: retire the press just after.
+                const press = keyPress.current;
+                if (press !== null) retireLater(keyPress, press);
               }}
+              onBlur={() => {
+                keyPress.current = null;
+              }}
+              onClick={onSendClick}
             >
               {sending ? 'Sending…' : 'Send'}
             </button>

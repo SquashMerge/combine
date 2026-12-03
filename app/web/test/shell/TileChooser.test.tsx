@@ -687,6 +687,72 @@ describe('TileChooser Describe step', () => {
       expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:agent']);
     });
 
+    /** Lets a press retired after its task go. */
+    const nextTask = () => act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+
+    it('a_stale_pointer_release_sends_nothing_though_a_space_press_began_after_the_change', async () => {
+      const view = await lost();
+      fireEvent.pointerDown(button('Send'));
+      view.live(OTHER);
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to codex');
+      // Send has the focus and Space goes down while the pointer is still down.
+      fireEvent.keyDown(button('Send'), { key: ' ' });
+      fireEvent.pointerUp(button('Send'));
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to codex');
+      // The Space press began after codex was shown: its release sends, once.
+      fireEvent.keyUp(button('Send'), { key: ' ' });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:other']);
+    });
+
+    it('a_key_press_does_not_vouch_for_a_pointer_click_or_the_other_way_round', async () => {
+      const view = await lost();
+      fireEvent.keyDown(button('Send'), { key: 'Enter' });
+      fireEvent.pointerDown(button('Send'));
+      view.live(OTHER);
+      fireEvent.pointerDown(button('Send'));
+      // The stale key press still counts against a keyboard click, whatever the pointer did.
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(1);
+    });
+
+    it.each([
+      ['released_off_send', () => fireEvent.pointerUp(screen.getByRole('heading', { name: 'Add to this tile' }))],
+      ['cancelled', () => fireEvent.pointerCancel(button('Send'))],
+    ])('a_pointer_press_%s_never_counts_against_the_next_click_only_activation', async (_name, end) => {
+      const view = await lost();
+      fireEvent.pointerDown(button('Send'));
+      end();
+      await nextTask();
+      view.live(ENABLED);
+      act(() => button('Send').click());
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:agent']);
+      expect(screen.queryByText('Press Send again to send to claude.')).toBeNull();
+    });
+
+    it.each([
+      ['released_without_a_click', () => fireEvent.keyUp(button('Send'), { key: 'Enter' })],
+      ['left_by_blur', () => fireEvent.blur(button('Send'))],
+    ])('a_key_press_%s_never_counts_against_the_next_click_only_activation', async (_name, end) => {
+      const view = await lost();
+      fireEvent.keyDown(button('Send'), { key: 'Enter' });
+      end();
+      await nextTask();
+      view.live(ENABLED);
+      act(() => button('Send').click());
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:agent']);
+    });
+
     it.each([' ', 'Enter'])('a_key_press_%j_on_an_enabled_send_sends_once', async (key) => {
       const view = await toDescribe();
       type('a chart');

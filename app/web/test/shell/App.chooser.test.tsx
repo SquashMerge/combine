@@ -684,6 +684,42 @@ describe('App tile chooser Describe', () => {
       expect(promptPort.calls.map((call) => call.expected)).toEqual([{ connectionNumber: '2', instance: INSTANCE }]);
     });
 
+    it('a_stale_pointer_release_sends_nothing_though_space_went_down_after_claude_returned_on_another_connection', async () => {
+      const { hostsPort, promptPort } = await lostAtSend();
+      fireEvent.pointerDown(sendButton());
+      act(() => hostsPort.push(claudeBack('2', '3')));
+      await act(async () => {});
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to claude');
+      fireEvent.keyDown(sendButton(), { key: ' ' });
+      fireEvent.pointerUp(sendButton());
+      await act(async () => {
+        fireEvent.click(sendButton(), { detail: 1 });
+      });
+      expect(promptPort.calls).toHaveLength(0);
+      // The Space press began on the shown recipient: its release sends, once.
+      await act(async () => {
+        fireEvent.keyUp(sendButton(), { key: ' ' });
+        fireEvent.click(sendButton(), { detail: 0 });
+      });
+      expect(promptPort.calls.map((call) => call.expected)).toEqual([{ connectionNumber: '2', instance: INSTANCE }]);
+      expect(chooser()).toBeNull();
+    });
+
+    it('a_pointer_press_dragged_off_send_never_counts_against_the_first_click_only_activation', async () => {
+      const { hostsPort, promptPort } = await lostAtSend();
+      fireEvent.pointerDown(sendButton());
+      fireEvent.pointerUp(within(chooser() as HTMLElement).getByRole('heading', { name: 'Add to this tile' }));
+      await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+      act(() => hostsPort.push(claudeBack('1', '3')));
+      await act(async () => {});
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      await act(async () => {
+        sendButton().click();
+      });
+      expect(promptPort.calls.map((call) => call.terminal)).toEqual(['a1']);
+      expect(chooser()).toBeNull();
+    });
+
     it('enter_held_while_send_was_disabled_sends_nothing_when_the_same_claude_returns', async () => {
       const { hostsPort, promptPort } = await lostAtSend();
       fireEvent.keyDown(sendButton(), { key: 'Enter' });
