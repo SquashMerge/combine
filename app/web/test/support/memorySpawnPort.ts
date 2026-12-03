@@ -1,6 +1,6 @@
 import type { SpawnPort } from '../../src/ipc/port';
 import type { HostId, TermId } from '../../src/model/ids';
-import type { SpawnSource, TemplateList } from '../../src/model/spawn';
+import type { SpawnSource, SpawnedTerminal, TemplateList } from '../../src/model/spawn';
 
 export type SpawnCall =
   | { method: 'listTemplates'; hostId: HostId; space: string }
@@ -23,9 +23,13 @@ export const emptyTemplateList = (space = '/work'): TemplateList => ({
 export class MemorySpawnPort implements SpawnPort {
   readonly calls: SpawnCall[] = [];
   private listScript: Script<TemplateList> = { kind: 'ok', value: emptyTemplateList() };
-  private spawnScript: Script<TermId> = { kind: 'ok', value: 'hc:t1' as TermId };
+  private spawnScript: Script<SpawnedTerminal>;
   private readonly pendingLists: Deferred<TemplateList>[] = [];
-  private readonly pendingSpawns: Deferred<TermId>[] = [];
+  private readonly pendingSpawns: Deferred<SpawnedTerminal>[] = [];
+
+  constructor(private readonly instance: string | null = null) {
+    this.spawnScript = { kind: 'ok', value: { terminal: 'hc:t1' as TermId, instance } };
+  }
 
   listCalls(): Extract<SpawnCall, { method: 'listTemplates' }>[] {
     return this.calls.filter((c) => c.method === 'listTemplates');
@@ -50,9 +54,9 @@ export class MemorySpawnPort implements SpawnPort {
     this.listScript = { kind: 'defer' };
   }
 
-  /** Every later `spawnTerminal` answers with this terminal. */
-  setSpawned(terminal: TermId): void {
-    this.spawnScript = { kind: 'ok', value: terminal };
+  /** Every later `spawnTerminal` answers with this terminal and the backend instance that started it. */
+  setSpawned(terminal: TermId, instance: string | null = this.instance): void {
+    this.spawnScript = { kind: 'ok', value: { terminal, instance } };
   }
 
   /** Every later `spawnTerminal` rejects with this message, or with this error itself. */
@@ -85,8 +89,8 @@ export class MemorySpawnPort implements SpawnPort {
     this.take(this.pendingLists, index).reject(new Error(message));
   }
 
-  resolveSpawn(terminal: TermId, index = 0): void {
-    this.take(this.pendingSpawns, index).resolve(terminal);
+  resolveSpawn(terminal: TermId, index = 0, instance: string | null = this.instance): void {
+    this.take(this.pendingSpawns, index).resolve({ terminal, instance });
   }
 
   rejectSpawn(message: string, index = 0): void {
@@ -98,7 +102,7 @@ export class MemorySpawnPort implements SpawnPort {
     return this.answer(this.listScript, this.pendingLists);
   }
 
-  spawnTerminal(hostId: HostId, space: string, source: SpawnSource): Promise<TermId> {
+  spawnTerminal(hostId: HostId, space: string, source: SpawnSource): Promise<SpawnedTerminal> {
     this.calls.push({ method: 'spawnTerminal', hostId, space, source });
     return this.answer(this.spawnScript, this.pendingSpawns);
   }

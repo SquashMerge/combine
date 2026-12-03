@@ -56,6 +56,7 @@ fn summary(info: &TerminalInfo) -> TerminalSummary {
             msg: a.msg.clone(),
             turn: DecimalU64(a.turn),
         }),
+        subscribed: info.subscribed,
     }
 }
 
@@ -76,7 +77,9 @@ fn name_of(info: &TerminalInfo) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use combine_protocol::{AgentInfo, AgentKind, AgentState, BackendInfo, SpaceInfo, SpaceKind};
+    use combine_protocol::{
+        AgentInfo, AgentKind, AgentState, BackendInfo, SpaceInfo, SpaceKind, SubscriptionDelivery,
+    };
 
     use super::super::testing::{host_id, HOST_A};
     use super::*;
@@ -183,6 +186,7 @@ mod tests {
                         command: "/usr/bin/claude --resume".to_string(),
                         state: TerminalState::Running,
                         agent: None,
+                        subscribed: None,
                     },
                     TerminalSummary {
                         id: TermId("t2".to_string()),
@@ -190,6 +194,7 @@ mod tests {
                         command: "zsh".to_string(),
                         state: TerminalState::Exited,
                         agent: None,
+                        subscribed: None,
                     },
                 ],
             }]
@@ -266,6 +271,24 @@ mod tests {
         assert_eq!(
             one(info("t1", &["zsh"], &[], WireState::Running)).agent,
             None
+        );
+    }
+
+    #[test]
+    fn summary_carries_the_subscription_delivery() {
+        let delivered = |subscribed| {
+            let mut terminal = info("t1", &["claude"], &[], WireState::Running);
+            terminal.subscribed = subscribed;
+            serde_json::to_value(one(terminal).subscribed).expect("json")
+        };
+        assert_eq!(delivered(None), serde_json::Value::Null);
+        assert_eq!(
+            delivered(Some(SubscriptionDelivery::Prompt)),
+            serde_json::json!("prompt")
+        );
+        assert_eq!(
+            delivered(Some(SubscriptionDelivery::Stream)),
+            serde_json::json!("stream")
         );
     }
 

@@ -67,7 +67,7 @@ export function createTauriSpawnPort(): SpawnPort {
     },
     async spawnTerminal(hostId, space, source: SpawnSource) {
       const reply = await request(SPAWN_TERMINAL_COMMAND, hostId, { hostId, space, source });
-      if (reply.kind === 'spawned') return reply.terminal;
+      if (reply.kind === 'spawned') return { terminal: reply.terminal, instance: reply.instance };
       if (reply.kind === 'error') throw new SpawnError(reply.code, reply.message);
       throw new SpawnError(null, 'Unexpected reply from the host.');
     },

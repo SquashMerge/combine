@@ -201,7 +201,12 @@ impl SessionPhase for LivePhase {
                                 TerminalActionReply::PromptSent(sent),
                             );
                         }
-                        DaemonMessage::SubscriptionEnded(_) => {}
+                        DaemonMessage::SubscriptionEnded(ended) => {
+                            events.terminal_action_reply(
+                                host_id,
+                                TerminalActionReply::SubscriptionEnded(ended),
+                            );
+                        }
                         DaemonMessage::Templates(templates) => {
                             events.spawn_reply(host_id, SpawnReply::Templates(templates));
                         }

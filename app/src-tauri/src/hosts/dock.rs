@@ -138,6 +138,7 @@ mod tests {
             command: id.to_string(),
             state: TerminalState::Running,
             agent,
+            subscribed: None,
         }
     }
 

@@ -19,6 +19,7 @@ const AGENT = {
   command: 'claude',
   state: 'running' as const,
   agent: null,
+  subscribed: null,
 };
 const ENABLED: DescribeOption = { enabled: true, agent: AGENT, session: SESSION, label: 'claude' };
 

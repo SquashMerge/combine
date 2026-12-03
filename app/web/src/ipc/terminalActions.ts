@@ -12,6 +12,7 @@ import {
   parseTerminalActionEvent,
 } from '../model/terminalActions';
 import {
+  END_SUBSCRIPTION_COMMAND,
   END_TERMINAL_COMMAND,
   REMOVE_TERMINAL_COMMAND,
   SEND_PROMPT_COMMAND,
@@ -106,8 +107,26 @@ export function createTauriTerminalActionPort(): TerminalActionPort & PromptPort
     throw new TerminalActionError(null, 'Unexpected reply from the host.');
   }
 
+  async function endSubscription(
+    hostId: string,
+    space: string,
+    terminal: string,
+    expected: ActionSession,
+  ): Promise<boolean> {
+    const reply = await request(END_SUBSCRIPTION_COMMAND, hostId, {
+      hostId,
+      space,
+      terminal,
+      expected,
+    });
+    if (reply.kind === 'subscription_ended') return reply.ended;
+    if (reply.kind === 'error') throw new TerminalActionError(reply.code, reply.message);
+    throw new TerminalActionError(null, 'Unexpected reply from the host.');
+  }
+
   return {
     sendPrompt,
+    endSubscription,
     endTerminal: (hostId, space, terminal, expected) =>
       act(END_TERMINAL_COMMAND, hostId, space, terminal, expected),
     removeTerminal: (hostId, space, terminal, expected) =>

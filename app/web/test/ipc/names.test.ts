@@ -7,6 +7,7 @@ import {
   CLOSE_PANEL_COMMAND,
   CREATE_AND_PLACE_COMMAND,
   CSP_PROBE_REPORT_COMMAND,
+  END_SUBSCRIPTION_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
   GET_PANEL_COMMAND,
   GET_PANEL_RESULT_COMMAND,
@@ -81,6 +82,7 @@ const contract = JSON.parse(
     createAndPlace: string;
     saveSetting: string;
     sendPrompt: string;
+    endSubscription: string;
     cspProbeReport: string;
   };
 };
@@ -122,5 +124,6 @@ it('matches the shared ipc contract fixture', () => {
   expect(CREATE_AND_PLACE_COMMAND).toBe(contract.commands.createAndPlace);
   expect(SAVE_SETTING_COMMAND).toBe(contract.commands.saveSetting);
   expect(SEND_PROMPT_COMMAND).toBe(contract.commands.sendPrompt);
+  expect(END_SUBSCRIPTION_COMMAND).toBe(contract.commands.endSubscription);
   expect(CSP_PROBE_REPORT_COMMAND).toBe(contract.commands.cspProbeReport);
 });
