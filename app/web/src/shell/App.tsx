@@ -1050,6 +1050,25 @@ export function App({
     [actionableTerminal, sendTerminalAction],
   );
 
+  // Sends the request and changes nothing: the mark and the entry go when the push reports
+  // `subscribed: null`. No busy state, no focus move.
+  const stopEvents = useCallback(
+    (space: SpaceKey, id: TermId, origin: ActionSession) => {
+      if (terminalActionPort === undefined) return;
+      if (terminalActionSpace === null || !sameSpace(terminalActionSpace, space)) return;
+      const listed = listedTerminal(snapshotRef.current, space, id);
+      if (listed === null || listed.terminal.subscribed === null) return;
+      if (!sameSession(listed.session, origin)) return;
+      const spaceId = spaceKeyId(space);
+      setPanelActionError(null);
+      terminalActionPort.endSubscription(space.hostId, space.path, id, listed.session).catch((cause: unknown) => {
+        if (!mounted.current || selectedIdRef.current !== spaceId) return;
+        setPanelActionError(`Couldn't stop events for ${listed.terminal.name}: ${errorText(cause)}`);
+      });
+    },
+    [terminalActionPort, terminalActionSpace],
+  );
+
   const onTerminalAction = useCallback(
     (
       space: SpaceKey,
@@ -1236,6 +1255,7 @@ export function App({
         terminalActions={terminalActionSpace}
         onEndTerminal={askEnd}
         onRemoveTerminal={removeTerminal}
+        onStopEvents={stopEvents}
         blocked={
           shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
         }
@@ -1306,7 +1326,6 @@ export function App({
           space={shownChooser.space}
           tile={shownChooser.tile}
           connected={hostConnected}
-          listing={layout.plugins}
           describeNow={describeNow}
           describeLatest={describeLatest}
           keyHeld={shownChooser.keyHeld}
@@ -1315,15 +1334,9 @@ export function App({
             setChooser(null);
             openPicker(shownChooser.space, shownChooser.tile, byKey && enterDown.current, shownChooser.awaitingSplit, opener);
           }}
-          onSpawned={(terminal) => {
+          onSpawned={(terminal, instance) => {
             setChooser(null);
-            pinWhenListed({
-              space: shownChooser.space,
-              tile: shownChooser.tile,
-              terminal,
-              instance:
-                snapshotRef.current?.hosts.find((host) => host.hostId === shownChooser.space.hostId)?.backend?.instance ?? null,
-            });
+            pinWhenListed({ space: shownChooser.space, tile: shownChooser.tile, terminal, instance });
           }}
           onSent={() => setChooser(null)}
           onUnsubmitted={(label) => {

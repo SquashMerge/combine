@@ -1,7 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
-import type { PluginEntry, SpacePlugins } from '../../src/model/panels';
 import type { SpaceKey } from '../../src/model/space';
 import type { TemplateList } from '../../src/model/spawn';
 import { type DescribeOption, describeRequest } from '../../src/model/tileChooser';
@@ -23,23 +22,6 @@ const AGENT = {
 };
 const ENABLED: DescribeOption = { enabled: true, agent: AGENT, session: SESSION, label: 'claude' };
 
-const plugin = (): PluginEntry => ({
-  name: 'gh',
-  major: 1,
-  release: '1.0.0',
-  scope: 'host',
-  description: null,
-  availability: 'available',
-  message: null,
-  types: [{ reference: 'gh@1/prs', panelType: 'prs', title: 'PRs', produces: 'table', params: [] }],
-});
-const LISTING: SpacePlugins = {
-  space: '/work',
-  plugins: [plugin()],
-  skipped: [],
-  settings: { state: 'loaded', values: new Map(), reason: null },
-};
-
 const templates = (): TemplateList => ({
   space: '/work',
   templates: [
@@ -58,7 +40,6 @@ const templates = (): TemplateList => ({
 });
 
 interface Over {
-  listing?: SpacePlugins | null;
   spawnPort?: MemorySpawnPort | null;
   promptPort?: MemoryPromptPort | null;
   describe?: DescribeOption;
@@ -83,7 +64,6 @@ function mount(over: Over = {}) {
       space={SPACE}
       tile="t1"
       connected
-      listing={over.listing === undefined ? LISTING : over.listing}
       spawnPort={spawnPort}
       promptPort={promptPort}
       describeNow={describeNow}
@@ -129,7 +109,7 @@ describe('TileChooser choices', () => {
     const dialog = screen.getByRole('dialog', { name: 'Add to this tile' });
     expect(dialog.getAttribute('aria-modal')).toBe('true');
     expect(option('herdr').textContent).toBe("Herdr terminalA shell or an agent from this space's templates");
-    expect(option('plugin').textContent).toBe('PluginA panel from an installed plugin');
+    expect(option('plugin').textContent).toBe('PluginA built-in panel or one from an installed plugin');
     expect(option('describe').textContent).toBe('Describe…Ask claude to build it');
     expect(document.activeElement).toBe(option('herdr'));
   });
@@ -137,12 +117,10 @@ describe('TileChooser choices', () => {
   it('a_disabled_option_shows_its_reason_stays_focusable_and_does_nothing', () => {
     const { onPlugin, spawnPort } = mount({
       spawnPort: null,
-      listing: { ...LISTING, plugins: [] },
       describe: { enabled: false, reason: 'No agent terminal in this space' },
     });
     const reasons: Record<string, string> = {
       herdr: "Terminals can't be started here",
-      plugin: 'No plugins installed',
       describe: 'No agent terminal in this space',
     };
     for (const [key, reason] of Object.entries(reasons)) {
@@ -162,13 +140,10 @@ describe('TileChooser choices', () => {
     expect(document.activeElement).toBe(option('describe'));
   });
 
-  it('focuses_cancel_when_no_option_is_enabled', () => {
-    mount({
-      spawnPort: null,
-      promptPort: null,
-      listing: { ...LISTING, plugins: [] },
-    });
-    expect(document.activeElement).toBe(button('Cancel'));
+  it('the_plugin_option_is_enabled_with_no_plugins', () => {
+    mount({ spawnPort: null, promptPort: null });
+    expect(isDisabled(option('plugin'))).toBe(false);
+    expect(document.activeElement).toBe(option('plugin'));
   });
 
   it('the_chooser_names_the_receiving_agent', async () => {
@@ -283,7 +258,7 @@ describe('TileChooser Herdr step', () => {
     await act(async () => {
       spawnPort.resolveSpawn('hc:t9' as TermId);
     });
-    expect(view.onSpawned).toHaveBeenCalledWith('hc:t9');
+    expect(view.onSpawned).toHaveBeenCalledWith('hc:t9', null);
     expect(document.activeElement).toBe(plus);
   });
 

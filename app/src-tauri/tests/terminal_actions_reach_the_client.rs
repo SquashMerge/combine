@@ -21,8 +21,8 @@ use combine_app::hosts::session::LayoutSink;
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_app::hosts::terminal_actions::TerminalActionReply;
 use combine_protocol::{
-    ClientMessage, EndTerminal, ErrorCode, HostId, LayoutSnapshot, RemoveTerminal, RequestId,
-    TermId, TerminalEnded, TerminalRemoved, WatchLayout,
+    ClientMessage, EndSubscription, EndTerminal, ErrorCode, HostId, LayoutSnapshot, RemoveTerminal,
+    RequestId, SubscriptionEnded, TermId, TerminalEnded, TerminalRemoved, WatchLayout,
 };
 use support::{write_hosts, PanelDaemon, ScratchDir};
 
@@ -212,4 +212,73 @@ fn terminal_actions_reach_the_client() {
     assert!(service.snapshot().hosts.iter().any(|view| {
         view.connection == ConnectionState::Connected && view.host_id.as_ref() == Some(&host)
     }));
+}
+
+#[test]
+fn end_subscription_reaches_the_client() {
+    let scratch = ScratchDir::new();
+    let mut daemon = PanelDaemon::new(&scratch, "subscriptions", HOST);
+    daemon.start();
+    let client_dir = scratch.path.join("client");
+    write_hosts(
+        &client_dir,
+        serde_json::json!([{ "name": "subscriptions", "socket": daemon.checked_socket() }]),
+    );
+    let (sink, replies) = RecordingActions::new();
+    let service = start_service(&client_dir, sink);
+    let space = daemon.space();
+    let host = daemon.host_id.clone();
+    let term = daemon.term.clone();
+
+    wait_until("the terminal to be listed running", || {
+        state_of(&service, &term) == Some(TerminalState::Running)
+    });
+    let outbound = service.outbound();
+    outbound
+        .send(&host, RequestKind::Layout, |request| {
+            ClientMessage::WatchLayout(WatchLayout {
+                request,
+                space: space.0.clone(),
+            })
+        })
+        .expect("send the watch");
+
+    let unsubscribed = outbound
+        .send(&host, RequestKind::TerminalAction, |request| {
+            ClientMessage::EndSubscription(EndSubscription {
+                request,
+                space: space.0.clone(),
+                terminal: term.clone(),
+            })
+        })
+        .expect("send the end_subscription");
+    assert_eq!(
+        next_reply(&replies, "the end_subscription"),
+        TerminalActionReply::SubscriptionEnded(SubscriptionEnded {
+            request: unsubscribed,
+            space: space.0.clone(),
+            terminal: term.clone(),
+            ended: false,
+        })
+    );
+
+    let nope = TermId("hc:nope".to_string());
+    let unknown = outbound
+        .send(&host, RequestKind::TerminalAction, |request| {
+            ClientMessage::EndSubscription(EndSubscription {
+                request,
+                space: space.0.clone(),
+                terminal: nope.clone(),
+            })
+        })
+        .expect("send the end_subscription");
+    let TerminalActionReply::Error {
+        request,
+        code,
+        message: _,
+    } = next_reply(&replies, "the refusal")
+    else {
+        panic!("an unlisted terminal has no subscription to end");
+    };
+    assert_eq!((request, code), (unknown, ErrorCode::UnknownTerminal));
 }

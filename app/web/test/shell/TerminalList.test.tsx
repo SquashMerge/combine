@@ -441,3 +441,72 @@ describe('a terminal row’s action', () => {
     expect(onTerminalAction).not.toHaveBeenCalled();
   });
 });
+
+describe('a terminal row’s events mark', () => {
+  const MARK = 'Combine types events here';
+  const marked = (delivery: 'prompt' | 'stream' | null) =>
+    space(HOST_A, '/src/alpha', [
+      terminal('t1', 'agent', 'claude', 'running', null, delivery),
+      terminal('t2', 'plain', 'zsh', 'running'),
+    ]);
+
+  function list(
+    shown: ReturnType<typeof space>,
+    change: Partial<ReturnType<typeof host>> = {},
+    connection: Parameters<typeof host>[2] = connected,
+  ) {
+    const element = (current: ReturnType<typeof space>) => (
+      <TerminalList
+        host={{ ...host('mac', HOST_A, connection, [current]), ...change }}
+        space={current}
+        active={new Map()}
+        seen={new Map()}
+        onSelectTerminal={() => undefined}
+      />
+    );
+    const view = render(element(shown));
+    return { ...view, show: (next: ReturnType<typeof space>) => view.rerender(element(next)) };
+  }
+
+  const entry = (id: string) =>
+    document.querySelector(`li[data-term-id="${id}"] button.terminal-entry`) as HTMLButtonElement;
+  const markOf = (id: string) => document.querySelector(`li[data-term-id="${id}"] [data-events-mark]`);
+
+  it.each(['prompt', 'stream'] as const)('a_subscribed_terminal_is_marked (%s)', (delivery) => {
+    list(marked(delivery));
+    const button = entry('t1');
+    const mark = document.getElementById(button.getAttribute('aria-describedby') ?? '');
+    expect(mark).not.toBeNull();
+    expect(mark?.getAttribute('data-events-mark')).toBe(delivery);
+    expect(mark?.getAttribute('role')).toBe('img');
+    expect(mark?.getAttribute('aria-label')).toBe(MARK);
+    expect(mark?.getAttribute('title')).toBe(MARK);
+    expect(mark?.parentElement).toBe(button.parentElement);
+    expect(button.contains(mark)).toBe(false);
+    expect(button.getAttribute('aria-label')).toBe('agent, claude, running');
+  });
+
+  it('an_unsubscribed_terminal_has_no_mark', () => {
+    list(marked('prompt'));
+    expect(markOf('t2')).toBeNull();
+    expect(entry('t2').hasAttribute('aria-describedby')).toBe(false);
+  });
+
+  it('no_mark_when_the_host_list_is_not_live', () => {
+    list(marked('prompt'), { spacesLive: false });
+    expect(markOf('t1')).toBeNull();
+    expect(entry('t1').hasAttribute('aria-describedby')).toBe(false);
+  });
+
+  it('a_focused_row_keeps_the_focus_as_its_mark_comes_and_goes', () => {
+    const { show } = list(marked(null));
+    entry('t1').focus();
+    expect(document.activeElement).toBe(entry('t1'));
+    show(marked('stream'));
+    expect(markOf('t1')).not.toBeNull();
+    expect(document.activeElement).toBe(entry('t1'));
+    show(marked(null));
+    expect(markOf('t1')).toBeNull();
+    expect(document.activeElement).toBe(entry('t1'));
+  });
+});

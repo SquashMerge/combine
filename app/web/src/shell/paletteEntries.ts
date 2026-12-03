@@ -23,7 +23,8 @@ export type PaletteAction =
   | { kind: 'add-panel'; space: SpaceKey; tile: string }
   | { kind: 'add-terminal'; space: SpaceKey }
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
-  | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession };
+  | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
+  | { kind: 'stop-events'; space: SpaceKey; terminalId: TermId; session: ActionSession };
 
 export interface PaletteEntry extends Searchable {
   id: string;
@@ -54,6 +55,7 @@ export interface PaletteHandlers {
     origin: ActionSession,
   ) => void;
   onRemoveTerminal?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
+  onStopEvents?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
 }
 
 /** The watched space's panels, as the shell knows them; `editable` is false while the layout is offline. */
@@ -190,26 +192,37 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
     for (const listed of host.spaces) {
       if (!sameSpace(listed.key, space)) continue;
       for (const terminal of listed.terminals) {
-        if (terminal.state !== 'running' && terminal.state !== 'exited') continue;
-        const running = terminal.state === 'running';
-        entries.push({
-          // The session is part of the ID, which keys the option: a new session replaces it.
-          id: `${running ? 'end' : 'remove'}-terminal:${key}:${terminal.id}:${sessionKey(session)}`,
-          group: GROUP_TERMINAL,
-          label: `${running ? 'End terminal…' : 'Remove terminal'}: ${terminal.name}`,
-          ...described([
-            `${host.name} `,
-            { code: folderName(space.path) },
-            ' ',
-            { code: terminal.command },
-          ]),
-          action: {
-            kind: running ? 'end-terminal' : 'remove-terminal',
-            space,
-            terminalId: terminal.id,
-            session,
-          },
-        });
+        const detail = described([
+          `${host.name} `,
+          { code: folderName(space.path) },
+          ' ',
+          { code: terminal.command },
+        ]);
+        if (terminal.state === 'running' || terminal.state === 'exited') {
+          const running = terminal.state === 'running';
+          entries.push({
+            // The session is part of the ID, which keys the option: a new session replaces it.
+            id: `${running ? 'end' : 'remove'}-terminal:${key}:${terminal.id}:${sessionKey(session)}`,
+            group: GROUP_TERMINAL,
+            label: `${running ? 'End terminal…' : 'Remove terminal'}: ${terminal.name}`,
+            ...detail,
+            action: {
+              kind: running ? 'end-terminal' : 'remove-terminal',
+              space,
+              terminalId: terminal.id,
+              session,
+            },
+          });
+        }
+        if (terminal.subscribed !== null) {
+          entries.push({
+            id: `stop-events:${key}:${terminal.id}:${sessionKey(session)}`,
+            group: GROUP_TERMINAL,
+            label: `Stop events: ${terminal.name}`,
+            ...detail,
+            action: { kind: 'stop-events', space, terminalId: terminal.id, session },
+          });
+        }
       }
     }
   }
@@ -331,6 +344,9 @@ export function runPaletteAction(
       return;
     case 'remove-terminal':
       handlers.onRemoveTerminal?.(action.space, action.terminalId, action.session);
+      return;
+    case 'stop-events':
+      handlers.onStopEvents?.(action.space, action.terminalId, action.session);
       return;
   }
 }

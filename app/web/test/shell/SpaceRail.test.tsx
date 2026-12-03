@@ -130,6 +130,14 @@ describe('SpaceRail', () => {
     expect(within(section).getByRole('button', { name: 'Retry' })).toBeTruthy();
   });
 
+  it('marks_the_subscribed_fixture_terminal_and_not_the_other', async () => {
+    await mount(new MemoryHostsPort(loadFixtureSnapshot()));
+    fireEvent.click(screen.getByRole('button', { name: 'Terminals in trellis' }));
+    const mark = document.querySelector('li[data-term-id="hc:t8"] [data-events-mark]');
+    expect(mark?.getAttribute('data-events-mark')).toBe('prompt');
+    expect(document.querySelector('li[data-term-id="hc:t9"] [data-events-mark]')).toBeNull();
+  });
+
   it('shows Retry only for failed hosts', async () => {
     await mount(new MemoryHostsPort(loadFixtureSnapshot()));
     const retries = screen.getAllByRole('button', { name: 'Retry' });
