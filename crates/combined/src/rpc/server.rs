@@ -553,6 +553,8 @@ struct Server {
     housekeeping: Interval,
     /// The spaces the file store could not watch, with the error of the last attempt.
     unwatched: BTreeMap<SpaceId, String>,
+    /// The spaces some watch has succeeded for, by the panels or a watch setup.
+    ever_watched: BTreeSet<SpaceId>,
     watch_retry: Interval,
     callers: Option<Arc<dyn CallerIdentity>>,
     audit: Arc<dyn McpAudit>,
@@ -766,6 +768,7 @@ pub async fn serve_watched(
         panel_answers: Vec::new(),
         housekeeping,
         unwatched: BTreeMap::new(),
+        ever_watched: BTreeSet::new(),
         watch_retry,
         callers: caller_identity,
         audit: mcp_audit,
@@ -2268,11 +2271,18 @@ impl Server {
 
     /// What the file store answered when asked to watch `space`. A refusal is remembered and
     /// retried every `watch_retry`, and logged when it starts or its text changes, not on every
-    /// retry.
+    /// retry. The space's first watch, and one that recovers, read its settings and lock again:
+    /// their first reads don't wait for the watch, and an edit made before it raised no event.
+    /// A later watch of a space already watched reads neither, so it holds no run of the space.
     fn watched(&mut self, space: &SpaceId, result: Result<(), StoreError>) {
         match result {
             Ok(()) => {
-                if self.unwatched.remove(space).is_some() {
+                let first = self.ever_watched.insert(space.clone());
+                let recovered = self.unwatched.remove(space).is_some();
+                if first || recovered {
+                    self.read_space_files(space);
+                }
+                if recovered {
                     eprintln!("combined: watching {} again", space.0);
                     // Edits made while it wasn't watched were never reported.
                     self.layouts.apply_change(space);
@@ -2321,7 +2331,8 @@ impl Server {
     }
 
     /// Reports what a watch setup found. A space watched for the first time is read again,
-    /// since an edit made while the watch was being set up raised no event; a recovery already
+    /// since an edit made while the watch was being set up raised no event: the layout here, and
+    /// its settings and lock in `watched` if this is the space's first watch. A recovery already
     /// re-reads the layout and the panels.
     fn apply_watch_setup(&mut self, setup: WatchSetup) {
         let ok = setup.result.is_ok();
@@ -2330,6 +2341,14 @@ impl Server {
         if ok && !recovered {
             self.layouts.apply_change(&setup.space);
         }
+    }
+
+    /// Reads the space's `settings.json` and `plugins.lock.json` again, as a change event to
+    /// each would. A read that finds what the scheduler holds changes nothing a client is shown.
+    fn read_space_files(&mut self, space: &SpaceId) {
+        self.scheduler
+            .space_file_changed(space, SpaceFile::Settings);
+        self.scheduler.space_file_changed(space, SpaceFile::Lock);
     }
 
     /// Takes what the layouts and the spawns asked for. A watch joins the watch-setup queue;

@@ -440,6 +440,11 @@ pub struct Outside<'a> {
 }
 
 impl Outside<'_> {
+    /// The space the files are in.
+    pub fn space(&self) -> &SpaceId {
+        self.space
+    }
+
     /// Writes a file under `.workspace/`.
     pub fn write(&self, path: &str, text: &str) {
         self.store
