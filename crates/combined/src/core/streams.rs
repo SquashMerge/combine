@@ -771,7 +771,8 @@ impl Streams {
 
     /// Cuts every batch of `key`'s inbox that is due at `now`: the oldest line has waited its
     /// window, or a whole batch waits. A stream that maps lines itself has one batch in
-    /// flight, and cuts the next when its answer lands.
+    /// flight, and cuts the next when its answer lands. With no line waiting, it announces
+    /// the lines dropped since the last append.
     fn pump(&mut self, key: &StreamKey, now: Millis) {
         let limits = &self.limits;
         let Some(entry) = self.entries.get_mut(key) else {
@@ -786,6 +787,12 @@ impl Streams {
             }
             let (waiting, oldest) = entry.inbox.waiting();
             let Some(oldest) = oldest else {
+                // No line waits, so no batch will carry lines dropped meanwhile: they go out now,
+                // in an append with no records, on whatever pass finds them (at the latest the
+                // housekeeping tick).
+                let (_, dropped) = entry.inbox.take(0);
+                entry.lines_dropped = entry.lines_dropped.saturating_add(dropped);
+                emit(key, entry, Vec::new(), limits, &mut self.effects);
                 return;
             };
             let window_over = now >= oldest.saturating_add(Millis(limits.batch_window_ms));

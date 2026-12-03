@@ -310,6 +310,36 @@ fn drops_reach_the_next_append() {
     assert_eq!(streams.result(&key, 7).unwrap().lines_dropped, 20);
 }
 
+#[test]
+fn drops_into_an_empty_inbox_reach_clients_on_the_next_tick() {
+    let (key, mut streams, world, gen, inbox) = started(false, "[]");
+    // The burst goes in a batch at a time, each drained at once.
+    for batch in 0..4 {
+        push_lines(&inbox, gen, batch * 100, 100, 0);
+        streams.lines_waiting(&key, gen, Millis(0));
+    }
+    let sent = appends(streams.take_effects());
+    assert_eq!(sent.iter().map(|a| a.records.len()).sum::<usize>(), 400);
+    assert!(sent.iter().all(|a| a.lines_dropped == 0));
+    assert_eq!(inbox.waiting().0, 0);
+    // The bucket is empty: these are dropped, none waits, and no wake is asked for.
+    assert!(!push_lines(&inbox, gen, 400, 25, 0));
+    assert_eq!(inbox.waiting().0, 0);
+    // The housekeeping tick.
+    streams.tick(Millis(1), &world);
+    let sent = appends(streams.take_effects());
+    let [append] = &sent[..] else {
+        panic!("expected one append, got {sent:?}");
+    };
+    assert!(append.records.is_empty());
+    assert_eq!(append.from_seq, 400);
+    assert_eq!(append.lines_dropped, 25);
+    assert_eq!(streams.result(&key, 7).unwrap().lines_dropped, 25);
+    // Told once.
+    streams.tick(Millis(2), &world);
+    assert!(streams.take_effects().is_empty());
+}
+
 // batching with onLines
 
 #[test]
