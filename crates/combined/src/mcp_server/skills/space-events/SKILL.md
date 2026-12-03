@@ -47,7 +47,7 @@ Refusals:
 - `no_agent_status`: the terminal must report agent status.
 - `not_supported`: the backend must support delivery, and the agent must be one verified to submit a multi-line paste once.
 
-A second call replaces the subscription and starts again at the head. A subscription ends with `unsubscribe_events` (which returns `ended`), when the MCP connection closes, when the terminal exits or stops reporting status, when its agent is no longer one verified for delivery, or when the daemon restarts. The subscribe call returns `space`, `terminal`, `topics` and `cursor`.
+A second call replaces the subscription and starts again at the head. A subscription ends with `unsubscribe_events` (which returns `ended`), when the user stops it from the Combine app (Stop events), when the MCP connection closes, when the terminal exits or stops reporting status, when its agent is no longer one verified for delivery, or when the daemon restarts. The subscribe call returns `space`, `terminal`, `topics` and `cursor`.
 
 Delivery:
 

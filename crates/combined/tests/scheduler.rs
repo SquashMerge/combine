@@ -3732,3 +3732,51 @@ fn only_combine_at_1_events_is_built_in() {
         );
     }
 }
+
+fn events_file(params: Params<'_>) -> PluginPanelFile {
+    PluginPanelFile {
+        reference: PluginRef::parse(EVENTS).unwrap(),
+        params: params
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), value.clone()))
+            .collect(),
+    }
+}
+
+#[test]
+fn check_place_takes_the_events_panel_as_check_create_does() {
+    let rig = Rig::new(spec());
+    let never_read = space("/work/never-read");
+    let cases: [(Params<'_>, bool); 6] = [
+        (&[("topics", json!("agent.* layout.changed"))], true),
+        (&[], false),
+        (&[("topics", json!(""))], false),
+        (&[("topics", json!("a  b"))], false),
+        (&[("topics", json!("x")), ("keep", json!(0))], false),
+        (&[("topics", json!("x")), ("keep", json!(201))], false),
+    ];
+    for (params, accepted) in cases {
+        let file = events_file(params);
+        let placed = rig.sched.check_place(&never_read, &file);
+        assert_eq!(placed, rig.sched.check_create(&never_read, &file));
+        assert_eq!(placed.is_ok(), accepted);
+    }
+    assert_eq!(
+        rig.sched.check_place(&never_read, &events_file(cases[0].0)),
+        Ok(String::new())
+    );
+}
+
+#[test]
+fn a_user_placed_events_panel_records_no_approval() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    events_panel(&mut rig, &a, "terminal.*", NONE);
+    rig.sched
+        .mark_user_created(&a, "e", rig.revision, "", Millis(rig.now), rig.wall);
+    rig.step();
+    assert!(rig
+        .other
+        .iter()
+        .all(|effect| !matches!(effect, SchedulerEffect::RecordApproval(_))));
+}

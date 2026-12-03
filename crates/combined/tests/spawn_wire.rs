@@ -102,6 +102,22 @@ fn spawn_shell_starts_in_project_root() {
 }
 
 #[test]
+fn spawned_names_the_backend_instance() {
+    let (rig, _store) = Rig::in_memory();
+    let mut client = rig.client();
+    let before = watch_terminals(&mut client, 1);
+
+    rig.spawn(&mut client, 2, SpawnSource::Shell);
+    let spawned = loop {
+        if let DaemonMessage::Spawned(reply) = client.recv() {
+            break reply;
+        }
+    };
+    assert_eq!(spawned.instance, Some("fake-core".to_owned()));
+    assert_eq!(spawned.instance, before.backend.instance);
+}
+
+#[test]
 fn spawn_template_runs_file_argv_env_labels_and_size() {
     let (rig, store) = Rig::in_memory();
     fs::create_dir_all(work_dir(&rig.scratch).join("sub")).unwrap();
