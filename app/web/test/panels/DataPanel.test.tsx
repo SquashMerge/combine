@@ -462,4 +462,103 @@ describe('DataPanel', () => {
       expect(document.activeElement).toBe(mounted.section().querySelector('[role="log"]'));
     });
   });
+
+  describe('a streaming log', () => {
+    const records = (from: number, count: number) =>
+      Array.from({ length: count }, (_, i) => ({ at: '10:00:00', text: `new ${from + i}` }));
+    const lineCount = (section: HTMLElement) => section.querySelectorAll('.records-log-line').length;
+
+    async function shownLog(resultId = '5') {
+      const mounted = mount(pluginEntry(resultId));
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(1));
+      act(() => mounted.port.resultSends[0]?.resolve(resultContent(resultId)));
+      await waitFor(() => expect(state(mounted.section())).toBe('current'));
+      return mounted;
+    }
+
+    function outsideInput(): HTMLInputElement {
+      const input = document.createElement('input');
+      document.body.append(input);
+      input.focus();
+      return input;
+    }
+
+    afterEach(() => document.body.replaceChildren());
+
+    it('draws_an_append_with_no_fetch_round_trip', async () => {
+      const { port, section } = await shownLog();
+      act(() => port.emitAppend(HOST, '/work', 'p', '5' as DecimalU64, '0' as DecimalU64, records(0, 3), '2' as DecimalU64));
+      expect(lineCount(section())).toBe(5);
+      expect(section().textContent).toContain('new 2');
+      expect(section().textContent).toContain('2 lines dropped');
+      expect(port.resultSends).toHaveLength(1);
+    });
+
+    it('ignores_an_append_for_another_panel_or_result', async () => {
+      const { port, section } = await shownLog();
+      act(() => port.emitAppend(HOST, '/work', 'other', '5' as DecimalU64, '0' as DecimalU64, records(0, 1)));
+      act(() => port.emitAppend(HOST, '/work', 'p', '9' as DecimalU64, '0' as DecimalU64, records(0, 1)));
+      expect(lineCount(section())).toBe(2);
+      expect(port.resultSends).toHaveLength(1);
+    });
+
+    it('holds_appends_while_paused_and_draws_them_on_resume', async () => {
+      const { port, section } = await shownLog();
+      const toggle = () => section().querySelector('.records-log-pause') as HTMLButtonElement;
+      toggle().click();
+      act(() => port.emitAppend(HOST, '/work', 'p', '5' as DecimalU64, '0' as DecimalU64, records(0, 3)));
+      await waitFor(() => expect(toggle().textContent).toBe('Paused · 3 new · Resume'));
+      expect(lineCount(section())).toBe(2);
+      toggle().click();
+      expect(lineCount(section())).toBe(5);
+      expect(port.resultSends).toHaveLength(1);
+    });
+
+    it('a_gap_pulls_the_result_again_and_leaves_the_focus_outside_alone', async () => {
+      const { port, section } = await shownLog();
+      const input = outsideInput();
+      const log = section().querySelector('.records-log');
+      act(() => port.emitAppend(HOST, '/work', 'p', '5' as DecimalU64, '4' as DecimalU64, records(0, 1)));
+      await waitFor(() => expect(port.resultSends).toHaveLength(2));
+      expect(port.resultSends[1]).toMatchObject({ resultId: '5' });
+      act(() => port.resultSends[1]?.resolve({ ...resultContent('5', 6), appended: '5' as DecimalU64 }));
+      await waitFor(() => expect(lineCount(section())).toBe(6));
+      expect(section().querySelector('.records-log')).not.toBe(log);
+      expect(document.activeElement).toBe(input);
+    });
+
+    it('a_gap_moves_the_focus_to_the_new_scroller_when_it_was_on_the_old_one', async () => {
+      const { port, section } = await shownLog();
+      const old = section().querySelector('[role="log"]') as HTMLElement;
+      old.focus();
+      act(() => port.emitAppend(HOST, '/work', 'p', '5' as DecimalU64, '4' as DecimalU64, records(0, 1)));
+      await waitFor(() => expect(port.resultSends).toHaveLength(2));
+      act(() => port.resultSends[1]?.resolve({ ...resultContent('5', 6), appended: '5' as DecimalU64 }));
+      await waitFor(() => expect(lineCount(section())).toBe(6));
+      const next = section().querySelector('[role="log"]');
+      expect(next).not.toBe(old);
+      expect(document.activeElement).toBe(next);
+    });
+
+    it('a_re_base_announcement_leaves_the_focus_outside_alone', async () => {
+      const mounted = await shownLog();
+      const input = outsideInput();
+      mounted.rerender(pluginEntry('6'));
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+      act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', 4)));
+      await waitFor(() => expect(lineCount(mounted.section())).toBe(4));
+      expect(document.activeElement).toBe(input);
+    });
+
+    it('a_render_with_buffered_appends_leaves_the_focus_outside_alone', async () => {
+      const mounted = mount(pluginEntry('5'));
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(1));
+      const input = outsideInput();
+      act(() => mounted.port.emitAppend(HOST, '/work', 'p', '5' as DecimalU64, '0' as DecimalU64, records(0, 3)));
+      act(() => mounted.port.resultSends[0]?.resolve(resultContent('5')));
+      await waitFor(() => expect(lineCount(mounted.section())).toBe(5));
+      expect(mounted.port.resultSends).toHaveLength(1);
+      expect(document.activeElement).toBe(input);
+    });
+  });
 });
