@@ -530,3 +530,118 @@ fn a_revocation_during_the_folder_check_starts_nothing() {
         assert!(!ran, "a command revoked during its folder check ran");
     }
 }
+
+/// The `/bin/cat` children of this test process: the runners' group keepers.
+fn keepers() -> Vec<String> {
+    let listing = Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=,ppid=,command="])
+        .output()
+        .unwrap();
+    let me = std::process::id().to_string();
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|row| {
+            let mut fields = row.split_whitespace();
+            let (pid, ppid) = (fields.next()?, fields.next()?);
+            let command: Vec<&str> = fields.collect();
+            (ppid == me && command == ["/bin/cat"]).then(|| pid.to_string())
+        })
+        .collect()
+}
+
+/// A sink whose `admits` says when it is entered, waits until the test lets it go, and admits.
+struct HeldAdmission {
+    heard: Mutex<mpsc::Sender<Heard>>,
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl StreamSink for HeldAdmission {
+    fn line(&self, line: StreamLine) {
+        let _ = self
+            .heard
+            .lock()
+            .unwrap()
+            .send(Heard::Line(line.bytes, line.cut));
+    }
+
+    fn ended(&self, end: StreamEnd) {
+        let _ = self.heard.lock().unwrap().send(Heard::End(end));
+    }
+
+    fn admits(&self) -> bool {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self.release.lock().unwrap().recv_timeout(BOUND);
+        true
+    }
+}
+
+#[test]
+fn a_cancel_while_admission_waits_starts_nothing_and_reaps_the_keeper() {
+    let rig = Rig::new();
+    // A program that doesn't exist: a spawn attempted at all ends `Spawn`.
+    let missing = rig.scratch.path().join("missing");
+    let (tx, rx) = mpsc::channel();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let running = runner().start(
+        rig.space(),
+        rig.command(missing.to_str().unwrap(), &[]),
+        Arc::new(HeldAdmission {
+            heard: Mutex::new(tx),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        }),
+    );
+    entered.recv_timeout(BOUND).expect("admission was asked");
+    let waiting = keepers();
+    assert!(!waiting.is_empty(), "the keeper starts before admission");
+    running.cancel();
+    release.send(()).unwrap();
+    assert_eq!(
+        Heards(rx).until_end(),
+        [Heard::End(StreamEnd::Stopped)],
+        "a command cancelled while admission waited was spawned"
+    );
+    assert!(
+        wait_until(BOUND, || waiting.iter().all(|pid| !alive(pid))),
+        "a keeper was left unreaped"
+    );
+}
+
+#[test]
+fn the_reader_lets_go_when_a_process_outside_the_group_holds_stdout() {
+    let rig = Rig::new();
+    let pids = rig.scratch.path().join("pids");
+    fs::create_dir(&pids).unwrap();
+    let outsider = pids.join("outsider");
+    // The child leaves the stream's process group, records its pid, then sleeps holding stdout.
+    let program = rig.script(
+        "outsider.sh",
+        &format!(
+            "/usr/bin/perl -e 'setpgrp(0, 0); open(my $f, \">\", \"$ARGV[0].tmp\") or die; print $f \"$$\\n\"; close($f); rename(\"$ARGV[0].tmp\", $ARGV[0]); exec(\"/bin/sleep\", \"300\")' {o} &\nwhile [ ! -f {o} ]; do /bin/sleep 0.05; done\necho ready",
+            o = outsider.display()
+        ),
+    );
+    let _reap_outsider = Reaper(outsider.clone());
+    let (tx, rx) = mpsc::channel();
+    let sink = Arc::new(Channel(std::sync::Mutex::new(tx)));
+    let running = runner().start(
+        rig.space(),
+        rig.command(&program, &[]),
+        Arc::clone(&sink) as Arc<dyn StreamSink>,
+    );
+    let heards = Heards(rx);
+    assert_eq!(
+        heards.until_end(),
+        [line("ready"), Heard::End(StreamEnd::Exited(0))]
+    );
+    drop(running);
+    assert!(
+        wait_until(Duration::from_secs(5), || Arc::strong_count(&sink) == 1),
+        "the reader kept the sink (and stdout) after the end"
+    );
+    // A process outside the stream's group is not the daemon's to kill.
+    let outsider_pid = read_pid(&outsider).expect("the child wrote its pid");
+    assert!(alive(&outsider_pid));
+}

@@ -8,11 +8,15 @@
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use mio::unix::pipe::Receiver;
+use mio::{Events, Interest, Poll, Token, Waker};
 
 use crate::model::SpaceId;
 use crate::ports::{
@@ -27,6 +31,10 @@ const DRAIN_WAIT: Duration = Duration::from_secs(1);
 
 /// The group keeper's program (see [`Keeper`]).
 const KEEPER_PROGRAM: &str = "/bin/cat";
+
+/// The reader's poll tokens: stdout readable, and the supervisor's wake.
+const STDOUT: Token = Token(0);
+const WAKE: Token = Token(1);
 
 /// What the helper threads and `cancel` tell the supervising thread.
 enum Event {
@@ -138,11 +146,6 @@ fn supervise(
     if dirs.check_dir(space, "").is_err() {
         return StreamEnd::Spawn;
     }
-    // The folder check can block. A cancel or a lost approval that came meanwhile is seen here,
-    // just before the spawn, so it never starts the command. Nothing else is sent before then.
-    if matches!(events.try_recv(), Ok(Event::Cancel)) || !gate.admits() {
-        return StreamEnd::Stopped;
-    }
     let Ok(keeper) = Keeper::start() else {
         return StreamEnd::Spawn;
     };
@@ -160,6 +163,14 @@ fn supervise(
             return StreamEnd::Spawn;
         }
     };
+    // The folder check and the keeper's start come first: what is left between the approval and
+    // the spawn is the checks themselves. A cancel that came meanwhile, or while `admits` waited,
+    // or a lost approval, starts nothing. Nothing else is sent before the spawn.
+    let cancelled = |events: &mpsc::Receiver<Event>| matches!(events.try_recv(), Ok(Event::Cancel));
+    if cancelled(events) || !gate.admits() || cancelled(events) {
+        keeper.end();
+        return StreamEnd::Stopped;
+    }
     let mut child = match process.spawn() {
         Ok(child) => child,
         Err(_) => {
@@ -168,32 +179,81 @@ fn supervise(
         }
     };
 
-    let stdout = child.stdout.take();
-    let reader_tx = events_tx.clone();
-    let reader_gate = Arc::clone(gate);
-    let reader = thread::Builder::new()
-        .name("combined-stream-out".to_string())
-        .spawn(move || {
-            let read_ok = match stdout {
-                Some(stdout) => read_lines(stdout, |line| reader_gate.line(line)).is_ok(),
-                None => false,
-            };
-            let _ = reader_tx.send(Event::Eof { read_ok });
-        });
+    let reader = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+        .and_then(|stdout| Reader::start(stdout, Arc::clone(gate), events_tx.clone()));
     let waiter = thread::Builder::new()
         .name("combined-stream-wait".to_string())
         .spawn(move || {
             let code = child.wait().ok().and_then(|status| status.code());
             let _ = events_tx.send(Event::Exited(code));
         });
-    if reader.is_err() || waiter.is_err() {
-        keeper.end();
-        return StreamEnd::Io;
-    }
+    // The waiter ends with the command: the group's kill at the latest.
+    let reader = match (reader, waiter) {
+        (Ok(reader), Ok(_waiter)) => reader,
+        (reader, _) => {
+            if let Ok(reader) = reader {
+                reader.stop();
+            }
+            keeper.end();
+            return StreamEnd::Io;
+        }
+    };
 
     let end = watch(&keeper, events);
+    // The reader lets go of stdout and the sink whoever still holds the pipe's other end.
+    reader.stop();
     keeper.end();
     end
+}
+
+/// The thread that reads the command's stdout into lines for the sink, through a poll the
+/// supervisor can wake, so it ends when told even while a process outside the group holds
+/// stdout open.
+struct Reader {
+    stop: Arc<AtomicBool>,
+    waker: Waker,
+    thread: JoinHandle<()>,
+}
+
+impl Reader {
+    fn start(
+        stdout: ChildStdout,
+        gate: Arc<Gate>,
+        events: mpsc::Sender<Event>,
+    ) -> io::Result<Reader> {
+        let poll = Poll::new()?;
+        let waker = Waker::new(poll.registry(), WAKE)?;
+        let mut stdout = Receiver::from(stdout);
+        stdout.set_nonblocking(true)?;
+        poll.registry()
+            .register(&mut stdout, STDOUT, Interest::READABLE)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = Arc::clone(&stop);
+            thread::Builder::new()
+                .name("combined-stream-out".to_string())
+                .spawn(move || {
+                    let read_ok = read_lines(poll, stdout, &stop, |line| gate.line(line)).is_ok();
+                    let _ = events.send(Event::Eof { read_ok });
+                })?
+        };
+        Ok(Reader {
+            stop,
+            waker,
+            thread,
+        })
+    }
+
+    /// Tells the thread to stop, wakes its poll and waits for it: once this returns, the pipe and
+    /// the thread's hold on the sink are gone.
+    fn stop(self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.waker.wake();
+        let _ = self.thread.join();
+    }
 }
 
 /// Waits for the command to end, and gives how it ended. The leader's exit ends it even while
@@ -225,8 +285,8 @@ fn watch(keeper: &Keeper, events: &mpsc::Receiver<Event>) -> StreamEnd {
 
 /// After the leader's exit and the group's kill: waits at most [`DRAIN_WAIT`] for the reader to
 /// reach the end of stdout, so the lines already written come before `end`. A holder of stdout
-/// outside the group can keep it open; the end is reported anyway, and the gate gives the sink
-/// no line after it.
+/// outside the group can keep it open; the end is reported anyway, the gate gives the sink no
+/// line after it, and the reader is stopped, letting go of the pipe and the sink.
 fn drain(events: &mpsc::Receiver<Event>, end: StreamEnd) -> StreamEnd {
     let give_up = Instant::now() + DRAIN_WAIT;
     loop {
@@ -282,20 +342,40 @@ impl Keeper {
     }
 }
 
-/// Reads `stdout` to its end and gives `emit` each line.
-fn read_lines(mut stdout: impl Read, mut emit: impl FnMut(StreamLine)) -> io::Result<()> {
+/// Reads `stdout` to its end, or until `stop` is set and the poll woken, and gives `emit` each
+/// line. A stop drops a last line without an end.
+fn read_lines(
+    mut poll: Poll,
+    mut stdout: Receiver,
+    stop: &AtomicBool,
+    mut emit: impl FnMut(StreamLine),
+) -> io::Result<()> {
     let mut splitter = LineSplitter::default();
     let mut chunk = vec![0u8; STREAM_READ_CHUNK_BYTES];
+    let mut events = Events::with_capacity(4);
     loop {
-        match stdout.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => splitter.push(&chunk[..read], &mut emit),
+        // The poll is edge-triggered: read until the pipe has nothing more.
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            match stdout.read(&mut chunk) {
+                Ok(0) => {
+                    splitter.finish(&mut emit);
+                    return Ok(());
+                }
+                Ok(read) => splitter.push(&chunk[..read], &mut emit),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        match poll.poll(&mut events, None) {
+            Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
-    splitter.finish(&mut emit);
-    Ok(())
 }
 
 /// Splits bytes into lines at CR, LF and CRLF, keeping at most [`STREAM_LINE_READ_MAX_BYTES`]

@@ -16,6 +16,9 @@ async-trait = "=0.1.92"
 futures = { version = "=0.3.34", default-features = false, features = ["std", "executor"] }
 # Only for the O_NONBLOCK and O_NOFOLLOW open flags of the file store's reads.
 libc = "=0.2.191"
+# Only for the stream runner's stdout: a pipe read through a poll a waker can interrupt. Already
+# in the tree through tokio's `net`, at this version and with these features.
+mio = { version = "=1.2.5", features = ["os-poll", "os-ext"] }
 notify = "=9.0.0"
 # Combine's own record schemas (patterns run in a linear-time engine), in core.
 regex = "=1.13.2"
