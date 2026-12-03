@@ -440,6 +440,59 @@ fn a_burst_with_on_lines_makes_four_sequential_maps() {
 }
 
 #[test]
+fn drops_into_an_empty_inbox_are_told_while_a_map_is_in_flight() {
+    let (key, mut streams, world, gen, inbox) = started(true, "[]");
+    let records = |batch: u64| {
+        let records: Vec<Value> = (0..100)
+            .map(|n| json!({"at": "2023-11-14T22:13:20.000Z", "text": format!("r{batch}-{n}")}))
+            .collect();
+        returned(Value::Array(records))
+    };
+    // The burst, a batch at a time; the last batch's map is held.
+    let mut held = None;
+    for batch in 0..4u64 {
+        push_lines(&inbox, gen, batch * 100, 100, 0);
+        streams.lines_waiting(&key, gen, Millis(0));
+        let effects = streams.take_effects();
+        let [StreamEffect::Map { batch: id, .. }] = effects[..] else {
+            panic!("expected one map, got {effects:?}");
+        };
+        if batch < 3 {
+            streams.mapped(&key, id, records(batch), Millis(0));
+            let sent = appends(streams.take_effects());
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].lines_dropped, 0);
+        } else {
+            held = Some(id);
+        }
+    }
+    assert_eq!(inbox.waiting().0, 0);
+    // The bucket is empty: these are dropped and none waits.
+    assert!(!push_lines(&inbox, gen, 400, 25, 0));
+    streams.tick(Millis(250), &world);
+    let sent = appends(streams.take_effects());
+    let [append] = &sent[..] else {
+        panic!("expected one append while the map is held, got {sent:?}");
+    };
+    assert!(append.records.is_empty());
+    assert_eq!(append.from_seq, 300);
+    assert_eq!(append.lines_dropped, 25);
+    assert_eq!(streams.result(&key, 7).unwrap().lines_dropped, 25);
+    // Told once.
+    streams.tick(Millis(500), &world);
+    assert!(streams.take_effects().is_empty());
+    // The held map lands and continues at the same sequence.
+    streams.mapped(&key, held.unwrap(), records(3), Millis(600));
+    let sent = appends(streams.take_effects());
+    let [append] = &sent[..] else {
+        panic!("expected the map's append, got {sent:?}");
+    };
+    assert_eq!(append.from_seq, 300);
+    assert_eq!(append.records.len(), 100);
+    assert_eq!(append.lines_dropped, 25);
+}
+
+#[test]
 fn failed_invalid_or_oversized_batches_count_as_dropped() {
     let (key, mut streams, world, gen, inbox) = started(true, "[]");
     let take_map = |streams: &mut Streams, at: u64, text: &str| {
