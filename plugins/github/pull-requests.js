@@ -1,6 +1,8 @@
 // The github plugin's Pull requests panel: the repository's open pull requests, from
 // `gh pr list`. Without a repo parameter gh runs in the space's folder and shows that folder's
 // repository (allowlist entry github-prs); with one it shows that repository (github-prs-repo).
+// An assignee parameter filters in gh: @me or a login through --assignee (github-prs-assigned),
+// none through --search no:assignee (github-prs-unassigned), each with a -repo form.
 import { ok } from "@combine/loader";
 
 const TYPE = "combine/row@1";
@@ -21,11 +23,10 @@ const PASSING = ["SUCCESS", "NEUTRAL", "SKIPPED"];
 const FAILING = ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
 
 export default async function load(ctx) {
-  const repo = repoOf(ctx.params);
-  const label = repo === null ? LABEL : LABEL + "-repo";
+  const { label, slots } = entryOf(LABEL, ctx.params, true);
   let prs;
   try {
-    prs = await ctx.cli.run(label, repo === null ? undefined : { repo });
+    prs = await ctx.cli.run(label, slots);
   } catch (error) {
     return failed(label, error);
   }
@@ -37,6 +38,7 @@ export default async function load(ctx) {
       number: pr.number,
       title: cut(text(pr.title), TITLE_BYTES),
       author: cut(text(pr.author && pr.author.login), TITLE_BYTES),
+      assignees: tags((pr.assignees || []).map((one) => text(one && one.login))),
       draft: pr.isDraft ? "Draft" : "Ready",
       review: REVIEWS[pr.reviewDecision] || "None",
       checks: checksOf(pr.statusCheckRollup),
@@ -73,10 +75,30 @@ function stateOf(check) {
 const TAGS_MAX = 16;
 const TAG_BYTES = 64;
 
-// The repository the panel names, or null for the space's own.
-function repoOf(params) {
-  const repo = params && typeof params.repo === "string" ? params.repo : "";
-  return repo === "" ? null : repo;
+// The allowlist entry a panel calls, and its slot values. `base` runs in the space's folder; a
+// repo parameter adds -repo and the repo slot. For a panel type that filters by assignee
+// (Issues and Pull requests, not Action runs, which has no such entries), an assignee
+// parameter adds -unassigned for none, else -assigned and the assignee slot (@me or a login).
+function entryOf(base, params, byAssignee) {
+  const repo = stringParam(params, "repo");
+  const assignee = byAssignee ? stringParam(params, "assignee") : "";
+  const slots = {};
+  let label = base;
+  if (assignee === "none") {
+    label += "-unassigned";
+  } else if (assignee !== "") {
+    label += "-assigned";
+    slots.assignee = assignee;
+  }
+  if (repo !== "") {
+    label += "-repo";
+    slots.repo = repo;
+  }
+  return { label, slots: Object.keys(slots).length === 0 ? undefined : slots };
+}
+
+function stringParam(params, name) {
+  return params && typeof params[name] === "string" ? params[name] : "";
 }
 
 // A gh failure as the loader contract reports one: no records and one error, so the panel
@@ -95,7 +117,7 @@ function failed(label, error) {
     code = "rate_limited";
     message = "gh failed recently, so the call waits out its backoff before it runs again";
   } else if (error.code === "bad_args") {
-    message = "the repository isn't owner/name, so the allowlist entry refused it";
+    message = "the repository isn't owner/name, or the assignee isn't @me or a GitHub login, so the allowlist entry refused it";
   } else if (said.indexOf("couldn't be started") >= 0) {
     message = "gh couldn't be started: check that the entry's program is where gh is installed on this host";
   } else if (said.indexOf("exited with status 4") >= 0) {
@@ -103,8 +125,9 @@ function failed(label, error) {
     message = "gh isn't signed in to GitHub on this host: run gh auth login";
   } else {
     message =
-      "gh failed: check that it is signed in (gh auth status) and that the space's folder is a " +
-      "GitHub repository, or set the github.repo space setting to owner/name";
+      "gh failed: check that it is signed in (gh auth status), that the space's folder is a " +
+      "GitHub repository or the github.repo space setting is owner/name, and that an assignee " +
+      "login names a GitHub user";
   }
   if (said !== "") message += " (" + said + ")";
   return ok(TYPE, [], { errors: [{ source: label, code, message: cut(message, 1024) }] });

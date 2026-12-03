@@ -3,8 +3,8 @@
 //! plugin store accept the shipped folder; each panel's loader, run by the real loader engine
 //! over a scripted `ctx.cli.run`, returns `combine/row@1` records the daemon's result checks
 //! accept, within the caps; gh failures become the loader contract's errors; and the allowlist
-//! entries in the plugin's README parse as host settings and match the manifest. Nothing here
-//! runs `gh`.
+//! entries in the plugin's README parse as host settings and match the manifest, for every
+//! repository and assignee form. Nothing here runs `gh`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -91,14 +91,22 @@ fn the_daemon_accepts_the_shipped_manifest() {
 
     let manifest = manifest();
     assert_eq!(manifest.name, "github");
-    assert_eq!(manifest.release, Release::parse("1.0.0").unwrap());
+    assert_eq!(manifest.release, Release::parse("1.1.0").unwrap());
     assert_eq!(
         manifest.capabilities,
         [
             "github-issues",
+            "github-issues-assigned",
+            "github-issues-assigned-repo",
             "github-issues-repo",
+            "github-issues-unassigned",
+            "github-issues-unassigned-repo",
             "github-prs",
+            "github-prs-assigned",
+            "github-prs-assigned-repo",
             "github-prs-repo",
+            "github-prs-unassigned",
+            "github-prs-unassigned-repo",
             "github-runs",
             "github-runs-repo"
         ]
@@ -114,9 +122,17 @@ fn the_daemon_accepts_the_shipped_manifest() {
             "{name}"
         );
         assert!(panel.paging.is_none(), "{name}");
-        assert!(panel.params.required.is_empty(), "{name}: repo is optional");
+        assert!(
+            panel.params.required.is_empty(),
+            "{name}: every parameter is optional"
+        );
         let names: Vec<&str> = panel.params.properties.keys().map(String::as_str).collect();
-        assert_eq!(names, ["repo"], "{name}");
+        if name == "action-runs" {
+            assert_eq!(names, ["repo"], "{name}");
+        } else {
+            assert_eq!(names, ["assignee", "repo"], "{name}");
+            check_assignee_param(name, &panel.params.properties["assignee"]);
+        }
         let repo = &panel.params.properties["repo"];
         assert_eq!(repo.setting.as_deref(), Some("github.repo"), "{name}");
         assert!(repo.default.is_none(), "{name}");
@@ -174,6 +190,62 @@ fn the_daemon_accepts_the_shipped_manifest() {
     }
 }
 
+/// The assignee parameter of Issues and Pull requests: empty, `@me`, `none` or a GitHub login.
+fn check_assignee_param(name: &str, assignee: &combined::model::ParamProperty) {
+    assert_eq!(
+        assignee.setting.as_deref(),
+        Some("github.assignee"),
+        "{name}"
+    );
+    assert!(assignee.default.is_none(), "{name}");
+    let longest = "a".repeat(39);
+    for good in [
+        "",
+        "@me",
+        "none",
+        "octocat",
+        "jason-squashmerge",
+        "a",
+        "0",
+        "A-1",
+        "a--b",
+        "a-",
+        &longest,
+    ] {
+        assert_eq!(
+            check_value(assignee, &json!(good)),
+            Ok(()),
+            "{name}: {good:?}"
+        );
+    }
+    // A login is 1 to 39 letters, digits and hyphens, not starting with one; nothing else
+    // reaches gh's --assignee, so no flag, search qualifier, space or second login does.
+    let too_long = "a".repeat(40);
+    for bad in [
+        "-a",
+        "--help",
+        "@you",
+        "@me ",
+        " @me",
+        "a b",
+        "a,b",
+        "a_b",
+        "a.b",
+        "no:assignee",
+        "assignee:x",
+        "a\nb",
+        "a\"",
+        "dependabot[bot]",
+        "\u{00e9}",
+        &too_long,
+    ] {
+        assert!(
+            check_value(assignee, &json!(bad)).is_err(),
+            "{name}: {bad:?}"
+        );
+    }
+}
+
 #[test]
 fn the_daemon_loads_the_installed_copy_from_its_store() {
     let files = plugin_files();
@@ -187,7 +259,7 @@ fn the_daemon_loads_the_installed_copy_from_its_store() {
     let install = PluginInstall {
         scope: Scope::Host,
         name: "github".to_owned(),
-        release: Release::parse("1.0.0").unwrap(),
+        release: Release::parse("1.1.0").unwrap(),
         hash: hash.clone(),
         at_ms: 1,
     };
@@ -362,6 +434,8 @@ fn pull(number: u64, draft: bool, review: &str, rollup: Value) -> Value {
         "number": number,
         "title": format!("Pull {number}"),
         "author": {"id": "U_1", "is_bot": false, "login": "octocat", "name": "The Octocat"},
+        "assignees": [{"id": "U_2", "login": "hubot", "name": "Hubot"},
+                      {"id": "U_1", "login": "octocat", "name": "The Octocat"}],
         "isDraft": draft,
         "reviewDecision": review,
         "statusCheckRollup": rollup,
@@ -469,7 +543,8 @@ async fn the_pull_requests_loader_makes_rows_from_gh_pr_list() {
     assert_eq!(
         valid.records[1],
         json!({"key": "pr-2", "url": "https://github.com/acme/widgets/pull/2", "cells": {
-            "number": 2, "title": "Pull 2", "author": "octocat", "draft": "Ready",
+            "number": 2, "title": "Pull 2", "author": "octocat",
+            "assignees": ["hubot", "octocat"], "draft": "Ready",
             "review": "Approved", "checks": "Passing", "updated": "2026-12-01T11:00:00Z",
             "link": "https://github.com/acme/widgets/pull/2"}})
     );
@@ -642,6 +717,117 @@ async fn a_repo_uses_the_repo_entry_and_an_empty_one_the_space_folder() {
     }
 }
 
+/// Each assignee form, with and without a repository: the entry the loader calls and its slots.
+#[tokio::test]
+async fn an_assignee_picks_the_assigned_or_unassigned_entry() {
+    for (panel, base) in [("issues", "github-issues"), ("pull-requests", "github-prs")] {
+        let cases = [
+            (json!({}), base.to_owned(), None),
+            (json!({"assignee": ""}), base.to_owned(), None),
+            (
+                json!({"assignee": "@me"}),
+                format!("{base}-assigned"),
+                Some(json!({"assignee": "@me"})),
+            ),
+            (
+                json!({"assignee": "octocat"}),
+                format!("{base}-assigned"),
+                Some(json!({"assignee": "octocat"})),
+            ),
+            (
+                json!({"assignee": "none"}),
+                format!("{base}-unassigned"),
+                None,
+            ),
+            (
+                json!({"assignee": "", "repo": "acme/widgets"}),
+                format!("{base}-repo"),
+                Some(json!({"repo": "acme/widgets"})),
+            ),
+            (
+                json!({"assignee": "@me", "repo": "acme/widgets"}),
+                format!("{base}-assigned-repo"),
+                Some(json!({"assignee": "@me", "repo": "acme/widgets"})),
+            ),
+            (
+                json!({"assignee": "octocat", "repo": "acme/widgets"}),
+                format!("{base}-assigned-repo"),
+                Some(json!({"assignee": "octocat", "repo": "acme/widgets"})),
+            ),
+            (
+                json!({"assignee": "none", "repo": "acme/widgets"}),
+                format!("{base}-unassigned-repo"),
+                Some(json!({"repo": "acme/widgets"})),
+            ),
+        ];
+        for (params, label, slots) in cases {
+            let (report, calls) =
+                run_panel(panel, params.clone(), gh_json(&label, &json!([]))).await;
+            let valid = valid_of(report);
+            assert_eq!(
+                valid.outcome(),
+                ResultOutcome::Complete,
+                "{panel}: {params}"
+            );
+            assert_eq!(calls, [(label, slots)], "{panel}: {params}");
+        }
+    }
+    // gh's filtered answer is shown as it comes: an unassigned item has no assignee tags.
+    let gh = json!([{"number": 3, "title": "Free", "labels": [], "assignees": [],
+                     "updatedAt": "2026-12-02T09:30:00Z",
+                     "url": "https://github.com/acme/widgets/issues/3"}]);
+    let (report, _) = run_panel(
+        "issues",
+        json!({"assignee": "none"}),
+        gh_json("github-issues-unassigned", &gh),
+    )
+    .await;
+    let valid = valid_of(report);
+    assert_eq!(valid.records.len(), 1);
+    assert_eq!(valid.records[0]["cells"]["assignees"], json!([]));
+    let mut mine = pull(9, false, "", json!([]));
+    mine["assignees"] = json!([{"login": "octocat"}]);
+    let (report, _) = run_panel(
+        "pull-requests",
+        json!({"assignee": "@me"}),
+        gh_json("github-prs-assigned", &json!([mine])),
+    )
+    .await;
+    let valid = valid_of(report);
+    assert_eq!(valid.records[0]["cells"]["assignees"], json!(["octocat"]));
+}
+
+/// The action-runs entries take no assignee: whatever assignee the params hold, its loader calls
+/// github-runs, or github-runs-repo with a repository, never an -assigned or -unassigned label
+/// the plugin doesn't ship.
+#[tokio::test]
+async fn action_runs_has_no_assignee_form() {
+    let cases = [
+        (json!({"repo": ""}), "github-runs", None),
+        (json!({"assignee": "@me"}), "github-runs", None),
+        (json!({"assignee": "octocat"}), "github-runs", None),
+        (json!({"assignee": "none"}), "github-runs", None),
+        (
+            json!({"repo": "acme/widgets", "assignee": "@me"}),
+            "github-runs-repo",
+            Some(json!({"repo": "acme/widgets"})),
+        ),
+        (
+            json!({"repo": "acme/widgets", "assignee": "none"}),
+            "github-runs-repo",
+            Some(json!({"repo": "acme/widgets"})),
+        ),
+    ];
+    let manifest = manifest();
+    for (params, label, slots) in cases {
+        assert!(manifest.capabilities.iter().any(|c| c == label));
+        let (report, calls) =
+            run_panel("action-runs", params.clone(), gh_json(label, &json!([]))).await;
+        assert!(matches!(report, RunReport::Valid(_)), "{params}");
+        assert_eq!(calls, [(label.to_owned(), slots)], "{params}");
+    }
+}
+
 /// 50 items (the entries' `--limit`) at the most each field can hold on GitHub, and past it:
 /// long titles, 20 labels of 80 characters, multi-byte text and control characters.
 #[tokio::test]
@@ -693,6 +879,9 @@ async fn fifty_oversized_items_stay_within_the_caps() {
                     .collect::<Vec<_>>()),
             );
             one["title"] = json!(long);
+            one["assignees"] = (0..20)
+                .map(|a| json!({"login": format!("{a}{}", "x".repeat(80))}))
+                .collect();
             one
         })
         .collect();
@@ -705,6 +894,11 @@ async fn fifty_oversized_items_stay_within_the_caps() {
     let valid = valid_of(report);
     assert_eq!(valid.records.len(), 50);
     assert_within_caps(&valid);
+    let assignees = valid.records[0]["cells"]["assignees"].as_array().unwrap();
+    assert_eq!(assignees.len(), TAGS_MAX);
+    assert!(assignees
+        .iter()
+        .all(|tag| tag.as_str().unwrap().len() <= TAG_MAX_BYTES));
 
     let runs: Vec<Value> = (1..=50)
         .map(|n| {
@@ -848,13 +1042,20 @@ fn the_readme_allowlist_entries_parse_and_match_the_manifest() {
         "the entries are the plugin's capabilities"
     );
 
-    let param_pattern = manifest.panels["issues"].params.properties["repo"]
-        .pattern
-        .as_ref()
-        .unwrap()
-        .text
-        .clone();
-    let mut fields: BTreeMap<&str, String> = BTreeMap::new();
+    let pattern_of = |panel: &str, param: &str| {
+        manifest.panels[panel].params.properties[param]
+            .pattern
+            .as_ref()
+            .unwrap()
+            .text
+            .clone()
+    };
+    let repo_pattern = pattern_of("issues", "repo");
+    let assignee_pattern = pattern_of("issues", "assignee");
+    assert_eq!(pattern_of("pull-requests", "assignee"), assignee_pattern);
+    // Each base entry's words once the filter and --repo pairs are taken out: every form of a
+    // base asks gh for the same thing.
+    let mut cores: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for entry in entries {
         let label = entry.label.as_str();
         assert_eq!(entry.program, "/opt/homebrew/bin/gh", "{label}");
@@ -872,7 +1073,17 @@ fn the_readme_allowlist_entries_parse_and_match_the_manifest() {
             i.map(|i| words[i + 1].clone())
         };
         assert_eq!(at("--limit").as_deref(), Some("50"), "{label}");
-        let base = label.strip_suffix("-repo").unwrap_or(label);
+        let (rest, with_repo) = match label.strip_suffix("-repo") {
+            Some(rest) => (rest, true),
+            None => (label, false),
+        };
+        let (base, filter) = if let Some(base) = rest.strip_suffix("-unassigned") {
+            (base, "unassigned")
+        } else if let Some(base) = rest.strip_suffix("-assigned") {
+            (base, "assigned")
+        } else {
+            (rest, "anyone")
+        };
         let (command, state) = match base {
             "github-issues" => (["issue", "list"], Some("open")),
             "github-prs" => (["pr", "list"], Some("open")),
@@ -881,37 +1092,199 @@ fn the_readme_allowlist_entries_parse_and_match_the_manifest() {
         };
         assert_eq!(words[..2], command, "{label}: the subcommand");
         assert_eq!(at("--state").as_deref(), state, "{label}");
-        let json_fields = at("--json").unwrap_or_else(|| panic!("{label} asks for --json"));
-        if let Some(base) = label.strip_suffix("-repo") {
+        assert!(at("--json").is_some(), "{label} asks for --json");
+
+        let mut slots = BTreeSet::new();
+        if with_repo {
             assert_eq!(at("--repo").as_deref(), Some("{repo}"), "{label}");
             let Some(Slot::String(pattern)) = entry.slots.get("repo") else {
                 panic!("{label}: a string repo slot");
             };
             assert_eq!(
                 format!("^(|{})$", pattern.text()),
-                param_pattern,
+                repo_pattern,
                 "{label}: the slot takes what the repo parameter takes, but empty"
             );
-            assert_eq!(
-                fields[base], json_fields,
-                "{label} asks for what {base} does"
-            );
+            slots.insert("repo");
         } else {
-            assert!(entry.slots.is_empty(), "{label} runs in the space's folder");
-            assert!(at("--repo").is_none(), "{label}");
-            fields.insert(label, json_fields);
+            assert!(at("--repo").is_none(), "{label} runs in the space's folder");
+        }
+        match filter {
+            "assigned" => {
+                assert_eq!(at("--assignee").as_deref(), Some("{assignee}"), "{label}");
+                assert!(at("--search").is_none(), "{label}");
+                let Some(Slot::String(pattern)) = entry.slots.get("assignee") else {
+                    panic!("{label}: a string assignee slot");
+                };
+                assert_eq!(
+                    format!("^(|none|{})$", pattern.text()),
+                    assignee_pattern,
+                    "{label}: the slot takes what the assignee parameter takes, but empty and none"
+                );
+                slots.insert("assignee");
+            }
+            "unassigned" => {
+                assert_eq!(at("--search").as_deref(), Some("no:assignee"), "{label}");
+                assert!(at("--assignee").is_none(), "{label}");
+            }
+            _ => {
+                assert!(at("--search").is_none(), "{label}");
+                assert!(at("--assignee").is_none(), "{label}");
+            }
+        }
+        let names: BTreeSet<&str> = entry.slots.keys().map(String::as_str).collect();
+        assert_eq!(names, slots, "{label}: its slots");
+
+        let mut core = Vec::new();
+        let mut i = 0;
+        while i < words.len() {
+            match words[i].as_str() {
+                "--repo" | "--assignee" | "--search" => i += 2,
+                word => {
+                    core.push(word.to_owned());
+                    i += 1;
+                }
+            }
+        }
+        match cores.get(base) {
+            Some(first) => assert_eq!(&core, first, "{label} asks for what {base} does"),
+            None => {
+                cores.insert(base, core);
+            }
         }
     }
+    let fields_of = |base: &str| {
+        let core = &cores[base];
+        let i = core.iter().position(|w| w == "--json").unwrap();
+        core[i + 1].clone()
+    };
     assert_eq!(
-        fields["github-issues"],
+        fields_of("github-issues"),
         "number,title,labels,assignees,updatedAt,url"
     );
     assert_eq!(
-        fields["github-prs"],
-        "number,title,author,isDraft,reviewDecision,statusCheckRollup,updatedAt,url"
+        fields_of("github-prs"),
+        "number,title,author,assignees,isDraft,reviewDecision,statusCheckRollup,updatedAt,url"
     );
     assert_eq!(
-        fields["github-runs"],
+        fields_of("github-runs"),
         "databaseId,workflowName,headBranch,event,status,conclusion,startedAt,url"
     );
+}
+
+/// The README's assignee slot takes `@me` and logins, and refuses an empty value, a flag, a
+/// search qualifier, a space or a newline, before gh runs.
+#[test]
+fn the_assignee_slot_takes_every_value_the_loader_sends() {
+    let settings = parse_host_settings(&readme_settings()).unwrap();
+    for entry in settings.entries() {
+        let Some(Slot::String(pattern)) = entry.slots.get("assignee") else {
+            continue;
+        };
+        for good in ["@me", "octocat", "a", "a-b", &"z".repeat(39)] {
+            assert!(pattern.matches_whole(good), "{}: {good}", entry.label);
+        }
+        for bad in ["", "-a", "@me x", "x\n", "no:assignee", &"z".repeat(40)] {
+            assert!(!pattern.matches_whole(bad), "{}: {bad:?}", entry.label);
+        }
+    }
+}
+
+/// Release 1.0.0's six entries, by label, with the definition hash each had.
+const RELEASE_1_0_0: [(&str, &str); 6] = [
+    (
+        "github-issues",
+        "1f979f869a50b047fb1ab97fc16f28a2e88a6b71fe03eced17f1e8c04e990117",
+    ),
+    (
+        "github-issues-repo",
+        "3d2f78114d11d5f20664318f9a24bf7996ec16c839577c70802f9637f6df89ee",
+    ),
+    (
+        "github-prs",
+        "69bb7aa120b51b4dee9ee343b64a8494cedf6d9259ede58464b43bc870b073e8",
+    ),
+    (
+        "github-prs-repo",
+        "fb5402ec4cdc5e40410c65adc005c4e80ef4dade24b98cdd0a5f1a6d9038125a",
+    ),
+    (
+        "github-runs",
+        "bc5b9a5296b9f5867b5e8e748c0c177bf98568f6d9d983a3ebabd0c0f7fab732",
+    ),
+    (
+        "github-runs-repo",
+        "cfdd0257b200dbf8e24ae776f26b97c873aac23cc5204d7829c2023363f0ce4d",
+    ),
+];
+
+/// The labels in backticks on the README's upgrade bullet that starts with `**<word>**`.
+fn upgrade_labels(word: &str) -> BTreeSet<String> {
+    let readme = file_text("README.md");
+    let start = readme
+        .find("## Upgrading from 1.0.0\n")
+        .expect("the README has an upgrade section");
+    let section = &readme[start..];
+    let end = section[3..]
+        .find("\n## ")
+        .map_or(section.len(), |at| at + 3);
+    let bullet = format!("- **{word}** ");
+    let line = section[..end]
+        .lines()
+        .find(|line| line.starts_with(&bullet))
+        .unwrap_or_else(|| panic!("the upgrade section has a {word} bullet"));
+    line.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|word| word.starts_with("github-"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A fresh install pastes the README's list as is, so it holds each label once. An upgrade from
+/// 1.0.0 merges by label: the README keeps the entries whose definitions are unchanged, replaces
+/// the changed ones and adds only the new ones, which together are the fourteen capabilities.
+#[test]
+fn the_readme_gives_one_list_and_one_upgrade_by_label() {
+    let settings = parse_host_settings(&readme_settings()).unwrap();
+    let entries = settings.entries();
+    let labels: BTreeSet<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+    assert_eq!(entries.len(), 14);
+    assert_eq!(labels.len(), entries.len(), "no label repeats");
+
+    let keep = upgrade_labels("Keep");
+    let replace = upgrade_labels("Replace");
+    let add = upgrade_labels("Add");
+    let old: BTreeMap<&str, &str> = RELEASE_1_0_0.into_iter().collect();
+    for label in &keep {
+        let entry = entries.iter().find(|e| e.label == *label).unwrap();
+        assert_eq!(
+            Some(&entry.definition_hash.as_str()),
+            old.get(label.as_str()),
+            "{label} is kept, so its 1.0.0 approval must still hold"
+        );
+    }
+    for label in &replace {
+        let entry = entries.iter().find(|e| e.label == *label).unwrap();
+        let was = old
+            .get(label.as_str())
+            .expect("a replaced entry existed in 1.0.0");
+        assert_ne!(
+            entry.definition_hash, *was,
+            "{label} changed, so it is replaced"
+        );
+    }
+    for label in &add {
+        assert!(!old.contains_key(label.as_str()), "{label} is new");
+    }
+    let old_labels: BTreeSet<String> = old.keys().map(|l| (*l).to_owned()).collect();
+    assert_eq!(&keep | &replace, old_labels, "keep and replace cover 1.0.0");
+    assert!(keep.is_disjoint(&replace) && add.is_disjoint(&(&keep | &replace)));
+    let all: BTreeSet<String> = labels.iter().map(|l| (*l).to_owned()).collect();
+    assert_eq!(
+        &(&keep | &replace) | &add,
+        all,
+        "the upgrade ends with the fresh list"
+    );
+    assert_eq!((keep.len(), replace.len(), add.len()), (4, 2, 8));
 }
