@@ -10,8 +10,11 @@ use super::registry::{
 };
 use super::schema::{child, valid_url, Violation};
 use super::time::{format_rfc3339_ms, parse_rfc3339, parse_rfc3339_ms};
+use crate::core::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
 use crate::model::json_len;
-use crate::ports::{LoaderOutput, LoaderRun, RunErrorCode};
+use crate::ports::{
+    LoaderOutput, LoaderRun, RunErrorCode, Trace, TraceEntry, TraceKind, NOT_APPROVED,
+};
 
 pub const RESULT_MAX_BYTES: usize = 983_040;
 pub const RESULT_MAX_DEPTH: usize = 32;
@@ -131,6 +134,86 @@ pub fn finish_run(
             }
         }
     }
+}
+
+/// The most characters of the first loader error's message an `empty_with_errors` summary keeps.
+pub const FIRST_ERROR_CHARS_MAX: usize = 256;
+/// The most bytes of it, so the whole summary stays within [`PANEL_ERROR_TEXT_MAX`].
+const FIRST_ERROR_BYTES_MAX: usize = 768;
+
+/// The daemon's summary of a run that returned no records and `valid.errors`: the count, then the
+/// first error's code and a copy of its message with control and bidirectional formatting
+/// characters made spaces, whitespace collapsed, and cut to [`FIRST_ERROR_CHARS_MAX`] characters
+/// (and 768 bytes) with `…`. The message is the loader's text, untrusted, shown as plain text. The
+/// error's `source` never appears. When `trace` holds a CLI call refused as not approved, a
+/// `source_failed` first error (the code a loader reports a refused call with) is given the
+/// daemon's [`NOT_APPROVED`] text instead of its own, so no loader-chosen label appears, as the
+/// trace shows such a call only as `not approved`. The whole is at most [`PANEL_ERROR_TEXT_MAX`]
+/// bytes.
+pub fn empty_with_errors_summary(valid: &ValidResult, trace: &Trace) -> String {
+    let count = valid.errors.len();
+    let mut summary = format!(
+        "the loader returned no records and {count} {}",
+        if count == 1 { "error" } else { "errors" }
+    );
+    if let Some(first) = valid.errors.first() {
+        let code = plain_text(first.get("code").and_then(Value::as_str).unwrap_or(""), 64);
+        let refused = trace
+            .entries()
+            .iter()
+            .any(|entry| *entry == TraceEntry::denied(TraceKind::Cli));
+        let message = if refused && code == "source_failed" {
+            NOT_APPROVED.to_owned()
+        } else {
+            plain_text(
+                first.get("message").and_then(Value::as_str).unwrap_or(""),
+                FIRST_ERROR_CHARS_MAX,
+            )
+        };
+        if !code.is_empty() {
+            summary.push_str("; the first is ");
+            summary.push_str(&code);
+            if !message.is_empty() {
+                summary.push_str(": ");
+                summary.push_str(&message);
+            }
+        }
+    }
+    clip_text(&summary, PANEL_ERROR_TEXT_MAX).to_owned()
+}
+
+/// `text` as one plain line: control and bidirectional formatting characters made spaces, each
+/// run of whitespace one space, both ends trimmed, and cut to `max_chars` characters and
+/// [`FIRST_ERROR_BYTES_MAX`] bytes, a cut marked with `…`.
+fn plain_text(text: &str, max_chars: usize) -> String {
+    const ELLIPSIS: char = '…';
+    let spaced: String = text
+        .chars()
+        .map(|c| if c.is_control() || is_bidi(c) { ' ' } else { c })
+        .collect();
+    let line = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    let fits = |chars: usize, bytes: usize| chars <= max_chars && bytes <= FIRST_ERROR_BYTES_MAX;
+    if fits(line.chars().count(), line.len()) {
+        return line;
+    }
+    let mut kept = String::new();
+    for (chars, c) in line.chars().enumerate() {
+        if !fits(chars + 2, kept.len() + c.len_utf8() + ELLIPSIS.len_utf8()) {
+            break;
+        }
+        kept.push(c);
+    }
+    let mut kept = kept.trim_end().to_owned();
+    kept.push(ELLIPSIS);
+    kept
+}
+
+/// The bidirectional formatting characters a client turns into spaces before it shows daemon text.
+fn is_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 fn root(summary: String) -> InvalidOutput {

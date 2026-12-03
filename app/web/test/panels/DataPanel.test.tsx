@@ -245,6 +245,62 @@ describe('DataPanel', () => {
     expect(port.resultSends).toHaveLength(1);
   });
 
+  describe('the loader\'s first error (#206)', () => {
+    const SAID = "gh isn't signed in to GitHub on this host: run gh auth login";
+    const SUMMARY = `the loader returned no records and 1 error; the first is auth_required: ${SAID}`;
+
+    function emptyWithErrors(message: string): PanelSummary['error'] {
+      return { code: 'empty_with_errors', message, line: null, column: null, snippet: null };
+    }
+
+    function outside(): HTMLInputElement {
+      const input = document.createElement('input');
+      document.body.append(input);
+      input.focus();
+      return input;
+    }
+
+    afterEach(() => document.body.replaceChildren());
+
+    it('shows_it_in_the_header_clipped_as_plain_text_without_taking_the_focus', () => {
+      const input = outside();
+      const { section, rerender } = mount(pluginEntry(null));
+      const long = `${SUMMARY} \u202Eevil\u2066\n\u001b[31m ${'x'.repeat(600)}`;
+      rerender(pluginEntry(null, { state: 'failed', error: emptyWithErrors(long) }));
+      expect(state(section())).toBe('failed');
+      const alert = section().querySelector('.data-panel-error') as HTMLElement;
+      const text = alert.textContent ?? '';
+      expect(text.startsWith(`${SUMMARY} evil [31m x`)).toBe(true);
+      expect(text.endsWith('…')).toBe(true);
+      expect(Array.from(text)).toHaveLength(400);
+      expect(text).not.toMatch(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u);
+      expect(document.activeElement).toBe(input);
+    });
+
+    it('shows_it_over_the_kept_result_clipped_without_taking_the_focus', async () => {
+      const { port, section, rerender } = mount(pluginEntry('5'));
+      await waitFor(() => expect(port.resultSends).toHaveLength(1));
+      act(() => port.resultSends[0]?.resolve(resultContent('5')));
+      await waitFor(() => expect(state(section())).toBe('current'));
+      const input = outside();
+      rerender(
+        pluginEntry('5', {
+          state: 'failed',
+          error: emptyWithErrors(`${SUMMARY}\u200F ${'y'.repeat(600)}`),
+          announce: { mark: 'failed' },
+        }),
+      );
+      expect(state(section())).toBe('last-run-failed');
+      const alert = section().querySelector('.data-panel-error') as HTMLElement;
+      const text = alert.textContent ?? '';
+      expect(text.startsWith(`Couldn't refresh: ${SUMMARY} y`)).toBe(true);
+      expect(text).not.toContain('\u200F');
+      expect(text.endsWith('…')).toBe(true);
+      expect(Array.from(text).length).toBeLessThanOrEqual("Couldn't refresh: ".length + 400);
+      expect(document.activeElement).toBe(input);
+    });
+  });
+
   it('clears the result when the announcement goes', async () => {
     const { port, section, rerender } = mount(pluginEntry('5'));
     await waitFor(() => expect(port.resultSends).toHaveLength(1));

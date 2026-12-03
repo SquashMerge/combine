@@ -38,22 +38,22 @@ use super::panel_lane::{LaneOutcome, PanelIo};
 use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
-    check_emit, classify_topic, dropped_notice, execution_manifest_reply, finish_run,
-    layout_snapshot, loader_events, merge_listened, ops_from_wire, panel_error_code,
-    panel_folder_refusal, panel_reply, panel_result, panels_loading, panels_message,
-    parse_rfc3339_ms, payload_type, pin_answer, render, resolve_caller, select, space_plugins,
-    status_push, ActionEffect, ActionFacts, ActionTicket, AppendMessage, AppendTime,
-    ApproveRefusal, BuiltIn, BuiltInNote, ClientRender, ConnectionId, CreateLanding, DeleteFailure,
-    DeliveryEffect, DeliveryFacts, Descriptor, Driver, EmitRefusal, EventBus, EventDelivery,
-    LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners, ManifestRefusal,
-    MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList, PanelStore,
-    PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput, RecordType,
-    RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses, ResultOutcome,
-    ResultRefusal, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket, ScheduledResult,
-    Scheduler, SchedulerEffect, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns,
-    StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction,
-    TerminalActions, TerminalList, TopicList, UserApproval, WatchError, BUILT_IN_TOPICS,
-    LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
+    check_emit, classify_topic, dropped_notice, empty_with_errors_summary,
+    execution_manifest_reply, finish_run, layout_snapshot, loader_events, merge_listened,
+    ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
+    panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer, render,
+    resolve_caller, select, space_plugins, status_push, ActionEffect, ActionFacts, ActionTicket,
+    AppendMessage, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ClientRender, ConnectionId,
+    CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Descriptor, Driver, EmitRefusal,
+    EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
+    ManifestRefusal, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
+    PanelStore, PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput,
+    RecordType, RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses,
+    ResultOutcome, ResultRefusal, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
+    ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpaceListing, SpawnEffect,
+    SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed,
+    TerminalAction, TerminalActions, TerminalList, TopicList, UserApproval, WatchError,
+    BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
 };
 use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
 use crate::model::{
@@ -962,10 +962,7 @@ fn scheduled_result(descriptor: &Descriptor, run: &LoaderRun) -> ScheduledResult
                 ResultOutcome::EmptyWithErrors => {
                     return failed(
                         "empty_with_errors",
-                        format!(
-                            "the loader returned no records and {} errors",
-                            valid.errors.len()
-                        ),
+                        empty_with_errors_summary(&valid, &run.trace),
                     )
                 }
             };

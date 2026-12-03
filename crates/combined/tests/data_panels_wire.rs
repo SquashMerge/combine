@@ -677,6 +677,79 @@ fn a_failed_run_marks_the_kept_result_failed() {
     assert!(world.result("p", first.result_id).is_ok());
 }
 
+/// A run with no records and errors is shown by the first error's code and message, with the
+/// count, in the `panels` entry and in MCP `panel_status` alike; a refused call reported as an
+/// error shows the daemon's not-approved text, never the loader's label (#206).
+#[test]
+fn an_empty_run_with_errors_shows_the_first_error() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    let said = "gh isn't signed in to GitHub on this host: run gh auth login (the command exited with status 4)";
+    let text = json!({
+        "type": "combine/log@1",
+        "records": [],
+        "errors": [
+            {"source": "github-issues", "code": "auth_required", "message": format!("{said}\n")},
+            {"source": "github-prs", "code": "source_failed", "message": "second"},
+        ],
+    })
+    .to_string();
+    world.run_to_result("p", 0, &text);
+    let failed = world.entry_until("p", |panel| panel.state == PanelState::Failed);
+    let error = failed.error.unwrap();
+    assert_eq!(error.code, "empty_with_errors");
+    assert_eq!(
+        error.message,
+        format!("the loader returned no records and 2 errors; the first is auth_required: {said}")
+    );
+    let status = world.mcp.tool("panel_status", json!({"panel": "p"}));
+    assert!(!status.is_error, "{:?}", status.body);
+    assert_eq!(status.body["run"]["last"]["code"], "empty_with_errors");
+    assert_eq!(
+        status.body["run"]["last"]["message"],
+        error.message.as_str()
+    );
+
+    let label = "secret-label";
+    let refused = json!({
+        "type": "combine/log@1",
+        "records": [],
+        "errors": [{"source": label, "code": "source_failed", "message": format!("{label} isn't approved")}],
+    })
+    .to_string();
+    let mut trace = combined::ports::Trace::new();
+    trace.record(combined::ports::TraceEntry::denied(
+        combined::ports::TraceKind::Cli,
+    ));
+    world.refresh("p");
+    assert!(world.engine.wait_for_runs(2));
+    world.engine.finish(
+        1,
+        Ok(combined::ports::LoaderRun {
+            output: combined::ports::LoaderOutput::Returned(refused),
+            trace,
+            finished_ms: finished_ms(),
+            stream: None,
+        }),
+    );
+    let failed = world.entry_until("p", |panel| {
+        panel
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.contains("1 error"))
+    });
+    let message = failed.error.unwrap().message;
+    assert_eq!(
+        message,
+        format!(
+            "the loader returned no records and 1 error; the first is source_failed: {}",
+            combined::ports::NOT_APPROVED
+        )
+    );
+    assert!(!message.contains(label), "{message}");
+}
+
 #[test]
 fn records_capped_at_the_table_cap() {
     let mut world = World::start();

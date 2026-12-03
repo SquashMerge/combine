@@ -119,13 +119,14 @@ pub use plugins::{
     Availability, LockInput, PluginFacts, Resolved, EVENTS_REFERENCE,
 };
 pub use records::{
-    check_result, descriptor_canonical, descriptor_hash, finish_run, format_rfc3339_ms,
-    parse_rfc3339_ms, valid_url, Column, ColumnSpec, ColumnType, Descriptor, DescriptorRefusal,
-    DescriptorSpec, InvalidOutput, Paging, PagingMode, RecordType, RecordTypeRegistry,
-    ResultOutcome, RunFailure, RunReport, Schema, SchemaError, SchemaRefusal, ValidResult,
-    Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES, CHECK_STATES, EXT_MAX_BYTES, ISSUE_STATES,
-    POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES, RESULT_MAX_BYTES, RESULT_MAX_DEPTH,
-    SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX, TAG_MAX_BYTES,
+    check_result, descriptor_canonical, descriptor_hash, empty_with_errors_summary, finish_run,
+    format_rfc3339_ms, parse_rfc3339_ms, valid_url, Column, ColumnSpec, ColumnType, Descriptor,
+    DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode, RecordType,
+    RecordTypeRegistry, ResultOutcome, RunFailure, RunReport, Schema, SchemaError, SchemaRefusal,
+    ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES, CHECK_STATES, EXT_MAX_BYTES,
+    FIRST_ERROR_CHARS_MAX, ISSUE_STATES, POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES,
+    RESULT_MAX_BYTES, RESULT_MAX_DEPTH, SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX,
+    TAG_MAX_BYTES,
 };
 pub use records_panel::{
     check_records_file, records_file, records_parts, result_descriptor,
