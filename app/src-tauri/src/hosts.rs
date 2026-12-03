@@ -12,6 +12,7 @@ pub mod local;
 pub mod model;
 pub mod outbound;
 pub mod panels;
+pub mod record_bytes;
 pub mod registry;
 pub mod service;
 pub mod session;

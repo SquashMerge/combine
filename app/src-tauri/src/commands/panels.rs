@@ -31,6 +31,7 @@ use super::spawn::IpcSkippedPanel;
 use crate::hosts::model::DecimalU64;
 use crate::hosts::outbound::{Outbound, RequestKind};
 use crate::hosts::panels::PanelReply;
+use crate::hosts::record_bytes::{array_bytes, result_bytes, ResultBytes};
 use crate::hosts::service::HostsService;
 use crate::hosts::text::{display_text, is_blank};
 
@@ -252,10 +253,22 @@ pub struct IpcPanelContent {
     pub error: Option<IpcPanelError>,
     pub descriptor: Option<Box<ResultDescriptor>>,
     pub result: Option<Box<ResultJson>>,
+    /// The bytes of each of the result's records, in its order, as a log stream's retention counts
+    /// them; absent when the result's text can't be split.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_bytes: Option<Vec<u32>>,
+    /// The bytes of that retention's result text outside the records; absent with `record_bytes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envelope_bytes: Option<u32>,
 }
 
 impl From<Panel> for IpcPanelContent {
     fn from(panel: Panel) -> Self {
+        let counted = panel
+            .result
+            .as_deref()
+            .and_then(|result| result_bytes(result.as_str()));
+        let (record_bytes, envelope_bytes) = split_counts(counted);
         IpcPanelContent {
             space: panel.space,
             id: panel.id,
@@ -266,6 +279,8 @@ impl From<Panel> for IpcPanelContent {
             error: panel.error.map(Into::into),
             descriptor: panel.descriptor,
             result: panel.result,
+            record_bytes,
+            envelope_bytes,
         }
     }
 }
@@ -280,12 +295,18 @@ pub struct IpcPanelResult {
     pub descriptor_hash: String,
     pub descriptor: ResultDescriptor,
     pub result: ResultJson,
+    /// As on [`IpcPanelContent`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_bytes: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envelope_bytes: Option<u32>,
     pub appended: DecimalU64,
     pub lines_dropped: DecimalU64,
 }
 
 impl From<PanelResult> for IpcPanelResult {
     fn from(result: PanelResult) -> Self {
+        let (record_bytes, envelope_bytes) = split_counts(result_bytes(result.result.as_str()));
         IpcPanelResult {
             space: result.space,
             panel: result.panel,
@@ -293,6 +314,8 @@ impl From<PanelResult> for IpcPanelResult {
             descriptor_hash: display_text(&result.descriptor_hash),
             descriptor: result.descriptor,
             result: result.result,
+            record_bytes,
+            envelope_bytes,
             appended: DecimalU64(result.appended),
             lines_dropped: DecimalU64(result.lines_dropped),
         }
@@ -545,6 +568,10 @@ pub enum IpcPanelsEvent {
         result_id: DecimalU64,
         from_seq: DecimalU64,
         records: RecordsJson,
+        /// The bytes of each record, as a log stream's retention counts them; absent when the
+        /// records' text can't be split.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        record_bytes: Option<Vec<u32>>,
         lines_dropped: DecimalU64,
     },
     Created {
@@ -571,6 +598,13 @@ pub enum IpcPanelsEvent {
     },
 }
 
+fn split_counts(counted: Option<ResultBytes>) -> (Option<Vec<u32>>, Option<u32>) {
+    match counted {
+        Some(ResultBytes { records, envelope }) => (Some(records), Some(envelope)),
+        None => (None, None),
+    }
+}
+
 pub fn list_event(host_id: &HostId, panels: Panels) -> IpcPanelsEvent {
     IpcPanelsEvent::List {
         host_id: host_id.0.clone(),
@@ -594,6 +628,7 @@ pub fn append_event(host_id: &HostId, append: PanelResultAppend) -> IpcPanelsEve
         panel: append.panel,
         result_id: DecimalU64(append.result_id),
         from_seq: DecimalU64(append.from_seq),
+        record_bytes: array_bytes(append.records.as_str()),
         records: append.records,
         lines_dropped: DecimalU64(append.lines_dropped),
     }
@@ -1544,6 +1579,70 @@ mod tests {
                 "spacePlugins"
             ]
         );
+    }
+
+    #[test]
+    fn a_result_carries_its_record_bytes_as_the_ring_counts_them() {
+        let head = r#"{"type":"combine/log@1","records":["#;
+        let records = [
+            r#"{"at":"2026-12-01T09:00:00Z","ext":{"logs":[1e+20,1.0]},"text":"one"}"#,
+            r#"{"at":"2026-12-01T09:00:00Z","text":"two"}"#,
+        ];
+        let text = format!(
+            r#"{head}{}],"as_of":"2026-12-01T09:00:00Z"}}"#,
+            records.join(",")
+        );
+        let lens: Vec<u32> = records
+            .iter()
+            .map(|r| u32::try_from(r.len()).unwrap())
+            .collect();
+        let envelope =
+            u32::try_from(text.len() - records.iter().map(|r| r.len() + 1).sum::<usize>() + 1)
+                .unwrap();
+
+        let mut panel = notes(9);
+        panel.result = Some(Box::new(ResultJson::new(text.clone()).expect("result")));
+        let event = serde_json::to_value(reply_event(
+            &HostId("h".to_string()),
+            PanelReply::Panel(panel),
+        ))
+        .expect("json");
+        assert_eq!(event["panel"]["recordBytes"], json!(lens));
+        assert_eq!(event["panel"]["envelopeBytes"], json!(envelope));
+
+        let mut result = pulled_result();
+        result.result = ResultJson::new(text).expect("result");
+        let event = serde_json::to_value(reply_event(
+            &HostId("h".to_string()),
+            PanelReply::Result(result),
+        ))
+        .expect("json");
+        assert_eq!(event["result"]["recordBytes"], json!(lens));
+        assert_eq!(event["result"]["envelopeBytes"], json!(envelope));
+
+        let append = PanelResultAppend {
+            space: "/work".to_string(),
+            panel: "log".to_string(),
+            result_id: 1,
+            from_seq: 0,
+            records: RecordsJson::new(format!("[{}]", records.join(","))).expect("records"),
+            lines_dropped: 0,
+        };
+        let event =
+            serde_json::to_value(append_event(&HostId("h".to_string()), append)).expect("json");
+        assert_eq!(event["recordBytes"], json!(lens));
+        assert!(event.get("envelopeBytes").is_none());
+    }
+
+    #[test]
+    fn a_panel_with_no_result_carries_no_record_bytes() {
+        let event = serde_json::to_value(reply_event(
+            &HostId("h".to_string()),
+            PanelReply::Panel(notes(9)),
+        ))
+        .expect("json");
+        assert!(event["panel"].get("recordBytes").is_none());
+        assert!(event["panel"].get("envelopeBytes").is_none());
     }
 
     #[test]

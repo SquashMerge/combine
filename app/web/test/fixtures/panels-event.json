@@ -240,6 +240,8 @@
         ],
         "errors": []
       },
+      "recordBytes": [33],
+      "envelopeBytes": 49,
       "appended": "12",
       "linesDropped": "3"
     }
@@ -448,6 +450,7 @@
         "text": "second"
       }
     ],
+    "recordBytes": [16, 17],
     "linesDropped": "2"
   }
 }
