@@ -134,7 +134,7 @@ async function setup({ hosts = hostsOf(), root = twoTiles, withSpawn = false, wi
   const hostsPort = new MemoryHostsPort(hosts);
   const clientStatePort = new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, saved()]]));
   const promptPort = new MemoryPromptPort();
-  const spawnPort = new MemorySpawnPort();
+  const spawnPort = new MemorySpawnPort(INSTANCE);
   const terminalPort = new MemoryTerminalPort();
   render(
     <App
@@ -269,6 +269,18 @@ describe('App tile chooser entries', () => {
     fireEvent.click(within(picker() as HTMLElement).getByRole('button', { name: /Pull requests/ }));
     await waitFor(() => expect(panelPort.creates).toHaveLength(1));
     expect(panelPort.creates[0]?.tile).toBe('t2');
+  });
+
+  it('plugin_is_enabled_with_an_empty_listing_and_opens_the_picker', async () => {
+    const { panelPort } = await setup();
+    act(() => panelPort.emitSpacePlugins(HOST_A, { ...listing, plugins: [] }));
+    fireEvent.click(plus('t2'));
+    expect(isDisabled(option('plugin'))).toBe(false);
+    fireEvent.click(option('plugin'), { detail: 1 });
+    expect(chooser()).toBeNull();
+    const dialog = picker() as HTMLElement;
+    expect(within(dialog).getByText(/No plugins installed/)).toBeTruthy();
+    expect(dialog.querySelector('[data-picker-option="combine@1/events"]')).not.toBeNull();
   });
 
   it('the_chooser_is_dropped_on_a_space_change', async () => {
@@ -434,6 +446,51 @@ describe('App tile chooser pin and the backend instance', () => {
     act(() => hostsPort.push({ ...reusedOnCoreB(), revision: '3' as DecimalU64 }));
     await act(async () => {});
     expect(layoutPort.calls.slice(calls).some((call) => call.kind === 'mutate')).toBe(false);
+  });
+
+  it('the_pin_binds_the_spawn_replys_instance_not_the_one_listed_when_it_arrives', async () => {
+    const view = await setup({ withSpawn: true });
+    const { spawnPort, hostsPort, layoutPort, clientStatePort } = view;
+    spawnPort.deferSpawn();
+    fireEvent.click(plus('t2'));
+    fireEvent.click(option('herdr'), { detail: 1 });
+    await act(async () => {});
+    const shell = await screen.findByRole('button', { name: /^Shell/ });
+    await act(async () => {
+      fireEvent.click(shell, { detail: 1 });
+    });
+    expect(spawnPort.pendingSpawnCount()).toBe(1);
+    const calls = layoutPort.calls.length;
+    const writes = clientStatePort.writes.length;
+    act(() => hostsPort.push(hostsOf({ terminals: [CLAUDE, SHELL], revision: '2', backend: CORE_B })));
+    act(() => spawnPort.resolveSpawn('sh2' as TermId, 0, INSTANCE));
+    act(() => hostsPort.push({ ...reusedOnCoreB(), revision: '3' as DecimalU64 }));
+    await act(async () => {});
+    expect(layoutPort.calls.slice(calls).some((call) => call.kind === 'mutate')).toBe(false);
+    expect(
+      clientStatePort.writes.slice(writes).some((write) => write.kind === 'space' && write.state.activeTerminal === 'sh2'),
+    ).toBe(false);
+  });
+
+  it('the_pin_carries_the_replys_instance_to_its_tab', async () => {
+    const view = await setup({ withSpawn: true });
+    const { spawnPort, hostsPort, layoutPort } = view;
+    spawnPort.deferSpawn();
+    fireEvent.click(plus('t2'));
+    fireEvent.click(option('herdr'), { detail: 1 });
+    await act(async () => {});
+    const shell = await screen.findByRole('button', { name: /^Shell/ });
+    await act(async () => {
+      fireEvent.click(shell, { detail: 1 });
+    });
+    act(() => spawnPort.resolveSpawn('sh2' as TermId, 0, INSTANCE));
+    act(() => hostsPort.push(hostsOf({ terminals: [CLAUDE, SHELL, terminal('sh2', 'zsh', 'zsh')], revision: '2' })));
+    await waitFor(() =>
+      expect(layoutPort.calls.at(-1)).toMatchObject({
+        kind: 'mutate',
+        ops: [{ op: 'add_panel', panel: pin('sh2'), tile: 't2' }],
+      }),
+    );
   });
 
   it('the_rail_fallback_is_dropped_too_on_another_backend_instance', async () => {

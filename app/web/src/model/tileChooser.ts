@@ -2,12 +2,9 @@ import type { TerminalSummary } from './hosts';
 import type { TermId } from './ids';
 import { type LayoutSnapshot, layoutTiles } from './layout';
 import type { LastAgent } from './lastAgent';
-import type { SpacePlugins } from './panels';
-import { pickerGroups } from './pluginPicker';
 import { type ActionSession, sameSession } from './terminalActions';
 import { terminalTabId } from './terminalTabs';
 
-export const NO_PLUGINS = 'No plugins installed';
 export const NO_SPAWN = "Terminals can't be started here";
 export const NO_PROMPT_PORT = 'Not available';
 export const NO_AGENT_TERMINAL = 'No agent terminal in this space';
@@ -22,13 +19,6 @@ export type ChooserOption = { enabled: true } | { enabled: false; reason: string
 export type DescribeOption =
   | { enabled: true; agent: TerminalSummary; session: ActionSession; label: string }
   | { enabled: false; reason: string };
-
-/** Disabled only once the listing has arrived and holds no panel type. */
-export function pluginOption(listing: SpacePlugins | null): ChooserOption {
-  return listing !== null && pickerGroups(listing).length === 0
-    ? { enabled: false, reason: NO_PLUGINS }
-    : { enabled: true };
-}
 
 export function herdrOption(hasSpawnPort: boolean): ChooserOption {
   return hasSpawnPort ? { enabled: true } : { enabled: false, reason: NO_SPAWN };

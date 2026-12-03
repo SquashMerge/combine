@@ -510,6 +510,68 @@ describe('paletteEntries', () => {
       expect(ids({})).toEqual(now);
     });
 
+    const subscribedListing = (spacesLive = true) =>
+      snapshot([
+        {
+          ...host(
+            'mac',
+            HOST_A,
+            connected,
+            [
+              space(HOST_A, '/src/alpha', [
+                terminal('t1', 'first', 'sh', 'running', null, 'prompt'),
+                terminal('t2', 'second', 'make', 'exited', null, 'stream'),
+                terminal('t3', 'third', 'sh', 'idle'),
+              ]),
+            ],
+            { id: 'herdr-core', instance: 'core-a' },
+          ),
+          spacesLive,
+        },
+      ]);
+    const stops = (entries: ReturnType<typeof buildPaletteEntries>) =>
+      entries.filter((entry) => entry.id.startsWith('stop-events:'));
+
+    it('stop_events_is_listed_for_subscribed_terminals', () => {
+      const entries = stops(buildPaletteEntries(subscribedListing(), null, null, alpha));
+      expect(entries.map((entry) => [entry.id, entry.label, entry.detail])).toEqual([
+        [`stop-events:${spaceKeyId(alpha)}:t1:${at}`, 'Stop events: first', 'mac alpha sh'],
+        [`stop-events:${spaceKeyId(alpha)}:t2:${at}`, 'Stop events: second', 'mac alpha make'],
+      ]);
+      expect(entries.map((entry) => entry.action)).toEqual([
+        { kind: 'stop-events', space: alpha, terminalId: 't1', session: SESSION },
+        { kind: 'stop-events', space: alpha, terminalId: 't2', session: SESSION },
+      ]);
+      const focus = buildPaletteEntries(subscribedListing(), null, null, alpha).find((entry) =>
+        entry.id.startsWith('terminal:'),
+      );
+      expect(entries[0]?.group).toBe(focus?.group);
+      expect(entries[0]?.detailMarked).toEqual(['mac ', { code: 'alpha' }, ' ', { code: 'sh' }]);
+    });
+
+    it('no_stop_events_without_terminal_actions_or_a_live_host', () => {
+      expect(stops(buildPaletteEntries(subscribedListing()))).toEqual([]);
+      expect(stops(buildPaletteEntries(subscribedListing(), null, null, null))).toEqual([]);
+      expect(stops(buildPaletteEntries(subscribedListing(false), null, null, alpha))).toEqual([]);
+      expect(stops(buildPaletteEntries(listing(), null, null, alpha))).toEqual([]);
+    });
+
+    it('run_palette_action_stop_events_calls_onStopEvents', () => {
+      const calls: unknown[] = [];
+      const handlers = {
+        onSelectSpace: () => undefined,
+        onSelectTerminal: () => undefined,
+        onRetryHost: () => undefined,
+        onStopEvents: (...args: unknown[]) => calls.push(args),
+      };
+      runPaletteAction({ kind: 'stop-events', space: alpha, terminalId: 't1' as never, session: SESSION }, handlers, 'key');
+      runPaletteAction(
+        { kind: 'stop-events', space: alpha, terminalId: 't1' as never, session: SESSION },
+        { onSelectSpace: () => undefined, onSelectTerminal: () => undefined, onRetryHost: () => undefined },
+      );
+      expect(calls).toEqual([[alpha, 't1', SESSION]]);
+    });
+
     it('runPaletteAction passes the opener and the entry’s session to onEndTerminal and onRemoveTerminal', () => {
       const calls: unknown[] = [];
       const handlers = {

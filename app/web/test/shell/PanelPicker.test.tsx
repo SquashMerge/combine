@@ -139,6 +139,59 @@ describe('PanelPicker list', () => {
   });
 });
 
+describe('PanelPicker built-in Events', () => {
+  it('built_in_events_is_listed_after_the_plugins', () => {
+    mount(listingOf([entry()]));
+    const groups = [...document.querySelectorAll('[data-plugin]')];
+    const gh = groups.findIndex((el) => el.getAttribute('data-plugin') === 'gh@1');
+    const builtIn = groups.findIndex((el) => el.getAttribute('data-plugin') === 'combine@1');
+    expect(gh).toBeGreaterThanOrEqual(0);
+    expect(builtIn).toBeGreaterThan(gh);
+    const events = groups[builtIn]?.querySelector('[data-picker-option="combine@1/events"]');
+    expect(events?.textContent).toContain('Events');
+    expect(events?.textContent).toContain('combine/log@1');
+    expect(disabled(events as HTMLElement)).toBe(false);
+  });
+
+  it('with_no_plugins_the_note_shows_and_events_is_first_focused', () => {
+    mount(listingOf([]));
+    expect(screen.getByText('No plugins installed. Install one with combine plugin install.')).toBeTruthy();
+    expect(document.activeElement).toBe(option('Events combine/log@1'));
+  });
+
+  it('events_opens_the_form_and_places_it', async () => {
+    const { port, onPlaced } = mount(listingOf([]));
+    fireEvent.click(option('Events combine/log@1'));
+    expect(port.creates).toHaveLength(0);
+    expect(screen.getByRole('textbox', { name: 'topics' })).toBeTruthy();
+    expect(screen.queryByRole('spinbutton', { name: 'keep' })).toBeNull();
+    fireEvent.change(screen.getByRole('textbox', { name: 'topics' }), { target: { value: 'agent.*' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Place' }));
+    expect(port.creates).toHaveLength(1);
+    expect(port.creates[0]).toMatchObject({
+      hostId: HOST,
+      space: '/work',
+      plugin: 'combine@1/events',
+      params: { topics: 'agent.*' },
+      title: 'Events',
+      tile: 't1',
+    });
+    await act(async () => port.creates[0]?.resolve('p1'));
+    expect(onPlaced).toHaveBeenCalledWith('p1');
+  });
+
+  it('events_is_disabled_while_settings_load', () => {
+    mount(listingOf([], { settings: { state: 'loading', values: new Map(), reason: null } }));
+    expect(disabled(option('Events combine/log@1'))).toBe(true);
+  });
+
+  it('nothing_is_listed_before_the_listing_arrives', () => {
+    mount(null);
+    expect(document.querySelector('[data-picker-option]')).toBeNull();
+    expect(document.querySelector('[data-plugin]')).toBeNull();
+  });
+});
+
 describe('PanelPicker placing', () => {
   it('places_directly_when_nothing_is_needed', async () => {
     const { port, onPlaced } = mount(listingOf([entry()]));
@@ -235,7 +288,7 @@ describe('PanelPicker focus', () => {
 
   it('focuses Cancel when no option is enabled', () => {
     opener();
-    mount(listingOf([]));
+    mount(listingOf([], { settings: { state: 'loading', values: new Map(), reason: null } }));
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancel' }));
   });
 
@@ -246,7 +299,11 @@ describe('PanelPicker focus', () => {
     fireEvent.keyDown(dialog, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(option('Issues log'));
     fireEvent.keyDown(dialog, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(option('Events combine/log@1'));
+    fireEvent.keyDown(dialog, { key: 'ArrowDown' });
     expect(document.activeElement).toBe(option('Pull requests table'));
+    fireEvent.keyDown(dialog, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(option('Events combine/log@1'));
     fireEvent.keyDown(dialog, { key: 'ArrowUp' });
     expect(document.activeElement).toBe(option('Issues log'));
     const cancel = screen.getByRole('button', { name: 'Cancel' });

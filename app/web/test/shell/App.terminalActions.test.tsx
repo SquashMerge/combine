@@ -67,8 +67,12 @@ function layoutOf(root: LayoutNode): LayoutSnapshot {
   return { space: PATH, layoutRevision: '1' as DecimalU64, root, readOnly: false, error: null, dropped: null };
 }
 
-async function mountApp({ layout, withPort = true }: { layout?: LayoutSnapshot; withPort?: boolean } = {}) {
-  const hostsPort = new MemoryHostsPort(hostsOf());
+async function mountApp({
+  layout,
+  withPort = true,
+  terminals = TERMINALS,
+}: { layout?: LayoutSnapshot; withPort?: boolean; terminals?: TerminalSummary[] } = {}) {
+  const hostsPort = new MemoryHostsPort(hostsOf(terminals));
   const layoutPort = new MemoryLayoutPort();
   const actions = new MemoryTerminalActionPort();
   render(
@@ -100,6 +104,63 @@ const openPalette = () => fireEvent.keyDown(window, { key: 'k', metaKey: true })
 
 beforeEach(() => {
   installTerminalDom();
+});
+
+describe('App stop events', () => {
+  const SUBSCRIBED = terminal('term-1', 'build', 'make', 'running', null, 'prompt');
+  const mark = () => document.querySelector('li[data-term-id="term-1"] [data-events-mark]');
+  const stopEntry = () =>
+    screen
+      .queryAllByRole('option')
+      .find((option) => option.querySelector('.label')?.textContent === 'Stop events: build');
+
+  it('stop_events_sends_end_subscription_and_the_mark_clears_on_the_push', async () => {
+    const { hostsPort, actions } = await mountApp({ terminals: [SUBSCRIBED, IDLE, EXITED] });
+    expect(mark()?.getAttribute('data-events-mark')).toBe('prompt');
+    openPalette();
+    fireEvent.click(stopEntry() as Element);
+    await act(async () => {});
+    expect(actions.calls).toEqual([
+      {
+        method: 'endSubscription',
+        hostId: HOST_A,
+        space: PATH,
+        terminal: 'term-1',
+        expected: { connectionNumber: '1', instance: INSTANCE },
+      },
+    ]);
+    expect(mark()).not.toBeNull();
+    const focused = document.activeElement;
+    act(() => hostsPort.push(hostsOf([terminal('term-1', 'build', 'make', 'running'), IDLE, EXITED], '2')));
+    await act(async () => {});
+    expect(mark()).toBeNull();
+    expect(document.activeElement).toBe(focused);
+    openPalette();
+    expect(stopEntry()).toBeUndefined();
+  });
+
+  it('a_refused_stop_events_says_so', async () => {
+    const { actions } = await mountApp({ terminals: [SUBSCRIBED, IDLE, EXITED] });
+    actions.fail('the space lists no such terminal', 'unknown_terminal');
+    openPalette();
+    fireEvent.click(stopEntry() as Element);
+    expect(await screen.findByText("Couldn't stop events for build: the space lists no such terminal")).toBeTruthy();
+    expect(mark()).not.toBeNull();
+  });
+
+  it('stop_events_built_on_an_older_session_sends_nothing', async () => {
+    const { hostsPort, actions } = await mountApp({ terminals: [SUBSCRIBED, IDLE, EXITED] });
+    openPalette();
+    const option = stopEntry() as HTMLElement;
+    fireEvent.pointerDown(option);
+    act(() =>
+      hostsPort.push(reconnected([SUBSCRIBED, IDLE, EXITED], '2', { number: '2', live: true, instance: 'core-b' })),
+    );
+    await act(async () => {});
+    fireEvent.click(option, { detail: 1 });
+    await act(async () => {});
+    expect(actions.calls).toEqual([]);
+  });
 });
 
 describe('App terminal actions', () => {

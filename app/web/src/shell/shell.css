@@ -727,6 +727,11 @@ button[aria-current="true"] .read-only {
   text-overflow: ellipsis;
 }
 
+.events-mark {
+  flex: none;
+  color: var(--text-muted);
+}
+
 .agent-badge[data-attention="true"] {
   color: var(--text);
 }
