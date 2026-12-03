@@ -39,7 +39,7 @@ export async function renderRecords(
         break;
       }
       case 'log':
-        content = drawLog(result.records, options.logPause);
+        content = drawLog(result.records, options.logPause, result.envelopeBytes);
         break;
       case 'chart':
         content = drawChart(descriptor.xAxis, result.records);

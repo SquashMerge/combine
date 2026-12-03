@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { LOG_RETENTION_LINES, LogPause } from '../../src/model/logPause';
+import { LOG_RETENTION_BYTES } from '../../src/model/logRetention';
 import type { JsonObject } from '../../src/model/records';
+import { longLines, repull, resultBytes } from '../support/logRepull';
 
 type Fragment = DocumentFragment;
 
@@ -17,7 +19,8 @@ function records(n: number): JsonObject[] {
 function draw(pause: LogPause<Fragment>, lines: number, mark: { resultId: number; appended: number } | null): Log {
   const payload = document.createDocumentFragment();
   const log: Log = { payload, rows: [], update: vi.fn<() => void>() };
-  pause.drawn(lines, { update: log.update }, (more) => {
+  pause.drawn(lines, { update: log.update }, (more, olderOut) => {
+    if (olderOut) log.rows = [];
     log.rows.push(...more);
   });
   pause.bind(payload);
@@ -100,6 +103,40 @@ describe('LogPause appends', () => {
     pause.resume();
     expect(log.rows).toHaveLength(LOG_RETENTION_LINES);
     expect(log.rows[LOG_RETENTION_LINES - 1]).toEqual({ text: 'r9' });
+  });
+
+  it('keeps held long lines within the byte bound, but counts every one', () => {
+    const pause = new LogPause<Fragment>(vi.fn());
+    const log = shownLog(pause, 10, 10);
+    const base = records(10);
+    log.rows = [...base];
+    pause.pause();
+    const all = longLines(1000);
+    for (let i = 0; i < 10; i++) pause.append(7, all.slice(i * 100, i * 100 + 100));
+    expect(pause.newLines).toBe(1000);
+    expect(log.rows).toEqual(base);
+    pause.resume();
+    // This log's appender keeps all it is given: what it holds is what was held. The held records
+    // that left retention came after the 10 drawn, so those are out too, as on a re-pull.
+    expect(log.rows.length).toBeLessThan(300);
+    expect(resultBytes(log.rows)).toBeLessThanOrEqual(LOG_RETENTION_BYTES);
+    expect(log.rows).toEqual(repull([...base, ...all]));
+    expect(pause.newLines).toBe(0);
+  });
+
+  it('takes the line count the appender reports', () => {
+    const pause = new LogPause<Fragment>(vi.fn());
+    const payload = document.createDocumentFragment();
+    pause.drawn(250, { update: vi.fn() }, () => 240);
+    pause.bind(payload);
+    pause.stamp(payload, { resultId: 7, appended: 250 });
+    pause.arrive(payload);
+    pause.append(7, longLines(5));
+    pause.pause();
+    // A re-base with a different result: the held line difference counts from the 240 now drawn.
+    const rebase = draw(pause, 260, { resultId: 8, appended: 260 });
+    pause.hold(rebase.payload, () => pause.arrive(rebase.payload));
+    expect(pause.newLines).toBe(20);
   });
 
   it('replaces the held appends and resets the count for another result while paused', () => {
