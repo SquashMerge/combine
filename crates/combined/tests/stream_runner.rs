@@ -530,3 +530,81 @@ fn a_revocation_during_the_folder_check_starts_nothing() {
         assert!(!ran, "a command revoked during its folder check ran");
     }
 }
+
+/// The `/bin/cat` children of this test process: the runners' group keepers.
+fn keepers() -> Vec<String> {
+    let listing = Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=,ppid=,command="])
+        .output()
+        .unwrap();
+    let me = std::process::id().to_string();
+    String::from_utf8_lossy(&listing.stdout)
+        .lines()
+        .filter_map(|row| {
+            let mut fields = row.split_whitespace();
+            let (pid, ppid) = (fields.next()?, fields.next()?);
+            let command: Vec<&str> = fields.collect();
+            (ppid == me && command == ["/bin/cat"]).then(|| pid.to_string())
+        })
+        .collect()
+}
+
+/// A sink whose `admits` says when it is entered, waits until the test lets it go, and admits.
+struct HeldAdmission {
+    heard: Mutex<mpsc::Sender<Heard>>,
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl StreamSink for HeldAdmission {
+    fn line(&self, line: StreamLine) {
+        let _ = self
+            .heard
+            .lock()
+            .unwrap()
+            .send(Heard::Line(line.bytes, line.cut));
+    }
+
+    fn ended(&self, end: StreamEnd) {
+        let _ = self.heard.lock().unwrap().send(Heard::End(end));
+    }
+
+    fn admits(&self) -> bool {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self.release.lock().unwrap().recv_timeout(BOUND);
+        true
+    }
+}
+
+#[test]
+fn a_cancel_while_admission_waits_starts_nothing_and_reaps_the_keeper() {
+    let rig = Rig::new();
+    // A program that doesn't exist: a spawn attempted at all ends `Spawn`.
+    let missing = rig.scratch.path().join("missing");
+    let (tx, rx) = mpsc::channel();
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let running = runner().start(
+        rig.space(),
+        rig.command(missing.to_str().unwrap(), &[]),
+        Arc::new(HeldAdmission {
+            heard: Mutex::new(tx),
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        }),
+    );
+    entered.recv_timeout(BOUND).expect("admission was asked");
+    let waiting = keepers();
+    assert!(!waiting.is_empty(), "the keeper starts before admission");
+    running.cancel();
+    release.send(()).unwrap();
+    assert_eq!(
+        Heards(rx).until_end(),
+        [Heard::End(StreamEnd::Stopped)],
+        "a command cancelled while admission waited was spawned"
+    );
+    assert!(
+        wait_until(BOUND, || waiting.iter().all(|pid| !alive(pid))),
+        "a keeper was left unreaped"
+    );
+}

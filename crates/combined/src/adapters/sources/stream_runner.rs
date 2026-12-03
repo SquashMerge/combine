@@ -138,11 +138,6 @@ fn supervise(
     if dirs.check_dir(space, "").is_err() {
         return StreamEnd::Spawn;
     }
-    // The folder check can block. A cancel or a lost approval that came meanwhile is seen here,
-    // just before the spawn, so it never starts the command. Nothing else is sent before then.
-    if matches!(events.try_recv(), Ok(Event::Cancel)) || !gate.admits() {
-        return StreamEnd::Stopped;
-    }
     let Ok(keeper) = Keeper::start() else {
         return StreamEnd::Spawn;
     };
@@ -160,6 +155,14 @@ fn supervise(
             return StreamEnd::Spawn;
         }
     };
+    // The folder check and the keeper's start come first: what is left between the approval and
+    // the spawn is the checks themselves. A cancel that came meanwhile, or while `admits` waited,
+    // or a lost approval, starts nothing. Nothing else is sent before the spawn.
+    let cancelled = |events: &mpsc::Receiver<Event>| matches!(events.try_recv(), Ok(Event::Cancel));
+    if cancelled(events) || !gate.admits() || cancelled(events) {
+        keeper.end();
+        return StreamEnd::Stopped;
+    }
     let mut child = match process.spawn() {
         Ok(child) => child,
         Err(_) => {
