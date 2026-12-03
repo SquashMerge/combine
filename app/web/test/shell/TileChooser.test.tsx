@@ -76,7 +76,7 @@ function mount(over: Over = {}) {
     onUnsubmitted: vi.fn(),
     onClose: vi.fn(),
   };
-  render(
+  const chooser = (latest: DescribeOption) => (
     <TileChooser
       hostId={HOST}
       space={SPACE}
@@ -86,12 +86,19 @@ function mount(over: Over = {}) {
       spawnPort={spawnPort}
       promptPort={promptPort}
       describeNow={describeNow}
+      describeLatest={latest}
       keyHeld={over.keyHeld ?? false}
       waiting={over.waiting ?? false}
       {...handlers}
-    />,
+    />
   );
-  return { spawnPort, promptPort, describeNow, ...handlers };
+  const { rerender } = render(chooser(over.describe ?? ENABLED));
+  /** A new snapshot: the option as it stands now, both at Send and as the newest option. */
+  const live = (option: DescribeOption) => {
+    describeNow.mockReturnValue(option);
+    rerender(chooser({ ...option }));
+  };
+  return { spawnPort, promptPort, describeNow, live, ...handlers };
 }
 
 const option = (key: string) => document.querySelector<HTMLElement>(`[data-chooser-option="${key}"]`) as HTMLElement;
@@ -507,5 +514,313 @@ describe('TileChooser Describe step', () => {
     await act(async () => {});
     expect(view.onSent).toHaveBeenCalled();
     expect(document.activeElement).toBe(terminal);
+  });
+
+  describe('a recipient lost and back again', () => {
+    const LOST: DescribeOption = { enabled: false, reason: 'Click an agent terminal first' };
+
+    it('send_after_a_brief_loss_of_status_works_again_for_the_same_agent_with_the_draft_kept', async () => {
+      const view = await toDescribe();
+      type('a chart');
+      // The status drops, and Send finds it gone.
+      view.live(LOST);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toBe('Click an agent terminal first');
+      expect(isDisabled(button('Send'))).toBe(true);
+      // The status returns while the chooser is open.
+      view.live(ENABLED);
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      expect(screen.queryByText('Click an agent terminal first')).toBeNull();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a chart');
+      expect(isDisabled(button('Send'))).toBe(false);
+      expect(view.promptPort?.calls).toHaveLength(0);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(view.promptPort?.calls).toEqual([
+        { hostId: HOST, terminal: 'hc:agent', text: describeRequest('t1', 'a chart'), expected: SESSION },
+      ]);
+      expect(view.onSent).toHaveBeenCalledTimes(1);
+    });
+
+    it('a_different_agent_that_appears_is_shown_as_a_change_and_sent_only_on_a_fresh_send', async () => {
+      const view = await toDescribe();
+      type('a chart');
+      view.live(LOST);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      const other: DescribeOption = {
+        enabled: true,
+        agent: { ...AGENT, id: 'hc:other' as TermId, name: 'codex' },
+        session: SESSION,
+        label: 'codex',
+      };
+      view.live(other);
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByText('Sends to codex')).toBeTruthy();
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to codex');
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:other']);
+    });
+
+    it('the_same_agent_back_on_another_backend_session_is_shown_as_a_change', async () => {
+      const view = await toDescribe();
+      type('a chart');
+      view.live(LOST);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      const moved: ActionSession = { connectionNumber: '4' as DecimalU64, instance: 'core-2' };
+      view.live({ ...ENABLED, session: moved });
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to claude');
+      expect(view.promptPort?.calls).toHaveLength(0);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.expected)).toEqual([moved]);
+    });
+
+    it('a_shown_recipient_is_not_replaced_by_a_newer_option_before_send', async () => {
+      const view = await toDescribe();
+      type('a chart');
+      const other: DescribeOption = {
+        enabled: true,
+        agent: { ...AGENT, id: 'hc:other' as TermId, name: 'codex' },
+        session: SESSION,
+        label: 'codex',
+      };
+      view.live(other);
+      // Still shows claude: the change is found and shown at Send, which sends nothing.
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByText('Sends to codex')).toBeTruthy();
+    });
+
+    it('a_lost_recipient_follows_a_changed_reason_and_comes_back_on_the_choices_step_too', async () => {
+      const view = mount({ describe: { enabled: false, reason: 'No agent terminal in this space' } });
+      expect(isDisabled(option('describe'))).toBe(true);
+      const focused = document.activeElement;
+      view.live(LOST);
+      expect(screen.getByText('Click an agent terminal first')).toBeTruthy();
+      view.live(ENABLED);
+      expect(isDisabled(option('describe'))).toBe(false);
+      expect(option('describe').textContent).toBe('Describe…Ask claude to build it');
+      // Nothing moves the focus.
+      expect(document.activeElement).toBe(focused);
+    });
+  });
+
+  describe('a press of Send counts only if it began at the recipient now shown', () => {
+    const LOST: DescribeOption = { enabled: false, reason: 'Click an agent terminal first' };
+    const OTHER: DescribeOption = {
+      enabled: true,
+      agent: { ...AGENT, id: 'hc:other' as TermId, name: 'codex' },
+      session: SESSION,
+      label: 'codex',
+    };
+    const MOVED: DescribeOption = { ...ENABLED, session: { connectionNumber: '4' as DecimalU64, instance: 'core-1' } };
+
+    /** Describe with a draft whose recipient Send found gone, so Send shows the reason. */
+    async function lost() {
+      const view = await toDescribe();
+      type('a chart');
+      view.live(LOST);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(isDisabled(button('Send'))).toBe(true);
+      return view;
+    }
+
+    it.each([
+      ['a_different_agent', OTHER, 'It now goes to codex'],
+      ['the_same_agent_on_another_session', MOVED, 'It now goes to claude'],
+    ])('a_pointer_press_begun_while_disabled_and_released_after_%s_appears_sends_nothing', async (_name, next, notice) => {
+      const view = await lost();
+      fireEvent.pointerDown(button('Send'));
+      view.live(next);
+      fireEvent.pointerUp(button('Send'));
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toContain(notice);
+      // A fresh press sends.
+      fireEvent.pointerDown(button('Send'));
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(1);
+      expect(view.promptPort?.calls[0]?.terminal).toBe(next.enabled ? next.agent.id : null);
+      expect(view.promptPort?.calls[0]?.expected).toEqual(next.enabled ? next.session : null);
+    });
+
+    it.each([' ', 'Enter'])('a_key_press_%j_begun_while_disabled_and_released_after_a_recipient_appears_sends_nothing', async (key) => {
+      const view = await lost();
+      fireEvent.keyDown(button('Send'), { key });
+      view.live(OTHER);
+      fireEvent.keyUp(button('Send'), { key });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to codex');
+      fireEvent.keyDown(button('Send'), { key });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:other']);
+    });
+
+    it('a_press_held_while_the_same_agent_comes_back_sends_nothing_and_asks_for_a_fresh_send', async () => {
+      const view = await lost();
+      fireEvent.keyDown(button('Send'), { key: ' ' });
+      view.live(ENABLED);
+      expect(screen.queryByRole('alert')).toBeNull();
+      fireEvent.keyUp(button('Send'), { key: ' ' });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toBe('Press Send again to send to claude.');
+      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a chart');
+      fireEvent.pointerDown(button('Send'));
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:agent']);
+    });
+
+    /** Lets a press retired after its task go. */
+    const nextTask = () => act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+
+    it('a_stale_pointer_release_sends_nothing_though_a_space_press_began_after_the_change', async () => {
+      const view = await lost();
+      fireEvent.pointerDown(button('Send'));
+      view.live(OTHER);
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to codex');
+      // Send has the focus and Space goes down while the pointer is still down.
+      fireEvent.keyDown(button('Send'), { key: ' ' });
+      fireEvent.pointerUp(button('Send'));
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to codex');
+      // The Space press began after codex was shown: its release sends, once.
+      fireEvent.keyUp(button('Send'), { key: ' ' });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:other']);
+    });
+
+    it('a_key_press_does_not_vouch_for_a_pointer_click_or_the_other_way_round', async () => {
+      const view = await lost();
+      fireEvent.keyDown(button('Send'), { key: 'Enter' });
+      fireEvent.pointerDown(button('Send'));
+      view.live(OTHER);
+      fireEvent.pointerDown(button('Send'));
+      // The stale key press still counts against a keyboard click, whatever the pointer did.
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(1);
+    });
+
+    it.each([' ', 'Enter'])('an_unrelated_keyup_during_a_held_%j_never_lets_its_release_send', async (key) => {
+      const view = await lost();
+      fireEvent.keyDown(button('Send'), { key });
+      fireEvent.keyDown(button('Send'), { key: 'Shift' });
+      view.live(OTHER);
+      fireEvent.keyUp(button('Send'), { key: 'Shift' });
+      fireEvent.keyDown(button('Send'), { key: 'a' });
+      fireEvent.keyUp(button('Send'), { key: 'a' });
+      await nextTask();
+      fireEvent.keyUp(button('Send'), { key });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to codex');
+      await nextTask();
+      fireEvent.keyDown(button('Send'), { key });
+      if (key === ' ') fireEvent.keyUp(button('Send'), { key });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:other']);
+    });
+
+    it('a_fresh_enter_during_a_held_stale_space_sends_once_and_the_space_release_sends_nothing_more', async () => {
+      const promptPort = new MemoryPromptPort();
+      promptPort.setOutcome('held');
+      const view = await toDescribe({ promptPort });
+      type('a chart');
+      view.live(LOST);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      fireEvent.keyDown(button('Send'), { key: ' ' });
+      view.live(OTHER);
+      await nextTask();
+      // Enter is pressed afresh: its click sends; the chooser stays open on `held`.
+      fireEvent.keyDown(button('Send'), { key: 'Enter' });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(promptPort.calls).toHaveLength(1);
+      fireEvent.keyUp(button('Send'), { key: 'Enter' });
+      await nextTask();
+      // The Space held since before codex appeared still counts for nothing.
+      fireEvent.keyUp(button('Send'), { key: ' ' });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(promptPort.calls).toHaveLength(1);
+      expect(view.onSent).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['released_off_send', () => fireEvent.pointerUp(screen.getByRole('heading', { name: 'Add to this tile' }))],
+      ['cancelled', () => fireEvent.pointerCancel(button('Send'))],
+    ])('a_pointer_press_%s_never_counts_against_the_next_click_only_activation', async (_name, end) => {
+      const view = await lost();
+      fireEvent.pointerDown(button('Send'));
+      end();
+      await nextTask();
+      view.live(ENABLED);
+      act(() => button('Send').click());
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:agent']);
+      expect(screen.queryByText('Press Send again to send to claude.')).toBeNull();
+    });
+
+    it.each([
+      ['released_without_a_click', () => fireEvent.keyUp(button('Send'), { key: 'Enter' })],
+      ['left_by_blur', () => fireEvent.blur(button('Send'))],
+    ])('a_key_press_%s_never_counts_against_the_next_click_only_activation', async (_name, end) => {
+      const view = await lost();
+      fireEvent.keyDown(button('Send'), { key: 'Enter' });
+      end();
+      await nextTask();
+      view.live(ENABLED);
+      act(() => button('Send').click());
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:agent']);
+    });
+
+    it.each([' ', 'Enter'])('a_key_press_%j_on_an_enabled_send_sends_once', async (key) => {
+      const view = await toDescribe();
+      type('a chart');
+      fireEvent.keyDown(button('Send'), { key });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(1);
+      expect(view.onSent).toHaveBeenCalledTimes(1);
+    });
+
+    it('a_pointer_press_on_an_enabled_send_sends_once_and_moves_no_focus_on_a_live_update', async () => {
+      const view = await lost();
+      const box = screen.getByRole('textbox');
+      expect(document.activeElement).toBe(box);
+      view.live(ENABLED);
+      expect(document.activeElement).toBe(box);
+      fireEvent.pointerDown(button('Send'));
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(1);
+    });
   });
 });

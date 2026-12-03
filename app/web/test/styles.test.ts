@@ -300,14 +300,17 @@ describe('tabs and tiles', () => {
 });
 
 describe('dialog stacking', () => {
-  it('stacks the dialog backdrop above every xterm layer, so a click never reaches a terminal canvas', () => {
-    const xtermCss = read(join(webRoot, 'node_modules/@xterm/xterm/css/xterm.css'));
-    const layers = [...stripComments(xtermCss).matchAll(/z-index:\s*(\d+)/g)].map((match) => Number(match[1]));
-    expect(layers.length).toBeGreaterThan(0);
-    const backdrop = declarations('.confirm-backdrop');
-    expect(backdrop.position).toBe('fixed');
-    expect(Number(backdrop['z-index'])).toBeGreaterThan(Math.max(...layers));
-  });
+  it.each(['.confirm-backdrop', '.palette-backdrop'])(
+    'stacks %s above every xterm layer, so a click never reaches a terminal canvas',
+    (selector) => {
+      const xtermCss = read(join(webRoot, 'node_modules/@xterm/xterm/css/xterm.css'));
+      const layers = [...stripComments(xtermCss).matchAll(/z-index:\s*(\d+)/g)].map((match) => Number(match[1]));
+      expect(layers.length).toBeGreaterThan(0);
+      const backdrop = declarations(selector);
+      expect(backdrop.position).toBe('fixed');
+      expect(Number(backdrop['z-index'])).toBeGreaterThan(Math.max(...layers));
+    },
+  );
 });
 
 describe('palette and panel header', () => {

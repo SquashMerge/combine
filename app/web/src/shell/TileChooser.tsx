@@ -4,14 +4,16 @@ import type { PromptPort, SpawnPort } from '../ipc/port';
 import type { HostId, TermId } from '../model/ids';
 import type { SpacePlugins } from '../model/panels';
 import type { SpaceKey } from '../model/space';
-import { sameSession } from '../model/terminalActions';
 import {
   DESCRIBE_MAX_LENGTH,
   type DescribeOption,
   NO_PROMPT_PORT,
+  changedRecipientText,
   describeRequest,
   herdrOption,
   pluginOption,
+  sameDescribe,
+  sameRecipient,
 } from '../model/tileChooser';
 import { SpawnSourceItems } from './SpawnSourceItems';
 import { addButtonOf, giveFocusTo } from './dialogFocus';
@@ -33,6 +35,11 @@ interface TileChooserProps {
   promptPort?: PromptPort;
   /** The Describe option as it stands now; read when the chooser opens and again at Send. */
   describeNow: () => DescribeOption;
+  /**
+   * The Describe option from the newest snapshot and agent records. While the dialog shows no
+   * recipient, it follows this, so an agent that comes back is shown again without a reopen.
+   */
+  describeLatest: DescribeOption;
   /**
    * Whether Enter was down when the chooser opened: the palette runs its entry on Enter, and Enter
    * on a focused button clicks it, so the key may still be held.
@@ -62,6 +69,18 @@ function isActivationKey(key: string): boolean {
 /** A success never moves the focus into a terminal; Cancel still returns it to wherever it was. */
 function outsideTerminal(element: Element | null): Element | null {
   return element?.closest('.terminal-view') ? null : element;
+}
+
+/** A press of Send: the version of Send's state when it began. */
+interface Press {
+  version: number;
+}
+
+/** Retires `press` after the current task, unless a newer press has taken its place by then. */
+function retireLater(record: { current: Press | null }, press: Press) {
+  setTimeout(() => {
+    if (record.current === press) record.current = null;
+  }, 0);
 }
 
 function failureText(error: unknown): string {
@@ -153,6 +172,7 @@ export function TileChooser({
   spawnPort,
   promptPort,
   describeNow,
+  describeLatest,
   keyHeld,
   waiting,
   onPlugin,
@@ -181,6 +201,9 @@ export function TileChooser({
   // The Describe option as shown: read when the chooser opens and replaced when Send finds the
   // recipient changed, so what the user sees is always what Send would use.
   const [shown, setShown] = useState(describeNow);
+  // The last recipient the dialog showed, to tell a returning agent from a different one.
+  const lastRecipient = useRef(shown.enabled ? shown : null);
+  if (shown.enabled) lastRecipient.current = shown;
 
   const busy = starting || sending;
   const herdr = herdrOption(spawnPort !== undefined);
@@ -189,6 +212,103 @@ export function TileChooser({
     promptPort === undefined ? { enabled: false, reason: NO_PROMPT_PORT } : shown;
   const request = describeRequest(tile, text);
   const sendDisabled = request === null || waiting || busy || !describe.enabled;
+  // Send's state as shown: whether it can send, and to which terminal on which session. Each change
+  // makes a new version, and a press of Send counts only if it began at the current one, so a press
+  // held while the recipient appears or changes sends nothing on release.
+  const sendState = JSON.stringify([
+    sendDisabled,
+    describe.enabled ? [describe.agent.id, describe.session.connectionNumber, describe.session.instance] : null,
+  ]);
+  const sendVersion = useRef({ state: sendState, version: 0 });
+  if (sendVersion.current.state !== sendState) {
+    sendVersion.current = { state: sendState, version: sendVersion.current.version + 1 };
+  }
+  // The presses of Send under way, one record per input: a pointer click (`detail` above 0) is
+  // checked against the pointer press, and a keyboard click (`detail` 0) against the press of the
+  // key that made it, so no input vouches for another. A press that ends without a click is retired,
+  // and a click with no press seen, such as one from assistive technology, counts as begun now.
+  const pointerPress = useRef<Press | null>(null);
+  // Per activation key (Enter, Space): other keys pressed or let go during the hold change nothing.
+  const keyPresses = useRef(new Map<string, Press>());
+  // The activation key whose keydown or keyup is being handled: a keyboard click on Send comes in
+  // that same task (Enter's on its keydown, Space's on its keyup), so this names the key that made it.
+  const activatingKey = useRef<string | null>(null);
+
+  function noteActivation(key: string) {
+    activatingKey.current = key;
+    setTimeout(() => {
+      if (activatingKey.current === key) activatingKey.current = null;
+    }, 0);
+  }
+
+  function onSendKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (!event.repeat && isActivationKey(event.key)) {
+      keyPresses.current.set(event.key, { version: sendVersion.current.version });
+      noteActivation(event.key);
+    }
+    onButtonKeyDown(event);
+  }
+
+  /** The release of an activation key ends its own press, just after any click it makes. */
+  function onSendKeyUp(event: KeyboardEvent<HTMLButtonElement>) {
+    if (!isActivationKey(event.key)) return;
+    const { key } = event;
+    noteActivation(key);
+    const press = keyPresses.current.get(key);
+    if (press === undefined) return;
+    setTimeout(() => {
+      if (keyPresses.current.get(key) === press) keyPresses.current.delete(key);
+    }, 0);
+  }
+
+  function onSendBlur() {
+    keyPresses.current.clear();
+    activatingKey.current = null;
+  }
+
+  // A pointer press ends at the pointer's release, wherever that is: a click on Send follows the
+  // release in the same task, so the record is retired just after, whether a click came or not.
+  useEffect(() => {
+    function release() {
+      const press = pointerPress.current;
+      if (press !== null) retireLater(pointerPress, press);
+    }
+    function cancelPress() {
+      pointerPress.current = null;
+    }
+    window.addEventListener('pointerup', release, true);
+    window.addEventListener('pointercancel', cancelPress, true);
+    return () => {
+      window.removeEventListener('pointerup', release, true);
+      window.removeEventListener('pointercancel', cancelPress, true);
+    };
+  }, []);
+
+  /** The click on Send: it sends only if the press that made it began at Send's current state. */
+  function onSendClick(event: MouseEvent<HTMLButtonElement>) {
+    const current = sendVersion.current.version;
+    let stale: boolean;
+    if (event.detail > 0) {
+      const press = pointerPress.current;
+      pointerPress.current = null;
+      stale = press !== null && press.version !== current;
+    } else if (activatingKey.current !== null) {
+      // A keyboard click: its key's press must have begun at the current state.
+      const key = activatingKey.current;
+      activatingKey.current = null;
+      const press = keyPresses.current.get(key);
+      keyPresses.current.delete(key);
+      stale = press === undefined || press.version !== current;
+    } else {
+      stale = false;
+    }
+    if (heldKeyClick(event)) return;
+    if (stale) {
+      staleSend();
+      return;
+    }
+    void send();
+  }
 
   function firstEnabledOption(): HTMLElement | null {
     return (
@@ -218,6 +338,22 @@ export function TileChooser({
     enteredFrom.current = null;
     (from ?? firstEnabledOption() ?? cancel.current)?.focus();
   }, [step]);
+
+  // While the dialog shows a reason instead of a recipient, it follows the newest option: an agent
+  // whose status was lost for a moment comes back with the draft kept. Send stays disabled until a
+  // recipient is shown, so the one that appears takes a fresh press; a different agent than the one
+  // shown before says so. A recipient that is shown changes only at Send.
+  useEffect(() => {
+    if (shown.enabled || sameDescribe(shown, describeLatest)) return;
+    const was = shown.reason;
+    const before = lastRecipient.current;
+    setShown(describeLatest);
+    setFailure((current) => {
+      if (current !== was) return current;
+      if (!describeLatest.enabled) return describeLatest.reason;
+      return before === null || sameRecipient(before, describeLatest) ? null : changedRecipientText(describeLatest.label);
+    });
+  }, [describeLatest]);
 
   function endHold() {
     heldKey.current = false;
@@ -281,6 +417,13 @@ export function TileChooser({
     if (event.key === 'Enter' && textGuard.current) event.preventDefault();
   }
 
+  /** A press that began before Send's recipient or state changed: it sends nothing and says so. */
+  function staleSend() {
+    if (sendDisabled || !describe.enabled) return;
+    const label = describe.label;
+    setFailure((current) => current ?? `Press Send again to send to ${label}.`);
+  }
+
   async function send() {
     if (sendDisabled || promptPort === undefined) return;
     const now = describeNow();
@@ -291,9 +434,9 @@ export function TileChooser({
     }
     // Only the recipient the dialog shows may receive the request: a different agent, or the same
     // one on another backend instance, is shown first and needs a fresh Send.
-    if (!describe.enabled || now.agent.id !== describe.agent.id || !sameSession(now.session, describe.session)) {
+    if (!describe.enabled || !sameRecipient(now, describe)) {
       setShown(now);
-      setFailure(`The agent for this request changed. It now goes to ${now.label}: press Send again to confirm.`);
+      setFailure(changedRecipientText(now.label));
       return;
     }
     const built = describeRequest(tile, text);
@@ -473,11 +616,13 @@ export function TileChooser({
             <button
               type="button"
               aria-disabled={sendDisabled}
-              onKeyDown={onButtonKeyDown}
-              onClick={(event) => {
-                if (heldKeyClick(event)) return;
-                void send();
+              onPointerDown={() => {
+                pointerPress.current = { version: sendVersion.current.version };
               }}
+              onKeyDown={onSendKeyDown}
+              onKeyUp={onSendKeyUp}
+              onBlur={onSendBlur}
+              onClick={onSendClick}
             >
               {sending ? 'Sending…' : 'Send'}
             </button>

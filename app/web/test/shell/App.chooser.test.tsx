@@ -585,6 +585,204 @@ describe('App tile chooser Describe', () => {
       expect(chooser()).not.toBeNull();
       expect(screen.getByRole('alert')).toBeTruthy();
     });
+
+    it('a_draft_survives_a_brief_loss_of_the_agents_status_and_sends_once_it_is_back', async () => {
+      const { hostsPort, promptPort } = await setup(two());
+      fireEvent.click(plus('t1'));
+      await toDescribe();
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      // Claude's status drops for a moment, and Send finds it gone.
+      const bare = terminal('a1', 'claude', 'claude', 'idle');
+      act(() => hostsPort.push(hostsOf({ terminals: [bare, SHELL, CODEX], revision: '2' })));
+      await act(async () => {});
+      await send();
+      expect(promptPort.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toBe('Click an agent terminal first');
+      const sendButton = () => within(chooser() as HTMLElement).getByRole('button', { name: 'Send' });
+      expect(isDisabled(sendButton())).toBe(true);
+      // It comes back while the chooser is open: the same agent, the draft kept, Send works again.
+      act(() => hostsPort.push(hostsOf({ terminals: [CLAUDE, SHELL, CODEX], revision: '3' })));
+      await act(async () => {});
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a burndown chart');
+      expect(isDisabled(sendButton())).toBe(false);
+      expect(promptPort.calls).toHaveLength(0);
+      await send();
+      expect(promptPort.calls).toEqual([
+        {
+          hostId: HOST_A,
+          terminal: 'a1',
+          text: describeRequest('t1', 'a burndown chart'),
+          expected: { connectionNumber: '1', instance: INSTANCE },
+        },
+      ]);
+      expect(chooser()).toBeNull();
+    });
+
+    /** Describe for Claude with a draft, after a moment without its status made Send show the reason. */
+    async function lostAtSend() {
+      const view = await setup(two());
+      fireEvent.click(plus('t1'));
+      await toDescribe();
+      const bare = terminal('a1', 'claude', 'claude', 'idle');
+      act(() => view.hostsPort.push(hostsOf({ terminals: [bare, SHELL, CODEX], revision: '2' })));
+      await act(async () => {});
+      await send();
+      expect(screen.getByRole('alert').textContent).toBe('Click an agent terminal first');
+      return view;
+    }
+
+    /** Claude back with its status, on the host's connection `connection`. */
+    function claudeBack(connection: string, revision: string) {
+      const hosts = hostsOf({ terminals: [CLAUDE, SHELL, CODEX], revision });
+      return { ...hosts, hosts: hosts.hosts.map((one) => ({ ...one, connectionNumber: connection as DecimalU64 })) };
+    }
+
+    const sendButton = () => within(chooser() as HTMLElement).getByRole('button', { name: 'Send' });
+
+    it('a_pointer_press_begun_while_send_was_disabled_sends_nothing_when_claude_returns_on_another_connection', async () => {
+      const { hostsPort, promptPort } = await lostAtSend();
+      fireEvent.pointerDown(sendButton());
+      act(() => hostsPort.push(claudeBack('2', '3')));
+      await act(async () => {});
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to claude');
+      fireEvent.pointerUp(sendButton());
+      await act(async () => {
+        fireEvent.click(sendButton(), { detail: 1 });
+      });
+      expect(promptPort.calls).toHaveLength(0);
+      expect(chooser()).not.toBeNull();
+      fireEvent.pointerDown(sendButton());
+      await act(async () => {
+        fireEvent.click(sendButton(), { detail: 1 });
+      });
+      expect(promptPort.calls.map((call) => [call.terminal, call.expected])).toEqual([
+        ['a1', { connectionNumber: '2', instance: INSTANCE }],
+      ]);
+      expect(chooser()).toBeNull();
+    });
+
+    it('space_held_while_send_was_disabled_sends_nothing_on_keyup_after_claude_returns_on_another_connection', async () => {
+      const { hostsPort, promptPort } = await lostAtSend();
+      fireEvent.keyDown(sendButton(), { key: ' ' });
+      act(() => hostsPort.push(claudeBack('2', '3')));
+      await act(async () => {});
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to claude');
+      await act(async () => {
+        fireEvent.keyUp(sendButton(), { key: ' ' });
+        fireEvent.click(sendButton(), { detail: 0 });
+      });
+      expect(promptPort.calls).toHaveLength(0);
+      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a burndown chart');
+      // A fresh press sends.
+      await act(async () => {
+        fireEvent.keyDown(sendButton(), { key: ' ' });
+        fireEvent.keyUp(sendButton(), { key: ' ' });
+        fireEvent.click(sendButton(), { detail: 0 });
+      });
+      expect(promptPort.calls.map((call) => call.expected)).toEqual([{ connectionNumber: '2', instance: INSTANCE }]);
+    });
+
+    it('a_stale_pointer_release_sends_nothing_though_space_went_down_after_claude_returned_on_another_connection', async () => {
+      const { hostsPort, promptPort } = await lostAtSend();
+      fireEvent.pointerDown(sendButton());
+      act(() => hostsPort.push(claudeBack('2', '3')));
+      await act(async () => {});
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to claude');
+      fireEvent.keyDown(sendButton(), { key: ' ' });
+      fireEvent.pointerUp(sendButton());
+      await act(async () => {
+        fireEvent.click(sendButton(), { detail: 1 });
+      });
+      expect(promptPort.calls).toHaveLength(0);
+      // The Space press began on the shown recipient: its release sends, once.
+      await act(async () => {
+        fireEvent.keyUp(sendButton(), { key: ' ' });
+        fireEvent.click(sendButton(), { detail: 0 });
+      });
+      expect(promptPort.calls.map((call) => call.expected)).toEqual([{ connectionNumber: '2', instance: INSTANCE }]);
+      expect(chooser()).toBeNull();
+    });
+
+    it.each([' ', 'Enter'])(
+      'a_shift_released_during_a_held_%j_never_lets_its_release_send_after_claude_returns_on_another_connection',
+      async (key) => {
+        const { hostsPort, promptPort } = await lostAtSend();
+        fireEvent.keyDown(sendButton(), { key });
+        fireEvent.keyDown(sendButton(), { key: 'Shift' });
+        act(() => hostsPort.push(claudeBack('2', '3')));
+        await act(async () => {});
+        expect(screen.getByRole('alert').textContent).toContain('It now goes to claude');
+        fireEvent.keyUp(sendButton(), { key: 'Shift' });
+        await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+        await act(async () => {
+          fireEvent.keyUp(sendButton(), { key });
+          fireEvent.click(sendButton(), { detail: 0 });
+        });
+        expect(promptPort.calls).toHaveLength(0);
+        expect(screen.getByRole('alert').textContent).toContain('It now goes to claude');
+        // A fresh press sends, once.
+        await act(async () => {
+          fireEvent.keyDown(sendButton(), { key });
+          if (key === ' ') fireEvent.keyUp(sendButton(), { key });
+          fireEvent.click(sendButton(), { detail: 0 });
+        });
+        expect(promptPort.calls.map((call) => call.expected)).toEqual([{ connectionNumber: '2', instance: INSTANCE }]);
+      },
+    );
+
+    it('a_pointer_press_dragged_off_send_never_counts_against_the_first_click_only_activation', async () => {
+      const { hostsPort, promptPort } = await lostAtSend();
+      fireEvent.pointerDown(sendButton());
+      fireEvent.pointerUp(within(chooser() as HTMLElement).getByRole('heading', { name: 'Add to this tile' }));
+      await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+      act(() => hostsPort.push(claudeBack('1', '3')));
+      await act(async () => {});
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      await act(async () => {
+        sendButton().click();
+      });
+      expect(promptPort.calls.map((call) => call.terminal)).toEqual(['a1']);
+      expect(chooser()).toBeNull();
+    });
+
+    it('enter_held_while_send_was_disabled_sends_nothing_when_the_same_claude_returns', async () => {
+      const { hostsPort, promptPort } = await lostAtSend();
+      fireEvent.keyDown(sendButton(), { key: 'Enter' });
+      act(() => hostsPort.push(claudeBack('1', '3')));
+      await act(async () => {});
+      expect(screen.getByText('Sends to claude')).toBeTruthy();
+      // A keyboard click on the held key's release counts against the press begun while disabled.
+      await act(async () => {
+        fireEvent.keyUp(sendButton(), { key: 'Enter' });
+        fireEvent.click(sendButton(), { detail: 0 });
+      });
+      expect(promptPort.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toBe('Press Send again to send to claude.');
+      await act(async () => {
+        fireEvent.keyDown(sendButton(), { key: 'Enter' });
+        fireEvent.click(sendButton(), { detail: 0 });
+      });
+      expect(promptPort.calls.map((call) => call.terminal)).toEqual(['a1']);
+    });
+
+    it('a_shown_recipient_lost_on_another_backend_instance_stays_unsent_when_the_listing_moves_on', async () => {
+      const { hostsPort, promptPort } = await setup(two());
+      fireEvent.click(plus('t1'));
+      await toDescribe();
+      const coreB = { id: 'herdr-core', instance: 'core-b' };
+      act(() => hostsPort.push(hostsOf({ terminals: [CLAUDE, SHELL, CODEX], revision: '2', backend: coreB })));
+      await act(async () => {});
+      await send();
+      expect(screen.getByRole('alert').textContent).toBe('Click an agent terminal first');
+      // The remembered agent was on core-a: a later listing on core-b brings no recipient back.
+      act(() => hostsPort.push(hostsOf({ terminals: [CLAUDE, SHELL, CODEX], revision: '3', backend: coreB })));
+      await act(async () => {});
+      await send();
+      expect(promptPort.calls).toHaveLength(0);
+      expect(screen.queryByText('Sends to claude')).toBeNull();
+    });
   });
 
   it('an_unsubmitted_request_closes_the_chooser_and_says_so', async () => {

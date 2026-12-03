@@ -10,12 +10,15 @@ import {
   NO_PLUGINS,
   NO_PROMPT_PORT,
   NO_SPAWN,
+  changedRecipientText,
   cleanDescription,
   describeOption,
   describeRequest,
   herdrOption,
   pinTarget,
   pluginOption,
+  sameDescribe,
+  sameRecipient,
 } from '../../src/model/tileChooser';
 import { agent, terminal } from '../support/snapshots';
 
@@ -80,6 +83,27 @@ describe('describeOption', () => {
     });
     const several = describeOption(true, [claude], last, 'mac', 2);
     expect(several.enabled && several.label).toBe('claude on mac');
+  });
+});
+
+describe('sameDescribe', () => {
+  const claude = terminal('hc:t1', 'claude', 'claude', 'running', agent('idle'));
+  const session = { connectionNumber: '3' as DecimalU64, instance: 'core-a' };
+  const shown = { enabled: true as const, agent: claude, session, label: 'claude' };
+
+  it('compares_the_recipient_by_terminal_and_session_and_the_option_by_label_or_reason', () => {
+    expect(sameRecipient(shown, { ...shown, label: 'renamed' })).toBe(true);
+    expect(sameRecipient(shown, { ...shown, agent: { ...claude, id: 'hc:t2' as TermId } })).toBe(false);
+    expect(sameRecipient(shown, { ...shown, session: { ...session, connectionNumber: '4' as DecimalU64 } })).toBe(false);
+    expect(sameRecipient(shown, { ...shown, session: { ...session, instance: 'core-b' } })).toBe(false);
+    expect(sameDescribe(shown, { ...shown })).toBe(true);
+    expect(sameDescribe(shown, { ...shown, label: 'renamed' })).toBe(false);
+    expect(sameDescribe(shown, { enabled: false, reason: NO_FOCUSED_AGENT })).toBe(false);
+    expect(sameDescribe({ enabled: false, reason: NO_FOCUSED_AGENT }, { enabled: false, reason: NO_FOCUSED_AGENT })).toBe(true);
+    expect(sameDescribe({ enabled: false, reason: NO_FOCUSED_AGENT }, { enabled: false, reason: NO_AGENT_TERMINAL })).toBe(false);
+    expect(changedRecipientText('codex')).toBe(
+      'The agent for this request changed. It now goes to codex: press Send again to confirm.',
+    );
   });
 });
 

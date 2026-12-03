@@ -4,7 +4,7 @@ import { type LayoutSnapshot, layoutTiles } from './layout';
 import type { LastAgent } from './lastAgent';
 import type { SpacePlugins } from './panels';
 import { pickerGroups } from './pluginPicker';
-import type { ActionSession } from './terminalActions';
+import { type ActionSession, sameSession } from './terminalActions';
 import { terminalTabId } from './terminalTabs';
 
 export const NO_PLUGINS = 'No plugins installed';
@@ -54,6 +54,25 @@ export function describeOption(
   const { terminal, session } = lastAgent;
   const label = hostCount > 1 ? `${terminal.name} on ${hostName}` : terminal.name;
   return { enabled: true, agent: terminal, session, label };
+}
+
+type Recipient = Extract<DescribeOption, { enabled: true }>;
+
+/** The same agent on the same backend session: Send may go to `b` when the dialog shows `a`. */
+export function sameRecipient(a: Recipient, b: Recipient): boolean {
+  return a.agent.id === b.agent.id && sameSession(a.session, b.session);
+}
+
+/** Two Describe options that show the same thing: the same recipient and label, or the same reason. */
+export function sameDescribe(a: DescribeOption, b: DescribeOption): boolean {
+  if (a.enabled && b.enabled) return sameRecipient(a, b) && a.label === b.label;
+  if (!a.enabled && !b.enabled) return a.reason === b.reason;
+  return false;
+}
+
+/** The note shown when the recipient is not the one the dialog showed before. */
+export function changedRecipientText(label: string): string {
+  return `The agent for this request changed. It now goes to ${label}: press Send again to confirm.`;
 }
 
 /** The description without its control characters, other than line feed and tab. */
