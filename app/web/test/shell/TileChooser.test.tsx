@@ -612,4 +612,101 @@ describe('TileChooser Describe step', () => {
       expect(document.activeElement).toBe(focused);
     });
   });
+
+  describe('a press of Send counts only if it began at the recipient now shown', () => {
+    const LOST: DescribeOption = { enabled: false, reason: 'Click an agent terminal first' };
+    const OTHER: DescribeOption = {
+      enabled: true,
+      agent: { ...AGENT, id: 'hc:other' as TermId, name: 'codex' },
+      session: SESSION,
+      label: 'codex',
+    };
+    const MOVED: DescribeOption = { ...ENABLED, session: { connectionNumber: '4' as DecimalU64, instance: 'core-1' } };
+
+    /** Describe with a draft whose recipient Send found gone, so Send shows the reason. */
+    async function lost() {
+      const view = await toDescribe();
+      type('a chart');
+      view.live(LOST);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      expect(isDisabled(button('Send'))).toBe(true);
+      return view;
+    }
+
+    it.each([
+      ['a_different_agent', OTHER, 'It now goes to codex'],
+      ['the_same_agent_on_another_session', MOVED, 'It now goes to claude'],
+    ])('a_pointer_press_begun_while_disabled_and_released_after_%s_appears_sends_nothing', async (_name, next, notice) => {
+      const view = await lost();
+      fireEvent.pointerDown(button('Send'));
+      view.live(next);
+      fireEvent.pointerUp(button('Send'));
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toContain(notice);
+      // A fresh press sends.
+      fireEvent.pointerDown(button('Send'));
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(1);
+      expect(view.promptPort?.calls[0]?.terminal).toBe(next.enabled ? next.agent.id : null);
+      expect(view.promptPort?.calls[0]?.expected).toEqual(next.enabled ? next.session : null);
+    });
+
+    it.each([' ', 'Enter'])('a_key_press_%j_begun_while_disabled_and_released_after_a_recipient_appears_sends_nothing', async (key) => {
+      const view = await lost();
+      fireEvent.keyDown(button('Send'), { key });
+      view.live(OTHER);
+      fireEvent.keyUp(button('Send'), { key });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to codex');
+      fireEvent.keyDown(button('Send'), { key });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:other']);
+    });
+
+    it('a_press_held_while_the_same_agent_comes_back_sends_nothing_and_asks_for_a_fresh_send', async () => {
+      const view = await lost();
+      fireEvent.keyDown(button('Send'), { key: ' ' });
+      view.live(ENABLED);
+      expect(screen.queryByRole('alert')).toBeNull();
+      fireEvent.keyUp(button('Send'), { key: ' ' });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toBe('Press Send again to send to claude.');
+      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('a chart');
+      fireEvent.pointerDown(button('Send'));
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:agent']);
+    });
+
+    it.each([' ', 'Enter'])('a_key_press_%j_on_an_enabled_send_sends_once', async (key) => {
+      const view = await toDescribe();
+      type('a chart');
+      fireEvent.keyDown(button('Send'), { key });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(1);
+      expect(view.onSent).toHaveBeenCalledTimes(1);
+    });
+
+    it('a_pointer_press_on_an_enabled_send_sends_once_and_moves_no_focus_on_a_live_update', async () => {
+      const view = await lost();
+      const box = screen.getByRole('textbox');
+      expect(document.activeElement).toBe(box);
+      view.live(ENABLED);
+      expect(document.activeElement).toBe(box);
+      fireEvent.pointerDown(button('Send'));
+      fireEvent.click(button('Send'), { detail: 1 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(1);
+    });
+  });
 });

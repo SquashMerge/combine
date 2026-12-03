@@ -200,6 +200,20 @@ export function TileChooser({
     promptPort === undefined ? { enabled: false, reason: NO_PROMPT_PORT } : shown;
   const request = describeRequest(tile, text);
   const sendDisabled = request === null || waiting || busy || !describe.enabled;
+  // Send's state as shown: whether it can send, and to which terminal on which session. Each change
+  // makes a new version, and a press of Send counts only if it began at the current one, so a press
+  // held while the recipient appears or changes sends nothing on release.
+  const sendState = JSON.stringify([
+    sendDisabled,
+    describe.enabled ? [describe.agent.id, describe.session.connectionNumber, describe.session.instance] : null,
+  ]);
+  const sendVersion = useRef({ state: sendState, version: 0 });
+  if (sendVersion.current.state !== sendState) {
+    sendVersion.current = { state: sendState, version: sendVersion.current.version + 1 };
+  }
+  // The version at which the last press of Send began; null when no press was seen, such as a click
+  // from assistive technology, which then counts as begun now.
+  const pressedAt = useRef<number | null>(null);
 
   function firstEnabledOption(): HTMLElement | null {
     return (
@@ -306,6 +320,13 @@ export function TileChooser({
       return;
     }
     if (event.key === 'Enter' && textGuard.current) event.preventDefault();
+  }
+
+  /** A press that began before Send's recipient or state changed: it sends nothing and says so. */
+  function staleSend() {
+    if (sendDisabled || !describe.enabled) return;
+    const label = describe.label;
+    setFailure((current) => current ?? `Press Send again to send to ${label}.`);
   }
 
   async function send() {
@@ -500,9 +521,21 @@ export function TileChooser({
             <button
               type="button"
               aria-disabled={sendDisabled}
-              onKeyDown={onButtonKeyDown}
+              onPointerDown={() => {
+                pressedAt.current = sendVersion.current.version;
+              }}
+              onKeyDown={(event) => {
+                if (!event.repeat && isActivationKey(event.key)) pressedAt.current = sendVersion.current.version;
+                onButtonKeyDown(event);
+              }}
               onClick={(event) => {
+                const began = pressedAt.current;
+                pressedAt.current = null;
                 if (heldKeyClick(event)) return;
+                if (began !== null && began !== sendVersion.current.version) {
+                  staleSend();
+                  return;
+                }
                 void send();
               }}
             >
