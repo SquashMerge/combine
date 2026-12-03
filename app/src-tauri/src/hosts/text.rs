@@ -3,6 +3,10 @@
 //! Only external text goes through [`display_text`]; Combine's own messages are published whole.
 
 pub const DISPLAY_TEXT_MAX_CHARS: usize = 256;
+/// The most chars of a panel error's message kept before the mark, so a cut message is 400 chars
+/// with it, as the web's header shows. A plugin panel's message carries the daemon's summary with
+/// the loader's first error, at most about 335 chars, which crosses whole.
+pub const PANEL_ERROR_MAX_CHARS: usize = 399;
 pub const TRUNCATION_MARK: char = '\u{2026}';
 pub const EMPTY_TEXT: &str = "(no message)";
 
@@ -32,6 +36,16 @@ pub fn is_blank(s: &str) -> bool {
 /// display_text("ab\n\n\tcd")  ==  "ab cd"
 /// ```
 pub fn display_text(raw: &str) -> String {
+    display_text_within(raw, DISPLAY_TEXT_MAX_CHARS)
+}
+
+/// [`display_text`] with [`PANEL_ERROR_MAX_CHARS`] in place of its limit, for a panel error's
+/// message: the same separators, the same cut and mark, and [`EMPTY_TEXT`] for nothing.
+pub fn panel_error_text(raw: &str) -> String {
+    display_text_within(raw, PANEL_ERROR_MAX_CHARS)
+}
+
+fn display_text_within(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
     let mut pending_space = false;
@@ -42,7 +56,7 @@ pub fn display_text(raw: &str) -> String {
             continue;
         }
         let needed = 1 + usize::from(pending_space);
-        if count + needed > DISPLAY_TEXT_MAX_CHARS {
+        if count + needed > max_chars {
             truncated = true;
             break;
         }

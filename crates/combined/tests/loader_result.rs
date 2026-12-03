@@ -2,10 +2,14 @@
 //! Combine rules on top of it, the caps, and the run codes (SPEC.md, Loader output).
 
 use combined::core::{
-    check_result, finish_run, format_rfc3339_ms, ColumnSpec, Descriptor, DescriptorSpec,
-    InvalidOutput, RecordTypeRegistry, ResultOutcome, RunReport, ValidResult,
+    check_result, empty_with_errors_summary, finish_run, format_rfc3339_ms, ColumnSpec, Descriptor,
+    DescriptorSpec, InvalidOutput, RecordTypeRegistry, ResultOutcome, RunReport, ValidResult,
+    FIRST_ERROR_CHARS_MAX, PANEL_ERROR_TEXT_MAX,
 };
-use combined::ports::{LoaderFailure, LoaderOutput, LoaderRun, RunErrorCode, Trace};
+use combined::ports::{
+    LoaderFailure, LoaderOutput, LoaderRun, RunErrorCode, Trace, TraceEntry, TraceKind,
+    TraceOutcome, NOT_APPROVED,
+};
 use serde_json::{json, Value};
 
 const NOW: u64 = 1_700_000_000_000;
@@ -1278,6 +1282,119 @@ fn no_records_with_errors_is_empty_with_errors() {
     let envelope = json!({"type": "combine/log@1", "records": [], "errors": [error]});
     let valid = check_value(&plain("combine/log@1"), &envelope).expect("valid");
     assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
+}
+
+/// An `empty_with_errors` result of `errors`, checked.
+fn empty_with(errors: Vec<Value>) -> ValidResult {
+    let envelope = json!({"type": "combine/log@1", "records": [], "errors": errors});
+    let valid = check_value(&plain("combine/log@1"), &envelope).expect("valid");
+    assert_eq!(valid.outcome(), ResultOutcome::EmptyWithErrors);
+    valid
+}
+
+/// The text after `; the first is <code>: ` in a summary.
+fn first_message<'a>(summary: &'a str, code: &str) -> &'a str {
+    let marker = format!("; the first is {code}: ");
+    let at = summary.find(&marker).unwrap_or_else(|| panic!("{summary}"));
+    &summary[at + marker.len()..]
+}
+
+#[test]
+fn the_empty_with_errors_summary_carries_the_first_errors_code_message_and_count() {
+    let said = "gh isn't signed in to GitHub on this host: run gh auth login (the command exited with status 4)";
+    let valid = empty_with(vec![
+        json!({"source": "github-issues", "code": "auth_required", "message": said}),
+        json!({"source": "github-prs", "code": "source_failed", "message": "second"}),
+    ]);
+    let summary = empty_with_errors_summary(&valid, &Trace::new());
+    assert_eq!(
+        summary,
+        format!("the loader returned no records and 2 errors; the first is auth_required: {said}")
+    );
+    assert!(!summary.contains("github-issues"), "{summary}");
+    assert!(!summary.contains("second"), "{summary}");
+
+    let one = empty_with(vec![
+        json!({"source": "s", "code": "source_failed", "message": "the folder isn't a GitHub repository"}),
+    ]);
+    assert_eq!(
+        empty_with_errors_summary(&one, &Trace::new()),
+        "the loader returned no records and 1 error; the first is source_failed: the folder isn't a GitHub repository"
+    );
+}
+
+#[test]
+fn the_first_errors_message_is_clipped() {
+    let long = "word ".repeat(200);
+    let valid = empty_with(vec![
+        json!({"source": "s", "code": "source_failed", "message": long}),
+    ]);
+    let summary = empty_with_errors_summary(&valid, &Trace::new());
+    let message = first_message(&summary, "source_failed");
+    assert!(message.ends_with('…'), "{message}");
+    assert!(
+        message.chars().count() <= FIRST_ERROR_CHARS_MAX,
+        "{message}"
+    );
+    assert!(
+        message.chars().count() > FIRST_ERROR_CHARS_MAX - 8,
+        "{message}"
+    );
+    assert!(message.starts_with("word word"), "{message}");
+
+    // Four-byte characters: fewer than 256, but the byte cut holds the summary to the panel error
+    // bound.
+    let wide = "\u{1F600}".repeat(255);
+    let valid = empty_with(vec![
+        json!({"source": "s", "code": "source_failed", "message": wide}),
+    ]);
+    let summary = empty_with_errors_summary(&valid, &Trace::new());
+    assert!(summary.len() <= PANEL_ERROR_TEXT_MAX, "{}", summary.len());
+    assert!(summary.ends_with('…'), "{summary}");
+}
+
+#[test]
+fn the_first_errors_message_has_no_control_or_bidi_characters() {
+    let said =
+        "line one\nline\ttwo\u{1b}[31m red \u{202E}evil\u{2066}x\u{2069} \u{200F}\u{061C}end\u{7f}";
+    let valid = empty_with(vec![
+        json!({"source": "s", "code": "auth_required", "message": said}),
+    ]);
+    let summary = empty_with_errors_summary(&valid, &Trace::new());
+    let message = first_message(&summary, "auth_required");
+    assert_eq!(message, "line one line two [31m red evil x end");
+    assert!(
+        !summary.chars().any(|c| c.is_control()
+            || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')),
+        "{summary:?}"
+    );
+}
+
+#[test]
+fn a_refused_call_reported_as_an_error_never_shows_the_loaders_label() {
+    let label = "secret-label";
+    let valid = empty_with(vec![json!({
+        "source": label,
+        "code": "source_failed",
+        "message": format!("{label} isn't approved: approve {label}"),
+    })]);
+    let mut trace = Trace::new();
+    trace.record(TraceEntry::denied(TraceKind::Cli));
+    let summary = empty_with_errors_summary(&valid, &trace);
+    assert_eq!(
+        summary,
+        format!("the loader returned no records and 1 error; the first is source_failed: {NOT_APPROVED}")
+    );
+    assert!(!summary.contains(label), "{summary}");
+
+    // A call refused for its arguments is traced under its label, and is no not-approved refusal.
+    let mut bad_args = Trace::new();
+    bad_args.record(TraceEntry::cli("github-issues", TraceOutcome::Denied));
+    let summary = empty_with_errors_summary(&valid, &bad_args);
+    assert!(
+        summary.ends_with("isn't approved: approve secret-label"),
+        "{summary}"
+    );
 }
 
 #[test]

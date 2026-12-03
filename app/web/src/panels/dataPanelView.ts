@@ -1,7 +1,7 @@
 import type { GlyphShape } from '../model/glyphs';
 import type { MarkedText } from '../model/markedText';
 import type { PanelEntry, PanelSummary, PluginPanel, ResultAnnouncement } from '../model/panels';
-import { isStale, partialNotice, showingFirst, updatedAgo, viewKind } from '../model/records';
+import { displayCell, isStale, partialNotice, showingFirst, updatedAgo, viewKind } from '../model/records';
 import type { DataState, DrawnResult, ResultMeta } from './dataPanelMachine';
 import { viewMarked, viewState } from './viewPanelMachine';
 
@@ -50,6 +50,25 @@ export const MISSING_PLUGIN_CODES: readonly string[] = ['plugin_missing', 'plugi
  * announcement, so no `records_capped` from the daemon. A plugin panel's notice follows the wire.
  */
 export const TABLE_RECORD_CAP = 1_000;
+
+/**
+ * The most characters of a plugin panel's error message the header shows. The daemon's
+ * `empty_with_errors` summary carries the loader's first error, at most 256 characters of it, so
+ * the whole summary fits; anything longer is cut with `…`.
+ */
+export const PLUGIN_ERROR_SHOWN_MAX = 400;
+
+/**
+ * A plugin panel's error message as the header shows it: the loader's text may ride in it, so
+ * control and bidirectional formatting characters become spaces, each run of whitespace one
+ * space, both ends trimmed, and it is cut to {@link PLUGIN_ERROR_SHOWN_MAX} characters.
+ */
+export function shownError(message: string): string {
+  const line = displayCell(message).replace(/\s+/gu, ' ').trim();
+  const chars = Array.from(line);
+  if (chars.length <= PLUGIN_ERROR_SHOWN_MAX) return line;
+  return `${chars.slice(0, PLUGIN_ERROR_SHOWN_MAX - 1).join('').trimEnd()}…`;
+}
 
 const UNTRUSTED_COPY = "This panel's loader isn't approved on this host.";
 const DROPPED_COPY = 'The result was dropped to save memory; it comes back at the next refresh.';
@@ -160,7 +179,8 @@ function pluginView(
   const shown = state.plugin.shown;
   const { announcement } = plugin;
   const { drawn } = state.plugin;
-  const message = summary.error?.message ?? null;
+  const raw = summary.error?.message ?? null;
+  const message = raw === null ? null : shownError(raw);
   if (summary.state === 'untrusted') {
     return base('untrusted', {
       glyph: 'bang',

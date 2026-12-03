@@ -200,7 +200,11 @@ pub struct ScheduledResult {
     pub finished_unix_ms: u64,
     pub outcome: RunOutcome,
     pub code: Option<String>,
-    /// The daemon's summary, never the loader's own message.
+    /// The daemon's summary, never a failed run's loader message (an exception's text). For
+    /// `empty_with_errors` it carries a clipped, sanitized copy of the first loader error's code
+    /// and message ([`empty_with_errors_summary`](crate::core::empty_with_errors_summary)): that
+    /// copy is the loader's untrusted text, shown as plain text in the panel's `error.message`
+    /// and in MCP `panel_status`, never logged.
     pub message: Option<String>,
     pub records: Option<usize>,
     pub errors: Option<usize>,

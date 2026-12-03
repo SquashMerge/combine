@@ -33,7 +33,7 @@ use crate::hosts::outbound::{Outbound, RequestKind};
 use crate::hosts::panels::PanelReply;
 use crate::hosts::record_bytes::{array_bytes, result_bytes, ResultBytes};
 use crate::hosts::service::HostsService;
-use crate::hosts::text::{display_text, is_blank};
+use crate::hosts::text::{display_text, is_blank, panel_error_text};
 
 /// The event the webview listens on for every panel list, fetched panel, refusal and
 /// disconnect.
@@ -57,7 +57,7 @@ impl From<PanelError> for IpcPanelError {
     fn from(error: PanelError) -> Self {
         IpcPanelError {
             code: display_text(&error.code),
-            message: display_text(&error.message),
+            message: panel_error_text(&error.message),
             line: error.line,
             column: error.column,
             snippet: error.snippet,
@@ -1719,6 +1719,43 @@ mod tests {
         .into();
         assert_eq!(content.source, "  # a\n\n\tb ");
         assert_eq!(content.id, "no\nte");
+    }
+
+    /// A plugin panel's failure summary longer than the general 256-char display limit crosses
+    /// the panels event whole; a longer message is cut to 400 chars with the mark, as plain
+    /// text (#206).
+    #[test]
+    fn a_plugin_failure_summary_crosses_the_panels_event_whole() {
+        let summary = "the loader returned no records and 1 error; the first is source_failed: gh \
+            failed: check that it is signed in (gh auth status), that the space's folder is a \
+            GitHub repository or the github.repo space setting is owner/name, and that an \
+            assignee login names a GitHub user (the command exited with status 1)";
+        assert!(summary.chars().count() > 256, "{}", summary.chars().count());
+        let failed = |message: String| {
+            let mut panels = plugin_list();
+            let panel = &mut panels.panels[0];
+            panel.state = PanelState::Failed;
+            panel.error = Some(PanelError {
+                code: "empty_with_errors".to_string(),
+                message,
+                line: None,
+                column: None,
+                snippet: None,
+            });
+            let event = serde_json::to_value(list_event(&HostId("h".to_string()), panels))
+                .expect("the event is JSON");
+            event["list"]["panels"][0]["error"]["message"]
+                .as_str()
+                .expect("a message")
+                .to_owned()
+        };
+        assert_eq!(failed(summary.to_string()), summary);
+
+        let long = format!("{summary}\u{202E}\n\u{1b}[0m {}", "x".repeat(600));
+        let shown = failed(long);
+        assert_eq!(shown.chars().count(), 400);
+        assert!(shown.starts_with(&format!("{summary} [0m x")), "{shown}");
+        assert!(shown.ends_with('\u{2026}'), "{shown}");
     }
 
     fn error_of(text: &str) -> PanelError {

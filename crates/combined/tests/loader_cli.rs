@@ -7,11 +7,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use combined::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
+use combined::core::{
+    empty_with_errors_summary, finish_run, Descriptor, DescriptorSpec, RecordTypeRegistry,
+    RunReport,
+};
 use combined::model::{EntryState, OutputFormat, SpaceId};
 use combined::ports::{
     CatalogEntry, CliAnswer, CliCall, CliErrorCode, CliSources, CliValue, LoaderEngine,
     LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun, RunErrorCode, SettingsState,
-    SourceCatalog, TraceOutcome, WallClock,
+    SourceCatalog, TraceOutcome, WallClock, NOT_APPROVED, TRACE_MAX_ENTRIES,
 };
 use serde_json::{json, Value};
 
@@ -390,6 +394,56 @@ return [];"#,
         )
     );
     assert_eq!(run.trace.sources_as_of_ms(), Some(1_700_000_000_200));
+}
+
+/// A refusal the loader catches after the trace has filled is still the daemon's fact: the
+/// `empty_with_errors` summary shows the daemon's not-approved text, never the loader's label
+/// (#206).
+#[tokio::test]
+async fn a_caught_refusal_after_the_trace_fills_never_shows_the_label() {
+    let label = "private-fixture-label";
+    let mut answers: Vec<CliAnswer> = (0..64)
+        .map(|_| text("a", "x", 1_700_000_000_000, TraceOutcome::Cached))
+        .collect();
+    answers.push(CliAnswer::denied());
+    let sources = Scripted::answering(answers);
+    let run = run_in_work(
+        &sources,
+        &format!(
+            r#"for (let i = 0; i < 64; i += 1) await ctx.cli.run("a");
+try {{
+  await ctx.cli.run("{label}");
+  return [];
+}} catch (e) {{
+  return {{ type: "combine/log@1", records: [], errors: [
+    {{ source: "{label}", code: "source_failed", message: "{label}: " + e.code }},
+  ] }};
+}}"#
+        ),
+    )
+    .await;
+    assert_eq!(run.trace.entries().len(), TRACE_MAX_ENTRIES);
+    assert_eq!(run.trace.dropped(), 1);
+    assert!(run.trace.refused_not_approved());
+
+    let registry = RecordTypeRegistry::shipped().expect("the shipped schemas load");
+    let descriptor = Descriptor::check(&DescriptorSpec {
+        record_type: "combine/log@1",
+        paging: None,
+        columns: None,
+        x_axis: None,
+        plugin: None,
+    })
+    .expect("a valid descriptor");
+    let RunReport::Valid(valid) = finish_run(registry, &descriptor, &run) else {
+        panic!("a valid result");
+    };
+    let summary = empty_with_errors_summary(&valid, &run.trace);
+    assert_eq!(
+        summary,
+        format!("the loader returned no records and 1 error; the first is source_failed: {NOT_APPROVED}")
+    );
+    assert!(!summary.contains(label), "{summary}");
 }
 
 fn request_allowing(body: &str, labels: &[&str]) -> LoaderRequest {
