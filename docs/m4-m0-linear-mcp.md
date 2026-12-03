@@ -17,7 +17,7 @@ The spike for issue #222, run on 2026-12-03. The result is **go**. Linear's offi
 | 1. Transport | Streamable HTTP at `https://mcp.linear.app/mcp`, read-write. A read-only endpoint, `https://mcp.linear.app/mcp/readonly`, "only ever exposes read tools". The SSE endpoint `/sse` is deprecated and now answers 404. Linear publishes no stdio package. | Documented (docs, changelog 2026-02-05, registry `app.linear/linear` 1.0.2); observed (the 401s and the `/sse` 404) |
 | 2. Auth | Interactive OAuth 2.1 with dynamic client registration, **and** "OAuth token and API keys directly in the `Authorization: Bearer <yourtoken>` header". API keys can be limited to the `Read` permission and to particular teams. | Documented (MCP FAQ, API and Webhooks page); observed (metadata: `bearer_methods_supported: ["header"]`; a 401 with `WWW-Authenticate: Bearer`); third-party (a personal API key sent as a bearer worked live) |
 | 3. Tools | `list_issues`, `get_issue` (`id`, required) and `list_comments` (`issueId`). `list_issues` filters by `assignee` (`"me"`, or `null` for unassigned), `team`, `state` (a state type, name or ID), `priority`, `label`, `project`, `cycle`, `updatedAt` and more. | Third-party (two captures of the live `tools/list`, July 2026); the names are also in Linear's gemini plugin skill and third-party catalogues |
-| 4. Output shape | No tool declares an `outputSchema`, so results are `content` text holding JSON (not `structuredContent`). The issue list is `{ issues: [...], hasNextPage, cursor }`. | Third-party (both captures have no `outputSchema`; a November 2025 analysis says "stringified JSON inside a 'text' field"); inferred (that it's still text) |
+| 4. Output shape | The payload is JSON: the issue list is `{ issues: [...], hasNextPage, cursor }`. The current wire envelope is not known: text content, `structuredContent`, or both. No tool declares an `outputSchema`, but MCP lets a server send `structuredContent` without one, next to text. LN1's first live check settles the envelope. | Third-party (the July 2026 capture confirms the payload; its capture code accepts either envelope, so it doesn't show which one came back; in November 2025 Fiberplane saw JSON inside a text item) |
 | 5. Pagination | Cursor based. Input: `limit` (default 50, maximum 250), `cursor` ("Next page cursor"), `orderBy` (`createdAt` or `updatedAt`, default `updatedAt`). Output: `hasNextPage` and `cursor`. | Third-party (schemas and captured output); documented in general terms ("List results are paged", Linear's gemini plugin skill) |
 | 6. Fields | `updatedAt`: yes. The state type: yes, as `statusType`, with the state name in `status`. Priority: yes, as `priority: { value, name }`. One caveat: the captured list item has no `identifier` (such as `ENG-123`) and no assignee field. | Third-party (a captured `list_issues` shape); documented (the state type values and the priority scale) |
 
@@ -83,7 +83,13 @@ Responses to MCP requests:
   `/mcp/readonly` answers the same, with its own `resource_metadata`. It also says `scope="read write"`, though its metadata lists only `read`.
 - `POST /mcp` with the placeholder `Authorization: Bearer invalid` answered `401`, with the body `{"error":"invalid_token","error_description":"Invalid access token"}`. The header gained `error="invalid_token"`. So the server reads a bearer header and checks it as a token, as the FAQ says.
 
-**Third-party.** Chain-React's live capture is `docs/providers/linear/live-capture-evidence.md` in `Chain-React-Org/chainreact-app`, dated 2026-07-23. It ran `tools/list` and `list_issues` against `https://mcp.linear.app/mcp` with a "dev PAT" in an env var (`MCP_IMPORT_BEARER`). It reports "server reachable; bearer valid". Its writes were refused, "the connected token lacks write permission", until the key was re-made with Read & write in Linear's Settings → API. That matches the documented permission model.
+**Third-party.** Chain-React's live-run narrative is `docs/providers/linear/live-capture-evidence.md` in `Chain-React-Org/chainreact-app`, at 8d6961b (2026-07-23). It has two runs against `https://mcp.linear.app/mcp`, both dated 2026-07-23.
+- The CS-6C run used a bearer from an env var, `MCP_IMPORT_BEARER`, and reports "server reachable; bearer valid".
+- In that run, `save_issue` and `save_comment` were refused: "the connected token lacks write permission". The doc's fix is to "re-mint `MCP_IMPORT_BEARER` with **Read & write** scope in Linear (Settings → API)".
+- The CS-6D run used the re-made Read & write bearer, and the writes went through.
+- The narrative calls the credential "the dev PAT (`MCP_IMPORT_BEARER`), a different credential path than the app's OAuth integration". So the bearer was a personal API key, and its permissions limited what it could do, as Linear's docs describe.
+
+The earlier revision, b063b69, confirms an authenticated read but doesn't say what kind of credential was used.
 
 **Inferred.** The bearer route needs no browser, no redirect listener and no token store in the daemon. That fits M4's rules, which allow no OAuth in the daemon and no listening port.
 
@@ -99,11 +105,11 @@ Three things are still unseen:
 - Linear's own `linear-workspace` skill is in `linear/gemini-plugin`, at `skills/linear-workspace/SKILL.md`. It says "The Linear MCP server's tool descriptions and input schemas are the source of truth for tool names, parameters, and behavior. They change as Linear adds tools."
 - The same skill says that list results are paged, and that "Getting an issue does not return its discussion. Read its comments separately."
 
-**Third-party.** The schemas below are from two captures of the live server's `tools/list` that agree:
+**Third-party.** The schemas below are from two independent captures of the live server's `tools/list`:
 - `Chain-React-Org/chainreact-app`, `integrations/linear/mcp-snapshot.json`, captured 2026-07-23 from `https://mcp.linear.app/mcp`, 52 tools;
 - `henrikkvamme/linear-axi`, `docs/official-linear-mcp-tools.json`, observed 2026-07-20, 47 tools.
 
-The schema hashes of the three tools match between Chain-React's snapshot and its evidence file. Glama's schema changelog for the connector shows the same `list_comments` parent parameters arriving on 2026-05-14 and 2026-07-08, and `release` on `list_issues` on 2026-06-29. All three tools are annotated `readOnlyHint: true`, and every schema sets `additionalProperties: false`.
+The two snapshots agree on all three tools' `inputSchema`s. The tool descriptions of `list_issues` and `get_issue` differ slightly: the later one adds a mention of Triage Intelligence. Only `list_issues` also has a captured result in Chain-React's evidence file. Its schema hash there, `f2ec4a94…`, matches the snapshot. Glama's schema changelog for the connector shows the same `list_comments` parent parameters arriving on 2026-05-14 and 2026-07-08, and `release` on `list_issues` on 2026-06-29. All three tools are annotated `readOnlyHint: true`, and every schema sets `additionalProperties: false`.
 
 **`list_issues`**, "List issues in the user's Linear workspace … For my issues, use "me" as the assignee. Use "null" for no assignee." Every input is optional.
 
@@ -138,22 +144,36 @@ The schema hashes of the three tools match between Chain-React's snapshot and it
 | `limit`, `cursor`, `orderBy` | as for `list_issues` | |
 | `projectId`, `initiativeId`, `documentId`, `milestoneId`, `statusUpdateId`, `statusUpdateType` | | the other parents; Combine uses only `issueId` |
 
-Two other read tools matter for LN1. `list_issue_statuses` takes a required `team` and returns `[{ id, type, name }]`. `list_teams` takes no required input.
+Two other read tools matter for LN1.
+- `list_issue_statuses` takes a required `team`. Its result, `[{ id, type, name }]`, is in Chain-React's evidence file at 8d6961b, not at b063b69.
+- `list_teams` takes no required input.
 
 **The schemas change.** The September 2025 snapshot is `vercel-labs/mcp-to-ai-sdk`, `mcps/mcp.linear.app/sse/`. In it, `list_issues` paged with `before`/`after`, `list_comments` took only `issueId`, and `get_issue` took only `id`. Because `additionalProperties` is `false`, a parameter the server later drops fails the call. The `limit`/`cursor` form has held since then, through July 2026 at least.
 
 ## 4. Output shape
 
-**Third-party.**
-- Neither 2026 capture has an `outputSchema` on any tool. Chain-React records `"outputSchema": null` for all 52.
-- Fiberplane analysed the server on 2025-11-04. It says the server returns "a nested structure where the actual content is stringified JSON inside a "text" field", and that it doesn't use `structuredContent`.
-- Chain-React's capture tool classifies a result as structured if it has `structuredContent` *or* if its first text block parses as JSON. So its `resultKind: "structured"` doesn't tell the two apart.
+The payload is known. The wire envelope that carries it today is not.
 
-**Inferred.**
-- The results are a `content` array with one `text` item holding JSON.
-- Under the MCP spec, a server that declares no `outputSchema` need not send `structuredContent`.
-- The LN1 loader should parse the first text item as JSON.
-- If `ctx.mcp.call` (M4-M2 #224) also passes `structuredContent` through when present, the loader can prefer it. It must not depend on it.
+**Third-party.**
+- Neither July 2026 snapshot has an `outputSchema` on any tool. Chain-React records `"outputSchema": null` for all 52.
+- Chain-React's capture code turns either envelope into the same payload. That is `structuredPayload` in `integrations/_shared/mcp/evidence.ts` at b063b69:
+  - it returns `structuredContent` when that is an object or an array;
+  - otherwise it parses the first text item as JSON.
+
+  So its capture confirms the issue-list payload, `{ issues, hasNextPage, cursor }`, but not which envelope carried it. Its `resultKind: "structured"` covers both.
+- Fiberplane analysed the server on 2025-11-04. It saw "a nested structure where the actual content is stringified JSON inside a "text" field", and found that the server didn't use `structuredContent`.
+
+**From the MCP spec.**
+- `outputSchema` is optional.
+- A server may send `structuredContent` without declaring an `outputSchema`.
+- A tool that returns structured content should also return it as serialized JSON in a text item, so the two can appear together.
+
+So a missing `outputSchema` doesn't show that the results are text only.
+
+**Left to LN1.**
+- The current authenticated envelope is for LN1's first live check to record: text, `structuredContent`, or both.
+- Until that check, the loader should accept either form. It should use `structuredContent` if it is present, and otherwise parse the first text item as JSON, as Chain-React's code does.
+- Supporting that needs `ctx.mcp.call` (M4-M2 #224) to hand the loader both `content` and `structuredContent`.
 
 ## 5. Pagination
 
@@ -169,7 +189,7 @@ Two other read tools matter for LN1. `list_issue_statuses` takes a required `tea
 
 ## 6. Fields
 
-**Third-party.** Chain-React's `mcp-evidence.json` records the type-only shape of a live `list_issues` item. It is scrubbed of values.
+**Third-party.** Chain-React's `mcp-evidence.json`, at b063b69, records the type-only shape of a live `list_issues` item. It is scrubbed of values.
 
 ```
 { id, title, description, priority: { value, name }, url, gitBranchName,
@@ -195,7 +215,7 @@ The captures leave four things open for LN1, and its first live run must confirm
   - Whether its output carries `identifier` was not captured.
 - **No assignee in the item.** The captured item shows null fields such as `dueDate`, but no `assignee` key. The likeliest cause is that the issue was unassigned and the server leaves out a null assignee. That is inferred, not confirmed.
 - **`get_issue` output.** Not captured. Its description promises attachments and the git branch name.
-- **`list_comments` output.** Not captured. `save_comment`'s result was captured as `{ id, body, createdAt, updatedAt, parentId, resolvedAt, quotedText, author: { id, name } }`, and the list items are probably the same. That is inferred.
+- **`list_comments` output.** Not captured. `save_comment`'s result was captured in Chain-React's evidence file at 8d6961b, not at b063b69. Its shape is `{ id, body, createdAt, updatedAt, parentId, resolvedAt, quotedText, author: { id, name } }`, and the list items are probably the same. That is inferred.
 
 ## Probe commands
 
@@ -228,7 +248,12 @@ The registry:
 - https://registry.modelcontextprotocol.io/v0/servers?search=linear (`app.linear/linear` 1.0.0 to 1.0.2)
 
 Third party: captures and analyses of the live server, not checked by Combine:
-- https://github.com/Chain-React-Org/chainreact-app: `integrations/linear/mcp-snapshot.json`, `integrations/linear/mcp-evidence.json` and `docs/providers/linear/live-capture-evidence.md`, at b063b69 (2026-07-23)
+- https://github.com/Chain-React-Org/chainreact-app, at two revisions:
+  - b063b69 (2026-07-23), for the input-schema snapshot, the `list_issues` result shape and the capture code: `integrations/linear/mcp-snapshot.json`, `integrations/linear/mcp-evidence.json` and `integrations/_shared/mcp/evidence.ts`;
+  - 8d6961b (2026-07-23), for the personal API key and permission test, the `list_issue_statuses` shape and the `save_comment` shape:
+    - https://github.com/Chain-React-Org/chainreact-app/blob/8d6961b53939b3d87a089f4a9202f96906cc3e71/docs/providers/linear/live-capture-evidence.md
+    - https://github.com/Chain-React-Org/chainreact-app/blob/8d6961b53939b3d87a089f4a9202f96906cc3e71/integrations/linear/mcp-evidence.json
+- The MCP spec on tool results and `structuredContent` (2025-06-18): https://modelcontextprotocol.io/specification/2025-06-18/server/tools#structured-content
 - https://github.com/henrikkvamme/linear-axi: `docs/official-linear-mcp-tools.json`, at 5e0fa61 (2026-07-20)
 - https://github.com/vercel-labs/mcp-to-ai-sdk: `mcps/mcp.linear.app/sse/` (2025-09-18; an older schema)
 - Glama's connector page and its schema changelog: https://glama.ai/mcp/connectors/app.linear/linear
@@ -240,7 +265,7 @@ Third party: captures and analyses of the live server, not checked by Combine:
 - Linear documents that the server at `https://mcp.linear.app/mcp` accepts a Linear API key or an OAuth access token as `Authorization: Bearer <token>`, in place of the OAuth flow.
 - The server's metadata advertises header bearers.
 - A bearer it doesn't know gets `401 invalid_token`.
-- A third party has used a personal API key this way against the live server.
+- A third party has used a personal API key this way against the live server, and its permissions limited what the key could do (Chain-React at 8d6961b).
 
 The server is not OAuth only, and there is no stdio route (Linear ships no stdio package, and `mcp-remote` is ruled out). So the approved definition for LN1 is an HTTP server with an env-var bearer. As a suggestion:
 - the URL `https://mcp.linear.app/mcp/readonly`;
@@ -251,7 +276,7 @@ The server is not OAuth only, and there is no stdio route (Linear ships no stdio
 
 LN1 should make its first step a live check with a real read-only key. That check confirms:
 - that a key is accepted on `/mcp/readonly`;
-- the result's `content` form;
+- the result envelope: text, `structuredContent`, or both;
 - the issue key (no `identifier` in list items);
 - the assignee field;
 - the `get_issue` and `list_comments` outputs.
