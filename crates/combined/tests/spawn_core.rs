@@ -288,12 +288,21 @@ fn spawned_and_spawn_failed_replies() {
     let (ticket, spec) = spawn_effect(spawns.take_effects());
     assert!(spec.argv.is_empty());
     assert_eq!(spec.cwd, "/p");
-    spawns.apply_spawned(ticket, Ok(TermId("t12".to_owned())));
+    spawns.apply_spawned(
+        ticket,
+        Ok(TermId("t12".to_owned())),
+        Some("core-a".to_owned()),
+    );
     match only_reply(&mut spawns) {
         DaemonMessage::Spawned(s) => {
             assert_eq!(
-                (s.request, s.space.as_str(), s.terminal),
-                (req(1), "/p", TermId("t12".into()))
+                (s.request, s.space.as_str(), s.terminal, s.instance),
+                (
+                    req(1),
+                    "/p",
+                    TermId("t12".into()),
+                    Some("core-a".to_owned())
+                )
             );
         }
         other => panic!("{other:?}"),
@@ -306,7 +315,7 @@ fn spawned_and_spawn_failed_replies() {
     let (ticket, spec) = spawn_effect(spawns.take_effects());
     assert_eq!(spec.argv, ["claude"]);
     assert_eq!(spec.cwd, "/p/sub");
-    spawns.apply_spawned(ticket, Err(BackendError::Failed("no pty".to_owned())));
+    spawns.apply_spawned(ticket, Err(BackendError::Failed("no pty".to_owned())), None);
     let (code, message, request) = error_of(&only_reply(&mut spawns));
     assert_eq!(code, ErrorCode::SpawnFailed);
     assert_eq!(
@@ -328,7 +337,7 @@ fn disconnect_orphans_ticket_and_never_spawns() {
     spawns.disconnect(CONN);
 
     spawns.apply_panels(read, vec![("dev".to_owned(), found(panel_json("")))]);
-    spawns.apply_spawned(running, Ok(TermId("t1".to_owned())));
+    spawns.apply_spawned(running, Ok(TermId("t1".to_owned())), None);
     spawns.apply_listing(
         listing,
         Ok(Some(DirListing {
@@ -692,7 +701,7 @@ fn a_ticket_is_live_until_it_is_answered_or_its_connection_goes() {
     spawns.apply_panels(read, vec![("dev".to_owned(), found(panel_json("")))]);
     let (running, _) = spawn_effect(spawns.take_effects());
     assert!(spawns.is_live(running));
-    spawns.apply_spawned(running, Ok(TermId("t1".to_owned())));
+    spawns.apply_spawned(running, Ok(TermId("t1".to_owned())), None);
     assert!(!spawns.is_live(running));
     spawns.take_replies();
 

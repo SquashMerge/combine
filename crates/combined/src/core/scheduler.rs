@@ -2637,12 +2637,18 @@ impl Scheduler {
     /// [`Scheduler::check_create`]. The plugin must resolve against the space's lockfile and the
     /// parameters against its settings, both as last read, so the panel is runnable as created
     /// bar its approval; the plugin's hash. A read in flight doesn't change that, and a space
-    /// whose files haven't had a first read is refused.
+    /// whose files haven't had a first read is refused. The built-in Events panel is checked as
+    /// `check_create` checks it, before and without any space file.
     pub fn check_place(
         &self,
         space: &SpaceId,
         file: &PluginPanelFile,
     ) -> Result<String, CreateRefusal> {
+        // The built-in Events panel has no install, lockfile or settings to read: its params are
+        // checked against its own schema, exactly as `create_panel` checks them.
+        if is_events_reference(&file.reference) {
+            return self.check_create(space, file);
+        }
         let refuse = |field: &'static str, message: String| CreateRefusal { field, message };
         let sp = self
             .spaces

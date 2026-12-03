@@ -410,7 +410,14 @@ impl Spawns {
         }
     }
 
-    pub fn apply_spawned(&mut self, ticket: SpawnTicket, result: BackendResult<TermId>) {
+    /// The backend started the terminal, or failed to. `instance` is the backend instance that
+    /// started it, named in the `spawned` reply.
+    pub fn apply_spawned(
+        &mut self,
+        ticket: SpawnTicket,
+        result: BackendResult<TermId>,
+        instance: Option<String>,
+    ) {
         let Some(pending) = self.tickets.get(&ticket) else {
             return;
         };
@@ -424,7 +431,7 @@ impl Spawns {
                     request,
                     space,
                     terminal,
-                    instance: None,
+                    instance,
                 });
                 self.finish(ticket, message);
             }

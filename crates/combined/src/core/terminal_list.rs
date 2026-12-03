@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use combine_protocol::{
     AgentInfo, AgentKind as WireKind, AgentState as WireState, BackendInfo, RequestId, SpaceInfo,
-    SpaceKind, TermId, TerminalInfo, TerminalState, Terminals,
+    SpaceKind, SubscriptionDelivery, TermId, TerminalInfo, TerminalState, Terminals,
 };
 
 use super::event_bus::{BuiltIn, BuiltInNote, StatusChange};
@@ -304,12 +304,27 @@ impl TerminalList {
             .max_by_key(|space| Path::new(&space.0).components().count())
     }
 
-    /// A full snapshot: terminals in the backend's list order, and the spaces that hold them
-    /// sorted by ID.
+    /// A full snapshot with no terminal subscribed: terminals in the backend's list order, and
+    /// the spaces that hold them sorted by ID. It is for reading spaces and for tests; what the
+    /// server sends goes through [`snapshot_subscribed`](Self::snapshot_subscribed).
     pub fn snapshot(&self, request: Option<RequestId>) -> Terminals {
+        self.snapshot_subscribed(request, |_| None)
+    }
+
+    /// A full snapshot like [`snapshot`](Self::snapshot), each terminal carrying the delivery
+    /// `subscribed` names for it.
+    pub fn snapshot_subscribed(
+        &self,
+        request: Option<RequestId>,
+        subscribed: impl Fn(&TermId) -> Option<SubscriptionDelivery>,
+    ) -> Terminals {
         Terminals {
             request,
-            terminals: self.terminals.iter().map(terminal_info).collect(),
+            terminals: self
+                .terminals
+                .iter()
+                .map(|info| terminal_info(info, subscribed(&info.id)))
+                .collect(),
             spaces: self.spaces.spaces().into_iter().map(space_info).collect(),
             backend: self.backend.clone(),
         }
@@ -323,7 +338,7 @@ fn event_terminal(event: &TermEvent) -> &TermId {
     }
 }
 
-fn terminal_info(info: &TermInfo) -> TerminalInfo {
+fn terminal_info(info: &TermInfo, subscribed: Option<SubscriptionDelivery>) -> TerminalInfo {
     let (state, exit_code) = match info.state {
         TermState::Running => (TerminalState::Running, None),
         TermState::Exited { exit_code } => (TerminalState::Exited, exit_code),
@@ -339,7 +354,7 @@ fn terminal_info(info: &TermInfo) -> TerminalInfo {
         rows: info.rows,
         title: info.title.clone(),
         agent: info.agent.as_ref().map(agent_info),
-        subscribed: None,
+        subscribed,
     }
 }
 
