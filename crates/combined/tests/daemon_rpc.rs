@@ -1200,6 +1200,7 @@ fn worst_case_agent_text_fits_one_frame_up_to_the_bound() {
     let base_entry = TerminalInfo {
         title: None,
         agent: None,
+        subscribed: None,
         ..entry.clone()
     };
     let base = encoded(&base_entry);

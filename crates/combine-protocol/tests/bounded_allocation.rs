@@ -356,7 +356,7 @@ fn decoding_stays_within_its_allocation_bounds() {
         assert!(usage.peak <= STREAM_BUFFER + SLACK, "many keys: {usage:?}");
     }
 
-    // A terminals entry is 264 bytes decoded (`agent` is inline), against 121 bytes of JSON for
+    // A terminals entry is 264 bytes decoded (`agent` is inline), against 140 bytes of JSON for
     // the smallest one. The vector doubles to 16,384 entries, so the largest allocation is about
     // 4.1 times the frame cap: the tier is 8 times, as for the panel list. 16,384 entries of up
     // to 320 bytes stay under 8 times the frame cap with the 1.25 margin.
@@ -365,14 +365,14 @@ fn decoding_stays_within_its_allocation_bounds() {
         "TerminalInfo is {} bytes; the 8 * frame_cap tier assumes at most 320",
         std::mem::size_of::<TerminalInfo>()
     );
-    let terminal = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1,"title":null,"agent":null}"#;
+    let terminal = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1,"title":null,"agent":null,"subscribed":null}"#;
     let full_terminals = full_control_frame(
         r#"{"type":"terminals","request":null,"spaces":[],"backend":{"id":"b","instance":null},"terminals":["#,
         |_| format!("{terminal},"),
         &format!("{terminal}]"),
     );
     match DaemonMessage::decode(&full_terminals) {
-        Ok((DaemonMessage::Terminals(list), _)) => assert!(list.terminals.len() > 8_000),
+        Ok((DaemonMessage::Terminals(list), _)) => assert!(list.terminals.len() > 7_000),
         other => panic!("expected terminals, got {other:?}"),
     }
     // measured: largest 4325376, live 6496267
@@ -383,7 +383,7 @@ fn decoding_stays_within_its_allocation_bounds() {
         32 * frame_cap,
     );
 
-    let agent_terminal = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1,"title":null,"agent":{"state":"unknown","word":"w","kind":null,"progress":null,"msg":"m","title":"t","app":"a","turn":0,"changed_ms":null}}"#;
+    let agent_terminal = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1,"title":null,"agent":{"state":"unknown","word":"w","kind":null,"progress":null,"msg":"m","title":"t","app":"a","turn":0,"changed_ms":null},"subscribed":null}"#;
     let full_agent_terminals = full_control_frame(
         r#"{"type":"terminals","request":null,"spaces":[],"backend":{"id":"b","instance":null},"terminals":["#,
         |_| format!("{agent_terminal},"),

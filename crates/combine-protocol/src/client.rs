@@ -330,6 +330,17 @@ pub struct RemoveTerminal {
     pub terminal: TermId,
 }
 
+/// Ends the event subscription of a terminal in the space the connection
+/// watches. The daemon answers `subscription_ended` carrying this `request`,
+/// or an `error` with `unknown_space`, `invalid_request` or
+/// `unknown_terminal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndSubscription {
+    pub request: RequestId,
+    pub space: String,
+    pub terminal: TermId,
+}
+
 /// Opens the MCP channel on this connection for the agent `caller`
 /// describes. The daemon answers `mcp_opened` carrying this `request`, or an
 /// `error` with `unknown_caller` or `invalid_request`. After `mcp_opened`,
@@ -397,6 +408,7 @@ pub enum ClientMessage {
     EndTerminal(EndTerminal),
     SendPrompt(SendPrompt),
     RemoveTerminal(RemoveTerminal),
+    EndSubscription(EndSubscription),
     McpOpen(McpOpen),
     /// One JSON-RPC message for the daemon's MCP server, after `mcp_opened`.
     Mcp(Mcp),
@@ -439,6 +451,7 @@ impl ClientMessage {
             Self::EndTerminal(_) => "end_terminal",
             Self::SendPrompt(_) => "send_prompt",
             Self::RemoveTerminal(_) => "remove_terminal",
+            Self::EndSubscription(_) => "end_subscription",
             Self::McpOpen(_) => "mcp_open",
             Self::Mcp(_) => "mcp",
             Self::Input(_) => "input",

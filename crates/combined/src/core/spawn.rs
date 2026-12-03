@@ -424,6 +424,7 @@ impl Spawns {
                     request,
                     space,
                     terminal,
+                    instance: None,
                 });
                 self.finish(ticket, message);
             }

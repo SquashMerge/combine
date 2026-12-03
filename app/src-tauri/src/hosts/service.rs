@@ -578,6 +578,7 @@ mod tests {
             request: RequestId(4),
             space: "/work".to_string(),
             terminal: TermId("t1".to_string()),
+            instance: None,
         };
         events.spawn_reply(&host, SpawnReply::Spawned(spawned.clone()));
         events.spawn_reply(&host, SpawnReply::Disconnected);

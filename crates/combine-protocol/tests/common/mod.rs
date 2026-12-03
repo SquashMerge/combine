@@ -472,6 +472,17 @@ pub fn client_goldens() -> Vec<(&'static str, ClientMessage, Vec<u8>)> {
             ),
         ),
         (
+            "end_subscription",
+            ClientMessage::EndSubscription(EndSubscription {
+                request: RequestId(51),
+                space: s(SPACE),
+                terminal: TermId(s("hc:t8")),
+            }),
+            control_frame(
+                r#"{"type":"end_subscription","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#,
+            ),
+        ),
+        (
             "pin_panel",
             ClientMessage::PinPanel(PinPanel {
                 request: RequestId(14),
@@ -768,6 +779,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     rows: 24,
                     title: None,
                     agent: None,
+                    subscribed: None,
                 }],
                 spaces: vec![SpaceInfo {
                     id: s("/Users/me/src/trellis"),
@@ -780,7 +792,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 },
             }),
             control_frame(
-                r#"{"type":"terminals","request":7,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8"]}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
+                r#"{"type":"terminals","request":7,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8"]}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
             ),
         ),
         (
@@ -1048,6 +1060,89 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
             }),
             control_frame(
                 r#"{"type":"terminal_removed","request":18,"space":"/Users/me/src/trellis","terminal":"hc:t8"}"#,
+            ),
+        ),
+        (
+            "subscription_ended",
+            DaemonMessage::SubscriptionEnded(SubscriptionEnded {
+                request: RequestId(51),
+                space: s(SPACE),
+                terminal: TermId(s("hc:t8")),
+                ended: true,
+            }),
+            control_frame(
+                r#"{"type":"subscription_ended","request":51,"space":"/Users/me/src/trellis","terminal":"hc:t8","ended":true}"#,
+            ),
+        ),
+        (
+            "subscription_ended_none",
+            DaemonMessage::SubscriptionEnded(SubscriptionEnded {
+                request: RequestId(52),
+                space: s(SPACE),
+                terminal: TermId(s("hc:t9")),
+                ended: false,
+            }),
+            control_frame(
+                r#"{"type":"subscription_ended","request":52,"space":"/Users/me/src/trellis","terminal":"hc:t9","ended":false}"#,
+            ),
+        ),
+        (
+            "terminals_subscribed",
+            DaemonMessage::Terminals(Terminals {
+                request: None,
+                terminals: vec![
+                    TerminalInfo {
+                        id: TermId(s("t8")),
+                        cwd: s(SPACE),
+                        argv: vec![s("zsh")],
+                        state: TerminalState::Running,
+                        exit_code: None,
+                        labels: Default::default(),
+                        cols: 80,
+                        rows: 24,
+                        title: None,
+                        agent: None,
+                        subscribed: None,
+                    },
+                    TerminalInfo {
+                        id: TermId(s("t9")),
+                        cwd: s(SPACE),
+                        argv: vec![s("claude")],
+                        state: TerminalState::Running,
+                        exit_code: None,
+                        labels: Default::default(),
+                        cols: 80,
+                        rows: 24,
+                        title: None,
+                        agent: None,
+                        subscribed: Some(SubscriptionDelivery::Prompt),
+                    },
+                    TerminalInfo {
+                        id: TermId(s("t10")),
+                        cwd: s(SPACE),
+                        argv: vec![s("claude")],
+                        state: TerminalState::Running,
+                        exit_code: None,
+                        labels: Default::default(),
+                        cols: 80,
+                        rows: 24,
+                        title: None,
+                        agent: None,
+                        subscribed: Some(SubscriptionDelivery::Stream),
+                    },
+                ],
+                spaces: vec![SpaceInfo {
+                    id: s("/Users/me/src/trellis"),
+                    kind: SpaceKind::Repository,
+                    terminals: vec![TermId(s("t8")), TermId(s("t9")), TermId(s("t10"))],
+                }],
+                backend: BackendInfo {
+                    id: s("backend-a"),
+                    instance: Some(s("0123abcd")),
+                },
+            }),
+            control_frame(
+                r#"{"type":"terminals","request":null,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null},{"id":"t9","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"prompt"},{"id":"t10","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"stream"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8","t9","t10"]}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
             ),
         ),
         (

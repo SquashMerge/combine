@@ -96,6 +96,7 @@ mod tests {
             rows: 24,
             title: None,
             agent: None,
+            subscribed: None,
         }
     }
 
