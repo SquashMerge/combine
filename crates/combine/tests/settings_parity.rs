@@ -110,6 +110,8 @@ fn fixtures() -> Vec<Fixture> {
             "slots": (0..32).map(|n| (format!("s{n}"), json!({"type": "integer", "min": 0, "max": 1}))).collect::<serde_json::Map<_, _>>(),
             "args": (0..32).map(|n| format!("{{s{n}}}")).collect::<Vec<_>>(),
         }))), 1),
+        ok("a stream entry", file(with(json!({"mode": "stream", "args": ["-f", "/var/log/x"]}))), 1),
+        ok("an explicit run entry", file(with(json!({"mode": "run", "output": "json", "timeout_ms": 5000, "ttl_ms": 0}))), 1),
         ok("64 entries", json!({"version": 1, "cli": entries_65[..64]}).to_string(), 64),
         ok("a pattern with an alternation", file(slots_entry(json!({"p": {"type": "string", "pattern": "a|b"}}), json!(["{p}"]))), 1),
         ok("a brace that is no slot", file(with(json!({"args": ["{", "}", "{Bad}", "a{b"]}))), 1),
@@ -166,6 +168,10 @@ fn fixtures() -> Vec<Fixture> {
         refused("a zero timeout", file(with(json!({"timeout_ms": 0}))), "entry", "cli[0].timeout_ms must be from 1 to 8000"),
         refused("a timeout over 8000", file(with(json!({"timeout_ms": 8001}))), "entry", "cli[0].timeout_ms must be from 1 to 8000"),
         refused("a ttl over an hour", file(with(json!({"ttl_ms": 3_600_001}))), "entry", "cli[0].ttl_ms must be from 0 to 3600000"),
+        refused("a stream entry with output", file(with(json!({"mode": "stream", "output": "text"}))), "entry", "cli[0]: a stream entry takes no output, timeout_ms or ttl_ms"),
+        refused("a stream entry with a timeout", file(with(json!({"mode": "stream", "timeout_ms": 5000}))), "entry", "cli[0]: a stream entry takes no output, timeout_ms or ttl_ms"),
+        refused("a stream entry with a ttl", file(with(json!({"mode": "stream", "ttl_ms": 0}))), "entry", "cli[0]: a stream entry takes no output, timeout_ms or ttl_ms"),
+        refused("an unknown mode", file(with(json!({"mode": "watch"}))), "schema", "settings.json doesn't follow the schema at line 1, column 35: a field is unknown, missing or of the wrong type"),
         refused("an upper-case approval hash", json!({"version": 1, "approvals": {"a": HASH.to_uppercase()}}).to_string(), "approvals", "an approval in approvals isn't 64 lowercase hex digits"),
         refused("a short approval hash", json!({"version": 1, "approvals": {"a": "abc"}}).to_string(), "approvals", "an approval in approvals isn't 64 lowercase hex digits"),
     ]
@@ -275,6 +281,32 @@ fn both_write_the_same_canonical_json() {
             .collect::<String>()
     };
     for (text, pinned) in [(file(full_entry()), canonical), (file(entry("a")), bare)] {
+        let daemon = model::parse_host_settings(&text).unwrap();
+        let cli = settings::parse(&text).unwrap();
+        assert_eq!(daemon.entries()[0].canonical_json(), pinned);
+        assert_eq!(cli.entries()[0].canonical_json(), pinned);
+        assert_eq!(daemon.entries()[0].definition_hash, hex(pinned));
+        assert_eq!(cli.entries()[0].definition_hash, hex(pinned));
+    }
+}
+
+#[test]
+fn both_hash_mode_the_same_way() {
+    let hex = |text: &str| {
+        Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let stream =
+        r#"{"args":[],"env":{},"label":"a","mode":"stream","program":"/bin/date","slots":{}}"#;
+    let run = r#"{"args":[],"env":{},"label":"a","mode":"run","program":"/bin/date","slots":{}}"#;
+    let bare = r#"{"args":[],"env":{},"label":"a","program":"/bin/date","slots":{}}"#;
+    for (mode, pinned) in [(Some("stream"), stream), (Some("run"), run), (None, bare)] {
+        let text = file(match mode {
+            Some(mode) => with(json!({"mode": mode})),
+            None => entry("a"),
+        });
         let daemon = model::parse_host_settings(&text).unwrap();
         let cli = settings::parse(&text).unwrap();
         assert_eq!(daemon.entries()[0].canonical_json(), pinned);

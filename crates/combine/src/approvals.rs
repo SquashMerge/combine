@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::host_files;
-use crate::settings::{self, ArgWord, Entry, EntryState, Settings, Slot, SETTINGS_MAX_BYTES};
+use crate::settings::{
+    self, ArgWord, Entry, EntryState, Settings, Slot, SourceMode, SETTINGS_MAX_BYTES,
+};
 
 /// What `combine approvals` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,13 +154,22 @@ pub fn display_entry(entry: &Entry, state: EntryState) -> String {
             format!("{value} ms (default)")
         }
     };
+    let details = match entry.mode_or_default() {
+        SourceMode::Stream => {
+            "mode: stream (kept running while its panel is watched, and restarted when it exits)"
+                .to_owned()
+        }
+        SourceMode::Run => format!(
+            "output: {}; timeout: {}; ttl: {}",
+            entry.output_or_default().as_str(),
+            marked(entry.timeout_ms, entry.timeout_ms_or_default()),
+            marked(entry.ttl_ms, entry.ttl_ms_or_default()),
+        ),
+    };
     format!(
-        "{label}: {state}\n  {command}\n  cwd: the space directory\n  output: {output}; timeout: {timeout}; ttl: {ttl}\n  definition hash: {hash}\n",
+        "{label}: {state}\n  {command}\n  cwd: the space directory\n  {details}\n  definition hash: {hash}\n",
         label = entry.label,
         command = words.join(" "),
-        output = entry.output_or_default().as_str(),
-        timeout = marked(entry.timeout_ms, entry.timeout_ms_or_default()),
-        ttl = marked(entry.ttl_ms, entry.ttl_ms_or_default()),
         hash = entry.definition_hash,
     )
 }
@@ -444,6 +455,18 @@ mod tests {
         assert_eq!(shown, expected);
         assert!(display_entry(entry, EntryState::Changed)
             .starts_with("gh-prs: changed since approval\n"));
+    }
+
+    #[test]
+    fn display_shows_a_stream_entry_by_its_mode() {
+        let text = r#"{"version":1,"cli":[{"label":"tail-log","program":"/usr/bin/tail","args":["-f","/var/log/x"],"mode":"stream"}]}"#;
+        let settings = settings::parse(text).unwrap();
+        let entry = &settings.entries()[0];
+        let expected = format!(
+            "tail-log: pending\n  /usr/bin/tail -f /var/log/x\n  cwd: the space directory\n  mode: stream (kept running while its panel is watched, and restarted when it exits)\n  definition hash: {}\n",
+            entry.definition_hash
+        );
+        assert_eq!(display_entry(entry, EntryState::Pending), expected);
     }
 
     #[test]
