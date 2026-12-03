@@ -756,6 +756,30 @@ fn an_unwatched_stream_stops_after_the_grace_unless_watched_again() {
 }
 
 #[test]
+fn a_restart_during_the_watch_grace_keeps_its_deadline() {
+    let (key, mut streams, world, gen, _inbox) = started(false, "[]");
+    world.watch(&key, false);
+    streams.sync(Millis(100), &world);
+    assert_eq!(streams.next_deadline(), Some(Millis(10_100)));
+    streams.ended(&key, gen, StreamEnd::Exited(0), Millis(7_000), &world);
+    streams.tick(Millis(8_000), &world);
+    let effects = streams.take_effects();
+    let [StreamEffect::Start { gen: restarted, .. }] = effects[..] else {
+        panic!("expected a restart, got {effects:?}");
+    };
+    assert_eq!(streams.next_deadline(), Some(Millis(10_100)));
+    streams.tick(Millis(10_099), &world);
+    assert!(streams.take_effects().is_empty());
+    streams.tick(Millis(10_100), &world);
+    let effects = streams.take_effects();
+    assert!(
+        matches!(effects[..], [StreamEffect::Stop { gen: g, .. }] if g == restarted),
+        "expected the restarted process stopped at 10,100 ms, got {effects:?}"
+    );
+    assert!(streams.result(&key, 7).is_none());
+}
+
+#[test]
 fn eight_streams_run_per_host_and_the_rest_wait_oldest_first() {
     let world = World::new();
     let mut streams = Streams::new(StreamLimits::production());

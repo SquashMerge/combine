@@ -680,13 +680,13 @@ impl Streams {
         entry.reload_pending = false;
     }
 
-    /// Starts the process of `entry`, which is out of the map or a map entry's twin.
+    /// Starts the process of `entry`, which is out of the map or a map entry's twin. The watch
+    /// grace is the stream's, not the process's: a restart while unwatched keeps its deadline.
     fn start(&mut self, key: &StreamKey, entry: &mut Entry, now: Millis) {
         let gen = self.next_gen;
         self.next_gen += 1;
         entry.gen = gen;
         entry.run = Run::Running { since: now };
-        entry.unwatched_since = None;
         self.effects.push(StreamEffect::Start {
             key: key.clone(),
             gen,
