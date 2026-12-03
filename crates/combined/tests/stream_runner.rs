@@ -334,6 +334,29 @@ fn cancel_kills_the_whole_group_and_reports_stopped() {
 }
 
 #[test]
+fn a_normal_exit_kills_what_the_command_left_in_its_group() {
+    let rig = Rig::new();
+    let pids = rig.scratch.path().join("pids");
+    fs::create_dir(&pids).unwrap();
+    let grandchild = pids.join("grandchild");
+    let program = rig.script(
+        "leaver.sh",
+        &format!(
+            "/bin/sleep 300 </dev/null >/dev/null 2>&1 &\necho $! > {g}.tmp; mv {g}.tmp {g}\necho bye",
+            g = grandchild.display()
+        ),
+    );
+    let _reap_grandchild = Reaper(grandchild.clone());
+    let heard = rig.run(rig.command(&program, &[]));
+    assert_eq!(heard, [line("bye"), Heard::End(StreamEnd::Exited(0))]);
+    let grandchild_pid = read_pid(&grandchild).expect("the script wrote its child's pid");
+    assert!(
+        wait_until(BOUND, || !alive(&grandchild_pid)),
+        "the command's background child outlived its end"
+    );
+}
+
+#[test]
 fn the_end_is_reported_once() {
     let rig = Rig::new();
     let program = rig.script("quick.sh", "echo x");

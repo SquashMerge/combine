@@ -174,6 +174,10 @@ fn supervise(
     loop {
         if eof {
             if let Some(code) = exit {
+                // The leader is gone and stdout closed, but what it started in its group, with
+                // its own output elsewhere, may live on; the handle goes with this end, so the
+                // group goes now.
+                kill_group(pid);
                 return match code {
                     Some(code) => StreamEnd::Exited(code),
                     None => StreamEnd::Signal,
