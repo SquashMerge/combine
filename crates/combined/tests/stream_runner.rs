@@ -357,6 +357,38 @@ fn a_normal_exit_kills_what_the_command_left_in_its_group() {
 }
 
 #[test]
+fn the_leaders_exit_ends_the_stream_while_a_child_holds_stdout() {
+    let rig = Rig::new();
+    let pids = rig.scratch.path().join("pids");
+    fs::create_dir(&pids).unwrap();
+    let grandchild = pids.join("grandchild");
+    let program = rig.script(
+        "holder.sh",
+        &format!(
+            "/bin/sleep 300 &\necho $! > {g}.tmp; mv {g}.tmp {g}\necho ready",
+            g = grandchild.display()
+        ),
+    );
+    let _reap_grandchild = Reaper(grandchild.clone());
+    let (_running, heards) = rig.start(rig.command(&program, &[]));
+    let started = Instant::now();
+    let next = |heards: &Heards| {
+        heards
+            .0
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the leader's exit was reported while its child held stdout")
+    };
+    assert_eq!(next(&heards), line("ready"));
+    assert_eq!(next(&heards), Heard::End(StreamEnd::Exited(0)));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let grandchild_pid = read_pid(&grandchild).expect("the script wrote its child's pid");
+    assert!(
+        wait_until(BOUND, || !alive(&grandchild_pid)),
+        "the child holding stdout outlived the leader's exit"
+    );
+}
+
+#[test]
 fn the_end_is_reported_once() {
     let rig = Rig::new();
     let program = rig.script("quick.sh", "echo x");

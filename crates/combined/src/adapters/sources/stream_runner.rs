@@ -1,14 +1,18 @@
 //! Runs a long-lived streaming command with `std::process`, set up as `CliRunner` sets up a
 //! command: argv with no shell, a cleared environment, the space's folder as the working
-//! directory and a process group of its own, so a cancel stops the whole tree. Its stdout is
+//! directory and a process group of its own, so a cancel stops the whole tree. The group is a
+//! [`Keeper`]'s, so it can be killed safely when the command's leader exits. Its stdout is
 //! split into lines for the sink. It logs nothing and writes no file: stderr goes to the null
 //! device, and no line, argument or environment value is written anywhere.
 
 use std::io::{self, Read};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::model::SpaceId;
 use crate::ports::{
@@ -17,6 +21,12 @@ use crate::ports::{
 };
 
 use super::cli_runner::{command_setup, kill_and_reap, kill_group};
+
+/// How long, after the leader's exit, the output already written may take to be read.
+const DRAIN_WAIT: Duration = Duration::from_secs(1);
+
+/// The group keeper's program (see [`Keeper`]).
+const KEEPER_PROGRAM: &str = "/bin/cat";
 
 /// What the helper threads and `cancel` tell the supervising thread.
 enum Event {
@@ -133,6 +143,9 @@ fn supervise(
     if matches!(events.try_recv(), Ok(Event::Cancel)) || !gate.admits() {
         return StreamEnd::Stopped;
     }
+    let Ok(keeper) = Keeper::start() else {
+        return StreamEnd::Spawn;
+    };
     let mut process = command_setup(
         &command.program,
         &command.args,
@@ -140,11 +153,20 @@ fn supervise(
         &command.cwd,
         home.as_deref(),
     );
+    match i32::try_from(keeper.group()) {
+        Ok(group) => process.process_group(group),
+        Err(_) => {
+            keeper.end();
+            return StreamEnd::Spawn;
+        }
+    };
     let mut child = match process.spawn() {
         Ok(child) => child,
-        Err(_) => return StreamEnd::Spawn,
+        Err(_) => {
+            keeper.end();
+            return StreamEnd::Spawn;
+        }
     };
-    let pid = child.id();
 
     let stdout = child.stdout.take();
     let reader_tx = events_tx.clone();
@@ -165,43 +187,99 @@ fn supervise(
             let _ = events_tx.send(Event::Exited(code));
         });
     if reader.is_err() || waiter.is_err() {
-        kill_group(pid);
+        keeper.end();
         return StreamEnd::Io;
     }
 
+    let end = watch(&keeper, events);
+    keeper.end();
+    end
+}
+
+/// Waits for the command to end, and gives how it ended. The leader's exit ends it even while
+/// stdout is open: a process it left in the group may hold stdout, so the group is killed then,
+/// and the output already written is read to its end, for at most [`DRAIN_WAIT`].
+fn watch(keeper: &Keeper, events: &mpsc::Receiver<Event>) -> StreamEnd {
+    let group = keeper.group();
     let mut eof = false;
-    let mut exit: Option<Option<i32>> = None;
     loop {
-        if eof {
-            if let Some(code) = exit {
-                // The leader is gone and stdout closed, but what it started in its group, with
-                // its own output elsewhere, may live on; the handle goes with this end, so the
-                // group goes now.
-                kill_group(pid);
-                return match code {
+        match events.recv() {
+            Ok(Event::Eof { read_ok: true }) => eof = true,
+            Ok(Event::Eof { read_ok: false }) => return stop(group, false, events, StreamEnd::Io),
+            Ok(Event::Exited(code)) => {
+                kill_group(group);
+                let end = match code {
                     Some(code) => StreamEnd::Exited(code),
                     None => StreamEnd::Signal,
                 };
+                if eof {
+                    return end;
+                }
+                return drain(events, end);
             }
-        }
-        match events.recv() {
-            Ok(Event::Eof { read_ok: true }) => eof = true,
-            Ok(Event::Eof { read_ok: false }) => {
-                return stop(pid, exit.is_some(), events, StreamEnd::Io);
-            }
-            Ok(Event::Exited(code)) => exit = Some(code),
-            Ok(Event::Cancel) => return stop(pid, exit.is_some(), events, StreamEnd::Stopped),
+            Ok(Event::Cancel) => return stop(group, false, events, StreamEnd::Stopped),
             Err(_) => return StreamEnd::Io,
         }
     }
 }
 
+/// After the leader's exit and the group's kill: waits at most [`DRAIN_WAIT`] for the reader to
+/// reach the end of stdout, so the lines already written come before `end`. A holder of stdout
+/// outside the group can keep it open; the end is reported anyway, and the gate gives the sink
+/// no line after it.
+fn drain(events: &mpsc::Receiver<Event>, end: StreamEnd) -> StreamEnd {
+    let give_up = Instant::now() + DRAIN_WAIT;
+    loop {
+        let wait = give_up.saturating_duration_since(Instant::now());
+        match events.recv_timeout(wait) {
+            Ok(Event::Eof { .. }) | Err(_) => return end,
+            Ok(Event::Cancel) => return StreamEnd::Stopped,
+            Ok(Event::Exited(_)) => {}
+        }
+    }
+}
+
 /// Kills the group, waits at most the reap wait for the child to be reaped, and gives `end`.
-fn stop(pid: u32, reaped: bool, events: &mpsc::Receiver<Event>, end: StreamEnd) -> StreamEnd {
-    kill_and_reap(pid, reaped, events, |event| {
+fn stop(group: u32, reaped: bool, events: &mpsc::Receiver<Event>, end: StreamEnd) -> StreamEnd {
+    kill_and_reap(group, reaped, events, |event| {
         matches!(event, Event::Exited(_))
     });
     end
+}
+
+/// The process whose pid is the stream's process group ID: `/bin/cat` reading a pipe only the
+/// supervisor holds, started first, with the command put in its group. Until it is reaped its
+/// pid, and so the group's ID, can't be reused, so the group can be killed after the command's
+/// leader has been reaped without the kill reaching another group. It ends with the group's
+/// kill, or by itself if the daemon goes and the pipe closes.
+struct Keeper {
+    child: Child,
+}
+
+impl Keeper {
+    fn start() -> io::Result<Keeper> {
+        let child = Command::new(KEEPER_PROGRAM)
+            .env_clear()
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
+        Ok(Keeper { child })
+    }
+
+    /// The group's ID: the keeper's pid.
+    fn group(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Kills the group and then the keeper itself, and reaps it; the group's ID is free after.
+    fn end(mut self) {
+        kill_group(self.group());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Reads `stdout` to its end and gives `emit` each line.
