@@ -1170,3 +1170,102 @@ fn the_assignee_slot_takes_every_value_the_loader_sends() {
         }
     }
 }
+
+/// Release 1.0.0's six entries, by label, with the definition hash each had.
+const RELEASE_1_0_0: [(&str, &str); 6] = [
+    (
+        "github-issues",
+        "1f979f869a50b047fb1ab97fc16f28a2e88a6b71fe03eced17f1e8c04e990117",
+    ),
+    (
+        "github-issues-repo",
+        "3d2f78114d11d5f20664318f9a24bf7996ec16c839577c70802f9637f6df89ee",
+    ),
+    (
+        "github-prs",
+        "69bb7aa120b51b4dee9ee343b64a8494cedf6d9259ede58464b43bc870b073e8",
+    ),
+    (
+        "github-prs-repo",
+        "fb5402ec4cdc5e40410c65adc005c4e80ef4dade24b98cdd0a5f1a6d9038125a",
+    ),
+    (
+        "github-runs",
+        "bc5b9a5296b9f5867b5e8e748c0c177bf98568f6d9d983a3ebabd0c0f7fab732",
+    ),
+    (
+        "github-runs-repo",
+        "cfdd0257b200dbf8e24ae776f26b97c873aac23cc5204d7829c2023363f0ce4d",
+    ),
+];
+
+/// The labels in backticks on the README's upgrade bullet that starts with `**<word>**`.
+fn upgrade_labels(word: &str) -> BTreeSet<String> {
+    let readme = file_text("README.md");
+    let start = readme
+        .find("## Upgrading from 1.0.0\n")
+        .expect("the README has an upgrade section");
+    let section = &readme[start..];
+    let end = section[3..]
+        .find("\n## ")
+        .map_or(section.len(), |at| at + 3);
+    let bullet = format!("- **{word}** ");
+    let line = section[..end]
+        .lines()
+        .find(|line| line.starts_with(&bullet))
+        .unwrap_or_else(|| panic!("the upgrade section has a {word} bullet"));
+    line.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|word| word.starts_with("github-"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A fresh install pastes the README's list as is, so it holds each label once. An upgrade from
+/// 1.0.0 merges by label: the README keeps the entries whose definitions are unchanged, replaces
+/// the changed ones and adds only the new ones, which together are the fourteen capabilities.
+#[test]
+fn the_readme_gives_one_list_and_one_upgrade_by_label() {
+    let settings = parse_host_settings(&readme_settings()).unwrap();
+    let entries = settings.entries();
+    let labels: BTreeSet<&str> = entries.iter().map(|e| e.label.as_str()).collect();
+    assert_eq!(entries.len(), 14);
+    assert_eq!(labels.len(), entries.len(), "no label repeats");
+
+    let keep = upgrade_labels("Keep");
+    let replace = upgrade_labels("Replace");
+    let add = upgrade_labels("Add");
+    let old: BTreeMap<&str, &str> = RELEASE_1_0_0.into_iter().collect();
+    for label in &keep {
+        let entry = entries.iter().find(|e| e.label == *label).unwrap();
+        assert_eq!(
+            Some(&entry.definition_hash.as_str()),
+            old.get(label.as_str()),
+            "{label} is kept, so its 1.0.0 approval must still hold"
+        );
+    }
+    for label in &replace {
+        let entry = entries.iter().find(|e| e.label == *label).unwrap();
+        let was = old
+            .get(label.as_str())
+            .expect("a replaced entry existed in 1.0.0");
+        assert_ne!(
+            entry.definition_hash, *was,
+            "{label} changed, so it is replaced"
+        );
+    }
+    for label in &add {
+        assert!(!old.contains_key(label.as_str()), "{label} is new");
+    }
+    let old_labels: BTreeSet<String> = old.keys().map(|l| (*l).to_owned()).collect();
+    assert_eq!(&keep | &replace, old_labels, "keep and replace cover 1.0.0");
+    assert!(keep.is_disjoint(&replace) && add.is_disjoint(&(&keep | &replace)));
+    let all: BTreeSet<String> = labels.iter().map(|l| (*l).to_owned()).collect();
+    assert_eq!(
+        &(&keep | &replace) | &add,
+        all,
+        "the upgrade ends with the fresh list"
+    );
+    assert_eq!((keep.len(), replace.len(), add.len()), (4, 2, 8));
+}

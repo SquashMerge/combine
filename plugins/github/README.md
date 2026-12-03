@@ -28,7 +28,7 @@ To show another repository, give the panels `owner/name` in one of two ways. Eit
   ```
 
   If the file already exists, add the key to its `settings` and keep the rest. The daemon picks up the change, and each panel of the space that now reads the value has a new execution manifest, so it is untrusted until you approve it (Review and approve in its header, or `combine trust approve <manifest hash>`). Approving a manifest also approves the setting values it reads. After that, a panel you place from the picker that reads the same value is approved by placing it. Setting the value to `""` shows the space's own repository again, and a value you haven't approved before needs approval again.
-- **For one panel: its `repo` parameter.** Ask the space's agent to make the panel with the `create_panel` tool, `plugin` `github@1/issues` (or `github@1/pull-requests`, `github@1/action-runs`) and `params` `{ "repo": "owner/name" }`. A panel's own value wins over the space setting. Such a panel reads no setting, so the agent's call approves its first manifest (recorded as the agent's); no tool can approve the `-repo` allowlist entries it calls.
+- **For one panel: its `repo` parameter.** Ask the space's agent to make the panel with the `create_panel` tool, `plugin` `github@1/issues` (or `github@1/pull-requests`, `github@1/action-runs`) and `params` `{ "repo": "owner/name" }`. A panel's own value wins over the space setting, so such a panel doesn't read `github.repo`. An Issues or Pull requests panel still reads `github.assignee` when the space sets it, unless the panel gives its own `assignee` too (`""` for anyone). The agent's call approves the panel's first manifest (recorded as the agent's) only when every setting value it reads is already approved; otherwise the panel waits for your approval. No tool can approve the `-repo` allowlist entries it calls.
 
 ## Filtering by assignee
 
@@ -43,7 +43,7 @@ Issues and Pull requests take an optional `assignee` parameter, bound to the `gi
 
 The filter runs in `gh`'s query, so the 50 items are 50 of the matching ones. Each entry has a `-repo` form too, for a panel that also names a repository. A login is 1 to 39 letters, digits and hyphens, not starting with a hyphen; a user whose login is `none` can't be picked, because `none` means unassigned. With a login that doesn't exist, `gh issue list` fails (`source_failed`) and `gh pr list` shows no rows. The Action runs panel has no assignee.
 
-Set it for the whole space in `.workspace/settings.json`, as with `github.repo` (it applies to both panel types), or for one panel with `create_panel`'s `params`, such as `{ "assignee": "@me" }`:
+Set it for the whole space in `.workspace/settings.json`, as with `github.repo` (it applies to both panel types), or for one panel with `create_panel`'s `params`, such as `{ "assignee": "@me" }`. A panel that gives its own `assignee` doesn't read the setting; one that gives only its own `repo` still does. Approving works as for `github.repo`: a panel that reads a newly set value is untrusted until you approve its manifest.
 
 ```
 { "version": 1, "settings": { "github.assignee": "@me" } }
@@ -223,7 +223,7 @@ Only `github-issues`, `github-prs` and `github-runs` are needed for the defaults
 }
 ```
 
-If the file already has a `cli` list, add the fourteen entries to it and keep the rest of the file. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
+For a fresh install, add these fourteen entries to the file's `cli` list and keep the rest of the file. Each label may appear only once: a label that appears twice makes the whole file invalid, and then the daemon keeps its last good allowlist (empty at start) and `combine approvals` refuses the file, so no entry in it changes until the duplicate is gone. If 1.0.0's entries are already there, don't paste this block: merge by label as Upgrading from 1.0.0 says. The labels must be exactly these: the plugin's `capabilities` name them, and a loader can call no other.
 
 ### 2. Approve the entries
 
@@ -251,7 +251,7 @@ combine approvals approve github-prs-unassigned-repo
 
 `combine approvals list` shows each entry's state. An entry you edit later is `changed` and runs again only once you approve it again.
 
-Upgrading from release 1.0.0: the `github-prs` and `github-prs-repo` entries now also ask for `assignees`, so replace them with the ones above and approve them again.
+Upgrading from 1.0.0 keeps four approvals and needs six or more new ones: see Upgrading from 1.0.0.
 
 ### 3. Install the plugin
 
@@ -268,6 +268,16 @@ It shows every file with its SHA-256, the three panel types and the fourteen cap
 In the app, open the panel picker (or the tile chooser's Plugin option) and pick **Issues**, **Pull requests** or **Action runs** under `github`. There is no form: `repo` and `assignee` are optional, so the picker places the panel at once.
 
 Placing a panel from the picker approves it when every space setting value it reads is one you have approved, which is always the case before `github.repo` or `github.assignee` is set. Otherwise the panel is untrusted until you approve its execution manifest: use **Review and approve** in its header, or `combine trust list` and `combine trust approve <manifest hash>` in your terminal.
+
+## Upgrading from 1.0.0
+
+Release 1.0.0 had six entries. Merge release 1.1.0's list into the host's `settings.json` by label, and don't append the whole block: that would repeat six labels and make the whole file invalid.
+
+- **Keep** `github-issues`, `github-issues-repo`, `github-runs` and `github-runs-repo` as they are. Their definitions are unchanged, so their approvals still hold.
+- **Replace** `github-prs` and `github-prs-repo` with the definitions above, which also ask `gh` for `assignees`, and approve them again (`combine approvals approve github-prs`, and `github-prs-repo` if you use it). Until you do they are `changed`, and Pull requests panels fail with `not_approved`.
+- **Add** the eight new entries, or those you need, and approve them: `github-issues-assigned`, `github-issues-assigned-repo`, `github-issues-unassigned`, `github-issues-unassigned-repo`, `github-prs-assigned`, `github-prs-assigned-repo`, `github-prs-unassigned` and `github-prs-unassigned-repo`.
+
+Then install the plugin again with `combine plugin install plugins/github` (add the same `--project <path>` if 1.0.0 was installed for one project). It shows what changed, including the plugin hash before and after. The plugin hash is part of every panel's execution manifest, so every github panel in every space, Action runs included, then has a new manifest and is untrusted until you approve it: **Review and approve** in its header, or `combine trust list` and `combine trust approve <manifest hash>`. A project whose `.workspace/plugins.lock.json` pins `github` stops its github panels with `lockfile_mismatch` until you change that entry's `release` to `1.1.0` and its `hash` to the new plugin hash the install showed.
 
 ## When gh fails
 
