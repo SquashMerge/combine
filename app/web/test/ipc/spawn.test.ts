@@ -46,7 +46,10 @@ describe('createTauriSpawnPort', () => {
       return '8';
     });
     const port = createTauriSpawnPort();
-    expect(await port.spawnTerminal(hostId, '/work', { kind: 'shell' })).toBe('hc:t12');
+    expect(await port.spawnTerminal(hostId, '/work', { kind: 'shell' })).toEqual({
+      terminal: 'hc:t12',
+      instance: '4bcff4a58f4d97d505396e5a43a807e6',
+    });
     await port.spawnTerminal(hostId, '/work', { kind: 'shell' });
     expect(order).toEqual([
       'listen:spawn-reply',
@@ -68,13 +71,27 @@ describe('createTauriSpawnPort', () => {
     });
     const port = createTauriSpawnPort();
     const source = { kind: 'template', panel: 'claude', hash: HASH } as const;
-    expect(await port.spawnTerminal(hostId, '/work', source)).toBe('hc:t12');
+    expect(await port.spawnTerminal(hostId, '/work', source)).toEqual({
+      terminal: 'hc:t12',
+      instance: '4bcff4a58f4d97d505396e5a43a807e6',
+    });
     expect(invoke).toHaveBeenCalledWith('spawn_terminal', {
       hostId,
       space: '/work',
       source: (fixture['sources'] as unknown as unknown[])[1],
     });
     expect(invoke).toHaveBeenCalledWith('spawn_terminal', { hostId, space: '/work', source });
+  });
+
+  it('spawn_terminal_resolves_a_null_instance', async () => {
+    invoke.mockImplementation(async () => {
+      reply({ ...fixture['spawned_unknown_instance'], request: '13' });
+      return '13';
+    });
+    expect(await createTauriSpawnPort().spawnTerminal(hostId, '/work', { kind: 'shell' })).toEqual({
+      terminal: 'hc:t13',
+      instance: null,
+    });
   });
 
   it('lists templates for the matching request only', async () => {

@@ -40,4 +40,5 @@ export const TERMINAL_ACTIONS_EVENT = 'terminal-actions';
 export const END_TERMINAL_COMMAND = 'end_terminal';
 export const REMOVE_TERMINAL_COMMAND = 'remove_terminal';
 export const SEND_PROMPT_COMMAND = 'send_prompt';
+export const END_SUBSCRIPTION_COMMAND = 'end_subscription';
 export const CSP_PROBE_REPORT_COMMAND = 'csp_probe_report';

@@ -191,6 +191,7 @@ mod tests {
             command: command.to_string(),
             state: TerminalState::Running,
             agent: None,
+            subscribed: None,
         }
     }
 

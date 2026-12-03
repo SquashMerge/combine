@@ -70,6 +70,28 @@ describe('parseTerminalActionEvent', () => {
     }
   });
 
+  it('reads a subscription_ended event', () => {
+    expect(parseTerminalActionEvent(fixture['subscription_ended'])).toEqual({
+      kind: 'subscription_ended',
+      hostId: 'host-1',
+      request: '9007199254740999',
+      space: '/work',
+      terminal: 'hc:t12',
+      ended: true,
+    });
+    expect(
+      parseTerminalActionEvent({ ...fixture['subscription_ended'], ended: false }),
+    ).toMatchObject({ kind: 'subscription_ended', ended: false });
+  });
+
+  it('rejects a non-boolean ended', () => {
+    for (const ended of ['yes', 1, null, undefined]) {
+      expect(() => parseTerminalActionEvent({ ...fixture['subscription_ended'], ended })).toThrow(
+        'terminal action event.ended must be a boolean',
+      );
+    }
+  });
+
   it('keeps request IDs above 2^53 exact', () => {
     const ended = parseTerminalActionEvent(fixture['ended']);
     expect(ended.kind === 'ended' && ended.request).toBe('9007199254740993');
@@ -85,6 +107,7 @@ describe('parseTerminalActionEvent', () => {
       { ...fixture['ended'], kind: secret },
       { ...fixture['ended'], terminal: undefined },
       { ...fixture['ended'], space: secret.length },
+      { ...fixture['subscription_ended'], terminal: undefined },
       { ...fixture['error'], message: undefined },
       { kind: 'ended', hostId: 7 },
     ];
@@ -100,7 +123,7 @@ describe('parseTerminalActionEvent', () => {
       expect(message).not.toContain(secret);
     }
     expect(() => parseTerminalActionEvent({ kind: 'x', hostId: 'h' })).toThrow(
-      'terminal action event.kind must be "ended", "removed", "prompt_sent", "error" or "disconnected"',
+      'terminal action event.kind must be "ended", "removed", "prompt_sent", "subscription_ended", "error" or "disconnected"',
     );
   });
 });

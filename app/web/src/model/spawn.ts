@@ -37,9 +37,22 @@ export type SpawnSource = { kind: 'shell' } | { kind: 'template'; panel: string;
 /** The host refused a template spawn because the panel changed after it was listed. */
 export const TEMPLATE_CHANGED = 'template_changed';
 
+/** A started terminal, and the backend instance that started it (`null` when the backend names none). */
+export interface SpawnedTerminal {
+  terminal: TermId;
+  instance: string | null;
+}
+
 export type SpawnEvent =
   | { kind: 'templates'; hostId: string; request: DecimalU64; list: TemplateList }
-  | { kind: 'spawned'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
+  | {
+      kind: 'spawned';
+      hostId: string;
+      request: DecimalU64;
+      space: string;
+      terminal: TermId;
+      instance: string | null;
+    }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
   | { kind: 'disconnected'; hostId: string };
 
@@ -119,6 +132,7 @@ export function parseSpawnEvent(json: unknown): SpawnEvent {
         request: parseDecimalU64(r['request']),
         space: str(r['space'], 'spawn event.space'),
         terminal: parseTermId(r['terminal'], 'spawn event.terminal'),
+        instance: nullableStr(r['instance'], 'spawn event.instance'),
       };
     case 'error':
       return {

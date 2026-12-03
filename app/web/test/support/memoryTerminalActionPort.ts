@@ -3,7 +3,7 @@ import type { HostId, TermId } from '../../src/model/ids';
 import { type ActionSession, TerminalActionError } from '../../src/model/terminalActions';
 
 export interface TerminalActionCall {
-  method: 'endTerminal' | 'removeTerminal';
+  method: 'endTerminal' | 'removeTerminal' | 'endSubscription';
   hostId: HostId;
   space: string;
   terminal: TermId;
@@ -21,10 +21,16 @@ export class MemoryTerminalActionPort implements TerminalActionPort {
   readonly calls: TerminalActionCall[] = [];
   private script: Script = { kind: 'ok' };
   private readonly pending: Deferred[] = [];
+  private ended = true;
 
   /** Every later call rejects with this message, as the host's refusal when `code` is given. */
   fail(message: string, code: string | null = null): void {
     this.script = { kind: 'error', error: new TerminalActionError(code, message) };
+  }
+
+  /** Every later `endSubscription` that succeeds resolves with this value. */
+  setEnded(value: boolean): void {
+    this.ended = value;
   }
 
   /** Every later call waits for `resolve` or `reject`. */
@@ -57,6 +63,16 @@ export class MemoryTerminalActionPort implements TerminalActionPort {
   ): Promise<void> {
     this.calls.push({ method: 'removeTerminal', hostId, space, terminal, expected });
     return this.answer();
+  }
+
+  endSubscription(
+    hostId: HostId,
+    space: string,
+    terminal: TermId,
+    expected: ActionSession,
+  ): Promise<boolean> {
+    this.calls.push({ method: 'endSubscription', hostId, space, terminal, expected });
+    return this.answer().then(() => this.ended);
   }
 
   private answer(): Promise<void> {

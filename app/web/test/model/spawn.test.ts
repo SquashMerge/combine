@@ -17,6 +17,7 @@ import {
 interface Fixture {
   templates: unknown;
   spawned: unknown;
+  spawned_unknown_instance: unknown;
   error: unknown;
   changed: unknown;
   disconnected: unknown;
@@ -66,6 +67,15 @@ describe('parseSpawnEvent', () => {
       request: '8',
       space: '/work',
       terminal: 'hc:t12',
+      instance: '4bcff4a58f4d97d505396e5a43a807e6',
+    });
+    expect(parseSpawnEvent(fixture.spawned_unknown_instance)).toEqual({
+      kind: 'spawned',
+      hostId: 'host-1',
+      request: '11',
+      space: '/work',
+      terminal: 'hc:t13',
+      instance: null,
     });
     expect(parseSpawnEvent(fixture.error)).toEqual({
       kind: 'error',
@@ -82,6 +92,14 @@ describe('parseSpawnEvent', () => {
       message: 'the panel claude changed since it was listed; review it and choose again',
     });
     expect(parseSpawnEvent(fixture.disconnected)).toEqual({ kind: 'disconnected', hostId: 'host-1' });
+  });
+
+  it('refuses_a_spawned_event_without_a_string_or_null_instance', () => {
+    const { instance: _omitted, ...noInstance } = fixture.spawned as Record<string, unknown>;
+    expect(() => parseSpawnEvent(noInstance)).toThrow('spawn event.instance must be a string');
+    expect(() => parseSpawnEvent({ ...noInstance, instance: 7 })).toThrow(
+      'spawn event.instance must be a string',
+    );
   });
 
   it('template_hash_round_trips_to_the_template_source', () => {
@@ -278,6 +296,7 @@ describe('SpawnReplies', () => {
     request: req(request),
     space: '/w',
     terminal: 'hc:t1' as never,
+    instance: null,
   });
 
   it('replies_early_reply_buffered', async () => {

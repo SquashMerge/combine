@@ -7,6 +7,7 @@ import {
   type HostView,
   type HostsSnapshot,
   type SpaceView,
+  type SubscriptionDelivery,
   type TerminalSummary,
   parseHostsSnapshot,
 } from '../../src/model/hosts';
@@ -26,8 +27,9 @@ export function terminal(
   command = name,
   state: TerminalSummary['state'] = 'idle',
   agent: AgentView | null = null,
+  subscribed: SubscriptionDelivery | null = null,
 ): TerminalSummary {
-  return { id: id as TermId, name, command, state, agent };
+  return { id: id as TermId, name, command, state, agent, subscribed };
 }
 
 export function agent(state: AgentView['state'], over: Partial<AgentView> = {}): AgentView {
