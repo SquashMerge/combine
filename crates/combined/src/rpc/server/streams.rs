@@ -45,7 +45,7 @@ pub(super) enum StreamWake {
     Mapped {
         key: StreamKey,
         batch: u64,
-        run: Result<LoaderRun, LoaderEngineError>,
+        run: Box<Result<LoaderRun, LoaderEngineError>>,
     },
 }
 
@@ -132,7 +132,7 @@ impl StreamHost {
                 self.streams.ended(&key, gen, end, now, world);
             }
             StreamWake::Mapped { key, batch, run } => {
-                self.streams.mapped(&key, batch, run, now);
+                self.streams.mapped(&key, batch, *run, now);
             }
         }
     }
@@ -214,7 +214,11 @@ impl StreamHost {
                         let wake = self.wake.clone();
                         tokio::spawn(async move {
                             let run = lane.run_lines(request, lines_json).await;
-                            let _ = wake.send(StreamWake::Mapped { key, batch, run });
+                            let _ = wake.send(StreamWake::Mapped {
+                                key,
+                                batch,
+                                run: Box::new(run),
+                            });
                         });
                     }
                     StreamEffect::Append(append) => outputs.appends.push(append),

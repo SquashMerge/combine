@@ -216,14 +216,14 @@ pub struct ScheduledResult {
 pub enum RunDone {
     Finished {
         ticket: RunTicket,
-        result: ScheduledResult,
+        result: Box<ScheduledResult>,
         /// The panel the run was for.
         space: SpaceId,
         panel: String,
         /// What the run asked to stream (`ctx.cli.stream`), if it did.
         stream: Option<StreamRequest>,
         /// What a stream's lines runs need of the run.
-        inputs: RunInputs,
+        inputs: Box<RunInputs>,
     },
     /// The engine had no place for the run.
     Busy { ticket: RunTicket },

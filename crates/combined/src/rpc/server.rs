@@ -487,8 +487,7 @@ struct Server {
     /// The streams this server runs; `None` when the server was given none.
     stream_host: Option<StreamHost>,
     /// How the streams' threads report back; the loop keeps the sender so the receiver stays open.
-    #[allow(dead_code)]
-    stream_tx: mpsc::UnboundedSender<StreamWake>,
+    _stream_tx: mpsc::UnboundedSender<StreamWake>,
     stream_rx: mpsc::UnboundedReceiver<StreamWake>,
     /// Wakes the server when the earliest stream deadline is due.
     stream_timer: Pin<Box<Sleep>>,
@@ -727,7 +726,7 @@ pub async fn serve_watched(
         runs_tx,
         runs,
         stream_host,
-        stream_tx,
+        _stream_tx: stream_tx,
         stream_rx,
         stream_timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         stream_armed: false,
@@ -887,11 +886,11 @@ async fn run_order(
     match engine.run_scheduled(space.clone(), request, fence).await {
         Ok(run) => RunDone::Finished {
             ticket,
-            result: scheduled_result(&descriptor, &run),
+            result: Box::new(scheduled_result(&descriptor, &run)),
             space,
             panel,
             stream: run.stream.clone(),
-            inputs,
+            inputs: Box::new(inputs),
         },
         Err(LoaderEngineError::Busy { .. }) => RunDone::Busy { ticket },
         Err(LoaderEngineError::Cancelled) => RunDone::Skipped { ticket },
@@ -900,8 +899,8 @@ async fn run_order(
             space,
             panel,
             stream: None,
-            inputs,
-            result: ScheduledResult {
+            inputs: Box::new(inputs),
+            result: Box::new(ScheduledResult {
                 finished_unix_ms: wall.now_unix_ms(),
                 outcome: RunOutcome::Failed,
                 code: Some("loader_unavailable".to_owned()),
@@ -910,7 +909,7 @@ async fn run_order(
                 errors: None,
                 as_of_unix_ms: None,
                 text: None,
-            },
+            }),
         },
     }
 }
@@ -1151,7 +1150,7 @@ impl Server {
                         } => {
                             self.run_fences.remove(&ticket);
                             let before = self.scheduler.last_good_id(&space, &panel);
-                            self.scheduler.apply_run(ticket, result, now);
+                            self.scheduler.apply_run(ticket, *result, now);
                             let after = self.scheduler.last_good_id(&space, &panel);
                             if let (true, Some(id), Ok(panel)) =
                                 (before != after, after, PanelId::new(panel))
@@ -1160,7 +1159,7 @@ impl Server {
                                     StreamKey { space, panel },
                                     id,
                                     stream,
-                                    inputs,
+                                    *inputs,
                                 );
                             }
                         }

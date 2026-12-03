@@ -290,7 +290,11 @@ fn texts(appends: &[PanelResultAppend]) -> Vec<String> {
 
 #[test]
 fn watching_the_layout_starts_the_stream_and_unwatching_stops_it() {
-    let mut rig = Rig::approved();
+    let grace = StreamLimits {
+        watch_grace_ms: 400,
+        ..StreamLimits::production()
+    };
+    let mut rig = Rig::start(&approve_all(ENTRY), grace);
     rig.land(false);
     assert!(rig.runner.wait_for_starts(1));
     let (space, command) = rig.runner.starts().remove(0);
@@ -298,9 +302,15 @@ fn watching_the_layout_starts_the_stream_and_unwatching_stops_it() {
     assert_eq!(command.program, "/usr/bin/tail");
     assert_eq!(rig.runner.cancels(), 0);
 
+    let unwatched = Instant::now();
     rig.client
         .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
     assert!(rig.cancelled(1), "the stream outlived its watchers");
+    assert!(
+        unwatched.elapsed() >= Duration::from_millis(350),
+        "the stream stopped before its grace: {:?}",
+        unwatched.elapsed()
+    );
 }
 
 #[test]
@@ -342,6 +352,11 @@ fn a_line_arrives_while_every_scheduled_run_is_held() {
     let mut rig = Rig::approved();
     rig.land(false);
     assert!(rig.runner.wait_for_starts(1));
+    let refreshed = rig
+        .mcp
+        .tool("refresh_panel", json!({"panel": rig.panel.clone()}));
+    assert!(!refreshed.is_error, "{:?}", refreshed.body);
+    assert!(rig.engine.wait_for_runs(2), "the refresh run never arrived");
     rig.feed("hello");
     let append = rig.next_append(WAIT).expect("an append");
     assert_eq!((append.result_id, append.from_seq), (1, 0));
@@ -349,6 +364,7 @@ fn a_line_arrives_while_every_scheduled_run_is_held() {
     let answer = rig.result(1).unwrap();
     assert_eq!(answer.appended, 1);
     assert!(answer.result.as_str().contains("hello"));
+    assert_eq!(rig.engine.runs(), 2, "the held run was still held");
 }
 
 #[test]
