@@ -15,7 +15,7 @@ use combine_protocol::{
 };
 use combined::core::{LayoutTiming, LAYOUT_FILE};
 use combined::model::{Scope, SpaceId};
-use combined::testing::{FixedHostTrust, HeldLoaderEngine, WireClient};
+use combined::testing::{FixedHostTrust, HeldLoaderEngine, MemoryFileStore, WireClient};
 use serde_json::{json, Value};
 
 use crate::panel_support::{watch_panels, PanelRig, PanelServerConfig, START_WALL_MS, WAIT};
@@ -103,6 +103,15 @@ impl Picker {
 
     /// A picker whose server is built from `config`, with the trust and the engine replaced.
     pub fn start_with(config: PanelServerConfig) -> Picker {
+        Picker::start_after(config, |_| {})
+    }
+
+    /// [`Picker::start_with`], with `setup` run before the terminal that makes the project a
+    /// space starts, so the daemon's first reads of the space find what `setup` wrote. A file
+    /// written once the daemon knows the space races those reads: it is seen only through its
+    /// change event, which can land after a settled listing that doesn't show it, and is lost if
+    /// it comes before the space's watch is in place (#201).
+    pub fn start_after(config: PanelServerConfig, setup: impl FnOnce(&Outside)) -> Picker {
         let trust = Arc::new(FixedHostTrust::new());
         let plugin_hash = trust.install(Scope::Host, &[("plugin.json", JIRA), ("l.js", LOADER)]);
         let engine = HeldLoaderEngine::new();
@@ -111,6 +120,10 @@ impl Picker {
             host_trust: Some(trust.clone()),
             loader_engine: Some(Arc::new(engine.clone())),
             ..config
+        });
+        setup(&Outside {
+            store: &rig.store,
+            space: &rig.space,
         });
         let term = rig.spawn_terminal();
         let space = rig.space.clone();
@@ -132,11 +145,17 @@ impl Picker {
         RequestId(self.next_request)
     }
 
+    /// The space's files as someone outside the daemon sees them.
+    pub fn outside(&self) -> Outside<'_> {
+        Outside {
+            store: &self.rig.store,
+            space: &self.space,
+        }
+    }
+
     /// Writes a file under `.workspace/` as someone outside the daemon would.
     pub fn write(&self, path: &str, text: &str) {
-        self.rig
-            .store
-            .write_outside(&self.space, path, text.as_bytes().to_vec());
+        self.outside().write(path, text);
     }
 
     /// `watch_layout` on the picker's client: the layout and the panels that answer it.
@@ -363,10 +382,7 @@ impl Picker {
 
     /// Writes the plugin panel `id`, of `plugin` (`jira@1/proj`), as someone outside would.
     pub fn panel(&self, id: &str, plugin: &str) {
-        self.write(
-            &format!("panels/{id}/panel.json"),
-            &json!({"version": 1, "plugin": plugin, "title": "Issues"}).to_string(),
-        );
+        self.outside().panel(id, plugin);
     }
 
     /// The bytes of the space's `settings.json`, if it has any.
@@ -414,6 +430,28 @@ impl Picker {
             _ => None,
         })
         .expect("the entry never matched")
+    }
+}
+
+/// The picker's space in the rig's memory store, written as someone outside the daemon would.
+pub struct Outside<'a> {
+    store: &'a MemoryFileStore,
+    space: &'a SpaceId,
+}
+
+impl Outside<'_> {
+    /// Writes a file under `.workspace/`.
+    pub fn write(&self, path: &str, text: &str) {
+        self.store
+            .write_outside(self.space, path, text.as_bytes().to_vec());
+    }
+
+    /// Writes the plugin panel `id`, of `plugin` (`jira@1/proj`).
+    pub fn panel(&self, id: &str, plugin: &str) {
+        self.write(
+            &format!("panels/{id}/panel.json"),
+            &json!({"version": 1, "plugin": plugin, "title": "Issues"}).to_string(),
+        );
     }
 }
 

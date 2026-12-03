@@ -19,7 +19,7 @@ use combined::model::{Origin, Scope};
 use combined::ports::{FileStore, StoreError};
 use combined::testing::MemoryFileStore;
 use panel_support::{watch_panels, PanelServerConfig, Race, RacingStore, StallingStore, WAIT};
-use picker_support::{Picker, LOADER, QUIET, SETTINGS, TWO_TILES};
+use picker_support::{Outside, Picker, LOADER, QUIET, SETTINGS, TWO_TILES};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -33,9 +33,9 @@ fn ready() -> Picker {
     picker
 }
 
-fn ready_with(setup: impl FnOnce(&Picker)) -> Picker {
-    let mut picker = Picker::start();
-    setup(&picker);
+/// A picker whose first reads have landed and found what `setup` wrote.
+fn ready_with(setup: impl FnOnce(&Outside)) -> Picker {
+    let mut picker = Picker::start_after(PanelServerConfig::default(), setup);
     picker.watch();
     picker.settled_listing();
     picker
