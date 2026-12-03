@@ -240,11 +240,13 @@ fn end_subscription_without_one_answers_ended_false() {
     expect_ended(&client, 62, &server.space.0, &term, false);
     while let Some(message) = client.recv_within(Duration::from_millis(400)) {
         assert!(
-            !matches!(message, DaemonMessage::Error(_)),
-            "ended false is not an error: {message:?}"
+            !matches!(
+                message,
+                DaemonMessage::Error(_) | DaemonMessage::Terminals(_)
+            ),
+            "ended false sends no error and no push: {message:?}"
         );
     }
-    assert_no_push(&client);
 }
 
 #[test]
