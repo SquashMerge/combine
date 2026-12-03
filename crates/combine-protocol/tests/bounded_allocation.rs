@@ -356,10 +356,11 @@ fn decoding_stays_within_its_allocation_bounds() {
         assert!(usage.peak <= STREAM_BUFFER + SLACK, "many keys: {usage:?}");
     }
 
-    // A terminals entry is 264 bytes decoded (`agent` is inline), against 140 bytes of JSON for
-    // the smallest one. The vector doubles to 16,384 entries, so the largest allocation is about
-    // 4.1 times the frame cap: the tier is 8 times, as for the panel list. 16,384 entries of up
-    // to 320 bytes stay under 8 times the frame cap with the 1.25 margin.
+    // A terminals entry is 264 bytes decoded (`agent` is inline), against 139 bytes of JSON for
+    // the smallest one with its comma (protocol 15's `subscribed` included), so a frame holds
+    // about 7,540. The vector doubles to 8,192 entries, so the largest allocation is about 2.1
+    // times the frame cap: the tier is 8 times, as for the panel list. Even 16,384 entries of up
+    // to 320 bytes would stay under 8 times the frame cap with the 1.25 margin.
     assert!(
         std::mem::size_of::<TerminalInfo>() <= 320,
         "TerminalInfo is {} bytes; the 8 * frame_cap tier assumes at most 320",
@@ -375,7 +376,7 @@ fn decoding_stays_within_its_allocation_bounds() {
         Ok((DaemonMessage::Terminals(list), _)) => assert!(list.terminals.len() > 7_000),
         other => panic!("expected terminals, got {other:?}"),
     }
-    // measured: largest 4325376, live 6496267
+    // measured: largest 2162688, live 3248139
     bounded::<DaemonMessage>(
         "full terminals",
         &full_terminals,

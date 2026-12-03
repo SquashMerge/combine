@@ -1774,8 +1774,8 @@ impl Server {
         }
     }
 
-    /// Queues an end, remove, prompt or end-subscription reply for `conn`, and disconnects it when it has left more than
-    /// `watch_answer_limit` of them unread.
+    /// Queues an end, remove, prompt or end-subscription reply for `conn`, and disconnects it
+    /// when it has left more than `watch_answer_limit` of them unread.
     fn queue_terminal_out(&mut self, conn: ConnectionId, message: DaemonMessage) {
         let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) else {
             return;
@@ -1783,7 +1783,8 @@ impl Server {
         state.terminal_out.push_back(message);
         if state.terminal_out.len() > self.options.watch_answer_limit {
             eprintln!(
-                "combined: connection {} left more than {} end and remove replies unread; disconnecting",
+                "combined: connection {} left more than {} end, remove, prompt and \
+                 end-subscription replies unread; disconnecting",
                 conn.0, self.options.watch_answer_limit
             );
             self.driver.core_mut().disconnect(conn, self.clock.now());

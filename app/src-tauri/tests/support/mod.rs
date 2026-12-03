@@ -22,9 +22,9 @@ use combined::ports::TerminalBackend;
 use combined::rpc::socket::{bind, MAX_SOCKET_PATH};
 use combined::rpc::{self, PanelHandle, ServeOptions, ServerHandle};
 use combined::testing::{
-    fresh_dir, FakeBackend, FakeConfig, FakeControl, FakeDiagramCheck, FakeWallClock,
-    FixedHostTrust, HeldLoaderEngine, MemoryFileStore, MemoryScratchStore, START_WALL_MS,
-    TEST_TIMING,
+    fresh_dir, FakeBackend, FakeCallerIdentity, FakeConfig, FakeControl, FakeDiagramCheck,
+    FakeWallClock, FixedHostTrust, HeldLoaderEngine, MemoryFileStore, MemoryScratchStore,
+    START_WALL_MS, TEST_TIMING,
 };
 use combined::wiring::ids::IdReservation;
 use combined::wiring::panels::PanelParts;
@@ -60,6 +60,8 @@ pub struct PanelDaemon {
     work: PathBuf,
     pub host_id: HostId,
     pub term: TermId,
+    /// The caller identity the server resolves MCP callers with, when the test asked for one.
+    callers: Option<Arc<FakeCallerIdentity>>,
     server: Option<ServerHandle>,
 }
 
@@ -99,8 +101,21 @@ impl PanelDaemon {
             work,
             host_id: HostId(host_id.to_string()),
             term,
+            callers: None,
             server: None,
         }
+    }
+
+    /// Lets an MCP caller that names a terminal on this daemon's own socket open its channel as
+    /// that terminal, as an agent running in it does; call it before start.
+    pub fn accept_terminal_callers(&mut self) {
+        let socket = self.socket.to_string_lossy().into_owned();
+        self.callers = Some(Arc::new(FakeCallerIdentity::new(Some(&socket))));
+    }
+
+    /// The daemon's socket, as an MCP caller names it.
+    pub fn socket(&self) -> &Path {
+        &self.socket
     }
 
     /// Spawns another sh in the project, so it is listed once the daemon starts; call it before start.
@@ -140,11 +155,17 @@ impl PanelDaemon {
         let socket = bind(&self.socket).expect("bind the socket");
         let backend: Arc<dyn TerminalBackend> = self.backend.clone();
         let host_id = self.host_id.clone();
+        let callers = self.callers.clone();
         let server = rpc::spawn(
             socket,
             move || {
                 drop(data_dir);
-                server_parts(backend, id_base, host_id, ids).expect("build the server")
+                let mut parts =
+                    server_parts(backend, id_base, host_id, ids).expect("build the server");
+                if let Some(callers) = callers {
+                    parts.caller_identity = Some(callers);
+                }
+                parts
             },
             ServeOptions::default(),
         )

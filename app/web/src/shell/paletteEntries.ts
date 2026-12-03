@@ -179,9 +179,10 @@ function closedPanelEntries(panels: PalettePanels): PaletteEntry[] {
 }
 
 /**
- * One entry per terminal of the space whose terminal actions are on: End terminal… for a running
- * one, Remove terminal for an exited one. Nothing is offered while its host isn't connected, or
- * while its list is the last connection's, kept until this connection's first one arrives.
+ * The entries for the terminals of the space whose terminal actions are on: End terminal… for a
+ * running one, Remove terminal for an exited one, and Stop events for one with an event
+ * subscription, whatever its state. Nothing is offered while its host isn't connected, or while
+ * its list is the last connection's, kept until this connection's first one arrives.
  */
 function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): PaletteEntry[] {
   const key = spaceKeyId(space);
@@ -232,7 +233,8 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
 /**
  * `addTerminal` is the space whose Add terminal button is enabled (selected, its host
  * connected), or null. The entry opens that menu; the menu's click stays the approval.
- * `terminalActions` is the space whose terminals may be ended or removed, on the same terms.
+ * `terminalActions` is the space whose terminals may be ended or removed, or have their event
+ * subscriptions stopped, on the same terms.
  */
 export function buildPaletteEntries(
   snapshot: HostsSnapshot,

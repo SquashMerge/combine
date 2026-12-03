@@ -48,8 +48,11 @@ impl Server {
     }
 
     /// Ends the terminal's subscription for a connection watching its space. Nothing is sent to
-    /// the backend: ending a subscription cancels a send in flight and nothing more. The reply
-    /// follows a `terminals` listing built no earlier than the end (SPEC Version 15, Order).
+    /// the backend: ending a subscription cancels a send in flight and nothing more. When one
+    /// ended (`ended: true`) and the connection watches terminals, the reply follows a
+    /// `terminals` listing built no earlier than the end, from which a terminal lost since is
+    /// simply absent; `ended: false` changes nothing and causes no listing (SPEC Version 15,
+    /// Order).
     pub(super) fn end_subscription(&mut self, conn: ConnectionId, message: EndSubscription) {
         let EndSubscription {
             request,
