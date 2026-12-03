@@ -288,14 +288,34 @@ fn the_loader_checks_the_manifests_patterns() {
     let project = pattern_text(&manifest, "project");
     let site = pattern_text(&manifest, "site");
     let assignee = pattern_text(&manifest, "assignee");
-    let user = user_alternatives(&assignee);
+    let max = |name: &str| param(&manifest, name).max_length.unwrap();
     for line in [
         format!("const PROJECT = /{project}/;"),
+        format!("const PROJECT_MAX = {};", max("project")),
         format!("const SITE = /{site}/;"),
-        format!("  /^({user})$/;"),
+        format!("const SITE_MAX = {};", max("site")),
+        format!("const ASSIGNEE =\n  /{assignee}/;"),
+        format!("const ASSIGNEE_MAX = {};", max("assignee")),
     ] {
         assert!(loader.contains(&line), "the loader has {line}");
     }
+}
+
+/// A host name of `len` bytes: labels of 63 letters, the last one shorter.
+fn host_of(len: usize) -> String {
+    let mut labels = Vec::new();
+    let mut left = len;
+    while left > 64 {
+        labels.push("a".repeat(63));
+        left -= 64;
+    }
+    labels.push("b".repeat(left));
+    labels.join(".")
+}
+
+/// An email address of `len` bytes: a 64-letter local part and a host name.
+fn email_of(len: usize) -> String {
+    format!("{}@{}", "u".repeat(64), host_of(len - 65))
 }
 
 /// The user alternatives of the assignee pattern `^(|@me|none|<user>)$`.
@@ -699,6 +719,16 @@ async fn bad_parameters_are_refused_before_acli_runs() {
         json!({"project": "app", "site": SITE}),
         json!({"project": "PROJ", "site": "https://acme.atlassian.net"}),
         json!({"project": "PROJ", "site": "acme.atlassian.net/x?y="}),
+        // Past the manifest's maxLength, though the pattern alone would take them.
+        json!({"project": "PROJ", "site": host_of(319)}),
+        json!({"project": "PROJ", "site": host_of(254)}),
+        json!({"project": "PROJ", "site": SITE, "assignee": email_of(320)}),
+        json!({"project": "PROJ", "site": SITE, "assignee": email_of(255)}),
+        // An explicit null is refused as the daemon refuses it ("must be a string"), not taken
+        // for an absent value.
+        json!({"project": "PROJ", "site": SITE, "assignee": null}),
+        json!({"project": "PROJ", "site": null}),
+        json!({"project": null, "site": SITE}),
     ];
     for injection in INJECTIONS {
         cases.push(json!({"project": injection, "site": SITE}));
@@ -719,6 +749,48 @@ async fn bad_parameters_are_refused_before_acli_runs() {
             error["message"].as_str().unwrap().contains("can't be used"),
             "{params}"
         );
+    }
+}
+
+/// The loader's length bounds are the manifest's: the longest site and assignee both take
+/// run, one byte more refuses, and the daemon's own check agrees at each.
+#[tokio::test]
+async fn the_length_bounds_match_the_manifest() {
+    let manifest = manifest();
+    let slot = readme_jql_slot();
+    for (site, assignee, runs) in [
+        (host_of(253), email_of(254), true),
+        (host_of(254), email_of(254), false),
+        (host_of(253), email_of(255), false),
+    ] {
+        assert_eq!(
+            check_value(&param(&manifest, "site"), &json!(site)).is_ok()
+                && check_value(&param(&manifest, "assignee"), &json!(assignee)).is_ok(),
+            runs,
+            "the manifest at {} and {} bytes",
+            site.len(),
+            assignee.len()
+        );
+        let params = json!({"project": "PROJ", "site": site, "assignee": assignee});
+        let (_, calls) = run_panel(params, acli_json(&json!([]))).await;
+        assert_eq!(
+            calls.len(),
+            usize::from(runs),
+            "{} and {}",
+            site.len(),
+            assignee.len()
+        );
+        if runs {
+            let jql = calls[0].1.as_ref().unwrap()["jql"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                jql,
+                format!("project = \"PROJ\" AND assignee = \"{assignee}\" AND {TAIL}")
+            );
+            assert!(slot.matches_whole(&jql));
+        }
     }
 }
 

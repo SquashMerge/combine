@@ -38,7 +38,7 @@ The loader builds the query from these values:
 project = "PROJ" AND assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC
 ```
 
-with the assignee clause and its `AND` left out when `assignee` is empty. A value that doesn't match its pattern is refused before anything runs: the daemon refuses the panel's parameters (`invalid_params`), and the loader checks them again and reports one error with no records. No accepted value holds a quote, a backslash, a space or a newline, so nothing can end the quoted value or add a clause.
+with the assignee clause and its `AND` left out when `assignee` is empty. A value the manifest refuses is refused before anything runs: the daemon refuses the panel's parameters (`invalid_params`), and the loader checks each one again (a string matching its pattern within its `maxLength`: 10 bytes for `project`, 253 for `site`, 254 for `assignee`; an explicit `null` is refused, not taken for an absent value), so a `run_loader` run reports one error with no records too. No accepted value holds a quote, a backslash, a space or a newline, so nothing can end the quoted value or add a clause.
 
 Set them for the whole space in its `.workspace/settings.json`, which holds the space's settings, not the host's allowlist:
 
@@ -80,7 +80,7 @@ Add this entry to the `cli` list of the host's `settings.json` (in the folder of
 
 If the file already has a `cli` list, add the entry to it and keep the rest of the file. The label must be exactly `jira-issues`: the plugin's `capabilities` name it, and the loader can call no other.
 
-An argument-template word is a literal or exactly one `{slot}`, so the whole query is the one slot `jql`. Its pattern, which the daemon matches against the whole value, admits exactly the queries the loader builds: one project key, one of the four assignee forms and the fixed rest. A query with another clause, another order, a quote inside a value or a newline is refused (`bad_args`) before `acli` runs.
+An argument-template word is a literal or exactly one `{slot}`, so the whole query is the one slot `jql`. Its pattern, which the daemon matches against the whole value, admits only queries of the shape the loader builds: one project key, one of the four assignee forms with the same alphabets as the `assignee` parameter, and the fixed rest. A query with another clause, another order, a quote inside a value or a newline is refused (`bad_args`) before `acli` runs. The pattern holds the query's structure, not every bound: a regular expression can't cap an email address at 254 bytes cleanly, so that limit is the manifest's and the loader's.
 
 ### 2. Approve the entry
 
@@ -114,7 +114,7 @@ When the panel's `acli` call fails, the loader reports it as one loader error wi
 
 | Code | Cause |
 | --- | --- |
-| `source_failed` | `acli` couldn't be started (check `program`), or it failed. `acli` exits with status 1 for every failure: when it isn't signed in (`unauthorized: use 'acli [product] auth login' to authenticate`), when the project doesn't exist or you can't see it, and when Jira refuses the query. The daemon never reads `acli`'s error text, so these can't be told apart, and there is no `auth_required`: run `acli jira auth status` on the host. The same code reports parameters the loader refuses. |
+| `source_failed` | `acli` couldn't be started (check `program`), or it exited with a nonzero status. `acli` exits with status 1 for every failure it reports: when it isn't signed in (`unauthorized: use 'acli [product] auth login' to authenticate`), when the project doesn't exist or you can't see it, and when Jira refuses the query. The daemon never reads `acli`'s error text, so these can't be told apart, and there is no `auth_required`: run `acli jira auth status` on the host. The same code reports parameters the loader refuses. |
 | `source_timeout` | `acli` took longer than `timeout_ms` (8 s, the most an entry may set; a search of 50 work items takes 2 to 3 s). |
 | `rate_limited` | The call failed recently and waits out its backoff (10 s, doubling up to 10 min). |
 
