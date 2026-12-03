@@ -560,5 +560,25 @@ describe('DataPanel', () => {
       expect(mounted.port.resultSends).toHaveLength(1);
       expect(document.activeElement).toBe(input);
     });
+
+    it('a_fetched_result_carries_its_dropped_count_to_the_view', async () => {
+      const mounted = mount(pluginEntry('5'));
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(1));
+      act(() => mounted.port.resultSends[0]?.resolve({ ...resultContent('5'), linesDropped: '3' as DecimalU64 }));
+      await waitFor(() => expect(state(mounted.section())).toBe('current'));
+      expect(mounted.section().textContent).toContain('3 lines dropped');
+    });
+
+    it('an_append_the_shown_log_cannot_take_pulls_the_result_again', async () => {
+      // A draw whose fragment is never bound to the pause leaves nothing shown to append onto.
+      const draw: DataPanelProps['draw'] = async () => ({ ok: true, fragment: document.createDocumentFragment() });
+      const mounted = mount(pluginEntry('5'), { draw });
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(1));
+      act(() => mounted.port.resultSends[0]?.resolve(resultContent('5')));
+      await waitFor(() => expect(state(mounted.section())).toBe('current'));
+      act(() => mounted.port.emitAppend(HOST, '/work', 'p', '5' as DecimalU64, '0' as DecimalU64, records(0, 1)));
+      await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+      expect(mounted.port.resultSends[1]).toMatchObject({ resultId: '5' });
+    });
   });
 });
