@@ -12,13 +12,13 @@ use std::time::Instant;
 
 use combine_protocol::{ClientMessage, ErrorCode, SaveSetting, SettingsState, SpacePlugins};
 use combined::model::{encode_space_settings, parse_space_settings, Scope};
-use panel_support::{watch_panels, WAIT};
-use picker_support::{scalar, settings_text, Picker, JIRA, LOADER, QUIET, SETTINGS};
+use panel_support::{watch_panels, PanelServerConfig, WAIT};
+use picker_support::{scalar, settings_text, Outside, Picker, JIRA, LOADER, QUIET, SETTINGS};
 use serde_json::json;
 
-fn ready_with(setup: impl FnOnce(&Picker)) -> Picker {
-    let mut picker = Picker::start();
-    setup(&picker);
+/// A picker whose first reads have landed and found what `setup` wrote.
+fn ready_with(setup: impl FnOnce(&Outside)) -> Picker {
+    let mut picker = Picker::start_after(PanelServerConfig::default(), setup);
     picker.watch();
     picker.settled_listing();
     picker
