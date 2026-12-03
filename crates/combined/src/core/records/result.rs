@@ -12,9 +12,7 @@ use super::schema::{child, valid_url, Violation};
 use super::time::{format_rfc3339_ms, parse_rfc3339, parse_rfc3339_ms};
 use crate::core::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
 use crate::model::json_len;
-use crate::ports::{
-    LoaderOutput, LoaderRun, RunErrorCode, Trace, TraceEntry, TraceKind, NOT_APPROVED,
-};
+use crate::ports::{LoaderOutput, LoaderRun, RunErrorCode, Trace, NOT_APPROVED};
 
 pub const RESULT_MAX_BYTES: usize = 983_040;
 pub const RESULT_MAX_DEPTH: usize = 32;
@@ -145,7 +143,8 @@ const FIRST_ERROR_BYTES_MAX: usize = 768;
 /// first error's code and a copy of its message with control and bidirectional formatting
 /// characters made spaces, whitespace collapsed, and cut to [`FIRST_ERROR_CHARS_MAX`] characters
 /// (and 768 bytes) with `…`. The message is the loader's text, untrusted, shown as plain text. The
-/// error's `source` never appears. When `trace` holds a CLI call refused as not approved, a
+/// error's `source` never appears. When the host refused one of the run's CLI calls as not
+/// approved ([`Trace::refused_not_approved`], kept even past the trace's caps), a
 /// `source_failed` first error (the code a loader reports a refused call with) is given the
 /// daemon's [`NOT_APPROVED`] text instead of its own, so no loader-chosen label appears, as the
 /// trace shows such a call only as `not approved`. The whole is at most [`PANEL_ERROR_TEXT_MAX`]
@@ -158,10 +157,7 @@ pub fn empty_with_errors_summary(valid: &ValidResult, trace: &Trace) -> String {
     );
     if let Some(first) = valid.errors.first() {
         let code = plain_text(first.get("code").and_then(Value::as_str).unwrap_or(""), 64);
-        let refused = trace
-            .entries()
-            .iter()
-            .any(|entry| *entry == TraceEntry::denied(TraceKind::Cli));
+        let refused = trace.refused_not_approved();
         let message = if refused && code == "source_failed" {
             NOT_APPROVED.to_owned()
         } else {

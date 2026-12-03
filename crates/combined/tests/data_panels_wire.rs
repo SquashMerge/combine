@@ -750,6 +750,63 @@ fn an_empty_run_with_errors_shows_the_first_error() {
     assert!(!message.contains(label), "{message}");
 }
 
+/// A caught refusal recorded after the trace filled still keeps the loader's label out of the
+/// `panels` entry, `panel_status` and `list_panels` (#206).
+#[test]
+fn a_caught_refusal_past_the_trace_caps_shows_no_label_anywhere() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch();
+    world.approve_directly("p");
+    assert!(world.engine.wait_for_runs(1));
+    let label = "private-fixture-label";
+    let mut trace = combined::ports::Trace::new();
+    for _ in 0..combined::ports::TRACE_MAX_ENTRIES {
+        trace.record(combined::ports::TraceEntry::cli(
+            "a",
+            combined::ports::TraceOutcome::Cached,
+        ));
+    }
+    trace.record(combined::ports::TraceEntry::denied(
+        combined::ports::TraceKind::Cli,
+    ));
+    assert_eq!(trace.dropped(), 1);
+    let text = json!({
+        "type": "combine/log@1",
+        "records": [],
+        "errors": [{"source": label, "code": "source_failed", "message": format!("{label} isn't approved")}],
+    })
+    .to_string();
+    world.engine.finish(
+        0,
+        Ok(combined::ports::LoaderRun {
+            output: combined::ports::LoaderOutput::Returned(text),
+            trace,
+            finished_ms: finished_ms(),
+            stream: None,
+        }),
+    );
+    let failed = world.entry_until("p", |panel| panel.state == PanelState::Failed);
+    assert_eq!(
+        failed.error.as_ref().unwrap().message,
+        format!(
+            "the loader returned no records and 1 error; the first is source_failed: {}",
+            combined::ports::NOT_APPROVED
+        )
+    );
+    assert!(!format!("{failed:?}").contains(label), "{failed:?}");
+    let status = world.mcp.tool("panel_status", json!({"panel": "p"}));
+    assert!(!status.is_error, "{:?}", status.body);
+    assert!(!status.body.to_string().contains(label), "{}", status.body);
+    let listed = world.mcp.tool("list_panels", json!({}));
+    assert!(!listed.is_error, "{:?}", listed.body);
+    assert!(listed
+        .body
+        .to_string()
+        .contains(combined::ports::NOT_APPROVED));
+    assert!(!listed.body.to_string().contains(label), "{}", listed.body);
+}
+
 #[test]
 fn records_capped_at_the_table_cap() {
     let mut world = World::start();

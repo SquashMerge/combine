@@ -347,6 +347,9 @@ pub struct Trace {
     dropped: u64,
     /// The oldest fetch time, in Unix milliseconds, of the source results the run used.
     oldest_fetch_ms: Option<u64>,
+    /// The host refused a CLI call as not approved, whether or not its entry was kept: the
+    /// daemon's own fact, never the loader's.
+    refused_not_approved: bool,
 }
 
 impl Trace {
@@ -356,7 +359,12 @@ impl Trace {
 
     /// Keeps `entry` while fewer than [`TRACE_MAX_ENTRIES`] are kept and the entries text
     /// stays within [`TRACE_MAX_BYTES`]; otherwise counts it as dropped.
+    /// A CLI call refused as not approved is noted ([`Trace::refused_not_approved`]) even when
+    /// its entry is dropped.
     pub fn record(&mut self, entry: TraceEntry) {
+        if entry == TraceEntry::denied(TraceKind::Cli) {
+            self.refused_not_approved = true;
+        }
         let len = entry.encoded_len();
         let next = if self.entries.is_empty() {
             2 + len
@@ -369,6 +377,17 @@ impl Trace {
         } else {
             self.dropped = self.dropped.saturating_add(1);
         }
+    }
+
+    /// Notes that the host refused one of the run's CLI calls as not approved.
+    pub fn note_refused_not_approved(&mut self) {
+        self.refused_not_approved = true;
+    }
+
+    /// Whether the host refused one of the run's CLI calls as not approved, even one whose entry
+    /// the trace dropped past its caps.
+    pub fn refused_not_approved(&self) -> bool {
+        self.refused_not_approved
     }
 
     /// Notes that the run used a source result fetched at `unix_ms`; the oldest is kept.

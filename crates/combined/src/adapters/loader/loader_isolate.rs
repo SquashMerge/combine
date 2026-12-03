@@ -861,7 +861,10 @@ impl IsolateState {
             record: Rc::clone(&record),
         };
         let mut raw = context.with(|ctx| run_in(&ctx, request, host, events, lines));
-        let record = std::mem::take(&mut *record.borrow_mut());
+        let mut record = std::mem::take(&mut *record.borrow_mut());
+        if record.refused_not_approved {
+            record.trace.note_refused_not_approved();
+        }
         if let Raw::Threw(_, caught) = &mut raw {
             if !record.refused_not_approved {
                 caught.source_code = None;
