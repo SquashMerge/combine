@@ -160,6 +160,19 @@ describe('App stop events', () => {
     fireEvent.click(option, { detail: 1 });
     await act(async () => {});
     expect(actions.calls).toEqual([]);
+    // The new session's own entry works.
+    if (stopEntry() === undefined) openPalette();
+    fireEvent.click(stopEntry() as Element);
+    await act(async () => {});
+    expect(actions.calls).toEqual([
+      {
+        method: 'endSubscription',
+        hostId: HOST_A,
+        space: PATH,
+        terminal: 'term-1',
+        expected: { connectionNumber: '2', instance: 'core-b' },
+      },
+    ]);
   });
 });
 

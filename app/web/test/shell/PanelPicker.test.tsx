@@ -165,6 +165,8 @@ describe('PanelPicker built-in Events', () => {
     expect(port.creates).toHaveLength(0);
     expect(screen.getByRole('textbox', { name: 'topics' })).toBeTruthy();
     expect(screen.queryByRole('spinbutton', { name: 'keep' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Other parameters' }));
+    expect(screen.getByRole('spinbutton', { name: 'keep' })).toBeTruthy();
     fireEvent.change(screen.getByRole('textbox', { name: 'topics' }), { target: { value: 'agent.*' } });
     fireEvent.click(screen.getByRole('button', { name: 'Place' }));
     expect(port.creates).toHaveLength(1);

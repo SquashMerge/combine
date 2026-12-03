@@ -238,6 +238,12 @@ fn end_subscription_without_one_answers_ended_false() {
     let mut client = watcher(&server);
     client.end_subscription(RequestId(62), &server.space.0, term.clone());
     expect_ended(&client, 62, &server.space.0, &term, false);
+    while let Some(message) = client.recv_within(Duration::from_millis(400)) {
+        assert!(
+            !matches!(message, DaemonMessage::Error(_)),
+            "ended false is not an error: {message:?}"
+        );
+    }
     assert_no_push(&client);
 }
 
