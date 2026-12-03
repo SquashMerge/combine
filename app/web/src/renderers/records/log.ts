@@ -1,5 +1,5 @@
 import { logLine } from '../../model/records';
-import { LogPause } from '../../model/logPause';
+import { LOG_RETENTION_LINES, LogPause } from '../../model/logPause';
 import type { JsonObject } from '../../model/records';
 import { el, stateNode } from './dom';
 
@@ -9,6 +9,22 @@ const PAUSE_LABEL = 'Pause';
 
 function pausedLabel(newLines: number): string {
   return newLines > 0 ? `Paused · ${newLines} new · Resume` : 'Paused · Resume';
+}
+
+/** One row of a log. */
+export function lineRow(record: JsonObject): HTMLElement {
+  const line = logLine(record);
+  const row = el('div', 'records-log-line');
+  const time = el('span', 'records-log-time', line.time);
+  time.title = line.title;
+  row.append(time);
+  row.append(line.level ? stateNode(line.level) : el('span', 'records-log-nolevel'));
+  row.append(el('span', 'records-log-text', line.text));
+  return row;
+}
+
+function droppedLabel(n: number): string {
+  return `${n} ${n === 1 ? 'line' : 'lines'} dropped`;
 }
 
 /**
@@ -24,7 +40,15 @@ export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<Do
   toggle.type = 'button';
   toggle.dataset.focusId = 'log-toggle';
   toggle.setAttribute('aria-label', 'Pause log');
-  toolbar.append(toggle);
+  const dropped = el('span', 'records-log-dropped');
+  dropped.title = "Lines the stream couldn't show: over its rate, or its loader failed";
+  const showDropped = (): void => {
+    const n = pause.linesDropped;
+    dropped.textContent = droppedLabel(n);
+    dropped.hidden = n === 0;
+  };
+  showDropped();
+  toolbar.append(toggle, dropped);
   const scroller = el('div', 'records-log-scroller');
   scroller.setAttribute('role', 'log');
   scroller.setAttribute('aria-live', 'off');
@@ -32,16 +56,7 @@ export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<Do
   scroller.tabIndex = 0;
   scroller.dataset.focusId = 'log-scroller';
 
-  for (const record of records) {
-    const line = logLine(record);
-    const row = el('div', 'records-log-line');
-    const time = el('span', 'records-log-time', line.time);
-    time.title = line.title;
-    row.append(time);
-    row.append(line.level ? stateNode(line.level) : el('span', 'records-log-nolevel'));
-    row.append(el('span', 'records-log-text', line.text));
-    scroller.append(row);
-  }
+  for (const record of records) scroller.append(lineRow(record));
 
   // Only the user's scroll away from the tail pauses it. A scroll event our own jump to the tail
   // set off can arrive after the layout has changed (a notice shortening the scroller), so it looks
@@ -58,6 +73,7 @@ export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<Do
   }
   const view = {
     update(): void {
+      showDropped();
       if (pause.isPaused) {
         const count = pause.newLines;
         toggle.textContent = pausedLabel(count);
@@ -74,7 +90,16 @@ export function drawLog(records: readonly JsonObject[], panelPause?: LogPause<Do
       }
     },
   };
-  pause.drawn(records.length, view);
+  // Appended rows join the end of the existing ones, which are never rebuilt. Only the scroll
+  // position moves: nothing here takes focus.
+  const append = (more: readonly JsonObject[]): void => {
+    const rows = document.createDocumentFragment();
+    for (const record of more) rows.append(lineRow(record));
+    scroller.append(rows);
+    while (scroller.childElementCount > LOG_RETENTION_LINES) scroller.firstElementChild?.remove();
+    toEnd();
+  };
+  pause.drawn(records.length, view, append);
   // Drawn on its own, with no panel to hold results, it is its own shown log.
   if (panelPause === undefined) {
     const own = document.createDocumentFragment();
