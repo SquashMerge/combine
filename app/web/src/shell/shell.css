@@ -380,6 +380,7 @@ button[aria-current="true"] .read-only {
 .palette-backdrop {
   position: fixed;
   inset: 0;
+  z-index: 100;
   display: flex;
   justify-content: center;
   align-items: flex-start;
