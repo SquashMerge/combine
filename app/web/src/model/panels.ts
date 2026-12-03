@@ -1,4 +1,5 @@
 import { type DecimalU64, type HostId, ModelError, asRecord, parseDecimalU64 } from './ids';
+import { noteRecordBytes } from './logRetention';
 import { type JsonObject, type RecordsDescriptor, type RecordsResult, parseDescriptor, parseResult } from './records';
 import type { RendererName } from './render';
 import type { MarkedText } from './markedText';
@@ -390,9 +391,17 @@ function parseRecordsDescriptor(value: unknown, what: string): RecordsDescriptor
   return descriptor;
 }
 
-function parseRecordsResult(value: unknown, what: string): RecordsResult {
+/**
+ * A result, with the daemon's lengths of its records and envelope (`recordBytes`, `envelopeBytes`
+ * beside it) when they came and fit; without them a log counts what it parsed.
+ */
+function parseRecordsResult(value: unknown, what: string, recordBytes: unknown, envelopeBytes: unknown): RecordsResult {
   const result = parseResult(value);
   if (result === null) throw new ModelError(`${what} is not a result`);
+  const raw = Array.isArray(value) ? value : (value as { records: unknown[] }).records;
+  if (noteRecordBytes(raw, recordBytes) && Number.isSafeInteger(envelopeBytes) && (envelopeBytes as number) >= 0) {
+    result.envelopeBytes = envelopeBytes as number;
+  }
   return result;
 }
 
@@ -459,7 +468,7 @@ function parseContent(value: unknown): PanelContent {
     result:
       r['result'] === null || r['result'] === undefined
         ? null
-        : parseRecordsResult(r['result'], 'panel content.result'),
+        : parseRecordsResult(r['result'], 'panel content.result', r['recordBytes'], r['envelopeBytes']),
   };
 }
 
@@ -471,14 +480,17 @@ function parseResultContent(value: unknown): PanelResultContent {
     resultId: parseDecimalU64(r['resultId']),
     descriptorHash: str(r['descriptorHash'], 'panel result.descriptorHash'),
     descriptor: parseRecordsDescriptor(r['descriptor'], 'panel result.descriptor'),
-    result: parseRecordsResult(r['result'], 'panel result.result'),
+    result: parseRecordsResult(r['result'], 'panel result.result', r['recordBytes'], r['envelopeBytes']),
     appended: parseDecimalU64(r['appended']),
     linesDropped: parseDecimalU64(r['linesDropped']),
   };
 }
 
-function parseAppendRecords(value: unknown): JsonObject[] {
-  return array(value, 'panels event.records').map((item, i) => asRecord(item, `panels event.records[${i}]`));
+/** An append's records, with the daemon's length of each noted when `recordBytes` came and fits. */
+function parseAppendRecords(value: unknown, recordBytes: unknown): JsonObject[] {
+  const records = array(value, 'panels event.records').map((item, i) => asRecord(item, `panels event.records[${i}]`));
+  noteRecordBytes(records, recordBytes);
+  return records;
 }
 
 function strings(value: unknown, what: string): string[] {
@@ -737,7 +749,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         panel: str(r['panel'], 'panels event.panel'),
         resultId: parseDecimalU64(r['resultId']),
         fromSeq: parseDecimalU64(r['fromSeq']),
-        records: parseAppendRecords(r['records']),
+        records: parseAppendRecords(r['records'], r['recordBytes']),
         linesDropped: parseDecimalU64(r['linesDropped']),
       };
     case 'disconnected':

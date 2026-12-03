@@ -5,6 +5,7 @@ import {
   LOG_RETENTION_BYTES,
   LOG_RETENTION_LINES,
   LogRetention,
+  noteRecordBytes,
   recordBytes,
   utf8Length,
 } from '../../src/model/logRetention';
@@ -25,6 +26,20 @@ describe('log retention bytes', () => {
     const envelope = { as_of: '2026-12-01T09:00:00Z', errors: [{ source: 's', code: 'c', message: 'ü' }] };
     expect(envelopeBytes({ records: [], ...envelope })).toBe(encoder.encode(resultText([], envelope)).length);
     expect(envelopeBytes({ records: [], as_of: null })).toBe(resultText([], { as_of: null }).length);
+  });
+});
+
+describe('the daemon\'s record lengths', () => {
+  it('counts a record by the length it crossed with', () => {
+    const records = [{ n: 1e20 }, { n: 1 }];
+    expect(noteRecordBytes(records, [11, 7])).toBe(true);
+    expect(records.map(recordBytes)).toEqual([11, 7]);
+  });
+
+  it.each([[[11]], [[11, -1]], [[11, 1.5]], [['11', 7]], [null], [undefined]])('ignores lengths %j that do not fit', (bytes) => {
+    const records = [{ n: 1e20 }, { n: 1 }];
+    expect(noteRecordBytes(records, bytes)).toBe(false);
+    expect(records.map(recordBytes)).toEqual([27, 7]);
   });
 });
 

@@ -38,8 +38,35 @@ export function utf8Length(text: string): number {
   return bytes;
 }
 
-/** The bytes a record takes in the result text: its compact JSON, as the daemon writes it. */
+/**
+ * The bytes the daemon counts for each record object that crossed IPC with them. Numbers reach the
+ * webview as JavaScript numbers, which don't keep serde_json's spelling (`1e+20`, `1.0`), so only
+ * the app can count them; it sends the lengths beside the records (`recordBytes`).
+ */
+const daemonBytes = new WeakMap<object, number>();
+
+/**
+ * Notes `bytes[i]` as the daemon's length of `records[i]`, raw elements in their order before any
+ * are filtered out. Lengths that don't fit the records are ignored. True when they were noted.
+ */
+export function noteRecordBytes(records: readonly unknown[], bytes: unknown): boolean {
+  if (!Array.isArray(bytes) || bytes.length !== records.length) return false;
+  if (!bytes.every((n) => Number.isSafeInteger(n) && (n as number) >= 0)) return false;
+  records.forEach((record, i) => {
+    if (typeof record === 'object' && record !== null) daemonBytes.set(record, bytes[i] as number);
+  });
+  return true;
+}
+
+/**
+ * The bytes a record takes in the result text: the daemon's count when it crossed with one, else
+ * its compact JSON as JavaScript writes it.
+ */
 export function recordBytes(record: unknown): number {
+  if (typeof record === 'object' && record !== null) {
+    const counted = daemonBytes.get(record);
+    if (counted !== undefined) return counted;
+  }
   return utf8Length(JSON.stringify(record) ?? 'null');
 }
 
