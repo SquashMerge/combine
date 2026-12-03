@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { PanelPort, Unsubscribe } from '../../src/ipc/port';
 import type { DecimalU64, HostId } from '../../src/model/ids';
+import type { JsonObject } from '../../src/model/records';
 import {
   type ExecutionManifest,
   type PanelContent,
@@ -197,6 +198,19 @@ export class MemoryPanelPort implements PanelPort {
     this.emit({ kind: 'space_plugins', hostId, request, plugins });
   }
 
+  /** Delivers records a stream appended to a panel's result, as the host's `append` push does. */
+  emitAppend(
+    hostId: HostId,
+    space: string,
+    panel: string,
+    resultId: DecimalU64,
+    fromSeq: DecimalU64,
+    records: JsonObject[],
+    linesDropped: DecimalU64 = '0' as DecimalU64,
+  ): void {
+    this.emit({ kind: 'append', hostId, space, panel, resultId, fromSeq, records, linesDropped });
+  }
+
   reportRender(hostId: HostId, report: RenderReport): Promise<boolean> {
     this.reports.push({ hostId, report });
     return Promise.resolve(this.reportResult);
@@ -277,6 +291,7 @@ export type PanelsFixture = Record<
   | 'created'
   | 'settingSaved'
   | 'spacePlugins'
+  | 'append'
   | 'error'
   | 'disconnected',
   Record<string, unknown>

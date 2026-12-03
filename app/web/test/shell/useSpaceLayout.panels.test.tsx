@@ -137,6 +137,17 @@ describe('useSpaceLayout panels', () => {
     expect(view.result.current.panels?.session).toBe(0);
   });
 
+  it('an_append_leaves_the_list_and_the_session_alone', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    act(() => panelPort.emit(listEvent('/src/one')));
+    const before = view.result.current.panels;
+    act(() => panelPort.emitAppend(HOST_A, '/src/one', 'a', '3' as DecimalU64, '0' as DecimalU64, [{ text: 'x' }]));
+    expect(view.result.current.panels).toEqual(before);
+    expect(view.result.current.panels?.list?.space).toBe('/src/one');
+  });
+
   it('a_disconnect_bumps_the_session_and_keeps_the_list', async () => {
     const panelPort = new MemoryPanelPort();
     const view = mount(new MemoryLayoutPort(), panelPort);

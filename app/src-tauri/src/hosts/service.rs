@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use combine_protocol::{
-    ClientMessage, ErrorCode, HostId, LayoutSnapshot, Panels, RequestId, SpacePlugins,
+    ClientMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels, RequestId,
+    SpacePlugins,
 };
 
 use super::attachments::{Attachments, TerminalSink};
@@ -214,6 +215,10 @@ impl HostEvents for Inner {
 
     fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
         self.deps.layout_sink.terminal_action_reply(host_id, reply);
+    }
+
+    fn panel_result_append(&self, host_id: &HostId, append: &PanelResultAppend) {
+        self.deps.layout_sink.panel_result_append(host_id, append);
     }
 }
 

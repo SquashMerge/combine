@@ -16,12 +16,12 @@
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
     ErrorCode, ExecutionManifest, GetExecutionManifest, GetPanel, GetPanelResult, HostId,
-    ManifestParam, Panel, PanelError, PanelLifetime, PanelRefresh, PanelResult, PanelState,
-    PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType, PinPanel, PluginAvailability,
-    PluginEntry, PluginPanel, PluginScope, RefreshKind, RenderStatus, Renderer, ReopenPanel,
-    ReportRender, ResultAnnouncement, ResultDescriptor, ResultJson, ResultMark, SaveSetting,
-    ScalarValue, SettingsListing, SettingsState, SkippedPanel, SkippedPlugin, SpacePlugins,
-    StringFormat,
+    ManifestParam, Panel, PanelError, PanelLifetime, PanelRefresh, PanelResult, PanelResultAppend,
+    PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType, PinPanel,
+    PluginAvailability, PluginEntry, PluginPanel, PluginScope, RecordsJson, RefreshKind,
+    RenderStatus, Renderer, ReopenPanel, ReportRender, ResultAnnouncement, ResultDescriptor,
+    ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
+    SkippedPlugin, SpacePlugins, StringFormat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Number;
@@ -280,6 +280,8 @@ pub struct IpcPanelResult {
     pub descriptor_hash: String,
     pub descriptor: ResultDescriptor,
     pub result: ResultJson,
+    pub appended: DecimalU64,
+    pub lines_dropped: DecimalU64,
 }
 
 impl From<PanelResult> for IpcPanelResult {
@@ -291,6 +293,8 @@ impl From<PanelResult> for IpcPanelResult {
             descriptor_hash: display_text(&result.descriptor_hash),
             descriptor: result.descriptor,
             result: result.result,
+            appended: DecimalU64(result.appended),
+            lines_dropped: DecimalU64(result.lines_dropped),
         }
     }
 }
@@ -534,6 +538,15 @@ pub enum IpcPanelsEvent {
         request: Option<DecimalU64>,
         plugins: IpcSpacePlugins,
     },
+    Append {
+        host_id: String,
+        space: String,
+        panel: String,
+        result_id: DecimalU64,
+        from_seq: DecimalU64,
+        records: RecordsJson,
+        lines_dropped: DecimalU64,
+    },
     Created {
         host_id: String,
         request: DecimalU64,
@@ -571,6 +584,18 @@ pub fn space_plugins_event(host_id: &HostId, plugins: SpacePlugins) -> IpcPanels
         host_id: host_id.0.clone(),
         request: plugins.request.map(Into::into),
         plugins: plugins.into(),
+    }
+}
+
+pub fn append_event(host_id: &HostId, append: PanelResultAppend) -> IpcPanelsEvent {
+    IpcPanelsEvent::Append {
+        host_id: host_id.0.clone(),
+        space: append.space,
+        panel: append.panel,
+        result_id: DecimalU64(append.result_id),
+        from_seq: DecimalU64(append.from_seq),
+        records: append.records,
+        lines_dropped: DecimalU64(append.lines_dropped),
     }
 }
 
@@ -1201,8 +1226,8 @@ mod tests {
                     .to_string(),
             )
             .expect("result"),
-            appended: 0,
-            lines_dropped: 0,
+            appended: 12,
+            lines_dropped: 3,
         }
     }
 
@@ -1468,6 +1493,23 @@ mod tests {
                     }),
                 ),
             ),
+            (
+                "append",
+                append_event(
+                    &host,
+                    PanelResultAppend {
+                        space: "/work".to_string(),
+                        panel: "log".to_string(),
+                        result_id: 9_007_199_254_740_993,
+                        from_seq: 9_007_199_254_740_995,
+                        records: RecordsJson::new(
+                            r#"[{"text":"first"},{"text":"second"}]"#.to_string(),
+                        )
+                        .expect("records"),
+                        lines_dropped: 2,
+                    },
+                ),
+            ),
             ("spacePlugins", space_plugins_event(&host, space_plugins())),
             ("disconnected", reply_event(&host, PanelReply::Disconnected)),
         ];
@@ -1483,6 +1525,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "append",
                 "approved",
                 "closed",
                 "created",

@@ -8,7 +8,7 @@ use std::thread;
 
 use combine_protocol::{
     read_message, write_message, ClientMessage, DaemonMessage, ErrorCode, HostId, LayoutSnapshot,
-    Panels, ReadError, RequestId, SpacePlugins, WatchTerminals,
+    PanelResultAppend, Panels, ReadError, RequestId, SpacePlugins, WatchTerminals,
 };
 
 use super::attachments::Attachments;
@@ -30,6 +30,7 @@ pub trait LayoutSink: Send + Sync {
     fn space_plugins(&self, _host_id: &HostId, _plugins: SpacePlugins) {}
     fn panel_reply(&self, _host_id: &HostId, _reply: PanelReply) {}
     fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
+    fn panel_result_append(&self, _host_id: &HostId, _append: &PanelResultAppend) {}
 }
 
 pub struct LivePhase {
@@ -160,7 +161,9 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::PanelResult(result) => {
                             events.panel_reply(host_id, PanelReply::Result(result));
                         }
-                        DaemonMessage::PanelResultAppend(_) => {}
+                        DaemonMessage::PanelResultAppend(append) => {
+                            events.panel_result_append(host_id, &append);
+                        }
                         DaemonMessage::ExecutionManifest(manifest) => {
                             events.panel_reply(host_id, PanelReply::Manifest(manifest));
                         }
@@ -292,8 +295,8 @@ mod tests {
     };
     use combine_protocol::{
         CreatedBy, ExecutionManifest, GetPanel, Panel, PanelApproved, PanelClosed, PanelLifetime,
-        PanelPinned, PanelReopened, PanelResult, PanelState, PanelSummary, Renderer,
-        ResultDescriptor, ResultJson,
+        PanelPinned, PanelReopened, PanelResult, PanelResultAppend, PanelState, PanelSummary,
+        RecordsJson, Renderer, ResultDescriptor, ResultJson,
     };
     use combine_protocol::{PanelCreated, SettingSaved, SettingsListing, SettingsState};
 
@@ -806,6 +809,9 @@ mod tests {
         fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {
             self.0.panel_reply(host_id, reply);
         }
+        fn panel_result_append(&self, host_id: &HostId, append: &PanelResultAppend) {
+            self.0.panel_result_append(host_id, append);
+        }
     }
 
     fn layout_rig() -> (Rig, mpsc::Receiver<LayoutEvent>) {
@@ -1294,6 +1300,29 @@ mod tests {
         assert_eq!(
             recv(&received),
             LayoutEvent::PanelReply(host, PanelReply::Pinned(pinned))
+        );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    #[test]
+    fn panel_result_append_reaches_the_layout_sink() {
+        let (mut rig, received) = layout_rig();
+        let append = PanelResultAppend {
+            space: "/work".to_string(),
+            panel: "log".to_string(),
+            result_id: 3,
+            from_seq: 10,
+            records: RecordsJson::new(r#"[{"text":"a"}]"#.to_string()).expect("records"),
+            lines_dropped: 1,
+        };
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::PanelResultAppend(append.clone()),
+        )
+        .expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelResultAppend(host_id(HOST_A), append)
         );
         assert_eq!(end_session(rig), SessionEnd::Closed);
     }

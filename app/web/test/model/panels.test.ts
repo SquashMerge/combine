@@ -71,6 +71,7 @@ describe('parsePanelsChanged', () => {
     expect(result.result.descriptor).toMatchObject({ recordType: 'combine/row@1', xAxis: null });
     expect(result.result.descriptor.columns?.map((column) => column.id)).toEqual(['title', 'state']);
     expect(result.result.result.records).toEqual([{ title: 'Fix it', state: 'open' }]);
+    expect(result.result).toMatchObject({ appended: '12', linesDropped: '3' });
     expect(parsePanelsChanged(fixture.manifest)).toEqual({
       kind: 'manifest',
       hostId: 'host-1',
@@ -94,6 +95,23 @@ describe('parsePanelsChanged', () => {
       panel: 'prs',
       manifestHash: 'cd'.repeat(32),
     });
+  });
+
+  it('parses_an_append_and_refuses_records_that_are_not_objects', () => {
+    expect(parsePanelsChanged(fixture.append)).toEqual({
+      kind: 'append',
+      hostId: 'host-1',
+      space: '/work',
+      panel: 'log',
+      resultId: '9007199254740993',
+      fromSeq: '9007199254740995',
+      records: [{ text: 'first' }, { text: 'second' }],
+      linesDropped: '2',
+    });
+    for (const records of [{}, [{ text: 'a' }, 'b'], [null], [[1]]]) {
+      expect(() => parsePanelsChanged({ ...fixture.append, records })).toThrow('panels event.records');
+    }
+    expect(() => parsePanelsChanged({ ...fixture.result, result: { ...(fixture.result['result'] as object), appended: 3 } })).toThrow();
   });
 
   it('fills_the_data_fields_of_a_panel_that_has_none_and_refuses_a_bad_result', () => {
@@ -130,6 +148,7 @@ describe('parsePanelsChanged', () => {
       'settingSaved',
       'spacePlugins',
       'disconnected',
+      'append',
     ]);
     const listed = parsePanelsChanged(fixture.list);
     expect(listed).toMatchObject({ kind: 'list', hostId: 'host-1', request: '7' });

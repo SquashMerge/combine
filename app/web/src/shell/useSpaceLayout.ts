@@ -305,6 +305,7 @@ export function useSpaceLayout(
         }));
         return;
       }
+      if (event.kind === 'append') return;
       if (event.list.space !== target.path) return;
       const list = isLoadingList(event.list) ? null : event.list;
       updatePanelsHeld(() => ({ hostId: target.hostId, space: target.path, list, connected: true }));
