@@ -15,7 +15,7 @@ use combined::model::{EntryState, SpaceId};
 use combined::ports::{
     CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, CommandEnd, CommandFailure,
     DirRefusal, Monotonic, ProjectDirs, SettingsSnapshot, SettingsState, SettingsWatch,
-    NOT_APPROVED,
+    StreamRefusal, StreamSpec, NOT_APPROVED,
 };
 use combined::testing::{
     approve_all, FakeMonotonic, FakeSourceRunner, FakeWallClock, FixedSettings,
@@ -1288,4 +1288,103 @@ fn a_permit_waiter_decides_on_the_clock_read_after_its_settings_read() {
             handle.join().unwrap();
         }
     });
+}
+
+fn stream_entries() -> Vec<Value> {
+    vec![
+        json!({
+            "label": "tail", "program": "/usr/bin/tail", "mode": "stream",
+            "args": ["-f", "{file}"],
+            "slots": {"file": {"type": "one_of", "values": ["a.log", "b.log"]}},
+            "env": {"TOKEN": "SECRET-195-ENV"}
+        }),
+        json!({"label": "flat", "program": "/usr/bin/flat", "mode": "stream"}),
+        json!({"label": "plain", "program": "/usr/bin/plain", "args": ["go"]}),
+        json!({"label": "explicit", "program": "/usr/bin/explicit", "mode": "run"}),
+    ]
+}
+
+#[test]
+fn check_stream_resolves_an_approved_stream_entry() {
+    let rig = rig_with(stream_entries(), None);
+    let spec = rig
+        .broker
+        .check_stream("tail", r#"{"file":"b.log"}"#)
+        .expect("an approved stream entry");
+    assert_eq!(spec.label, "tail");
+    assert_eq!(spec.program, "/usr/bin/tail");
+    assert_eq!(spec.args, ["-f", "b.log"]);
+    assert_eq!(
+        spec.env.get("TOKEN").map(String::as_str),
+        Some("SECRET-195-ENV")
+    );
+    let settings = rig.settings.current().settings;
+    let entry = settings.entry("tail").expect("the entry");
+    assert_eq!(spec.definition_hash, entry.definition_hash);
+    assert!(!format!("{spec:?}").contains("SECRET-195"));
+
+    let flat: StreamSpec = rig.broker.check_stream("flat", "{}").expect("no slots");
+    assert!(flat.args.is_empty());
+    assert_eq!(rig.runner.starts(), 0);
+}
+
+#[test]
+fn check_stream_refuses_unknown_unapproved_changed_and_run_entries() {
+    let rig = rig_with(stream_entries(), None);
+    for label in ["SECRET-195-LABEL", "plain", "explicit"] {
+        assert_eq!(
+            rig.broker.check_stream(label, "{}"),
+            Err(StreamRefusal::NotApproved),
+            "{label}"
+        );
+    }
+
+    let mut value: Value = serde_json::from_str(&settings_text(stream_entries())).unwrap();
+    value["approvals"].as_object_mut().unwrap().remove("flat");
+    rig.settings.set_text(&value.to_string()).unwrap();
+    assert_eq!(
+        rig.broker.check_stream("flat", "{}"),
+        Err(StreamRefusal::NotApproved)
+    );
+
+    let mut changed = stream_entries();
+    changed[1]["args"] = json!(["new"]);
+    let mut value: Value = serde_json::from_str(&settings_text(stream_entries())).unwrap();
+    value["cli"] = json!(changed);
+    rig.settings.set_text(&value.to_string()).unwrap();
+    assert_eq!(
+        rig.broker.check_stream("flat", "{}"),
+        Err(StreamRefusal::NotApproved)
+    );
+}
+
+#[test]
+fn check_stream_refuses_args_that_miss_the_slots() {
+    let rig = rig_with(stream_entries(), None);
+    for text in [
+        "{}",
+        r#"{"file":"c.log"}"#,
+        r#"{"file":"a.log","x":1}"#,
+        "[1]",
+    ] {
+        assert_eq!(
+            rig.broker.check_stream("tail", text),
+            Err(StreamRefusal::BadArgs),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        rig.broker.check_stream("flat", r#"{"x":1}"#),
+        Err(StreamRefusal::BadArgs)
+    );
+}
+
+#[test]
+fn run_refuses_a_stream_entry_as_not_approved() {
+    let rig = rig_with(stream_entries(), None);
+    let answer = rig.broker.run(call("flat", None, 0));
+    assert_eq!(answer, CliAnswer::denied());
+    assert_eq!(rig.runner.starts(), 0);
+    let ran = run_one(&rig, call("plain", None, 60_000), ok("x"));
+    assert_eq!(text_of(&ran), "x");
 }
