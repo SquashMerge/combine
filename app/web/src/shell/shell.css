@@ -745,13 +745,16 @@ li[data-dimmed="true"] > .terminal-entry .name {
   color: var(--text-muted);
 }
 
-.space-terminals > li[data-actionable="true"] {
+/* A row with an action button or an events mark lays them out after its entry, on its line. */
+.space-terminals > li[data-actionable="true"],
+.space-terminals > li[data-marked="true"] {
   display: flex;
   align-items: center;
   gap: 4px;
 }
 
-.space-terminals > li[data-actionable="true"] > .terminal-entry {
+.space-terminals > li[data-actionable="true"] > .terminal-entry,
+.space-terminals > li[data-marked="true"] > .terminal-entry {
   flex: 1 1 auto;
   min-width: 0;
 }

@@ -3,10 +3,11 @@
 //! Only external text goes through [`display_text`]; Combine's own messages are published whole.
 
 pub const DISPLAY_TEXT_MAX_CHARS: usize = 256;
-/// The most chars of a panel error's message kept before the mark, so a cut message is 400 chars
-/// with it, as the web's header shows. A plugin panel's message carries the daemon's summary with
-/// the loader's first error, at most about 335 chars, which crosses whole.
-pub const PANEL_ERROR_MAX_CHARS: usize = 399;
+/// The most chars of a panel error's message, the mark included, as the web's header shows: a
+/// message of at most 400 chars crosses whole, and a longer one is cut to 399 and the mark. A
+/// plugin panel's message carries the daemon's summary with the loader's first error, at most
+/// about 335 chars, which crosses whole.
+pub const PANEL_ERROR_MAX_CHARS: usize = 400;
 pub const TRUNCATION_MARK: char = '\u{2026}';
 pub const EMPTY_TEXT: &str = "(no message)";
 
@@ -36,16 +37,19 @@ pub fn is_blank(s: &str) -> bool {
 /// display_text("ab\n\n\tcd")  ==  "ab cd"
 /// ```
 pub fn display_text(raw: &str) -> String {
-    display_text_within(raw, DISPLAY_TEXT_MAX_CHARS)
+    display_text_within(raw, DISPLAY_TEXT_MAX_CHARS, DISPLAY_TEXT_MAX_CHARS)
 }
 
-/// [`display_text`] with [`PANEL_ERROR_MAX_CHARS`] in place of its limit, for a panel error's
-/// message: the same separators, the same cut and mark, and [`EMPTY_TEXT`] for nothing.
+/// [`display_text`] for a panel error's message: the same separators and [`EMPTY_TEXT`] for
+/// nothing, but [`PANEL_ERROR_MAX_CHARS`] bounds the result with its mark. Room for the mark is
+/// taken only when the text is longer than that, so a message of exactly 400 chars stays whole.
 pub fn panel_error_text(raw: &str) -> String {
-    display_text_within(raw, PANEL_ERROR_MAX_CHARS)
+    display_text_within(raw, PANEL_ERROR_MAX_CHARS, PANEL_ERROR_MAX_CHARS - 1)
 }
 
-fn display_text_within(raw: &str, max_chars: usize) -> String {
+/// Text of at most `max_chars` is kept whole; longer text is cut to `cut_chars`, any trailing
+/// space dropped, and ends in [`TRUNCATION_MARK`].
+fn display_text_within(raw: &str, max_chars: usize, cut_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
     let mut pending_space = false;
@@ -68,6 +72,10 @@ fn display_text_within(raw: &str, max_chars: usize) -> String {
         count += needed;
     }
     if truncated {
+        if let Some((end, _)) = out.char_indices().nth(cut_chars) {
+            out.truncate(end);
+        }
+        out.truncate(out.trim_end_matches(' ').len());
         out.push(TRUNCATION_MARK);
     }
     if out.is_empty() {
@@ -123,6 +131,25 @@ mod tests {
             let once = display_text(raw);
             assert_eq!(display_text(&once), once);
         }
+    }
+
+    #[test]
+    fn panel_error_of_exactly_400_chars_stays_whole() {
+        let raw = "x".repeat(PANEL_ERROR_MAX_CHARS);
+        assert_eq!(panel_error_text(&raw), raw);
+        let spaced = format!("{} {}", "a".repeat(200), "b".repeat(199));
+        assert_eq!(panel_error_text(&format!("  {spaced}\n")), spaced);
+    }
+
+    #[test]
+    fn panel_error_of_401_chars_is_cut_to_399_and_the_mark() {
+        let out = panel_error_text(&"x".repeat(PANEL_ERROR_MAX_CHARS + 1));
+        assert_eq!(out, format!("{}\u{2026}", "x".repeat(399)));
+        assert_eq!(out.chars().count(), 400);
+        // A cut that lands on a collapsed space drops it before the mark, as the web does.
+        let out = panel_error_text(&format!("{} {}", "a".repeat(398), "b".repeat(10)));
+        assert_eq!(out, format!("{}\u{2026}", "a".repeat(398)));
+        assert_eq!(panel_error_text(&out), out);
     }
 
     #[test]

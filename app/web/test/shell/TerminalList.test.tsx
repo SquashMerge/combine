@@ -486,6 +486,17 @@ describe('a terminal row’s events mark', () => {
     expect(button.getAttribute('aria-label')).toBe('agent, claude, running');
   });
 
+  it('a_marked_row_without_an_action_button_lays_its_mark_out_beside_the_entry', () => {
+    list(marked('prompt'));
+    const row = (id: string) => document.querySelector(`li[data-term-id="${id}"]`) as HTMLElement;
+    expect(row('t1').querySelector('button.terminal-action')).toBeNull();
+    expect(row('t1').hasAttribute('data-actionable')).toBe(false);
+    // shell.css lays out a `data-marked` row as a flex line, so the mark sits after the entry.
+    expect(row('t1').getAttribute('data-marked')).toBe('true');
+    expect(entry('t1').nextElementSibling).toBe(markOf('t1'));
+    expect(row('t2').hasAttribute('data-marked')).toBe(false);
+  });
+
   it('an_unsubscribed_terminal_has_no_mark', () => {
     list(marked('prompt'));
     expect(markOf('t2')).toBeNull();

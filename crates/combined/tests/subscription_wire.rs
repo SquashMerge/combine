@@ -18,7 +18,7 @@ use combine_protocol::{
 use combined::core::DeliveryLimits;
 use combined::model::{AgentState, AgentStatus};
 use combined::rpc::ServeOptions;
-use combined::testing::{FakeConfig, FakePromptEnd, FakeSendAnswer, WireClient};
+use combined::testing::{FakeConfig, FakePromptEnd, FakeSendAnswer, ShortTempDir, WireClient};
 use daemon_support::wait_until;
 use mcp_era::Era;
 use mcp_support::{cwd_caller, terminal_caller, wire_options, McpWire};
@@ -363,12 +363,13 @@ fn end_subscription_refuses_an_unwatched_space() {
     assert_eq!(server.delivery().subscriptions.len(), 1);
 }
 
+/// The other space is a fresh scratch folder of this run, removed when the test ends.
 #[test]
 fn end_subscription_refuses_a_terminal_outside_the_space() {
     let server = start();
     let term = agent(&server, AgentState::Working);
-    let other_dir = std::env::temp_dir().join("combine-subscription-wire-other");
-    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_scratch = ShortTempDir::new();
+    let other_dir = other_scratch.path().to_owned();
     let other = server.spawn_terminal_in(&other_dir);
     server.wait_listed(&other_dir);
     let mut sub = subscriber(&server, &term);
@@ -384,6 +385,12 @@ fn end_subscription_refuses_a_terminal_outside_the_space() {
         );
     }
     assert_eq!(server.delivery().subscriptions.len(), 1);
+    drop(other_scratch);
+    assert!(
+        !other_dir.exists(),
+        "{} was left behind",
+        other_dir.display()
+    );
 }
 
 #[test]
