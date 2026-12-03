@@ -160,6 +160,7 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::PanelResult(result) => {
                             events.panel_reply(host_id, PanelReply::Result(result));
                         }
+                        DaemonMessage::PanelResultAppend(_) => {}
                         DaemonMessage::ExecutionManifest(manifest) => {
                             events.panel_reply(host_id, PanelReply::Manifest(manifest));
                         }
@@ -1313,6 +1314,8 @@ mod tests {
                 x_axis: None,
             },
             result: ResultJson::new("[]".to_string()).expect("result"),
+            appended: 0,
+            lines_dropped: 0,
         };
         write_message(&mut rig.daemon, &DaemonMessage::PanelResult(result.clone())).expect("write");
         assert_eq!(

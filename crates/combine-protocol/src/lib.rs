@@ -45,9 +45,9 @@ pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, ExecutionManifest,
     Facts, Fidelity, Gap, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed,
-    PanelCreated, PanelPinned, PanelReopened, PanelResult, Panels, PromptOutcome, PromptSent,
-    Resized, Resumed, Resynced, SettingSaved, Spawned, Started, Templates, TerminalEnded,
-    TerminalRemoved, Terminals, Welcome,
+    PanelCreated, PanelPinned, PanelReopened, PanelResult, PanelResultAppend, Panels,
+    PromptOutcome, PromptSent, Resized, Resumed, Resynced, SettingSaved, Spawned, Started,
+    Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
@@ -74,8 +74,8 @@ pub use plugins::{
     StringFormat, CREATE_PARAMS_MAX,
 };
 pub use results::{
-    ColumnKind, ManifestParam, ParamSource, ResultAnnouncement, ResultColumn, ResultDescriptor,
-    ResultJson, ResultMark, XAxis,
+    ColumnKind, ManifestParam, ParamSource, RecordsJson, ResultAnnouncement, ResultColumn,
+    ResultDescriptor, ResultJson, ResultMark, XAxis,
 };
 pub use spawn::{SkippedPanel, SpawnSource, TemplateInfo};
 pub use stream::{read_message, write_message};

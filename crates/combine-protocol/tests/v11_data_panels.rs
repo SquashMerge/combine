@@ -232,6 +232,8 @@ fn panel_result_needs_every_field() {
         "descriptor_hash",
         "descriptor",
         "result",
+        "appended",
+        "lines_dropped",
     ] {
         daemon_detail(&patched(&base, &format!("/{field}"), None));
     }

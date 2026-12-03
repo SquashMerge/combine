@@ -302,6 +302,8 @@ pub fn panel_result(
         descriptor_hash: good.descriptor_hash.clone(),
         descriptor: result_descriptor(&good.descriptor),
         result,
+        appended: 0,
+        lines_dropped: 0,
     })
 }
 

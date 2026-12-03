@@ -13,7 +13,7 @@ use crate::layout::LayoutSnapshot;
 use crate::mcp::Mcp;
 use crate::panels::{ClosedPanel, PanelError, PanelState, PanelSummary, Renderer};
 use crate::plugins::SpacePlugins;
-use crate::results::{ManifestParam, ResultDescriptor, ResultJson};
+use crate::results::{ManifestParam, RecordsJson, ResultDescriptor, ResultJson};
 use crate::spawn::{SkippedPanel, TemplateInfo};
 use crate::terminals::{BackendInfo, SpaceInfo, TerminalInfo};
 
@@ -243,8 +243,10 @@ pub struct Panel {
 
 /// A plugin panel's current result, answering a `get_panel_result` with that `request`.
 /// `descriptor_hash` is the hash its `panels` entry announced for `descriptor`, and `result` is
-/// the envelope object or bare array of records the loader returned, as exact JSON text. It is
-/// control traffic.
+/// the envelope object or bare array of records the loader returned, as exact JSON text.
+/// `appended` is how many records streamed onto it so far (the next append's `from_seq`) and
+/// `lines_dropped` how many stream lines were dropped; both are 0 for a result no stream
+/// extends. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanelResult {
     pub request: RequestId,
@@ -254,6 +256,22 @@ pub struct PanelResult {
     pub descriptor_hash: String,
     pub descriptor: ResultDescriptor,
     pub result: ResultJson,
+    pub appended: u64,
+    pub lines_dropped: u64,
+}
+
+/// Records streamed onto a plugin panel's result `result_id`, a push with no request. The
+/// records are the exact JSON text of an array, and `from_seq` is the count of records appended
+/// to that result before them. `lines_dropped` is the stream's running count of dropped lines.
+/// It is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelResultAppend {
+    pub space: String,
+    pub panel: String,
+    pub result_id: u64,
+    pub from_seq: u64,
+    pub records: RecordsJson,
+    pub lines_dropped: u64,
 }
 
 /// A plugin panel's execution manifest, answering a `get_execution_manifest` with that `request`.
@@ -491,6 +509,7 @@ pub enum DaemonMessage {
     Panels(Panels),
     Panel(Panel),
     PanelResult(PanelResult),
+    PanelResultAppend(PanelResultAppend),
     ExecutionManifest(ExecutionManifest),
     PanelApproved(PanelApproved),
     PanelCreated(PanelCreated),
@@ -532,6 +551,7 @@ impl DaemonMessage {
             Self::Panels(_) => "panels",
             Self::Panel(_) => "panel",
             Self::PanelResult(_) => "panel_result",
+            Self::PanelResultAppend(_) => "panel_result_append",
             Self::ExecutionManifest(_) => "execution_manifest",
             Self::PanelApproved(_) => "panel_approved",
             Self::PanelCreated(_) => "panel_created",
@@ -582,7 +602,7 @@ impl DaemonMessage {
     /// in-order `gap { request: None }` after the last of them. Control
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
-    /// `panels`, `panel`, `panel_result`, `execution_manifest`, `panel_approved`,
+    /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
     /// `panel_created`, `setting_saved`, `space_plugins`, `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
     /// `prompt_sent`, `mcp_opened` and `mcp`) is queued ahead of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {

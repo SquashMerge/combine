@@ -268,6 +268,7 @@ fn v5_message_types_keep_their_direction() {
     for key in [
         "panels",
         "panel",
+        "panel_result_append",
         "panel_closed",
         "panel_pinned",
         "panel_reopened",
