@@ -954,3 +954,47 @@ fn stop_all_stops_every_running_stream() {
     assert!(matches!(streams.take_effects()[..], [StreamEffect::Stop { gen: g, .. }] if g == gen));
     assert_eq!(streams.next_deadline(), None);
 }
+
+#[test]
+fn the_start_carries_its_spec_and_removed_panels_leave_nothing_kept() {
+    let world = World::new();
+    let mut streams = Streams::new(StreamLimits::production());
+    let mut id = 0;
+    for round in 0..50u32 {
+        let key = key(round);
+        id += 1;
+        world.watch(&key, true);
+        world.base(&key, Some(id));
+        let program = format!("tail-{round}");
+        land(
+            &mut streams,
+            &key,
+            id,
+            "[]",
+            spec(&program),
+            false,
+            Millis(u64::from(round)),
+            &world,
+        );
+        let effects = streams.take_effects();
+        let [StreamEffect::Start {
+            key: started,
+            spec: carried,
+            ..
+        }] = &effects[..]
+        else {
+            panic!("expected one start, got {effects:?}");
+        };
+        assert_eq!(started, &key);
+        assert_eq!(carried, &spec(&program));
+        // The panel goes: its last good result is dropped.
+        world.watch(&key, false);
+        world.base(&key, None);
+        streams.sync(Millis(u64::from(round)), &world);
+        assert!(matches!(
+            streams.take_effects()[..],
+            [StreamEffect::Stop { .. }]
+        ));
+        assert!(streams.is_empty(), "round {round} kept {}", streams.len());
+    }
+}

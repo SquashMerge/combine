@@ -229,10 +229,12 @@ pub trait StreamWorld {
 /// What the server does for the streams.
 #[derive(Debug)]
 pub enum StreamEffect {
-    /// Starts the process; `inbox.begin(gen)` first.
+    /// Starts the process; `inbox.begin(gen)` first. `spec` is the entry the stream's run
+    /// resolved, for the approval check just before the spawn.
     Start {
         key: StreamKey,
         gen: u64,
+        spec: StreamSpec,
         command: StreamCommand,
         inbox: Arc<StreamInbox>,
     },
@@ -609,6 +611,16 @@ impl Streams {
         })
     }
 
+    /// How many streams are kept, running or not.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// No stream is kept.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Stops every stream and forgets them all.
     pub fn stop_all(&mut self) {
         for (key, entry) in std::mem::take(&mut self.entries) {
@@ -672,6 +684,7 @@ impl Streams {
         self.effects.push(StreamEffect::Start {
             key: key.clone(),
             gen,
+            spec: entry.spec.clone(),
             command: StreamCommand {
                 program: entry.spec.program.clone(),
                 args: entry.spec.args.clone(),
