@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
+use crate::adapters::loader::{EngineShape, LoaderLimits, QuickJsLoaderEngine};
 use crate::ports::{CliSources, LoaderEngine, NoCliSources, WallClock};
 
 /// Starts the loader engine on its own thread, with no CLI sources.
@@ -21,6 +21,20 @@ pub fn build_with_sources(
     let engine = QuickJsLoaderEngine::start_with_sources(limits, wall, sources);
     if let Some(reason) = engine.refused() {
         eprintln!("combined: the loader engine can't start: {reason}");
+    }
+    Arc::new(engine)
+}
+
+/// Starts the stream lane: a second engine that runs only the `onLines` mappings, with no CLI
+/// sources. A lane that can't start is logged once, and every lines run answers unavailable.
+pub fn build_lane(wall: Arc<dyn WallClock>) -> Arc<dyn LoaderEngine> {
+    let engine = QuickJsLoaderEngine::start_with_shape(
+        EngineShape::stream_lane(),
+        wall,
+        Arc::new(NoCliSources),
+    );
+    if let Some(reason) = engine.refused() {
+        eprintln!("combined: the stream lane can't start: {reason}");
     }
     Arc::new(engine)
 }
@@ -45,6 +59,7 @@ mod tests {
             params: "{}".to_owned(),
             allowed_cli: None,
             events: LoaderEvents::default(),
+            may_stream: false,
         }
     }
 

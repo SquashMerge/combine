@@ -9,12 +9,12 @@ use std::time::Duration;
 
 use serde::de::IgnoredAny;
 
-use crate::model::{EntryState, HostSettings, Millis, OutputFormat, SpaceId};
+use crate::model::{EntryState, HostSettings, Millis, OutputFormat, SourceMode, SpaceId};
 use crate::ports::{
     CacheState, CatalogEntry, CliAnswer, CliCall, CliCommand, CliErrorCode, CliSources, CliValue,
     CommandEnd, CommandFailure, Monotonic, ProjectDirs, RunningCommand, SettingsSnapshot,
-    SettingsWatch, SourceCatalog, SourceRunner, TraceOutcome, WallClock, CLI_KILL_GRACE_MS,
-    CLI_OUTPUT_MAX_BYTES,
+    SettingsWatch, SourceCatalog, SourceRunner, StreamRefusal, StreamSpec, TraceOutcome, WallClock,
+    CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES,
 };
 
 /// How many commands run at once. The loader engine's own admission is separate.
@@ -168,6 +168,10 @@ impl CliSources for SourceBroker {
 
     fn list_sources(&self) -> SourceCatalog {
         self.shared.list()
+    }
+
+    fn check_stream(&self, label: &str, args_text: &str) -> Result<StreamSpec, StreamRefusal> {
+        self.shared.check_stream(label, args_text)
     }
 }
 
@@ -505,6 +509,32 @@ impl Shared {
         (state, now)
     }
 
+    /// Resolves an approved stream entry. It reads the newest settings and nothing else: no
+    /// cache, dedup, backoff, permit or folder check.
+    fn check_stream(&self, label: &str, args_text: &str) -> Result<StreamSpec, StreamRefusal> {
+        let snapshot = self.snapshot();
+        let settings = &snapshot.settings;
+        let entry = match settings.entry(label) {
+            Some(entry)
+                if settings.state(entry) == EntryState::Approved
+                    && entry.mode_or_default() == SourceMode::Stream =>
+            {
+                entry
+            }
+            _ => return Err(StreamRefusal::NotApproved),
+        };
+        let args = entry
+            .resolve(Some(args_text))
+            .map_err(|_| StreamRefusal::BadArgs)?;
+        Ok(StreamSpec {
+            label: entry.label.clone(),
+            definition_hash: entry.definition_hash.clone(),
+            program: entry.program.clone(),
+            args,
+            env: entry.env.clone(),
+        })
+    }
+
     /// One call. Its deadline is fixed when it arrives, so the approval check, the args, the
     /// folder check and the lock all count against it. A fresh cached value is answered without
     /// starting anything; no command starts after the deadline, and an outcome seen only after
@@ -515,7 +545,12 @@ impl Shared {
         let snapshot = self.snapshot();
         let settings = &snapshot.settings;
         let entry = match settings.entry(&call.label) {
-            Some(entry) if settings.state(entry) == EntryState::Approved => entry,
+            Some(entry)
+                if settings.state(entry) == EntryState::Approved
+                    && entry.mode_or_default() == SourceMode::Run =>
+            {
+                entry
+            }
             _ => return CliAnswer::denied(),
         };
         let label = call.label.as_str();

@@ -122,7 +122,12 @@ export function createTauriPanelPort(): PanelPort {
           queue.disconnected(parsed.hostId as HostId);
           resultQueue.disconnected(parsed.hostId as HostId);
         }
-        if (parsed.kind === 'list' || parsed.kind === 'space_plugins' || parsed.kind === 'disconnected') {
+        if (
+          parsed.kind === 'list' ||
+          parsed.kind === 'space_plugins' ||
+          parsed.kind === 'disconnected' ||
+          parsed.kind === 'append'
+        ) {
           for (const listener of [...listeners]) listener(parsed);
         }
       });

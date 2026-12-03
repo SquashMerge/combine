@@ -3,7 +3,7 @@
 
 use combined::model::{
     parse_host_settings, ArgWord, CliEntry, EntryState, HostSettings, OutputFormat,
-    SettingsErrorKind, Slot,
+    SettingsErrorKind, Slot, SourceMode,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -465,4 +465,68 @@ fn args_resolve_against_the_slots() {
             "{args}"
         );
     }
+}
+
+#[test]
+fn an_entry_without_mode_keeps_its_hash_and_an_explicit_run_changes_it() {
+    let bare = entry_of(json!({"label": "a", "program": "/bin/a"}));
+    assert_eq!(bare.mode, None);
+    assert_eq!(bare.mode_or_default(), SourceMode::Run);
+    let text = r#"{"args":[],"env":{},"label":"a","program":"/bin/a","slots":{}}"#;
+    assert_eq!(bare.canonical_json(), text);
+    assert_eq!(bare.definition_hash, hex(text.as_bytes()));
+
+    let run = entry_of(json!({"label": "a", "program": "/bin/a", "mode": "run"}));
+    assert_eq!(run.mode_or_default(), SourceMode::Run);
+    assert_eq!(
+        run.canonical_json(),
+        r#"{"args":[],"env":{},"label":"a","mode":"run","program":"/bin/a","slots":{}}"#
+    );
+    assert_ne!(run.definition_hash, bare.definition_hash);
+}
+
+#[test]
+fn a_stream_entry_writes_mode_between_label_and_output() {
+    let stream = entry_of(json!({"label": "a", "program": "/bin/a", "mode": "stream"}));
+    assert_eq!(stream.mode_or_default(), SourceMode::Stream);
+    let text = r#"{"args":[],"env":{},"label":"a","mode":"stream","program":"/bin/a","slots":{}}"#;
+    assert_eq!(stream.canonical_json(), text);
+    assert_eq!(stream.definition_hash, hex(text.as_bytes()));
+
+    let run = entry_of(json!({"label": "a", "program": "/bin/a", "mode": "run", "output": "json"}));
+    assert!(run
+        .canonical_json()
+        .contains(r#""label":"a","mode":"run","output":"json","program""#));
+}
+
+#[test]
+fn a_stream_entry_takes_no_output_timeout_or_ttl() {
+    for extra in [
+        json!({"output": "text"}),
+        json!({"timeout_ms": 1000}),
+        json!({"ttl_ms": 0}),
+    ] {
+        let mut entry = json!({"label": "a", "program": "/bin/a", "mode": "stream"});
+        entry[extra
+            .as_object()
+            .expect("an object")
+            .keys()
+            .next()
+            .expect("a key")
+            .as_str()] = extra
+            .as_object()
+            .expect("an object")
+            .values()
+            .next()
+            .expect("a value")
+            .clone();
+        assert_eq!(
+            entry_refusal(entry),
+            "cli[0]: a stream entry takes no output, timeout_ms or ttl_ms"
+        );
+    }
+    let (kind, _) = refusal_of(
+        &settings_with(json!({"label": "a", "program": "/bin/a", "mode": "watch"})).to_string(),
+    );
+    assert_eq!(kind, SettingsErrorKind::Schema);
 }

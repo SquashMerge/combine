@@ -93,6 +93,7 @@ fn request(body: &str) -> LoaderRequest {
         params: "{}".to_owned(),
         allowed_cli: None,
         events: combined::ports::LoaderEvents::default(),
+        may_stream: false,
     }
 }
 
@@ -395,6 +396,7 @@ fn request_allowing(body: &str, labels: &[&str]) -> LoaderRequest {
     LoaderRequest {
         allowed_cli: Some(labels.iter().map(|label| (*label).to_owned()).collect()),
         events: combined::ports::LoaderEvents::default(),
+        may_stream: false,
         ..request(body)
     }
 }

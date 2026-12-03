@@ -30,6 +30,7 @@ mod sources;
 mod spaces;
 mod spawn;
 mod status_push;
+mod streams;
 mod terminal_actions;
 mod terminal_list;
 mod trust;
@@ -154,6 +155,10 @@ pub use sources::{
 pub use spaces::Spaces;
 pub use spawn::{PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT};
 pub use status_push::{status_push, StatusPush, STATUS_PUSH_INTERVAL};
+pub use streams::{
+    line_text, Append, AppendMessage, Line, PendingAppends, RunInputs, StreamEffect, StreamInbox,
+    StreamKey, StreamLimits, StreamResult, StreamWorld, Streams,
+};
 pub use terminal_actions::{
     ActionEffect, ActionFacts, ActionTicket, TerminalAction, TerminalActions,
     MAX_TERMINAL_ACTIONS_IN_FLIGHT,

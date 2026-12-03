@@ -19,6 +19,7 @@ use crate::core::plugin_listing::{
 };
 use crate::core::records_panel::{records_parts, result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
+use crate::core::streams::StreamResult;
 use crate::model::{
     Lifetime, PanelBody, ParamFormat, ParamKind, ParamProperty, RefreshPolicy, Scope, SpaceId,
 };
@@ -285,15 +286,21 @@ pub fn panel_reply(request: RequestId, view: &PanelView, source: &str) -> Option
     })
 }
 
-/// The `panel_result` for the panel's last good result: its text exactly as the loader returned it.
-/// The reason is given when the text can't be framed as a result.
+/// The `panel_result` for the panel's last good result: its text exactly as the loader returned it,
+/// or, when a stream extends the result, the stream's text with its appended count and lines
+/// dropped. The reason is given when the text can't be framed as a result.
 pub fn panel_result(
     request: RequestId,
     space: &SpaceId,
     panel: &str,
     good: &LastGood,
+    stream: Option<StreamResult>,
 ) -> Result<PanelResult, String> {
-    let result = ResultJson::new(good.text.to_string()).map_err(|error| error.to_string())?;
+    let (text, appended, lines_dropped) = match stream {
+        Some(stream) => (stream.text, stream.appended, stream.lines_dropped),
+        None => (good.text.to_string(), 0, 0),
+    };
+    let result = ResultJson::new(text).map_err(|error| error.to_string())?;
     Ok(PanelResult {
         request,
         space: space.0.clone(),
@@ -302,6 +309,8 @@ pub fn panel_result(
         descriptor_hash: good.descriptor_hash.clone(),
         descriptor: result_descriptor(&good.descriptor),
         result,
+        appended,
+        lines_dropped,
     })
 }
 

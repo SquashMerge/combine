@@ -1289,6 +1289,13 @@ impl Layouts {
         self.watching.get(&conn)
     }
 
+    /// The panel is in a tile of the space's layout as it is held now.
+    pub fn is_placed(&self, space: &SpaceId, panel: &PanelId) -> bool {
+        self.spaces
+            .get(space)
+            .is_some_and(|state| state.loaded && state.holds(panel))
+    }
+
     /// The space's layout revision, once it is above what its first read left: `None` until
     /// that read has run, and while the revision is still the one it left.
     pub fn event_revision(&self, space: &SpaceId) -> Option<LayoutRevision> {

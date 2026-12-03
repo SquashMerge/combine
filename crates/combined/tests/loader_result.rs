@@ -1294,6 +1294,7 @@ fn run_of(output: LoaderOutput) -> LoaderRun {
         output,
         trace: Trace::new(),
         finished_ms: NOW,
+        stream: None,
     }
 }
 
@@ -1619,6 +1620,7 @@ fn run_with_fetch(output: &str, fetch: Option<u64>) -> LoaderRun {
         output: LoaderOutput::Returned(output.to_owned()),
         trace,
         finished_ms: NOW,
+        stream: None,
     }
 }
 

@@ -16,7 +16,7 @@ import type {
   PluginPanel,
   ResultAnnouncement,
 } from '../../src/model/panels';
-import { parseDescriptor, parseResult } from '../../src/model/records';
+import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 
@@ -100,6 +100,8 @@ function resultContent(
     descriptorHash: 'h',
     descriptor: descriptor(recordType),
     result: logResult(count, errors, recordType),
+    appended: '0' as DecimalU64,
+    linesDropped: '0' as DecimalU64,
   };
 }
 
@@ -284,6 +286,134 @@ describe('a static records panel', () => {
     const content = { ...staticContent('3'), descriptor: null, result: null };
     const { effects } = run(initialState(), sync(entry('3')), { kind: 'fetched', token: 1, content });
     expect(effects[1]).toMatchObject({ kind: 'render', descriptor: null, result: null });
+  });
+});
+
+describe('appends to a log panel', () => {
+  const fragment = () => document.createDocumentFragment();
+
+  /** A log result `id` drawn with `appended` records already appended: fetch is token 1, render token 2. */
+  function drawnLog(id = '5', appended = '0', recordType = 'combine/log@1'): DataState {
+    return run(
+      initialState(),
+      sync(pluginEntry(id)),
+      { kind: 'fetched', token: 1, content: { ...resultContent(id, 2, [], recordType), appended: appended as DecimalU64 } },
+      { kind: 'rendered', token: 2, outcome: { ok: true, fragment: fragment() } },
+    ).state;
+  }
+
+  const lines = (from: number, count: number): JsonObject[] =>
+    Array.from({ length: count }, (_, i) => ({ at: '10:00:00', text: `line ${from + i}` }));
+
+  const append = (resultId: string, fromSeq: number, records: JsonObject[], linesDropped = '0'): Input => ({
+    kind: 'append',
+    resultId: resultId as DecimalU64,
+    fromSeq: String(fromSeq) as DecimalU64,
+    records,
+    linesDropped: linesDropped as DecimalU64,
+  });
+
+  it('carries the stream of the fetched result on its render effect', () => {
+    const fetched = run(initialState(), sync(pluginEntry('5')), {
+      kind: 'fetched',
+      token: 1,
+      content: { ...resultContent('5'), appended: '7' as DecimalU64 },
+    });
+    expect(fetched.effects.find((e) => e.kind === 'render')).toMatchObject({ kind: 'render', stream: { resultId: '5', appended: '7' } });
+    const staticPanel = run(initialState(), sync({ kind: 'listed', summary: staticSummary('3') }), {
+      kind: 'fetched',
+      token: 1,
+      content: staticContent('3'),
+    });
+    expect(staticPanel.effects.find((e) => e.kind === 'render')).toMatchObject({ stream: null });
+  });
+
+  it('applies an append at the appended count and advances it', () => {
+    const { state, effects } = run(drawnLog('5', '3'), append('5', 3, lines(0, 2), '4'));
+    expect(effects).toEqual([{ kind: 'append', resultId: '5', records: lines(0, 2), linesDropped: '4' }]);
+    expect(state.plugin.drawn?.appended).toBe('5');
+  });
+
+  it('applies only the tail of an append that overlaps what is held', () => {
+    const { state, effects } = run(drawnLog('5', '3'), append('5', 1, lines(0, 4)));
+    expect(effects).toEqual([{ kind: 'append', resultId: '5', records: lines(2, 2), linesDropped: '0' }]);
+    expect(state.plugin.drawn?.appended).toBe('5');
+    const stale = run(state, append('5', 0, lines(0, 3)));
+    expect(stale.effects).toEqual([{ kind: 'append', resultId: '5', records: [], linesDropped: '0' }]);
+    expect(stale.state.plugin.drawn?.appended).toBe('5');
+  });
+
+  it('pulls the result again, in the background, on a gap', () => {
+    const { state, effects } = run(drawnLog('5', '3'), append('5', 4, lines(0, 1)));
+    expect(effects).toEqual([{ kind: 'fetchResult', token: 3, resultId: '5', urgent: false }]);
+    expect(state.plugin.fetching).toMatchObject({ token: 3, resultId: '5' });
+    expect(state.plugin.drawn?.appended).toBe('3');
+  });
+
+  it('ignores an append for another result and one for a result that is not a log', () => {
+    expect(run(drawnLog('5'), append('6', 0, lines(0, 1))).effects).toEqual([]);
+    expect(run(drawnLog('5', '0', 'combine/row@1'), append('5', 0, lines(0, 1))).effects).toEqual([]);
+    expect(run(initialState(), append('5', 0, lines(0, 1))).effects).toEqual([]);
+  });
+
+  it('waits for the next announcement after a re-pull is answered result_gone', () => {
+    const gap = run(drawnLog('5', '3'), append('5', 9, lines(0, 1)));
+    const gone = run(gap.state, { kind: 'fetchFailed', token: 3, message: 'gone', code: 'result_gone' });
+    expect(gone.effects).toEqual([]);
+    expect(run(gone.state, append('5', 3, lines(0, 1))).effects).toEqual([]);
+    expect(run(gone.state, sync(pluginEntry('5'))).effects).toEqual([]);
+  });
+
+  it('applies four contiguous 100-record appends as four effects with no fetch', () => {
+    const inputs = [0, 1, 2, 3].map((i) => append('5', i * 100, lines(i * 100, 100)));
+    const { state, effects } = run(drawnLog('5'), ...inputs);
+    expect(kinds(effects)).toEqual(['append', 'append', 'append', 'append']);
+    expect(state.plugin.drawn?.appended).toBe('400');
+  });
+
+  it('buffers a burst that arrives while the result is fetching and applies it once drawn', () => {
+    const inputs = [0, 1, 2, 3].map((i) => append('5', i * 100, lines(i * 100, 100)));
+    const fetching = run(initialState(), sync(pluginEntry('5')), ...inputs);
+    expect(fetching.effects.map((e) => e.kind)).toEqual(['fetchResult']);
+    const fetched = run(fetching.state, {
+      kind: 'fetched',
+      token: 1,
+      content: { ...resultContent('5'), appended: '100' as DecimalU64 },
+    });
+    const rendered = run(fetched.state, { kind: 'rendered', token: 2, outcome: { ok: true, fragment: fragment() } });
+    expect(kinds(rendered.effects)).toEqual(['show', 'append', 'append', 'append', 'append']);
+    const applied = rendered.effects.filter((e) => e.kind === 'append');
+    expect(applied.map((e) => e.kind === 'append' && e.records.length)).toEqual([0, 100, 100, 100]);
+    expect(rendered.state.plugin.drawn?.appended).toBe('400');
+    expect(rendered.state.plugin.appends).toEqual([]);
+  });
+
+  it('buffers appends while rendering, and flushes them after the draw is held', () => {
+    const rendering = run(
+      initialState(),
+      sync(pluginEntry('5')),
+      { kind: 'fetched', token: 1, content: resultContent('5') },
+      append('5', 0, lines(0, 3)),
+    );
+    expect(rendering.effects.map((e) => e.kind)).toEqual(['fetchResult', 'render']);
+    const held = run(rendering.state, { kind: 'held', token: 2 });
+    expect(held.effects).toEqual([{ kind: 'append', resultId: '5', records: lines(0, 3), linesDropped: '0' }]);
+    expect(held.state.held?.plugin?.drawn?.appended).toBe('3');
+  });
+
+  it('keeps at most 5,000 buffered records, the oldest batches out', () => {
+    const inputs = Array.from({ length: 52 }, (_, i) => append('5', i * 100, lines(i * 100, 100)));
+    const { state } = run(initialState(), sync(pluginEntry('5')), ...inputs);
+    const total = state.plugin.appends.reduce((sum, batch) => sum + batch.records.length, 0);
+    expect(total).toBe(5000);
+    expect(state.plugin.appends[0]?.fromSeq).toBe('200');
+  });
+
+  it('pulls the result again on a resync, only when one is drawn and nothing is fetching', () => {
+    const resynced = run(drawnLog('5'), { kind: 'resync' });
+    expect(resynced.effects).toEqual([{ kind: 'fetchResult', token: 3, resultId: '5', urgent: false }]);
+    expect(run(resynced.state, { kind: 'resync' }).effects).toEqual([]);
+    expect(run(initialState(), { kind: 'resync' }).effects).toEqual([]);
   });
 });
 

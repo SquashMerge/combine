@@ -157,6 +157,7 @@ impl Input {
             params: json!({ "n": self.records, "pad": self.pad }).to_string(),
             allowed_cli: None,
             events: combined::ports::LoaderEvents::default(),
+            may_stream: false,
         }
     }
 

@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     daemon_handshake, read_message, write_message, ClientMessage, DaemonMessage, ErrorCode,
-    ErrorMessage, HostId, LayoutSnapshot, Panels, RequestId, SpacePlugins, Welcome, WireMessage,
+    ErrorMessage, HostId, LayoutSnapshot, PanelResultAppend, Panels, RequestId, SpacePlugins,
+    Welcome, WireMessage,
 };
 
 use super::attachments::{StreamDelivery, StreamId, TerminalSink};
@@ -608,6 +609,7 @@ pub enum LayoutEvent {
     SpacePlugins(HostId, SpacePlugins),
     PanelReply(HostId, PanelReply),
     TerminalAction(HostId, TerminalActionReply),
+    PanelResultAppend(HostId, PanelResultAppend),
 }
 
 /// Sends every layout call to a channel.
@@ -653,6 +655,13 @@ impl LayoutSink for RecordingLayoutSink {
 
     fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
         self.send(LayoutEvent::TerminalAction(host_id.clone(), reply));
+    }
+
+    fn panel_result_append(&self, host_id: &HostId, append: &PanelResultAppend) {
+        self.send(LayoutEvent::PanelResultAppend(
+            host_id.clone(),
+            append.clone(),
+        ));
     }
 }
 

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use combine_protocol::{
     ClientMessage, DroppedNotice, ErrorCode, HostId, LayoutNode, LayoutOp, LayoutSnapshot,
-    MutateLayout, Panels, Ratio, RequestId, SpacePlugins, SplitDirection, UnwatchLayout,
-    WatchLayout,
+    MutateLayout, PanelResultAppend, Panels, Ratio, RequestId, SpacePlugins, SplitDirection,
+    UnwatchLayout, WatchLayout,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
@@ -268,6 +268,10 @@ impl LayoutSink for TauriLayoutSink {
 
     fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
         terminal_actions::emit(&self.0, terminal_actions::reply_event(host_id, reply));
+    }
+
+    fn panel_result_append(&self, host_id: &HostId, append: &PanelResultAppend) {
+        panels::emit(&self.0, panels::append_event(host_id, append.clone()));
     }
 }
 

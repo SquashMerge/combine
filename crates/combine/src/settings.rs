@@ -59,6 +59,25 @@ impl OutputFormat {
     }
 }
 
+/// How an entry's command is used: run to completion for a value, or kept running while a panel
+/// watches its lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceMode {
+    Run,
+    Stream,
+}
+
+impl SourceMode {
+    /// The stable lower-case spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceMode::Run => "run",
+            SourceMode::Stream => "stream",
+        }
+    }
+}
+
 /// One word of an entry's argument template.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArgWord {
@@ -132,6 +151,7 @@ pub struct Entry {
     pub timeout_ms: Option<u64>,
     pub ttl_ms: Option<u64>,
     pub output: Option<OutputFormat>,
+    pub mode: Option<SourceMode>,
     /// The lowercase hex SHA-256 of [`Entry::canonical_json`].
     pub definition_hash: String,
 }
@@ -163,6 +183,8 @@ struct Canonical<'a> {
     env: &'a BTreeMap<String, String>,
     label: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<SourceMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<OutputFormat>,
     program: &'a str,
     slots: BTreeMap<&'a str, CanonicalSlot<'a>>,
@@ -183,15 +205,20 @@ impl Entry {
         self.ttl_ms.unwrap_or(CLI_TTL_DEFAULT_MS)
     }
 
+    /// Whether the command runs for a value or streams lines.
+    pub fn mode_or_default(&self) -> SourceMode {
+        self.mode.unwrap_or(SourceMode::Run)
+    }
+
     /// How stdout is read.
     pub fn output_or_default(&self) -> OutputFormat {
         self.output.unwrap_or(OutputFormat::Text)
     }
 
-    /// The definition as compact JSON with fixed key order: `args`, `env`, `label`, `output`,
-    /// `program`, `slots`, `timeout_ms`, `ttl_ms`. `args`, `env` and `slots` are always written;
-    /// `output`, `timeout_ms` and `ttl_ms` only when the file sets them. The hash is taken over
-    /// these bytes.
+    /// The definition as compact JSON with fixed key order: `args`, `env`, `label`, `mode`,
+    /// `output`, `program`, `slots`, `timeout_ms`, `ttl_ms`. `args`, `env` and `slots` are always
+    /// written; `mode`, `output`, `timeout_ms` and `ttl_ms` only when the file sets them. The
+    /// hash is taken over these bytes.
     pub fn canonical_json(&self) -> String {
         let words = self
             .args
@@ -227,6 +254,7 @@ impl Entry {
             args: words.iter().map(String::as_str).collect(),
             env: &self.env,
             label: &self.label,
+            mode: self.mode,
             output: self.output,
             program: &self.program,
             slots,
@@ -351,6 +379,7 @@ struct RawEntry {
     timeout_ms: Option<u64>,
     ttl_ms: Option<u64>,
     output: Option<OutputFormat>,
+    mode: Option<SourceMode>,
 }
 
 #[derive(Deserialize)]
@@ -636,6 +665,13 @@ fn check_entry(i: usize, raw: RawEntry, before: &[Entry]) -> Result<Entry, Strin
     if raw.ttl_ms.is_some_and(|ms| ms > CLI_TTL_MAX_MS) {
         return Err(format!("cli[{i}].ttl_ms must be from 0 to 3600000"));
     }
+    if raw.mode == Some(SourceMode::Stream)
+        && (raw.output.is_some() || raw.timeout_ms.is_some() || raw.ttl_ms.is_some())
+    {
+        return Err(format!(
+            "cli[{i}]: a stream entry takes no output, timeout_ms or ttl_ms"
+        ));
+    }
     let mut entry = Entry {
         label: raw.label,
         program: raw.program,
@@ -645,6 +681,7 @@ fn check_entry(i: usize, raw: RawEntry, before: &[Entry]) -> Result<Entry, Strin
         timeout_ms: raw.timeout_ms,
         ttl_ms: raw.ttl_ms,
         output: raw.output,
+        mode: raw.mode,
         definition_hash: String::new(),
     };
     entry.definition_hash = hex_sha256(entry.canonical_json().as_bytes());

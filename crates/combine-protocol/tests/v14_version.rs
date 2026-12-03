@@ -1,14 +1,14 @@
-//! Protocol version 13: the version constant and the mismatch text a version 13
+//! Protocol version 14: the version constant and the mismatch text a version 14
 //! peer reads and writes.
 
 use combine_protocol::*;
 
-const MISMATCH_13_12: &str = "protocol version mismatch: client 13, daemon 12";
-const MISMATCH_12_13: &str = "protocol version mismatch: client 12, daemon 13";
-const REFUSAL_13_12: &str = r#"{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client 13, daemon 12","request":null,"attachment":null}"#;
-const REFUSAL_12_13: &str = r#"{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client 12, daemon 13","request":null,"attachment":null}"#;
+const MISMATCH_14_13: &str = "protocol version mismatch: client 14, daemon 13";
+const MISMATCH_13_14: &str = "protocol version mismatch: client 13, daemon 14";
+const REFUSAL_14_13: &str = r#"{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client 14, daemon 13","request":null,"attachment":null}"#;
+const REFUSAL_13_14: &str = r#"{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client 13, daemon 14","request":null,"attachment":null}"#;
+const HELLO_14: &str = r#"{"type":"hello","protocol_version":14}"#;
 const HELLO_13: &str = r#"{"type":"hello","protocol_version":13}"#;
-const HELLO_12: &str = r#"{"type":"hello","protocol_version":12}"#;
 const HOST: &str = "3f2b8c1e-5d4a-4e6f-9a7b-1c2d3e4f5a6b";
 
 /// `be32(1 + json.len()) ++ 0x01 ++ json`.
@@ -20,38 +20,38 @@ fn frame(json: &str) -> Vec<u8> {
 }
 
 #[test]
-fn protocol_version_is_13() {
-    assert_eq!(PROTOCOL_VERSION, 13);
+fn protocol_version_is_14() {
+    assert_eq!(PROTOCOL_VERSION, 14);
 }
 
 #[test]
-fn mismatch_text_reads_client_13_daemon_12() {
+fn mismatch_text_reads_client_14_daemon_13() {
     let mismatch = VersionMismatch {
-        client: 13,
-        daemon: 12,
+        client: 14,
+        daemon: 13,
     };
-    assert_eq!(mismatch.to_string(), MISMATCH_13_12);
+    assert_eq!(mismatch.to_string(), MISMATCH_14_13);
     let error = ErrorMessage::from(mismatch);
-    assert_eq!(error.message, MISMATCH_13_12);
+    assert_eq!(error.message, MISMATCH_14_13);
     assert_eq!(error.code, ErrorCode::VersionMismatch);
     assert_eq!(
         answer_hello(
             &Hello {
-                protocol_version: 12
+                protocol_version: 13
             },
             &HostId(HOST.into())
         ),
         Err(VersionMismatch {
-            client: 12,
-            daemon: 13
+            client: 13,
+            daemon: 14
         })
     );
 }
 
 #[test]
-fn a_v13_client_meeting_a_v12_welcome_reads_client_13_daemon_12() {
+fn a_v14_client_meeting_a_v13_welcome_reads_client_14_daemon_13() {
     let welcome = DaemonMessage::Welcome(Welcome {
-        protocol_version: 12,
+        protocol_version: 13,
         host_id: HostId(HOST.into()),
     })
     .encode()
@@ -62,42 +62,42 @@ fn a_v13_client_meeting_a_v12_welcome_reads_client_13_daemon_12() {
     assert!(matches!(
         error,
         HandshakeError::VersionMismatch(VersionMismatch {
-            client: 13,
-            daemon: 12
+            client: 14,
+            daemon: 13
         })
     ));
-    assert_eq!(error.to_string(), MISMATCH_13_12);
+    assert_eq!(error.to_string(), MISMATCH_14_13);
 }
 
 #[test]
-fn a_v13_client_shows_a_v12_daemons_refusal_as_client_13_daemon_12() {
-    let refusal = frame(REFUSAL_13_12);
+fn a_v14_client_shows_a_v13_daemons_refusal_as_client_14_daemon_13() {
+    let refusal = frame(REFUSAL_14_13);
     let mut reader = &refusal[..];
     let mut writer = Vec::new();
     let error = client_handshake(&mut reader, &mut writer).unwrap_err();
-    assert_eq!(writer, frame(HELLO_13));
+    assert_eq!(writer, frame(HELLO_14));
     match &error {
         HandshakeError::Refused(refused) => {
             assert_eq!(refused.code, ErrorCode::VersionMismatch)
         }
         other => panic!("expected a refusal, got {other:?}"),
     }
-    assert_eq!(error.to_string(), MISMATCH_13_12);
+    assert_eq!(error.to_string(), MISMATCH_14_13);
 }
 
 #[test]
-fn a_v13_daemon_refuses_a_v12_hello_as_client_12_daemon_13() {
-    let hello = frame(HELLO_12);
+fn a_v14_daemon_refuses_a_v13_hello_as_client_13_daemon_14() {
+    let hello = frame(HELLO_13);
     let mut reader = &hello[..];
     let mut writer = Vec::new();
     let error = daemon_handshake(&mut reader, &mut writer, &HostId(HOST.into())).unwrap_err();
     assert!(matches!(
         error,
         HandshakeError::VersionMismatch(VersionMismatch {
-            client: 12,
-            daemon: 13
+            client: 13,
+            daemon: 14
         })
     ));
-    assert_eq!(error.to_string(), MISMATCH_12_13);
-    assert_eq!(writer, frame(REFUSAL_12_13));
+    assert_eq!(error.to_string(), MISMATCH_13_14);
+    assert_eq!(writer, frame(REFUSAL_13_14));
 }

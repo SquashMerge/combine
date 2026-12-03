@@ -15,19 +15,21 @@ use combine_protocol::{
 
 use super::{
     check_in_scratch, work_dir, FakeBackend, FakeCallerIdentity, FakeConfig, FakeControl,
-    FakeDiagramCheck, FakePrompt, FakeWallClock, MemoryFileStore, MemoryScratchStore, ShortTempDir,
-    WireClient,
+    FakeDiagramCheck, FakePrompt, FakeStreamRunner, FakeWallClock, MemoryFileStore,
+    MemoryScratchStore, ScriptedLinesEngine, ShortTempDir, WireClient,
 };
 use crate::adapters::fs::data_dir::DataDir;
 use crate::adapters::loader::{LoaderLimits, QuickJsLoaderEngine};
-use crate::core::{DeliveryView, EventRead, LayoutTiming, PanelTiming, SchedulerSettings};
+use crate::core::{
+    DeliveryView, EventRead, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
+};
 use crate::mcp_server::McpAudit;
 use crate::model::{BusEvent, EventCursor, SpaceId, SpawnSpec};
 use crate::ports::{
-    CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, NoHostTrust, ScratchStore,
-    TerminalBackend,
+    CliSources, DiagramCheck, FileStore, HostTrust, LoaderEngine, NoHostTrust, NoSettings,
+    ScratchStore, SettingsWatch, StreamRunner, TerminalBackend,
 };
-use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle};
+use crate::rpc::{self, PanelHandle, ServeOptions, ServerHandle, StreamParts};
 use crate::wiring::ids::IdReservation;
 use crate::wiring::panels::PanelParts;
 use crate::wiring::server_parts_with_panels;
@@ -75,6 +77,16 @@ pub struct PanelServerConfig {
     pub loader_engine: Option<Arc<dyn LoaderEngine>>,
     /// The scheduler's limits and timing; `None` is production's.
     pub scheduler: Option<SchedulerSettings>,
+    /// The settings the streams read to check an entry's approval; `None` approves nothing. A
+    /// test passes the `FixedSettings` its broker uses, so revoking an entry reaches the
+    /// streams.
+    pub settings: Option<Arc<dyn SettingsWatch>>,
+    /// Starts the streams' processes; `None` is a fresh [`FakeStreamRunner`].
+    pub stream_runner: Option<Arc<dyn StreamRunner>>,
+    /// Runs the `onLines` mappings; `None` is a [`ScriptedLinesEngine`].
+    pub stream_lane: Option<Arc<dyn LoaderEngine>>,
+    /// The streams' limits; `None` is production's.
+    pub stream_limits: Option<StreamLimits>,
 }
 
 impl Default for PanelServerConfig {
@@ -90,6 +102,10 @@ impl Default for PanelServerConfig {
             host_trust: None,
             loader_engine: None,
             scheduler: None,
+            settings: None,
+            stream_runner: None,
+            stream_lane: None,
+            stream_limits: None,
         }
     }
 }
@@ -405,6 +421,10 @@ fn launch_server(
     let host_trust = config.host_trust.clone();
     let loader_engine = config.loader_engine.clone();
     let scheduler = config.scheduler;
+    let settings = config.settings.clone();
+    let stream_runner = config.stream_runner.clone();
+    let stream_lane = config.stream_lane.clone();
+    let stream_limits = config.stream_limits.clone();
     let wall = fixtures.wall.clone();
     let scratch = fixtures.scratch.clone();
     let timing = config.timing;
@@ -450,6 +470,12 @@ fn launch_server(
             parts.mcp_audit = audit;
             parts.host_trust = host_trust.unwrap_or_else(|| Arc::new(NoHostTrust));
             parts.scheduler = scheduler.unwrap_or_else(SchedulerSettings::production);
+            parts.streams = Some(StreamParts {
+                runner: stream_runner.unwrap_or_else(|| Arc::new(FakeStreamRunner::new())),
+                lane: stream_lane.unwrap_or_else(|| Arc::new(ScriptedLinesEngine::new())),
+                settings: settings.unwrap_or_else(|| Arc::new(NoSettings)),
+                limits: stream_limits.unwrap_or_else(StreamLimits::production),
+            });
             parts
         },
         config.options.clone(),

@@ -14,8 +14,8 @@ use crate::client::{
 use crate::daemon::{
     Attached, Closed, DaemonMessage, Data, ErrorMessage, ExecutionManifest, Facts, Gap, Layout,
     Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
-    PanelReopened, PanelResult, Panels, PromptSent, Resized, Resumed, Resynced, SettingSaved,
-    Spawned, Started, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent, Resized, Resumed, Resynced,
+    SettingSaved, Spawned, Started, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
@@ -285,6 +285,9 @@ impl sealed::Sealed for DaemonMessage {
                     "panels" => Self::Panels(parse::<Panels>(text)?),
                     "panel" => Self::Panel(parse::<Panel>(text)?),
                     "panel_result" => Self::PanelResult(parse::<PanelResult>(text)?),
+                    "panel_result_append" => {
+                        Self::PanelResultAppend(parse::<PanelResultAppend>(text)?)
+                    }
                     "execution_manifest" => {
                         Self::ExecutionManifest(parse::<ExecutionManifest>(text)?)
                     }

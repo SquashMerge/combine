@@ -35,7 +35,7 @@ mod server;
 pub mod socket;
 
 pub use panel_calls::{PanelCall, PanelHandle};
-pub use server::{serve, serve_watched, watch_backend, ServeError, Watched};
+pub use server::{serve, serve_watched, watch_backend, ServeError, StreamParts, Watched};
 pub use socket::BoundSocket;
 
 /// Runs `work` until it finishes or `shutdown` completes, whichever comes first: `None` means
@@ -147,6 +147,8 @@ pub struct ServerParts {
     /// The installs and approvals the run scheduler reads.
     pub host_trust: Arc<dyn HostTrust>,
     pub scheduler: SchedulerSettings,
+    /// What the server runs streaming loaders with. `None`: no stream starts.
+    pub streams: Option<StreamParts>,
 }
 
 /// Counters the server keeps for whoever started it.

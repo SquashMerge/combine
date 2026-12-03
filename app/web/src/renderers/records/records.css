@@ -191,6 +191,11 @@
   cursor: pointer;
 }
 
+.records-log-dropped {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
 .records-chart {
   overflow: auto;
 }

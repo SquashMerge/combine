@@ -621,6 +621,8 @@ fn cursor_helper_names_each_event_cursor() {
         ("panels_push", None),
         ("panel", None),
         ("panel_result", None),
+        ("panel_result_append", None),
+        ("panel_result_append_empty", None),
         ("execution_manifest", None),
         ("panel_approved", None),
         ("panel_created", None),

@@ -1,5 +1,6 @@
 import type { GlyphShape } from './glyphs';
 import { openableUrl } from './urls';
+import { envelopeBytes } from './logRetention';
 
 export type ColumnKind = 'text' | 'number' | 'time' | 'url' | 'state' | 'user' | 'tags';
 export type XAxis = 'time' | 'category';
@@ -32,6 +33,11 @@ export interface RecordsResult {
   errors: ResultError[];
   /** Milliseconds since the epoch, or null when the result carries no `as_of`. */
   asOf: number | null;
+  /**
+   * The bytes of the result's text outside its records, as a streaming log's retention counts them
+   * (see `envelopeBytes`). Absent, a log counts a bare result's.
+   */
+  envelopeBytes?: number;
 }
 
 /** The words of every state enum, by where they appear. */
@@ -139,7 +145,7 @@ function parseErrors(value: unknown): ResultError[] {
 /** A loader result: a bare array of records, or an envelope holding them. Null for anything else. */
 export function parseResult(value: unknown): RecordsResult | null {
   if (Array.isArray(value)) {
-    return { records: value.filter(isObject), errors: [], asOf: null };
+    return { records: value.filter(isObject), errors: [], asOf: null, envelopeBytes: envelopeBytes(value) };
   }
   if (!isObject(value) || !Array.isArray(value.records)) return null;
   const asOf = typeof value.as_of === 'string' ? Date.parse(value.as_of) : Number.NaN;
@@ -147,6 +153,7 @@ export function parseResult(value: unknown): RecordsResult | null {
     records: value.records.filter(isObject),
     errors: parseErrors(value.errors),
     asOf: Number.isNaN(asOf) ? null : asOf,
+    envelopeBytes: envelopeBytes(value),
   };
 }
 

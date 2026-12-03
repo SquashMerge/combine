@@ -239,7 +239,11 @@
           }
         ],
         "errors": []
-      }
+      },
+      "recordBytes": [33],
+      "envelopeBytes": 49,
+      "appended": "12",
+      "linesDropped": "3"
     }
   },
   "manifest": {
@@ -348,7 +352,10 @@
                   "description": "Which pull requests",
                   "required": true,
                   "default": "open",
-                  "enum": ["open", "closed"],
+                  "enum": [
+                    "open",
+                    "closed"
+                  ],
                   "const": null,
                   "minimum": null,
                   "maximum": null,
@@ -427,5 +434,23 @@
   "disconnected": {
     "kind": "disconnected",
     "hostId": "host-1"
+  },
+  "append": {
+    "kind": "append",
+    "hostId": "host-1",
+    "space": "/work",
+    "panel": "log",
+    "resultId": "9007199254740993",
+    "fromSeq": "9007199254740995",
+    "records": [
+      {
+        "text": "first"
+      },
+      {
+        "text": "second"
+      }
+    ],
+    "recordBytes": [16, 17],
+    "linesDropped": "2"
   }
 }

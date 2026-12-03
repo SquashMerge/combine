@@ -54,7 +54,12 @@ describe('parseDescriptor', () => {
 
 describe('parseResult', () => {
   it('reads a bare array', () => {
-    expect(parseResult([{ a: 1 }, 'x', null])).toEqual({ records: [{ a: 1 }], errors: [], asOf: null });
+    expect(parseResult([{ a: 1 }, 'x', null])).toEqual({
+      records: [{ a: 1 }],
+      errors: [],
+      asOf: null,
+      envelopeBytes: '{"type":"combine/log@1","records":[]}'.length,
+    });
   });
 
   it('reads an envelope with errors and as_of', () => {
@@ -68,6 +73,10 @@ describe('parseResult', () => {
       records: [{ key: 'k' }],
       errors: [{ source: 'jira', code: 'rate_limited', message: 'm' }],
       asOf: Date.parse('2026-12-01T09:00:00.000Z'),
+      // What the daemon's result text holds besides the records, as its log retention counts it.
+      envelopeBytes:
+        '{"type":"combine/log@1","records":[],"as_of":"2026-12-01T09:00:00.000Z",'.length +
+        '"errors":[{"source":"jira","code":"rate_limited","message":"m"},7]}'.length,
     });
   });
 
