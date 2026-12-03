@@ -17,6 +17,7 @@ use crate::core::params::ParamLevel;
 use crate::core::plugin_listing::{
     ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
 };
+use crate::core::plugins::{events_param_schema, EVENTS_REFERENCE};
 use crate::core::records_panel::{records_parts, result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
 use crate::core::streams::StreamResult;
@@ -525,6 +526,18 @@ fn type_listing(listed: &ListedType) -> PanelTypeListing {
             .map(|(name, prop)| param_listing(name, prop, listed.params.required.contains(name)))
             .collect(),
     }
+}
+
+/// The Events panel as the app's picker lists it; `app/web/test/fixtures/events-panel-type.json`
+/// pins the app's copy to this one.
+pub fn events_type_listing() -> PanelTypeListing {
+    type_listing(&ListedType {
+        reference: EVENTS_REFERENCE.to_owned(),
+        panel_type: "events".to_owned(),
+        title: "Events".to_owned(),
+        produces: "combine/log@1".to_owned(),
+        params: events_param_schema(),
+    })
 }
 
 fn plugin_entry(listed: &ListedPlugin) -> PluginEntry {

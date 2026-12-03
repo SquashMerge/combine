@@ -10,7 +10,7 @@ import type {
   RenderReport,
   ScalarValue,
 } from '../model/panels';
-import type { SpawnSource, TemplateList } from '../model/spawn';
+import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { ActionSession, PromptOutcome } from '../model/terminalActions';
 
 export type Unsubscribe = () => void;
@@ -45,7 +45,7 @@ export interface LayoutPort {
 
 export interface SpawnPort {
   listTemplates(hostId: HostId, space: string): Promise<TemplateList>;
-  spawnTerminal(hostId: HostId, space: string, source: SpawnSource): Promise<TermId>;
+  spawnTerminal(hostId: HostId, space: string, source: SpawnSource): Promise<SpawnedTerminal>;
 }
 
 export interface TerminalActionPort {
@@ -62,6 +62,17 @@ export interface TerminalActionPort {
     terminal: TermId,
     expected: ActionSession,
   ): Promise<void>;
+  /**
+   * Ends the event subscription that types into a terminal; resolves `ended`, false when it had
+   * none, and rejects with TerminalActionError. `expected` binds the call to a session as it does
+   * for `endTerminal`.
+   */
+  endSubscription(
+    hostId: HostId,
+    space: string,
+    terminal: TermId,
+    expected: ActionSession,
+  ): Promise<boolean>;
 }
 
 export interface PromptPort {

@@ -480,6 +480,46 @@ fn panel_reopened_round_trips() {
 }
 
 #[test]
+fn end_subscription_round_trips() {
+    round_trip!(
+        client_goldens(),
+        "end_subscription",
+        "end_subscription",
+        ClientMessage
+    );
+}
+
+#[test]
+fn subscription_ended_round_trips() {
+    round_trip!(
+        daemon_goldens(),
+        "subscription_ended",
+        "subscription_ended",
+        DaemonMessage
+    );
+}
+
+#[test]
+fn subscription_ended_none_round_trips() {
+    round_trip!(
+        daemon_goldens(),
+        "subscription_ended_none",
+        "subscription_ended",
+        DaemonMessage
+    );
+}
+
+#[test]
+fn terminals_subscribed_round_trips() {
+    round_trip!(
+        daemon_goldens(),
+        "terminals_subscribed",
+        "terminals",
+        DaemonMessage
+    );
+}
+
+#[test]
 fn mcp_opened_round_trips() {
     round_trip!(daemon_goldens(), "mcp_opened", "mcp_opened", DaemonMessage);
 }
@@ -617,6 +657,9 @@ fn cursor_helper_names_each_event_cursor() {
         ("ownership_none", None),
         ("error", None),
         ("terminals", None),
+        ("terminals_subscribed", None),
+        ("subscription_ended", None),
+        ("subscription_ended_none", None),
         ("panels", None),
         ("panels_push", None),
         ("panel", None),

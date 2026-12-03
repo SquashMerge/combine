@@ -106,7 +106,7 @@ export function useSpawnSources(
   function choose(
     key: string,
     source: SpawnSource,
-    onStarted: (space: SpaceKey, terminal: TermId) => void,
+    onStarted: (space: SpaceKey, terminal: TermId, instance: string | null) => void,
   ) {
     if (space === null || busyRef.current) return;
     busyRef.current = true;
@@ -114,12 +114,12 @@ export function useSpawnSources(
     setStarting(key);
     setSpawnError(null);
     port.spawnTerminal(space.hostId, space.path, source).then(
-      (terminal) => {
+      (spawned) => {
         if (generation.current !== mine) return;
         busyRef.current = false;
         refreshOwed.current = false;
         setStarting(null);
-        onStarted(space, terminal);
+        onStarted(space, spawned.terminal, spawned.instance);
       },
       (error: unknown) => {
         if (generation.current !== mine) return;

@@ -19,7 +19,7 @@ use combine_protocol::{
     ErrorCode, ErrorMessage, GetExecutionManifest, GetPanel, GetPanelResult, HostId,
     JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelApproved, PanelClosed, PanelReopened,
     PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus,
-    Renderer, ReopenPanel, ReportRender, RequestId, SpacePlugins, TermId,
+    Renderer, ReopenPanel, ReportRender, RequestId, SpacePlugins, SubscriptionDelivery, TermId,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -75,6 +75,7 @@ use streams::{StreamHost, StreamWake};
 mod picker;
 mod prompt;
 mod streams;
+mod subscription;
 
 pub use streams::StreamParts;
 
@@ -472,6 +473,8 @@ struct Server {
     terminal_calls: TerminalCalls,
     /// The agents' event subscriptions: core decides, this loop runs the sends.
     delivery: EventDelivery,
+    /// The subscribed terminals as the last `terminals` push showed them.
+    subscribed_pushed: BTreeMap<String, SubscriptionDelivery>,
     /// The prompt sends running beside the loop, each abortable.
     delivering: Delivering,
     /// How to cancel each send in `delivering`.
@@ -720,6 +723,7 @@ pub async fn serve_watched(
         terminal_actions: TerminalActions::new(),
         terminal_calls: FuturesUnordered::new(),
         delivery,
+        subscribed_pushed: BTreeMap::new(),
         delivering: FuturesUnordered::new(),
         send_aborts: BTreeMap::new(),
         prompt_calls: BTreeMap::new(),
@@ -1123,7 +1127,10 @@ impl Server {
                         FlushAt::At(at) => self.arm(at),
                     }
                 }
-                Wake::Spawned(ticket, result) => self.spawns.apply_spawned(ticket, result),
+                Wake::Spawned(ticket, result) => {
+                    let instance = self.driver.backend().instance();
+                    self.spawns.apply_spawned(ticket, result, instance)
+                }
                 Wake::TerminalAction(ticket, result) => {
                     self.terminal_actions.apply_result(ticket, result)
                 }
@@ -1419,6 +1426,7 @@ impl Server {
                         TerminalAction::Remove,
                     ),
                     ClientMessage::SendPrompt(prompt) => self.send_prompt(conn, prompt),
+                    ClientMessage::EndSubscription(end) => self.end_subscription(conn, end),
                     ClientMessage::ReportRender(report) => self.report_render(conn, report),
                     ClientMessage::McpOpen(open) => self.mcp_open(conn, open),
                     ClientMessage::Mcp(mcp) => self.mcp_message(conn, mcp.message),
@@ -1766,7 +1774,7 @@ impl Server {
         }
     }
 
-    /// Queues an end or remove reply for `conn`, and disconnects it when it has left more than
+    /// Queues an end, remove, prompt or end-subscription reply for `conn`, and disconnects it when it has left more than
     /// `watch_answer_limit` of them unread.
     fn queue_terminal_out(&mut self, conn: ConnectionId, message: DaemonMessage) {
         let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) else {
@@ -3474,6 +3482,7 @@ impl Server {
                 .map_err(|error| {
                     ServeError::State(format!("cannot extend the ID reservation: {error}"))
                 })?;
+            self.mark_subscription_changes();
             let now = self.clock.now();
             self.arm_status_push(now);
             self.arm_event_flush(now);
@@ -3515,13 +3524,23 @@ impl Server {
             let mut batch: Vec<DaemonMessage> = state
                 .answers
                 .iter()
-                .map(|request| DaemonMessage::Terminals(self.terminals.snapshot(Some(*request))))
+                .map(|request| {
+                    DaemonMessage::Terminals(subscription::terminals_snapshot(
+                        &self.terminals,
+                        &self.delivery,
+                        Some(*request),
+                    ))
+                })
                 .collect();
             let status_due = state.status_stale
                 && status_push(state.terminals_sent, self.options.status_push_interval, now)
                     == StatusPush::Now;
             if (state.stale || status_due) && batch.is_empty() {
-                batch.push(DaemonMessage::Terminals(self.terminals.snapshot(None)));
+                batch.push(DaemonMessage::Terminals(subscription::terminals_snapshot(
+                    &self.terminals,
+                    &self.delivery,
+                    None,
+                )));
             }
             if !batch.is_empty() {
                 state.status_stale = false;

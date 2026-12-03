@@ -2,12 +2,10 @@ import { describe, expect, it } from 'vitest';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
 import type { LastAgent } from '../../src/model/lastAgent';
-import type { PluginEntry, SpacePlugins } from '../../src/model/panels';
 import {
   DESCRIBE_MAX_LENGTH,
   NO_AGENT_TERMINAL,
   NO_FOCUSED_AGENT,
-  NO_PLUGINS,
   NO_PROMPT_PORT,
   NO_SPAWN,
   changedRecipientText,
@@ -16,39 +14,10 @@ import {
   describeRequest,
   herdrOption,
   pinTarget,
-  pluginOption,
   sameDescribe,
   sameRecipient,
 } from '../../src/model/tileChooser';
 import { agent, terminal } from '../support/snapshots';
-
-const listing = (plugins: PluginEntry[], skipped: SpacePlugins['skipped'] = []): SpacePlugins => ({
-  space: '/work',
-  plugins,
-  skipped,
-  settings: { state: 'loaded', values: new Map(), reason: null },
-});
-
-const plugin: PluginEntry = {
-  name: 'gh',
-  major: 1,
-  release: '1.0.0',
-  scope: 'host',
-  description: null,
-  availability: 'available',
-  message: null,
-  types: [],
-};
-
-describe('pluginOption', () => {
-  it('plugin_option_is_disabled_only_for_an_arrived_empty_listing', () => {
-    expect(pluginOption(null)).toEqual({ enabled: true });
-    expect(pluginOption(listing([]))).toEqual({ enabled: false, reason: NO_PLUGINS });
-    expect(pluginOption(listing([plugin]))).toEqual({ enabled: true });
-    expect(pluginOption(listing([], [{ plugin: 'old', reason: 'bad' }]))).toEqual({ enabled: true });
-    expect(NO_PLUGINS).toBe('No plugins installed');
-  });
-});
 
 describe('herdrOption', () => {
   it('is_disabled_without_a_spawn_port', () => {

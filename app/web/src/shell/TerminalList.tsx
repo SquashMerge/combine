@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useId, useRef } from 'react';
 import { type Seen, agentBadge, seenTurn, terminalKey } from '../model/agent';
 import {
   type HostView,
@@ -60,6 +60,7 @@ export function TerminalList({
   // The button a press began on, with its action and the session of its list, kept until a click.
   // A button that outlived a change of either (it shouldn't, being keyed on both) answers for the
   // session it was pressed in, and does nothing if its action changed under the press.
+  const markIds = useId();
   const pressed = useRef<{
     button: Element;
     action: TerminalActionKind;
@@ -88,6 +89,8 @@ export function TerminalList({
         // focus to it in the same render that marks it busy, and a disabled button can't take it.
         const busyNow =
           host.hostId !== null && busy?.has(terminalKey(host.hostId, terminal.id)) === true;
+        const marked = live && terminal.subscribed !== null;
+        const markId = `${markIds}-${terminal.id}`;
         return (
           <li
             key={terminal.id}
@@ -99,6 +102,7 @@ export function TerminalList({
             <button
               type="button"
               className="terminal-entry"
+              aria-describedby={marked ? markId : undefined}
               data-agent={badge?.state}
               aria-label={`${terminal.name}, ${terminal.command}, ${terminal.state}${badge === null ? '' : `, agent ${badge.text}`}`}
               onClick={() => onSelectTerminal(space.key, terminal.id)}
@@ -118,6 +122,18 @@ export function TerminalList({
                 </span>
               )}
             </button>
+            {marked && (
+              <span
+                id={markId}
+                className="events-mark"
+                data-events-mark={terminal.subscribed ?? undefined}
+                role="img"
+                aria-label="Combine types events here"
+                title="Combine types events here"
+              >
+                ↯
+              </span>
+            )}
             {action !== null && wording !== null && session !== null && (
               <button
                 // A new session or action (End becoming Remove when the program exits) replaces the

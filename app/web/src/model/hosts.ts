@@ -32,6 +32,9 @@ export interface AgentView {
   turn: DecimalU64;
 }
 
+/** How an event subscription delivers into a terminal. */
+export type SubscriptionDelivery = 'prompt' | 'stream';
+
 export interface TerminalSummary {
   id: TermId;
   name: string;
@@ -39,6 +42,8 @@ export interface TerminalSummary {
   state: TerminalState;
   /** `null` when the program has made no report, so the row shows no agent badge. */
   agent: AgentView | null;
+  /** The delivery of the subscription that types into the terminal, `null` when none does. */
+  subscribed: SubscriptionDelivery | null;
 }
 
 export interface SpaceView {
@@ -162,6 +167,11 @@ function parseAgent(value: unknown, what: string): AgentView | null {
   };
 }
 
+function parseSubscribed(value: unknown, what: string): SubscriptionDelivery | null {
+  if (value === null || value === 'prompt' || value === 'stream') return value;
+  throw new ModelError(`${what} must be null, "prompt" or "stream"`);
+}
+
 function parseTerminal(value: unknown, what: string): TerminalSummary {
   const r = asRecord(value, what);
   const state = str(r['state'], `${what}.state`);
@@ -174,6 +184,7 @@ function parseTerminal(value: unknown, what: string): TerminalSummary {
     command: str(r['command'], `${what}.command`),
     state: state as TerminalState,
     agent: parseAgent(r['agent'], `${what}.agent`),
+    subscribed: parseSubscribed(r['subscribed'], `${what}.subscribed`),
   };
 }
 

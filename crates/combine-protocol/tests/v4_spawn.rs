@@ -11,8 +11,7 @@ const LIST_JSON: &str = r#"{"type":"list_templates","request":9,"space":"/Users/
 const SHELL_JSON: &str = r#"{"type":"spawn_terminal","request":10,"space":"/Users/me/src/trellis","source":{"type":"shell"}}"#;
 const TEMPLATE_JSON: &str = r#"{"type":"spawn_terminal","request":11,"space":"/Users/me/src/trellis","source":{"type":"template","panel":"claude","hash":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}"#;
 const TEMPLATES_JSON: &str = r#"{"type":"templates","request":9,"space":"/Users/me/src/trellis","templates":[{"panel":"claude","title":"Claude","slot":"claude","argv":["claude","--resume"],"env":{"FOO":"bar"},"cwd":"src","hash":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}],"skipped":[{"panel":"notes","reason":"not a terminal panel"}],"error":null}"#;
-const SPAWNED_JSON: &str =
-    r#"{"type":"spawned","request":11,"space":"/Users/me/src/trellis","terminal":"t12"}"#;
+const SPAWNED_JSON: &str = r#"{"type":"spawned","request":11,"space":"/Users/me/src/trellis","terminal":"t12","instance":"4bcff4a58f4d97d505396e5a43a807e6"}"#;
 const ERROR_JSON: &str =
     r#"{"type":"error","code":"cwd_refused","message":"no","request":11,"attachment":null}"#;
 const CHANGED_JSON: &str = r#"{"type":"error","code":"template_changed","message":"the panel claude changed since it was listed; review it and choose again","request":11,"attachment":null}"#;
@@ -137,6 +136,7 @@ fn spawned_round_trips() {
             request: RequestId(11),
             space: s(SPACE),
             terminal: TermId(s("t12")),
+            instance: Some(s("4bcff4a58f4d97d505396e5a43a807e6")),
         })
     );
     assert_eq!(message.type_name(), "spawned");

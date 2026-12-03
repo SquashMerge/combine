@@ -170,6 +170,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::TerminalEnded(_)
             | DaemonMessage::TerminalRemoved(_)
             | DaemonMessage::PromptSent(_)
+            | DaemonMessage::SubscriptionEnded(_)
             | DaemonMessage::McpOpened(_)
             | DaemonMessage::Mcp(_)
             | DaemonMessage::Data(_) => return None,

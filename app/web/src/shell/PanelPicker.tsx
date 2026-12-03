@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent } from 'react';
 import type { HostId } from '../model/ids';
 import type { PanelTypeListing, SettingsListing, SpacePlugins } from '../model/panels';
-import { neededParams, pickerGroups } from '../model/pluginPicker';
+import { EVENTS_REFERENCE } from '../model/builtInPanels';
+import { builtInGroups, neededParams, pickerGroups } from '../model/pluginPicker';
 import type { PanelPort } from '../ipc/port';
 import { PanelParamsForm } from './PanelParamsForm';
 import { addButtonOf, giveFocusTo } from './dialogFocus';
@@ -45,6 +46,7 @@ function failureText(error: unknown): string {
 
 /** Where a type of the dialog's plugins stands in the latest listing: its refusal, or null when it can be placed. */
 function refusalFor(listing: SpacePlugins | null, reference: string): string | null {
+  if (reference === EVENTS_REFERENCE) return null;
   for (const plugin of listing?.plugins ?? []) {
     if (plugin.types.some((type) => type.reference === reference)) {
       return plugin.availability === 'available' ? null : (plugin.message ?? 'The plugin is not available.');
@@ -84,7 +86,8 @@ export function PanelPicker({
 
   const busy = placing !== null || formBusy;
   const loading = listing === null || listing.settings.state === 'loading';
-  const groups = listing === null ? [] : pickerGroups(listing);
+  const groups = listing === null ? [] : [...pickerGroups(listing), ...builtInGroups()];
+  const noPlugins = listing !== null && pickerGroups(listing).length === 0;
 
   useEffect(() => {
     mounted.current = true;
@@ -235,7 +238,7 @@ export function PanelPicker({
         ) : (
           <>
             {loading && <p className="panel-picker-note">Reading the space's plugins and settings…</p>}
-            {listing !== null && groups.length === 0 && (
+            {noPlugins && (
               <p className="panel-picker-note">No plugins installed. Install one with combine plugin install.</p>
             )}
             {waiting !== null && <p className="panel-picker-note">{waiting}</p>}

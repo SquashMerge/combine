@@ -76,8 +76,8 @@ pub enum ErrorCode {
     /// The daemon couldn't decode a client frame. The daemon closes.
     Malformed,
     /// Sent in place of `attached` for a terminal the backend doesn't have, and
-    /// for an `end_terminal`, `remove_terminal` or `send_prompt` naming a
-    /// terminal the space or host doesn't list.
+    /// for an `end_terminal`, `remove_terminal`, `send_prompt` or
+    /// `end_subscription` naming a terminal the space or host doesn't list.
     UnknownTerminal,
     /// The backend couldn't attach. Sent in place of `attached`.
     AttachFailed,
@@ -200,6 +200,10 @@ pub struct Spawned {
     pub request: RequestId,
     pub space: String,
     pub terminal: TermId,
+    /// The backend instance that started the terminal, as `terminals.backend.instance` names it;
+    /// `null` when the backend names none. Always present on the wire.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub instance: Option<String>,
 }
 
 /// A space's panels, for a connection watching its layout. With
@@ -378,6 +382,16 @@ pub struct PromptSent {
     pub outcome: PromptOutcome,
 }
 
+/// The terminal's subscription is ended, answering an `end_subscription` with
+/// that `request`. `ended` is false when it had none. It is control traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionEnded {
+    pub request: RequestId,
+    pub space: String,
+    pub terminal: TermId,
+    pub ended: bool,
+}
+
 /// The terminal was removed, answering a `remove_terminal` with that
 /// `request`. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -521,6 +535,7 @@ pub enum DaemonMessage {
     TerminalEnded(TerminalEnded),
     TerminalRemoved(TerminalRemoved),
     PromptSent(PromptSent),
+    SubscriptionEnded(SubscriptionEnded),
     McpOpened(McpOpened),
     /// One JSON-RPC message from the daemon's MCP server.
     Mcp(Mcp),
@@ -563,6 +578,7 @@ impl DaemonMessage {
             Self::TerminalEnded(_) => "terminal_ended",
             Self::TerminalRemoved(_) => "terminal_removed",
             Self::PromptSent(_) => "prompt_sent",
+            Self::SubscriptionEnded(_) => "subscription_ended",
             Self::McpOpened(_) => "mcp_opened",
             Self::Mcp(_) => "mcp",
             Self::Started(_) => "started",
@@ -604,7 +620,7 @@ impl DaemonMessage {
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
     /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
     /// `panel_created`, `setting_saved`, `space_plugins`, `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
-    /// `prompt_sent`, `mcp_opened` and `mcp`) is queued ahead of output.
+    /// `prompt_sent`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {
         match self {
             Self::Gap(gap) if gap.request.is_none() => Some(gap.attachment),

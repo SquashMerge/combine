@@ -33,6 +33,19 @@ pub struct TerminalInfo {
     /// Always present on the wire.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub agent: Option<AgentInfo>,
+    /// `null` when no subscription types into the terminal. Always present on the wire.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub subscribed: Option<SubscriptionDelivery>,
+}
+
+/// The delivery of the event subscription that types into a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionDelivery {
+    /// Events are typed into the terminal as prompts.
+    Prompt,
+    /// Reserved for streamed delivery (#176); no daemon sends it yet.
+    Stream,
 }
 
 /// What an agent program says it is doing.

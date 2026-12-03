@@ -83,6 +83,12 @@ describe('parseHostsSnapshot', () => {
     ['a bad agent kind', (j: any) => (j.hosts[0].spaces[0].terminals[0].agent.kind = 'rude')],
     ['progress 101', (j: any) => (j.hosts[0].spaces[0].terminals[0].agent.progress = 101)],
     ['fractional progress', (j: any) => (j.hosts[0].spaces[0].terminals[0].agent.progress = 1.5)],
+    ['missing subscribed', (j: any) => delete j.hosts[0].spaces[0].terminals[0].subscribed],
+    [
+      'an unknown subscription delivery',
+      (j: any) => (j.hosts[0].spaces[0].terminals[0].subscribed = 'push'),
+    ],
+    ['a boolean subscribed', (j: any) => (j.hosts[0].spaces[0].terminals[0].subscribed = true)],
     ['missing spacesLive', (j: any) => delete j.hosts[0].spacesLive],
     ['non-boolean spacesLive', (j: any) => (j.hosts[0].spacesLive = 'yes')],
     ['missing connectionNumber', (j: any) => delete j.hosts[0].connectionNumber],
@@ -125,6 +131,18 @@ describe('parseHostsSnapshot', () => {
     expect([mac?.spacesLive, mac?.connectionNumber]).toEqual([true, '1']);
     expect([mini?.spacesLive, mini?.connectionNumber]).toEqual([false, '0']);
     expect(parseHostsSnapshot(fixture).hosts.map(isLive)).toEqual([true, false, false, false, false]);
+  });
+
+  it('reads the subscription delivery', () => {
+    const [mac] = parseHostsSnapshot(fixture).hosts;
+    expect(mac?.spaces[0]?.terminals.map((t) => t.subscribed)).toEqual(['prompt', null]);
+    const json = clone();
+    json.hosts[0].spaces[0].terminals[1].subscribed = 'stream';
+    expect(parseHostsSnapshot(json).hosts[0]?.spaces[0]?.terminals[1]?.subscribed).toBe('stream');
+    json.hosts[0].spaces[0].terminals[1].subscribed = 'push';
+    expect(() => parseHostsSnapshot(json)).toThrow(
+      'snapshot.hosts[0].spaces[0].terminals[1].subscribed must be null, "prompt" or "stream"',
+    );
   });
 
   it('a bad agent state is refused without quoting it', () => {

@@ -109,6 +109,7 @@ pub enum IpcSpawnEvent {
         request: DecimalU64,
         space: String,
         terminal: String,
+        instance: Option<String>,
     },
     Error {
         host_id: String,
@@ -134,6 +135,7 @@ fn spawn_event(host_id: &HostId, reply: SpawnReply) -> IpcSpawnEvent {
             request: spawned.request.into(),
             space: spawned.space,
             terminal: spawned.terminal.0,
+            instance: spawned.instance,
         },
         SpawnReply::Error {
             request,
@@ -295,6 +297,16 @@ mod tests {
                     request: RequestId(8),
                     space: "/work".to_string(),
                     terminal: TermId("hc:t12".to_string()),
+                    instance: Some("4bcff4a58f4d97d505396e5a43a807e6".to_string()),
+                }),
+            ),
+            (
+                "spawned_unknown_instance",
+                SpawnReply::Spawned(Spawned {
+                    request: RequestId(11),
+                    space: "/work".to_string(),
+                    terminal: TermId("hc:t13".to_string()),
+                    instance: None,
                 }),
             ),
             (
@@ -350,6 +362,7 @@ mod tests {
                 "error",
                 "sources",
                 "spawned",
+                "spawned_unknown_instance",
                 "templates"
             ]
         );

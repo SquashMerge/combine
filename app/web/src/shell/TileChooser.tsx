@@ -2,7 +2,6 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react';
 import type { PromptPort, SpawnPort } from '../ipc/port';
 import type { HostId, TermId } from '../model/ids';
-import type { SpacePlugins } from '../model/panels';
 import type { SpaceKey } from '../model/space';
 import {
   DESCRIBE_MAX_LENGTH,
@@ -11,7 +10,6 @@ import {
   changedRecipientText,
   describeRequest,
   herdrOption,
-  pluginOption,
   sameDescribe,
   sameRecipient,
 } from '../model/tileChooser';
@@ -27,8 +25,6 @@ interface TileChooserProps {
   tile: string;
   /** The host is connected, for the Herdr step's listing. */
   connected: boolean;
-  /** The space's listing as the host last sent it; null until it has. */
-  listing: SpacePlugins | null;
   /** Absent when the app can't start terminals: the Herdr option is disabled. */
   spawnPort?: SpawnPort;
   /** Absent when the app can't send a prompt: the Describe option is disabled. */
@@ -49,7 +45,7 @@ interface TileChooserProps {
   waiting: boolean;
   /** Plugin was chosen: the caller closes the chooser and opens the picker. `byKey` says the keyboard chose it. */
   onPlugin: (byKey: boolean, opener: Element | null) => void;
-  onSpawned: (terminal: TermId) => void;
+  onSpawned: (terminal: TermId, instance: string | null) => void;
   onSent: () => void;
   onUnsubmitted: (label: string) => void;
   onClose: () => void;
@@ -98,7 +94,7 @@ interface HerdrStepProps {
   heldKeyClick: (event: MouseEvent<HTMLButtonElement>) => boolean;
   onItemKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
   onBusy: (busy: boolean) => void;
-  onSpawned: (terminal: TermId) => void;
+  onSpawned: (terminal: TermId, instance: string | null) => void;
 }
 
 /** The Shell and the space's templates, as the rail's Add terminal menu lists them. */
@@ -149,9 +145,9 @@ function HerdrStep({
         onItemKeyDown={onItemKeyDown}
         onPick={(event, key, source) => {
           if (heldKeyClick(event)) return;
-          sources.choose(key, source, (_space, terminal) => {
+          sources.choose(key, source, (_space, terminal, instance) => {
             giveFocusTo(dialog.current, addButtonOf(tile) ?? outsideTerminal(opener.current));
-            onSpawned(terminal);
+            onSpawned(terminal, instance);
           });
         }}
       />
@@ -168,7 +164,6 @@ export function TileChooser({
   space,
   tile,
   connected,
-  listing,
   spawnPort,
   promptPort,
   describeNow,
@@ -207,7 +202,6 @@ export function TileChooser({
 
   const busy = starting || sending;
   const herdr = herdrOption(spawnPort !== undefined);
-  const plugin = pluginOption(listing);
   const describe: DescribeOption =
     promptPort === undefined ? { enabled: false, reason: NO_PROMPT_PORT } : shown;
   const request = describeRequest(tile, text);
@@ -507,8 +501,9 @@ export function TileChooser({
     {
       key: 'plugin',
       title: 'Plugin',
-      detail: 'A panel from an installed plugin',
-      reason: plugin.enabled ? null : plugin.reason,
+      detail: 'A built-in panel or one from an installed plugin',
+      // Always enabled: the picker offers the built-in Events panel even with no plugin installed.
+      reason: null,
       pick: (event) => onPlugin(event.detail === 0, opener.current),
     },
     {

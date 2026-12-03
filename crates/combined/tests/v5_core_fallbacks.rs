@@ -217,6 +217,26 @@ fn v13_send_prompt_gets_invalid_request_from_core() {
 }
 
 #[test]
+fn v15_end_subscription_gets_invalid_request_from_core() {
+    let end = wire::ClientMessage::EndSubscription(wire::EndSubscription {
+        request: wire::RequestId(51),
+        space: "/work/repo".to_string(),
+        terminal: wire::TermId("fake:t1".to_string()),
+    });
+    let mut core = core();
+    let connection = core.connect();
+    core.client_message(connection, end, Millis(0));
+    assert_eq!(
+        core.pull(connection, usize::MAX, Millis(0)),
+        vec![error(
+            "end_subscription is answered by the server, not by core",
+            51
+        )]
+    );
+    assert!(core.take_effects().is_empty());
+}
+
+#[test]
 fn v11_result_manifest_and_approval_requests_get_invalid_request_from_core() {
     let requests = [
         (

@@ -6,7 +6,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use combine_protocol::{HostId, TermId};
+use combine_protocol::{HostId, SubscriptionDelivery, TermId};
 use combined::core::{
     check_emit, check_patterns, check_prompt_text, classify_topic, escape_text, event_line,
     one_line_json, pattern_matches, prompt_header, unverified_app_message, AppendTime, BuiltIn,
@@ -969,6 +969,50 @@ fn unsubscribe_and_channel_end_cancel_the_send() {
     assert_eq!(results(&mut rig), ["cancelled", "cancelled"]);
     assert!(rig.d.view().subscriptions.is_empty());
     assert!(rig.d.view().slots.iter().all(|slot| slot.cancelled));
+}
+
+#[test]
+fn delivery_of_names_prompt_for_a_subscribed_terminal() {
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Working));
+    rig.status("b", Some(AgentState::Working));
+    assert_eq!(rig.d.delivery_of(&term("a")), None);
+    rig.sub("a", &["agent/*"]);
+    assert_eq!(
+        rig.d.delivery_of(&term("a")),
+        Some(SubscriptionDelivery::Prompt)
+    );
+    assert_eq!(rig.d.delivery_of(&term("b")), None);
+    assert_eq!(
+        rig.d.subscribed(),
+        BTreeMap::from([("fake:a".to_owned(), SubscriptionDelivery::Prompt)])
+    );
+}
+
+#[test]
+fn subscribed_matches_tracks_subscribe_unsubscribe_and_end_channel() {
+    let mut rig = Rig::new();
+    rig.status("a", Some(AgentState::Working));
+    rig.status("b", Some(AgentState::Working));
+    let mut shown = BTreeMap::new();
+    assert!(rig.d.subscribed_matches(&shown));
+    rig.try_sub("a", 1, &["agent/*"], 0).unwrap();
+    assert!(!rig.d.subscribed_matches(&shown));
+    shown = rig.d.subscribed();
+    assert!(rig.d.subscribed_matches(&shown));
+    rig.try_sub("a", 1, &["agent/y"], 1).unwrap();
+    assert!(rig.d.subscribed_matches(&shown));
+    rig.try_sub("b", 2, &["agent/*"], 1).unwrap();
+    assert!(!rig.d.subscribed_matches(&shown));
+    shown = rig.d.subscribed();
+    assert!(rig.d.subscribed_matches(&shown));
+    assert!(rig.d.unsubscribe(&term("a")));
+    assert!(!rig.d.subscribed_matches(&shown));
+    shown = rig.d.subscribed();
+    assert!(rig.d.subscribed_matches(&shown));
+    rig.d.end_channel(ConnectionId(2));
+    assert!(!rig.d.subscribed_matches(&shown));
+    assert!(rig.d.subscribed_matches(&BTreeMap::new()));
 }
 
 #[test]

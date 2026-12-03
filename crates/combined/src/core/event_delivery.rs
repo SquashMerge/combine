@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use combine_protocol::TermId;
+use combine_protocol::{SubscriptionDelivery, TermId};
 use serde::Deserialize;
 
 use super::effects::ConnectionId;
@@ -942,6 +942,34 @@ impl EventDelivery {
             text,
         });
         Ok(PromptStart::Started(ticket))
+    }
+
+    /// The delivery of the terminal's subscription, `None` when it has none. Every subscription
+    /// types prompts today.
+    pub fn delivery_of(&self, terminal: &TermId) -> Option<SubscriptionDelivery> {
+        self.subs
+            .contains_key(&terminal.0)
+            .then_some(SubscriptionDelivery::Prompt)
+    }
+
+    /// Every subscribed terminal's ID with its delivery, in ID order.
+    pub fn subscribed(&self) -> BTreeMap<String, SubscriptionDelivery> {
+        self.subs
+            .keys()
+            .map(|key| (key.clone(), SubscriptionDelivery::Prompt))
+            .collect()
+    }
+
+    /// Whether [`subscribed`](Self::subscribed) would equal `shown`, without building it.
+    pub fn subscribed_matches(&self, shown: &BTreeMap<String, SubscriptionDelivery>) -> bool {
+        self.subs.len() == shown.len()
+            && self
+                .subs
+                .keys()
+                .zip(shown)
+                .all(|(key, (shown_key, delivery))| {
+                    key == shown_key && *delivery == SubscriptionDelivery::Prompt
+                })
     }
 
     /// Ends the terminal's subscription. Whether it had one.

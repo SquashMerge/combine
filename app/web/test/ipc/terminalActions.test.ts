@@ -61,7 +61,14 @@ describe('createTauriTerminalActionPort', () => {
 
   it('sends exactly the arguments in terminal-action-args.json, which the Rust side is invoked with', async () => {
     invoke.mockImplementation(async (command: string) => {
-      const kind = command === 'end_terminal' ? 'ended' : command === 'send_prompt' ? 'prompt_sent' : 'removed';
+      const kind =
+        command === 'end_terminal'
+          ? 'ended'
+          : command === 'send_prompt'
+            ? 'prompt_sent'
+            : command === 'end_subscription'
+              ? 'subscription_ended'
+              : 'removed';
       queueMicrotask(() => reply({ ...fixture[kind], request: '6' }));
       return '6';
     });
@@ -70,6 +77,9 @@ describe('createTauriTerminalActionPort', () => {
       if (command === 'send_prompt') {
         const a = spec.args as { hostId: HostId; terminal: TermId; text: string; expected: typeof SESSION };
         await port.sendPrompt(a.hostId, a.terminal, a.text, a.expected);
+      } else if (command === 'end_subscription') {
+        const a = spec.args as { hostId: HostId; space: string; terminal: TermId; expected: typeof SESSION };
+        await port.endSubscription(a.hostId, a.space, a.terminal, a.expected);
       } else {
         const a = spec.args as { hostId: HostId; space: string; terminal: TermId; expected: typeof SESSION };
         const call = command === 'end_terminal' ? port.endTerminal : port.removeTerminal;
@@ -77,7 +87,12 @@ describe('createTauriTerminalActionPort', () => {
       }
       expect(invoke).toHaveBeenLastCalledWith(command, spec.args);
     }
-    expect(Object.keys(args.commands).sort()).toEqual(['end_terminal', 'remove_terminal', 'send_prompt']);
+    expect(Object.keys(args.commands).sort()).toEqual([
+      'end_subscription',
+      'end_terminal',
+      'remove_terminal',
+      'send_prompt',
+    ]);
   });
 
   it('send_prompt_invokes_with_the_webview_arguments_and_resolves_the_outcome', async () => {
@@ -105,6 +120,51 @@ describe('createTauriTerminalActionPort', () => {
       return '10';
     });
     await expect(port.sendPrompt(hostId, terminal, 'x', SESSION)).rejects.toMatchObject({
+      code: null,
+      message: 'Unexpected reply from the host.',
+    });
+  });
+
+  it('end_subscription_invokes_with_the_webview_arguments_and_resolves_ended', async () => {
+    invoke.mockImplementation(async () => {
+      queueMicrotask(() => reply({ ...fixture['subscription_ended'], request: '12' }));
+      return '12';
+    });
+    const port = createTauriTerminalActionPort();
+    await expect(port.endSubscription(hostId, '/work', terminal, SESSION)).resolves.toBe(true);
+    invoke.mockImplementation(async () => {
+      queueMicrotask(() => reply({ ...fixture['subscription_ended'], ended: false, request: '12' }));
+      return '12';
+    });
+    await expect(port.endSubscription(hostId, '/work', terminal, SESSION)).resolves.toBe(false);
+    expect(invoke).toHaveBeenCalledWith('end_subscription', {
+      hostId,
+      space: '/work',
+      terminal,
+      expected: SESSION,
+    });
+  });
+
+  it('an end_subscription error rejects with its code, and an unrelated reply is unexpected', async () => {
+    invoke.mockImplementation(async () => {
+      reply({
+        ...fixture['error'],
+        code: 'unknown_terminal',
+        message: 'the space lists no such terminal',
+        request: '13',
+      });
+      return '13';
+    });
+    const port = createTauriTerminalActionPort();
+    await expect(port.endSubscription(hostId, '/work', terminal, SESSION)).rejects.toMatchObject({
+      code: 'unknown_terminal',
+      message: 'the space lists no such terminal',
+    });
+    invoke.mockImplementation(async () => {
+      reply({ ...fixture['ended'], request: '14' });
+      return '14';
+    });
+    await expect(port.endSubscription(hostId, '/work', terminal, SESSION)).rejects.toMatchObject({
       code: null,
       message: 'Unexpected reply from the host.',
     });

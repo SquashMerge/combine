@@ -7,7 +7,7 @@ use std::fmt;
 
 use combine_protocol::{
     AgentKind, AgentState, AttachmentId, BackendGeneration, Cursor, Epoch, HostId,
-    OwnershipGeneration, RequestId, Seq, TermId,
+    OwnershipGeneration, RequestId, Seq, SubscriptionDelivery, TermId,
 };
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -228,6 +228,9 @@ pub struct TerminalSummary {
     pub state: TerminalState,
     /// The program's own status report, `null` when it has made none. Always serialized.
     pub agent: Option<AgentView>,
+    /// The delivery of the event subscription typing into the terminal, `null` when none does.
+    /// Always serialized.
+    pub subscribed: Option<SubscriptionDelivery>,
 }
 
 /// A terminal program's self-reported status. The titles, `app` and `changed_ms` of the wire's
@@ -446,6 +449,7 @@ mod tests {
         command: &str,
         state: TerminalState,
         agent: Option<AgentView>,
+        subscribed: Option<SubscriptionDelivery>,
     ) -> TerminalSummary {
         TerminalSummary {
             id: TermId(id.to_string()),
@@ -453,6 +457,7 @@ mod tests {
             command: command.to_string(),
             state,
             agent,
+            subscribed,
         }
     }
 
@@ -481,8 +486,8 @@ mod tests {
                                 progress: Some(40),
                                 msg: Some("Allow Bash?".to_string()),
                                 turn: DecimalU64(3),
-                            })),
-                            terminal("hc:t9", "prime-1", "prime-agent run", TerminalState::Running, None),
+                            }), Some(SubscriptionDelivery::Prompt)),
+                            terminal("hc:t9", "prime-1", "prime-agent run", TerminalState::Running, None, None),
                         ],
                     }],
                     true,
