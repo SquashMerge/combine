@@ -17,7 +17,7 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
   - No new error code. A new "Version 15 messages" block holds the details.
 - **The listing follows subscriptions.**
   - Whenever a terminal's `subscribed` changes, every connection watching terminals gets a fresh `terminals` at once. That covers every way a subscription starts or ends: `subscribe_events`, `unsubscribe_events`, `end_subscription`, a closed MCP channel, the terminal's exit or loss, its status or verified agent going, a send answered unknown, finished or another machine's.
-  - For `end_subscription`, the push reaches the requester before `subscription_ended`, in the same flush.
+  - For `end_subscription`, before `subscription_ended` a requester that watches terminals receives a listing built no earlier than the end. It shows the terminal unsubscribed, or the replacement when a new subscription took its place before the flush; clients render the listing, not the reply.
 - **The navigator's mark and Stop events.**
   - A subscribed terminal's row shows a mark, "Combine types events here".
   - The palette offers "Stop events: <terminal>" for each subscribed terminal of the selected space, on End terminal…'s terms, and it sends `end_subscription`.
@@ -877,7 +877,7 @@ Every machine that runs agents runs a daemon that listens only on a local Unix s
   - **`subscribed`.** The delivery of the event subscription that types into the terminal (one per terminal, Delivery to agents).
     - `prompt` is an agent subscription whose events are typed as prompts; `null` means none.
     - `stream` is reserved for streamed delivery (#176), and no daemon sends it yet; clients and decoders accept it.
-    - Whenever a terminal's `subscribed` changes, for any reason a subscription starts or ends (Space events, How long), every connection watching terminals gets a fresh `terminals` at once, not under the 250 ms status throttle. A replacing `subscribe_events` that leaves the terminal subscribed changes nothing a client is shown.
+    - Whenever a terminal's `subscribed` changes, for any reason a subscription starts or ends (Space events, How long), every connection watching terminals gets a fresh `terminals` at once, not under the 250 ms status throttle. A replacing `subscribe_events` that leaves the terminal subscribed changes nothing a client is shown. Each listing is built from the subscriptions when it is written, so an end and a new subscription between two listings can show no change (Order, below).
   - **`end_subscription`.** It ends the subscription of a terminal in the space this connection watches (`watch_layout`), whoever made it: the app's "Stop events".
     - The daemon checks, in this order, as for `end_terminal`:
       1. the host lists the space, else `unknown_space` (`the host lists no such space`);
@@ -886,7 +886,9 @@ Every machine that runs agents runs a daemon that listens only on a local Unix s
     - It then ends the terminal's subscription, if any, at once and with no backend call, through the same path as `unsubscribe_events`: a send in flight is cancelled, and its delivery is logged as cancelled.
     - It answers `subscription_ended` with the `request`, the `space` and the `terminal` as the request named them, and `ended`: true when a subscription ended, false when the terminal had none, which isn't an error.
     - The agent isn't told; its next `subscribe_events` starts a new subscription.
-  - **Order.** A flush writes a connection's `terminals` before its end, remove, prompt and end-subscription replies. So when `ended` is true, a requesting connection that watches terminals receives the `terminals` push reporting `subscribed: null` before `subscription_ended`, in the same flush.
+  - **Order.** A flush writes a connection's `terminals` (a push, or a `watch_terminals` answer due in that flush) before its end, remove, prompt and end-subscription replies.
+    - So before `subscription_ended`, a requesting connection that watches terminals receives a listing built no earlier than the end. It reports `subscribed: null`, unless a new subscription replaced the ended one before the flush; then it shows the replacement.
+    - `ended: true` says the subscription the request named has ended, not that the terminal is unsubscribed now. Clients render the listing, not the reply.
   - **Replies.** `subscription_ended` and these errors join the queue that `terminal_ended`, `terminal_removed` and `prompt_sent` use: a connection that leaves more than 16 of them unflushed is disconnected (Version 13 messages). There is no in-flight limit, since nothing waits.
   - **`spawned`'s `instance`.** The backend instance that started the terminal. It doesn't change while the daemon runs, so it is the instance the daemon held when it accepted the `spawn_terminal`. A client that has meanwhile reconnected to another instance can tell the terminal ID belongs to the old one (The tile chooser (#194)).
   - **Deferred.** A client's watch of a space's events (`watch_events`, `unwatch_events` and the `events` push, from the space event bus proposal) is not part of this version. It comes with the first client panel that needs a space's events.

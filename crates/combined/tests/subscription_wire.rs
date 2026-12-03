@@ -28,7 +28,16 @@ use serde_json::json;
 /// The agent `app` the tests use: accepted through `extra_verified_apps`.
 const APP: &str = "combinetest";
 
+/// A flush interval wide enough that what a test does right after a flush goes out together in
+/// the next one.
+const WIDE_FLUSH: Duration = Duration::from_millis(1500);
+
 fn start() -> PanelServer {
+    start_flushing(ServeOptions::default().flush_interval)
+}
+
+/// [`start`] with the server flushing at most every `flush_interval`.
+fn start_flushing(flush_interval: Duration) -> PanelServer {
     let mut config = FakeConfig::default();
     config.capabilities.agent_state = true;
     config.capabilities.prompt_delivery = true;
@@ -41,6 +50,7 @@ fn start() -> PanelServer {
                     ..DeliveryLimits::default()
                 },
                 extra_verified_apps: vec![APP.to_owned()],
+                flush_interval,
                 ..wire_options()
             },
             ..PanelServerConfig::default()
@@ -229,6 +239,78 @@ fn end_subscription_pushes_null_then_answers_ended() {
     }
     expect_ended(&client, 61, &server.space.0, &term, true);
     server.wait_delivery(|view| view.subscriptions.is_empty());
+}
+
+/// Reads until the `subscription_ended` for `request`, which must carry `ended: true`, and
+/// returns every `terminals` message before it as its `request` and `term`'s `subscribed`.
+fn listings_before_ended(
+    client: &WireClient,
+    request: u64,
+    term: &TermId,
+) -> Vec<(Option<RequestId>, Option<SubscriptionDelivery>)> {
+    let mut listings = Vec::new();
+    loop {
+        match client.recv() {
+            DaemonMessage::Terminals(terminals) => {
+                listings.push((terminals.request, delivery_of(&terminals, term)));
+            }
+            DaemonMessage::SubscriptionEnded(reply) if reply.request == RequestId(request) => {
+                assert!(reply.ended, "{reply:?}");
+                return listings;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The agent subscribes again after the end and before the next flush: the requester's listing
+/// shows the replacement, and comes before `subscription_ended { ended: true }`.
+#[test]
+fn a_resubscribe_before_the_flush_lists_the_replacement_before_ended() {
+    let server = start_flushing(WIDE_FLUSH);
+    let term = agent(&server, AgentState::Working);
+    let mut client = watcher(&server);
+    let mut sub = subscriber(&server, &term);
+    subscribe(&mut sub);
+    // A flush has just written this push, so the next is at least `WIDE_FLUSH` away.
+    push_with(&client, &term, Some(SubscriptionDelivery::Prompt));
+
+    client.end_subscription(RequestId(71), &server.space.0, term.clone());
+    server.wait_delivery(|view| view.subscriptions.is_empty());
+    // Answered in the next flush, the one that carries the end's reply.
+    subscribe(&mut sub);
+    assert_eq!(
+        listings_before_ended(&client, 71, &term),
+        vec![(None, Some(SubscriptionDelivery::Prompt))],
+        "one push showing the replacement must come before subscription_ended"
+    );
+    assert_eq!(server.delivery().subscriptions.len(), 1);
+}
+
+/// A `watch_terminals` and an `end_subscription` in one flush: the request's answer stands for
+/// the push, reports `subscribed: null` and comes before `subscription_ended`.
+#[test]
+fn a_watch_answer_in_the_ending_flush_reports_null_before_ended() {
+    let server = start_flushing(WIDE_FLUSH);
+    let term = agent(&server, AgentState::Working);
+    let mut client = watcher(&server);
+    let mut sub = subscriber(&server, &term);
+    subscribe(&mut sub);
+    // A flush has just written this push, so the next is at least `WIDE_FLUSH` away.
+    push_with(&client, &term, Some(SubscriptionDelivery::Prompt));
+
+    client.send(&combine_protocol::ClientMessage::WatchTerminals(
+        WatchTerminals {
+            request: RequestId(72),
+        },
+    ));
+    client.end_subscription(RequestId(73), &server.space.0, term.clone());
+    assert_eq!(
+        listings_before_ended(&client, 73, &term),
+        vec![(Some(RequestId(72)), None)],
+        "the answer, reporting null, must come before subscription_ended"
+    );
+    assert!(server.delivery().subscriptions.is_empty());
 }
 
 #[test]
