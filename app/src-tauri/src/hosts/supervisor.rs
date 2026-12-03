@@ -11,8 +11,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use combine_protocol::{
-    read_message, DaemonMessage, ErrorCode, HostId, LayoutSnapshot, Panels, ReadError, RequestId,
-    SpacePlugins,
+    read_message, DaemonMessage, ErrorCode, HostId, LayoutSnapshot, PanelResultAppend, Panels,
+    ReadError, RequestId, SpacePlugins,
 };
 
 use super::backoff::Backoff;
@@ -159,6 +159,8 @@ pub trait HostEvents: Send + Sync {
     fn panel_reply(&self, _host_id: &HostId, _reply: PanelReply) {}
     /// A reply to an end or remove request, or the end of the session that could still answer one.
     fn terminal_action_reply(&self, _host_id: &HostId, _reply: TerminalActionReply) {}
+    /// Records a streaming loader appended to a panel's result, pushed with no request.
+    fn panel_result_append(&self, _host_id: &HostId, _append: &PanelResultAppend) {}
 }
 
 pub struct SessionIo<'a> {

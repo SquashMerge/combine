@@ -147,6 +147,15 @@ describe('createTauriPanelPort', () => {
     expect(first.plugins.settings.values.get('gh.state')).toBe('open');
   });
 
+  it('delivers an append to listeners without matching it to a request', async () => {
+    const port = createTauriPanelPort();
+    const seen: PanelsEvent[] = [];
+    await port.onPanelsEvent((event) => seen.push(event));
+    emit(fixture.append);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ kind: 'append', panel: 'log', resultId: '9007199254740993', fromSeq: '9007199254740995' });
+  });
+
   it('createAndPlace invokes create_and_place and resolves with the panel ID', async () => {
     invoke.mockImplementation(async (cmd: string) => {
       order.push(`invoke:${cmd}`);

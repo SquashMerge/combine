@@ -96,6 +96,8 @@ function resultContent(
     descriptorHash: 'h',
     descriptor: descriptor(recordType),
     result: logResult(count, errors, recordType),
+    appended: '0' as DecimalU64,
+    linesDropped: '0' as DecimalU64,
   };
 }
 

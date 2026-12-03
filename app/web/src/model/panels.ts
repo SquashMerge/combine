@@ -1,5 +1,5 @@
 import { type DecimalU64, type HostId, ModelError, asRecord, parseDecimalU64 } from './ids';
-import { type RecordsDescriptor, type RecordsResult, parseDescriptor, parseResult } from './records';
+import { type JsonObject, type RecordsDescriptor, type RecordsResult, parseDescriptor, parseResult } from './records';
 import type { RendererName } from './render';
 import type { MarkedText } from './markedText';
 import type { SkippedPanel } from './spawn';
@@ -108,6 +108,10 @@ export interface PanelResultContent {
   descriptorHash: string;
   descriptor: RecordsDescriptor;
   result: RecordsResult;
+  /** How many records a stream has appended to this result, which is the next append's `fromSeq`. */
+  appended: DecimalU64;
+  /** The stream's running count of lines it dropped. */
+  linesDropped: DecimalU64;
 }
 
 export type ParamSource = 'panel' | 'setting' | 'default';
@@ -231,9 +235,19 @@ export type PanelsChanged =
   | { kind: 'created'; hostId: string; request: DecimalU64; space: string; panel: string }
   | { kind: 'setting_saved'; hostId: string; request: DecimalU64; space: string; key: string; approved: boolean }
   | { kind: 'error'; hostId: string; request: DecimalU64; code: string; message: string }
+  | {
+      kind: 'append';
+      hostId: string;
+      space: string;
+      panel: string;
+      resultId: DecimalU64;
+      fromSeq: DecimalU64;
+      records: JsonObject[];
+      linesDropped: DecimalU64;
+    }
   | { kind: 'disconnected'; hostId: string };
 
-export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' }>;
+export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' }>;
 
 /** What the host sends for a space whose panels it has not read yet. */
 export const PANELS_LOADING = "the space's panels are loading";
@@ -458,7 +472,13 @@ function parseResultContent(value: unknown): PanelResultContent {
     descriptorHash: str(r['descriptorHash'], 'panel result.descriptorHash'),
     descriptor: parseRecordsDescriptor(r['descriptor'], 'panel result.descriptor'),
     result: parseRecordsResult(r['result'], 'panel result.result'),
+    appended: parseDecimalU64(r['appended']),
+    linesDropped: parseDecimalU64(r['linesDropped']),
   };
+}
+
+function parseAppendRecords(value: unknown): JsonObject[] {
+  return array(value, 'panels event.records').map((item, i) => asRecord(item, `panels event.records[${i}]`));
 }
 
 function strings(value: unknown, what: string): string[] {
@@ -709,10 +729,21 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         code: str(r['code'], 'panels event.code'),
         message: str(r['message'], 'panels event.message'),
       };
+    case 'append':
+      return {
+        kind: 'append',
+        hostId,
+        space: str(r['space'], 'panels event.space'),
+        panel: str(r['panel'], 'panels event.panel'),
+        resultId: parseDecimalU64(r['resultId']),
+        fromSeq: parseDecimalU64(r['fromSeq']),
+        records: parseAppendRecords(r['records']),
+        linesDropped: parseDecimalU64(r['linesDropped']),
+      };
     case 'disconnected':
       return { kind: 'disconnected', hostId };
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "result", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "setting_saved", "error" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "setting_saved", "error", "append" or "disconnected"');
   }
 }
 
@@ -778,7 +809,7 @@ export class PanelRequestError extends Error {
 export const PANEL_FETCH_TIMEOUT_MS = 30_000;
 export const EARLY_PANEL_REPLY_LIMIT = 32;
 
-type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' }>;
+type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' }>;
 
 interface PendingWait {
   hostId: string;
@@ -871,7 +902,7 @@ export class PanelReplies {
   }
 
   onEvent(event: PanelsChanged): void {
-    if (event.kind === 'list' || event.kind === 'space_plugins') return;
+    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append') return;
     if (event.kind === 'disconnected') {
       for (const [key, wait] of [...this.pending]) {
         if (wait.hostId !== event.hostId) continue;
