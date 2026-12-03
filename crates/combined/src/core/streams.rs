@@ -1,0 +1,923 @@
+//! Streaming loaders: which streams run, when their lines become records, and what a client
+//! has been told (SPEC.md, Streaming loaders). The state machine is pure: it reads no clock
+//! (every call is handed the monotonic `Millis`), starts no process and runs no loader. It
+//! asks for those as [`StreamEffect`]s, and the server answers with `ended`, `lines_waiting`
+//! and `mapped`. Nothing is persisted.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use serde_json::{json, Value};
+
+use super::event_bus::TokenBucket;
+use super::event_projection::log_text;
+use super::records::{
+    check_result, format_rfc3339_ms, Descriptor, RecordTypeRegistry, RESULT_MAX_BYTES,
+};
+use crate::model::{Millis, PanelId, SpaceId};
+use crate::ports::{
+    LoaderEngineError, LoaderEvents, LoaderOutput, LoaderRequest, LoaderRun, StreamCommand,
+    StreamEnd, StreamRequest, StreamSpec, LINES_RECORDS_MAX,
+};
+
+const CUT: &str = "\u{2026}";
+
+const RESULT_HEAD: &str = "{\"type\":\"combine/log@1\",\"records\":[";
+const AS_OF_KEY: &str = "],\"as_of\":";
+const ERRORS_KEY: &str = ",\"errors\":";
+
+/// A stream's identity: the panel in its space.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StreamKey {
+    pub space: SpaceId,
+    pub panel: PanelId,
+}
+
+/// Every number the streams keep to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamLimits {
+    /// Lines a stream may read per second (a token bucket's refill).
+    pub lines_per_sec: u32,
+    /// The bucket's burst.
+    pub lines_burst: u32,
+    /// Lines waiting for a batch; a line past it is dropped.
+    pub inbox_lines: usize,
+    /// Lines in one batch, and records in one append message.
+    pub batch_lines: usize,
+    /// How long the oldest waiting line waits for company before its batch is cut.
+    pub batch_window_ms: u64,
+    /// Records a stream's result keeps.
+    pub retention_lines: usize,
+    /// Bytes of result text a stream's result keeps.
+    pub retention_bytes: usize,
+    /// Streams that run at once on a host, counting restart backoff and the watch grace.
+    pub streams_max: usize,
+    /// The wait before the first restart; it doubles up to `restart_max_ms`.
+    pub restart_first_ms: u64,
+    pub restart_max_ms: u64,
+    /// A run this long makes the next restart wait `restart_first_ms` again.
+    pub restart_reset_ms: u64,
+    /// How long a stream outlives the panel being watched.
+    pub watch_grace_ms: u64,
+    /// Records one connection queues for one panel before it is told to re-pull.
+    pub queue_records: usize,
+}
+
+impl StreamLimits {
+    /// The numbers SPEC.md gives.
+    pub fn production() -> StreamLimits {
+        StreamLimits {
+            lines_per_sec: 200,
+            lines_burst: 400,
+            inbox_lines: 400,
+            batch_lines: 100,
+            batch_window_ms: 100,
+            retention_lines: 5_000,
+            retention_bytes: RESULT_MAX_BYTES,
+            streams_max: 8,
+            restart_first_ms: 1_000,
+            restart_max_ms: 60_000,
+            restart_reset_ms: 60_000,
+            watch_grace_ms: 10_000,
+            queue_records: 400,
+        }
+    }
+}
+
+/// One line read from a stream's process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// The wall clock when it was read, for the record's `at`.
+    pub at_wall_ms: u64,
+    /// The monotonic time when it was read, for the batch window and the rate.
+    pub read_ms: Millis,
+    /// Already escaped and cut by [`line_text`].
+    pub text: String,
+}
+
+/// A line's text: lossy UTF-8 (U+FFFD for what isn't), control characters escaped and the
+/// text cut to the log line bound. A line the runner cut (`cut`) ends with the cut mark, once.
+pub fn line_text(bytes: &[u8], cut: bool) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if cut {
+        text.push_str(CUT);
+    }
+    log_text(&text)
+}
+
+/// A stream's inbox: the lines its process read and no batch has taken. The reader thread
+/// pushes and the loop takes, so it is shared.
+#[derive(Debug)]
+pub struct StreamInbox {
+    state: Mutex<InboxState>,
+    inbox_lines: usize,
+    batch_lines: usize,
+}
+
+#[derive(Debug)]
+struct InboxState {
+    /// The process generation whose lines are kept; 0 is none.
+    gen: u64,
+    lines: VecDeque<Line>,
+    bucket: TokenBucket,
+    dropped: u64,
+}
+
+impl StreamInbox {
+    pub fn new(limits: &StreamLimits) -> StreamInbox {
+        StreamInbox {
+            state: Mutex::new(InboxState {
+                gen: 0,
+                lines: VecDeque::new(),
+                bucket: TokenBucket::full(limits.lines_per_sec, limits.lines_burst, Millis(0)),
+                dropped: 0,
+            }),
+            inbox_lines: limits.inbox_lines,
+            batch_lines: limits.batch_lines,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, InboxState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A new process generation starts: only its lines are kept from now on. Lines already
+    /// waiting stay.
+    pub fn begin(&self, gen: u64) {
+        self.lock().gen = gen;
+    }
+
+    /// Keeps the line if the rate bucket has a token and the inbox has room, else counts it
+    /// dropped. A line of another generation is ignored. True when the loop should be woken:
+    /// the inbox went from empty to non-empty, or reached a batch.
+    pub fn push(&self, gen: u64, line: Line) -> bool {
+        let mut state = self.lock();
+        if state.gen != gen {
+            return false;
+        }
+        if state.lines.len() >= self.inbox_lines || !state.bucket.take(line.read_ms) {
+            state.dropped = state.dropped.saturating_add(1);
+            return false;
+        }
+        state.lines.push_back(line);
+        let waiting = state.lines.len();
+        waiting == 1 || waiting == self.batch_lines
+    }
+
+    /// Up to `max` lines, oldest first, and how many lines were dropped since the last take.
+    pub fn take(&self, max: usize) -> (Vec<Line>, u64) {
+        let mut state = self.lock();
+        let count = max.min(state.lines.len());
+        let lines: Vec<Line> = state.lines.drain(..count).collect();
+        (lines, std::mem::take(&mut state.dropped))
+    }
+
+    /// How many lines wait, and when the oldest was read.
+    pub fn waiting(&self) -> (usize, Option<Millis>) {
+        let state = self.lock();
+        (state.lines.len(), state.lines.front().map(|l| l.read_ms))
+    }
+
+    /// Discards every waiting line and the drop count, and ignores the stopped process's
+    /// generation from now on.
+    pub fn clear(&self) {
+        let mut state = self.lock();
+        state.gen = 0;
+        state.lines.clear();
+        state.dropped = 0;
+    }
+}
+
+/// What a lines run needs of the run that made the base result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunInputs {
+    pub source: Arc<str>,
+    pub params: Arc<str>,
+    pub descriptor: Descriptor,
+}
+
+/// A stream's result as a client pulls it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamResult {
+    pub text: String,
+    pub appended: u64,
+    pub lines_dropped: u64,
+}
+
+/// Records appended to a base result, for every client watching the space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Append {
+    pub key: StreamKey,
+    pub result_id: u64,
+    /// The appended count before these records.
+    pub from_seq: u64,
+    pub records: Vec<Arc<str>>,
+    /// Lines dropped since the base result began, as of this append.
+    pub lines_dropped: u64,
+}
+
+/// What the streams ask of the rest of the daemon.
+pub trait StreamWorld {
+    /// The panel is placed in a layout a client watches.
+    fn watched(&self, key: &StreamKey) -> bool;
+    /// The panel's last good result.
+    fn last_good(&self, key: &StreamKey) -> Option<u64>;
+    /// The settings approve this entry as it is now, in stream mode.
+    fn approves(&self, spec: &StreamSpec) -> bool;
+}
+
+/// What the server does for the streams.
+#[derive(Debug)]
+pub enum StreamEffect {
+    /// Starts the process; `inbox.begin(gen)` first.
+    Start {
+        key: StreamKey,
+        gen: u64,
+        command: StreamCommand,
+        inbox: Arc<StreamInbox>,
+    },
+    /// Cancels the process of this generation.
+    Stop { key: StreamKey, gen: u64 },
+    /// Runs one lines run and answers with `mapped`.
+    Map {
+        key: StreamKey,
+        batch: u64,
+        request: LoaderRequest,
+        lines_json: String,
+    },
+    /// Tells every client watching the space.
+    Append(Arc<Append>),
+    /// Re-runs the panel's `load`, as a refresh does.
+    Reload { key: StreamKey },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// No process, and nothing waiting to start it but a reload.
+    Down,
+    Running {
+        since: Millis,
+    },
+    /// The process exited; it starts again at `until`.
+    Backoff {
+        until: Millis,
+    },
+}
+
+/// A stream's result so far: the base's records and the appended ones, newest last.
+#[derive(Debug)]
+struct Ring {
+    records: VecDeque<Arc<str>>,
+    /// The bytes of every record's text.
+    bytes: usize,
+    as_of: Option<String>,
+    errors: Option<String>,
+    appended: u64,
+}
+
+impl Ring {
+    /// Reads a base result once: an envelope or a bare array of records.
+    fn parse(base: &str, limits: &StreamLimits) -> Ring {
+        let mut ring = Ring {
+            records: VecDeque::new(),
+            bytes: 0,
+            as_of: None,
+            errors: None,
+            appended: 0,
+        };
+        let records = match serde_json::from_str::<Value>(base) {
+            Ok(Value::Array(records)) => records,
+            Ok(Value::Object(mut envelope)) => {
+                ring.as_of = envelope.remove("as_of").map(|v| v.to_string());
+                ring.errors = envelope.remove("errors").map(|v| v.to_string());
+                match envelope.remove("records") {
+                    Some(Value::Array(records)) => records,
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        for record in records {
+            let text: Arc<str> = Arc::from(record.to_string());
+            ring.bytes += text.len();
+            ring.records.push_back(text);
+        }
+        ring.trim(limits);
+        ring
+    }
+
+    /// The bytes of the result text.
+    fn text_len(&self) -> usize {
+        let mut len = RESULT_HEAD.len() + 2;
+        len += self.bytes + self.records.len().saturating_sub(1);
+        if let Some(as_of) = &self.as_of {
+            len += AS_OF_KEY.len() + as_of.len() - 1;
+        }
+        if let Some(errors) = &self.errors {
+            len += ERRORS_KEY.len() + errors.len();
+        }
+        len
+    }
+
+    fn trim(&mut self, limits: &StreamLimits) {
+        while !self.records.is_empty()
+            && (self.records.len() > limits.retention_lines
+                || self.text_len() > limits.retention_bytes)
+        {
+            if let Some(oldest) = self.records.pop_front() {
+                self.bytes -= oldest.len();
+            }
+        }
+    }
+
+    fn push(&mut self, record: Arc<str>, limits: &StreamLimits) {
+        self.bytes += record.len();
+        self.records.push_back(record);
+        self.appended = self.appended.saturating_add(1);
+        self.trim(limits);
+    }
+
+    fn text(&self) -> String {
+        let mut text = String::with_capacity(self.text_len());
+        text.push_str(RESULT_HEAD);
+        for (index, record) in self.records.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(record);
+        }
+        match &self.as_of {
+            Some(as_of) => {
+                text.push_str(AS_OF_KEY);
+                text.push_str(as_of);
+            }
+            None => text.push(']'),
+        }
+        if let Some(errors) = &self.errors {
+            text.push_str(ERRORS_KEY);
+            text.push_str(errors);
+        }
+        text.push('}');
+        text
+    }
+}
+
+/// A lines run in flight: its id and how many lines it holds.
+#[derive(Debug, Clone, Copy)]
+struct InFlight {
+    batch: u64,
+    lines: u64,
+}
+
+#[derive(Debug)]
+struct Entry {
+    /// Which stream is older, for who gets a free place first.
+    seq: u64,
+    spec: StreamSpec,
+    on_lines: bool,
+    inputs: RunInputs,
+    base_id: u64,
+    /// `None` after a stop discarded the appends.
+    ring: Option<Ring>,
+    inbox: Arc<StreamInbox>,
+    /// The generation of the process that runs or ran last.
+    gen: u64,
+    run: Run,
+    /// How long the next restart waits.
+    delay_ms: u64,
+    unwatched_since: Option<Millis>,
+    reload_pending: bool,
+    in_flight: Option<InFlight>,
+    lines_dropped: u64,
+    /// The `lines_dropped` the last append carried.
+    reported_dropped: u64,
+}
+
+/// Every stream a host runs, from the run that asked for it to the stop that ends it.
+#[derive(Debug)]
+pub struct Streams {
+    limits: StreamLimits,
+    entries: BTreeMap<StreamKey, Entry>,
+    effects: Vec<StreamEffect>,
+    next_gen: u64,
+    next_batch: u64,
+    next_seq: u64,
+}
+
+impl Streams {
+    pub fn new(limits: StreamLimits) -> Streams {
+        Streams {
+            limits,
+            entries: BTreeMap::new(),
+            effects: Vec::new(),
+            next_gen: 1,
+            next_batch: 1,
+            next_seq: 0,
+        }
+    }
+
+    /// The panel's last good result became `base_id` from a run that asked for `request`
+    /// (`None`: a run that asked for no stream).
+    #[allow(clippy::too_many_arguments)]
+    pub fn result_landed(
+        &mut self,
+        key: StreamKey,
+        base_id: u64,
+        base_text: Arc<str>,
+        request: Option<StreamRequest>,
+        inputs: RunInputs,
+        now: Millis,
+        world: &dyn StreamWorld,
+    ) {
+        let Some(request) = request else {
+            self.forget(&key);
+            return;
+        };
+        let ring = Ring::parse(&base_text, &self.limits);
+        let mut entry = match self.entries.remove(&key) {
+            Some(mut entry) if entry.spec == request.spec => {
+                entry.on_lines = request.on_lines;
+                entry.inputs = inputs;
+                entry.base_id = base_id;
+                entry.ring = Some(ring);
+                entry.in_flight = None;
+                entry.lines_dropped = 0;
+                entry.reported_dropped = 0;
+                entry.reload_pending = false;
+                entry
+            }
+            old => {
+                if let Some(old) = old {
+                    self.release(&key, old);
+                }
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                Entry {
+                    seq,
+                    spec: request.spec,
+                    on_lines: request.on_lines,
+                    inputs,
+                    base_id,
+                    ring: Some(ring),
+                    inbox: Arc::new(StreamInbox::new(&self.limits)),
+                    gen: 0,
+                    run: Run::Down,
+                    delay_ms: self.limits.restart_first_ms,
+                    unwatched_since: None,
+                    reload_pending: false,
+                    in_flight: None,
+                    lines_dropped: 0,
+                    reported_dropped: 0,
+                }
+            }
+        };
+        if entry.run == Run::Down
+            && world.watched(&key)
+            && world.approves(&entry.spec)
+            && self.holding() < self.limits.streams_max
+        {
+            self.start(&key, &mut entry, now);
+        }
+        self.entries.insert(key, entry);
+    }
+
+    /// Checks every stream against the world: stops what lost its base, its approval or its
+    /// watchers, restarts what waited out its backoff, cuts due batches and asks for a reload
+    /// of each stopped stream that can start again.
+    pub fn sync(&mut self, now: Millis, world: &dyn StreamWorld) {
+        self.step(now, world);
+    }
+
+    /// Lines wait in the inbox of the process of generation `gen`.
+    pub fn lines_waiting(&mut self, key: &StreamKey, gen: u64, now: Millis) {
+        if self.entries.get(key).is_some_and(|entry| entry.gen == gen) {
+            self.pump(key, now);
+        }
+    }
+
+    /// The process of generation `gen` ended.
+    pub fn ended(
+        &mut self,
+        key: &StreamKey,
+        gen: u64,
+        end: StreamEnd,
+        now: Millis,
+        world: &dyn StreamWorld,
+    ) {
+        let limits = &self.limits;
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        let Run::Running { since } = entry.run else {
+            return;
+        };
+        if entry.gen != gen {
+            return;
+        }
+        if end == StreamEnd::Stopped {
+            self.discard(key);
+            self.step(now, world);
+            return;
+        }
+        if now.0.saturating_sub(since.0) >= limits.restart_reset_ms {
+            entry.delay_ms = limits.restart_first_ms;
+        }
+        entry.run = Run::Backoff {
+            until: now.saturating_add(Millis(entry.delay_ms)),
+        };
+        entry.delay_ms = entry.delay_ms.saturating_mul(2).min(limits.restart_max_ms);
+        self.pump(key, now);
+    }
+
+    /// The lines run of `batch` answered.
+    pub fn mapped(
+        &mut self,
+        key: &StreamKey,
+        batch: u64,
+        run: Result<LoaderRun, LoaderEngineError>,
+        now: Millis,
+    ) {
+        let limits = &self.limits;
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        let Some(flight) = entry.in_flight.filter(|flight| flight.batch == batch) else {
+            return;
+        };
+        entry.in_flight = None;
+        let records = run
+            .ok()
+            .and_then(|run| mapped_records(&entry.inputs.descriptor, &run));
+        match records {
+            Some(records) => emit(key, entry, records, limits, &mut self.effects),
+            None => {
+                entry.lines_dropped = entry.lines_dropped.saturating_add(flight.lines);
+                emit(key, entry, Vec::new(), limits, &mut self.effects);
+            }
+        }
+        self.pump(key, now);
+    }
+
+    /// The time has come that [`Streams::next_deadline`] named, or any other: does what is due.
+    pub fn tick(&mut self, now: Millis, world: &dyn StreamWorld) {
+        self.step(now, world);
+    }
+
+    /// When [`Streams::tick`] next has something to do.
+    pub fn next_deadline(&self) -> Option<Millis> {
+        let limits = &self.limits;
+        self.entries
+            .values()
+            .flat_map(|entry| {
+                let backoff = match entry.run {
+                    Run::Backoff { until } => Some(until),
+                    _ => None,
+                };
+                let grace = match (entry.run, entry.unwatched_since) {
+                    (Run::Down, _) | (_, None) => None,
+                    (_, Some(since)) => Some(since.saturating_add(Millis(limits.watch_grace_ms))),
+                };
+                let window =
+                    if entry.ring.is_some() && !(entry.on_lines && entry.in_flight.is_some()) {
+                        entry
+                            .inbox
+                            .waiting()
+                            .1
+                            .map(|oldest| oldest.saturating_add(Millis(limits.batch_window_ms)))
+                    } else {
+                        None
+                    };
+                [backoff, grace, window]
+            })
+            .flatten()
+            .min()
+    }
+
+    /// What the server has to do, oldest first.
+    pub fn take_effects(&mut self) -> Vec<StreamEffect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    /// The result of `key`'s stream if it extends `result_id`.
+    pub fn result(&self, key: &StreamKey, result_id: u64) -> Option<StreamResult> {
+        let entry = self.entries.get(key).filter(|e| e.base_id == result_id)?;
+        let ring = entry.ring.as_ref()?;
+        Some(StreamResult {
+            text: ring.text(),
+            appended: ring.appended,
+            lines_dropped: entry.lines_dropped,
+        })
+    }
+
+    /// Stops every stream and forgets them all.
+    pub fn stop_all(&mut self) {
+        for (key, entry) in std::mem::take(&mut self.entries) {
+            self.release(&key, entry);
+        }
+    }
+
+    /// How many streams hold one of the host's places.
+    fn holding(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.run != Run::Down)
+            .count()
+    }
+
+    /// Stops a stream that leaves: its process, its inbox.
+    fn release(&mut self, key: &StreamKey, entry: Entry) {
+        if matches!(entry.run, Run::Running { .. }) {
+            self.effects.push(StreamEffect::Stop {
+                key: key.clone(),
+                gen: entry.gen,
+            });
+        }
+        entry.inbox.clear();
+    }
+
+    fn forget(&mut self, key: &StreamKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.release(key, entry);
+        }
+    }
+
+    /// Stops the process and discards the appends and the inbox; the stream stays, down.
+    fn discard(&mut self, key: &StreamKey) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if matches!(entry.run, Run::Running { .. }) {
+            self.effects.push(StreamEffect::Stop {
+                key: key.clone(),
+                gen: entry.gen,
+            });
+        }
+        entry.inbox.clear();
+        entry.run = Run::Down;
+        entry.ring = None;
+        entry.in_flight = None;
+        entry.lines_dropped = 0;
+        entry.reported_dropped = 0;
+        entry.unwatched_since = None;
+        entry.reload_pending = false;
+    }
+
+    /// Starts the process of `entry`, which is out of the map or a map entry's twin.
+    fn start(&mut self, key: &StreamKey, entry: &mut Entry, now: Millis) {
+        let gen = self.next_gen;
+        self.next_gen += 1;
+        entry.gen = gen;
+        entry.run = Run::Running { since: now };
+        entry.unwatched_since = None;
+        self.effects.push(StreamEffect::Start {
+            key: key.clone(),
+            gen,
+            command: StreamCommand {
+                program: entry.spec.program.clone(),
+                args: entry.spec.args.clone(),
+                env: entry.spec.env.clone(),
+                cwd: key.space.0.clone(),
+            },
+            inbox: Arc::clone(&entry.inbox),
+        });
+    }
+
+    fn step(&mut self, now: Millis, world: &dyn StreamWorld) {
+        let mut order: Vec<(u64, StreamKey)> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.seq, key.clone()))
+            .collect();
+        order.sort();
+        for (_, key) in &order {
+            self.check(key, now, world);
+        }
+        let mut free = self.limits.streams_max.saturating_sub(self.holding());
+        for (_, key) in &order {
+            let Some(entry) = self.entries.get_mut(key) else {
+                continue;
+            };
+            let startable =
+                entry.run == Run::Down && world.watched(key) && world.approves(&entry.spec);
+            if !startable {
+                entry.reload_pending = false;
+            } else if free > 0 {
+                free -= 1;
+                if !entry.reload_pending {
+                    entry.reload_pending = true;
+                    self.effects.push(StreamEffect::Reload { key: key.clone() });
+                }
+            }
+        }
+    }
+
+    /// One stream against the world.
+    fn check(&mut self, key: &StreamKey, now: Millis, world: &dyn StreamWorld) {
+        let Some(entry) = self.entries.get(key) else {
+            return;
+        };
+        if world.last_good(key) != Some(entry.base_id) {
+            self.forget(key);
+            return;
+        }
+        if entry.run != Run::Down {
+            let watched = world.watched(key);
+            let grace = Millis(self.limits.watch_grace_ms);
+            let unwatched_since = if watched {
+                None
+            } else {
+                Some(entry.unwatched_since.unwrap_or(now))
+            };
+            let expired = unwatched_since.is_some_and(|since| now >= since.saturating_add(grace));
+            if !world.approves(&entry.spec) || expired {
+                self.discard(key);
+                return;
+            }
+            if let Some(entry) = self.entries.get_mut(key) {
+                entry.unwatched_since = unwatched_since;
+            }
+        }
+        let restart = match self.entries.get(key).map(|entry| entry.run) {
+            Some(Run::Backoff { until }) => now >= until,
+            _ => false,
+        };
+        if restart {
+            if let Some(mut entry) = self.entries.remove(key) {
+                self.start(key, &mut entry, now);
+                self.entries.insert(key.clone(), entry);
+            }
+        }
+        self.pump(key, now);
+    }
+
+    /// Cuts every batch of `key`'s inbox that is due at `now`: the oldest line has waited its
+    /// window, or a whole batch waits. A stream that maps lines itself has one batch in
+    /// flight, and cuts the next when its answer lands.
+    fn pump(&mut self, key: &StreamKey, now: Millis) {
+        let limits = &self.limits;
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if entry.ring.is_none() {
+            return;
+        }
+        loop {
+            if entry.on_lines && entry.in_flight.is_some() {
+                return;
+            }
+            let (waiting, oldest) = entry.inbox.waiting();
+            let Some(oldest) = oldest else {
+                return;
+            };
+            let window_over = now >= oldest.saturating_add(Millis(limits.batch_window_ms));
+            if waiting < limits.batch_lines && !window_over {
+                return;
+            }
+            let (lines, dropped) = entry.inbox.take(limits.batch_lines);
+            entry.lines_dropped = entry.lines_dropped.saturating_add(dropped);
+            if lines.is_empty() {
+                return;
+            }
+            if entry.on_lines {
+                let batch = self.next_batch;
+                self.next_batch += 1;
+                entry.in_flight = Some(InFlight {
+                    batch,
+                    lines: lines.len() as u64,
+                });
+                self.effects.push(StreamEffect::Map {
+                    key: key.clone(),
+                    batch,
+                    request: LoaderRequest {
+                        source: entry.inputs.source.to_string(),
+                        params: entry.inputs.params.to_string(),
+                        allowed_cli: Some(Vec::new()),
+                        events: LoaderEvents::default(),
+                        may_stream: false,
+                    },
+                    lines_json: Value::Array(lines.iter().map(line_json).collect()).to_string(),
+                });
+                return;
+            }
+            let records = lines
+                .iter()
+                .map(|line| Arc::from(line_json(line).to_string()))
+                .collect();
+            emit(key, entry, records, limits, &mut self.effects);
+        }
+    }
+}
+
+fn line_json(line: &Line) -> Value {
+    json!({"at": format_rfc3339_ms(line.at_wall_ms), "text": line.text})
+}
+
+/// Adds `records` to the ring and announces them, or announces only a grown drop count. Nothing
+/// is announced when neither happened.
+fn emit(
+    key: &StreamKey,
+    entry: &mut Entry,
+    records: Vec<Arc<str>>,
+    limits: &StreamLimits,
+    effects: &mut Vec<StreamEffect>,
+) {
+    let Some(ring) = entry.ring.as_mut() else {
+        return;
+    };
+    if records.is_empty() && entry.lines_dropped == entry.reported_dropped {
+        return;
+    }
+    let from_seq = ring.appended;
+    for record in &records {
+        ring.push(Arc::clone(record), limits);
+    }
+    entry.reported_dropped = entry.lines_dropped;
+    effects.push(StreamEffect::Append(Arc::new(Append {
+        key: key.clone(),
+        result_id: entry.base_id,
+        from_seq,
+        records,
+        lines_dropped: entry.lines_dropped,
+    })));
+}
+
+/// The records a lines run returned, if they pass the log type's checks: none for no value,
+/// and `None` for a run that failed, returned something else or returned too many.
+fn mapped_records(descriptor: &Descriptor, run: &LoaderRun) -> Option<Vec<Arc<str>>> {
+    let text = match &run.output {
+        LoaderOutput::NoValue => return Some(Vec::new()),
+        LoaderOutput::Returned(text) => text,
+        _ => return None,
+    };
+    let Ok(Value::Array(records)) = serde_json::from_str::<Value>(text) else {
+        return None;
+    };
+    if records.len() > LINES_RECORDS_MAX {
+        return None;
+    }
+    let registry = RecordTypeRegistry::shipped().ok()?;
+    let envelope = json!({"type": "combine/log@1", "records": records}).to_string();
+    let valid = check_result(registry, descriptor, &envelope, run.finished_ms).ok()?;
+    Some(
+        valid
+            .records
+            .iter()
+            .map(|record| Arc::from(record.to_string()))
+            .collect(),
+    )
+}
+
+/// One message of a connection's append queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendMessage {
+    pub result_id: u64,
+    pub from_seq: u64,
+    pub records: Vec<Arc<str>>,
+    pub lines_dropped: u64,
+}
+
+/// One connection's append queue for one panel: the contiguous appends of its current result
+/// that wait for the next flush. A batch that doesn't fit replaces the queue, and the client
+/// sees a gap and pulls the result again.
+#[derive(Debug, Default)]
+pub struct PendingAppends {
+    messages: VecDeque<AppendMessage>,
+    records: usize,
+}
+
+impl PendingAppends {
+    pub fn push(&mut self, append: &Append, limits: &StreamLimits) {
+        let count = append.records.len();
+        let joins = self.messages.back().is_some_and(|last| {
+            last.result_id == append.result_id
+                && last.from_seq + last.records.len() as u64 == append.from_seq
+                && self.records + count <= limits.queue_records
+        });
+        if !joins {
+            self.messages.clear();
+            self.records = 0;
+        }
+        match self.messages.back_mut() {
+            Some(last) if last.records.len() + count <= limits.batch_lines => {
+                last.records.extend(append.records.iter().cloned());
+                last.lines_dropped = append.lines_dropped;
+            }
+            _ => self.messages.push_back(AppendMessage {
+                result_id: append.result_id,
+                from_seq: append.from_seq,
+                records: append.records.clone(),
+                lines_dropped: append.lines_dropped,
+            }),
+        }
+        self.records += count;
+        if let Some(last) = self.messages.back_mut() {
+            last.lines_dropped = append.lines_dropped;
+        }
+    }
+
+    /// Every queued message in order; the queue is empty after.
+    pub fn drain(&mut self) -> Vec<AppendMessage> {
+        self.records = 0;
+        self.messages.drain(..).collect()
+    }
+}

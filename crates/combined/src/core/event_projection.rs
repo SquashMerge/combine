@@ -121,15 +121,23 @@ pub fn projection_line(event: &BusEvent) -> ProjectionLine {
         .as_ref()
         .and_then(|payload| describe(&event.topic, payload))
         .unwrap_or(("info", event.topic.clone()));
-    let escaped = escape_controls(&text);
-    let text = if json_len(&escaped) <= LINE_TEXT_MAX_BYTES {
+    ProjectionLine {
+        level,
+        text: log_text(&text),
+    }
+}
+
+/// A log line's text: control characters escaped, and cut with `…` so its JSON text is at most
+/// [`LINE_TEXT_MAX_BYTES`].
+pub(crate) fn log_text(text: &str) -> String {
+    let escaped = escape_controls(text);
+    if json_len(&escaped) <= LINE_TEXT_MAX_BYTES {
         escaped
     } else {
         let mut cut = cut_json(&escaped, LINE_TEXT_MAX_BYTES - json_len(CUT));
         cut.push_str(CUT);
         cut
-    };
-    ProjectionLine { level, text }
+    }
 }
 
 fn field<'a>(payload: &'a Value, name: &str) -> Option<&'a str> {
