@@ -201,6 +201,7 @@ impl SessionPhase for LivePhase {
                                 TerminalActionReply::PromptSent(sent),
                             );
                         }
+                        DaemonMessage::SubscriptionEnded(_) => {}
                         DaemonMessage::Templates(templates) => {
                             events.spawn_reply(host_id, SpawnReply::Templates(templates));
                         }
@@ -526,6 +527,7 @@ mod tests {
                 turn: 1,
                 changed_ms: None,
             }),
+            subscribed: None,
         };
         let terminals = Terminals {
             terminals: vec![blocked],
@@ -1024,6 +1026,7 @@ mod tests {
             request: RequestId(3),
             space: "/work".to_string(),
             terminal: TermId("t12".to_string()),
+            instance: None,
         };
         write_message(
             &mut rig.daemon,

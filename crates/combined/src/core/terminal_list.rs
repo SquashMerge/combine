@@ -339,6 +339,7 @@ fn terminal_info(info: &TermInfo) -> TerminalInfo {
         rows: info.rows,
         title: info.title.clone(),
         agent: info.agent.as_ref().map(agent_info),
+        subscribed: None,
     }
 }
 

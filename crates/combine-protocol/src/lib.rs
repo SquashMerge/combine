@@ -36,10 +36,10 @@ mod terminals;
 
 pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
-    CreateAndPlace, Detach, EndTerminal, Focus, GetExecutionManifest, GetPanel, GetPanelResult,
-    Hello, Input, ListTemplates, McpOpen, MutateLayout, PinPanel, RemoveTerminal, ReopenPanel,
-    ReportRender, RequestOwnership, Resize, Resume, SaveSetting, SendPrompt, SetDisplay,
-    SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    CreateAndPlace, Detach, EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetPanel,
+    GetPanelResult, Hello, Input, ListTemplates, McpOpen, MutateLayout, PinPanel, RemoveTerminal,
+    ReopenPanel, ReportRender, RequestOwnership, Resize, Resume, SaveSetting, SendPrompt,
+    SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 pub use codec::WireMessage;
 pub use daemon::{
@@ -47,7 +47,7 @@ pub use daemon::{
     Facts, Fidelity, Gap, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed,
     PanelCreated, PanelPinned, PanelReopened, PanelResult, PanelResultAppend, Panels,
     PromptOutcome, PromptSent, Resized, Resumed, Resynced, SettingSaved, Spawned, Started,
-    Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
@@ -80,6 +80,6 @@ pub use results::{
 pub use spawn::{SkippedPanel, SpawnSource, TemplateInfo};
 pub use stream::{read_message, write_message};
 pub use terminals::{
-    AgentInfo, AgentKind, AgentState, BackendInfo, SpaceInfo, SpaceKind, TerminalInfo,
-    TerminalState,
+    AgentInfo, AgentKind, AgentState, BackendInfo, SpaceInfo, SpaceKind, SubscriptionDelivery,
+    TerminalInfo, TerminalState,
 };

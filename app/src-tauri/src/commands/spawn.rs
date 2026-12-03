@@ -295,6 +295,7 @@ mod tests {
                     request: RequestId(8),
                     space: "/work".to_string(),
                     terminal: TermId("hc:t12".to_string()),
+                    instance: None,
                 }),
             ),
             (

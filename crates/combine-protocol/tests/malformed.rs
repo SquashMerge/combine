@@ -253,6 +253,7 @@ fn v5_message_types_keep_their_direction() {
         "mcp_open",
         "create_and_place",
         "save_setting",
+        "end_subscription",
     ] {
         let frame = client_goldens()
             .into_iter()
@@ -276,6 +277,7 @@ fn v5_message_types_keep_their_direction() {
         "panel_created",
         "setting_saved",
         "space_plugins",
+        "subscription_ended",
     ] {
         let frame = daemon_goldens()
             .into_iter()

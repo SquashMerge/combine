@@ -6,16 +6,17 @@ use serde::Deserialize;
 
 use crate::client::{
     Ack, ApprovePanel, Attach, AutomaticReply, ClientMessage, ClosePanel, CreateAndPlace, Detach,
-    EndTerminal, Focus, GetExecutionManifest, GetPanel, GetPanelResult, Hello, Input,
-    ListTemplates, McpOpen, MutateLayout, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
-    RequestOwnership, Resize, Resume, SaveSetting, SendPrompt, SetDisplay, SpawnTerminal,
-    UnwatchLayout, WatchLayout, WatchTerminals,
+    EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetPanel, GetPanelResult, Hello,
+    Input, ListTemplates, McpOpen, MutateLayout, PinPanel, RemoveTerminal, ReopenPanel,
+    ReportRender, RequestOwnership, Resize, Resume, SaveSetting, SendPrompt, SetDisplay,
+    SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 use crate::daemon::{
     Attached, Closed, DaemonMessage, Data, ErrorMessage, ExecutionManifest, Facts, Gap, Layout,
     Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
     PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent, Resized, Resumed, Resynced,
-    SettingSaved, Spawned, Started, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    SettingSaved, Spawned, Started, SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved,
+    Terminals, Welcome,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
@@ -228,6 +229,7 @@ impl sealed::Sealed for ClientMessage {
                     "end_terminal" => Self::EndTerminal(parse::<EndTerminal>(text)?),
                     "send_prompt" => Self::SendPrompt(parse::<SendPrompt>(text)?),
                     "remove_terminal" => Self::RemoveTerminal(parse::<RemoveTerminal>(text)?),
+                    "end_subscription" => Self::EndSubscription(parse::<EndSubscription>(text)?),
                     "mcp_open" => Self::McpOpen(parse::<McpOpen>(text)?),
                     "mcp" => Self::Mcp(parse::<Mcp>(text)?),
                     other => return Err(unknown_message_type(other)),
@@ -301,6 +303,9 @@ impl sealed::Sealed for DaemonMessage {
                     "terminal_ended" => Self::TerminalEnded(parse::<TerminalEnded>(text)?),
                     "prompt_sent" => Self::PromptSent(parse::<PromptSent>(text)?),
                     "terminal_removed" => Self::TerminalRemoved(parse::<TerminalRemoved>(text)?),
+                    "subscription_ended" => {
+                        Self::SubscriptionEnded(parse::<SubscriptionEnded>(text)?)
+                    }
                     "mcp_opened" => Self::McpOpened(parse::<McpOpened>(text)?),
                     "mcp" => Self::Mcp(parse::<Mcp>(text)?),
                     "started" => Self::Started(parse::<Started>(text)?),
