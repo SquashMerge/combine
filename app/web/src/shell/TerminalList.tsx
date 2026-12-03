@@ -98,6 +98,7 @@ export function TerminalList({
             data-dimmed={dimmed}
             aria-current={isActive ? 'true' : undefined}
             data-actionable={action === null ? undefined : 'true'}
+            data-marked={marked ? 'true' : undefined}
           >
             <button
               type="button"

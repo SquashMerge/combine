@@ -114,7 +114,7 @@ fn save_setting_answers_are_the_closed_set() {
 }
 
 #[test]
-fn the_client_has_two_new_requests() {
+fn the_client_has_three_new_requests() {
     let v11_requests = [
         "hello",
         "attach",

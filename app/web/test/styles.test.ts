@@ -254,9 +254,26 @@ describe('rail', () => {
       flex: '1 1 auto',
       'min-width': '0',
     });
+    expect(declarations('.space-terminals > li[data-actionable="true"]')).toMatchObject({
+      display: 'flex',
+      'align-items': 'center',
+    });
     expect(declarations('.space-terminals > li:hover > .terminal-action').color).toBe('var(--text-muted)');
     expect(declarations('.space-terminals > li:focus-within > .terminal-action').color).toBe('var(--text-muted)');
     expect(declarations('.space-terminals > li > .terminal-action:hover:not(:disabled):not([aria-disabled="true"])').color).toBe('var(--text)');
+  });
+
+  it('keeps the events mark beside its entry on a row with no action button', () => {
+    expect(declarations('.space-terminals > li[data-marked="true"]')).toMatchObject({
+      display: 'flex',
+      'align-items': 'center',
+      gap: '4px',
+    });
+    expect(declarations('.space-terminals > li[data-marked="true"] > .terminal-entry')).toMatchObject({
+      flex: '1 1 auto',
+      'min-width': '0',
+    });
+    expect(declarations('.events-mark')).toMatchObject({ flex: 'none', color: 'var(--text-muted)' });
   });
 
   it('borders the active terminal entry in purple', () => {
