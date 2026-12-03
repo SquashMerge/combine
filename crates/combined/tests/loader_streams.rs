@@ -298,7 +298,7 @@ async fn an_undeclared_unapproved_or_run_entry_label_is_not_approved() {
 }
 
 #[tokio::test]
-async fn the_trace_names_the_label_and_whether_it_was_denied() {
+async fn the_trace_names_an_approved_label_and_hides_a_refused_one() {
     let sources = sources();
     let ok = load(
         &sources,
@@ -311,11 +311,16 @@ async fn the_trace_names_the_label_and_whether_it_was_denied() {
     assert_eq!(entries[0].label, "tail");
     assert_eq!(entries[0].outcome, TraceOutcome::Ok);
 
-    let denied = load(&sources, loader(&caught(r#""unknown""#), "", true)).await;
-    let entries = denied.trace.entries();
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].label, "unknown");
-    assert_eq!(entries[0].outcome, TraceOutcome::Denied);
+    let mut undeclared = loader(&caught(r#""tail""#), "", true);
+    undeclared.allowed_cli = Some(Vec::new());
+    for request in [loader(&caught(r#""unknown""#), "", true), undeclared] {
+        let denied = load(&sources, request).await;
+        let entries = denied.trace.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, TraceKind::Cli);
+        assert_eq!(entries[0].label, "not approved");
+        assert_eq!(entries[0].outcome, TraceOutcome::Denied);
+    }
 }
 
 #[tokio::test]

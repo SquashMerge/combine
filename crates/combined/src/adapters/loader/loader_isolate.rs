@@ -24,7 +24,7 @@ use crate::model::SpaceId;
 use crate::ports::{
     CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError,
     LoaderEvents, LoaderOutput, LoaderRequest, RunFence, StreamRefusal, StreamRequest, StreamSpec,
-    Trace, TraceEntry, TraceOutcome, RUN_MARGIN_MS,
+    Trace, TraceEntry, TraceKind, TraceOutcome, RUN_MARGIN_MS,
 };
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
@@ -522,9 +522,11 @@ impl CliHost {
                 Err(refusal) => Some(refusal),
             }
         };
-        record
-            .trace
-            .record(TraceEntry::cli(label, TraceOutcome::Denied));
+        let entry = match refusal {
+            Some(StreamRefusal::BadArgs) => TraceEntry::cli(label, TraceOutcome::Denied),
+            _ => TraceEntry::denied(TraceKind::Cli),
+        };
+        record.trace.record(entry);
         match refusal {
             Some(StreamRefusal::BadArgs) => source_error(CliErrorCode::BadArgs, STREAM_BAD_ARGS),
             _ => {

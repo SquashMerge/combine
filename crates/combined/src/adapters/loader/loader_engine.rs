@@ -93,6 +93,7 @@ pub struct EngineShape {
     pub lines_places: usize,
     /// How many given-up workers may still be running beside a full pool.
     pub abandoned_max: usize,
+    /// The caps each worker runs under.
     pub limits: LoaderLimits,
 }
 
