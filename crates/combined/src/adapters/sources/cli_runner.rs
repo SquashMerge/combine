@@ -6,6 +6,7 @@
 //! words. It logs nothing: stderr is sent to the null device and never read, and no output,
 //! argument or environment value is written anywhere.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ pub const CLI_LANG: &str = "en_US.UTF-8";
 
 /// The longest the runner waits to reap a killed command before reporting, so the report lands
 /// inside the kill grace.
-const REAP_WAIT: Duration = Duration::from_millis(250);
+pub(super) const REAP_WAIT: Duration = Duration::from_millis(250);
 
 /// What the helper threads and `cancel` tell the supervising thread.
 enum Event {
@@ -103,22 +104,13 @@ fn supervise(
     if !Path::new(&command.cwd).is_dir() {
         return CommandEnd::Failed(CommandFailure::Spawn);
     }
-    let mut process = Command::new(&command.program);
-    process
-        .args(&command.args)
-        .env_clear()
-        .env("PATH", CLI_PATH)
-        .env("LANG", CLI_LANG);
-    if let Some(home) = &home {
-        process.env("HOME", home);
-    }
-    process
-        .envs(&command.env)
-        .current_dir(&command.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+    let mut process = command_setup(
+        &command.program,
+        &command.args,
+        &command.env,
+        &command.cwd,
+        home.as_deref(),
+    );
     let started = Instant::now();
     let mut child = match process.spawn() {
         Ok(child) => child,
@@ -201,22 +193,65 @@ fn supervise(
 
 /// Kills the group, waits at most [`REAP_WAIT`] for the child to be reaped, and gives `end`.
 fn stop(pid: u32, reaped: bool, events: &mpsc::Receiver<Event>, end: CommandEnd) -> CommandEnd {
+    kill_and_reap(pid, reaped, events, |event| {
+        matches!(event, Event::Exited(_))
+    });
+    end
+}
+
+/// The command both runners start: argv with no shell, a cleared environment with the fixed
+/// PATH and LANG, `home` as HOME when there is one, then the entry's own environment, `cwd` as
+/// the working folder, stdin and stderr on the null device, stdout piped, and a process group
+/// of its own.
+pub(super) fn command_setup(
+    program: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    cwd: &str,
+    home: Option<&Path>,
+) -> Command {
+    let mut process = Command::new(program);
+    process
+        .args(args)
+        .env_clear()
+        .env("PATH", CLI_PATH)
+        .env("LANG", CLI_LANG);
+    if let Some(home) = home {
+        process.env("HOME", home);
+    }
+    process
+        .envs(env)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    process
+}
+
+/// Kills the group, then, unless the child was `reaped` already, waits at most [`REAP_WAIT`]
+/// for an event `is_exit` calls the child's reaping, dropping the other events it sees.
+pub(super) fn kill_and_reap<T>(
+    pid: u32,
+    reaped: bool,
+    events: &mpsc::Receiver<T>,
+    is_exit: impl Fn(&T) -> bool,
+) {
     kill_group(pid);
     if !reaped {
         let give_up = Instant::now() + REAP_WAIT;
         loop {
             let wait = give_up.saturating_duration_since(Instant::now());
             match events.recv_timeout(wait) {
-                Ok(Event::Exited(_)) | Err(_) => break,
-                Ok(_) => {}
+                Ok(event) if !is_exit(&event) => {}
+                _ => break,
             }
         }
     }
-    end
 }
 
 /// Sends SIGKILL to the command's process group with `/bin/kill`, ignoring its status.
-fn kill_group(pid: u32) {
+pub(super) fn kill_group(pid: u32) {
     let _ = Command::new("/bin/kill")
         .args(["-KILL", "--", &format!("-{pid}")])
         .stdin(Stdio::null())
