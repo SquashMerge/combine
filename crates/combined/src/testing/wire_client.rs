@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     read_message, write_message, Ack, AttachRequestOptions, AttachmentId, ClientMessage, Cursor,
-    DaemonMessage, Display, RequestId, SendPrompt, SpacePlugins, TermId, Welcome,
+    DaemonMessage, Display, PanelResultAppend, RequestId, SendPrompt, SpacePlugins, TermId,
+    Welcome,
 };
 
 /// How long a test waits for the daemon to send something before it fails.
@@ -134,6 +135,14 @@ impl WireClient {
             Ok((_, message)) => message,
             Err(RecvTimeoutError::Timeout) => panic!("no message within {wait:?}"),
             Err(RecvTimeoutError::Disconnected) => panic!("the daemon closed the connection"),
+        }
+    }
+
+    /// The next message, which must be a `panel_result_append`.
+    pub fn expect_append(&self) -> PanelResultAppend {
+        match self.recv() {
+            DaemonMessage::PanelResultAppend(append) => append,
+            other => panic!("expected panel_result_append, got {other:?}"),
         }
     }
 

@@ -7,18 +7,26 @@ use std::sync::Arc;
 use super::clock::MonotonicClock;
 use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::settings::FsSettingsWatch;
-use crate::adapters::sources::CliRunner;
+use crate::adapters::sources::{CliRunner, StreamCliRunner};
 use crate::core::{SourceBroker, SourceParts};
-use crate::ports::{CliSources, NoSettings, SettingsWatch, WallClock};
+use crate::ports::{CliSources, NoSettings, SettingsWatch, StreamRunner, WallClock};
 
-/// Starts the settings watch, if `settings` names a file, and builds the broker over it. The
-/// commands run with `home` as their HOME. With no settings path there is no allowlist, and
-/// that is logged once.
+/// What the daemon runs CLI sources with: the broker, the one settings watch it and the streams
+/// read, and the runner of streaming commands.
+pub struct SourceWiring {
+    pub sources: Arc<dyn CliSources>,
+    pub settings: Arc<dyn SettingsWatch>,
+    pub streams: Arc<dyn StreamRunner>,
+}
+
+/// Starts the settings watch, if `settings` names a file, and builds the broker and the stream
+/// runner over it. The commands run with `home` as their HOME. With no settings path there is
+/// no allowlist, and that is logged once.
 pub fn build(
     settings: Option<PathBuf>,
     home: Option<PathBuf>,
     wall: Arc<dyn WallClock>,
-) -> Arc<dyn CliSources> {
+) -> SourceWiring {
     let settings: Arc<dyn SettingsWatch> = match settings {
         Some(path) => Arc::new(FsSettingsWatch::start(path)),
         None => {
@@ -28,13 +36,19 @@ pub fn build(
             Arc::new(NoSettings)
         }
     };
-    Arc::new(SourceBroker::new(SourceParts {
-        settings,
+    let streams = Arc::new(StreamCliRunner::new(home.clone(), Arc::new(FsProjectDirs)));
+    let sources = Arc::new(SourceBroker::new(SourceParts {
+        settings: Arc::clone(&settings),
         runner: Arc::new(CliRunner::new(home)),
         dirs: Arc::new(FsProjectDirs),
         clock: Arc::new(MonotonicClock::new()),
         wall,
-    }))
+    }));
+    SourceWiring {
+        sources,
+        settings,
+        streams,
+    }
 }
 
 #[cfg(test)]
@@ -86,7 +100,7 @@ mod tests {
 
     #[test]
     fn no_settings_path_lists_no_sources() {
-        let sources = build(None, None, Arc::new(Fixed));
+        let sources = build(None, None, Arc::new(Fixed)).sources;
         let catalog = sources.list_sources();
         assert!(catalog.sources.is_empty());
         assert_eq!(catalog.settings, SettingsState::Missing);
@@ -101,7 +115,7 @@ mod tests {
             r#"{"version":1,"cli":[{"label":"pwd","program":"/bin/pwd"}]}"#,
         )
         .expect("a settings file");
-        let sources = build(Some(path), None, Arc::new(Fixed));
+        let sources = build(Some(path), None, Arc::new(Fixed)).sources;
         let catalog = sources.list_sources();
         assert_eq!(catalog.settings, SettingsState::Loaded);
         assert_eq!(catalog.sources.len(), 1);

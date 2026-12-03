@@ -89,7 +89,8 @@ fn start() -> (PanelServer, Config, Shim) {
         Some(settings),
         None,
         std::sync::Arc::new(FakeWallClock::new(1_700_000_000_000)),
-    );
+    )
+    .sources;
     let server = PanelServer::start(PanelServerConfig {
         options: ServeOptions {
             mcp_wait: Duration::from_millis(200),

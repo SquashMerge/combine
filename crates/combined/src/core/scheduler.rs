@@ -24,6 +24,7 @@ use super::plugins::{
     is_events_reference, panel_descriptor, resolve, Availability, LockInput, PluginFacts,
 };
 use super::records::{descriptor_hash, Descriptor, Schema, TABLE_RECORDS_MAX};
+use super::streams::RunInputs;
 use super::trust::{
     creation_approval, user_approval, ExecutionManifest, Problem, ProblemCode, TrustView,
 };
@@ -33,7 +34,7 @@ use crate::model::{
     Origin, PluginLock, PluginPanelFile, Provenance, RefreshPolicy, SpaceFile, SpaceId,
     SpaceSettings,
 };
-use crate::ports::{HostTrustSnapshot, StoreError, StoredFile, ENGINE_CONCURRENCY};
+use crate::ports::{HostTrustSnapshot, StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY};
 use combine_protocol::PanelState;
 
 /// How many loader runs SPEC.md lets a host run at once.
@@ -216,6 +217,13 @@ pub enum RunDone {
     Finished {
         ticket: RunTicket,
         result: ScheduledResult,
+        /// The panel the run was for.
+        space: SpaceId,
+        panel: String,
+        /// What the run asked to stream (`ctx.cli.stream`), if it did.
+        stream: Option<StreamRequest>,
+        /// What a stream's lines runs need of the run.
+        inputs: RunInputs,
     },
     /// The engine had no place for the run.
     Busy { ticket: RunTicket },
@@ -1519,6 +1527,11 @@ impl Scheduler {
             .get(panel)?
             .last_good
             .as_ref()
+    }
+
+    /// The result ID of the panel's last good result, while it has one.
+    pub fn last_good_id(&self, space: &SpaceId, panel: &str) -> Option<u64> {
+        self.last_good(space, panel).map(|good| good.result_id)
     }
 
     /// What each plugin panel of `space` announces on the wire, by ID.
