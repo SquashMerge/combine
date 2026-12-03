@@ -724,6 +724,54 @@ describe('TileChooser Describe step', () => {
       expect(view.promptPort?.calls).toHaveLength(1);
     });
 
+    it.each([' ', 'Enter'])('an_unrelated_keyup_during_a_held_%j_never_lets_its_release_send', async (key) => {
+      const view = await lost();
+      fireEvent.keyDown(button('Send'), { key });
+      fireEvent.keyDown(button('Send'), { key: 'Shift' });
+      view.live(OTHER);
+      fireEvent.keyUp(button('Send'), { key: 'Shift' });
+      fireEvent.keyDown(button('Send'), { key: 'a' });
+      fireEvent.keyUp(button('Send'), { key: 'a' });
+      await nextTask();
+      fireEvent.keyUp(button('Send'), { key });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls).toHaveLength(0);
+      expect(screen.getByRole('alert').textContent).toContain('It now goes to codex');
+      await nextTask();
+      fireEvent.keyDown(button('Send'), { key });
+      if (key === ' ') fireEvent.keyUp(button('Send'), { key });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(view.promptPort?.calls.map((call) => call.terminal)).toEqual(['hc:other']);
+    });
+
+    it('a_fresh_enter_during_a_held_stale_space_sends_once_and_the_space_release_sends_nothing_more', async () => {
+      const promptPort = new MemoryPromptPort();
+      promptPort.setOutcome('held');
+      const view = await toDescribe({ promptPort });
+      type('a chart');
+      view.live(LOST);
+      fireEvent.click(button('Send'));
+      await act(async () => {});
+      fireEvent.keyDown(button('Send'), { key: ' ' });
+      view.live(OTHER);
+      await nextTask();
+      // Enter is pressed afresh: its click sends; the chooser stays open on `held`.
+      fireEvent.keyDown(button('Send'), { key: 'Enter' });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(promptPort.calls).toHaveLength(1);
+      fireEvent.keyUp(button('Send'), { key: 'Enter' });
+      await nextTask();
+      // The Space held since before codex appeared still counts for nothing.
+      fireEvent.keyUp(button('Send'), { key: ' ' });
+      fireEvent.click(button('Send'), { detail: 0 });
+      await act(async () => {});
+      expect(promptPort.calls).toHaveLength(1);
+      expect(view.onSent).not.toHaveBeenCalled();
+    });
+
     it.each([
       ['released_off_send', () => fireEvent.pointerUp(screen.getByRole('heading', { name: 'Add to this tile' }))],
       ['cancelled', () => fireEvent.pointerCancel(button('Send'))],

@@ -705,6 +705,33 @@ describe('App tile chooser Describe', () => {
       expect(chooser()).toBeNull();
     });
 
+    it.each([' ', 'Enter'])(
+      'a_shift_released_during_a_held_%j_never_lets_its_release_send_after_claude_returns_on_another_connection',
+      async (key) => {
+        const { hostsPort, promptPort } = await lostAtSend();
+        fireEvent.keyDown(sendButton(), { key });
+        fireEvent.keyDown(sendButton(), { key: 'Shift' });
+        act(() => hostsPort.push(claudeBack('2', '3')));
+        await act(async () => {});
+        expect(screen.getByRole('alert').textContent).toContain('It now goes to claude');
+        fireEvent.keyUp(sendButton(), { key: 'Shift' });
+        await act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+        await act(async () => {
+          fireEvent.keyUp(sendButton(), { key });
+          fireEvent.click(sendButton(), { detail: 0 });
+        });
+        expect(promptPort.calls).toHaveLength(0);
+        expect(screen.getByRole('alert').textContent).toContain('It now goes to claude');
+        // A fresh press sends, once.
+        await act(async () => {
+          fireEvent.keyDown(sendButton(), { key });
+          if (key === ' ') fireEvent.keyUp(sendButton(), { key });
+          fireEvent.click(sendButton(), { detail: 0 });
+        });
+        expect(promptPort.calls.map((call) => call.expected)).toEqual([{ connectionNumber: '2', instance: INSTANCE }]);
+      },
+    );
+
     it('a_pointer_press_dragged_off_send_never_counts_against_the_first_click_only_activation', async () => {
       const { hostsPort, promptPort } = await lostAtSend();
       fireEvent.pointerDown(sendButton());
@@ -726,7 +753,9 @@ describe('App tile chooser Describe', () => {
       act(() => hostsPort.push(claudeBack('1', '3')));
       await act(async () => {});
       expect(screen.getByText('Sends to claude')).toBeTruthy();
+      // A keyboard click on the held key's release counts against the press begun while disabled.
       await act(async () => {
+        fireEvent.keyUp(sendButton(), { key: 'Enter' });
         fireEvent.click(sendButton(), { detail: 0 });
       });
       expect(promptPort.calls).toHaveLength(0);

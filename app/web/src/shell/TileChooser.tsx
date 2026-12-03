@@ -223,12 +223,48 @@ export function TileChooser({
   if (sendVersion.current.state !== sendState) {
     sendVersion.current = { state: sendState, version: sendVersion.current.version + 1 };
   }
-  // The press of Send under way, one record per input: a pointer click (`detail` above 0) is checked
-  // against the pointer press and a keyboard click (`detail` 0) against the key press, so one input
-  // never vouches for the other. A press that ends without a click is retired, and a click with no
-  // press seen, such as one from assistive technology, counts as begun now.
+  // The presses of Send under way, one record per input: a pointer click (`detail` above 0) is
+  // checked against the pointer press, and a keyboard click (`detail` 0) against the press of the
+  // key that made it, so no input vouches for another. A press that ends without a click is retired,
+  // and a click with no press seen, such as one from assistive technology, counts as begun now.
   const pointerPress = useRef<Press | null>(null);
-  const keyPress = useRef<Press | null>(null);
+  // Per activation key (Enter, Space): other keys pressed or let go during the hold change nothing.
+  const keyPresses = useRef(new Map<string, Press>());
+  // The activation key whose keydown or keyup is being handled: a keyboard click on Send comes in
+  // that same task (Enter's on its keydown, Space's on its keyup), so this names the key that made it.
+  const activatingKey = useRef<string | null>(null);
+
+  function noteActivation(key: string) {
+    activatingKey.current = key;
+    setTimeout(() => {
+      if (activatingKey.current === key) activatingKey.current = null;
+    }, 0);
+  }
+
+  function onSendKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (!event.repeat && isActivationKey(event.key)) {
+      keyPresses.current.set(event.key, { version: sendVersion.current.version });
+      noteActivation(event.key);
+    }
+    onButtonKeyDown(event);
+  }
+
+  /** The release of an activation key ends its own press, just after any click it makes. */
+  function onSendKeyUp(event: KeyboardEvent<HTMLButtonElement>) {
+    if (!isActivationKey(event.key)) return;
+    const { key } = event;
+    noteActivation(key);
+    const press = keyPresses.current.get(key);
+    if (press === undefined) return;
+    setTimeout(() => {
+      if (keyPresses.current.get(key) === press) keyPresses.current.delete(key);
+    }, 0);
+  }
+
+  function onSendBlur() {
+    keyPresses.current.clear();
+    activatingKey.current = null;
+  }
 
   // A pointer press ends at the pointer's release, wherever that is: a click on Send follows the
   // release in the same task, so the record is retired just after, whether a click came or not.
@@ -250,11 +286,24 @@ export function TileChooser({
 
   /** The click on Send: it sends only if the press that made it began at Send's current state. */
   function onSendClick(event: MouseEvent<HTMLButtonElement>) {
-    const record = event.detail > 0 ? pointerPress : keyPress;
-    const press = record.current;
-    record.current = null;
+    const current = sendVersion.current.version;
+    let stale: boolean;
+    if (event.detail > 0) {
+      const press = pointerPress.current;
+      pointerPress.current = null;
+      stale = press !== null && press.version !== current;
+    } else if (activatingKey.current !== null) {
+      // A keyboard click: its key's press must have begun at the current state.
+      const key = activatingKey.current;
+      activatingKey.current = null;
+      const press = keyPresses.current.get(key);
+      keyPresses.current.delete(key);
+      stale = press === undefined || press.version !== current;
+    } else {
+      stale = false;
+    }
     if (heldKeyClick(event)) return;
-    if (press !== null && press.version !== sendVersion.current.version) {
+    if (stale) {
       staleSend();
       return;
     }
@@ -570,18 +619,9 @@ export function TileChooser({
               onPointerDown={() => {
                 pointerPress.current = { version: sendVersion.current.version };
               }}
-              onKeyDown={(event) => {
-                if (!event.repeat && isActivationKey(event.key)) keyPress.current = { version: sendVersion.current.version };
-                onButtonKeyDown(event);
-              }}
-              onKeyUp={() => {
-                // Space clicks on its release, in the same task: retire the press just after.
-                const press = keyPress.current;
-                if (press !== null) retireLater(keyPress, press);
-              }}
-              onBlur={() => {
-                keyPress.current = null;
-              }}
+              onKeyDown={onSendKeyDown}
+              onKeyUp={onSendKeyUp}
+              onBlur={onSendBlur}
               onClick={onSendClick}
             >
               {sending ? 'Sending…' : 'Send'}
