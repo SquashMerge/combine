@@ -349,6 +349,8 @@ mod tests {
                 x_axis: None,
             },
             result: ResultJson::new(format!("[\"{}\"]", "x".repeat(2_000_000))).unwrap(),
+            appended: 0,
+            lines_dropped: 0,
         };
         expect_internal(
             written(DaemonMessage::PanelResult(big)),

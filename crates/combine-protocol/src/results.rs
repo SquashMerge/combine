@@ -8,6 +8,7 @@ use serde_json::value::RawValue;
 use crate::codec::bad_json;
 use crate::error::DecodeError;
 
+const NOT_ARRAY: &str = "records must be a JSON array";
 const NOT_OBJECT_OR_ARRAY: &str = "a result must be a JSON object or array";
 
 /// The type of a `combine/row@1` column.
@@ -128,6 +129,59 @@ impl<'de> Deserialize<'de> for ResultJson {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<ResultJson, D::Error> {
         let raw = Box::<RawValue>::deserialize(deserializer)?;
         ResultJson::from_raw(raw).map_err(<D::Error as serde::de::Error>::custom)
+    }
+}
+
+/// The records of a `panel_result_append`: one JSON array, kept as the exact JSON text it arrived
+/// as, like [`ResultJson`]. It is never decoded into a tree.
+///
+/// It decodes only straight from serde_json, as the codec decodes every message.
+#[derive(Debug, Clone)]
+pub struct RecordsJson(Box<RawValue>);
+
+impl RecordsJson {
+    /// Takes the JSON text of an array. Text that isn't exactly one JSON array is a
+    /// [`DecodeError::BadJson`].
+    pub fn new(json: String) -> Result<RecordsJson, DecodeError> {
+        let raw = RawValue::from_string(json).map_err(|e| bad_json(&e))?;
+        RecordsJson::from_raw(raw).map_err(|detail| DecodeError::BadJson {
+            detail: detail.to_owned(),
+        })
+    }
+
+    /// The array's JSON text, exactly as it was received or given.
+    pub fn as_str(&self) -> &str {
+        self.0.get()
+    }
+
+    fn from_raw(raw: Box<RawValue>) -> Result<RecordsJson, &'static str> {
+        let text = raw.get().trim_start_matches([' ', '\t', '\n', '\r']);
+        if text.starts_with('[') {
+            Ok(RecordsJson(raw))
+        } else {
+            Err(NOT_ARRAY)
+        }
+    }
+}
+
+impl PartialEq for RecordsJson {
+    fn eq(&self, other: &RecordsJson) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for RecordsJson {}
+
+impl Serialize for RecordsJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordsJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<RecordsJson, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        RecordsJson::from_raw(raw).map_err(<D::Error as serde::de::Error>::custom)
     }
 }
 

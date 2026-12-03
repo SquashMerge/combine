@@ -842,10 +842,40 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     x_axis: None,
                 },
                 result: ResultJson::new(s(ISSUES_RESULT)).unwrap(),
+                appended: 0,
+                lines_dropped: 0,
             }),
             control_frame(&format!(
-                r#"{{"type":"panel_result","request":21,"space":"/Users/me/src/trellis","panel":"issues","result_id":7,"descriptor_hash":"{HASH}","descriptor":{{"record_type":"combine/issue@1","columns":null,"x_axis":null}},"result":{ISSUES_RESULT}}}"#
+                r#"{{"type":"panel_result","request":21,"space":"/Users/me/src/trellis","panel":"issues","result_id":7,"descriptor_hash":"{HASH}","descriptor":{{"record_type":"combine/issue@1","columns":null,"x_axis":null}},"result":{ISSUES_RESULT},"appended":0,"lines_dropped":0}}"#
             )),
+        ),
+        (
+            "panel_result_append",
+            DaemonMessage::PanelResultAppend(PanelResultAppend {
+                space: s(SPACE),
+                panel: s("log"),
+                result_id: 7,
+                from_seq: 12,
+                records: RecordsJson::new(s(r#"[{"text":"one"},{"text":"two"}]"#)).unwrap(),
+                lines_dropped: 3,
+            }),
+            control_frame(
+                r#"{"type":"panel_result_append","space":"/Users/me/src/trellis","panel":"log","result_id":7,"from_seq":12,"records":[{"text":"one"},{"text":"two"}],"lines_dropped":3}"#,
+            ),
+        ),
+        (
+            "panel_result_append_empty",
+            DaemonMessage::PanelResultAppend(PanelResultAppend {
+                space: s(SPACE),
+                panel: s("log"),
+                result_id: 7,
+                from_seq: 14,
+                records: RecordsJson::new(s("[]")).unwrap(),
+                lines_dropped: 4,
+            }),
+            control_frame(
+                r#"{"type":"panel_result_append","space":"/Users/me/src/trellis","panel":"log","result_id":7,"from_seq":14,"records":[],"lines_dropped":4}"#,
+            ),
         ),
         (
             "execution_manifest",

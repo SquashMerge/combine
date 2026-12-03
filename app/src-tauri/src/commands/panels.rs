@@ -1201,6 +1201,8 @@ mod tests {
                     .to_string(),
             )
             .expect("result"),
+            appended: 0,
+            lines_dropped: 0,
         }
     }
 
