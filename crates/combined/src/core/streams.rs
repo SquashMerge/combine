@@ -230,6 +230,9 @@ pub trait StreamWorld {
     fn last_good(&self, key: &StreamKey) -> Option<u64>;
     /// The settings approve this entry as it is now, in stream mode.
     fn approves(&self, spec: &StreamSpec) -> bool;
+    /// The settings approve an entry with this spec's label in stream mode, under whatever
+    /// definition hash: a fresh `load` would resolve it again. True whenever `approves` is.
+    fn approves_label(&self, spec: &StreamSpec) -> bool;
 }
 
 /// What the server does for the streams.
@@ -270,6 +273,18 @@ enum Run {
     Backoff {
         until: Millis,
     },
+}
+
+/// Where a stopped stream's way back stands: the fresh `load` it asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    /// None asked for.
+    Idle,
+    /// Asked for and not yet answered; it holds one of the host's places.
+    Pending,
+    /// The last one failed or was refused; the next may be asked for at `until`. It holds no
+    /// place meanwhile.
+    Waiting { until: Millis },
 }
 
 /// A stream's result so far: the base's records and the appended ones, newest last.
@@ -385,7 +400,8 @@ struct Entry {
     on_lines: bool,
     inputs: RunInputs,
     base_id: u64,
-    /// `None` after a stop discarded the appends.
+    /// The base's records and the appends while the stream holds a place; `None` for a stream
+    /// that is down.
     ring: Option<Ring>,
     inbox: Arc<StreamInbox>,
     /// The generation of the process that runs or ran last.
@@ -394,7 +410,9 @@ struct Entry {
     /// How long the next restart waits.
     delay_ms: u64,
     unwatched_since: Option<Millis>,
-    reload_pending: bool,
+    reload: Reload,
+    /// How long the next reload waits after one fails.
+    reload_delay_ms: u64,
     in_flight: Option<InFlight>,
     lines_dropped: u64,
     /// The `lines_dropped` the last append carried.
@@ -441,17 +459,15 @@ impl Streams {
             self.forget(&key);
             return;
         };
-        let ring = Ring::parse(&base_text, &self.limits);
         let mut entry = match self.entries.remove(&key) {
             Some(mut entry) if entry.spec == request.spec => {
                 entry.on_lines = request.on_lines;
                 entry.inputs = inputs;
                 entry.base_id = base_id;
-                entry.ring = Some(ring);
+                entry.ring = None;
                 entry.in_flight = None;
                 entry.lines_dropped = 0;
                 entry.reported_dropped = 0;
-                entry.reload_pending = false;
                 entry
             }
             old => {
@@ -466,27 +482,61 @@ impl Streams {
                     on_lines: request.on_lines,
                     inputs,
                     base_id,
-                    ring: Some(ring),
+                    ring: None,
                     inbox: Arc::new(StreamInbox::new(&self.limits)),
                     gen: 0,
                     run: Run::Down,
                     delay_ms: self.limits.restart_first_ms,
                     unwatched_since: None,
-                    reload_pending: false,
+                    reload: Reload::Idle,
+                    reload_delay_ms: self.limits.restart_first_ms,
                     in_flight: None,
                     lines_dropped: 0,
                     reported_dropped: 0,
                 }
             }
         };
-        if entry.run == Run::Down
-            && world.watched(&key)
-            && world.approves(&entry.spec)
-            && self.holding() < self.limits.streams_max
-        {
-            self.start(&key, &mut entry, now);
+        // A landed result answers the reload the stream asked for, whatever comes of it.
+        entry.reload = Reload::Idle;
+        if entry.run == Run::Down && world.watched(&key) {
+            if world.approves(&entry.spec) {
+                if self.holding() < self.limits.streams_max {
+                    entry.reload_delay_ms = self.limits.restart_first_ms;
+                    self.start(&key, &mut entry, now);
+                }
+            } else if world.approves_label(&entry.spec) {
+                // The run resolved an entry the settings have since changed: asking again at
+                // once could go on without end, so the next reload waits as after a failure.
+                self.wait_for_reload(&mut entry, now);
+            }
+        }
+        // Only a stream holding a place keeps the base's records, so a stream that waits holds
+        // its base once, in the scheduler's last good result.
+        if entry.run != Run::Down {
+            entry.ring = Some(Ring::parse(&base_text, &self.limits));
         }
         self.entries.insert(key, entry);
+    }
+
+    /// The fresh `load` a stopped stream asked for failed, was refused or was superseded: it
+    /// asks again after the restart backoff, and gives its place back meanwhile.
+    pub fn reload_failed(&mut self, key: &StreamKey, now: Millis) {
+        let Some(mut entry) = self.entries.remove(key) else {
+            return;
+        };
+        if entry.run == Run::Down && entry.reload == Reload::Pending {
+            self.wait_for_reload(&mut entry, now);
+        }
+        self.entries.insert(key.clone(), entry);
+    }
+
+    /// The next reload waits the reload backoff, which doubles up to `restart_max_ms`.
+    fn wait_for_reload(&self, entry: &mut Entry, now: Millis) {
+        let delay = entry.reload_delay_ms.max(1);
+        entry.reload = Reload::Waiting {
+            until: now.saturating_add(Millis(delay)),
+        };
+        entry.reload_delay_ms = delay.saturating_mul(2).min(self.limits.restart_max_ms);
     }
 
     /// Checks every stream against the world: stops what lost its base, its approval or its
@@ -577,8 +627,9 @@ impl Streams {
         self.entries
             .values()
             .flat_map(|entry| {
-                let backoff = match entry.run {
-                    Run::Backoff { until } => Some(until),
+                let backoff = match (entry.run, entry.reload) {
+                    (Run::Backoff { until }, _) => Some(until),
+                    (Run::Down, Reload::Waiting { until }) => Some(until),
                     _ => None,
                 };
                 let grace = match (entry.run, entry.unwatched_since) {
@@ -634,11 +685,12 @@ impl Streams {
         }
     }
 
-    /// How many streams hold one of the host's places.
+    /// How many streams hold one of the host's places: those with a process, running or waiting
+    /// out its restart, and those whose reload is asked for and not yet answered.
     fn holding(&self) -> usize {
         self.entries
             .values()
-            .filter(|entry| entry.run != Run::Down)
+            .filter(|entry| entry.run != Run::Down || entry.reload == Reload::Pending)
             .count()
     }
 
@@ -677,7 +729,8 @@ impl Streams {
         entry.lines_dropped = 0;
         entry.reported_dropped = 0;
         entry.unwatched_since = None;
-        entry.reload_pending = false;
+        entry.reload = Reload::Idle;
+        entry.reload_delay_ms = self.limits.restart_first_ms;
     }
 
     /// Starts the process of `entry`, which is out of the map or a map entry's twin. The watch
@@ -711,21 +764,40 @@ impl Streams {
         for (_, key) in &order {
             self.check(key, now, world);
         }
+        // A pending reload already holds its place, so the free places go, oldest first, to the
+        // stopped streams that can start and have no reload asked for or waiting.
         let mut free = self.limits.streams_max.saturating_sub(self.holding());
+        let first_ms = self.limits.restart_first_ms;
         for (_, key) in &order {
             let Some(entry) = self.entries.get_mut(key) else {
                 continue;
             };
-            let startable =
-                entry.run == Run::Down && world.watched(key) && world.approves(&entry.spec);
+            if entry.run != Run::Down {
+                continue;
+            }
+            // Approved under another hash counts: the entry was edited and approved again, and a
+            // fresh `load` resolves it anew.
+            let startable = world.watched(key) && world.approves_label(&entry.spec);
             if !startable {
-                entry.reload_pending = false;
-            } else if free > 0 {
+                entry.reload = Reload::Idle;
+                entry.reload_delay_ms = first_ms;
+                continue;
+            }
+            let due = match entry.reload {
+                Reload::Idle => true,
+                Reload::Pending => false,
+                Reload::Waiting { until } => now >= until,
+            };
+            if !due {
+                continue;
+            }
+            if free > 0 {
                 free -= 1;
-                if !entry.reload_pending {
-                    entry.reload_pending = true;
-                    self.effects.push(StreamEffect::Reload { key: key.clone() });
-                }
+                entry.reload = Reload::Pending;
+                self.effects.push(StreamEffect::Reload { key: key.clone() });
+            } else {
+                // Its wait is over: it waits for a place like any other.
+                entry.reload = Reload::Idle;
             }
         }
     }

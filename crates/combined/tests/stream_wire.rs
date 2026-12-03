@@ -24,7 +24,8 @@ use combine_protocol::{
 use combined::core::StreamLimits;
 use combined::model::{Scope, SpaceId};
 use combined::ports::{
-    LoaderOutput, LoaderRun, SettingsWatch, StreamEnd, StreamLine, StreamRequest, StreamSpec, Trace,
+    LoaderEngineError, LoaderOutput, LoaderRun, SettingsWatch, StreamEnd, StreamLine,
+    StreamRequest, StreamSpec, Trace,
 };
 use combined::testing::{
     approve_all, wait_until, FakeStreamRunner, FixedHostTrust, FixedSettings, HeldLoaderEngine,
@@ -269,6 +270,21 @@ impl Rig {
     fn cancelled(&self, n: usize) -> bool {
         wait_until(WAIT, || self.runner.cancels() >= n)
     }
+
+    /// Unwatches the layout and waits for the stream's process to be cancelled once more, past
+    /// the watch grace.
+    fn unwatch_until_stopped(&mut self, cancels: usize) {
+        self.client
+            .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+        assert!(self.cancelled(cancels), "the stream outlived its watchers");
+    }
+
+    /// Watches the space's layout again.
+    fn rewatch(&mut self) {
+        while self.client.recv_within(Duration::from_millis(60)).is_some() {}
+        let request = self.request();
+        watch_panels(&mut self.client, &self.space, request.0);
+    }
 }
 
 fn count(append: &PanelResultAppend) -> u64 {
@@ -311,6 +327,102 @@ fn watching_the_layout_starts_the_stream_and_unwatching_stops_it() {
         "the stream stopped before its grace: {:?}",
         unwatched.elapsed()
     );
+}
+
+#[test]
+fn watching_again_refreshes_the_panel_and_its_fresh_load_starts_the_stream() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.unwatch_until_stopped(1);
+    std::thread::sleep(QUIET);
+    assert_eq!(rig.engine.runs(), 1, "a reload while nobody watched");
+
+    rig.rewatch();
+    assert!(
+        rig.engine.wait_for_runs(2),
+        "watching again asked for no fresh load"
+    );
+    assert_eq!(
+        rig.runner.starts().len(),
+        1,
+        "started before its fresh load"
+    );
+    rig.finish_with_stream(1, false);
+    assert!(
+        rig.runner.wait_for_starts(2),
+        "the fresh load started nothing"
+    );
+    rig.runner.feed(
+        1,
+        StreamLine {
+            bytes: b"again".to_vec(),
+            cut: false,
+        },
+    );
+    let append = rig
+        .next_append(WAIT)
+        .expect("an append on the fresh result");
+    assert_eq!((append.result_id, append.from_seq), (2, 0));
+    assert_eq!(texts(&[append]), ["again"]);
+}
+
+#[test]
+fn a_failed_reload_is_asked_for_again_after_the_backoff() {
+    let limits = StreamLimits {
+        restart_first_ms: 200,
+        ..short_grace()
+    };
+    let mut rig = Rig::start(&approve_all(ENTRY), limits);
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.unwatch_until_stopped(1);
+    rig.rewatch();
+    assert!(rig.engine.wait_for_runs(2), "no reload on watching again");
+    rig.engine.finish(
+        1,
+        Err(LoaderEngineError::Unavailable(
+            "down for the test".to_owned(),
+        )),
+    );
+    assert!(
+        rig.engine.wait_for_runs(3),
+        "a failed reload was never asked for again"
+    );
+    rig.finish_with_stream(2, false);
+    assert!(
+        rig.runner.wait_for_starts(2),
+        "the retried reload started nothing"
+    );
+}
+
+#[test]
+fn an_entry_approved_again_under_a_new_hash_reloads_and_restarts() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    let first_hash = rig.spec().definition_hash;
+    // The entry is edited: unapproved under its new hash, the stream stops.
+    let edited = r#"{"version":1,"cli":[{"label":"tail","program":"/usr/bin/tail","args":["-F","log"],"mode":"stream"}]}"#;
+    rig.settings.set_text(edited).unwrap();
+    assert!(rig.cancelled(1), "the edited entry kept running");
+    std::thread::sleep(QUIET);
+    assert_eq!(rig.engine.runs(), 1, "a reload for an unapproved entry");
+
+    // Approved under the new hash: one fresh `load`, and its stream starts.
+    rig.settings.set_text(&approve_all(edited)).unwrap();
+    assert_ne!(rig.spec().definition_hash, first_hash);
+    assert!(
+        rig.engine.wait_for_runs(2),
+        "approving the edited entry asked for no reload"
+    );
+    rig.finish_with_stream(1, false);
+    assert!(
+        rig.runner.wait_for_starts(2),
+        "the re-approved entry never started"
+    );
+    std::thread::sleep(QUIET);
+    assert_eq!(rig.engine.runs(), 2, "more than one reload");
 }
 
 #[test]
@@ -442,12 +554,16 @@ fn a_pulled_result_has_the_appended_count_and_lines() {
 }
 
 #[test]
-fn shutdown_cancels_every_stream() {
+fn shutdown_kills_every_stream_before_it_returns() {
     let mut rig = Rig::approved();
     rig.land(false);
     assert!(rig.runner.wait_for_starts(1));
     assert!(rig.rig.server.shutdown().is_none());
-    assert_eq!(rig.runner.cancels(), 1);
+    assert_eq!(
+        rig.runner.kills(),
+        1,
+        "shutdown only asked the process to stop"
+    );
 }
 
 #[test]

@@ -645,3 +645,110 @@ fn the_reader_lets_go_when_a_process_outside_the_group_holds_stdout() {
     let outsider_pid = read_pid(&outsider).expect("the child wrote its pid");
     assert!(alive(&outsider_pid));
 }
+
+#[test]
+fn a_last_line_without_an_end_counts_when_the_drain_gives_up() {
+    let rig = Rig::new();
+    let pids = rig.scratch.path().join("pids");
+    fs::create_dir(&pids).unwrap();
+    let outsider = pids.join("outsider");
+    // A child outside the group holds stdout, so the drain ends at its deadline, not at the end
+    // of stdout; the leader's last line has no end.
+    let program = rig.script(
+        "unterminated.sh",
+        &format!(
+            "/usr/bin/perl -e 'setpgrp(0, 0); open(my $f, \">\", \"$ARGV[0].tmp\") or die; print $f \"$$\\n\"; close($f); rename(\"$ARGV[0].tmp\", $ARGV[0]); exec(\"/bin/sleep\", \"300\")' {o} &\nwhile [ ! -f {o} ]; do /bin/sleep 0.05; done\nprintf 'ready\\nlast line'",
+            o = outsider.display()
+        ),
+    );
+    let _reap_outsider = Reaper(outsider.clone());
+    let heard = rig.run(rig.command(&program, &[]));
+    assert_eq!(
+        heard,
+        [
+            line("ready"),
+            line("last line"),
+            Heard::End(StreamEnd::Exited(0))
+        ],
+        "the last line was lost at the drain's deadline"
+    );
+}
+
+#[test]
+fn a_cancel_drops_a_last_line_without_an_end() {
+    let rig = Rig::new();
+    let program = rig.script(
+        "partial.sh",
+        "printf 'ready\\npartial'\nexec /bin/sleep 300",
+    );
+    let (running, heards) = rig.start(rig.command(&program, &[]));
+    assert_eq!(heards.next(), line("ready"));
+    // The reader has the partial line by now.
+    std::thread::sleep(Duration::from_millis(300));
+    running.cancel();
+    assert_eq!(heards.until_end(), [Heard::End(StreamEnd::Stopped)]);
+}
+
+/// The environment variable that makes [`kill_now_then_exit`] a helper process's body: the
+/// folder it works in.
+const KILL_NOW_HELPER: &str = "COMBINE_STREAM_KILL_NOW_HELPER";
+
+/// In a helper process only: starts a quiet command, kills it with `kill_now` and exits the
+/// process at once, as a stopping daemon does. Elsewhere it does nothing.
+#[test]
+fn kill_now_then_exit() {
+    let Some(dir) = std::env::var_os(KILL_NOW_HELPER) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let cwd = dir.join("space");
+    fs::create_dir_all(&cwd).unwrap();
+    let pid = dir.join("pid");
+    let program = dir.join("quiet.sh");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho $$ > {p}.tmp; mv {p}.tmp {p}\necho ready\nexec /bin/sleep 300\n",
+            p = pid.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let running = runner().start(
+        SpaceId(cwd.to_str().unwrap().to_string()),
+        StreamCommand {
+            program: program.to_str().unwrap().to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: cwd.to_str().unwrap().to_string(),
+        },
+        Arc::new(Channel(std::sync::Mutex::new(tx))),
+    );
+    assert_eq!(Heards(rx).next(), line("ready"));
+    running.kill_now();
+    std::process::exit(0);
+}
+
+#[test]
+fn kill_now_kills_the_group_before_a_daemon_that_exits_next_is_gone() {
+    let scratch = ShortTempDir::new();
+    let pid = scratch.path().join("pid");
+    let _reap = Reaper(pid.clone());
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "kill_now_then_exit",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(KILL_NOW_HELPER, scratch.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "the helper process failed: {status}");
+    let pid = read_pid(&pid).expect("the command wrote its pid");
+    assert!(
+        wait_until(Duration::from_secs(3), || !alive(&pid)),
+        "the command outlived the process that killed it with kill_now"
+    );
+}

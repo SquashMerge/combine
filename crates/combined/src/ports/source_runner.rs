@@ -69,6 +69,13 @@ pub type CommandDone = Box<dyn FnOnce(CommandEnd) + Send>;
 pub trait RunningCommand: Send + Sync {
     /// Stops the command. Returns at once and never calls `done` itself.
     fn cancel(&self);
+
+    /// Stops the command for a daemon about to exit: as `cancel`, and a runner that can also
+    /// returns only once the command's process group has been sent SIGKILL, so nothing it
+    /// started outlives the daemon. By default it only cancels.
+    fn kill_now(&self) {
+        self.cancel();
+    }
 }
 
 /// Runs commands off the calling thread.

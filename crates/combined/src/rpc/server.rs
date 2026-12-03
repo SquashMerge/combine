@@ -1159,15 +1159,17 @@ impl Server {
                             let before = self.scheduler.last_good_id(&space, &panel);
                             self.scheduler.apply_run(ticket, *result, now);
                             let after = self.scheduler.last_good_id(&space, &panel);
-                            if let (true, Some(id), Ok(panel)) =
-                                (before != after, after, PanelId::new(panel))
-                            {
-                                self.stream_result_landed(
-                                    StreamKey { space, panel },
-                                    id,
-                                    stream,
-                                    *inputs,
-                                );
+                            if let Ok(panel) = PanelId::new(panel) {
+                                let key = StreamKey { space, panel };
+                                match (before != after, after) {
+                                    (true, Some(id)) => {
+                                        self.stream_result_landed(key, id, stream, *inputs)
+                                    }
+                                    // No new result: a reload the panel's stream waits on
+                                    // failed (or was overtaken), and is asked for again later.
+                                    (false, _) => self.stream_reload_failed(&key),
+                                    (true, None) => {}
+                                }
                             }
                         }
                         RunDone::Busy { ticket } => {

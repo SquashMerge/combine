@@ -10,7 +10,7 @@ use combine_protocol::{
     RequestId, SendPrompt, TermId,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Runtime, State};
 
 use crate::hosts::model::{DecimalU64, ExpectedSession};
 use crate::hosts::outbound::RequestKind;
@@ -107,7 +107,7 @@ pub fn reply_event(host_id: &HostId, reply: TerminalActionReply) -> IpcTerminalA
     }
 }
 
-pub(super) fn emit(handle: &AppHandle, event: IpcTerminalActionEvent) {
+pub(super) fn emit<R: Runtime>(handle: &AppHandle<R>, event: IpcTerminalActionEvent) {
     if let Err(err) = handle.emit(TERMINAL_ACTIONS_EVENT, event) {
         eprintln!("could not emit {TERMINAL_ACTIONS_EVENT}: {err}");
     }

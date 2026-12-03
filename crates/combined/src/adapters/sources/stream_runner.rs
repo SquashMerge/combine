@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -31,6 +31,14 @@ const DRAIN_WAIT: Duration = Duration::from_secs(1);
 
 /// The group keeper's program (see [`Keeper`]).
 const KEEPER_PROGRAM: &str = "/bin/cat";
+
+/// What the reader does with a last line that has no end: gives it to the sink at the end of
+/// stdout but drops it at a stop (the default); gives it at a stop too, once the process has
+/// exited and the drain gave up waiting for the end of stdout; or drops it even at the end of
+/// stdout, once the stream is cancelled, since the kill itself closes stdout.
+const LAST_AT_EOF: u8 = 0;
+const LAST_KEPT: u8 = 1;
+const LAST_DROPPED: u8 = 2;
 
 /// The reader's poll tokens: stdout readable, and the supervisor's wake.
 const STDOUT: Token = Token(0);
@@ -60,14 +68,43 @@ impl StreamCliRunner {
     }
 }
 
+/// The stream's process group as [`Handle::kill_now`] and the supervisor share it.
+#[derive(Default)]
+struct Group {
+    /// The keeper's pid while it is unreaped, so the group's ID can't name another group.
+    id: Option<u32>,
+    /// `kill_now` ran: nothing is spawned after it.
+    killed: bool,
+}
+
+type SharedGroup = Arc<Mutex<Group>>;
+
+fn lock_group(group: &SharedGroup) -> std::sync::MutexGuard<'_, Group> {
+    group.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Handle {
     events: Option<mpsc::Sender<Event>>,
+    group: SharedGroup,
 }
 
 impl RunningCommand for Handle {
     fn cancel(&self) {
         if let Some(events) = &self.events {
             let _ = events.send(Event::Cancel);
+        }
+    }
+
+    /// Kills the group on the calling thread, under the lock the spawn and the keeper's reaping
+    /// take, so the command is either never spawned or sent SIGKILL before this returns. The
+    /// cancel goes first, so the supervisor hears it before the command's exit and winds down
+    /// as after a cancel.
+    fn kill_now(&self) {
+        self.cancel();
+        let mut group = lock_group(&self.group);
+        group.killed = true;
+        if let Some(id) = group.id {
+            kill_group(id);
         }
     }
 }
@@ -113,40 +150,65 @@ impl StreamRunner for StreamCliRunner {
         });
         let home = self.home.clone();
         let dirs = Arc::clone(&self.dirs);
+        let group = SharedGroup::default();
         let supervisor = {
             let gate = Arc::clone(&gate);
             let events_tx = events_tx.clone();
+            let group = Arc::clone(&group);
             thread::Builder::new()
                 .name("combined-stream".to_string())
                 .spawn(move || {
-                    let end =
-                        supervise(&space, command, home, &*dirs, &gate, events_tx, &events_rx);
+                    let parts = Supervised {
+                        space: &space,
+                        home,
+                        dirs: &*dirs,
+                        gate: &gate,
+                        group: &group,
+                    };
+                    let end = supervise(parts, command, events_tx, &events_rx);
                     gate.end(end);
                 })
         };
         if supervisor.is_err() {
             gate.end(StreamEnd::Spawn);
-            return Box::new(Handle { events: None });
+            return Box::new(Handle {
+                events: None,
+                group,
+            });
         }
         Box::new(Handle {
             events: Some(events_tx),
+            group,
         })
     }
 }
 
-fn supervise(
-    space: &SpaceId,
-    command: StreamCommand,
+/// What the supervising thread works with, besides the command and its events.
+struct Supervised<'a> {
+    space: &'a SpaceId,
     home: Option<PathBuf>,
-    dirs: &dyn ProjectDirs,
-    gate: &Arc<Gate>,
+    dirs: &'a dyn ProjectDirs,
+    gate: &'a Arc<Gate>,
+    group: &'a SharedGroup,
+}
+
+fn supervise(
+    parts: Supervised<'_>,
+    command: StreamCommand,
     events_tx: mpsc::Sender<Event>,
     events: &mpsc::Receiver<Event>,
 ) -> StreamEnd {
+    let Supervised {
+        space,
+        home,
+        dirs,
+        gate,
+        group,
+    } = parts;
     if dirs.check_dir(space, "").is_err() {
         return StreamEnd::Spawn;
     }
-    let Ok(keeper) = Keeper::start() else {
+    let Ok(keeper) = Keeper::start(group) else {
         return StreamEnd::Spawn;
     };
     let mut process = command_setup(
@@ -171,9 +233,19 @@ fn supervise(
         keeper.end();
         return StreamEnd::Stopped;
     }
-    let mut child = match process.spawn() {
-        Ok(child) => child,
-        Err(_) => {
+    // The spawn holds the group's lock, so a `kill_now` either comes first and nothing is
+    // spawned, or comes after and kills the spawned command's group.
+    let spawned = {
+        let group = lock_group(group);
+        (!group.killed).then(|| process.spawn())
+    };
+    let mut child = match spawned {
+        Some(Ok(child)) => child,
+        None => {
+            keeper.end();
+            return StreamEnd::Stopped;
+        }
+        Some(Err(_)) => {
             keeper.end();
             return StreamEnd::Spawn;
         }
@@ -202,7 +274,7 @@ fn supervise(
         }
     };
 
-    let end = watch(&keeper, events);
+    let end = watch(&keeper, events, &reader);
     // The reader lets go of stdout and the sink whoever still holds the pipe's other end.
     reader.stop();
     keeper.end();
@@ -214,6 +286,8 @@ fn supervise(
 /// stdout open.
 struct Reader {
     stop: Arc<AtomicBool>,
+    /// What becomes of a last line without an end: `LAST_AT_EOF`, `LAST_KEPT` or `LAST_DROPPED`.
+    last: Arc<AtomicU8>,
     waker: Waker,
     thread: JoinHandle<()>,
 }
@@ -231,20 +305,36 @@ impl Reader {
         poll.registry()
             .register(&mut stdout, STDOUT, Interest::READABLE)?;
         let stop = Arc::new(AtomicBool::new(false));
+        let last = Arc::new(AtomicU8::new(LAST_AT_EOF));
         let thread = {
             let stop = Arc::clone(&stop);
+            let last = Arc::clone(&last);
             thread::Builder::new()
                 .name("combined-stream-out".to_string())
                 .spawn(move || {
-                    let read_ok = read_lines(poll, stdout, &stop, |line| gate.line(line)).is_ok();
+                    let read_ok =
+                        read_lines(poll, stdout, &stop, &last, |line| gate.line(line)).is_ok();
                     let _ = events.send(Event::Eof { read_ok });
                 })?
         };
         Ok(Reader {
             stop,
+            last,
             waker,
             thread,
         })
+    }
+
+    /// The process exited and the drain gave up: the stop gives the sink the last line without
+    /// an end, as the end of stdout would have.
+    fn keep_last(&self) {
+        self.last.store(LAST_KEPT, Ordering::SeqCst);
+    }
+
+    /// The stream is cancelled: a last line without an end is dropped, even at the end of
+    /// stdout that the kill brings.
+    fn drop_last(&self) {
+        self.last.store(LAST_DROPPED, Ordering::SeqCst);
     }
 
     /// Tells the thread to stop, wakes its poll and waits for it: once this returns, the pipe and
@@ -258,8 +348,9 @@ impl Reader {
 
 /// Waits for the command to end, and gives how it ended. The leader's exit ends it even while
 /// stdout is open: a process it left in the group may hold stdout, so the group is killed then,
-/// and the output already written is read to its end, for at most [`DRAIN_WAIT`].
-fn watch(keeper: &Keeper, events: &mpsc::Receiver<Event>) -> StreamEnd {
+/// and the output already written is read to its end, for at most [`DRAIN_WAIT`]. A cancel
+/// drops the last line without an end.
+fn watch(keeper: &Keeper, events: &mpsc::Receiver<Event>, reader: &Reader) -> StreamEnd {
     let group = keeper.group();
     let mut eof = false;
     loop {
@@ -275,9 +366,12 @@ fn watch(keeper: &Keeper, events: &mpsc::Receiver<Event>) -> StreamEnd {
                 if eof {
                     return end;
                 }
-                return drain(events, end);
+                return drain(events, end, reader);
             }
-            Ok(Event::Cancel) => return stop(group, false, events, StreamEnd::Stopped),
+            Ok(Event::Cancel) => {
+                reader.drop_last();
+                return stop(group, false, events, StreamEnd::Stopped);
+            }
             Err(_) => return StreamEnd::Io,
         }
     }
@@ -285,15 +379,25 @@ fn watch(keeper: &Keeper, events: &mpsc::Receiver<Event>) -> StreamEnd {
 
 /// After the leader's exit and the group's kill: waits at most [`DRAIN_WAIT`] for the reader to
 /// reach the end of stdout, so the lines already written come before `end`. A holder of stdout
-/// outside the group can keep it open; the end is reported anyway, the gate gives the sink no
-/// line after it, and the reader is stopped, letting go of the pipe and the sink.
-fn drain(events: &mpsc::Receiver<Event>, end: StreamEnd) -> StreamEnd {
+/// outside the group can keep it open; the end is reported anyway, after the reader has given
+/// the sink the last line it holds without an end (the process exited, so it is a line), and
+/// the gate gives the sink no line after the end. A cancel meanwhile drops that line. Either
+/// way the reader is stopped, letting go of the pipe and the sink.
+fn drain(events: &mpsc::Receiver<Event>, end: StreamEnd, reader: &Reader) -> StreamEnd {
     let give_up = Instant::now() + DRAIN_WAIT;
     loop {
         let wait = give_up.saturating_duration_since(Instant::now());
         match events.recv_timeout(wait) {
-            Ok(Event::Eof { .. }) | Err(_) => return end,
-            Ok(Event::Cancel) => return StreamEnd::Stopped,
+            // The reader reached the end itself and finished the line there.
+            Ok(Event::Eof { .. }) => return end,
+            Err(_) => {
+                reader.keep_last();
+                return end;
+            }
+            Ok(Event::Cancel) => {
+                reader.drop_last();
+                return StreamEnd::Stopped;
+            }
             Ok(Event::Exited(_)) => {}
         }
     }
@@ -311,13 +415,15 @@ fn stop(group: u32, reaped: bool, events: &mpsc::Receiver<Event>, end: StreamEnd
 /// supervisor holds, started first, with the command put in its group. Until it is reaped its
 /// pid, and so the group's ID, can't be reused, so the group can be killed after the command's
 /// leader has been reaped without the kill reaching another group. It ends with the group's
-/// kill, or by itself if the daemon goes and the pipe closes.
+/// kill, or by itself if the daemon goes and the pipe closes. Its pid is in the shared group
+/// from its start until its reaping, so `kill_now` may kill the group from another thread.
 struct Keeper {
     child: Child,
+    shared: SharedGroup,
 }
 
 impl Keeper {
-    fn start() -> io::Result<Keeper> {
+    fn start(shared: &SharedGroup) -> io::Result<Keeper> {
         let child = Command::new(KEEPER_PROGRAM)
             .env_clear()
             .current_dir("/")
@@ -326,7 +432,11 @@ impl Keeper {
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()?;
-        Ok(Keeper { child })
+        lock_group(shared).id = Some(child.id());
+        Ok(Keeper {
+            child,
+            shared: Arc::clone(shared),
+        })
     }
 
     /// The group's ID: the keeper's pid.
@@ -335,7 +445,10 @@ impl Keeper {
     }
 
     /// Kills the group and then the keeper itself, and reaps it; the group's ID is free after.
+    /// The shared group lets go of the ID first, under its lock.
     fn end(mut self) {
+        let mut shared = lock_group(&self.shared);
+        shared.id = None;
         kill_group(self.group());
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -343,11 +456,13 @@ impl Keeper {
 }
 
 /// Reads `stdout` to its end, or until `stop` is set and the poll woken, and gives `emit` each
-/// line. A stop drops a last line without an end.
+/// line. A last line without an end is given at the end of stdout and dropped at a stop, or as
+/// `last` says otherwise.
 fn read_lines(
     mut poll: Poll,
     mut stdout: Receiver,
     stop: &AtomicBool,
+    last: &AtomicU8,
     mut emit: impl FnMut(StreamLine),
 ) -> io::Result<()> {
     let mut splitter = LineSplitter::default();
@@ -357,11 +472,16 @@ fn read_lines(
         // The poll is edge-triggered: read until the pipe has nothing more.
         loop {
             if stop.load(Ordering::SeqCst) {
+                if last.load(Ordering::SeqCst) == LAST_KEPT {
+                    splitter.finish(&mut emit);
+                }
                 return Ok(());
             }
             match stdout.read(&mut chunk) {
                 Ok(0) => {
-                    splitter.finish(&mut emit);
+                    if last.load(Ordering::SeqCst) != LAST_DROPPED {
+                        splitter.finish(&mut emit);
+                    }
                     return Ok(());
                 }
                 Ok(read) => splitter.push(&chunk[..read], &mut emit),
