@@ -634,7 +634,7 @@ fn the_largest_result_reply_fits_one_frame() {
     };
     let space = SpaceId("\u{1}".repeat(4_096));
     let panel = "\"".repeat(255);
-    let message = panel_result(RequestId(u64::MAX), &space, &panel, &good).unwrap();
+    let message = panel_result(RequestId(u64::MAX), &space, &panel, &good, None).unwrap();
     let frame = DaemonMessage::PanelResult(message).encode().unwrap();
     assert!(frame.len() > 1_000_000, "{}", frame.len());
 }

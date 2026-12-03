@@ -1,0 +1,478 @@
+#![cfg(feature = "test-support")]
+//! Streaming loaders over the running server: a watched panel's stream starts and stops with its
+//! watchers, approval and trust, lines reach a watching client as `panel_result_append` pushes,
+//! and nothing a line holds is written to a file. The processes are a `FakeStreamRunner`'s, the
+//! `onLines` lane a `ScriptedLinesEngine`, and every scheduled loader run is held.
+
+mod common;
+mod daemon_support;
+mod mcp_era;
+mod mcp_support;
+mod panel_support;
+mod plugin_support;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use combine_protocol::{
+    ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetExecutionManifest, GetPanelResult,
+    PanelResult, PanelResultAppend, RequestId, UnwatchLayout,
+};
+use combined::core::StreamLimits;
+use combined::model::{Scope, SpaceId};
+use combined::ports::{
+    LoaderOutput, LoaderRun, SettingsWatch, StreamEnd, StreamLine, StreamRequest, StreamSpec, Trace,
+};
+use combined::testing::{
+    approve_all, wait_until, FakeStreamRunner, FixedHostTrust, FixedSettings, HeldLoaderEngine,
+    ScriptedLinesEngine, WireClient,
+};
+use mcp_era::Era;
+use mcp_support::{cwd_caller, wire_options, McpWire};
+use panel_support::{watch_panels, PanelRig, PanelServerConfig, WAIT};
+use plugin_support::{layout_names, log_result, LOADER, PLUGIN};
+use serde_json::{json, Value};
+
+const ENTRY: &str =
+    r#"{"version":1,"cli":[{"label":"tail","program":"/usr/bin/tail","mode":"stream"}]}"#;
+const QUIET: Duration = Duration::from_millis(500);
+
+/// A server with a plugin panel `p` whose loader run is held, a stream entry and the fakes.
+struct Rig {
+    rig: PanelRig,
+    trust: Arc<FixedHostTrust>,
+    engine: HeldLoaderEngine,
+    settings: Arc<FixedSettings>,
+    runner: Arc<FakeStreamRunner>,
+    lane: ScriptedLinesEngine,
+    plugin_hash: String,
+    client: WireClient,
+    space: SpaceId,
+    mcp: McpWire,
+    panel: String,
+    next_request: u64,
+}
+
+fn short_grace() -> StreamLimits {
+    StreamLimits {
+        watch_grace_ms: 150,
+        ..StreamLimits::production()
+    }
+}
+
+impl Rig {
+    fn start(entries: &str, limits: StreamLimits) -> Rig {
+        let trust = Arc::new(FixedHostTrust::new());
+        let plugin_hash = trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
+        let engine = HeldLoaderEngine::new();
+        let settings = Arc::new(FixedSettings::loaded(entries));
+        let runner = Arc::new(FakeStreamRunner::new());
+        let lane = ScriptedLinesEngine::new();
+        let rig = PanelRig::with_config(PanelServerConfig {
+            options: wire_options(),
+            host_trust: Some(trust.clone()),
+            loader_engine: Some(Arc::new(engine.clone())),
+            settings: Some(settings.clone()),
+            stream_runner: Some(runner.clone()),
+            stream_lane: Some(Arc::new(lane.clone())),
+            stream_limits: Some(limits),
+            ..PanelServerConfig::default()
+        });
+        rig.spawn_terminal();
+        let mut mcp = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+        mcp.wait_loaded();
+        let space = rig.space.clone();
+        let client = rig.client();
+        Rig {
+            rig,
+            trust,
+            engine,
+            settings,
+            runner,
+            lane,
+            plugin_hash,
+            client,
+            space,
+            mcp,
+            panel: String::new(),
+            next_request: 100,
+        }
+    }
+
+    fn approved() -> Rig {
+        Rig::start(&approve_all(ENTRY), short_grace())
+    }
+
+    fn request(&mut self) -> RequestId {
+        self.next_request += 1;
+        RequestId(self.next_request)
+    }
+
+    fn spec(&self) -> StreamSpec {
+        let snapshot = SettingsWatch::current(&*self.settings);
+        let entry = snapshot.settings.entry("tail").expect("the tail entry");
+        StreamSpec {
+            label: "tail".to_owned(),
+            definition_hash: entry.definition_hash.clone(),
+            program: entry.program.clone(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        }
+    }
+
+    /// Writes panel `p`, watches the space until the layout holds it, and approves its manifest.
+    fn place_and_approve(&mut self) {
+        let made = self.mcp.tool(
+            "create_panel",
+            json!({"plugin": "jira@1/log", "title": "Log"}),
+        );
+        assert!(!made.is_error, "{:?}", made.body);
+        self.panel = made.body["panel"].as_str().unwrap().to_owned();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            while self.client.recv_within(Duration::from_millis(60)).is_some() {}
+            let (layout, _) = watch_panels(&mut self.client, &self.space, 2);
+            if layout_names(&layout).contains(&self.panel) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the panel was never placed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let hash = loop {
+            let request = self.request();
+            self.client
+                .send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                    request,
+                    space: self.space.0.clone(),
+                    panel: self.panel.clone(),
+                }));
+            match self.answer(request) {
+                DaemonMessage::ExecutionManifest(manifest) => break manifest.manifest_hash,
+                DaemonMessage::Error(_) => std::thread::sleep(Duration::from_millis(10)),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        self.trust
+            .approve(&hash, &self.space.0, &self.panel, BTreeMap::new());
+    }
+
+    /// Finishes the panel's first run with a result whose `load` asked to stream the entry.
+    fn finish_with_stream(&self, run: usize, on_lines: bool) {
+        assert!(self.engine.wait_for_runs(run + 1));
+        self.engine.finish(
+            run,
+            Ok(LoaderRun {
+                output: LoaderOutput::Returned(log_result(0)),
+                trace: Trace::new(),
+                finished_ms: plugin_support::finished_ms(),
+                stream: Some(StreamRequest {
+                    spec: self.spec(),
+                    on_lines,
+                }),
+            }),
+        );
+    }
+
+    /// Approves panel `p` and lands a result that streams `tail`: the result's ID is 1.
+    fn land(&mut self, on_lines: bool) {
+        self.place_and_approve();
+        self.finish_with_stream(0, on_lines);
+    }
+
+    fn answer(&self, request: RequestId) -> DaemonMessage {
+        self.pick(WAIT, |message| {
+            let answers = match message {
+                DaemonMessage::PanelResult(result) => result.request == request,
+                DaemonMessage::ExecutionManifest(manifest) => manifest.request == request,
+                DaemonMessage::Error(error) => error.request == Some(request),
+                _ => false,
+            };
+            answers.then(|| message.clone())
+        })
+        .unwrap_or_else(|| panic!("no answer to request {}", request.0))
+    }
+
+    fn pick<T>(
+        &self,
+        within: Duration,
+        mut pick: impl FnMut(&DaemonMessage) -> Option<T>,
+    ) -> Option<T> {
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let message = self.client.recv_within(left)?;
+            if let Some(found) = pick(&message) {
+                return Some(found);
+            }
+        }
+    }
+
+    fn next_append(&self, within: Duration) -> Option<PanelResultAppend> {
+        self.pick(within, |message| match message {
+            DaemonMessage::PanelResultAppend(append) => Some(append.clone()),
+            _ => None,
+        })
+    }
+
+    /// Appends until `records` records have arrived, as a client applies them: each must
+    /// continue the one before.
+    fn appends(&self, records: usize) -> Vec<PanelResultAppend> {
+        let mut got = Vec::new();
+        let mut next_seq = 0;
+        while next_seq < records as u64 {
+            let append = self
+                .next_append(WAIT)
+                .unwrap_or_else(|| panic!("only {next_seq} of {records} records arrived"));
+            assert_eq!(append.from_seq, next_seq, "a gap before {append:?}");
+            next_seq += count(&append);
+            got.push(append);
+        }
+        assert_eq!(next_seq, records as u64);
+        got
+    }
+
+    fn result(&mut self, result_id: u64) -> Result<PanelResult, ErrorMessage> {
+        let request = self.request();
+        self.client
+            .send(&ClientMessage::GetPanelResult(GetPanelResult {
+                request,
+                space: self.space.0.clone(),
+                panel: self.panel.clone(),
+                result_id,
+            }));
+        match self.answer(request) {
+            DaemonMessage::PanelResult(result) => Ok(result),
+            DaemonMessage::Error(error) => Err(error),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn feed(&self, text: &str) {
+        self.runner.feed(
+            0,
+            StreamLine {
+                bytes: text.as_bytes().to_vec(),
+                cut: false,
+            },
+        );
+    }
+
+    fn feed_lines(&self, n: usize) {
+        for i in 0..n {
+            self.feed(&format!("line {i:03}"));
+        }
+    }
+
+    fn cancelled(&self, n: usize) -> bool {
+        wait_until(WAIT, || self.runner.cancels() >= n)
+    }
+}
+
+fn count(append: &PanelResultAppend) -> u64 {
+    let records: Vec<Value> = serde_json::from_str(append.records.as_str()).unwrap();
+    records.len() as u64
+}
+
+fn texts(appends: &[PanelResultAppend]) -> Vec<String> {
+    appends
+        .iter()
+        .flat_map(|append| {
+            let records: Vec<Value> = serde_json::from_str(append.records.as_str()).unwrap();
+            records
+                .into_iter()
+                .map(|record| record["text"].as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn watching_the_layout_starts_the_stream_and_unwatching_stops_it() {
+    let grace = StreamLimits {
+        watch_grace_ms: 400,
+        ..StreamLimits::production()
+    };
+    let mut rig = Rig::start(&approve_all(ENTRY), grace);
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    let (space, command) = rig.runner.starts().remove(0);
+    assert_eq!(space, rig.space);
+    assert_eq!(command.program, "/usr/bin/tail");
+    assert_eq!(rig.runner.cancels(), 0);
+
+    let unwatched = Instant::now();
+    rig.client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    assert!(rig.cancelled(1), "the stream outlived its watchers");
+    assert!(
+        unwatched.elapsed() >= Duration::from_millis(350),
+        "the stream stopped before its grace: {:?}",
+        unwatched.elapsed()
+    );
+}
+
+#[test]
+fn an_unapproved_entry_never_starts() {
+    let mut rig = Rig::start(ENTRY, short_grace());
+    rig.land(false);
+    std::thread::sleep(QUIET);
+    assert!(rig.runner.starts().is_empty());
+    assert!(rig.engine.runs() <= 1, "no reload for an unapproved entry");
+}
+
+#[test]
+fn revoking_the_entry_stops_the_stream() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.settings.set_text(ENTRY).unwrap();
+    assert!(rig.cancelled(1), "the revoked entry kept running");
+    std::thread::sleep(QUIET);
+    assert_eq!(rig.runner.starts().len(), 1);
+}
+
+#[test]
+fn a_trust_revoke_cancels_the_stream_on_the_same_turn() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.trust.break_plugin(&rig.plugin_hash, "files changed");
+    assert!(
+        rig.cancelled(1),
+        "the untrusted panel's stream kept running"
+    );
+    std::thread::sleep(QUIET);
+    assert_eq!(rig.runner.starts().len(), 1, "an untrusted panel started");
+}
+
+#[test]
+fn a_line_arrives_while_every_scheduled_run_is_held() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    let refreshed = rig
+        .mcp
+        .tool("refresh_panel", json!({"panel": rig.panel.clone()}));
+    assert!(!refreshed.is_error, "{:?}", refreshed.body);
+    assert!(rig.engine.wait_for_runs(2), "the refresh run never arrived");
+    rig.feed("hello");
+    let append = rig.next_append(WAIT).expect("an append");
+    assert_eq!((append.result_id, append.from_seq), (1, 0));
+    assert_eq!(texts(&[append]), ["hello"]);
+    let answer = rig.result(1).unwrap();
+    assert_eq!(answer.appended, 1);
+    assert!(answer.result.as_str().contains("hello"));
+    assert_eq!(rig.engine.runs(), 2, "the held run was still held");
+}
+
+#[test]
+fn a_burst_of_400_lines_arrives_as_contiguous_appends() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.feed_lines(400);
+    let appends = rig.appends(400);
+    assert!(appends.iter().all(|append| count(append) <= 100));
+    assert!(appends.iter().all(|append| append.lines_dropped == 0));
+    let expected: Vec<String> = (0..400).map(|i| format!("line {:03}", i % 1000)).collect();
+    assert_eq!(texts(&appends), expected);
+}
+
+#[test]
+fn a_burst_of_400_lines_arrives_contiguously_through_the_scripted_lane() {
+    let mut rig = Rig::approved();
+    rig.land(true);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.feed_lines(400);
+    let appends = rig.appends(400);
+    assert!(appends.iter().all(|append| count(append) <= 100));
+    assert!(rig.lane.batches().len() >= 4);
+    assert_eq!(texts(&appends).len(), 400);
+}
+
+#[test]
+fn a_failed_lines_run_counts_its_lines_as_dropped() {
+    let mut rig = Rig::approved();
+    rig.land(true);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.lane.fail(true);
+    rig.feed_lines(3);
+    let append = rig.next_append(WAIT).expect("an append");
+    assert_eq!(
+        (append.from_seq, count(&append), append.lines_dropped),
+        (0, 0, 3)
+    );
+
+    let answer = rig.result(1).unwrap();
+    assert_eq!((answer.appended, answer.lines_dropped), (0, 3));
+}
+
+#[test]
+fn a_pulled_result_has_the_appended_count_and_lines() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.feed_lines(5);
+    rig.appends(5);
+    let answer = rig.result(1).unwrap();
+    assert_eq!((answer.appended, answer.lines_dropped), (5, 0));
+    let result: Value = serde_json::from_str(answer.result.as_str()).unwrap();
+    assert_eq!(result["records"].as_array().unwrap().len(), 5);
+
+    let gone = rig.result(2).unwrap_err();
+    assert_eq!(gone.code, ErrorCode::ResultGone);
+}
+
+#[test]
+fn shutdown_cancels_every_stream() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    assert!(rig.rig.server.shutdown().is_none());
+    assert_eq!(rig.runner.cancels(), 1);
+}
+
+#[test]
+fn an_ended_process_is_restarted_after_its_backoff() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.runner.end(0, StreamEnd::Exited(1));
+    assert!(rig.runner.wait_for_starts(2), "the stream wasn't restarted");
+}
+
+fn files_under(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => files_under(&path, found),
+            Ok(kind) if kind.is_file() => found.push(path),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_line_is_written_to_no_file() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.feed("MARKER-7c1d9e4a-line");
+    let appends = rig.appends(1);
+    assert_eq!(texts(&appends), ["MARKER-7c1d9e4a-line"]);
+    let mut files = Vec::new();
+    files_under(rig.rig.dir.path(), &mut files);
+    assert!(!files.is_empty(), "the temp root has no files to check");
+    for file in files {
+        let bytes = fs::read(&file).unwrap_or_default();
+        let found = bytes
+            .windows(b"MARKER-7c1d9e4a".len())
+            .any(|window| window == b"MARKER-7c1d9e4a");
+        assert!(!found, "a line reached {}", file.display());
+    }
+}

@@ -5,6 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use crate::model::SpaceId;
@@ -174,5 +175,96 @@ impl LoaderEngine for HeldLoaderEngine {
         fence: RunFence,
     ) -> Result<LoaderRun, LoaderEngineError> {
         self.hold(Some(space), request, Some(fence)).await
+    }
+}
+
+#[derive(Default)]
+struct LinesState {
+    held: bool,
+    failing: bool,
+    batches: Vec<String>,
+}
+
+/// The stream lane of a test server: `run_lines` maps each `{at,text}` line to
+/// `{at,text,level:"info"}`, and can be held or made to fail. Every other run is unavailable.
+#[derive(Clone, Default)]
+pub struct ScriptedLinesEngine {
+    state: Arc<Mutex<LinesState>>,
+}
+
+impl ScriptedLinesEngine {
+    pub fn new() -> ScriptedLinesEngine {
+        ScriptedLinesEngine::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LinesState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Parks every lines run until [`ScriptedLinesEngine::release`].
+    pub fn hold(&self) {
+        self.lock().held = true;
+    }
+
+    /// Lets the held lines runs, and the later ones, go.
+    pub fn release(&self) {
+        self.lock().held = false;
+    }
+
+    /// Makes every lines run fail with a loader error, or stops doing so.
+    pub fn fail(&self, failing: bool) {
+        self.lock().failing = failing;
+    }
+
+    /// The `lines` text of every lines run that arrived, in order.
+    pub fn batches(&self) -> Vec<String> {
+        self.lock().batches.clone()
+    }
+}
+
+#[async_trait]
+impl LoaderEngine for ScriptedLinesEngine {
+    async fn run(&self, _request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
+        Err(LoaderEngineError::Unavailable("a lines-only engine".into()))
+    }
+
+    async fn run_in(
+        &self,
+        _space: SpaceId,
+        _request: LoaderRequest,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        Err(LoaderEngineError::Unavailable("a lines-only engine".into()))
+    }
+
+    async fn run_scheduled(
+        &self,
+        _space: SpaceId,
+        _request: LoaderRequest,
+        _fence: RunFence,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        Err(LoaderEngineError::Unavailable("a lines-only engine".into()))
+    }
+
+    async fn run_lines(
+        &self,
+        _request: LoaderRequest,
+        lines: String,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        self.lock().batches.push(lines.clone());
+        while self.lock().held {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if self.lock().failing {
+            return Err(LoaderEngineError::Unavailable("scripted failure".into()));
+        }
+        let lines: Vec<Value> = serde_json::from_str(&lines).unwrap_or_default();
+        let records: Vec<Value> = lines
+            .iter()
+            .map(|line| json!({"at": line["at"], "text": line["text"], "level": "info"}))
+            .collect();
+        Ok(HeldLoaderEngine::returned(
+            &Value::Array(records).to_string(),
+            1_700_000_000_000,
+        ))
     }
 }

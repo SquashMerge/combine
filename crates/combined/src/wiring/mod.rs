@@ -18,12 +18,13 @@ use crate::adapters::fs::project_dirs::FsProjectDirs;
 use crate::adapters::fs::scratch_store::FsScratchStore;
 use crate::adapters::loader::{DiagramLimits, LoaderLimits};
 use crate::core::{
-    Core, CoreConfig, Driver, LayoutTiming, PanelTiming, SchedulerSettings, TerminalList,
+    Core, CoreConfig, Driver, LayoutTiming, PanelTiming, SchedulerSettings, StreamLimits,
+    TerminalList,
 };
 use crate::mcp_server::StderrAudit;
 use crate::ports::{FileStore, NoHostTrust, TerminalBackend, WallClock};
 use crate::rpc::socket::{self, BindError};
-use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats};
+use crate::rpc::{self, ServeError, ServeOptions, ServerParts, ServerStats, StreamParts};
 use cli::Command;
 use clock::{MonotonicClock, SystemWallClock};
 use combine_protocol::{BackendInfo, HostId};
@@ -250,6 +251,7 @@ pub fn server_parts_with_panels(
         loader_engine: panels.loader,
         host_trust: Arc::new(NoHostTrust),
         scheduler: SchedulerSettings::production(),
+        streams: None,
     })
 }
 
@@ -378,7 +380,7 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
         // Pele's warm runtime builds now, beside the backend, and lives as long as the daemon.
         let diagram_check = diagram::build(DiagramLimits::default());
         let wall: Arc<dyn WallClock> = Arc::new(SystemWallClock);
-        let sources = sources::build(settings, env.home.clone(), Arc::clone(&wall));
+        let wiring = sources::build(settings, env.home.clone(), Arc::clone(&wall));
         let host_trust = plugins::build(config::config_dir(config_flag, &env));
         let Some(backend) =
             rpc::until_shutdown(shutdown.as_mut(), backend::build(&resolved.backend)).await
@@ -397,11 +399,21 @@ fn run_serve(config_flag: Option<&Path>, limits: &dyn FdLimits) -> Result<(), St
                 wall_clock: Arc::clone(&wall),
                 scratch: Arc::new(FsScratchStore::new(data_dir.scratch())),
                 timing: PanelTiming::default(),
-                loader: loader::build_with_sources(LoaderLimits::default(), wall, sources),
+                loader: loader::build_with_sources(
+                    LoaderLimits::default(),
+                    Arc::clone(&wall),
+                    wiring.sources,
+                ),
             },
         )?;
         parts.caller_identity = backend::caller_identity(&resolved.backend);
         parts.host_trust = host_trust;
+        parts.streams = Some(StreamParts {
+            runner: wiring.streams,
+            lane: loader::build_lane(wall),
+            settings: wiring.settings,
+            limits: StreamLimits::production(),
+        });
         serve_after_build_with(
             parts,
             &resolved.socket,

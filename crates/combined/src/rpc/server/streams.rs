@@ -1,0 +1,440 @@
+//! Streaming loaders in the server loop (SPEC.md, Streaming loaders). `core::Streams` decides
+//! which stream runs, when its lines become records and what clients are told; this file does
+//! what it asks: starts and cancels the processes, runs the lines runs on the stream lane,
+//! hands the appends to each watching connection's queue and re-runs a panel's `load`.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+
+use super::Server;
+use crate::core::{
+    line_text, Append, Layouts, Line, RunInputs, Scheduler, StreamEffect, StreamInbox, StreamKey,
+    StreamLimits, StreamResult, StreamWorld, Streams,
+};
+use crate::model::{EntryState, Millis, SourceMode};
+use crate::ports::{
+    LoaderEngine, LoaderEngineError, LoaderRun, Monotonic, RunningCommand, SettingsSnapshot,
+    SettingsWatch, StreamEnd, StreamLine, StreamRequest, StreamRunner, StreamSink, StreamSpec,
+    WallClock,
+};
+
+/// What a server needs to run streams. Without it no stream starts.
+pub struct StreamParts {
+    /// Starts the processes.
+    pub runner: Arc<dyn StreamRunner>,
+    /// Runs the `onLines` mappings, apart from the loaders' own engine.
+    pub lane: Arc<dyn LoaderEngine>,
+    /// The allowlist as it is now, read at every start and every housekeeping tick.
+    pub settings: Arc<dyn SettingsWatch>,
+    pub limits: StreamLimits,
+}
+
+/// What a stream's threads tell the server loop.
+pub(super) enum StreamWake {
+    /// Lines wait in the inbox of the process of generation `gen`.
+    Lines { key: StreamKey, gen: u64 },
+    /// The process of generation `gen` ended.
+    Ended {
+        key: StreamKey,
+        gen: u64,
+        end: StreamEnd,
+    },
+    /// A lines run answered.
+    Mapped {
+        key: StreamKey,
+        batch: u64,
+        run: Box<Result<LoaderRun, LoaderEngineError>>,
+    },
+}
+
+/// What a pass over the stream effects leaves for the server.
+pub(super) struct StreamOutputs {
+    pub appends: Vec<Arc<Append>>,
+    pub reloads: Vec<StreamKey>,
+}
+
+/// The streams of one server and the processes they started.
+pub(super) struct StreamHost {
+    streams: Streams,
+    parts: StreamParts,
+    wake: mpsc::UnboundedSender<StreamWake>,
+    monotonic: Arc<dyn Monotonic>,
+    wall: Arc<dyn WallClock>,
+    running: BTreeMap<StreamKey, (u64, Box<dyn RunningCommand>)>,
+    /// The entry each stream's last run resolved, for the approval check before a start.
+    specs: BTreeMap<StreamKey, StreamSpec>,
+}
+
+impl StreamHost {
+    pub(super) fn new(
+        parts: StreamParts,
+        wake: mpsc::UnboundedSender<StreamWake>,
+        monotonic: Arc<dyn Monotonic>,
+        wall: Arc<dyn WallClock>,
+    ) -> StreamHost {
+        StreamHost {
+            streams: Streams::new(parts.limits.clone()),
+            parts,
+            wake,
+            monotonic,
+            wall,
+            running: BTreeMap::new(),
+            specs: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn limits(&self) -> &StreamLimits {
+        &self.parts.limits
+    }
+
+    /// The allowlist as it is now.
+    pub(super) fn settings(&self) -> SettingsSnapshot {
+        self.parts.settings.current()
+    }
+
+    /// The panel's last good result became `base_id`, from a run that asked for `request`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn result_landed(
+        &mut self,
+        key: StreamKey,
+        base_id: u64,
+        base_text: Arc<str>,
+        request: Option<StreamRequest>,
+        inputs: RunInputs,
+        now: Millis,
+        world: &dyn StreamWorld,
+    ) {
+        match &request {
+            Some(request) => {
+                self.specs.insert(key.clone(), request.spec.clone());
+            }
+            None => {
+                self.specs.remove(&key);
+            }
+        }
+        self.streams
+            .result_landed(key, base_id, base_text, request, inputs, now, world);
+    }
+
+    pub(super) fn sync(&mut self, now: Millis, world: &dyn StreamWorld) {
+        self.streams.sync(now, world);
+    }
+
+    pub(super) fn on_wake(&mut self, wake: StreamWake, now: Millis, world: &dyn StreamWorld) {
+        match wake {
+            StreamWake::Lines { key, gen } => self.streams.lines_waiting(&key, gen, now),
+            StreamWake::Ended { key, gen, end } => {
+                if self.running.get(&key).is_some_and(|(held, _)| *held == gen) {
+                    self.running.remove(&key);
+                }
+                self.streams.ended(&key, gen, end, now, world);
+            }
+            StreamWake::Mapped { key, batch, run } => {
+                self.streams.mapped(&key, batch, *run, now);
+            }
+        }
+    }
+
+    pub(super) fn tick(&mut self, now: Millis, world: &dyn StreamWorld) {
+        self.streams.tick(now, world);
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Millis> {
+        self.streams.next_deadline()
+    }
+
+    pub(super) fn result(&self, key: &StreamKey, result_id: u64) -> Option<StreamResult> {
+        self.streams.result(key, result_id)
+    }
+
+    /// Does what the streams asked for: starts and cancels processes and spawns lines runs. The
+    /// appends and the reloads are the server's.
+    pub(super) fn run_effects(&mut self, now: Millis, world: &dyn StreamWorld) -> StreamOutputs {
+        let mut outputs = StreamOutputs {
+            appends: Vec::new(),
+            reloads: Vec::new(),
+        };
+        loop {
+            let effects = self.streams.take_effects();
+            if effects.is_empty() {
+                return outputs;
+            }
+            for effect in effects {
+                match effect {
+                    StreamEffect::Start {
+                        key,
+                        gen,
+                        command,
+                        inbox,
+                    } => {
+                        // The entry is checked once more against the settings of this moment,
+                        // so a command whose approval went never starts.
+                        let approved = self
+                            .specs
+                            .get(&key)
+                            .is_some_and(|spec| approves(&self.parts.settings.current(), spec));
+                        if !approved {
+                            self.streams
+                                .ended(&key, gen, StreamEnd::Stopped, now, world);
+                            continue;
+                        }
+                        inbox.begin(gen);
+                        let sink = InboxSink {
+                            key: key.clone(),
+                            gen,
+                            inbox,
+                            wake: self.wake.clone(),
+                            monotonic: Arc::clone(&self.monotonic),
+                            wall: Arc::clone(&self.wall),
+                        };
+                        let handle =
+                            self.parts
+                                .runner
+                                .start(key.space.clone(), command, Arc::new(sink));
+                        if let Some((_, old)) = self.running.insert(key, (gen, handle)) {
+                            old.cancel();
+                        }
+                    }
+                    StreamEffect::Stop { key, gen } => {
+                        if self.running.get(&key).is_some_and(|(held, _)| *held == gen) {
+                            if let Some((_, handle)) = self.running.remove(&key) {
+                                handle.cancel();
+                            }
+                        }
+                    }
+                    StreamEffect::Map {
+                        key,
+                        batch,
+                        request,
+                        lines_json,
+                    } => {
+                        let lane = Arc::clone(&self.parts.lane);
+                        let wake = self.wake.clone();
+                        tokio::spawn(async move {
+                            let run = lane.run_lines(request, lines_json).await;
+                            let _ = wake.send(StreamWake::Mapped {
+                                key,
+                                batch,
+                                run: Box::new(run),
+                            });
+                        });
+                    }
+                    StreamEffect::Append(append) => outputs.appends.push(append),
+                    StreamEffect::Reload { key } => outputs.reloads.push(key),
+                }
+            }
+        }
+    }
+
+    /// Cancels every process and forgets every stream.
+    pub(super) fn stop_all(&mut self) {
+        self.streams.stop_all();
+        drop(self.streams.take_effects());
+        for (_, (_, handle)) in std::mem::take(&mut self.running) {
+            handle.cancel();
+        }
+        self.specs.clear();
+    }
+}
+
+/// Whether `settings` approve this entry as it was resolved, and still as a stream entry.
+fn approves(settings: &SettingsSnapshot, spec: &StreamSpec) -> bool {
+    settings.settings.entry(&spec.label).is_some_and(|entry| {
+        settings.settings.state(entry) == EntryState::Approved
+            && entry.definition_hash == spec.definition_hash
+            && entry.mode_or_default() == SourceMode::Stream
+    })
+}
+
+/// The sink a started process reports to. It lives on the runner's reader thread.
+struct InboxSink {
+    key: StreamKey,
+    gen: u64,
+    inbox: Arc<StreamInbox>,
+    wake: mpsc::UnboundedSender<StreamWake>,
+    monotonic: Arc<dyn Monotonic>,
+    wall: Arc<dyn WallClock>,
+}
+
+impl StreamSink for InboxSink {
+    fn line(&self, line: StreamLine) {
+        let line = Line {
+            at_wall_ms: self.wall.now_unix_ms(),
+            read_ms: self.monotonic.now(),
+            text: line_text(&line.bytes, line.cut),
+        };
+        if self.inbox.push(self.gen, line) {
+            let _ = self.wake.send(StreamWake::Lines {
+                key: self.key.clone(),
+                gen: self.gen,
+            });
+        }
+    }
+
+    fn ended(&self, end: StreamEnd) {
+        let _ = self.wake.send(StreamWake::Ended {
+            key: self.key.clone(),
+            gen: self.gen,
+            end,
+        });
+    }
+}
+
+/// What the streams may ask of the server's state.
+struct ServerWorld<'a> {
+    layouts: &'a Layouts,
+    scheduler: &'a Scheduler,
+    settings: SettingsSnapshot,
+}
+
+impl StreamWorld for ServerWorld<'_> {
+    fn watched(&self, key: &StreamKey) -> bool {
+        !self.layouts.subscribers(&key.space).is_empty()
+            && self.layouts.is_placed(&key.space, &key.panel)
+    }
+
+    fn last_good(&self, key: &StreamKey) -> Option<u64> {
+        self.scheduler.last_good_id(&key.space, key.panel.as_str())
+    }
+
+    fn approves(&self, spec: &StreamSpec) -> bool {
+        approves(&self.settings, spec)
+    }
+}
+
+impl Server {
+    /// Brings the streams up to date with the layouts, the scheduler's results and the
+    /// settings, and does what that asks. True when a panel's `load` was asked for again, so
+    /// the scheduler has a run to dispatch.
+    ///
+    /// Every wake ends in a settle pass that calls this, so a watch or unwatch, a closed
+    /// connection, a layout change, a changed trust or a cleared result is seen on the turn it
+    /// happens, and the housekeeping tick sees a settings change within its period.
+    pub(super) fn sync_streams(&mut self) -> bool {
+        let Some(host) = self.stream_host.as_mut() else {
+            return false;
+        };
+        let now = self.clock.now();
+        let world = ServerWorld {
+            layouts: &self.layouts,
+            scheduler: &self.scheduler,
+            settings: host.settings(),
+        };
+        host.sync(now, &world);
+        let outputs = host.run_effects(now, &world);
+        self.deliver_streams(outputs)
+    }
+
+    /// A stream thread's report.
+    pub(super) fn stream_woke(&mut self, wake: StreamWake) {
+        let Some(host) = self.stream_host.as_mut() else {
+            return;
+        };
+        let now = self.clock.now();
+        let world = ServerWorld {
+            layouts: &self.layouts,
+            scheduler: &self.scheduler,
+            settings: host.settings(),
+        };
+        host.on_wake(wake, now, &world);
+    }
+
+    /// The stream timer is due.
+    pub(super) fn stream_tick(&mut self) {
+        self.stream_armed = false;
+        let Some(host) = self.stream_host.as_mut() else {
+            return;
+        };
+        let now = self.clock.now();
+        let world = ServerWorld {
+            layouts: &self.layouts,
+            scheduler: &self.scheduler,
+            settings: host.settings(),
+        };
+        host.tick(now, &world);
+    }
+
+    /// The panel's last good result changed to `base_id` through a finished run.
+    pub(super) fn stream_result_landed(
+        &mut self,
+        key: StreamKey,
+        base_id: u64,
+        stream: Option<StreamRequest>,
+        inputs: RunInputs,
+    ) {
+        let Some(host) = self.stream_host.as_mut() else {
+            return;
+        };
+        let Ok(good) = self
+            .scheduler
+            .current_result(&key.space, key.panel.as_str(), base_id)
+        else {
+            return;
+        };
+        let base_text = Arc::clone(&good.text);
+        let now = self.clock.now();
+        let world = ServerWorld {
+            layouts: &self.layouts,
+            scheduler: &self.scheduler,
+            settings: host.settings(),
+        };
+        host.result_landed(key, base_id, base_text, stream, inputs, now, &world);
+    }
+
+    /// Queues each append for every connection watching its space, and asks the scheduler for
+    /// each reload as a refresh does. True when a reload was asked for.
+    fn deliver_streams(&mut self, outputs: StreamOutputs) -> bool {
+        let StreamOutputs { appends, reloads } = outputs;
+        if !appends.is_empty() {
+            if let Some(host) = &self.stream_host {
+                let limits = host.limits();
+                for append in &appends {
+                    for conn in self.layouts.subscribers(&append.key.space) {
+                        if let Some(state) = self.conns.get_mut(&conn).filter(|s| !s.closing) {
+                            state
+                                .stream_appends
+                                .entry(append.key.clone())
+                                .or_default()
+                                .push(append, limits);
+                        }
+                    }
+                }
+            }
+        }
+        let now = self.clock.now();
+        let mut asked = false;
+        for key in reloads {
+            asked |= self
+                .scheduler
+                .refresh(&key.space, key.panel.as_str(), now)
+                .is_ok();
+        }
+        asked
+    }
+
+    /// Arms the stream timer for the streams' earliest deadline.
+    pub(super) fn arm_streams(&mut self) {
+        use tokio::time::Instant;
+        match self
+            .stream_host
+            .as_ref()
+            .and_then(StreamHost::next_deadline)
+        {
+            Some(at) => {
+                let deadline = Instant::from_std(self.clock.instant_at(at));
+                self.stream_timer.as_mut().reset(deadline);
+                self.stream_armed = true;
+            }
+            None => self.stream_armed = false,
+        }
+    }
+
+    /// Cancels every stream's process: the server is stopping.
+    pub(super) fn stop_streams(&mut self) {
+        if let Some(host) = self.stream_host.as_mut() {
+            host.stop_all();
+        }
+    }
+}
