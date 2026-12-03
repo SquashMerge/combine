@@ -7,7 +7,7 @@ import type {
   PluginPanel,
   ResultAnnouncement,
 } from '../model/panels';
-import type { RecordsDescriptor, RecordsResult, ResultError } from '../model/records';
+import type { JsonObject, RecordsDescriptor, RecordsResult, ResultError } from '../model/records';
 import type { RenderOutcome } from '../model/render';
 import {
   type Shown,
@@ -36,6 +36,22 @@ export interface DrawnResult {
   session: number;
   announcement: ResultAnnouncement;
   meta: ResultMeta;
+  /** The appended count the result includes: the `fromSeq` the next append must carry. */
+  appended: DecimalU64;
+}
+
+/** The record type whose results a stream's appends extend. */
+const LOG_RECORD_TYPE = 'combine/log@1';
+
+/** The most records of appends kept while their result is being pulled or drawn. */
+export const APPEND_BUFFER_RECORDS = 5000;
+
+/** One append for a result that is being pulled or drawn, kept until that result is drawn. */
+export interface BufferedAppend {
+  resultId: DecimalU64;
+  fromSeq: DecimalU64;
+  records: JsonObject[];
+  linesDropped: DecimalU64;
 }
 
 /** A plugin panel's pulled result: `session` is the host session the pull was made in. */
@@ -48,6 +64,8 @@ export interface PluginState {
   /** The announced result the daemon no longer holds: wait for the next announcement. */
   gone: { resultId: DecimalU64; session: number } | null;
   failed: { resultId: DecimalU64; session: number; message: string } | null;
+  /** Appends that arrived for the result being fetched or rendered, oldest first. */
+  appends: BufferedAppend[];
 }
 
 export interface DataState {
@@ -77,6 +95,10 @@ export type Input =
   | { kind: 'rendered'; token: number; outcome: RenderOutcome }
   /** The draw named by `token` finished and is held: `rendered` of the same token presents it. */
   | { kind: 'held'; token: number }
+  /** A stream appended `records` to result `resultId`, which held `fromSeq` appended records before them. */
+  | { kind: 'append'; resultId: DecimalU64; fromSeq: DecimalU64; records: JsonObject[]; linesDropped: DecimalU64 }
+  /** The log on screen could not take appends: pull the newest drawn result again. */
+  | { kind: 'resync' }
   | { kind: 'reportDone'; sent: boolean }
   | { kind: 'unmount' };
 
@@ -84,7 +106,16 @@ export type Effect =
   | { kind: 'fetchResult'; token: number; resultId: DecimalU64; urgent: boolean }
   | { kind: 'fetchPanel'; token: number; revision: DecimalU64; urgent: boolean }
   /** `descriptor` and `result` are null when the daemon sent a static panel without them. */
-  | { kind: 'render'; token: number; descriptor: RecordsDescriptor | null; result: RecordsResult | null }
+  | {
+      kind: 'render';
+      token: number;
+      descriptor: RecordsDescriptor | null;
+      result: RecordsResult | null;
+      /** Which stream result the draw shows and how far it is; null for a static panel. */
+      stream: { resultId: DecimalU64; appended: DecimalU64 } | null;
+    }
+  /** Draw `records` onto the shown log of result `resultId`, and show `linesDropped`. */
+  | { kind: 'append'; resultId: DecimalU64; records: JsonObject[]; linesDropped: DecimalU64 }
   | { kind: 'report'; shown: Shown }
   | { kind: 'clear' }
   | { kind: 'show'; fragment: DocumentFragment | null };
@@ -98,7 +129,7 @@ export interface Decision {
 export const RESULT_GONE = 'result_gone';
 
 function initialPlugin(): PluginState {
-  return { fetching: null, rendering: null, shown: null, drawn: null, gone: null, failed: null };
+  return { fetching: null, rendering: null, shown: null, drawn: null, gone: null, failed: null, appends: [] };
 }
 
 export function initialState(): DataState {
@@ -151,7 +182,7 @@ function viaView(state: DataState, input: ViewInput, content: PanelContent | nul
         const descriptor = content?.descriptor ?? null;
         const result = content?.result ?? null;
         pendingMeta = metaOf(descriptor, result);
-        return { kind: 'render', token: effect.token, descriptor, result };
+        return { kind: 'render', token: effect.token, descriptor, result, stream: null };
       }
       default:
         return effect;
@@ -210,12 +241,19 @@ function pluginFetched(state: DataState, token: number, content: PanelContent | 
   const { fetching } = state.plugin;
   if (fetching?.token !== token || !isResult(content)) return { state, effects };
   const renderToken = state.nextToken;
-  effects.push({ kind: 'render', token: renderToken, descriptor: content.descriptor, result: content.result });
+  effects.push({
+    kind: 'render',
+    token: renderToken,
+    descriptor: content.descriptor,
+    result: content.result,
+    stream: { resultId: fetching.resultId, appended: content.appended },
+  });
   const drawn: DrawnResult = {
     resultId: fetching.resultId,
     session: fetching.session,
     announcement: fetching.announcement,
     meta: metaOf(content.descriptor, content.result),
+    appended: content.appended,
   };
   return {
     state: {
@@ -251,18 +289,117 @@ function pluginFetchFailed(state: DataState, token: number, message: string, cod
 function pluginRendered(state: DataState, token: number, outcome: RenderOutcome): Decision {
   const { rendering, shown } = state.plugin;
   if (rendering?.token !== token || shown === null) return { state, effects: [] };
+  const presented: DataState = {
+    ...state,
+    plugin: {
+      ...state.plugin,
+      rendering: null,
+      drawn: outcome.ok ? rendering.drawn : null,
+      shown: { ...shown, ok: outcome.ok, message: outcome.ok ? null : outcome.error.message },
+    },
+  };
+  const shows: Effect[] = [{ kind: 'show', fragment: outcome.ok ? outcome.fragment : null }];
+  if (!outcome.ok) return { state: { ...presented, plugin: { ...presented.plugin, appends: [] } }, effects: shows };
+  const flushed = flushAppends(presented);
+  return { state: flushed.state, effects: [...shows, ...flushed.effects] };
+}
+
+/** The result a new append extends: the held draw when the log is paused, else the one on screen. */
+function newestDrawn(state: DataState): DrawnResult | null {
+  return state.held?.plugin?.drawn ?? state.plugin.drawn;
+}
+
+function withNewestDrawn(state: DataState, drawn: DrawnResult): DataState {
+  const heldPlugin = state.held?.plugin ?? null;
+  if (state.held !== null && heldPlugin?.drawn !== undefined) {
+    return { ...state, held: { ...state.held, plugin: { ...heldPlugin, drawn } } };
+  }
+  return { ...state, plugin: { ...state.plugin, drawn } };
+}
+
+/** Applies one append to the newest drawn result: the tail it adds, or a pull of the whole result on a gap. */
+function alignAppend(state: DataState, batch: BufferedAppend): Decision {
+  const drawn = newestDrawn(state);
+  const { plugin } = state;
+  if (
+    drawn === null ||
+    drawn.resultId !== batch.resultId ||
+    drawn.session !== state.session ||
+    drawn.meta.recordType !== LOG_RECORD_TYPE ||
+    plugin.gone?.resultId === batch.resultId
+  ) {
+    return { state, effects: [] };
+  }
+  const have = BigInt(drawn.appended);
+  const from = BigInt(batch.fromSeq);
+  if (from > have) {
+    if (plugin.fetching !== null || plugin.rendering !== null) return { state, effects: [] };
+    return pullAgain(state, drawn);
+  }
+  const skip = have - from;
+  const records = skip >= BigInt(batch.records.length) ? [] : batch.records.slice(Number(skip));
+  const advanced = withNewestDrawn(state, {
+    ...drawn,
+    appended: (have + BigInt(records.length)).toString() as DecimalU64,
+  });
+  return {
+    state: advanced,
+    effects: [{ kind: 'append', resultId: batch.resultId, records, linesDropped: batch.linesDropped }],
+  };
+}
+
+/** Fetches `drawn`'s result again, as a background pull. */
+function pullAgain(state: DataState, drawn: DrawnResult): Decision {
+  const token = state.nextToken;
   return {
     state: {
       ...state,
+      nextToken: token + 1,
       plugin: {
         ...state.plugin,
-        rendering: null,
-        drawn: outcome.ok ? rendering.drawn : null,
-        shown: { ...shown, ok: outcome.ok, message: outcome.ok ? null : outcome.error.message },
+        fetching: { token, resultId: drawn.resultId, session: drawn.session, announcement: drawn.announcement },
       },
     },
-    effects: [{ kind: 'show', fragment: outcome.ok ? outcome.fragment : null }],
+    effects: [{ kind: 'fetchResult', token, resultId: drawn.resultId, urgent: false }],
   };
+}
+
+/** Applies what was buffered while the newest drawn result was being pulled or drawn. */
+function flushAppends(state: DataState): Decision {
+  const batches = state.plugin.appends;
+  let current: DataState = { ...state, plugin: { ...state.plugin, appends: [] } };
+  const effects: Effect[] = [];
+  for (const batch of batches) {
+    const decision = alignAppend(current, batch);
+    current = decision.state;
+    effects.push(...decision.effects);
+  }
+  return { state: current, effects };
+}
+
+function bufferAppend(state: DataState, batch: BufferedAppend): DataState {
+  const appends = [...state.plugin.appends, batch];
+  let total = appends.reduce((sum, b) => sum + b.records.length, 0);
+  while (total > APPEND_BUFFER_RECORDS && appends.length > 1) {
+    total -= appends.shift()?.records.length ?? 0;
+  }
+  return { ...state, plugin: { ...state.plugin, appends } };
+}
+
+function pluginAppend(state: DataState, batch: BufferedAppend): Decision {
+  const { fetching, rendering } = state.plugin;
+  const inFlight =
+    (fetching?.resultId === batch.resultId && fetching.session === state.session) ||
+    rendering?.resultId === batch.resultId;
+  if (inFlight) return { state: bufferAppend(state, batch), effects: [] };
+  return alignAppend(state, batch);
+}
+
+function pluginResync(state: DataState): Decision {
+  const drawn = newestDrawn(state);
+  const { fetching, rendering } = state.plugin;
+  if (drawn === null || fetching !== null || rendering !== null) return { state, effects: [] };
+  return pullAgain(state, drawn);
 }
 
 function ownsToken(plugin: PluginState, token: number): boolean {
@@ -273,7 +410,7 @@ function ownsToken(plugin: PluginState, token: number): boolean {
 function holdDraw(state: DataState, token: number): Decision {
   if (state.plugin.rendering?.token === token) {
     const held = { token, plugin: state.plugin.rendering, view: null };
-    return { state: { ...state, held, plugin: { ...state.plugin, rendering: null } }, effects: [] };
+    return flushAppends({ ...state, held, plugin: { ...state.plugin, rendering: null } });
   }
   if (state.view.rendering?.token === token) {
     const held = { token, plugin: null, view: state.view.rendering };
@@ -322,6 +459,15 @@ export function decide(state: DataState, input: Input): Decision {
       return viaView(state, { kind: 'fetchFailed', token: input.token, message: input.message }, null);
     case 'held':
       return holdDraw(state, input.token);
+    case 'append':
+      return pluginAppend(state, {
+        resultId: input.resultId,
+        fromSeq: input.fromSeq,
+        records: input.records,
+        linesDropped: input.linesDropped,
+      });
+    case 'resync':
+      return pluginResync(state);
     case 'rendered': {
       if (state.held?.token === input.token) return decide(releaseHeld(state), input);
       if (ownsToken(state.plugin, input.token)) return pluginRendered(state, input.token, input.outcome);

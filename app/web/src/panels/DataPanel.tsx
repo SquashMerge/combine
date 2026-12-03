@@ -71,8 +71,10 @@ export function DataPanel({
   const current = useRef(state);
   const content = useRef<HTMLDivElement>(null);
   // A log's pause outlives each drawing of it: a result that arrives while paused is held here.
+  // Its `onResync` reaches `dispatch` through `resync`, which is set once `dispatch` exists.
+  const resync = useRef<() => void>(() => undefined);
   const logPause = useRef<LogPause<DocumentFragment> | null>(null);
-  if (logPause.current === null) logPause.current = new LogPause<DocumentFragment>();
+  if (logPause.current === null) logPause.current = new LogPause<DocumentFragment>(() => resync.current());
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
@@ -111,12 +113,15 @@ export function DataPanel({
           return;
         case 'fetchResult':
           port.fetchResult(hostId, space, panelId, effect.resultId, effect.urgent).then(
-            (fetched) => dispatch({ kind: 'fetched', token: effect.token, content: fetched }),
+            (fetched) => {
+              if ('linesDropped' in fetched) logPause.current?.setLinesDropped(Number(fetched.linesDropped));
+              dispatch({ kind: 'fetched', token: effect.token, content: fetched });
+            },
             failed(effect.token),
           );
           return;
         case 'render': {
-          const { descriptor, result } = effect;
+          const { descriptor, result, stream } = effect;
           const drawn =
             descriptor === null || result === null
               ? Promise.resolve(failure(NO_RECORDS))
@@ -127,6 +132,12 @@ export function DataPanel({
                 });
           void drawn.then((outcome) => {
             const presented = (): void => dispatch({ kind: 'rendered', token: effect.token, outcome });
+            if (outcome.ok) {
+              logPause.current?.stamp(
+                outcome.fragment,
+                stream === null ? null : { resultId: Number(stream.resultId), appended: Number(stream.appended) },
+              );
+            }
             // A paused log holds the result: the header, the shown revision and the rows change together, on resume,
             // and until then the panel is not loading it.
             if (outcome.ok && logPause.current?.hold(outcome.fragment, presented)) {
@@ -137,6 +148,10 @@ export function DataPanel({
           });
           return;
         }
+        case 'append':
+          logPause.current?.append(Number(effect.resultId), effect.records);
+          logPause.current?.setLinesDropped(Number(effect.linesDropped));
+          return;
         case 'report':
           port
             .reportRender(hostId, {
@@ -167,6 +182,39 @@ export function DataPanel({
       }
     }
   }, []);
+
+  useEffect(() => {
+    resync.current = () => dispatch({ kind: 'resync' });
+  }, [dispatch]);
+
+  useEffect(() => {
+    let unsubscribe: (() => void) | null = null;
+    let closed = false;
+    port
+      .onPanelsEvent((event) => {
+        if (event.kind !== 'append' || event.hostId !== hostId || event.space !== space || event.panel !== panelId) {
+          return;
+        }
+        dispatch({
+          kind: 'append',
+          resultId: event.resultId,
+          fromSeq: event.fromSeq,
+          records: event.records,
+          linesDropped: event.linesDropped,
+        });
+      })
+      .then(
+        (stop) => {
+          if (closed) stop();
+          else unsubscribe = stop;
+        },
+        () => undefined,
+      );
+    return () => {
+      closed = true;
+      unsubscribe?.();
+    };
+  }, [dispatch, port, hostId, space, panelId]);
 
   useEffect(() => {
     dispatch({ kind: 'sync', entry, session, connected, focused });
