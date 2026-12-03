@@ -16,9 +16,10 @@ use super::diagram_check::{ENGINE_STACK_BYTES, TIME_LIMIT};
 use super::loader_isolate::{self, StartHook, WorkerOutput, WorkerRequest};
 use crate::model::{cut_json, SpaceId};
 use crate::ports::{
-    CliSources, LoaderEngine, LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest,
-    LoaderRun, NoCliSources, RunErrorCode, RunFence, SourceCatalog, Trace, WallClock,
-    ENGINE_CONCURRENCY, LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
+    CliSources, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput,
+    LoaderRequest, LoaderRun, NoCliSources, RunErrorCode, RunFence, SourceCatalog, Trace,
+    WallClock, ENGINE_CONCURRENCY, LINES_PLACES, LINES_TIME_LIMIT_MS, LINES_WORKERS,
+    LOADER_MESSAGE_MAX_BYTES, LOADER_WORKERS,
 };
 
 /// How many `run_loader` runs may wait while every worker is busy.
@@ -42,11 +43,14 @@ const _: () = assert!(LOADER_WORKERS + ABANDONED_WORKERS_MAX <= 8);
 const _: () =
     assert!((LOADER_WORKERS + ABANDONED_WORKERS_MAX) * LOADER_MEMORY_LIMIT <= 256 * 1024 * 1024);
 
+/// How many given-up workers a stream lane tolerates beside its full pool.
+const LINES_ABANDONED_MAX: usize = 2;
+
 /// Why a run is refused when every worker is given up and still stuck.
-fn stuck() -> String {
+fn stuck(shape: &EngineShape) -> String {
     format!(
         "{} loader runs are stuck in native code the time limit can't stop; runs resume when one ends",
-        LOADER_WORKERS + ABANDONED_WORKERS_MAX
+        shape.workers + shape.abandoned_max
     )
 }
 
@@ -74,11 +78,71 @@ impl Default for LoaderLimits {
     }
 }
 
-/// Whose places a run takes: `run_loader`'s, or the scheduler's.
+/// How big an engine is: its workers, the places each class of run may take, and its caps.
+/// [`EngineShape::loaders`] is the loader pool; [`EngineShape::stream_lane`] is the lane that
+/// runs only `onLines` mappings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineShape {
+    /// How many runs go at once, each on a worker with a runtime of its own.
+    pub workers: usize,
+    /// How many scheduled runs may be admitted, running or waiting.
+    pub scheduled_places: usize,
+    /// How many `run_loader` runs may be admitted, running or waiting.
+    pub run_places: usize,
+    /// How many `run_lines` mappings may be admitted, running or waiting.
+    pub lines_places: usize,
+    /// How many given-up workers may still be running beside a full pool.
+    pub abandoned_max: usize,
+    pub limits: LoaderLimits,
+}
+
+impl EngineShape {
+    /// The loader pool, with the default limits.
+    pub fn loaders() -> EngineShape {
+        EngineShape::loaders_with(LoaderLimits::default())
+    }
+
+    /// The loader pool under `limits`: its queue sets the places `run_loader` has beyond the
+    /// workers.
+    pub fn loaders_with(limits: LoaderLimits) -> EngineShape {
+        EngineShape {
+            workers: LOADER_WORKERS,
+            scheduled_places: ENGINE_CONCURRENCY,
+            run_places: LOADER_WORKERS + limits.queue,
+            lines_places: 0,
+            abandoned_max: ABANDONED_WORKERS_MAX,
+            limits,
+        }
+    }
+
+    /// The stream lane: it runs `onLines` mappings only, under a tighter time limit.
+    pub fn stream_lane() -> EngineShape {
+        EngineShape {
+            workers: LINES_WORKERS,
+            scheduled_places: 0,
+            run_places: 0,
+            lines_places: LINES_PLACES,
+            abandoned_max: LINES_ABANDONED_MAX,
+            limits: LoaderLimits {
+                time_limit: Duration::from_millis(LINES_TIME_LIMIT_MS),
+                memory_limit: LOADER_MEMORY_LIMIT,
+                queue: 0,
+                grace: LOADER_GRACE,
+            },
+        }
+    }
+
+    fn is_lane(&self) -> bool {
+        self.lines_places > 0
+    }
+}
+
+/// Whose places a run takes: `run_loader`'s, the scheduler's, or a stream lane's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
     RunLoader,
     Scheduled,
+    Lines,
 }
 
 /// A place in its class's admission count, given back when it is dropped.
@@ -100,6 +164,8 @@ pub(super) struct Job {
     /// A scheduled run's fence: once cancelled, the run is answered `Cancelled` instead of
     /// being started.
     pub(super) fence: Option<RunFence>,
+    /// The JSON text of the lines an `onLines` run maps; `None` for a `load` run.
+    pub(super) lines: Option<String>,
 }
 
 impl Job {
@@ -123,10 +189,11 @@ enum Event {
 /// one per worker, and every run goes through one FIFO to whichever worker is free, so a run
 /// waits behind at most the runs admitted before it, of either kind.
 pub struct QuickJsLoaderEngine {
-    limits: LoaderLimits,
+    shape: EngineShape,
     events: mpsc::Sender<Event>,
     admitted: Arc<AtomicUsize>,
     scheduled: Arc<AtomicUsize>,
+    lines: Arc<AtomicUsize>,
     refused: Option<String>,
     sources: Arc<dyn CliSources>,
 }
@@ -155,13 +222,34 @@ impl QuickJsLoaderEngine {
         wall: Arc<dyn WallClock>,
         sources: Arc<dyn CliSources>,
     ) -> QuickJsLoaderEngine {
-        QuickJsLoaderEngine::start_hooked(limits, wall, sources, None)
+        QuickJsLoaderEngine::start_with_shape(EngineShape::loaders_with(limits), wall, sources)
+    }
+
+    /// An engine of `shape`: [`EngineShape::stream_lane`] for the `onLines` lane.
+    pub fn start_with_shape(
+        shape: EngineShape,
+        wall: Arc<dyn WallClock>,
+        sources: Arc<dyn CliSources>,
+    ) -> QuickJsLoaderEngine {
+        QuickJsLoaderEngine::start_shaped(shape, wall, sources, None)
     }
 
     /// [`QuickJsLoaderEngine::start_with_sources`] whose workers call `hook` between receiving
     /// a run and deciding to start it.
+    #[cfg(test)]
     fn start_hooked(
         limits: LoaderLimits,
+        wall: Arc<dyn WallClock>,
+        sources: Arc<dyn CliSources>,
+        hook: Option<StartHook>,
+    ) -> QuickJsLoaderEngine {
+        QuickJsLoaderEngine::start_shaped(EngineShape::loaders_with(limits), wall, sources, hook)
+    }
+
+    /// [`QuickJsLoaderEngine::start_with_shape`] whose workers call `hook` between receiving
+    /// a run and deciding to start it.
+    fn start_shaped(
+        shape: EngineShape,
         wall: Arc<dyn WallClock>,
         sources: Arc<dyn CliSources>,
         hook: Option<StartHook>,
@@ -169,29 +257,30 @@ impl QuickJsLoaderEngine {
         let (events, inbox) = mpsc::channel();
         let served = Arc::clone(&sources);
         let workers_events = events.clone();
-        let refused = if limits.time_limit.is_zero() || limits.memory_limit == 0 {
-            Some("the loader engine's limits must be non-zero".to_owned())
-        } else {
-            std::thread::Builder::new()
-                .name("combined-loader".into())
-                .spawn(move || {
-                    supervise(
-                        limits,
-                        &served,
-                        &workers_events,
-                        &inbox,
-                        wall.as_ref(),
-                        hook,
-                    );
-                })
-                .err()
-                .map(|error| format!("cannot start the loader thread: {error}"))
-        };
+        let limits = shape.limits;
+        let refused =
+            if limits.time_limit.is_zero() || limits.memory_limit == 0 || shape.workers == 0 {
+                Some("the loader engine's limits must be non-zero".to_owned())
+            } else {
+                let name = if shape.is_lane() {
+                    "combined-lines"
+                } else {
+                    "combined-loader"
+                };
+                std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(move || {
+                        supervise(shape, &served, &workers_events, &inbox, wall.as_ref(), hook);
+                    })
+                    .err()
+                    .map(|error| format!("cannot start the loader thread: {error}"))
+            };
         QuickJsLoaderEngine {
-            limits,
+            shape,
             events,
             admitted: Arc::new(AtomicUsize::new(0)),
             scheduled: Arc::new(AtomicUsize::new(0)),
+            lines: Arc::new(AtomicUsize::new(0)),
             refused,
             sources,
         }
@@ -207,10 +296,11 @@ impl QuickJsLoaderEngine {
     fn unserved(limits: LoaderLimits) -> (QuickJsLoaderEngine, mpsc::Receiver<Event>) {
         let (events, inbox) = mpsc::channel();
         let engine = QuickJsLoaderEngine {
-            limits,
+            shape: EngineShape::loaders_with(limits),
             events,
             admitted: Arc::new(AtomicUsize::new(0)),
             scheduled: Arc::new(AtomicUsize::new(0)),
+            lines: Arc::new(AtomicUsize::new(0)),
             refused: None,
             sources: Arc::new(NoCliSources),
         };
@@ -221,10 +311,15 @@ impl QuickJsLoaderEngine {
         let (count, places, queued) = match class {
             Admission::RunLoader => (
                 &self.admitted,
-                LOADER_WORKERS + self.limits.queue,
-                self.limits.queue,
+                self.shape.run_places,
+                self.shape.run_places.saturating_sub(self.shape.workers),
             ),
-            Admission::Scheduled => (&self.scheduled, ENGINE_CONCURRENCY, 0),
+            Admission::Scheduled => (&self.scheduled, self.shape.scheduled_places, 0),
+            Admission::Lines => (
+                &self.lines,
+                self.shape.lines_places,
+                self.shape.lines_places.saturating_sub(self.shape.workers),
+            ),
         };
         let before = count.fetch_add(1, Ordering::SeqCst);
         let ticket = Ticket(Arc::clone(count));
@@ -241,6 +336,7 @@ impl QuickJsLoaderEngine {
         space: Option<SpaceId>,
         request: LoaderRequest,
         fence: Option<RunFence>,
+        lines: Option<String>,
     ) -> Result<LoaderRun, LoaderEngineError> {
         if let Some(reason) = &self.refused {
             return Err(LoaderEngineError::Unavailable(reason.clone()));
@@ -254,6 +350,7 @@ impl QuickJsLoaderEngine {
                 reply,
                 ticket,
                 fence,
+                lines,
             }))
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
@@ -263,7 +360,8 @@ impl QuickJsLoaderEngine {
 #[async_trait]
 impl LoaderEngine for QuickJsLoaderEngine {
     async fn run(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::RunLoader, None, request, None).await
+        self.submit(Admission::RunLoader, None, request, None, None)
+            .await
     }
 
     async fn run_in(
@@ -271,7 +369,7 @@ impl LoaderEngine for QuickJsLoaderEngine {
         space: SpaceId,
         request: LoaderRequest,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::RunLoader, Some(space), request, None)
+        self.submit(Admission::RunLoader, Some(space), request, None, None)
             .await
     }
 
@@ -281,7 +379,30 @@ impl LoaderEngine for QuickJsLoaderEngine {
         request: LoaderRequest,
         fence: RunFence,
     ) -> Result<LoaderRun, LoaderEngineError> {
-        self.submit(Admission::Scheduled, Some(space), request, Some(fence))
+        self.submit(
+            Admission::Scheduled,
+            Some(space),
+            request,
+            Some(fence),
+            None,
+        )
+        .await
+    }
+
+    /// Maps `lines` through the loader's `onLines` export. The run is never allowed a CLI
+    /// source, a stream or an event, whatever `request` says.
+    async fn run_lines(
+        &self,
+        request: LoaderRequest,
+        lines: String,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        let request = LoaderRequest {
+            allowed_cli: Some(Vec::new()),
+            events: LoaderEvents::default(),
+            may_stream: false,
+            ..request
+        };
+        self.submit(Admission::Lines, None, request, None, Some(lines))
             .await
     }
 
@@ -316,6 +437,7 @@ impl Drop for EndMark {
 
 fn spawn_worker(
     id: u64,
+    name: String,
     limits: LoaderLimits,
     sources: Arc<dyn CliSources>,
     events: &mpsc::Sender<Event>,
@@ -330,7 +452,7 @@ fn spawn_worker(
     };
     let answers = events.clone();
     std::thread::Builder::new()
-        .name("combined-loader-run".into())
+        .name(name)
         .stack_size(ENGINE_STACK_BYTES)
         .spawn(move || {
             let _marker = marker;
@@ -363,11 +485,11 @@ fn answer(
     output: WorkerOutput,
     wall: &dyn WallClock,
 ) {
-    let run = output.map(|(output, trace)| LoaderRun {
+    let run = output.map(|(output, trace, stream)| LoaderRun {
         output,
         trace,
         finished_ms: wall.now_unix_ms(),
-        stream: None,
+        stream,
     });
     drop(ticket);
     let _ = reply.send(run);
@@ -375,6 +497,7 @@ fn answer(
 
 /// The `combined-loader` thread's state.
 struct Supervisor<'a> {
+    shape: EngineShape,
     limits: LoaderLimits,
     sources: &'a Arc<dyn CliSources>,
     events: &'a mpsc::Sender<Event>,
@@ -440,6 +563,7 @@ impl Supervisor<'_> {
                         None,
                     ),
                     Trace::new(),
+                    None,
                 );
                 answer(reply, ticket, Ok(abandoned), self.wall);
             } else {
@@ -486,13 +610,19 @@ impl Supervisor<'_> {
             let live = self.running.len();
             let worker = if let Some(worker) = self.idle.pop() {
                 worker
-            } else if live < LOADER_WORKERS
-                && live + self.given_up.len() < LOADER_WORKERS + ABANDONED_WORKERS_MAX
+            } else if live < self.shape.workers
+                && live + self.given_up.len() < self.shape.workers + self.shape.abandoned_max
             {
                 let id = self.next_id;
                 self.next_id += 1;
+                let name = if self.shape.is_lane() {
+                    format!("combined-lines-{id}")
+                } else {
+                    "combined-loader-run".to_owned()
+                };
                 match spawn_worker(
                     id,
+                    name,
                     self.limits,
                     Arc::clone(self.sources),
                     self.events,
@@ -506,7 +636,7 @@ impl Supervisor<'_> {
                     }
                 }
             } else if live == 0 {
-                let error = LoaderEngineError::Unavailable(stuck());
+                let error = LoaderEngineError::Unavailable(stuck(&self.shape));
                 answer(job.reply, job.ticket, Err(error), self.wall);
                 continue;
             } else {
@@ -519,6 +649,7 @@ impl Supervisor<'_> {
                 reply,
                 ticket,
                 fence,
+                lines,
             } = job;
             if worker
                 .requests
@@ -526,6 +657,7 @@ impl Supervisor<'_> {
                     request,
                     space,
                     fence,
+                    lines,
                 })
                 .is_err()
             {
@@ -553,7 +685,7 @@ impl Supervisor<'_> {
 /// worker starts, and with none left to serve, runs are answered `Unavailable`. Every ready
 /// event is handled before the watchdog, so an answer already queued is never overtaken by it.
 fn supervise(
-    limits: LoaderLimits,
+    shape: EngineShape,
     sources: &Arc<dyn CliSources>,
     events: &mpsc::Sender<Event>,
     inbox: &Receiver<Event>,
@@ -561,7 +693,8 @@ fn supervise(
     hook: Option<StartHook>,
 ) {
     let mut supervisor = Supervisor {
-        limits,
+        shape,
+        limits: shape.limits,
         sources,
         events,
         wall,
@@ -635,6 +768,8 @@ pub(super) enum Raw {
     Threw(Stage, Caught),
     NeverSettled(Stage),
     NotAFunction,
+    /// A lines run's module has no `onLines` function.
+    NoOnLines,
 }
 
 /// Whether the isolate's runtime may serve the next run.
@@ -780,6 +915,14 @@ pub(super) fn classify(
             failed(
                 RunErrorCode::LoaderError,
                 "the loader's default export isn't a function: write export default async function load(ctx)".to_owned(),
+                None,
+            ),
+            Ending::Keep,
+        ),
+        Raw::NoOnLines => (
+            failed(
+                RunErrorCode::LoaderError,
+                "the loader exports no onLines function".to_owned(),
                 None,
             ),
             Ending::Keep,
@@ -1057,17 +1200,26 @@ mod tests {
                 assert_eq!(abandoned.code, RunErrorCode::TimeLimit);
                 assert_eq!(abandoned.summary, ABANDONED);
             } else {
-                assert_eq!(answer, Err(LoaderEngineError::Unavailable(stuck())));
+                assert_eq!(
+                    answer,
+                    Err(LoaderEngineError::Unavailable(stuck(
+                        &EngineShape::loaders()
+                    )))
+                );
             }
         }
         assert_eq!(native_stall::calls(), total);
         assert_eq!(
             block_on(engine.run(good.clone())),
-            Err(LoaderEngineError::Unavailable(stuck()))
+            Err(LoaderEngineError::Unavailable(stuck(
+                &EngineShape::loaders()
+            )))
         );
         assert_eq!(
             block_on(engine.run(stall)),
-            Err(LoaderEngineError::Unavailable(stuck()))
+            Err(LoaderEngineError::Unavailable(stuck(
+                &EngineShape::loaders()
+            )))
         );
         assert_eq!(native_stall::calls(), total);
 
@@ -1472,5 +1624,166 @@ mod tests {
         let (output, _) = classify(raw, false, false, &limits());
         let message = failure(output).loader_message.expect("a loader message");
         assert_eq!(message, "\"".repeat(512));
+    }
+
+    /// A [`StartHook`] that holds each worker that reaches it until it is given a permit.
+    struct Gate {
+        state: std::sync::Mutex<(usize, usize)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Gate> {
+            Arc::new(Gate {
+                state: std::sync::Mutex::new((0, 0)),
+                changed: std::sync::Condvar::new(),
+            })
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, (usize, usize)> {
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        fn hook(self: &Arc<Gate>) -> StartHook {
+            let gate = Arc::clone(self);
+            Arc::new(move || {
+                let mut state = gate.lock();
+                state.0 += 1;
+                gate.changed.notify_all();
+                while state.1 == 0 {
+                    state = gate
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                state.1 -= 1;
+            })
+        }
+
+        /// Waits until `count` workers have reached the gate; false if `timeout` passes first.
+        fn wait_entered(&self, count: usize, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.lock();
+            while state.0 < count {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                state = self
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            true
+        }
+
+        /// Lets `count` more workers through.
+        fn release(&self, count: usize) {
+            self.lock().1 += count;
+            self.changed.notify_all();
+        }
+    }
+
+    const LINES: &str = r#"[{"at":"2026-01-01T00:00:00.000Z","text":"a"}]"#;
+
+    /// A loader whose `onLines` is `<body>`.
+    fn mapper(body: &str) -> LoaderRequest {
+        LoaderRequest {
+            source: format!(
+                "export default async function load(ctx) {{ return []; }}\n\
+                 export async function onLines(ctx, lines) {{ {body} }}"
+            ),
+            ..loader("return [];")
+        }
+    }
+
+    fn lane(hook: Option<StartHook>) -> QuickJsLoaderEngine {
+        QuickJsLoaderEngine::start_shaped(
+            EngineShape::stream_lane(),
+            Arc::new(Clock),
+            Arc::new(NoCliSources),
+            hook,
+        )
+    }
+
+    #[test]
+    fn the_stream_lane_answers_while_every_loader_worker_is_held() {
+        let gate = Gate::new();
+        let pool = QuickJsLoaderEngine::start_hooked(
+            limits(),
+            Arc::new(Clock),
+            Arc::new(NoCliSources),
+            Some(gate.hook()),
+        );
+        let mut held: Vec<_> = (0..LOADER_WORKERS)
+            .map(|_| Box::pin(pool.run(loader("return [1];"))))
+            .collect();
+        for run in &mut held {
+            assert!(run.now_or_never().is_none());
+        }
+        assert!(gate.wait_entered(LOADER_WORKERS, Duration::from_secs(5)));
+
+        let answer =
+            block_on(lane(None).run_lines(mapper("return [lines[0].text];"), LINES.into()));
+        assert_eq!(
+            answer.expect("the lane answers").output,
+            LoaderOutput::Returned(r#"["a"]"#.to_owned())
+        );
+
+        gate.release(LOADER_WORKERS);
+        for run in held {
+            assert_eq!(
+                block_on(run).expect("an answer").output,
+                LoaderOutput::Returned("[1]".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn a_fifth_lines_run_waits_for_a_worker_and_a_ninth_is_busy() {
+        let gate = Gate::new();
+        let engine = lane(Some(gate.hook()));
+        let request = mapper("return [lines[0].text];");
+        let mut runs: Vec<_> = (0..LINES_PLACES)
+            .map(|_| Box::pin(engine.run_lines(request.clone(), LINES.into())))
+            .collect();
+        for run in &mut runs {
+            assert!(run.now_or_never().is_none());
+        }
+        assert!(gate.wait_entered(LINES_WORKERS, Duration::from_secs(5)));
+        assert!(!gate.wait_entered(LINES_WORKERS + 1, Duration::from_millis(200)));
+
+        assert_eq!(
+            block_on(engine.run_lines(request.clone(), LINES.into())),
+            Err(LoaderEngineError::Busy {
+                queued: LINES_PLACES - LINES_WORKERS
+            })
+        );
+
+        gate.release(1);
+        assert!(gate.wait_entered(LINES_WORKERS + 1, Duration::from_secs(5)));
+        assert!(!gate.wait_entered(LINES_WORKERS + 2, Duration::from_millis(200)));
+
+        gate.release(LINES_PLACES);
+        for run in runs {
+            assert_eq!(
+                block_on(run).expect("an answer").output,
+                LoaderOutput::Returned(r#"["a"]"#.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn a_lines_run_past_100_ms_is_a_time_limit() {
+        let _serial = serial();
+        let answer = block_on(lane(None).run_lines(mapper("for (;;) {}"), LINES.into()));
+        let stopped = failure(answer.expect("the lane answers").output);
+        assert_eq!(stopped.code, RunErrorCode::TimeLimit);
+        assert_eq!(
+            stopped.summary,
+            "the loader ran past the time limit (100ms) and was stopped"
+        );
     }
 }

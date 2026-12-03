@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use rquickjs::context::EvalOptions;
 use rquickjs::convert::Coerced;
+use rquickjs::function::Args;
 use rquickjs::promise::PromiseState;
 use rquickjs::{Context, Ctx, Error, FromJs, Function, Module, Object, Promise, Runtime, Value};
 
@@ -22,14 +23,18 @@ use crate::core::{on_answer, select_recent, OnAnswer};
 use crate::model::SpaceId;
 use crate::ports::{
     CliAnswer, CliCall, CliError, CliErrorCode, CliSources, CliValue, LoaderEngineError,
-    LoaderEvents, LoaderOutput, LoaderRequest, RunFence, Trace, TraceEntry, RUN_MARGIN_MS,
+    LoaderEvents, LoaderOutput, LoaderRequest, RunFence, StreamRefusal, StreamRequest, StreamSpec,
+    Trace, TraceEntry, TraceOutcome, RUN_MARGIN_MS,
 };
 
 /// Evaluated in each fresh context before the loader, so it closes over the builtins it uses.
 /// It gives `load` a `ctx` of a frozen copy of `params`, a frozen `cli`, whose `run` calls the
 /// host function `cliHost(label, argsText)`, the run's triggering `event` (deep-frozen, or `null`)
 /// and a frozen `events`, whose `on` and `recent` call the host functions `eventsOn(topic)` and
-/// `eventsRecent(topicsText, limit)`. The limits in `events.recent` are `EVENTS_KEEP_DEFAULT`,
+/// `eventsRecent(topicsText, limit)`. `ctx.cli.stream` checks the shape of its arguments and
+/// calls `streamHost(label, argsText, shapeOk)`, which answers JSON text. A lines run is one
+/// whose `linesText` isn't null: it calls the loader's `onLines` with `ctx` and the deep-frozen
+/// parsed lines. The limits in `events.recent` are `EVENTS_KEEP_DEFAULT`,
 /// `EVENTS_KEEP_MAX` and `ON_EVENT_MAX`. The runner answers a promise of the loader's
 /// result as JSON text: `undefined` for no value, `null` when writing it ran out of stack,
 /// `false` for anything else JSON can't hold.
@@ -95,8 +100,30 @@ const RUNNER_SOURCE: &str = r#"(function () {
     defineProperty(error, "code", { value: code, writable: true, enumerable: false, configurable: true });
     return error;
   }
-  function cliOf(cliHost) {
+  const BAD_STREAM = "ctx.cli.stream takes a label string and an args object of the source's slots (omit args for a source with none)";
+  function cliOf(cliHost, streamHost) {
     return freeze({
+      stream: function stream(label, args) {
+        let shapeOk = typeof label === "string";
+        let argsText = "";
+        if (shapeOk && args !== undefined) {
+          if (args === null || typeof args !== "object" || isArray(args)) {
+            shapeOk = false;
+          } else {
+            try {
+              argsText = stringify(args);
+            } catch (error) {
+              if (error instanceof Internal && error.message === "out of memory") throw error;
+              shapeOk = false;
+            }
+            if (typeof argsText !== "string") shapeOk = false;
+          }
+        }
+        const answer = parse(streamHost(shapeOk ? label : "", shapeOk ? argsText : "", shapeOk));
+        if (answer.ok) return undefined;
+        if (answer.type) throw new Type(answer.message);
+        throw sourceError(answer.code, answer.message);
+      },
       run: async function run(label, args) {
         if (typeof label !== "string") throw sourceError("bad_args", BAD_ARGS);
         let argsText = "";
@@ -148,7 +175,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
-  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent) {
+  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText) {
     const triggered = parse(eventText);
     let event = null;
     if (triggered !== null) {
@@ -156,7 +183,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       event.coalesced = triggered.coalesced;
       deepFreeze(event);
     }
-    const members = { params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost), event, events: eventsOf(event, eventsOn, eventsRecent) };
+    const members = { params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost, streamHost), event, events: eventsOf(event, eventsOn, eventsRecent) };
     const ctx = new ProxyOf(freeze(members), {
       __proto__: null,
       get(target, key, receiver) {
@@ -166,7 +193,8 @@ const RUNNER_SOURCE: &str = r#"(function () {
         return get(target, key, receiver);
       },
     });
-    const started = apply(then, resolve(undefined), [() => load(ctx)]);
+    const lines = linesText === null ? null : deepFreeze(parse(linesText));
+    const started = apply(then, resolve(undefined), [() => (lines === null ? load(ctx) : load(ctx, lines))]);
     return apply(then, started, [(result) => {
       try {
         return stringify(result);
@@ -201,13 +229,16 @@ pub(super) struct WorkerRequest {
     pub(super) space: Option<SpaceId>,
     /// A scheduled run's fence, claimed as the worker starts the run.
     pub(super) fence: Option<RunFence>,
+    /// The JSON text of the lines an `onLines` run maps; `None` for a `load` run.
+    pub(super) lines: Option<String>,
 }
 
 /// Called on a worker between receiving a run and deciding to start it; tests pause there.
 pub(super) type StartHook = Arc<dyn Fn() + Send + Sync>;
 
-/// What a worker answers: the run's output and the calls it made.
-pub(super) type WorkerOutput = Result<(LoaderOutput, Trace), LoaderEngineError>;
+/// What a worker answers: the run's output, the calls it made and the stream it asked for.
+pub(super) type WorkerOutput =
+    Result<(LoaderOutput, Trace, Option<StreamRequest>), LoaderEngineError>;
 
 /// Runs on a loader worker thread with a runtime of its own: passes the output of each request
 /// in `requests` to `answer`, in order, until the channel closes or `answer` returns false. A
@@ -225,6 +256,7 @@ pub(super) fn work(
         request,
         space,
         fence,
+        lines,
     }) = requests.recv()
     {
         if let Some(hook) = hook {
@@ -235,7 +267,7 @@ pub(super) fn work(
         let output = if fence.as_ref().is_some_and(|fence| !fence.claim_start()) {
             Err(LoaderEngineError::Cancelled)
         } else {
-            state.run(&request, sources, space)
+            state.run_streaming(&request, sources, space, lines.as_deref())
         };
         if !answer(output) {
             break;
@@ -417,6 +449,12 @@ struct CliRecord {
     /// The host refused a call as `not_approved`: only then does a thrown `SourceError` with
     /// that code count as the host's own.
     refused_not_approved: bool,
+    /// Whether `ctx.cli.stream` was called: it may be once per run.
+    stream_called: bool,
+    /// The stream entry `ctx.cli.stream` resolved.
+    stream: Option<StreamSpec>,
+    /// Whether the module exports an `onLines` function.
+    on_lines: bool,
 }
 
 /// The host side of `ctx.cli.run`: one blocking call into the CLI sources.
@@ -428,10 +466,78 @@ struct CliHost {
     /// The run's deadline, in nanoseconds after `origin`.
     due: u64,
     origin: Instant,
+    /// Whether the run may call `ctx.cli.stream`.
+    may_stream: bool,
     record: Rc<RefCell<CliRecord>>,
 }
 
+const STREAM_UNAVAILABLE: &str =
+    "ctx.cli.stream is available only in load, in a plugin panel whose type produces combine/log@1";
+const STREAM_ONCE: &str = "ctx.cli.stream can be called once per run";
+const STREAM_BAD_ARGS: &str = "ctx.cli.stream takes a label string and an args object of the source's slots (omit args for a source with none)";
+
 impl CliHost {
+    /// Answers `ctx.cli.stream(label, …)` as JSON text: `{"ok":true}`, `{"ok":false,
+    /// "type":true,"message":..}` for a `TypeError`, or `{"ok":false,"code":..,"message":..}`
+    /// for a `SourceError`. The call checks only and starts nothing.
+    fn stream(&self, label: &str, args: &str, shape_ok: bool) -> String {
+        fn type_error(message: &str) -> String {
+            format!(
+                r#"{{"ok":false,"type":true,"message":{}}}"#,
+                json_string(message)
+            )
+        }
+        fn source_error(code: CliErrorCode, message: &str) -> String {
+            format!(
+                r#"{{"ok":false,"code":"{}","message":{}}}"#,
+                code.as_str(),
+                json_string(message)
+            )
+        }
+        if !self.may_stream {
+            return type_error(STREAM_UNAVAILABLE);
+        }
+        let mut record = self.record.borrow_mut();
+        if std::mem::replace(&mut record.stream_called, true) {
+            return type_error(STREAM_ONCE);
+        }
+        if !shape_ok {
+            return source_error(CliErrorCode::BadArgs, STREAM_BAD_ARGS);
+        }
+        let refusal = if self
+            .allowed
+            .as_ref()
+            .is_some_and(|allowed| !allowed.contains(label))
+        {
+            Some(StreamRefusal::NotApproved)
+        } else {
+            match self.sources.check_stream(label, args) {
+                Ok(spec) => {
+                    record
+                        .trace
+                        .record(TraceEntry::cli(label, TraceOutcome::Ok));
+                    record.stream = Some(spec);
+                    return r#"{"ok":true}"#.to_owned();
+                }
+                Err(refusal) => Some(refusal),
+            }
+        };
+        record
+            .trace
+            .record(TraceEntry::cli(label, TraceOutcome::Denied));
+        match refusal {
+            Some(StreamRefusal::BadArgs) => source_error(CliErrorCode::BadArgs, STREAM_BAD_ARGS),
+            _ => {
+                record.refused_not_approved = true;
+                let message = CliAnswer::denied()
+                    .result
+                    .err()
+                    .map_or_else(String::new, |error| error.message);
+                source_error(CliErrorCode::NotApproved, &message)
+            }
+        }
+    }
+
     /// Runs one call and answers the JSON text the runner reads: `{"ok":true,"kind":"text",
     /// "text":..}`, `{"ok":true,"kind":"json","value":..}` or `{"ok":false,"code":..,
     /// "message":..}`. The call waits no longer than the run has left less the margin.
@@ -532,7 +638,13 @@ fn json_string(text: &str) -> String {
 /// All the JS work of one run, inside the deadline. Setup evaluates the runner and declares
 /// `@combine/loader`; Compile declares the loader, which resolves its static imports; Load
 /// evaluates its top level; Run calls `load(ctx)`.
-fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest, host: CliHost, events: EventsHost) -> Raw {
+fn run_in<'js>(
+    ctx: &Ctx<'js>,
+    request: &LoaderRequest,
+    host: CliHost,
+    events: EventsHost,
+    lines: Option<&str>,
+) -> Raw {
     let mut options = EvalOptions::default();
     options.global = true;
     options.strict = true;
@@ -540,10 +652,21 @@ fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest, host: CliHost, events: E
         Ok(runner) => runner,
         Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
     };
-    let cli = match Function::new(ctx.clone(), move |label: String, args: String| -> String {
-        host.call(label, args)
+    let host = Rc::new(host);
+    let cli = match Function::new(ctx.clone(), {
+        let host = Rc::clone(&host);
+        move |label: String, args: String| -> String { host.call(label, args) }
     }) {
         Ok(cli) => cli,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+    };
+    let stream = match Function::new(ctx.clone(), {
+        let host = Rc::clone(&host);
+        move |label: String, args: String, shape_ok: bool| -> String {
+            host.stream(&label, &args, shape_ok)
+        }
+    }) {
+        Ok(stream) => stream,
         Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
     };
     let events = Rc::new(events);
@@ -588,21 +711,54 @@ fn run_in<'js>(ctx: &Ctx<'js>, request: &LoaderRequest, host: CliHost, events: E
         PromiseState::Rejected => return Raw::Threw(Stage::Load, rejection(ctx, &loaded)),
         PromiseState::Resolved => {}
     }
-    let load = match module.get::<_, Value>("default") {
+    let export = if lines.is_some() {
+        "onLines"
+    } else {
+        "default"
+    };
+    let load = match module.get::<_, Value>(export) {
         Ok(value) => match value.into_function() {
             Some(load) => load,
+            None if lines.is_some() => return Raw::NoOnLines,
             None => return Raw::NotAFunction,
         },
+        Err(_) if lines.is_some() => {
+            let _ = ctx.catch();
+            return Raw::NoOnLines;
+        }
         Err(error) => return Raw::Threw(Stage::Load, caught_from(ctx, error)),
     };
-    let promise = match runner.call::<_, Promise>((
-        load,
-        request.params.as_str(),
-        event_text,
-        cli,
-        on,
-        recent,
-    )) {
+    if lines.is_none() {
+        let on_lines = match module.get::<_, Value>("onLines") {
+            Ok(value) => value.is_function(),
+            Err(_) => {
+                let _ = ctx.catch();
+                false
+            }
+        };
+        host.record.borrow_mut().on_lines = on_lines;
+    }
+    let lines_arg = match lines {
+        Some(text) => match rquickjs::String::from_str(ctx.clone(), text) {
+            Ok(text) => text.into_value(),
+            Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+        },
+        None => Value::new_null(ctx.clone()),
+    };
+    let mut arguments = Args::new(ctx.clone(), 8);
+    let pushed = arguments
+        .push_arg(load)
+        .and_then(|()| arguments.push_arg(request.params.as_str()))
+        .and_then(|()| arguments.push_arg(event_text))
+        .and_then(|()| arguments.push_arg(cli))
+        .and_then(|()| arguments.push_arg(on))
+        .and_then(|()| arguments.push_arg(recent))
+        .and_then(|()| arguments.push_arg(stream))
+        .and_then(|()| arguments.push_arg(lines_arg));
+    if let Err(error) = pushed {
+        return Raw::Threw(Stage::Setup, caught_from(ctx, error));
+    }
+    let promise = match runner.call_arg::<Promise>(arguments) {
         Ok(promise) => promise,
         Err(error) => return Raw::Threw(Stage::Run, caught_from(ctx, error)),
     };
@@ -641,12 +797,26 @@ impl IsolateState {
     /// Runs one loader in a fresh context under the time and memory caps, its CLI calls going to
     /// `sources` in `space`'s folder. A runtime that ended over a cap, or with a job still
     /// pending, is dropped; the next run builds anew. Answers the output and the calls made.
+    #[cfg(test)]
     pub(super) fn run(
         &mut self,
         request: &LoaderRequest,
         sources: &Arc<dyn CliSources>,
         space: Option<SpaceId>,
     ) -> Result<(LoaderOutput, Trace), LoaderEngineError> {
+        self.run_streaming(request, sources, space, None)
+            .map(|(output, trace, _)| (output, trace))
+    }
+
+    /// [`IsolateState::run`], answering too the stream a `load` run asked for. With `lines`, the
+    /// run calls the module's `onLines` on them instead, and may not stream.
+    pub(super) fn run_streaming(
+        &mut self,
+        request: &LoaderRequest,
+        sources: &Arc<dyn CliSources>,
+        space: Option<SpaceId>,
+        lines: Option<&str>,
+    ) -> Result<(LoaderOutput, Trace, Option<StreamRequest>), LoaderEngineError> {
         self.rebuild_if_needed();
         let Some(runtime) = self.runtime.take() else {
             return Err(LoaderEngineError::Unavailable(
@@ -681,13 +851,14 @@ impl IsolateState {
                 .map(|labels| Arc::new(labels.iter().cloned().collect())),
             due,
             origin: runtime.origin,
+            may_stream: request.may_stream && lines.is_none(),
             record: Rc::clone(&record),
         };
         let events = EventsHost {
             events: request.events.clone(),
             record: Rc::clone(&record),
         };
-        let mut raw = context.with(|ctx| run_in(&ctx, request, host, events));
+        let mut raw = context.with(|ctx| run_in(&ctx, request, host, events, lines));
         let record = std::mem::take(&mut *record.borrow_mut());
         if let Raw::Threw(_, caught) = &mut raw {
             if !record.refused_not_approved {
@@ -707,7 +878,14 @@ impl IsolateState {
         if ending == Ending::Keep && !runtime.rt.is_job_pending() {
             self.runtime = Some(runtime);
         }
-        Ok((output, record.trace))
+        let stream = match (&output, record.stream) {
+            (LoaderOutput::Failed(_), _) | (_, None) => None,
+            (_, Some(spec)) => Some(StreamRequest {
+                spec,
+                on_lines: record.on_lines,
+            }),
+        };
+        Ok((output, record.trace, stream))
     }
 }
 
