@@ -334,6 +334,22 @@ fn revoking_the_entry_stops_the_stream() {
 }
 
 #[test]
+fn the_spawn_is_admitted_only_while_approved_and_not_stopped() {
+    let mut rig = Rig::approved();
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    assert!(rig.runner.admits(0));
+    // The runner asks just before its spawn: the newest settings answer, before the server has
+    // seen them.
+    rig.settings.set_text(ENTRY).unwrap();
+    assert!(!rig.runner.admits(0), "a revoked entry was admitted");
+    assert!(rig.cancelled(1), "the revoked entry kept running");
+    // Approved again, the stopped process's start is still refused: only a new start may spawn.
+    rig.settings.set_text(&approve_all(ENTRY)).unwrap();
+    assert!(!rig.runner.admits(0), "a stopped start was admitted");
+}
+
+#[test]
 fn a_trust_revoke_cancels_the_stream_on_the_same_turn() {
     let mut rig = Rig::approved();
     rig.land(false);

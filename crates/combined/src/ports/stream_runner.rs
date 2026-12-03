@@ -67,6 +67,11 @@ pub trait StreamSink: Send + Sync {
 
     /// How the command ended. Called exactly once, after the last `line`.
     fn ended(&self, end: StreamEnd);
+
+    /// Whether the command may still be started. The runner asks once, after its own checks
+    /// and just before the spawn; false ends the command [`StreamEnd::Stopped`] with nothing
+    /// started.
+    fn admits(&self) -> bool;
 }
 
 /// Runs streaming commands off the calling thread.

@@ -6,16 +6,17 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::sources::StreamCliRunner;
 use combined::model::SpaceId;
 use combined::ports::{
-    RunningCommand, StreamCommand, StreamEnd, StreamLine, StreamRunner, StreamSink,
-    STREAM_LINE_READ_MAX_BYTES,
+    DirRefusal, ProjectDirs, RunningCommand, StreamCommand, StreamEnd, StreamLine, StreamRunner,
+    StreamSink, STREAM_LINE_READ_MAX_BYTES,
 };
 use combined::testing::{wait_until, ShortTempDir};
 
@@ -42,6 +43,10 @@ impl StreamSink for Channel {
 
     fn ended(&self, end: StreamEnd) {
         let _ = self.0.lock().unwrap().send(Heard::End(end));
+    }
+
+    fn admits(&self) -> bool {
+        true
     }
 }
 
@@ -339,4 +344,134 @@ fn the_end_is_reported_once() {
     );
     running.cancel();
     assert!(heards.0.recv_timeout(Duration::from_millis(300)).is_err());
+}
+
+/// A folder check that says when it is entered and waits until the test lets it go.
+struct GateDirs {
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl ProjectDirs for GateDirs {
+    fn check_dir(&self, _root: &SpaceId, _relative: &str) -> Result<(), DirRefusal> {
+        let _ = self.entered.lock().unwrap().send(());
+        let _ = self.release.lock().unwrap().recv_timeout(BOUND);
+        Ok(())
+    }
+}
+
+/// A sink whose answer to `admits` the test sets, as the server's answers from the newest
+/// settings.
+struct Fenced {
+    heard: Mutex<mpsc::Sender<Heard>>,
+    admits: AtomicBool,
+}
+
+impl StreamSink for Fenced {
+    fn line(&self, line: StreamLine) {
+        let _ = self
+            .heard
+            .lock()
+            .unwrap()
+            .send(Heard::Line(line.bytes, line.cut));
+    }
+
+    fn ended(&self, end: StreamEnd) {
+        let _ = self.heard.lock().unwrap().send(Heard::End(end));
+    }
+
+    fn admits(&self) -> bool {
+        self.admits.load(Ordering::SeqCst)
+    }
+}
+
+enum WhileHeld {
+    Nothing,
+    Cancel,
+    Revoke,
+}
+
+/// Starts a command through a runner whose folder check is held, does `act` while it is held,
+/// releases it, and gives what the sink heard and whether the command ran. The command leaves
+/// a marker file, or with `missing` is a program that doesn't exist, so a spawn attempted at all
+/// ends `Spawn` rather than `Stopped`, whatever a cancel then kills.
+fn held_check(act: WhileHeld, missing: bool) -> (Vec<Heard>, bool) {
+    let rig = Rig::new();
+    let marker = rig.scratch.path().join("spawned");
+    let program = if missing {
+        rig.scratch
+            .path()
+            .join("missing")
+            .to_str()
+            .unwrap()
+            .to_string()
+    } else {
+        rig.script(
+            "marker.sh",
+            &format!("touch {}; echo started", marker.display()),
+        )
+    };
+    let (entered_tx, entered) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let runner = StreamCliRunner::new(
+        None,
+        Arc::new(GateDirs {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        }),
+    );
+    let (tx, rx) = mpsc::channel();
+    let sink = Arc::new(Fenced {
+        heard: Mutex::new(tx),
+        admits: AtomicBool::new(true),
+    });
+    let running = runner.start(
+        rig.space(),
+        rig.command(&program, &[]),
+        Arc::clone(&sink) as Arc<dyn StreamSink>,
+    );
+    entered.recv_timeout(BOUND).expect("the folder check began");
+    match act {
+        WhileHeld::Nothing => {}
+        WhileHeld::Cancel => running.cancel(),
+        WhileHeld::Revoke => sink.admits.store(false, Ordering::SeqCst),
+    }
+    release.send(()).unwrap();
+    let heard = Heards(rx).until_end();
+    (heard, marker.exists())
+}
+
+#[test]
+fn a_command_whose_folder_check_is_released_untouched_runs() {
+    let (heard, ran) = held_check(WhileHeld::Nothing, false);
+    assert_eq!(heard, [line("started"), Heard::End(StreamEnd::Exited(0))]);
+    assert!(ran);
+    let (heard, _) = held_check(WhileHeld::Nothing, true);
+    assert_eq!(heard, [Heard::End(StreamEnd::Spawn)]);
+}
+
+#[test]
+fn a_cancel_during_the_folder_check_starts_nothing() {
+    for missing in [false, true] {
+        let (heard, ran) = held_check(WhileHeld::Cancel, missing);
+        assert_eq!(
+            heard,
+            [Heard::End(StreamEnd::Stopped)],
+            "a command cancelled during its folder check was spawned (missing: {missing})"
+        );
+        assert!(!ran, "a command cancelled during its folder check ran");
+    }
+}
+
+#[test]
+fn a_revocation_during_the_folder_check_starts_nothing() {
+    for missing in [false, true] {
+        let (heard, ran) = held_check(WhileHeld::Revoke, missing);
+        assert_eq!(
+            heard,
+            [Heard::End(StreamEnd::Stopped)],
+            "a command revoked during its folder check was spawned (missing: {missing})"
+        );
+        assert!(!ran, "a command revoked during its folder check ran");
+    }
 }

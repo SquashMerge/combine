@@ -147,6 +147,12 @@ impl StreamInbox {
         self.lock().gen = gen;
     }
 
+    /// Whether `gen` is the process generation the inbox keeps lines of: false once a stop
+    /// cleared it or a newer process began.
+    pub fn is_current(&self, gen: u64) -> bool {
+        self.lock().gen == gen
+    }
+
     /// Keeps the line if the rate bucket has a token and the inbox has room, else counts it
     /// dropped. A line of another generation is ignored. True when the loop should be woken:
     /// the inbox went from empty to non-empty, or reached a batch.

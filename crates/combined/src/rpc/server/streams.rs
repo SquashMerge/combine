@@ -170,6 +170,8 @@ impl StreamHost {
                         let sink = InboxSink {
                             key: key.clone(),
                             gen,
+                            spec,
+                            settings: Arc::clone(&self.parts.settings),
                             inbox,
                             wake: self.wake.clone(),
                             monotonic: Arc::clone(&self.monotonic),
@@ -237,6 +239,9 @@ fn approves(settings: &SettingsSnapshot, spec: &StreamSpec) -> bool {
 struct InboxSink {
     key: StreamKey,
     gen: u64,
+    /// The entry the stream's run resolved, and the allowlist to check it against at the spawn.
+    spec: StreamSpec,
+    settings: Arc<dyn SettingsWatch>,
     inbox: Arc<StreamInbox>,
     wake: mpsc::UnboundedSender<StreamWake>,
     monotonic: Arc<dyn Monotonic>,
@@ -256,6 +261,12 @@ impl StreamSink for InboxSink {
                 gen: self.gen,
             });
         }
+    }
+
+    /// Still this stream's current process (no stop or newer start since), and its entry still
+    /// approved with the hash its run saw, in the newest settings.
+    fn admits(&self) -> bool {
+        self.inbox.is_current(self.gen) && approves(&self.settings.current(), &self.spec)
     }
 
     fn ended(&self, end: StreamEnd) {
