@@ -1,6 +1,8 @@
 //! The CLI sources a loader may call: the broker's call and answer types, and its catalog
 //! (SPEC.md, Loader output and CLI allowlist).
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use crate::model::{ArgWord, EntryState, OutputFormat, Slot, SpaceId};
@@ -166,6 +168,44 @@ pub trait CliSources: Send + Sync {
 
     /// The sources, their states and their cache counts.
     fn list_sources(&self) -> SourceCatalog;
+
+    /// Checks that `label` is an approved entry in stream mode and resolves it with
+    /// `args_text`. The default approves nothing.
+    fn check_stream(&self, _label: &str, _args_text: &str) -> Result<StreamSpec, StreamRefusal> {
+        Err(StreamRefusal::NotApproved)
+    }
+}
+
+/// A stream entry resolved to the command to run.
+#[derive(Clone, PartialEq, Eq)]
+pub struct StreamSpec {
+    pub label: String,
+    pub definition_hash: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for StreamSpec {
+    /// Shows the environment's names only: its values may be secrets.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamSpec")
+            .field("label", &self.label)
+            .field("definition_hash", &self.definition_hash)
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Why a stream entry wasn't resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRefusal {
+    /// The label isn't an approved entry in stream mode.
+    NotApproved,
+    /// The arguments don't fit the entry's argument words.
+    BadArgs,
 }
 
 /// No sources: every call is denied and the catalog is empty.

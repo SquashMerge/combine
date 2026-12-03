@@ -73,6 +73,7 @@ impl HeldLoaderEngine {
             output: LoaderOutput::Returned(text.to_owned()),
             trace: Trace::new(),
             finished_ms,
+            stream: None,
         }
     }
 

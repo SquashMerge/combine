@@ -14,8 +14,8 @@ use combined::model::{
 use combined::ports::{
     AttachOptions, Attachment, BackendError, CallerIdentity, CliSources, DiagramCheck, FileMark,
     FileStore, GitEntry, GitProbe, HostTrust, LoaderEngine, Monotonic, RunningCommand,
-    ScratchStore, SettingsWatch, SourceRunner, StoreError, StoreRevision, StoredFile,
-    TerminalBackend, WallClock,
+    ScratchStore, SettingsWatch, SourceRunner, StoreError, StoreRevision, StoredFile, StreamRunner,
+    StreamSink, TerminalBackend, WallClock,
 };
 use common::{display, request_options, spawn_spec, FakeGitProbe};
 use sha2::{Digest, Sha256};
@@ -349,6 +349,8 @@ fn traits_are_object_safe() {
     fn _sources(_: &dyn CliSources) {}
     fn _runner(_: &dyn SourceRunner) {}
     fn _running(_: &dyn RunningCommand) {}
+    fn _streams(_: &dyn StreamRunner) {}
+    fn _sink(_: &dyn StreamSink) {}
     fn _settings(_: &dyn SettingsWatch) {}
     fn _trust(_: &dyn HostTrust) {}
     fn _monotonic(_: &dyn Monotonic) {}
@@ -727,6 +729,7 @@ fn the_layer_scans_cover_the_cli_source_files() {
         "model/cli_settings.rs",
         "ports/cli_sources.rs",
         "ports/source_runner.rs",
+        "ports/stream_runner.rs",
         "ports/settings_watch.rs",
         "ports/monotonic.rs",
         "ports/loader_engine.rs",

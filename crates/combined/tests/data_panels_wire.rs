@@ -660,6 +660,7 @@ fn a_failed_run_marks_the_kept_result_failed() {
             }),
             trace: combined::ports::Trace::new(),
             finished_ms: finished_ms(),
+            stream: None,
         }),
     );
     let failed = world.entry_until("p", |panel| panel.state == PanelState::Failed);
