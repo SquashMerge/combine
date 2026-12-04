@@ -178,7 +178,7 @@ describe('buttons', () => {
 
 describe('rail', () => {
   it('sits on the surface with the selected space in purple and 600', () => {
-    expect(declarations('.shell > nav').background).toBe('var(--surface)');
+    expect(declarations('.shell > nav').background).toBe('var(--chrome)');
     expect(declarations('nav[aria-label="Spaces"] button[aria-current="true"]')).toEqual({
       background: 'var(--purple)',
       color: 'var(--ink)',

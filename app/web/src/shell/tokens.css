@@ -15,5 +15,13 @@
   --font-display: 'Manrope', system-ui, sans-serif;
   --font-ui: 'Inter', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', Menlo, monospace;
+  --chrome: var(--surface);
+  --terminal-background: var(--ink);
+  --series-0: var(--purple);
+  --series-1: var(--amber);
+  --series-2: var(--success);
+  --series-3: var(--danger);
+  --series-4: var(--lavender);
+  --series-5: var(--text-muted);
   --disabled-opacity: 0.45;
 }

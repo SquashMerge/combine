@@ -125,7 +125,7 @@ button[aria-disabled="true"] {
   display: flex;
   flex-direction: column;
   gap: 20px;
-  background: var(--surface);
+  background: var(--chrome);
   border-right: 1px solid var(--raised);
   overflow-y: auto;
 }
