@@ -1,10 +1,10 @@
 # herdr-core requests from Combine
 
-Drafted 2026-11-20 from Combine's M0 terminal-fidelity spike (`spike/m0/FINDINGS.md`), against herdr-core 0.1.21, protocol generation 1. Combine attaches to herdr-core terminals over the framed protocol and relays each attachment's stream, unparsed, to xterm.js clients that may reconnect at any time. Both requests are about what a viewer can know after a fresh attach or a slow patch.
+Drafted 2026-11-20 from Combine's M0 terminal-fidelity spike (`spike/m0/FINDINGS.md`), against herdr-core 0.1.21, protocol generation 1. Combine attaches to herdr-core terminals over the framed protocol and relays each attachment's stream, unparsed, to xterm.js clients that may reconnect at any time. Requests 1 and 2 are about what a viewer can know after a fresh attach or a slow patch; request 3 is for the herdr app.
 
-Combine works without either change and records both gaps as known limitations (SPEC.md, "Where the first paint comes from"). The resync signal is opt-in; the saved-cursor fix changes paint bytes for every viewer, as a correctness fix.
+Combine works without any of the changes and records the first two gaps as known limitations (SPEC.md, "Where the first paint comes from"). The resync signal is opt-in; the saved-cursor fix changes paint bytes for every viewer, as a correctness fix.
 
-Target: [herdrdev/herdr-core](https://github.com/herdrdev/herdr-core) issues, as its CONTRIBUTING.md asks. Filed 2026-11-20 as #354 and #355; neither was already filed or fixed (0.1.21, plus the Unreleased changelog). Related open issues: #233 (attach has no resume position), #232 (the paint isn't one synchronized update), #91 (a new viewer's repaint drops OSC 4/10/11/12 colours), #69 (two viewers take the size from each other). The framed protocol M0 relied on is documented in herdr-core's `schema/README.md`, "Framed mode"; the second request extends what it says about falling 4 MiB behind.
+Target for requests 1 and 2: [herdrdev/herdr-core](https://github.com/herdrdev/herdr-core) issues, as its CONTRIBUTING.md asks. Filed 2026-11-20 as #354 and #355; neither was already filed or fixed (0.1.21, plus the Unreleased changelog). Related open issues: #233 (attach has no resume position), #232 (the paint isn't one synchronized update), #91 (a new viewer's repaint drops OSC 4/10/11/12 colours), #69 (two viewers take the size from each other). The framed protocol M0 relied on is documented in herdr-core's `schema/README.md`, "Framed mode"; the second request extends what it says about falling 4 MiB behind.
 
 ## 1. Include the saved cursor in every paint
 
