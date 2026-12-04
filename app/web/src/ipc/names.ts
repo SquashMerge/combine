@@ -42,3 +42,7 @@ export const REMOVE_TERMINAL_COMMAND = 'remove_terminal';
 export const SEND_PROMPT_COMMAND = 'send_prompt';
 export const END_SUBSCRIPTION_COMMAND = 'end_subscription';
 export const CSP_PROBE_REPORT_COMMAND = 'csp_probe_report';
+export const APP_SETTINGS_COMMAND = 'app_settings';
+export const SET_APP_SETTINGS_COMMAND = 'set_app_settings';
+export const HERDR_LOOK_COMMAND = 'herdr_look';
+export const HERDR_LOOK_EVENT = 'herdr-look-changed';

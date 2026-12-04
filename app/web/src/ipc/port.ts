@@ -1,4 +1,6 @@
 import type { ClientSpaceState, ClientState } from '../model/clientState';
+import type { AppSettings } from '../model/appSettings';
+import type { HerdrLookReport } from '../model/herdrLook';
 import type { HostsSnapshot } from '../model/hosts';
 import type { DecimalU64, HostId, TermId } from '../model/ids';
 import type { LayoutEvent, LayoutOp } from '../model/layout';
@@ -87,6 +89,20 @@ export interface PromptPort {
     text: string,
     expected: ActionSession,
   ): Promise<PromptOutcome>;
+}
+
+export interface LookPort {
+  /** The stored settings (absent keys stay absent) and why they could not be loaded, if they could not. */
+  loadAppSettings(): Promise<{ settings: AppSettings; error: string | null }>;
+  /** Saves the settings; rejects with the reason. `overwriteInvalid` replaces a file that failed to load. */
+  saveAppSettings(settings: AppSettings, overwriteInvalid?: boolean): Promise<void>;
+  /** What the app read from herdr's client config on this Mac. */
+  getHerdrLook(): Promise<HerdrLookReport>;
+  /** `onInvalid` gets the parse error of a `herdr-look-changed` payload the model refused. */
+  onHerdrLook(
+    listener: (report: HerdrLookReport) => void,
+    onInvalid: (cause: unknown) => void,
+  ): Promise<Unsubscribe>;
 }
 
 export interface OpenUrlPort {
