@@ -6,8 +6,9 @@ use tauri::webview::PageLoadEvent;
 use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
-use super::{hosts, layout, open_url, panels, spawn, state, terminal_actions};
+use super::{hosts, layout, look, open_url, panels, spawn, state, terminal_actions};
 use crate::hosts::service::{HostsService, ServiceDeps};
+use crate::look::service::LookService;
 use crate::state::service::ClientStates;
 
 /// Calls `$then!` with every command the webview may invoke, as `module::function` paths, then
@@ -25,6 +26,9 @@ macro_rules! with_commands {
             state::client_state,
             state::set_client_space_state,
             state::set_last_space,
+            look::app_settings,
+            look::set_app_settings,
+            look::herdr_look,
             terminals::terminal_register_page,
             terminals::terminal_open_stream,
             terminals::terminal_close_stream,
@@ -102,6 +106,15 @@ pub fn run() {
             );
             app.manage(service);
             app.manage(terminal_sink);
+            #[cfg(not(feature = "csp-probe"))]
+            let herdr_home = crate::look::herdr::home_from_process_env();
+            #[cfg(feature = "csp-probe")]
+            let herdr_home = None;
+            app.manage(LookService::start(
+                &data_dir,
+                herdr_home,
+                look::sink(app.handle().clone()),
+            ));
             app.manage(ClientStates::new(data_dir));
             Ok(())
         })
@@ -121,6 +134,9 @@ pub fn run() {
         .run(|app, event| {
             if let RunEvent::Exit = event {
                 if let Some(service) = app.try_state::<HostsService>() {
+                    service.stop();
+                }
+                if let Some(service) = app.try_state::<LookService>() {
                     service.stop();
                 }
             }

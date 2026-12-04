@@ -1,0 +1,426 @@
+//! Combine's own settings file: load, and safe writes that never replace an invalid or changed
+//! file. A copy of the pattern in `state::store`, which is a peer layer.
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+use super::settings::{parse_settings, AppSettings};
+
+pub const FILE_NAME: &str = "settings.json";
+const MAX_FILE_BYTES: u64 = 64 * 1024;
+const MAX_TEMP_ATTEMPTS: u64 = 16;
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// The file on disk failed to load, so a write needs `overwrite_invalid`.
+    Invalid,
+    /// The file is not what Combine last read or wrote.
+    ChangedOnDisk,
+    /// The new contents, `bytes` long, are over the size limit the loader accepts.
+    TooLarge {
+        bytes: u64,
+    },
+    Io(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Invalid => f.write_str(
+                "the settings file is invalid, so Combine did not change it; reset it to replace it",
+            ),
+            StoreError::ChangedOnDisk => f.write_str(
+                "the settings file changed on disk, so Combine did not overwrite it",
+            ),
+            StoreError::TooLarge { bytes } => write!(
+                f,
+                "the settings would be {bytes} bytes, over the {MAX_FILE_BYTES}-byte limit, so \
+                 Combine did not save them"
+            ),
+            StoreError::Io(e) => write!(f, "could not write the settings file: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+/// What a load found: the settings (the version alone when the file is missing or invalid) and
+/// the text to show when the file could not be used.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsView {
+    pub settings: AppSettings,
+    pub error: Option<String>,
+}
+
+/// The file as Combine last saw it. `bytes` is `None` when there was no file.
+struct Baseline {
+    bytes: Option<Vec<u8>>,
+    valid: bool,
+}
+
+pub struct SettingsStore {
+    path: PathBuf,
+    baseline: Mutex<Option<Baseline>>,
+}
+
+/// Reads at most one byte past the limit, so an oversized file is seen without reading it whole.
+/// `None` means there is no file.
+fn read_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Judges what a read found: the settings, and why the file is not usable.
+fn judge(read: io::Result<Option<Vec<u8>>>) -> (Option<Vec<u8>>, SettingsView) {
+    let invalid = |bytes: Option<Vec<u8>>, error: String| {
+        let view = SettingsView {
+            settings: AppSettings::empty(),
+            error: Some(error),
+        };
+        (bytes, view)
+    };
+    match read {
+        Err(e) => invalid(None, format!("the settings file could not be read: {e}")),
+        Ok(None) => {
+            let view = SettingsView {
+                settings: AppSettings::empty(),
+                error: None,
+            };
+            (None, view)
+        }
+        Ok(Some(bytes)) if bytes.len() as u64 > MAX_FILE_BYTES => {
+            invalid(Some(bytes), "the settings file is too large".to_string())
+        }
+        Ok(Some(bytes)) => match parse_settings(&bytes) {
+            Ok(settings) => {
+                let view = SettingsView {
+                    settings,
+                    error: None,
+                };
+                (Some(bytes), view)
+            }
+            Err(e) => invalid(Some(bytes), format!("the settings file is invalid: {e}")),
+        },
+    }
+}
+
+/// The bytes a write stores: pretty-printed JSON and a trailing newline. Refuses contents the
+/// loader would reject as too large, so a successful write always loads again.
+fn encode(settings: &AppSettings) -> Result<Vec<u8>, StoreError> {
+    let mut bytes =
+        serde_json::to_vec_pretty(settings).map_err(|e| StoreError::Io(e.to_string()))?;
+    bytes.push(b'\n');
+    let len = bytes.len() as u64;
+    if len > MAX_FILE_BYTES {
+        return Err(StoreError::TooLarge { bytes: len });
+    }
+    Ok(bytes)
+}
+
+impl SettingsStore {
+    pub fn new(path: PathBuf) -> Self {
+        SettingsStore {
+            path,
+            baseline: Mutex::new(None),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads the file from disk. What it read becomes the baseline a later write is checked
+    /// against, so a write refuses a file that changed after this load.
+    pub fn load(&self) -> SettingsView {
+        let mut baseline = self.baseline.lock().unwrap_or_else(PoisonError::into_inner);
+        let (bytes, view) = judge(read_bounded(&self.path));
+        *baseline = Some(Baseline {
+            bytes,
+            valid: view.error.is_none(),
+        });
+        view
+    }
+
+    /// Replaces the file with `settings`. Refuses an invalid file unless `overwrite_invalid`,
+    /// and refuses a file that is not what the last load or write left.
+    pub fn save(&self, settings: &AppSettings, overwrite_invalid: bool) -> Result<(), StoreError> {
+        let bytes = encode(settings)?;
+        if let Some(dir) = self.path.parent() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| StoreError::Io(e.to_string()))?;
+        }
+        let _lock = self.lock_file()?;
+        let mut baseline = self.baseline.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = baseline.get_or_insert_with(|| {
+            let (bytes, view) = judge(read_bounded(&self.path));
+            Baseline {
+                bytes,
+                valid: view.error.is_none(),
+            }
+        });
+        if !known.valid && !overwrite_invalid {
+            return Err(StoreError::Invalid);
+        }
+        let current = read_bounded(&self.path).map_err(|e| StoreError::Io(e.to_string()))?;
+        if current != known.bytes {
+            return Err(StoreError::ChangedOnDisk);
+        }
+        let first = NEXT_TEMP.fetch_add(MAX_TEMP_ATTEMPTS, Ordering::Relaxed);
+        self.write_safely_from(&bytes, first)?;
+        *known = Baseline {
+            bytes: Some(bytes),
+            valid: true,
+        };
+        Ok(())
+    }
+
+    fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// `<settings file>.lock`, next to the settings file.
+    fn lock_path(&self) -> PathBuf {
+        self.path
+            .with_file_name(format!("{}.lock", self.file_name()))
+    }
+
+    /// Takes an exclusive advisory lock on the lock file, so concurrent stores and processes
+    /// serialize their whole read-compare-write. The lock file is created (mode 0600) on first
+    /// use and never renamed or removed, so every writer locks the same inode. A symlink or
+    /// anything but a regular file at its path is refused.
+    fn lock_file(&self) -> Result<fs::File, StoreError> {
+        let path = self.lock_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| StoreError::Io(e.to_string()))?;
+        let held = file.metadata().map_err(|e| StoreError::Io(e.to_string()))?;
+        let at_path = fs::symlink_metadata(&path).map_err(|e| StoreError::Io(e.to_string()))?;
+        if !at_path.file_type().is_file()
+            || (at_path.dev(), at_path.ino()) != (held.dev(), held.ino())
+        {
+            return Err(StoreError::Io(
+                "the settings lock file is not a regular file".to_string(),
+            ));
+        }
+        file.lock().map_err(|e| StoreError::Io(e.to_string()))?;
+        Ok(file)
+    }
+
+    fn temp_path(&self, n: u64) -> PathBuf {
+        let name = self.file_name();
+        self.path
+            .with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()))
+    }
+
+    /// Writes `bytes` to a new, uniquely named temp file next to the settings file (`O_EXCL`,
+    /// mode 0600, so an existing entry at a candidate name is skipped and never followed), syncs
+    /// it, renames it over the settings file, then syncs the directory.
+    fn write_safely_from(&self, bytes: &[u8], first: u64) -> Result<(), StoreError> {
+        for n in first..first + MAX_TEMP_ATTEMPTS {
+            let temp = self.temp_path(n);
+            let mut file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(StoreError::Io(e.to_string())),
+            };
+            let result = file
+                .write_all(bytes)
+                .and_then(|()| file.sync_all())
+                .and_then(|()| {
+                    drop(file);
+                    fs::rename(&temp, &self.path)
+                })
+                .and_then(|()| self.sync_dir());
+            return result.map_err(|e| {
+                let _ = fs::remove_file(&temp);
+                StoreError::Io(e.to_string())
+            });
+        }
+        Err(StoreError::Io(
+            "no free temporary file name next to the settings file".to_string(),
+        ))
+    }
+
+    fn sync_dir(&self) -> io::Result<()> {
+        match self.path.parent() {
+            Some(dir) => fs::File::open(dir)?.sync_all(),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::super::settings::ThemeChoice;
+    use super::super::testing::TestDir;
+    use super::*;
+
+    fn store_in(dir: &TestDir) -> SettingsStore {
+        SettingsStore::new(dir.path().join("data").join(FILE_NAME))
+    }
+
+    fn sample() -> AppSettings {
+        AppSettings {
+            follow_herdr: Some(false),
+            theme: Some(ThemeChoice::Name("moss".to_string())),
+            font_size: Some(16.0),
+            ..AppSettings::empty()
+        }
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("list dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        store.load();
+        store.save(&sample(), false).expect("save");
+        let view = SettingsStore::new(store.path().to_path_buf()).load();
+        assert_eq!(
+            view,
+            SettingsView {
+                settings: sample(),
+                error: None
+            }
+        );
+        let file = fs::metadata(store.path()).expect("settings file");
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        let folder = fs::metadata(store.path().parent().expect("folder")).expect("folder");
+        assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+        assert!(leftovers(store.path().parent().expect("folder")).is_empty());
+        let text = fs::read_to_string(store.path()).expect("text");
+        assert!(
+            text.ends_with("}\n") && !text.contains("\"font\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_save_without_a_load_checks_the_file_on_disk() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        store.save(&sample(), false).expect("first save");
+        let other = SettingsStore::new(store.path().to_path_buf());
+        other
+            .save(&AppSettings::empty(), false)
+            .expect("matches disk");
+        assert_eq!(store.save(&sample(), false), Err(StoreError::ChangedOnDisk));
+    }
+
+    #[test]
+    fn missing_file_loads_version_only() {
+        let dir = TestDir::new();
+        let view = store_in(&dir).load();
+        assert_eq!(
+            view,
+            SettingsView {
+                settings: AppSettings::empty(),
+                error: None
+            }
+        );
+    }
+
+    #[test]
+    fn refuses_invalid_unless_overwrite() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
+        fs::write(store.path(), "{\"version\": 2}").expect("write");
+        let view = store.load();
+        assert_eq!(view.settings, AppSettings::empty());
+        assert!(view.error.expect("an error").contains("version"));
+        assert_eq!(store.save(&sample(), false), Err(StoreError::Invalid));
+        assert_eq!(
+            fs::read_to_string(store.path()).expect("kept"),
+            "{\"version\": 2}"
+        );
+        store.save(&sample(), true).expect("overwrite");
+        assert_eq!(store.load().settings, sample());
+    }
+
+    #[test]
+    fn refuses_changed_on_disk() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        store.load();
+        store.save(&sample(), false).expect("save");
+        fs::write(store.path(), "{\"version\": 1, \"font_size\": 20}").expect("edit");
+        assert_eq!(
+            store.save(&AppSettings::empty(), false),
+            Err(StoreError::ChangedOnDisk)
+        );
+        assert_eq!(
+            store.save(&AppSettings::empty(), true),
+            Err(StoreError::ChangedOnDisk)
+        );
+        store.load();
+        store
+            .save(&AppSettings::empty(), false)
+            .expect("after a load");
+    }
+
+    #[test]
+    fn a_file_created_after_a_missing_load_is_not_overwritten() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        store.load();
+        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
+        fs::write(store.path(), "{\"version\": 1}").expect("create");
+        assert_eq!(store.save(&sample(), false), Err(StoreError::ChangedOnDisk));
+    }
+
+    #[test]
+    fn an_oversized_file_loads_as_invalid_and_oversized_settings_are_not_saved() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
+        fs::write(store.path(), vec![b' '; 70_000]).expect("write");
+        assert!(store.load().error.expect("error").contains("too large"));
+        let big = AppSettings {
+            font: Some("a".repeat(70_000)),
+            ..AppSettings::empty()
+        };
+        assert!(matches!(
+            store.save(&big, true),
+            Err(StoreError::TooLarge { .. })
+        ));
+    }
+}
