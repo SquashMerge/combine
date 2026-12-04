@@ -2040,6 +2040,10 @@ fn subscribe_refusal(refusal: SubscribeRefusal) -> ToolError {
         SubscribeRefusal::UnverifiedApp => {
             ToolError::not_supported(unverified_app_message(VERIFIED_APPS))
         }
+        SubscribeRefusal::EventStreamOpen => ToolError::new(
+            "delivery_mode_active",
+            "this terminal receives events through an events/stream push; a terminal gets events as typed prompts or by push, not both: cancel the stream (notifications/cancelled) first, then subscribe",
+        ),
     }
 }
 

@@ -285,6 +285,40 @@ impl Shim {
         self.request(method, params)
     }
 
+    /// Sends a modern request with an id the test wrote, a string starting `s-`: the shim numbers
+    /// its own requests from 1, so the two never meet. [`MODERN_META`] is added to `params`,
+    /// which must be an object. It doesn't wait for a reply.
+    pub fn send_modern_with_id(&mut self, id: Value, method: &str, mut params: Value) {
+        params
+            .as_object_mut()
+            .expect("params must be an object")
+            .insert(
+                "_meta".to_string(),
+                serde_json::from_str(MODERN_META).unwrap(),
+            );
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+    }
+
+    /// Takes every stdout line, oldest first, up to and including the first that satisfies
+    /// `done`. Panics when none does within `timeout`.
+    pub fn read_until(&mut self, timeout: Duration, done: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let mut lines = Vec::new();
+        loop {
+            let line = self.next_line(timeout);
+            let last = done(&line);
+            lines.push(line);
+            if last {
+                return lines;
+            }
+        }
+    }
+
+    /// Takes every line the shim has written that no test has taken.
+    pub fn drain(&mut self) -> Vec<Value> {
+        self.pump(Duration::ZERO);
+        std::mem::take(&mut self.unread)
+    }
+
     /// Calls a tool and returns its result, with the text parsed.
     pub fn call_tool(&mut self, tool: &str, arguments: Value) -> ToolReply {
         let id = self.start_call(tool, arguments);
