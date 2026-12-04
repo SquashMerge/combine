@@ -72,6 +72,7 @@ use picker::{ClientCreateAnswer, ClientCreateCall};
 use prompt::PromptCall;
 use streams::{StreamHost, StreamWake};
 
+mod mcp_events;
 mod picker;
 mod prompt;
 mod streams;
@@ -2955,6 +2956,15 @@ impl Server {
             PanelCall::ListTopics { space, reply } => {
                 self.sync_scheduler_space(&space);
                 PanelAnswer::Topics(reply, Ok(self.topic_list(&space)))
+            }
+            PanelCall::PollEvents {
+                space,
+                after,
+                reply,
+            } => {
+                let poll = self.poll_events(&space, after);
+                drop(reply.send(Ok(poll)));
+                return;
             }
             PanelCall::Subscribe {
                 space,

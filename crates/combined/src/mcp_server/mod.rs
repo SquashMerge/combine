@@ -1,5 +1,6 @@
 //! The daemon's MCP server: JSON-RPC over the MCP channel, the four built-in skills (static
-//! text in the binary, served through `skills/*` and `resources/*` in the modern era), and the
+//! text in the binary, served through `skills/*` and `resources/*` in the modern era), the
+//! events extension (`events/list` and `events/poll` in the modern era), and the
 //! thirteen tools: the six that make and show panels (Mermaid, Markdown, records and plugin
 //! panels), the four that emit, list and subscribe to space events, run_loader, which runs a
 //! loader once in the isolate, list_sources, which lists the CLI sources a loader may call, and
@@ -14,6 +15,7 @@ mod audit;
 mod calls;
 mod cancel;
 mod era;
+mod events;
 mod jsonrpc;
 mod resources;
 mod skills;
@@ -316,6 +318,7 @@ impl McpServer {
 
     /// Answers a modern request, whose version and capabilities `era::read` already checked.
     /// `ping` is gone in this era. `resources/*` and `skills/*` answer from the built-in skills.
+    /// `events/list` and `events/poll` answer from the space's bus; the webhook methods are refused.
     fn modern(
         &self,
         id: &str,
@@ -336,6 +339,9 @@ impl McpServer {
             "resources/read" => Some(resources::read(id, params, skills::catalog().resources())),
             "skills/list" => Some(skills::list_result(id, params)),
             "skills/get" => Some(skills::get_result(id, params)),
+            "events/list" => Some(events::list_result(id)),
+            "events/poll" => Some(self.events_poll(id, params, api)),
+            "events/subscribe" | "events/unsubscribe" => Some(events::webhook_refusal(id)),
             other => Some(method_not_found(id, other)),
         }
     }

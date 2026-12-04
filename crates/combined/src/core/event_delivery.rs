@@ -732,7 +732,7 @@ struct TerminalField {
 
 /// The terminal an event is from: the agent that emitted it, or for a daemon `agent.*` or
 /// `terminal.*` event the terminal its payload names.
-fn event_from(event: &BusEvent) -> Option<String> {
+pub fn event_from(event: &BusEvent) -> Option<String> {
     if let EventSource::Agent {
         terminal: Some(terminal),
     } = &event.source

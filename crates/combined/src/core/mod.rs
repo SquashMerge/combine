@@ -7,6 +7,7 @@ mod effects;
 mod event_bus;
 mod event_delivery;
 mod event_projection;
+mod event_reads;
 mod event_topics;
 mod event_triggers;
 mod layout;
@@ -46,16 +47,20 @@ pub use event_bus::{
     BUILT_IN_TEXT_MAX, CUT_MARK, RESERVED_NAMESPACES, TOPIC_MAX_BYTES, TOPIC_NAME_MAX_BYTES,
 };
 pub use event_delivery::{
-    check_patterns, check_prompt_text, escape_text, event_line, one_line_json, pattern_matches,
-    prompt_header, prompt_timeout_message, prompt_unverified_message, unverified_app_message,
-    DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport, DeliveryView, EventDelivery,
-    PatternRefusal, PromptRefusal, PromptStart, SendTicket, SlotView, SubscribeRefusal,
-    SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX, PATTERN_MAX_BYTES,
-    SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD, VERIFIED_APPS,
+    check_patterns, check_prompt_text, escape_text, event_from, event_line, one_line_json,
+    pattern_matches, prompt_header, prompt_timeout_message, prompt_unverified_message,
+    unverified_app_message, DeliveryEffect, DeliveryFacts, DeliveryLimits, DeliveryReport,
+    DeliveryView, EventDelivery, PatternRefusal, PromptRefusal, PromptStart, SendTicket, SlotView,
+    SubscribeRefusal, SubscribeRequest, Subscribed, SubscriptionView, PATTERNS_MAX,
+    PATTERN_MAX_BYTES, SPACE_SHOWN_MAX_BYTES, TERMINAL_SHOWN_MAX_BYTES, UNREADABLE_PAYLOAD,
+    VERIFIED_APPS,
 };
 pub use event_projection::{
     parse_topics_param, projection_line, render, select, Projection, ProjectionInput,
     ProjectionLine, TopicsRefusal, LINE_TEXT_MAX_BYTES,
+};
+pub use event_reads::{
+    check_agent_patterns, AgentPatternRefusal, EventFilter, EventPoll, EventType, AGENT_EVENTS_TYPE,
 };
 pub use event_topics::{
     merge_listened, payload_type, schema_ts, topic_list, topics_dts_typed, BuiltInTopic,

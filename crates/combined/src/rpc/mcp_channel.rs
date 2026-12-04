@@ -17,7 +17,7 @@ use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
     sample_lines_json, CallerMatch, ClientRender, ConnectionId, EmitRefusal, EventLimits,
-    PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginPanelStatus,
+    EventPoll, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginPanelStatus,
     RefreshRefusal, Refreshed, ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
@@ -379,6 +379,10 @@ impl PanelApi for SpacePanels {
 
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
         self.handle.list_topics(&self.space.get())
+    }
+
+    fn poll_events(&self, after: Option<EventCursor>) -> Result<EventPoll, PanelApiError> {
+        self.handle.poll_events(&self.space.get(), after)
     }
 
     fn subscribe(

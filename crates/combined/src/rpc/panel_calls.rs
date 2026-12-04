@@ -4,9 +4,9 @@ use combine_protocol::{DroppedNotice, TermId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
-    ClientRender, ConnectionId, EmitRefusal, PanelApiError, PanelCreate, PanelList, PanelUpdate,
-    PanelView, PluginPanelStatus, RefreshRefusal, Refreshed, SubscribeRefusal, Subscribed,
-    TopicList,
+    ClientRender, ConnectionId, EmitRefusal, EventPoll, PanelApiError, PanelCreate, PanelList,
+    PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed, SubscribeRefusal,
+    Subscribed, TopicList,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
@@ -83,6 +83,13 @@ pub enum PanelCall {
     ListTopics {
         space: SpaceId,
         reply: oneshot::Sender<Result<TopicList, PanelApiError>>,
+    },
+    /// Reads the space's bus for an `events/poll`: its head, creating the bus when it has none,
+    /// and the events after `after`.
+    PollEvents {
+        space: SpaceId,
+        after: Option<EventCursor>,
+        reply: oneshot::Sender<Result<EventPoll, PanelApiError>>,
     },
     /// Subscribes `terminal` to the space's events from the MCP channel of `conn`. The outer
     /// error is the call failing, the inner one delivery refusing the subscription.
@@ -275,6 +282,19 @@ impl PanelHandle {
     pub fn list_topics(&self, space: &SpaceId) -> Result<TopicList, PanelApiError> {
         self.call(|reply| PanelCall::ListTopics {
             space: space.clone(),
+            reply,
+        })
+    }
+
+    /// Reads the space's bus for an `events/poll`.
+    pub fn poll_events(
+        &self,
+        space: &SpaceId,
+        after: Option<EventCursor>,
+    ) -> Result<EventPoll, PanelApiError> {
+        self.call(|reply| PanelCall::PollEvents {
+            space: space.clone(),
+            after,
             reply,
         })
     }
