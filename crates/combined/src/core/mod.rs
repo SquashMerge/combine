@@ -8,6 +8,7 @@ mod event_bus;
 mod event_delivery;
 mod event_projection;
 mod event_reads;
+mod event_streams;
 mod event_topics;
 mod event_triggers;
 mod layout;
@@ -61,6 +62,10 @@ pub use event_projection::{
 };
 pub use event_reads::{
     check_agent_patterns, AgentPatternRefusal, EventFilter, EventPoll, EventType, AGENT_EVENTS_TYPE,
+};
+pub use event_streams::{
+    EventStreamEnded, EventStreamOpened, EventStreamOut, EventStreamRefusal, EventStreamSpec,
+    EventStreams,
 };
 pub use event_topics::{
     merge_listened, payload_type, schema_ts, topic_list, topics_dts_typed, BuiltInTopic,
