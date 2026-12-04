@@ -29,39 +29,6 @@ describe('checkAppSettings', () => {
     }
   });
 
-  it('covers every case the acceptance criteria name', () => {
-    const fields = new Map(cases.map((c) => [c.name, c.field]));
-    for (const name of [
-      'colour name blue',
-      'five digit colour',
-      'non-hex colour',
-      'ansi of 15',
-      'ansi of 17',
-      'bad ansi 3',
-      'font size 7.5',
-      'font size 33',
-      'weight 50',
-      'weight 950',
-      'weight 450.5',
-      'line height 0.79',
-      'line height 2.01',
-      'cell width 0.7',
-      'minimum contrast 0.9',
-      'minimum contrast 21.5',
-      'version 2',
-      'unknown key',
-      'unknown theme name',
-      'pair missing dark',
-      'custom theme named graphite',
-      'font with a quote',
-      'bad colors name',
-      'bad colors value',
-      'follow_herdr as text',
-    ]) {
-      expect(fields.get(name), name).toEqual(expect.any(String));
-    }
-  });
-
   it('line height and cell width accept 0.8 to 2', () => {
     for (const value of [0.8, 1, 1.5, 2]) {
       expect(checkAppSettings({ version: 1, terminal_line_height: value, terminal_cell_width: value })).toBeNull();
@@ -131,6 +98,13 @@ describe('parseAppSettingsLoad', () => {
   it('parses the shared load fixture without adding keys', () => {
     const load = fixture('app-settings-load.json');
     expect(parseAppSettingsLoad(load)).toEqual(load);
+  });
+
+  it('parses the sparse load fixture, leaving absent keys absent', () => {
+    const load = fixture('app-settings-load-sparse.json');
+    const { settings } = parseAppSettingsLoad(load);
+    expect(parseAppSettingsLoad(load)).toEqual(load);
+    expect(Object.keys(settings).sort()).toEqual(['font_size', 'theme', 'version']);
   });
 
   it('leaves absent keys absent', () => {

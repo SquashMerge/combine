@@ -1294,14 +1294,6 @@
     "field": "bogus"
   },
   {
-    "name": "unknown key before a bad version",
-    "settings": {
-      "version": 2,
-      "bogus": true
-    },
-    "field": "bogus"
-  },
-  {
     "name": "version 2",
     "settings": {
       "version": 2

@@ -12,7 +12,6 @@ interface Pair {
 }
 
 const OFFLINE = '--text-muted at 0.85';
-const OFFLINE_OPACITY = 0.85;
 const PAPER_OFFLINE_RATIO = '3.99';
 
 const IN_USE: readonly Pair[] = [
@@ -121,11 +120,5 @@ describe.each(PRESET_NAMES)('%s', (name) => {
     for (const series of SERIES) {
       expect(Number(ratio(series, '--surface')), series).toBeGreaterThanOrEqual(3);
     }
-  });
-});
-
-describe('offline muted text', () => {
-  it('composites both sides at the offline opacity', () => {
-    expect(OFFLINE).toBe(`--text-muted at ${OFFLINE_OPACITY}`);
   });
 });

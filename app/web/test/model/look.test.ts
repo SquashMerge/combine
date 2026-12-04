@@ -140,6 +140,13 @@ describe('resolveLook following herdr', () => {
     expect(look({ theme: 'moss' }, null).theme.name).toBe('moss');
   });
 
+  it('a present herdr report with a null look falls back to the own look', () => {
+    const empty = { revision: 1, status: 'present', home: '~/x', detail: null, look: null } as HerdrLookReport;
+    const result = look({ theme: 'moss' }, empty);
+    expect(result.source).toBe('own');
+    expect(result).toEqual(look({ theme: 'moss' }));
+  });
+
   it('own settings apply when follow_herdr is off', () => {
     const result = look({ follow_herdr: false, theme: 'moss' }, report());
     expect(result.source).toBe('own');
