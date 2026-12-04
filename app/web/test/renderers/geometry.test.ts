@@ -6,7 +6,8 @@ import {
   fitGrid,
   viewportPixels,
 } from '../../src/renderers/terminal/geometry';
-import { TERMINAL_THEME } from '../../src/renderers/terminal/settings';
+
+const COLOURS = { foreground: '#f7f7fb', background: '#0b0c10', cursor: '#ffaa10' };
 
 describe('terminal geometry', () => {
   it('has the documented defaults', () => {
@@ -42,17 +43,17 @@ describe('terminal geometry', () => {
     expect(fitGrid({ width: 100, height: 100 }, { width: Number.NaN, height: 17 })).toBeNull();
   });
 
-  it('displayFrom rounds the cell size to whole pixels and uses the theme colours', () => {
-    expect(displayFrom(TERMINAL_THEME, { width: 7.6, height: 16.4 })).toEqual({
+  it('displayFrom rounds the cell size to whole pixels and uses the given colours', () => {
+    expect(displayFrom(COLOURS, { width: 7.6, height: 16.4 })).toEqual({
       foreground: '#f7f7fb',
       background: '#0b0c10',
       cursor_color: '#ffaa10',
       cell_width: 8,
       cell_height: 16,
     });
-    const tiny = displayFrom(TERMINAL_THEME, { width: 0.2, height: 0.4 });
+    const tiny = displayFrom(COLOURS, { width: 0.2, height: 0.4 });
     expect([tiny.cell_width, tiny.cell_height]).toEqual([1, 1]);
-    const huge = displayFrom(TERMINAL_THEME, { width: 1e9, height: 70000 });
+    const huge = displayFrom(COLOURS, { width: 1e9, height: 70000 });
     expect([huge.cell_width, huge.cell_height]).toEqual([65535, 65535]);
   });
 

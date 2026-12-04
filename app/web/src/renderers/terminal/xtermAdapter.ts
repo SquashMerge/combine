@@ -3,12 +3,8 @@ import { WebglAddon } from '@xterm/addon-webgl';
 import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import type { CellSize, XtermAdapter, XtermAdapterFactory, XtermCallbacks } from './adapter';
-import {
-  TERMINAL_FONT,
-  TERMINAL_FONT_FACES,
-  TERMINAL_HISTORY_LINES,
-  TERMINAL_THEME,
-} from './settings';
+import type { TerminalLook } from '../../model/look';
+import { TERMINAL_HISTORY_LINES } from './settings';
 
 const encoder = new TextEncoder();
 
@@ -16,7 +12,7 @@ function isFocusReport(data: string): boolean {
   return data === '\x1b[I' || data === '\x1b[O';
 }
 
-export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks) => {
+export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, initial) => {
   const child = document.createElement('div');
   child.className = 'terminal-view__xterm';
   host.appendChild(child);
@@ -26,9 +22,14 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks) =
     rows: size.rows,
     allowProposedApi: true,
     scrollback: TERMINAL_HISTORY_LINES,
-    fontFamily: TERMINAL_FONT.family,
-    fontSize: TERMINAL_FONT.size,
-    theme: { ...TERMINAL_THEME },
+    fontFamily: initial.fontFamily,
+    fontSize: initial.fontSize,
+    fontWeight: initial.fontWeight as never,
+    fontWeightBold: initial.fontWeightBold as never,
+    lineHeight: Math.max(1, initial.lineHeight),
+    letterSpacing: initial.letterSpacing,
+    minimumContrastRatio: initial.minimumContrastRatio,
+    theme: { ...initial.theme },
     cursorBlink: false,
   });
 
@@ -87,25 +88,29 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks) =
   child.addEventListener('focusin', callbacks.onFocus);
 
   // A terminal opened before its face arrived (the first render goes ahead after 3 s) measured a
-  // fallback cell. xterm measures again only when a font option changes, so once the face loads,
+  // fallback cell. xterm measures again only when a font option changes, so once a face loads,
   // set an equivalent family and then the real one: each set measures, and a changed cell reaches
   // onCellSize through the next render, which refits the owner and resends the display facts.
+  // A look applied while a face loads makes that load stale.
   let disposed = false;
+  let current = initial;
   const fonts = typeof document === 'undefined' ? undefined : document.fonts;
-  if (fonts && !TERMINAL_FONT_FACES.every((spec) => fonts.check(spec))) {
+  const ensureFaces = (look: TerminalLook): void => {
+    if (!fonts || look.faces.every((spec) => fonts.check(spec))) return;
     // Each face that arrives measures on its own, so a bold face that fails can't stop the
     // regular face from correcting the cell. A face that never arrives changes nothing.
-    for (const spec of TERMINAL_FONT_FACES) {
+    for (const spec of look.faces) {
       fonts.load(spec).then(
         (faces) => {
-          if (disposed || faces.length === 0) return;
-          terminal.options.fontFamily = TERMINAL_FONT.family.replace(/'/g, '"');
-          terminal.options.fontFamily = TERMINAL_FONT.family;
+          if (disposed || current !== look || faces.length === 0) return;
+          terminal.options.fontFamily = look.fontFamily.replace(/'/g, '"');
+          terminal.options.fontFamily = look.fontFamily;
         },
         () => {},
       );
     }
-  }
+  };
+  ensureFaces(initial);
 
   let lastCell: CellSize | null = null;
   terminal.onRender(() => {
@@ -132,6 +137,31 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks) =
     },
     focus() {
       terminal.focus();
+    },
+    applyLook(next) {
+      if (disposed) return;
+      const previous = current;
+      current = next;
+      if (next.theme !== previous.theme) terminal.options.theme = { ...next.theme };
+      const fontChanged =
+        next.fontFamily !== previous.fontFamily ||
+        next.fontSize !== previous.fontSize ||
+        next.fontWeight !== previous.fontWeight ||
+        next.fontWeightBold !== previous.fontWeightBold ||
+        next.lineHeight !== previous.lineHeight ||
+        next.letterSpacing !== previous.letterSpacing;
+      if (fontChanged) {
+        terminal.options.fontFamily = next.fontFamily;
+        terminal.options.fontSize = next.fontSize;
+        terminal.options.fontWeight = next.fontWeight as never;
+        terminal.options.fontWeightBold = next.fontWeightBold as never;
+        terminal.options.lineHeight = Math.max(1, next.lineHeight);
+        terminal.options.letterSpacing = next.letterSpacing;
+        ensureFaces(next);
+      }
+      if (next.minimumContrastRatio !== previous.minimumContrastRatio) {
+        terminal.options.minimumContrastRatio = next.minimumContrastRatio;
+      }
     },
     hasFocus() {
       return child.contains(document.activeElement);

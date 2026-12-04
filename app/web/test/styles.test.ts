@@ -348,6 +348,13 @@ describe('palette and panel header', () => {
     }
   });
 
+  it('paints the terminal view from the look and the letterbox from the chrome', () => {
+    expect(declarations('.terminal-view')).toMatchObject({ background: 'var(--terminal-background)' });
+    expect(declarations('.terminal-view[data-letterboxed="true"]')).toMatchObject({
+      background: 'var(--chrome)',
+    });
+  });
+
   it('shows the overlay chip raised', () => {
     expect(declarations('.terminal-view__overlay')).toMatchObject({
       background: 'var(--raised)',

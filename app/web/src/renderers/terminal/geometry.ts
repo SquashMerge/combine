@@ -1,6 +1,6 @@
+import type { DisplayColours } from '../../model/look';
 import type { Display, TerminalSize } from '../../model/terminal';
 import type { CellSize } from './adapter';
-import type { TERMINAL_THEME } from './settings';
 
 const MAX_DIMENSION = 65535;
 
@@ -27,11 +27,11 @@ function wholePixels(value: number): number {
   return Math.min(Math.max(Math.round(value), 1), MAX_DIMENSION);
 }
 
-export function displayFrom(theme: typeof TERMINAL_THEME, cell: CellSize): Display {
+export function displayFrom(colours: DisplayColours, cell: CellSize): Display {
   return {
-    foreground: theme.foreground,
-    background: theme.background,
-    cursor_color: theme.cursor,
+    foreground: colours.foreground,
+    background: colours.background,
+    cursor_color: colours.cursor,
     cell_width: wholePixels(cell.width),
     cell_height: wholePixels(cell.height),
   };

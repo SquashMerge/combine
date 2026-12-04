@@ -1,3 +1,4 @@
+import { useContext } from 'react';
 import type { HostId, TermId } from '../model/ids';
 import type { TerminalPort } from '../ipc/terminalPort';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
@@ -6,6 +7,7 @@ import { createXtermAdapter } from '../renderers/terminal/xtermAdapter';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph, panelStatusShape, terminalStateShape } from './StateGlyph';
 import { badges, overlayText, ownershipText, panelStatusMarked } from './panelText';
+import { TerminalLookContext } from './terminalLookContext';
 import { useTerminalPanel } from './useTerminalPanel';
 import './terminalPanel.css';
 
@@ -44,6 +46,7 @@ export function TerminalPanel({
   closeDisabledTitle,
   createAdapter = createXtermAdapter,
 }: TerminalPanelProps) {
+  const look = useContext(TerminalLookContext);
   const { view, hostRef, onContainerSize, takeInput, reattach, retry } = useTerminalPanel({
     port,
     hostId,
@@ -52,6 +55,7 @@ export function TerminalPanel({
     visible,
     focused,
     createAdapter,
+    look,
   });
   const status = panelStatusMarked(view, termId);
   const canClose =
