@@ -863,3 +863,128 @@ fn stream_open_and_end_write_audit_lines_and_polls_write_none() {
     assert!(reply.get("result").is_some(), "{reply}");
     assert_eq!(server.audit.lines(), lines);
 }
+
+/// The `heartbeatMs` the `active` of the stream `id` announces.
+fn announced_heartbeat(frames: &[Value], id: &Value) -> u64 {
+    frames
+        .iter()
+        .find(|frame| on(frame, id, ACTIVE))
+        .and_then(|frame| frame["params"]["heartbeatMs"].as_u64())
+        .unwrap_or_else(|| panic!("no active heartbeatMs: {frames:?}"))
+}
+
+#[test]
+fn heartbeat_ms_is_clamped_to_its_range_and_defaults_when_absent() {
+    let server = start();
+    let mut wire = cwd_wire(&server);
+    let limits = event_limits();
+
+    let low = open(&mut wire, &json!("s-low"), agent_stream(1));
+    assert_eq!(
+        announced_heartbeat(&low, &json!("s-low")),
+        limits.heartbeat_min_ms
+    );
+
+    let high = open(&mut wire, &json!("s-high"), agent_stream(u64::MAX));
+    assert_eq!(
+        announced_heartbeat(&high, &json!("s-high")),
+        limits.heartbeat_max_ms
+    );
+
+    let inside = open(&mut wire, &json!("s-in"), agent_stream(QUIET - 1));
+    assert_eq!(announced_heartbeat(&inside, &json!("s-in")), QUIET - 1);
+
+    let absent = open(
+        &mut wire,
+        &json!("s-none"),
+        json!({"name": "space.agent_events", "input": {"topics": ["agent/*"]}}),
+    );
+    assert_eq!(
+        announced_heartbeat(&absent, &json!("s-none")),
+        limits.heartbeat_default_ms
+    );
+}
+
+#[test]
+fn the_shipped_heartbeat_limits_are_5s_to_300s_default_30s() {
+    let limits = EventLimits::default();
+    assert_eq!(limits.heartbeat_min_ms, 5_000);
+    assert_eq!(limits.heartbeat_max_ms, 300_000);
+    assert_eq!(limits.heartbeat_default_ms, 30_000);
+    assert_eq!(limits.stream_flush_bytes, 1_048_576);
+}
+
+#[test]
+fn events_stream_refuses_bad_params_with_32602_and_an_unknown_name_with_32023() {
+    let server = start();
+    let mut wire = cwd_wire(&server);
+    let agent = |extra: Value| {
+        let mut params = json!({"name": "space.agent_events", "input": {"topics": ["agent/*"]}});
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        params
+    };
+    let bad = [
+        agent(json!({"heartbeatMs": -1})),
+        agent(json!({"heartbeatMs": "soon"})),
+        agent(json!({"heartbeatMs": 1.5})),
+        agent(json!({"cursor": "not-a-cursor"})),
+        agent(json!({"cursor": "1.2.3"})),
+        agent(json!({"maxAgeMs": -5})),
+        json!({"input": {"topics": ["agent/*"]}}),
+        json!({"name": "space.agent_events"}),
+        json!({"name": "space.agent_events", "input": {"topics": []}}),
+        json!({"name": "space.agent_events", "input": {"topics": ["terminal.*"]}}),
+        json!({"name": "panel.created", "input": "text"}),
+    ];
+    for (n, params) in bad.into_iter().enumerate() {
+        let (reply, _) =
+            wire.call_with_id(json!(format!("s-bad-{n}")), "events/stream", params.clone());
+        assert_eq!(reply["error"]["code"], -32602, "{params}: {reply}");
+    }
+    let (reply, _) = wire.call_with_id(
+        json!("s-unknown"),
+        "events/stream",
+        json!({"name": "no.such.type"}),
+    );
+    assert_eq!(reply["error"]["code"], -32023, "{reply}");
+    assert_eq!(reply["error"]["data"]["kind"], "event", "{reply}");
+}
+
+#[test]
+fn a_flush_budget_cut_loses_and_repeats_no_event() {
+    // A one-byte flush budget takes one item per flush, so every event rides its own flush.
+    let server = PanelServer::start_with_backend(
+        PanelServerConfig {
+            options: ServeOptions {
+                events: EventLimits {
+                    stream_flush_bytes: 1,
+                    ..event_limits()
+                },
+                ..options()
+            },
+            ..PanelServerConfig::default()
+        },
+        backend(),
+    );
+    server.spawn_terminal();
+    let mut wire = cwd_wire(&server);
+    let id = json!("s-cut");
+    open(&mut wire, &id, agent_stream(QUIET));
+    let mut last = 0;
+    for n in 0..6 {
+        last = emit(&server, &server.space, &format!("agent/cut{n}")).seq;
+    }
+    let frames = gather(&mut wire, Vec::new(), |frames| {
+        frames
+            .iter()
+            .any(|frame| on(frame, &id, EVENT) && event_seq(frame) == last)
+    });
+    let seqs: Vec<u64> = frames
+        .iter()
+        .filter(|frame| on(frame, &id, EVENT))
+        .map(event_seq)
+        .collect();
+    assert_eq!(seqs, (last - 5..=last).collect::<Vec<_>>(), "{frames:?}");
+}
