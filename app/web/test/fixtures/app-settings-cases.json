@@ -1,0 +1,1534 @@
+[
+  {
+    "name": "only the version",
+    "settings": {
+      "version": 1
+    },
+    "field": null
+  },
+  {
+    "name": "every key",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      },
+      "follow_herdr": false,
+      "theme": {
+        "light": "paper",
+        "dark": "midnight"
+      },
+      "font": "Example Mono",
+      "font_size": 15.5,
+      "font_weight": 500.0,
+      "font_weight_bold": 700,
+      "ui_font": "Example Sans",
+      "terminal_line_height": 1.25,
+      "terminal_cell_width": 1.05,
+      "minimum_contrast": 4.5
+    },
+    "field": null
+  },
+  {
+    "name": "a preset by name",
+    "settings": {
+      "version": 1,
+      "theme": "moss"
+    },
+    "field": null
+  },
+  {
+    "name": "a custom theme by name",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      },
+      "theme": "midnight"
+    },
+    "field": null
+  },
+  {
+    "name": "a custom theme without cursor or colors",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "plain": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ]
+        }
+      }
+    },
+    "field": null
+  },
+  {
+    "name": "the number limits",
+    "settings": {
+      "version": 1,
+      "font_size": 8,
+      "font_weight": 100,
+      "font_weight_bold": 900,
+      "terminal_line_height": 0.8,
+      "terminal_cell_width": 2,
+      "minimum_contrast": 21
+    },
+    "field": null
+  },
+  {
+    "name": "the upper size limit",
+    "settings": {
+      "version": 1,
+      "font_size": 32,
+      "terminal_line_height": 2,
+      "terminal_cell_width": 0.8,
+      "minimum_contrast": 1
+    },
+    "field": null
+  },
+  {
+    "name": "uppercase colours",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#ABCDEF",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": null
+  },
+  {
+    "name": "root is a list",
+    "settings": [
+      1
+    ],
+    "field": ""
+  },
+  {
+    "name": "colour name blue",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "blue",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.background"
+  },
+  {
+    "name": "five digit colour",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#12345",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.foreground"
+  },
+  {
+    "name": "non-hex colour",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#gggggg",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.selection"
+  },
+  {
+    "name": "cursor with alpha",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc0080",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.cursor"
+  },
+  {
+    "name": "ansi of 15",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.ansi"
+  },
+  {
+    "name": "ansi of 17",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.ansi"
+  },
+  {
+    "name": "bad ansi 3",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "red",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.ansi[3]"
+  },
+  {
+    "name": "theme missing a colour",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.background"
+  },
+  {
+    "name": "theme unknown key",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          },
+          "extra": 1
+        }
+      }
+    },
+    "field": "themes.midnight.extra"
+  },
+  {
+    "name": "theme is not an object",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": "dark"
+      }
+    },
+    "field": "themes.midnight"
+  },
+  {
+    "name": "themes is not an object",
+    "settings": {
+      "version": 1,
+      "themes": []
+    },
+    "field": "themes"
+  },
+  {
+    "name": "colors is not an object",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": []
+        }
+      }
+    },
+    "field": "themes.midnight.colors"
+  },
+  {
+    "name": "bad colors name",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "nope": "#ffffff"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.colors.nope"
+  },
+  {
+    "name": "bad colors value",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "ansi99"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.colors.accent"
+  },
+  {
+    "name": "colors value of five digits",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#12345"
+          }
+        }
+      }
+    },
+    "field": "themes.midnight.colors.accent"
+  },
+  {
+    "name": "custom theme named graphite",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "graphite": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes.graphite"
+  },
+  {
+    "name": "custom theme name in capitals",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "Midnight": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes.Midnight"
+  },
+  {
+    "name": "seventeen custom themes",
+    "settings": {
+      "version": 1,
+      "themes": {
+        "t0": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t1": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t2": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t3": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t4": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t5": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t6": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t7": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t8": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t9": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t10": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t11": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t12": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t13": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t14": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t15": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        },
+        "t16": {
+          "background": "#101820",
+          "foreground": "#e0e6ee",
+          "selection": "#304050",
+          "cursor": "#ffcc00",
+          "ansi": [
+            "#000000",
+            "#aa0000",
+            "#00aa00",
+            "#aa5500",
+            "#0000aa",
+            "#aa00aa",
+            "#00aaaa",
+            "#aaaaaa",
+            "#555555",
+            "#ff5555",
+            "#55ff55",
+            "#ffff55",
+            "#5555ff",
+            "#ff55ff",
+            "#55ffff",
+            "#ffffff"
+          ],
+          "colors": {
+            "accent": "#44aaff",
+            "muted": "ansi8",
+            "working": "#ffcc0080"
+          }
+        }
+      }
+    },
+    "field": "themes"
+  },
+  {
+    "name": "unknown key",
+    "settings": {
+      "version": 1,
+      "bogus": true
+    },
+    "field": "bogus"
+  },
+  {
+    "name": "unknown key before a bad version",
+    "settings": {
+      "version": 2,
+      "bogus": true
+    },
+    "field": "bogus"
+  },
+  {
+    "name": "version 2",
+    "settings": {
+      "version": 2
+    },
+    "field": "version"
+  },
+  {
+    "name": "version missing",
+    "settings": {},
+    "field": "version"
+  },
+  {
+    "name": "version as text",
+    "settings": {
+      "version": "1"
+    },
+    "field": "version"
+  },
+  {
+    "name": "follow_herdr as text",
+    "settings": {
+      "version": 1,
+      "follow_herdr": "yes"
+    },
+    "field": "follow_herdr"
+  },
+  {
+    "name": "unknown theme name",
+    "settings": {
+      "version": 1,
+      "theme": "nope"
+    },
+    "field": "theme"
+  },
+  {
+    "name": "theme is a number",
+    "settings": {
+      "version": 1,
+      "theme": 3
+    },
+    "field": "theme"
+  },
+  {
+    "name": "pair missing dark",
+    "settings": {
+      "version": 1,
+      "theme": {
+        "light": "paper"
+      }
+    },
+    "field": "theme.dark"
+  },
+  {
+    "name": "pair missing light",
+    "settings": {
+      "version": 1,
+      "theme": {
+        "dark": "ink"
+      }
+    },
+    "field": "theme.light"
+  },
+  {
+    "name": "pair with an unknown key",
+    "settings": {
+      "version": 1,
+      "theme": {
+        "light": "paper",
+        "dark": "ink",
+        "both": "moss"
+      }
+    },
+    "field": "theme.both"
+  },
+  {
+    "name": "pair with an unknown theme",
+    "settings": {
+      "version": 1,
+      "theme": {
+        "light": "paper",
+        "dark": "nope"
+      }
+    },
+    "field": "theme.dark"
+  },
+  {
+    "name": "font with a quote",
+    "settings": {
+      "version": 1,
+      "font": "Bad'Font"
+    },
+    "field": "font"
+  },
+  {
+    "name": "font with a comma",
+    "settings": {
+      "version": 1,
+      "font": "A,B"
+    },
+    "field": "font"
+  },
+  {
+    "name": "font with a leading space",
+    "settings": {
+      "version": 1,
+      "font": " Mono"
+    },
+    "field": "font"
+  },
+  {
+    "name": "empty font",
+    "settings": {
+      "version": 1,
+      "font": ""
+    },
+    "field": "font"
+  },
+  {
+    "name": "font as a number",
+    "settings": {
+      "version": 1,
+      "font": 1
+    },
+    "field": "font"
+  },
+  {
+    "name": "ui font with a brace",
+    "settings": {
+      "version": 1,
+      "ui_font": "Sans{"
+    },
+    "field": "ui_font"
+  },
+  {
+    "name": "font size 7.5",
+    "settings": {
+      "version": 1,
+      "font_size": 7.5
+    },
+    "field": "font_size"
+  },
+  {
+    "name": "font size 33",
+    "settings": {
+      "version": 1,
+      "font_size": 33
+    },
+    "field": "font_size"
+  },
+  {
+    "name": "font size as text",
+    "settings": {
+      "version": 1,
+      "font_size": "15"
+    },
+    "field": "font_size"
+  },
+  {
+    "name": "weight 50",
+    "settings": {
+      "version": 1,
+      "font_weight": 50
+    },
+    "field": "font_weight"
+  },
+  {
+    "name": "weight 950",
+    "settings": {
+      "version": 1,
+      "font_weight": 950
+    },
+    "field": "font_weight"
+  },
+  {
+    "name": "weight 450.5",
+    "settings": {
+      "version": 1,
+      "font_weight": 450.5
+    },
+    "field": "font_weight"
+  },
+  {
+    "name": "bold weight 450.5",
+    "settings": {
+      "version": 1,
+      "font_weight_bold": 450.5
+    },
+    "field": "font_weight_bold"
+  },
+  {
+    "name": "line height 0.79",
+    "settings": {
+      "version": 1,
+      "terminal_line_height": 0.79
+    },
+    "field": "terminal_line_height"
+  },
+  {
+    "name": "line height 2.01",
+    "settings": {
+      "version": 1,
+      "terminal_line_height": 2.01
+    },
+    "field": "terminal_line_height"
+  },
+  {
+    "name": "cell width 0.7",
+    "settings": {
+      "version": 1,
+      "terminal_cell_width": 0.7
+    },
+    "field": "terminal_cell_width"
+  },
+  {
+    "name": "minimum contrast 0.9",
+    "settings": {
+      "version": 1,
+      "minimum_contrast": 0.9
+    },
+    "field": "minimum_contrast"
+  },
+  {
+    "name": "minimum contrast 21.5",
+    "settings": {
+      "version": 1,
+      "minimum_contrast": 21.5
+    },
+    "field": "minimum_contrast"
+  }
+]

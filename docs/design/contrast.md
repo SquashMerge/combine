@@ -49,3 +49,4 @@ Ratios come from the colours in `app/web/src/model/tokens.ts` and are checked by
 - Disabled controls (`:disabled` at `--disabled-opacity`) are exempt under WCAG 2.x.
 - The stale screen at opacity 0.4 is inactive and sits under the overlay.
 - `--raised` dividers and resting tile borders (1.10) are decorative and carry no meaning.
+- On a light theme (paper), muted text in the offline layout (both at 0.85 over `--ink`) is 3.99:1; the offline tile is inactive. `app/web/test/model/themeContrast.test.ts` checks every pair in use for each preset.
