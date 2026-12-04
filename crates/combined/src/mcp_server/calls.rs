@@ -228,7 +228,9 @@ struct RunLoaderArgs<'a> {
     columns: Option<Vec<ColumnArgs>>,
     x_axis: Option<String>,
     plugin: Option<String>,
-    lines: Option<Vec<String>>,
+    /// `None` when omitted, `Some(None)` for an explicit `null`, which is refused.
+    #[serde(default, deserialize_with = "present")]
+    lines: Option<Option<Vec<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -1755,9 +1757,18 @@ impl McpServer {
         if !params.starts_with('{') {
             return Err(ToolError::invalid("params must be a JSON object"));
         }
-        if let Some(lines) = &args.lines {
-            check_sample_lines(lines, &named)?;
-        }
+        let lines = match args.lines {
+            None => None,
+            Some(None) => {
+                return Err(ToolError::invalid(
+                    "lines must be an array of 1 to 100 strings; omit it to run load",
+                ))
+            }
+            Some(Some(lines)) => {
+                check_sample_lines(&lines, &named)?;
+                Some(lines)
+            }
+        };
         let columns = args.columns.as_ref().map(|columns| {
             columns
                 .iter()
@@ -1793,7 +1804,7 @@ impl McpServer {
             events: LoaderEvents::default(),
             may_stream: false,
         };
-        let (run, report) = match &args.lines {
+        let (run, report) = match &lines {
             Some(lines) => {
                 let run = api
                     .run_lines(request, lines)

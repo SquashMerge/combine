@@ -20,8 +20,8 @@ use mio::{Events, Interest, Poll, Token, Waker};
 
 use crate::model::SpaceId;
 use crate::ports::{
-    ProjectDirs, RunningCommand, StreamCommand, StreamEnd, StreamLine, StreamRunner, StreamSink,
-    STREAM_LINE_READ_MAX_BYTES, STREAM_READ_CHUNK_BYTES,
+    reaches_read_max, ProjectDirs, RunningCommand, StreamCommand, StreamEnd, StreamLine,
+    StreamRunner, StreamSink, STREAM_READ_CHUNK_BYTES,
 };
 
 use super::cli_runner::{command_setup, kill_and_reap, kill_group};
@@ -148,6 +148,20 @@ impl Gate {
 
     fn admits(&self) -> bool {
         self.sink.admits()
+    }
+
+    fn spawned(&self) {
+        let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*closed {
+            self.sink.spawned();
+        }
+    }
+
+    fn exited(&self) {
+        let closed = self.closed.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*closed {
+            self.sink.exited();
+        }
     }
 
     fn end(&self, end: StreamEnd) {
@@ -285,6 +299,7 @@ fn supervise(
             return StreamEnd::Spawn;
         }
     };
+    gate.spawned();
 
     let reader = child
         .stdout
@@ -309,7 +324,7 @@ fn supervise(
         }
     };
 
-    let end = watch(&keeper, events, &reader, cancel_hook.as_deref());
+    let end = watch(&keeper, events, &reader, gate, cancel_hook.as_deref());
     // The reader lets go of stdout and the sink whoever still holds the pipe's other end.
     reader.stop();
     keeper.end();
@@ -392,6 +407,7 @@ fn watch(
     keeper: &Keeper,
     events: &mpsc::Receiver<Event>,
     reader: &Reader,
+    gate: &Gate,
     cancel_hook: Option<&(dyn Fn() + Send + Sync)>,
 ) -> StreamEnd {
     let group = keeper.group();
@@ -401,6 +417,7 @@ fn watch(
             Ok(Event::Eof { read_ok: true }) => eof = true,
             Ok(Event::Eof { read_ok: false }) => return stop(group, false, events, StreamEnd::Io),
             Ok(Event::Exited(code)) => {
+                gate.exited();
                 kill_group(group);
                 let end = match code {
                     Some(code) => StreamEnd::Exited(code),
@@ -544,8 +561,8 @@ fn read_lines(
     }
 }
 
-/// Splits bytes into lines at CR, LF and CRLF, keeping at most [`STREAM_LINE_READ_MAX_BYTES`]
-/// of each.
+/// Splits bytes into lines at CR, LF and CRLF, keeping at most
+/// [`crate::ports::STREAM_LINE_READ_MAX_BYTES`] of each ([`reaches_read_max`]).
 #[derive(Default)]
 struct LineSplitter {
     line: Vec<u8>,
@@ -574,7 +591,7 @@ impl LineSplitter {
                 _ if self.discarding => {}
                 _ => {
                     self.line.push(byte);
-                    if self.line.len() >= STREAM_LINE_READ_MAX_BYTES {
+                    if reaches_read_max(self.line.len()) {
                         self.discarding = true;
                         emit(StreamLine {
                             bytes: std::mem::take(&mut self.line),

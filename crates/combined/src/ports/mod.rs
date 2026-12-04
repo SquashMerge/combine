@@ -54,7 +54,7 @@ pub use source_runner::{
     CLI_KILL_GRACE_MS, CLI_OUTPUT_MAX_BYTES,
 };
 pub use stream_runner::{
-    StreamCommand, StreamEnd, StreamLine, StreamRunner, StreamSink, STREAM_LINE_READ_MAX_BYTES,
-    STREAM_READ_CHUNK_BYTES,
+    reaches_read_max, read_cut, StreamCommand, StreamEnd, StreamLine, StreamRunner, StreamSink,
+    STREAM_LINE_READ_MAX_BYTES, STREAM_READ_CHUNK_BYTES,
 };
 pub use wall_clock::WallClock;

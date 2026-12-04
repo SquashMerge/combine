@@ -1,8 +1,9 @@
 //! The checks the daemon runs on every loader result, and what a finished run reports.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
-use serde_json::value::RawValue;
+use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
 use super::descriptor::{ColumnType, Descriptor, XAxis};
@@ -161,8 +162,15 @@ pub fn finish_lines_run(
             };
             return finish_run(registry, descriptor, &none);
         }
-        LoaderOutput::Returned(text) => match serde_json::from_str::<Vec<&RawValue>>(text) {
-            Ok(records) => records.len(),
+        // Over a cap, the result's own refusal says so; under them, the elements are counted
+        // without being kept.
+        LoaderOutput::Returned(text)
+            if text.len() > RESULT_MAX_BYTES || nests_deeper_than(text, RESULT_MAX_DEPTH) =>
+        {
+            return finish_run(registry, descriptor, run)
+        }
+        LoaderOutput::Returned(text) => match serde_json::from_str::<ArrayLen>(text) {
+            Ok(ArrayLen(count)) => count,
             Err(_) => {
                 return invalid(format!(
                     "onLines must return an array of at most {LINES_RECORDS_MAX} records, or \
@@ -178,6 +186,29 @@ pub fn finish_lines_run(
         ));
     }
     finish_run(registry, descriptor, run)
+}
+
+/// The length of a JSON array, counted without keeping its elements.
+struct ArrayLen(usize);
+
+impl<'de> Deserialize<'de> for ArrayLen {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<ArrayLen, D::Error> {
+        struct Count;
+        impl<'de> Visitor<'de> for Count {
+            type Value = ArrayLen;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("an array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ArrayLen, A::Error> {
+                let mut count = 0;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    count += 1;
+                }
+                Ok(ArrayLen(count))
+            }
+        }
+        deserializer.deserialize_seq(Count)
+    }
 }
 
 /// The most characters of the first loader error's message an `empty_with_errors` summary keeps.

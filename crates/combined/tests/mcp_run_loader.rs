@@ -261,3 +261,42 @@ fn run_loader_lines_have_the_stream_lanes_time_limit(era: Era) {
 }
 
 both_eras!(run_loader_lines_have_the_stream_lanes_time_limit);
+
+fn run_loader_refuses_null_lines_and_runs_neither_export(era: Era) {
+    let (rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let run = wire.tool(
+        "run_loader",
+        json!({"source": ON_LINES, "type": "combine/log@1", "params": {"prefix": "> "}, "lines": null}),
+    );
+    assert!(run.is_error, "{:?}", run.body);
+    assert_eq!(
+        run.body["error"]["code"], "invalid_arguments",
+        "{:?}",
+        run.body
+    );
+    let lines = rig.audit.lines();
+    assert_eq!(
+        lines,
+        [format!(
+            "mcp run_loader space={:?} slot=null type=null error=invalid_arguments",
+            rig.space.0
+        )]
+    );
+}
+
+both_eras!(run_loader_refuses_null_lines_and_runs_neither_export);
+
+fn on_lines_output_over_the_depth_cap_says_so(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let deep = "export async function onLines(ctx, lines) { \
+        let deep = []; for (let i = 0; i < 200; i += 1) deep = [deep]; return deep; }";
+    let run = wire.tool("run_loader", lines_arguments(deep, json!(["a"])));
+    assert_eq!(run.body["outcome"], "failed", "{:?}", run.body);
+    assert_eq!(run.body["error"]["code"], "invalid_output");
+    assert_eq!(
+        run.body["error"]["message"],
+        "the result nests deeper than 32 levels"
+    );
+}
+
+both_eras!(on_lines_output_over_the_depth_cap_says_so);

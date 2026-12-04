@@ -318,6 +318,11 @@ fn argument_refusals_use_fixed_texts(era: Era) {
             "plugin is 1 to 64 bytes of a-z, 0-9, _, . and -".to_owned(),
         ),
         (
+            r#"{"source":"x","type":"combine/log@1","lines":null}"#.to_owned(),
+            "invalid_arguments",
+            "lines must be an array of 1 to 100 strings; omit it to run load".to_owned(),
+        ),
+        (
             r#"{"source":"x","type":"combine/log@1","lines":[1]}"#.to_owned(),
             "invalid_arguments",
             arguments_text.to_owned(),

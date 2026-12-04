@@ -13,12 +13,14 @@ use std::time::{Duration, Instant};
 
 use combined::adapters::fs::project_dirs::FsProjectDirs;
 use combined::adapters::sources::StreamCliRunner;
+use combined::core::{line_text, sample_lines_json};
 use combined::model::SpaceId;
 use combined::ports::{
     DirRefusal, ProjectDirs, RunningCommand, StreamCommand, StreamEnd, StreamLine, StreamRunner,
     StreamSink, STREAM_LINE_READ_MAX_BYTES,
 };
 use combined::testing::{wait_until, ShortTempDir};
+use serde_json::Value;
 
 /// How long a test waits for the runner to report or for a process to be gone. It only matters
 /// when something is wrong.
@@ -823,4 +825,117 @@ fn kill_now_kills_the_group_before_a_daemon_that_exits_next_is_gone() {
         wait_until(Duration::from_secs(3), || !alive(&pid)),
         "the command outlived the process that killed it with kill_now"
     );
+}
+
+/// What a sink that also hears the runner's acknowledgements heard, in order.
+#[derive(Debug, PartialEq, Eq)]
+enum Acked {
+    Spawned,
+    Line,
+    Exited,
+    End(StreamEnd),
+}
+
+struct Acks(Mutex<mpsc::Sender<Acked>>);
+
+impl StreamSink for Acks {
+    fn line(&self, _line: StreamLine) {
+        let _ = self.0.lock().unwrap().send(Acked::Line);
+    }
+
+    fn ended(&self, end: StreamEnd) {
+        let _ = self.0.lock().unwrap().send(Acked::End(end));
+    }
+
+    fn admits(&self) -> bool {
+        true
+    }
+
+    fn spawned(&self) {
+        let _ = self.0.lock().unwrap().send(Acked::Spawned);
+    }
+
+    fn exited(&self) {
+        let _ = self.0.lock().unwrap().send(Acked::Exited);
+    }
+}
+
+fn acked(space: SpaceId, command: StreamCommand) -> Vec<Acked> {
+    let (tx, rx) = mpsc::channel();
+    let _running = runner().start(space, command, Arc::new(Acks(Mutex::new(tx))));
+    let mut heard = Vec::new();
+    loop {
+        let next = rx.recv_timeout(BOUND).expect("the runner reported");
+        let ended = matches!(next, Acked::End(_));
+        heard.push(next);
+        if ended {
+            return heard;
+        }
+    }
+}
+
+#[test]
+fn the_spawn_is_acknowledged_before_any_line_and_the_exit_before_the_end() {
+    let rig = Rig::new();
+    let program = rig.script("acks.sh", "echo one; echo two");
+    let heard = acked(rig.space(), rig.command(&program, &[]));
+    assert_eq!(heard.first(), Some(&Acked::Spawned), "{heard:?}");
+    assert_eq!(heard.last(), Some(&Acked::End(StreamEnd::Exited(0))));
+    assert_eq!(heard.iter().filter(|a| **a == Acked::Line).count(), 2);
+    assert_eq!(heard.iter().filter(|a| **a == Acked::Spawned).count(), 1);
+    assert_eq!(heard.iter().filter(|a| **a == Acked::Exited).count(), 1);
+}
+
+#[test]
+fn a_command_that_never_spawns_is_never_acknowledged() {
+    let rig = Rig::new();
+    let heard = acked(rig.space(), rig.command("/nonexistent/program", &[]));
+    assert_eq!(heard, [Acked::End(StreamEnd::Spawn)]);
+    let program = rig.script("ok.sh", "echo hi");
+    let gone = SpaceId(
+        rig.scratch
+            .path()
+            .join("gone")
+            .to_str()
+            .unwrap()
+            .to_string(),
+    );
+    let heard = acked(gone, rig.command(&program, &[]));
+    assert_eq!(heard, [Acked::End(StreamEnd::Spawn)]);
+}
+
+#[test]
+fn run_loader_sample_lines_match_the_lines_a_stream_reads() {
+    let rig = Rig::new();
+    let lines = [
+        "x".repeat(4_095),
+        "x".repeat(4_096),
+        "x".repeat(4_097),
+        format!("{}\u{e9}", "x".repeat(4_093)),
+        "\u{e9}".repeat(2_048),
+        format!("{}\u{e9}", "x".repeat(4_095)),
+        "a\u{1b}[0mb".to_owned(),
+    ];
+    let file = rig.scratch.path().join("lines.txt");
+    fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+    let program = rig.script("cat.sh", &format!("cat {}", file.display()));
+    let live: Vec<String> = rig
+        .run(rig.command(&program, &[]))
+        .into_iter()
+        .filter_map(|heard| match heard {
+            Heard::Line(bytes, cut) => Some(line_text(&bytes, cut)),
+            Heard::End(_) => None,
+        })
+        .collect();
+    let sample: Value = serde_json::from_str(&sample_lines_json(&lines, 0)).unwrap();
+    let sample: Vec<&str> = sample
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(live.len(), lines.len());
+    for (n, (live, sample)) in live.iter().zip(&sample).enumerate() {
+        assert_eq!(live, sample, "line {n} of {} bytes", lines[n].len());
+    }
 }

@@ -17,7 +17,7 @@ use super::records::{
 };
 use crate::model::{Millis, PanelId, SpaceId};
 use crate::ports::{
-    LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, StreamCommand, StreamEnd,
+    read_cut, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, StreamCommand, StreamEnd,
     StreamRequest, StreamSpec,
 };
 
@@ -214,8 +214,14 @@ pub struct StreamResult {
 /// Where a panel's stream stands, as `panel_status` shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamState {
-    /// The process runs.
+    /// The daemon asked the runner to start the process, which hasn't spawned it yet: the folder
+    /// check and the last approval check come first.
+    Starting,
+    /// The process was spawned and hasn't exited.
     Running,
+    /// The process exited; the daemon reads what it already wrote, for up to 1 s, before it
+    /// counts the end.
+    Ending,
     /// The process ended; it starts again when its restart backoff is over.
     Restarting,
     /// Stopped; the fresh `load` it asked for isn't answered yet. It holds a place.
@@ -233,7 +239,9 @@ impl StreamState {
     /// The stable snake_case spelling.
     pub fn as_str(self) -> &'static str {
         match self {
+            StreamState::Starting => "starting",
             StreamState::Running => "running",
+            StreamState::Ending => "ending",
             StreamState::Restarting => "restarting",
             StreamState::ReloadPending => "reload_pending",
             StreamState::ReloadBackoff => "reload_backoff",
@@ -249,7 +257,8 @@ pub struct StreamStatus {
     pub state: StreamState,
     /// The stream entry's label.
     pub label: String,
-    /// When the running process started, in Unix milliseconds; `None` unless it runs.
+    /// When the runner reported the process spawned, in Unix milliseconds, as stamped then;
+    /// `None` unless it is `Running` or `Ending`.
     pub started_ms: Option<u64>,
     /// How long until the restart or the next reload is asked for, for `Restarting` and
     /// `ReloadBackoff`.
@@ -317,13 +326,16 @@ pub enum StreamEffect {
 enum Run {
     /// No process, and nothing waiting to start it but a reload.
     Down,
+    /// The process was asked for at `since`. `started_ms` is the wall clock the runner's spawn
+    /// was acknowledged at, once it is; `exited` is set when the runner saw the process exit
+    /// and is reading what it left before it reports the end.
     Running {
         since: Millis,
+        started_ms: Option<u64>,
+        exited: bool,
     },
     /// The process exited; it starts again at `until`.
-    Backoff {
-        until: Millis,
-    },
+    Backoff { until: Millis },
 }
 
 /// Where a stopped stream's way back stands: the fresh `load` it asked for.
@@ -647,7 +659,7 @@ impl Streams {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
-        let Run::Running { since } = entry.run else {
+        let Run::Running { since, .. } = entry.run else {
             return;
         };
         if entry.gen != gen {
@@ -749,13 +761,36 @@ impl Streams {
         })
     }
 
-    /// Where `key`'s stream stands at `now` (monotonic), with `wall_now_ms` the wall clock of the
-    /// same moment: `None` when the panel's last good result asked for no stream. Reads only.
+    /// The runner spawned the process of generation `gen`, at `at_wall_ms` by the wall clock.
+    /// The first acknowledgement of a generation is kept; nothing reads the clock again.
+    pub fn spawned(&mut self, key: &StreamKey, gen: u64, at_wall_ms: u64) {
+        if let Some(entry) = self.entries.get_mut(key).filter(|entry| entry.gen == gen) {
+            if let Run::Running {
+                started_ms: started @ None,
+                ..
+            } = &mut entry.run
+            {
+                *started = Some(at_wall_ms);
+            }
+        }
+    }
+
+    /// The process of generation `gen` exited; its end comes once the runner has read what it
+    /// left.
+    pub fn exited(&mut self, key: &StreamKey, gen: u64) {
+        if let Some(entry) = self.entries.get_mut(key).filter(|entry| entry.gen == gen) {
+            if let Run::Running { exited, .. } = &mut entry.run {
+                *exited = true;
+            }
+        }
+    }
+
+    /// Where `key`'s stream stands at `now` (monotonic): `None` when the panel's last good
+    /// result asked for no stream. Reads only.
     pub fn status(
         &self,
         key: &StreamKey,
         now: Millis,
-        wall_now_ms: u64,
         world: &dyn StreamWorld,
     ) -> Option<StreamStatus> {
         let entry = self
@@ -764,11 +799,27 @@ impl Streams {
             .filter(|entry| world.last_good(key) == Some(entry.base_id))?;
         let left = |until: Millis| Some(until.0.saturating_sub(now.0));
         let (state, started_ms, retry_in_ms) = match (entry.run, entry.reload) {
-            (Run::Running { since }, _) => (
-                StreamState::Running,
-                Some(wall_now_ms.saturating_sub(now.0.saturating_sub(since.0))),
-                None,
-            ),
+            (
+                Run::Running {
+                    started_ms: None, ..
+                },
+                _,
+            ) => (StreamState::Starting, None, None),
+            (
+                Run::Running {
+                    started_ms: Some(started),
+                    exited,
+                    ..
+                },
+                _,
+            ) => {
+                let state = if exited {
+                    StreamState::Ending
+                } else {
+                    StreamState::Running
+                };
+                (state, Some(started), None)
+            }
             (Run::Backoff { until }, _) => (StreamState::Restarting, None, left(until)),
             (Run::Down, Reload::Pending { .. }) => (StreamState::ReloadPending, None, None),
             (Run::Down, Reload::Waiting { until }) => {
@@ -865,7 +916,11 @@ impl Streams {
         let gen = self.next_gen;
         self.next_gen += 1;
         entry.gen = gen;
-        entry.run = Run::Running { since: now };
+        entry.run = Run::Running {
+            since: now,
+            started_ms: None,
+            exited: false,
+        };
         self.effects.push(StreamEffect::Start {
             key: key.clone(),
             gen,
@@ -1084,16 +1139,17 @@ fn mapped_records(descriptor: &Descriptor, run: &LoaderRun) -> Option<Vec<Arc<st
 }
 
 /// The `lines` an `onLines` run of `run_loader` is given for sample `texts`: each text made a
-/// line's text as a stream makes it ([`line_text`], which also bounds it as a cut on read
-/// would), read at `at_wall_ms`.
+/// line as a stream makes one, the runner's cut on read ([`read_cut`]) then [`line_text`], read
+/// at `at_wall_ms`.
 pub fn sample_lines_json(texts: &[String], at_wall_ms: u64) -> String {
     let lines: Vec<Value> = texts
         .iter()
         .map(|text| {
+            let (kept, cut) = read_cut(text.as_bytes());
             line_json(&Line {
                 at_wall_ms,
                 read_ms: Millis(0),
-                text: line_text(text.as_bytes(), false),
+                text: line_text(kept, cut),
             })
         })
         .collect();

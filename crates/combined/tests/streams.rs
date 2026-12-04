@@ -1410,7 +1410,7 @@ fn an_older_run_ending_leaves_a_pending_reload_and_its_place() {
 const WALL: u64 = 1_700_000_000_000;
 
 fn state_at(streams: &Streams, key: &StreamKey, now: u64, world: &World) -> Option<StreamStatus> {
-    streams.status(key, Millis(now), WALL + now, world)
+    streams.status(key, Millis(now), world)
 }
 
 #[test]
@@ -1423,6 +1423,26 @@ fn status_follows_a_stream_from_running_to_stopped_and_back() {
         "a panel with no stream"
     );
 
+    // Asked for, not yet spawned: no start time.
+    assert_eq!(
+        state_at(&streams, &key, 0, &world),
+        Some(StreamStatus {
+            state: StreamState::Starting,
+            label: "tail".to_owned(),
+            started_ms: None,
+            retry_in_ms: None,
+            appended: 0,
+            lines_dropped: 0,
+        })
+    );
+    // An acknowledgement of another generation changes nothing.
+    streams.spawned(&key, gen + 1, WALL - 1);
+    assert_eq!(
+        state_at(&streams, &key, 10, &world).unwrap().state,
+        StreamState::Starting
+    );
+    streams.spawned(&key, gen, WALL + 20);
+
     // 401 lines at once: the burst keeps 400 and drops one; the batches append the 400.
     push_lines(&inbox, gen, 0, 401, 0);
     streams.tick(Millis(100), &world);
@@ -1432,14 +1452,28 @@ fn status_follows_a_stream_from_running_to_stopped_and_back() {
         Some(StreamStatus {
             state: StreamState::Running,
             label: "tail".to_owned(),
-            started_ms: Some(WALL),
+            started_ms: Some(WALL + 20),
             retry_in_ms: None,
             appended: 400,
             lines_dropped: 1,
         })
     );
+    // The start is the one acknowledged: a second acknowledgement, or a later read, keeps it.
+    streams.spawned(&key, gen, WALL + 9_999);
+    assert_eq!(
+        state_at(&streams, &key, 900, &world).unwrap().started_ms,
+        Some(WALL + 20)
+    );
 
-    // The process exits: it restarts after 1 s.
+    // The process exits: it is ending while the runner reads what it left.
+    streams.exited(&key, gen);
+    let ending = state_at(&streams, &key, 950, &world).unwrap();
+    assert_eq!(
+        (ending.state, ending.started_ms),
+        (StreamState::Ending, Some(WALL + 20))
+    );
+
+    // Its end comes: it restarts after 1 s.
     streams.ended(&key, gen, StreamEnd::Exited(1), Millis(1_000), &world);
     let restarting = state_at(&streams, &key, 1_200, &world).unwrap();
     assert_eq!(
@@ -1513,17 +1547,31 @@ fn status_shows_a_stream_that_waits_for_a_place() {
 
 #[test]
 fn sample_lines_are_made_as_a_stream_makes_lines() {
-    // Longer than a runner reads: the text comes out as the runner's cut line would.
-    let long = format!("{}\u{e9}tail", "x".repeat(4_095));
-    let text = sample_lines_json(&["a\u{1b}b".to_owned(), long.clone()], WALL + 5);
+    let text = sample_lines_json(&["a\u{1b}b".to_owned()], WALL + 5);
     let lines: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
-        lines[0],
-        json!({"at": "2023-11-14T22:13:20.005Z", "text": "a\\u001Bb"})
+        lines,
+        json!([{"at": "2023-11-14T22:13:20.005Z", "text": "a\\u001Bb"}])
     );
-    assert_eq!(lines[1]["at"], "2023-11-14T22:13:20.005Z");
-    let cut = lines[1]["text"].as_str().unwrap();
-    assert_eq!(cut, line_text(&long.as_bytes()[..4_096], true));
-    assert!(json_len(cut) <= LINE_TEXT_MAX_BYTES, "{}", cut.len());
-    assert!(cut.ends_with('\u{2026}'));
+    // Below, at and above the runner's 4,096-byte read limit, ASCII and multibyte: a line that
+    // reaches it keeps 4,096 bytes and is marked cut, as the runner reads it.
+    let cases = [
+        ("x".repeat(4_095), false),
+        ("x".repeat(4_096), true),
+        ("x".repeat(4_097), true),
+        (format!("{}\u{e9}", "x".repeat(4_093)), false),
+        ("\u{e9}".repeat(2_048), true),
+        (format!("{}\u{e9}", "x".repeat(4_095)), true),
+    ];
+    for (line, cut) in cases {
+        let text = sample_lines_json(std::slice::from_ref(&line), WALL);
+        let lines: Value = serde_json::from_str(&text).unwrap();
+        let kept = &line.as_bytes()[..line.len().min(4_096)];
+        assert_eq!(
+            lines[0]["text"],
+            line_text(kept, cut),
+            "a line of {} bytes",
+            line.len()
+        );
+    }
 }
