@@ -25,6 +25,8 @@ fn info(term: &str) -> TermInfo {
         rows: 24,
         title: None,
         agent: None,
+        foreground_cwd: None,
+        group: None,
     }
 }
 

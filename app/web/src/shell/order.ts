@@ -1,5 +1,4 @@
 import type { SpaceView } from '../model/hosts';
-import { folderName } from '../model/space';
 
 function before(a: string, b: string): number {
   if (a < b) return -1;
@@ -9,8 +8,8 @@ function before(a: string, b: string): number {
 
 export function sortSpaces(spaces: readonly SpaceView[]): SpaceView[] {
   return [...spaces].sort((a, b) => {
-    const nameA = folderName(a.key.path);
-    const nameB = folderName(b.key.path);
+    const nameA = a.name;
+    const nameB = b.name;
     return (
       before(nameA.toLowerCase(), nameB.toLowerCase()) ||
       before(nameA, nameB) ||

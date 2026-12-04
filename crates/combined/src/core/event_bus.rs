@@ -715,6 +715,18 @@ impl EventBus {
         }
     }
 
+    /// A terminal still listed left `space` for another space. As at its end there, whatever
+    /// status waits is dropped, a null status is appended when the last one the bus appended
+    /// wasn't null, and its status slot goes, so nothing of it is appended there later. The
+    /// ring keeps what it holds. A space with no bus, or no slot for the terminal, changes
+    /// nothing.
+    pub fn terminal_left(&mut self, space: &SpaceId, terminal: &TermId, at: AppendTime) {
+        self.end_status(space, terminal, at);
+        if let Some(bus) = self.spaces.get_mut(space) {
+            bus.status.remove(&terminal.0);
+        }
+    }
+
     /// Appends an agent's event. The check, the bucket and the append run in that order, and a
     /// refusal creates no bus and draws no epoch.
     pub fn emit(

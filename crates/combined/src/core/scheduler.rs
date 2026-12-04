@@ -726,6 +726,10 @@ pub struct Scheduler {
     wire_changed: BTreeSet<SpaceId>,
     /// The spaces whose plugin listing may have changed since `take_listing_changes`.
     listing_changed: BTreeSet<SpaceId>,
+    /// The spaces nothing uses now: no terminal is listed in them, no client watches them, no
+    /// MCP channel is bound to them and no subscription names them. Their interval and
+    /// event-triggered runs wait (see [`Scheduler::set_active`]).
+    inactive: BTreeSet<SpaceId>,
 }
 
 /// What a space with no plugin panels announces.
@@ -959,7 +963,27 @@ impl Scheduler {
             announced: BTreeMap::new(),
             wire_changed: BTreeSet::new(),
             listing_changed: BTreeSet::new(),
+            inactive: BTreeSet::new(),
         }
+    }
+
+    /// Says which spaces are in use; every other space the scheduler holds is inactive. An
+    /// inactive space admits no interval run and no event-triggered run: each panel keeps its
+    /// due time, and its events wait unread in the bus. Once the space is active again, a panel
+    /// whose time passed runs once, and the events that came meanwhile are read. A refresh, an
+    /// approval, a first load and a changed input still run.
+    pub fn set_active(&mut self, active: &BTreeSet<SpaceId>) {
+        self.inactive = self
+            .spaces
+            .keys()
+            .filter(|space| !active.contains(*space))
+            .cloned()
+            .collect();
+    }
+
+    /// The spaces whose interval and event-triggered runs wait.
+    pub fn inactive(&self) -> &BTreeSet<SpaceId> {
+        &self.inactive
     }
 
     /// What the caller is to do now; empties the list. Every run in flight that its panel no
@@ -1480,6 +1504,12 @@ impl Scheduler {
                 continue;
             };
             sp.ring_head = bus.head(space);
+            if self.inactive.contains(space) {
+                continue;
+            }
+            let Some(sp) = self.spaces.get_mut(space) else {
+                continue;
+            };
             for (cursor, event) in sp.events.advance(bus, space) {
                 let mut admitted = Vec::new();
                 if let Some(sp) = self.spaces.get_mut(space) {
@@ -2378,6 +2408,7 @@ impl Scheduler {
         let due: Vec<Key> = self
             .spaces
             .iter()
+            .filter(|(space, _)| !self.inactive.contains(*space))
             .flat_map(|(space, sp)| {
                 sp.panels
                     .iter()
@@ -2397,11 +2428,13 @@ impl Scheduler {
         self.pump(now);
     }
 
-    /// The earliest time `tick` has work to do.
+    /// The earliest time `tick` has work to do. An inactive space's due panels wait, so they
+    /// arm no timer.
     pub fn next_deadline(&self) -> Option<Millis> {
         self.spaces
-            .values()
-            .flat_map(|sp| sp.panels.values())
+            .iter()
+            .filter(|(space, _)| !self.inactive.contains(*space))
+            .flat_map(|(_, sp)| sp.panels.values())
             .filter_map(|panel| panel.due)
             .chain(self.busy_until)
             .min()

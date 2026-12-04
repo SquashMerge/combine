@@ -7,7 +7,7 @@ use combine_protocol::*;
 use common::control_frame;
 
 const WATCH_JSON: &str = r#"{"type":"watch_terminals","request":7}"#;
-const TERMINALS_JSON: &str = r#"{"type":"terminals","request":7,"terminals":[{"id":"hc:t8","cwd":"/Users/me/src/trellis/crates","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":120,"rows":40,"title":null,"agent":null,"subscribed":null},{"id":"hc:t9","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"exited","exit_code":0,"labels":{"slot":"prime-1"},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["hc:t8","hc:t9"]}],"backend":{"id":"herdr-core","instance":"4bcff4a58f4d97d505396e5a43a807e6"}}"#;
+const TERMINALS_JSON: &str = r#"{"type":"terminals","request":7,"terminals":[{"id":"hc:t8","cwd":"/Users/me/src/trellis/crates","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":120,"rows":40,"title":null,"agent":null,"subscribed":null,"name":"claude"},{"id":"hc:t9","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"exited","exit_code":0,"labels":{"slot":"prime-1"},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null,"name":"zsh"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["hc:t8","hc:t9"],"name":"trellis"}],"backend":{"id":"herdr-core","instance":"4bcff4a58f4d97d505396e5a43a807e6"}}"#;
 
 fn terminals() -> Terminals {
     Terminals {
@@ -25,6 +25,7 @@ fn terminals() -> Terminals {
                 title: None,
                 agent: None,
                 subscribed: None,
+                name: "claude".into(),
             },
             TerminalInfo {
                 id: TermId("hc:t9".into()),
@@ -38,12 +39,14 @@ fn terminals() -> Terminals {
                 title: None,
                 agent: None,
                 subscribed: None,
+                name: "zsh".into(),
             },
         ],
         spaces: vec![SpaceInfo {
             id: "/Users/me/src/trellis".into(),
             kind: SpaceKind::Repository,
             terminals: vec![TermId("hc:t8".into()), TermId("hc:t9".into())],
+            name: "trellis".into(),
         }],
         backend: BackendInfo {
             id: "herdr-core".into(),

@@ -193,12 +193,7 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
     for (const listed of host.spaces) {
       if (!sameSpace(listed.key, space)) continue;
       for (const terminal of listed.terminals) {
-        const detail = described([
-          `${host.name} `,
-          { code: folderName(space.path) },
-          ' ',
-          { code: terminal.command },
-        ]);
+        const detail = described([`${host.name} `, { code: listed.name }, ' ', { code: terminal.command }]);
         if (terminal.state === 'running' || terminal.state === 'exited') {
           const running = terminal.state === 'running';
           entries.push({
@@ -257,7 +252,7 @@ export function buildPaletteEntries(
       entries.push({
         id: `space:${spaceKeyId(space.key)}`,
         group: GROUP_SPACE,
-        label: folderName(space.key.path),
+        label: space.name,
         ...described([`${host.name} `, { code: space.key.path }]),
         action: { kind: 'switch-space', space: space.key },
       });
@@ -268,11 +263,7 @@ export function buildPaletteEntries(
       id: `blocked:${spaceKeyId(space.key)}:${terminal.id}`,
       group: GROUP_TERMINAL,
       label: `Blocked: ${terminal.name}`,
-      ...described([
-        `${host.name} `,
-        { code: folderName(space.key.path) },
-        kind === null ? '' : ` ${kind}`,
-      ]),
+      ...described([`${host.name} `, { code: space.name }, kind === null ? '' : ` ${kind}`]),
       action: { kind: 'focus-terminal', space: space.key, terminalId: terminal.id },
     });
   }
@@ -283,7 +274,7 @@ export function buildPaletteEntries(
           id: `terminal:${spaceKeyId(space.key)}:${terminal.id}`,
           group: GROUP_TERMINAL,
           label: terminal.name,
-          ...described([`${host.name} `, { code: folderName(space.key.path) }, ' ', { code: terminal.command }]),
+          ...described([`${host.name} `, { code: space.name }, ' ', { code: terminal.command }]),
           action: { kind: 'focus-terminal', space: space.key, terminalId: terminal.id },
         });
       }

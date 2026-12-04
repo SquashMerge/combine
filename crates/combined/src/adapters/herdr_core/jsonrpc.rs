@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::PREFIX;
-use crate::model::{SpawnSpec, TermInfo, TermState};
+use crate::model::{SpawnSpec, TermGroup, TermInfo, TermState};
 use crate::ports::{AttachEvent, BackendError};
 
 /// The protocol generation this client speaks.
@@ -216,6 +216,52 @@ pub(super) struct WireTerminal {
     pub turn: Option<Value>,
     #[serde(default)]
     pub title: Option<Value>,
+    /// `{ argv, cwd, name, pid }` of what runs in it now; `null` once it has finished. Read
+    /// loosely, so an odd value never costs the rest of the terminal.
+    #[serde(default)]
+    pub foreground: Option<Value>,
+}
+
+/// herdr's space ID, which the herdr app writes on every terminal it manages, shared by all the
+/// tabs of one herdr space.
+pub(super) const HERDR_SPACE_LABEL: &str = "herdr.space";
+/// herdr's `"<space name> / <tab name>"`.
+pub(super) const WHERE_LABEL: &str = "where";
+/// What splits `where`'s space part from its tab part: its first occurrence only.
+const WHERE_SEPARATOR: &str = " / ";
+/// The longest `herdr.space` or `where` label read; a longer one counts as absent.
+pub(super) const GROUP_LABEL_MAX_BYTES: usize = 1024;
+
+/// The herdr space a terminal is in, from the herdr app's labels: its `herdr.space` key and
+/// `where`'s space and tab parts, as written. `None` without a `herdr.space` that is at most
+/// [`GROUP_LABEL_MAX_BYTES`] and not blank. A `where` that is too long, or has no ` / `, names
+/// neither part.
+pub(super) fn group_of(labels: &BTreeMap<String, String>) -> Option<TermGroup> {
+    let label = |key: &str| {
+        labels
+            .get(key)
+            .filter(|value| value.len() <= GROUP_LABEL_MAX_BYTES)
+    };
+    let key = label(HERDR_SPACE_LABEL)
+        .filter(|key| key.chars().any(|c| !c.is_whitespace() && !c.is_control()))?;
+    let (space_name, tab_name) =
+        match label(WHERE_LABEL).and_then(|w| w.split_once(WHERE_SEPARATOR)) {
+            Some((space, tab)) => (Some(space.to_string()), Some(tab.to_string())),
+            None => (None, None),
+        };
+    Some(TermGroup {
+        key: key.clone(),
+        space_name,
+        tab_name,
+    })
+}
+
+/// The folder a `foreground` value names, as the OS resolved it.
+pub(super) fn foreground_cwd(foreground: &Value) -> Option<String> {
+    foreground
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// `hc:<address>`.
@@ -272,6 +318,8 @@ impl WireTerminal {
                 .filter(|title| !title.is_empty())
                 .map(str::to_string),
             agent,
+            foreground_cwd: self.foreground.as_ref().and_then(foreground_cwd),
+            group: group_of(&self.labels),
         };
         info.normalize();
         info
@@ -454,6 +502,67 @@ mod tests {
             "pid": 5,
             "unknown_field": [1, 2],
         })
+    }
+
+    fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// herdr's labels make the group; `where` splits on its first ` / ` only.
+    #[test]
+    fn the_herdr_labels_make_the_group() {
+        let group = group_of(&labels(&[
+            ("herdr.space", "sp3bd"),
+            ("where", "combine / claude / review"),
+        ]))
+        .expect("a group");
+        assert_eq!(
+            group,
+            TermGroup {
+                key: "sp3bd".to_string(),
+                space_name: Some("combine".to_string()),
+                tab_name: Some("claude / review".to_string()),
+            }
+        );
+        let unnamed = group_of(&labels(&[
+            ("herdr.space", "sp1"),
+            ("where", "no separator"),
+        ]));
+        assert_eq!(
+            unnamed.map(|g| (g.space_name, g.tab_name)),
+            Some((None, None))
+        );
+        assert_eq!(group_of(&labels(&[("where", "a / b")])), None);
+    }
+
+    /// The labels are untrusted: an over-long or blank `herdr.space` is no group, and an
+    /// over-long `where` names nothing.
+    #[test]
+    fn an_unusable_herdr_label_counts_as_none() {
+        let over = "s".repeat(GROUP_LABEL_MAX_BYTES + 1);
+        let at_bound = "s".repeat(GROUP_LABEL_MAX_BYTES);
+        assert_eq!(group_of(&labels(&[("herdr.space", &over)])), None);
+        assert_eq!(group_of(&labels(&[("herdr.space", " \t\u{7}")])), None);
+        assert!(group_of(&labels(&[("herdr.space", &at_bound)])).is_some());
+        let long_where = format!("a / {}", "b".repeat(GROUP_LABEL_MAX_BYTES));
+        let group = group_of(&labels(&[("herdr.space", "sp1"), ("where", &long_where)]));
+        assert_eq!(group.and_then(|g| g.tab_name), None);
+    }
+
+    #[test]
+    fn a_listed_terminal_carries_its_group_and_foreground_folder() {
+        let mut wire = terminal("t7", "live");
+        wire["labels"] = json!({"herdr.space": "sp1", "where": "app / shell"});
+        wire["foreground"] = json!({"argv": ["zsh"], "cwd": "/work/app", "name": "zsh", "pid": 9});
+        let info = list_result(&json!({ "terminals": [wire] })).expect("list")[0].clone();
+        assert_eq!(info.foreground_cwd.as_deref(), Some("/work/app"));
+        assert_eq!(
+            info.group.and_then(|g| g.tab_name).as_deref(),
+            Some("shell")
+        );
     }
 
     #[test]

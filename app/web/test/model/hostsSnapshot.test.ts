@@ -145,6 +145,17 @@ describe('parseHostsSnapshot', () => {
     );
   });
 
+  it("reads each space's name, which is required", () => {
+    const [mac, mini] = parseHostsSnapshot(fixture).hosts;
+    expect([mac?.spaces[0]?.name, mini?.spaces[0]?.name]).toEqual(['trellis app', 'mimir']);
+    const missing = clone();
+    delete missing.hosts[0].spaces[0].name;
+    expect(() => parseHostsSnapshot(missing)).toThrow(/snapshot\.hosts\[0\]\.spaces\[0\]\.name/);
+    const wrong = clone();
+    wrong.hosts[0].spaces[0].name = 7;
+    expect(() => parseHostsSnapshot(wrong)).toThrow(/snapshot\.hosts\[0\]\.spaces\[0\]\.name/);
+  });
+
   it('a bad agent state is refused without quoting it', () => {
     const json = clone();
     json.hosts[0].spaces[0].terminals[0].agent.state = '<img src=x onerror=alert(1)>';

@@ -1284,6 +1284,11 @@ impl Layouts {
             .collect()
     }
 
+    /// The spaces some connection watches.
+    pub fn watched_spaces(&self) -> impl Iterator<Item = &SpaceId> + '_ {
+        self.watching.values()
+    }
+
     /// The space `conn` is watching.
     pub fn watched(&self, conn: ConnectionId) -> Option<&SpaceId> {
         self.watching.get(&conn)

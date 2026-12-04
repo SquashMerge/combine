@@ -116,6 +116,12 @@ pub enum PanelCall {
     ReadDelivery {
         reply: oneshot::Sender<Result<DeliveryView, PanelApiError>>,
     },
+    /// Answers with the spaces whose interval and event-triggered runs wait: the way tests read
+    /// which spaces are in use.
+    #[cfg(feature = "test-support")]
+    ReadInactive {
+        reply: oneshot::Sender<Result<std::collections::BTreeSet<SpaceId>, PanelApiError>>,
+    },
     /// Answers with the space's ring after `after`: the way tests read the bus.
     #[cfg(feature = "test-support")]
     ReadEvents {
@@ -317,6 +323,12 @@ impl PanelHandle {
     #[cfg(feature = "test-support")]
     pub fn delivery_view(&self) -> Result<DeliveryView, PanelApiError> {
         self.call(|reply| PanelCall::ReadDelivery { reply })
+    }
+
+    /// The spaces whose interval and event-triggered runs wait, for tests.
+    #[cfg(feature = "test-support")]
+    pub fn inactive_spaces(&self) -> Result<std::collections::BTreeSet<SpaceId>, PanelApiError> {
+        self.call(|reply| PanelCall::ReadInactive { reply })
     }
 
     /// The space's ring after `after`, for tests.

@@ -3780,3 +3780,60 @@ fn a_user_placed_events_panel_records_no_approval() {
         .iter()
         .all(|effect| !matches!(effect, SchedulerEffect::RecordApproval(_))));
 }
+
+fn active(spaces: &[&SpaceId]) -> std::collections::BTreeSet<SpaceId> {
+    spaces.iter().map(|space| (*space).clone()).collect()
+}
+
+/// A space nothing uses (its tabs `cd`'d away) runs no interval work and arms no timer for it;
+/// once it is used again, the panel whose time passed runs once.
+#[test]
+fn an_inactive_space_holds_its_interval_runs_and_runs_an_overdue_panel_once_when_used_again() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/tick", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    rig.now = 4_000;
+    rig.finish(&first);
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(34_000)));
+
+    rig.sched.set_active(&active(&[]));
+    assert!(rig.sched.inactive().contains(&a));
+    assert_eq!(rig.sched.next_deadline(), None);
+    rig.tick(100_000);
+    rig.tick(200_000);
+    assert!(rig.runs.is_empty());
+
+    rig.sched.set_active(&active(&[&a]));
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(34_000)));
+    rig.tick(200_000);
+    assert_eq!(rig.take_runs().len(), 1);
+    rig.tick(200_001);
+    assert!(rig.runs.is_empty());
+    assert_eq!(rig.sched.next_deadline(), None);
+}
+
+/// Events for an inactive space wait in the bus: none admits a run until the space is used
+/// again, when they are read and run the panel once. A refresh runs at once all along.
+#[test]
+fn an_inactive_space_holds_its_event_runs_but_runs_a_refresh() {
+    let (mut rig, a) = armed(spec(), &[("e", "ev")]);
+    rig.sched.set_active(&active(&[]));
+    rig.finished(&a);
+    rig.finished(&a);
+    rig.pull();
+    assert!(rig.runs.is_empty());
+
+    rig.refresh(&a, "e").unwrap();
+    let refreshed = rig.take_runs();
+    assert_eq!(refreshed.len(), 1);
+    rig.finish(&refreshed[0]);
+
+    rig.sched.set_active(&active(&[&a]));
+    rig.pull();
+    let runs = rig.drain_runs();
+    assert_eq!(runs.len(), 1, "{:?}", ids(&runs));
+    rig.pull();
+    assert!(rig.runs.is_empty());
+}

@@ -485,6 +485,8 @@ fn model_types_construct() {
         rows: 24,
         title: Some("claude".to_string()),
         agent: None,
+        foreground_cwd: None,
+        group: None,
     };
     for state in [
         AgentState::Idle,
@@ -541,6 +543,7 @@ fn model_types_construct() {
         id: SpaceId("/work".to_string()),
         kind: RootKind::Repository,
         terminals: vec![info.id],
+        name: "work".to_string(),
     };
     assert_eq!(space.kind, RootKind::Repository);
     assert!(SpaceId("/a".into()) < SpaceId("/b".into()));
@@ -596,6 +599,8 @@ fn info_with(agent: Option<AgentStatus>) -> TermInfo {
         rows: 24,
         title: None,
         agent,
+        foreground_cwd: None,
+        group: None,
     }
 }
 

@@ -647,3 +647,98 @@ fn a_closing_mcp_connection_keeps_its_slot_until_its_socket_closes() {
         .try_open(cwd_caller(&server))
         .expect("the replacement opens once the old socket is closed");
 }
+
+/// Waits until the server lists `term` in `space`.
+fn wait_placed(server: &PanelServer, term: &combine_protocol::TermId, space: &str) {
+    let (mut client, _) = WireClient::open(&server.socket);
+    client.send(&ClientMessage::WatchTerminals(WatchTerminals {
+        request: RequestId(9),
+    }));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let DaemonMessage::Terminals(list) = client.recv() {
+            if list
+                .spaces
+                .iter()
+                .any(|listed| listed.id == space && listed.terminals.contains(term))
+            {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} never moved to {space}",
+            term.0
+        );
+    }
+}
+
+/// A channel opened for a verified terminal follows it: once the terminal's group moves to
+/// another folder, the channel's next create_panel and emit_event land there, while a channel
+/// opened by working directory keeps the space it opened in.
+#[test]
+fn a_terminal_channel_follows_its_terminal_to_another_space() {
+    let server = server_with(wire_options());
+    let first = std::path::PathBuf::from(&server.space.0);
+    let moved = server.dir.path().join("moved");
+    std::fs::create_dir_all(moved.join(".git")).unwrap();
+    let moved_id = moved.to_str().unwrap().to_string();
+    let term = server.spawn_terminal_in(&first);
+    server.control.set_group(
+        &term,
+        Some(combined::model::TermGroup {
+            key: "sp1".to_string(),
+            space_name: Some("app".to_string()),
+            tab_name: Some("agent".to_string()),
+        }),
+    );
+    server.wait_listed(&first);
+    let mut agent = McpWire::open(
+        &server,
+        mcp_support::terminal_caller(&server, &term),
+        Era::Legacy,
+    );
+    assert_eq!(agent.space, server.space.0);
+    let mut by_cwd = McpWire::open(&server, cwd_caller(&server), Era::Legacy);
+    agent.wait_loaded();
+
+    server
+        .control
+        .set_foreground_cwd(&term, Some(moved.to_str().unwrap()));
+    wait_placed(&server, &term, &moved_id);
+
+    let created = agent.tool(
+        "create_panel",
+        json!({"id": "notes", "renderer": "markdown", "content": "x"}),
+    );
+    assert!(!created.is_error, "{created:?}");
+    let moved_space = combined::model::SpaceId(moved_id.clone());
+    assert!(server
+        .store
+        .bytes(&moved_space, "panels/notes/panel.json")
+        .is_some());
+    assert!(server
+        .store
+        .bytes(&server.space, "panels/notes/panel.json")
+        .is_none());
+
+    let emitted = agent.tool("emit_event", json!({"topic": "agent/moved", "payload": {}}));
+    assert!(!emitted.is_error, "{emitted:?}");
+    let fixed = by_cwd.tool(
+        "emit_event",
+        json!({"topic": "agent/stayed", "payload": {}}),
+    );
+    assert!(!fixed.is_error, "{fixed:?}");
+    let topics = |space: &combined::model::SpaceId| -> Vec<String> {
+        server
+            .events(space, None)
+            .events
+            .into_iter()
+            .map(|event| event.topic)
+            .collect()
+    };
+    assert!(topics(&moved_space).contains(&"agent/moved".to_string()));
+    assert!(!topics(&server.space).contains(&"agent/moved".to_string()));
+    assert!(topics(&server.space).contains(&"agent/stayed".to_string()));
+    assert!(!topics(&moved_space).contains(&"agent/stayed".to_string()));
+}

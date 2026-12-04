@@ -36,8 +36,14 @@ export function agent(state: AgentView['state'], over: Partial<AgentView> = {}):
   return { state, word: null, kind: null, progress: null, msg: null, turn: '1' as DecimalU64, ...over };
 }
 
-export function space(hostId: HostId, path: string, terminals: TerminalSummary[] = []): SpaceView {
-  return { key: { hostId, path }, terminals };
+/** A space; its name is the folder's last part unless `name` is given, as the daemon names one without herdr's `where`. */
+export function space(
+  hostId: HostId,
+  path: string,
+  terminals: TerminalSummary[] = [],
+  name: string = path.split('/').filter((part) => part !== '').pop() ?? '/',
+): SpaceView {
+  return { key: { hostId, path }, name, terminals };
 }
 
 export function host(

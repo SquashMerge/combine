@@ -20,7 +20,7 @@ mod skills;
 mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use combine_protocol::JsonRpcMessage;
@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::core::{EventLimits, PanelApiError, ResolvedCaller, TokenBucket};
-use crate::model::Millis;
+use crate::model::{Millis, SpaceId};
 use era::{Caching, Era, EraRead};
 use jsonrpc::{
     clip, echoable_id, error_reply, nests_deeper_than, result_reply, salvage_id, Envelope,
@@ -77,9 +77,41 @@ pub struct McpOptions {
     pub poll: Duration,
 }
 
+/// The space an MCP channel answers for now, shared by its tool thread and the server loop. A
+/// channel opened for a verified terminal follows that terminal: the server loop sets the space
+/// the terminal is listed in after each change to the list. Any other channel keeps the space it
+/// was opened in. Each call reads it when it runs.
+#[derive(Debug, Clone)]
+pub struct ChannelSpace(Arc<RwLock<SpaceId>>);
+
+impl ChannelSpace {
+    pub fn new(space: SpaceId) -> ChannelSpace {
+        ChannelSpace(Arc::new(RwLock::new(space)))
+    }
+
+    pub fn get(&self) -> SpaceId {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Sets the space; `false` when it was that space already.
+    pub fn set(&self, space: SpaceId) -> bool {
+        let mut held = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if *held == space {
+            return false;
+        }
+        *held = space;
+        true
+    }
+}
+
 /// The MCP server of one channel: it answers for one caller's space.
 pub struct McpServer {
     caller: ResolvedCaller,
+    /// The caller's space now; see [`ChannelSpace`].
+    space: ChannelSpace,
     options: McpOptions,
     audit: Arc<dyn McpAudit>,
     events: EventLimits,
@@ -108,6 +140,7 @@ impl McpServer {
         let events = EventLimits::default();
         let origin = Instant::now();
         McpServer {
+            space: ChannelSpace::new(caller.space.clone()),
             caller,
             options,
             audit,
@@ -115,6 +148,18 @@ impl McpServer {
             emit_bucket: Mutex::new(emit_bucket(&events)),
             origin,
         }
+    }
+
+    /// Answers for `space`, shared with the channel's panel API and the server loop, instead of
+    /// a space of its own fixed at the caller's.
+    pub fn with_space(mut self, space: ChannelSpace) -> McpServer {
+        self.space = space;
+        self
+    }
+
+    /// The space the channel answers for now.
+    fn space(&self) -> SpaceId {
+        self.space.get()
     }
 
     /// Follows `events` instead of the default limits, with a full channel bucket.

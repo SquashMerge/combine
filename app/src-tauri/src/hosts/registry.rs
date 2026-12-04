@@ -181,6 +181,7 @@ mod tests {
                 path: path.to_string(),
             },
             terminals,
+            name: "work".to_string(),
         }
     }
 

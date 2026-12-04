@@ -1043,7 +1043,7 @@ impl McpServer {
         self.audit.record(&format!(
             "mcp {} space={:?} slot={slot} panel={panel} {end}",
             tool.name(),
-            self.caller.space.0
+            self.space().0
         ));
     }
 
@@ -1441,7 +1441,7 @@ impl McpServer {
         let result_of = |kept: usize| {
             let text = format!(
                 r#"{{"space":{},"panels":[{}],"skipped":{skipped},"error":{error},"dropped":{dropped},"count":{count},"truncated":{}}}"#,
-                quoted(&self.caller.space.0),
+                quoted(&self.space().0),
                 panels[..kept].join(","),
                 kept < count
             );
@@ -1485,7 +1485,7 @@ impl McpServer {
         };
         self.audit.record(&format!(
             "mcp emit_event space={:?} slot={slot} topic={topic} {end}",
-            self.caller.space.0
+            self.space().0
         ));
     }
 
@@ -1528,7 +1528,7 @@ impl McpServer {
                 Reply {
                     text: format!(
                         r#"{{"space":{},"cursor":{{"epoch":{},"seq":{}}}}}"#,
-                        quoted(&self.caller.space.0),
+                        quoted(&self.space().0),
                         cursor.epoch,
                         cursor.seq
                     ),
@@ -1560,7 +1560,7 @@ impl McpServer {
         let end = error.map_or_else(String::new, |code| format!(" error={code}"));
         self.audit.record(&format!(
             "mcp subscribe_events space={:?} terminal={} topics={topics}{end}",
-            self.caller.space.0,
+            self.space().0,
             self.audit_terminal()
         ));
     }
@@ -1666,7 +1666,7 @@ impl McpServer {
         };
         self.audit.record(&format!(
             "mcp unsubscribe_events space={:?} terminal={} {end}",
-            self.caller.space.0,
+            self.space().0,
             self.audit_terminal()
         ));
         reply
@@ -1851,7 +1851,7 @@ impl McpServer {
         };
         self.audit.record(&format!(
             "mcp run_loader space={:?} slot={slot} type={record_type} {end}",
-            self.caller.space.0
+            self.space().0
         ));
     }
 
@@ -1869,7 +1869,7 @@ impl McpServer {
         };
         self.audit.record(&format!(
             "mcp list_sources space={:?} slot={slot} {end}",
-            self.caller.space.0
+            self.space().0
         ));
     }
 

@@ -109,6 +109,7 @@ pub async fn remote_terminals_never_appear_and_are_rejected<T: Target>(t: &mut T
     let mut spaces = Spaces::new(Box::new(FakeGitProbe::default().with_repository(&dir)));
     spaces.apply_list(&listed);
     let expected = vec![Space {
+        name: combined::core::folder_name(&dir),
         id: SpaceId(dir),
         kind: RootKind::Repository,
         terminals: vec![local],

@@ -30,6 +30,9 @@ pub enum ToolsError {
     Refused { code: ErrorCode, message: String },
     /// The connection broke or the daemon answered something unusable.
     Failed(String),
+    /// The daemon opened the channel on another space than the one asked for: it no longer
+    /// lists that path, and matched the nearest listed space holding it instead.
+    NotListed { asked: String, opened: String },
 }
 
 impl fmt::Display for ToolsError {
@@ -43,6 +46,10 @@ impl fmt::Display for ToolsError {
             Self::Failed(detail) => {
                 write!(f, "the Combine daemon's answer couldn't be used: {detail}")
             }
+            Self::NotListed { asked, opened } => write!(
+                f,
+                "the Combine daemon lists no space at {asked}; it would answer for {opened}"
+            ),
         }
     }
 }
@@ -136,7 +143,9 @@ pub struct Channel {
 }
 
 impl Channel {
-    /// Connects and opens a channel whose caller's working directory is `space`.
+    /// Connects and opens a channel whose caller's working directory is `space`. The daemon must
+    /// open it on `space` itself: a channel it opens on an ancestor space (the nearest listed
+    /// space holding a path it no longer lists) is refused as [`ToolsError::NotListed`].
     pub fn open(socket: &Path, space: &str) -> Result<Channel, ToolsError> {
         let (stream, mut reader) = connect(socket)?;
         let caller = McpCaller {
@@ -145,7 +154,13 @@ impl Channel {
             cwd: Some(space.to_owned()),
         };
         match relay::open_channel(&stream, &mut reader, caller) {
-            Ok(()) => {}
+            Ok(opened) if opened == space => {}
+            Ok(opened) => {
+                return Err(ToolsError::NotListed {
+                    asked: space.to_owned(),
+                    opened,
+                })
+            }
             Err(OpenFailure::Refused { code, message }) => {
                 return Err(ToolsError::Refused { code, message });
             }

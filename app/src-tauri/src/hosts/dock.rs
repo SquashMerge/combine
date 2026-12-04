@@ -164,6 +164,7 @@ mod tests {
                     path: "/work".to_string(),
                 },
                 terminals,
+                name: "work".to_string(),
             }],
             spaces_live,
             connection_number: DecimalU64(1),

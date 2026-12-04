@@ -253,6 +253,33 @@ fn list_without_project_covers_every_listed_space() {
     assert!(outcome.out.contains("\n\nspace: "));
 }
 
+/// A folder inside a listed space isn't a space: the daemon would answer for the listed space
+/// holding it, as it does an agent's working directory. `--project` names that folder, so the
+/// trust calls report it unlisted rather than list the enclosing space's panels under its name.
+#[test]
+fn a_project_the_daemon_doesnt_list_is_reported_not_its_enclosing_space() {
+    let world = World::start();
+    world.panel(world.space(), "p1");
+    world.status(world.space(), "p1");
+    let inner = world.space().join("child");
+    fs::create_dir_all(&inner).unwrap();
+    let before = fs::read(world.cfg.join("trust.json")).ok();
+    for action in [TrustAction::List, approve(&"ab".repeat(32))] {
+        let outcome = world.run(&action, Some(&inner), false);
+        assert_ne!(outcome.code, 0, "{action:?}");
+        assert_eq!(
+            outcome.err,
+            format!(
+                "combine: the daemon lists no space at {}\n",
+                inner.display()
+            ),
+            "{action:?}"
+        );
+        assert!(!outcome.out.contains("p1"), "{}", outcome.out);
+    }
+    assert_eq!(fs::read(world.cfg.join("trust.json")).ok(), before);
+}
+
 #[test]
 fn approve_finds_the_hash_in_any_listed_space() {
     let world = World::start();
@@ -350,6 +377,7 @@ fn serve(stream: std::os::unix::net::UnixStream, panel: Option<Arc<StubPanel>>, 
                     id: "/stub/space".to_owned(),
                     kind: SpaceKind::Folder,
                     terminals: Vec::new(),
+                    name: "space".to_owned(),
                 }],
                 backend: BackendInfo {
                     id: "stub".to_owned(),

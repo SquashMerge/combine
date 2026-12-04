@@ -9,10 +9,12 @@ use combine_protocol::{
     TerminalState, WatchTerminals,
 };
 use combined::core::{
-    AppendTime, BuiltIn, BuiltInNote, Core, CoreConfig, EventBus, EventLimits, IdSource,
-    TerminalList,
+    AppendTime, BuiltIn, BuiltInNote, Core, CoreConfig, Departure, EventBus, EventLimits, IdSource,
+    ListChange, TerminalList,
 };
-use combined::model::{AgentState, AgentStatus, Millis, SpaceId, TermEvent, TermInfo, TermState};
+use combined::model::{
+    AgentState, AgentStatus, Millis, SpaceId, TermEvent, TermGroup, TermInfo, TermState,
+};
 use combined::ports::Capabilities;
 use common::{fake_backend_info, FakeGitProbe};
 
@@ -31,6 +33,8 @@ fn info(term: &str, cwd: &str) -> TermInfo {
         rows: 24,
         title: None,
         agent: None,
+        foreground_cwd: None,
+        group: None,
     }
 }
 
@@ -67,11 +71,13 @@ fn list_then_snapshot_reports_terminals_and_spaces_in_list_order() {
                 id: "/tmp/scratch".to_string(),
                 kind: SpaceKind::Folder,
                 terminals: vec![id("fake:c")],
+                name: "scratch".to_string(),
             },
             SpaceInfo {
                 id: "/work/repo".to_string(),
                 kind: SpaceKind::Repository,
                 terminals: vec![id("fake:b"), id("fake:a")],
+                name: "repo".to_string(),
             },
         ]
     );
@@ -664,4 +670,327 @@ fn terminal_state_reads_running_exited_and_unlisted() {
     assert_eq!(list.terminal_state(&id("fake:z")), None);
     list.apply_event(&TermEvent::Lost { id: id("fake:b") });
     assert_eq!(list.terminal_state(&id("fake:b")), None);
+}
+
+/// A terminal in a terminal manager's group `key`, named `"<space> / <tab>"` there.
+fn herdr_tab(term: &str, cwd: &str, now_in: Option<&str>, key: &str, place: &str) -> TermInfo {
+    let mut info = info(term, cwd);
+    let (space, tab) = place.split_once(" / ").expect("a place");
+    info.group = Some(TermGroup {
+        key: key.to_string(),
+        space_name: Some(space.to_string()),
+        tab_name: Some(tab.to_string()),
+    });
+    info.foreground_cwd = now_in.map(str::to_string);
+    info
+}
+
+fn snapshot_spaces(list: &TerminalList) -> Vec<(String, String, Vec<String>)> {
+    list.snapshot(None)
+        .spaces
+        .into_iter()
+        .map(|space| {
+            (
+                space.id,
+                space.name,
+                space.terminals.into_iter().map(|t| t.0).collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn snapshot_names_terminals_from_labels_where_and_argv() {
+    let mut list = list();
+    let mut named = info("fake:1", "/work/repo");
+    named.labels = [("name".to_string(), "build \u{202E}box".to_string())].into();
+    named.group = herdr_tab("fake:1", "/work/repo", None, "sp1", "repo / ignored").group;
+    let mut tab = herdr_tab("fake:2", "/work/repo", None, "sp1", "repo / OpenCode");
+    tab.argv = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "exec opencode".to_string(),
+    ];
+    let mut program = info("fake:3", "/work/repo");
+    program.argv = vec!["/usr/local/bin/claude".to_string()];
+    let mut bare = info("fake:4", "/work/repo");
+    bare.argv = Vec::new();
+    list.apply_list(&[named, tab, program, bare]);
+    let names: Vec<String> = list
+        .snapshot(None)
+        .terminals
+        .into_iter()
+        .map(|terminal| terminal.name)
+        .collect();
+    assert_eq!(names, ["build box", "OpenCode", "claude", "fake:4"]);
+    assert_eq!(
+        snapshot_spaces(&list),
+        [(
+            "/work/repo".to_string(),
+            "repo".to_string(),
+            vec![
+                "fake:1".to_string(),
+                "fake:2".to_string(),
+                "fake:3".to_string(),
+                "fake:4".to_string()
+            ]
+        )]
+    );
+}
+
+#[test]
+fn a_foreground_change_that_moves_no_space_tells_no_client() {
+    let mut list = list();
+    list.apply_list(&[
+        herdr_tab(
+            "fake:1",
+            "/work/repo",
+            Some("/work/repo"),
+            "sp1",
+            "repo / a",
+        ),
+        herdr_tab(
+            "fake:2",
+            "/work/repo",
+            Some("/work/repo"),
+            "sp1",
+            "repo / b",
+        ),
+    ]);
+    list.take_change();
+    list.apply_event(&TermEvent::Changed(herdr_tab(
+        "fake:2",
+        "/work/repo",
+        Some("/elsewhere"),
+        "sp1",
+        "repo / b",
+    )));
+    assert_eq!(list.take_change(), ListChange::None);
+    assert_eq!(
+        list.space_of_terminal(&id("fake:2")),
+        Some(SpaceId("/work/repo".to_string()))
+    );
+}
+
+#[test]
+fn a_foreground_change_that_moves_a_space_is_a_terminals_change() {
+    let mut list = list();
+    list.apply_list(&[
+        info("fake:0", "/work/repo"),
+        herdr_tab("fake:1", "/work/repo", Some("/work/repo"), "sp1", "app / a"),
+    ]);
+    list.take_change();
+    list.apply_event(&TermEvent::Changed(herdr_tab(
+        "fake:1",
+        "/work/repo",
+        Some("/work/app"),
+        "sp1",
+        "app / a",
+    )));
+    assert_eq!(list.take_change(), ListChange::Terminals);
+    assert_eq!(
+        snapshot_spaces(&list),
+        [
+            (
+                "/work/app".to_string(),
+                "app".to_string(),
+                vec!["fake:1".to_string()]
+            ),
+            (
+                "/work/repo".to_string(),
+                "repo".to_string(),
+                vec!["fake:0".to_string()]
+            ),
+        ]
+    );
+    assert!(list.space_listed(&SpaceId("/work/app".to_string())));
+    assert_eq!(
+        list.space_for_cwd("/work/app/src"),
+        Some(SpaceId("/work/app".to_string()))
+    );
+}
+
+#[test]
+fn an_exited_tab_counts_where_it_started() {
+    let mut list = list();
+    list.apply_list(&[herdr_tab(
+        "fake:1",
+        "/work/repo",
+        Some("/work/app"),
+        "sp1",
+        "app / a",
+    )]);
+    assert_eq!(
+        list.space_of_terminal(&id("fake:1")),
+        Some(SpaceId("/work/app".to_string()))
+    );
+    list.take_change();
+    list.apply_event(&TermEvent::Exited {
+        id: id("fake:1"),
+        exit_code: Some(0),
+    });
+    assert_eq!(list.take_change(), ListChange::Terminals);
+    assert_eq!(
+        list.space_of_terminal(&id("fake:1")),
+        Some(SpaceId("/work/repo".to_string()))
+    );
+}
+
+/// A new group renames terminals and may move them, so it is never a status-only change.
+#[test]
+fn a_change_of_group_alone_is_a_terminals_change() {
+    let mut list = list();
+    list.apply_list(&[herdr_tab("fake:1", "/work/repo", None, "sp1", "repo / a")]);
+    list.take_change();
+    list.apply_event(&TermEvent::Changed(herdr_tab(
+        "fake:1",
+        "/work/repo",
+        None,
+        "sp1",
+        "repo / b",
+    )));
+    assert_eq!(list.take_change(), ListChange::Terminals);
+    assert_eq!(list.snapshot(None).terminals[0].name, "b");
+}
+
+/// Feeds the list's departures, then its notes, into a bus at time `t`, as the server does.
+fn feed_moves(list: &mut TerminalList, bus: &mut EventBus, ids: &mut Counter, t: u64) {
+    let at = AppendTime {
+        now: Millis(t),
+        time_ms: t,
+    };
+    for departure in list.take_departures() {
+        bus.terminal_left(&departure.space, &departure.terminal, at);
+    }
+    feed(list, bus, ids, t);
+}
+
+fn working(progress: u8) -> AgentStatus {
+    AgentStatus {
+        progress: Some(progress),
+        ..status(AgentState::Working, 0)
+    }
+}
+
+fn statuses_in(bus: &EventBus, space: &str, terminal: &str) -> Vec<String> {
+    bus.read(&SpaceId(space.to_string()), None)
+        .events
+        .into_iter()
+        .filter(|event| event.topic == "agent.status" && event.payload.contains(terminal))
+        .map(|event| event.payload)
+        .collect()
+}
+
+/// The reviewed case: a tab's status is appended in A and a newer one waits; the tab's `cd`
+/// ties its group and moves it to B; the tab is then lost. A's bus gets a null status at the
+/// move and nothing of the tab afterwards, though the wait has long passed.
+#[test]
+fn a_move_drops_the_status_waiting_in_the_old_space() {
+    let mut list = list();
+    let mut bus = new_bus();
+    let mut ids = Counter(0);
+    let a = "/work/repo";
+    list.apply_list(&[
+        herdr_tab("fake:1", a, Some(a), "sp1", "repo / one"),
+        herdr_tab("fake:2", a, Some(a), "sp1", "repo / two"),
+    ]);
+    let tab = |now_in: &str, agent: AgentStatus| {
+        with_agent(
+            herdr_tab("fake:1", a, Some(now_in), "sp1", "repo / one"),
+            agent,
+        )
+    };
+    list.apply_event(&TermEvent::Changed(tab(a, working(10))));
+    feed_moves(&mut list, &mut bus, &mut ids, 0);
+    list.apply_event(&TermEvent::Changed(tab(a, working(20))));
+    feed_moves(&mut list, &mut bus, &mut ids, 10);
+    assert!(bus.next_deadline(Millis(10)).is_some(), "progress 20 waits");
+
+    list.apply_event(&TermEvent::Changed(tab("/work/app", working(20))));
+    let departures = list.take_departures();
+    assert_eq!(
+        departures,
+        [
+            Departure {
+                space: repo(),
+                terminal: id("fake:1")
+            },
+            Departure {
+                space: repo(),
+                terminal: id("fake:2")
+            },
+        ]
+    );
+    let at = AppendTime {
+        now: Millis(20),
+        time_ms: 20,
+    };
+    for departure in departures {
+        bus.terminal_left(&departure.space, &departure.terminal, at);
+    }
+    feed(&mut list, &mut bus, &mut ids, 20);
+    list.apply_event(&TermEvent::Lost { id: id("fake:1") });
+    feed_moves(&mut list, &mut bus, &mut ids, 30);
+    bus.flush(AppendTime {
+        now: Millis(10_000),
+        time_ms: 10_000,
+    });
+
+    let old = statuses_in(&bus, a, "fake:1");
+    assert_eq!(old.len(), 2, "{old:?}");
+    assert!(old[0].contains(r#""progress":10"#), "{old:?}");
+    assert_eq!(old[1], r#"{"terminal":"fake:1","status":null}"#);
+    assert_eq!(bus.next_deadline(Millis(10_000)), None);
+}
+
+/// A tab's exit changes its vote to the folder it started in, and that moves its group: every
+/// tab still listed leaves the old space, whose bus clears the status it last appended.
+#[test]
+fn an_exit_that_changes_the_winning_folder_clears_the_old_space() {
+    let mut list = list();
+    let mut bus = new_bus();
+    let mut ids = Counter(0);
+    let (a, b) = ("/work/repo", "/work/app");
+    list.apply_list(&[
+        herdr_tab("fake:1", b, Some(b), "sp1", "repo / one"),
+        herdr_tab("fake:2", b, Some(a), "sp1", "repo / two"),
+        herdr_tab("fake:3", a, Some(a), "sp1", "repo / three"),
+    ]);
+    assert_eq!(list.space_of_terminal(&id("fake:3")), Some(repo()));
+    list.apply_event(&TermEvent::Changed(with_agent(
+        herdr_tab("fake:3", a, Some(a), "sp1", "repo / three"),
+        working(10),
+    )));
+    feed_moves(&mut list, &mut bus, &mut ids, 0);
+
+    list.apply_event(&TermEvent::Exited {
+        id: id("fake:2"),
+        exit_code: Some(0),
+    });
+    assert_eq!(
+        list.space_of_terminal(&id("fake:3")),
+        Some(SpaceId(b.to_string()))
+    );
+    let left: Vec<String> = list
+        .take_departures()
+        .into_iter()
+        .inspect(|departure| assert_eq!(departure.space, repo()))
+        .map(|departure| departure.terminal.0)
+        .collect();
+    assert_eq!(left, ["fake:1", "fake:2", "fake:3"]);
+    for terminal in &left {
+        bus.terminal_left(
+            &repo(),
+            &TermId(terminal.clone()),
+            AppendTime {
+                now: Millis(5),
+                time_ms: 5,
+            },
+        );
+    }
+    assert_eq!(
+        statuses_in(&bus, a, "fake:3").last().map(String::as_str),
+        Some(r#"{"terminal":"fake:3","status":null}"#)
+    );
+    assert_eq!(statuses_in(&bus, a, "fake:1"), Vec::<String>::new());
 }

@@ -1,5 +1,6 @@
 //! The host's terminals and their spaces, as `terminals` snapshots report them.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use combine_protocol::{
@@ -8,6 +9,7 @@ use combine_protocol::{
 };
 
 use super::event_bus::{BuiltIn, BuiltInNote, StatusChange};
+use super::names::terminal_name;
 use super::spaces::Spaces;
 use crate::model::{
     AgentKind, AgentState, AgentStatus, RootKind, Space, SpaceId, TermEvent, TermInfo, TermState,
@@ -22,8 +24,17 @@ pub enum ListChange {
     None,
     /// Only `agent` or `title` of listed terminals changed.
     StatusOnly,
-    /// Anything else: terminals came, went or exited, or another field changed.
+    /// Anything else: terminals came, went or exited, another field changed, or a terminal
+    /// moved to another space.
     Terminals,
+}
+
+/// A listed terminal that was placed in `space` and now is in another: a terminal of a group
+/// whose folder changed, by its own move or by its group's vote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Departure {
+    pub space: SpaceId,
+    pub terminal: TermId,
 }
 
 /// What the backend last told the daemon about its terminals, and whether that
@@ -35,6 +46,7 @@ pub struct TerminalList {
     changed: ListChange,
     agent_state: bool,
     notes: Vec<BuiltInNote>,
+    departures: Vec<Departure>,
 }
 
 impl TerminalList {
@@ -47,6 +59,7 @@ impl TerminalList {
             changed: ListChange::None,
             agent_state: true,
             notes: Vec::new(),
+            departures: Vec::new(),
         }
     }
 
@@ -78,7 +91,6 @@ impl TerminalList {
     /// Replaces the table with the backend's list, in its order. The first of any duplicate IDs wins.
     /// It notes nothing: what the list held at start is not an event.
     pub fn apply_list(&mut self, list: &[TermInfo]) {
-        self.spaces.apply_list(list);
         self.terminals.clear();
         for info in list {
             if !self.terminals.iter().any(|known| known.id == info.id) {
@@ -86,15 +98,49 @@ impl TerminalList {
                 self.terminals.push(stored);
             }
         }
+        self.place();
         self.mark(ListChange::Terminals);
+    }
+
+    /// Places the list again and notes each terminal still listed that moved to another space.
+    fn place(&mut self) {
+        let before: BTreeMap<&str, SpaceId> = self
+            .terminals
+            .iter()
+            .filter_map(|info| Some((info.id.0.as_str(), self.spaces.space_of(&info.id)?.clone())))
+            .collect();
+        let mut departures = Vec::new();
+        self.spaces.apply_list(&self.terminals);
+        for info in &self.terminals {
+            let (Some(was), Some(now)) = (
+                before.get(info.id.0.as_str()),
+                self.spaces.space_of(&info.id),
+            ) else {
+                continue;
+            };
+            if was != now {
+                departures.push(Departure {
+                    space: was.clone(),
+                    terminal: info.id.clone(),
+                });
+            }
+        }
+        self.departures.extend(departures);
+    }
+
+    /// The terminals that left a space for another since the last call, in list order.
+    pub fn take_departures(&mut self) -> Vec<Departure> {
+        std::mem::take(&mut self.departures)
     }
 
     /// `Created` and `Changed` replace a known terminal in place and append an unknown one,
     /// `Exited` keeps it with its exit code and no agent status and `Lost` removes it, whether
     /// it ran or had exited (the backend removed it, so a pinned tab reads as gone).
     /// `Restarted` changes nothing. A `Changed` that touches only `agent` or `title` of a
-    /// known terminal is [`ListChange::StatusOnly`]; everything else is
-    /// [`ListChange::Terminals`].
+    /// known terminal is [`ListChange::StatusOnly`], and one that touches only its foreground
+    /// folder is [`ListChange::None`]; everything else is [`ListChange::Terminals`]. Spaces are
+    /// worked out again after each event, and an event that changes them, moving a terminal or
+    /// renaming a space, is [`ListChange::Terminals`] whatever it touched.
     ///
     /// Each event also notes what it means for the space the terminal was placed in (see
     /// [`take_notes`](Self::take_notes)).
@@ -106,7 +152,7 @@ impl TerminalList {
             .iter()
             .find(|known| known.id == *id)
             .map(|known| (known.state.clone(), known.agent.clone()));
-        self.spaces.apply_event(event);
+        let spaces_before = self.spaces.spaces().to_vec();
         let change = match event {
             TermEvent::Created(info) => {
                 self.replace_or_push(info);
@@ -116,7 +162,9 @@ impl TerminalList {
                 let stored = self.stored(info);
                 match self.terminals.iter_mut().find(|known| known.id == info.id) {
                     Some(known) => {
-                        let change = if status_only(known, &stored) {
+                        let change = if foreground_only(known, &stored) {
+                            ListChange::None
+                        } else if status_only(known, &stored) {
                             ListChange::StatusOnly
                         } else {
                             ListChange::Terminals
@@ -135,7 +183,7 @@ impl TerminalList {
                     info.state = TermState::Exited {
                         exit_code: *exit_code,
                     };
-                    info.agent = None;
+                    info.normalize();
                 }
                 ListChange::Terminals
             }
@@ -145,7 +193,7 @@ impl TerminalList {
             }
             TermEvent::Restarted { id } => {
                 if before.is_some() {
-                    let space = self.spaces.space_of(id).cloned().or(before_space);
+                    let space = self.spaces.space_of(id).cloned();
                     if let Some(space) = space {
                         self.notes.push(BuiltInNote {
                             space,
@@ -157,6 +205,12 @@ impl TerminalList {
                 }
                 return;
             }
+        };
+        self.place();
+        let change = if self.spaces.spaces() == spaces_before {
+            change
+        } else {
+            change.max(ListChange::Terminals)
         };
         let space = self.spaces.space_of(id).cloned().or(before_space);
         if let Some(space) = space {
@@ -261,8 +315,8 @@ impl TerminalList {
     pub fn space_ids(&self) -> Vec<SpaceId> {
         self.spaces
             .spaces()
-            .into_iter()
-            .map(|space| space.id)
+            .iter()
+            .map(|space| space.id.clone())
             .collect()
     }
 
@@ -325,7 +379,7 @@ impl TerminalList {
                 .iter()
                 .map(|info| terminal_info(info, subscribed(&info.id)))
                 .collect(),
-            spaces: self.spaces.spaces().into_iter().map(space_info).collect(),
+            spaces: self.spaces.spaces().iter().map(space_info).collect(),
             backend: self.backend.clone(),
         }
     }
@@ -355,6 +409,7 @@ fn terminal_info(info: &TermInfo, subscribed: Option<SubscriptionDelivery>) -> T
         title: info.title.clone(),
         agent: info.agent.as_ref().map(agent_info),
         subscribed,
+        name: terminal_name(info),
     }
 }
 
@@ -383,8 +438,8 @@ pub(super) fn agent_info(status: &AgentStatus) -> AgentInfo {
     }
 }
 
-/// Whether `old` and `new` differ in nothing but `title` and `agent`. Each field is named, so a
-/// field added to `TermInfo` fails to compile here until it is placed.
+/// Whether `old` and `new` differ in nothing but `title`, `agent` and `foreground_cwd`. Each
+/// field is named, so a field added to `TermInfo` fails to compile here until it is placed.
 fn status_only(old: &TermInfo, new: &TermInfo) -> bool {
     let TermInfo {
         id,
@@ -396,6 +451,8 @@ fn status_only(old: &TermInfo, new: &TermInfo) -> bool {
         rows,
         title: _,
         agent: _,
+        foreground_cwd: _,
+        group,
     } = old;
     *id == new.id
         && *cwd == new.cwd
@@ -404,16 +461,26 @@ fn status_only(old: &TermInfo, new: &TermInfo) -> bool {
         && *labels == new.labels
         && *cols == new.cols
         && *rows == new.rows
+        && *group == new.group
 }
 
-fn space_info(space: Space) -> SpaceInfo {
+/// Whether `old` and `new` differ in `foreground_cwd`, which no client is sent, and nothing else.
+fn foreground_only(old: &TermInfo, new: &TermInfo) -> bool {
+    old.foreground_cwd != new.foreground_cwd
+        && status_only(old, new)
+        && old.title == new.title
+        && old.agent == new.agent
+}
+
+fn space_info(space: &Space) -> SpaceInfo {
     SpaceInfo {
-        id: space.id.0,
+        id: space.id.0.clone(),
         kind: match space.kind {
             RootKind::Repository => SpaceKind::Repository,
             RootKind::Worktree => SpaceKind::Worktree,
             RootKind::Folder => SpaceKind::Folder,
         },
-        terminals: space.terminals,
+        terminals: space.terminals.clone(),
+        name: space.name.clone(),
     }
 }

@@ -1411,6 +1411,11 @@ impl EventDelivery {
         });
     }
 
+    /// The spaces some subscription was made in.
+    pub fn subscribed_spaces(&self) -> impl Iterator<Item = &SpaceId> + '_ {
+        self.subs.values().map(|sub| &sub.space)
+    }
+
     /// The topics of `space` that subscriptions name, each with the terminals that listen.
     /// A built-in topic is listed when a pattern matches it; an exact `agent/` pattern lists its
     /// own topic; a prefix pattern adds its terminal to every listed topic it matches and lists
