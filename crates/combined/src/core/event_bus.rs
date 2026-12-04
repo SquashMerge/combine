@@ -59,6 +59,24 @@ pub struct EventLimits {
     pub payload_max: usize,
     /// The most bytes of a `list_event_topics` result.
     pub list_topics_max: usize,
+    /// How many events an `events/poll` returns when `maxEvents` is absent.
+    pub poll_events_default: usize,
+    /// The most events an `events/poll` may ask for.
+    pub poll_events_max: usize,
+    /// The bytes an `events/poll` result stays under.
+    pub poll_result_max: usize,
+    /// The `nextPollMs` an `events/poll` answers.
+    pub next_poll_ms: u64,
+    /// How many event streams one channel holds.
+    pub streams_per_channel: usize,
+    /// The least `heartbeatMs` an event stream accepts; a smaller one is raised to it.
+    pub heartbeat_min_ms: u64,
+    /// The most `heartbeatMs` an event stream accepts; a larger one is cut to it.
+    pub heartbeat_max_ms: u64,
+    /// The `heartbeatMs` of an event stream that names none.
+    pub heartbeat_default_ms: u64,
+    /// The bytes of event stream notifications one connection takes in one flush.
+    pub stream_flush_bytes: usize,
 }
 
 impl Default for EventLimits {
@@ -76,6 +94,15 @@ impl Default for EventLimits {
             emit_burst: 20,
             payload_max: 16_384,
             list_topics_max: 786_432,
+            poll_events_default: 50,
+            poll_events_max: 256,
+            poll_result_max: 786_432,
+            next_poll_ms: 2_000,
+            streams_per_channel: 16,
+            heartbeat_min_ms: 5_000,
+            heartbeat_max_ms: 300_000,
+            heartbeat_default_ms: 30_000,
+            stream_flush_bytes: 1_048_576,
         }
     }
 }
@@ -630,6 +657,16 @@ struct SpaceBus {
     status: BTreeMap<String, StatusSlot>,
 }
 
+impl SpaceBus {
+    /// Whether `cursor` is of another epoch, from before the ring's oldest event, or past its
+    /// newest.
+    fn behind(&self, cursor: EventCursor) -> bool {
+        let oldest = self.ring.front().map_or(self.next_seq, |(_, e)| e.seq);
+        let newest = self.next_seq - 1;
+        cursor.epoch != self.epoch || cursor.seq.saturating_add(1) < oldest || cursor.seq > newest
+    }
+}
+
 /// Whether `new` differs from `old` in presence, state or kind. Anything else that differs is a
 /// text change.
 fn state_change(old: &Option<AgentStatus>, new: &Option<AgentStatus>) -> bool {
@@ -817,12 +854,7 @@ impl EventBus {
         let (events, missed) = match after {
             None => (whole(), false),
             Some(cursor) => {
-                let oldest = bus.ring.front().map_or(bus.next_seq, |(_, e)| e.seq);
-                let newest = bus.next_seq - 1;
-                if cursor.epoch != bus.epoch
-                    || cursor.seq.saturating_add(1) < oldest
-                    || cursor.seq > newest
-                {
+                if bus.behind(cursor) {
                     (whole(), true)
                 } else {
                     let rest = bus
@@ -841,6 +873,13 @@ impl EventBus {
             events,
             missed,
         }
+    }
+
+    /// Whether `cursor` has missed events of `space`: the space has no bus, the cursor is of
+    /// another epoch, it is from before the ring's oldest event, or past its newest. These are
+    /// the cases in which `read` marks its result `missed`.
+    pub fn behind(&self, space: &SpaceId, cursor: EventCursor) -> bool {
+        self.spaces.get(space).is_none_or(|bus| bus.behind(cursor))
     }
 
     /// The topics of `space`, with no one listening.

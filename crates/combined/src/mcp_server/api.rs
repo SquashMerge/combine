@@ -3,8 +3,9 @@
 use combine_protocol::{DroppedNotice, TermId};
 
 use crate::core::{
-    ClientRender, EmitRefusal, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    PluginPanelStatus, RefreshRefusal, Refreshed, SubscribeRefusal, Subscribed, TopicList,
+    ClientRender, EmitRefusal, EventPoll, PanelApiError, PanelCreate, PanelList, PanelUpdate,
+    PanelView, PluginPanelStatus, RefreshRefusal, Refreshed, SubscribeRefusal, Subscribed,
+    TopicList,
 };
 use crate::model::EventCursor;
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
@@ -34,6 +35,11 @@ pub trait PanelApi {
     }
     /// The space's event topics.
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// Reads the space's bus for an `events/poll`: its head, creating the bus when it has none,
+    /// and the events after `after`.
+    fn poll_events(&self, _after: Option<EventCursor>) -> Result<EventPoll, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
     /// Subscribes `terminal` to the space's events as prompts typed into it, replacing any

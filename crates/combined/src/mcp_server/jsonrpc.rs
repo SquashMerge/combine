@@ -14,6 +14,8 @@ pub(super) const METHOD_NOT_FOUND: i32 = -32601;
 pub(super) const INVALID_PARAMS: i32 = -32602;
 pub(super) const INTERNAL_ERROR: i32 = -32603;
 pub(super) const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
+pub(super) const UNKNOWN_NAME: i32 = -32023;
+pub(super) const UNSUPPORTED_FEATURE: i32 = -32026;
 
 /// The most serde text an error reply echoes.
 pub(super) const SERDE_TEXT_MAX: usize = 256;

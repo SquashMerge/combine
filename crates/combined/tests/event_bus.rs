@@ -473,6 +473,35 @@ fn a_cursor_past_the_head_is_missed() {
 }
 
 #[test]
+fn behind_agrees_with_read_missed() {
+    let (bus, epoch) = five_in_a_ring_of_three();
+    let cursors = [
+        EventCursor { epoch, seq: 0 },
+        EventCursor { epoch, seq: 1 },
+        EventCursor { epoch, seq: 2 },
+        EventCursor { epoch, seq: 5 },
+        EventCursor { epoch, seq: 6 },
+        EventCursor {
+            epoch: epoch + 1,
+            seq: 4,
+        },
+    ];
+    for cursor in cursors {
+        assert_eq!(
+            bus.behind(&space("a"), cursor),
+            bus.read(&space("a"), Some(cursor)).missed,
+            "{cursor:?}"
+        );
+    }
+    let cursor = EventCursor { epoch, seq: 0 };
+    assert!(bus.behind(&space("none"), cursor));
+    assert_eq!(
+        bus.behind(&space("none"), cursor),
+        bus.read(&space("none"), Some(cursor)).missed
+    );
+}
+
+#[test]
 fn a_space_without_a_bus_reads_empty() {
     let bus = bus(EventLimits::default());
     let read = bus.read(&space("a"), None);
