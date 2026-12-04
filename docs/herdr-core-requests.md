@@ -118,6 +118,36 @@ A RESYNC frame (a new kind, for example 7) on the viewer's channel, **immediatel
 
 Related: #233 (attach has no resume position), #232 (the paint isn't one synchronized update).
 
+## 3. Publish the resolved look (herdr app)
+
+This request is for the herdr app, not herdr-core, and is not filed yet.
+
+### Today
+
+Combine follows herdr's look by reading herdr's client config files and re-implementing how herdr resolves them (SPEC.md, "Look: themes and fonts"). Its four presets are copies of herdr's and can drift; the colours a custom theme doesn't give are derived by an approximation, within 2 per channel; and herdr's layout options are ignored.
+
+### The request
+
+herdr writes `<herdr home>/theme.json` atomically on each look change:
+
+```json
+{ "version": 1, "layout": "...", "light": false, "colors": { "...": "..." },
+  "font": "...", "font_size": 14, "zoom": 1, "font_weight": 500, "font_weight_bold": 700,
+  "ui_font": "...", "terminal_line_height": 1, "terminal_cell_width": 1, "minimum_contrast": 1 }
+```
+
+`colors` holds all 42 resolved colours, as `theme()` returns them. Or herdr exposes an equivalent local call that returns the same values.
+
+### Acceptance
+
+1. The `colors` equal what `theme()` returns for the shown layout, appearance and options.
+2. The file is written to a temporary file and renamed, so a reader never sees a partial file.
+3. It updates on a layout switch, on the theme picker, on an appearance flip and on a settings edit.
+
+### Effect
+
+Combine reads the file and drops its preset copies and its derivation, and follows layout options too.
+
 ## Not requested
 
 Combine accepts the rest of what M0 found and works around one item:
