@@ -169,7 +169,7 @@ mod tests {
         assert_eq!((first.revision, first.status), (1, HerdrStatus::Present));
         assert_eq!(first.home, "~/herdr");
 
-        write(&herdr, "settings.json", r#"{"font_size": 18}"#);
+        write(&herdr, "settings.json", r#"{"font_size": 18.5}"#);
         let changed = received
             .recv_timeout(Duration::from_secs(30))
             .expect("a change");

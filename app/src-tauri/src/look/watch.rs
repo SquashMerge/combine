@@ -370,12 +370,12 @@ mod tests {
         );
         armed.store(true, Ordering::SeqCst);
 
-        write(&home.path, "settings.json", r#"{"font_size": 15}"#);
+        write(&home.path, "settings.json", r#"{"font_size": 15.5}"#);
         assert_eq!(poller.poll_once(), None, "a change is pending");
         let during = poller.poll_once().expect("the quiet check reads");
         assert_eq!(
             look_of(&during).font_size,
-            Some(15.0),
+            Some(15.5),
             "the read saw the first edit"
         );
         assert_eq!(
@@ -642,11 +642,11 @@ mod tests {
             },
         )
         .expect("thread");
-        write(&home.path, "settings.json", r#"{"font_size": 17}"#);
+        write(&home.path, "settings.json", r#"{"font_size": 17.5}"#);
         let report = received
             .recv_timeout(Duration::from_secs(30))
             .expect("a published report");
-        assert_eq!(look_of(&report).font_size, Some(17.0));
+        assert_eq!(look_of(&report).font_size, Some(17.5));
         watcher.stop();
         assert!(
             received.recv_timeout(Duration::from_secs(30)).is_err(),

@@ -353,6 +353,27 @@ pub fn check_settings(value: &Value) -> Result<(), SettingsError> {
     check_number(root, "minimum_contrast")
 }
 
+/// `version` as any number equal to 1, so `1.0` loads as `check_settings` accepts it.
+fn version_from_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let number = f64::deserialize(d)?;
+    if number == f64::from(VERSION) {
+        Ok(VERSION)
+    } else {
+        Err(serde::de::Error::custom("version must be 1"))
+    }
+}
+
+/// Writes a whole number as an integer (`500`, not `500.0`) and any other as a float.
+fn whole_as_integer<S: serde::Serializer>(value: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(n) if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 => {
+            s.serialize_i64(*n as i64)
+        }
+        Some(n) => s.serialize_f64(*n),
+        None => s.serialize_none(),
+    }
+}
+
 /// A theme as herdr shapes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeFile {
@@ -378,6 +399,7 @@ pub enum ThemeChoice {
 /// absent when saved. The numbers are f64, so `500.0` and `500` load the same.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(deserialize_with = "version_from_number")]
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_herdr: Option<bool>,
@@ -387,19 +409,43 @@ pub struct AppSettings {
     pub themes: Option<BTreeMap<String, ThemeFile>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "whole_as_integer"
+    )]
     pub font_size: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "whole_as_integer"
+    )]
     pub font_weight: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "whole_as_integer"
+    )]
     pub font_weight_bold: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_font: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "whole_as_integer"
+    )]
     pub terminal_line_height: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "whole_as_integer"
+    )]
     pub terminal_cell_width: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "whole_as_integer"
+    )]
     pub minimum_contrast: Option<f64>,
 }
 
@@ -439,6 +485,8 @@ pub fn parse_settings(bytes: &[u8]) -> Result<AppSettings, SettingsError> {
 #[cfg(test)]
 mod tests {
     use super::super::testing::same_json;
+    use serde_json::json;
+
     use super::*;
 
     fn fixture(name: &str) -> Value {
@@ -487,6 +535,76 @@ mod tests {
             let written = serde_json::to_value(&settings).expect("serialize");
             assert!(same_json(&written, &load["settings"]), "{name}: {written}");
         }
+    }
+
+    #[test]
+    fn validation_order_is_pinned_with_several_violations() {
+        let themes_bad = json!({"midnight": {"background": "blue", "ansi": []}});
+        let all_bad = |without: &[&str]| {
+            let mut value = json!({
+                "version": 2, "follow_herdr": "yes", "themes": themes_bad, "theme": "nope",
+                "font": "A,B", "font_size": 1, "font_weight": 50, "font_weight_bold": 50,
+                "ui_font": "A,B", "terminal_line_height": 9, "terminal_cell_width": 9,
+                "minimum_contrast": 99, "zzz": 1
+            });
+            let valid = json!({
+                "version": 1, "follow_herdr": true, "theme": "graphite", "font": "A",
+                "font_size": 15, "font_weight": 500, "font_weight_bold": 700, "ui_font": "A",
+                "terminal_line_height": 1, "terminal_cell_width": 1, "minimum_contrast": 1
+            });
+            let object = value.as_object_mut().expect("object");
+            for key in without {
+                match valid.get(*key) {
+                    Some(fixed) => object.insert((*key).to_string(), fixed.clone()),
+                    None => object.remove(*key),
+                };
+            }
+            check_settings(&value).expect_err("a violation").field
+        };
+        let mut gone: Vec<&str> = Vec::new();
+        let expected = [
+            ("zzz", "zzz"),
+            ("version", "version"),
+            ("follow_herdr", "follow_herdr"),
+            ("themes", "themes.midnight.background"),
+            ("theme", "theme"),
+            ("font", "font"),
+            ("font_size", "font_size"),
+            ("font_weight", "font_weight"),
+            ("font_weight_bold", "font_weight_bold"),
+            ("ui_font", "ui_font"),
+            ("terminal_line_height", "terminal_line_height"),
+            ("terminal_cell_width", "terminal_cell_width"),
+            ("minimum_contrast", "minimum_contrast"),
+        ];
+        assert_eq!(check_settings(&json!([1])).expect_err("root").field, "");
+        for (removed, first) in expected {
+            assert_eq!(all_bad(&gone), first, "after removing {gone:?}");
+            gone.push(removed);
+        }
+    }
+
+    #[test]
+    fn whole_numbers_load_and_write_as_integers() {
+        for text in [
+            r#"{"version": 1.0}"#,
+            r#"{"version": 1.0, "font_weight": 500.0}"#,
+        ] {
+            let settings = parse_settings(text.as_bytes()).expect(text);
+            assert_eq!(settings.version, 1);
+        }
+        let settings =
+            parse_settings(br#"{"version": 1.0, "font_weight": 500.0, "font_size": 15.5}"#)
+                .expect("parses");
+        let written = serde_json::to_string(&settings).expect("serialize");
+        assert_eq!(
+            written,
+            r#"{"version":1,"font_size":15.5,"font_weight":500}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&AppSettings::empty()).expect("serialize"),
+            r#"{"version":1}"#
+        );
     }
 
     #[test]

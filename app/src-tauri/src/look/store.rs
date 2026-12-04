@@ -346,6 +346,32 @@ mod tests {
     }
 
     #[test]
+    fn whole_number_spellings_load_without_error() {
+        for text in [
+            r#"{"version": 1.0}"#,
+            r#"{"version": 1.0, "font_weight": 500.0}"#,
+        ] {
+            let dir = TestDir::new();
+            let store = store_in(&dir);
+            fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
+            fs::write(store.path(), text).expect("write");
+            let view = store.load();
+            assert_eq!(view.error, None, "{text}");
+            assert_eq!(view.settings.version, 1);
+            store.save(&view.settings, false).expect("save");
+            let written = fs::read_to_string(store.path()).expect("text");
+            assert!(
+                written.contains("\"version\": 1,") || written.contains("\"version\": 1\n"),
+                "{written}"
+            );
+            assert!(
+                !written.contains("1.0") && !written.contains("500.0"),
+                "{written}"
+            );
+        }
+    }
+
+    #[test]
     fn missing_file_loads_version_only() {
         let dir = TestDir::new();
         let view = store_in(&dir).load();
