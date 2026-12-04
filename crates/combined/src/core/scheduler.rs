@@ -622,6 +622,10 @@ struct PanelSched {
     trigger: Option<TriggerEvent>,
     /// An Events panel's projection: wanted, or being made off the server loop.
     projection: ProjectionState,
+    /// Whether the waiting run was admitted only automatically (its interval came round, or an
+    /// event matched): such a run waits while its space is inactive. A request, a first load or
+    /// a changed input clears it.
+    automatic: bool,
 }
 
 /// Where an Events panel's projection stands. A request that comes while one is being made
@@ -690,6 +694,18 @@ struct RunSlot {
     /// The event the run was admitted for, kept for a push-back.
     trigger: Option<TriggerEvent>,
     recent_through: Option<EventCursor>,
+    /// Whether the run was admitted only automatically, kept for a push-back.
+    automatic: bool,
+}
+
+/// Why a run was admitted: automatic work (an interval came round, an event matched) waits
+/// while its space is inactive; anything else is a request and runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// A request: `refresh_panel`, a stream's reload, an approval, a first load, a changed input.
+    Request,
+    /// An interval or a matching event.
+    Automatic,
 }
 
 /// The run scheduler. See the module docs.
@@ -979,6 +995,15 @@ impl Scheduler {
             .filter(|space| !active.contains(*space))
             .cloned()
             .collect();
+        // Automatic runs handed to the engine but maybe not started are withdrawn, as for a
+        // changed input: one the engine hasn't started comes back skipped and waits again,
+        // held, at its place; one already going finishes.
+        for (ticket, slot) in self.running.iter_mut() {
+            if slot.automatic && !slot.withdrawn && self.inactive.contains(&slot.space) {
+                slot.withdrawn = true;
+                self.effects.push(SchedulerEffect::Cancel(*ticket));
+            }
+        }
     }
 
     /// The spaces whose interval and event-triggered runs wait.
@@ -1260,6 +1285,7 @@ impl Scheduler {
                                 gate: EventGate::default(),
                                 trigger: None,
                                 projection: ProjectionState::default(),
+                                automatic: false,
                             },
                         );
                     }
@@ -1415,7 +1441,7 @@ impl Scheduler {
             });
         }
         let key = (space.clone(), panel.to_owned());
-        self.admit(&key, Priority::Jump);
+        self.admit(&key, Priority::Jump, Cause::Request);
         self.pump(now);
         let entry = self.panel(&key).ok_or(RefreshRefusal::NotPluginPanel)?;
         Ok(Refreshed {
@@ -1505,6 +1531,9 @@ impl Scheduler {
             };
             sp.ring_head = bus.head(space);
             if self.inactive.contains(space) {
+                // The first sight of the space is its baseline, as for an active one; after
+                // that the cursor stays still until the space is used again.
+                sp.events.anchor(bus, space);
                 continue;
             }
             let Some(sp) = self.spaces.get_mut(space) else {
@@ -1539,7 +1568,7 @@ impl Scheduler {
                     }
                 }
                 for id in admitted {
-                    self.admit(&(space.clone(), id), Priority::Jump);
+                    self.admit(&(space.clone(), id), Priority::Jump, Cause::Automatic);
                 }
             }
         }
@@ -1818,7 +1847,7 @@ impl Scheduler {
         };
         panel.prev_runnable_hash = hash;
         if let Some(priority) = admit {
-            self.admit(key, priority);
+            self.admit(key, priority, Cause::Request);
         }
     }
 
@@ -1882,7 +1911,7 @@ impl Scheduler {
 
     /// Queues a run of the panel at `priority`, or raises the run it has waiting. A run that
     /// joins a priority takes a new stamp; one already waiting at that priority keeps its place.
-    fn admit(&mut self, key: &Key, priority: Priority) {
+    fn admit(&mut self, key: &Key, priority: Priority, cause: Cause) {
         if self.admit_projection(key) {
             return;
         }
@@ -1894,6 +1923,12 @@ impl Scheduler {
         panel.generation += 1;
         panel.due = None;
         let waiting = panel.queued.or(panel.deferred);
+        let automatic = cause == Cause::Automatic;
+        panel.automatic = if waiting.is_some() {
+            panel.automatic && automatic
+        } else {
+            automatic
+        };
         let was_deferred = panel.deferred.is_some();
         let level = waiting.map_or(priority, |at| at.max(priority));
         if waiting == Some(level) && !was_deferred {
@@ -2018,11 +2053,12 @@ impl Scheduler {
             .iter()
             .filter(|(_, key)| self.panel(key).and_then(|panel| panel.deferred) == Some(priority))
             .map(|(stamp, key)| (*stamp, key, true));
-        for (stamp, (space, _), from_deferred) in queued.chain(deferred) {
+        for (stamp, key, from_deferred) in queued.chain(deferred) {
+            let space = &key.0;
             let ok = *ready
                 .entry(space.clone())
                 .or_insert_with(|| self.space_ready(space));
-            if !ok {
+            if !ok || self.held(key) {
                 continue;
             }
             let best = oldest
@@ -2047,6 +2083,12 @@ impl Scheduler {
             panel.deferred = None;
         }
         Some((key, stamp))
+    }
+
+    /// Whether the panel's waiting run is automatic work of an inactive space: it stays where it
+    /// is, at its place, until the space is used again.
+    fn held(&self, key: &Key) -> bool {
+        self.inactive.contains(&key.0) && self.panel(key).is_some_and(|panel| panel.automatic)
     }
 
     /// The next run to dispatch, taken out of its list. Jumps go first, then interval refreshes,
@@ -2117,6 +2159,7 @@ impl Scheduler {
         };
         panel.running = Some((ticket, panel.generation));
         let generation = panel.generation;
+        let automatic = panel.automatic;
         sp.running += 1;
         self.next_ticket += 1;
         self.running.insert(
@@ -2132,6 +2175,7 @@ impl Scheduler {
                 withdrawn: false,
                 trigger,
                 recent_through,
+                automatic,
             },
         );
         match priority {
@@ -2221,6 +2265,7 @@ impl Scheduler {
             panel.queued = Some(slot.priority);
             panel.stamp = slot.stamp;
             panel.trigger = slot.trigger.clone();
+            panel.automatic = slot.automatic;
         }
         self.queue[slot.priority.index()].insert(slot.stamp, key);
         self.overflow();
@@ -2423,7 +2468,7 @@ impl Scheduler {
             })
             .collect();
         for key in &due {
-            self.admit(key, Priority::Interval);
+            self.admit(key, Priority::Interval, Cause::Automatic);
         }
         self.pump(now);
     }

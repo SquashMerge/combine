@@ -18,8 +18,7 @@ use super::panel_calls::PanelHandle;
 use crate::core::{
     sample_lines_json, CallerMatch, ClientRender, ConnectionId, EmitRefusal, EventLimits,
     PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginPanelStatus,
-    RefreshRefusal, Refreshed,
-    ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
+    RefreshRefusal, Refreshed, ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
 use crate::model::{EventCursor, SpaceId};
@@ -186,7 +185,7 @@ impl McpLink {
 
     /// The space the channel answers for now.
     pub(super) fn space(&self) -> SpaceId {
-        self.space.get()
+        self.space.latest()
     }
 
     /// Sets the closed flag: the tool thread runs nothing more.
@@ -506,6 +505,110 @@ mod tests {
             },
             Arc::new(StderrAudit),
         )
+    }
+
+    /// An API on the channel's space that moves the channel to `/elsewhere` during its first
+    /// call, as the server loop does when the terminal moves, and records the space each call
+    /// was made in.
+    struct MovingApi {
+        space: ChannelSpace,
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl MovingApi {
+        fn note<T>(&self, answer: T) -> T {
+            self.seen.lock().unwrap().push(self.space.get().0);
+            self.space.set(SpaceId("/elsewhere".to_string()));
+            answer
+        }
+    }
+
+    impl PanelApi for MovingApi {
+        fn create(&self, _: PanelCreate) -> Result<PanelView, PanelApiError> {
+            self.note(Err(PanelApiError::Stopped))
+        }
+
+        fn update(&self, _: &str, _: PanelUpdate) -> Result<PanelView, PanelApiError> {
+            self.note(Err(PanelApiError::Stopped))
+        }
+
+        fn remove(&self, _: &str) -> Result<PanelView, PanelApiError> {
+            self.note(Err(PanelApiError::Stopped))
+        }
+
+        fn status(&self, _: &str) -> Result<PanelView, PanelApiError> {
+            self.note(Err(PanelApiError::Stopped))
+        }
+
+        fn list(&self) -> Result<PanelList, PanelApiError> {
+            self.note(Err(PanelApiError::Stopped))
+        }
+
+        fn render_status(&self, _: &str) -> Result<Vec<ClientRender>, PanelApiError> {
+            self.note(Err(PanelApiError::Stopped))
+        }
+
+        fn emit(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&TermId>,
+        ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
+            self.note(Ok(Ok(EventCursor { epoch: 7, seq: 1 })))
+        }
+    }
+
+    struct Lines(Mutex<Vec<String>>);
+
+    impl McpAudit for Lines {
+        fn record(&self, line: &str) {
+            self.0.lock().unwrap().push(line.to_string());
+        }
+    }
+
+    /// One request acts on the space pinned when it started: a move while it runs changes
+    /// neither the space of its calls, nor its reply, nor its audit line. The next request
+    /// takes the new space.
+    #[test]
+    fn a_move_during_a_request_leaves_the_request_in_its_space() {
+        let space = ChannelSpace::new(SpaceId("/work".to_string()));
+        let audit = Arc::new(Lines(Mutex::new(Vec::new())));
+        let server = McpServer::new(
+            ResolvedCaller {
+                space: SpaceId("/work".to_string()),
+                slot: None,
+                by: CallerMatch::Terminal,
+                terminal: Some(TermId("hc:t1".to_string())),
+            },
+            McpOptions {
+                wait: Duration::from_millis(50),
+                poll: Duration::from_millis(5),
+            },
+            audit.clone(),
+        )
+        .with_space(space.clone());
+        let api = MovingApi {
+            space,
+            seen: Mutex::new(Vec::new()),
+        };
+        let closed = AtomicBool::new(false);
+        let emit = call(1, "emit_event", r#"{"topic":"agent/x","payload":{}}"#);
+        let reply = server.handle(emit.as_str(), &api, &closed).unwrap();
+        assert!(
+            reply.as_str().contains(r#"\"space\":\"/work\""#),
+            "{}",
+            reply.as_str()
+        );
+        assert!(audit.0.lock().unwrap()[0].contains(r#"space="/work""#));
+
+        let again = call(2, "emit_event", r#"{"topic":"agent/x","payload":{}}"#);
+        let reply = server.handle(again.as_str(), &api, &closed).unwrap();
+        assert!(
+            reply.as_str().contains(r#"\"space\":\"/elsewhere\""#),
+            "{}",
+            reply.as_str()
+        );
+        assert_eq!(*api.seen.lock().unwrap(), ["/work", "/elsewhere"]);
     }
 
     /// Runs `message` on a channel whose connection closes during the call, and returns how

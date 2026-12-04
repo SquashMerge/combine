@@ -413,6 +413,16 @@ impl TriggerCursor {
             .collect()
     }
 
+    /// Anchors at the bus's head, as the first [`advance`](Self::advance) does, when the
+    /// cursor isn't anchored yet; an anchored cursor stays where it is. The scheduler takes
+    /// its first sight of a space this way while the space is inactive, so the events that come
+    /// while it waits are read once it is used again.
+    pub fn anchor(&mut self, bus: &EventBus, space: &SpaceId) {
+        if self.state == CursorState::Unanchored {
+            self.state = CursorState::Anchored(bus.head(space));
+        }
+    }
+
     /// Where the cursor has read to, `None` before it anchors or while the space had no bus.
     pub fn position(&self) -> Option<EventCursor> {
         match self.state {

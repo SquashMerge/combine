@@ -77,34 +77,61 @@ pub struct McpOptions {
     pub poll: Duration,
 }
 
-/// The space an MCP channel answers for now, shared by its tool thread and the server loop. A
-/// channel opened for a verified terminal follows that terminal: the server loop sets the space
-/// the terminal is listed in after each change to the list. Any other channel keeps the space it
-/// was opened in. Each call reads it when it runs.
+/// The space an MCP channel answers for, shared by its tool thread and the server loop. A
+/// channel opened for a verified terminal follows that terminal: the server loop sets the
+/// latest space the terminal is listed in after each change to the list. Any other channel keeps
+/// the space it was opened in.
+///
+/// One request acts on one space: [`McpServer::handle`] pins the latest space when a request
+/// starts to run, and every panel call, poll, reply and audit line of that request uses the
+/// pinned space, however the latest one changes meanwhile. A request still waiting in the
+/// channel's queue takes the latest space when it starts. Nothing locks across a call, since
+/// the server loop that answers the call is the one that moves the space.
 #[derive(Debug, Clone)]
-pub struct ChannelSpace(Arc<RwLock<SpaceId>>);
+pub struct ChannelSpace {
+    latest: Arc<RwLock<SpaceId>>,
+    pinned: Arc<RwLock<SpaceId>>,
+}
 
 impl ChannelSpace {
     pub fn new(space: SpaceId) -> ChannelSpace {
-        ChannelSpace(Arc::new(RwLock::new(space)))
+        ChannelSpace {
+            latest: Arc::new(RwLock::new(space.clone())),
+            pinned: Arc::new(RwLock::new(space)),
+        }
     }
 
+    /// The space of the request running now: the one pinned when it started.
     pub fn get(&self) -> SpaceId {
-        self.0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        read(&self.pinned)
     }
 
-    /// Sets the space; `false` when it was that space already.
+    /// The space the next request will act on.
+    pub fn latest(&self) -> SpaceId {
+        read(&self.latest)
+    }
+
+    /// Moves the channel; a request already running keeps its space. `false` when it was that
+    /// space already.
     pub fn set(&self, space: SpaceId) -> bool {
-        let mut held = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.latest.write().unwrap_or_else(PoisonError::into_inner);
         if *held == space {
             return false;
         }
         *held = space;
         true
     }
+
+    /// Pins the latest space for the request that starts now, and returns it.
+    pub fn pin(&self) -> SpaceId {
+        let latest = self.latest();
+        *self.pinned.write().unwrap_or_else(PoisonError::into_inner) = latest.clone();
+        latest
+    }
+}
+
+fn read(space: &RwLock<SpaceId>) -> SpaceId {
+    space.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// The MCP server of one channel: it answers for one caller's space.
@@ -189,6 +216,7 @@ impl McpServer {
         if closed.load(Ordering::SeqCst) {
             return None;
         }
+        self.space.pin();
         if message.len() > MCP_MESSAGE_MAX_BYTES {
             return Some(error_reply(
                 None,
