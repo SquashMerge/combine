@@ -16,13 +16,15 @@ use tokio::sync::mpsc::Sender;
 use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
-    ClientRender, ConnectionId, EmitRefusal, EventLimits, PanelApiError, PanelCreate, PanelList,
-    PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed, ResolvedCaller,
-    SubscribeRefusal, Subscribed, TopicList,
+    sample_lines_json, ClientRender, ConnectionId, EmitRefusal, EventLimits, PanelApiError,
+    PanelCreate, PanelList, PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed,
+    ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::mcp_server::{CancelKey, McpAudit, McpOptions, McpServer, PanelApi};
 use crate::model::{EventCursor, SpaceId};
-use crate::ports::{LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
+use crate::ports::{
+    LoaderEngine, LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog, WallClock,
+};
 
 /// The server loop's end of a channel. Dropping it closes the channel.
 pub(super) struct McpLink {
@@ -185,6 +187,8 @@ pub(super) struct ChannelStart {
     pub inbox: Sender<ConnEvent>,
     pub audit: Arc<dyn McpAudit>,
     pub loader: Arc<dyn LoaderEngine>,
+    /// Stamps `run_loader`'s sample lines with when they were read.
+    pub wall: Arc<dyn WallClock>,
     pub options: McpOptions,
     /// The space event bounds the channel's limiter follows.
     pub events: EventLimits,
@@ -201,6 +205,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         inbox,
         audit,
         loader,
+        wall,
         options,
         events,
         queue,
@@ -221,6 +226,7 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
                 conn,
                 handle: panels,
                 loader,
+                wall,
             };
             let server = McpServer::new(caller, options, audit).with_events(events);
             serve(&thread_queue, &flag, &server, &api, |reply| {
@@ -294,6 +300,7 @@ struct SpacePanels {
     conn: ConnectionId,
     handle: PanelHandle,
     loader: Arc<dyn LoaderEngine>,
+    wall: Arc<dyn WallClock>,
 }
 
 impl PanelApi for SpacePanels {
@@ -363,6 +370,16 @@ impl PanelApi for SpacePanels {
     /// Blocks the tool thread, never the server loop.
     fn run_loader(&self, request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
         futures::executor::block_on(self.loader.run_in(self.space.clone(), request))
+    }
+
+    /// Blocks the tool thread, never the server loop.
+    fn run_lines(
+        &self,
+        request: LoaderRequest,
+        texts: &[String],
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        let lines = sample_lines_json(texts, self.wall.now_unix_ms());
+        futures::executor::block_on(self.loader.run_loader_lines(request, lines))
     }
 
     fn list_sources(&self) -> SourceCatalog {

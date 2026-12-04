@@ -828,7 +828,8 @@ impl IsolateState {
             ));
         };
         runtime.interrupted.store(false, Ordering::Relaxed);
-        let allowed = u64::try_from(self.limits.time_limit.as_nanos()).unwrap_or(u64::MAX);
+        let limits = self.limits.for_run(lines.is_some());
+        let allowed = u64::try_from(limits.time_limit.as_nanos()).unwrap_or(u64::MAX);
         let due = u64::try_from(runtime.origin.elapsed().as_nanos())
             .unwrap_or(u64::MAX)
             .saturating_add(allowed)
@@ -879,7 +880,7 @@ impl IsolateState {
         drop(context);
         runtime.rt.run_gc();
         let interrupted = late || runtime.interrupted.load(Ordering::Relaxed);
-        let (output, ending) = classify(raw, interrupted, heap_near_limit, &self.limits);
+        let (output, ending) = classify(raw, interrupted, heap_near_limit, &limits);
         if ending == Ending::Keep && !runtime.rt.is_job_pending() {
             self.runtime = Some(runtime);
         }

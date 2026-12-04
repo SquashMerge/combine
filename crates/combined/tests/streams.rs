@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use combined::core::{
-    line_text, Append, Descriptor, DescriptorSpec, Line, PendingAppends, RunInputs, StreamEffect,
-    StreamInbox, StreamKey, StreamLimits, StreamWorld, Streams, LINE_TEXT_MAX_BYTES,
+    line_text, sample_lines_json, Append, Descriptor, DescriptorSpec, Line, PendingAppends,
+    RunInputs, StreamEffect, StreamInbox, StreamKey, StreamLimits, StreamState, StreamStatus,
+    StreamWorld, Streams, LINE_TEXT_MAX_BYTES,
 };
 use combined::model::{json_len, Millis, PanelId, SpaceId};
 use combined::ports::{
@@ -1402,4 +1403,175 @@ fn an_older_run_ending_leaves_a_pending_reload_and_its_place() {
     streams.reload_failed(older, 5, Millis(5_010));
     streams.sync(Millis(5_010), &world);
     assert_eq!(reloads(&streams.take_effects()), [younger]);
+}
+
+// status
+
+const WALL: u64 = 1_700_000_000_000;
+
+fn state_at(streams: &Streams, key: &StreamKey, now: u64, world: &World) -> Option<StreamStatus> {
+    streams.status(key, Millis(now), world)
+}
+
+#[test]
+fn status_follows_a_stream_from_running_to_stopped_and_back() {
+    let other = key(2);
+    let (key, mut streams, world, gen, inbox) = started(false, "[]");
+    assert_eq!(
+        state_at(&streams, &other, 0, &world),
+        None,
+        "a panel with no stream"
+    );
+
+    // Asked for, not yet spawned: no start time.
+    assert_eq!(
+        state_at(&streams, &key, 0, &world),
+        Some(StreamStatus {
+            state: StreamState::Starting,
+            label: "tail".to_owned(),
+            started_ms: None,
+            retry_in_ms: None,
+            appended: 0,
+            lines_dropped: 0,
+        })
+    );
+    // An acknowledgement of another generation changes nothing.
+    streams.spawned(&key, gen + 1, WALL - 1);
+    assert_eq!(
+        state_at(&streams, &key, 10, &world).unwrap().state,
+        StreamState::Starting
+    );
+    streams.spawned(&key, gen, WALL + 20);
+
+    // 401 lines at once: the burst keeps 400 and drops one; the batches append the 400.
+    push_lines(&inbox, gen, 0, 401, 0);
+    streams.tick(Millis(100), &world);
+    streams.take_effects();
+    assert_eq!(
+        state_at(&streams, &key, 500, &world),
+        Some(StreamStatus {
+            state: StreamState::Running,
+            label: "tail".to_owned(),
+            started_ms: Some(WALL + 20),
+            retry_in_ms: None,
+            appended: 400,
+            lines_dropped: 1,
+        })
+    );
+    // The start is the one acknowledged: a second acknowledgement, or a later read, keeps it.
+    streams.spawned(&key, gen, WALL + 9_999);
+    assert_eq!(
+        state_at(&streams, &key, 900, &world).unwrap().started_ms,
+        Some(WALL + 20)
+    );
+
+    // The process exits: it is ending while the runner reads what it left.
+    streams.exited(&key, gen);
+    let ending = state_at(&streams, &key, 950, &world).unwrap();
+    assert_eq!(
+        (ending.state, ending.started_ms),
+        (StreamState::Ending, Some(WALL + 20))
+    );
+
+    // Its end comes: it restarts after 1 s.
+    streams.ended(&key, gen, StreamEnd::Exited(1), Millis(1_000), &world);
+    let restarting = state_at(&streams, &key, 1_200, &world).unwrap();
+    assert_eq!(
+        (
+            restarting.state,
+            restarting.started_ms,
+            restarting.retry_in_ms
+        ),
+        (StreamState::Restarting, None, Some(800))
+    );
+    assert_eq!(restarting.appended, 400, "a restart keeps the appends");
+
+    // Unwatched past the grace: stopped, its appends discarded.
+    world.watch(&key, false);
+    streams.sync(Millis(1_200), &world);
+    streams.tick(Millis(11_200), &world);
+    streams.take_effects();
+    let stopped = state_at(&streams, &key, 11_300, &world).unwrap();
+    assert_eq!(
+        (stopped.state, stopped.appended, stopped.lines_dropped),
+        (StreamState::Stopped, 0, 0)
+    );
+
+    // Watched again: it asks for a reload and holds a place until it is answered.
+    world.watch(&key, true);
+    streams.sync(Millis(11_400), &world);
+    assert_eq!(reloads(&streams.take_effects()), [&key]);
+    assert_eq!(
+        state_at(&streams, &key, 11_400, &world).unwrap().state,
+        StreamState::ReloadPending
+    );
+
+    // The reload fails: it asks again after the backoff.
+    streams.reload_asked(&key, 3);
+    streams.reload_failed(&key, 3, Millis(11_500));
+    let backoff = state_at(&streams, &key, 11_600, &world).unwrap();
+    assert_eq!(
+        (backoff.state, backoff.retry_in_ms),
+        (StreamState::ReloadBackoff, Some(900))
+    );
+
+    // Its base goes: no stream is shown.
+    world.base(&key, Some(8));
+    assert_eq!(state_at(&streams, &key, 11_700, &world), None);
+}
+
+#[test]
+fn status_shows_a_stream_that_waits_for_a_place() {
+    let limits = StreamLimits {
+        streams_max: 1,
+        ..StreamLimits::production()
+    };
+    let (keys, mut streams, world) = waiting(limits, 2);
+    streams.sync(Millis(10), &world);
+    assert_eq!(reloads(&streams.take_effects()), [&keys[0]]);
+    assert_eq!(
+        state_at(&streams, &keys[0], 10, &world).unwrap().state,
+        StreamState::ReloadPending
+    );
+    assert_eq!(
+        state_at(&streams, &keys[1], 10, &world).unwrap().state,
+        StreamState::WaitingForPlace
+    );
+    world.approved.set(false);
+    assert_eq!(
+        state_at(&streams, &keys[1], 20, &world).unwrap().state,
+        StreamState::Stopped,
+        "an unapproved stream waits for nothing"
+    );
+}
+
+#[test]
+fn sample_lines_are_made_as_a_stream_makes_lines() {
+    let text = sample_lines_json(&["a\u{1b}b".to_owned()], WALL + 5);
+    let lines: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        lines,
+        json!([{"at": "2023-11-14T22:13:20.005Z", "text": "a\\u001Bb"}])
+    );
+    // Below, at and above the runner's 4,096-byte read limit, ASCII and multibyte: a line that
+    // reaches it keeps 4,096 bytes and is marked cut, as the runner reads it.
+    let cases = [
+        ("x".repeat(4_095), false),
+        ("x".repeat(4_096), true),
+        ("x".repeat(4_097), true),
+        (format!("{}\u{e9}", "x".repeat(4_093)), false),
+        ("\u{e9}".repeat(2_048), true),
+        (format!("{}\u{e9}", "x".repeat(4_095)), true),
+    ];
+    for (line, cut) in cases {
+        let text = sample_lines_json(std::slice::from_ref(&line), WALL);
+        let lines: Value = serde_json::from_str(&text).unwrap();
+        let kept = &line.as_bytes()[..line.len().min(4_096)];
+        assert_eq!(
+            lines[0]["text"],
+            line_text(kept, cut),
+            "a line of {} bytes",
+            line.len()
+        );
+    }
 }

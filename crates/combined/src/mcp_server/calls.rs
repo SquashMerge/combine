@@ -15,17 +15,17 @@ use super::era::{Caching, Era};
 use super::jsonrpc::{clip, fits, present, quoted, SERDE_TEXT_MAX};
 use super::{tool_error_code, McpServer};
 use crate::core::{
-    check_emit, check_patterns, finish_run, records_file, topics_dts_typed, unverified_app_message,
-    CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal, DescriptorSpec,
-    EmitRefusal, EventLimits, LastGoodStatus, LastRun, PanelApiError, PanelCreate, PanelUpdate,
-    PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry, RefreshRefusal,
-    ResolvedParam, ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus, SubscribeRefusal,
-    TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES,
-    TOPIC_MAX_BYTES, VERIFIED_APPS,
+    check_emit, check_patterns, finish_lines_run, finish_run, records_file, topics_dts_typed,
+    unverified_app_message, CallerMatch, ClientRender, ColumnSpec, Descriptor, DescriptorRefusal,
+    DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun, PanelApiError, PanelCreate,
+    PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry,
+    RefreshRefusal, ResolvedParam, ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus,
+    SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS,
+    PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
 };
 use crate::model::{
     valid_param_name, ArgWord, EventCursor, Lifetime, PanelBody, PluginPanelFile, PluginRef,
-    RefreshPolicy, Slot, PARAMS_MAX,
+    RefreshPolicy, Slot, SourceMode, PARAMS_MAX,
 };
 use crate::ports::{
     CatalogEntry, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, RunErrorCode,
@@ -50,7 +50,9 @@ const NOT_A_PLUGIN_PANEL: &str =
 const SPACE_LOADING: &str =
     "the space's settings and plugin lockfile are still being read; try again";
 const UNTRUSTED: &str = "the execution manifest isn't approved on this host";
-const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, plugin}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, and no other field";
+const RUN_LOADER_ARGUMENTS: &str = "run_loader takes {source, type, params, paging, columns, x_axis, plugin, lines}: source and type strings, params a JSON object, paging {mode, key}, columns [{id, label, type}], x_axis and plugin strings, lines an array of strings, and no other field";
+/// How many sample lines `run_loader` maps through `onLines`: one stream batch.
+const RUN_LOADER_LINES_MAX: usize = 100;
 /// The most bytes of the `run_loader` tool result in the request's era, MCP text wrapper included.
 const RUN_LOADER_REPLY_MAX: usize = 65_536;
 /// The records and errors a `run_loader` reply starts from, before it is cut to fit.
@@ -226,6 +228,9 @@ struct RunLoaderArgs<'a> {
     columns: Option<Vec<ColumnArgs>>,
     x_axis: Option<String>,
     plugin: Option<String>,
+    /// `None` when omitted, `Some(None)` for an explicit `null`, which is refused.
+    #[serde(default, deserialize_with = "present")]
+    lines: Option<Option<Vec<String>>>,
 }
 
 #[derive(Deserialize)]
@@ -338,6 +343,18 @@ struct RunJson<'a> {
     dropped: u32,
     last: Option<LastRunJson<'a>>,
     last_good: Option<LastGoodJson>,
+    stream: Option<StreamJson<'a>>,
+}
+
+/// A panel's stream, in the daemon's words: never a line or a record.
+#[derive(Serialize)]
+struct StreamJson<'a> {
+    state: &'static str,
+    label: &'a str,
+    started_ms: Option<u64>,
+    retry_in_ms: Option<u64>,
+    appended: u64,
+    lines_dropped: u64,
 }
 
 /// The last run, in the daemon's words: never the loader's own message or its records.
@@ -549,6 +566,14 @@ fn run_json(run: &RunStatus) -> RunJson<'_> {
         dropped: run.dropped,
         last: run.last.as_ref().map(last_run_json),
         last_good: run.last_good.as_ref().map(last_good_json),
+        stream: run.stream.as_ref().map(|stream| StreamJson {
+            state: stream.state.as_str(),
+            label: &stream.label,
+            started_ms: stream.started_ms,
+            retry_in_ms: stream.retry_in_ms,
+            appended: stream.appended,
+            lines_dropped: stream.lines_dropped,
+        }),
     }
 }
 
@@ -1732,6 +1757,18 @@ impl McpServer {
         if !params.starts_with('{') {
             return Err(ToolError::invalid("params must be a JSON object"));
         }
+        let lines = match args.lines {
+            None => None,
+            Some(None) => {
+                return Err(ToolError::invalid(
+                    "lines must be an array of 1 to 100 strings; omit it to run load",
+                ))
+            }
+            Some(Some(lines)) => {
+                check_sample_lines(&lines, &named)?;
+                Some(lines)
+            }
+        };
         let columns = args.columns.as_ref().map(|columns| {
             columns
                 .iter()
@@ -1760,17 +1797,31 @@ impl McpServer {
                 format!("the record types failed to load: {error}"),
             )
         })?;
-        let run = api
-            .run_loader(LoaderRequest {
-                source,
-                params: params.to_owned(),
-                allowed_cli: None,
-                events: LoaderEvents::default(),
-                may_stream: false,
-            })
-            .map_err(|error| loader_engine_error(&error))?;
+        let request = LoaderRequest {
+            source,
+            params: params.to_owned(),
+            allowed_cli: None,
+            events: LoaderEvents::default(),
+            may_stream: false,
+        };
+        let (run, report) = match &lines {
+            Some(lines) => {
+                let run = api
+                    .run_lines(request, lines)
+                    .map_err(|error| loader_engine_error(&error))?;
+                let report = finish_lines_run(registry, &descriptor, &run);
+                (run, report)
+            }
+            None => {
+                let run = api
+                    .run_loader(request)
+                    .map_err(|error| loader_engine_error(&error))?;
+                let report = finish_run(registry, &descriptor, &run);
+                (run, report)
+            }
+        };
         Ok(loader_reply(
-            &finish_run(registry, &descriptor, &run),
+            &report,
             &run,
             descriptor.record_type.name(),
             era,
@@ -2058,14 +2109,17 @@ struct SourceJson<'a> {
     args: Vec<String>,
     slots: BTreeMap<&'a str, SlotJson<'a>>,
     env: &'a [String],
-    output: &'static str,
-    timeout_ms: u64,
-    ttl_ms: u64,
+    mode: &'static str,
+    /// `None` for a stream entry, which takes none of the three.
+    output: Option<&'static str>,
+    timeout_ms: Option<u64>,
+    ttl_ms: Option<u64>,
     cache: CacheJson,
 }
 
 impl<'a> SourceJson<'a> {
     fn of(entry: &'a CatalogEntry) -> SourceJson<'a> {
+        let run = entry.mode == SourceMode::Run;
         SourceJson {
             label: &entry.label,
             kind: "cli",
@@ -2085,9 +2139,10 @@ impl<'a> SourceJson<'a> {
                 .map(|(name, slot)| (name.as_str(), SlotJson::of(slot)))
                 .collect(),
             env: &entry.env_names,
-            output: entry.output.as_str(),
-            timeout_ms: entry.timeout_ms,
-            ttl_ms: entry.ttl_ms,
+            mode: entry.mode.as_str(),
+            output: run.then(|| entry.output.as_str()),
+            timeout_ms: run.then_some(entry.timeout_ms),
+            ttl_ms: run.then_some(entry.ttl_ms),
             cache: CacheJson {
                 fresh: entry.cache.fresh,
                 fetching: entry.cache.fetching,
@@ -2161,6 +2216,29 @@ enum LoaderEnd {
     },
     Failed(&'static str),
     Refused(&'static str),
+}
+
+/// `run_loader`'s sample lines: 1 to [`RUN_LOADER_LINES_MAX`] of them, none holding a line end,
+/// and only for a log loader, whose `onLines` they test.
+fn check_sample_lines(lines: &[String], record_type: &str) -> Result<(), ToolError> {
+    if record_type != "combine/log@1" {
+        return Err(ToolError::invalid(
+            "lines goes only with type combine/log@1: it tests a streaming log loader's onLines",
+        ));
+    }
+    if lines.is_empty() || lines.len() > RUN_LOADER_LINES_MAX {
+        return Err(ToolError::invalid(format!(
+            "lines holds {} lines; onLines maps 1 to {RUN_LOADER_LINES_MAX} at a time",
+            lines.len()
+        )));
+    }
+    if let Some(index) = lines.iter().position(|line| line.contains(['\r', '\n'])) {
+        return Err(ToolError::invalid(format!(
+            "lines[{index}] holds a line end (CR or LF); a stream ends a line there, so give each \
+             line as its own string"
+        )));
+    }
+    Ok(())
 }
 
 fn loader_engine_error(error: &LoaderEngineError) -> ToolError {

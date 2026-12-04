@@ -119,14 +119,14 @@ pub use plugins::{
     Availability, LockInput, PluginFacts, Resolved, EVENTS_REFERENCE,
 };
 pub use records::{
-    check_result, descriptor_canonical, descriptor_hash, empty_with_errors_summary, finish_run,
-    format_rfc3339_ms, parse_rfc3339_ms, valid_url, Column, ColumnSpec, ColumnType, Descriptor,
-    DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode, RecordType,
-    RecordTypeRegistry, ResultOutcome, RunFailure, RunReport, Schema, SchemaError, SchemaRefusal,
-    ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES, CHECK_STATES, EXT_MAX_BYTES,
-    FIRST_ERROR_CHARS_MAX, ISSUE_STATES, POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES,
-    RESULT_MAX_BYTES, RESULT_MAX_DEPTH, SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX,
-    TAG_MAX_BYTES,
+    check_result, descriptor_canonical, descriptor_hash, empty_with_errors_summary,
+    finish_lines_run, finish_run, format_rfc3339_ms, parse_rfc3339_ms, valid_url, Column,
+    ColumnSpec, ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging,
+    PagingMode, RecordType, RecordTypeRegistry, ResultOutcome, RunFailure, RunReport, Schema,
+    SchemaError, SchemaRefusal, ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES,
+    CHECK_STATES, EXT_MAX_BYTES, FIRST_ERROR_CHARS_MAX, ISSUE_STATES, POINTER_MAX_BYTES,
+    PULL_REQUEST_STATES, RECORD_MAX_BYTES, RESULT_MAX_BYTES, RESULT_MAX_DEPTH, SCHEMA_KEYWORDS,
+    TABLE_RECORDS_MAX, TAGS_MAX, TAG_MAX_BYTES,
 };
 pub use records_panel::{
     check_records_file, records_file, records_parts, result_descriptor,
@@ -157,8 +157,9 @@ pub use spaces::Spaces;
 pub use spawn::{PanelRead, SpawnEffect, SpawnTicket, Spawns, MAX_SPAWN_IN_FLIGHT};
 pub use status_push::{status_push, StatusPush, STATUS_PUSH_INTERVAL};
 pub use streams::{
-    line_text, Append, AppendMessage, Line, PendingAppends, RunInputs, StreamEffect, StreamInbox,
-    StreamKey, StreamLimits, StreamResult, StreamWorld, Streams,
+    line_text, sample_lines_json, Append, AppendMessage, Line, PendingAppends, RunInputs,
+    StreamEffect, StreamInbox, StreamKey, StreamLimits, StreamResult, StreamState, StreamStatus,
+    StreamWorld, Streams,
 };
 pub use terminal_actions::{
     ActionEffect, ActionFacts, ActionTicket, TerminalAction, TerminalActions,

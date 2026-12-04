@@ -102,9 +102,9 @@ To show records to the user without a plugin, `create_panel` with `renderer` "re
 
 ## CLI sources and approval
 
-`list_sources` lists the CLI sources a loader may call: this host's `settings.json` allowlist. Each has its label, program, argument template, slots, `state`, the names of its environment variables (never their values), output type, `timeout_ms`, `ttl_ms` and cache.
+`list_sources` lists the CLI sources a loader may call: this host's `settings.json` allowlist. Each has its label, program, argument template, slots, `state`, the names of its environment variables (never their values), `mode`, output type, `timeout_ms`, `ttl_ms` and cache. `mode` is `run` for `ctx.cli.run` or `stream` for `ctx.cli.stream`; a stream source shows its output type, `timeout_ms` and `ttl_ms` as `null`.
 
-- `approved`: `ctx.cli.run` runs it.
+- `approved`: it runs, through `ctx.cli.run` for a `run` source or `ctx.cli.stream` for a `stream` source. Each refuses the other mode's sources with `not_approved`.
 - `pending`: not approved yet.
 - `changed`: its definition changed since it was approved, so it doesn't run until approved again.
 
@@ -117,11 +117,13 @@ A plugin panel whose type produces `combine/log@1` can tail a live source instea
 - The source is a CLI allowlist entry with `"mode": "stream"` in the host's `settings.json`. Only the user adds and approves entries, with `combine approvals approve <label>` in their own terminal. Name the label in your plugin's `capabilities.cli`. A stream entry has no `output`, `timeout_ms` or `ttl_ms`, and `ctx.cli.run` refuses it with `not_approved`.
 - In `load`, call `ctx.cli.stream(label, args)` once. It returns nothing and starts nothing. When `load` succeeds, its result is the base that the stream's lines are appended to: return a snapshot (often the last lines, read with a run entry) or `ok("combine/log@1", [])`.
 - Optionally `export async function onLines(ctx, lines)`. `lines` is an array of up to 100 `{ at, text }`, oldest first: `at` is when the daemon read the line, and `text` is the line with control characters escaped as `\uXXXX`, cut at 4 KiB. Return an array of at most 100 `combine/log@1` records. It has 100 ms and `ctx.params`; `ctx.cli.run` answers `not_approved` and `ctx.cli.stream` throws. Without `onLines`, each line becomes `{ at, text }`.
-- Keep one mapping function and call it from both `load` (on the snapshot) and `onLines`, so `run_loader` exercises it. In `run_loader`, `ctx.cli.stream` throws a `TypeError`: wrap the call in `try`/`catch` when you test there.
+- Keep one mapping function and call it from both `load` (on the snapshot) and `onLines`. In `run_loader`, `ctx.cli.stream` throws a `TypeError`: wrap the call in `try`/`catch` when you test there.
+- Test `onLines` with `run_loader`: give `type` "combine/log@1" and `lines`, 1 to 100 sample lines as strings without line ends. It runs only `onLines` on them, made `{ at, text }` as a stream makes them, under the same 100 ms, and answers the records it returns. A result a stream would drop fails as a stream's batch would: `invalid_output` for a return value that isn't an array of at most 100 valid records (or `undefined`), `loader_error` for a throw, and `time_limit` past 100 ms.
 - A failing `onLines` appends nothing, and its lines count as dropped, which the panel shows.
 - The command restarts after it exits, and what it prints again is appended again. Prefer `tail -n 0 -F`, `kubectl logs -f --since=…` and line-buffered flags (`stdbuf -oL`, `--line-buffered`).
 - A streaming panel usually has no `refresh`: each `load` replaces the result and starts its appends again.
 - The process runs only while the panel is placed in a layout a client watches, and it stops when the panel becomes untrusted or the entry's approval goes.
+- `panel_status` shows the stream in `run.stream`: its state (running, restarting, waiting for a place, stopped, or a reload asked for or backing off), its label, when the command started, records appended and lines dropped.
 
 ## Untrusted data
 

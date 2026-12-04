@@ -205,6 +205,18 @@ impl FakeStreamRunner {
         self.sink(i).admits()
     }
 
+    /// Tells the `i`th command's sink its process was spawned, as a runner does once its checks
+    /// pass. Panics when there is no such start.
+    pub fn spawned(&self, i: usize) {
+        self.sink(i).spawned();
+    }
+
+    /// Tells the `i`th command's sink its process exited, as a runner does before it drains
+    /// what the process wrote. Panics when there is no such start.
+    pub fn exited(&self, i: usize) {
+        self.sink(i).exited();
+    }
+
     /// Ends the `i`th command with `end`, on the calling thread. Panics when there is no such
     /// start.
     pub fn end(&self, i: usize, end: StreamEnd) {

@@ -10,10 +10,10 @@ use tokio::sync::mpsc;
 
 use super::Server;
 use crate::core::{
-    line_text, Append, Layouts, Line, RunInputs, Scheduler, StreamEffect, StreamInbox, StreamKey,
-    StreamLimits, StreamResult, StreamWorld, Streams,
+    line_text, Append, Layouts, Line, PluginPanelStatus, RunInputs, Scheduler, StreamEffect,
+    StreamInbox, StreamKey, StreamLimits, StreamResult, StreamWorld, Streams,
 };
-use crate::model::{EntryState, Millis, SourceMode};
+use crate::model::{EntryState, Millis, PanelId, SourceMode, SpaceId};
 use crate::ports::{
     LoaderEngine, LoaderEngineError, LoaderRun, Monotonic, RunningCommand, SettingsSnapshot,
     SettingsWatch, StreamEnd, StreamLine, StreamRequest, StreamRunner, StreamSink, StreamSpec,
@@ -35,6 +35,14 @@ pub struct StreamParts {
 pub(super) enum StreamWake {
     /// Lines wait in the inbox of the process of generation `gen`.
     Lines { key: StreamKey, gen: u64 },
+    /// The runner spawned the process of generation `gen`, at `at_wall_ms` by the wall clock.
+    Spawned {
+        key: StreamKey,
+        gen: u64,
+        at_wall_ms: u64,
+    },
+    /// The process of generation `gen` exited; its end follows the runner's drain.
+    Exited { key: StreamKey, gen: u64 },
     /// The process of generation `gen` ended.
     Ended {
         key: StreamKey,
@@ -123,6 +131,12 @@ impl StreamHost {
     pub(super) fn on_wake(&mut self, wake: StreamWake, now: Millis, world: &dyn StreamWorld) {
         match wake {
             StreamWake::Lines { key, gen } => self.streams.lines_waiting(&key, gen, now),
+            StreamWake::Spawned {
+                key,
+                gen,
+                at_wall_ms,
+            } => self.streams.spawned(&key, gen, at_wall_ms),
+            StreamWake::Exited { key, gen } => self.streams.exited(&key, gen),
             StreamWake::Ended { key, gen, end } => {
                 if self.running.get(&key).is_some_and(|(held, _)| *held == gen) {
                     self.running.remove(&key);
@@ -294,6 +308,22 @@ impl StreamSink for InboxSink {
     /// approved with the hash its run saw, in the newest settings.
     fn admits(&self) -> bool {
         self.inbox.is_current(self.gen) && approves(&self.settings.current(), &self.spec)
+    }
+
+    /// Stamps the spawn once, here, so a later step of the wall clock doesn't move it.
+    fn spawned(&self) {
+        let _ = self.wake.send(StreamWake::Spawned {
+            key: self.key.clone(),
+            gen: self.gen,
+            at_wall_ms: self.wall.now_unix_ms(),
+        });
+    }
+
+    fn exited(&self) {
+        let _ = self.wake.send(StreamWake::Exited {
+            key: self.key.clone(),
+            gen: self.gen,
+        });
     }
 
     fn ended(&self, end: StreamEnd) {
@@ -485,6 +515,33 @@ impl Server {
                 self.stream_armed = true;
             }
             None => self.stream_armed = false,
+        }
+    }
+
+    /// Fills in the stream of each of `space`'s plugin panel statuses that has one: where it
+    /// stands now, read from the streams without changing them.
+    pub(super) fn add_stream_status(&self, space: &SpaceId, statuses: &mut [PluginPanelStatus]) {
+        let Some(host) = self.stream_host.as_ref() else {
+            return;
+        };
+        let now = self.clock.now();
+        let world = ServerWorld {
+            layouts: &self.layouts,
+            scheduler: &self.scheduler,
+            settings: host.settings(),
+        };
+        for status in statuses {
+            let Some(run) = status.run.as_mut() else {
+                continue;
+            };
+            let Ok(panel) = PanelId::new(status.panel.as_str()) else {
+                continue;
+            };
+            let key = StreamKey {
+                space: space.clone(),
+                panel,
+            };
+            run.stream = host.streams.status(&key, now, &world);
         }
     }
 

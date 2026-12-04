@@ -12,12 +12,13 @@ use serde_json::{json, Value};
 use super::event_bus::TokenBucket;
 use super::event_projection::log_text;
 use super::records::{
-    check_result, format_rfc3339_ms, Descriptor, RecordTypeRegistry, RESULT_MAX_BYTES,
+    finish_lines_run, format_rfc3339_ms, Descriptor, RecordTypeRegistry, RunReport,
+    RESULT_MAX_BYTES,
 };
 use crate::model::{Millis, PanelId, SpaceId};
 use crate::ports::{
-    LoaderEngineError, LoaderEvents, LoaderOutput, LoaderRequest, LoaderRun, StreamCommand,
-    StreamEnd, StreamRequest, StreamSpec, LINES_RECORDS_MAX,
+    read_cut, LoaderEngineError, LoaderEvents, LoaderRequest, LoaderRun, StreamCommand, StreamEnd,
+    StreamRequest, StreamSpec,
 };
 
 const CUT: &str = "\u{2026}";
@@ -210,6 +211,64 @@ pub struct StreamResult {
     pub lines_dropped: u64,
 }
 
+/// Where a panel's stream stands, as `panel_status` shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamState {
+    /// The daemon asked the runner to start the process, which hasn't spawned it yet: the folder
+    /// check and the last approval check come first.
+    Starting,
+    /// The process was spawned and hasn't exited.
+    Running,
+    /// The process exited; the daemon reads what it already wrote, for up to 1 s, before it
+    /// counts the end.
+    Ending,
+    /// The process ended; it starts again when its restart backoff is over.
+    Restarting,
+    /// Stopped; the fresh `load` it asked for isn't answered yet. It holds a place.
+    ReloadPending,
+    /// Stopped; its last reload failed, and it asks again when the backoff is over. It holds no
+    /// place meanwhile.
+    ReloadBackoff,
+    /// Stopped, and could start again, but every place is held.
+    WaitingForPlace,
+    /// Stopped: its panel isn't watched, or its entry isn't approved as a stream entry.
+    Stopped,
+}
+
+impl StreamState {
+    /// The stable snake_case spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StreamState::Starting => "starting",
+            StreamState::Running => "running",
+            StreamState::Ending => "ending",
+            StreamState::Restarting => "restarting",
+            StreamState::ReloadPending => "reload_pending",
+            StreamState::ReloadBackoff => "reload_backoff",
+            StreamState::WaitingForPlace => "waiting_for_place",
+            StreamState::Stopped => "stopped",
+        }
+    }
+}
+
+/// A panel's stream as `panel_status` shows it: daemon facts only, never a line or a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamStatus {
+    pub state: StreamState,
+    /// The stream entry's label.
+    pub label: String,
+    /// When the runner reported the process spawned, in Unix milliseconds, as stamped then;
+    /// `None` unless it is `Running` or `Ending`.
+    pub started_ms: Option<u64>,
+    /// How long until the restart or the next reload is asked for, for `Restarting` and
+    /// `ReloadBackoff`.
+    pub retry_in_ms: Option<u64>,
+    /// Records appended to the base result since it began; 0 while the stream holds no place.
+    pub appended: u64,
+    /// Lines that became no record since the base result began.
+    pub lines_dropped: u64,
+}
+
 /// Records appended to a base result, for every client watching the space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Append {
@@ -267,13 +326,16 @@ pub enum StreamEffect {
 enum Run {
     /// No process, and nothing waiting to start it but a reload.
     Down,
+    /// The process was asked for at `since`. `started_ms` is the wall clock the runner's spawn
+    /// was acknowledged at, once it is; `exited` is set when the runner saw the process exit
+    /// and is reading what it left before it reports the end.
     Running {
         since: Millis,
+        started_ms: Option<u64>,
+        exited: bool,
     },
     /// The process exited; it starts again at `until`.
-    Backoff {
-        until: Millis,
-    },
+    Backoff { until: Millis },
 }
 
 /// Where a stopped stream's way back stands: the fresh `load` it asked for.
@@ -597,7 +659,7 @@ impl Streams {
         let Some(entry) = self.entries.get_mut(key) else {
             return;
         };
-        let Run::Running { since } = entry.run else {
+        let Run::Running { since, .. } = entry.run else {
             return;
         };
         if entry.gen != gen {
@@ -699,6 +761,88 @@ impl Streams {
         })
     }
 
+    /// The runner spawned the process of generation `gen`, at `at_wall_ms` by the wall clock.
+    /// The first acknowledgement of a generation is kept; nothing reads the clock again.
+    pub fn spawned(&mut self, key: &StreamKey, gen: u64, at_wall_ms: u64) {
+        if let Some(entry) = self.entries.get_mut(key).filter(|entry| entry.gen == gen) {
+            if let Run::Running {
+                started_ms: started @ None,
+                ..
+            } = &mut entry.run
+            {
+                *started = Some(at_wall_ms);
+            }
+        }
+    }
+
+    /// The process of generation `gen` exited; its end comes once the runner has read what it
+    /// left.
+    pub fn exited(&mut self, key: &StreamKey, gen: u64) {
+        if let Some(entry) = self.entries.get_mut(key).filter(|entry| entry.gen == gen) {
+            if let Run::Running { exited, .. } = &mut entry.run {
+                *exited = true;
+            }
+        }
+    }
+
+    /// Where `key`'s stream stands at `now` (monotonic): `None` when the panel's last good
+    /// result asked for no stream. Reads only.
+    pub fn status(
+        &self,
+        key: &StreamKey,
+        now: Millis,
+        world: &dyn StreamWorld,
+    ) -> Option<StreamStatus> {
+        let entry = self
+            .entries
+            .get(key)
+            .filter(|entry| world.last_good(key) == Some(entry.base_id))?;
+        let left = |until: Millis| Some(until.0.saturating_sub(now.0));
+        let (state, started_ms, retry_in_ms) = match (entry.run, entry.reload) {
+            (
+                Run::Running {
+                    started_ms: None, ..
+                },
+                _,
+            ) => (StreamState::Starting, None, None),
+            (
+                Run::Running {
+                    started_ms: Some(started),
+                    exited,
+                    ..
+                },
+                _,
+            ) => {
+                let state = if exited {
+                    StreamState::Ending
+                } else {
+                    StreamState::Running
+                };
+                (state, Some(started), None)
+            }
+            (Run::Backoff { until }, _) => (StreamState::Restarting, None, left(until)),
+            (Run::Down, Reload::Pending { .. }) => (StreamState::ReloadPending, None, None),
+            (Run::Down, Reload::Waiting { until }) => {
+                (StreamState::ReloadBackoff, None, left(until))
+            }
+            (Run::Down, Reload::Idle) => {
+                if world.watched(key) && world.approves_label(&entry.spec) {
+                    (StreamState::WaitingForPlace, None, None)
+                } else {
+                    (StreamState::Stopped, None, None)
+                }
+            }
+        };
+        Some(StreamStatus {
+            state,
+            label: entry.spec.label.clone(),
+            started_ms,
+            retry_in_ms,
+            appended: entry.ring.as_ref().map_or(0, |ring| ring.appended),
+            lines_dropped: entry.lines_dropped,
+        })
+    }
+
     /// How many streams are kept, running or not.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -772,7 +916,11 @@ impl Streams {
         let gen = self.next_gen;
         self.next_gen += 1;
         entry.gen = gen;
-        entry.run = Run::Running { since: now };
+        entry.run = Run::Running {
+            since: now,
+            started_ms: None,
+            exited: false,
+        };
         self.effects.push(StreamEffect::Start {
             key: key.clone(),
             gen,
@@ -974,30 +1122,38 @@ fn emit(
     })));
 }
 
-/// The records a lines run returned, if they pass the log type's checks: none for no value,
-/// and `None` for a run that failed, returned something else or returned too many.
+/// The records a lines run returned, if they pass [`finish_lines_run`]: none for no value, and
+/// `None` for a run that failed, returned something else or returned too many.
 fn mapped_records(descriptor: &Descriptor, run: &LoaderRun) -> Option<Vec<Arc<str>>> {
-    let text = match &run.output {
-        LoaderOutput::NoValue => return Some(Vec::new()),
-        LoaderOutput::Returned(text) => text,
-        _ => return None,
-    };
-    let Ok(Value::Array(records)) = serde_json::from_str::<Value>(text) else {
-        return None;
-    };
-    if records.len() > LINES_RECORDS_MAX {
-        return None;
-    }
     let registry = RecordTypeRegistry::shipped().ok()?;
-    let envelope = json!({"type": "combine/log@1", "records": records}).to_string();
-    let valid = check_result(registry, descriptor, &envelope, run.finished_ms).ok()?;
-    Some(
-        valid
-            .records
-            .iter()
-            .map(|record| Arc::from(record.to_string()))
-            .collect(),
-    )
+    match finish_lines_run(registry, descriptor, run) {
+        RunReport::Valid(valid) => Some(
+            valid
+                .records
+                .iter()
+                .map(|record| Arc::from(record.to_string()))
+                .collect(),
+        ),
+        RunReport::Failed(_) => None,
+    }
+}
+
+/// The `lines` an `onLines` run of `run_loader` is given for sample `texts`: each text made a
+/// line as a stream makes one, the runner's cut on read ([`read_cut`]) then [`line_text`], read
+/// at `at_wall_ms`.
+pub fn sample_lines_json(texts: &[String], at_wall_ms: u64) -> String {
+    let lines: Vec<Value> = texts
+        .iter()
+        .map(|text| {
+            let (kept, cut) = read_cut(text.as_bytes());
+            line_json(&Line {
+                at_wall_ms,
+                read_ms: Millis(0),
+                text: line_text(kept, cut),
+            })
+        })
+        .collect();
+    Value::Array(lines).to_string()
 }
 
 /// One message of a connection's append queue.

@@ -517,6 +517,18 @@ pub trait LoaderEngine: Send + Sync {
         ))
     }
 
+    /// Maps `run_loader`'s sample `lines` through the loader's `onLines` export, on
+    /// `run_loader`'s places and under the stream lane's caps. The default runs none.
+    async fn run_loader_lines(
+        &self,
+        _request: LoaderRequest,
+        _lines: String,
+    ) -> Result<LoaderRun, LoaderEngineError> {
+        Err(LoaderEngineError::Unavailable(
+            "this engine runs no onLines for run_loader".into(),
+        ))
+    }
+
     /// The CLI sources this engine's loaders may call.
     fn list_sources(&self) -> SourceCatalog {
         SourceCatalog::default()

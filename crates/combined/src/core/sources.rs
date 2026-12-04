@@ -845,6 +845,7 @@ impl Shared {
                         .map(|(name, slot)| (name.clone(), slot.clone()))
                         .collect(),
                     env_names: entry.env.keys().cloned().collect(),
+                    mode: entry.mode_or_default(),
                     output: entry.output_or_default(),
                     timeout_ms: entry.timeout_ms_or_default(),
                     ttl_ms: entry.ttl_ms_or_default(),

@@ -25,7 +25,7 @@ use combined::core::StreamLimits;
 use combined::model::{Scope, SpaceId};
 use combined::ports::{
     LoaderEngineError, LoaderOutput, LoaderRun, SettingsWatch, StreamEnd, StreamLine,
-    StreamRequest, StreamSpec, Trace,
+    StreamRequest, StreamSpec, Trace, WallClock,
 };
 use combined::testing::{
     approve_all, wait_until, FakeStreamRunner, FixedHostTrust, FixedSettings, HeldLoaderEngine,
@@ -650,6 +650,110 @@ fn shutdown_kills_every_stream_before_it_returns() {
         1,
         "shutdown only asked the process to stop"
     );
+}
+
+/// The panel's `run.stream` in `panel_status`, polled until `done` holds.
+fn stream_status(rig: &mut Rig, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = rig
+            .mcp
+            .tool("panel_status", json!({"panel": rig.panel.clone()}));
+        assert!(!status.is_error, "{:?}", status.body);
+        let stream = status.body["run"]["stream"].clone();
+        if done(&stream) {
+            return stream;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the stream never got to it: {stream}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn panel_status_shows_where_the_stream_stands() {
+    let limits = StreamLimits {
+        restart_first_ms: 60_000,
+        ..short_grace()
+    };
+    let mut rig = Rig::start(&approve_all(ENTRY), limits);
+    let listed = rig.mcp.call("tools/list", json!({}));
+    let described = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "panel_status")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for needle in [
+        "run.stream",
+        "starting (asked for; the command hasn't been spawned yet)",
+        "ending (it exited",
+        "reload_backoff",
+        "waiting_for_place",
+        "lines_dropped",
+    ] {
+        assert!(described.contains(needle), "{needle}");
+    }
+    rig.place_and_approve();
+    let before = rig
+        .mcp
+        .tool("panel_status", json!({"panel": rig.panel.clone()}));
+    assert!(before.body["run"].is_object(), "{:?}", before.body);
+    assert_eq!(
+        before.body["run"]["stream"],
+        Value::Null,
+        "a panel with no stream yet"
+    );
+
+    rig.finish_with_stream(0, false);
+    assert!(rig.runner.wait_for_starts(1));
+    // The runner has the command but hasn't spawned it: it isn't running, and has no start.
+    let starting = stream_status(&mut rig, |stream| !stream.is_null());
+    assert_eq!(starting["state"], "starting");
+    assert_eq!(starting["started_ms"], Value::Null);
+    std::thread::sleep(QUIET);
+    let still = stream_status(&mut rig, |_| true);
+    assert_eq!(still["state"], "starting", "no spawn was acknowledged");
+
+    let spawned_at = rig.rig.wall.now_unix_ms();
+    rig.runner.spawned(0);
+    rig.feed_lines(3);
+    rig.appends(3);
+    let running = stream_status(&mut rig, |stream| stream["appended"] == 3);
+    assert_eq!(running["state"], "running");
+    assert_eq!(running["label"], "tail");
+    assert_eq!(running["started_ms"], spawned_at);
+    assert_eq!(running["retry_in_ms"], Value::Null);
+    assert_eq!(running["lines_dropped"], 0);
+    assert_eq!(running.as_object().unwrap().len(), 6, "{running}");
+
+    // A step of the wall clock doesn't move the start.
+    rig.rig.wall.advance(3_600_000);
+    let stepped = stream_status(&mut rig, |_| true);
+    assert_eq!(stepped["started_ms"], spawned_at);
+
+    rig.runner.exited(0);
+    let ending = stream_status(&mut rig, |stream| stream["state"] != "running");
+    assert_eq!(ending["state"], "ending");
+    assert_eq!(ending["started_ms"], spawned_at);
+
+    rig.runner.end(0, StreamEnd::Exited(1));
+    let restarting = stream_status(&mut rig, |stream| stream["state"] != "ending");
+    assert_eq!(restarting["state"], "restarting");
+    let retry = restarting["retry_in_ms"].as_u64().expect("a wait left");
+    assert!((1..=60_000).contains(&retry), "{retry}");
+    assert_eq!(restarting["started_ms"], Value::Null);
+
+    rig.client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    let stopped = stream_status(&mut rig, |stream| stream["state"] != "restarting");
+    assert_eq!(stopped["state"], "stopped");
+    assert_eq!(stopped["appended"], 0);
 }
 
 #[test]

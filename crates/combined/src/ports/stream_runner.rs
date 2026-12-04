@@ -8,8 +8,24 @@ use std::sync::Arc;
 use crate::model::SpaceId;
 use crate::ports::source_runner::RunningCommand;
 
-/// The most bytes of one line a runner keeps; a longer line is cut and marked.
+/// The most bytes of one line a runner keeps; a line that reaches it is cut there and marked.
 pub const STREAM_LINE_READ_MAX_BYTES: usize = 4_096;
+
+/// Whether a line being read has reached [`STREAM_LINE_READ_MAX_BYTES`]: a runner emits it then,
+/// marked cut, and drops the rest up to its end.
+pub fn reaches_read_max(len: usize) -> bool {
+    len >= STREAM_LINE_READ_MAX_BYTES
+}
+
+/// What a runner keeps of a whole line's `bytes`, and whether it marks it cut: the first
+/// [`STREAM_LINE_READ_MAX_BYTES`] of a line that reaches that length.
+pub fn read_cut(bytes: &[u8]) -> (&[u8], bool) {
+    if reaches_read_max(bytes.len()) {
+        (&bytes[..STREAM_LINE_READ_MAX_BYTES], true)
+    } else {
+        (bytes, false)
+    }
+}
 
 /// How many bytes a runner reads from the command's stdout at a time.
 pub const STREAM_READ_CHUNK_BYTES: usize = 65_536;
@@ -72,6 +88,13 @@ pub trait StreamSink: Send + Sync {
     /// and just before the spawn; false ends the command [`StreamEnd::Stopped`] with nothing
     /// started.
     fn admits(&self) -> bool;
+
+    /// The command's process was spawned. Called at most once, before any `line`.
+    fn spawned(&self) {}
+
+    /// The command's process exited; the runner now reads what it already wrote, for a bounded
+    /// time, before `ended`. Called at most once, never after `ended`.
+    fn exited(&self) {}
 }
 
 /// Runs streaming commands off the calling thread.
