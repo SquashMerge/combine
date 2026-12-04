@@ -13,7 +13,7 @@ csp-probe = []
 combine-protocol = { path = "../../crates/combine-protocol" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
-tauri = { version = "=2.12.7", features = [] }
+tauri = { version = "=2.13.0", features = [] }
 url = "=2.5.9"
 
 [dev-dependencies]
@@ -21,7 +21,7 @@ combined = { path = "../../crates/combined", version = "=0.0.0", features = ["te
 futures = { version = "=0.3.34", default-features = false, features = ["std", "executor"] }
 # The mock runtime, for the terminal commands' argument test. A dev-dependency feature, so the
 # shipped build doesn't have it.
-tauri = { version = "=2.12.7", features = ["test"] }
+tauri = { version = "=2.13.0", features = ["test"] }
 
 [build-dependencies]
-tauri-build = { version = "=2.7.6", features = [] }
+tauri-build = { version = "=2.8.0", features = [] }
