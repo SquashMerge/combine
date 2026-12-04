@@ -337,4 +337,27 @@ describe('SpaceRail', () => {
       'End terminal…: one',
     ]);
   });
+
+  it('shows the Settings button last, only when it can be opened', () => {
+    const hosts = snapshot([host('a', HOST_A, connected, [space(HOST_A, '/src/alpha', [])])]);
+    const port = new MemoryHostsPort(hosts);
+    const view = render(<SpaceRail snapshot={hosts} selected={null} port={port} onSelect={() => undefined} />);
+    expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull();
+    view.unmount();
+    const calls: string[] = [];
+    const { container } = render(
+      <SpaceRail
+        snapshot={hosts}
+        selected={null}
+        port={port}
+        onSelect={() => undefined}
+        onOpenSettings={() => calls.push('open')}
+      />,
+    );
+    const button = screen.getByRole('button', { name: 'Settings' });
+    expect(container.querySelector('nav')?.lastElementChild).toBe(button);
+    expect(button.className).toBe('rail-settings');
+    fireEvent.click(button);
+    expect(calls).toEqual(['open']);
+  });
 });

@@ -317,7 +317,7 @@ describe('tabs and tiles', () => {
 });
 
 describe('dialog stacking', () => {
-  it.each(['.confirm-backdrop', '.palette-backdrop'])(
+  it.each(['.confirm-backdrop', '.palette-backdrop', '.settings-backdrop'])(
     'stacks %s above every xterm layer, so a click never reaches a terminal canvas',
     (selector) => {
       const xtermCss = read(join(webRoot, 'node_modules/@xterm/xterm/css/xterm.css'));
