@@ -6,7 +6,9 @@
 /// record, an error or any other argument, except that an emit_event line holds its topic, a
 /// run_loader line its record type, a list_sources line its count, a subscribe_events line its
 /// accepted patterns and a refresh_panel line its panel and the run's generation.
-/// list_event_topics writes none.
+/// list_event_topics writes none. The server loop writes the `events/stream` lines, one when a
+/// stream opens and one when it ends, with the space, the terminal and the event type and no
+/// payload or cursor; `events/list` and `events/poll` write none.
 pub trait McpAudit: Send + Sync {
     fn record(&self, line: &str);
 }

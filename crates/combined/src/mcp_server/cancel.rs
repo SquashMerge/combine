@@ -60,8 +60,11 @@ pub enum Prescan {
     IgnoredCancel,
     /// Anything else. `key` is the key of a request's id, `None` for a notification, a
     /// response, a request whose id no reply could echo, or a message the tool thread will
-    /// refuse.
-    Queue { key: Option<CancelKey> },
+    /// refuse. `opens_stream` is whether the request is an `events/stream`, which has a key.
+    Queue {
+        key: Option<CancelKey>,
+        opens_stream: bool,
+    },
 }
 
 /// The fields of a message the loop reads, and every other field the tool thread's envelope
@@ -96,7 +99,10 @@ fn is_object(text: &str) -> bool {
 /// object, or one that repeats `jsonrpc`, `id`, `method`, `params`, `result` or `error`) is
 /// queued with no key, so it is answered as it always was.
 pub fn prescan(message: &str) -> Prescan {
-    let unreadable = Prescan::Queue { key: None };
+    let unreadable = Prescan::Queue {
+        key: None,
+        opens_stream: false,
+    };
     if !is_object(message) || nests_deeper_than(message, MCP_MAX_DEPTH) {
         return unreadable;
     }
@@ -113,7 +119,8 @@ pub fn prescan(message: &str) -> Prescan {
         (Some(raw), Some(_)) if echoable_id(raw).is_ok() => CancelKey::of(raw),
         _ => None,
     };
-    Prescan::Queue { key }
+    let opens_stream = key.is_some() && envelope.method.as_deref() == Some("events/stream");
+    Prescan::Queue { key, opens_stream }
 }
 
 fn cancelled(params: Option<&RawValue>) -> Prescan {
@@ -145,7 +152,17 @@ mod tests {
     }
 
     fn queue(key: Option<CancelKey>) -> Prescan {
-        Prescan::Queue { key }
+        Prescan::Queue {
+            key,
+            opens_stream: false,
+        }
+    }
+
+    fn opens_stream(key: Option<CancelKey>) -> Prescan {
+        Prescan::Queue {
+            key,
+            opens_stream: true,
+        }
     }
 
     fn notice(params: &str) -> String {
@@ -327,6 +344,22 @@ mod tests {
             (
                 r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.to_owned(),
                 queue(Some(number("1"))),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":"s-1","method":"events/stream"}"#.to_owned(),
+                opens_stream(Some(text("s-1"))),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"events\/stream"}"#.to_owned(),
+                opens_stream(Some(number("7"))),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","method":"events/stream"}"#.to_owned(),
+                queue(None),
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":"\ud800","method":"events/stream"}"#.to_owned(),
+                queue(None),
             ),
             (
                 r#"{"jsonrpc":"2.0","id":"a","method":"ping"}"#.to_owned(),

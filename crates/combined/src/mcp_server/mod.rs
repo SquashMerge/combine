@@ -1,6 +1,6 @@
 //! The daemon's MCP server: JSON-RPC over the MCP channel, the four built-in skills (static
 //! text in the binary, served through `skills/*` and `resources/*` in the modern era), the
-//! events extension (`events/list` and `events/poll` in the modern era), and the
+//! events extension (`events/list`, `events/poll` and `events/stream` in the modern era), and the
 //! thirteen tools: the six that make and show panels (Mermaid, Markdown, records and plugin
 //! panels), the four that emit, list and subscribe to space events, run_loader, which runs a
 //! loader once in the isolate, list_sources, which lists the CLI sources a loader may call, and
@@ -41,6 +41,7 @@ pub use api::PanelApi;
 pub use audit::{McpAudit, StderrAudit};
 pub use cancel::{prescan, CancelKey, Prescan};
 pub use era::{MODERN_VERSIONS, PROTOCOL_VERSION_MAX_BYTES};
+pub use events::{event_stream_audit, id_in_flight_reply, stream_notification};
 
 /// The most bytes of one JSON-RPC message: the frame cap.
 pub const MCP_MESSAGE_MAX_BYTES: usize = 1 << 20;
@@ -288,7 +289,7 @@ impl McpServer {
         };
         match read {
             EraRead::Legacy => self.legacy(id, method, envelope.params, api, closed),
-            EraRead::Modern => self.modern(id, method, envelope.params, api, closed),
+            EraRead::Modern => self.modern(id, raw_id, method, envelope.params, api, closed),
             EraRead::Refused(reply) => Some(reply),
         }
     }
@@ -318,10 +319,13 @@ impl McpServer {
 
     /// Answers a modern request, whose version and capabilities `era::read` already checked.
     /// `ping` is gone in this era. `resources/*` and `skills/*` answer from the built-in skills.
-    /// `events/list` and `events/poll` answer from the space's bus; the webhook methods are refused.
+    /// `events/list` and `events/poll` answer from the space's bus, `events/stream` hands an event
+    /// stream to the server loop and answers nothing once it is open; the webhook methods are
+    /// refused.
     fn modern(
         &self,
         id: &str,
+        raw_id: &RawValue,
         method: &str,
         params: Option<&RawValue>,
         api: &dyn PanelApi,
@@ -341,6 +345,7 @@ impl McpServer {
             "skills/get" => Some(skills::get_result(id, params)),
             "events/list" => Some(events::list_result(id)),
             "events/poll" => Some(self.events_poll(id, params, api)),
+            "events/stream" => self.events_stream(id, raw_id, params, api),
             "events/subscribe" | "events/unsubscribe" => Some(events::webhook_refusal(id)),
             other => Some(method_not_found(id, other)),
         }

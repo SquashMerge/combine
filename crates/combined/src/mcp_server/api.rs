@@ -2,10 +2,11 @@
 
 use combine_protocol::{DroppedNotice, TermId};
 
+use super::CancelKey;
 use crate::core::{
-    ClientRender, EmitRefusal, EventPoll, PanelApiError, PanelCreate, PanelList, PanelUpdate,
-    PanelView, PluginPanelStatus, RefreshRefusal, Refreshed, SubscribeRefusal, Subscribed,
-    TopicList,
+    ClientRender, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
+    PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginPanelStatus,
+    RefreshRefusal, Refreshed, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::model::EventCursor;
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
@@ -40,6 +41,17 @@ pub trait PanelApi {
     /// Reads the space's bus for an `events/poll`: its head, creating the bus when it has none,
     /// and the events after `after`.
     fn poll_events(&self, _after: Option<EventCursor>) -> Result<EventPoll, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    /// Hands the server loop an `events/stream` to open on the space, keyed by its request id.
+    /// The outer error is the call failing, the inner one the loop refusing the stream. From
+    /// then on the loop writes the stream's notifications.
+    fn open_event_stream(
+        &self,
+        _key: CancelKey,
+        _id_text: &str,
+        _spec: EventStreamSpec,
+    ) -> Result<Result<EventStreamOpened, EventStreamRefusal>, PanelApiError> {
         Err(PanelApiError::Stopped)
     }
     /// Subscribes `terminal` to the space's events as prompts typed into it, replacing any

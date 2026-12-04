@@ -15,7 +15,9 @@ pub(super) const INVALID_PARAMS: i32 = -32602;
 pub(super) const INTERNAL_ERROR: i32 = -32603;
 pub(super) const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 pub(super) const UNKNOWN_NAME: i32 = -32023;
+pub(super) const LIMIT_EXCEEDED: i32 = -32025;
 pub(super) const UNSUPPORTED_FEATURE: i32 = -32026;
+pub(super) const DELIVERY_MODE_ACTIVE: i32 = -32030;
 
 /// The most serde text an error reply echoes.
 pub(super) const SERDE_TEXT_MAX: usize = 256;
@@ -151,7 +153,7 @@ fn id_text(id: Option<&str>) -> &str {
     id.unwrap_or("null")
 }
 
-fn seal(text: String) -> Option<JsonRpcMessage> {
+pub(super) fn seal(text: String) -> Option<JsonRpcMessage> {
     let wire = DaemonMessage::Mcp(Mcp {
         message: JsonRpcMessage::new(text).ok()?,
     });

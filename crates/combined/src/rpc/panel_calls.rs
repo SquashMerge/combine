@@ -4,12 +4,13 @@ use combine_protocol::{DroppedNotice, TermId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::core::{
-    ClientRender, ConnectionId, EmitRefusal, EventPoll, PanelApiError, PanelCreate, PanelList,
-    PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed, SubscribeRefusal,
-    Subscribed, TopicList,
+    ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal,
+    EventStreamSpec, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
+    PluginPanelStatus, RefreshRefusal, Refreshed, SubscribeRefusal, Subscribed, TopicList,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
+use crate::mcp_server::CancelKey;
 use crate::model::{EventCursor, SpaceId};
 
 /// One call to the panel API, with where its answer goes. The server runs it between two wakes
@@ -90,6 +91,18 @@ pub enum PanelCall {
         space: SpaceId,
         after: Option<EventCursor>,
         reply: oneshot::Sender<Result<EventPoll, PanelApiError>>,
+    },
+    /// Opens an `events/stream` of the space for the MCP channel of `conn`, as the request `key`
+    /// whose id is `id_text`. The outer error is the call failing, the inner one the loop
+    /// refusing the stream. Answered at once.
+    OpenEventStream {
+        space: SpaceId,
+        conn: ConnectionId,
+        key: CancelKey,
+        id_text: String,
+        spec: EventStreamSpec,
+        reply:
+            oneshot::Sender<Result<Result<EventStreamOpened, EventStreamRefusal>, PanelApiError>>,
     },
     /// Subscribes `terminal` to the space's events from the MCP channel of `conn`. The outer
     /// error is the call failing, the inner one delivery refusing the subscription.
@@ -295,6 +308,25 @@ impl PanelHandle {
         self.call(|reply| PanelCall::PollEvents {
             space: space.clone(),
             after,
+            reply,
+        })
+    }
+
+    /// Opens an `events/stream` of the space for the MCP channel of `conn`.
+    pub fn open_event_stream(
+        &self,
+        space: &SpaceId,
+        conn: ConnectionId,
+        key: CancelKey,
+        id_text: &str,
+        spec: EventStreamSpec,
+    ) -> Result<Result<EventStreamOpened, EventStreamRefusal>, PanelApiError> {
+        self.call(|reply| PanelCall::OpenEventStream {
+            space: space.clone(),
+            conn,
+            key,
+            id_text: id_text.to_owned(),
+            spec,
             reply,
         })
     }

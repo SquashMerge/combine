@@ -3,6 +3,9 @@
 //! Test support for the MCP channel: a wire client that opens the channel and speaks JSON-RPC
 //! through `mcp` frames.
 
+use std::io::BufReader;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
@@ -61,6 +64,9 @@ impl ToolResult {
         self.body["error"]["code"].as_str().unwrap()
     }
 }
+
+/// How long a test waits for a frame it expects.
+pub const STREAM_WAIT: Duration = Duration::from_secs(5);
 
 /// A connection whose MCP channel is open.
 pub struct McpWire {
@@ -163,6 +169,105 @@ impl McpWire {
             "params": self.params_for(json!({"name": tool, "arguments": arguments})),
         }));
         id
+    }
+
+    /// Sends a request with an id the test wrote itself: a string starting `s-`, or the one
+    /// number `1000001`. The helpers number their own requests from 1, so the two never meet.
+    pub fn send_with_id(&mut self, id: Value, method: &str, params: Value) {
+        let params = self.params_for(params);
+        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+    }
+
+    /// Sends a `tools/call` with an id the test wrote itself.
+    pub fn send_call_with_id(&mut self, id: Value, tool: &str, arguments: Value) {
+        self.send_with_id(
+            id,
+            "tools/call",
+            json!({"name": tool, "arguments": arguments}),
+        );
+    }
+
+    /// Sends a request with an id the test wrote, then reads until the frame with that id: its
+    /// reply, and every other frame read on the way.
+    pub fn call_with_id(&mut self, id: Value, method: &str, params: Value) -> (Value, Vec<Value>) {
+        self.send_with_id(id.clone(), method, params);
+        let mut frames = self.read_until(STREAM_WAIT, |frame| frame["id"] == id);
+        let reply = frames.pop().unwrap();
+        (reply, frames)
+    }
+
+    /// Reads and keeps every MCP frame up to and including the first that satisfies `done`.
+    /// Panics, with the frames read, when none does within `wait`.
+    pub fn read_until(&mut self, wait: Duration, done: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let deadline = Instant::now() + wait;
+        let mut frames = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let frame = match self.client.recv_within(left) {
+                Some(DaemonMessage::Mcp(mcp)) => {
+                    serde_json::from_str(mcp.message.as_str()).unwrap()
+                }
+                Some(other) => panic!("expected an mcp frame, got {other:?}"),
+                None => panic!("no frame satisfied the wait within {wait:?}; read {frames:#?}"),
+            };
+            let last = done(&frame);
+            frames.push(frame);
+            if last {
+                return frames;
+            }
+        }
+    }
+
+    /// [`McpWire::call`] for a wire with an event stream open: reads until the reply to its own
+    /// id and returns every other frame read on the way.
+    pub fn call_streaming(&mut self, method: &str, params: Value) -> (Value, Vec<Value>) {
+        self.next_id += 1;
+        let id = json!(self.next_id);
+        self.call_with_id(id, method, params)
+    }
+
+    /// [`McpWire::tool`] for a wire with an event stream open.
+    pub fn tool_streaming(&mut self, tool: &str, arguments: Value) -> (ToolResult, Vec<Value>) {
+        let (reply, others) =
+            self.call_streaming("tools/call", json!({"name": tool, "arguments": arguments}));
+        assert_era(self.era, &reply);
+        (tool_result(&reply), others)
+    }
+
+    /// [`McpWire::sync`] for a wire with an event stream open: the MCP frames read before the
+    /// sync's error are kept.
+    pub fn sync_streaming(&mut self) -> Vec<Value> {
+        self.next_request += 1;
+        let request = RequestId(self.next_request);
+        self.client.send(&ClientMessage::GetPanel(GetPanel {
+            request,
+            space: self.space.clone(),
+            panel: "sync-no-such-panel".to_string(),
+        }));
+        let mut frames = Vec::new();
+        loop {
+            match self.client.recv() {
+                DaemonMessage::Mcp(mcp) => {
+                    frames.push(serde_json::from_str(mcp.message.as_str()).unwrap());
+                }
+                DaemonMessage::Error(error) => {
+                    assert_eq!(error.request, Some(request), "{error:?}");
+                    assert_eq!(error.code, ErrorCode::UnknownPanel, "{error:?}");
+                    return frames;
+                }
+                other => panic!("expected an mcp frame or the sync's error, got {other:?}"),
+            }
+        }
+    }
+
+    /// Two `tools/list` round trips, the second sent after the first reply is read. A
+    /// notification owed when this is called is built in the pass of the first reply or an
+    /// earlier one, and written before the second reply. Returns every frame that is no reply.
+    pub fn barrier(&mut self) -> Vec<Value> {
+        let (_, mut frames) = self.call_streaming("tools/list", json!({}));
+        let (_, more) = self.call_streaming("tools/list", json!({}));
+        frames.extend(more);
+        frames
     }
 
     /// Sends a `notifications/cancelled` for the request `id`, a JSON value as the client wrote
@@ -272,5 +377,91 @@ pub fn tool_result(reply: &Value) -> ToolResult {
     ToolResult {
         is_error: result["isError"].as_bool().unwrap(),
         body: serde_json::from_str(text).unwrap(),
+    }
+}
+
+/// A connection that opens the MCP channel and then reads only when the test says so: the
+/// daemon's writes to it pile up in the socket's buffers.
+pub struct RawMcp {
+    stream: UnixStream,
+    reader: BufReader<UnixStream>,
+    next_request: u64,
+}
+
+impl RawMcp {
+    /// Connects and handshakes, on a socket that has no reader thread.
+    pub fn connect(socket: &Path) -> RawMcp {
+        let stream = crate::daemon_support::connect_and_never_read(socket);
+        stream.set_read_timeout(Some(STREAM_WAIT * 2)).unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        RawMcp {
+            stream,
+            reader,
+            next_request: 0,
+        }
+    }
+
+    /// Opens the channel for `caller`, trying again while the server has not yet listed the
+    /// caller's space, as [`McpWire::open`] does. Any other refusal panics.
+    pub fn open(&mut self, caller: McpCaller) -> String {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            self.next_request += 1;
+            let request = RequestId(self.next_request);
+            combine_protocol::write_message(
+                &mut self.stream,
+                &ClientMessage::McpOpen(McpOpen {
+                    request,
+                    caller: caller.clone(),
+                }),
+            )
+            .unwrap();
+            match self.read_frame() {
+                Some(DaemonMessage::McpOpened(opened)) => return opened.space,
+                Some(DaemonMessage::Error(error))
+                    if error.code == ErrorCode::UnknownCaller
+                        && error.message == "no terminal or space matches the caller"
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => panic!("the channel never opened: {other:?}"),
+            }
+        }
+    }
+
+    /// Sends one JSON-RPC message as this text.
+    pub fn send(&mut self, text: &str) {
+        let message = JsonRpcMessage::new(text.to_owned()).unwrap();
+        combine_protocol::write_message(&mut self.stream, &ClientMessage::Mcp(Mcp { message }))
+            .unwrap();
+    }
+
+    /// The next frame, or `None` at the end of the stream.
+    pub fn read_frame(&mut self) -> Option<DaemonMessage> {
+        combine_protocol::read_message::<DaemonMessage, _>(&mut self.reader).unwrap()
+    }
+
+    /// The bytes the kernel holds for this socket's two directions: `SO_SNDBUF` plus `SO_RCVBUF`.
+    /// The daemon's end of the pair has the same host defaults.
+    pub fn buffer_bytes(&self) -> usize {
+        use std::os::fd::AsRawFd;
+        let option = |name: libc::c_int| -> usize {
+            let mut value: libc::c_int = 0;
+            let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `value` and `length` are live locals of the sizes getsockopt is told.
+            let status = unsafe {
+                libc::getsockopt(
+                    self.stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    name,
+                    std::ptr::from_mut(&mut value).cast(),
+                    &mut length,
+                )
+            };
+            assert_eq!(status, 0, "getsockopt failed");
+            usize::try_from(value).unwrap()
+        };
+        option(libc::SO_SNDBUF) + option(libc::SO_RCVBUF)
     }
 }

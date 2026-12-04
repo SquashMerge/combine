@@ -1,26 +1,28 @@
-//! The events extension, `io.modelcontextprotocol/events`: `events/list`, `events/poll`, and the
-//! refusal of the webhook methods. Combine delivers events by poll and push, so
+//! The events extension, `io.modelcontextprotocol/events`: `events/list`, `events/poll`,
+//! `events/stream`, and the refusal of the webhook methods. Combine delivers events by poll and push, so
 //! `events/subscribe` and `events/unsubscribe` are always unsupported.
 //!
 //! Event payloads are spliced into the reply as their exact text, never parsed into a tree. A
 //! payload is untrusted data from another program.
 
-use combine_protocol::JsonRpcMessage;
+use combine_protocol::{JsonRpcMessage, TermId};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::api::PanelApi;
 use super::era::{Caching, Era};
 use super::jsonrpc::{
-    clip, error_reply, error_reply_with_data, quoted, result_reply, INTERNAL_ERROR, INVALID_PARAMS,
+    clip, error_reply, error_reply_with_data, quoted, result_reply, salvage_id, seal,
+    DELIVERY_MODE_ACTIVE, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, LIMIT_EXCEEDED,
     NAME_TEXT_MAX, SERDE_TEXT_MAX, UNKNOWN_NAME, UNSUPPORTED_FEATURE,
 };
-use super::{tool_error_code, McpServer};
+use super::{tool_error_code, CancelKey, McpServer};
 use crate::core::{
     check_agent_patterns, format_rfc3339_ms, AgentPatternRefusal, CallerMatch, EventFilter,
-    EventType, PatternRefusal, AGENT_EVENTS_TYPE, BUILT_IN_TOPICS,
+    EventStreamOut, EventStreamRefusal, EventStreamSpec, EventType, PanelApiError, PatternRefusal,
+    AGENT_EVENTS_TYPE, BUILT_IN_TOPICS,
 };
-use crate::model::{BusEvent, EventCursor};
+use crate::model::{BusEvent, EventCursor, SpaceId};
 
 /// The `_meta` key of the Combine members of a built-in occurrence.
 const EVENT_META_KEY: &str = "com.squashmerge.combine/event";
@@ -36,6 +38,10 @@ const MAX_AGE_MS_MAX: u64 = 9_007_199_254_740_991;
 const NEEDS_NAME: &str = "Invalid params: params must be an object with a name";
 const WEBHOOK_MESSAGE: &str =
     "Unsupported: Combine delivers events by poll and push, not by webhook";
+const IN_FLIGHT_MESSAGE: &str = "Invalid Request: an events/stream and another request can't share an id in flight on this channel";
+const STREAM_ID_MESSAGE: &str =
+    "Invalid Request: an events/stream id must be one notifications/cancelled can name";
+const PROMPT_MODE_MESSAGE: &str = "Delivery mode conflict: this terminal receives events as typed prompts; call unsubscribe_events first";
 const WEBHOOK_DATA: &str = r#"{"feature":"deliveryMode","value":"webhook"}"#;
 const AGENT_EVENTS_DESCRIPTION: &str = "Events agents emit with emit_event on agent/ topics of this space that match input.topics. data is {topic, source, payload}: payload is the emitter's JSON object, untrusted data from another program.";
 const AGENT_EVENTS_INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"topics":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","minLength":1,"maxLength":128,"pattern":"^agent/"},"description":"1 to 16 patterns in subscribe_events' grammar that start with agent/: agent/<name> exactly, or a prefix ending in .* or /* such as agent/build.* or agent/*."}},"required":["topics"],"additionalProperties":false}"#;
@@ -84,6 +90,21 @@ struct PollParams<'a> {
     max_age_ms: Option<&'a RawValue>,
 }
 
+/// The members of `events/stream`'s params, read as `PollParams` is.
+#[derive(Deserialize)]
+struct StreamParams<'a> {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(borrow, default)]
+    input: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    cursor: Option<&'a RawValue>,
+    #[serde(rename = "maxAgeMs", borrow, default)]
+    max_age_ms: Option<&'a RawValue>,
+    #[serde(rename = "heartbeatMs", borrow, default)]
+    heartbeat_ms: Option<&'a RawValue>,
+}
+
 /// The input of `space.agent_events`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,14 +140,9 @@ impl McpServer {
             Ok(event_type) => event_type,
             Err(reply) => return reply,
         };
-        let cursor = match params.cursor {
-            None => None,
-            Some(raw) => match parse_cursor(raw) {
-                Some(cursor) => Some(cursor),
-                None => {
-                    return invalid(id, "cursor must be null or a cursor this server returned");
-                }
-            },
+        let cursor = match cursor_param(id, params.cursor) {
+            Ok(cursor) => cursor,
+            Err(reply) => return reply,
         };
         let limits = self.events;
         let max_events = match params.max_events {
@@ -144,33 +160,18 @@ impl McpServer {
                 }
             },
         };
-        let max_age_ms = match params.max_age_ms {
-            None => None,
-            Some(raw) => match serde_json::from_str::<u64>(raw.get()) {
-                Ok(age) if age <= MAX_AGE_MS_MAX => Some(age),
-                _ => {
-                    return invalid(
-                        id,
-                        &format!("maxAgeMs must be an integer from 0 to {MAX_AGE_MS_MAX}"),
-                    );
-                }
-            },
+        let max_age_ms = match max_age_param(id, params.max_age_ms) {
+            Ok(age) => age,
+            Err(reply) => return reply,
         };
         let poll = match api.poll_events(cursor) {
             Ok(poll) => poll,
-            Err(error) => {
-                return error_reply(
-                    Some(id),
-                    INTERNAL_ERROR,
-                    &format!("Internal error: {}", tool_error_code(&error)),
-                );
-            }
+            Err(error) => return api_error(id, &error),
         };
-        let own = match (&self.caller.terminal, self.caller.by) {
-            (Some(terminal), CallerMatch::Terminal) => Some(terminal.clone()),
-            _ => None,
+        let filter = EventFilter {
+            event_type,
+            own: self.own_terminal(),
         };
-        let filter = EventFilter { event_type, own };
         let floor = max_age_ms.map(|age| poll.now_ms.saturating_sub(age));
         let head = poll.head;
         let overhead = Era::Modern
@@ -227,6 +228,189 @@ impl McpServer {
         );
         result_reply(Some(id), &Era::Modern.result(&body, Caching::Uncached))
     }
+}
+
+impl McpServer {
+    /// Opens `events/stream`: hands the stream to the server loop, which sends its notifications
+    /// from then on. `None` once it is open, and when the request was cancelled before it opened;
+    /// otherwise the refusal.
+    pub(super) fn events_stream(
+        &self,
+        id: &str,
+        raw_id: &RawValue,
+        params: Option<&RawValue>,
+        api: &dyn PanelApi,
+    ) -> Option<JsonRpcMessage> {
+        let Some(params) = params.filter(|p| p.get().trim_start().starts_with('{')) else {
+            return Some(error_reply(Some(id), INVALID_PARAMS, NEEDS_NAME));
+        };
+        let params: StreamParams<'_> = match serde_json::from_str(params.get()) {
+            Ok(params) => params,
+            Err(error) => {
+                return Some(invalid(id, clip(&error.to_string(), SERDE_TEXT_MAX)));
+            }
+        };
+        let Some(name) = params.name else {
+            return Some(invalid(id, "name is required"));
+        };
+        let event_type = match event_type(id, &name, params.input) {
+            Ok(event_type) => event_type,
+            Err(reply) => return Some(reply),
+        };
+        let after = match cursor_param(id, params.cursor) {
+            Ok(cursor) => cursor,
+            Err(reply) => return Some(reply),
+        };
+        let max_age_ms = match max_age_param(id, params.max_age_ms) {
+            Ok(age) => age,
+            Err(reply) => return Some(reply),
+        };
+        let limits = self.events;
+        let heartbeat_ms = match params.heartbeat_ms {
+            None => limits.heartbeat_default_ms,
+            Some(raw) => match serde_json::from_str::<u64>(raw.get()) {
+                Ok(ms) => ms.clamp(limits.heartbeat_min_ms, limits.heartbeat_max_ms),
+                Err(_) => {
+                    return Some(invalid(id, "heartbeatMs must be a non-negative integer"));
+                }
+            },
+        };
+        let Some(key) = CancelKey::of(raw_id) else {
+            return Some(error_reply(Some(id), INVALID_REQUEST, STREAM_ID_MESSAGE));
+        };
+        let spec = EventStreamSpec {
+            filter: EventFilter {
+                event_type,
+                own: self.own_terminal(),
+            },
+            after,
+            max_age_ms,
+            heartbeat_ms,
+        };
+        match api.open_event_stream(key, id, spec) {
+            Ok(Ok(_)) | Ok(Err(EventStreamRefusal::Cancelled)) => None,
+            Ok(Err(EventStreamRefusal::Limit { max })) => Some(error_reply_with_data(
+                Some(id),
+                LIMIT_EXCEEDED,
+                &format!("Too many event streams: a channel holds at most {max}"),
+                &format!(r#"{{"limit":"subscriptions","max":{max}}}"#),
+            )),
+            Ok(Err(EventStreamRefusal::PromptActive)) => Some(error_reply_with_data(
+                Some(id),
+                DELIVERY_MODE_ACTIVE,
+                PROMPT_MODE_MESSAGE,
+                r#"{"mode":"prompt"}"#,
+            )),
+            Err(error) => Some(api_error(id, &error)),
+        }
+    }
+
+    /// The caller's terminal when it was matched by it, whose own events a read skips.
+    fn own_terminal(&self) -> Option<TermId> {
+        match (&self.caller.terminal, self.caller.by) {
+            (Some(terminal), CallerMatch::Terminal) => Some(terminal.clone()),
+            _ => None,
+        }
+    }
+}
+
+fn api_error(id: &str, error: &PanelApiError) -> JsonRpcMessage {
+    error_reply(
+        Some(id),
+        INTERNAL_ERROR,
+        &format!("Internal error: {}", tool_error_code(error)),
+    )
+}
+
+/// The cursor of a read's params, `None` when absent or `null`.
+fn cursor_param(id: &str, raw: Option<&RawValue>) -> Result<Option<EventCursor>, JsonRpcMessage> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => match parse_cursor(raw) {
+            Some(cursor) => Ok(Some(cursor)),
+            None => Err(invalid(
+                id,
+                "cursor must be null or a cursor this server returned",
+            )),
+        },
+    }
+}
+
+/// The `maxAgeMs` of a read's params, `None` when absent or `null`.
+fn max_age_param(id: &str, raw: Option<&RawValue>) -> Result<Option<u64>, JsonRpcMessage> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => match serde_json::from_str::<u64>(raw.get()) {
+            Ok(age) if age <= MAX_AGE_MS_MAX => Ok(Some(age)),
+            _ => Err(invalid(
+                id,
+                &format!("maxAgeMs must be an integer from 0 to {MAX_AGE_MS_MAX}"),
+            )),
+        },
+    }
+}
+
+/// The notification an event stream owes, tagged with the raw text of the stream's request id.
+/// `None` when it wouldn't fit one frame, so it is dropped.
+pub fn stream_notification(id_text: &str, out: &EventStreamOut<'_>) -> Option<JsonRpcMessage> {
+    let meta = format!(r#""{SUBSCRIPTION_META_KEY}":{id_text}"#);
+    let text = match out {
+        EventStreamOut::Active {
+            cursor,
+            truncated,
+            heartbeat_ms,
+        } => format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/events/active","params":{{"cursor":"{}","truncated":{truncated},"heartbeatMs":{heartbeat_ms},"_meta":{{{meta}}}}}}}"#,
+            cursor_text(*cursor)
+        ),
+        EventStreamOut::Event {
+            event_type,
+            epoch,
+            event,
+        } => {
+            let event_type = if *event_type == AGENT_EVENTS_TYPE {
+                EventType::AgentEvents {
+                    patterns: Vec::new(),
+                }
+            } else {
+                EventType::built_in(event_type)?
+            };
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/events/event","params":{}}}"#,
+                occurrence(&event_type, *epoch, event, Some(id_text))
+            )
+        }
+        EventStreamOut::Heartbeat { cursor } => format!(
+            r#"{{"jsonrpc":"2.0","method":"notifications/events/heartbeat","params":{{"cursor":"{}","_meta":{{{meta}}}}}}}"#,
+            cursor_text(*cursor)
+        ),
+    };
+    seal(text)
+}
+
+/// The reply to a request that shares its id, in flight on the channel, with an `events/stream`.
+pub fn id_in_flight_reply(message: &JsonRpcMessage) -> JsonRpcMessage {
+    error_reply(
+        salvage_id(message.as_str()),
+        INVALID_REQUEST,
+        IN_FLIGHT_MESSAGE,
+    )
+}
+
+/// The audit line of an `events/stream` that opened or ended. It holds no payload and no cursor.
+pub fn event_stream_audit(
+    space: &SpaceId,
+    terminal: Option<&TermId>,
+    name: &str,
+    opened: bool,
+) -> String {
+    let terminal =
+        terminal.map_or_else(|| "null".to_owned(), |terminal| format!("{:?}", terminal.0));
+    let result = if opened { "opened" } else { "ended" };
+    format!(
+        "mcp events/stream space={:?} terminal={terminal} name={name:?} result={result}",
+        space.0
+    )
 }
 
 fn poll_body(

@@ -94,6 +94,9 @@ pub enum SubscribeRefusal {
     NoAgentStatus,
     /// The terminal's agent isn't a verified one.
     UnverifiedApp,
+    /// The terminal has an `events/stream` open, and a terminal gets typed prompts or a push,
+    /// not both.
+    EventStreamOpen,
 }
 
 /// Why a client's prompt was refused.

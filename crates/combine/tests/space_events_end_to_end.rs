@@ -191,3 +191,84 @@ fn subscribe_and_unsubscribe_events_are_listed_tools() {
     assert!(!ended.is_error, "{ended:?}");
     assert_eq!(ended.body, json!({"ended": false}));
 }
+
+fn is_event_of(line: &Value, id: &str) -> bool {
+    line["method"] == "notifications/events/event"
+        && line["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == id
+}
+
+#[test]
+fn an_events_stream_through_the_real_shim_carries_notifications_and_tool_replies() {
+    let server = start();
+    server.spawn_terminal();
+    server.wait_listed(Path::new(&server.space.0));
+    let mut a = shim_in(&server, Path::new(&server.space.0));
+    let mut b = shim_in(&server, Path::new(&server.space.0));
+    let timeout = Duration::from_secs(10);
+
+    a.send_modern_with_id(
+        json!("s-e2e"),
+        "events/stream",
+        json!({"name": "space.agent_events", "input": {"topics": ["agent/*"]}, "heartbeatMs": 300_000}),
+    );
+    a.read_until(timeout, |line| {
+        line["method"] == "notifications/events/active"
+            && line["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == "s-e2e"
+    });
+
+    for n in 1..=2 {
+        let emitted = b.call_tool(
+            "emit_event",
+            json!({"topic": "agent/handoff", "payload": {"n": n}}),
+        );
+        assert!(!emitted.is_error, "{emitted:?}");
+    }
+    let listed = a.call_tool("list_event_topics", json!({}));
+    assert!(!listed.is_error, "{listed:?}");
+
+    let mut lines = Vec::new();
+    while lines
+        .iter()
+        .filter(|line| is_event_of(line, "s-e2e"))
+        .count()
+        < 2
+    {
+        lines.extend(a.read_until(timeout, |_| true));
+    }
+    let events: Vec<&Value> = lines.iter().filter(|l| is_event_of(l, "s-e2e")).collect();
+    for (n, event) in events.iter().enumerate() {
+        assert_eq!(event["params"]["name"], "space.agent_events");
+        assert_eq!(event["params"]["data"]["topic"], "agent/handoff");
+        assert_eq!(event["params"]["data"]["payload"], json!({"n": n + 1}));
+    }
+    let seq = |event: &Value| -> u64 {
+        event["params"]["eventId"]
+            .as_str()
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .parse()
+            .unwrap()
+    };
+    assert!(seq(events[0]) < seq(events[1]));
+
+    a.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": "s-e2e"},
+    }));
+    a.request_modern("tools/list", json!({}));
+    let emitted = b.call_tool(
+        "emit_event",
+        json!({"topic": "agent/handoff", "payload": {"n": 3}}),
+    );
+    assert!(!emitted.is_error, "{emitted:?}");
+    a.request_modern("tools/list", json!({}));
+    a.request_modern("tools/list", json!({}));
+    let after = a.drain();
+    assert!(
+        after.iter().all(|line| !is_event_of(line, "s-e2e")),
+        "{after:?}"
+    );
+}
