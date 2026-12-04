@@ -780,11 +780,13 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                     title: None,
                     agent: None,
                     subscribed: None,
+                    name: s("zsh"),
                 }],
                 spaces: vec![SpaceInfo {
                     id: s("/Users/me/src/trellis"),
                     kind: SpaceKind::Repository,
                     terminals: vec![TermId(s("t8"))],
+                    name: s("trellis"),
                 }],
                 backend: BackendInfo {
                     id: s("backend-a"),
@@ -792,7 +794,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 },
             }),
             control_frame(
-                r#"{"type":"terminals","request":7,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8"]}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
+                r#"{"type":"terminals","request":7,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null,"name":"zsh"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8"],"name":"trellis"}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
             ),
         ),
         (
@@ -1103,6 +1105,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         title: None,
                         agent: None,
                         subscribed: None,
+                        name: s("zsh"),
                     },
                     TerminalInfo {
                         id: TermId(s("t9")),
@@ -1116,6 +1119,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         title: None,
                         agent: None,
                         subscribed: Some(SubscriptionDelivery::Prompt),
+                        name: s("claude"),
                     },
                     TerminalInfo {
                         id: TermId(s("t10")),
@@ -1129,12 +1133,14 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                         title: None,
                         agent: None,
                         subscribed: Some(SubscriptionDelivery::Stream),
+                        name: s("claude"),
                     },
                 ],
                 spaces: vec![SpaceInfo {
                     id: s("/Users/me/src/trellis"),
                     kind: SpaceKind::Repository,
                     terminals: vec![TermId(s("t8")), TermId(s("t9")), TermId(s("t10"))],
+                    name: s("trellis"),
                 }],
                 backend: BackendInfo {
                     id: s("backend-a"),
@@ -1142,7 +1148,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 },
             }),
             control_frame(
-                r#"{"type":"terminals","request":null,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null},{"id":"t9","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"prompt"},{"id":"t10","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"stream"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8","t9","t10"]}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
+                r#"{"type":"terminals","request":null,"terminals":[{"id":"t8","cwd":"/Users/me/src/trellis","argv":["zsh"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":null,"name":"zsh"},{"id":"t9","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"prompt","name":"claude"},{"id":"t10","cwd":"/Users/me/src/trellis","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":80,"rows":24,"title":null,"agent":null,"subscribed":"stream","name":"claude"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["t8","t9","t10"],"name":"trellis"}],"backend":{"id":"backend-a","instance":"0123abcd"}}"#,
             ),
         ),
         (

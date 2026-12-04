@@ -61,6 +61,18 @@ describe('paletteEntries', () => {
     });
   });
 
+  it("labels a space and its terminals' details with the daemon's name for the space", () => {
+    const named = snapshot([
+      host('mac', HOST_A, connected, [space(HOST_A, '/src/trellis', [terminal('t1', 'claude')], 'combine')]),
+    ]);
+    const entries = buildPaletteEntries(named);
+    const switchTo = entries.find((entry) => entry.action.kind === 'switch-space');
+    expect(switchTo?.label).toBe('combine');
+    expect(switchTo?.detail).toBe('mac /src/trellis');
+    const focus = entries.find((entry) => entry.action.kind === 'focus-terminal');
+    expect([focus?.label, focus?.detail]).toEqual(['claude', 'mac combine claude']);
+  });
+
   it('blocked terminals of live hosts get Blocked: entries that focus them', () => {
     const blocked = snapshot([
       host('mac', HOST_A, connected, [

@@ -6,7 +6,7 @@ mod common;
 
 use combine_protocol::McpCaller;
 use combined::core::{resolve_caller, CallerMatch, ResolvedCaller, TerminalList};
-use combined::model::{SpaceId, TermInfo, TermState};
+use combined::model::{SpaceId, TermGroup, TermInfo, TermState};
 use combined::testing::FakeCallerIdentity;
 use common::{fake_backend_info, FakeGitProbe};
 
@@ -23,6 +23,8 @@ fn info(term: &str, cwd: &str) -> TermInfo {
         rows: 24,
         title: None,
         agent: None,
+        foreground_cwd: None,
+        group: None,
     }
 }
 
@@ -217,4 +219,39 @@ fn the_slot_is_always_none() {
         let resolved = resolve_caller(&caller, Some(&identity), &terminals()).unwrap();
         assert_eq!(resolved.slot, None);
     }
+}
+
+/// The issue's case: an agent whose shell started in one folder and moved to another, in a
+/// herdr space whose tabs work there, creates its panels in the space the app shows it in.
+#[test]
+fn a_herdr_tab_resolves_to_the_space_the_app_shows_it_in() {
+    let mut list = TerminalList::new(Box::new(FakeGitProbe::default()), fake_backend_info());
+    let tab = |term: &str, now_in: &str| {
+        let mut tab = info(term, "/work/trellis");
+        tab.group = Some(TermGroup {
+            key: "sp1".to_string(),
+            space_name: Some("combine".to_string()),
+            tab_name: Some("claude".to_string()),
+        });
+        tab.foreground_cwd = Some(now_in.to_string());
+        tab
+    };
+    list.apply_list(&[
+        tab("t1", "/work/combine"),
+        tab("t2", "/work/combine"),
+        info("t3", "/work/trellis"),
+    ]);
+    let identity = FakeCallerIdentity::new(Some(SOCKET));
+    let agent = caller(Some("t1"), Some(SOCKET), Some("/work/trellis"));
+    assert_eq!(
+        resolve_caller(&agent, Some(&identity), &list),
+        resolved_terminal("/work/combine", "t1")
+    );
+    let shown = list.snapshot(None);
+    let holding = shown
+        .spaces
+        .iter()
+        .find(|space| space.terminals.iter().any(|t| t.0 == "fake:t1"))
+        .map(|space| space.id.as_str());
+    assert_eq!(holding, Some("/work/combine"));
 }

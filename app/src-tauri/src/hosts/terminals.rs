@@ -1,7 +1,6 @@
 //! The daemon's terminal list as the views the rest of the app shows.
 
 use std::collections::HashMap;
-use std::path::Path;
 
 use combine_protocol::{HostId, TermId, TerminalInfo, TerminalState as WireState, Terminals};
 
@@ -22,6 +21,7 @@ pub fn space_views(host_id: &HostId, terminals: &Terminals) -> Vec<SpaceView> {
                 host_id: host_id.clone(),
                 path: space.id.clone(),
             },
+            name: space.name.clone(),
             terminals: space
                 .terminals
                 .iter()
@@ -60,17 +60,14 @@ fn summary(info: &TerminalInfo) -> TerminalSummary {
     }
 }
 
-/// The `name` label, else the file name of the program, else the terminal ID.
+/// The daemon's name for the terminal (it reads the labels and makes the name one plain line),
+/// or the terminal ID when that name shows as nothing.
 fn name_of(info: &TerminalInfo) -> String {
-    if let Some(label) = info.labels.get("name").filter(|l| !is_blank(l)) {
-        return label.clone();
+    if is_blank(&info.name) {
+        info.id.0.clone()
+    } else {
+        info.name.clone()
     }
-    info.argv
-        .first()
-        .and_then(|program| Path::new(program).file_name())
-        .map(|file| file.to_string_lossy().into_owned())
-        .filter(|file| !is_blank(file))
-        .unwrap_or_else(|| info.id.0.clone())
 }
 
 #[cfg(test)]
@@ -85,6 +82,10 @@ mod tests {
     use super::*;
 
     fn info(id: &str, argv: &[&str], labels: &[(&str, &str)], state: WireState) -> TerminalInfo {
+        let name = argv
+            .first()
+            .map(|program| program.rsplit('/').next().unwrap_or(program).to_string())
+            .unwrap_or_default();
         TerminalInfo {
             id: TermId(id.to_string()),
             cwd: "/work".to_string(),
@@ -100,6 +101,7 @@ mod tests {
             title: None,
             agent: None,
             subscribed: None,
+            name,
         }
     }
 
@@ -115,6 +117,7 @@ mod tests {
             id: id.to_string(),
             kind: SpaceKind::Folder,
             terminals: terminals.iter().map(|t| TermId(t.to_string())).collect(),
+            name: format!("name of {id}"),
         }
     }
 
@@ -179,6 +182,7 @@ mod tests {
                     host_id: host_id(HOST_A),
                     path: "/work/a".to_string()
                 },
+                name: "name of /work/a".to_string(),
                 terminals: vec![
                     TerminalSummary {
                         id: TermId("t1".to_string()),
@@ -215,24 +219,35 @@ mod tests {
         assert!(views[0].terminals.is_empty());
     }
 
+    /// The daemon names the terminal from its labels; the app shows that name, whatever the
+    /// labels say, and the ID only when the name shows as nothing.
     #[test]
-    fn name_from_label_then_argv_then_id() {
-        let labeled = one(info(
+    fn name_is_the_daemons_else_the_id() {
+        let mut labeled = info(
             "t1",
-            &["/bin/zsh"],
-            &[("name", "build")],
+            &["/bin/sh", "-c", "exec opencode"],
+            &[("name", "build"), ("where", "combine / OpenCode")],
             WireState::Running,
-        ));
-        assert_eq!(labeled.name, "build");
-        let blank = one(info(
-            "t1",
-            &["/bin/zsh"],
-            &[("name", "  ")],
-            WireState::Running,
-        ));
-        assert_eq!(blank.name, "zsh");
-        let bare = one(info("t9", &[], &[], WireState::Running));
-        assert_eq!(bare.name, "t9");
+        );
+        labeled.name = "OpenCode".to_string();
+        assert_eq!(one(labeled).name, "OpenCode");
+        let mut blank = info("t9", &["/bin/zsh"], &[], WireState::Running);
+        blank.name = " \u{202E} ".to_string();
+        assert_eq!(one(blank).name, "t9");
+    }
+
+    #[test]
+    fn space_view_carries_the_daemons_space_name() {
+        let list = Terminals {
+            request: None,
+            terminals: Vec::new(),
+            spaces: vec![SpaceInfo {
+                name: "combine".to_string(),
+                ..space("/work/trellis", &[])
+            }],
+            backend: backend_a(),
+        };
+        assert_eq!(space_views(&host_id(HOST_A), &list)[0].name, "combine");
     }
 
     fn reported(state: AgentState) -> AgentInfo {

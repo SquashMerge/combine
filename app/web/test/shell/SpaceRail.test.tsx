@@ -71,6 +71,23 @@ describe('SpaceRail', () => {
     expect(rail.getByRole('button', { name: 'alpha' }).hasAttribute('data-read-only')).toBe(false);
   });
 
+  it("lists each space by the daemon's name for it, with its path as the title, sorted by name", () => {
+    const hosts = snapshot([
+      host('a', HOST_A, connected, [
+        space(HOST_A, '/src/trellis', [terminal('hc:t1', 'claude')], 'combine'),
+        space(HOST_A, '/src/zeta', [], 'alpha'),
+      ]),
+    ]);
+    const view = render(
+      <SpaceRail snapshot={hosts} selected={null} port={new MemoryHostsPort(hosts)} onSelect={() => undefined} />,
+    );
+    const names = [...view.container.querySelectorAll('.space-name')].map((name) => name.textContent);
+    expect(names).toEqual(['alpha', 'combine']);
+    const button = within(view.container).getByRole('button', { name: 'combine' });
+    expect(button.getAttribute('title')).toBe('/src/trellis');
+    expect(within(view.container).queryByRole('button', { name: 'trellis' })).toBeNull();
+  });
+
   it('shows an invalid hosts.json with its fix hint', async () => {
     const error = 'hosts.json has version 2; this Combine reads version 1';
     await mount(new MemoryHostsPort(snapshot([host('a', HOST_A, connected)], '1', error)));
@@ -132,7 +149,7 @@ describe('SpaceRail', () => {
 
   it('marks_the_subscribed_fixture_terminal_and_not_the_other', async () => {
     await mount(new MemoryHostsPort(loadFixtureSnapshot()));
-    fireEvent.click(screen.getByRole('button', { name: 'Terminals in trellis' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Terminals in trellis app' }));
     const mark = document.querySelector('li[data-term-id="hc:t8"] [data-events-mark]');
     expect(mark?.getAttribute('data-events-mark')).toBe('prompt');
     expect(document.querySelector('li[data-term-id="hc:t9"] [data-events-mark]')).toBeNull();

@@ -29,11 +29,13 @@ pub enum RootKind {
     Folder,
 }
 
-/// A folder and the terminals that started in it.
+/// A folder and the terminals grouped in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Space {
     pub id: SpaceId,
     pub kind: RootKind,
     /// In the backend's list order; terminals created later are appended.
     pub terminals: Vec<TermId>,
+    /// What clients call the space: one plain line of at most 64 characters.
+    pub name: String,
 }

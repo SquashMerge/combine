@@ -8,7 +8,7 @@ import {
   isLive,
 } from '../model/hosts';
 import type { TermId } from '../model/ids';
-import { type SpaceKey, folderName, sameSpace, spaceKeyId } from '../model/space';
+import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
 import type { ActionSession, TerminalActionKind } from '../model/terminalActions';
 import type { HostsPort } from '../ipc/port';
 import { StateGlyph, type GlyphShape } from '../panels/StateGlyph';
@@ -129,7 +129,7 @@ function HostSection({
       <ul>
         {sortSpaces(host.spaces).map((space) => {
           const id = spaceKeyId(space.key);
-          const folder = folderName(space.key.path);
+          const name = space.name;
           const isSelected = selected !== null && sameSpace(selected, space.key);
           const readOnly = readOnlySpaces.has(id);
           const parts =
@@ -148,7 +148,7 @@ function HostSection({
                   <button
                     type="button"
                     className="space-disclosure"
-                    aria-label={`Terminals in ${folder}`}
+                    aria-label={`Terminals in ${name}`}
                     aria-expanded={expanded}
                     disabled={allSpaces}
                     title={allSpaces ? 'All spaces is on' : undefined}
@@ -166,7 +166,7 @@ function HostSection({
                   aria-current={isSelected ? 'true' : undefined}
                   onClick={() => onSelect(space.key)}
                 >
-                  <span className="space-name">{folder}</span>
+                  <span className="space-name">{name}</span>
                   {readOnly && <span className="read-only">read-only</span>}
                 </button>
                 {parts.length > 0 && (

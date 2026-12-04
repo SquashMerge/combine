@@ -120,6 +120,8 @@ impl Rig {
                         .unwrap_or_else(|| Some("combinetest".to_owned())),
                     ..AgentStatus::new(state)
                 }),
+                foreground_cwd: None,
+                group: None,
             })
             .collect();
         self.list.apply_list(&infos);
@@ -403,6 +405,8 @@ fn an_app_not_on_the_list_is_not_supported() {
                 app: app.map(str::to_owned),
                 ..AgentStatus::new(AgentState::Idle)
             }),
+            foreground_cwd: None,
+            group: None,
         }]);
         let request = SubscribeRequest {
             space: SpaceId(SPACE.to_owned()),

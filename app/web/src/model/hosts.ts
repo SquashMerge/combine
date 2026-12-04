@@ -48,6 +48,8 @@ export interface TerminalSummary {
 
 export interface SpaceView {
   key: SpaceKey;
+  /** What the rail calls the space: the daemon's name for it (herdr's space name, else the folder's). */
+  name: string;
   terminals: TerminalSummary[];
 }
 
@@ -196,6 +198,7 @@ function parseSpace(value: unknown, what: string): SpaceView {
       hostId: parseHostId(key['hostId'], `${what}.key.hostId`),
       path: str(key['path'], `${what}.key.path`),
     },
+    name: str(r['name'], `${what}.name`),
     terminals: array(r['terminals'], `${what}.terminals`).map((t, i) =>
       parseTerminal(t, `${what}.terminals[${i}]`),
     ),

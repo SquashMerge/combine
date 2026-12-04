@@ -8,7 +8,7 @@ import {
   isLive,
 } from '../model/hosts';
 import type { TermId } from '../model/ids';
-import { type SpaceKey, folderName, spaceKeyId } from '../model/space';
+import { type SpaceKey, spaceKeyId } from '../model/space';
 import {
   type ActionSession,
   type TerminalActionKind,
@@ -68,13 +68,13 @@ export function TerminalList({
   } | null>(null);
   const session = onTerminalAction === undefined ? null : actionSessionOf(host);
   const dimmed = isConnected(host) ? 'false' : 'true';
-  const folder = folderName(space.key.path);
+  const name = space.name;
   const live = isLive(host);
   if (space.terminals.length === 0) {
     return <p className="space-terminals">No terminals in this space.</p>;
   }
   return (
-    <ul className="space-terminals" aria-label={`Terminals in ${folder}`}>
+    <ul className="space-terminals" aria-label={`Terminals in ${name}`}>
       {space.terminals.map((terminal) => {
         const badge = live
           ? agentBadge(

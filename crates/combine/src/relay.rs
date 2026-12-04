@@ -280,13 +280,13 @@ impl fmt::Display for OpenFailure {
     }
 }
 
-/// The handshake and `mcp_open`, within [`OPEN_TIMEOUT`] altogether. Returns once the daemon
-/// answered `mcp_opened`.
+/// The handshake and `mcp_open`, within [`OPEN_TIMEOUT`] altogether. Returns the space the
+/// daemon's `mcp_opened` names, once it answered.
 pub(crate) fn open_channel(
     stream: &UnixStream,
     reader: &mut BufReader<UnixStream>,
     caller: McpCaller,
-) -> Result<(), OpenFailure> {
+) -> Result<String, OpenFailure> {
     let started = Instant::now();
     hello(stream, reader)?;
     mcp_open(stream, reader, caller, started)
@@ -305,13 +305,13 @@ pub(crate) fn hello(
 }
 
 /// Sends `mcp_open` and waits for the answer until [`OPEN_TIMEOUT`] after `started`. On success
-/// both timeouts are cleared.
+/// both timeouts are cleared, and the space the channel answers for is returned.
 pub(crate) fn mcp_open(
     stream: &UnixStream,
     reader: &mut BufReader<UnixStream>,
     caller: McpCaller,
     started: Instant,
-) -> Result<(), OpenFailure> {
+) -> Result<String, OpenFailure> {
     let remaining = || OPEN_TIMEOUT.checked_sub(started.elapsed());
     let mut write_half = stream;
     let open = ClientMessage::McpOpen(McpOpen {
@@ -336,7 +336,7 @@ pub(crate) fn mcp_open(
             Ok(Some(DaemonMessage::McpOpened(opened))) if opened.request == OPEN_REQUEST => {
                 let _ = stream.set_read_timeout(None);
                 let _ = stream.set_write_timeout(None);
-                return Ok(());
+                return Ok(opened.space);
             }
             Ok(Some(DaemonMessage::Error(e))) if e.request == Some(OPEN_REQUEST) => {
                 return Err(OpenFailure::Refused {

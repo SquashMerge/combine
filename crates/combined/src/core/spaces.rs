@@ -1,119 +1,183 @@
-//! Spaces: terminals grouped by the git root, worktree or folder they started in.
+//! Spaces: terminals grouped by the group a terminal manager put them in, or by the git root,
+//! worktree or folder they started in.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use combine_protocol::TermId;
 
-use crate::model::{RootKind, Space, SpaceId, TermEvent, TermInfo};
+use super::names::{folder_name, group_space_name};
+use crate::model::{RootKind, Space, SpaceId, TermInfo};
 use crate::ports::{GitEntry, GitProbe};
 
-struct Placement {
+/// A root a terminal locates to: the space ID and what kind of folder it is.
+type Root = (SpaceId, RootKind);
+
+struct Entry {
     terminal: TermId,
-    space: SpaceId,
-    kind: RootKind,
+    /// The root of the folder it started in, located the first time it was seen and never
+    /// again: where a terminal in no group stays.
+    first: Root,
+    /// Its group's key.
+    group: Option<String>,
+    /// For a terminal in a group, the foreground folder its root was located from, and that
+    /// root. Located again only when the folder changes.
+    foreground: Option<(String, Root)>,
+    /// The name its group gives the space, made plain.
+    space_name: Option<String>,
 }
 
-/// Assigns each terminal to a space the first time it is seen, and never moves it.
+impl Entry {
+    /// The root this terminal votes for in its group.
+    fn group_root(&self) -> &Root {
+        self.foreground
+            .as_ref()
+            .map_or(&self.first, |(_, root)| root)
+    }
+}
+
+/// Places each listed terminal in a space. A terminal in a group joins the space of every
+/// terminal in that group, in the folder most of them are in now; any other terminal stays in
+/// the root of the folder it started in.
 pub struct Spaces {
     probe: Box<dyn GitProbe>,
-    placements: Vec<Placement>,
+    entries: Vec<Entry>,
+    /// Each entry's space, in entry order.
+    placed: Vec<SpaceId>,
+    spaces: Vec<Space>,
 }
 
 impl Spaces {
     pub fn new(probe: Box<dyn GitProbe>) -> Spaces {
         Spaces {
             probe,
-            placements: Vec::new(),
+            entries: Vec::new(),
+            placed: Vec::new(),
+            spaces: Vec::new(),
         }
     }
 
-    /// Rebuilds the placements in `list`'s order. A terminal seen before keeps its space, a new
-    /// one is located, and the first of any duplicate IDs wins. Terminals missing from `list`
-    /// are dropped.
+    /// Places `list`, the terminals as they are now, in its order. A terminal seen before keeps
+    /// the root it started in, a new one is located, and the first of any duplicate IDs wins.
+    /// Terminals missing from `list` are dropped.
     pub fn apply_list(&mut self, list: &[TermInfo]) {
-        let mut previous = std::mem::take(&mut self.placements);
+        let mut previous = std::mem::take(&mut self.entries);
         for info in list {
-            if self.contains_terminal(&info.id) {
+            if self.entries.iter().any(|entry| entry.terminal == info.id) {
                 continue;
             }
-            match previous
-                .iter()
-                .position(|placement| placement.terminal == info.id)
-            {
-                Some(index) => self.placements.push(previous.swap_remove(index)),
-                None => self.place(info),
-            }
+            let entry = match previous.iter().position(|entry| entry.terminal == info.id) {
+                Some(index) => previous.swap_remove(index),
+                None => Entry {
+                    terminal: info.id.clone(),
+                    first: self.locate(&info.cwd),
+                    group: None,
+                    foreground: None,
+                    space_name: None,
+                },
+            };
+            let entry = self.update(entry, info);
+            self.entries.push(entry);
         }
-    }
-
-    /// `Created` and `Changed` assign a terminal not seen before and never move one that was.
-    /// `Lost` removes it. `Exited` and `Restarted` leave its space alone.
-    pub fn apply_event(&mut self, event: &TermEvent) {
-        match event {
-            TermEvent::Created(info) | TermEvent::Changed(info) => self.assign(info),
-            TermEvent::Lost { id } => {
-                self.placements
-                    .retain(|placement| placement.terminal != *id);
-            }
-            TermEvent::Exited { .. } | TermEvent::Restarted { .. } => {}
-        }
+        self.place();
     }
 
     pub fn space_of(&self, id: &TermId) -> Option<&SpaceId> {
-        self.placements
+        self.entries
             .iter()
-            .find(|placement| placement.terminal == *id)
-            .map(|placement| &placement.space)
+            .position(|entry| entry.terminal == *id)
+            .map(|index| &self.placed[index])
     }
 
     /// Whether any terminal is placed in `space`.
     pub fn contains(&self, space: &SpaceId) -> bool {
-        self.placements
-            .iter()
-            .any(|placement| placement.space == *space)
+        self.placed.contains(space)
     }
 
     /// The spaces that hold terminals, sorted by ID. Each space's terminals keep list order.
-    pub fn spaces(&self) -> Vec<Space> {
-        let mut grouped: BTreeMap<&SpaceId, Space> = BTreeMap::new();
-        for placement in self.placements.iter() {
-            grouped
-                .entry(&placement.space)
-                .or_insert_with(|| Space {
-                    id: placement.space.clone(),
-                    kind: placement.kind,
+    pub fn spaces(&self) -> &[Space] {
+        &self.spaces
+    }
+
+    /// Takes in what `info` says now: its group, the name the group gives its space and, in a
+    /// group, its foreground folder.
+    fn update(&self, mut entry: Entry, info: &TermInfo) -> Entry {
+        entry.group = info.group.as_ref().map(|group| group.key.clone());
+        entry.space_name = group_space_name(info);
+        entry.foreground = match (&entry.group, info.foreground_cwd.as_deref()) {
+            (Some(_), Some(cwd)) => match entry.foreground.take() {
+                Some((was, root)) if was == cwd => Some((was, root)),
+                _ => Some((cwd.to_string(), self.locate(cwd))),
+            },
+            _ => None,
+        };
+        entry
+    }
+
+    /// Works out every entry's space, then the spaces.
+    fn place(&mut self) {
+        // Each group's folder: the root most of its terminals vote for, the first voted for in
+        // list order on a tie.
+        let mut votes: BTreeMap<&str, Vec<(&Root, usize)>> = BTreeMap::new();
+        for entry in &self.entries {
+            let Some(group) = entry.group.as_deref() else {
+                continue;
+            };
+            let tally = votes.entry(group).or_default();
+            let root = entry.group_root();
+            match tally.iter_mut().find(|(seen, _)| seen.0 == root.0) {
+                Some((_, count)) => *count += 1,
+                None => tally.push((root, 1)),
+            }
+        }
+        let folders: BTreeMap<&str, &Root> = votes
+            .into_iter()
+            .map(|(group, tally)| {
+                let mut best = tally[0];
+                for candidate in &tally[1..] {
+                    if candidate.1 > best.1 {
+                        best = *candidate;
+                    }
+                }
+                (group, best.0)
+            })
+            .collect();
+
+        let mut placed = Vec::with_capacity(self.entries.len());
+        let mut grouped: BTreeMap<&SpaceId, (Space, Option<&str>)> = BTreeMap::new();
+        for entry in &self.entries {
+            let (id, kind) = match entry.group.as_deref() {
+                Some(group) => folders[group],
+                None => &entry.first,
+            };
+            placed.push(id.clone());
+            let (space, name) = grouped.entry(id).or_insert_with(|| {
+                let space = Space {
+                    id: id.clone(),
+                    kind: *kind,
                     terminals: Vec::new(),
-                })
-                .terminals
-                .push(placement.terminal.clone());
+                    name: String::new(),
+                };
+                (space, None)
+            });
+            space.terminals.push(entry.terminal.clone());
+            if name.is_none() {
+                *name = entry.space_name.as_deref();
+            }
         }
-        grouped.into_values().collect()
-    }
-
-    fn assign(&mut self, info: &TermInfo) {
-        if !self.contains_terminal(&info.id) {
-            self.place(info);
-        }
-    }
-
-    fn contains_terminal(&self, id: &TermId) -> bool {
-        self.placements
-            .iter()
-            .any(|placement| placement.terminal == *id)
-    }
-
-    fn place(&mut self, info: &TermInfo) {
-        let (space, kind) = self.locate(&info.cwd);
-        self.placements.push(Placement {
-            terminal: info.id.clone(),
-            space,
-            kind,
-        });
+        let spaces = grouped
+            .into_values()
+            .map(|(mut space, name)| {
+                space.name = name.map_or_else(|| folder_name(&space.id.0), str::to_string);
+                space
+            })
+            .collect();
+        self.spaces = spaces;
+        self.placed = placed;
     }
 
     /// Walks the directory's lexical ancestors, nearest first, for a `.git` entry.
-    fn locate(&self, cwd: &str) -> (SpaceId, RootKind) {
+    fn locate(&self, cwd: &str) -> Root {
         let path: PathBuf = Path::new(cwd).components().collect();
         if !path.is_absolute() {
             return (SpaceId(cwd.to_string()), RootKind::Folder);

@@ -322,15 +322,20 @@ impl Session<'_> {
         }
     }
 
-    /// Opens a channel on `space`; `None` when the daemon can't open it for tools and the
-    /// space was one of many.
+    /// Opens a channel on `space` itself; `None` when the daemon can't open it for tools and
+    /// the space was one of many. A path the daemon no longer lists, which it would answer for
+    /// through the nearest listed space holding it, is reported like one it never listed: the
+    /// trust calls never address another space than the one named.
     fn open(&mut self, space: &str) -> Step<Option<Channel>> {
         match Channel::open(self.socket, space) {
             Ok(channel) => Ok(Some(channel)),
-            Err(ToolsError::Refused {
-                code: ErrorCode::UnknownCaller,
-                ..
-            }) => match &self.project {
+            Err(
+                ToolsError::Refused {
+                    code: ErrorCode::UnknownCaller,
+                    ..
+                }
+                | ToolsError::NotListed { .. },
+            ) => match &self.project {
                 Some(_) => refused(format!(
                     "the daemon lists no space at {}",
                     quote_word(space)

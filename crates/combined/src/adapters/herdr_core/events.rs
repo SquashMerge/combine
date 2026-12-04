@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use super::jsonrpc::{is_remote, term_id, WireTerminal};
+use super::jsonrpc::{foreground_cwd, group_of, is_remote, term_id, WireTerminal};
 use super::status::{agent_from, status_event, title_event, turn_event};
 use crate::model::{TermEvent, TermInfo, TermState};
 
@@ -198,7 +198,7 @@ impl WatchState {
                     .and_then(|code| i32::try_from(code).ok());
                 if let Some(info) = self.cache.get_mut(address) {
                     info.state = TermState::Exited { exit_code };
-                    info.agent = None;
+                    info.normalize();
                 }
                 vec![TermEvent::Exited { id, exit_code }]
             }
@@ -224,6 +224,7 @@ impl WatchState {
                         .iter()
                         .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
                         .collect();
+                    info.group = group_of(&info.labels);
                 }
             }),
             "size" => self.change(address, |info| {
@@ -273,6 +274,11 @@ impl WatchState {
                     return Vec::new();
                 };
                 self.change_if(address, |info| info.title = title)
+            }
+            // What runs in the terminal, and where, changed. Only the folder is kept, so a
+            // program starting or ending in the same folder changes nothing.
+            "foreground" => {
+                self.change_if(address, |info| info.foreground_cwd = foreground_cwd(data))
             }
             _ => Vec::new(),
         }
@@ -420,6 +426,8 @@ mod tests {
             rows: 24,
             title: None,
             agent: None,
+            foreground_cwd: None,
+            group: None,
         }
     }
 
@@ -1065,6 +1073,90 @@ mod tests {
                 "{ignored}"
             );
         }
+    }
+
+    #[test]
+    fn the_snapshot_and_foreground_events_carry_the_foreground_folder() {
+        let first = snapshot(SUBSCRIBE_1);
+        let z = &first.terminals["t1"];
+        assert!(
+            z.foreground_cwd
+                .as_deref()
+                .is_some_and(|cwd| cwd.ends_with("/z")),
+            "{z:?}"
+        );
+
+        let mut state = with_t2();
+        let captured = captured("foreground");
+        let line = captured.first().expect("a captured foreground line for t2");
+        let moved = state.apply_line(&reseq(line, 1_000));
+        let [TermEvent::Changed(info)] = moved.events.as_slice() else {
+            panic!("expected one Changed, got {:?}", moved.events);
+        };
+        let cwd = info.foreground_cwd.clone().expect("the foreground folder");
+        assert!(cwd.ends_with("/a"), "{cwd}");
+
+        // Another program in the same folder changes nothing a client could see.
+        let same = event_line(
+            "foreground",
+            1_001,
+            "t2",
+            serde_json::json!({"argv": ["vim"], "cwd": cwd, "name": "vim", "pid": 9}),
+        );
+        assert!(state.apply_line(&same).events.is_empty());
+
+        // A `cd` is a new folder.
+        let cd = event_line(
+            "foreground",
+            1_002,
+            "t2",
+            serde_json::json!({"argv": ["zsh"], "cwd": "/work/other", "name": "zsh", "pid": 9}),
+        );
+        let changed = state.apply_line(&cd);
+        assert!(matches!(changed.events.as_slice(),
+            [TermEvent::Changed(info)] if info.foreground_cwd.as_deref() == Some("/work/other")));
+
+        // A relative folder, or none, is no folder.
+        let odd = event_line("foreground", 1_003, "t2", serde_json::json!({"cwd": "rel"}));
+        assert!(matches!(state.apply_line(&odd).events.as_slice(),
+            [TermEvent::Changed(info)] if info.foreground_cwd.is_none()));
+
+        // A finished terminal has no foreground.
+        let back = event_line(
+            "foreground",
+            1_004,
+            "t2",
+            serde_json::json!({"cwd": "/work/x"}),
+        );
+        state.apply_line(&back);
+        let finished = event_line("finished", 1_005, "t2", serde_json::json!({"exit_code": 0}));
+        state.apply_line(&finished);
+        assert_eq!(state.cache["t2"].foreground_cwd, None);
+    }
+
+    #[test]
+    fn a_labels_event_regroups_the_terminal() {
+        let mut state = with_t2();
+        let line = event_line(
+            "labels",
+            1_000,
+            "t2",
+            serde_json::json!({"labels": {"herdr.space": "sp9", "where": "app / tab"}}),
+        );
+        let changed = state.apply_line(&line);
+        assert!(matches!(changed.events.as_slice(),
+            [TermEvent::Changed(info)] if info.group.as_ref().is_some_and(|g| g.key == "sp9")));
+        let cleared = event_line("labels", 1_001, "t2", serde_json::json!({"labels": {}}));
+        state.apply_line(&cleared);
+        assert_eq!(state.cache["t2"].group, None);
+    }
+
+    #[test]
+    fn an_odd_foreground_value_costs_only_the_folder() {
+        let text = SUBSCRIBE_1.replacen("\"foreground\":{", "\"foreground\":7,\"was\":{", 1);
+        let first = snapshot(&text);
+        assert_eq!(first.terminals["t1"].foreground_cwd, None);
+        assert!(first.terminals["t1"].agent.is_some());
     }
 
     #[test]

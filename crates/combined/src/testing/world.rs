@@ -17,7 +17,7 @@ use super::{
     FakeAttachmentRef, FakeCall, FakeConfig, FakeHold, FakePrompt, FakePromptEnd, FakeSendAnswer,
     Mutation, ResyncMode, FAKE_PAINT_END, FAKE_PAINT_START, LATE_DATA, LATE_RESIZED,
 };
-use crate::model::{AgentStatus, SpawnSpec, TermEvent, TermInfo, TermState};
+use crate::model::{AgentStatus, SpawnSpec, TermEvent, TermGroup, TermInfo, TermState};
 use crate::ports::{AttachEvent, AttachOptions, BackendError, BackendResult, Capabilities, Half};
 
 pub(crate) const ID_PREFIX: &str = "fake";
@@ -56,6 +56,8 @@ struct Terminal {
     rows: u16,
     title: Option<String>,
     agent: Option<AgentStatus>,
+    foreground_cwd: Option<String>,
+    group: Option<TermGroup>,
     running: bool,
     fidelity: Fidelity,
     output_bytes: u64,
@@ -84,6 +86,8 @@ impl Terminal {
             rows: self.rows,
             title: self.title.clone(),
             agent: self.agent.clone(),
+            foreground_cwd: self.foreground_cwd.clone().filter(|_| self.running),
+            group: self.group.clone(),
         }
     }
 }
@@ -338,6 +342,8 @@ impl World {
             rows: spec.rows,
             title: None,
             agent: None,
+            foreground_cwd: None,
+            group: None,
             running: true,
             fidelity: if self.crashed {
                 Fidelity::Inexact
@@ -376,6 +382,8 @@ impl World {
             rows: local.rows,
             title: None,
             agent: None,
+            foreground_cwd: None,
+            group: None,
             running: true,
             fidelity: local.fidelity,
             output_bytes: 0,
@@ -493,6 +501,21 @@ impl World {
             return;
         };
         agent.turn = turn;
+        self.raise_changed(index);
+    }
+
+    /// Sets the folder the terminal's foreground program works in, as herdr-core's
+    /// `foreground` event reports it.
+    pub(crate) fn set_foreground_cwd(&mut self, term: &TermId, cwd: Option<&str>) {
+        let index = self.index_of(term);
+        self.terminals[index].foreground_cwd = cwd.map(str::to_string);
+        self.raise_changed(index);
+    }
+
+    /// Puts the terminal in a terminal manager's group, or in none.
+    pub(crate) fn set_group(&mut self, term: &TermId, group: Option<TermGroup>) {
+        let index = self.index_of(term);
+        self.terminals[index].group = group;
         self.raise_changed(index);
     }
 

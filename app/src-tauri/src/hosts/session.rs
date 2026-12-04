@@ -405,6 +405,7 @@ mod tests {
                 id: "/work".to_string(),
                 kind: SpaceKind::Folder,
                 terminals: Vec::<TermId>::new(),
+                name: "work".to_string(),
             }],
             backend: BackendInfo {
                 id: "herdr-core".to_string(),
@@ -533,6 +534,7 @@ mod tests {
                 changed_ms: None,
             }),
             subscribed: None,
+            name: "claude".to_string(),
         };
         let terminals = Terminals {
             terminals: vec![blocked],
@@ -540,6 +542,7 @@ mod tests {
                 id: "/work".to_string(),
                 kind: SpaceKind::Folder,
                 terminals: vec![TermId("t1".to_string())],
+                name: "work".to_string(),
             }],
             ..list()
         };

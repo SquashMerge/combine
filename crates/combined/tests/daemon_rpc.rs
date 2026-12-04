@@ -22,8 +22,8 @@ use combine_protocol::{
 use combined::adapters::fs::data_dir::DataDir;
 use combined::model::{
     json_len, AgentKind as ModelKind, AgentState, AgentStatus, Millis, SpawnSpec, TermEvent,
-    TermInfo, APP_MAX_BYTES, MSG_MAX_BYTES, STATUS_TITLE_MAX_BYTES, TERMINAL_TITLE_MAX_BYTES,
-    WORD_MAX_BYTES,
+    TermGroup, TermInfo, APP_MAX_BYTES, MSG_MAX_BYTES, STATUS_TITLE_MAX_BYTES,
+    TERMINAL_TITLE_MAX_BYTES, WORD_MAX_BYTES,
 };
 use combined::ports::{
     AttachOptions, Attachment, BackendResult, Capabilities, PromptOutcome, TerminalBackend,
@@ -787,6 +787,50 @@ fn terminal_changes_push_a_new_snapshot() {
     });
     let info = snapshot.terminals.iter().find(|i| i.id == first).unwrap();
     assert_eq!(info.exit_code, Some(0));
+}
+
+/// Grouped terminals (herdr's tabs, as the adapter reads them): the daemon puts a group in the
+/// folder its terminals work in now, and names the space and the terminals from the group, on
+/// the wire, as a `cd` moves them.
+#[test]
+fn herdr_tabs_follow_their_space_and_carry_its_names() {
+    let env = Env::new();
+    let first = env.spawn_terminal();
+    let second = env.spawn_terminal();
+    let elsewhere = env.scratch.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let elsewhere = elsewhere.to_str().unwrap().to_string();
+    let tab = |name: &str| {
+        Some(TermGroup {
+            key: "sp1".to_string(),
+            space_name: Some("app".to_string()),
+            tab_name: Some(name.to_string()),
+        })
+    };
+    env.control.set_group(&first, tab("claude"));
+    env.control.set_group(&second, tab("OpenCode"));
+    let mut client = env.client();
+    client.send(&ClientMessage::WatchTerminals(WatchTerminals {
+        request: RequestId(7),
+    }));
+    let snapshot = next_terminals(&client);
+    let names: Vec<&str> = snapshot.terminals.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["claude", "OpenCode"]);
+    assert_eq!(snapshot.spaces.len(), 1);
+    assert_eq!(snapshot.spaces[0].id, env.work.to_str().unwrap());
+    assert_eq!(snapshot.spaces[0].name, "app");
+
+    env.control.set_foreground_cwd(&first, Some(&elsewhere));
+    env.control.set_foreground_cwd(&second, Some(&elsewhere));
+    let snapshot = loop {
+        let snapshot = next_terminals(&client);
+        if snapshot.spaces.iter().any(|space| space.id == elsewhere) {
+            break snapshot;
+        }
+    };
+    assert_eq!(snapshot.spaces.len(), 1);
+    assert_eq!(snapshot.spaces[0].name, "app");
+    assert_eq!(snapshot.spaces[0].terminals, vec![first, second]);
 }
 
 #[test]

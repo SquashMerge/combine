@@ -209,6 +209,8 @@ impl ConnectionState {
 #[serde(rename_all = "camelCase")]
 pub struct SpaceView {
     pub key: SpaceKey,
+    /// What the rail calls the space: the daemon's `name` for it.
+    pub name: String,
     pub terminals: Vec<TerminalSummary>,
 }
 
@@ -478,6 +480,7 @@ mod tests {
                     ConnectionState::Connected,
                     vec![SpaceView {
                         key: SpaceKey { host_id: id(this_mac), path: "/Users/example/src/trellis".to_string() },
+                        name: "trellis app".to_string(),
                         terminals: vec![
                             terminal("hc:t8", "claude", "claude", TerminalState::Waiting, Some(AgentView {
                                 state: AgentState::Blocked,
@@ -507,6 +510,7 @@ mod tests {
                     },
                     vec![SpaceView {
                         key: SpaceKey { host_id: id(mini), path: "/Users/example/src/mimir".to_string() },
+                        name: "mimir".to_string(),
                         terminals: Vec::new(),
                     }],
                     false,

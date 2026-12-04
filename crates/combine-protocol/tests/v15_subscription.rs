@@ -19,7 +19,7 @@ fn framed(json: &str) -> Vec<u8> {
 
 fn terminals_json(entry_tail: &str) -> Vec<u8> {
     framed(&format!(
-        r#"{{"type":"terminals","request":null,"terminals":[{ENTRY_HEAD}{entry_tail}}}],"spaces":[],"backend":{{"id":"b","instance":null}}}}"#
+        r#"{{"type":"terminals","request":null,"terminals":[{ENTRY_HEAD}{entry_tail},"name":"t"}}],"spaces":[],"backend":{{"id":"b","instance":null}}}}"#
     ))
 }
 

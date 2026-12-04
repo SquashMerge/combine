@@ -47,6 +47,17 @@ impl FakeControl {
         lock(&self.world).set_turn(term, turn);
     }
 
+    /// Sets the folder the terminal's foreground program works in (`None`: the backend says
+    /// none); a `Changed` follows.
+    pub fn set_foreground_cwd(&self, term: &TermId, cwd: Option<&str>) {
+        lock(&self.world).set_foreground_cwd(term, cwd);
+    }
+
+    /// Puts the terminal in a terminal manager's group, or in none; a `Changed` follows.
+    pub fn set_group(&self, term: &TermId, group: Option<crate::model::TermGroup>) {
+        lock(&self.world).set_group(term, group);
+    }
+
     pub fn set_title(&self, term: &TermId, title: Option<String>) {
         lock(&self.world).set_title(term, title);
     }

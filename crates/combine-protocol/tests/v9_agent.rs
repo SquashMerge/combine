@@ -5,7 +5,7 @@ mod common;
 use combine_protocol::*;
 use common::control_frame;
 
-const SPEC_EXAMPLE: &str = r#"{"type":"terminals","request":7,"terminals":[{"id":"hc:t8","cwd":"/Users/me/src/trellis/crates","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":120,"rows":40,"title":"claude","agent":{"state":"blocked","word":null,"kind":"permission","progress":null,"msg":"Allow Bash: cargo test?","title":null,"app":"claude","turn":4,"changed_ms":1795705183200},"subscribed":"prompt"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["hc:t8"]}],"backend":{"id":"herdr-core","instance":"4bcff4a58f4d97d505396e5a43a807e6"}}"#;
+const SPEC_EXAMPLE: &str = r#"{"type":"terminals","request":7,"terminals":[{"id":"hc:t8","cwd":"/Users/me/src/trellis/crates","argv":["claude"],"state":"running","exit_code":null,"labels":{},"cols":120,"rows":40,"title":"claude","agent":{"state":"blocked","word":null,"kind":"permission","progress":null,"msg":"Allow Bash: cargo test?","title":null,"app":"claude","turn":4,"changed_ms":1795705183200},"subscribed":"prompt","name":"claude"}],"spaces":[{"id":"/Users/me/src/trellis","kind":"repository","terminals":["hc:t8"],"name":"trellis"}],"backend":{"id":"herdr-core","instance":"4bcff4a58f4d97d505396e5a43a807e6"}}"#;
 
 const ENTRY_HEAD: &str = r#"{"id":"t","cwd":"","argv":[],"state":"running","exit_code":null,"labels":{},"cols":1,"rows":1"#;
 const AGENT_KEYS: [&str; 9] = [
@@ -28,7 +28,7 @@ fn agent_json(state: &str, kind: &str, progress: &str) -> String {
 
 fn terminals_json(entry_tail: &str) -> Vec<u8> {
     control_frame(&format!(
-        r#"{{"type":"terminals","request":null,"terminals":[{ENTRY_HEAD}{entry_tail},"subscribed":null}}],"spaces":[],"backend":{{"id":"b","instance":null}}}}"#
+        r#"{{"type":"terminals","request":null,"terminals":[{ENTRY_HEAD}{entry_tail},"subscribed":null,"name":"t"}}],"spaces":[],"backend":{{"id":"b","instance":null}}}}"#
     ))
 }
 
@@ -60,6 +60,7 @@ fn entry_with(agent: Option<AgentInfo>) -> TerminalInfo {
         title: None,
         agent,
         subscribed: None,
+        name: "t".into(),
     }
 }
 

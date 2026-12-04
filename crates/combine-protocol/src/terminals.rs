@@ -15,7 +15,7 @@ pub enum TerminalState {
 }
 
 /// One terminal of the host. `exit_code` is `null` while it runs, and also
-/// when it exited without a code.
+/// when it exited without a code. `name` is the daemon's one-line name for it (version 16).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalInfo {
     pub id: TermId,
@@ -36,6 +36,10 @@ pub struct TerminalInfo {
     /// `null` when no subscription types into the terminal. Always present on the wire.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub subscribed: Option<SubscriptionDelivery>,
+    /// What the client calls the terminal: its `name` label, else the tab part of its `where`
+    /// label, else the file name of `argv[0]`, else its ID, made one plain line and cut to 64
+    /// characters by the daemon. Required.
+    pub name: String,
 }
 
 /// The delivery of the event subscription that types into a terminal.
@@ -116,6 +120,10 @@ pub struct SpaceInfo {
     pub id: String,
     pub kind: SpaceKind,
     pub terminals: Vec<TermId>,
+    /// What the client calls the space: the space part of a terminal's `where` label, else the
+    /// folder's last path part, made one plain line and cut to 64 characters by the daemon.
+    /// Required (version 16).
+    pub name: String,
 }
 
 /// The backend that owns the host's terminals. `id` names the kind of

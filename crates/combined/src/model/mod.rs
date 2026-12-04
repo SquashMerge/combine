@@ -54,7 +54,9 @@ pub use space_files::{
     SPACE_SETTINGS_KEYS_MAX, SPACE_SETTINGS_MAX_BYTES,
 };
 pub use strict_json::{parse_strict, StrictJsonError, StrictValue, STRICT_DEPTH_MAX};
-pub use terminal::{SpawnSpec, TermEvent, TermInfo, TermState};
+pub use terminal::{
+    SpawnSpec, TermEvent, TermGroup, TermInfo, TermState, FOREGROUND_CWD_MAX_BYTES,
+};
 pub use time::Millis;
 pub use trust_file::{
     parse_trust_file, ManifestApproval, Origin, PluginInstall, Scope, TrustFile, TrustFileError,

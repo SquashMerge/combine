@@ -13,6 +13,7 @@ mod layout;
 mod layout_sync;
 mod log;
 mod machine;
+mod names;
 mod ownership;
 mod panel_file;
 mod panel_store;
@@ -80,6 +81,10 @@ pub use layout_sync::{
 };
 pub use log::{AckError, Appended, EventLog, LogEnd, LogLimits, LogStats, ResumeError};
 pub use machine::{Core, OwnershipState};
+pub use names::{
+    folder_name, group_space_name, plain_name, terminal_name, NAME_LABEL, NAME_LABEL_MAX_BYTES,
+    NAME_MAX_CHARS,
+};
 pub use ownership::{OwnershipChange, TerminalOwnership};
 pub use panel_file::{
     clip_text, content_file, created_by_refusal, encode_scratch_meta, encode_view_panel,
@@ -165,7 +170,7 @@ pub use terminal_actions::{
     ActionEffect, ActionFacts, ActionTicket, TerminalAction, TerminalActions,
     MAX_TERMINAL_ACTIONS_IN_FLIGHT,
 };
-pub use terminal_list::{ListChange, TerminalList};
+pub use terminal_list::{Departure, ListChange, TerminalList};
 pub use trust::{
     agent_approval, creation_approval, user_approval, ExecutionManifest, Problem, ProblemCode,
     TrustView, EXECUTION_MANIFEST_VERSION, VALUE_DERIVE_CANDIDATES_MAX,

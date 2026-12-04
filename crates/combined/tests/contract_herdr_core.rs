@@ -531,6 +531,36 @@ async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String
         return Err(format!("the shell is not a login shell: {answer:?}"));
     }
 
+    // A plain `cd` changes the foreground folder: the core sends `foreground`, which the watch
+    // reports as `Changed`, and `list()` reads the same folder (SPEC, herdr's spaces). The
+    // shell's own folder is the scratch directory, canonical, as the OS resolves it.
+    if info.foreground_cwd.is_some() && info.foreground_cwd.as_deref() != Some(cwd.as_str()) {
+        return Err(format!(
+            "the shell was created with the foreground folder {:?}, expected {cwd:?} or none",
+            info.foreground_cwd
+        ));
+    }
+    let moved = target.scratch_dir("shell-cd");
+    let text = format!("cd {moved}");
+    probe
+        .call("terminal.send", json!({"terminal": address, "text": text}))
+        .map_err(|e| format!("sending the cd: {e}"))?;
+    wait_for(&mut events, 15, "Changed(shell) in its new folder", |e| {
+        matches!(e, TermEvent::Changed(i)
+            if i.id == term && i.foreground_cwd.as_deref() == Some(moved.as_str()))
+    })
+    .await?;
+    let listed = backend.list().await.map_err(|e| e.to_string())?;
+    let folder = listed
+        .iter()
+        .find(|i| i.id == term)
+        .and_then(|i| i.foreground_cwd.clone());
+    if folder.as_deref() != Some(moved.as_str()) {
+        return Err(format!(
+            "list() shows the shell's foreground folder {folder:?}, expected {moved:?}"
+        ));
+    }
+
     backend.kill(&term).await.map_err(|e| e.to_string())?;
     wait_for(
         &mut events,

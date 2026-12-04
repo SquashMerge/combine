@@ -422,6 +422,13 @@ impl Rig {
         self.step();
     }
 
+    /// Says only `spaces` are in use, as the server does each pass.
+    fn use_only(&mut self, spaces: &[&SpaceId]) {
+        let active = spaces.iter().map(|space| (*space).clone()).collect();
+        self.sched.set_active(&active);
+        self.step();
+    }
+
     fn head(&self, space: &SpaceId) -> Option<EventCursor> {
         self.bus.head(space)
     }
@@ -3779,4 +3786,176 @@ fn a_user_placed_events_panel_records_no_approval() {
         .other
         .iter()
         .all(|effect| !matches!(effect, SchedulerEffect::RecordApproval(_))));
+}
+
+/// A space nothing uses (its tabs `cd`'d away) runs no interval work and arms no timer for it;
+/// once it is used again, the panel whose time passed runs once.
+#[test]
+fn an_inactive_space_holds_its_interval_runs_and_runs_an_overdue_panel_once_when_used_again() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(&a, &[("p", "jira@1/tick", NONE)]);
+    rig.approve_all();
+    let first = rig.take_runs().remove(0);
+    rig.now = 4_000;
+    rig.finish(&first);
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(34_000)));
+
+    rig.use_only(&[]);
+    assert!(rig.sched.inactive().contains(&a));
+    assert_eq!(rig.sched.next_deadline(), None);
+    rig.tick(100_000);
+    rig.tick(200_000);
+    assert!(rig.runs.is_empty());
+
+    rig.use_only(&[&a]);
+    assert_eq!(rig.sched.next_deadline(), Some(Millis(34_000)));
+    rig.tick(200_000);
+    assert_eq!(rig.take_runs().len(), 1);
+    rig.tick(200_001);
+    assert!(rig.runs.is_empty());
+    assert_eq!(rig.sched.next_deadline(), None);
+}
+
+/// Events for an inactive space wait in the bus: none admits a run until the space is used
+/// again, when they are read and run the panel once. A refresh runs at once all along.
+#[test]
+fn an_inactive_space_holds_its_event_runs_but_runs_a_refresh() {
+    let (mut rig, a) = armed(spec(), &[("e", "ev")]);
+    rig.use_only(&[]);
+    rig.finished(&a);
+    rig.finished(&a);
+    rig.pull();
+    assert!(rig.runs.is_empty());
+
+    rig.refresh(&a, "e").unwrap();
+    let refreshed = rig.take_runs();
+    assert_eq!(refreshed.len(), 1);
+    rig.finish(&refreshed[0]);
+
+    rig.use_only(&[&a]);
+    rig.pull();
+    let runs = rig.drain_runs();
+    assert_eq!(runs.len(), 1, "{:?}", ids(&runs));
+    rig.pull();
+    assert!(rig.runs.is_empty());
+}
+
+/// An interval run queued behind the host's one permit stays queued once its space is unused,
+/// though the permit comes back; when the space is used again it runs, once.
+#[test]
+fn a_queued_interval_run_of_an_inactive_space_waits_for_the_space() {
+    let mut rig = Rig::new(limits(1, 1, 64));
+    let a = rig.open("/work/a");
+    let b = rig.open("/work/b");
+    rig.panels(&a, &[("p", "jira@1/tick", NONE)]);
+    rig.panels(&b, &[("q", "jira@1/list", NONE)]);
+    rig.approve_all();
+    rig.drain_runs();
+
+    rig.refresh(&b, "q").unwrap();
+    let holder = rig.take_runs().remove(0);
+    assert_eq!(holder.panel, "q");
+    rig.tick(10_000_000);
+    assert!(rig.runs.is_empty(), "the permit is taken");
+    assert!(rig.status(&a, "p").run.unwrap().queued);
+
+    rig.use_only(&[&b]);
+    rig.finish(&holder);
+    rig.pull();
+    assert!(rig.runs.is_empty(), "{:?}", ids(&rig.runs));
+    assert!(rig.status(&a, "p").run.unwrap().queued);
+
+    rig.use_only(&[&a, &b]);
+    rig.pull();
+    let runs = rig.drain_runs();
+    assert_eq!(ids(&runs), ["p"]);
+    rig.pull();
+    assert!(rig.runs.is_empty());
+}
+
+/// A run handed to the engine and not started when its space becomes unused is withdrawn; it
+/// comes back skipped and waits until the space is used again. A request runs meanwhile.
+#[test]
+fn an_automatic_run_not_started_when_its_space_goes_unused_is_withdrawn_and_waits() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.panels(
+        &a,
+        &[("p", "jira@1/tick", NONE), ("r", "jira@1/list", NONE)],
+    );
+    rig.approve_all();
+    rig.drain_runs();
+    rig.tick(10_000_000);
+    let handed = rig.take_runs();
+    assert_eq!(ids(&handed), ["p"]);
+
+    rig.use_only(&[]);
+    assert_eq!(rig.cancels(), [handed[0].ticket]);
+    rig.skip(&handed[0]);
+    rig.pull();
+    assert!(rig.runs.is_empty());
+
+    rig.refresh(&a, "r").unwrap();
+    let request = rig.take_runs();
+    assert_eq!(ids(&request), ["r"]);
+    rig.finish(&request[0]);
+    assert!(rig.runs.is_empty());
+
+    rig.use_only(&[&a]);
+    assert!(rig.cancels().is_empty());
+    rig.pull();
+    assert_eq!(ids(&rig.drain_runs()), ["p"]);
+}
+
+/// A space the scheduler first sees while it is unused takes the bus's head then as its
+/// baseline: the events that come after it while it waits are read once it is used again.
+#[test]
+fn a_space_first_seen_while_unused_reads_the_events_that_came_meanwhile() {
+    let mut rig = Rig::new(spec());
+    let a = rig.open("/work/a");
+    rig.finished(&a);
+    rig.use_only(&[]);
+    rig.panels(&a, &[("e", "jira@1/ev", NONE)]);
+    rig.approve_all();
+    rig.drain_runs();
+    rig.pull();
+    rig.finished(&a);
+    rig.pull();
+    assert!(rig.runs.is_empty());
+
+    rig.use_only(&[&a]);
+    rig.pull();
+    let runs = rig.drain_runs();
+    assert_eq!(ids(&runs), ["e"]);
+    assert!(runs[0].trigger.is_some());
+}
+
+/// An event-triggered run shares the jump priority with requests, but its cause is automatic:
+/// queued when its space goes unused, it waits there, and runs once the space is used again.
+#[test]
+fn a_queued_event_run_of_an_inactive_space_waits_though_it_is_a_jump() {
+    let mut rig = Rig::new(limits(1, 1, 64));
+    let a = rig.open("/work/a");
+    let b = rig.open("/work/b");
+    rig.panels(&a, &[("e", "jira@1/ev", NONE)]);
+    rig.panels(&b, &[("q", "jira@1/list", NONE)]);
+    rig.approve_all();
+    rig.drain_runs();
+    rig.pull();
+
+    rig.refresh(&b, "q").unwrap();
+    let holder = rig.take_runs().remove(0);
+    rig.finished(&a);
+    rig.pull();
+    assert!(rig.status(&a, "e").run.unwrap().queued);
+
+    rig.use_only(&[&b]);
+    rig.finish(&holder);
+    rig.pull();
+    assert!(rig.runs.is_empty(), "{:?}", ids(&rig.runs));
+
+    rig.use_only(&[&a, &b]);
+    rig.pull();
+    assert_eq!(ids(&rig.drain_runs()), ["e"]);
 }

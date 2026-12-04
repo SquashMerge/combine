@@ -20,7 +20,7 @@ mod skills;
 mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use combine_protocol::JsonRpcMessage;
@@ -28,7 +28,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::core::{EventLimits, PanelApiError, ResolvedCaller, TokenBucket};
-use crate::model::Millis;
+use crate::model::{Millis, SpaceId};
 use era::{Caching, Era, EraRead};
 use jsonrpc::{
     clip, echoable_id, error_reply, nests_deeper_than, result_reply, salvage_id, Envelope,
@@ -77,9 +77,68 @@ pub struct McpOptions {
     pub poll: Duration,
 }
 
+/// The space an MCP channel answers for, shared by its tool thread and the server loop. A
+/// channel opened for a verified terminal follows that terminal: the server loop sets the
+/// latest space the terminal is listed in after each change to the list. Any other channel keeps
+/// the space it was opened in.
+///
+/// One request acts on one space: [`McpServer::handle`] pins the latest space when a request
+/// starts to run, and every panel call, poll, reply and audit line of that request uses the
+/// pinned space, however the latest one changes meanwhile. A request still waiting in the
+/// channel's queue takes the latest space when it starts. Nothing locks across a call, since
+/// the server loop that answers the call is the one that moves the space.
+#[derive(Debug, Clone)]
+pub struct ChannelSpace {
+    latest: Arc<RwLock<SpaceId>>,
+    pinned: Arc<RwLock<SpaceId>>,
+}
+
+impl ChannelSpace {
+    pub fn new(space: SpaceId) -> ChannelSpace {
+        ChannelSpace {
+            latest: Arc::new(RwLock::new(space.clone())),
+            pinned: Arc::new(RwLock::new(space)),
+        }
+    }
+
+    /// The space of the request running now: the one pinned when it started.
+    pub fn get(&self) -> SpaceId {
+        read(&self.pinned)
+    }
+
+    /// The space the next request will act on.
+    pub fn latest(&self) -> SpaceId {
+        read(&self.latest)
+    }
+
+    /// Moves the channel; a request already running keeps its space. `false` when it was that
+    /// space already.
+    pub fn set(&self, space: SpaceId) -> bool {
+        let mut held = self.latest.write().unwrap_or_else(PoisonError::into_inner);
+        if *held == space {
+            return false;
+        }
+        *held = space;
+        true
+    }
+
+    /// Pins the latest space for the request that starts now, and returns it.
+    pub fn pin(&self) -> SpaceId {
+        let latest = self.latest();
+        *self.pinned.write().unwrap_or_else(PoisonError::into_inner) = latest.clone();
+        latest
+    }
+}
+
+fn read(space: &RwLock<SpaceId>) -> SpaceId {
+    space.read().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
 /// The MCP server of one channel: it answers for one caller's space.
 pub struct McpServer {
     caller: ResolvedCaller,
+    /// The caller's space now; see [`ChannelSpace`].
+    space: ChannelSpace,
     options: McpOptions,
     audit: Arc<dyn McpAudit>,
     events: EventLimits,
@@ -108,6 +167,7 @@ impl McpServer {
         let events = EventLimits::default();
         let origin = Instant::now();
         McpServer {
+            space: ChannelSpace::new(caller.space.clone()),
             caller,
             options,
             audit,
@@ -115,6 +175,18 @@ impl McpServer {
             emit_bucket: Mutex::new(emit_bucket(&events)),
             origin,
         }
+    }
+
+    /// Answers for `space`, shared with the channel's panel API and the server loop, instead of
+    /// a space of its own fixed at the caller's.
+    pub fn with_space(mut self, space: ChannelSpace) -> McpServer {
+        self.space = space;
+        self
+    }
+
+    /// The space the channel answers for now.
+    fn space(&self) -> SpaceId {
+        self.space.get()
     }
 
     /// Follows `events` instead of the default limits, with a full channel bucket.
@@ -144,6 +216,7 @@ impl McpServer {
         if closed.load(Ordering::SeqCst) {
             return None;
         }
+        self.space.pin();
         if message.len() > MCP_MESSAGE_MAX_BYTES {
             return Some(error_reply(
                 None,

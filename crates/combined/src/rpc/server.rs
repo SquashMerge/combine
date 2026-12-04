@@ -44,16 +44,16 @@ use crate::core::{
     panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer, render,
     resolve_caller, select, space_plugins, status_push, ActionEffect, ActionFacts, ActionTicket,
     AppendMessage, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ClientRender, ConnectionId,
-    CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Descriptor, Driver, EmitRefusal,
-    EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
-    ManifestRefusal, MutateError, PanelApiError, PanelCreate, PanelEffect, PanelEvent, PanelList,
-    PanelStore, PanelView, PendingAppends, PluginPanelStatus, ProjectOrder, ProjectionInput,
-    RecordType, RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded, RenderStatuses,
-    ResultOutcome, ResultRefusal, RunDone, RunInputs, RunOrder, RunOutcome, RunReport, RunTicket,
-    ScheduledResult, Scheduler, SchedulerEffect, SendTicket, SpaceListing, SpawnEffect,
-    SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed,
-    TerminalAction, TerminalActions, TerminalList, TopicList, UserApproval, WatchError,
-    BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
+    CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Descriptor, Driver,
+    EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange,
+    ListenedTopic, Listeners, ManifestRefusal, MutateError, PanelApiError, PanelCreate,
+    PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends, PluginPanelStatus,
+    ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry, RefreshRefusal, Refreshed,
+    RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDone, RunInputs, RunOrder,
+    RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SendTicket,
+    SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal,
+    SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList,
+    UserApproval, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
 };
 use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
 use crate::model::{
@@ -1069,10 +1069,13 @@ impl Server {
                 Wake::Driver => {}
                 Wake::Watch(Some(event)) => {
                     self.terminals.apply_event(&event);
+                    let departures = self.terminals.take_departures();
                     let notes = self.terminals.take_notes();
+                    self.publish_departures(departures);
                     self.publish(notes);
                     match self.terminals.take_change() {
                         ListChange::Terminals => {
+                            self.follow_mcp_terminals();
                             for state in self.conns.values_mut().filter(|state| state.watching) {
                                 state.stale = true;
                             }
@@ -2154,6 +2157,40 @@ impl Server {
     }
 
     /// Appends the built-in events core derived, each to its own space.
+    /// Tells the scheduler which spaces are in use: listed, watched by a client (its layout and
+    /// panels), the space of an open MCP channel, or the space of an event subscription. Every
+    /// other space's interval and event-triggered runs wait until it is used again.
+    fn mark_active_spaces(&mut self) {
+        let mut active: BTreeSet<SpaceId> = self.terminals.space_ids().into_iter().collect();
+        active.extend(self.layouts.watched_spaces().cloned());
+        active.extend(
+            self.conns
+                .values()
+                .filter_map(|state| state.mcp.as_ref())
+                .map(McpLink::space),
+        );
+        active.extend(self.delivery.subscribed_spaces().cloned());
+        self.scheduler.set_active(&active);
+    }
+
+    /// Moves each MCP channel opened for a verified terminal to the space its terminal is listed
+    /// in now, so its next panel and event calls go there.
+    fn follow_mcp_terminals(&self) {
+        for state in self.conns.values() {
+            if let Some(link) = &state.mcp {
+                link.follow(|terminal| self.terminals.space_of_terminal(terminal));
+            }
+        }
+    }
+
+    /// Tells each old space's bus that a still-listed terminal left it for another space.
+    fn publish_departures(&mut self, departures: Vec<Departure>) {
+        let at = self.append_time();
+        for Departure { space, terminal } in departures {
+            self.bus.terminal_left(&space, &terminal, at);
+        }
+    }
+
     fn publish(&mut self, notes: Vec<BuiltInNote>) {
         let at = self.append_time();
         for note in notes {
@@ -2970,6 +3007,11 @@ impl Server {
                 return;
             }
             #[cfg(feature = "test-support")]
+            PanelCall::ReadInactive { reply } => {
+                drop(reply.send(Ok(self.scheduler.inactive().clone())));
+                return;
+            }
+            #[cfg(feature = "test-support")]
             PanelCall::ReadEvents {
                 space,
                 after,
@@ -3479,6 +3521,7 @@ impl Server {
                 self.remove(conn);
             }
             self.pump_deliveries();
+            self.mark_active_spaces();
             self.scheduler.pull_events(&self.bus, self.clock.now());
             self.pump_scheduler();
             // A stream that asked for a reload has a run for the scheduler to dispatch.
