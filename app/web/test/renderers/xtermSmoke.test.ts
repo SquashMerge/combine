@@ -48,6 +48,24 @@ describe('xterm under jsdom', () => {
     el.remove();
   });
 
+  it('takes a live look: theme, font and contrast options', () => {
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const terminal = new Terminal({ cols: 80, rows: 24 });
+    terminal.open(el);
+    terminal.options.theme = { background: '#000000' };
+    terminal.options.fontSize = 15;
+    terminal.options.fontWeight = 500;
+    terminal.options.fontWeightBold = 700;
+    terminal.options.lineHeight = 1.2;
+    terminal.options.letterSpacing = 1;
+    terminal.options.minimumContrastRatio = 4.5;
+    expect(terminal.options.lineHeight).toBe(1.2);
+    expect(terminal.options.minimumContrastRatio).toBe(4.5);
+    terminal.dispose();
+    el.remove();
+  });
+
   it('requires the matchMedia stub', () => {
     const el = document.createElement('div');
     document.body.appendChild(el);

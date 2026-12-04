@@ -2,7 +2,6 @@ import { useEffect, useRef } from 'react';
 import type { TerminalSize } from '../../model/terminal';
 import type { CellSize } from './adapter';
 import { viewportPixels } from './geometry';
-import { LETTERBOX_BACKGROUND, TERMINAL_THEME } from './settings';
 import './terminalView.css';
 
 export interface TerminalViewProps {
@@ -49,7 +48,6 @@ export function TerminalView({
       ref={containerRef}
       className="terminal-view"
       data-letterboxed={letterboxed ? 'true' : 'false'}
-      style={{ background: letterboxed ? LETTERBOX_BACKGROUND : TERMINAL_THEME.background }}
     >
       <div
         ref={hostRef}

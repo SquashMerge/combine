@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import type { HostId, TermId } from '../model/ids';
+import type { TerminalLook } from '../model/look';
 import type { TerminalPort } from '../ipc/terminalPort';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { PanelView } from './attachmentMachine';
@@ -14,6 +15,7 @@ export interface UseTerminalPanelOptions {
   visible: boolean;
   focused: boolean;
   createAdapter: XtermAdapterFactory;
+  look: TerminalLook;
 }
 
 export interface TerminalPanelState {
@@ -36,9 +38,17 @@ export function useTerminalPanel({
   visible,
   focused,
   createAdapter,
+  look,
 }: UseTerminalPanelOptions): TerminalPanelState {
   const controllerRef = useRef<TerminalController | null>(null);
-  controllerRef.current ??= new TerminalController({ port, hostId, termId, backendInstance, createAdapter });
+  controllerRef.current ??= new TerminalController({
+    port,
+    hostId,
+    termId,
+    backendInstance,
+    createAdapter,
+    look,
+  });
   const controller = controllerRef.current;
   const hostElement = useRef<HTMLDivElement | null>(null);
 
@@ -62,6 +72,10 @@ export function useTerminalPanel({
   useEffect(() => {
     controller.setFocused(focused);
   }, [controller, focused]);
+
+  useEffect(() => {
+    controller.setLook(look);
+  }, [controller, look]);
 
   const view = useSyncExternalStore(
     useCallback((listener) => controller.subscribe(listener), [controller]),
