@@ -147,6 +147,11 @@ button[aria-disabled="true"] {
   gap: 4px;
 }
 
+.rail-settings {
+  align-self: flex-start;
+  margin: auto 8px 0;
+}
+
 .rail-header {
   display: flex;
   align-items: center;

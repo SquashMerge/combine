@@ -46,6 +46,8 @@ interface SpaceRailProps {
   ) => void;
   /** The terminals with an action in flight, by `terminalKey`. */
   busyTerminals?: ReadonlySet<string>;
+  /** Opens Settings; the rail shows its button last. */
+  onOpenSettings?: () => void;
 }
 
 const ATTENTION_SHAPES: Record<'blocked' | 'error' | 'done', GlyphShape> = {
@@ -234,6 +236,7 @@ export function SpaceRail({
   notices,
   onTerminalAction,
   busyTerminals,
+  onOpenSettings,
 }: SpaceRailProps) {
   const { config, hosts } = snapshot;
   const [disclosure, setDisclosure] = useState<Disclosure>({
@@ -303,6 +306,11 @@ export function SpaceRail({
         hosts.length > 0 &&
         !isListed(snapshot, selected) && (
         <p className="rail-hint">Select a space to see its terminals.</p>
+      )}
+      {onOpenSettings !== undefined && (
+        <button type="button" className="rail-settings" onClick={onOpenSettings}>
+          Settings
+        </button>
       )}
     </nav>
   );

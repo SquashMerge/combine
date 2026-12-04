@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   type ClientSpaceState,
   type ClientState,
@@ -24,6 +24,8 @@ import type {
   TerminalActionPort,
 } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
+import { DEFAULT_LOOK } from '../model/look';
+import { TerminalLookContext } from '../panels/terminalLookContext';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
 import { type HostsSnapshot, type TerminalSummary, isConnected } from '../model/hosts';
@@ -66,6 +68,7 @@ import { offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
 import { Notices } from './Notices';
 import { PanelPicker } from './PanelPicker';
+import { SettingsDialog } from './SettingsDialog';
 import { TileChooser } from './TileChooser';
 import { RecordsModal } from './RecordsModal';
 import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
@@ -73,6 +76,8 @@ import { SpaceRail } from './SpaceRail';
 import { READ_ONLY_TITLE, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
+import { useGlobalShortcut } from './useGlobalShortcut';
+import { type LookController, staticLookController } from './lookController';
 import { useAgentStatus } from './useAgentStatus';
 import { useAutoOpenTerminal } from './useAutoOpenTerminal';
 import { useHostsSnapshot } from './useHostsSnapshot';
@@ -92,10 +97,13 @@ interface AppProps {
   createAdapter?: XtermAdapterFactory;
   newTileId?: () => string;
   now?: () => number;
+  /** The look the shell and every terminal draw with; a fixed default look when absent. */
+  lookController?: LookController;
 }
 
 type ClientStates = ReadonlyMap<HostId, ClientState>;
 
+const DEFAULT_LOOK_CONTROLLER = staticLookController(DEFAULT_LOOK);
 const NO_LAYOUT: LayoutTiles = new Map();
 const NO_TABS = emptyDict<string>();
 
@@ -135,8 +143,11 @@ export function App({
   createAdapter,
   newTileId,
   now = Date.now,
+  lookController = DEFAULT_LOOK_CONTROLLER,
 }: AppProps) {
   const { snapshot, error } = useHostsSnapshot(port);
+  const look = useSyncExternalStore(lookController.subscribe, lookController.getLook);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [selected, setSelected] = useState<SpaceKey | null>(null);
   const [allSpaces, setAllSpaces] = useState(false);
   const [states, setStates] = useState<ClientStates>(new Map());
@@ -1157,6 +1168,17 @@ export function App({
   const modalPanel =
     panelPort !== undefined && selected !== null && modalLive ? (modalQueue[0] ?? null) : null;
 
+  const modalOpen =
+    shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null;
+  const modalOpenRef = useRef(modalOpen);
+  modalOpenRef.current = modalOpen;
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  // Cmd+, opens Settings; while it or another dialog is open, it does nothing.
+  const settingsShortcut = useCallback(() => {
+    if (!modalOpenRef.current) setSettingsOpen(true);
+  }, []);
+  useGlobalShortcut(',', settingsShortcut);
+
   const retry = useCallback((name: string) => void port.retryHost(name), [port]);
 
   if (error !== null) return <p role="alert">Cannot reach the Combine backend: {error}</p>;
@@ -1169,6 +1191,7 @@ export function App({
   stateErrors.push(...writeErrors.values());
 
   return (
+    <TerminalLookContext.Provider value={look.terminal}>
     <div className="shell">
       <SpaceRail
         snapshot={snapshot}
@@ -1183,6 +1206,7 @@ export function App({
         seen={agent.seen}
         onTerminalAction={terminalActionSpace === null ? undefined : onTerminalAction}
         busyTerminals={busyTerminals}
+        onOpenSettings={openSettings}
         notices={
           <Notices
             notices={agent.notices}
@@ -1256,9 +1280,8 @@ export function App({
         onEndTerminal={askEnd}
         onRemoveTerminal={removeTerminal}
         onStopEvents={stopEvents}
-        blocked={
-          shownQuestion !== null || shownEndQuestion !== null || approveTarget !== null || modalPanel !== null || shownPicker !== null || shownChooser !== null
-        }
+        onOpenSettings={openSettings}
+        blocked={modalOpen || settingsOpen}
       />
       {shownEndQuestion !== null && (
         <ConfirmEndTerminal
@@ -1390,6 +1413,7 @@ export function App({
           onClose={() => setApproveTarget(null)}
         />
       )}
+      {settingsOpen && <SettingsDialog controller={lookController} onClose={() => setSettingsOpen(false)} />}
       {stateErrors.length > 0 && (
         <div className="client-state-error" role="alert">
           {stateErrors.map((message) => (
@@ -1398,5 +1422,6 @@ export function App({
         </div>
       )}
     </div>
+    </TerminalLookContext.Provider>
   );
 }

@@ -43,8 +43,8 @@ function PaletteDialog({
   // a change of its entry (keyed on the entry ID, it shouldn't) runs the action it was pressed for.
   const pressed = useRef<{ option: Element; action: PaletteAction } | null>(null);
   const entries = useMemo(
-    () => buildPaletteEntries(snapshot, panels, addTerminal, terminalActions),
-    [snapshot, panels, addTerminal, terminalActions],
+    () => buildPaletteEntries(snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings !== undefined),
+    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings],
   );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
   const active = Math.min(index, Math.max(results.length - 1, 0));
