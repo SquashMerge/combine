@@ -60,6 +60,18 @@
   color: var(--danger);
 }
 
+.terminal-panel__paste {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-muted);
+}
+
+.terminal-panel__paste:empty {
+  margin: 0;
+  padding: 0;
+}
+
 .terminal-panel__switcher {
   appearance: none;
   height: 28px;

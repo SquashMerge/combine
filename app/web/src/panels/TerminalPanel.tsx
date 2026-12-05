@@ -3,6 +3,7 @@ import type { HostId, TermId } from '../model/ids';
 import type { TerminalPort } from '../ipc/terminalPort';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { TerminalView } from '../renderers/terminal/TerminalView';
+import { convertToPng } from '../renderers/terminal/pngConverter';
 import { createXtermAdapter } from '../renderers/terminal/xtermAdapter';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph, panelStatusShape, terminalStateShape } from './StateGlyph';
@@ -30,6 +31,7 @@ export interface TerminalPanelProps {
   onClose?: () => void;
   closeDisabledTitle?: string;
   createAdapter?: XtermAdapterFactory;
+  convertImage?: (image: Blob) => Promise<Blob>;
 }
 
 /** `hostId`, `termId` and `backendInstance` are fixed for the panel's lifetime: key the panel by all three. */
@@ -45,9 +47,10 @@ export function TerminalPanel({
   onClose,
   closeDisabledTitle,
   createAdapter = createXtermAdapter,
+  convertImage = convertToPng,
 }: TerminalPanelProps) {
   const look = useContext(TerminalLookContext);
-  const { view, hostRef, onContainerSize, takeInput, reattach, retry } = useTerminalPanel({
+  const { view, pasteNotice, hostRef, onContainerSize, takeInput, reattach, retry } = useTerminalPanel({
     port,
     hostId,
     termId,
@@ -56,6 +59,7 @@ export function TerminalPanel({
     focused,
     createAdapter,
     look,
+    convertImage,
   });
   const status = panelStatusMarked(view, termId);
   const canClose =
@@ -141,6 +145,9 @@ export function TerminalPanel({
             )}
           </div>
         )}
+        <p className="terminal-panel__paste" role="status" data-testid="terminal-paste-status">
+          {pasteNotice ?? ''}
+        </p>
       </header>
       <div className="terminal-panel__body">
         <TerminalView
