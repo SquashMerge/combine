@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseTermId } from '../../src/model/ids';
+import { DEFAULT_LOOK, displayColours, resolveLook } from '../../src/model/look';
 import { AttachmentMachine, type MachineEffect } from '../../src/panels/attachmentMachine';
 import {
   attachedEvent,
@@ -276,5 +277,34 @@ describe('attachmentMachine pinned backend instance', () => {
     machine.handle({ kind: 'show' });
     const effects = machine.handle({ kind: 'event', event: connectionEvent(true, 'core-b') });
     expect(opsOf(effects)).toMatchObject([{ kind: 'attach', instance: null }]);
+  });
+});
+
+describe('attachmentMachine display colours', () => {
+  it('displayColours resends display facts after 250 ms', () => {
+    const t = liveMachine();
+    const paper = resolveLook({
+      settings: { version: 1, theme: 'paper' },
+      herdr: null,
+      systemDark: false,
+      isFontAvailable: () => false,
+    }).terminal;
+    const started = t.feed({ kind: 'displayColours', colours: displayColours(paper) });
+    expect(started).toContainEqual({ kind: 'startTimer', timer: 'display', ms: 250 });
+    const sent = t.feed({ kind: 'timer', timer: 'display' });
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        kind: 'setDisplay',
+        attachment: '7',
+        display: expect.objectContaining({ background: paper.theme.background }),
+      }),
+    );
+  });
+
+  it('the same colours start no timer', () => {
+    const t = liveMachine();
+    t.feed({ kind: 'timer', timer: 'display' });
+    const effects = t.feed({ kind: 'displayColours', colours: displayColours(DEFAULT_LOOK.terminal) });
+    expect(effects.filter((effect) => effect.kind === 'startTimer')).toEqual([]);
   });
 });

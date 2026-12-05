@@ -124,6 +124,13 @@ app = "combine-app"
 order = 2
 paths = ["app/src-tauri/src/state.rs", "app/src-tauri/src/state/**"]
 
+# Combine's own look settings and the read-only herdr look (herdr's client config on this Mac).
+# A peer of hosts and state: it never reaches a daemon, so nothing about the look crosses the wire.
+[layers.app-look]
+app = "combine-app"
+order = 2
+paths = ["app/src-tauri/src/look.rs", "app/src-tauri/src/look/**"]
+
 # --- Shared by every Rust app: the wire protocol between clients, the daemon and the shim.
 [layers.protocol]
 apps = ["combined", "combine", "combine-app"]

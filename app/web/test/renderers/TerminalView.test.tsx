@@ -1,7 +1,6 @@
 import { render } from '@testing-library/react';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { TerminalView, type TerminalViewProps } from '../../src/renderers/terminal/TerminalView';
-import { LETTERBOX_BACKGROUND, TERMINAL_THEME } from '../../src/renderers/terminal/settings';
 import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
 
 function props(overrides: Partial<TerminalViewProps> = {}): TerminalViewProps {
@@ -31,15 +30,14 @@ describe('TerminalView', () => {
     expect(viewport?.dataset.rows).toBe('24');
     const view = container.querySelector<HTMLElement>('.terminal-view');
     expect(view?.dataset.letterboxed).toBe('false');
-    expect(view?.style.background).not.toBe('');
-    expect(view?.style.backgroundColor).toBe(hex(TERMINAL_THEME.background));
+    expect(view?.getAttribute('style')).toBeNull();
   });
 
   it('marks a non-owner view letterboxed', () => {
     const { container } = render(<TerminalView {...props({ letterboxed: true })} />);
     const view = container.querySelector<HTMLElement>('.terminal-view');
     expect(view?.dataset.letterboxed).toBe('true');
-    expect(view?.style.backgroundColor).toBe(hex(LETTERBOX_BACKGROUND));
+    expect(view?.getAttribute('style')).toBeNull();
   });
 
   it('dims the viewport and shows the overlay text', () => {
@@ -58,8 +56,3 @@ describe('TerminalView', () => {
     expect(onContainerSize).toHaveBeenCalledWith({ width: 640, height: 480 });
   });
 });
-
-function hex(color: string): string {
-  const n = parseInt(color.slice(1), 16);
-  return `rgb(${n >> 16}, ${(n >> 8) & 255}, ${n & 255})`;
-}

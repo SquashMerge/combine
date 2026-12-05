@@ -11,9 +11,10 @@ import {
   type TerminalSize,
   type TerminalStreamEvent,
 } from '../model/terminal';
+import { DEFAULT_LOOK, displayColours, type DisplayColours } from '../model/look';
 import type { CellSize } from '../renderers/terminal/adapter';
 import { DEFAULT_CELL, FALLBACK_SIZE, displayFrom, fitGrid } from '../renderers/terminal/geometry';
-import { TERMINAL_HISTORY_LINES, TERMINAL_THEME } from '../renderers/terminal/settings';
+import { TERMINAL_HISTORY_LINES } from '../renderers/terminal/settings';
 
 export const ACK_INTERVAL_MS = 16;
 export const RESIZE_DEBOUNCE_MS = 100;
@@ -42,6 +43,7 @@ export type MachineInput =
   | { kind: 'domFocus' }
   | { kind: 'containerSize'; width: number; height: number }
   | { kind: 'cellSize'; cell: CellSize }
+  | { kind: 'displayColours'; colours: DisplayColours }
   | { kind: 'takeInput' }
   | { kind: 'focused'; focused: boolean }
   | { kind: 'streamFailed'; message: string }
@@ -196,6 +198,7 @@ export class AttachmentMachine {
   constructor(
     private readonly terminal: TermId,
     private readonly backendInstance: string | null = null,
+    private colours: DisplayColours = displayColours(DEFAULT_LOOK.terminal),
   ) {}
 
   handle(input: MachineInput): MachineEffect[] {
@@ -256,7 +259,7 @@ export class AttachmentMachine {
   }
 
   private display(): Display {
-    return displayFrom(TERMINAL_THEME, this.cell);
+    return displayFrom(this.colours, this.cell);
   }
 
   /** The attachment is named, connected and past the attach: display facts may be sent. */
@@ -315,6 +318,10 @@ export class AttachmentMachine {
         this.cell = input.cell;
         this.checkDisplay();
         this.startResizeTimer();
+        return;
+      case 'displayColours':
+        this.colours = input.colours;
+        this.checkDisplay();
         return;
       case 'timer':
         switch (input.timer) {

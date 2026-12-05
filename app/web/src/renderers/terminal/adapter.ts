@@ -1,3 +1,4 @@
+import type { TerminalLook } from '../../model/look';
 import type { TerminalSize } from '../../model/terminal';
 
 /** CSS pixels; may be fractional. */
@@ -26,6 +27,8 @@ export interface XtermAdapter {
   write(bytes: Uint8Array, done: () => void): void;
   resize(size: TerminalSize): void;
   focus(): void;
+  /** Applies the terminal look to the live instance: no reattach, no new instance. */
+  applyLook(look: TerminalLook): void;
   hasFocus(): boolean;
   /** Disposes the WebGL addon first, then Unicode11, then the terminal, then its element. */
   dispose(): void;
@@ -35,4 +38,5 @@ export type XtermAdapterFactory = (
   host: HTMLElement,
   size: TerminalSize,
   callbacks: XtermCallbacks,
+  look: TerminalLook,
 ) => XtermAdapter;

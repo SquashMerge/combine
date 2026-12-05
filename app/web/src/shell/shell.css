@@ -125,7 +125,7 @@ button[aria-disabled="true"] {
   display: flex;
   flex-direction: column;
   gap: 20px;
-  background: var(--surface);
+  background: var(--chrome);
   border-right: 1px solid var(--raised);
   overflow-y: auto;
 }
@@ -145,6 +145,11 @@ button[aria-disabled="true"] {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.rail-settings {
+  align-self: flex-start;
+  margin: auto 8px 0;
 }
 
 .rail-header {
@@ -265,8 +270,10 @@ nav[aria-label="Spaces"] > section > [role="status"] {
   gap: 6px;
 }
 
-nav[aria-label="Spaces"] > section[data-connection="failed"] > [role="status"] {
-  color: var(--danger);
+/* Danger text on the rail uses --chrome-danger, which reaches 4.5:1 on --chrome (docs/design/contrast.md). */
+nav[aria-label="Spaces"] > section[data-connection="failed"] > [role="status"],
+.shell > nav [role="alert"] {
+  color: var(--chrome-danger);
 }
 
 nav[aria-label="Spaces"] > section > button {

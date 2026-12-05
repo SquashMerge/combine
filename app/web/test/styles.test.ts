@@ -178,7 +178,7 @@ describe('buttons', () => {
 
 describe('rail', () => {
   it('sits on the surface with the selected space in purple and 600', () => {
-    expect(declarations('.shell > nav').background).toBe('var(--surface)');
+    expect(declarations('.shell > nav').background).toBe('var(--chrome)');
     expect(declarations('nav[aria-label="Spaces"] button[aria-current="true"]')).toEqual({
       background: 'var(--purple)',
       color: 'var(--ink)',
@@ -317,7 +317,7 @@ describe('tabs and tiles', () => {
 });
 
 describe('dialog stacking', () => {
-  it.each(['.confirm-backdrop', '.palette-backdrop'])(
+  it.each(['.confirm-backdrop', '.palette-backdrop', '.settings-backdrop'])(
     'stacks %s above every xterm layer, so a click never reaches a terminal canvas',
     (selector) => {
       const xtermCss = read(join(webRoot, 'node_modules/@xterm/xterm/css/xterm.css'));
@@ -346,6 +346,13 @@ describe('palette and panel header', () => {
     for (const status of ['gone', 'lost', 'error', 'streamFailed']) {
       expect(declarations(`.terminal-panel__status [data-status="${status}"]`).color).toBe('var(--danger)');
     }
+  });
+
+  it('paints the terminal view from the look and the letterbox from the chrome', () => {
+    expect(declarations('.terminal-view')).toMatchObject({ background: 'var(--terminal-background)' });
+    expect(declarations('.terminal-view[data-letterboxed="true"]')).toMatchObject({
+      background: 'var(--chrome)',
+    });
   });
 
   it('shows the overlay chip raised', () => {

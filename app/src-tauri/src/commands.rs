@@ -3,6 +3,7 @@ mod app;
 mod csp_probe;
 mod hosts;
 mod layout;
+mod look;
 mod open_url;
 mod panels;
 mod spawn;

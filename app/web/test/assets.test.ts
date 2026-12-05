@@ -14,6 +14,7 @@ const FONT_FILES = [
   '@fontsource/inter/400.css',
   '@fontsource/inter/600.css',
   '@fontsource/jetbrains-mono/400.css',
+  '@fontsource/jetbrains-mono/500.css',
   '@fontsource/jetbrains-mono/700.css',
 ];
 
@@ -26,12 +27,12 @@ describe('bundled fonts', () => {
     for (const [pkg] of PACKAGES) expect(manifest.dependencies[`@fontsource/${pkg}`]).toBe('5.3.0');
   });
 
-  it('imports exactly the five per-weight stylesheets', () => {
+  it('imports exactly the six per-weight stylesheets', () => {
     const imports = [...read(join(srcRoot, 'shell/fonts.ts')).matchAll(/import\s+'([^']+)';/g)].map(
       (match) => match[1],
     );
     expect(imports).toEqual(FONT_FILES);
-    expect(read(join(srcRoot, 'shell/fonts.ts')).match(/\bimport\b/g)).toHaveLength(5);
+    expect(read(join(srcRoot, 'shell/fonts.ts')).match(/\bimport\b/g)).toHaveLength(6);
   });
 
   it('serves every font file from the package itself', () => {

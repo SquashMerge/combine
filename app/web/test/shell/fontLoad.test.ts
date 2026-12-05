@@ -36,13 +36,13 @@ describe('fontLoad', () => {
 
   it('names the five faces, the terminal mono first', () => {
     expect(FONT_LOAD_SPECS).toEqual([
-      "400 13px 'JetBrains Mono'",
-      "700 13px 'JetBrains Mono'",
+      "500 15px 'JetBrains Mono'",
+      "700 15px 'JetBrains Mono'",
       "400 14px 'Inter'",
       "600 14px 'Inter'",
       "700 18px 'Manrope'",
     ]);
-    expect(FONT_LOAD_SPECS[0]).toBe("400 13px 'JetBrains Mono'");
+    expect(FONT_LOAD_SPECS[0]).toBe("500 15px 'JetBrains Mono'");
   });
 
   it('is unsupported without a font set', async () => {
