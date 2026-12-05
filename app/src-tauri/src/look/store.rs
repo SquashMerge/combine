@@ -88,7 +88,9 @@ impl Snapshot {
 }
 
 /// The file as Combine last saw it. `file` is `None` when there was no file. `base` names this
-/// snapshot: it is new whenever the baseline changes, and never 0.
+/// snapshot: it is new whenever the baseline changes, higher than every base handed out before,
+/// and never 0. So bases follow the order the store reads and writes the file, whatever order the
+/// requests were sent in, and the web applies the reply that names the highest one.
 struct Baseline {
     file: Option<Snapshot>,
     valid: bool,
@@ -424,11 +426,14 @@ mod tests {
         assert_ne!(first, 0);
         assert_eq!(store.load().base, first, "an unchanged file keeps its base");
         let saved = store.save(&sample(), false, first).expect("save");
-        assert_ne!(saved, first, "a write makes a new baseline");
+        assert!(saved > first, "a write makes a new, higher baseline");
         assert_eq!(store.load().base, saved, "reading back the write keeps it");
         write_file(&store, "{\"version\": 1, \"font_size\": 20}");
         let changed = store.load().base;
-        assert_ne!(changed, saved, "an outside edit makes a new baseline");
+        assert!(
+            changed > saved,
+            "an outside edit makes a new, higher baseline"
+        );
         assert_eq!(
             store.save(&sample(), false, saved),
             Err(StoreError::ChangedOnDisk),
