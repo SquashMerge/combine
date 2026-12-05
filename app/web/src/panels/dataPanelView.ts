@@ -73,6 +73,7 @@ export function shownError(message: string): string {
 const UNTRUSTED_COPY = "This panel's loader isn't approved on this host.";
 const DROPPED_COPY = 'The result was dropped to save memory; it comes back at the next refresh.';
 const NEWER_LOADING_COPY = 'Loading a newer result…';
+const LOADED_ROWS_COPY = 'Filters and sort apply to the loaded rows only.';
 
 function base(state: DataViewState, overrides: Partial<DataView> = {}): DataView {
   return {
@@ -101,9 +102,12 @@ function noticesOf(meta: ResultMeta | null, announcement: ResultAnnouncement | n
   const partial = partialNotice(meta.errors);
   if (partial !== null) notices.push(partial);
   if (announcement !== null) {
-    if (announcement.recordsCapped) notices.push(showingFirst(announcement.records));
+    if (announcement.recordsCapped) {
+      notices.push(showingFirst(announcement.records));
+      if (viewKind(meta.recordType) === 'table') notices.push(LOADED_ROWS_COPY);
+    }
   } else if (viewKind(meta.recordType) === 'table' && meta.records === TABLE_RECORD_CAP) {
-    notices.push(showingFirst(TABLE_RECORD_CAP));
+    notices.push(showingFirst(TABLE_RECORD_CAP), LOADED_ROWS_COPY);
   }
   return notices;
 }
@@ -120,6 +124,16 @@ function staticView(state: DataState, entry: PanelEntry, id: string, nowMs: numb
       word: 'Failed',
       lines: marked.error === null ? [] : [{ text: marked.error, alert: true }],
     });
+  const keptRendered = state.view.shown?.status === 'rendered';
+  const kept = (line: DataLine): DataView =>
+    base('current', {
+      glyph: 'check',
+      word: 'Current',
+      detail: age(state.meta?.asOf ?? null, nowMs),
+      content: true,
+      notices: noticesOf(state.meta, null),
+      lines: [line],
+    });
   switch (viewState(state.view, entry)) {
     case 'rendered':
       return base('current', {
@@ -134,11 +148,12 @@ function staticView(state: DataState, entry: PanelEntry, id: string, nowMs: numb
     case 'failed':
       return failure('failed');
     case 'fetch_failed':
+      if (keptRendered) {
+        return kept({ text: `Couldn't load the newer result: ${state.view.fetchFailed?.message ?? ''}`, alert: true });
+      }
       return failure('fetch-failed');
-    default: {
-      const shown = state.view.shown?.status === 'rendered';
-      return base('loading', { ...LOADING, content: shown, notices: shown ? noticesOf(state.meta, null) : [] });
-    }
+    default:
+      return keptRendered ? kept({ text: NEWER_LOADING_COPY, alert: false }) : base('loading', LOADING);
   }
 }
 

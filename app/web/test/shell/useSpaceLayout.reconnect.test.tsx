@@ -1,0 +1,71 @@
+import { act, renderHook } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import type { HostsSnapshot } from '../../src/model/hosts';
+import type { DecimalU64, HostId } from '../../src/model/ids';
+import { PANELS_LOADING, type PanelList, type PanelsEvent } from '../../src/model/panels';
+import type { SpaceKey } from '../../src/model/space';
+import { useSpaceLayout } from '../../src/shell/useSpaceLayout';
+import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { HOST_A, host, snapshot, space } from '../support/snapshots';
+
+const connected = { kind: 'connected' } as const;
+const dropped = { kind: 'dropped', reason: 'gone', detail: null, retryInMs: 1000 } as const;
+const ONE: SpaceKey = { hostId: HOST_A, path: '/src/one' };
+
+function hosts(up = true): HostsSnapshot {
+  return snapshot([host('mac', HOST_A, up ? connected : dropped, [space(HOST_A, '/src/one'), space(HOST_A, '/src/two')])]);
+}
+
+function list(path: string, error: string | null = null, ids: string[] = ['a']): PanelList {
+  return {
+    space: path,
+    panels: error === null ? ids.map((id) => ({ id, title: null, renderer: 'markdown', revision: '1' as DecimalU64, state: 'validated', error: null, createdBy: null, lifetime: 'persistent' })) : [],
+    closedPanels: [],
+    skipped: [],
+    error,
+  };
+}
+
+const listEvent = (path: string, l: PanelList = list(path), hostId: HostId = HOST_A): PanelsEvent => ({
+  kind: 'list',
+  hostId,
+  request: null,
+  list: l,
+});
+
+function mount(layoutPort: MemoryLayoutPort, panelPort: MemoryPanelPort) {
+  return renderHook(
+    (props: { hosts: HostsSnapshot; selected: SpaceKey | null }) =>
+      useSpaceLayout(layoutPort, props.hosts, props.selected, () => 't-new', panelPort),
+    { initialProps: { hosts: hosts(), selected: ONE as SpaceKey | null } },
+  );
+}
+
+const settle = () => act(() => Promise.resolve());
+const loading = (path: string): PanelsEvent => listEvent(path, list(path, PANELS_LOADING));
+
+describe('useSpaceLayout after a reconnect', () => {
+  it('a_loading_list_after_a_reconnect_keeps_the_last_list', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a', 'b']))));
+    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    expect(view.result.current.panels).toMatchObject({ session: 1, connected: false });
+    act(() => panelPort.emit(loading('/src/one')));
+    expect(view.result.current.panels?.list?.panels.map((panel) => panel.id)).toEqual(['a', 'b']);
+    expect(view.result.current.panels).toMatchObject({ session: 1, connected: false });
+    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['c']))));
+    expect(view.result.current.panels).toMatchObject({ session: 1, connected: true });
+    expect(view.result.current.panels?.list?.panels.map((panel) => panel.id)).toEqual(['c']);
+  });
+
+  it('a_loading_list_with_no_list_held_reads_as_null', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    act(() => panelPort.emit(loading('/src/one')));
+    expect(view.result.current.panels).toEqual({ session: 0, connected: true, list: null });
+  });
+});

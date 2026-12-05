@@ -307,8 +307,13 @@ export function useSpaceLayout(
       }
       if (event.kind === 'append') return;
       if (event.list.space !== target.path) return;
-      const list = isLoadingList(event.list) ? null : event.list;
-      updatePanelsHeld(() => ({ hostId: target.hostId, space: target.path, list, connected: true }));
+      const loading = isLoadingList(event.list);
+      const list = loading ? null : event.list;
+      updatePanelsHeld((current) =>
+        loading && current !== null && current.hostId === target.hostId && current.space === target.path && current.list !== null
+          ? current
+          : { hostId: target.hostId, space: target.path, list, connected: true },
+      );
     };
 
     panelPort.onPanelsEvent(handle).then(

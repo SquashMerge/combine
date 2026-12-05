@@ -25,6 +25,7 @@ function seriesLabel(series: Series): string {
 /** A line chart for a `time` axis and a grouped bar chart for a `category` axis. */
 export function drawChart(xAxis: XAxis | null, records: readonly JsonObject[]): HTMLElement {
   const root = el('div', 'records-chart');
+  root.dataset.scrollId = 'chart';
   const data = chartData(xAxis, records);
   if (data.series.length === 0) {
     root.append(el('p', 'records-empty', 'No data'));
