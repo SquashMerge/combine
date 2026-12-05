@@ -116,6 +116,7 @@ function createStream(
             },
           }),
         IMAGE_PASTE_WAIT_TIMEOUT_MS,
+        { fromSend: true },
       );
       if (reply.kind === 'image_pasted') return reply.path;
       if (reply.kind === 'error') throw new TerminalActionError(reply.code, reply.message);

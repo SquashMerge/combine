@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { MAX_IMAGE_PASTE_BYTES, prepareImagePaste } from '../../src/model/imagePaste';
+import {
+  ImageRefusedError,
+  MAX_IMAGE_PASTE_BYTES,
+  prepareImagePaste,
+} from '../../src/model/imagePaste';
 
 const unused = (): Promise<Blob> => Promise.reject(new Error('unused'));
 
@@ -61,5 +65,42 @@ describe('prepareImagePaste', () => {
       blob(MAX_IMAGE_PASTE_BYTES + 1, 'image/png'),
     );
     expect('refused' in huge).toBe(true);
+  });
+
+  it('refuses an oversized source before converting it', async () => {
+    const big = blob(MAX_IMAGE_PASTE_BYTES + 1, 'image/tiff');
+    const convert = vi.fn(async () => blob(5, 'image/png'));
+    const read = vi.spyOn(big, 'arrayBuffer');
+    expect(await prepareImagePaste(big, convert)).toEqual({
+      refused: "Can't paste this image: it's 8.0 MB; the limit is 8 MB.",
+    });
+    expect(convert).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('refuses a converted image over the cap without reading it', async () => {
+    const converted = blob(MAX_IMAGE_PASTE_BYTES + 1, 'image/png');
+    const read = vi.spyOn(converted, 'arrayBuffer');
+    expect(await prepareImagePaste(blob(1, 'image/tiff'), async () => converted)).toEqual({
+      refused: "Can't paste this image: it's 8.0 MB; the limit is 8 MB.",
+    });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('refuses an empty source before converting it', async () => {
+    const convert = vi.fn(async () => blob(5, 'image/png'));
+    expect(await prepareImagePaste(blob(0, 'image/tiff'), convert)).toEqual({
+      refused: "Can't paste this image: it's empty.",
+    });
+    expect(convert).not.toHaveBeenCalled();
+  });
+
+  it("shows a converter's own refusal", async () => {
+    const refusal = "Can't paste this image: it's 10000 × 6000 pixels; the limit is 50 megapixels.";
+    expect(
+      await prepareImagePaste(blob(9, 'image/tiff'), () =>
+        Promise.reject(new ImageRefusedError(refusal)),
+      ),
+    ).toEqual({ refused: refusal });
   });
 });

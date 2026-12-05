@@ -30,6 +30,9 @@ export interface TerminalControllerOptions {
   convertImage?: (image: Blob) => Promise<Blob>;
 }
 
+const PASTE_TARGET_CHANGED =
+  "Couldn't paste the image: the terminal was reattached, lost or hidden while it was pasting, so nothing was typed.";
+
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
@@ -380,13 +383,17 @@ export class TerminalController {
       onFocus: () => forward({ kind: 'domFocus' }),
       onCellSize: (cell) => forward({ kind: 'cellSize', cell }),
       onImagePaste: (image) => {
-        if (token === this.instanceToken) void this.pasteImage(image);
+        if (token === this.instanceToken) void this.pasteImage(image, token);
       },
     };
   }
 
-  /** One paste at a time. The path is typed through xterm only after the host has written the file. */
-  private async pasteImage(image: Blob): Promise<void> {
+  /**
+   * One paste at a time. The path is typed through xterm only after the host has written the
+   * file, and only into the attachment and the xterm instance the paste started on: a paste
+   * whose attachment was lost, reattached or hidden meanwhile sends nothing, or types nothing.
+   */
+  private async pasteImage(image: Blob, token: number): Promise<void> {
     if (this.stopped) return;
     if (this.pasteBusy) {
       this.showPasteNotice("Can't paste an image: another image is still being pasted.", true);
@@ -407,6 +414,11 @@ export class TerminalController {
       this.showPasteNotice("Can't paste an image: the terminal isn't attached.", true);
       return;
     }
+    const attachment = target.attachment;
+    const stillCurrent = (): boolean =>
+      token === this.instanceToken &&
+      this.stream === stream &&
+      this.machine.liveAttachment() === attachment;
     this.pasteBusy = true;
     this.showPasteNotice('Pasting image…', false);
     try {
@@ -414,12 +426,21 @@ export class TerminalController {
         image,
         this.options.convertImage ?? (() => Promise.reject(new Error('no converter'))),
       );
+      if (this.stopped) return;
       if ('refused' in prepared) {
         this.showPasteNotice(prepared.refused, true);
         return;
       }
-      const path = await stream.pasteImage(target.attachment, prepared.format, prepared.bytes);
+      if (!stillCurrent()) {
+        this.showPasteNotice(PASTE_TARGET_CHANGED, true);
+        return;
+      }
+      const path = await stream.pasteImage(attachment, prepared.format, prepared.bytes);
       if (this.stopped) return;
+      if (!stillCurrent()) {
+        this.showPasteNotice(PASTE_TARGET_CHANGED, true);
+        return;
+      }
       this.adapter?.paste(path);
       this.showPasteNotice(null, false);
     } catch (cause) {

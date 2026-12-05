@@ -4,12 +4,16 @@
 //! A session registers its writer's channel and gets a [`Registration`]. Dropping it removes
 //! the slot, but only when no newer session has replaced it.
 //!
+//! An image paste's frames go on the queue as one [`Batch`], so the writer writes them back to
+//! back whatever else is sending, and each host's queue holds at most one image at a time.
+//!
 //! Request IDs count up per host across its sessions and are never reused while the app runs, so
 //! a reply from one session, or a webview that learns an ID late, can't be taken for a request of
 //! the next.
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -27,7 +31,7 @@ pub enum RequestKind {
     Attach,
     Resume,
     Panel,
-    /// `end_terminal`, `remove_terminal`, `send_prompt` and `end_subscription`.
+    /// `end_terminal`, `remove_terminal`, `send_prompt`, `end_subscription` and `paste_image`.
     TerminalAction,
 }
 
@@ -35,7 +39,47 @@ pub enum RequestKind {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outgoing {
     Message(ClientMessage),
+    /// Messages written back to back: no other sender's message can come between them.
+    Batch(Batch),
     Stop,
+}
+
+/// Messages the writer writes back to back, as one item on the queue. An image paste's batch
+/// holds its host's image budget, which comes back when the batch is dropped: once the writer
+/// has written it, when a failed write stops the writer, or with the queue when the session ends.
+#[derive(Debug)]
+pub struct Batch {
+    messages: Vec<ClientMessage>,
+    _image: Option<ImageLease>,
+}
+
+impl Batch {
+    pub fn messages(&self) -> &[ClientMessage] {
+        &self.messages
+    }
+
+    /// The messages, releasing any image budget.
+    pub fn into_messages(self) -> Vec<ClientMessage> {
+        self.messages
+    }
+}
+
+impl PartialEq for Batch {
+    fn eq(&self, other: &Self) -> bool {
+        self.messages == other.messages
+    }
+}
+
+impl Eq for Batch {}
+
+/// A host's image budget, taken: one image's data may wait on that host's queue.
+#[derive(Debug)]
+struct ImageLease(Arc<AtomicBool>);
+
+impl Drop for ImageLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Why a message wasn't queued.
@@ -45,6 +89,8 @@ pub enum SendError {
     /// It can't be encoded as one frame. It is refused here, where its sender hears of it,
     /// rather than stopping the writer with its request unanswered.
     Unencodable(String),
+    /// Another image's data is still waiting on the host's queue.
+    ImageBusy,
 }
 
 impl fmt::Display for SendError {
@@ -52,11 +98,15 @@ impl fmt::Display for SendError {
         match self {
             SendError::NotConnected => f.write_str("not connected"),
             SendError::Unencodable(reason) => write!(f, "cannot send the message: {reason}"),
+            SendError::ImageBusy => f.write_str(IMAGE_BUSY),
         }
     }
 }
 
 impl std::error::Error for SendError {}
+
+/// Why a second image paste to a host is refused while the first is still queued.
+pub const IMAGE_BUSY: &str = "an image is still being sent to this host; try again shortly";
 
 /// Refuses a message the writer couldn't encode.
 fn encodable(message: &ClientMessage) -> Result<(), SendError> {
@@ -78,6 +128,9 @@ struct State {
     slots: BTreeMap<String, SessionSlot>,
     /// Each host's next request ID. It outlives the host's sessions.
     next_requests: BTreeMap<String, u64>,
+    /// Each host's image budget: true while an image's data waits on its queue. It outlives
+    /// the host's sessions, so an old session's batch still holds it until that batch is dropped.
+    image_budgets: BTreeMap<String, Arc<AtomicBool>>,
 }
 
 #[derive(Default)]
@@ -139,6 +192,53 @@ impl Outbound {
         Ok(request)
     }
 
+    /// Queues the messages `build` makes for a fresh request ID as one [`Batch`], holding the
+    /// host's image budget until the batch is dropped, and remembers the request's `kind`. A host
+    /// whose budget is taken refuses with [`SendError::ImageBusy`] before `build` runs.
+    pub fn send_image(
+        &self,
+        host_id: &HostId,
+        kind: RequestKind,
+        build: impl FnOnce(RequestId) -> Vec<ClientMessage>,
+    ) -> Result<RequestId, SendError> {
+        let mut state = self.state();
+        let State {
+            slots,
+            next_requests,
+            image_budgets,
+            ..
+        } = &mut *state;
+        let slot = slots.get_mut(&host_id.0).ok_or(SendError::NotConnected)?;
+        let budget = Arc::clone(image_budgets.entry(host_id.0.clone()).or_default());
+        if budget
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(SendError::ImageBusy);
+        }
+        // From here, any early return drops the lease and so releases the budget.
+        let lease = ImageLease(budget);
+        let next = next_requests.entry(host_id.0.clone()).or_insert(1);
+        let request = RequestId(*next);
+        let messages = build(request);
+        for message in &messages {
+            encodable(message)?;
+        }
+        let batch = Batch {
+            messages,
+            _image: Some(lease),
+        };
+        slot.tx
+            .send(Outgoing::Batch(batch))
+            .map_err(|_| SendError::NotConnected)?;
+        *next += 1;
+        slot.kinds.insert(request.0, kind);
+        while slot.kinds.len() > MAX_KINDS {
+            slot.kinds.pop_first();
+        }
+        Ok(request)
+    }
+
     /// Sends a message whose reply nobody routes.
     pub fn send_untracked(
         &self,
@@ -186,7 +286,7 @@ impl Drop for Registration {
 mod tests {
     use std::sync::mpsc;
 
-    use combine_protocol::{WatchLayout, WatchTerminals, MAX_FRAME_LEN};
+    use combine_protocol::{ImageData, WatchLayout, WatchTerminals, MAX_FRAME_LEN};
 
     use super::super::testing::{host_id, HOST_A};
     use super::*;
@@ -245,6 +345,108 @@ mod tests {
         assert_eq!(
             outbound.send(&other, RequestKind::Terminals, watch),
             Ok(RequestId(1))
+        );
+    }
+
+    fn image(request: RequestId) -> Vec<ClientMessage> {
+        vec![
+            watch(request),
+            ClientMessage::ImageData(ImageData {
+                request,
+                bytes: vec![1, 2, 3],
+            }),
+        ]
+    }
+
+    #[test]
+    fn an_image_is_one_batch_and_holds_the_budget_until_it_is_dropped() {
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (tx, rx) = mpsc::channel();
+        let _registration = outbound.register(&host, tx);
+        let first = outbound
+            .send_image(&host, RequestKind::TerminalAction, image)
+            .expect("queued");
+        assert_eq!(
+            outbound.kind_of(&host, first),
+            Some(RequestKind::TerminalAction)
+        );
+        let mut built = false;
+        assert_eq!(
+            outbound.send_image(&host, RequestKind::TerminalAction, |request| {
+                built = true;
+                image(request)
+            }),
+            Err(SendError::ImageBusy)
+        );
+        assert!(!built, "a refused image isn't built");
+        // Other traffic still goes, after the batch.
+        let other = outbound
+            .send(&host, RequestKind::Terminals, watch)
+            .expect("sent");
+        let batch = match rx.try_recv() {
+            Ok(Outgoing::Batch(batch)) => batch,
+            other => panic!("expected a batch, got {other:?}"),
+        };
+        assert_eq!(batch.messages(), image(first).as_slice());
+        assert_eq!(rx.try_recv(), Ok(Outgoing::Message(watch(other))));
+        assert_eq!(
+            outbound.send_image(&host, RequestKind::TerminalAction, image),
+            Err(SendError::ImageBusy),
+            "taken off the queue but not yet written"
+        );
+        drop(batch);
+        outbound
+            .send_image(&host, RequestKind::TerminalAction, image)
+            .expect("the written batch released the budget");
+    }
+
+    #[test]
+    fn a_dropped_queue_releases_the_image_budget() {
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (tx, rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        outbound
+            .send_image(&host, RequestKind::TerminalAction, image)
+            .expect("queued");
+        // The session ends: its slot goes, and its writer drops the queue unwritten.
+        drop(registration);
+        drop(rx);
+        let (tx, _rx) = mpsc::channel();
+        let _next = outbound.register(&host, tx);
+        outbound
+            .send_image(&host, RequestKind::TerminalAction, image)
+            .expect("the dropped queue released the budget");
+    }
+
+    #[test]
+    fn a_refused_image_releases_the_budget_and_another_host_has_its_own() {
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (tx, rx) = mpsc::channel();
+        let _registration = outbound.register(&host, tx);
+        let space = "x".repeat(MAX_FRAME_LEN as usize);
+        let refused = outbound.send_image(&host, RequestKind::TerminalAction, |request| {
+            vec![ClientMessage::WatchLayout(WatchLayout {
+                request,
+                space: space.clone(),
+            })]
+        });
+        assert!(matches!(refused, Err(SendError::Unencodable(_))));
+        assert!(rx.try_recv().is_err(), "nothing reached the writer");
+        let _held = outbound
+            .send_image(&host, RequestKind::TerminalAction, image)
+            .expect("the refusal released the budget");
+        let other = host_id(super::super::testing::HOST_B);
+        let (tx, _rx_b) = mpsc::channel();
+        let _other = outbound.register(&other, tx);
+        outbound
+            .send_image(&other, RequestKind::TerminalAction, image)
+            .expect("host B's budget is its own");
+        assert_eq!(
+            outbound.send_image(&host_id("unregistered"), RequestKind::TerminalAction, image),
+            Err(SendError::NotConnected)
         );
     }
 

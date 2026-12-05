@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TermId } from '../../src/model/ids';
 import { parseTermId } from '../../src/model/ids';
+import { ImageRefusedError } from '../../src/model/imagePaste';
 import { DEFAULT_LOOK, displayColours, resolveLook, type TerminalLook } from '../../src/model/look';
 import { AttachmentMachine } from '../../src/panels/attachmentMachine';
 import { TerminalController } from '../../src/panels/terminalController';
@@ -1457,6 +1458,82 @@ describe('terminalController image paste', () => {
     held.resolve();
     await settle();
     expect(t.stream.commands('pasteImage')).toHaveLength(1);
+  });
+
+  /** Loses attachment 7, reattaches as attachment 8 with a fresh instance, and makes 8 the owner. */
+  async function loseAndReattach(t: Awaited<ReturnType<typeof ownerRig>>): Promise<void> {
+    t.stream.emit(lostEvent(cursor(7, 1, 1)));
+    t.controller.reattach();
+    t.stream.emit(attachedEvent(2, 8));
+    t.stream.emit(startedEvent(cursor(8, 1, 0)));
+    await Promise.resolve();
+    vi.advanceTimersByTime(16);
+    t.stream.emit(ownershipEvent(8, 2, 8));
+    await settle();
+  }
+
+  const REATTACHED =
+    "Couldn't paste the image: the terminal was reattached, lost or hidden while it was pasting, so nothing was typed.";
+
+  it('a reply for a lost attachment types nothing into its replacement', async () => {
+    const t = await ownerRig();
+    const held = t.stream.holdNext('pasteImage');
+    t.fake.instances[0]!.emitImagePaste(image(4, 'image/png'));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toHaveLength(1);
+    await loseAndReattach(t);
+    expect(t.controller.getView()).toMatchObject({ phase: 'live', ownership: 'self' });
+    expect(t.fake.instances).toHaveLength(2);
+    held.resolve();
+    await settle();
+    expect(t.fake.instances[0]!.pastes).toEqual([]);
+    expect(t.fake.instances[1]!.pastes).toEqual([]);
+    expect(t.stream.commands('input')).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBe(REATTACHED);
+  });
+
+  it('an attachment replaced during conversion sends nothing', async () => {
+    let finish: (png: Blob) => void = () => undefined;
+    const t = await ownerRig(
+      () =>
+        new Promise<Blob>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    t.fake.instances[0]!.emitImagePaste(image(9, 'image/tiff'));
+    await settle();
+    await loseAndReattach(t);
+    finish(image(2, 'image/png'));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    expect(t.fake.instances[1]!.pastes).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBe(REATTACHED);
+  });
+
+  it('a still-current attachment types the path even after input moved elsewhere', async () => {
+    const t = await ownerRig();
+    const held = t.stream.holdNext('pasteImage');
+    t.fake.instances[0]!.emitImagePaste(image(4, 'image/png'));
+    await settle();
+    t.stream.emit(ownershipEvent(7, 2, 9));
+    held.resolve();
+    await settle();
+    expect(t.fake.instances[0]!.pastes).toEqual(['/tmp/combine-paste-1.png']);
+    expect(t.controller.getPasteNotice()).toBeNull();
+  });
+
+  it('a converter refusal shows its own notice', async () => {
+    const t = await ownerRig(() =>
+      Promise.reject(
+        new ImageRefusedError("Can't paste this image: it's 10000 × 6000 pixels; the limit is 50 megapixels."),
+      ),
+    );
+    t.fake.instances[0]!.emitImagePaste(image(9, 'image/tiff'));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBe(
+      "Can't paste this image: it's 10000 × 6000 pixels; the limit is 50 megapixels.",
+    );
   });
 
   it('a failed paste shows the error and a notice clears after 10 s', async () => {

@@ -82,6 +82,8 @@ pub enum ForwardError {
     UnknownAttachment,
     TooLarge,
     Invalid,
+    /// Another image's data is still waiting on the host's queue.
+    ImageBusy,
 }
 
 impl From<SendError> for ForwardError {
@@ -89,6 +91,7 @@ impl From<SendError> for ForwardError {
         match error {
             SendError::NotConnected => ForwardError::NotConnected,
             SendError::Unencodable(_) => ForwardError::TooLarge,
+            SendError::ImageBusy => ForwardError::ImageBusy,
         }
     }
 }
@@ -388,8 +391,10 @@ impl Attachments {
     }
 
     /// Sends an image paste for the attachment `stream` holds: a `paste_image`, then the image's
-    /// `ImageData` frames, each at most [`MAX_IMAGE_CHUNK`]. The frames go out under the router
-    /// lock, so they are contiguous on the host's queue. The request is a terminal action, so its
+    /// `ImageData` frames, each at most [`MAX_IMAGE_CHUNK`]. They go on the host's queue as one
+    /// batch, so they are contiguous on the connection whatever else sends, and the host's
+    /// image budget allows one such batch at a time: a second paste while the first's data is
+    /// still queued is [`ForwardError::ImageBusy`]. The request is a terminal action, so its
     /// reply and any refusal route like a prompt's, and nothing joins `pending`. The caller
     /// waits for that reply.
     pub fn paste_image(
@@ -421,21 +426,22 @@ impl Attachments {
         if size > MAX_IMAGE_PASTE_BYTES {
             return Err(ForwardError::TooLarge);
         }
-        let request = outbound.send(&host_id, RequestKind::TerminalAction, |request| {
-            ClientMessage::PasteImage(PasteImage {
+        let request = outbound.send_image(&host_id, RequestKind::TerminalAction, |request| {
+            let mut messages = Vec::with_capacity(1 + bytes.len().div_ceil(MAX_IMAGE_CHUNK));
+            messages.push(ClientMessage::PasteImage(PasteImage {
                 request,
                 attachment,
                 format,
                 size,
-            })
+            }));
+            messages.extend(bytes.chunks(MAX_IMAGE_CHUNK).map(|chunk| {
+                ClientMessage::ImageData(ImageData {
+                    request,
+                    bytes: chunk.to_vec(),
+                })
+            }));
+            messages
         })?;
-        for chunk in bytes.chunks(MAX_IMAGE_CHUNK) {
-            let data = ImageData {
-                request,
-                bytes: chunk.to_vec(),
-            };
-            outbound.send_untracked(&host_id, ClientMessage::ImageData(data))?;
-        }
         Ok(request)
     }
 
@@ -750,9 +756,10 @@ mod tests {
         fn sent(&self) -> Vec<ClientMessage> {
             self.rx
                 .try_iter()
-                .filter_map(|o| match o {
-                    Outgoing::Message(m) => Some(m),
-                    Outgoing::Stop => None,
+                .flat_map(|o| match o {
+                    Outgoing::Message(m) => vec![m],
+                    Outgoing::Batch(batch) => batch.into_messages(),
+                    Outgoing::Stop => Vec::new(),
                 })
                 .collect()
         }
@@ -1299,9 +1306,10 @@ mod tests {
         assert!(rig.sent().is_empty(), "host A hears nothing");
         let sent: Vec<ClientMessage> = rx_b
             .try_iter()
-            .filter_map(|o| match o {
-                Outgoing::Message(m) => Some(m),
-                Outgoing::Stop => None,
+            .flat_map(|o| match o {
+                Outgoing::Message(m) => vec![m],
+                Outgoing::Batch(batch) => batch.into_messages(),
+                Outgoing::Stop => Vec::new(),
             })
             .collect();
         assert_eq!(sent.len(), 4);
@@ -1329,6 +1337,58 @@ mod tests {
                 (request, 1)
             ]
         );
+    }
+
+    #[test]
+    fn a_second_image_is_refused_while_the_first_is_still_queued() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        rig.attached(S2, 11);
+        paste(&rig, S1, 10, 3).expect("the first image is queued");
+        let second = paste(&rig, S2, 11, 3);
+        assert!(second.is_err(), "a second image queued: {second:?}");
+        assert_eq!(second, Err(ForwardError::ImageBusy));
+        // Only the first image's frames are queued.
+        assert_eq!(rig.sent().len(), 2);
+        // Writing (here, draining) the first releases the host's budget.
+        paste(&rig, S2, 11, 3).expect("the budget came back once the first left the queue");
+    }
+
+    #[test]
+    fn an_image_paste_is_one_item_on_the_queue() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        paste(&rig, S1, 10, 2 * MAX_IMAGE_CHUNK + 1).expect("sent");
+        // One item: no other producer's message can land between its frames.
+        assert_eq!(rig.rx.try_iter().count(), 1);
+        let other = rig.outbound.send_untracked(
+            &rig.host,
+            ClientMessage::Detach(Detach {
+                attachment: AttachmentId(10),
+            }),
+        );
+        other.expect("another producer still sends");
+        let request = paste(&rig, S1, 10, MAX_IMAGE_CHUNK + 1).expect("the budget came back");
+        rig.outbound
+            .send_untracked(
+                &rig.host,
+                ClientMessage::Detach(Detach {
+                    attachment: AttachmentId(10),
+                }),
+            )
+            .expect("sent");
+        let items: Vec<Outgoing> = rig.rx.try_iter().collect();
+        assert_eq!(items.len(), 3);
+        match &items[1] {
+            Outgoing::Batch(batch) => {
+                assert_eq!(batch.messages().len(), 3);
+                assert!(matches!(batch.messages()[0], ClientMessage::PasteImage(_)));
+                assert!(batch.messages()[1..]
+                    .iter()
+                    .all(|m| matches!(m, ClientMessage::ImageData(d) if d.request == request)));
+            }
+            other => panic!("expected the image batch, got {other:?}"),
+        }
     }
 
     #[test]

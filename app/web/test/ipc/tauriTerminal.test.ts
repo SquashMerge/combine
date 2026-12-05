@@ -411,6 +411,74 @@ describe('pasteImage', () => {
     expect(failure).toBeInstanceOf(TerminalActionError);
     expect(failure).toMatchObject({ code: null, message: 'unknown attachment' });
   });
+
+  it('the 60 s wait starts at the send, so a held invoke times out and its late reply is dropped', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    let returnId: (id: string) => void = () => undefined;
+    mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command !== TERMINAL_PASTE_IMAGE_COMMAND) return answer(command, args);
+      return new Promise<string>((done) => {
+        returnId = done;
+      });
+    });
+    vi.useFakeTimers();
+    try {
+      let outcome: unknown = 'pending';
+      const pasting = stream.pasteImage(u64('4'), 'png', new Uint8Array([1])).then(
+        (path) => {
+          outcome = { path };
+        },
+        (e: unknown) => {
+          outcome = e;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.invoke).toHaveBeenCalledWith(TERMINAL_PASTE_IMAGE_COMMAND, expect.anything(), expect.anything());
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(outcome).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toBeInstanceOf(TerminalActionError);
+      expect(outcome).toMatchObject({ code: null, message: 'No reply from the host within 60 s.' });
+      returnId('47');
+      actions.emit(pasted('47'));
+      await vi.advanceTimersByTimeAsync(0);
+      await pasting;
+      expect(outcome).toBeInstanceOf(TerminalActionError);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('the wait for the reply is what is left of the 60 s after a slow send', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    let returnId: (id: string) => void = () => undefined;
+    mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command !== TERMINAL_PASTE_IMAGE_COMMAND) return answer(command, args);
+      return new Promise<string>((done) => {
+        returnId = done;
+      });
+    });
+    vi.useFakeTimers();
+    try {
+      let outcome: unknown = 'pending';
+      void stream.pasteImage(u64('4'), 'png', new Uint8Array([1])).then(
+        (path) => {
+          outcome = { path };
+        },
+        (e: unknown) => {
+          outcome = e;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(40_000);
+      returnId('48');
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(outcome).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toMatchObject({ code: null, message: 'No reply from the host within 60 s.' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('the terminal commands\' argument names', () => {

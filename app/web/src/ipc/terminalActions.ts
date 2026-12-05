@@ -28,12 +28,15 @@ export interface TerminalActionRequester {
   /**
    * Begins the call, runs `send`, which must resolve with the request ID, and waits for that
    * request's reply. A failure to listen, to send or to read the ID rejects with a
-   * `TerminalActionError` without a code.
+   * `TerminalActionError` without a code. With `fromSend`, `timeoutMs` counts from the send
+   * rather than from the ID's return, so a send that takes long, such as an image's upload,
+   * uses up the same wait; a reply, or an ID, that comes after it is dropped.
    */
   request(
     hostId: string,
     send: () => Promise<unknown>,
     timeoutMs?: number,
+    options?: { fromSend?: boolean },
   ): Promise<TerminalActionEvent>;
 }
 
@@ -70,6 +73,7 @@ export function createTerminalActionRequester(): TerminalActionRequester {
     hostId: string,
     send: () => Promise<unknown>,
     timeoutMs?: number,
+    options?: { fromSend?: boolean },
   ): Promise<TerminalActionEvent> {
     try {
       await ensureListening();
@@ -81,13 +85,30 @@ export function createTerminalActionRequester(): TerminalActionRequester {
     }
     // Begun before the send, so a disconnect while the ID is on its way fails this call.
     const call = replies.begin(hostId);
-    let id;
+    const sendAndWait = async (): Promise<TerminalActionEvent> => {
+      let id;
+      try {
+        id = parseDecimalU64(await send());
+      } catch (error) {
+        throw new TerminalActionError(null, failureText(error));
+      }
+      return replies.wait(call, id, timeoutMs);
+    };
+    if (options?.fromSend !== true || timeoutMs === undefined) return sendAndWait();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new TerminalActionError(null, `No reply from the host within ${timeoutMs / 1000} s.`)),
+        timeoutMs,
+      );
+    });
     try {
-      id = parseDecimalU64(await send());
-    } catch (error) {
-      throw new TerminalActionError(null, failureText(error));
+      // The reply's own wait is a backstop that never fires first; once this deadline has passed,
+      // a late ID or reply settles a promise nobody reads.
+      return await Promise.race([sendAndWait(), expired]);
+    } finally {
+      clearTimeout(timer);
     }
-    return replies.wait(call, id, timeoutMs);
   }
 
   return { request };

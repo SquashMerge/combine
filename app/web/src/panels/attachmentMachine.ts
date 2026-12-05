@@ -261,6 +261,14 @@ export class AttachmentMachine {
     return { attachment: this.attachment };
   }
 
+  /**
+   * The attachment while it is live and can take bytes, else `null`. An image paste types its
+   * path only while this is still the attachment it started on. Changes no state.
+   */
+  liveAttachment(): DecimalU64 | null {
+    return this.canSendBytes() ? this.attachment : null;
+  }
+
   private isOwner(): boolean {
     return this.attachment !== null && this.ownership?.owner === this.attachment;
   }

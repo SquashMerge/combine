@@ -12,6 +12,7 @@ use combine_protocol::{
     Ack, AttachRequestOptions, AttachmentId, AutomaticReply, ClientMessage, CloseReason, Cursor,
     DaemonMessage, Data, Detach, Display, Epoch, ErrorCode, Fidelity, Focus, HostId, ImageFormat,
     Input, OwnershipGeneration, RequestOwnership, Resize, SetDisplay, TermId,
+    MAX_IMAGE_PASTE_BYTES,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -24,7 +25,7 @@ use crate::hosts::attachments::{
     Attachments, ForwardError, StalePage, StreamDelivery, StreamId, TerminalSink,
 };
 use crate::hosts::model::{DecimalU64, IpcCursor};
-use crate::hosts::outbound::Outbound;
+use crate::hosts::outbound::{Outbound, IMAGE_BUSY};
 use crate::hosts::service::HostsService;
 
 /// The bytes before the payload of a data frame: attachment, epoch and seq, each a big-endian
@@ -278,6 +279,7 @@ fn forward_error(error: ForwardError) -> String {
         ForwardError::UnknownAttachment => UNKNOWN_ATTACHMENT,
         ForwardError::TooLarge => TOO_LARGE,
         ForwardError::Invalid => MALFORMED,
+        ForwardError::ImageBusy => IMAGE_BUSY,
     }
     .to_string()
 }
@@ -355,7 +357,18 @@ fn paste_image_request(
         Some("jpeg") => ImageFormat::Jpeg,
         _ => return Err(MALFORMED.to_string()),
     };
-    Ok((stream, attachment, format, raw_body(body)?))
+    // The body's length is checked before it is copied, so an oversized one costs no copy.
+    let bytes = match body {
+        InvokeBody::Raw(bytes) => bytes,
+        InvokeBody::Json(_) => return Err(MALFORMED.to_string()),
+    };
+    if bytes.is_empty() {
+        return Err(MALFORMED.to_string());
+    }
+    if bytes.len() as u64 > MAX_IMAGE_PASTE_BYTES {
+        return Err(TOO_LARGE.to_string());
+    }
+    Ok((stream, attachment, format, bytes.clone()))
 }
 
 fn send(service: &HostsService, stream: StreamId, message: ClientMessage) -> Result<(), String> {
@@ -1193,6 +1206,24 @@ mod tests {
     }
 
     #[test]
+    fn paste_image_refuses_an_oversized_or_empty_body_before_copying_it() {
+        let png = [
+            ("Combine-Stream", "7"),
+            ("Combine-Attachment", "9"),
+            ("Combine-Image-Format", "png"),
+        ];
+        let over = vec![0_u8; combine_protocol::MAX_IMAGE_PASTE_BYTES as usize + 1];
+        assert_eq!(
+            paste_image_request(&headers(&png), &InvokeBody::Raw(over)).map(|_| ()),
+            Err("too large".to_string())
+        );
+        assert_eq!(
+            paste_image_request(&headers(&png), &raw(b"")).map(|_| ()),
+            Err("malformed".to_string())
+        );
+    }
+
+    #[test]
     fn automatic_reply_needs_all_four_headers() {
         let all = [
             ("Combine-Stream", "1"),
@@ -1225,6 +1256,10 @@ mod tests {
             (ForwardError::UnknownAttachment, "unknown attachment"),
             (ForwardError::TooLarge, "too large"),
             (ForwardError::Invalid, "malformed"),
+            (
+                ForwardError::ImageBusy,
+                "an image is still being sent to this host; try again shortly",
+            ),
         ];
         for (error, text) in texts {
             assert_eq!(forward_error(error), text);
