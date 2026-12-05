@@ -171,12 +171,6 @@
   margin: 0;
 }
 
-.records-value:focus-visible,
-.records-popover-contains:focus-visible {
-  outline: 2px solid var(--lavender);
-  outline-offset: -2px;
-}
-
 .records-body {
   position: relative;
 }

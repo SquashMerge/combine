@@ -1,3 +1,4 @@
+import { displayCell } from '../../model/records';
 import type { Cell, Column, TableRow } from '../../model/records';
 import type { TableDraw, TableHandle, TableSession } from '../../model/tableSession';
 import {
@@ -45,6 +46,7 @@ interface Sort {
 }
 
 interface Header {
+  /** The current draw's column for this id. */
   column: Column;
   node: HTMLElement;
   mark: HTMLElement;
@@ -188,7 +190,7 @@ export function drawTable(
     if (header === undefined) return;
     const focusIn = root.contains(document.activeElement);
     closePopover(false);
-    const column = header.column;
+    const column = draw.columns.find((c) => c.id === id) ?? header.column;
     popover = openFilterPopover({
       root,
       opener: header.button,
@@ -395,6 +397,13 @@ export function drawTable(
     root.style.setProperty('--records-columns', String(next.columns.length));
     grid.setAttribute('aria-colcount', String(next.columns.length));
     if (rebuild) buildHeaders();
+    else {
+      headers.forEach((header, i) => {
+        header.column = next.columns[i] as Column;
+        const label = header.node.firstElementChild;
+        if (label !== null) label.textContent = displayCell(header.column.label);
+      });
+    }
     refresh('update');
   }
 

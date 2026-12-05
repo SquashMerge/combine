@@ -45,9 +45,6 @@ function mountPopover({ root, node, opener: first, onDismiss }: MountOptions): M
   const onPointerDown = (event: Event): void => {
     if (outside(event.target)) onDismiss(false);
   };
-  const onDocumentKey = (event: KeyboardEvent): void => {
-    if (event.key === 'Escape' && !event.defaultPrevented) onDismiss(false);
-  };
   const onNodeKey = (event: KeyboardEvent): void => {
     if (event.key !== 'Escape') return;
     event.preventDefault();
@@ -58,7 +55,6 @@ function mountPopover({ root, node, opener: first, onDismiss }: MountOptions): M
     if (!quiet && outside(event.relatedTarget)) onDismiss(false);
   };
   document.addEventListener('pointerdown', onPointerDown, true);
-  document.addEventListener('keydown', onDocumentKey);
   node.addEventListener('keydown', onNodeKey);
   node.addEventListener('focusout', onFocusOut);
 
@@ -77,8 +73,7 @@ function mountPopover({ root, node, opener: first, onDismiss }: MountOptions): M
     },
     dispose() {
       document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onDocumentKey);
-      node.remove();
+          node.remove();
     },
   };
 }

@@ -144,6 +144,14 @@ describe('updating a live table in place', () => {
     expect(document.activeElement).toBe(table.root.querySelector('[data-position="1"]'));
   });
 
+  it('a_popover_opened_after_an_update_with_rebuilt_columns_lists_the_updated_values', () => {
+    const table = mount(build([rec(1, 'Open'), rec(2, 'Done')]));
+    table.update(build([rec(1, 'Open'), rec(2, 'Done'), rec(3, 'Done'), rec(4, 'New')]));
+    fireEvent.click(filterButton(table.root, 'Status'));
+    const texts = within(document.body).getAllByRole('option').map((o) => o.textContent);
+    expect(texts).toEqual(['Done2', 'New1', 'Open1']);
+  });
+
   it('update_with_new_columns_keeps_state_by_column_id', () => {
     const table = mount(build([rec(2, 'Done'), rec(1, 'Open')]));
     const status = table.root.querySelectorAll('.records-header')[1] as HTMLElement;
