@@ -40,6 +40,7 @@ fn caps() -> Capabilities {
         agent_state: false,
         prompt_delivery: false,
         submit_guard: false,
+        file_put: false,
     }
 }
 

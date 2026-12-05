@@ -8,7 +8,7 @@ use combine_protocol::{
 };
 use combined::core::{
     BackendCommand, ConfigError, ConnectionId, Core, CoreConfig, Effect, LogEnd, OwnershipState,
-    RefusedCommand,
+    PasteRefusal, RefusedCommand,
 };
 use combined::model::Millis;
 use combined::ports::{AttachEvent, BackendError, Capabilities};
@@ -27,6 +27,7 @@ fn caps() -> Capabilities {
         agent_state: false,
         prompt_delivery: false,
         submit_guard: false,
+        file_put: false,
     }
 }
 
@@ -2150,4 +2151,83 @@ fn disconnect_without_another_member_leaves_no_owner_and_no_commands() {
     assert_eq!(rig.owner(1), None);
     assert_eq!(rig.generation(1).0, before.0 + 1);
     assert!(rig.effects().is_empty());
+}
+
+#[test]
+fn paste_target_gives_the_terminal_to_its_owner_and_changes_nothing() {
+    let mut rig = Rig::new();
+    let c = rig.core.connect();
+    let id = rig.open(c, 1, false);
+    rig.request_ownership(c, id);
+    rig.pull(c);
+    rig.effects();
+    let generation = rig.generation(1);
+    assert_eq!(rig.core.paste_target(c, id), Ok(term(1)));
+    assert_eq!(rig.generation(1), generation);
+    assert_eq!(rig.owner(1), Some(id));
+    assert!(rig.effects().is_empty());
+    assert!(rig.pull(c).is_empty());
+}
+
+#[test]
+fn paste_target_refuses_a_non_owner_without_taking_ownership() {
+    let mut rig = Rig::new();
+    let c = rig.core.connect();
+    let owner = rig.open(c, 1, false);
+    let other = rig.open(c, 1, false);
+    rig.request_ownership(c, owner);
+    rig.pull(c);
+    rig.effects();
+    let generation = rig.generation(1);
+    assert_eq!(rig.core.paste_target(c, other), Err(PasteRefusal::NotOwner));
+    assert_eq!(rig.owner(1), Some(owner));
+    assert_eq!(rig.generation(1), generation);
+    assert!(rig.effects().is_empty());
+    assert!(rig.pull(c).is_empty());
+}
+
+#[test]
+fn paste_target_refuses_a_watch_only_attachment() {
+    let mut rig = Rig::new();
+    let c = rig.core.connect();
+    let id = rig.open(c, 1, true);
+    assert_eq!(rig.core.paste_target(c, id), Err(PasteRefusal::WatchOnly));
+    assert!(rig.effects().is_empty());
+    assert!(rig.pull(c).is_empty());
+}
+
+#[test]
+fn paste_target_refuses_an_attachment_the_connection_does_not_hold() {
+    let mut rig = Rig::new();
+    let c1 = rig.core.connect();
+    let c2 = rig.core.connect();
+    let id = rig.open(c1, 1, false);
+    rig.request_ownership(c1, id);
+    assert_eq!(
+        rig.core.paste_target(c2, id),
+        Err(PasteRefusal::UnknownAttachment)
+    );
+    assert_eq!(
+        rig.core.paste_target(c1, AttachmentId(id.0 + 1000)),
+        Err(PasteRefusal::UnknownAttachment)
+    );
+}
+
+#[test]
+fn paste_target_refuses_an_opening_or_ended_attachment() {
+    let mut rig = Rig::new();
+    let c = rig.core.connect();
+    let opening = rig.attach_request(c, 1, 1, false);
+    assert_eq!(
+        rig.core.paste_target(c, opening),
+        Err(PasteRefusal::UnknownAttachment)
+    );
+    let live = rig.open(c, 2, false);
+    rig.request_ownership(c, live);
+    assert_eq!(rig.core.paste_target(c, live), Ok(term(2)));
+    rig.event(live, 1, AttachEvent::Closed(CloseReason::Exited));
+    assert_eq!(
+        rig.core.paste_target(c, live),
+        Err(PasteRefusal::UnknownAttachment)
+    );
 }

@@ -14,8 +14,9 @@ use combine_protocol::{
 };
 
 use super::{
-    FakeAttachmentRef, FakeCall, FakeConfig, FakeHold, FakePrompt, FakePromptEnd, FakeSendAnswer,
-    Mutation, ResyncMode, FAKE_PAINT_END, FAKE_PAINT_START, LATE_DATA, LATE_RESIZED,
+    FakeAttachmentRef, FakeCall, FakeConfig, FakeHold, FakePrompt, FakePromptEnd, FakePut,
+    FakePutAnswer, FakeSendAnswer, Mutation, ResyncMode, FAKE_PAINT_END, FAKE_PAINT_START,
+    LATE_DATA, LATE_RESIZED,
 };
 use crate::model::{AgentStatus, SpawnSpec, TermEvent, TermGroup, TermInfo, TermState};
 use crate::ports::{AttachEvent, AttachOptions, BackendError, BackendResult, Capabilities, Half};
@@ -203,6 +204,10 @@ pub(crate) struct World {
     prompts: Vec<FakePrompt>,
     send_answers: VecDeque<FakeSendAnswer>,
     send_hold: Option<watch::Receiver<bool>>,
+    puts: Vec<FakePut>,
+    put_answers: VecDeque<FakePutAnswer>,
+    put_hold: Option<watch::Receiver<bool>>,
+    put_release: Option<FakeHold>,
 }
 
 fn paint_bytes(cols: u16, rows: u16, fidelity: Fidelity, output_bytes: u64) -> Vec<u8> {
@@ -237,6 +242,10 @@ impl World {
             prompts: Vec::new(),
             send_answers: VecDeque::new(),
             send_hold: None,
+            puts: Vec::new(),
+            put_answers: VecDeque::new(),
+            put_hold: None,
+            put_release: None,
         }
     }
 
@@ -1303,6 +1312,53 @@ impl World {
 
     pub(crate) fn prompts(&self) -> Vec<FakePrompt> {
         self.prompts.clone()
+    }
+
+    /// Records a put as waiting, and takes the next scripted answer and the current hold.
+    pub(crate) fn start_put(
+        &mut self,
+        term: &TermId,
+        name: &str,
+        bytes: &[u8],
+    ) -> (usize, Option<FakePutAnswer>, Option<watch::Receiver<bool>>) {
+        self.puts.push(FakePut {
+            term: term.clone(),
+            name: name.to_string(),
+            bytes: bytes.to_vec(),
+            end: FakePromptEnd::Waiting,
+        });
+        (
+            self.puts.len() - 1,
+            self.put_answers.pop_front(),
+            self.put_hold.clone(),
+        )
+    }
+
+    pub(crate) fn end_put(&mut self, index: usize, end: FakePromptEnd) {
+        if let Some(put) = self.puts.get_mut(index) {
+            put.end = end;
+        }
+    }
+
+    pub(crate) fn puts(&self) -> Vec<FakePut> {
+        self.puts.clone()
+    }
+
+    pub(crate) fn script_put(&mut self, answer: FakePutAnswer) {
+        self.put_answers.push_back(answer);
+    }
+
+    pub(crate) fn hold_puts(&mut self) {
+        let (hold, receiver) = FakeHold::pair();
+        self.put_hold = Some(receiver);
+        self.put_release = Some(hold);
+    }
+
+    pub(crate) fn release_puts(&mut self) {
+        self.put_hold = None;
+        if let Some(hold) = self.put_release.take() {
+            hold.release();
+        }
     }
 
     /// Panics for `Unsubmitted` unless the fake has `submit_guard`: no such backend answers it.

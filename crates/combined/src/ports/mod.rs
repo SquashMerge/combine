@@ -20,7 +20,7 @@ mod wall_clock;
 pub use backend::Half;
 pub use backend::{
     AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError, BackendResult, Blocked,
-    Capabilities, PromptOutcome, TerminalBackend,
+    Capabilities, PromptOutcome, PutResult, TerminalBackend,
 };
 pub use caller_identity::CallerIdentity;
 pub use cli_sources::{
