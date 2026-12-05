@@ -69,6 +69,15 @@ describe('TableSession', () => {
     expect(live.dispose).not.toHaveBeenCalled();
   });
 
+  it('presenting_the_same_payload_twice_leaves_the_live_table_alone', () => {
+    const session = new TableSession<DocumentFragment>(vi.fn());
+    const live = handle();
+    const [payload] = present(session, live);
+    expect(session.present(payload)).toBe(false);
+    expect(live.update).not.toHaveBeenCalled();
+    expect(live.dispose).not.toHaveBeenCalled();
+  });
+
   it('present_replaces_when_nothing_live_is_attached', () => {
     const session = new TableSession<DocumentFragment>(vi.fn());
     const first = handle(false);

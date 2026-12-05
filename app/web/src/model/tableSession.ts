@@ -89,6 +89,7 @@ export class TableSession<T> {
       this.clear();
       return false;
     }
+    if (drawn.handle === this.live) return false;
     if (this.live?.attached === true) {
       try {
         this.live.update(drawn.draw);

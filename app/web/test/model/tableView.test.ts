@@ -266,6 +266,18 @@ describe('stored entry', () => {
     expect(serializeTableView(inOrder, columns)).toEqual({ version: 1, widths: { n: 100 } });
   });
 
+  it('a_proto_column_keeps_its_width_and_filter_through_a_round_trip', () => {
+    const cols: Column[] = [
+      { id: 'a', label: 'A', kind: 'text' },
+      { id: '__proto__', label: 'P', kind: 'text' },
+    ];
+    const view = withValueToggled(withWidth(emptyTableView(), '__proto__', 120), '__proto__', 'x');
+    const entry = serializeTableView(view, cols);
+    const back = parseTableView(JSON.parse(JSON.stringify(entry)));
+    expect(back.widths.__proto__).toBe(120);
+    expect(back.filters.__proto__?.values).toEqual(['x']);
+  });
+
   it('serialize_returns_null_for_the_default_view', () => {
     expect(serializeTableView(emptyTableView(), columns)).toBeNull();
     expect(serializeTableView(parseTableView({ version: 1, order: ['title', 'status', 'n'] }), columns)).toBeNull();

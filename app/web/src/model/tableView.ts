@@ -337,16 +337,16 @@ export function serializeTableView(view: TableViewState, columns: readonly Colum
   if (ordered.some((column, i) => column !== columns[i])) entry.order = ordered.map((column) => column.id);
   const hidden = columns.filter((column) => view.hidden.includes(column.id)).map((column) => column.id);
   if (hidden.length > 0) entry.hidden = hidden;
-  const widths: JsonObject = {};
+  const widths = emptyDict<unknown>();
   for (const column of columns) {
     if (Object.hasOwn(view.widths, column.id)) widths[column.id] = view.widths[column.id];
   }
   if (Object.keys(widths).length > 0) entry.widths = widths;
-  const filters: JsonObject = {};
+  const filters = emptyDict<unknown>();
   for (const column of columns) {
     if (!ids.has(column.id)) continue;
     const filter = filterOf(view, column.id);
-    const part: JsonObject = {};
+    const part = emptyDict<unknown>();
     if (filter.values.length > 0) part.values = [...filter.values];
     if (offersContains(column.kind) && filter.contains.trim() !== '') part.contains = filter.contains;
     if (Object.keys(part).length > 0) filters[column.id] = part;
