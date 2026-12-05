@@ -197,12 +197,27 @@ function parseSettings(value: unknown): AppSettings {
   return settings;
 }
 
-/** The app_settings reply: the stored settings (absent keys stay absent) and a load error, if any. */
-export function parseAppSettingsLoad(value: unknown): { settings: AppSettings; error: string | null } {
+/** What an app_settings reply holds. `base` names the snapshot the settings came from; a save sends it back. */
+export interface AppSettingsLoad {
+  settings: AppSettings;
+  error: string | null;
+  base: number;
+}
+
+/** The app_settings reply: the stored settings (absent keys stay absent), a load error, if any, and the base. */
+export function parseAppSettingsLoad(value: unknown): AppSettingsLoad {
   const record = asRecord(value, 'app settings reply');
   const error = record['error'];
   if (error !== null && typeof error !== 'string') {
     throw new ModelError('app settings error must be a string or null');
   }
-  return { settings: parseSettings(record['settings']), error };
+  return { settings: parseSettings(record['settings']), error, base: parseBase(record['base']) };
+}
+
+/** A base is a positive whole number. */
+export function parseBase(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new ModelError('app settings base must be a positive whole number');
+  }
+  return value;
 }

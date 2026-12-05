@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { parseAppSettingsLoad } from '../model/appSettings';
+import { parseAppSettingsLoad, parseBase } from '../model/appSettings';
 import { type HerdrLookReport, parseHerdrLookReport } from '../model/herdrLook';
 import {
   APP_SETTINGS_COMMAND,
@@ -15,8 +15,8 @@ export function createTauriLookPort(): LookPort {
     async loadAppSettings() {
       return parseAppSettingsLoad(await invoke(APP_SETTINGS_COMMAND));
     },
-    async saveAppSettings(settings, overwriteInvalid = false) {
-      await invoke(SET_APP_SETTINGS_COMMAND, { settings, overwriteInvalid });
+    async saveAppSettings(settings, base, overwriteInvalid = false) {
+      return parseBase(await invoke(SET_APP_SETTINGS_COMMAND, { settings, overwriteInvalid, base }));
     },
     async getHerdrLook() {
       return parseHerdrLookReport(await invoke(HERDR_LOOK_COMMAND));

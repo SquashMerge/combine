@@ -1,5 +1,5 @@
 import type { LookPort } from '../ipc/port';
-import type { AppSettings } from '../model/appSettings';
+import { type AppSettings, checkAppSettings } from '../model/appSettings';
 import type { HerdrLookReport } from '../model/herdrLook';
 import { DEFAULT_LOOK, type Look, resolveLook, sameTerminalLook } from '../model/look';
 import { applyLookToRoot } from './applyLook';
@@ -16,7 +16,15 @@ export interface LookState {
   saveError: string | null;
   herdr: HerdrLookReport | null;
   systemDark: boolean;
+  /**
+   * True while the settings are being read (the first load, or a reload with its save of a pending
+   * change). Edits wait and Reset is refused until the read's snapshot is applied.
+   */
+  loading: boolean;
 }
+
+/** An edit: the new settings, built from the newest ones. */
+export type SettingsChange = (current: AppSettings) => AppSettings;
 
 export interface LookController {
   /** Resolves once the first load settles, or at the timeout. Never rejects. */
@@ -24,16 +32,21 @@ export interface LookController {
   getLook(): Look;
   getState(): LookState;
   subscribe(listener: () => void): () => void;
-  /** Applies the settings at once and saves them after a short quiet time. Refused while `settingsError` is set. */
-  updateSettings(settings: AppSettings): void;
+  /**
+   * Applies the change to the newest settings at once and saves the result after a short quiet time.
+   * While `loading`, the change waits and is applied to the snapshot the read brings. Refused while
+   * `settingsError` is set, and a change whose result fails the settings rules is dropped.
+   */
+  updateSettings(change: SettingsChange): void;
   /** Saves a pending change now. */
   flush(): Promise<void>;
   /**
-   * Reads the stored settings and herdr's look again, after saving any pending change. A settings read
-   * that an edit or reset overtakes is dropped, so it never replaces the newer edit.
+   * Saves any pending change, then reads the stored settings and herdr's look again. `loading` is true
+   * from the start of the save until the read's snapshot is applied, so no edit can fall between the
+   * read and the settings it replaces.
    */
   reload(): Promise<void>;
-  /** Replaces the stored settings, even an invalid file, with the defaults. */
+  /** Replaces the stored settings, even an invalid file, with the defaults. Refused while `loading`. */
   resetSettings(): Promise<void>;
   /** Whether a font family can be drawn here: bundled or installed. */
   fontAvailable(name: string): boolean;
@@ -51,6 +64,8 @@ export interface LookControllerOptions {
 const SAVE_DELAY_MS = 500;
 const DEFAULT_LOAD_TIMEOUT_MS = 1000;
 const NO_SETTINGS: AppSettings = { version: 1 };
+/** No base: the settings were never read, so every save is refused as changed on disk. */
+const NO_BASE = 0;
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -70,6 +85,7 @@ export function createLookController({
     saveError: null,
     herdr: null,
     systemDark: media?.matches ?? true,
+    loading: true,
   };
   let look = resolveFrom(state);
   let pending: AppSettings | null = null;
@@ -77,9 +93,14 @@ export function createLookController({
   let saving: Promise<void> = Promise.resolve();
   let unsubscribe: (() => void) | null = null;
   let disposed = false;
-  // Counts edits and resets. A settings read that started before the latest one is stale: applying it
-  // would revert the edit in the live look while the edit is still saved.
-  let edits = 0;
+  // The snapshot the live settings were built on, as the store named it. The live settings are always
+  // that snapshot plus the edits made since, because no edit lands while a read is in flight; a save
+  // sends it, so settings built on any other snapshot are refused rather than written.
+  let base = NO_BASE;
+  // Reads in flight, the first load included; `loading` is true while any is.
+  let reads = 1;
+  // Edits made while loading, applied in order to the snapshot the read brings.
+  let waiting: SettingsChange[] = [];
   // Orders the reads; an older read that settles after a newer one was applied is dropped.
   let loadsStarted = 0;
   let loadApplied = 0;
@@ -114,25 +135,53 @@ export function createLookController({
   media?.addEventListener('change', onAppearance);
 
   async function load(): Promise<void> {
-    const editsAtStart = edits;
     loadsStarted += 1;
     const seq = loadsStarted;
     const [settings, herdr] = await Promise.allSettled([port.loadAppSettings(), port.getHerdrLook()]);
     // herdr's reports are ordered by their revision; only the settings need this check.
     if (herdr.status === 'fulfilled') takeHerdr(herdr.value);
-    if (edits !== editsAtStart || seq < loadApplied) return;
+    if (seq < loadApplied) return;
     loadApplied = seq;
     if (settings.status === 'fulfilled') {
+      base = settings.value.base;
       set({ settings: settings.value.settings, settingsError: settings.value.error });
     } else {
+      base = NO_BASE;
       set({ settings: NO_SETTINGS, settingsError: errorText(settings.reason) });
     }
+  }
+
+  function apply(change: SettingsChange): void {
+    const next = change(state.settings);
+    if (checkAppSettings(next) !== null) return;
+    pending = next;
+    set({ settings: next });
+    clearTimeout(timer);
+    timer = setTimeout(() => void flush(), SAVE_DELAY_MS);
+  }
+
+  /** Counts a read in; `loading` turns on with the first. */
+  function beginRead(): void {
+    reads += 1;
+    if (reads === 1) set({ loading: true });
+  }
+
+  /** Counts a read out; with the last, `loading` turns off and the waiting edits apply to the snapshot. */
+  function endRead(): void {
+    reads -= 1;
+    if (reads > 0) return;
+    const changes = waiting;
+    waiting = [];
+    set({ loading: false });
+    if (state.settingsError !== null) return;
+    for (const change of changes) apply(change);
   }
 
   async function save(settings: AppSettings, overwriteInvalid: boolean): Promise<void> {
     saving = saving.then(async () => {
       try {
-        await port.saveAppSettings(settings, overwriteInvalid);
+        // The base is read when the save runs: an earlier save in the chain may have moved it.
+        base = await port.saveAppSettings(settings, base, overwriteInvalid);
         set({ saveError: null });
       } catch (cause) {
         set({ saveError: errorText(cause) });
@@ -160,7 +209,11 @@ export function createLookController({
       } catch {
         unsubscribe = null;
       }
-      await load();
+      try {
+        await load();
+      } finally {
+        endRead();
+      }
       clearTimeout(timeout);
       resolve();
     })();
@@ -176,22 +229,28 @@ export function createLookController({
         listeners.delete(listener);
       };
     },
-    updateSettings(settings) {
-      if (state.settingsError !== null || disposed) return;
-      edits += 1;
-      pending = settings;
-      set({ settings });
-      clearTimeout(timer);
-      timer = setTimeout(() => void flush(), SAVE_DELAY_MS);
+    updateSettings(change) {
+      if (disposed) return;
+      if (state.loading) {
+        waiting.push(change);
+        return;
+      }
+      if (state.settingsError !== null) return;
+      apply(change);
     },
     flush,
     fontAvailable: isFontAvailable,
     async reload() {
-      await flush();
-      await load();
+      beginRead();
+      try {
+        await flush();
+        await load();
+      } finally {
+        endRead();
+      }
     },
     async resetSettings() {
-      edits += 1;
+      if (state.loading || disposed) return;
       clearTimeout(timer);
       timer = undefined;
       pending = null;
@@ -216,6 +275,7 @@ export function staticLookController(look: Look = DEFAULT_LOOK): LookController 
     saveError: null,
     herdr: null,
     systemDark: true,
+    loading: false,
   };
   return {
     ready: Promise.resolve(),

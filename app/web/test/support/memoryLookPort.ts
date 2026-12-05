@@ -1,5 +1,5 @@
 import type { LookPort, Unsubscribe } from '../../src/ipc/port';
-import type { AppSettings } from '../../src/model/appSettings';
+import type { AppSettings, AppSettingsLoad } from '../../src/model/appSettings';
 import type { HerdrLookReport } from '../../src/model/herdrLook';
 
 type Listener = (report: HerdrLookReport) => void;
@@ -20,6 +20,9 @@ export interface RecordedSave {
   overwriteInvalid: boolean;
 }
 
+/** The message the Rust store refuses a stale save with. */
+export const CHANGED_ON_DISK = 'the settings file changed on disk, so Combine did not overwrite it';
+
 const ABSENT: HerdrLookReport = {
   revision: 1,
   status: 'absent',
@@ -28,9 +31,17 @@ const ABSENT: HerdrLookReport = {
   look: null,
 };
 
-/** An in-memory LookPort. Loads resolve at once unless the test holds them; failures are set on demand. */
+/**
+ * An in-memory LookPort that keeps a baseline as the Rust store does. `settings` is the file on disk; a
+ * test that assigns it is an edit outside Combine. A load makes what it read the baseline (a new base
+ * only when that differs from the baseline held), and a save is refused as changed on disk unless its
+ * base names the baseline and the file still matches it. Loads and saves resolve at once unless the
+ * test holds them; failures are set on demand.
+ */
 export class MemoryLookPort implements LookPort {
   readonly saves: RecordedSave[] = [];
+  /** The base each save named, accepted or not. */
+  readonly saveBases: number[] = [];
   settings: AppSettings;
   error: string | null;
   herdr: HerdrLookReport;
@@ -40,6 +51,10 @@ export class MemoryLookPort implements LookPort {
   private failSave: Error | null = null;
   private held = false;
   private readonly releases: Array<() => void> = [];
+  private savesHeld = false;
+  private readonly saveReleases: Array<() => void> = [];
+  private baseline: { text: string; base: number } | null = null;
+  private lastBase = 0;
 
   constructor(options: MemoryLookOptions = {}) {
     this.settings = options.settings ?? { version: 1 };
@@ -61,6 +76,26 @@ export class MemoryLookPort implements LookPort {
   /** How many loads are held now. */
   heldCount(): number {
     return this.releases.length;
+  }
+
+  /** The next and later saves stay pending, before they are written, until `releaseSaves`. */
+  holdSaves(): void {
+    this.savesHeld = true;
+  }
+
+  /** Lets every held save go on, and stops holding. */
+  releaseSaves(): void {
+    this.savesHeld = false;
+    for (const resolve of this.saveReleases.splice(0)) resolve();
+  }
+
+  heldSaveCount(): number {
+    return this.saveReleases.length;
+  }
+
+  /** The base of the baseline held now, or null before any load. */
+  currentBase(): number | null {
+    return this.baseline?.base ?? null;
   }
 
   /** Resolves the last `count` held loads, newest first, and keeps holding. */
@@ -85,19 +120,39 @@ export class MemoryLookPort implements LookPort {
     return new Promise((resolve) => this.releases.push(resolve));
   }
 
-  /** Reads the settings when called, as the file is read; a held load returns that snapshot on release. */
-  async loadAppSettings(): Promise<{ settings: AppSettings; error: string | null }> {
-    const snapshot = { settings: this.settings, error: this.error };
+  private snapshotText(): string {
+    return JSON.stringify({ settings: this.settings, error: this.error });
+  }
+
+  /**
+   * Reads the settings when called, as the file is read, and makes them the baseline then; a held load
+   * returns that snapshot on release.
+   */
+  async loadAppSettings(): Promise<AppSettingsLoad> {
+    const text = this.snapshotText();
+    if (this.baseline?.text !== text) {
+      this.lastBase += 1;
+      this.baseline = { text, base: this.lastBase };
+    }
+    const snapshot = { settings: this.settings, error: this.error, base: this.baseline.base };
     await this.waitIfHeld();
     if (this.failLoad !== null) throw this.failLoad;
     return snapshot;
   }
 
-  saveAppSettings(settings: AppSettings, overwriteInvalid = false): Promise<void> {
-    if (this.failSave !== null) return Promise.reject(this.failSave);
+  async saveAppSettings(settings: AppSettings, base: number, overwriteInvalid = false): Promise<number> {
+    this.saveBases.push(base);
+    if (this.savesHeld) await new Promise<void>((resolve) => this.saveReleases.push(resolve));
+    if (this.failSave !== null) throw this.failSave;
+    if (this.baseline === null || this.baseline.base !== base || this.baseline.text !== this.snapshotText()) {
+      throw new Error(CHANGED_ON_DISK);
+    }
     this.saves.push({ settings, overwriteInvalid });
     this.settings = settings;
-    return Promise.resolve();
+    this.error = null;
+    this.lastBase += 1;
+    this.baseline = { text: this.snapshotText(), base: this.lastBase };
+    return this.lastBase;
   }
 
   async getHerdrLook(): Promise<HerdrLookReport> {

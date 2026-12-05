@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { contrastRatio, parseColour, type Rgba } from '../../src/model/colour';
-import { lookVariables, resolveLook } from '../../src/model/look';
-import { PRESETS, PRESET_NAMES, type PresetName } from '../../src/model/theme';
+import { contrastRatio, opaqueOver, parseColour, type Rgba, withoutAlpha } from '../../src/model/colour';
+import { DEFAULT_LOOK, type Look, lookVariables, resolveLook } from '../../src/model/look';
+import { PRESETS, PRESET_NAMES, type PresetName, type ThemeColors } from '../../src/model/theme';
 
 type Kind = 'text' | 'ui';
 
@@ -139,5 +139,45 @@ describe.each(PRESET_NAMES)('%s', (name) => {
     for (const series of SERIES) {
       expect(Number(ratio(series, '--surface')), series).toBeGreaterThanOrEqual(3);
     }
+  });
+});
+
+/** The default look with some theme colours replaced, as a custom theme's `colors` can. */
+function lookWith(colors: Partial<ThemeColors>): Look {
+  return { ...DEFAULT_LOOK, theme: { ...DEFAULT_LOOK.theme, colors: { ...DEFAULT_LOOK.theme.colors, ...colors } } };
+}
+
+/** The rail danger text against the rail, both as painted: --chrome over an opaque --ink, the text over that. */
+function paintedRailDanger(look: Look): number {
+  const variables = lookVariables(look);
+  const rail = opaqueOver(rgb(variables['--chrome']), withoutAlpha(rgb(variables['--ink'])));
+  return contrastRatio(opaqueOver(rgb(variables['--chrome-danger']), rail), rail);
+}
+
+describe('rail danger text with custom colours, as painted', () => {
+  it.each([
+    ['transparent blocked on a white rail', { chrome: '#ffffff', canvas: '#ffffff', foreground: '#000000', blocked: '#00000000' }],
+    ['black blocked on a transparent white rail over a dark canvas', { chrome: '#ffffff00', canvas: '#131313', blocked: '#000000' }],
+    [
+      'black blocked and text on a transparent white rail over a dark canvas',
+      { chrome: '#ffffff00', canvas: '#131313', foreground: '#000000', blocked: '#000000' },
+    ],
+    ['light blocked and text on a white rail: no mix reaches 4.5:1', { chrome: '#ffffff', blocked: '#dddddd', foreground: '#eeeeee' }],
+    ['a translucent rail over a light canvas', { chrome: '#00000040', canvas: '#f0f0f0', blocked: '#ff000080', foreground: '#ffffff' }],
+  ] as const)('%s reaches 4.5:1', (_name, colors) => {
+    expect(paintedRailDanger(lookWith(colors))).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('falls back to black or white, whichever contrasts more with the painted rail', () => {
+    const light = lookVariables(lookWith({ chrome: '#ffffff', blocked: '#dddddd', foreground: '#eeeeee' }));
+    expect(light['--chrome-danger']).toBe('#000000');
+    const dark = lookVariables(lookWith({ chrome: '#ffffff00', canvas: '#131313', foreground: '#000000', blocked: '#000000' }));
+    expect(dark['--chrome-danger']).toBe('#ffffff');
+  });
+
+  it('keeps a danger colour that already reaches 4.5:1 as painted, alpha and all', () => {
+    const variables = lookVariables(lookWith({ chrome: '#ffffff', canvas: '#ffffff', blocked: '#000000c0' }));
+    expect(variables['--chrome-danger']).toBe('#000000c0');
+    expect(variables['--danger']).toBe('#000000c0');
   });
 });

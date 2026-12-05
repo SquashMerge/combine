@@ -51,12 +51,14 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// What a load found: the settings (the version alone when the file is missing or invalid) and
-/// the text to show when the file could not be used.
+/// What a load found: the settings (the version alone when the file is missing or invalid), the
+/// text to show when the file could not be used, and `base`, the token of the snapshot this load
+/// made the baseline. A save names the base its settings were built on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsView {
     pub settings: AppSettings,
     pub error: Option<String>,
+    pub base: u64,
 }
 
 /// Identity and change metadata of an oversized file, taken before its bounded read.
@@ -85,15 +87,19 @@ impl Snapshot {
     }
 }
 
-/// The file as Combine last saw it. `file` is `None` when there was no file.
+/// The file as Combine last saw it. `file` is `None` when there was no file. `base` names this
+/// snapshot: it is new whenever the baseline changes, and never 0.
 struct Baseline {
     file: Option<Snapshot>,
     valid: bool,
+    base: u64,
 }
 
 pub struct SettingsStore {
     path: PathBuf,
     baseline: Mutex<Option<Baseline>>,
+    /// The last base handed out; changed only while `baseline` is locked.
+    last_base: AtomicU64,
 }
 
 /// Reads at most one byte past the limit, so an oversized file is seen without reading it whole.
@@ -128,6 +134,7 @@ fn judge(read: io::Result<Option<Snapshot>>) -> (Option<Snapshot>, SettingsView)
         let view = SettingsView {
             settings: AppSettings::empty(),
             error: Some(error),
+            base: 0,
         };
         (file, view)
     };
@@ -137,6 +144,7 @@ fn judge(read: io::Result<Option<Snapshot>>) -> (Option<Snapshot>, SettingsView)
             let view = SettingsView {
                 settings: AppSettings::empty(),
                 error: None,
+                base: 0,
             };
             (None, view)
         }
@@ -148,6 +156,7 @@ fn judge(read: io::Result<Option<Snapshot>>) -> (Option<Snapshot>, SettingsView)
                 let view = SettingsView {
                     settings,
                     error: None,
+                    base: 0,
                 };
                 (Some(file), view)
             }
@@ -174,6 +183,7 @@ impl SettingsStore {
         SettingsStore {
             path,
             baseline: Mutex::new(None),
+            last_base: AtomicU64::new(0),
         }
     }
 
@@ -181,22 +191,39 @@ impl SettingsStore {
         &self.path
     }
 
+    fn next_base(&self) -> u64 {
+        self.last_base.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     /// Reads the file from disk. What it read becomes the baseline a later write is checked
-    /// against, so a write refuses a file that changed after this load.
+    /// against, so a write refuses a file that changed after this load. The returned `base`
+    /// names that baseline: it stays the same when the read matches the baseline already held,
+    /// and is new otherwise.
     pub fn load(&self) -> SettingsView {
         let mut baseline = self.baseline.lock().unwrap_or_else(PoisonError::into_inner);
-        let (file, view) = judge(read_bounded(&self.path));
-        *baseline = Some(Baseline {
-            file,
-            valid: view.error.is_none(),
-        });
+        let (file, mut view) = judge(read_bounded(&self.path));
+        let valid = view.error.is_none();
+        let base = match baseline.as_ref() {
+            Some(known) if known.file == file && known.valid == valid => known.base,
+            _ => self.next_base(),
+        };
+        *baseline = Some(Baseline { file, valid, base });
+        view.base = base;
         view
     }
 
-    /// Replaces the file with `settings`. Refuses an invalid file unless `overwrite_invalid`,
-    /// and refuses a file that is not what the last load or write left, with or without
-    /// `overwrite_invalid`, so Reset never replaces a file that changed after it was shown.
-    pub fn save(&self, settings: &AppSettings, overwrite_invalid: bool) -> Result<(), StoreError> {
+    /// Replaces the file with `settings` and returns the new base. `base` is the base of the
+    /// snapshot the settings were built on. A save is refused as changed on disk unless `base`
+    /// names the current baseline and the file still matches it, so settings built on any other
+    /// snapshot never replace the file; this holds with or without `overwrite_invalid`, so Reset
+    /// never replaces a file that changed after it was shown. An invalid file is refused unless
+    /// `overwrite_invalid`.
+    pub fn save(
+        &self,
+        settings: &AppSettings,
+        overwrite_invalid: bool,
+        base: u64,
+    ) -> Result<u64, StoreError> {
         let bytes = encode(settings)?;
         if let Some(dir) = self.path.parent() {
             fs::DirBuilder::new()
@@ -207,13 +234,9 @@ impl SettingsStore {
         }
         let _lock = self.lock_file()?;
         let mut baseline = self.baseline.lock().unwrap_or_else(PoisonError::into_inner);
-        let known = baseline.get_or_insert_with(|| {
-            let (file, view) = judge(read_bounded(&self.path));
-            Baseline {
-                file,
-                valid: view.error.is_none(),
-            }
-        });
+        let Some(known) = baseline.as_mut().filter(|known| known.base == base) else {
+            return Err(StoreError::ChangedOnDisk);
+        };
         if !known.valid && !overwrite_invalid {
             return Err(StoreError::Invalid);
         }
@@ -223,11 +246,13 @@ impl SettingsStore {
         }
         let first = NEXT_TEMP.fetch_add(MAX_TEMP_ATTEMPTS, Ordering::Relaxed);
         self.write_safely_from(&bytes, first)?;
+        let base = self.next_base();
         *known = Baseline {
             file: Some(Snapshot { bytes, stamp: None }),
             valid: true,
+            base,
         };
-        Ok(())
+        Ok(base)
     }
 
     fn file_name(&self) -> String {
@@ -347,19 +372,22 @@ mod tests {
             .collect()
     }
 
+    fn write_file(store: &SettingsStore, contents: impl AsRef<[u8]>) {
+        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
+        fs::write(store.path(), contents).expect("write");
+    }
+
     #[test]
     fn save_then_load_round_trips() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        store.load();
-        store.save(&sample(), false).expect("save");
+        let base = store.load().base;
+        store.save(&sample(), false, base).expect("save");
         let view = SettingsStore::new(store.path().to_path_buf()).load();
         assert_eq!(
-            view,
-            SettingsView {
-                settings: sample(),
-                error: None
-            }
+            (view.settings, view.error),
+            (sample(), None),
+            "a new store reads what was saved"
         );
         let file = fs::metadata(store.path()).expect("settings file");
         assert_eq!(file.permissions().mode() & 0o777, 0o600);
@@ -374,15 +402,84 @@ mod tests {
     }
 
     #[test]
-    fn a_save_without_a_load_checks_the_file_on_disk() {
+    fn a_save_without_a_load_is_refused() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        store.save(&sample(), false).expect("first save");
-        let other = SettingsStore::new(store.path().to_path_buf());
-        other
-            .save(&AppSettings::empty(), false)
-            .expect("matches disk");
-        assert_eq!(store.save(&sample(), false), Err(StoreError::ChangedOnDisk));
+        assert_eq!(
+            store.save(&sample(), false, 0),
+            Err(StoreError::ChangedOnDisk)
+        );
+        assert_eq!(
+            store.save(&sample(), true, 1),
+            Err(StoreError::ChangedOnDisk)
+        );
+        assert!(!store.path().exists());
+    }
+
+    #[test]
+    fn the_base_names_the_baseline_and_moves_only_when_it_changes() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        let first = store.load().base;
+        assert_ne!(first, 0);
+        assert_eq!(store.load().base, first, "an unchanged file keeps its base");
+        let saved = store.save(&sample(), false, first).expect("save");
+        assert_ne!(saved, first, "a write makes a new baseline");
+        assert_eq!(store.load().base, saved, "reading back the write keeps it");
+        write_file(&store, "{\"version\": 1, \"font_size\": 20}");
+        let changed = store.load().base;
+        assert_ne!(changed, saved, "an outside edit makes a new baseline");
+        assert_eq!(
+            store.save(&sample(), false, saved),
+            Err(StoreError::ChangedOnDisk),
+            "settings built on the old snapshot are refused"
+        );
+        store
+            .save(&sample(), false, changed)
+            .expect("built on the new snapshot");
+    }
+
+    /// The web read a snapshot, then the file changed outside Combine before the save. The save
+    /// names the base it was built on, so it can't erase the outside edit, even when a later
+    /// read (whose reply the web never applied) moved the baseline to the edited file.
+    #[test]
+    fn an_outside_edit_between_the_read_and_the_save_is_never_erased() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        write_file(
+            &store,
+            "{\"version\": 1, \"theme\": \"ink\", \"font_size\": 16}",
+        );
+        let shown = store.load().base;
+        write_file(
+            &store,
+            "{\"version\": 1, \"theme\": \"moss\", \"font_size\": 20}",
+        );
+        let paper = AppSettings {
+            theme: Some(ThemeChoice::Name("paper".to_string())),
+            font_size: Some(16.0),
+            ..AppSettings::empty()
+        };
+        assert_eq!(
+            store.save(&paper, false, shown),
+            Err(StoreError::ChangedOnDisk)
+        );
+        let unapplied = store.load().base;
+        assert_ne!(unapplied, shown);
+        assert_eq!(
+            store.save(&paper, false, shown),
+            Err(StoreError::ChangedOnDisk),
+            "a read the web never applied doesn't make its old base current"
+        );
+        assert_eq!(
+            store.save(&paper, true, shown),
+            Err(StoreError::ChangedOnDisk)
+        );
+        assert_eq!(
+            store.load().settings.font_size,
+            Some(20.0),
+            "the outside edit is kept"
+        );
     }
 
     #[test]
@@ -393,12 +490,11 @@ mod tests {
         ] {
             let dir = TestDir::new();
             let store = store_in(&dir);
-            fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
-            fs::write(store.path(), text).expect("write");
+            write_file(&store, text);
             let view = store.load();
             assert_eq!(view.error, None, "{text}");
             assert_eq!(view.settings.version, 1);
-            store.save(&view.settings, false).expect("save");
+            store.save(&view.settings, false, view.base).expect("save");
             let written = fs::read_to_string(store.path()).expect("text");
             assert!(
                 written.contains("\"version\": 1,") || written.contains("\"version\": 1\n"),
@@ -415,30 +511,26 @@ mod tests {
     fn missing_file_loads_version_only() {
         let dir = TestDir::new();
         let view = store_in(&dir).load();
-        assert_eq!(
-            view,
-            SettingsView {
-                settings: AppSettings::empty(),
-                error: None
-            }
-        );
+        assert_eq!((view.settings, view.error), (AppSettings::empty(), None));
     }
 
     #[test]
     fn refuses_invalid_unless_overwrite() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
-        fs::write(store.path(), "{\"version\": 2}").expect("write");
+        write_file(&store, "{\"version\": 2}");
         let view = store.load();
         assert_eq!(view.settings, AppSettings::empty());
         assert!(view.error.expect("an error").contains("version"));
-        assert_eq!(store.save(&sample(), false), Err(StoreError::Invalid));
+        assert_eq!(
+            store.save(&sample(), false, view.base),
+            Err(StoreError::Invalid)
+        );
         assert_eq!(
             fs::read_to_string(store.path()).expect("kept"),
             "{\"version\": 2}"
         );
-        store.save(&sample(), true).expect("overwrite");
+        store.save(&sample(), true, view.base).expect("overwrite");
         assert_eq!(store.load().settings, sample());
     }
 
@@ -446,20 +538,20 @@ mod tests {
     fn refuses_changed_on_disk() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        store.load();
-        store.save(&sample(), false).expect("save");
+        let base = store.load().base;
+        let base = store.save(&sample(), false, base).expect("save");
         fs::write(store.path(), "{\"version\": 1, \"font_size\": 20}").expect("edit");
         assert_eq!(
-            store.save(&AppSettings::empty(), false),
+            store.save(&AppSettings::empty(), false, base),
             Err(StoreError::ChangedOnDisk)
         );
         assert_eq!(
-            store.save(&AppSettings::empty(), true),
+            store.save(&AppSettings::empty(), true, base),
             Err(StoreError::ChangedOnDisk)
         );
-        store.load();
+        let base = store.load().base;
         store
-            .save(&AppSettings::empty(), false)
+            .save(&AppSettings::empty(), false, base)
             .expect("after a load");
     }
 
@@ -467,10 +559,12 @@ mod tests {
     fn a_file_created_after_a_missing_load_is_not_overwritten() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        store.load();
-        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
-        fs::write(store.path(), "{\"version\": 1}").expect("create");
-        assert_eq!(store.save(&sample(), false), Err(StoreError::ChangedOnDisk));
+        let base = store.load().base;
+        write_file(&store, "{\"version\": 1}");
+        assert_eq!(
+            store.save(&sample(), false, base),
+            Err(StoreError::ChangedOnDisk)
+        );
     }
 
     /// An oversized file whose first 65,537 bytes, and length, stay the same between the load
@@ -479,10 +573,10 @@ mod tests {
     fn reset_refuses_an_oversized_file_whose_tail_changed_after_the_load() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
         let mut text = vec![b' '; 70_000];
-        fs::write(store.path(), &text).expect("write");
-        assert!(store.load().error.expect("error").contains("too large"));
+        write_file(&store, &text);
+        let view = store.load();
+        assert!(view.error.expect("error").contains("too large"));
         let at_load = fs::metadata(store.path()).expect("meta");
         *text.last_mut().expect("tail") = b'x';
         {
@@ -495,13 +589,15 @@ mod tests {
         let after = fs::metadata(store.path()).expect("meta");
         assert_eq!((after.ino(), after.len()), (at_load.ino(), at_load.len()));
         assert_eq!(
-            store.save(&AppSettings::empty(), true),
+            store.save(&AppSettings::empty(), true, view.base),
             Err(StoreError::ChangedOnDisk)
         );
         assert_eq!(fs::read(store.path()).expect("kept"), text);
         // A load shows the new file; Reset then replaces it.
-        store.load();
-        store.save(&AppSettings::empty(), true).expect("reset");
+        let base = store.load().base;
+        store
+            .save(&AppSettings::empty(), true, base)
+            .expect("reset");
         assert_eq!(store.load().error, None);
     }
 
@@ -509,9 +605,8 @@ mod tests {
     fn reset_refuses_an_oversized_file_that_grew_past_the_prefix() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
-        fs::write(store.path(), vec![b' '; 70_000]).expect("write");
-        store.load();
+        write_file(&store, vec![b' '; 70_000]);
+        let base = store.load().base;
         let mut file = OpenOptions::new()
             .append(true)
             .open(store.path())
@@ -519,7 +614,7 @@ mod tests {
         file.write_all(b"tail").expect("append");
         drop(file);
         assert_eq!(
-            store.save(&AppSettings::empty(), true),
+            store.save(&AppSettings::empty(), true, base),
             Err(StoreError::ChangedOnDisk)
         );
         assert_eq!(fs::metadata(store.path()).expect("kept").len(), 70_004);
@@ -529,10 +624,16 @@ mod tests {
     fn reset_replaces_an_unchanged_oversized_file() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
-        fs::write(store.path(), vec![b' '; 70_000]).expect("write");
-        store.load();
-        store.save(&AppSettings::empty(), true).expect("reset");
+        write_file(&store, vec![b' '; 70_000]);
+        let base = store.load().base;
+        assert_eq!(
+            store.load().base,
+            base,
+            "an unchanged oversized file keeps its base"
+        );
+        store
+            .save(&AppSettings::empty(), true, base)
+            .expect("reset");
         assert_eq!(store.load().error, None);
     }
 
@@ -540,12 +641,11 @@ mod tests {
     fn reset_refuses_a_file_that_changed_after_the_load() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
-        fs::write(store.path(), "{\"version\": 2}").expect("write");
-        store.load();
+        write_file(&store, "{\"version\": 2}");
+        let base = store.load().base;
         fs::write(store.path(), "{\"version\": 3}").expect("edit");
         assert_eq!(
-            store.save(&AppSettings::empty(), true),
+            store.save(&AppSettings::empty(), true, base),
             Err(StoreError::ChangedOnDisk)
         );
         assert_eq!(
@@ -558,15 +658,15 @@ mod tests {
     fn an_oversized_file_loads_as_invalid_and_oversized_settings_are_not_saved() {
         let dir = TestDir::new();
         let store = store_in(&dir);
-        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
-        fs::write(store.path(), vec![b' '; 70_000]).expect("write");
-        assert!(store.load().error.expect("error").contains("too large"));
+        write_file(&store, vec![b' '; 70_000]);
+        let view = store.load();
+        assert!(view.error.expect("error").contains("too large"));
         let big = AppSettings {
             font: Some("a".repeat(70_000)),
             ..AppSettings::empty()
         };
         assert!(matches!(
-            store.save(&big, true),
+            store.save(&big, true, view.base),
             Err(StoreError::TooLarge { .. })
         ));
     }

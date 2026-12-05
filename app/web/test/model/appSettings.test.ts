@@ -47,7 +47,7 @@ describe('checkAppSettings', () => {
       theme: 'mine',
     };
     expect(checkAppSettings(settings)).toBeNull();
-    const parsed = parseAppSettingsLoad({ settings, error: null }).settings;
+    const parsed = parseAppSettingsLoad({ settings, error: null, base: 1 }).settings;
     expect(parsed.themes?.['mine']).toEqual(settings.themes.mine);
   });
 
@@ -108,18 +108,21 @@ describe('parseAppSettingsLoad', () => {
   });
 
   it('leaves absent keys absent', () => {
-    const { settings } = parseAppSettingsLoad({ settings: { version: 1 }, error: 'bad file' });
+    const { settings } = parseAppSettingsLoad({ settings: { version: 1 }, error: 'bad file', base: 1 });
     expect(Object.keys(settings)).toEqual(['version']);
   });
 
   it('keeps the load error', () => {
-    expect(parseAppSettingsLoad({ settings: { version: 1 }, error: 'bad file' }).error).toBe('bad file');
+    expect(parseAppSettingsLoad({ settings: { version: 1 }, error: 'bad file', base: 1 }).error).toBe('bad file');
   });
 
   it.each([
-    ['a missing settings object', { error: null }],
-    ['an invalid settings object', { settings: { version: 2 }, error: null }],
-    ['a numeric error', { settings: { version: 1 }, error: 3 }],
+    ['a missing settings object', { error: null, base: 1 }],
+    ['an invalid settings object', { settings: { version: 2 }, error: null, base: 1 }],
+    ['a numeric error', { settings: { version: 1 }, error: 3, base: 1 }],
+    ['a missing base', { settings: { version: 1 }, error: null }],
+    ['a zero base', { settings: { version: 1 }, error: null, base: 0 }],
+    ['a fractional base', { settings: { version: 1 }, error: null, base: 1.5 }],
     ['not an object', 4],
   ])('throws a ModelError for %s', (_name, value) => {
     expect(() => parseAppSettingsLoad(value)).toThrow(ModelError);

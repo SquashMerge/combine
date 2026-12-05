@@ -66,42 +66,85 @@ describe('SettingsDialog', () => {
     reload.mockRestore();
   });
 
-  it('a choice made while the opening reload is held is not reverted by the older snapshot', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+  function controllerFor(port: MemoryLookPort) {
     controller = createLookController({
       port,
       media: new FakeMediaQuery(true),
       root: document.createElement('div'),
       isFontAvailable: () => false,
     });
-    const look = controller;
+    return controller;
+  }
+
+  it('gates the form while the opening read is held; a choice is made only on the snapshot', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    const look = controllerFor(port);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(look.getLook().theme.name).toBe('ink');
+    // An edit outside Combine, then the opening read is held.
+    port.settings = { version: 1, follow_herdr: false, theme: 'ink', font_size: 20 };
     port.holdLoads();
     render(<SettingsDialog controller={look} onClose={() => {}} />);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(port.heldCount()).toBe(2);
+    const dialog = screen.getByRole('dialog', { name: 'Settings' });
+    expect(dialog.getAttribute('aria-busy')).toBe('true');
+    expect(screen.getByLabelText('Theme').matches(':disabled')).toBe(true);
+    expect(document.activeElement).toBe(dialog);
     fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
-    expect(look.getLook().theme.name).toBe('paper');
+    expect(look.getLook().theme.name).toBe('ink');
     await act(async () => {
       port.release();
       await vi.advanceTimersByTimeAsync(0);
     });
+    expect(dialog.getAttribute('aria-busy')).toBe('false');
+    expect(document.activeElement).toBe(screen.getByRole('checkbox', { name: 'Follow herdr' }));
+    expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'ink', font_size: 20 });
+    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
     expect(look.getLook().theme.name).toBe('paper');
-    expect((screen.getByLabelText('Theme') as HTMLSelectElement).value).toBe('paper');
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
-    expect(saved(port)).toEqual({ version: 1, follow_herdr: false, theme: 'paper' });
+    expect(port.settings).toEqual({ version: 1, follow_herdr: false, theme: 'paper', font_size: 20 });
     expect(look.getLook().theme.name).toBe('paper');
-    // The next edit starts from Paper, the newest state.
-    fireEvent.change(screen.getByLabelText('Weight'), { target: { value: '600' } });
-    expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'paper', font_weight: 600 });
+    expect((screen.getByLabelText('Theme') as HTMLSelectElement).value).toBe('paper');
+  });
+
+  it("gates the form while the opening reload's save of a pending change is held", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false } });
+    const look = controllerFor(port);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    look.updateSettings((current) => ({ ...current, theme: 'ink' }));
+    port.holdSaves();
+    render(<SettingsDialog controller={look} onClose={() => {}} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(port.heldSaveCount()).toBe(1);
+    expect(screen.getByLabelText('Theme').matches(':disabled')).toBe(true);
+    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    expect(look.getLook().theme.name).toBe('ink');
+    await act(async () => {
+      port.releaseSaves();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByLabelText('Theme').matches(':disabled')).toBe(false);
+    expect(look.getState().settings.theme).toBe('ink');
+    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(port.settings.theme).toBe('paper');
+    expect(look.getLook().theme.name).toBe('paper');
+    expect(look.getState().saveError).toBeNull();
   });
 
   it('turning Follow herdr off saves follow_herdr false and shows the own theme', async () => {
@@ -198,7 +241,6 @@ describe('SettingsDialog', () => {
     expect(screen.getByLabelText('Size').matches(':disabled')).toBe(true);
     expect(screen.getByRole('checkbox', { name: 'Follow herdr' }).matches(':disabled')).toBe(true);
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Reset to defaults' }));
-    port.error = null;
     fireEvent.click(screen.getByRole('button', { name: 'Reset to defaults' }));
     await waitFor(() => expect(port.saves).toEqual([{ settings: { version: 1 }, overwriteInvalid: true }]));
     await waitFor(() => expect(screen.getByLabelText('Size').matches(':disabled')).toBe(false));
@@ -213,7 +255,6 @@ describe('SettingsDialog', () => {
     const look = await open(port, onClose);
     const reset = screen.getByRole('button', { name: 'Reset to defaults' });
     expect(document.activeElement).toBe(reset);
-    port.error = null;
     fireEvent.click(reset);
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Reset to defaults' })).toBeNull());
     const follow = screen.getByRole('checkbox', { name: 'Follow herdr' });
@@ -270,7 +311,7 @@ describe('SettingsDialog', () => {
   it('refuses a write while the settings could not be loaded', async () => {
     const port = new MemoryLookPort({ error: 'unreadable' });
     const look = await open(port);
-    look.updateSettings({ version: 1, theme: 'moss' });
+    look.updateSettings(() => ({ version: 1, theme: 'moss' }));
     await look.flush();
     expect(port.saves).toEqual([]);
   });

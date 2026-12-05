@@ -83,12 +83,14 @@ impl LookService {
         self.store.load()
     }
 
+    /// Saves settings built on the snapshot `base` names, and returns the new base.
     pub fn set_app_settings(
         &self,
         settings: &AppSettings,
         overwrite_invalid: bool,
-    ) -> Result<(), StoreError> {
-        self.store.save(settings, overwrite_invalid)
+        base: u64,
+    ) -> Result<u64, StoreError> {
+        self.store.save(settings, overwrite_invalid, base)
     }
 
     pub fn herdr_look(&self) -> HerdrReport {
@@ -184,18 +186,22 @@ mod tests {
         let dir = TestDir::new();
         let (sink, _received) = sink();
         let service = LookService::start(dir.path(), None, sink);
-        assert_eq!(service.app_settings().settings, AppSettings::empty());
+        let first = service.app_settings();
+        assert_eq!(first.settings, AppSettings::empty());
         let saved = AppSettings {
             font_size: Some(17.0),
             ..AppSettings::empty()
         };
-        service.set_app_settings(&saved, false).expect("save");
+        service
+            .set_app_settings(&saved, false, first.base)
+            .expect("save");
         write(dir.path(), FILE_NAME, r#"{"version": 1, "font_size": 20}"#);
         assert_eq!(service.app_settings().settings.font_size, Some(20.0));
         write(dir.path(), FILE_NAME, "{");
-        assert!(service.app_settings().error.is_some());
+        let invalid = service.app_settings();
+        assert!(invalid.error.is_some());
         assert_eq!(
-            service.set_app_settings(&saved, false),
+            service.set_app_settings(&saved, false, invalid.base),
             Err(StoreError::Invalid)
         );
     }

@@ -41,21 +41,29 @@ describe('createTauriLookPort', () => {
     expect(invoke).toHaveBeenCalledWith('app_settings');
     expect(loaded.settings).toEqual({ version: 1, theme: 'ink', font_size: 16 });
     expect(loaded.error).toBeNull();
+    expect(loaded.base).toBe(7);
   });
 
-  it('saves with the overwriteInvalid flag, false by default', async () => {
-    invoke.mockResolvedValue(undefined);
+  it('saves with the base and the overwriteInvalid flag, false by default, and returns the new base', async () => {
+    invoke.mockResolvedValueOnce(8).mockResolvedValueOnce(9);
     const port = createTauriLookPort();
-    await port.saveAppSettings({ version: 1 });
-    await port.saveAppSettings({ version: 1 }, true);
+    await expect(port.saveAppSettings({ version: 1 }, 7)).resolves.toBe(8);
+    await expect(port.saveAppSettings({ version: 1 }, 8, true)).resolves.toBe(9);
     expect(invoke).toHaveBeenNthCalledWith(1, 'set_app_settings', {
       settings: { version: 1 },
       overwriteInvalid: false,
+      base: 7,
     });
     expect(invoke).toHaveBeenNthCalledWith(2, 'set_app_settings', {
       settings: { version: 1 },
       overwriteInvalid: true,
+      base: 8,
     });
+  });
+
+  it('refuses a save reply that is not a base', async () => {
+    invoke.mockResolvedValue(undefined);
+    await expect(createTauriLookPort().saveAppSettings({ version: 1 }, 7)).rejects.toThrow();
   });
 
   it('reads the herdr look through the herdr_look command', async () => {

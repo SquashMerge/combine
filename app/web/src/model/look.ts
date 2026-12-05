@@ -1,5 +1,5 @@
 import { SETTINGS_DEFAULTS, isValidFontName, type AppSettings } from './appSettings';
-import { contrastRatio, formatColour, mix, parseColour, withAlpha, withoutAlpha } from './colour';
+import { type Rgba, contrastRatio, formatColour, mix, opaqueOver, parseColour, withAlpha, withoutAlpha } from './colour';
 import type { HerdrLookReport } from './herdrLook';
 import {
   isPresetName,
@@ -112,6 +112,8 @@ const SERIES_COLOURS = ['ansi4', 'ansi3', 'ansi2', 'ansi1', 'ansi5', 'ansi6'] as
 const SCRIM_ALPHA = 0x99;
 const TEXT_MINIMUM = 4.5;
 const CHROME_DANGER_STEPS = 20;
+const BLACK: Rgba = { r: 0, g: 0, b: 0, a: 255 };
+const WHITE: Rgba = { r: 255, g: 255, b: 255, a: 255 };
 const LETTER_SPACING_PER_CELL = 0.6;
 
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value));
@@ -298,19 +300,22 @@ export function displayColours(terminal: TerminalLook): DisplayColours {
 }
 
 /**
- * Danger text on the rail (`--chrome`). It is `--danger` when that reaches 4.5:1 on the rail, else
- * `--danger` mixed toward `--text` in 0.05 steps until it does. The theme's own colours are not changed.
+ * Danger text on the rail, measured as painted: the rail is `--chrome` over the window's `--ink`
+ * (`canvas`, taken as opaque), and the text is composited over that. It is `--danger` when that reaches
+ * 4.5:1, else the painted `--danger` mixed toward the painted `--text` in 0.05 steps until one does, else
+ * black or white, whichever contrasts more with the painted rail (always at least 4.58:1). The theme's
+ * own colours are not changed.
  */
 function chromeDanger(colors: ThemeColors): string {
-  const chrome = parseColourOrThrow(colors.chrome);
-  const danger = parseColourOrThrow(colors.blocked);
-  const text = parseColourOrThrow(colors.foreground);
-  if (contrastRatio(danger, chrome) >= TEXT_MINIMUM) return colors.blocked;
+  const rail = opaqueOver(parseColourOrThrow(colors.chrome), withoutAlpha(parseColourOrThrow(colors.canvas)));
+  const danger = opaqueOver(parseColourOrThrow(colors.blocked), rail);
+  const text = opaqueOver(parseColourOrThrow(colors.foreground), rail);
+  if (contrastRatio(danger, rail) >= TEXT_MINIMUM) return colors.blocked;
   for (let step = 1; step <= CHROME_DANGER_STEPS; step += 1) {
     const candidate = mix(danger, text, step / CHROME_DANGER_STEPS);
-    if (contrastRatio(candidate, chrome) >= TEXT_MINIMUM) return formatColour(candidate);
+    if (contrastRatio(candidate, rail) >= TEXT_MINIMUM) return formatColour(candidate);
   }
-  return colors.foreground;
+  return formatColour(contrastRatio(BLACK, rail) >= contrastRatio(WHITE, rail) ? BLACK : WHITE);
 }
 
 /** The look as root CSS variable values, in LOOK_VARIABLE_NAMES order. */

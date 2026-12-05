@@ -3,7 +3,7 @@ import type { HerdrLook, HerdrLookReport } from '../../src/model/herdrLook';
 import { DEFAULT_LOOK } from '../../src/model/look';
 import { type LookController, createLookController, staticLookController } from '../../src/shell/lookController';
 import { FakeMediaQuery } from '../support/fakeMediaQuery';
-import { MemoryLookPort } from '../support/memoryLookPort';
+import { CHANGED_ON_DISK, MemoryLookPort } from '../support/memoryLookPort';
 
 const present = (revision: number, over: Partial<HerdrLook> = {}): HerdrLookReport => ({
   revision,
@@ -111,7 +111,7 @@ describe('createLookController', () => {
     const look = make(port);
     await look.ready;
     expect(look.getState().settingsError).toBe('disk gone');
-    look.updateSettings({ version: 1, theme: 'moss' });
+    look.updateSettings(() => ({ version: 1, theme: 'moss' }));
     await look.flush();
     expect(look.getLook().theme.name).toBe('graphite');
     expect(port.saves).toEqual([]);
@@ -152,7 +152,7 @@ describe('createLookController', () => {
     const port = new MemoryLookPort({ herdr: present(1) });
     const look = make(port);
     await vi.advanceTimersByTimeAsync(0);
-    look.updateSettings({ version: 1, follow_herdr: false, theme: 'moss' });
+    look.updateSettings(() => ({ version: 1, follow_herdr: false, theme: 'moss' }));
     expect(look.getLook().theme.name).toBe('moss');
     expect(port.saves).toEqual([]);
     await vi.advanceTimersByTimeAsync(500);
@@ -164,7 +164,7 @@ describe('createLookController', () => {
     const look = make(port);
     await look.ready;
     port.rejectSaveAppSettings(new Error('changed on disk'));
-    look.updateSettings({ version: 1, theme: 'moss' });
+    look.updateSettings(() => ({ version: 1, theme: 'moss' }));
     await look.flush();
     expect(look.getState().saveError).toBe('changed on disk');
   });
@@ -190,26 +190,96 @@ describe('createLookController', () => {
     expect(look.getState().settings.theme).toBe('ink');
   });
 
-  it('a reload read that an edit overtakes never replaces the edit', async () => {
-    vi.useFakeTimers();
+  it('is loading until the first read applies, and an edit made then waits for it', async () => {
     const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    port.holdLoads();
+    const look = make(port);
+    expect(look.getState().loading).toBe(true);
+    look.updateSettings((current) => ({ ...current, font_size: 18 }));
+    expect(look.getState().settings).toEqual({ version: 1 });
+    port.release();
+    await look.ready;
+    expect(look.getState().loading).toBe(false);
+    expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'ink', font_size: 18 });
+  });
+
+  it('an edit made while a reload read is held waits, then builds on the snapshot the read brings', async () => {
+    vi.useFakeTimers();
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink', font_size: 16 } });
     const look = make(port);
     await vi.advanceTimersByTimeAsync(0);
-    expect(look.getLook().theme.name).toBe('ink');
+    // An edit outside Combine, then a reload whose reply is held.
+    port.settings = { version: 1, follow_herdr: false, theme: 'moss', font_size: 20 };
     port.holdLoads();
     const reloading = look.reload();
     await vi.advanceTimersByTimeAsync(0);
-    look.updateSettings({ version: 1, follow_herdr: false, theme: 'paper' });
+    expect(look.getState().loading).toBe(true);
+    look.updateSettings((current) => ({ ...current, theme: 'paper' }));
+    expect(look.getLook().theme.name).toBe('ink');
     port.release();
+    await reloading;
+    expect(look.getState().loading).toBe(false);
+    expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'paper', font_size: 20 });
+    expect(look.getLook().theme.name).toBe('paper');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(port.settings).toEqual({ version: 1, follow_herdr: false, theme: 'paper', font_size: 20 });
+    expect(look.getState().saveError).toBeNull();
+  });
+
+  it("an edit made while the reload's save of a pending change is held waits for the read", async () => {
+    vi.useFakeTimers();
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false } });
+    const look = make(port);
+    await vi.advanceTimersByTimeAsync(0);
+    look.updateSettings((current) => ({ ...current, theme: 'ink' }));
+    port.holdSaves();
+    const reloading = look.reload();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(port.heldSaveCount()).toBe(1);
+    expect(look.getState().loading).toBe(true);
+    look.updateSettings((current) => ({ ...current, theme: 'paper' }));
+    expect(look.getLook().theme.name).toBe('ink');
+    port.releaseSaves();
     await reloading;
     expect(look.getLook().theme.name).toBe('paper');
     expect(look.getState().settings.theme).toBe('paper');
     await vi.advanceTimersByTimeAsync(500);
     expect(port.settings.theme).toBe('paper');
     expect(look.getLook().theme.name).toBe('paper');
-    // A later read starts from the newest state.
     await look.reload();
     expect(look.getState().settings.theme).toBe('paper');
+  });
+
+  it('an outside edit after the read is refused as changed on disk, never erased', async () => {
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink', font_size: 16 } });
+    const look = make(port);
+    await look.ready;
+    await look.reload();
+    port.settings = { version: 1, follow_herdr: false, theme: 'moss', font_size: 20 };
+    look.updateSettings((current) => ({ ...current, theme: 'paper' }));
+    await look.flush();
+    expect(look.getState().saveError).toBe(CHANGED_ON_DISK);
+    expect(port.settings).toEqual({ version: 1, follow_herdr: false, theme: 'moss', font_size: 20 });
+    await look.reload();
+    expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'moss', font_size: 20 });
+    look.updateSettings((current) => ({ ...current, theme: 'paper' }));
+    await look.flush();
+    expect(look.getState().saveError).toBeNull();
+    expect(port.settings).toEqual({ version: 1, follow_herdr: false, theme: 'paper', font_size: 20 });
+  });
+
+  it('each save names the base of the snapshot the settings were built on', async () => {
+    const port = new MemoryLookPort({ settings: { version: 1, theme: 'ink' } });
+    const look = make(port);
+    await look.ready;
+    const read = port.currentBase();
+    look.updateSettings((current) => ({ ...current, font_size: 18 }));
+    await look.flush();
+    const written = port.currentBase();
+    look.updateSettings((current) => ({ ...current, font_size: 19 }));
+    await look.flush();
+    expect(port.saveBases).toEqual([read, written]);
+    expect(look.getState().saveError).toBeNull();
   });
 
   it('an older read that settles after a newer one is dropped', async () => {
@@ -223,14 +293,14 @@ describe('createLookController', () => {
     const newer = look.reload();
     await vi.waitFor(() => expect(port.heldCount()).toBe(4));
     port.releaseLast(2);
-    await newer;
-    expect(look.getLook().theme.name).toBe('moss');
+    await vi.waitFor(() => expect(look.getLook().theme.name).toBe('moss'));
     port.release();
-    await older;
+    await Promise.all([older, newer]);
     expect(look.getLook().theme.name).toBe('moss');
+    expect(look.getState().loading).toBe(false);
   });
 
-  it('a reset overtakes a reload read that started before it', async () => {
+  it('Reset is refused while a reload is in flight', async () => {
     const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
     const look = make(port);
     await look.ready;
@@ -238,9 +308,12 @@ describe('createLookController', () => {
     const reloading = look.reload();
     await vi.waitFor(() => expect(port.heldCount()).toBe(2));
     await look.resetSettings();
+    expect(port.saves).toEqual([]);
     port.release();
     await reloading;
-    expect(look.getState().settings).toEqual({ version: 1 });
+    expect(look.getLook().theme.name).toBe('ink');
+    await look.resetSettings();
+    expect(port.saves).toEqual([{ settings: { version: 1 }, overwriteInvalid: true }]);
     expect(look.getLook().theme.name).toBe('graphite');
   });
 
@@ -266,7 +339,7 @@ describe('staticLookController', () => {
     const look = staticLookController(DEFAULT_LOOK);
     await look.ready;
     expect(look.getLook()).toBe(DEFAULT_LOOK);
-    look.updateSettings({ version: 1, theme: 'moss' });
+    look.updateSettings(() => ({ version: 1, theme: 'moss' }));
     expect(look.getLook()).toBe(DEFAULT_LOOK);
   });
 });

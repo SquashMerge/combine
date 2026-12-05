@@ -46,5 +46,6 @@
     "terminal_cell_width": 1.05,
     "minimum_contrast": 4.5
   },
-  "error": null
+  "error": null,
+  "base": 7
 }

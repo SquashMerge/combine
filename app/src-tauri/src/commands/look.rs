@@ -13,12 +13,14 @@ use crate::look::settings::AppSettings;
 /// The event the webview listens on for every changed herdr look.
 pub const HERDR_LOOK_EVENT: &str = "herdr-look-changed";
 
-/// The `app_settings` reply: the stored settings, and why they could not be loaded.
+/// The `app_settings` reply: the stored settings, why they could not be loaded, and the base
+/// that names the snapshot they came from, for `set_app_settings`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettingsLoadDto {
     pub settings: AppSettings,
     pub error: Option<String>,
+    pub base: u64,
 }
 
 /// Publishes each changed herdr report to the webview as a `herdr-look-changed` event.
@@ -47,20 +49,23 @@ pub fn app_settings(service: State<'_, LookService>) -> AppSettingsLoadDto {
     AppSettingsLoadDto {
         settings: view.settings,
         error: view.error,
+        base: view.base,
     }
 }
 
-/// Checks and saves the settings. An invalid file on disk is replaced only with
-/// `overwrite_invalid`.
+/// Checks and saves the settings built on the snapshot `base` names, and returns the new base.
+/// An invalid file on disk is replaced only with `overwrite_invalid`; a `base` that isn't the
+/// current baseline is refused as changed on disk.
 #[tauri::command]
 pub fn set_app_settings(
     service: State<'_, LookService>,
     settings: Value,
     overwrite_invalid: bool,
-) -> Result<(), String> {
+    base: u64,
+) -> Result<u64, String> {
     let settings = AppSettings::from_value(settings).map_err(|err| err.to_string())?;
     service
-        .set_app_settings(&settings, overwrite_invalid)
+        .set_app_settings(&settings, overwrite_invalid, base)
         .map_err(|err| err.to_string())
 }
 
@@ -149,6 +154,7 @@ mod tests {
             let dto = AppSettingsLoadDto {
                 settings,
                 error: None,
+                base: 7,
             };
             let written = serde_json::to_value(&dto).expect("serialize");
             assert!(same_json(&written, &fixture), "{name}: {written}");
@@ -156,10 +162,11 @@ mod tests {
         let with_error = AppSettingsLoadDto {
             settings: AppSettings::empty(),
             error: Some("the settings file is invalid".to_string()),
+            base: 2,
         };
         assert_eq!(
             serde_json::to_value(with_error).expect("serialize"),
-            json!({"settings": {"version": 1}, "error": "the settings file is invalid"})
+            json!({"settings": {"version": 1}, "error": "the settings file is invalid", "base": 2})
         );
     }
 }

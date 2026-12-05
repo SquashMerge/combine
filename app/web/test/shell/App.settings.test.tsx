@@ -51,7 +51,8 @@ describe('App settings', () => {
 
     fireEvent.keyDown(window, { key: ',', metaKey: true });
     expect(settings()).not.toBeNull();
-    expect(document.activeElement).toBe(screen.getByRole('checkbox', { name: 'Follow herdr' }));
+    // The sheet holds the focus while its opening read runs, then Follow herdr has it.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('checkbox', { name: 'Follow herdr' })));
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     expect(palette()).toBeNull();
     fireEvent.keyDown(window, { key: ',', metaKey: true });

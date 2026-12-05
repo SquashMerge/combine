@@ -8,7 +8,7 @@ import {
 } from '../model/appSettings';
 import { PRESET_NAMES, type ThemeChoice, type ThemeFile, isPresetName, presetFile } from '../model/theme';
 import { BUNDLED_FONT } from '../model/tokens';
-import type { LookController } from './lookController';
+import type { LookController, SettingsChange } from './lookController';
 import './settingsDialog.css';
 
 interface SettingsDialogProps {
@@ -79,8 +79,11 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
   const follow = useRef<HTMLInputElement>(null);
   const reset = useRef<HTMLButtonElement>(null);
   const titleId = useId();
-  const { settings, settingsError, saveError, herdr } = state;
+  const { settings, settingsError, saveError, herdr, loading } = state;
   const locked = settingsError !== null;
+  // The opening read, with its save of a pending change, is in flight: nothing can be edited until its
+  // snapshot is applied, so every edit builds on what was read.
+  const gated = loading;
   const following = look.source === 'herdr';
 
   useEffect(() => {
@@ -92,17 +95,25 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
     };
   }, [controller]);
 
-  // A load error disables the Follow checkbox; the focus moves to the way out. A recovery removes the
-  // focused Reset button; the focus moves back to the first enabled control, so Escape and Tab still work.
+  // While the read is in flight the controls are disabled and the sheet itself holds the focus. Once it
+  // settles, the focus moves to Follow herdr, or to Reset when a load error disables the rest. A recovery
+  // removes the focused Reset button; the focus moves back to the first enabled control, so Escape and
+  // Tab still work.
   useEffect(() => {
+    const sheet = dialog.current;
+    if (sheet === null) return;
     const active = document.activeElement;
-    const inside = active !== null && active !== document.body && dialog.current?.contains(active) === true;
-    if (inside) return;
-    if (locked) reset.current?.focus();
-    else if (dialog.current !== null) tabStops(dialog.current)[0]?.focus();
-  }, [locked]);
+    const onControl = active !== null && active !== sheet && sheet.contains(active) && !active.matches(':disabled');
+    if (onControl) return;
+    if (gated) sheet.focus();
+    else if (locked) reset.current?.focus();
+    else tabStops(sheet)[0]?.focus();
+  }, [locked, gated]);
 
-  function commit(key: string, candidate: AppSettings, draft?: string): void {
+  /** Applies `build` to the newest settings, unless the read is in flight or the result is invalid. */
+  function commit(key: string, build: SettingsChange, draft?: string): void {
+    if (controller.getState().loading) return;
+    const candidate = build(current());
     const violation = checkAppSettings(candidate);
     if (violation !== null) {
       setErrors((current) => ({ ...current, [key]: violation.reason }));
@@ -111,7 +122,7 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
     }
     setErrors(({ [key]: _gone, ...rest }) => rest);
     setDrafts(({ [key]: _gone, ...rest }) => rest);
-    controller.updateSettings(candidate);
+    controller.updateSettings(build);
   }
 
   const current = (): AppSettings => controller.getState().settings;
@@ -123,7 +134,7 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
   const editedName = editing !== null && customNames.includes(editing) ? editing : (customNames[0] ?? null);
 
   function setChoice(next: ThemeChoice): void {
-    commit('theme', { ...current(), theme: next });
+    commit('theme', (base) => ({ ...base, theme: next }));
   }
 
   function chooseMode(next: 'one' | 'pair'): void {
@@ -133,32 +144,37 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
   }
 
   function customize(of: string, apply: (name: string) => ThemeChoice): void {
-    const base = current();
-    const all = base.themes ?? {};
+    const all = current().themes ?? {};
     const source = isPresetName(of) ? presetFile(of) : all[of];
     if (source === undefined || Object.keys(all).length >= MAX_THEMES) return;
     const name = nextCustomName(all);
     const copy: ThemeFile = { ...source, ansi: [...source.ansi] };
-    commit('theme', { ...base, themes: { ...all, [name]: copy }, theme: apply(name) });
+    commit('theme', (base) => ({ ...base, themes: { ...base.themes, [name]: copy }, theme: apply(name) }));
     setEditing(name);
   }
 
   function deleteTheme(name: string): void {
-    const base = current();
-    const { [name]: _removed, ...rest } = base.themes ?? {};
-    const next: AppSettings = { ...base };
-    if (Object.keys(rest).length === 0) delete next.themes;
-    else next.themes = rest;
-    if (base.theme !== undefined) next.theme = replaceThemeName(base.theme, name);
-    commit('theme', next);
+    commit('theme', (base) => {
+      const { [name]: _removed, ...rest } = base.themes ?? {};
+      const next: AppSettings = { ...base };
+      if (Object.keys(rest).length === 0) delete next.themes;
+      else next.themes = rest;
+      if (base.theme !== undefined) next.theme = replaceThemeName(base.theme, name);
+      return next;
+    });
     setEditing(null);
   }
 
   function editTheme(key: string, name: string, change: (file: ThemeFile) => ThemeFile, draft?: string): void {
-    const base = current();
-    const file = base.themes?.[name];
-    if (file === undefined) return;
-    commit(key, { ...base, themes: { ...base.themes, [name]: change(file) } }, draft);
+    if (current().themes?.[name] === undefined) return;
+    commit(
+      key,
+      (base) => {
+        const file = base.themes?.[name];
+        return file === undefined ? base : { ...base, themes: { ...base.themes, [name]: change(file) } };
+      },
+      draft,
+    );
   }
 
   function onKeyDown(event: KeyboardEvent) {
@@ -227,7 +243,10 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
             value={value}
             list={listId}
             aria-invalid={errors[key] !== undefined}
-            onChange={(event) => commit(key, { ...current(), [key]: event.target.value }, event.target.value)}
+            onChange={(event) => {
+              const text = event.target.value;
+              commit(key, (base) => ({ ...base, [key]: text }), text);
+            }}
           />
         </label>
         {key === 'font' && (
@@ -260,7 +279,7 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
             onChange={(event) => {
               const text = event.target.value;
               const parsed = text.trim() === '' ? Number.NaN : Number(text);
-              commit(key, { ...current(), [key]: parsed }, text);
+              commit(key, (base) => ({ ...base, [key]: parsed }), text);
             }}
           />
         </label>
@@ -324,13 +343,15 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-busy={gated}
+        tabIndex={-1}
         data-testid="settings-dialog"
       >
         <h2 id={titleId}>Settings</h2>
         {settingsError !== null && (
           <div className="settings-banner" role="alert">
             <p>Couldn't load Combine's settings: {settingsError}. Changes are not saved.</p>
-            <button ref={reset} type="button" onClick={() => void controller.resetSettings()}>
+            <button ref={reset} type="button" disabled={gated} onClick={() => void controller.resetSettings()}>
               Reset to defaults
             </button>
           </div>
@@ -340,13 +361,16 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
             Couldn't save the settings: {saveError}
           </p>
         )}
-        <fieldset className="settings-group" disabled={locked}>
+        <fieldset className="settings-group" disabled={locked || gated}>
           <label className="settings-check">
             <input
               ref={follow}
               type="checkbox"
               checked={settings.follow_herdr ?? SETTINGS_DEFAULTS.follow_herdr}
-              onChange={(event) => commit('follow_herdr', { ...current(), follow_herdr: event.target.checked })}
+              onChange={(event) => {
+                const checked = event.target.checked;
+                commit('follow_herdr', (base) => ({ ...base, follow_herdr: checked }));
+              }}
             />
             <span>Follow herdr</span>
           </label>
