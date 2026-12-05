@@ -73,7 +73,7 @@ function mountPopover({ root, node, opener: first, onDismiss }: MountOptions): M
     },
     dispose() {
       document.removeEventListener('pointerdown', onPointerDown, true);
-          node.remove();
+      node.remove();
     },
   };
 }
@@ -236,6 +236,127 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
 
   return {
     columnId: column.id,
+    update: render,
+    setOpener: mounted.setOpener,
+    hasFocus: () => node.contains(document.activeElement),
+    dispose: mounted.dispose,
+  };
+}
+
+/** One column in the Columns popover. */
+export interface ColumnChoice {
+  id: string;
+  label: string;
+  shown: boolean;
+  filtered: boolean;
+  /** The only shown column, which cannot be hidden. */
+  only: boolean;
+}
+
+interface ColumnsPopoverOptions {
+  root: HTMLElement;
+  opener: HTMLElement;
+  choices: readonly ColumnChoice[];
+  /** Move the focus into the popover; set only when it was already inside the table. */
+  focusIn: boolean;
+  onShow: (id: string, shown: boolean) => void;
+  onMove: (id: string, direction: -1 | 1) => void;
+  onDismiss: (restoreFocus: boolean) => void;
+}
+
+export interface ColumnsPopover {
+  /** Shows the columns again in place; the focused control stays. */
+  update: (choices: readonly ColumnChoice[]) => void;
+  setOpener: (opener: HTMLElement) => void;
+  hasFocus: () => boolean;
+  dispose: () => void;
+}
+
+/** The Columns popover: every column in order, with a checkbox that shows it and buttons that move it. */
+export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopover {
+  const { root, onShow, onMove } = options;
+  const node = el('div', 'records-popover-columns');
+  node.setAttribute('role', 'dialog');
+  node.setAttribute('aria-label', 'Columns');
+  const list = el('ul', 'records-columns');
+  node.append(list);
+
+  /** The move button to focus after the next render, if it is still enabled. */
+  let moved: { id: string; direction: -1 | 1 } | null = null;
+
+  const mounted = mountPopover({ root, node, opener: options.opener, onDismiss: options.onDismiss });
+
+  function focusIdOf(target: Element | null): string | null {
+    return target !== null && node.contains(target) ? target.getAttribute('data-focus-id') : null;
+  }
+
+  function focusById(id: string): boolean {
+    for (const control of list.querySelectorAll<HTMLElement>('[data-focus-id]')) {
+      if (control.getAttribute('data-focus-id') !== id) continue;
+      if (control instanceof HTMLButtonElement && control.disabled) return false;
+      control.focus();
+      return true;
+    }
+    return false;
+  }
+
+  function moveButton(choice: ColumnChoice, direction: -1 | 1, enabled: boolean): HTMLButtonElement {
+    const word = direction < 0 ? 'up' : 'down';
+    const button = el('button', 'records-column-move', direction < 0 ? '↑' : '↓');
+    button.type = 'button';
+    button.disabled = !enabled;
+    button.dataset.focusId = `${direction < 0 ? 'up' : 'down'}:${choice.id}`;
+    button.setAttribute('aria-label', `Move ${choice.label} ${word}`);
+    button.addEventListener('click', () => {
+      moved = { id: choice.id, direction };
+      onMove(choice.id, direction);
+    });
+    return button;
+  }
+
+  function render(choices: readonly ColumnChoice[]): void {
+    const held = focusIdOf(document.activeElement);
+    const wanted = moved;
+    moved = null;
+    mounted.quietly(() => {
+      list.replaceChildren(
+        ...choices.map((choice, i) => {
+          const row = el('li', 'records-column');
+          const check = el('input', 'records-column-show');
+          check.type = 'checkbox';
+          check.checked = choice.shown;
+          check.dataset.focusId = `show:${choice.id}`;
+          if (choice.only) {
+            check.disabled = true;
+            check.title = 'At least one column stays visible.';
+          }
+          check.addEventListener('change', () => onShow(choice.id, check.checked));
+          const choiceLabel = el('label', 'records-column-choice');
+          choiceLabel.append(check, el('span', 'records-column-name', `${choice.label}${choice.filtered ? ' · filtered' : ''}`));
+          row.append(
+            choiceLabel,
+            moveButton(choice, -1, i > 0),
+            moveButton(choice, 1, i < choices.length - 1),
+          );
+          return row;
+        }),
+      );
+      if (wanted !== null) {
+        const same = `${wanted.direction < 0 ? 'up' : 'down'}:${wanted.id}`;
+        const other = `${wanted.direction < 0 ? 'down' : 'up'}:${wanted.id}`;
+        if (!focusById(same)) focusById(other);
+      } else if (held !== null) {
+        focusById(held);
+      }
+    });
+  }
+  render(options.choices);
+
+  if (options.focusIn) {
+    list.querySelector<HTMLElement>('input:not(:disabled)')?.focus();
+  }
+
+  return {
     update: render,
     setOpener: mounted.setOpener,
     hasFocus: () => node.contains(document.activeElement),

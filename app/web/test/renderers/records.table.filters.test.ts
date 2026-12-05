@@ -293,7 +293,7 @@ describe('focus and keys', () => {
     expect(names(root)).toHaveLength(5);
   });
 
-  it('clicking_the_label_sorts_and_the_filter_button_does_not', async () => {
+  it('clicking_the_label_sorts_and_the_filter_button_and_separator_do_not', async () => {
     const root = await draw(DESCRIPTOR, SAMPLE);
     const header = filterButton(root, 'Name').closest('.records-header') as HTMLElement;
     fireEvent.click(header.querySelector('.records-header-label') as Element);
@@ -302,6 +302,12 @@ describe('focus and keys', () => {
     fireEvent.doubleClick(filterButton(root, 'Name'));
     expect(header.getAttribute('aria-sort')).toBe('ascending');
     fireEvent.keyDown(filterButton(root, 'Name'), { key: 'Enter' });
+    expect(header.getAttribute('aria-sort')).toBe('ascending');
+    const separator = header.querySelector('.records-resize') as HTMLElement;
+    fireEvent.click(separator);
+    fireEvent.doubleClick(separator);
+    fireEvent.pointerDown(separator);
+    fireEvent.keyDown(separator, { key: 'Enter' });
     expect(header.getAttribute('aria-sort')).toBe('ascending');
     fireEvent.keyDown(header, { key: 'Enter' });
     expect(header.getAttribute('aria-sort')).toBe('descending');
