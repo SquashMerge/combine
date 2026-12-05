@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TermId } from '../../src/model/ids';
 import { parseTermId } from '../../src/model/ids';
+import { DEFAULT_LOOK, displayColours, resolveLook, type TerminalLook } from '../../src/model/look';
 import { AttachmentMachine } from '../../src/panels/attachmentMachine';
 import { TerminalController } from '../../src/panels/terminalController';
 import { displayFrom } from '../../src/renderers/terminal/geometry';
-import { TERMINAL_HISTORY_LINES, TERMINAL_THEME } from '../../src/renderers/terminal/settings';
+import { TERMINAL_HISTORY_LINES } from '../../src/renderers/terminal/settings';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import {
   HOST_ID,
@@ -46,7 +47,7 @@ interface Rig {
   goLive(started?: StartedOptions): Promise<void>;
 }
 
-function rig(): Rig {
+function rig(look?: TerminalLook): Rig {
   const port = new MemoryTerminalPort();
   const fake = fakeXtermFactory();
   const controller = new TerminalController({
@@ -54,6 +55,7 @@ function rig(): Rig {
     hostId: HOST_ID,
     termId: TERM,
     createAdapter: fake.factory,
+    look,
   });
   const host = document.createElement('div');
   const stream = (): MemoryTerminalStream => {
@@ -105,7 +107,7 @@ describe('terminalController attach and detach', () => {
         options: {
           cols: 100,
           rows: 20,
-          display: displayFrom(TERMINAL_THEME, { width: 8, height: 17 }),
+          display: displayFrom(displayColours(DEFAULT_LOOK.terminal), { width: 8, height: 17 }),
           observe: false,
           history: TERMINAL_HISTORY_LINES,
         },
@@ -977,7 +979,7 @@ describe('terminalController ownership and resize', () => {
 });
 
 describe('terminalController display facts', () => {
-  const cellOf = (width: number, height: number) => displayFrom(TERMINAL_THEME, { width, height });
+  const cellOf = (width: number, height: number) => displayFrom(displayColours(DEFAULT_LOOK.terminal), { width, height });
 
   it('attach options carry the display from the theme and measured cell', () => {
     const machine = new AttachmentMachine(TERM);
@@ -1282,6 +1284,79 @@ describe('terminalController claim', () => {
     ]);
     expect(t.stream().commands('resize')).toEqual([
       { op: 'resize', attachment: '7', size: { cols: 100, rows: 20 }, ownershipGeneration: '3' },
+    ]);
+  });
+});
+
+describe('terminalController look', () => {
+  const paper = resolveLook({
+    settings: { version: 1, theme: 'paper' },
+    herdr: null,
+    systemDark: false,
+    isFontAvailable: () => false,
+  }).terminal;
+  const larger: TerminalLook = { ...DEFAULT_LOOK.terminal, fontSize: DEFAULT_LOOK.terminal.fontSize + 3 };
+
+  it('the first attach carries the constructed look\'s colours', async () => {
+    const t = rig(paper);
+    await t.controller.start(t.host);
+    t.controller.setContainerSize(800, 340);
+    t.controller.setVisible(true);
+    const attach = t.stream().commands('attach')[0];
+    expect(attach?.op === 'attach' ? attach.options.display : null).toEqual(
+      displayFrom(displayColours(paper), { width: 8, height: 17 }),
+    );
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(startedEvent(cursor(7, 1, 0)));
+    await Promise.resolve();
+    vi.advanceTimersByTime(16);
+    expect(t.fake.instances[0]?.look).toBe(paper);
+  });
+
+  it('a look change reaches the live instance without a new attach', async () => {
+    const t = rig();
+    await t.goLive();
+    const adapter = t.fake.instances[0];
+    t.controller.setLook(larger);
+    expect(adapter?.looks).toEqual([larger]);
+    expect(t.fake.log).toContain('applyLook 0');
+    expect(t.fake.instances).toHaveLength(1);
+    expect(t.stream().commands('attach')).toHaveLength(1);
+    t.controller.setLook({ ...larger, theme: { ...larger.theme } });
+    expect(adapter?.looks).toHaveLength(1);
+  });
+
+  it('after a theme change the display facts carry the new colours', async () => {
+    const t = rig();
+    await t.goLive();
+    t.controller.setLook(paper);
+    vi.advanceTimersByTime(249);
+    expect(t.stream().commands('setDisplay')).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(t.stream().commands('setDisplay')).toEqual([
+      { op: 'setDisplay', attachment: '7', display: displayFrom(displayColours(paper), { width: 8, height: 17 }) },
+    ]);
+  });
+
+  it('a font change re-measures, then resizes, then resends display facts', async () => {
+    const t = rig();
+    await goLiveWithOwner(t, 7, 2);
+    const adapter = t.fake.instances[0];
+    t.controller.setContainerSize(800, 340);
+    vi.advanceTimersByTime(100);
+    const before = t.stream().commands('resize').length;
+    t.controller.setLook(larger);
+    adapter?.emitCellSize({ width: 10, height: 20 });
+    vi.advanceTimersByTime(99);
+    expect(t.stream().commands('resize')).toHaveLength(before);
+    vi.advanceTimersByTime(1);
+    expect(t.stream().commands('resize').slice(before)).toEqual([
+      { op: 'resize', attachment: '7', size: { cols: 80, rows: 17 }, ownershipGeneration: '2' },
+    ]);
+    expect(t.stream().commands('setDisplay')).toEqual([]);
+    vi.advanceTimersByTime(150);
+    expect(t.stream().commands('setDisplay')).toEqual([
+      { op: 'setDisplay', attachment: '7', display: displayFrom(displayColours(larger), { width: 10, height: 20 }) },
     ]);
   });
 });

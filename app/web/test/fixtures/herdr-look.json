@@ -1,0 +1,59 @@
+{
+  "revision": 3,
+  "status": "present",
+  "home": "~/example-herdr-home",
+  "detail": null,
+  "look": {
+    "layout": "main",
+    "theme": {
+      "light": "paper",
+      "dark": "midnight"
+    },
+    "themes": {
+      "midnight": {
+        "background": "#101820",
+        "foreground": "#e0e6ee",
+        "selection": "#304050",
+        "cursor": "#ffcc00",
+        "ansi": [
+          "#000000",
+          "#aa0000",
+          "#00aa00",
+          "#aa5500",
+          "#0000aa",
+          "#aa00aa",
+          "#00aaaa",
+          "#aaaaaa",
+          "#555555",
+          "#ff5555",
+          "#55ff55",
+          "#ffff55",
+          "#5555ff",
+          "#ff55ff",
+          "#55ffff",
+          "#ffffff"
+        ],
+        "colors": {
+          "accent": "#44aaff",
+          "muted": "ansi8",
+          "working": "#ffcc0080"
+        },
+        "future_key": true
+      }
+    },
+    "colors": {
+      "accent": "#44aaff",
+      "muted": "ansi8"
+    },
+    "font": "Example Mono",
+    "font_size": 14,
+    "font_weight": 500,
+    "font_weight_bold": 700,
+    "ui_font": null,
+    "terminal_line_height": 1.1,
+    "terminal_cell_width": null,
+    "minimum_contrast": null,
+    "appearance": "dark",
+    "zoom": 1.25
+  }
+}

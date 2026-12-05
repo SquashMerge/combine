@@ -1,0 +1,51 @@
+{
+  "settings": {
+    "version": 1,
+    "follow_herdr": false,
+    "theme": {
+      "light": "paper",
+      "dark": "midnight"
+    },
+    "themes": {
+      "midnight": {
+        "background": "#101820",
+        "foreground": "#e0e6ee",
+        "selection": "#304050",
+        "cursor": "#ffcc00",
+        "ansi": [
+          "#000000",
+          "#aa0000",
+          "#00aa00",
+          "#aa5500",
+          "#0000aa",
+          "#aa00aa",
+          "#00aaaa",
+          "#aaaaaa",
+          "#555555",
+          "#ff5555",
+          "#55ff55",
+          "#ffff55",
+          "#5555ff",
+          "#ff55ff",
+          "#55ffff",
+          "#ffffff"
+        ],
+        "colors": {
+          "accent": "#44aaff",
+          "muted": "ansi8",
+          "working": "#ffcc0080"
+        }
+      }
+    },
+    "font": "Example Mono",
+    "font_size": 15.5,
+    "font_weight": 500,
+    "font_weight_bold": 700,
+    "ui_font": "Example Sans",
+    "terminal_line_height": 1.25,
+    "terminal_cell_width": 1.05,
+    "minimum_contrast": 4.5
+  },
+  "error": null,
+  "base": 7
+}

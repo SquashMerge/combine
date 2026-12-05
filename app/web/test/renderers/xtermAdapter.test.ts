@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_LOOK, resolveLook, type TerminalLook } from '../../src/model/look';
 import type { XtermAdapter, XtermCallbacks } from '../../src/renderers/terminal/adapter';
 import { installTerminalDom } from '../support/terminalDom';
 
@@ -16,7 +17,16 @@ const terminals = vi.hoisted(
         coreService: { triggerBinaryEvent(data: string): void };
         _charSizeService: { measure(): void };
       };
-      options: { fontFamily?: string };
+      options: {
+        fontFamily?: string;
+        fontSize?: number;
+        fontWeight?: unknown;
+        fontWeightBold?: unknown;
+        lineHeight?: number;
+        letterSpacing?: number;
+        minimumContrastRatio?: number;
+        theme?: { background?: string };
+      };
     }>,
 );
 
@@ -70,7 +80,7 @@ interface Harness {
   term: () => HTMLTextAreaElement;
 }
 
-function make(): Harness {
+function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const inputs: string[] = [];
@@ -89,7 +99,7 @@ function make(): Harness {
     onFocus: focus,
     onCellSize: (c) => cells.push(c),
   };
-  const adapter = createXtermAdapter(host, { cols: 80, rows: 24 }, callbacks);
+  const adapter = createXtermAdapter(host, { cols: 80, rows: 24 }, callbacks, look);
   return {
     adapter,
     host,
@@ -166,10 +176,26 @@ describe('createXtermAdapter', () => {
     expect(h.host.querySelector('.terminal-view__xterm')).toBeNull();
   });
 
+  it('constructs from the look', () => {
+    const h = make();
+    const terminal = terminals.at(-1);
+    const look = DEFAULT_LOOK.terminal;
+    expect(terminal?.options).toMatchObject({
+      fontFamily: look.fontFamily,
+      fontSize: look.fontSize,
+      fontWeight: look.fontWeight,
+      fontWeightBold: look.fontWeightBold,
+      lineHeight: 1,
+      minimumContrastRatio: look.minimumContrastRatio,
+      theme: { background: look.theme.background },
+    });
+    h.adapter.dispose();
+  });
+
   it('exposes no clear method', () => {
     const h = make();
     expect(Object.keys(h.adapter).sort()).toEqual(
-      ['dispose', 'focus', 'hasFocus', 'renderer', 'resize', 'write'].sort(),
+      ['applyLook', 'dispose', 'focus', 'hasFocus', 'renderer', 'resize', 'write'].sort(),
     );
     h.adapter.dispose();
   });
@@ -290,8 +316,8 @@ describe('createXtermAdapter', () => {
       const h = make();
       const { terminal, families } = measured();
       expect(fonts.load.mock.calls.map(([spec]) => spec)).toEqual([
-        "400 13px 'JetBrains Mono'",
-        "700 13px 'JetBrains Mono'",
+        "500 15px 'JetBrains Mono'",
+        "700 15px 'JetBrains Mono'",
       ]);
       expect(families).toEqual([]);
       settle([{} as FontFace]);
@@ -345,6 +371,115 @@ describe('createXtermAdapter', () => {
       late.settle([{} as FontFace]);
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(goneMeasure).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('applyLook', () => {
+    const paper = resolveLook({
+      settings: { version: 1, theme: 'paper' },
+      herdr: null,
+      systemDark: false,
+      isFontAvailable: () => false,
+    }).terminal;
+
+    it('applyLook updates a live terminal\'s options without recreating it', async () => {
+      const h = make();
+      const terminal = terminals.at(-1);
+      const count = terminals.length;
+      h.adapter.applyLook(paper);
+      expect(terminals).toHaveLength(count);
+      expect(terminal?.options.theme?.background).toBe(paper.theme.background);
+      expect(h.host.querySelectorAll('.terminal-view__xterm')).toHaveLength(1);
+      await write(h.adapter, 'still alive');
+      h.adapter.dispose();
+    });
+
+    it('applies weights, lineHeight (>=1) and letterSpacing', () => {
+      const h = make();
+      const terminal = terminals.at(-1);
+      h.adapter.applyLook({
+        ...DEFAULT_LOOK.terminal,
+        fontWeight: 300,
+        fontWeightBold: 800,
+        lineHeight: 0.8,
+        letterSpacing: 1.5,
+        minimumContrastRatio: 4.5,
+      });
+      expect(terminal?.options).toMatchObject({
+        fontWeight: 300,
+        fontWeightBold: 800,
+        lineHeight: 1,
+        letterSpacing: 1.5,
+        minimumContrastRatio: 4.5,
+      });
+      h.adapter.applyLook({ ...DEFAULT_LOOK.terminal, lineHeight: 1.4 });
+      expect(terminal?.options.lineHeight).toBe(1.4);
+      h.adapter.dispose();
+    });
+
+    it('a theme change leaves the font options alone', () => {
+      const h = make();
+      const terminal = terminals.at(-1);
+      const { _charSizeService } = terminal?._core ?? {};
+      const measure = vi.spyOn(_charSizeService as { measure(): void }, 'measure');
+      h.adapter.applyLook(paper);
+      expect(measure).not.toHaveBeenCalled();
+      h.adapter.dispose();
+    });
+
+    it('a font change sets the font options and re-measures when the face loads', async () => {
+      const fonts = {
+        check: vi.fn(() => false),
+        load: vi.fn(() => Promise.resolve([{} as FontFace])),
+      };
+      Object.defineProperty(document, 'fonts', { configurable: true, value: fonts });
+      try {
+        const h = make();
+        const terminal = terminals.at(-1);
+        const families: string[] = [];
+        vi.spyOn(terminal?._core._charSizeService as { measure(): void }, 'measure').mockImplementation(() => {
+          families.push(String(terminal?.options.fontFamily));
+        });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        families.length = 0;
+        fonts.load.mockClear();
+        const next: TerminalLook = {
+          ...DEFAULT_LOOK.terminal,
+          fontFamily: "'Other', monospace",
+          fontSize: 18,
+          faces: ["500 18px 'Other'"],
+        };
+        h.adapter.applyLook(next);
+        expect(terminal?.options.fontSize).toBe(18);
+        expect(fonts.load).toHaveBeenCalledWith("500 18px 'Other'");
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(families).toContain('"Other", monospace');
+        expect(terminal?.options.fontFamily).toBe("'Other', monospace");
+        h.adapter.dispose();
+      } finally {
+        Reflect.deleteProperty(document, 'fonts');
+      }
+    });
+
+    it('a face that arrives for a replaced look measures nothing', async () => {
+      let resolveLoad: (faces: FontFace[]) => void = () => {};
+      const fonts = {
+        check: vi.fn(() => false),
+        load: vi.fn(() => new Promise<FontFace[]>((resolve) => (resolveLoad = resolve))),
+      };
+      Object.defineProperty(document, 'fonts', { configurable: true, value: fonts });
+      try {
+        const h = make();
+        const terminal = terminals.at(-1);
+        h.adapter.applyLook({ ...DEFAULT_LOOK.terminal, faces: [] });
+        const measure = vi.spyOn(terminal?._core._charSizeService as { measure(): void }, 'measure');
+        resolveLoad([{} as FontFace]);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(measure).not.toHaveBeenCalled();
+        h.adapter.dispose();
+      } finally {
+        Reflect.deleteProperty(document, 'fonts');
+      }
     });
   });
 

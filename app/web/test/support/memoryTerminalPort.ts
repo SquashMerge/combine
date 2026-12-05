@@ -17,7 +17,8 @@ import {
   type TerminalSize,
   type TerminalStreamEvent,
 } from '../../src/model/terminal';
-import { TERMINAL_THEME } from '../../src/renderers/terminal/settings';
+import { DEFAULT_LOOK, displayColours } from '../../src/model/look';
+import { DEFAULT_CELL, displayFrom } from '../../src/renderers/terminal/geometry';
 
 export type SentCommand =
   | { op: 'attach'; terminal: TermId; options: AttachRequestOptions; instance: string | null }
@@ -273,13 +274,7 @@ export function resizedEvent(at: Cursor, cols: number, rows: number): TerminalSt
 
 export function factsEvent(
   at: Cursor,
-  display: Display = {
-    foreground: TERMINAL_THEME.foreground,
-    background: TERMINAL_THEME.background,
-    cursor_color: TERMINAL_THEME.cursor,
-    cell_width: 8,
-    cell_height: 17,
-  },
+  display: Display = displayFrom(displayColours(DEFAULT_LOOK.terminal), DEFAULT_CELL),
 ): TerminalStreamEvent {
   return parseTerminalStreamEvent({ type: 'facts', cursor: wire(at), display });
 }

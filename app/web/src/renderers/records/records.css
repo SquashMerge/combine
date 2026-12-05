@@ -250,25 +250,25 @@
 }
 
 .records-series-0 {
-  --series: var(--purple);
+  --series: var(--series-0);
 }
 
 .records-series-1 {
-  --series: var(--amber);
+  --series: var(--series-1);
 }
 
 .records-series-2 {
-  --series: var(--success);
+  --series: var(--series-2);
 }
 
 .records-series-3 {
-  --series: var(--danger);
+  --series: var(--series-3);
 }
 
 .records-series-4 {
-  --series: var(--lavender);
+  --series: var(--series-4);
 }
 
 .records-series-5 {
-  --series: var(--text-muted);
+  --series: var(--series-5);
 }

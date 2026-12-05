@@ -608,4 +608,35 @@ describe('paletteEntries', () => {
       ]);
     });
   });
+
+  describe('Settings entry', () => {
+    it('is absent by default and added last with includeSettings', () => {
+      const labels = (entries: ReturnType<typeof buildPaletteEntries>) => entries.map((entry) => entry.label);
+      expect(labels(buildPaletteEntries(sample()))).not.toContain('Settings…');
+      const entries = buildPaletteEntries(sample(), null, null, null, true);
+      const last = entries.at(-1);
+      expect(last).toMatchObject({
+        id: 'settings',
+        label: 'Settings…',
+        detail: 'Theme and fonts',
+        group: 5,
+        action: { kind: 'open-settings' },
+      });
+      expect(entries.filter((entry) => entry.id === 'settings')).toHaveLength(1);
+    });
+
+    it('runs onOpenSettings, and nothing without it', () => {
+      const calls: string[] = [];
+      const handlers = {
+        onSelectSpace: () => undefined,
+        onSelectTerminal: () => undefined,
+        onRetryHost: () => undefined,
+        onOpenSettings: () => calls.push('settings'),
+      };
+      runPaletteAction({ kind: 'open-settings' }, handlers);
+      expect(calls).toEqual(['settings']);
+      const { onOpenSettings: _unused, ...without } = handlers;
+      expect(() => runPaletteAction({ kind: 'open-settings' }, without)).not.toThrow();
+    });
+  });
 });

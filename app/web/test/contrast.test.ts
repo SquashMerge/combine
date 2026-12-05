@@ -28,6 +28,9 @@ const IN_USE: readonly Pair[] = [
   { kind: 'text', fg: '--danger', bg: '--raised' },
   { kind: 'text', fg: '--danger', bg: '--ink' },
   { kind: 'text', fg: '--lavender', bg: '--surface' },
+  { kind: 'text', fg: '--text', bg: '--chrome' },
+  { kind: 'text', fg: '--text-muted', bg: '--chrome' },
+  { kind: 'text', fg: '--chrome-danger', bg: '--chrome' },
   { kind: 'ui', fg: '--control-border', bg: '--surface' },
   { kind: 'ui', fg: '--control-border', bg: '--raised' },
   { kind: 'ui', fg: '--control-border', bg: '--ink' },
@@ -41,6 +44,11 @@ const IN_USE: readonly Pair[] = [
   { kind: 'ui', fg: '--amber', bg: '--raised' },
   { kind: 'ui', fg: '--success', bg: '--surface' },
   { kind: 'ui', fg: '--success', bg: '--raised' },
+  { kind: 'ui', fg: '--control-border', bg: '--chrome' },
+  { kind: 'ui', fg: '--purple', bg: '--chrome' },
+  { kind: 'ui', fg: '--lavender', bg: '--chrome' },
+  { kind: 'ui', fg: '--amber', bg: '--chrome' },
+  { kind: 'ui', fg: '--success', bg: '--chrome' },
 ];
 
 const NEVER_USED: readonly Pair[] = [
@@ -65,8 +73,15 @@ function composite(color: Rgb, alpha: number): Rgb {
   return color.map((channel, i) => alpha * channel + (1 - alpha) * (ink[i] ?? 0)) as unknown as Rgb;
 }
 
+const tokensCss = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '../src/shell/tokens.css'), 'utf8');
+/** tokens.css's aliases, such as `--chrome: var(--surface)`: the brand defaults those variables take. */
+const ALIASES = new Map(
+  [...tokensCss.matchAll(/^\s*(--[\w-]+):\s*var\((--[\w-]+)\);$/gm)].map((found) => [found[1] ?? '', found[2] ?? '']),
+);
+
 function resolveToken(reference: string): Rgb {
-  const [name = '', at] = reference.split(' at ');
+  const [written = '', at] = reference.split(' at ');
+  const name = ALIASES.get(written) ?? written;
   const key = name.slice(2).replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
   const hex = (COLOR as Record<string, string>)[key];
   if (hex === undefined) throw new Error(`no colour token ${name}`);

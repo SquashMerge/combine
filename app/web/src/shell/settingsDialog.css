@@ -1,0 +1,145 @@
+.settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  justify-content: flex-end;
+  background: transparent;
+}
+
+.settings-dialog {
+  box-sizing: border-box;
+  width: 420px;
+  height: 100vh;
+  padding: 20px;
+  overflow-y: auto;
+  background: var(--surface);
+  color: var(--text);
+  border-left: 1px solid var(--control-border);
+  font-weight: 400;
+}
+
+.settings-dialog h2 {
+  margin: 0 0 16px;
+  font-size: 18px;
+  line-height: 26px;
+  font-weight: 600;
+}
+
+.settings-dialog h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 600;
+}
+
+.settings-dialog p {
+  margin: 0;
+}
+
+.settings-dialog section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--raised);
+}
+
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.settings-dialog label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.settings-dialog .settings-check,
+.settings-modes label {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-dialog input[type="text"],
+.settings-dialog input[type="number"],
+.settings-dialog select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.settings-dialog input[type="color"] {
+  width: 32px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: transparent;
+}
+
+.settings-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.settings-colour {
+  display: grid;
+  grid-template-columns: 88px 1fr 32px;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-colour .settings-error {
+  grid-column: 2 / 4;
+}
+
+.settings-note {
+  color: var(--text-muted);
+}
+
+.settings-error {
+  color: var(--danger);
+}
+
+.settings-banner {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--danger);
+  border-radius: 8px;
+  color: var(--danger);
+}
+
+.settings-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 20px;
+}

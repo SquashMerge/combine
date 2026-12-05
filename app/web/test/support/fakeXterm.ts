@@ -4,6 +4,7 @@ import type {
   XtermAdapterFactory,
   XtermCallbacks,
 } from '../../src/renderers/terminal/adapter';
+import type { TerminalLook } from '../../src/model/look';
 import type { TerminalSize } from '../../src/model/terminal';
 
 export interface FakeWrite {
@@ -18,6 +19,7 @@ export class FakeXterm implements XtermAdapter {
   readonly renderer = 'dom' as const;
   readonly writes: FakeWrite[] = [];
   readonly resizes: TerminalSize[] = [];
+  readonly looks: TerminalLook[] = [];
   size: TerminalSize;
   disposed = false;
   focused = false;
@@ -28,6 +30,7 @@ export class FakeXterm implements XtermAdapter {
     readonly callbacks: XtermCallbacks,
     private readonly log: string[],
     readonly index: number,
+    readonly look: TerminalLook,
   ) {
     this.size = size;
     this.log.push(`create ${index}`);
@@ -44,6 +47,11 @@ export class FakeXterm implements XtermAdapter {
 
   focus(): void {
     this.focused = true;
+  }
+
+  applyLook(look: TerminalLook): void {
+    this.looks.push(look);
+    this.log.push(`applyLook ${this.index}`);
   }
 
   hasFocus(): boolean {
@@ -101,15 +109,15 @@ export class FakeXterm implements XtermAdapter {
 export interface FakeXtermFactory {
   factory: XtermAdapterFactory;
   instances: FakeXterm[];
-  /** `create N` and `dispose N`, in the order they happened. */
+  /** `create N`, `applyLook N` and `dispose N`, in the order they happened. */
   log: string[];
 }
 
 export function fakeXtermFactory(): FakeXtermFactory {
   const instances: FakeXterm[] = [];
   const log: string[] = [];
-  const factory: XtermAdapterFactory = (host, size, callbacks) => {
-    const instance = new FakeXterm(host, size, callbacks, log, instances.length);
+  const factory: XtermAdapterFactory = (host, size, callbacks, look) => {
+    const instance = new FakeXterm(host, size, callbacks, log, instances.length, look);
     instances.push(instance);
     return instance;
   };

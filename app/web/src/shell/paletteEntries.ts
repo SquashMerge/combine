@@ -24,7 +24,8 @@ export type PaletteAction =
   | { kind: 'add-terminal'; space: SpaceKey }
   | { kind: 'end-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
   | { kind: 'remove-terminal'; space: SpaceKey; terminalId: TermId; session: ActionSession }
-  | { kind: 'stop-events'; space: SpaceKey; terminalId: TermId; session: ActionSession };
+  | { kind: 'stop-events'; space: SpaceKey; terminalId: TermId; session: ActionSession }
+  | { kind: 'open-settings' };
 
 export interface PaletteEntry extends Searchable {
   id: string;
@@ -56,6 +57,7 @@ export interface PaletteHandlers {
   ) => void;
   onRemoveTerminal?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
   onStopEvents?: (space: SpaceKey, terminalId: TermId, origin: ActionSession) => void;
+  onOpenSettings?: () => void;
 }
 
 /** The watched space's panels, as the shell knows them; `editable` is false while the layout is offline. */
@@ -79,6 +81,7 @@ const GROUP_SPACE = 1;
 const GROUP_TERMINAL = 2;
 const GROUP_PANEL = 3;
 const GROUP_HOST = 4;
+const GROUP_APP = 5;
 
 function described(marked: MarkedText): Pick<PaletteEntry, 'detail' | 'detailMarked'> {
   return { detail: plainText(marked), detailMarked: marked };
@@ -229,13 +232,14 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
  * `addTerminal` is the space whose Add terminal button is enabled (selected, its host
  * connected), or null. The entry opens that menu; the menu's click stays the approval.
  * `terminalActions` is the space whose terminals may be ended or removed, or have their event
- * subscriptions stopped, on the same terms.
+ * subscriptions stopped, on the same terms. `includeSettings` adds the Settings entry.
  */
 export function buildPaletteEntries(
   snapshot: HostsSnapshot,
   panels: PalettePanels | null = null,
   addTerminal: SpaceKey | null = null,
   terminalActions: SpaceKey | null = null,
+  includeSettings = false,
 ): PaletteEntry[] {
   const entries: PaletteEntry[] = panels === null ? [] : panelActionEntries(panels);
   if (addTerminal !== null) {
@@ -292,6 +296,15 @@ export function buildPaletteEntries(
       action: { kind: 'retry-host', hostName: host.name },
     });
   }
+  if (includeSettings) {
+    entries.push({
+      id: 'settings',
+      group: GROUP_APP,
+      label: 'Settings…',
+      detail: 'Theme and fonts',
+      action: { kind: 'open-settings' },
+    });
+  }
   return entries;
 }
 
@@ -340,6 +353,9 @@ export function runPaletteAction(
       return;
     case 'stop-events':
       handlers.onStopEvents?.(action.space, action.terminalId, action.session);
+      return;
+    case 'open-settings':
+      handlers.onOpenSettings?.();
       return;
   }
 }

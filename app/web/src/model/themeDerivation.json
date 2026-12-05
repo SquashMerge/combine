@@ -1,0 +1,41 @@
+{
+  "dark": {
+    "foreground": "#eeeeef",
+    "hover": "#ffffff0e",
+    "selected": "#ffffff17",
+    "border": "#ffffff18",
+    "input": "#ffffff24",
+    "working": "#e5c07b",
+    "blocked": "#f0705f",
+    "done": "#76a8ff"
+  },
+  "light": {
+    "foreground": "#1b1b1e",
+    "hover": "#0000000c",
+    "selected": "#00000012",
+    "border": "#00000017",
+    "input": "#00000026",
+    "working": "#9a6700",
+    "blocked": "#c93c2c",
+    "done": "#2f6fe4",
+    "canvas": "#fafaf9",
+    "chrome": "#f1f1ee"
+  },
+  "lightLuminance": 0.184,
+  "ring": 0.3,
+  "idle": 0.62,
+  "darkFactors": {
+    "canvas": 0.84,
+    "chrome": 0.68,
+    "popover": 0.06,
+    "raised": 0.09,
+    "solidForeground": 0.73,
+    "muted": 0.4,
+    "dim": 0.62
+  },
+  "lightFactors": {
+    "raised": 0.965,
+    "muted": 0.34,
+    "dim": 0.44
+  }
+}

@@ -1,10 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { BUNDLED_FONT, COLOR, FONT_FAMILY } from '../src/model/tokens';
-import {
-  LETTERBOX_BACKGROUND,
-  TERMINAL_FONT,
-  TERMINAL_THEME,
-} from '../src/renderers/terminal/settings';
+import { DEFAULT_LOOK } from '../src/model/look';
 import { parseRules, read, srcRoot } from './support/css';
 
 const tokensCss = read(`${srcRoot}/shell/tokens.css`);
@@ -49,7 +45,18 @@ describe('tokens', () => {
     expect(root).toHaveLength(1);
     expect(root[0]?.selector).toBe(':root');
     const declarations = root[0]?.declarations ?? {};
-    const expected: Record<string, string> = { '--disabled-opacity': '0.45' };
+    const expected: Record<string, string> = {
+      '--disabled-opacity': '0.45',
+      '--chrome': 'var(--surface)',
+      '--chrome-danger': 'var(--danger)',
+      '--terminal-background': 'var(--ink)',
+      '--series-0': 'var(--purple)',
+      '--series-1': 'var(--amber)',
+      '--series-2': 'var(--success)',
+      '--series-3': 'var(--danger)',
+      '--series-4': 'var(--lavender)',
+      '--series-5': 'var(--text-muted)',
+    };
     for (const [key, value] of Object.entries(COLOR)) expected[`--${kebab(key)}`] = value;
     for (const [key, value] of Object.entries(FONT_FAMILY)) expected[`--font-${key}`] = value;
     expect(declarations).toEqual(expected);
@@ -62,15 +69,17 @@ describe('tokens', () => {
     expect(literals.filter((literal) => !known.has(literal))).toEqual([]);
   });
 
-  it('takes the terminal theme, letterbox and font from the tokens', () => {
-    expect(TERMINAL_THEME).toEqual({
-      foreground: COLOR.text,
-      background: COLOR.ink,
-      cursor: COLOR.amber,
-      cursorAccent: COLOR.ink,
-      selectionBackground: COLOR.selection,
+  it('the default look is graphite at 15 px, JetBrains Mono 500/700', () => {
+    const terminal = DEFAULT_LOOK.terminal;
+    expect(DEFAULT_LOOK.theme.name).toBe('graphite');
+    expect(terminal.theme).toMatchObject({
+      foreground: '#d2d4d9',
+      cursor: '#d2d4d9',
+      background: '#17191d',
+      cursorAccent: '#17191d',
+      selectionBackground: '#394454',
     });
-    expect(LETTERBOX_BACKGROUND).toBe(COLOR.surface);
-    expect(TERMINAL_FONT).toEqual({ family: FONT_FAMILY.mono, size: 13 });
+    expect(terminal.fontFamily).toBe(FONT_FAMILY.mono);
+    expect([terminal.fontSize, terminal.fontWeight, terminal.fontWeightBold]).toEqual([15, 500, 700]);
   });
 });

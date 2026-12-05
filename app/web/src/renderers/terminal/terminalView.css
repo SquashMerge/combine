@@ -6,6 +6,11 @@
   width: 100%;
   height: 100%;
   overflow: hidden;
+  background: var(--terminal-background);
+}
+
+.terminal-view[data-letterboxed="true"] {
+  background: var(--chrome);
 }
 
 .terminal-view__viewport {

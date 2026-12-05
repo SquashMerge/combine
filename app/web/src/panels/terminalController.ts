@@ -1,4 +1,5 @@
 import type { Cursor, HostId, TermId } from '../model/ids';
+import { DEFAULT_LOOK, displayColours, sameTerminalLook, type TerminalLook } from '../model/look';
 import { sameSize, type TerminalSize, type TerminalStreamEvent } from '../model/terminal';
 import type { TerminalPort, TerminalStream } from '../ipc/terminalPort';
 import type {
@@ -22,6 +23,8 @@ export interface TerminalControllerOptions {
   /** The backend instance a pinned panel's terminal belongs to; `null` or absent to follow the active terminal. */
   backendInstance?: string | null;
   createAdapter: XtermAdapterFactory;
+  /** The terminal look; defaults to the default look's. `setLook` changes it later. */
+  look?: TerminalLook;
 }
 
 function errorText(cause: unknown): string {
@@ -83,9 +86,15 @@ export class TerminalController {
   private attempt = 0;
   private stopping: Promise<void> | null = null;
   private onHidden: (() => void) | null = null;
+  private look: TerminalLook;
 
   constructor(private readonly options: TerminalControllerOptions) {
-    this.machine = new AttachmentMachine(options.termId, options.backendInstance ?? null);
+    this.look = options.look ?? DEFAULT_LOOK.terminal;
+    this.machine = new AttachmentMachine(
+      options.termId,
+      options.backendInstance ?? null,
+      displayColours(this.look),
+    );
     this.view = this.machine.view();
   }
 
@@ -120,6 +129,14 @@ export class TerminalController {
 
   setContainerSize(width: number, height: number): void {
     this.input({ kind: 'containerSize', width, height });
+  }
+
+  /** Applies a new look to the live instance and resends the display facts. */
+  setLook(look: TerminalLook): void {
+    if (sameTerminalLook(this.look, look)) return;
+    this.look = look;
+    this.adapter?.applyLook(look);
+    this.input({ kind: 'displayColours', colours: displayColours(look) });
   }
 
   takeInput(): void {
@@ -335,7 +352,7 @@ export class TerminalController {
       if (token !== this.instanceToken || this.stopped || this.host === null) return;
       const hadFocus = this.adapter?.hasFocus() ?? false;
       this.adapter?.dispose();
-      this.adapter = this.options.createAdapter(this.host, size, this.callbacks(token));
+      this.adapter = this.options.createAdapter(this.host, size, this.callbacks(token), this.look);
       if (hadFocus) this.adapter.focus();
       this.dispatch({ kind: 'applied', cursor });
     });

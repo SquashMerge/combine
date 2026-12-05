@@ -260,4 +260,30 @@ describe('CommandPalette', () => {
     fireEvent.keyDown(search(), { key: 'Enter' });
     expect(onClosePanel).toHaveBeenCalledExactlyOnceWith(space, 'notes', 'key');
   });
+
+  it('offers Settings… only when the host gives a way to open it, and runs it on Enter', async () => {
+    const onOpenSettings = vi.fn();
+    const view = render(
+      <CommandPalette snapshot={sample()} onSelectSpace={() => {}} onSelectTerminal={() => {}} onRetryHost={() => {}} />,
+    );
+    await open();
+    fireEvent.change(search(), { target: { value: 'settings' } });
+    expect(screen.queryByRole('option', { name: /Settings…/ })).toBeNull();
+    view.unmount();
+    render(
+      <CommandPalette
+        snapshot={sample()}
+        onSelectSpace={() => {}}
+        onSelectTerminal={() => {}}
+        onRetryHost={() => {}}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+    await open();
+    fireEvent.change(search(), { target: { value: 'settings' } });
+    expect(options()[0]?.getAttribute('data-palette-entry')).toBe('open-settings');
+    fireEvent.keyDown(search(), { key: 'Enter' });
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+    expect(dialog()).toBeNull();
+  });
 });
