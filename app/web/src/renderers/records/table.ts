@@ -1,6 +1,23 @@
-import { agoText } from '../../model/records';
 import type { Cell, Column, TableRow } from '../../model/records';
+import type { TableDraw, TableHandle, TableSession } from '../../model/tableSession';
+import {
+  anyFiltered,
+  compareCells,
+  emptyTableView,
+  isFiltered,
+  matchingRows,
+  shownText,
+  valueList,
+  withContains,
+  withValueToggled,
+  withoutFilter,
+  withoutFilters,
+} from '../../model/tableView';
+import type { TableViewState } from '../../model/tableView';
+import { FILTER_BUTTON_CLASS, filterButton, markFiltered } from './columns';
 import { el, stateNode } from './dom';
+import { openFilterPopover } from './popover';
+import type { FilterData, FilterPopover } from './popover';
 
 export const ROW_HEIGHT = 28;
 export const OVERSCAN = 10;
@@ -11,38 +28,47 @@ const UNMEASURED_PAGE = 10;
 interface TableOptions {
   onOpen: (url: string) => void;
   nowMs: number;
+  /** Each row's identity, so a refresh finds the active row again. */
+  keys: readonly string[];
+  /** Where the view state lives, so it outlasts this drawing; without it the table keeps its own. */
+  session?: TableSession<DocumentFragment>;
+}
+
+/** A drawn table, which a newer result can update in place. */
+export interface LiveTable extends TableHandle {
+  readonly root: HTMLElement;
 }
 
 interface Sort {
-  column: number;
+  id: string;
   descending: boolean;
 }
 
-/** A time cell says how long ago at draw; every other cell says what it holds. */
-function shownText(cell: Cell, nowMs: number): string {
-  return cell.kind === 'time' && cell.time !== null ? agoText(cell.time, nowMs) : cell.text;
+interface Header {
+  column: Column;
+  node: HTMLElement;
+  mark: HTMLElement;
+  button: HTMLButtonElement;
 }
 
-function compareCells(a: Cell, b: Cell): number {
-  if (a.kind === 'time' || a.kind === 'number') {
-    const left = a.kind === 'time' ? a.time : Number.parseFloat(a.text);
-    const right = b.kind === 'time' ? b.time : Number.parseFloat(b.text);
-    const leftOk = left !== null && !Number.isNaN(left);
-    const rightOk = right !== null && !Number.isNaN(right);
-    if (leftOk && rightOk) return left - right;
-    if (leftOk !== rightOk) return leftOk ? -1 : 1;
-  }
-  return a.text.localeCompare(b.text, undefined, { numeric: true, sensitivity: 'base' });
+function sameIds(a: readonly Column[], b: readonly Column[]): boolean {
+  return a.length === b.length && a.every((column, i) => column.id === b[i]?.id);
+}
+
+function textsOf(draw: TableDraw): string[][] {
+  return draw.rows.map((row) => row.cells.map((cell) => shownText(cell, draw.nowMs)));
 }
 
 /** A sortable, filterable, keyboard-navigable grid that draws only the rows in view. */
 export function drawTable(
   columns: readonly Column[],
   rows: readonly TableRow[],
-  { onOpen, nowMs }: TableOptions,
-): HTMLElement {
-  const texts = rows.map((row) => row.cells.map((cell) => shownText(cell, nowMs)));
-  const haystacks = texts.map((cells) => cells.join('\n').toLowerCase());
+  { onOpen, nowMs, keys, session }: TableOptions,
+): LiveTable {
+  let draw: TableDraw = { columns, rows, keys, nowMs };
+  let texts = textsOf(draw);
+  let ownView = emptyTableView();
+  const view = (): TableViewState => session?.view ?? ownView;
 
   const root = el('div', 'records-table');
   root.style.setProperty('--records-columns', String(columns.length));
@@ -51,9 +77,14 @@ export function drawTable(
   filter.type = 'search';
   filter.placeholder = 'Filter';
   filter.setAttribute('aria-label', 'Filter rows');
+  filter.dataset.focusId = 'table-filter';
+  const clear = el('button', 'records-clear', 'Clear filters');
+  clear.type = 'button';
+  clear.dataset.focusId = 'table-clear';
+  clear.hidden = true;
   const count = el('span', 'records-count');
   count.setAttribute('role', 'status');
-  toolbar.append(filter, count);
+  toolbar.append(filter, clear, count);
 
   const scroller = el('div', 'records-scroller');
   const grid = el('div', 'records-grid');
@@ -70,28 +101,119 @@ export function drawTable(
   let sort: Sort | null = null;
   let order: number[] = [];
   let active = 0;
+  let activeKey: string | null = null;
   let painted = '';
+  let headers: Header[] = [];
+  let popover: FilterPopover | null = null;
+  let disposed = false;
 
-  const headers = columns.map((column, index) => {
-    const header = el('div', 'records-header');
-    header.setAttribute('role', 'columnheader');
-    header.setAttribute('aria-sort', 'none');
-    header.tabIndex = 0;
-    header.append(el('span', 'records-header-label', column.label), el('span', 'records-sort'));
-    const cycle = (): void => {
-      if (sort?.column !== index) sort = { column: index, descending: false };
-      else sort = sort.descending ? null : { column: index, descending: true };
-      refresh();
-    };
-    header.addEventListener('click', cycle);
-    header.addEventListener('keydown', (event) => {
-      if (event.key !== 'Enter' && event.key !== ' ') return;
-      event.preventDefault();
-      cycle();
+  function focusById(container: Element, id: string): void {
+    for (const node of container.querySelectorAll<HTMLElement>('[data-focus-id]')) {
+      if (node.getAttribute('data-focus-id') === id) {
+        node.focus();
+        return;
+      }
+    }
+  }
+
+  function cycle(column: Column): void {
+    if (sort?.id !== column.id) sort = { id: column.id, descending: false };
+    else sort = sort.descending ? null : { id: column.id, descending: true };
+    refresh('user');
+  }
+
+  function change(next: TableViewState): void {
+    if (session !== undefined) session.change(next, draw.columns);
+    else ownView = next;
+    refresh('user');
+  }
+
+  function buildHeaders(): void {
+    const focused = head.contains(document.activeElement)
+      ? (document.activeElement as HTMLElement).getAttribute('data-focus-id')
+      : null;
+    headers = draw.columns.map((column) => {
+      const node = el('div', 'records-header');
+      node.setAttribute('role', 'columnheader');
+      node.setAttribute('aria-sort', 'none');
+      node.tabIndex = 0;
+      node.dataset.focusId = `sort:${column.id}`;
+      const mark = el('span', 'records-sort');
+      const button = filterButton(column, false);
+      node.append(el('span', 'records-header-label', column.label), mark, button);
+      node.addEventListener('click', (event) => {
+        if ((event.target as Element).closest(`.${FILTER_BUTTON_CLASS}`) !== null) return;
+        cycle(column);
+      });
+      node.addEventListener('keydown', (event) => {
+        if (event.target !== node || (event.key !== 'Enter' && event.key !== ' ')) return;
+        event.preventDefault();
+        cycle(column);
+      });
+      button.addEventListener('click', () => togglePopover(column.id));
+      return { column, node, mark, button };
     });
-    head.append(header);
-    return header;
-  });
+    head.replaceChildren(...headers.map((header) => header.node));
+    const open = headers.find((header) => header.column.id === popover?.columnId);
+    if (open !== undefined) {
+      popover?.setOpener(open.button);
+      open.button.setAttribute('aria-expanded', 'true');
+    }
+    if (focused !== null) focusById(head, focused);
+  }
+
+  function popoverData(column: Column): FilterData {
+    const v = view();
+    const list = valueList({ columns: draw.columns, rows: draw.rows, texts, view: v, query: filter.value }, column);
+    const contains = Object.hasOwn(v.filters, column.id) ? (v.filters[column.id]?.contains ?? '') : '';
+    return { list, contains };
+  }
+
+  function closePopover(restoreFocus: boolean): void {
+    const closing = popover;
+    if (closing === null) return;
+    popover = null;
+    const header = headers.find((h) => h.column.id === closing.columnId);
+    header?.button.setAttribute('aria-expanded', 'false');
+    closing.dispose();
+    if (restoreFocus) header?.button.focus();
+  }
+
+  function togglePopover(id: string): void {
+    if (popover?.columnId === id) {
+      closePopover(false);
+      return;
+    }
+    const header = headers.find((h) => h.column.id === id);
+    if (header === undefined) return;
+    const focusIn = root.contains(document.activeElement);
+    closePopover(false);
+    const column = header.column;
+    popover = openFilterPopover({
+      root,
+      opener: header.button,
+      column,
+      data: popoverData(column),
+      focusIn,
+      onToggle: (value) => change(withValueToggled(view(), column.id, value)),
+      onContains: (text) => change(withContains(view(), column.id, text)),
+      onClear: () => change(withoutFilter(view(), column.id)),
+      onDismiss: closePopover,
+    });
+    header.button.setAttribute('aria-expanded', 'true');
+  }
+
+  function refreshPopover(): void {
+    if (popover === null) return;
+    const column = draw.columns.find((c) => c.id === popover?.columnId);
+    if (column === undefined) {
+      const hadFocus = popover.hasFocus();
+      closePopover(false);
+      if (hadFocus) filter.focus();
+      return;
+    }
+    popover.update(popoverData(column));
+  }
 
   function visibleRange(): [number, number] {
     const height = scroller.clientHeight;
@@ -108,7 +230,7 @@ export function drawTable(
 
   function rowElement(position: number): HTMLElement {
     const index = order[position] as number;
-    const row = rows[index] as TableRow;
+    const row = draw.rows[index] as TableRow;
     const node = el('div', row.url === null ? 'records-row' : 'records-row records-row-link');
     node.setAttribute('role', 'row');
     node.setAttribute('aria-rowindex', String(position + 2));
@@ -160,51 +282,66 @@ export function drawTable(
   function setActive(position: number, focus: boolean): void {
     if (order.length === 0) return;
     active = Math.min(order.length - 1, Math.max(0, position));
+    activeKey = draw.keys[order[active] as number] ?? null;
     ensureVisible();
     paint(true);
     if (focus) focusActive();
   }
 
-  function refresh(): void {
-    const query = filter.value.trim().toLowerCase();
-    order = rows.flatMap((_, i) => (query === '' || haystacks[i]?.includes(query) ? [i] : []));
+  /** `user` is a filter, sort or free-text change, which starts the list at the top; `update` is not. */
+  function refresh(cause: 'user' | 'update'): void {
+    const v = view();
+    const { columns: cols, rows: all } = draw;
+    if (sort !== null && !cols.some((column) => column.id === sort?.id)) sort = null;
+    order = matchingRows({ columns: cols, rows: all, texts, view: v, query: filter.value });
     if (sort !== null) {
-      const { column, descending } = sort;
-      const sign = descending ? -1 : 1;
+      const column = cols.findIndex((c) => c.id === sort?.id);
+      const sign = sort.descending ? -1 : 1;
       order.sort(
         (a, b) =>
           sign *
           compareCells(
-            (rows[a] as TableRow).cells[column] as Cell,
-            (rows[b] as TableRow).cells[column] as Cell,
+            (all[a] as TableRow).cells[column] as Cell,
+            (all[b] as TableRow).cells[column] as Cell,
           ),
       );
     }
-    headers.forEach((header, index) => {
-      const mark = sort?.column === index ? (sort.descending ? 'descending' : 'ascending') : 'none';
-      header.setAttribute('aria-sort', mark);
-      (header.lastElementChild as HTMLElement).textContent =
-        mark === 'ascending' ? '▲' : mark === 'descending' ? '▼' : '';
-    });
-    active = Math.min(active, Math.max(0, order.length - 1));
+    for (const { column, node, mark, button } of headers) {
+      const state = sort?.id === column.id ? (sort.descending ? 'descending' : 'ascending') : 'none';
+      node.setAttribute('aria-sort', state);
+      mark.textContent = state === 'ascending' ? '▲' : state === 'descending' ? '▼' : '';
+      markFiltered(button, column, isFiltered(v, column));
+    }
+    const found =
+      cause === 'update' && activeKey !== null
+        ? order.findIndex((index) => draw.keys[index] === activeKey)
+        : -1;
+    active = found >= 0 ? found : Math.min(active, Math.max(0, order.length - 1));
+    activeKey = draw.keys[order[active] as number] ?? null;
     body.style.height = `${order.length * ROW_HEIGHT}px`;
     grid.setAttribute('aria-rowcount', String(order.length + 1));
     count.textContent =
-      order.length === rows.length
-        ? `${rows.length} rows`
-        : `${order.length} of ${rows.length} rows`;
-    empty.textContent = order.length > 0 ? '' : rows.length === 0 ? 'No records' : 'No matching rows';
+      order.length === all.length ? `${all.length} rows` : `${order.length} of ${all.length} rows`;
+    empty.textContent = order.length > 0 ? '' : all.length === 0 ? 'No records' : 'No matching rows';
     empty.hidden = order.length > 0;
-    scroller.scrollTop = 0;
+    clear.hidden = !anyFiltered(v, cols) && filter.value.trim() === '';
+    if (cause === 'user') scroller.scrollTop = 0;
+    refreshPopover();
     paint(true);
   }
 
   function open(position: number): void {
-    const url = rows[order[position] as number]?.url ?? null;
+    const url = draw.rows[order[position] as number]?.url ?? null;
     if (url !== null) onOpen(url);
   }
 
-  filter.addEventListener('input', refresh);
+  filter.addEventListener('input', () => refresh('user'));
+  clear.addEventListener('click', () => {
+    const inside = root.contains(document.activeElement);
+    filter.value = '';
+    change(withoutFilters(view()));
+    if (inside) filter.focus();
+  });
   scroller.addEventListener('scroll', () => paint(false));
   body.addEventListener('click', (event) => {
     const row = (event.target as Element).closest<HTMLElement>('[data-position]');
@@ -250,6 +387,31 @@ export function drawTable(
     event.preventDefault();
   });
 
-  refresh();
-  return root;
+  function update(next: TableDraw): void {
+    if (disposed) return;
+    const rebuild = !sameIds(draw.columns, next.columns);
+    draw = next;
+    texts = textsOf(draw);
+    root.style.setProperty('--records-columns', String(next.columns.length));
+    grid.setAttribute('aria-colcount', String(next.columns.length));
+    if (rebuild) buildHeaders();
+    refresh('update');
+  }
+
+  const live: LiveTable = {
+    root,
+    get attached() {
+      return root.isConnected;
+    },
+    update,
+    setView: () => refresh('update'),
+    dispose() {
+      closePopover(false);
+      disposed = true;
+    },
+  };
+  buildHeaders();
+  refresh('user');
+  session?.drawn(live, draw);
+  return live;
 }

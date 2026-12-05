@@ -1,4 +1,5 @@
 import type { LogPause } from '../model/logPause';
+import type { TableSession } from '../model/tableSession';
 import type { RenderOutcome, Renderer, RendererName } from '../model/render';
 import type { RecordsDescriptor, RecordsResult } from '../model/records';
 import { failure, failureFrom } from './outcome';
@@ -41,6 +42,7 @@ interface RecordsOptions {
   onOpen: (url: string) => void;
   nowMs: number;
   logPause?: LogPause<DocumentFragment>;
+  table?: TableSession<DocumentFragment>;
 }
 
 /** Draws a records result, loading the records renderer on first use. Never rejects. */
