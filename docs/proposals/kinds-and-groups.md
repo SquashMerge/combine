@@ -73,7 +73,7 @@ A **kind** is a data contract that several plugins fill, made of `record`, `sele
 - **Which kinds a panel may fill (D7).** Only plugin panel types fill kinds in M4, and a panel fills its type's kind. A panel type's `kind` excludes `produces`, `paging`, `columns` and `x_axis`. It may name a `combine/` kind or any installed plugin's kind (owner, 2026-12-03, decision 3). A kind panel's descriptor is `{ record_type: <the kind's record type>, columns: null, x_axis: null }`. There is no `kind` on a non-plugin panel, and `View { kind?: KindId }` is removed from the data model. `create_panel`'s `kind` is refused for good from K2 #216 with `invalid_arguments`, and `group` names S4 #232. K5 #250's "kinds for agents" means `list_kinds` and `get_kind` only.
 - **The view check (D12).** The isolate checks a kind's view when the daemon loads the kind. A plugin kind whose view fails makes its plugin `plugin_unavailable`, naming the kind, and the other plugins' panels that fill it get `kind_missing`. Rust (the daemon and `combine`) checks the rest at install.
 
-An example plugin kind that defines its own schema, `jira/sprint`, in the plugin `jira` (all names are examples):
+An example plugin kind that defines its own schema, `jira/sprint`, in the plugin `jira` (all names are examples; the `view` value, including its node syntax, is illustrative only, and V1 #217 defines the view language's form):
 
 ```json
 {
@@ -99,7 +99,7 @@ An example plugin kind that defines its own schema, `jira/sprint`, in the plugin
 }
 ```
 
-A plugin panel type then says `"kind": "jira@2/sprint"`.
+The `selection.schema` here has a string root: the object root of section 4 applies to record schemas, and a `selection.schema` may have a string or other scalar root. A plugin panel type then says `"kind": "jira@2/sprint"`.
 
 The starter kinds (built in, compiled into the daemon; K1 #215, K4 #234):
 
@@ -141,13 +141,13 @@ A worked example. Plugin `acme-boards` declares the kind `acme-boards/sprint`, a
 
 1. A changes only the view of `acme-boards/sprint` and releases a new plugin version. A's own panels need approval again (A's plugin hash changed). B's manifest records the contract, which did not change, so B's manifest hash is unchanged and B needs no approval. The kind hash in B's effective input changed, so B re-validates and re-runs.
 2. A changes the kind's `paging` key. The contract hash changes, so B's manifest hash changes and B is `untrusted` until approved again. The reinstall confirmation marks "panels of other plugins that fill it need approval again".
-3. A is uninstalled. Neither A's removal nor B's manifest changes, so B is not revoked. B's panel shows `kind_missing`, runs nothing and keeps its last good result greyed.
+3. A is uninstalled. A's removal neither revokes nor changes B's manifest, so B is not revoked. B's panel shows `kind_missing`, runs nothing and keeps its last good result greyed.
 
 ## 4. Kind-defined record schemas
 
 Owner, 2026-12-05, decision 1: a kind may define its own record schema, patterns must not backtrack, and this replaces "registry types only".
 
-- **Subset and limits (D13).** The daemon's Rust `Schema` (`core/records/schema.rs`) has an 18-keyword subset, no `$ref`, and `format` limited to `date-time` and `uri`. The schema root is object-typed, at most 16 KiB of JSON text, subschema depth at most 16 (the root is 1, and each schema under `properties` or `items` adds 1), 64 properties per object, `pattern` at most 1,024 bytes, `enum` at most 64 values. A kind definition is at most 64 KiB and 32 levels. The same limits apply to `selection.schema` and E4 event schemas. `pattern` is compiled by Rust's `regex`, so lookaround and backreferences don't compile and are refused at install.
+- **Subset and limits (D13).** The daemon's Rust `Schema` (`core/records/schema.rs`) has an 18-keyword subset, no `$ref`, and `format` limited to `date-time` and `uri`. A record schema's root is object-typed (E4 event schemas are object-rooted too; a `selection.schema` may have a string or other scalar root, as the example in section 2 shows), and each schema is at most 16 KiB of JSON text, subschema depth at most 16 (the root is 1, and each schema under `properties` or `items` adds 1), 64 properties per object, `pattern` at most 1,024 bytes, `enum` at most 64 values. A kind definition is at most 64 KiB and 32 levels. The same limits apply to `selection.schema` and E4 event schemas. `pattern` is compiled by Rust's `regex`, so lookaround and backreferences don't compile and are refused at install.
 - **Where the check runs (Q2, D14).** Step 1 of the validation pipeline runs in the isolate. After `load` returns, the daemon's run harness calls the **host validator**, the isolate's host function that runs the Rust `Schema` validator, with the Q1 limits. K1 #215 builds the host validator and the harness step; V2 #218 runs steps 2 and 3 in the isolate. There is no JavaScript or TypeScript validator.
 - **Why.** QuickJS's RegExp (libregexp) backtracks, while Rust's `regex` is linear-time, so only a Rust matcher keeps "patterns must not backtrack". One implementation then serves every schema. This is the literal reading of the owner's decision; the alternative, a Rust-only check after the run, stays available if the owner prefers it.
 - **Integrity rule.** The harness captures the host validator before the loader module evaluates, so loader code can't reach it. The text it validates is the text the run returns to the daemon, so the loader can't change it after the check.
@@ -289,7 +289,7 @@ Any other ticket found to change the wire follows the same rule. Each ticket own
 
 ## 15. The milestone
 
-D42 (owner, 2026-12-03, decision 8, and the view-language split). The milestone text is SPEC's:
+D42 (owner, 2026-12-03, decision 8, and the view-language split). This is a summary of SPEC's milestone text: it shortens rule R to a reference, and SPEC states rule R (section 14) in full there.
 
 > 4. **M4: Panel groups, kinds and the view language** (`docs/proposals/kinds-and-groups.md`). Built-in `combine/` kinds compiled into the daemon and kinds plugins declare (no host kind library); groups are plugins (no group library); per-connection selection and group instances; paging; the view language's core; the starter issue and PR kinds with the detail and diff record types; `ctx.mcp` through approved MCP servers; the github and jira plugins at 2.0.0 and a new linear plugin, so GitHub, Jira (through `acli`) and Linear (through its MCP server) fill the same issue kinds. Tickets marked (wire) change the wire, by rule R.
 > - **Core:** A0 #214; K1 #215, K2 #216 (wire), K3 #227 (wire), K4 #234; V1 #217, V2 #218, V3 #225, V4 #226, V5 #231 (visibility actions, wire), V6 #233; R1 #219 (wire; with `combine/object@1`, #188); S1 #220, S2 #221, S3 #228 (wire), S4 #232 (wire), which also emit #187's record events; P1 #229, P2 #230 (wire); M1 #223, M2 #224; G1 #235, G2 #236, G3 #237; J1 #239 (wire), J2 #240; LN1 #241; D1 #242, D2 #243, D3 #244; D4 #251 (skills and the agent guide).
@@ -305,7 +305,7 @@ M3's "MCP server proposals and approvals" moves to M1 #223. **D43:** the open qu
 
 ## 16. What this supersedes
 
-This proposal supersedes these statements; the old text is history.
+This proposal supersedes these statements; the old text is history. Line numbers for `loader-output-shapes.md` are those of the file after this change, which adds one bullet at line 6; those for `space-event-bus.md` are unchanged, because its edit is in line 3.
 
 **`space-event-bus.md`:**
 - line 16 (groups are layouts; the group-local default);
@@ -323,12 +323,12 @@ This proposal supersedes these statements; the old text is history.
 Decision 8 and line 355 are kept.
 
 **`loader-output-shapes.md`:**
-- lines 19 to 22 (groups are layouts only);
-- lines 236 to 242 (refined by section 8);
-- lines 607 to 610 (the criterion wording, and the record-type naming);
-- lines 578 to 583 (applying a group opens a saved layout).
+- lines 20 to 23 (groups are layouts only);
+- lines 237 to 243 (refined by section 8);
+- lines 608 to 611 (the criterion wording, and the record-type naming);
+- lines 579 to 584 (applying a group opens a saved layout).
 
-Decision 8 and lines 471 to 476 are kept.
+Decision 8 and lines 472 to 477 are kept.
 
 **SPEC's rev 14 changelog entry** is left as history.
 
@@ -371,7 +371,7 @@ Sources: "owner, DATE, decision N" is an owner decision recorded in #214; "owner
 2. **D2**, names and references: owner, 2026-12-03, decisions 1 and 3; the name patterns are A0, starting value.
 3. **D3**, the kind file: A0, starting value.
 4. **D4**, hashes: owner, 2026-12-03, decision 1 (the kind hash and contract hash); the encoding is A0, starting value.
-5. **D5**, no Rust names a kind's fields: earlier owner decision (kinds are hybrid), as #214 records it.
+5. **D5**, no Rust names a kind's fields: owner, 2026-12-03, decision 1 (built-in kinds are compiled in); "no Rust names a kind's fields" is the resolution of conflict AC2-K4.
 6. **D6**, plugin caps and install: A0, starting value.
 7. **D7**, which kinds a panel may fill: owner, 2026-12-03, decision 3; that only plugin panel types fill kinds is A0, starting value.
 8. **D8**, approval of edits: owner, 2026-12-03, decision 1. A0 deviation, labelled: `record` joins the contract.
@@ -403,7 +403,7 @@ Sources: "owner, DATE, decision N" is an owner decision recorded in #214; "owner
 34. **D34**, trigger rules: owner, 2026-12-03, decision 7 (E4 covers `emit`). A0 deviation, labelled: no group-local events.
 35. **D35**, source and provenance: A0, starting value.
 36. **D36**, `emit_event` text: owner, 2026-11-28, space-event-bus decision 8, kept; the codes are A0, starting values.
-37. **D37**, topic lists and `list_changed`: owner, 2026-12-03, decision 7 (`list_changed` once #176 lands); the paging is A0, starting value.
+37. **D37**, topic lists and `list_changed`: A0, starting value: `list_changed` is based on #176 (merged), and the paging is A0 as well; the topics themselves come from owner, 2026-12-03, decision 7.
 38. **D38**, record events: owner, 2026-12-05, decision 3; the payloads and provenance are A0, starting values.
 39. **D39**, github and jira at 2.0.0: owner, 2026-12-03, decision 5, and the earlier decision that each plugin migrates in its own ticket.
 40. **D40**, data sources: owner, earlier decision (both Jira and Linear ship).
@@ -414,7 +414,7 @@ Sources: "owner, DATE, decision N" is an owner decision recorded in #214; "owner
 
 ## 19. SPEC changes
 
-The SPEC revision carries one change per item:
+The SPEC revision carries these changes, grouped by area:
 
 - the Panel kinds section (kind sources, names, references, kind-defined schemas, selection, delivery, starter kinds);
 - Issue records (the detail type, optional `updated_at`) and the new diff and detail types;
