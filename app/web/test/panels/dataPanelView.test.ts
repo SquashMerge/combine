@@ -256,7 +256,7 @@ describe('dataView', () => {
     ]);
     const capped = pluginEntry('5', { announce: { recordType: 'combine/row@1', records: 1_000, recordsCapped: true } });
     const table = drawn(['5'], 1_000, [], 'combine/row@1');
-    expect(view(table, capped).notices).toEqual(['Showing the first 1,000 records.']);
+    expect(view(table, capped).notices).toEqual(['Showing the first 1,000 records.', 'Filters and sort apply to the loaded rows only.']);
     const log = drawn(['5'], 1_000);
     expect(view(log, pluginEntry('5')).notices).toEqual([]);
   });
@@ -268,7 +268,7 @@ describe('dataView', () => {
     expect(view(table, uncapped).notices).toEqual([]);
     // The daemon says capped: the line counts the announced records.
     const capped = pluginEntry('5', { announce: { recordType: 'combine/row@1', records: 1_000, recordsCapped: true } });
-    expect(view(table, capped).notices).toEqual(['Showing the first 1,000 records.']);
+    expect(view(table, capped).notices).toEqual(['Showing the first 1,000 records.', 'Filters and sort apply to the loaded rows only.']);
     // The kept result of a failed run keeps its line.
     const failed = pluginEntry('5', {
       state: 'failed',
@@ -277,7 +277,7 @@ describe('dataView', () => {
     });
     const v = view(table, failed);
     expect(v.state).toBe('last-run-failed');
-    expect(v.notices).toEqual(['Showing the first 1,000 records.']);
+    expect(v.notices).toEqual(['Showing the first 1,000 records.', 'Filters and sort apply to the loaded rows only.']);
   });
 
   describe('a newer result announced while an older one is drawn', () => {
@@ -311,7 +311,7 @@ describe('dataView', () => {
       expect([shown.state, shown.detail, shown.notices, shown.lines]).toEqual([
         'current',
         '· updated just now',
-        ['Showing the first 1,000 records.'],
+        ['Showing the first 1,000 records.', 'Filters and sort apply to the loaded rows only.'],
         [],
       ]);
     });
@@ -347,6 +347,75 @@ describe('dataView', () => {
     state = decide(state, { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } }).state;
     const v = dataView(state, entry, 'p', NOW);
     expect([v.state, v.word, v.detail]).toEqual(['current', 'Current', '· updated just now']);
+  });
+
+  describe('a static panel with a newer revision', () => {
+    const LOADED_ROWS = 'Filters and sort apply to the loaded rows only.';
+
+    function tableContent(revision: string, rows: number): PanelContent {
+      const descriptor = parseDescriptor({
+        record_type: 'combine/row@1',
+        columns: [{ id: 'name', label: 'Name', type: 'text' }],
+      });
+      const result = parseResult({
+        type: 'combine/row@1',
+        records: Array.from({ length: rows }, (_, i) => ({ key: `k${i}`, cells: { name: `item ${i}` } })),
+        as_of: new Date(NOW - 5_000).toISOString(),
+      });
+      if (descriptor === null || result === null) throw new Error('bad fixture');
+      return { ...staticContent(revision), descriptor, result };
+    }
+
+    const entryOf = (revision: string): PanelEntry => ({ kind: 'listed', summary: staticSummary(revision) });
+
+    function shown(content: PanelContent): DataState {
+      let state = initialState();
+      state = decide(state, { kind: 'sync', entry: entryOf('3'), session: 1, connected: true, focused: false }).state;
+      state = decide(state, { kind: 'fetched', token: 1, content }).state;
+      return decide(state, {
+        kind: 'rendered',
+        token: 2,
+        outcome: { ok: true, fragment: document.createDocumentFragment() },
+      }).state;
+    }
+
+    it('a_static_panel_loading_a_newer_revision_reads_current_with_its_rows', () => {
+      const state = decide(shown(tableContent('3', 1_000)), {
+        kind: 'sync',
+        entry: entryOf('4'),
+        session: 1,
+        connected: true,
+        focused: false,
+      }).state;
+      const v = dataView(state, entryOf('4'), 'p', NOW);
+      expect([v.state, v.word, v.detail, v.content]).toEqual(['current', 'Current', '· updated just now', true]);
+      expect(v.notices).toEqual(['Showing the first 1,000 records.', LOADED_ROWS]);
+      expect(v.lines).toEqual([{ text: 'Loading a newer result…', alert: false }]);
+    });
+
+    it('a_static_panel_whose_newer_revision_fails_to_fetch_keeps_its_rows', () => {
+      let state = decide(shown(tableContent('3', 2)), {
+        kind: 'sync',
+        entry: entryOf('4'),
+        session: 1,
+        connected: true,
+        focused: false,
+      }).state;
+      state = decide(state, { kind: 'fetchFailed', token: 3, message: 'timed out', code: null }).state;
+      const v = dataView(state, entryOf('4'), 'p', NOW);
+      expect([v.state, v.word, v.content, v.notices]).toEqual(['current', 'Current', true, []]);
+      expect(v.lines).toEqual([{ text: "Couldn't load the newer result: timed out", alert: true }]);
+    });
+
+    it('a_capped_table_says_filters_and_sort_apply_to_the_loaded_rows_only', () => {
+      expect(dataView(shown(tableContent('3', 1_000)), entryOf('3'), 'p', NOW).notices).toEqual([
+        'Showing the first 1,000 records.',
+        LOADED_ROWS,
+      ]);
+      expect(dataView(shown(tableContent('3', 999)), entryOf('3'), 'p', NOW).notices).toEqual([]);
+      const log = { ...staticContent('3'), result: logResult(1_000) };
+      expect(dataView(shown(log), entryOf('3'), 'p', NOW).notices).toEqual([]);
+    });
   });
 
   it('a static panel that failed validation says why', () => {

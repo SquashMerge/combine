@@ -85,14 +85,34 @@ export function DataPanel({
     setState(decision.state);
     for (const effect of decision.effects) run(effect);
 
-    /** Replaces what is drawn, keeping the focus on the equivalent control when it was inside. */
+    /**
+     * Replaces what is drawn, carrying the scroll of each `[data-scroll-id]` element and keeping the
+     * focus on the equivalent control when it was inside.
+     */
     function replaceContent(fragment: DocumentFragment): void {
       const root = content.current;
       if (root === null) return;
       const active = document.activeElement;
       const focusId = active !== null && root.contains(active) ? active.getAttribute('data-focus-id') : null;
+      const scrolls = new Map<string, { top: number; left: number }>();
+      for (const node of root.querySelectorAll<HTMLElement>('[data-scroll-id]')) {
+        const id = node.getAttribute('data-scroll-id');
+        if (id !== null) scrolls.set(id, { top: node.scrollTop, left: node.scrollLeft });
+      }
       root.replaceChildren(fragment);
-      if (focusId !== null) root.querySelector<HTMLElement>(`[data-focus-id="${focusId}"]`)?.focus();
+      for (const node of root.querySelectorAll<HTMLElement>('[data-scroll-id]')) {
+        const kept = scrolls.get(node.getAttribute('data-scroll-id') ?? '');
+        if (kept === undefined) continue;
+        node.scrollTop = kept.top;
+        node.scrollLeft = kept.left;
+      }
+      if (focusId === null) return;
+      for (const node of root.querySelectorAll<HTMLElement>('[data-focus-id]')) {
+        if (node.getAttribute('data-focus-id') === focusId) {
+          node.focus();
+          return;
+        }
+      }
     }
 
     function run(effect: Effect): void {
