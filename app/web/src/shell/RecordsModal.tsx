@@ -2,6 +2,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import type { PanelSummary } from '../model/panels';
+import type { JsonObject } from '../model/records';
 import { DataPanel } from '../panels/DataPanel';
 import { useGlobalShortcut } from './useGlobalShortcut';
 
@@ -26,6 +27,10 @@ interface RecordsModalProps {
   connected: boolean;
   port: PanelPort;
   openUrlPort?: OpenUrlPort;
+  /** The panel's stored table view state: undefined while the client state is unknown, null when none. */
+  storedTable?: unknown;
+  /** Stores the panel's table view state, or removes it with null. */
+  onTableView?: (value: JsonObject | null) => void;
   /** Close and Pin are held while the panel has an action in flight. */
   busy: boolean;
   /** Why Pin is unavailable, such as a read-only layout, or null. Closing a scratch panel never needs the layout. */
@@ -54,6 +59,8 @@ export function RecordsModal({
   connected,
   port,
   openUrlPort,
+  storedTable,
+  onTableView,
   busy,
   pinBlocked,
   actionError = null,
@@ -130,6 +137,8 @@ export function RecordsModal({
             connected={connected}
             port={port}
             onShownRevision={setShown}
+            {...(storedTable === undefined ? {} : { storedTable })}
+            {...(onTableView === undefined ? {} : { onTableView })}
             {...(openUrlPort === undefined ? {} : { openUrlPort })}
           />
         </div>

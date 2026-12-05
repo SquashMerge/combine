@@ -6,6 +6,7 @@ import { type LayoutNode, type LayoutSnapshot, type SplitDirection, layoutTiles,
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
 import { type SpaceKey } from '../model/space';
+import type { JsonObject } from '../model/records';
 import { type SpacePanelsView, panelEntry, tabLabel, tabLabelMarked } from '../model/panels';
 import {
   type TerminalTabEntry,
@@ -69,6 +70,10 @@ interface TileTreeProps {
   onPinPanel?: (panel: string) => void;
   /** Asked for by the Review and approve button of an untrusted plugin panel. */
   onReviewApprove?: (panel: string) => void;
+  /** The stored table view state of a panel: undefined while the client state is unknown, null when none. */
+  storedTable?: (panel: string) => unknown;
+  /** Stores a table panel's view state for the space, or removes it with null. */
+  onTableView?: (space: SpaceKey, panel: string, value: JsonObject | null) => void;
   /** Panels with a close or pin in flight. */
   busyPanels?: ReadonlySet<string>;
   /** Why the tree is the last layout seen, if it is; its edit controls are disabled. */
@@ -276,6 +281,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onCloseTab,
     onPinPanel,
     onReviewApprove,
+    storedTable,
+    onTableView,
     busyPanels,
     offline = null,
     readOnly,
@@ -464,6 +471,10 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
                 key={key}
                 {...common}
                 {...(onReviewApprove === undefined ? {} : { onReviewApprove })}
+                {...(storedTable === undefined ? {} : { storedTable: storedTable(active) })}
+                {...(onTableView === undefined
+                  ? {}
+                  : { onTableView: (value: JsonObject | null) => onTableView(space, active, value) })}
               />
             ) : (
               <ViewPanel key={key} {...common} />

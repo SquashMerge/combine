@@ -1,0 +1,185 @@
+import { act, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { describe, expect, it } from 'vitest';
+import { type ClientSpaceState, type ClientState, defaultClientState } from '../../src/model/clientState';
+import type { DecimalU64, HostId } from '../../src/model/ids';
+import type { LayoutSnapshot } from '../../src/model/layout';
+import { PANELS_LOADING, type PanelContent, type PanelList, type PanelSummary } from '../../src/model/panels';
+import { parseDescriptor, parseResult } from '../../src/model/records';
+import { App } from '../../src/shell/App';
+import { MemoryClientStatePort } from '../support/memoryClientStatePort';
+import { MemoryHostsPort } from '../support/memoryHostsPort';
+import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { MemoryTerminalPort } from '../support/memoryTerminalPort';
+import { HOST_A, host, snapshot, space } from '../support/snapshots';
+
+const PATH = '/src/alpha';
+const connected = { kind: 'connected' } as const;
+
+const layout: LayoutSnapshot = {
+  space: PATH,
+  layoutRevision: '1' as DecimalU64,
+  root: { type: 'tile', id: 't1', panels: ['rec'], active: 'rec' },
+  readOnly: false,
+  error: null,
+  dropped: null,
+};
+
+function summary(id: string): PanelSummary {
+  return {
+    id,
+    title: id,
+    renderer: 'records',
+    revision: '1' as DecimalU64,
+    state: 'validated',
+    error: null,
+    createdBy: null,
+    lifetime: 'persistent',
+    plugin: null,
+  };
+}
+
+function content(id: string): PanelContent {
+  const descriptor = parseDescriptor({
+    record_type: 'combine/row@1',
+    columns: [
+      { id: 'name', label: 'Name', type: 'text' },
+      { id: 'status', label: 'Status', type: 'text' },
+    ],
+  });
+  const records = [
+    { key: 'a', cells: { name: 'alpha', status: 'Open' } },
+    { key: 'b', cells: { name: 'beta', status: 'Done' } },
+    { key: 'c', cells: { name: 'gamma', status: 'Open' } },
+  ];
+  return {
+    space: PATH,
+    id,
+    revision: '1' as DecimalU64,
+    renderer: 'records',
+    source: '',
+    state: 'validated',
+    error: null,
+    descriptor,
+    result: parseResult({ type: 'combine/row@1', records }),
+  };
+}
+
+function stored(viewState?: ClientSpaceState['viewState']): ClientState {
+  return {
+    ...defaultClientState(),
+    lastSpace: { spaceId: PATH, selectedAtMs: '5' as DecimalU64 },
+    spaces: {
+      [PATH]: {
+        spaceId: PATH,
+        focusedTile: null,
+        activeTerminal: null,
+        activeTabs: {},
+        groupState: {},
+        ...(viewState === undefined ? {} : { viewState }),
+      },
+    },
+  };
+}
+
+const view = (value: unknown) => ({ rec: { table: value } }) as NonNullable<ClientSpaceState['viewState']>;
+
+function list(ids: string[], extra: Partial<PanelList> = {}): PanelList {
+  return { space: PATH, panels: ids.map(summary), closedPanels: [], skipped: [], error: null, ...extra };
+}
+
+async function mount(state: ClientState, panels: PanelList | null = list(['rec'])) {
+  const panelPort = new MemoryPanelPort();
+  panelPort.autoAnswer((panel) => content(panel));
+  const layoutPort = new MemoryLayoutPort();
+  const clientStatePort = new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, state]]));
+  render(
+    <App
+      terminalPort={new MemoryTerminalPort()}
+      port={new MemoryHostsPort(snapshot([host('mac', HOST_A, connected, [space(HOST_A, PATH)])]))}
+      clientStatePort={clientStatePort}
+      layoutPort={layoutPort}
+      panelPort={panelPort}
+      newTileId={() => 't-new'}
+    />,
+  );
+  await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
+  await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+  act(() => layoutPort.push(HOST_A, layout));
+  if (panels !== null) emitList(panelPort, panels);
+  return { panelPort, clientStatePort, layoutPort };
+}
+
+const emitList = (panelPort: MemoryPanelPort, panels: PanelList) =>
+  act(() => panelPort.emit({ kind: 'list', hostId: HOST_A, request: null, list: panels }));
+
+const table = () => document.querySelector('[data-tile-id="t1"] .records-table') as HTMLElement;
+const names = () =>
+  [...(table()?.querySelectorAll('[role="row"][data-position]') ?? [])].map(
+    (row) => row.querySelector('[role="gridcell"]')?.textContent,
+  );
+const writes = (clientStatePort: MemoryClientStatePort) =>
+  clientStatePort.writes.filter((write) => write.kind === 'space');
+const lastWrite = (clientStatePort: MemoryClientStatePort) => {
+  const write = writes(clientStatePort).at(-1);
+  if (write === undefined || write.kind !== 'space') throw new Error('no space write');
+  return write.state;
+};
+const widen = () =>
+  fireEvent.keyDown(table().querySelector('.records-resize') as HTMLElement, { key: 'ArrowRight' });
+
+const SAVED = { timeout: 3000 };
+
+describe('App table view state', () => {
+  it('a_stored_table_view_state_is_applied_after_a_restart', async () => {
+    await mount(stored(view({ version: 1, filters: { status: { values: ['Done'] } } })));
+    await waitFor(() => expect(names()).toEqual(['beta']));
+    expect(within(table()).getByRole('button', { name: 'Filter Status (filtered)' })).toBeTruthy();
+  });
+
+  it('a_filter_change_is_written_to_the_space_view_state', async () => {
+    const { clientStatePort } = await mount(stored());
+    await waitFor(() => expect(names()).toHaveLength(3));
+    fireEvent.click(within(table()).getByRole('button', { name: 'Filter Status' }));
+    const popover = within(document.body).getByRole('dialog');
+    fireEvent.click(within(popover).getAllByRole('option').find((o) => o.textContent?.startsWith('Done')) as HTMLElement);
+    expect(writes(clientStatePort)).toHaveLength(0);
+    await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1), SAVED);
+    expect(lastWrite(clientStatePort).viewState).toEqual(view({ version: 1, filters: { status: { values: ['Done'] } } }));
+    await waitFor(() => expect(names()).toEqual(['beta']));
+  });
+
+  it('the_next_write_prunes_view_state_of_gone_panels_and_keeps_layout_listed_skipped_and_closed_ones', async () => {
+    const entry = { table: { version: 1, widths: { name: 200 } } };
+    const { panelPort, clientStatePort } = await mount(
+      stored({ gone: entry, listed: entry, skipped: entry, closed: entry, removed: entry }),
+      null,
+    );
+    expect(names()).toEqual([]);
+    emitList(
+      panelPort,
+      list(['rec', 'listed'], {
+        panels: [summary('rec'), summary('listed'), { ...summary('removed'), state: 'removed' }],
+        skipped: [{ panel: 'skipped', reason: 'no plugin' }],
+        closedPanels: [{ id: 'closed', title: null, renderer: 'records' }],
+      }),
+    );
+    await waitFor(() => expect(names()).toHaveLength(3));
+    widen();
+    await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1), SAVED);
+    expect(Object.keys(lastWrite(clientStatePort).viewState ?? {}).sort()).toEqual(['closed', 'listed', 'rec', 'skipped']);
+  });
+
+  it('a_reconnect_keeps_the_table_and_its_filters', async () => {
+    const { panelPort } = await mount(stored(view({ version: 1, filters: { status: { values: ['Done'] } } })));
+    await waitFor(() => expect(names()).toEqual(['beta']));
+    const before = table();
+    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    emitList(panelPort, list([], { error: PANELS_LOADING }));
+    expect(table()).toBe(before);
+    expect(names()).toEqual(['beta']);
+    emitList(panelPort, list(['rec']));
+    await waitFor(() => expect(names()).toEqual(['beta']));
+    expect(table()).toBe(before);
+  });
+});
