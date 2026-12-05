@@ -179,12 +179,12 @@ pub(super) fn read(id: &str, params: Option<&RawValue>) -> EraRead {
     }
 }
 
-/// The `server/discover` result. The server offers tools, resources and the skills extension
-/// unconditionally, and reads no client capability.
+/// The `server/discover` result. The server offers tools, resources and the skills and events
+/// extensions unconditionally, and reads no client capability.
 pub(super) fn discover_result(id: &str, instructions: &str) -> JsonRpcMessage {
     let supported: Vec<String> = MODERN_VERSIONS.iter().map(|v| quoted(v)).collect();
     let body = format!(
-        r#"{{"supportedVersions":[{}],"capabilities":{{"tools":{{}},"resources":{{}},"extensions":{{"io.modelcontextprotocol/skills":{{}}}}}},"instructions":{}}}"#,
+        r#"{{"supportedVersions":[{}],"capabilities":{{"tools":{{}},"resources":{{}},"extensions":{{"io.modelcontextprotocol/skills":{{}},"io.modelcontextprotocol/events":{{}}}}}},"instructions":{}}}"#,
         supported.join(","),
         quoted(instructions)
     );

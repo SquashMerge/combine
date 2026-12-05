@@ -60,10 +60,10 @@ fn quoted(text: &str) -> String {
 }
 
 impl BusEvent {
-    /// The event as one JSON object: seq, topic, v, time_ms, source, provenance, cause (null),
-    /// then the payload, written as its exact text.
-    pub fn to_json(&self) -> String {
-        let source = match &self.source {
+    /// The event's source as a JSON object: `{"type":"daemon"}`, `{"type":"agent","terminal":…}`
+    /// or `{"type":"client","connection":…}`.
+    pub fn source_json(&self) -> String {
+        match &self.source {
             EventSource::Daemon => "{\"type\":\"daemon\"}".to_owned(),
             EventSource::Agent { terminal } => {
                 let terminal = terminal
@@ -74,7 +74,13 @@ impl BusEvent {
             EventSource::Client { connection } => {
                 format!("{{\"type\":\"client\",\"connection\":{connection}}}")
             }
-        };
+        }
+    }
+
+    /// The event as one JSON object: seq, topic, v, time_ms, source, provenance, cause (null),
+    /// then the payload, written as its exact text.
+    pub fn to_json(&self) -> String {
+        let source = self.source_json();
         format!(
             "{{\"seq\":{},\"topic\":{},\"v\":{},\"time_ms\":{},\"source\":{},\"provenance\":\"{}\",\"cause\":null,\"payload\":{}}}",
             self.seq,

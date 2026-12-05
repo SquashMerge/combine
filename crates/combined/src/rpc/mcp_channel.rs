@@ -6,6 +6,8 @@
 
 use std::collections::VecDeque;
 use std::io;
+#[cfg(feature = "test-support")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -17,8 +19,9 @@ use super::connection::ConnEvent;
 use super::panel_calls::PanelHandle;
 use crate::core::{
     sample_lines_json, CallerMatch, ClientRender, ConnectionId, EmitRefusal, EventLimits,
-    PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginPanelStatus,
-    RefreshRefusal, Refreshed, ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
+    EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec, PanelApiError, PanelCreate,
+    PanelList, PanelUpdate, PanelView, PluginPanelStatus, RefreshRefusal, Refreshed,
+    ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::mcp_server::{CancelKey, ChannelSpace, McpAudit, McpOptions, McpServer, PanelApi};
 use crate::model::{EventCursor, SpaceId};
@@ -44,17 +47,23 @@ pub(super) enum Offer {
     Full,
     /// The tool thread has ended.
     Gone,
+    /// The request's id is in flight with an `events/stream`: the request waits or runs under
+    /// that id, and one of the two opens a stream. It is handed back, unqueued.
+    InFlight(JsonRpcMessage),
 }
 
 /// A request waiting for the tool thread, with the key of its id when it has one.
 struct Queued {
     message: JsonRpcMessage,
     key: Option<CancelKey>,
+    /// The request is an `events/stream`.
+    stream: bool,
 }
 
 /// The call the tool thread is running.
 struct Running {
     key: Option<CancelKey>,
+    stream: bool,
     cancelled: bool,
 }
 
@@ -89,15 +98,33 @@ impl Queue {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn offer(&self, message: JsonRpcMessage, key: Option<CancelKey>) -> Offer {
+    /// Queues `message` unless its id is in flight with an `events/stream` (`stream` is whether
+    /// `message` is one): a waiting or running request with the same key, where either of the
+    /// two opens a stream. The check and the push happen under one lock, so a request that is
+    /// taken meanwhile is still seen as running.
+    fn offer(&self, message: JsonRpcMessage, key: Option<CancelKey>, stream: bool) -> Offer {
         let mut waiting = self.lock();
         if waiting.ended {
             return Offer::Gone;
         }
+        if let Some(key) = &key {
+            let running = waiting.running.iter().map(|r| (&r.key, r.stream));
+            let queued = waiting.requests.iter().map(|q| (&q.key, q.stream));
+            let shared = running.chain(queued).any(|(other, other_stream)| {
+                other.as_ref() == Some(key) && (stream || other_stream)
+            });
+            if shared {
+                return Offer::InFlight(message);
+            }
+        }
         if waiting.requests.len() >= self.capacity {
             return Offer::Full;
         }
-        waiting.requests.push_back(Queued { message, key });
+        waiting.requests.push_back(Queued {
+            message,
+            key,
+            stream,
+        });
         self.ready.notify_one();
         Offer::Queued
     }
@@ -117,14 +144,29 @@ impl Queue {
         }
     }
 
+    /// Whether the running call was cancelled: the server loop asks this when the tool thread's
+    /// `events/stream` reaches it, and opens nothing for a cancelled one.
+    fn running_cancelled(&self) -> bool {
+        self.lock()
+            .running
+            .as_ref()
+            .is_some_and(|running| running.cancelled)
+    }
+
     /// Blocks for the next request and makes it the running one. `None` once the link is gone
     /// and nothing waits.
     fn take(&self) -> Option<JsonRpcMessage> {
         let mut waiting = self.lock();
         loop {
-            if let Some(Queued { message, key }) = waiting.requests.pop_front() {
+            if let Some(Queued {
+                message,
+                key,
+                stream,
+            }) = waiting.requests.pop_front()
+            {
                 waiting.running = Some(Running {
                     key,
+                    stream,
                     cancelled: false,
                 });
                 return Some(message);
@@ -161,9 +203,19 @@ impl Queue {
 
 impl McpLink {
     /// Hands `message` to the tool thread without waiting. `key` is the key of its request id,
-    /// which a cancel matches.
-    pub(super) fn offer(&self, message: JsonRpcMessage, key: Option<CancelKey>) -> Offer {
-        self.queue.offer(message, key)
+    /// which a cancel matches, and `stream` is whether it is an `events/stream`.
+    pub(super) fn offer(
+        &self,
+        message: JsonRpcMessage,
+        key: Option<CancelKey>,
+        stream: bool,
+    ) -> Offer {
+        self.queue.offer(message, key, stream)
+    }
+
+    /// Whether the call the tool thread is running was cancelled.
+    pub(super) fn running_cancelled(&self) -> bool {
+        self.queue.running_cancelled()
     }
 
     /// Cancels the requests whose id has this key.
@@ -216,6 +268,9 @@ pub(super) struct ChannelStart {
     pub events: EventLimits,
     /// How many requests may wait for the thread.
     pub queue: usize,
+    /// Test builds only: counts the `events/stream` requests the thread hands to the loop.
+    #[cfg(feature = "test-support")]
+    pub event_stream_handoffs: Arc<AtomicUsize>,
 }
 
 /// Spawns the tool thread `combined-mcp-<conn>`.
@@ -231,6 +286,8 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         options,
         events,
         queue,
+        #[cfg(feature = "test-support")]
+        event_stream_handoffs,
     } = start;
     let queue = Arc::new(Queue::new(queue));
     let thread_queue = Arc::clone(&queue);
@@ -255,6 +312,8 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
                 handle: panels,
                 loader,
                 wall,
+                #[cfg(feature = "test-support")]
+                event_stream_handoffs,
             };
             let server = McpServer::new(caller, options, audit)
                 .with_space(space)
@@ -336,6 +395,8 @@ struct SpacePanels {
     handle: PanelHandle,
     loader: Arc<dyn LoaderEngine>,
     wall: Arc<dyn WallClock>,
+    #[cfg(feature = "test-support")]
+    event_stream_handoffs: Arc<AtomicUsize>,
 }
 
 impl PanelApi for SpacePanels {
@@ -379,6 +440,22 @@ impl PanelApi for SpacePanels {
 
     fn list_topics(&self) -> Result<TopicList, PanelApiError> {
         self.handle.list_topics(&self.space.get())
+    }
+
+    fn poll_events(&self, after: Option<EventCursor>) -> Result<EventPoll, PanelApiError> {
+        self.handle.poll_events(&self.space.get(), after)
+    }
+
+    fn open_event_stream(
+        &self,
+        key: CancelKey,
+        id_text: &str,
+        spec: EventStreamSpec,
+    ) -> Result<Result<EventStreamOpened, EventStreamRefusal>, PanelApiError> {
+        #[cfg(feature = "test-support")]
+        self.event_stream_handoffs.fetch_add(1, Ordering::SeqCst);
+        self.handle
+            .open_event_stream(&self.space.get(), self.conn, key, id_text, spec)
     }
 
     fn subscribe(
@@ -620,8 +697,8 @@ mod tests {
             calls: AtomicUsize::new(0),
         };
         let queue = Queue::new(4);
-        queue.offer(message, key("1"));
-        queue.offer(call(2, "list_panels", "{}"), key("2"));
+        queue.offer(message, key("1"), false);
+        queue.offer(call(2, "list_panels", "{}"), key("2"), false);
         queue.hang_up();
         let mut delivered = Vec::new();
         serve(&queue, &closed, &server(), &api, |reply| {
@@ -669,8 +746,8 @@ mod tests {
             }
         }
         let queue = Queue::new(4);
-        queue.offer(call(1, "list_panels", "{}"), key("1"));
-        queue.offer(call(2, "list_panels", "{}"), key("2"));
+        queue.offer(call(1, "list_panels", "{}"), key("1"), false);
+        queue.offer(call(2, "list_panels", "{}"), key("2"), false);
         queue.hang_up();
         let mut delivered = Vec::new();
         serve(&queue, &closed, &server(), &Gone, |reply| {
@@ -753,9 +830,9 @@ mod tests {
     #[test]
     fn a_cancelled_waiting_request_never_runs() {
         let queue = Queue::new(4);
-        queue.offer(list_call("1"), key("1"));
-        queue.offer(list_call("2"), key("2"));
-        queue.offer(list_call("3"), key("3"));
+        queue.offer(list_call("1"), key("1"), false);
+        queue.offer(list_call("2"), key("2"), false);
+        queue.offer(list_call("3"), key("3"), false);
         queue.cancel(&id("2"));
         let (calls, replied) = served(&queue, || {});
         assert_eq!(calls, 2);
@@ -765,8 +842,8 @@ mod tests {
     #[test]
     fn a_cancelled_running_call_finishes_and_its_reply_is_dropped() {
         let queue = Queue::new(4);
-        queue.offer(list_call("1"), key("1"));
-        queue.offer(list_call("2"), key("2"));
+        queue.offer(list_call("1"), key("1"), false);
+        queue.offer(list_call("2"), key("2"), false);
         let (calls, replied) = served(&queue, || {
             if queue.lock().running.as_ref().and_then(|r| r.key.as_ref()) == key("1").as_ref() {
                 queue.cancel(&id("1"));
@@ -779,18 +856,18 @@ mod tests {
     #[test]
     fn a_cancel_for_an_unknown_or_finished_id_changes_nothing() {
         let queue = Queue::new(4);
-        queue.offer(list_call("1"), key("1"));
+        queue.offer(list_call("1"), key("1"), false);
         queue.cancel(&id("9999"));
         let (calls, replied) = served(&queue, || {});
         assert_eq!((calls, replied), (1, vec!["1".to_owned()]));
 
         let queue = Queue::new(4);
-        queue.offer(list_call("1"), key("1"));
+        queue.offer(list_call("1"), key("1"), false);
         let message = queue.take().unwrap();
         assert!(!queue.finish());
         drop(message);
         queue.cancel(&id("1"));
-        queue.offer(list_call("1"), key("1"));
+        queue.offer(list_call("1"), key("1"), false);
         let (calls, replied) = served(&queue, || {});
         assert_eq!((calls, replied), (1, vec!["1".to_owned()]), "a reused id");
     }
@@ -798,26 +875,26 @@ mod tests {
     #[test]
     fn cancel_matches_a_string_decoded_and_a_number_by_its_text() {
         let queue = Queue::new(8);
-        queue.offer(list_call("1"), key("1"));
-        queue.offer(list_call(r#""1""#), key(r#""1""#));
-        queue.offer(list_call("1.0"), key("1.0"));
+        queue.offer(list_call("1"), key("1"), false);
+        queue.offer(list_call(r#""1""#), key(r#""1""#), false);
+        queue.offer(list_call("1.0"), key("1.0"), false);
         queue.cancel(&id(r#""1""#));
         let (calls, replied) = served(&queue, || {});
         assert_eq!(calls, 2);
         assert_eq!(replied, ["1", "1.0"]);
 
         let queue = Queue::new(8);
-        queue.offer(list_call("1"), key("1"));
-        queue.offer(list_call("1.0"), key("1.0"));
+        queue.offer(list_call("1"), key("1"), false);
+        queue.offer(list_call("1.0"), key("1.0"), false);
         queue.cancel(&id("1"));
         let (_, replied) = served(&queue, || {});
         assert_eq!(replied, ["1.0"]);
 
         let escaped = r#""\u0031""#;
         let queue = Queue::new(8);
-        queue.offer(list_call(escaped), key(escaped));
-        queue.offer(list_call("1"), key("1"));
-        queue.offer(list_call(r#""a""#), key(r#""a""#));
+        queue.offer(list_call(escaped), key(escaped), false);
+        queue.offer(list_call("1"), key("1"), false);
+        queue.offer(list_call(r#""a""#), key(r#""a""#), false);
         queue.cancel(&id(r#""1""#));
         queue.cancel(&id(r#""\u0061""#));
         let (calls, replied) = served(&queue, || {});
@@ -828,25 +905,149 @@ mod tests {
     #[test]
     fn offers_past_the_capacity_are_full_and_after_the_thread_ends_gone() {
         let queue = Queue::new(2);
-        assert!(matches!(queue.offer(list_call("1"), None), Offer::Queued));
-        assert!(matches!(queue.offer(list_call("2"), None), Offer::Queued));
-        assert!(matches!(queue.offer(list_call("3"), None), Offer::Full));
+        assert!(matches!(
+            queue.offer(list_call("1"), None, false),
+            Offer::Queued
+        ));
+        assert!(matches!(
+            queue.offer(list_call("2"), None, false),
+            Offer::Queued
+        ));
+        assert!(matches!(
+            queue.offer(list_call("3"), None, false),
+            Offer::Full
+        ));
         queue.take().unwrap();
         assert!(
-            matches!(queue.offer(list_call("3"), None), Offer::Queued),
+            matches!(queue.offer(list_call("3"), None, false), Offer::Queued),
             "a running call takes no slot"
         );
         queue.cancel(&id(r#""never""#));
         queue.end();
-        assert!(matches!(queue.offer(list_call("4"), None), Offer::Gone));
+        assert!(matches!(
+            queue.offer(list_call("4"), None, false),
+            Offer::Gone
+        ));
     }
 
     #[test]
     fn a_cancelled_waiting_request_frees_its_slot() {
         let queue = Queue::new(1);
-        queue.offer(list_call("1"), key("1"));
-        assert!(matches!(queue.offer(list_call("2"), None), Offer::Full));
+        queue.offer(list_call("1"), key("1"), false);
+        assert!(matches!(
+            queue.offer(list_call("2"), None, false),
+            Offer::Full
+        ));
         queue.cancel(&id("1"));
-        assert!(matches!(queue.offer(list_call("2"), None), Offer::Queued));
+        assert!(matches!(
+            queue.offer(list_call("2"), None, false),
+            Offer::Queued
+        ));
+    }
+
+    fn in_flight(offer: Offer) -> bool {
+        matches!(offer, Offer::InFlight(_))
+    }
+
+    #[test]
+    fn offer_refuses_any_request_sharing_a_key_with_a_waiting_or_running_stream() {
+        let queue = Queue::new(4);
+        assert!(matches!(
+            queue.offer(list_call("1"), key("1"), true),
+            Offer::Queued
+        ));
+        assert!(in_flight(queue.offer(list_call("1"), key("1"), false)));
+        assert!(in_flight(queue.offer(list_call("1"), key("1"), true)));
+        assert!(matches!(
+            queue.offer(list_call("2"), key("2"), false),
+            Offer::Queued
+        ));
+        queue.take().unwrap();
+        assert!(
+            in_flight(queue.offer(list_call("1"), key("1"), false)),
+            "the running stream still holds its key"
+        );
+        assert!(matches!(
+            queue.offer(list_call(r#""1""#), key(r#""1""#), false),
+            Offer::Queued
+        ));
+    }
+
+    #[test]
+    fn offer_refuses_a_stream_sharing_a_key_with_a_waiting_or_running_request() {
+        let queue = Queue::new(4);
+        assert!(matches!(
+            queue.offer(list_call("1"), key("1"), false),
+            Offer::Queued
+        ));
+        assert!(in_flight(queue.offer(list_call("1"), key("1"), true)));
+        queue.take().unwrap();
+        assert!(
+            in_flight(queue.offer(list_call("1"), key("1"), true)),
+            "the running request still holds its key"
+        );
+        assert!(!queue.finish());
+        assert!(matches!(
+            queue.offer(list_call("1"), key("1"), true),
+            Offer::Queued
+        ));
+    }
+
+    #[test]
+    fn offer_still_queues_two_plain_requests_with_one_key() {
+        let queue = Queue::new(4);
+        assert!(matches!(
+            queue.offer(list_call("1"), key("1"), false),
+            Offer::Queued
+        ));
+        assert!(matches!(
+            queue.offer(list_call("1"), key("1"), false),
+            Offer::Queued
+        ));
+        queue.take().unwrap();
+        assert!(matches!(
+            queue.offer(list_call("1"), key("1"), false),
+            Offer::Queued
+        ));
+    }
+
+    #[test]
+    fn a_refused_duplicate_takes_no_waiting_place() {
+        let queue = Queue::new(1);
+        assert!(matches!(
+            queue.offer(list_call("1"), key("1"), true),
+            Offer::Queued
+        ));
+        assert!(in_flight(queue.offer(list_call("1"), key("1"), false)));
+        queue.take().unwrap();
+        assert!(in_flight(queue.offer(list_call("1"), key("1"), false)));
+        assert!(
+            matches!(queue.offer(list_call("2"), key("2"), false), Offer::Queued),
+            "the one place is still free"
+        );
+        assert!(matches!(
+            queue.offer(list_call("3"), key("3"), false),
+            Offer::Full
+        ));
+    }
+
+    #[test]
+    fn running_cancelled_is_set_only_by_a_cancel_of_the_running_key() {
+        let queue = Queue::new(4);
+        assert!(!queue.running_cancelled(), "nothing runs");
+        queue.offer(list_call("1"), key("1"), true);
+        queue.offer(list_call("2"), key("2"), false);
+        queue.take().unwrap();
+        assert!(!queue.running_cancelled());
+        queue.cancel(&id("2"));
+        queue.cancel(&id(r#""1""#));
+        assert!(
+            !queue.running_cancelled(),
+            "another key, and a string for a number"
+        );
+        queue.cancel(&id("1"));
+        assert!(queue.running_cancelled());
+        assert!(queue.finish());
+        assert!(!queue.running_cancelled(), "a finished call is not running");
     }
 }

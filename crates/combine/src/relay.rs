@@ -1,5 +1,6 @@
 //! The relay: one agent's stdin and stdout against one MCP channel on the daemon's socket.
 
+use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -167,6 +168,18 @@ fn parse_error(e: &DecodeError) -> String {
         other => other.to_string(),
     };
     error_line(None, -32700, &format!("Parse error: {}", clipped(&detail)))
+}
+
+/// A daemon message as one stdout line: each literal CR and LF becomes a space. In valid JSON
+/// they can stand only between tokens, where any whitespace means the same, since a string
+/// holds them escaped; so the message keeps its meaning and its length, and isn't parsed or
+/// written again. A pretty-printed event payload, say, would otherwise span several lines.
+fn one_line(message: &str) -> Cow<'_, str> {
+    if message.contains(['\n', '\r']) {
+        Cow::Owned(message.replace(['\n', '\r'], " "))
+    } else {
+        Cow::Borrowed(message)
+    }
 }
 
 /// Writes one line to stdout under the stdout lock, so no other write can split it.
@@ -418,7 +431,7 @@ fn relay_daemon(reader: &mut BufReader<UnixStream>) -> ! {
     loop {
         match read_message::<DaemonMessage, _>(reader) {
             Ok(Some(DaemonMessage::Mcp(Mcp { message }))) => {
-                if write_stdout_line(message.as_str()).is_err() {
+                if write_stdout_line(&one_line(message.as_str())).is_err() {
                     finish(0, None);
                 }
             }
@@ -641,6 +654,20 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let odd = Path::new(OsStr::from_bytes(b"/tmp/\xff"));
         assert_eq!(caller_cwd(None, odd), None);
+    }
+
+    #[test]
+    fn a_multiline_message_becomes_one_line_with_its_strings_intact() {
+        let text = "{\r\n  \"jsonrpc\": \"2.0\",\n  \"params\": {\"text\": \"a\\nb\\r\"}\n}";
+        let line = one_line(text);
+        assert!(!line.contains(['\n', '\r']), "{line}");
+        assert_eq!(line.len(), text.len());
+        let before: serde_json::Value = serde_json::from_str(text).unwrap();
+        let after: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(after["params"]["text"], "a\nb\r");
+        let plain = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        assert!(matches!(one_line(plain), Cow::Borrowed(same) if same == plain));
     }
 
     #[test]
