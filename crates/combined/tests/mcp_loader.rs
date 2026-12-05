@@ -16,8 +16,8 @@ use combined::core::{
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
 use combined::model::SpaceId;
 use combined::ports::{
-    LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun, RunErrorCode, Trace,
-    TraceEntry, TraceKind, TraceOutcome,
+    LoaderEngineError, LoaderFailure, LoaderOutput, LoaderRequest, LoaderRun, RecordSchema,
+    RunErrorCode, Trace, TraceEntry, TraceKind, TraceOutcome,
 };
 use mcp_era::{assert_era, params_in, Era};
 use serde_json::{json, Value};
@@ -414,6 +414,7 @@ fn a_valid_run_answers_ok_with_counts_and_a_sample(era: Era) {
             allowed_cli: None,
             events: combined::ports::LoaderEvents::default(),
             may_stream: false,
+            record_schema: Some(RecordSchema::Registry("combine/log@1".into())),
         }]
     );
     let api = LoaderApi::returning(logs(0));
