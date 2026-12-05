@@ -37,22 +37,24 @@ mod terminals;
 pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
     CreateAndPlace, Detach, EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetPanel,
-    GetPanelResult, Hello, Input, ListTemplates, McpOpen, MutateLayout, PinPanel, RemoveTerminal,
-    ReopenPanel, ReportRender, RequestOwnership, Resize, Resume, SaveSetting, SendPrompt,
-    SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    GetPanelResult, Hello, ImageData, ImageFormat, Input, ListTemplates, McpOpen, MutateLayout,
+    PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, Resize,
+    Resume, SaveSetting, SendPrompt, SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout,
+    WatchTerminals, MAX_IMAGE_PASTE_BYTES,
 };
 pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, ExecutionManifest,
-    Facts, Fidelity, Gap, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed,
-    PanelCreated, PanelPinned, PanelReopened, PanelResult, PanelResultAppend, Panels,
+    Facts, Fidelity, Gap, ImagePasted, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved,
+    PanelClosed, PanelCreated, PanelPinned, PanelReopened, PanelResult, PanelResultAppend, Panels,
     PromptOutcome, PromptSent, Resized, Resumed, Resynced, SettingSaved, Spawned, Started,
     SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
 pub use frame::{
-    MAX_AUTOMATIC_REPLY, MAX_DATA_CHUNK, MAX_ERROR_DETAIL, MAX_FRAME_LEN, MAX_INPUT_CHUNK,
+    MAX_AUTOMATIC_REPLY, MAX_DATA_CHUNK, MAX_ERROR_DETAIL, MAX_FRAME_LEN, MAX_IMAGE_CHUNK,
+    MAX_INPUT_CHUNK,
 };
 pub use handshake::{
     answer_hello, check_welcome, client_handshake, daemon_handshake, HandshakeError,

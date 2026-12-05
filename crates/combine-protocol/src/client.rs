@@ -319,6 +319,32 @@ pub struct SendPrompt {
     pub text: String,
 }
 
+/// The most bytes of one pasted image.
+pub const MAX_IMAGE_PASTE_BYTES: u64 = 8_000_000;
+
+/// The format of a pasted image. Any other value is a malformed frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+/// Starts an image paste into the terminal `attachment` holds. `size` is the
+/// image's byte count; [`ImageData`] frames carrying `request` follow, in
+/// order, and the upload is complete when they add up to `size`. The daemon
+/// writes the image beside the terminal under a name it picks, and answers
+/// `image_pasted` carrying this `request`, or an `error` with
+/// `invalid_request`, `unknown_attachment`, `watch_only`, `not_owner`,
+/// `not_supported`, `unknown_terminal`, `remote_terminal` or `internal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteImage {
+    pub request: RequestId,
+    pub attachment: AttachmentId,
+    pub format: ImageFormat,
+    pub size: u64,
+}
+
 /// Takes an exited terminal off the host's list. The daemon answers
 /// `terminal_removed` carrying this `request`, or an `error` with
 /// `unknown_space`, `invalid_request`, `unknown_terminal`, `still_running`,
@@ -360,6 +386,16 @@ pub struct Input {
     pub bytes: Vec<u8>,
 }
 
+/// Image bytes for the [`PasteImage`] with that `request`: frame kind 5, never
+/// JSON. A caller with more than [`MAX_IMAGE_CHUNK`](crate::MAX_IMAGE_CHUNK)
+/// bytes splits them across frames, in order. Over the limit is an encode
+/// error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageData {
+    pub request: RequestId,
+    pub bytes: Vec<u8>,
+}
+
 /// An emulator's reply to a terminal query: frame kind 4, never JSON. The
 /// daemon drops one whose epoch or ownership generation is stale, with no
 /// error. Over [`MAX_AUTOMATIC_REPLY`](crate::MAX_AUTOMATIC_REPLY) bytes is an
@@ -372,8 +408,8 @@ pub struct AutomaticReply {
     pub bytes: Vec<u8>,
 }
 
-/// Every message a client sends. `Input` and `AutomaticReply` are binary
-/// frames; the rest are JSON control frames tagged by `type`.
+/// Every message a client sends. `Input`, `AutomaticReply` and `ImageData` are
+/// binary frames; the rest are JSON control frames tagged by `type`.
 ///
 /// There is no `Deserialize`: [`WireMessage::decode`](crate::WireMessage::decode)
 /// decodes each struct directly.
@@ -407,6 +443,7 @@ pub enum ClientMessage {
     ReopenPanel(ReopenPanel),
     EndTerminal(EndTerminal),
     SendPrompt(SendPrompt),
+    PasteImage(PasteImage),
     RemoveTerminal(RemoveTerminal),
     EndSubscription(EndSubscription),
     McpOpen(McpOpen),
@@ -416,11 +453,13 @@ pub enum ClientMessage {
     Input(Input),
     #[serde(skip)]
     AutomaticReply(AutomaticReply),
+    #[serde(skip)]
+    ImageData(ImageData),
 }
 
 impl ClientMessage {
-    /// The JSON `type` tag, or `"input"` / `"automatic_reply"` for the binary
-    /// messages.
+    /// The JSON `type` tag, or `"input"` / `"automatic_reply"` / `"image_data"`
+    /// for the binary messages.
     pub fn type_name(&self) -> &'static str {
         match self {
             Self::Hello(_) => "hello",
@@ -450,12 +489,14 @@ impl ClientMessage {
             Self::ReopenPanel(_) => "reopen_panel",
             Self::EndTerminal(_) => "end_terminal",
             Self::SendPrompt(_) => "send_prompt",
+            Self::PasteImage(_) => "paste_image",
             Self::RemoveTerminal(_) => "remove_terminal",
             Self::EndSubscription(_) => "end_subscription",
             Self::McpOpen(_) => "mcp_open",
             Self::Mcp(_) => "mcp",
             Self::Input(_) => "input",
             Self::AutomaticReply(_) => "automatic_reply",
+            Self::ImageData(_) => "image_data",
         }
     }
 }

@@ -39,6 +39,7 @@ const UNEXPECTED_PANEL: &str = "panel requests are answered by the server, not b
 const UNEXPECTED_TERMINAL_ACTION: &str =
     "end and remove requests are answered by the server, not by core";
 const UNEXPECTED_PROMPT: &str = "send_prompt is answered by the server, not by core";
+const UNEXPECTED_IMAGE_PASTE: &str = "paste_image is answered by the server, not by core";
 const UNEXPECTED_END_SUBSCRIPTION: &str = "end_subscription is answered by the server, not by core";
 const UNKNOWN_TERMINAL: &str = "unknown terminal";
 const ATTACH_FAILED: &str = "the backend could not attach";
@@ -573,6 +574,13 @@ impl Core {
                 Some(prompt.request),
                 None,
             ),
+            ClientMessage::PasteImage(paste) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_IMAGE_PASTE,
+                Some(paste.request),
+                None,
+            ),
             ClientMessage::EndSubscription(end) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,
@@ -587,8 +595,11 @@ impl Core {
                 Some(remove.request),
                 None,
             ),
-            // The server answers mcp_open and mcp, and records report_render itself (rpc/server.rs); they never reach core.
-            ClientMessage::McpOpen(_) | ClientMessage::ReportRender(_) | ClientMessage::Mcp(_) => {}
+            // The server answers mcp_open and mcp, records report_render itself and takes the image data of a paste_image (rpc/server.rs); they never reach core.
+            ClientMessage::McpOpen(_)
+            | ClientMessage::ReportRender(_)
+            | ClientMessage::Mcp(_)
+            | ClientMessage::ImageData(_) => {}
             ClientMessage::UnwatchLayout(_) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,
