@@ -1,5 +1,6 @@
 import type { Cursor, HostId, TermId } from '../model/ids';
 import { DEFAULT_LOOK, displayColours, sameTerminalLook, type TerminalLook } from '../model/look';
+import { PASTE_NOTICE_MS, prepareImagePaste } from '../model/imagePaste';
 import { sameSize, type TerminalSize, type TerminalStreamEvent } from '../model/terminal';
 import type { TerminalPort, TerminalStream } from '../ipc/terminalPort';
 import type {
@@ -25,6 +26,8 @@ export interface TerminalControllerOptions {
   createAdapter: XtermAdapterFactory;
   /** The terminal look; defaults to the default look's. `setLook` changes it later. */
   look?: TerminalLook;
+  /** Re-encodes an image that isn't PNG or JPEG as PNG; rejects when it can't. */
+  convertImage?: (image: Blob) => Promise<Blob>;
 }
 
 function errorText(cause: unknown): string {
@@ -87,6 +90,9 @@ export class TerminalController {
   private stopping: Promise<void> | null = null;
   private onHidden: (() => void) | null = null;
   private look: TerminalLook;
+  private pasteNotice: string | null = null;
+  private pasteBusy = false;
+  private pasteTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly options: TerminalControllerOptions) {
     this.look = options.look ?? DEFAULT_LOOK.terminal;
@@ -158,6 +164,10 @@ export class TerminalController {
     return this.view;
   }
 
+  getPasteNotice(): string | null {
+    return this.pasteNotice;
+  }
+
   /** Opens the panel stream. Callbacks and results of an older attempt are dropped. */
   private async open(): Promise<void> {
     this.attempt += 1;
@@ -196,6 +206,7 @@ export class TerminalController {
     await Promise.allSettled([...this.inFlight]);
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
+    this.clearPasteTimer();
     await this.stream?.close().catch(() => undefined);
   }
 
@@ -368,7 +379,79 @@ export class TerminalController {
       onFocusReport: (bytes) => forward({ kind: 'focusReport', bytes }),
       onFocus: () => forward({ kind: 'domFocus' }),
       onCellSize: (cell) => forward({ kind: 'cellSize', cell }),
+      onImagePaste: (image) => {
+        if (token === this.instanceToken) void this.pasteImage(image);
+      },
     };
+  }
+
+  /** One paste at a time. The path is typed through xterm only after the host has written the file. */
+  private async pasteImage(image: Blob): Promise<void> {
+    if (this.stopped) return;
+    if (this.pasteBusy) {
+      this.showPasteNotice("Can't paste an image: another image is still being pasted.", true);
+      return;
+    }
+    const target = this.machine.pasteTarget();
+    if ('refused' in target) {
+      this.showPasteNotice(
+        target.refused === 'notAttached'
+          ? "Can't paste an image: the terminal isn't attached."
+          : "Can't paste an image: this panel doesn't have input. Take input first.",
+        true,
+      );
+      return;
+    }
+    const stream = this.stream;
+    if (stream === null) {
+      this.showPasteNotice("Can't paste an image: the terminal isn't attached.", true);
+      return;
+    }
+    this.pasteBusy = true;
+    this.showPasteNotice('Pasting image…', false);
+    try {
+      const prepared = await prepareImagePaste(
+        image,
+        this.options.convertImage ?? (() => Promise.reject(new Error('no converter'))),
+      );
+      if ('refused' in prepared) {
+        this.showPasteNotice(prepared.refused, true);
+        return;
+      }
+      const path = await stream.pasteImage(target.attachment, prepared.format, prepared.bytes);
+      if (this.stopped) return;
+      this.adapter?.paste(path);
+      this.showPasteNotice(null, false);
+    } catch (cause) {
+      if (!this.stopped) {
+        this.showPasteNotice(`Couldn't paste the image: ${errorText(cause)}`, true);
+      }
+    } finally {
+      this.pasteBusy = false;
+    }
+  }
+
+  private showPasteNotice(notice: string | null, clears: boolean): void {
+    this.clearPasteTimer();
+    this.pasteNotice = notice;
+    if (clears && notice !== null) {
+      this.pasteTimer = setTimeout(() => {
+        this.pasteTimer = null;
+        this.pasteNotice = null;
+        this.notify();
+      }, PASTE_NOTICE_MS);
+    }
+    this.notify();
+  }
+
+  private clearPasteTimer(): void {
+    if (this.pasteTimer === null) return;
+    clearTimeout(this.pasteTimer);
+    this.pasteTimer = null;
+  }
+
+  private notify(): void {
+    for (const listener of [...this.listeners]) listener();
   }
 
   private startTimer(timer: TimerName, ms: number): void {

@@ -173,9 +173,9 @@ describe('TerminalPanel', () => {
   it('shows the reconnecting overlay while stale', async () => {
     const t = await mount();
     await goLive(t);
-    expect(screen.queryByRole('status')).toBeNull();
+    expect(screen.queryByText('reconnecting')).toBeNull();
     await t.emit(gapEvent(7, null));
-    expect(screen.getByRole('status').textContent).toBe('reconnecting');
+    expect(screen.getByText('reconnecting').closest('[role="status"]')).not.toBeNull();
     expect(document.querySelector('[data-dimmed="true"]')).not.toBeNull();
   });
 
@@ -346,5 +346,24 @@ describe('GoneTerminal', () => {
     expect(goneText('no-instance', 't')).toBe(
       "Terminal t can't be shown: the host doesn't say which terminal backend instance it runs.",
     );
+  });
+
+  it('shows a paste refusal in the status notice without moving focus or alerting', async () => {
+    const t = await mount();
+    await goLive(t, 8);
+    const before = document.activeElement;
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+    const notice = screen.getByTestId('terminal-paste-status');
+    expect(notice.getAttribute('role')).toBe('status');
+    expect(notice.textContent).toBe('');
+    act(() => t.fake.instances[0]!.emitImagePaste(new Blob([new Uint8Array(4)], { type: 'image/png' })));
+    await flush();
+    expect(notice.textContent).toBe(
+      "Can't paste an image: this panel doesn't have input. Take input first.",
+    );
+    expect(document.activeElement).toBe(before);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(focus).not.toHaveBeenCalled();
+    focus.mockRestore();
   });
 });

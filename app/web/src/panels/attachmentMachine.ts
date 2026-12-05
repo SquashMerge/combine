@@ -254,6 +254,13 @@ export class AttachmentMachine {
     );
   }
 
+  /** Who may paste an image: a connected, live attachment that owns input. Changes no state. */
+  pasteTarget(): { attachment: DecimalU64 } | { refused: 'notAttached' | 'notOwner' } {
+    if (!this.canSendBytes() || this.attachment === null) return { refused: 'notAttached' };
+    if (!this.isOwner()) return { refused: 'notOwner' };
+    return { attachment: this.attachment };
+  }
+
   private isOwner(): boolean {
     return this.attachment !== null && this.ownership?.owner === this.attachment;
   }

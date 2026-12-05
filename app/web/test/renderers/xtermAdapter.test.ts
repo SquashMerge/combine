@@ -77,6 +77,7 @@ interface Harness {
   replies: string[];
   focusReports: string[];
   focus: ReturnType<typeof vi.fn>;
+  images: Blob[];
   term: () => HTMLTextAreaElement;
 }
 
@@ -89,6 +90,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
   const replies: string[] = [];
   const focusReports: string[] = [];
   const focus = vi.fn();
+  const images: Blob[] = [];
   const callbacks: XtermCallbacks = {
     onInput: (b) => {
       inputs.push(decoder.decode(b));
@@ -98,6 +100,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
     onFocusReport: (b) => focusReports.push(decoder.decode(b)),
     onFocus: focus,
     onCellSize: (c) => cells.push(c),
+    onImagePaste: (image) => images.push(image),
   };
   const adapter = createXtermAdapter(host, { cols: 80, rows: 24 }, callbacks, look);
   return {
@@ -109,6 +112,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
     replies,
     focusReports,
     focus,
+    images,
     term: () => host.querySelector('textarea') as HTMLTextAreaElement,
   };
 }
@@ -195,7 +199,7 @@ describe('createXtermAdapter', () => {
   it('exposes no clear method', () => {
     const h = make();
     expect(Object.keys(h.adapter).sort()).toEqual(
-      ['applyLook', 'dispose', 'focus', 'hasFocus', 'renderer', 'resize', 'write'].sort(),
+      ['applyLook', 'dispose', 'focus', 'hasFocus', 'paste', 'renderer', 'resize', 'write'].sort(),
     );
     h.adapter.dispose();
   });
@@ -497,5 +501,67 @@ describe('createXtermAdapter', () => {
     expect(order[0]).toBe('queued');
     expect(order[1]).toBe('done:1');
     h.adapter.dispose();
+  });
+
+  describe('paste', () => {
+    function pasteEvent(data: { text?: string; files?: File[] }): ClipboardEvent {
+      const event = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent;
+      const files = data.files ?? [];
+      Object.defineProperty(event, 'clipboardData', {
+        value: {
+          getData: (type: string) => (type === 'text/plain' ? (data.text ?? '') : ''),
+          items: files.map((file) => ({ kind: 'file', type: file.type, getAsFile: () => file })),
+          files,
+        },
+      });
+      return event;
+    }
+
+    it('an image-only paste goes to onImagePaste, is prevented and is never input', () => {
+      const h = make();
+      const png = new File([new Uint8Array([1])], 'a.png', { type: 'image/png' });
+      const event = pasteEvent({ files: [png] });
+      h.term().dispatchEvent(event);
+      expect(h.images).toEqual([png]);
+      expect(event.defaultPrevented).toBe(true);
+      expect(h.inputs).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    it('a text-only paste is left to xterm', () => {
+      const h = make();
+      const event = pasteEvent({ text: 'hello' });
+      h.term().dispatchEvent(event);
+      expect(h.images).toEqual([]);
+      expect(event.defaultPrevented).toBe(false);
+      expect(h.inputs).toEqual(['hello']);
+      h.adapter.dispose();
+    });
+
+    it('a mixed text and image paste is left to xterm', () => {
+      const h = make();
+      const png = new File([new Uint8Array([1])], 'a.png', { type: 'image/png' });
+      const event = pasteEvent({ text: 'hello', files: [png] });
+      h.term().dispatchEvent(event);
+      expect(h.images).toEqual([]);
+      expect(event.defaultPrevented).toBe(false);
+      h.adapter.dispose();
+    });
+
+    it('stops listening after dispose', () => {
+      const h = make();
+      const term = h.term();
+      h.adapter.dispose();
+      const png = new File([new Uint8Array([1])], 'a.png', { type: 'image/png' });
+      term.dispatchEvent(pasteEvent({ files: [png] }));
+      expect(h.images).toEqual([]);
+    });
+
+    it('paste(text) goes through xterm as input', () => {
+      const h = make();
+      h.adapter.paste('/tmp/a.png');
+      expect(h.inputs).toEqual(['/tmp/a.png']);
+      h.adapter.dispose();
+    });
   });
 });

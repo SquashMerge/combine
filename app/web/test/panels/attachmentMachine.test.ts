@@ -308,3 +308,23 @@ describe('attachmentMachine display colours', () => {
     expect(effects.filter((effect) => effect.kind === 'startTimer')).toEqual([]);
   });
 });
+
+describe('attachmentMachine pasteTarget', () => {
+  it('answers notAttached before there is a live attachment', () => {
+    expect(new AttachmentMachine(TERM).pasteTarget()).toEqual({ refused: 'notAttached' });
+  });
+
+  it('answers notOwner for a live attachment that is not the owner, without changing state', () => {
+    const t = liveMachine();
+    t.ownership(4, 8);
+    const before = t.machine.view();
+    expect(t.machine.pasteTarget()).toEqual({ refused: 'notOwner' });
+    expect(t.machine.view()).toEqual(before);
+  });
+
+  it('answers the attachment for the owner', () => {
+    const t = liveMachine();
+    t.ownership(4, 7);
+    expect(t.machine.pasteTarget()).toEqual({ attachment: '7' });
+  });
+});

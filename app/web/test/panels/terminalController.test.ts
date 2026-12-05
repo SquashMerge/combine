@@ -1360,3 +1360,115 @@ describe('terminalController look', () => {
     ]);
   });
 });
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+}
+
+function image(size: number, type: string): Blob {
+  return new Blob([new Uint8Array(size).fill(1)], { type });
+}
+
+describe('terminalController image paste', () => {
+  async function ownerRig(convertImage?: (image: Blob) => Promise<Blob>) {
+    const port = new MemoryTerminalPort();
+    const fake = fakeXtermFactory();
+    const controller = new TerminalController({
+      port,
+      hostId: HOST_ID,
+      termId: TERM,
+      createAdapter: fake.factory,
+      convertImage,
+    });
+    const host = document.createElement('div');
+    await controller.start(host);
+    controller.setVisible(true);
+    const stream = port.streams[0]!;
+    stream.emit(attachedEvent(1, 7));
+    stream.emit(startedEvent(cursor(7, 1, 0)));
+    await Promise.resolve();
+    vi.advanceTimersByTime(16);
+    stream.emit(ownershipEvent(7, 1, 7));
+    return { controller, fake, stream, port };
+  }
+
+  it('the owner pastes: pasteImage, then the path through xterm with no Enter', async () => {
+    const t = await ownerRig();
+    t.fake.instances[0]!.emitImagePaste(image(4, 'image/png'));
+    expect(t.controller.getPasteNotice()).toBe('Pasting image…');
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([
+      { op: 'pasteImage', attachment: '7', format: 'png', bytes: new Uint8Array(4).fill(1) },
+    ]);
+    expect(t.fake.instances[0]!.pastes).toEqual(['/tmp/combine-paste-1.png']);
+    expect(t.controller.getPasteNotice()).toBeNull();
+    expect(t.fake.instances[0]!.focused).toBe(false);
+  });
+
+  it('converts a TIFF and sends it as png', async () => {
+    const t = await ownerRig(async () => image(2, 'image/png'));
+    t.fake.instances[0]!.emitImagePaste(image(9, 'image/tiff'));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([
+      { op: 'pasteImage', attachment: '7', format: 'png', bytes: new Uint8Array(2).fill(1) },
+    ]);
+  });
+
+  it('a rejecting converter refuses the image and sends nothing', async () => {
+    const t = await ownerRig(() => Promise.reject(new Error('no')));
+    t.fake.instances[0]!.emitImagePaste(image(9, 'image/tiff'));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBe(
+      "Can't paste this image: image/tiff isn't PNG or JPEG, and it couldn't be converted.",
+    );
+  });
+
+  it('an oversized image shows the size notice and sends nothing', async () => {
+    const t = await ownerRig();
+    t.fake.instances[0]!.emitImagePaste(image(8_000_001, 'image/png'));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBe(
+      "Can't paste this image: it's 8.0 MB; the limit is 8 MB.",
+    );
+  });
+
+  it("a non-owner's paste shows the take-input notice and sends nothing", async () => {
+    const t = await ownerRig();
+    t.stream.emit(ownershipEvent(7, 2, 8));
+    t.fake.instances[0]!.emitImagePaste(image(4, 'image/png'));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBe(
+      "Can't paste an image: this panel doesn't have input. Take input first.",
+    );
+  });
+
+  it('a second paste while one is in flight shows the busy notice', async () => {
+    const t = await ownerRig();
+    const held = t.stream.holdNext('pasteImage');
+    t.fake.instances[0]!.emitImagePaste(image(4, 'image/png'));
+    await settle();
+    t.fake.instances[0]!.emitImagePaste(image(4, 'image/png'));
+    expect(t.controller.getPasteNotice()).toBe(
+      "Can't paste an image: another image is still being pasted.",
+    );
+    held.resolve();
+    await settle();
+    expect(t.stream.commands('pasteImage')).toHaveLength(1);
+  });
+
+  it('a failed paste shows the error and a notice clears after 10 s', async () => {
+    const t = await ownerRig();
+    t.stream.rejectNext('pasteImage', 'host said no');
+    t.fake.instances[0]!.emitImagePaste(image(4, 'image/png'));
+    await settle();
+    expect(t.controller.getPasteNotice()).toBe("Couldn't paste the image: host said no");
+    expect(t.fake.instances[0]!.pastes).toEqual([]);
+    vi.advanceTimersByTime(9_999);
+    expect(t.controller.getPasteNotice()).not.toBeNull();
+    vi.advanceTimersByTime(1);
+    expect(t.controller.getPasteNotice()).toBeNull();
+  });
+});
