@@ -57,6 +57,9 @@ export class MemoryLookPort implements LookPort {
   private savesHeld = false;
   private readonly saveReleases: Array<() => void> = [];
   private baseline: { text: string; base: number } | null = null;
+  private readonly arrivals: Array<Promise<void>> = [];
+  private saveRepliesHeld = false;
+  private readonly saveReplyReleases: Array<() => void> = [];
   private lastBase = 0;
 
   constructor(options: MemoryLookOptions = {}) {
@@ -93,8 +96,29 @@ export class MemoryLookPort implements LookPort {
     for (const resolve of this.saveReleases.splice(0, count ?? this.saveReleases.length)) resolve();
   }
 
+  /** The next and later saves are written, but their replies stay pending until `releaseSaveReplies`. */
+  holdSaveReplies(): void {
+    this.saveRepliesHeld = true;
+  }
+
+  /** Lets every held save reply go, and stops holding them. */
+  releaseSaveReplies(): void {
+    this.saveRepliesHeld = false;
+    for (const resolve of this.saveReplyReleases.splice(0)) resolve();
+  }
+
   heldSaveCount(): number {
     return this.saveReleases.length;
+  }
+
+  /**
+   * The next settings load waits on its way, before it reaches the store and reads, until the returned
+   * function is called; later loads go on past it, as independent IPC requests can.
+   */
+  delayNextArrival(): () => void {
+    let arrive!: () => void;
+    this.arrivals.push(new Promise<void>((resolve) => (arrive = resolve)));
+    return arrive;
   }
 
   /** The base of the baseline held now, or null before any load. */
@@ -158,10 +182,12 @@ export class MemoryLookPort implements LookPort {
   }
 
   /**
-   * Reads the settings when called, as the file is read, and makes them the baseline then; a held load
-   * returns that snapshot on release.
+   * Reads the settings when it reaches the store (when called, unless its arrival is delayed), as the file
+   * is read, and makes them the baseline then; a held load returns that snapshot on release.
    */
   async loadAppSettings(): Promise<AppSettingsLoad> {
+    const arrival = this.arrivals.shift();
+    if (arrival !== undefined) await arrival;
     this.beforeLoad?.();
     const text = this.snapshotText();
     if (this.baseline?.text !== text) {
@@ -186,7 +212,9 @@ export class MemoryLookPort implements LookPort {
     this.error = null;
     this.lastBase += 1;
     this.baseline = { text: this.snapshotText(), base: this.lastBase };
-    return this.lastBase;
+    const written = this.lastBase;
+    if (this.saveRepliesHeld) await new Promise<void>((resolve) => this.saveReplyReleases.push(resolve));
+    return written;
   }
 
   async getHerdrLook(): Promise<HerdrLookReport> {

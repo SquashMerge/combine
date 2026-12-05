@@ -94,7 +94,8 @@ export interface PromptPort {
 export interface LookPort {
   /**
    * The stored settings (absent keys stay absent), why they could not be loaded, if they could not, and
-   * the base naming the snapshot they came from.
+   * the base naming the snapshot they came from. The store hands out a higher base for each new
+   * snapshot, so of two replies the one with the higher base is the one the store read later.
    */
   loadAppSettings(): Promise<AppSettingsLoad>;
   /**
