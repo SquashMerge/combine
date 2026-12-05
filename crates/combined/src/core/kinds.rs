@@ -1,0 +1,13 @@
+//! Panel kinds: the kind file's metamodel checks and hashes, the built-in `combine/` kinds
+//! compiled into the daemon, and the registry that resolves a `KindId` (SPEC.md, Panel kinds).
+//! Pure: no I/O; the built-in kinds are files compiled in.
+
+mod built_in;
+mod definition;
+mod registry;
+
+pub use built_in::{BUILT_IN_KINDS, BUILT_IN_KIND_MAJOR};
+pub use definition::{
+    parse_kind, Kind, KindError, KindRecord, KindRefusal, KindSelection, KIND_FILE_MAX_BYTES,
+};
+pub use registry::{KindNotFound, KindRegistry, RegisterRefusal};

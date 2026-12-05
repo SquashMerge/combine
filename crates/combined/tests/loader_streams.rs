@@ -111,6 +111,7 @@ fn loader(body: &str, extra: &str, may_stream: bool) -> LoaderRequest {
         allowed_cli: None,
         events: LoaderEvents::default(),
         may_stream,
+        record_schema: None,
     }
 }
 

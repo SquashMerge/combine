@@ -1,4 +1,4 @@
-# Combine — Spec (rev 82)
+# Combine — Spec (rev 83)
 
 Updated 2026-12-05
 
@@ -6,7 +6,7 @@ Combine is named for the combine harvester and for the verb: it combines every a
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
 
-**Changes from rev 81 (#268: paste a screenshot into a terminal tile):**
+**Changes from rev 82 (#268: paste a screenshot into a terminal tile):**
 
 - **Image paste.** A terminal tile pastes an image from the clipboard: the app sends the bytes to the terminal's host, the daemon writes them to a file beside the terminal, and the panel types that file's path into the terminal, as a pasted path (Terminal panel behavior, "Pasting an image"). It does it only when the clipboard holds no text, so a text paste is unchanged. The daemon never types the path: it only writes the file and answers with it.
 - **Formats and size.** PNG and JPEG go as they are; any other type the webview can decode is converted to PNG first, and one it can't is refused. An image is at most 8,000,000 bytes and never empty. The webview checks first, the app checks again, and the daemon enforces the limit.
@@ -16,9 +16,17 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 - **Where the files live and who removes them.** herdr-core keeps a paste file in its own per-terminal folder for `terminal.put`, and removes that folder with the terminal. Combine does no cleanup: it never deletes a paste file, and it keeps no list of them.
 - **Audit.** One line per backend write: `combined: paste_image terminal=<id> bytes=<n> result=written|failed`. It never holds the content, the name or the path.
 - **Security.** A screenshot can hold secrets. The image goes only to the terminal's own host and into herdr-core's folder for that terminal, and is readable by that user's account like any file the terminal's program writes. No hardening goes past the threat model (Security model, "Pasted images").
-- **Limits and questions.** The Limits table gains a `paste_image` row, and Open questions gains the three new in rev 82.
+- **Limits and questions.** The Limits table gains a `paste_image` row, and Open questions gains the three new in rev 83.
 - **The herdr-core run.** Two new audited lane tests, `image_put_lands_beside_the_terminal_on_herdr_core` and `image_paste_through_the_daemon_on_herdr_core`: 53 lines.
 - **Rule R.** With protocol 17 taken by this change, Rule R's `P_M4` now resolves to 18.
+
+**Changes from rev 81 (#215: the kind model, the built-in `combine/` kinds and the host validator):**
+
+- **Built-in kinds.** JSON files at `crates/combined/src/core/kinds/<kind>.json`, compiled into the daemon and listed by file name in `BUILT_IN_KINDS` (`crates/combined/src/core/kinds/built_in.rs`), the one place Rust names a kind; no Rust names a kind's fields. K1 ships two placeholders, `combine/placeholder-issues` and `combine/placeholder-notes`, which K4 #234's starter kinds replace. The kind model lives in core (`src/core/kinds.rs`, `src/core/kinds/`), and canonical JSON is written by `src/core/canonical.rs`.
+- **The kind file, as checked.** A member outside the kind file's shape, or outside `selection`'s or `paging`'s, is refused; `selection.value` and `paging.key` are JSON pointers (RFC 6901); a kind schema's 16 KiB is counted as compact JSON text.
+- **The host validator.** It checks a `load` run's result, not an `onLines` run's: each record of a bare array, or of an envelope whose `type` is the run's record type. It reports the first record its schema refuses as `invalid_output` with the record's index and pointer, before any other fault the checks after the run would find. An envelope whose `type` isn't the run's record type, a result over the result caps, and text that isn't JSON are left to the checks after the run, so those reports are unchanged.
+- **Kind-defined records after the run.** Their caps (8 KiB per record, 1,000 per table result, 960 KiB per result) land with K2 #216 and K3 #227, and their unique paging key with P1 #229; K1 checks such records against the kind's schema only.
+- No protocol change: version 16 is unchanged.
 
 **Changes from rev 80 (#275: Settings reads applied by the store's base):**
 
@@ -1853,8 +1861,8 @@ Starting values (M3-L1), revisited after real use.
 A panel kind is a data contract that several services can fill. The kind fixes the record schema, the selection a row sets, and how the client draws it. The service only decides where the data comes from. An issue list from GitHub, Jira or Linear is the same `issue-list` panel, with the same columns, keyboard handling and click-through, fed by a different plugin's loader.
 
 **Kinds are data, not code.**
-- Built-in `combine/` kinds are JSON data compiled into the daemon (K1 #215, K4 #234), planned at `crates/combined/src/core/kinds/<kind>.json`. A plugin declares its kinds as `kinds/<kind>.json` files inside the plugin (K2 #216). There is no host kind library and no `<daemon config>/kinds/`, and the daemon watches none.
-- A kind file is `{ "version": 1, "title", "description"?, "record", "selection"?, "paging"?, "view" }`, at most 65,536 bytes and 32 levels, and a repeated key is refused. It holds:
+- Built-in `combine/` kinds are JSON data compiled into the daemon (K1 #215, K4 #234), at `crates/combined/src/core/kinds/<kind>.json`, listed by file name in `BUILT_IN_KINDS` (`crates/combined/src/core/kinds/built_in.rs`); K1 ships placeholders, and K4's starter kinds replace them. A plugin declares its kinds as `kinds/<kind>.json` files inside the plugin (K2 #216). There is no host kind library and no `<daemon config>/kinds/`, and the daemon watches none.
+- A kind file is `{ "version": 1, "title", "description"?, "record", "selection"?, "paging"?, "view" }`, at most 65,536 bytes and 32 levels, and a repeated key is refused. A member outside this shape, or outside `selection`'s or `paging`'s, is refused; `selection.value` and `paging.key` are JSON pointers (RFC 6901). It holds:
   - `version`;
   - `title` and an optional `description`;
   - `record`, a registry record type's name (`combine/issue@1`, see Loader output) other than `combine/row@1` and `combine/series@1`, or the kind's own record schema in the same subset;
@@ -1862,7 +1870,7 @@ A panel kind is a data contract that several services can fill. The kind fixes t
   - optional `paging` (below);
   - `view`, written in the view language.
 - No Rust and no TypeScript names a kind or its fields:
-  - The daemon reserves the `combine/` namespace, as it reserves the plugin name `combine`, and otherwise treats a `KindId` as an opaque string. It carries a kind's definition and results as JSON.
+  - The daemon reserves the `combine/` namespace, as it reserves the plugin name `combine`, and otherwise treats a `KindId` as an opaque string. The one place Rust names a kind is `BUILT_IN_KINDS`, the table of built-in kind file names in `crates/combined/src/core/kinds/built_in.rs`; no Rust names a kind's fields. It carries a kind's definition and results as JSON.
   - The client's view renderer interprets the view language, the kind metamodel, and nothing kind-specific.
   - A kind's `record` may name one of Combine's registry record types (`combine/issue@1`). The daemon's Rust then checks records against that Combine-owned schema (see Loader output): it names the record type's fields, never the kind's. A kind with its own record schema is checked by the same Rust validator, generically.
 - Adding, changing or removing a plugin kind means installing its plugin again; a built-in kind changes only with a daemon release.
@@ -1874,9 +1882,9 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 - A panel that names a single renderer has no kind, and `create_panel`'s `kind` is refused for good from K2 (#216). `list_kinds` and `get_kind` are what K5 (#250) means by kinds for agents.
 
 **Kind-defined record schemas.** A kind's `record` may be its own schema instead of a registry type's name, in the closed subset of Loader output with an object-typed root.
-- A schema is at most 16 KiB of JSON text and 16 subschemas deep (the root is 1, and each schema under `properties` or `items` adds 1), with at most 64 properties per object, 64 `enum` values and a `pattern` of at most 1,024 bytes. `pattern` is compiled by Rust's `regex`, so lookaround and backreferences don't compile and an install refuses them. A kind definition is at most 64 KiB of JSON text and 32 levels.
+- A schema is at most 16 KiB of compact JSON text and 16 subschemas deep (the root is 1, and each schema under `properties` or `items` adds 1), with at most 64 properties per object, 64 `enum` values and a `pattern` of at most 1,024 bytes. `pattern` is compiled by Rust's `regex`, so lookaround and backreferences don't compile and an install refuses them. A kind definition is at most 64 KiB of JSON text and 32 levels.
 - Records of such a kind are at most 8 KiB each, 1,000 per table result and 960 KiB per result, 32 levels deep. The schema limits above (16 KiB, 16 deep, 64 properties per object, 64 `enum` values, a `pattern` of 1,024 bytes) also apply to `selection.schema`, which may have any root type, and to the payload schemas of plugin topics, which are object-rooted; the 8 KiB, 1,000 and 960 KiB caps are for records only.
-- The record type is named `<plugin>/<kind>@<major>`: it is the envelope `type` and the descriptor's `record_type`. Combine's own checks on such records are the caps, plus a unique key when the kind pages; there are no `links` or `ext` rules. A schema change changes both the kind hash and the contract hash.
+- The record type is named `<plugin>/<kind>@<major>`: it is the envelope `type` and the descriptor's `record_type`. Combine's own checks on such records are the caps, plus a unique key when the kind pages; there are no `links` or `ext` rules. These checks after the run land with K2 #216 and K3 #227, the unique key with P1 #229; K1 #215's host validator checks such records against the kind's schema only. A schema change changes both the kind hash and the contract hash.
 - The kind hash is the lowercase hex SHA-256 of the whole definition's canonical JSON. The contract hash is the same of `{"paging":P,"record":R,"selection":S}`, absent members `null`. Canonical JSON is the manifest's: compact, keys in byte order at every level, serde_json strings and `float_roundtrip` numbers.
 
 **Kinds across plugins.** A plugin's panel type may fill another plugin's kind. The panel's manifest records that kind's id, major, record, selection, paging and contract hash, and the comparison is its manifest hash, so a contract change makes the panel `untrusted`. A change to the kind's view, title or description keeps the manifest hash but changes the kind hash in the panel's effective input, so the panel validates its results again and runs again.
@@ -1909,7 +1917,7 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 
 - **Kind is optional.** Step 1 runs only when the panel declares a kind or its loader a record type. A panel that names a single renderer, such as a Mermaid diagram, has no record schema and starts at step 3.
 - **Errors.** A failure at any step is an error on the panel, with the step and the JSON pointer. It is never a broken view.
-- **Where each step runs.** With M4 (K1 #215, V2 #218), step 1 runs in the daemon's isolate: after `load` returns, the run harness calls the daemon's Rust schema validator as a host function, which the loader's code can't reach, for every record type (K1 #215), and the text it validates is the run's result. A registry type's result is checked again in Rust after the run, as today, with Combine's own checks (Loader output). The validator is Rust's because QuickJS's RegExp backtracks and the subset's `pattern` must not. Steps 2 and 3 run in the isolate, so validation works with no client attached. The client runs step 2 again to draw.
+- **Where each step runs.** With M4 (K1 #215, V2 #218), step 1 runs in the daemon's isolate: after `load` returns, the run harness calls the daemon's Rust schema validator as a host function, which the loader's code can't reach, for every record type (K1 #215), and the text it validates is the run's result. It checks each record of a bare array, or of an envelope whose `type` is the run's record type, and reports the first record its schema refuses as `invalid_output` with the record's index and pointer, before any other fault the checks after the run would find. An envelope whose `type` isn't the run's record type, a result over the result caps, and text that isn't JSON are left to the checks after the run. An `onLines` run isn't checked in the isolate; its records are checked after the run. A registry type's result is checked again in Rust after the run, as today, with Combine's own checks (Loader output). The validator is Rust's because QuickJS's RegExp backtracks and the subset's `pattern` must not. Steps 2 and 3 run in the isolate, so validation works with no client attached. The client runs step 2 again to draw.
 - **One binder.** The isolate and the client run the same binder: one pure, generic implementation of pointer resolution, item contexts, defaults and formatters. It ships as a single TypeScript module, compiled for the isolate and imported by the client. The source is `app/web/src/renderers/view/binder.ts`, one file with no imports (V1 #217). `tools/build-binder` compiles it with `app/web`'s TypeScript compiler into `crates/combined/src/adapters/loader/vendor/binder.js`, which is committed like Pele and embedded by the loader adapter (V2 #218), so the daemon never reads `app/web/`. `tools/build-binder --check` runs in `./tools/verify`.
   - A set of conformance fixtures pins its behaviour, so the two sides can't drift. Each fixture gives a view, records and the expected bound tree, and includes nested lists such as an issue's comments. The fixtures live in `app/web/test/fixtures/binder/`, read by the web tests and, as data, by a daemon test.
 - **Checking the view itself.** A kind's `view` (nodes, actions, bindings) is validated against the view-language schema in the isolate when the daemon loads the kind. An unknown node or action is a kind error. A plugin kind whose view fails makes its plugin `plugin_unavailable`, naming the kind, and other plugins' panels that fill it get `kind_missing`; Rust (the daemon and `combine`) checks the rest at install.
@@ -1930,7 +1938,7 @@ A panel kind is a data contract that several services can fill. The kind fixes t
   - Any edit to a plugin kind, its view included, is a reinstall: a new plugin hash, so that plugin's own panels need approval again. A built-in kind changes only with a daemon release.
   - The manifest of a panel that fills a kind holds the kind's contract (`record`, `selection` and `paging`), not its view, so a contract change suspends that panel until re-approved, in any plugin (Security model).
 
-**Starter kinds** (built in, compiled into the daemon; K1 #215, K4 #234):
+**Starter kinds** (built in, compiled into the daemon; K4 #234, replacing K1 #215's placeholders):
 
 | Kind | Record | View | Selection |
 | --- | --- | --- | --- |
@@ -2764,7 +2772,7 @@ crates/
     src/adapters/sources/           CLI runner (`CliRunner`) and stream runner (`StreamCliRunner`); and, from M4-M2 (#224), the MCP client for `ctx.mcp`
     src/adapters/loader/            JS runtimes: QuickJS (rquickjs); the vendored Pele and, from V2 (#218), the vendored binder (`vendor/binder.js`, built by `tools/build-binder`); the record-schema host validator (K1 #215); the DiagramCheck adapter; the LoaderEngine adapter (the loader isolate and the stream lane) and `@combine/loader`
     src/adapters/fs/                file store, git probe, project folder checks, scratch store, daemon config, host settings (settings.json watch), host trust (trust.json watch, plugin store), host ID, ID reservation, safe writes, watcher
-    src/core/                       spaces, attachment logs, ownership, panels, layout, space events, event delivery, loader output (record types, registry, checks), CLI sources (approval, args, cache, dedup, backoff, permits), streams (the stream lifecycle, its line limits and appends), plugins, the plugin listing and space settings edits, parameters, trust (the execution manifest and approvals) and the run scheduler, cache, generations
+    src/core/                       spaces, attachment logs, ownership, panels, layout, space events, event delivery, loader output (record types, registry, checks), kinds (the kind file's checks and hashes, the built-in `combine/` kinds and their registry), canonical JSON, CLI sources (approval, args, cache, dedup, backoff, permits), streams (the stream lifecycle, its line limits and appends), plugins, the plugin listing and space settings edits, parameters, trust (the execution manifest and approvals) and the run scheduler, cache, generations
     src/ports/                      traits core needs: TerminalBackend, GitProbe, SourceRunner, StreamRunner, CliSources, SettingsWatch, HostTrust, Monotonic, LoaderEngine, DiagramCheck, FileStore, ProjectDirs, ScratchStore, WallClock, CallerIdentity
     src/model/                      plain data shared by core, ports and adapters
     src/testing/                    in-memory fakes (backend, file store, diagram check, scratch store, wall clock, caller identity, source runner, stream runner, settings, host trust, held loader engine, monotonic clock), test helpers (wire client, short temp directories) and the in-process test daemon (`PanelServer`) that composes the server for the daemon's and the shim's tests (test-support feature)
@@ -2856,7 +2864,7 @@ An M0 spike proves terminal fidelity first; M2 is where the idea is proven. Each
 
 ## Open questions
 
-**New in rev 82 (image paste)**
+**New in rev 83 (image paste)**
 
 - [ ] Up to 8 MB of image data shares the host's one connection and can delay that host's input on a slow link. Should it be interleaved with other traffic?
 - [ ] Removing a paste file's folder with the terminal is cited from `hc schema`, not tested by the lane.

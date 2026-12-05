@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "title": "Issues (placeholder)",
+  "description": "A placeholder built-in kind; the starter kinds replace it.",
+  "record": "combine/issue@1",
+  "selection": {
+    "sets": "selected_issue",
+    "value": "/ref",
+    "schema": {"type":"object","additionalProperties":false,"required":["backend","site","scope","id"],"properties":{"backend":{"type":"string","minLength":1,"maxLength":32,"pattern":"^[a-z0-9][a-z0-9_.-]*$"},"site":{"type":"string","minLength":1,"maxLength":253,"pattern":"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"},"scope":{"type":"string","minLength":1,"maxLength":256},"id":{"type":"string","minLength":1,"maxLength":128}}}
+  },
+  "paging": { "mode": "snapshot", "key": "/ref" },
+  "view": {}
+}

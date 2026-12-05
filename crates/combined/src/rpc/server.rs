@@ -911,6 +911,7 @@ async fn run_order(
         allowed_cli: Some(allowed_cli),
         events,
         may_stream: descriptor.record_type == RecordType::Log,
+        record_schema: Some(descriptor.record_type.record_schema()),
     };
     match engine.run_scheduled(space.clone(), request, fence).await {
         Ok(run) => RunDone::Finished {

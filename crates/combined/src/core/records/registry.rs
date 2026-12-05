@@ -3,6 +3,7 @@
 use std::sync::OnceLock;
 
 use super::schema::{Schema, SchemaError};
+use crate::ports::RecordSchema;
 
 pub const ISSUE_STATES: [&str; 3] = ["Open", "InProgress", "Closed"];
 pub const PULL_REQUEST_STATES: [&str; 4] = ["Open", "Draft", "Merged", "Closed"];
@@ -46,6 +47,11 @@ impl RecordType {
             RecordType::Log => "combine/log@1",
             RecordType::Series => "combine/series@1",
         }
+    }
+
+    /// The schema the host validator checks a run of this type with.
+    pub fn record_schema(self) -> RecordSchema {
+        RecordSchema::Registry(self.name().to_owned())
     }
 
     /// The name without its namespace and version.

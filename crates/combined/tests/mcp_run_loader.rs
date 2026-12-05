@@ -137,6 +137,47 @@ export default async function load(ctx) {
 
 both_eras!(a_string_cut_inside_an_emoji_names_its_record_and_pointer);
 
+fn the_host_validator_reports_a_refused_record_before_the_checks_after_the_run(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let source = r#"export default async function load(ctx) {
+  return { type: "combine/log@1", records: [{ at: 5, text: 5 }], as_of: "2999-01-01T00:00:00Z" };
+}"#;
+    let run = wire.tool("run_loader", log_arguments(source));
+    assert!(!run.is_error, "{:?}", run.body);
+    assert_eq!(run.body["outcome"], "failed");
+    let error = &run.body["error"];
+    assert_eq!(error["code"], "invalid_output");
+    assert_eq!(error["index"], 0);
+    assert_eq!(error["pointer"], "/at");
+    assert_eq!(
+        error["message"],
+        "record 0: the value at the pointer must be a string"
+    );
+    assert_eq!(error["loader_message"], Value::Null);
+}
+
+both_eras!(the_host_validator_reports_a_refused_record_before_the_checks_after_the_run);
+
+fn an_envelope_of_another_record_type_is_still_reported_at_type(era: Era) {
+    let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
+    let source = r#"export default async function load(ctx) {
+  return { type: "combine/issue@1", records: [{ at: 5, text: 5 }] };
+}"#;
+    let run = wire.tool("run_loader", log_arguments(source));
+    assert!(!run.is_error, "{:?}", run.body);
+    assert_eq!(run.body["outcome"], "failed");
+    let error = &run.body["error"];
+    assert_eq!(error["code"], "invalid_output");
+    assert_eq!(error["index"], Value::Null);
+    assert_eq!(error["pointer"], "/type");
+    assert_eq!(
+        error["message"],
+        "the value at the pointer must be the declared record type, combine/log@1"
+    );
+}
+
+both_eras!(an_envelope_of_another_record_type_is_still_reported_at_type);
+
 fn a_result_nested_too_deep_to_write_says_so_not_a_cycle(era: Era) {
     let (_rig, mut wire) = rig_and_wire(LoaderLimits::default(), era);
     let source = r#"export default async function load(ctx) {

@@ -1803,6 +1803,7 @@ impl McpServer {
             allowed_cli: None,
             events: LoaderEvents::default(),
             may_stream: false,
+            record_schema: Some(descriptor.record_type.record_schema()),
         };
         let (run, report) = match &lines {
             Some(lines) => {

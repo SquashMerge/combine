@@ -18,6 +18,7 @@ use rquickjs::{Context, Ctx, Error, FromJs, Function, Module, Object, Promise, R
 
 use super::combine_loader::{COMBINE_LOADER_NAME, COMBINE_LOADER_SOURCE};
 use super::engine::{JS_STACK_LIMIT, OOM_MARGIN};
+use super::host_validator::HostValidator;
 use super::loader_engine::{classify, Caught, Ending, LoaderLimits, Raw, Settled, Stage};
 use crate::core::{on_answer, select_recent, OnAnswer};
 use crate::model::SpaceId;
@@ -37,7 +38,9 @@ use crate::ports::{
 /// parsed lines. The limits in `events.recent` are `EVENTS_KEEP_DEFAULT`,
 /// `EVENTS_KEEP_MAX` and `ON_EVENT_MAX`. The runner answers a promise of the loader's
 /// result as JSON text: `undefined` for no value, `null` when writing it ran out of stack,
-/// `false` for anything else JSON can't hold.
+/// `false` for anything else JSON can't hold. Its ninth argument, `recordCheck`, is the host
+/// validator's function or `null`: when it isn't `null`, the runner calls it once with the text
+/// `JSON.stringify` gave, and answers that same text.
 ///
 /// It first replaces the builtins whose native code QuickJS can't interrupt and that a loader
 /// can do without: `normalize` throws, and `localeCompare` compares code points in JS, which the
@@ -175,7 +178,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
-  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText) {
+  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck) {
     const triggered = parse(eventText);
     let event = null;
     if (triggered !== null) {
@@ -196,13 +199,16 @@ const RUNNER_SOURCE: &str = r#"(function () {
     const lines = linesText === null ? null : deepFreeze(parse(linesText));
     const started = apply(then, resolve(undefined), [() => (lines === null ? load(ctx) : load(ctx, lines))]);
     return apply(then, started, [(result) => {
+      let text;
       try {
-        return stringify(result);
+        text = stringify(result);
       } catch (error) {
         if (error instanceof Internal && error.message === "out of memory") throw error;
         if (error instanceof Range && error.message === "Maximum call stack size exceeded") return null;
         return false;
       }
+      if (recordCheck !== null && typeof text === "string") recordCheck(text);
+      return text;
     }]);
   };
 })()
@@ -646,6 +652,7 @@ fn run_in<'js>(
     host: CliHost,
     events: EventsHost,
     lines: Option<&str>,
+    validator: Option<Rc<HostValidator>>,
 ) -> Raw {
     let mut options = EvalOptions::default();
     options.global = true;
@@ -685,6 +692,15 @@ fn run_in<'js>(
         move |topics: String, limit: usize| -> Option<String> { events.recent(&topics, limit) }
     }) {
         Ok(recent) => recent,
+        Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
+    };
+    let record_check = match validator {
+        Some(validator) => Function::new(ctx.clone(), move |text: String| validator.check(text))
+            .map(|check| check.into_value()),
+        None => Ok(Value::new_null(ctx.clone())),
+    };
+    let record_check = match record_check {
+        Ok(check) => check,
         Err(error) => return Raw::Threw(Stage::Setup, caught_from(ctx, error)),
     };
     #[cfg(test)]
@@ -747,7 +763,7 @@ fn run_in<'js>(
         },
         None => Value::new_null(ctx.clone()),
     };
-    let mut arguments = Args::new(ctx.clone(), 8);
+    let mut arguments = Args::new(ctx.clone(), 9);
     let pushed = arguments
         .push_arg(load)
         .and_then(|()| arguments.push_arg(request.params.as_str()))
@@ -756,7 +772,8 @@ fn run_in<'js>(
         .and_then(|()| arguments.push_arg(on))
         .and_then(|()| arguments.push_arg(recent))
         .and_then(|()| arguments.push_arg(stream))
-        .and_then(|()| arguments.push_arg(lines_arg));
+        .and_then(|()| arguments.push_arg(lines_arg))
+        .and_then(|()| arguments.push_arg(record_check));
     if let Err(error) = pushed {
         return Raw::Threw(Stage::Setup, caught_from(ctx, error));
     }
@@ -819,6 +836,12 @@ impl IsolateState {
         space: Option<SpaceId>,
         lines: Option<&str>,
     ) -> Result<(LoaderOutput, Trace, Option<StreamRequest>), LoaderEngineError> {
+        let validator = match (&request.record_schema, lines) {
+            (Some(schema), None) => Some(Rc::new(
+                HostValidator::new(schema).map_err(LoaderEngineError::Unavailable)?,
+            )),
+            _ => None,
+        };
         self.rebuild_if_needed();
         let Some(runtime) = self.runtime.take() else {
             return Err(LoaderEngineError::Unavailable(
@@ -861,7 +884,8 @@ impl IsolateState {
             events: request.events.clone(),
             record: Rc::clone(&record),
         };
-        let mut raw = context.with(|ctx| run_in(&ctx, request, host, events, lines));
+        let mut raw =
+            context.with(|ctx| run_in(&ctx, request, host, events, lines, validator.clone()));
         let mut record = std::mem::take(&mut *record.borrow_mut());
         if record.refused_not_approved {
             record.trace.note_refused_not_approved();
@@ -880,12 +904,15 @@ impl IsolateState {
         drop(context);
         runtime.rt.run_gc();
         let interrupted = late || runtime.interrupted.load(Ordering::Relaxed);
-        let (output, ending) = classify(raw, interrupted, heap_near_limit, &limits);
+        let (mut output, ending) = classify(raw, interrupted, heap_near_limit, &limits);
+        if let Some(validator) = &validator {
+            output = validator.verdict(output);
+        }
         if ending == Ending::Keep && !runtime.rt.is_job_pending() {
             self.runtime = Some(runtime);
         }
         let stream = match (&output, record.stream) {
-            (LoaderOutput::Failed(_), _) | (_, None) => None,
+            (LoaderOutput::Failed(_) | LoaderOutput::Refused(_), _) | (_, None) => None,
             (_, Some(spec)) => Some(StreamRequest {
                 spec,
                 on_lines: record.on_lines,
@@ -901,7 +928,7 @@ mod tests {
 
     use super::super::serial;
     use super::*;
-    use crate::ports::{LoaderFailure, NoCliSources, RunErrorCode};
+    use crate::ports::{LoaderFailure, NoCliSources, RecordRefusal, RecordSchema, RunErrorCode};
 
     const GOOD: &str = "export default async function load(ctx) { return []; }";
 
@@ -912,6 +939,7 @@ mod tests {
             allowed_cli: None,
             events: LoaderEvents::default(),
             may_stream: false,
+            record_schema: None,
         }
     }
 
@@ -1084,5 +1112,237 @@ mod tests {
         for (name, kind) in kinds {
             assert_eq!(kind, "undefined", "{name}");
         }
+    }
+
+    const KEY_SCHEMA: &str = r#"{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}"#;
+
+    fn kind_schema() -> RecordSchema {
+        RecordSchema::Kind {
+            record_type: "acme/note@1".to_owned(),
+            schema: Arc::from(KEY_SCHEMA),
+        }
+    }
+
+    fn checked(
+        state: &mut IsolateState,
+        source: &str,
+        record_schema: Option<RecordSchema>,
+    ) -> LoaderOutput {
+        let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+        let request = LoaderRequest {
+            record_schema,
+            ..request(source)
+        };
+        state
+            .run(&request, &sources, None)
+            .expect("the engine runs")
+            .0
+    }
+
+    fn refused(output: LoaderOutput) -> RecordRefusal {
+        match output {
+            LoaderOutput::Refused(refusal) => refusal,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_host_validator_refuses_a_record_its_schema_refuses() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = checked(
+            &mut state,
+            "export default async function load(ctx) { return [{ key: 5 }]; }",
+            Some(kind_schema()),
+        );
+        let refusal = refused(output);
+        assert_eq!(refusal.index, Some(0));
+        assert_eq!(refusal.pointer, "/key");
+        assert_eq!(
+            refusal.summary,
+            "record 0: the value at the pointer must be a string"
+        );
+    }
+
+    #[test]
+    fn the_validated_text_is_the_text_the_run_returns() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = checked(
+            &mut state,
+            "export default async function load(ctx) { return [{ key: \"a\" }]; }",
+            Some(kind_schema()),
+        );
+        assert_eq!(returned(output), r#"[{"key":"a"}]"#);
+    }
+
+    #[test]
+    fn a_loader_that_replaces_json_stringify_is_still_checked() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = checked(
+            &mut state,
+            r#"export default async function load(ctx) {
+  JSON.stringify = () => '[{"key":"fine"}]';
+  return [{ key: 5 }];
+}"#,
+            Some(kind_schema()),
+        );
+        assert_eq!(refused(output).pointer, "/key");
+    }
+
+    #[test]
+    fn a_loader_that_replaces_promise_then_is_checked_on_what_it_returns() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = checked(
+            &mut state,
+            r#"export default async function load(ctx) {
+  Promise.prototype.then = function () { return this; };
+  return [{ key: 5 }];
+}"#,
+            Some(kind_schema()),
+        );
+        match output {
+            LoaderOutput::Refused(refusal) => assert_eq!(refusal.pointer, "/key"),
+            LoaderOutput::Failed(_) => {}
+            other => panic!("a replaced then let a result through unchecked: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_to_json_is_called_once_and_its_one_answer_is_checked_and_returned() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = checked(
+            &mut state,
+            r#"export default async function load(ctx) {
+  let calls = 0;
+  return { toJSON() { calls += 1; return calls === 1 ? [{ key: "once" }] : [{ key: 5 }]; } };
+}"#,
+            Some(kind_schema()),
+        );
+        assert_eq!(returned(output), r#"[{"key":"once"}]"#);
+    }
+
+    #[test]
+    fn loader_code_cannot_reach_the_host_validator() {
+        let _serial = serial();
+        let probe = r#"export default async function load(ctx) {
+  return { names: Object.getOwnPropertyNames(globalThis).sort(), recordCheck: typeof recordCheck, ctx: Object.keys(ctx).sort() };
+}"#;
+        let without = returned(checked(&mut IsolateState::new(low()), probe, None));
+        let with = returned(checked(
+            &mut IsolateState::new(low()),
+            probe,
+            Some(kind_schema()),
+        ));
+        assert_eq!(without, with);
+        let seen: serde_json::Value = serde_json::from_str(&with).expect("JSON");
+        assert_eq!(seen["recordCheck"], "undefined");
+        assert_eq!(
+            seen["ctx"],
+            serde_json::json!(["cli", "event", "events", "params"])
+        );
+    }
+
+    #[test]
+    fn a_lines_run_does_not_call_the_host_validator() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+        let request = LoaderRequest {
+            record_schema: Some(kind_schema()),
+            ..request(
+                "export default async function load(ctx) { return []; }\n\
+                 export async function onLines(ctx, lines) { return [{ key: 5 }]; }",
+            )
+        };
+        let (output, _, _) = state
+            .run_streaming(&request, &sources, None, Some("[]"))
+            .expect("the engine runs");
+        assert_eq!(returned(output), r#"[{"key":5}]"#);
+    }
+
+    #[test]
+    fn a_run_with_no_record_schema_is_unchanged() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = checked(
+            &mut state,
+            "export default async function load(ctx) { return [{ key: 5 }]; }",
+            None,
+        );
+        assert_eq!(returned(output), r#"[{"key":5}]"#);
+    }
+
+    #[test]
+    fn a_registry_record_schema_uses_the_shipped_schema() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let schema = Some(RecordSchema::Registry("combine/log@1".to_owned()));
+        let output = checked(
+            &mut state,
+            "export default async function load(ctx) { return [{ at: 5, text: 5 }]; }",
+            schema.clone(),
+        );
+        let refusal = refused(output);
+        assert_eq!(refusal.index, Some(0));
+        assert_eq!(refusal.pointer, "/at");
+        let output = checked(
+            &mut state,
+            r#"export default async function load(ctx) { return [{ at: "2026-01-01T00:00:00Z", text: "x" }]; }"#,
+            schema,
+        );
+        assert_eq!(
+            returned(output),
+            r#"[{"at":"2026-01-01T00:00:00Z","text":"x"}]"#
+        );
+    }
+
+    #[test]
+    fn an_envelope_of_another_type_is_returned_for_the_checks_after_the_run() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = checked(
+            &mut state,
+            r#"export default async function load(ctx) { return { type: "combine/issue@1", records: [{ key: 5 }] }; }"#,
+            Some(kind_schema()),
+        );
+        assert_eq!(
+            returned(output),
+            r#"{"type":"combine/issue@1","records":[{"key":5}]}"#
+        );
+    }
+
+    #[test]
+    fn an_unusable_record_schema_fails_closed_before_the_loader_runs() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+        for schema in [
+            RecordSchema::Registry("combine/nothing@1".to_owned()),
+            RecordSchema::Kind {
+                record_type: "acme/note@1".to_owned(),
+                schema: Arc::from("not json"),
+            },
+            RecordSchema::Kind {
+                record_type: "acme/note@1".to_owned(),
+                schema: Arc::from(r#"{"type":"string"}"#),
+            },
+        ] {
+            let request = LoaderRequest {
+                record_schema: Some(schema),
+                ..request(GOOD)
+            };
+            let error = state
+                .run(&request, &sources, None)
+                .expect_err("the run is refused");
+            assert!(
+                matches!(error, LoaderEngineError::Unavailable(_)),
+                "{error:?}"
+            );
+        }
+        assert_eq!(state.builds, 0);
     }
 }

@@ -5,6 +5,7 @@ mod cli_settings;
 mod content_hash;
 mod event_trigger;
 mod events;
+mod kind_id;
 mod layout;
 mod panel;
 mod plugin_manifest;
@@ -31,6 +32,7 @@ pub use event_trigger::{
     parse_on_event, EventTrigger, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX, ON_EVENT_MAX,
 };
 pub use events::{BusEvent, EventCursor, EventSource, Provenance};
+pub use kind_id::{valid_kind_name, KindId};
 pub use layout::{
     InvalidId, LayoutRevision, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId,
     ACTIVE_TERMINAL_TAB,
