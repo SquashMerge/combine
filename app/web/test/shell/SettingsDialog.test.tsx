@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppSettings } from '../../src/model/appSettings';
 import type { HerdrLook, HerdrLookReport } from '../../src/model/herdrLook';
+import { presetFile } from '../../src/model/theme';
 import { SettingsDialog } from '../../src/shell/SettingsDialog';
 import { type LookController, createLookController } from '../../src/shell/lookController';
 import { FakeMediaQuery } from '../support/fakeMediaQuery';
@@ -362,6 +363,48 @@ describe('SettingsDialog', () => {
     expect(dialog.contains(document.activeElement)).toBe(true);
     fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  /** What a browser does with Enter on the focused element: a focused button is clicked. */
+  function pressEnter(): void {
+    const focused = document.activeElement;
+    fireEvent.keyDown(focused as Element, { key: 'Enter' });
+    if (focused instanceof HTMLButtonElement) fireEvent.click(focused);
+  }
+
+  it('deleting one of several custom themes from its editor moves the focus to the theme selector', async () => {
+    const onClose = vi.fn();
+    const look = await open(new MemoryLookPort({ settings: { version: 1, follow_herdr: false } }), onClose);
+    fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
+    expect(Object.keys(look.getState().settings.themes ?? {}).sort()).toEqual(['custom', 'custom-2']);
+    expect((screen.getByLabelText('Custom theme') as HTMLSelectElement).value).toBe('custom-2');
+    const remove = screen.getByRole('button', { name: 'Delete theme' });
+    remove.focus();
+    fireEvent.click(remove);
+    expect(Object.keys(look.getState().settings.themes ?? {})).toEqual(['custom']);
+    // The editor now shows `custom`; its Delete button must not hold the focus.
+    expect(screen.getByRole('button', { name: 'Delete theme' })).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByLabelText('Theme'));
+    pressEnter();
+    expect(Object.keys(look.getState().settings.themes ?? {})).toEqual(['custom']);
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('a focused Customize that the theme limit disables hands the focus to an enabled control in the sheet', async () => {
+    const themes = Object.fromEntries(
+      Array.from({ length: 15 }, (_, index) => [`mine-${index}`, presetFile('ink')]),
+    );
+    await open(new MemoryLookPort({ settings: { version: 1, follow_herdr: false, themes } }));
+    const customize = screen.getByRole('button', { name: 'Customize' });
+    customize.focus();
+    fireEvent.click(customize);
+    expect(customize.matches(':disabled')).toBe(true);
+    const dialog = screen.getByRole('dialog', { name: 'Settings' });
+    const active = document.activeElement as Element;
+    expect(dialog.contains(active)).toBe(true);
+    expect(active.matches(':disabled')).toBe(false);
   });
 
   it("a deleted theme's invalid draft does not come back with a new theme of the same name", async () => {

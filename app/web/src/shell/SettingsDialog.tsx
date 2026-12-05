@@ -79,9 +79,12 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
   const follow = useRef<HTMLInputElement>(null);
   const reset = useRef<HTMLButtonElement>(null);
   const themeSection = useRef<HTMLElement>(null);
-  // Set when Delete theme may remove the editor holding the focus; the next render moves the focus to the
-  // theme selector if it was lost.
+  const editor = useRef<HTMLElement>(null);
+  // Set when Delete theme runs while the focus is in the custom theme editor: the next render moves the
+  // focus to the theme selector, whether the editor went or now shows another theme.
   const refocusTheme = useRef(false);
+  // True while the sheet holds the focus because the form is gated; when the gate opens, a control takes it.
+  const sheetHolds = useRef(false);
   const titleId = useId();
   const { settings, settingsError, saveError, herdr, loading } = state;
   const locked = settingsError !== null;
@@ -99,30 +102,39 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
     };
   }, [controller]);
 
-  // While the read is in flight the controls are disabled and the sheet itself holds the focus. Once it
-  // settles, the focus moves to Follow herdr, or to Reset when a load error disables the rest. A recovery
-  // removes the focused Reset button; the focus moves back to the first enabled control, so Escape and
-  // Tab still work.
+  // Runs after every render, so the focus never stays lost after a structural change: a control that held
+  // it was removed (Reset after a recovery, the editor after Delete theme), was disabled (the form gated,
+  // Customize at the theme limit), or was reused for something else (the editor showing another theme).
+  // - Delete theme from the editor: the theme selector.
+  // - While gated: the sheet itself, so Escape and the Tab trap still work.
+  // - When the gate opens on the sheet, or the focus was lost: Reset while the file can't be loaded,
+  //   otherwise the first enabled control.
+  // Focus on an enabled control in the sheet, or on the sheet after a click on it, is left alone.
   useEffect(() => {
     const sheet = dialog.current;
     if (sheet === null) return;
+    if (refocusTheme.current) {
+      refocusTheme.current = false;
+      const selector = themeSection.current?.querySelector<HTMLElement>('select:not(:disabled)');
+      if (selector) {
+        selector.focus();
+        return;
+      }
+    }
     const active = document.activeElement;
-    const onControl = active !== null && active !== sheet && sheet.contains(active) && !active.matches(':disabled');
-    if (onControl) return;
-    if (gated) sheet.focus();
-    else if (locked) reset.current?.focus();
+    // The sheet is modal: focus anywhere outside it, or on a disabled control in it, counts as lost.
+    const lost =
+      active === null || !sheet.contains(active) || (active !== sheet && active.matches(':disabled'));
+    const parked = active === sheet && sheetHolds.current;
+    if (!lost && !parked) return;
+    if (gated) {
+      sheet.focus();
+      sheetHolds.current = true;
+      return;
+    }
+    sheetHolds.current = false;
+    if (locked) reset.current?.focus();
     else tabStops(sheet)[0]?.focus();
-  }, [locked, gated]);
-
-  // Runs after every render: when Delete theme removed the focused editor, the theme selector takes the
-  // focus, so Escape and Tab still reach the sheet.
-  useEffect(() => {
-    if (!refocusTheme.current) return;
-    refocusTheme.current = false;
-    const sheet = dialog.current;
-    const active = document.activeElement;
-    if (sheet === null || (active !== null && active !== document.body && sheet.contains(active))) return;
-    themeSection.current?.querySelector<HTMLElement>('select')?.focus();
   });
 
   /** Applies `build` to the newest settings, unless the read is in flight or the result is invalid. */
@@ -173,7 +185,8 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
     const own = (key: string): boolean => key.startsWith(`themes.${name}.`);
     setDrafts((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !own(key))));
     setErrors((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !own(key))));
-    refocusTheme.current = true;
+    const active = document.activeElement;
+    refocusTheme.current = active !== null && editor.current?.contains(active) === true;
     commit('theme', (base) => {
       const { [name]: _removed, ...rest } = base.themes ?? {};
       const next: AppSettings = { ...base };
@@ -461,7 +474,7 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
           </section>
 
           {editedName !== null && edited !== undefined && (
-            <section>
+            <section ref={editor}>
               <h3>Custom theme</h3>
               <div className="settings-row">
                 <label>

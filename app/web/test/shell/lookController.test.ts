@@ -397,6 +397,77 @@ describe('createLookController', () => {
     expect(port.settings).toEqual(look.getState().settings);
   });
 
+  it('a reload a listener starts as the gate closes gets its own number; the newest read wins', async () => {
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    const look = make(port);
+    await look.ready;
+    let nested: Promise<void> | null = null;
+    look.subscribe(() => {
+      if (look.getState().loading && nested === null) nested = look.reload();
+    });
+    // The second read sees an edit made outside Combine; replies come back newest first.
+    let loads = 0;
+    port.beforeLoad = () => {
+      loads += 1;
+      if (loads === 2) port.settings = { version: 1, follow_herdr: false, theme: 'moss' };
+    };
+    port.holdLoads();
+    const outer = look.reload();
+    expect(nested).not.toBeNull();
+    await vi.waitFor(() => expect(port.heldCount()).toBe(4));
+    port.releaseLast(2);
+    await vi.waitFor(() => expect(look.getState().settings.theme).toBe('moss'));
+    port.release();
+    await Promise.all([outer, nested]);
+    expect(look.getState().loading).toBe(false);
+    expect(look.getState().settings.theme).toBe('moss');
+    expect(port.settings.theme).toBe('moss');
+    look.updateSettings((current) => ({ ...current, font_size: 18 }));
+    await look.flush();
+    expect(look.getState().saveError).toBeNull();
+    expect(port.settings).toEqual({ version: 1, follow_herdr: false, theme: 'moss', font_size: 18 });
+  });
+
+  it("a reload a listener starts as a Reset closes the gate reads after the Reset's write", async () => {
+    const port = new MemoryLookPort({ error: 'settings.version: must be 1' });
+    const look = make(port);
+    await look.ready;
+    let nested: Promise<void> | null = null;
+    look.subscribe(() => {
+      if (look.getState().loading && nested === null) nested = look.reload();
+    });
+    port.holdLoads();
+    const reset = look.resetSettings();
+    expect(nested).not.toBeNull();
+    await reset;
+    look.updateSettings((current) => ({ ...current, theme: 'paper' }));
+    port.release();
+    await nested;
+    await look.flush();
+    expect(look.getState().loading).toBe(false);
+    expect(look.getState().settingsError).toBeNull();
+    expect(look.getState().saveError).toBeNull();
+    expect(look.getState().settings).toEqual({ version: 1, theme: 'paper' });
+    expect(port.settings).toEqual(look.getState().settings);
+  });
+
+  it('a listener that edits as it hears an edit builds on that edit, and both are saved', async () => {
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false } });
+    const look = make(port);
+    await look.ready;
+    let chained = false;
+    look.subscribe(() => {
+      if (look.getState().settings.theme === 'paper' && !chained) {
+        chained = true;
+        look.updateSettings((current) => ({ ...current, font_size: 18 }));
+      }
+    });
+    look.updateSettings((current) => ({ ...current, theme: 'paper' }));
+    await look.flush();
+    expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'paper', font_size: 18 });
+    expect(port.settings).toEqual(look.getState().settings);
+  });
+
   it('dispose stops listening', async () => {
     const media = new FakeMediaQuery(true);
     const port = new MemoryLookPort();

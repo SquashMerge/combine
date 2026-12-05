@@ -42,6 +42,8 @@ export class MemoryLookPort implements LookPort {
   readonly saves: RecordedSave[] = [];
   /** The base each save named, accepted or not. */
   readonly saveBases: number[] = [];
+  /** Called as each settings load starts, before it reads; a test can edit `settings` here. */
+  beforeLoad: (() => void) | null = null;
   settings: AppSettings;
   error: string | null;
   herdr: HerdrLookReport;
@@ -160,6 +162,7 @@ export class MemoryLookPort implements LookPort {
    * returns that snapshot on release.
    */
   async loadAppSettings(): Promise<AppSettingsLoad> {
+    this.beforeLoad?.();
     const text = this.snapshotText();
     if (this.baseline?.text !== text) {
       this.lastBase += 1;
