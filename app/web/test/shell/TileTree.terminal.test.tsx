@@ -98,6 +98,7 @@ function tree(
             panels: {
               session: 1,
               connected: true,
+              authoritative: true,
               list: {
                 space: '/work',
                 panels: [

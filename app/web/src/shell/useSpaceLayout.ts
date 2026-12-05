@@ -63,8 +63,14 @@ interface Held {
 interface PanelsHeld {
   hostId: HostId;
   space: string;
+  /** The list shown: the newest one received, kept through a loading list after a reconnect. */
   list: PanelList | null;
   connected: boolean;
+  /**
+   * Whether `list` may be trusted to say which panels are gone: it is the newest list received, not
+   * one kept through a disconnect or a loading list, and it is complete and error-free.
+   */
+  authoritative: boolean;
 }
 
 interface PluginsHeld {
@@ -154,9 +160,9 @@ export function useSpaceLayout(
       updatePanelsHeld((current) =>
         current !== null && current.hostId === next.hostId && current.space === next.path
           ? current.connected
-            ? { ...current, connected: false }
+            ? { ...current, connected: false, authoritative: false }
             : current
-          : { hostId: next.hostId, space: next.path, list: null, connected: false },
+          : { hostId: next.hostId, space: next.path, list: null, connected: false, authoritative: false },
       );
       updatePluginsHeld((current) =>
         current !== null && current.hostId === next.hostId && current.space === next.path
@@ -285,7 +291,7 @@ export function useSpaceLayout(
         setPanelsSession(panelsSessionRef.current);
         updatePanelsHeld((current) =>
           current !== null && current.hostId === target.hostId && current.connected
-            ? { ...current, connected: false }
+            ? { ...current, connected: false, authoritative: false }
             : current,
         );
         updatePluginsHeld((current) =>
@@ -307,8 +313,15 @@ export function useSpaceLayout(
       }
       if (event.kind === 'append') return;
       if (event.list.space !== target.path) return;
-      const list = isLoadingList(event.list) ? null : event.list;
-      updatePanelsHeld(() => ({ hostId: target.hostId, space: target.path, list, connected: true }));
+      const loading = isLoadingList(event.list);
+      const list = loading ? null : event.list;
+      // A listing error also marks a partial list: a failed scratch or project listing, or panels
+      // trimmed to fit one frame.
+      updatePanelsHeld((current) =>
+        loading && current !== null && current.hostId === target.hostId && current.space === target.path && current.list !== null
+          ? { ...current, authoritative: false }
+          : { hostId: target.hostId, space: target.path, list, connected: true, authoritative: list !== null && list.error === null },
+      );
     };
 
     panelPort.onPanelsEvent(handle).then(
@@ -403,7 +416,13 @@ export function useSpaceLayout(
       panelsHeld !== null && panelsHeld.hostId === selected.hostId && panelsHeld.space === selected.path
         ? panelsHeld
         : null;
-    return { session: panelsSession, connected: held?.connected ?? false, list: held?.list ?? null };
+    const connected = held?.connected ?? false;
+    return {
+      session: panelsSession,
+      connected,
+      list: held?.list ?? null,
+      authoritative: connected && (held?.authoritative ?? false),
+    };
   }, [panelPort, selected, panelsHeld, panelsSession]);
 
   const plugins = useMemo<SpacePlugins | null>(() => {

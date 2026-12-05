@@ -217,6 +217,7 @@ describe('TileTree panel controls', () => {
         panels={{
           session: 1,
           connected: true,
+          authoritative: true,
           list: {
             space: '/work',
             panels: [summary('p1', 'scratch'), summary('p2', 'persistent')],

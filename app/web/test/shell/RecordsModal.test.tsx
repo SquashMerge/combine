@@ -268,6 +268,25 @@ describe('RecordsModal', () => {
     input.remove();
   });
 
+  it("a drawn table's column filter buttons are Tab stops inside the dialog", async () => {
+    const { input, dialog } = await loaded(tableContent('3'));
+    const button = screen.getByRole('button', { name: 'Filter Name' });
+    expect(dialog.contains(button)).toBe(true);
+    expect(button.tabIndex).toBe(0);
+    input.remove();
+  });
+
+  it("a drawn table's Columns button and separators are Tab stops inside the dialog", async () => {
+    const { input, dialog } = await loaded(tableContent('3'));
+    const columns = screen.getByRole('button', { name: 'Columns' });
+    const separator = screen.getByRole('separator', { name: 'Resize Name' });
+    expect(dialog.contains(columns)).toBe(true);
+    expect(dialog.contains(separator)).toBe(true);
+    expect(columns.tabIndex).toBe(0);
+    expect(separator.tabIndex).toBe(0);
+    input.remove();
+  });
+
   it("Tab's loop starts at a drawn log's pause button", async () => {
     const { input, dialog } = await loaded(content('3'));
     const pause = screen.getByRole('button', { name: 'Pause log' });

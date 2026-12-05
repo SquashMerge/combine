@@ -3,8 +3,9 @@ import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import { type PanelEntry, PanelRequestError } from '../model/panels';
 import { LogPause } from '../model/logPause';
-import type { RecordsDescriptor, RecordsResult } from '../model/records';
+import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
 import type { RenderOutcome } from '../model/render';
+import { TABLE_VIEW_SAVE_MS, TableSession } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
 import { MarkedTextView } from './MarkedTextView';
@@ -24,7 +25,12 @@ import './dataPanel.css';
 export type DrawRecords = (
   descriptor: RecordsDescriptor,
   result: RecordsResult,
-  options: { onOpen: (url: string) => void; nowMs: number; logPause?: LogPause<DocumentFragment> },
+  options: {
+    onOpen: (url: string) => void;
+    nowMs: number;
+    logPause?: LogPause<DocumentFragment>;
+    table?: TableSession<DocumentFragment>;
+  },
 ) => Promise<RenderOutcome>;
 
 export interface DataPanelProps {
@@ -41,6 +47,13 @@ export interface DataPanelProps {
   onReviewApprove?: (panel: string) => void;
   /** Told the revision a static panel shows, or null while it shows none. */
   onShownRevision?: (revision: DecimalU64 | null) => void;
+  /**
+   * The stored table view state of this panel: undefined while the client state is unknown, null
+   * when nothing is stored.
+   */
+  storedTable?: unknown;
+  /** Told the table view state to store, or null to remove it. Called 500 ms after the last change. */
+  onTableView?: (value: JsonObject | null) => void;
   now?: () => number;
   draw?: DrawRecords;
 }
@@ -64,6 +77,8 @@ export function DataPanel({
   openUrlPort,
   onReviewApprove,
   onShownRevision,
+  storedTable,
+  onTableView,
   now = Date.now,
   draw = renderRecords,
 }: DataPanelProps) {
@@ -75,6 +90,28 @@ export function DataPanel({
   const resync = useRef<() => void>(() => undefined);
   const logPause = useRef<LogPause<DocumentFragment> | null>(null);
   if (logPause.current === null) logPause.current = new LogPause<DocumentFragment>(() => resync.current());
+  // A table's view state and live table outlive each drawing of it. Its changes are saved 500 ms after
+  // the last one, and a pending save is flushed when the panel unmounts.
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSave = useRef<{ value: JsonObject | null } | null>(null);
+  const flushSave = useRef<() => void>(() => undefined);
+  const onTableViewRef = useRef(onTableView);
+  onTableViewRef.current = onTableView;
+  flushSave.current = () => {
+    if (saveTimer.current !== null) clearTimeout(saveTimer.current);
+    saveTimer.current = null;
+    const pending = pendingSave.current;
+    pendingSave.current = null;
+    if (pending !== null) onTableViewRef.current?.(pending.value);
+  };
+  const tables = useRef<TableSession<DocumentFragment> | null>(null);
+  if (tables.current === null) {
+    tables.current = new TableSession<DocumentFragment>((value) => {
+      pendingSave.current = { value };
+      if (saveTimer.current !== null) clearTimeout(saveTimer.current);
+      saveTimer.current = setTimeout(() => flushSave.current(), TABLE_VIEW_SAVE_MS);
+    });
+  }
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
@@ -85,14 +122,34 @@ export function DataPanel({
     setState(decision.state);
     for (const effect of decision.effects) run(effect);
 
-    /** Replaces what is drawn, keeping the focus on the equivalent control when it was inside. */
+    /**
+     * Replaces what is drawn, carrying the scroll of each `[data-scroll-id]` element and keeping the
+     * focus on the equivalent control when it was inside.
+     */
     function replaceContent(fragment: DocumentFragment): void {
       const root = content.current;
       if (root === null) return;
       const active = document.activeElement;
       const focusId = active !== null && root.contains(active) ? active.getAttribute('data-focus-id') : null;
+      const scrolls = new Map<string, { top: number; left: number }>();
+      for (const node of root.querySelectorAll<HTMLElement>('[data-scroll-id]')) {
+        const id = node.getAttribute('data-scroll-id');
+        if (id !== null) scrolls.set(id, { top: node.scrollTop, left: node.scrollLeft });
+      }
       root.replaceChildren(fragment);
-      if (focusId !== null) root.querySelector<HTMLElement>(`[data-focus-id="${focusId}"]`)?.focus();
+      for (const node of root.querySelectorAll<HTMLElement>('[data-scroll-id]')) {
+        const kept = scrolls.get(node.getAttribute('data-scroll-id') ?? '');
+        if (kept === undefined) continue;
+        node.scrollTop = kept.top;
+        node.scrollLeft = kept.left;
+      }
+      if (focusId === null) return;
+      for (const node of root.querySelectorAll<HTMLElement>('[data-focus-id]')) {
+        if (node.getAttribute('data-focus-id') === focusId) {
+          node.focus();
+          return;
+        }
+      }
     }
 
     function run(effect: Effect): void {
@@ -129,6 +186,7 @@ export function DataPanel({
                   onOpen: (url) => void (openUrlPort ?? INERT_OPEN_URL).openUrl(url),
                   nowMs: now(),
                   ...(logPause.current === null ? {} : { logPause: logPause.current }),
+                  ...(tables.current === null ? {} : { table: tables.current }),
                 });
           void drawn.then((outcome) => {
             const presented = (): void => dispatch({ kind: 'rendered', token: effect.token, outcome });
@@ -168,15 +226,18 @@ export function DataPanel({
           return;
         case 'clear':
           logPause.current?.clear();
+          tables.current?.clear();
           content.current?.replaceChildren();
           return;
         case 'show': {
           if (effect.fragment === null) {
             logPause.current?.clear();
+            tables.current?.clear();
             content.current?.replaceChildren();
             return;
           }
           logPause.current?.arrive(effect.fragment);
+          if (tables.current?.present(effect.fragment) === true) return;
           replaceContent(effect.fragment);
         }
       }
@@ -220,7 +281,18 @@ export function DataPanel({
     dispatch({ kind: 'sync', entry, session, connected, focused });
   }, [dispatch, entry, session, connected, focused]);
 
-  useEffect(() => () => dispatch({ kind: 'unmount' }), [dispatch]);
+  useEffect(() => {
+    if (storedTable !== undefined) tables.current?.seed(storedTable);
+  }, [storedTable]);
+
+  useEffect(
+    () => () => {
+      dispatch({ kind: 'unmount' });
+      flushSave.current();
+      tables.current?.clear();
+    },
+    [dispatch],
+  );
 
   const shownRevision = state.view.shown?.revision ?? null;
   useEffect(() => {

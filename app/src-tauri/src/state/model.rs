@@ -41,4 +41,8 @@ pub struct ClientSpaceState {
     pub active_terminal: Option<String>,
     pub active_tabs: BTreeMap<String, String>,
     pub group_state: Value,
+    /// Per panel, the client's view state by key (`table`: a records table's view state, #267).
+    /// Stored and returned, never read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub view_state: BTreeMap<String, BTreeMap<String, Value>>,
 }

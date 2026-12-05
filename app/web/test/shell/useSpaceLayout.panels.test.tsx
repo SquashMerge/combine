@@ -103,7 +103,7 @@ describe('useSpaceLayout panels', () => {
     expect(layoutPort.calls).toEqual([]);
     await act(async () => open());
     expect(layoutPort.calls).toEqual([{ kind: 'watch', hostId: HOST_A, space: '/src/one' }]);
-    expect(view.result.current.panels).toEqual({ session: 0, connected: false, list: null });
+    expect(view.result.current.panels).toEqual({ session: 0, connected: false, list: null, authoritative: false });
   });
 
   it('holds the watched space list and marks it connected', async () => {
@@ -121,7 +121,7 @@ describe('useSpaceLayout panels', () => {
     const view = mount(new MemoryLayoutPort(), panelPort);
     await settle();
     act(() => panelPort.emit(listEvent('/src/one', list('/src/one', PANELS_LOADING))));
-    expect(view.result.current.panels).toEqual({ session: 0, connected: true, list: null });
+    expect(view.result.current.panels).toEqual({ session: 0, connected: true, list: null, authoritative: false });
     act(() => panelPort.emit(listEvent('/src/one')));
     expect(view.result.current.panels?.list?.panels).toHaveLength(1);
   });
@@ -132,7 +132,7 @@ describe('useSpaceLayout panels', () => {
     await settle();
     act(() => panelPort.emit(listEvent('/src/two')));
     act(() => panelPort.emit(listEvent('/src/one', list('/src/one'), 'other-host' as HostId)));
-    expect(view.result.current.panels).toEqual({ session: 0, connected: false, list: null });
+    expect(view.result.current.panels).toEqual({ session: 0, connected: false, list: null, authoritative: false });
     act(() => panelPort.emit({ kind: 'disconnected', hostId: 'other-host' }));
     expect(view.result.current.panels?.session).toBe(0);
   });
@@ -172,7 +172,7 @@ describe('useSpaceLayout panels', () => {
     act(() => panelPort.emit(listEvent('/src/one')));
     view.rerender({ hosts: hosts(), selected: { hostId: HOST_A, path: '/src/two' } });
     await settle();
-    expect(view.result.current.panels).toEqual({ session: 0, connected: false, list: null });
+    expect(view.result.current.panels).toEqual({ session: 0, connected: false, list: null, authoritative: false });
     view.rerender({ hosts: hosts(), selected: null });
     expect(view.result.current.panels).toBeNull();
   });

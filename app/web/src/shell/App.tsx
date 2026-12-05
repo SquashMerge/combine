@@ -6,9 +6,12 @@ import {
   type LayoutTiles,
   emptySpaceState,
   newestLastSpace,
+  panelViewOf,
+  prunePanelViews,
   restoreSpaceState,
   storedSpaceState,
   withoutActiveTabs,
+  withPanelView,
 } from '../model/clientState';
 import { dictGet, dictWith, emptyDict } from '../model/dict';
 import { type DecimalU64, type HostId, type TermId, decimalU64FromBigInt } from '../model/ids';
@@ -25,6 +28,8 @@ import type {
 } from '../ipc/port';
 import type { TerminalPort } from '../ipc/terminalPort';
 import { DEFAULT_LOOK } from '../model/look';
+import type { JsonObject } from '../model/records';
+import { TABLE_VIEW_KEY } from '../model/tableView';
 import { TerminalLookContext } from '../panels/terminalLookContext';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
@@ -130,6 +135,15 @@ interface PendingSelection {
   selectedAtMs: DecimalU64;
 }
 
+/** A table view save made before its host's client state loaded. */
+interface PendingTableView {
+  path: string;
+  panel: string;
+  value: JsonObject | null;
+}
+
+const pendingTableKey = (path: string, panel: string): string => JSON.stringify([path, panel]);
+
 export function App({
   port,
   clientStatePort,
@@ -175,6 +189,10 @@ export function App({
   const snapshotRef = useRef<HostsSnapshot | null>(null);
   const requested = useRef(new Set<HostId>());
   const pending = useRef(new Map<HostId, PendingSelection[]>());
+  // Table view saves made before their host's client state loaded, by host and then by space and
+  // panel; the newest save for a panel wins. They are merged into the loaded state.
+  const pendingTableViews = useRef(new Map<HostId, Map<string, PendingTableView>>());
+  const replayTableViews = useRef<(hostId: HostId) => void>(() => undefined);
   const mounted = useRef(false);
   const restored = useRef(false);
   const pendingFocus = useRef<{ space: string; panel: string } | null>(null);
@@ -283,13 +301,15 @@ export function App({
       updateStates((current) => new Map(current).set(hostId, loaded));
       const replay = pending.current.get(hostId) ?? [];
       pending.current.delete(hostId);
-      if (replay.length === 0) return;
       for (const selection of replay) applySelection(selection);
-      setUnsettled((current) => {
-        const next = new Map(current);
-        for (const { space } of replay) next.delete(spaceKeyId(space));
-        return next;
-      });
+      if (replay.length > 0) {
+        setUnsettled((current) => {
+          const next = new Map(current);
+          for (const { space } of replay) next.delete(spaceKeyId(space));
+          return next;
+        });
+      }
+      replayTableViews.current(hostId);
     },
     [applySelection, updateStates],
   );
@@ -439,14 +459,40 @@ export function App({
   }, [shownLayout, restoredTiles, selected, terminalTabs]);
   const agent = useAgentStatus(snapshot, shownKey);
 
+  // The panels whose view state is kept: those in the layout's tiles, the listed ones, the skipped ones
+  // and the closed ones. It exists only while the selected space's layout is live and its panel list is
+  // authoritative (fresh, complete and error-free), so a write never prunes against a layout or list
+  // that is missing, stale, loading, failed or partial.
+  const viewStateKeep = useMemo(() => {
+    const list = layout.panels?.list ?? null;
+    if (layout.snapshot === null || selectedId === null || layout.panels?.authoritative !== true || list === null) {
+      return null;
+    }
+    const ids = new Set<string>();
+    for (const tile of layoutTiles(layout.snapshot.root).values()) {
+      for (const panel of tile.panels) ids.add(panel);
+    }
+    for (const panel of list.panels) {
+      if (panel.state !== 'removed') ids.add(panel.id);
+    }
+
+    for (const skipped of list.skipped) ids.add(skipped.panel);
+    for (const closed of list.closedPanels) ids.add(closed.id);
+    return { space: selectedId, ids };
+  }, [layout.snapshot, layout.panels, selectedId]);
+  const viewStateKeepRef = useRef(viewStateKeep);
+  viewStateKeepRef.current = viewStateKeep;
+
   const changeSpaceState = useCallback(
     (space: SpaceKey, change: (state: ClientSpaceState) => ClientSpaceState) => {
       const { hostId, path } = space;
       const current = statesRef.current.get(hostId);
       if (current === undefined) return;
       const base = dictGet(current.spaces, path) ?? emptySpaceState(path);
-      const next = change(base);
-      if (next === base) return;
+      const changed = change(base);
+      if (changed === base) return;
+      const keep = viewStateKeepRef.current;
+      const next = keep !== null && keep.space === spaceKeyId(space) ? prunePanelViews(changed, keep.ids) : changed;
       updateStates((all) =>
         new Map(all).set(hostId, { ...current, spaces: dictWith(current.spaces, path, next) }),
       );
@@ -454,6 +500,48 @@ export function App({
     },
     [clientStatePort, persist, updateStates],
   );
+
+  const storedTable = useCallback(
+    (panel: string): unknown => {
+      if (selected === null) return undefined;
+      const hostState = states.get(selected.hostId);
+      if (hostState === undefined) {
+        // While the load is pending, a table shown again starts from its queued save, so a further
+        // change builds on it; a queued null is the default view. With nothing queued it is unknown.
+        const queued = pendingTableViews.current.get(selected.hostId)?.get(pendingTableKey(selected.path, panel));
+        return queued === undefined ? undefined : queued.value;
+      }
+      return panelViewOf(storedSpaceState(hostState, selected.path), panel, TABLE_VIEW_KEY) ?? null;
+    },
+    [selected, states],
+  );
+
+  const saveTableView = useCallback(
+    (space: SpaceKey, panel: string, value: JsonObject | null) => {
+      if (!statesRef.current.has(space.hostId)) {
+        // The host's client state is still loading: keep the save for when it has loaded.
+        const held = pendingTableViews.current.get(space.hostId) ?? new Map<string, PendingTableView>();
+        held.set(pendingTableKey(space.path, panel), { path: space.path, panel, value });
+        pendingTableViews.current.set(space.hostId, held);
+        return;
+      }
+      changeSpaceState(space, (state) => withPanelView(state, panel, TABLE_VIEW_KEY, value));
+    },
+    [changeSpaceState],
+  );
+  replayTableViews.current = (hostId: HostId) => {
+    const held = pendingTableViews.current.get(hostId);
+    if (held === undefined) return;
+    pendingTableViews.current.delete(hostId);
+    const bySpace = new Map<string, PendingTableView[]>();
+    for (const save of held.values()) bySpace.set(save.path, [...(bySpace.get(save.path) ?? []), save]);
+    // One write per space, merged into the state just loaded.
+    for (const [path, saves] of bySpace) {
+      changeSpaceState({ hostId, path }, (state) =>
+        saves.reduce((next, { panel, value }) => withPanelView(next, panel, TABLE_VIEW_KEY, value), state),
+      );
+    }
+  };
 
   const autoOpen = useAutoOpenTerminal(snapshot, selected, states, changeSpaceState);
 
@@ -1257,6 +1345,8 @@ export function App({
           onCloseTab={(_tile, panel, opener) => selected !== null && closePanel(selected, panel, opener)}
           onPinPanel={(panel) => selected !== null && pinPanel(selected, panel)}
           onReviewApprove={(panel) => selected !== null && setApproveTarget({ space: selected, panel })}
+          storedTable={storedTable}
+          onTableView={saveTableView}
           {...(panelPort === undefined ? {} : { panelPort })}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
           {...(createAdapter === undefined ? {} : { createAdapter })}
@@ -1337,6 +1427,8 @@ export function App({
               ? modalError.message
               : null
           }
+          storedTable={storedTable(modalPanel.id)}
+          onTableView={(value) => saveTableView(selected, modalPanel.id, value)}
           onClose={(revision) => closeFromModal(selected, modalPanel.id, revision)}
           onPin={() => pinFromModal(selected, modalPanel.id)}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}

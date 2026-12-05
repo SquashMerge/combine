@@ -805,6 +805,12 @@ export interface SpacePanelsView {
   session: number;
   connected: boolean;
   list: PanelList | null;
+  /**
+   * Whether `list` says which panels are gone, so view state may be pruned against it: it is the
+   * newest list of a live connection, not a held or loading one, and it carries no listing error, so
+   * nothing failed to list or was trimmed to fit a frame.
+   */
+  authoritative: boolean;
 }
 
 /** A failed panel call: a fetch, a close, a pin, a reopen, a create or a setting save. `code` is the daemon's error code, if it sent one. */

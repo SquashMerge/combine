@@ -34,6 +34,8 @@ pub struct ClientSpaceStateDto {
     pub active_terminal: Option<String>,
     pub active_tabs: BTreeMap<String, String>,
     pub group_state: Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub view_state: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 impl From<ClientSpaceState> for ClientSpaceStateDto {
@@ -44,6 +46,7 @@ impl From<ClientSpaceState> for ClientSpaceStateDto {
             active_terminal: s.active_terminal,
             active_tabs: s.active_tabs,
             group_state: s.group_state,
+            view_state: s.view_state,
         }
     }
 }
@@ -56,6 +59,7 @@ impl From<ClientSpaceStateDto> for ClientSpaceState {
             active_terminal: s.active_terminal,
             active_tabs: s.active_tabs,
             group_state: s.group_state,
+            view_state: s.view_state,
         }
     }
 }
@@ -149,10 +153,68 @@ mod tests {
                     active_terminal: Some("7".to_string()),
                     active_tabs: BTreeMap::from([("t1".to_string(), "p2".to_string())]),
                     group_state: serde_json::json!({}),
+                    view_state: BTreeMap::new(),
                 },
             )]),
             error: None,
         };
         assert_eq!(serde_json::to_value(&dto).expect("serialize"), fixture);
+    }
+
+    fn view_state_fixture() -> Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../web/test/fixtures/client-state-view-state.json"
+        );
+        let text = std::fs::read_to_string(path).expect("fixture is readable");
+        serde_json::from_str(&text).expect("fixture is JSON")
+    }
+
+    fn table_view() -> Value {
+        serde_json::json!({
+            "version": 1,
+            "hidden": ["assignees"],
+            "widths": { "title": 320 },
+            "filters": { "state": { "values": ["Open"] } }
+        })
+    }
+
+    #[test]
+    fn dto_with_view_state_matches_fixture() {
+        let fixture = view_state_fixture();
+        let space = ClientSpaceStateDto {
+            space_id: "space-1".to_string(),
+            focused_tile: Some("t1".to_string()),
+            active_terminal: Some("7".to_string()),
+            active_tabs: BTreeMap::from([("t1".to_string(), "p2".to_string())]),
+            group_state: serde_json::json!({}),
+            view_state: BTreeMap::from([(
+                "p1".to_string(),
+                BTreeMap::from([("table".to_string(), table_view())]),
+            )]),
+        };
+        let dto = ClientStateDto {
+            version: 1,
+            last_space: Some(LastSpaceDto {
+                space_id: "space-1".to_string(),
+                selected_at_ms: DecimalU64(18_446_744_073_709_551_615),
+            }),
+            spaces: BTreeMap::from([("/work/a".to_string(), space)]),
+            error: None,
+        };
+        assert_eq!(serde_json::to_value(&dto).expect("serialize"), fixture);
+    }
+
+    #[test]
+    fn a_dto_without_view_state_reads_as_empty() {
+        let fixture = view_state_fixture();
+        let mut space = fixture["spaces"]["/work/a"].clone();
+        let with: ClientSpaceStateDto = serde_json::from_value(space.clone()).expect("reads");
+        assert_eq!(with.view_state.len(), 1);
+        space.as_object_mut().expect("object").remove("viewState");
+        let without: ClientSpaceStateDto = serde_json::from_value(space).expect("reads");
+        assert!(without.view_state.is_empty());
+        let state: ClientSpaceState = without.into();
+        assert!(state.view_state.is_empty());
     }
 }
