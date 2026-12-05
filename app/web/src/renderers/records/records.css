@@ -19,6 +19,10 @@
   flex-direction: column;
 }
 
+.records-table {
+  position: relative;
+}
+
 .records-toolbar {
   display: flex;
   align-items: center;
@@ -68,11 +72,103 @@
 
 .records-header {
   display: flex;
+  align-items: center;
   gap: 4px;
+  min-width: 0;
   padding: 0 8px;
   font-weight: 600;
   cursor: pointer;
   user-select: none;
+}
+
+.records-header-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.records-header-filter {
+  flex: none;
+  min-height: 0;
+  margin-left: auto;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--text-muted);
+}
+
+.records-header-filtered .records-header-filter {
+  color: var(--lavender);
+}
+
+.records-clear,
+.records-popover-clear {
+  flex: none;
+  min-height: 0;
+  padding: 3px 10px;
+}
+
+.records-popover {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 200px;
+  max-width: 320px;
+  padding: 8px;
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+}
+
+.records-popover-contains {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font: inherit;
+}
+
+.records-values {
+  max-height: 240px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.records-value {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px;
+  cursor: pointer;
+}
+
+.records-value-check {
+  flex: none;
+  width: 1em;
+}
+
+.records-value-text,
+.records-value-empty,
+.records-value .records-state {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.records-value-count,
+.records-value-empty,
+.records-values-more {
+  color: var(--text-muted);
+}
+
+.records-values-more {
+  margin: 0;
 }
 
 .records-body {

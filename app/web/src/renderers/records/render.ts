@@ -1,4 +1,6 @@
 import type { LogPause } from '../../model/logPause';
+import type { TableSession } from '../../model/tableSession';
+import { rowIdentities } from '../../model/tableView';
 import type { RenderOutcome } from '../../model/render';
 import {
   displayCell,
@@ -20,6 +22,8 @@ interface RecordsOptions {
   nowMs: number;
   /** Where a log's pause lives, so it outlasts this drawing. */
   logPause?: LogPause<DocumentFragment>;
+  /** Where a table's view state and live table live, so they outlast this drawing. */
+  table?: TableSession<DocumentFragment>;
 }
 
 /** Draws a result by its record type: Table, Log or Chart. Every string is drawn as text. */
@@ -35,7 +39,12 @@ export async function renderRecords(
       case 'table': {
         const columns = tableColumns(descriptor, result.records);
         const rows = result.records.map((record) => tableRow(descriptor, columns, record));
-        content = drawTable(columns, rows, options);
+        content = drawTable(columns, rows, {
+          onOpen: options.onOpen,
+          nowMs: options.nowMs,
+          keys: rowIdentities(result.records, rows),
+          session: options.table,
+        }).root;
         break;
       }
       case 'log':
@@ -51,6 +60,7 @@ export async function renderRecords(
     fragment.append(content);
     const wrapped = wrapFragment('combine-records', fragment);
     options.logPause?.bind(wrapped);
+    options.table?.bind(wrapped);
     return { ok: true, fragment: wrapped };
   } catch (e) {
     return failureFrom(e);
