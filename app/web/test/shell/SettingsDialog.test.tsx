@@ -225,4 +225,36 @@ describe('SettingsDialog', () => {
     });
     expect(screen.getByRole('alert').textContent).toBe("Couldn't save the settings: changed on disk");
   });
+
+  it('traps Tab and Shift+Tab inside the dialog', async () => {
+    await open(new MemoryLookPort({ settings: { version: 1, follow_herdr: false } }));
+    const dialog = screen.getByRole('dialog', { name: 'Settings' });
+    const stops = Array.from(
+      dialog.querySelectorAll<HTMLElement>('button, input, select, textarea, [tabindex]'),
+    ).filter((el) => !(el as HTMLInputElement).disabled && el.tabIndex >= 0);
+    const first = stops[0] as HTMLElement;
+    const last = stops[stops.length - 1] as HTMLElement;
+    last.focus();
+    fireEvent.keyDown(last, { key: 'Tab' });
+    expect(document.activeElement).toBe(first);
+    first.focus();
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(last);
+  });
+
+  it('debounces saves: nothing is written before 500 ms, one write after', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false } });
+    await open(port);
+    const before = port.saves.length;
+    fireEvent.change(screen.getByLabelText('Weight'), { target: { value: '600' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(450);
+    });
+    expect(port.saves.length).toBe(before);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(port.saves.length).toBe(before + 1);
+  });
 });
