@@ -16,6 +16,7 @@ mod mcp_support;
 mod panel_support;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -170,14 +171,21 @@ fn open(wire: &mut McpWire, id: &Value, params: Value) -> Vec<Value> {
     wire.read_until(STREAM_WAIT, |frame| on(frame, id, ACTIVE))
 }
 
-/// Reads one frame at a time onto `frames` until `done` holds of all of them.
+/// Reads one frame at a time onto `frames` until `done` holds of all of them, within one
+/// `STREAM_WAIT` for the whole gather: frames that keep coming, heartbeats say, never extend it.
 fn gather(
     wire: &mut McpWire,
     mut frames: Vec<Value>,
     done: impl Fn(&[Value]) -> bool,
 ) -> Vec<Value> {
+    let deadline = Instant::now() + STREAM_WAIT;
     while !done(&frames) {
-        frames.extend(wire.read_until(STREAM_WAIT, |_| true));
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "the gather wasn't done within {STREAM_WAIT:?}; read {frames:#?}"
+        );
+        frames.extend(wire.read_until(left, |_| true));
     }
     frames
 }
@@ -222,16 +230,37 @@ fn hold_tool_thread(server: &PanelServer, wire: &mut McpWire) -> (impl Drop, u64
     (hold, id)
 }
 
-/// A rig whose panel lane can be stalled, with a terminal, its space loaded and a panel `p`.
-fn lane_rig() -> (PanelRig, Arc<StallingStore>, McpWire) {
-    let (rig, store) = PanelRig::stalling_with(config());
+/// [`config`], with the count of `events/stream` requests a tool thread handed to the server
+/// loop.
+fn counted_config() -> (PanelServerConfig, Arc<AtomicUsize>) {
+    let handoffs = Arc::new(AtomicUsize::new(0));
+    let mut config = config();
+    config.options.event_stream_handoffs = Arc::clone(&handoffs);
+    (config, handoffs)
+}
+
+/// Waits until the tool thread has handed `n` event streams to the server loop in all. The
+/// last of them is then the running request, taken from the queue and waiting on the loop.
+fn wait_handoffs(handoffs: &AtomicUsize, n: usize) {
+    assert!(
+        wait_until(WAIT, || handoffs.load(Ordering::SeqCst) == n),
+        "the tool thread handed over {} event streams, not {n}",
+        handoffs.load(Ordering::SeqCst)
+    );
+}
+
+/// A rig whose panel lane can be stalled, with a terminal, its space loaded and a panel `p`,
+/// and the count of event streams its tool threads handed to the loop.
+fn lane_rig() -> (PanelRig, Arc<StallingStore>, McpWire, Arc<AtomicUsize>) {
+    let (config, handoffs) = counted_config();
+    let (rig, store) = PanelRig::stalling_with(config);
     rig.spawn_terminal();
     let mut wire = cwd_wire(&rig);
     rig.create(named("p", markdown("base"))).unwrap();
     rig.wait_state("p", combine_protocol::PanelState::Validated);
     settled_read_count(&rig.store, &rig.space, CONTENT, 1);
     wire.wait_loaded();
-    (rig, store, wire)
+    (rig, store, wire, handoffs)
 }
 
 /// Stalls the panel lane: an update of `p` waits inside its comparing read.
@@ -337,7 +366,9 @@ fn cancel_ends_a_stream_and_writes_its_ended_line() {
 
 #[test]
 fn a_cancel_of_a_queued_stream_opens_nothing() {
-    let server = start();
+    let (config, handoffs) = counted_config();
+    let server = PanelServer::start_with_backend(config, backend());
+    server.spawn_terminal();
     let mut wire = cwd_wire(&server);
     let (hold, create) = hold_tool_thread(&server, &mut wire);
 
@@ -349,6 +380,8 @@ fn a_cancel_of_a_queued_stream_opens_nothing() {
     frames.extend(wire.read_until(STREAM_WAIT, |frame| frame["id"] == create));
     frames.extend(wire.barrier());
 
+    // The cancel removed the request from the queue: the tool thread never took it.
+    assert_eq!(handoffs.load(Ordering::SeqCst), 0);
     assert_eq!(count(&frames, &id, ACTIVE), 0, "{frames:?}");
     assert!(
         stream_lines(&server).is_empty(),
@@ -359,11 +392,13 @@ fn a_cancel_of_a_queued_stream_opens_nothing() {
 
 #[test]
 fn a_cancel_while_the_open_waits_for_the_loop_opens_nothing() {
-    let (rig, store, mut wire) = lane_rig();
+    let (rig, store, mut wire, handoffs) = lane_rig();
     let (stall, update) = hold_lane(&rig, &store);
 
     let id = json!("s-5");
     wire.send_with_id(id.clone(), "events/stream", agent_stream(QUIET));
+    // The request is running, past the queue, so the cancel can only mark it.
+    wait_handoffs(&handoffs, 1);
     wire.cancel(id.clone());
     let mut frames = wire.sync_streaming();
     stall.release();
@@ -475,11 +510,13 @@ fn a_request_reusing_a_queued_streams_id_gets_32600() {
 
 #[test]
 fn a_request_reusing_the_id_of_a_stream_not_yet_opened_gets_32600() {
-    let (rig, store, mut wire) = lane_rig();
+    let (rig, store, mut wire, handoffs) = lane_rig();
     let (stall, update) = hold_lane(&rig, &store);
 
     let id = json!("s-5");
     wire.send_with_id(id.clone(), "events/stream", agent_stream(QUIET));
+    // The stream is the running request, not a waiting one.
+    wait_handoffs(&handoffs, 1);
     wire.send_call_with_id(id.clone(), "list_panels", json!({}));
     let refused = wire.read_until(STREAM_WAIT, |frame| frame["id"] == id);
     assert_eq!(refused.last().unwrap()["error"]["code"], -32600);
@@ -903,6 +940,16 @@ fn heartbeat_ms_is_clamped_to_its_range_and_defaults_when_absent() {
         announced_heartbeat(&absent, &json!("s-none")),
         limits.heartbeat_default_ms
     );
+
+    let null = open(
+        &mut wire,
+        &json!("s-null"),
+        json!({"name": "space.agent_events", "input": {"topics": ["agent/*"]}, "heartbeatMs": null}),
+    );
+    assert_eq!(
+        announced_heartbeat(&null, &json!("s-null")),
+        limits.heartbeat_default_ms
+    );
 }
 
 #[test]
@@ -936,6 +983,7 @@ fn events_stream_refuses_bad_params_with_32602_and_an_unknown_name_with_32023() 
         json!({"name": "space.agent_events"}),
         json!({"name": "space.agent_events", "input": {"topics": []}}),
         json!({"name": "space.agent_events", "input": {"topics": ["terminal.*"]}}),
+        json!({"name": "space.agent_events", "input": [["agent/*"]]}),
         json!({"name": "panel.created", "input": "text"}),
     ];
     for (n, params) in bad.into_iter().enumerate() {
@@ -955,6 +1003,9 @@ fn events_stream_refuses_bad_params_with_32602_and_an_unknown_name_with_32023() 
 #[test]
 fn a_flush_budget_cut_loses_and_repeats_no_event() {
     // A one-byte flush budget takes one item per flush, so every event rides its own flush.
+    // The wire can't show where one flush ends, so this test pins that the budget reaches the
+    // flush and that streaming goes on whole across the cuts; the cap and the retry boundary
+    // are asserted on the flush batch itself in `rpc/server/mcp_events.rs`'s unit tests.
     let server = PanelServer::start_with_backend(
         PanelServerConfig {
             options: ServeOptions {

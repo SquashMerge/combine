@@ -1591,6 +1591,8 @@ impl Server {
             },
             events: self.options.events,
             queue: self.options.watch_answer_limit,
+            #[cfg(feature = "test-support")]
+            event_stream_handoffs: Arc::clone(&self.options.event_stream_handoffs),
         });
         let link = match started {
             Ok(link) => link,
@@ -2187,8 +2189,10 @@ impl Server {
 
     /// Appends the built-in events core derived, each to its own space.
     /// Tells the scheduler which spaces are in use: listed, watched by a client (its layout and
-    /// panels), the space of an open MCP channel, or the space of an event subscription. Every
-    /// other space's interval and event-triggered runs wait until it is used again.
+    /// panels), the space of an open MCP channel, the space of an event subscription, or the
+    /// space an open event stream was opened in (which it keeps when its channel follows its
+    /// terminal elsewhere). Every other space's interval and event-triggered runs wait until it
+    /// is used again.
     fn mark_active_spaces(&mut self) {
         let mut active: BTreeSet<SpaceId> = self.terminals.space_ids().into_iter().collect();
         active.extend(self.layouts.watched_spaces().cloned());

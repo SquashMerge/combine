@@ -89,6 +89,10 @@ pub struct ServeOptions {
     /// `VERIFIED_APPS`.
     #[cfg(feature = "test-support")]
     pub extra_verified_apps: Vec<String>,
+    /// Test builds only: counts each `events/stream` a channel's tool thread hands to the server
+    /// loop. The request is running by then, so a test can wait for it before a cancel.
+    #[cfg(feature = "test-support")]
+    pub event_stream_handoffs: Arc<AtomicUsize>,
 }
 
 impl Default for ServeOptions {
@@ -110,6 +114,8 @@ impl Default for ServeOptions {
             delivery: DeliveryLimits::default(),
             #[cfg(feature = "test-support")]
             extra_verified_apps: Vec::new(),
+            #[cfg(feature = "test-support")]
+            event_stream_handoffs: Arc::default(),
         }
     }
 }

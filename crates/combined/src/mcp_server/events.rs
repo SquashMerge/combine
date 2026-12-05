@@ -5,8 +5,12 @@
 //! Event payloads are spliced into the reply as their exact text, never parsed into a tree. A
 //! payload is untrusted data from another program.
 
+use std::collections::HashSet;
+use std::fmt;
+
 use combine_protocol::{JsonRpcMessage, TermId};
-use serde::Deserialize;
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
 use super::api::PanelApi;
@@ -74,8 +78,8 @@ pub(super) fn webhook_refusal(id: &str) -> JsonRpcMessage {
     error_reply_with_data(Some(id), UNSUPPORTED_FEATURE, WEBHOOK_MESSAGE, WEBHOOK_DATA)
 }
 
-/// The members of `events/poll`'s params. Members it doesn't name are ignored; a repeated one
-/// is a serde error.
+/// The members of `events/poll`'s params. Members it doesn't name are ignored; a repeated
+/// member, named or not, is refused first by [`DistinctMembers`].
 #[derive(Deserialize)]
 struct PollParams<'a> {
     #[serde(default)]
@@ -105,11 +109,59 @@ struct StreamParams<'a> {
     heartbeat_ms: Option<&'a RawValue>,
 }
 
-/// The input of `space.agent_events`.
+/// The input of `space.agent_events`: an object, never serde's positional form of the struct.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentEventsInput {
     topics: Vec<String>,
+}
+
+/// A JSON object whose members are each named once. The derived params structs refuse a
+/// repeated member they name, but skip unknown members however often they come, so this read
+/// comes first. Values are skipped, never kept.
+struct DistinctMembers;
+
+impl<'de> Deserialize<'de> for DistinctMembers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<DistinctMembers, D::Error> {
+        struct Members;
+        impl<'de> Visitor<'de> for Members {
+            type Value = DistinctMembers;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<DistinctMembers, A::Error> {
+                let mut seen = HashSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if seen.contains(&key) {
+                        return Err(de::Error::custom(format_args!(
+                            "duplicate field `{}`",
+                            clip(&key, NAME_TEXT_MAX)
+                        )));
+                    }
+                    map.next_value::<IgnoredAny>()?;
+                    seen.insert(key);
+                }
+                Ok(DistinctMembers)
+            }
+        }
+        deserializer.deserialize_map(Members)
+    }
+}
+
+/// Reads a request's params: an object, each member named once, then its members. The
+/// refusal is `-32602`.
+fn read_params<'a, T: Deserialize<'a>>(
+    id: &str,
+    params: Option<&'a RawValue>,
+) -> Result<T, JsonRpcMessage> {
+    let Some(params) = params.filter(|p| p.get().trim_start().starts_with('{')) else {
+        return Err(error_reply(Some(id), INVALID_PARAMS, NEEDS_NAME));
+    };
+    serde_json::from_str::<DistinctMembers>(params.get())
+        .and_then(|_| serde_json::from_str(params.get()))
+        .map_err(|error| invalid(id, clip(&error.to_string(), SERDE_TEXT_MAX)))
 }
 
 fn invalid(id: &str, text: &str) -> JsonRpcMessage {
@@ -124,14 +176,9 @@ impl McpServer {
         params: Option<&RawValue>,
         api: &dyn PanelApi,
     ) -> JsonRpcMessage {
-        let Some(params) = params.filter(|p| p.get().trim_start().starts_with('{')) else {
-            return error_reply(Some(id), INVALID_PARAMS, NEEDS_NAME);
-        };
-        let params: PollParams<'_> = match serde_json::from_str(params.get()) {
+        let params: PollParams<'_> = match read_params(id, params) {
             Ok(params) => params,
-            Err(error) => {
-                return invalid(id, clip(&error.to_string(), SERDE_TEXT_MAX));
-            }
+            Err(reply) => return reply,
         };
         let Some(name) = params.name else {
             return invalid(id, "name is required");
@@ -145,6 +192,7 @@ impl McpServer {
             Err(reply) => return reply,
         };
         let limits = self.events;
+        // Absent or `null` is the default, as for every optional member of the params.
         let max_events = match params.max_events {
             None => limits.poll_events_default,
             Some(raw) => match serde_json::from_str::<usize>(raw.get()) {
@@ -241,14 +289,9 @@ impl McpServer {
         params: Option<&RawValue>,
         api: &dyn PanelApi,
     ) -> Option<JsonRpcMessage> {
-        let Some(params) = params.filter(|p| p.get().trim_start().starts_with('{')) else {
-            return Some(error_reply(Some(id), INVALID_PARAMS, NEEDS_NAME));
-        };
-        let params: StreamParams<'_> = match serde_json::from_str(params.get()) {
+        let params: StreamParams<'_> = match read_params(id, params) {
             Ok(params) => params,
-            Err(error) => {
-                return Some(invalid(id, clip(&error.to_string(), SERDE_TEXT_MAX)));
-            }
+            Err(reply) => return Some(reply),
         };
         let Some(name) = params.name else {
             return Some(invalid(id, "name is required"));
@@ -266,6 +309,7 @@ impl McpServer {
             Err(reply) => return Some(reply),
         };
         let limits = self.events;
+        // Absent or `null` is the default.
         let heartbeat_ms = match params.heartbeat_ms {
             None => limits.heartbeat_default_ms,
             Some(raw) => match serde_json::from_str::<u64>(raw.get()) {
@@ -431,6 +475,7 @@ fn event_type(id: &str, name: &str, input: Option<&RawValue>) -> Result<EventTyp
     if name == AGENT_EVENTS_TYPE {
         const BAD_INPUT: &str = "space.agent_events takes input {topics}: 1 to 16 agent/ patterns";
         let input: AgentEventsInput = input
+            .filter(|raw| raw.get().trim_start().starts_with('{'))
             .and_then(|raw| serde_json::from_str(raw.get()).ok())
             .ok_or_else(|| invalid(id, BAD_INPUT))?;
         return match check_agent_patterns(&input.topics) {

@@ -1880,6 +1880,25 @@ fn poll_refuses_bad_arguments_with_invalid_params() {
     let reply = raw(r#"{"name":"layout.changed","name":"layout.changed"}"#);
     assert_eq!(failure(&reply).0, -32602);
     assert!(failure(&reply).1.contains("duplicate field"));
+    // A repeated member is refused whether the method names it or not.
+    for repeated in [
+        r#"{"name":"layout.changed","extra":1,"extra":1}"#,
+        r#"{"extra":1,"name":"layout.changed","extra":{"a":[1]}}"#,
+        r#"{"name":"layout.changed","maxEvents":5,"maxEvents":5}"#,
+    ] {
+        let reply = raw(repeated);
+        assert_eq!(failure(&reply).0, -32602, "{repeated}");
+        assert!(
+            failure(&reply)
+                .1
+                .starts_with("Invalid params: duplicate field `"),
+            "{repeated}: {reply}"
+        );
+    }
+    // Distinct unknown members, and the same name inside two different members, are fine.
+    ok(&raw(
+        r#"{"name":"layout.changed","extra":{"k":1},"other":{"k":2}}"#,
+    ));
 
     let layout = |extra: Value| {
         let mut params = json!({"name": "layout.changed"});
@@ -1916,9 +1935,15 @@ fn poll_refuses_bad_arguments_with_invalid_params() {
         json!({"topics": "agent/*"}),
         json!({"topics": [1]}),
         json!({"topics": ["agent/*"], "extra": 1}),
+        // serde's positional form of the input struct is not an object.
+        json!([["agent/*"]]),
+        json!([["agent/*"], 1]),
     ] {
         assert_invalid(&agent(input), takes);
     }
+    let repeated =
+        raw(r#"{"name":"space.agent_events","input":{"topics":["agent/*"],"topics":["agent/*"]}}"#);
+    assert_invalid(&repeated, takes);
     assert_invalid(
         &agent(json!({"topics": []})),
         "input.topics holds 1 to 16 patterns",
@@ -1968,6 +1993,7 @@ fn poll_refuses_bad_arguments_with_invalid_params() {
             "maxEvents must be an integer from 1 to 256",
         );
     }
+    // `null` is absent, as for every optional member: the default of 50 applies.
     ok(&with("maxEvents", Value::Null));
     for bad in [
         json!(-1),
@@ -2080,4 +2106,35 @@ fn polls_and_lists_write_no_audit_line() {
     poll(&server, &api, json!({"name": "nope"}));
     modern(&server, &api, "events/subscribe", "{}");
     assert_eq!(audit.lines(), Vec::<String>::new());
+}
+
+#[test]
+fn events_stream_refuses_repeated_members_and_a_positional_input() {
+    let (server, _) = server();
+    let api = BusApi::new();
+    let stream = |params: &str| modern(&server, &api, "events/stream", params);
+    for repeated in [
+        r#"{"name":"layout.changed","name":"layout.changed"}"#,
+        r#"{"name":"layout.changed","heartbeatMs":5000,"heartbeatMs":5000}"#,
+        r#"{"name":"layout.changed","extra":1,"extra":2}"#,
+    ] {
+        let reply = stream(repeated);
+        assert_eq!(failure(&reply).0, -32602, "{repeated}");
+        assert!(
+            failure(&reply)
+                .1
+                .starts_with("Invalid params: duplicate field `"),
+            "{repeated}: {reply}"
+        );
+    }
+    let takes = "space.agent_events takes input {topics}: 1 to 16 agent/ patterns";
+    for input in [
+        r#"[["agent/*"]]"#,
+        r#"{"topics":["agent/*"],"topics":["agent/x"]}"#,
+    ] {
+        let reply = stream(&format!(
+            r#"{{"name":"space.agent_events","input":{input}}}"#
+        ));
+        assert_invalid(&reply, takes);
+    }
 }

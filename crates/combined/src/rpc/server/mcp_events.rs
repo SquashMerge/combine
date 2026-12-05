@@ -137,3 +137,149 @@ pub(super) fn push_event_streams(
         true
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use combine_protocol::{DaemonMessage, HostId};
+    use serde_json::value::RawValue;
+    use serde_json::Value;
+
+    use super::push_event_streams;
+    use crate::core::{
+        AppendTime, ConnectionId, EventBus, EventFilter, EventLimits, EventStreamSpec,
+        EventStreams, EventType, IdSource,
+    };
+    use crate::mcp_server::CancelKey;
+    use crate::model::{Millis, SpaceId};
+
+    struct Ids(u64);
+
+    impl IdSource for Ids {
+        fn take_id(&mut self) -> u64 {
+            self.0 += 1;
+            self.0
+        }
+    }
+
+    const CONN: ConnectionId = ConnectionId(1);
+
+    fn at(t: u64) -> AppendTime {
+        AppendTime {
+            now: Millis(t),
+            time_ms: t,
+        }
+    }
+
+    /// One `agent/*` stream open on `CONN`, with a heartbeat no flush here reaches, and
+    /// `events` events after its head, each the same length.
+    fn rig(events: usize) -> (EventStreams<CancelKey>, EventBus) {
+        let space = SpaceId("/work/a".to_owned());
+        let mut bus = EventBus::new(HostId("host".to_owned()), EventLimits::default());
+        let mut streams = EventStreams::new(16);
+        let id = RawValue::from_string(r#""s-1""#.to_owned()).unwrap();
+        let spec = EventStreamSpec {
+            filter: EventFilter {
+                event_type: EventType::AgentEvents {
+                    patterns: vec!["agent/*".to_owned()],
+                },
+                own: None,
+            },
+            after: None,
+            max_age_ms: None,
+            heartbeat_ms: 300_000,
+        };
+        streams
+            .open(
+                CONN,
+                CancelKey::of(&id).unwrap(),
+                id.get().to_owned(),
+                space.clone(),
+                spec,
+                false,
+                false,
+                &mut bus,
+                at(0),
+                &mut Ids(0),
+            )
+            .unwrap();
+        for _ in 0..events {
+            bus.emit(&space, "agent/x", "{}", None, at(0), &mut Ids(900))
+                .unwrap();
+        }
+        (streams, bus)
+    }
+
+    /// One flush of `CONN` under `budget`: each item as the method and the seq of its event
+    /// (0 for a notification that isn't an event), and its length.
+    fn flush(
+        streams: &mut EventStreams<CancelKey>,
+        bus: &EventBus,
+        budget: usize,
+    ) -> Vec<(String, u64, usize)> {
+        let mut batch = Vec::new();
+        push_event_streams(streams, bus, CONN, Millis(0), 0, budget, &mut batch);
+        batch
+            .into_iter()
+            .map(|message| {
+                let DaemonMessage::Mcp(mcp) = message else {
+                    panic!("expected an mcp frame, got {message:?}");
+                };
+                let text = mcp.message.as_str();
+                let value: Value = serde_json::from_str(text).unwrap();
+                let seq = value["params"]["eventId"]
+                    .as_str()
+                    .and_then(|id| id.split_once(':'))
+                    .map_or(0, |(_, seq)| seq.parse().unwrap());
+                let method = value["method"].as_str().unwrap().to_owned();
+                (method, seq, text.len())
+            })
+            .collect()
+    }
+
+    fn seqs(items: &[(String, u64, usize)]) -> Vec<u64> {
+        items.iter().map(|(_, seq, _)| *seq).collect()
+    }
+
+    #[test]
+    fn a_flush_takes_its_first_item_whatever_the_budget_and_then_only_what_fits() {
+        let (mut streams, bus) = rig(4);
+        let first = flush(&mut streams, &bus, 1);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].0, "notifications/events/active");
+        assert!(first[0].2 > 1);
+
+        // The event the last flush left is the next one's first: none lost, none repeated.
+        let one = flush(&mut streams, &bus, 0);
+        assert_eq!(seqs(&one), [1]);
+        assert_eq!(one[0].0, "notifications/events/event");
+        let length = one[0].2;
+
+        // An item exactly the size of what is left is taken; the next one, which no longer
+        // fits, waits for the next flush.
+        let two = flush(&mut streams, &bus, 2 * length);
+        assert_eq!(seqs(&two), [2, 3]);
+        assert!(two.iter().all(|(_, _, len)| *len == length));
+        assert_eq!(seqs(&flush(&mut streams, &bus, 0)), [4]);
+        assert!(flush(&mut streams, &bus, usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn one_byte_short_of_the_second_item_takes_only_the_first() {
+        let (mut streams, bus) = rig(3);
+        assert_eq!(flush(&mut streams, &bus, 1).len(), 1);
+        let length = flush(&mut streams, &bus, 0)[0].2;
+
+        // Event 1 is gone; events 2 and 3 are left, each `length` bytes.
+        assert_eq!(seqs(&flush(&mut streams, &bus, 2 * length - 1)), [2]);
+        assert_eq!(seqs(&flush(&mut streams, &bus, 2 * length - 1)), [3]);
+        assert!(flush(&mut streams, &bus, usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn the_whole_backlog_fits_a_large_budget_in_one_flush() {
+        let (mut streams, bus) = rig(5);
+        let all = flush(&mut streams, &bus, 1 << 20);
+        assert_eq!(seqs(&all), [0, 1, 2, 3, 4, 5]);
+        assert!(flush(&mut streams, &bus, 1 << 20).is_empty());
+    }
+}

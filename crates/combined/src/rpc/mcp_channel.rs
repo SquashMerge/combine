@@ -6,6 +6,8 @@
 
 use std::collections::VecDeque;
 use std::io;
+#[cfg(feature = "test-support")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -266,6 +268,9 @@ pub(super) struct ChannelStart {
     pub events: EventLimits,
     /// How many requests may wait for the thread.
     pub queue: usize,
+    /// Test builds only: counts the `events/stream` requests the thread hands to the loop.
+    #[cfg(feature = "test-support")]
+    pub event_stream_handoffs: Arc<AtomicUsize>,
 }
 
 /// Spawns the tool thread `combined-mcp-<conn>`.
@@ -281,6 +286,8 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
         options,
         events,
         queue,
+        #[cfg(feature = "test-support")]
+        event_stream_handoffs,
     } = start;
     let queue = Arc::new(Queue::new(queue));
     let thread_queue = Arc::clone(&queue);
@@ -305,6 +312,8 @@ pub(super) fn start(start: ChannelStart) -> io::Result<McpLink> {
                 handle: panels,
                 loader,
                 wall,
+                #[cfg(feature = "test-support")]
+                event_stream_handoffs,
             };
             let server = McpServer::new(caller, options, audit)
                 .with_space(space)
@@ -386,6 +395,8 @@ struct SpacePanels {
     handle: PanelHandle,
     loader: Arc<dyn LoaderEngine>,
     wall: Arc<dyn WallClock>,
+    #[cfg(feature = "test-support")]
+    event_stream_handoffs: Arc<AtomicUsize>,
 }
 
 impl PanelApi for SpacePanels {
@@ -441,6 +452,8 @@ impl PanelApi for SpacePanels {
         id_text: &str,
         spec: EventStreamSpec,
     ) -> Result<Result<EventStreamOpened, EventStreamRefusal>, PanelApiError> {
+        #[cfg(feature = "test-support")]
+        self.event_stream_handoffs.fetch_add(1, Ordering::SeqCst);
         self.handle
             .open_event_stream(&self.space.get(), self.conn, key, id_text, spec)
     }
