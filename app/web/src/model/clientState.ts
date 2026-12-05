@@ -19,6 +19,7 @@ export interface ClientSpaceState {
   activeTerminal: TermId | null;
   activeTabs: Dict<string>;
   groupState: unknown;
+  viewState?: Dict<Dict<unknown>>;
 }
 
 export interface ClientState {
@@ -66,13 +67,29 @@ function parseSpaceState(value: unknown, what: string): ClientSpaceState {
     activeTabs[tile] = str(panel, `${what}.activeTabs.${tile}`);
   }
   const terminal = r['activeTerminal'];
-  return {
+  const state: ClientSpaceState = {
     spaceId: str(r['spaceId'], `${what}.spaceId`),
     focusedTile: nullableStr(r['focusedTile'], `${what}.focusedTile`),
     activeTerminal: terminal === null ? null : (str(terminal, `${what}.activeTerminal`) as TermId),
     activeTabs,
     groupState: r['groupState'],
   };
+  const viewState = parseViewState(r['viewState'], `${what}.viewState`);
+  if (viewState !== undefined) state.viewState = viewState;
+  return state;
+}
+
+function parseViewState(value: unknown, what: string): Dict<Dict<unknown>> | undefined {
+  if (value === undefined) return undefined;
+  const panels = emptyDict<Dict<unknown>>();
+  for (const [panel, keys] of Object.entries(asRecord(value, what))) {
+    const entry = emptyDict<unknown>();
+    for (const [key, view] of Object.entries(asRecord(keys, `${what}.${panel}`))) {
+      entry[key] = view;
+    }
+    panels[panel] = entry;
+  }
+  return panels;
 }
 
 export function parseClientState(json: unknown): ClientState {
@@ -133,6 +150,63 @@ export function withoutActiveTabs(
 ): ClientSpaceState {
   if (!tiles.some((tile) => dictGet(state.activeTabs, tile) !== undefined)) return state;
   return { ...state, activeTabs: dictWithout(state.activeTabs, tiles) };
+}
+
+/** The stored view state of `key` (`table`) for a panel, if there is one. */
+export function panelViewOf(
+  state: ClientSpaceState | undefined,
+  panelId: string,
+  key: string,
+): unknown {
+  const panel = state?.viewState === undefined ? undefined : dictGet(state.viewState, panelId);
+  return panel === undefined ? undefined : dictGet(panel, key);
+}
+
+function withViewState(state: ClientSpaceState, viewState: Dict<Dict<unknown>>): ClientSpaceState {
+  const { viewState: _old, ...rest } = state;
+  return Object.keys(viewState).length === 0 ? rest : { ...rest, viewState };
+}
+
+/**
+ * The space state with `value` stored as the panel's view state under `key`; `undefined` removes
+ * it, and a panel left with no key is removed too. The same object when nothing changes.
+ */
+export function withPanelView(
+  state: ClientSpaceState,
+  panelId: string,
+  key: string,
+  value: unknown,
+): ClientSpaceState {
+  const current = panelViewOf(state, panelId, key);
+  if (current === undefined ? value === undefined : JSON.stringify(current) === JSON.stringify(value)) {
+    return state;
+  }
+  const next = emptyDict<Dict<unknown>>();
+  for (const [panel, keys] of Object.entries(state.viewState ?? emptyDict<Dict<unknown>>())) next[panel] = keys;
+  const keys = emptyDict<unknown>();
+  for (const [k, v] of Object.entries(next[panelId] ?? emptyDict())) {
+    if (k !== key) keys[k] = v;
+  }
+  if (value !== undefined) keys[key] = value;
+  if (Object.keys(keys).length === 0) delete next[panelId];
+  else next[panelId] = keys;
+  return withViewState(state, next);
+}
+
+/** The space state keeping the view state of the listed panels only; the same object when none is dropped. */
+export function prunePanelViews(
+  state: ClientSpaceState,
+  keep: ReadonlySet<string>,
+): ClientSpaceState {
+  const viewState = state.viewState;
+  if (viewState === undefined || Object.keys(viewState).every((panel) => keep.has(panel))) {
+    return state;
+  }
+  const next = emptyDict<Dict<unknown>>();
+  for (const [panel, keys] of Object.entries(viewState)) {
+    if (keep.has(panel)) next[panel] = keys;
+  }
+  return withViewState(state, next);
 }
 
 /** The stored state of the space at `path`, if there is one. */
