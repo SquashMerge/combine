@@ -60,6 +60,7 @@ mod tests {
             allowed_cli: None,
             events: LoaderEvents::default(),
             may_stream: false,
+            record_schema: None,
         }
     }
 

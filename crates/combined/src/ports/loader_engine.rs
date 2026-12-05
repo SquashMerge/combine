@@ -133,6 +133,9 @@ pub struct LoaderRequest {
     pub events: LoaderEvents,
     /// The loader may ask to stream: a `stream` in its result is honoured.
     pub may_stream: bool,
+    /// The schema the host validator checks a `load` run's records against; `None` checks
+    /// nothing in the isolate; an `onLines` run (`run_lines`, `run_loader_lines`) ignores it.
+    pub record_schema: Option<RecordSchema>,
 }
 
 /// What a loader asked to stream: the resolved entry, and whether it maps lines itself.
