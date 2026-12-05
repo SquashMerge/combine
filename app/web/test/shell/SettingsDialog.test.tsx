@@ -201,6 +201,27 @@ describe('SettingsDialog', () => {
     outside.remove();
   });
 
+  it('unlocks after its opening read while the herdr event registration never settles', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    port.holdRegistration();
+    const look = controllerFor(port);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    render(<SettingsDialog controller={look} onClose={() => {}} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByLabelText('Theme').matches(':disabled')).toBe(false);
+    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(port.settings.theme).toBe('paper');
+    expect(look.getLook().theme.name).toBe('paper');
+  });
+
   it('turning Follow herdr off saves follow_herdr false and shows the own theme', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const port = new MemoryLookPort({ herdr: present(1), settings: { version: 1, theme: 'ink' } });

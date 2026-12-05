@@ -195,12 +195,26 @@ export class MemoryLookPort implements LookPort {
     return this.herdr;
   }
 
-  onHerdrLook(listener: Listener, onInvalid: (cause: unknown) => void): Promise<Unsubscribe> {
+  private registrationHeld = false;
+  private readonly registrations: Array<() => void> = [];
+
+  /** The next `onHerdrLook` registrations stay pending until `releaseRegistration`. */
+  holdRegistration(): void {
+    this.registrationHeld = true;
+  }
+
+  releaseRegistration(): void {
+    this.registrationHeld = false;
+    for (const resolve of this.registrations.splice(0)) resolve();
+  }
+
+  async onHerdrLook(listener: Listener, onInvalid: (cause: unknown) => void): Promise<Unsubscribe> {
+    if (this.registrationHeld) await new Promise<void>((resolve) => this.registrations.push(resolve));
     const subscription: Subscription = { listener, onInvalid };
     this.subscriptions.add(subscription);
-    return Promise.resolve(() => {
+    return () => {
       this.subscriptions.delete(subscription);
-    });
+    };
   }
 
   /** Delivers a `herdr-look-changed` report, and makes it what `getHerdrLook` returns. */

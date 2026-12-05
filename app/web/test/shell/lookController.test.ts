@@ -468,6 +468,33 @@ describe('createLookController', () => {
     expect(port.settings).toEqual(look.getState().settings);
   });
 
+  it("a herdr event registration that never settles doesn't hold the settings gate", async () => {
+    vi.useFakeTimers();
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    port.holdRegistration();
+    const look = make(port, new FakeMediaQuery(true), 1000);
+    let ready = false;
+    void look.ready.then(() => {
+      ready = true;
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ready).toBe(true);
+    port.settings = { version: 1, follow_herdr: false, theme: 'moss' };
+    port.holdLoads();
+    const reloading = look.reload();
+    look.updateSettings((current) => ({ ...current, font_size: 18 }));
+    port.release();
+    await reloading;
+    expect(look.getState().loading).toBe(false);
+    expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'moss', font_size: 18 });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(port.settings).toEqual(look.getState().settings);
+    expect(look.getState().saveError).toBeNull();
+    port.releaseRegistration();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(port.herdrListenerCount()).toBe(1);
+  });
+
   it('dispose stops listening', async () => {
     const media = new FakeMediaQuery(true);
     const port = new MemoryLookPort();

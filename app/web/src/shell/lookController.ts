@@ -272,8 +272,11 @@ export function createLookController({
 
   const ready = new Promise<void>((resolve) => {
     const timeout = setTimeout(resolve, loadTimeoutMs);
-    void (async () => {
-      // Subscribing first means a report published while the first load runs isn't missed; the
+    // The own settings are read at once: herdr's event registration and herdr's read never hold the
+    // settings gate, so a registration that never settles can't keep Settings locked.
+    const settingsRead = readSettings();
+    const herdrRead = (async () => {
+      // Subscribing before herdr's read means a report published while it runs isn't missed; the
       // revision keeps the older of two apart.
       try {
         unsubscribe = await port.onHerdrLook(takeHerdr, () => {});
@@ -281,10 +284,12 @@ export function createLookController({
       } catch {
         unsubscribe = null;
       }
-      await Promise.all([readSettings(), readHerdr()]);
+      await readHerdr();
+    })();
+    void Promise.all([settingsRead, herdrRead]).then(() => {
       clearTimeout(timeout);
       resolve();
-    })();
+    });
   });
 
   return {
