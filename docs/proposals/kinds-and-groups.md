@@ -71,6 +71,7 @@ A **kind** is a data contract that several plugins fill, made of `record`, `sele
 - **No Rust names a kind's fields (D5).** Rust reserves the namespace and checks kinds generically. Built-in kinds change only with a daemon release.
 - **Plugin caps and install (D6).** A plugin has 0 to 16 panel types and 0 to 16 kinds, at least one of either, so kind-only plugins are allowed. Kind files count toward the 64 files and 1 MiB. The install confirmation counts and shows each kind (id, record type or "own schema", selection, paging, contract hash) and each panel type's kind reference. A reinstall marks every kind whose contract changed: "panels of other plugins that fill it need approval again". An install refuses a plugin whose own kinds set one key with different `selection.schema`s (section 6).
 - **Which kinds a panel may fill (D7).** Only plugin panel types fill kinds in M4, and a panel fills its type's kind. A panel type's `kind` excludes `produces`, `paging`, `columns` and `x_axis`. It may name a `combine/` kind or any installed plugin's kind (owner, 2026-12-03, decision 3). A kind panel's descriptor is `{ record_type: <the kind's record type>, columns: null, x_axis: null }`. There is no `kind` on a non-plugin panel, and `View { kind?: KindId }` is removed from the data model. `create_panel`'s `kind` is refused for good from K2 #216 with `invalid_arguments`, and `group` names S4 #232. K5 #250's "kinds for agents" means `list_kinds` and `get_kind` only.
+- **No descriptor-dependent registry types (D47).** `combine/row@1` needs `columns` and `combine/series@1` needs `x_axis`, and D7 leaves a kind panel's descriptor with both `null` and lets neither the kind nor its panel type declare them. So in M4 a kind's `record` may not name either type: it is a kind error, refused at install (exit 1) and, for a daemon loading such a plugin, `plugin_unavailable` naming the kind, as for the view check (D12), with the text `the kind <plugin>/<kind> names <record type>, which needs columns or x_axis that a kind can't declare in M4`. No built-in or planned M4 kind names either type (the starter kinds below use the issue, pull request, check, detail and diff types, and a `produces` panel type such as github's `action-runs` still declares its own `columns`), and a kind that wants rows of its own defines its record schema (section 4). Kind-level `columns` and `x_axis`, which would join the contract and its hash, are an open follow-up.
 - **The view check (D12).** The isolate checks a kind's view when the daemon loads the kind. A plugin kind whose view fails makes its plugin `plugin_unavailable`, naming the kind, and the other plugins' panels that fill it get `kind_missing`. Rust (the daemon and `combine`) checks the rest at install.
 
 An example plugin kind that defines its own schema, `jira/sprint`, in the plugin `jira` (all names are examples; the `view` value, including its node syntax, is illustrative only, and V1 #217 defines the view language's form):
@@ -111,6 +112,8 @@ The starter kinds (built in, compiled into the daemon; K1 #215, K4 #234):
 | `combine/pr-detail` | `combine/pull_request_detail@1` | Fields, body, comments, links | Reads `selected_pr` |
 | `combine/checks` | `combine/check@1` | Table | Reads `selected_pr` |
 | `combine/diff` | `combine/diff@1` | Diff, one section per file; paged (append, `/path`) | Reads `selected_pr` |
+
+The two list kinds' `selection.schema` is the record type registry's `Ref` schema (the one `combine/issue@1` and `combine/pull_request@1` give `ref`), so `selected_issue` and `selected_pr` hold a `Ref`, or `null` when cleared (D45, D46).
 
 ## 3. Approving kinds
 
@@ -160,7 +163,7 @@ Owner, 2026-12-05, decision 1: a kind may define its own record schema, patterns
 Owner, 2026-12-03, decision 2.
 
 - **No library (D16).** A **group** is a plugin's panel types, applied together. There is no group definition or library, no `lib.js`, no `ctx.lib`, and no `create_group` or `list_groups`.
-- **Group instances (D17, S4 #232).** A **group instance** is `{ id, plugin: "<plugin>@<major>", params? }` in `layout.json` `groups`; its ID is 1 to 256 bytes with no control characters. Applying a plugin adds one panel per panel type, as tabs of one tile. A panel joins at most one instance through `panel.json` `group`, and any plugin panel of the space may join, subject to the one-schema-per-key rule of section 6. Instance `params` resolve between the panel's own value and the space setting, at level `group` (loader-output-shapes decision 8 is kept).
+- **Group instances (D17, S4 #232).** A **group instance** is `{ id, plugin: "<plugin>@<major>", params? }` in `layout.json` `groups`; its ID is 1 to 256 bytes with no control characters. Applying a plugin adds one panel per panel type, as tabs of one tile. A panel joins at most one instance through `panel.json` `group`, and any plugin panel of the space may join, subject to the one-schema-per-key rule of section 6. Instance `params` resolve between the panel's own value and the space setting, at level `group` (loader-output-shapes decision 8 is kept). From S4, `group` also joins the closed `from` of resolved params, in the wire's `execution_manifest.params` and in MCP's plugin panel result, so the approval sheet shows a value's group provenance.
 
 ## 6. Selection and per-connection runs
 
@@ -175,8 +178,9 @@ Owner, 2026-12-03, decision 2.
 - **One schema per key per instance (D20).** Every kind among an instance's panels that sets a key gives the same `selection.schema` (canonical JSON equal).
   - At install, a plugin whose own kinds set one key with different schemas is refused.
   - At join, `create_panel`, `create_and_place` and applying a group refuse a join that would make setters disagree: `invalid_field` for MCP, `invalid_request` on the wire, with the text `the group instance <id> already has a kind that sets <key> with another schema`.
-  - If a disagreement arises later (an outside edit or a reinstall), the daemon refuses values for that key in that instance with the same text until the setters agree.
-  - Rust checks each value on arrival against the key's one schema, and refuses a key no kind of the instance sets. A refused value leaves the state unchanged, and the client shows the panel's "selection dropped" notice.
+  - If a disagreement arises later (an outside edit or a reinstall), the daemon refuses non-null values for that key in that instance with the same text until the setters agree.
+  - Rust checks each non-null value on arrival against the key's one schema, and refuses a key no kind of the instance sets (`null` is D45's clear). A refused value leaves the state unchanged, and the client shows the panel's "selection dropped" notice.
+- **Clearing is `null` (D45).** `null` is a clear sentinel outside every kind's value schema. The daemon accepts `null` for any key a kind of the instance sets, with the key and instance checks still applying, and checks only a non-null value against the schema. So the `jira/sprint` example's string-rooted key clears with Escape or a vanished record like any other, and a schema that admits `null` changes nothing, since `null` always means cleared. A clear is accepted even while the setters of a key disagree, as it needs no schema. A record whose `value` pointer resolves to nothing or to `null` can't be selected; a click on it sends nothing. A cleared key counts as no value, so a client-dependent panel that reads it doesn't run for that connection and shows `empty`.
 - **Per-client runs (D21).** A client-dependent panel's generation is per (space, panel, connection). Each connection's `panels` entry announces its own `result_id` and `generation`, with no new field. The scheduler side is S2 #221 and the wire side S3 #228. Canonical values join the effective input, so equal inputs share a cache entry, and a result is published only to its own connection. Client-independent panels are unchanged. Per-connection generations keep "a late PR 123 never replaces PR 456".
 
 ## 7. Kinds on the wire
@@ -244,6 +248,7 @@ Owner, 2026-12-03, decision 7: E4 #245 covers plugin topics and the `emit` actio
   View emits travel in the client `emit_event { request, space, panel, topic, payload }`, answered `event_emitted { request, space, cursor }`. The message carries no provenance field: the daemon stamps `gesture`.
 - **`emit_event` text (D36).** A reserved dotted topic is `forbidden_topic`. Before E4, a `plugin/` topic is `unknown_topic`. From E4, a `plugin/` topic that no installed plugin of the space declares is `unknown_topic`; one whose declaration doesn't list `agent` is `forbidden_topic`; one whose declaration lists `agent` is accepted and schema-checked (`invalid_payload`). Any other topic with `/` that isn't `agent/<name>` is `unknown_topic`.
 - **Topic lists and `list_changed` (D37; Q7).** `list_event_topics` adds plugin topics after the built-ins, with `owner` `<plugin>@<major>`, `to` `space` and the declared `emitters`; past 768 KiB, `agent/` topics drop first, then plugin topics from the end. `events/list` is per space, lists built-ins, then plugin topics, then `space.agent_events`, reads through the server loop, has no `ttlMs` or `cacheScope`, and pages with an opaque `nextCursor` past 768 KiB. The extension advertises list changes: `notifications/events/list_changed` goes to a space's modern channels when its declared topics change (an install, update or removal it sees, or a lockfile change), at most one per channel per flush, never queued. #176 is the basis.
+- **Plugin topics in `events/poll` and `events/stream` (D48).** From E4, a plugin topic that `events/list` lists for the space is an event type named by its topic, and `events/poll` and `events/stream` accept it by name under the built-ins' input rules: `input` absent, `null` or any object, members ignored, a non-object `-32602`. A plugin topic the space doesn't list is `-32023`, as any unknown name. Its occurrences use the built-in envelope `{ eventId, name, timestamp, data, _meta }`, with `data` the payload's exact text, shaped by the topic's declared schema (its `payloadSchema`), and untrusted. The exact fields stay with E4 #245.
 
 ## 12. Record events (#187)
 
@@ -256,8 +261,8 @@ Owner, 2026-12-05, decision 3: #187's record events (`issue.selected`, `issue.re
 | S3 #228 | `issue.selected`, `pull_request.selected` | `{type: client, connection}` | `gesture` (reason `gesture`), `automatic` (reason `cleared`); none for `restore` | `null` |
 | S4 #232 | Fills `group` with the instance ID | n/a | n/a | n/a |
 
-- **`issue.refreshed` and `pull_request.refreshed` fire** when a run of a panel whose record type is `combine/issue@1` or `combine/pull_request@1` publishes a new result: once per publication, so once per connection for a client-dependent panel. The payload is `{ panel, count, as_of, refs, truncated }`: `count` is the result's records, `refs` the first 20 records' `ref` in result order, and `truncated` is true when `count` is over 20. It never carries records. Worst case: 20 refs of 712 bytes, plus a panel ID of 512 bytes, plus about 110, is about 14.9 KiB, under the 16,384-byte cap. They follow the `panel.rendered` precedent and are stamped `automatic`.
-- **`issue.selected` and `pull_request.selected` fire** when a connection's value changes for a key set by a kind whose record is that type, and only when the value changes. The payload is `{ group, key, value }`: `group` is the instance ID (`null` before S4); `value` is the `Ref`, or `null` when cleared. Worst case: 4,096 + 512 + 64 + about 30 is about 4.7 KiB.
+- **`issue.refreshed` and `pull_request.refreshed` fire** when a run of a panel whose record type is `combine/issue@1` or `combine/pull_request@1` publishes a new result: once per publication, so once per connection for a client-dependent panel. This depends only on the publishing panel's record type, whatever its kind selects: every such record has a `ref`, so `refs` is always `Ref`s. The payload is `{ panel, count, as_of, refs, truncated }`: `count` is the result's records, `refs` the first 20 records' `ref` in result order, and `truncated` is true when `count` is over 20. It never carries records. Worst case: 20 refs of 712 bytes, plus a panel ID of 512 bytes, plus about 110, is about 14.9 KiB, under the 16,384-byte cap. They follow the `panel.rendered` precedent and are stamped `automatic`.
+- **`issue.selected` and `pull_request.selected` fire** when a connection's value changes for a `Ref` key of that type, and only when the value changes (D46). A key of a group instance is a `Ref` key of issues when its one `selection.schema` is the registry's `Ref` schema and every kind of the instance that sets it has record `combine/issue@1` and `selection.value` `/ref`; likewise of pull requests with `combine/pull_request@1`. The starter list kinds' `selected_issue` and `selected_pr` are such keys. Any other key emits no record event: a plugin kind on those same records that selects another value (`/title` as a string), a key whose setters mix the two record types, and a kind with its own record schema. The payload is `{ group, key, value }`: `group` is the instance ID (`null` before S4); `value` is the `Ref`, or `null` when cleared. Worst case: 4,096 + 512 + 64 + about 30 is about 4.7 KiB.
 - **Cause rule (S2 introduces it; E4 applies it to loader emits).** For a run with a `ctx.event`, `cause` is `{ hops: h + 1, chain: c + [{ seq, topic }] }`, where `h` is that event's hops (0 for a root) and `c` its chain. For any other run, `cause` is `null`. An event whose hops would exceed 4 is not appended; it is logged once (`combined: event loop dropped space=… topic=… chain=…`). Agents' and views' emits are roots.
 - **Self rule.** A panel is never triggered by a `*.refreshed` event whose `panel` is itself (from E4, also not by its own loader's emits).
 - **Loops.** The refreshed events are `automatic`, so they are dropped within 2 s of a panel's last event run and while one is queued or running. A clear fires only on a non-null to null change, so a list re-run caused by a clear can't clear again. Restores append nothing, and only user gestures set non-null values.
@@ -365,10 +370,15 @@ Each pair below was checked, and what decides it is named.
 24. **One schema per key and cross-plugin instances:** checked at install and at join, and refused on arrival if setters drift apart.
 25. **Rule R and landing order:** one rule fixes every wire ticket's bump whatever order the tickets land in.
 26. **Over-long stdio line and the call deadline:** the call ends at `timeout_ms`; the restart clears the stuck channel; backoff limits retries.
+27. **Clearing and scalar selection schemas:** `null` is a clear outside the value schema (D45), so a string-rooted key such as `jira/sprint`'s clears.
+28. **`*.selected` and non-`Ref` selections:** only a `Ref` key emits a record event (D46), so its `value` is always a `Ref` or `null`.
+29. **Kind descriptors and the row and series types:** a kind can't name them in M4 (D47), so every valid kind yields a valid descriptor with `columns` and `x_axis` `null`.
+30. **Dynamic `events/list` and poll and stream:** a listed plugin topic is accepted by name with the built-ins' input rules and envelope (D48).
+31. **S4's `group` level and provenance:** `group` joins the closed `from` of resolved params on the wire and in MCP (D17).
 
 ## 18. Decided
 
-Sources: "owner, DATE, decision N" is an owner decision recorded in #214; "owner, 2026-11-28, space-event-bus decision 8, kept" is an earlier decision this proposal keeps; "A0, starting value" is a choice made here for owner review.
+Sources: "owner, DATE, decision N" is an owner decision recorded in #214; "owner, 2026-11-28, space-event-bus decision 8, kept" is an earlier decision this proposal keeps; "A0, starting value" is a choice made here for owner review; "A0, PR review" is a choice settled in the review of this proposal's pull request (#276), also for owner review.
 
 1. **D1**, where kinds live: owner, 2026-12-03, decision 1.
 2. **D2**, names and references: owner, 2026-12-03, decisions 1 and 3; the name patterns are A0, starting value.
@@ -386,9 +396,9 @@ Sources: "owner, DATE, decision N" is an owner decision recorded in #214; "owner
 14. **D14**, where the check runs: owner, 2026-12-05, decision 1. A0 deviation, labelled: the host validator is the literal reading of that decision.
 15. **D15**, Combine's own checks: A0, starting value.
 16. **D16**, groups are plugins: owner, 2026-12-03, decision 2.
-17. **D17**, group instances: A0, starting value (instance `params` included, for owner review).
+17. **D17**, group instances: A0, starting value (instance `params` included, for owner review); `group` in the `from` of resolved params: A0, PR review.
 18. **D18**, clients: A0, starting value.
-19. **D19**, the selection message: A0, starting value (the `reason` field, for owner review).
+19. **D19**, the selection message: A0, starting value (the `reason` field, for owner review); `null` as the clear is settled by D45.
 20. **D20**, one schema per key: A0, starting value.
 21. **D21**, per-client runs: A0, starting value.
 22. **D22**, kind delivery: A0, starting value.
@@ -407,13 +417,17 @@ Sources: "owner, DATE, decision N" is an owner decision recorded in #214; "owner
 35. **D35**, source and provenance: A0, starting value.
 36. **D36**, `emit_event` text: owner, 2026-11-28, space-event-bus decision 8, kept; the codes are A0, starting values.
 37. **D37**, topic lists and `list_changed`: A0, starting value: `list_changed` is based on #176 (merged), and the paging is A0 as well; the topics themselves come from owner, 2026-12-03, decision 7.
-38. **D38**, record events: owner, 2026-12-05, decision 3; the payloads and provenance are A0, starting values.
+38. **D38**, record events: owner, 2026-12-05, decision 3; the payloads and provenance are A0, starting values; which keys emit `*.selected` is settled by D46.
 39. **D39**, github and jira at 2.0.0: owner, 2026-12-03, decision 5, and the earlier decision that each plugin migrates in its own ticket.
 40. **D40**, data sources: owner, earlier decision (both Jira and Linear ship).
 41. **D41**, protocol (rule R): A0, starting value, replacing the plan's claim of protocol 13.
 42. **D42**, the milestone: owner, 2026-12-03, decision 8, and the earlier view-language split.
 43. **D43**, open questions closed: owner, earlier decisions (both backends ship; kinds are hybrid) and 2026-12-03, decisions 1 and 2.
 44. **D44**, the MCP server is out of scope: owner, 2026-12-05, decision 4; spike #271 decides whether it moves to `rmcp`.
+45. **D45**, `null` is a clear outside the value schema: A0, PR review.
+46. **D46**, only `Ref` keys emit `*.selected`: A0, PR review.
+47. **D47**, no kind names `combine/row@1` or `combine/series@1` in M4: A0, PR review; kind-level `columns` and `x_axis` are an open follow-up.
+48. **D48**, listed plugin topics in `events/poll` and `events/stream`: A0, PR review; the fields are E4 #245's.
 
 ## 19. SPEC changes
 
