@@ -214,6 +214,30 @@ pub enum LoaderOutput {
     /// without end.
     TooDeep,
     Failed(LoaderFailure),
+    /// The host validator refused the result (validation pipeline step 1). Never set for a run
+    /// with no record schema or for an `onLines` run.
+    Refused(RecordRefusal),
+}
+
+/// What the host validator checks a `load` run's records against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordSchema {
+    /// A registry record type, by name.
+    Registry(String),
+    /// A kind-defined record type: its name, and its own record schema as canonical JSON.
+    Kind {
+        record_type: String,
+        schema: Arc<str>,
+    },
+}
+
+/// A record the host validator refused. It mirrors `core::InvalidOutput` field for field,
+/// because ports can't reach core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordRefusal {
+    pub index: Option<usize>,
+    pub pointer: String,
+    pub summary: String,
 }
 
 /// The kind of call a trace entry records.

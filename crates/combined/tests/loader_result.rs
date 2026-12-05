@@ -1780,3 +1780,31 @@ fn a_loader_as_of_may_still_be_any_time_up_to_the_finish() {
     let failed = failure(finish_run(registry(), &plain("combine/log@1"), &run));
     assert_eq!(failed.pointer.as_deref(), Some("/as_of"));
 }
+
+#[test]
+fn finish_run_reports_a_host_validator_refusal_as_invalid_output() {
+    let refused = |pointer: &str, index| {
+        failure(finish_run(
+            registry(),
+            &plain("combine/log@1"),
+            &run_of(LoaderOutput::Refused(combined::ports::RecordRefusal {
+                index,
+                pointer: pointer.to_owned(),
+                summary: "record 2: the value at the pointer must be a string".to_owned(),
+            })),
+        ))
+    };
+    let failed = refused("/at", Some(2));
+    assert_eq!(failed.code, RunErrorCode::InvalidOutput);
+    assert_eq!(
+        failed.summary,
+        "record 2: the value at the pointer must be a string"
+    );
+    assert_eq!(failed.loader_message, None);
+    assert_eq!(failed.index, Some(2));
+    assert_eq!(failed.pointer.as_deref(), Some("/at"));
+
+    let whole = refused("", None);
+    assert_eq!(whole.index, None);
+    assert_eq!(whole.pointer, None);
+}
