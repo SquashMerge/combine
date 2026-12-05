@@ -7,6 +7,7 @@ import {
   compareDecimalU64,
   parseDecimalU64,
 } from './ids';
+import type { JsonObject } from './records';
 
 export interface LastSpace {
   spaceId: string;
@@ -168,17 +169,17 @@ function withViewState(state: ClientSpaceState, viewState: Dict<Dict<unknown>>):
 }
 
 /**
- * The space state with `value` stored as the panel's view state under `key`; `undefined` removes
+ * The space state with `value` stored as the panel's view state under `key`; `null` removes
  * it, and a panel left with no key is removed too. The same object when nothing changes.
  */
 export function withPanelView(
   state: ClientSpaceState,
   panelId: string,
   key: string,
-  value: unknown,
+  value: JsonObject | null,
 ): ClientSpaceState {
   const current = panelViewOf(state, panelId, key);
-  if (current === undefined ? value === undefined : JSON.stringify(current) === JSON.stringify(value)) {
+  if (current === undefined ? value === null : JSON.stringify(current) === JSON.stringify(value)) {
     return state;
   }
   const next = emptyDict<Dict<unknown>>();
@@ -187,7 +188,7 @@ export function withPanelView(
   for (const [k, v] of Object.entries(next[panelId] ?? emptyDict())) {
     if (k !== key) keys[k] = v;
   }
-  if (value !== undefined) keys[key] = value;
+  if (value !== null) keys[key] = value;
   if (Object.keys(keys).length === 0) delete next[panelId];
   else next[panelId] = keys;
   return withViewState(state, next);

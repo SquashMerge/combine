@@ -15,7 +15,7 @@ import {
   withoutActiveTabs,
 } from '../../src/model/clientState';
 import { dictGet } from '../../src/model/dict';
-import type { DecimalU64, TermId } from '../../src/model/ids';
+import { type DecimalU64, ModelError, type TermId } from '../../src/model/ids';
 
 const layout: LayoutTiles = new Map([
   ['t1', { panels: ['p1', 'p2'], active: 'p1' }],
@@ -223,7 +223,7 @@ describe('view state', () => {
     for (const bad of [null, 5, 'x', [], { p1: 5 }, { p1: null }, { p1: [] }]) {
       const json = viewStateFixture() as { spaces: Record<string, { viewState: unknown }> };
       json.spaces['/work/a']!.viewState = bad;
-      expect(() => parseClientState(json), JSON.stringify(bad)).toThrow();
+      expect(() => parseClientState(json), JSON.stringify(bad)).toThrow(ModelError);
     }
   });
 
@@ -235,19 +235,19 @@ describe('view state', () => {
     const replaced = withPanelView(other, 'p1', 'table', { version: 1 });
     expect(panelViewOf(replaced, 'p1', 'table')).toEqual({ version: 1 });
     expect(panelViewOf(replaced, 'p1', 'other')).toEqual({ a: 1 });
-    const half = withPanelView(replaced, 'p1', 'table', undefined);
+    const half = withPanelView(replaced, 'p1', 'table', null);
     expect(panelViewOf(half, 'p1', 'table')).toBeUndefined();
     expect(Object.keys(half.viewState!)).toEqual(['p1']);
-    const none = withPanelView(half, 'p1', 'other', undefined);
+    const none = withPanelView(half, 'p1', 'other', null);
     expect(none.viewState).toBeUndefined();
-    expect(set.viewState).not.toBe(none.viewState);
+    expect(set.viewState).toBeDefined();
   });
 
   it('with_panel_view_returns_the_same_object_when_unchanged', () => {
     const set = withPanelView(stored(), 'p1', 'table', tableView);
     expect(withPanelView(set, 'p1', 'table', { ...tableView })).toBe(set);
     const bare = stored();
-    expect(withPanelView(bare, 'p1', 'table', undefined)).toBe(bare);
+    expect(withPanelView(bare, 'p1', 'table', null)).toBe(bare);
   });
 
   it('prune_panel_views_drops_panels_not_kept_and_returns_the_same_object_when_none', () => {
