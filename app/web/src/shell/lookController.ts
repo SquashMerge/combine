@@ -146,17 +146,29 @@ export function createLookController({
   }
 
   /**
-   * Ends operation `seq` with its snapshot, if it is still the newest: the snapshot (and its base, when
-   * given) applies, `loading` turns off and the waiting edits apply to it, in order.
+   * Ends operation `seq` with its snapshot, if it is still the newest. The snapshot (and its base, when
+   * given), the waiting edits applied to it in order, and `loading` turning off are one change: the edits
+   * are pending before any listener hears the gate open, so an operation a listener starts then saves
+   * them first and reads them back.
    */
   function finish(seq: number, snapshot: Partial<LookState>, snapshotBase?: number): void {
     if (seq !== newest) return;
     if (snapshotBase !== undefined) base = snapshotBase;
     const changes = waiting;
     waiting = [];
-    set({ ...snapshot, loading: false });
-    if (state.settingsError !== null) return;
-    for (const change of changes) apply(change);
+    const settingsError = snapshot.settingsError !== undefined ? snapshot.settingsError : state.settingsError;
+    let settings = snapshot.settings ?? state.settings;
+    let edited = false;
+    if (settingsError === null) {
+      for (const change of changes) {
+        const next = change(settings);
+        if (checkAppSettings(next) !== null) continue;
+        settings = next;
+        edited = true;
+      }
+    }
+    if (edited) schedule(settings);
+    set({ ...snapshot, settings, loading: false });
   }
 
   /** Reads the settings for operation `seq`. */
@@ -178,13 +190,18 @@ export function createLookController({
     }
   }
 
+  /** Makes `next` the pending change, saved after a short quiet time. */
+  function schedule(next: AppSettings): void {
+    pending = next;
+    clearTimeout(timer);
+    timer = setTimeout(() => void flush(), SAVE_DELAY_MS);
+  }
+
   function apply(change: SettingsChange): void {
     const next = change(state.settings);
     if (checkAppSettings(next) !== null) return;
-    pending = next;
+    schedule(next);
     set({ settings: next });
-    clearTimeout(timer);
-    timer = setTimeout(() => void flush(), SAVE_DELAY_MS);
   }
 
   async function save(settings: AppSettings, overwriteInvalid: boolean): Promise<void> {

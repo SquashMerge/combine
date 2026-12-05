@@ -78,6 +78,10 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
   const dialog = useRef<HTMLDivElement>(null);
   const follow = useRef<HTMLInputElement>(null);
   const reset = useRef<HTMLButtonElement>(null);
+  const themeSection = useRef<HTMLElement>(null);
+  // Set when Delete theme may remove the editor holding the focus; the next render moves the focus to the
+  // theme selector if it was lost.
+  const refocusTheme = useRef(false);
   const titleId = useId();
   const { settings, settingsError, saveError, herdr, loading } = state;
   const locked = settingsError !== null;
@@ -109,6 +113,17 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
     else if (locked) reset.current?.focus();
     else tabStops(sheet)[0]?.focus();
   }, [locked, gated]);
+
+  // Runs after every render: when Delete theme removed the focused editor, the theme selector takes the
+  // focus, so Escape and Tab still reach the sheet.
+  useEffect(() => {
+    if (!refocusTheme.current) return;
+    refocusTheme.current = false;
+    const sheet = dialog.current;
+    const active = document.activeElement;
+    if (sheet === null || (active !== null && active !== document.body && sheet.contains(active))) return;
+    themeSection.current?.querySelector<HTMLElement>('select')?.focus();
+  });
 
   /** Applies `build` to the newest settings, unless the read is in flight or the result is invalid. */
   function commit(key: string, build: SettingsChange, draft?: string): void {
@@ -154,6 +169,11 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
   }
 
   function deleteTheme(name: string): void {
+    // The deleted theme's drafts and alerts go with it, so a new theme of the same name starts clean.
+    const own = (key: string): boolean => key.startsWith(`themes.${name}.`);
+    setDrafts((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !own(key))));
+    setErrors((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !own(key))));
+    refocusTheme.current = true;
     commit('theme', (base) => {
       const { [name]: _removed, ...rest } = base.themes ?? {};
       const next: AppSettings = { ...base };
@@ -389,7 +409,7 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
             </p>
           )}
 
-          <section>
+          <section ref={themeSection}>
             <h3>Theme</h3>
             {notFollowing}
             <div role="radiogroup" aria-label="Theme mode" className="settings-modes">

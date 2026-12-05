@@ -349,6 +349,34 @@ describe('SettingsDialog', () => {
     expect(screen.queryByRole('button', { name: 'Delete theme' })).toBeNull();
   });
 
+  it('deleting the last custom theme moves the focus to the theme selector, and Escape still closes', async () => {
+    const onClose = vi.fn();
+    await open(new MemoryLookPort({ settings: { version: 1, follow_herdr: false } }), onClose);
+    fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
+    const remove = screen.getByRole('button', { name: 'Delete theme' });
+    remove.focus();
+    fireEvent.click(remove);
+    expect(screen.queryByRole('button', { name: 'Delete theme' })).toBeNull();
+    const dialog = screen.getByRole('dialog', { name: 'Settings' });
+    expect(document.activeElement).toBe(screen.getByLabelText('Theme'));
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("a deleted theme's invalid draft does not come back with a new theme of the same name", async () => {
+    await open(new MemoryLookPort({ settings: { version: 1, follow_herdr: false } }));
+    fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
+    fireEvent.change(screen.getByLabelText('Background'), { target: { value: '#12345' } });
+    expect(screen.getByRole('alert')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Delete theme' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
+    const background = screen.getByLabelText('Background') as HTMLInputElement;
+    expect(background.value).toBe(controller?.getState().settings.themes?.['custom']?.background);
+    expect(background.getAttribute('aria-invalid')).toBe('false');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('switches between one theme and a light and dark pair', async () => {
     const look = await open(new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } }));
     fireEvent.click(screen.getByRole('radio', { name: 'Light and dark (follows the system)' }));

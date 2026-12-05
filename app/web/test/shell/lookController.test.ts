@@ -367,6 +367,36 @@ describe('createLookController', () => {
     expect(look.getState().settings.theme).toBe('paper');
   });
 
+  it('the waiting edits apply with the snapshot, before a listener hears the gate open', async () => {
+    vi.useFakeTimers();
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    const look = make(port);
+    await vi.advanceTimersByTimeAsync(0);
+    port.holdLoads();
+    const reloading = look.reload();
+    await vi.advanceTimersByTimeAsync(0);
+    look.updateSettings((current) => ({ ...current, theme: 'paper' }));
+    // A listener that starts a reload the moment the gate opens.
+    let started: Promise<void> | null = null;
+    const seen: string[] = [];
+    look.subscribe(() => {
+      const { loading, settings } = look.getState();
+      if (loading || started !== null) return;
+      seen.push(String(settings.theme));
+      started = look.reload();
+    });
+    port.release();
+    await reloading;
+    await vi.advanceTimersByTimeAsync(0);
+    await started;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(seen).toEqual(['paper']);
+    expect(look.getState().loading).toBe(false);
+    expect(look.getState().settings.theme).toBe('paper');
+    expect(look.getLook().theme.name).toBe('paper');
+    expect(port.settings).toEqual(look.getState().settings);
+  });
+
   it('dispose stops listening', async () => {
     const media = new FakeMediaQuery(true);
     const port = new MemoryLookPort();
