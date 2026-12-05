@@ -1,6 +1,6 @@
 # Proposal: a per-space event bus
 
-Status: revised with the owner's decisions of 2026-11-26 and 2026-11-28. Based on SPEC rev 41 (main 953e3a2, #121), so each phase's SPEC changes land as the next revision when it ships. No code.
+Status: revised with the owner's decisions of 2026-11-26 and 2026-11-28. Based on SPEC rev 41 (main 953e3a2, #121), so each phase's SPEC changes land as the next revision when it ships. No code. Superseded in part by `kinds-and-groups.md` (#214): groups are plugins; plugin topics have no `to` and are emitted by their plugin's loaders, the views it ships (from a user gesture) and, when declared, agents; there are no group-local events (its section 16).
 
 **Starting values.** The owner decided the open questions (section 12) and said to start with these decisions and tune them in practice; on 2026-11-28 the owner confirmed the bounds as starting values. Every bound, rate, limit and behaviour below is a starting value. Each is revisited after real use, and a change to one is an ordinary SPEC change, not a new design.
 
