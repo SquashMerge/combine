@@ -133,13 +133,14 @@ export function drawTable(
   let templateText = '';
   let disposed = false;
 
-  function focusById(container: Element, id: string): void {
+  function focusById(container: Element, id: string): boolean {
     for (const node of container.querySelectorAll<HTMLElement>('[data-focus-id]')) {
       if (node.getAttribute('data-focus-id') === id) {
         node.focus();
-        return;
+        return true;
       }
     }
+    return false;
   }
 
   function cycle(column: Column): void {
@@ -248,7 +249,8 @@ export function drawTable(
       popover?.setOpener(open.button);
       open.button.setAttribute('aria-expanded', 'true');
     }
-    if (focused !== null) focusById(head, focused);
+    // A focused header whose column went hands the focus to the free-text box.
+    if (focused !== null && !focusById(head, focused)) filter.focus();
   }
 
   function popoverData(column: Column): FilterData {
@@ -346,7 +348,7 @@ export function drawTable(
       if (hadFocus) filter.focus();
       return;
     }
-    popover.update(popoverData(column));
+    popover.update(column, popoverData(column));
   }
 
   function visibleRange(): [number, number] {
@@ -397,7 +399,10 @@ export function drawTable(
       positions.sort((a, b) => a - b);
     }
     body.replaceChildren(...positions.map(rowElement));
-    if (hadFocus) focusActive();
+    if (!hadFocus) return;
+    // With no row left to hold it, the focus goes to the free-text box, still inside the table.
+    if (order.length > 0) focusActive();
+    else filter.focus();
   }
 
   function focusActive(): void {

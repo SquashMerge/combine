@@ -34,7 +34,7 @@ function summary(id: string, title: string | null = null, state: PanelState = 'v
 }
 
 function view(panels: PanelSummary[], skipped: PanelList['skipped'] = [], listError: string | null = null): SpacePanelsView {
-  return { session: 1, connected: true, list: { space: '/work', panels, closedPanels: [], skipped, error: listError } };
+  return { session: 1, connected: true, authoritative: listError === null, list: { space: '/work', panels, closedPanels: [], skipped, error: listError } };
 }
 
 function mount(
@@ -101,7 +101,7 @@ describe('TileTree panel tabs', () => {
   });
 
   it('before_the_first_list_tabs_show_loading', () => {
-    mount(['a', 'b'], { session: 0, connected: false, list: null });
+    mount(['a', 'b'], { session: 0, connected: false, list: null, authoritative: false });
     expect(tab('a').textContent).toBe('a');
     expect(tab('a').getAttribute('data-panel-entry')).toBe('loading');
     expect(section().getAttribute('data-view-state')).toBe('loading');

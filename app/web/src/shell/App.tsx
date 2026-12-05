@@ -135,6 +135,13 @@ interface PendingSelection {
   selectedAtMs: DecimalU64;
 }
 
+/** A table view save made before its host's client state loaded. */
+interface PendingTableView {
+  path: string;
+  panel: string;
+  value: JsonObject | null;
+}
+
 export function App({
   port,
   clientStatePort,
@@ -180,6 +187,10 @@ export function App({
   const snapshotRef = useRef<HostsSnapshot | null>(null);
   const requested = useRef(new Set<HostId>());
   const pending = useRef(new Map<HostId, PendingSelection[]>());
+  // Table view saves made before their host's client state loaded, by host and then by space and
+  // panel; the newest save for a panel wins. They are merged into the loaded state.
+  const pendingTableViews = useRef(new Map<HostId, Map<string, PendingTableView>>());
+  const replayTableViews = useRef<(hostId: HostId) => void>(() => undefined);
   const mounted = useRef(false);
   const restored = useRef(false);
   const pendingFocus = useRef<{ space: string; panel: string } | null>(null);
@@ -288,13 +299,15 @@ export function App({
       updateStates((current) => new Map(current).set(hostId, loaded));
       const replay = pending.current.get(hostId) ?? [];
       pending.current.delete(hostId);
-      if (replay.length === 0) return;
       for (const selection of replay) applySelection(selection);
-      setUnsettled((current) => {
-        const next = new Map(current);
-        for (const { space } of replay) next.delete(spaceKeyId(space));
-        return next;
-      });
+      if (replay.length > 0) {
+        setUnsettled((current) => {
+          const next = new Map(current);
+          for (const { space } of replay) next.delete(spaceKeyId(space));
+          return next;
+        });
+      }
+      replayTableViews.current(hostId);
     },
     [applySelection, updateStates],
   );
@@ -446,10 +459,11 @@ export function App({
 
   // The panels whose view state is kept: those in the layout's tiles, the listed ones, the skipped ones
   // and the closed ones. It exists only while the selected space's layout is live and its panel list is
-  // loaded, so a write never prunes against a layout or list that is missing or stale.
+  // authoritative (fresh, complete and error-free), so a write never prunes against a layout or list
+  // that is missing, stale, loading, failed or partial.
   const viewStateKeep = useMemo(() => {
     const list = layout.panels?.list ?? null;
-    if (layout.snapshot === null || selectedId === null || layout.panels?.connected !== true || list === null) {
+    if (layout.snapshot === null || selectedId === null || layout.panels?.authoritative !== true || list === null) {
       return null;
     }
     const ids = new Set<string>();
@@ -497,10 +511,30 @@ export function App({
 
   const saveTableView = useCallback(
     (space: SpaceKey, panel: string, value: JsonObject | null) => {
+      if (!statesRef.current.has(space.hostId)) {
+        // The host's client state is still loading: keep the save for when it has loaded.
+        const held = pendingTableViews.current.get(space.hostId) ?? new Map<string, PendingTableView>();
+        held.set(JSON.stringify([space.path, panel]), { path: space.path, panel, value });
+        pendingTableViews.current.set(space.hostId, held);
+        return;
+      }
       changeSpaceState(space, (state) => withPanelView(state, panel, TABLE_VIEW_KEY, value));
     },
     [changeSpaceState],
   );
+  replayTableViews.current = (hostId: HostId) => {
+    const held = pendingTableViews.current.get(hostId);
+    if (held === undefined) return;
+    pendingTableViews.current.delete(hostId);
+    const bySpace = new Map<string, PendingTableView[]>();
+    for (const save of held.values()) bySpace.set(save.path, [...(bySpace.get(save.path) ?? []), save]);
+    // One write per space, merged into the state just loaded.
+    for (const [path, saves] of bySpace) {
+      changeSpaceState({ hostId, path }, (state) =>
+        saves.reduce((next, { panel, value }) => withPanelView(next, panel, TABLE_VIEW_KEY, value), state),
+      );
+    }
+  };
 
   const autoOpen = useAutoOpenTerminal(snapshot, selected, states, changeSpaceState);
 

@@ -243,20 +243,25 @@ export function filterValue(cell: Cell, shown: string): string {
   return value.trim() === '' ? '' : value;
 }
 
-/** How each row is found again after a refresh: its key, else its url, else its first cell; duplicates are numbered. */
+/**
+ * How each row is found again after a refresh: its key, else its url, else its first cell, with
+ * duplicates numbered. The source, the value and the ordinal are separate fields of a JSON array, so
+ * no value can read as another value's duplicate.
+ */
 export function rowIdentities(records: readonly JsonObject[], rows: readonly TableRow[]): string[] {
   const seen = new Map<string, number>();
   return rows.map((row, index) => {
     const key = records[index]?.key;
-    const base =
+    const [source, value] =
       typeof key === 'string' && key !== ''
-        ? `k:${key}`
+        ? ['k', key]
         : row.url !== null
-          ? `u:${row.url}`
-          : `t:${row.cells[0]?.text ?? ''}`;
+          ? ['u', row.url]
+          : ['t', row.cells[0]?.text ?? ''];
+    const base = JSON.stringify([source, value]);
     const n = (seen.get(base) ?? 0) + 1;
     seen.set(base, n);
-    return n === 1 ? base : `${base}#${n}`;
+    return JSON.stringify([source, value, n]);
   });
 }
 

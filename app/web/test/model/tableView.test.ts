@@ -304,6 +304,21 @@ describe('row identities', () => {
       row([cell('four')], null),
       row([cell('six')], null),
     ];
-    expect(rowIdentities(records, rows)).toEqual(['k:a', 'k:a#2', 'u:https://x/1', 't:four', 't:four#2', 'k:a#3']);
+    expect(rowIdentities(records, rows)).toEqual([
+      '["k","a",1]',
+      '["k","a",2]',
+      '["u","https://x/1",1]',
+      '["t","four",1]',
+      '["t","four",2]',
+      '["k","a",3]',
+    ]);
+  });
+
+  it('row_identities_keep_a_literal_duplicate_suffix_apart_from_a_numbered_duplicate', () => {
+    const rows = [row([cell('x')]), row([cell('x')]), row([cell('x#2')]), row([cell('x')], 'x')];
+    const records: JsonObject[] = [{}, {}, {}, {}];
+    const ids = rowIdentities(records, rows);
+    expect(new Set(ids).size).toBe(4);
+    expect(ids[1]).not.toBe(ids[2]);
   });
 });

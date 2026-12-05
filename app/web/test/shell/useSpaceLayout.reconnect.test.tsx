@@ -66,6 +66,29 @@ describe('useSpaceLayout after a reconnect', () => {
     const view = mount(new MemoryLayoutPort(), panelPort);
     await settle();
     act(() => panelPort.emit(loading('/src/one')));
-    expect(view.result.current.panels).toEqual({ session: 0, connected: true, list: null });
+    expect(view.result.current.panels).toEqual({ session: 0, connected: true, list: null, authoritative: false });
+  });
+
+  it('only_a_fresh_complete_error_free_list_is_authoritative', async () => {
+    const panelPort = new MemoryPanelPort();
+    const view = mount(new MemoryLayoutPort(), panelPort);
+    await settle();
+    const authoritative = () => view.result.current.panels?.authoritative;
+    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a', 'b']))));
+    expect(authoritative()).toBe(true);
+    // A loading list on a live connection keeps the list shown but not for pruning.
+    act(() => panelPort.emit(loading('/src/one')));
+    expect(view.result.current.panels).toMatchObject({ connected: true, authoritative: false });
+    expect(view.result.current.panels?.list?.panels.map((panel) => panel.id)).toEqual(['a', 'b']);
+    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a', 'b']))));
+    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    expect(authoritative()).toBe(false);
+    act(() => panelPort.emit(loading('/src/one')));
+    expect(authoritative()).toBe(false);
+    const failed: PanelList = { ...list('/src/one', null, ['a']), error: 'cannot list the scratch panels' };
+    act(() => panelPort.emit(listEvent('/src/one', failed)));
+    expect(view.result.current.panels).toMatchObject({ connected: true, authoritative: false });
+    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a']))));
+    expect(authoritative()).toBe(true);
   });
 });

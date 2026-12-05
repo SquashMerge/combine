@@ -1,4 +1,4 @@
-import { act, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { type ClientSpaceState, type ClientState, defaultClientState } from '../../src/model/clientState';
 import type { DecimalU64, HostId } from '../../src/model/ids';
@@ -6,7 +6,8 @@ import type { LayoutSnapshot } from '../../src/model/layout';
 import { PANELS_LOADING, type PanelContent, type PanelList, type PanelSummary } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { App } from '../../src/shell/App';
-import { MemoryClientStatePort } from '../support/memoryClientStatePort';
+import { DeferredClientStatePort } from '../support/deferredClientStatePort';
+import { type ClientStateWrite, MemoryClientStatePort } from '../support/memoryClientStatePort';
 import { MemoryHostsPort } from '../support/memoryHostsPort';
 import { MemoryLayoutPort } from '../support/memoryLayoutPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
@@ -118,9 +119,9 @@ const names = () =>
   [...(table()?.querySelectorAll('[role="row"][data-position]') ?? [])].map(
     (row) => row.querySelector('[role="gridcell"]')?.textContent,
   );
-const writes = (clientStatePort: MemoryClientStatePort) =>
+const writes = (clientStatePort: { writes: ClientStateWrite[] }) =>
   clientStatePort.writes.filter((write) => write.kind === 'space');
-const lastWrite = (clientStatePort: MemoryClientStatePort) => {
+const lastWrite = (clientStatePort: { writes: ClientStateWrite[] }) => {
   const write = writes(clientStatePort).at(-1);
   if (write === undefined || write.kind !== 'space') throw new Error('no space write');
   return write.state;
@@ -181,5 +182,103 @@ describe('App table view state', () => {
     emitList(panelPort, list(['rec']));
     await waitFor(() => expect(names()).toEqual(['beta']));
     expect(table()).toBe(before);
+  });
+
+  // A scratch-list failure and a frame-trimmed list both carry an error, and a list may be partial.
+  it.each([
+    ['a scratch-list error', { error: 'cannot list the scratch panels: denied' }],
+    ['closed panels trimmed to fit a frame', { error: 'closed panels trimmed to fit one frame' }],
+  ] as const)(
+    'a_list_with_%s_after_a_reconnect_never_prunes_view_state',
+    async (_name, extra) => {
+      const entry = { table: { version: 1, widths: { name: 200 } } };
+      const { panelPort, clientStatePort } = await mount(stored({ rec: entry, other: entry }), list(['rec', 'other']));
+      await waitFor(() => expect(names()).toHaveLength(3));
+      act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+      emitList(panelPort, list([], { error: PANELS_LOADING }));
+      emitList(panelPort, list(['rec'], extra));
+      widen();
+      await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1), SAVED);
+      expect(Object.keys(lastWrite(clientStatePort).viewState ?? {}).sort()).toEqual(['other', 'rec']);
+    },
+  );
+
+  it('a_loading_list_after_a_reconnect_never_prunes_view_state', async () => {
+    const entry = { table: { version: 1, widths: { name: 200 } } };
+    const { panelPort, clientStatePort } = await mount(stored({ rec: entry, gone: entry }), list(['rec']));
+    await waitFor(() => expect(names()).toHaveLength(3));
+    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    emitList(panelPort, list([], { error: PANELS_LOADING }));
+    widen();
+    await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1), SAVED);
+    expect(Object.keys(lastWrite(clientStatePort).viewState ?? {}).sort()).toEqual(['gone', 'rec']);
+    // A fresh, complete, error-free list is authoritative again.
+    emitList(panelPort, list(['rec']));
+    widen();
+    await waitFor(() => expect(writes(clientStatePort)).toHaveLength(2), SAVED);
+    expect(Object.keys(lastWrite(clientStatePort).viewState ?? {})).toEqual(['rec']);
+  });
+
+  describe('before the host client state loads', () => {
+    async function mountDeferred(paths: string[] = [PATH]) {
+      const panelPort = new MemoryPanelPort();
+      panelPort.autoAnswer((panel) => content(panel));
+      const layoutPort = new MemoryLayoutPort();
+      const clientStatePort = new DeferredClientStatePort();
+      render(
+        <App
+          terminalPort={new MemoryTerminalPort()}
+          port={new MemoryHostsPort(snapshot([host('mac', HOST_A, connected, paths.map((path) => space(HOST_A, path)))]))}
+          clientStatePort={clientStatePort}
+          layoutPort={layoutPort}
+          panelPort={panelPort}
+          newTileId={() => 't-new'}
+        />,
+      );
+      await waitFor(() => expect(clientStatePort.loads).toHaveLength(1));
+      await waitFor(() => expect(panelPort.listenerCount()).toBe(1));
+      fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+      await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
+      act(() => layoutPort.push(HOST_A, layout));
+      emitList(panelPort, list(['rec', 'other']));
+      await waitFor(() => expect(names()).toHaveLength(3));
+      return { panelPort, clientStatePort, layoutPort };
+    }
+
+    const debounce = () => act(() => new Promise((resolve) => setTimeout(resolve, 700)));
+
+    it('a_table_edit_saved_before_the_load_is_merged_into_the_loaded_state', async () => {
+      const { clientStatePort } = await mountDeferred();
+      widen();
+      await debounce();
+      expect(writes(clientStatePort)).toHaveLength(0);
+      const loaded = stored({ other: { table: { version: 1, widths: { status: 90 } }, keep: 1 } });
+      await act(async () => clientStatePort.resolve(HOST_A, { ...loaded, lastSpace: null }));
+      await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1));
+      const write = writes(clientStatePort)[0];
+      if (write?.kind !== 'space') throw new Error('no space write');
+      expect(write.path).toBe(PATH);
+      expect(write.state.viewState).toEqual({
+        other: { table: { version: 1, widths: { status: 90 } }, keep: 1 },
+        rec: { table: { version: 1, widths: { name: expect.any(Number) } } },
+      });
+      // The table keeps the width the user chose; the loaded state does not reset it.
+      await debounce();
+      expect(writes(clientStatePort)).toHaveLength(1);
+    });
+
+    it('an_unmount_flush_before_the_load_is_merged_into_its_space', async () => {
+      const { clientStatePort } = await mountDeferred([PATH, '/src/beta']);
+      widen();
+      fireEvent.click(screen.getByRole('button', { name: 'beta' }));
+      await waitFor(() => expect(table()).toBeNull());
+      expect(writes(clientStatePort)).toHaveLength(0);
+      await act(async () => clientStatePort.resolve(HOST_A, { ...stored(), lastSpace: null }));
+      await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1));
+      const write = writes(clientStatePort)[0];
+      if (write?.kind !== 'space') throw new Error('no space write');
+      expect(write.path).toBe(PATH);
+      expect(write.state.viewState).toEqual({ rec: { table: { version: 1, widths: { name: expect.any(Number) } } } });
+    });
   });
 });

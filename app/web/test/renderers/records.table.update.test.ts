@@ -204,3 +204,109 @@ describe('updating a live table in place', () => {
     expect(document.activeElement).toBe(table.root.querySelector('.records-filter'));
   });
 });
+
+describe('review fixes for live table updates', () => {
+  const statusText = [
+    { id: 'name', label: 'Name', type: 'text' },
+    { id: 'status', label: 'Status', type: 'text' },
+  ];
+  const scoreNumber = [
+    { id: 'name', label: 'Name', type: 'text' },
+    { id: 'status', label: 'Score', type: 'number' },
+  ];
+  const scored = (n: number): JsonObject => ({ key: `k${n}`, cells: { name: `item ${n}`, status: n } });
+  const dialog = () => within(document.body).getByRole('dialog');
+
+  it('an_open_filter_follows_a_schema_refresh_of_its_column_under_the_same_id', () => {
+    const table = mount(build([rec(1, 'Open'), rec(2, 'Done')], statusText));
+    const opener = filterButton(table.root, 'Status');
+    opener.focus();
+    fireEvent.click(opener);
+    expect(document.activeElement).toBe(within(dialog()).getByRole('searchbox', { name: 'Status contains' }));
+
+    table.update(build([scored(1), scored(2)], scoreNumber));
+    expect(filterButton(table.root, 'Score')).toBeTruthy();
+    expect(dialog().getAttribute('aria-label')).toBe('Filter Score');
+    expect(within(dialog()).queryByRole('searchbox')).toBeNull();
+    expect(within(dialog()).getByRole('listbox').getAttribute('aria-label')).toBe('Score values');
+    expect(within(dialog()).getByRole('button', { name: 'Clear the Score filter' })).toBeTruthy();
+    expect(within(dialog()).getAllByRole('option').map((o) => o.textContent)).toEqual(['11', '21']);
+    // The Contains box the focus was in is gone, so the focus falls back inside the dialog.
+    expect(dialog().contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Escape' });
+    expect(within(document.body).queryByRole('dialog')).toBeNull();
+
+    // And back: a numeric column refreshed to text gains a Contains box under its new name.
+    fireEvent.click(filterButton(table.root, 'Score'));
+    table.update(build([rec(1, 'Open')], statusText));
+    expect(dialog().getAttribute('aria-label')).toBe('Filter Status');
+    const box = within(dialog()).getByRole('searchbox', { name: 'Status contains' }) as HTMLInputElement;
+    fireEvent.input(Object.assign(box, { value: 'zzz' }));
+    expect(names(table.root)).toEqual([]);
+  });
+
+  it('a_refresh_to_zero_matches_moves_the_focus_from_the_removed_row_to_the_free_text_box', () => {
+    const table = mount(build([rec(1, 'Open'), rec(2, 'Done')]));
+    const row = table.root.querySelector('[data-position="1"]') as HTMLElement;
+    fireEvent.click(row);
+    expect(document.activeElement).toBe(table.root.querySelector('[data-position="1"]'));
+    table.update(build([]));
+    expect(document.activeElement).toBe(table.root.querySelector('.records-filter'));
+  });
+
+  it('a_refresh_to_zero_matches_never_takes_the_focus_from_outside', () => {
+    const table = mount(build([rec(1, 'Open')]));
+    const outside = document.createElement('input');
+    document.body.append(outside);
+    outside.focus();
+    table.update(build([]));
+    expect(document.activeElement).toBe(outside);
+  });
+
+  it('a_focused_header_whose_column_goes_hands_the_focus_to_the_free_text_box', () => {
+    const table = mount(build([rec(1, 'Open')]));
+    const status = table.root.querySelectorAll('.records-header')[1] as HTMLElement;
+    status.focus();
+    table.update(build([rec(1, 'Open')], [COLUMNS[0]]));
+    expect(document.activeElement).toBe(table.root.querySelector('.records-filter'));
+  });
+
+  it('a_keyboard_opened_filter_with_no_contains_and_no_values_takes_the_focus_and_escape_closes_it', () => {
+    const table = mount(build([], scoreNumber));
+    const opener = filterButton(table.root, 'Score');
+    opener.focus();
+    fireEvent.click(opener);
+    expect(dialog().contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Escape' });
+    expect(within(document.body).queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(filterButton(table.root, 'Score'));
+  });
+
+  it('when_every_option_goes_while_the_focus_is_in_the_list_the_focus_stays_in_the_dialog', () => {
+    const table = mount(build([scored(1), scored(2)], scoreNumber));
+    const opener = filterButton(table.root, 'Score');
+    opener.focus();
+    fireEvent.click(opener);
+    expect(document.activeElement?.getAttribute('role')).toBe('option');
+    table.update(build([], scoreNumber));
+    expect(within(dialog()).queryAllByRole('option')).toHaveLength(0);
+    expect(dialog().contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Escape' });
+    expect(within(document.body).queryByRole('dialog')).toBeNull();
+  });
+
+  it('a_literal_duplicate_suffix_is_not_confused_with_a_numbered_duplicate', () => {
+    const records: JsonObject[] = [
+      { cells: { name: 'x', status: 'first' } },
+      { cells: { name: 'x', status: 'second' } },
+      { cells: { name: 'x#2', status: 'literal' } },
+    ];
+    const table = mount(build(records));
+    fireEvent.click(table.root.querySelector('[data-position="2"]') as HTMLElement);
+    expect(document.activeElement?.textContent).toContain('literal');
+    table.update(build(records.map((record) => ({ ...record }))));
+    const active = table.root.querySelector('[tabindex="0"][data-position]') as HTMLElement;
+    expect(active.textContent).toContain('literal');
+    expect(document.activeElement).toBe(active);
+  });
+});

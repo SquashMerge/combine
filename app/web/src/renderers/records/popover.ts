@@ -99,8 +99,12 @@ interface FilterPopoverOptions {
 
 export interface FilterPopover {
   readonly columnId: string;
-  /** Shows new data in place: the list node, its scroll and the focused option stay. */
-  update: (data: FilterData) => void;
+  /**
+   * Shows new data in place: the list node, its scroll and the focused option stay. `column` is the
+   * current draw's column under the same id; a new label or kind renames the controls and adds or
+   * removes the Contains box.
+   */
+  update: (column: Column, data: FilterData) => void;
   setOpener: (opener: HTMLElement) => void;
   hasFocus: () => boolean;
   dispose: () => void;
@@ -108,34 +112,44 @@ export interface FilterPopover {
 
 /** A column's filter: a Contains box where offered, a multi-select value list and Clear. */
 export function openFilterPopover(options: FilterPopoverOptions): FilterPopover {
-  const { root, column, onToggle, onContains, onClear } = options;
-  const label = displayCell(column.label);
+  const { root, column: first, onToggle, onContains, onClear } = options;
   const node = el('div', 'records-popover-filter');
   node.setAttribute('role', 'dialog');
-  node.setAttribute('aria-label', `Filter ${label}`);
 
   let input: HTMLInputElement | null = null;
-  if (offersContains(column.kind)) {
-    input = el('input', 'records-popover-contains');
-    input.type = 'search';
-    input.placeholder = 'Contains';
-    input.setAttribute('aria-label', `${label} contains`);
-    input.dataset.focusId = `contains:${column.id}`;
-    input.addEventListener('input', () => onContains((input as HTMLInputElement).value));
-    node.append(input);
-  }
-
   const list = el('ul', 'records-values');
   list.setAttribute('role', 'listbox');
   list.setAttribute('aria-multiselectable', 'true');
-  list.setAttribute('aria-label', `${label} values`);
   const none = el('p', 'records-values-more', 'No values');
   const more = el('p', 'records-values-more');
   const clear = el('button', 'records-popover-clear', 'Clear');
   clear.type = 'button';
-  clear.setAttribute('aria-label', `Clear the ${label} filter`);
   clear.addEventListener('click', onClear);
   node.append(list, none, more, clear);
+
+  /** Names the controls after `column`, and adds or removes the Contains box as its kind offers it. */
+  function label(column: Column): void {
+    const name = displayCell(column.label);
+    node.setAttribute('aria-label', `Filter ${name}`);
+    list.setAttribute('aria-label', `${name} values`);
+    clear.setAttribute('aria-label', `Clear the ${name} filter`);
+    if (!offersContains(column.kind)) {
+      input?.remove();
+      input = null;
+      return;
+    }
+    if (input === null) {
+      const box = el('input', 'records-popover-contains');
+      box.type = 'search';
+      box.placeholder = 'Contains';
+      box.dataset.focusId = `contains:${column.id}`;
+      box.addEventListener('input', () => onContains(box.value));
+      node.prepend(box);
+      input = box;
+    }
+    input.setAttribute('aria-label', `${name} contains`);
+  }
+  label(first);
 
   let choices: { value: string; node: HTMLElement }[] = [];
   let current: string | null = null;
@@ -193,7 +207,13 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
     onDismiss: options.onDismiss,
   });
 
-  function render(data: FilterData): void {
+  /** The control the focus falls back to inside the dialog: the Contains box, an option, else Clear. */
+  function fallback(): HTMLElement {
+    return input ?? choices.find((choice) => choice.value === current)?.node ?? choices[0]?.node ?? clear;
+  }
+
+  function render(column: Column, data: FilterData): void {
+    const inside = node.contains(document.activeElement);
     const hadFocus = list.contains(document.activeElement);
     const scrollTop = list.scrollTop;
     const heldValue = choices.find((choice) => choice.node === document.activeElement)?.value;
@@ -201,6 +221,7 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
     const { entries, total } = data.list;
     if (!entries.some((entry) => entry.value === current)) current = entries[0]?.value ?? null;
     mounted.quietly(() => {
+      label(column);
       choices = entries.map((entry) => {
         const option = el('li', 'records-value');
         option.setAttribute('role', 'option');
@@ -219,7 +240,10 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
       list.scrollTop = scrollTop;
       if (hadFocus) {
         const held = choices.find((choice) => choice.value === current) ?? choices[0];
-        held?.node.focus();
+        (held?.node ?? fallback()).focus();
+      } else if (inside && !node.contains(document.activeElement)) {
+        // The focused control went with the column's old kind; keep the focus in the dialog.
+        fallback().focus();
       }
     });
     none.hidden = entries.length > 0;
@@ -227,15 +251,13 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
     more.hidden = total <= entries.length;
     if (input !== null && input.value !== data.contains) input.value = data.contains;
   }
-  render(options.data);
+  render(first, options.data);
 
-  if (options.focusIn) {
-    if (input !== null) input.focus();
-    else choices.find((choice) => choice.value === current)?.node.focus();
-  }
+  // With no Contains box and no option, Clear takes the focus, so Escape still reaches the dialog.
+  if (options.focusIn) fallback().focus();
 
   return {
-    columnId: column.id,
+    columnId: first.id,
     update: render,
     setOpener: mounted.setOpener,
     hasFocus: () => node.contains(document.activeElement),
