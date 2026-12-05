@@ -6,13 +6,16 @@ import {
   type LayoutTiles,
   defaultClientState,
   newestLastSpace,
+  panelViewOf,
   parseClientState,
+  prunePanelViews,
   restoreSpaceState,
   storedSpaceState,
+  withPanelView,
   withoutActiveTabs,
 } from '../../src/model/clientState';
 import { dictGet } from '../../src/model/dict';
-import type { DecimalU64, TermId } from '../../src/model/ids';
+import { type DecimalU64, ModelError, type TermId } from '../../src/model/ids';
 
 const layout: LayoutTiles = new Map([
   ['t1', { panels: ['p1', 'p2'], active: 'p1' }],
@@ -173,5 +176,89 @@ describe('withoutActiveTabs', () => {
   it('does not read an inherited property as an override', () => {
     const state = stored({ activeTabs: {} });
     expect(withoutActiveTabs(state, ['constructor', '__proto__'])).toBe(state);
+  });
+});
+
+function viewStateFixture(): Record<string, unknown> {
+  const file = resolve(import.meta.dirname, '..', 'fixtures', 'client-state-view-state.json');
+  return JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+}
+
+const tableView = { version: 1, hidden: ['assignees'] };
+
+describe('view state', () => {
+  it('reads_view_state_from_the_shared_fixture', () => {
+    const space = parseClientState(viewStateFixture()).spaces['/work/a']!;
+    expect(panelViewOf(space, 'p1', 'table')).toEqual({
+      version: 1,
+      hidden: ['assignees'],
+      widths: { title: 320 },
+      filters: { state: { values: ['Open'] } },
+    });
+    expect(panelViewOf(space, 'p2', 'table')).toBeUndefined();
+  });
+
+  it('a_space_without_view_state_has_none', () => {
+    const file = resolve(import.meta.dirname, '..', 'fixtures', 'client-state.json');
+    const space = parseClientState(JSON.parse(readFileSync(file, 'utf8'))).spaces['/work/a']!;
+    expect(space.viewState).toBeUndefined();
+    expect(panelViewOf(space, 'p1', 'table')).toBeUndefined();
+  });
+
+  it('view_state_keyed_by_inherited_names_is_own', () => {
+    const json = viewStateFixture() as { spaces: Record<string, { viewState: unknown }> };
+    json.spaces['/work/a']!.viewState = JSON.parse(
+      '{"__proto__":{"constructor":{"a":1}},"toString":{"table":{"version":1}}}',
+    );
+    const space = parseClientState(json).spaces['/work/a']!;
+    expect(Object.getPrototypeOf(space.viewState)).toBeNull();
+    expect(Object.keys(space.viewState!)).toEqual(['__proto__', 'toString']);
+    expect(panelViewOf(space, '__proto__', 'constructor')).toEqual({ a: 1 });
+    expect(panelViewOf(space, 'toString', 'table')).toEqual({ version: 1 });
+    expect(panelViewOf(stored(), 'toString', 'table')).toBeUndefined();
+    expect(({} as Record<string, unknown>)['a']).toBeUndefined();
+  });
+
+  it('rejects_a_view_state_that_is_not_an_object_of_objects', () => {
+    for (const bad of [null, 5, 'x', [], { p1: 5 }, { p1: null }, { p1: [] }]) {
+      const json = viewStateFixture() as { spaces: Record<string, { viewState: unknown }> };
+      json.spaces['/work/a']!.viewState = bad;
+      expect(() => parseClientState(json), JSON.stringify(bad)).toThrow(ModelError);
+    }
+  });
+
+  it('with_panel_view_sets_replaces_and_removes', () => {
+    const set = withPanelView(stored(), 'p1', 'table', tableView);
+    expect(panelViewOf(set, 'p1', 'table')).toEqual(tableView);
+    const other = withPanelView(set, 'p1', 'other', { a: 1 });
+    expect(panelViewOf(other, 'p1', 'table')).toEqual(tableView);
+    const replaced = withPanelView(other, 'p1', 'table', { version: 1 });
+    expect(panelViewOf(replaced, 'p1', 'table')).toEqual({ version: 1 });
+    expect(panelViewOf(replaced, 'p1', 'other')).toEqual({ a: 1 });
+    const half = withPanelView(replaced, 'p1', 'table', null);
+    expect(panelViewOf(half, 'p1', 'table')).toBeUndefined();
+    expect(Object.keys(half.viewState!)).toEqual(['p1']);
+    const none = withPanelView(half, 'p1', 'other', null);
+    expect(none.viewState).toBeUndefined();
+    expect(set.viewState).toBeDefined();
+  });
+
+  it('with_panel_view_returns_the_same_object_when_unchanged', () => {
+    const set = withPanelView(stored(), 'p1', 'table', tableView);
+    expect(withPanelView(set, 'p1', 'table', { ...tableView })).toBe(set);
+    const bare = stored();
+    expect(withPanelView(bare, 'p1', 'table', null)).toBe(bare);
+  });
+
+  it('prune_panel_views_drops_panels_not_kept_and_returns_the_same_object_when_none', () => {
+    let state = withPanelView(stored(), 'p1', 'table', tableView);
+    state = withPanelView(state, 'p2', 'table', tableView);
+    expect(prunePanelViews(state, new Set(['p1', 'p2', 'p3']))).toBe(state);
+    const pruned = prunePanelViews(state, new Set(['p2']));
+    expect(Object.keys(pruned.viewState!)).toEqual(['p2']);
+    expect(prunePanelViews(pruned, new Set())).not.toBe(pruned);
+    expect(prunePanelViews(pruned, new Set()).viewState).toBeUndefined();
+    const bare = stored();
+    expect(prunePanelViews(bare, new Set())).toBe(bare);
   });
 });

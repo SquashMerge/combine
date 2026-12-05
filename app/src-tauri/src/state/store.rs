@@ -305,7 +305,10 @@ fn invalid_inner() -> Inner {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
+
+    use serde_json::Value;
 
     use super::super::path::client_state_path;
     use super::super::testing::{last_space, space_state, TestDir, ID_A, ID_B};
@@ -430,6 +433,57 @@ mod tests {
         fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         fs::write(&path, valid).expect("seed");
         assert_eq!(ClientStateStore::load(path).1, LoadOutcome::Loaded);
+    }
+
+    fn view_state() -> BTreeMap<String, BTreeMap<String, Value>> {
+        BTreeMap::from([(
+            "p1".to_string(),
+            BTreeMap::from([(
+                "table".to_string(),
+                serde_json::json!({ "version": 1, "hidden": ["assignees"] }),
+            )]),
+        )])
+    }
+
+    fn write_one_space(dir: &TestDir, state: ClientSpaceState) -> String {
+        let (store, _) = store_at(dir, ID_A);
+        store.set_space_state("/work/a", state).expect("write");
+        fs::read_to_string(client_state_path(dir.path(), ID_A).expect("path")).expect("read")
+    }
+
+    #[test]
+    fn a_file_without_view_state_loads() {
+        let dir = TestDir::new();
+        let space = r#"{"space_id":"s","focused_tile":null,"active_terminal":null,"active_tabs":{},"group_state":{}}"#;
+        let path = client_state_path(dir.path(), ID_A).expect("path");
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(
+            &path,
+            format!(r#"{{"version":1,"last_space":null,"spaces":{{"/p":{space}}}}}"#),
+        )
+        .expect("seed");
+        let (store, outcome) = ClientStateStore::load(path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert!(store.snapshot().spaces["/p"].view_state.is_empty());
+    }
+
+    #[test]
+    fn view_state_round_trips_through_the_file() {
+        let dir = TestDir::new();
+        let mut state = space_state("s1");
+        state.view_state = view_state();
+        let text = write_one_space(&dir, state.clone());
+        assert!(text.contains("\"view_state\""), "{text}");
+        let (again, outcome) = store_at(&dir, ID_A);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(again.snapshot().spaces.get("/work/a"), Some(&state));
+    }
+
+    #[test]
+    fn an_empty_view_state_is_left_out_of_the_file() {
+        let dir = TestDir::new();
+        let text = write_one_space(&dir, space_state("s1"));
+        assert!(!text.contains("view_state"), "{text}");
     }
 
     #[test]
