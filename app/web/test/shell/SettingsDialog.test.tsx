@@ -147,6 +147,59 @@ describe('SettingsDialog', () => {
     expect(look.getState().saveError).toBeNull();
   });
 
+  it('Reset is single flight and keeps the form gated until recovery; the first edit after it holds', async () => {
+    const port = new MemoryLookPort({ error: 'settings.version: must be 1' });
+    const look = await open(port);
+    const reset = screen.getByRole('button', { name: 'Reset to defaults' });
+    port.holdSaves();
+    fireEvent.click(reset);
+    fireEvent.click(reset);
+    expect(screen.getByRole('dialog', { name: 'Settings' }).getAttribute('aria-busy')).toBe('true');
+    expect(look.getState().loading).toBe(true);
+    await waitFor(() => expect(port.heldSaveCount()).toBe(1));
+    await act(async () => {
+      port.releaseSaves(1);
+    });
+    await waitFor(() => expect(screen.getByLabelText('Theme').matches(':disabled')).toBe(false));
+    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    await act(async () => {
+      const flushing = look.flush();
+      port.releaseSaves();
+      await flushing;
+    });
+    expect(port.saves).toEqual([
+      { settings: { version: 1 }, overwriteInvalid: true },
+      { settings: { version: 1, theme: 'paper' }, overwriteInvalid: false },
+    ]);
+    expect(look.getState().settings).toEqual({ version: 1, theme: 'paper' });
+    expect(port.settings).toEqual(look.getState().settings);
+    expect(look.getLook().theme.name).toBe('paper');
+  });
+
+  it('while the sheet holds the focus during a held read, Tab and Shift+Tab stay inside and Escape closes', async () => {
+    const outside = document.createElement('button');
+    document.body.append(outside);
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false } });
+    const look = controllerFor(port);
+    await look.ready;
+    port.holdLoads();
+    const onClose = vi.fn();
+    render(<SettingsDialog controller={look} onClose={onClose} />);
+    await act(async () => {});
+    const dialog = screen.getByRole('dialog', { name: 'Settings' });
+    expect(document.activeElement).toBe(dialog);
+    expect(fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true })).toBe(false);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close' }));
+    dialog.focus();
+    expect(fireEvent.keyDown(dialog, { key: 'Tab' })).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close' }));
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    port.release();
+    outside.remove();
+  });
+
   it('turning Follow herdr off saves follow_herdr false and shows the own theme', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const port = new MemoryLookPort({ herdr: present(1), settings: { version: 1, theme: 'ink' } });

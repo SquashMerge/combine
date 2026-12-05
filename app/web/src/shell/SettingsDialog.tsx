@@ -187,11 +187,19 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
     const stops = tabStops(dialog.current);
     const first = stops[0];
     const last = stops[stops.length - 1];
+    const active = document.activeElement;
+    // The sheet itself holds the focus while its read is in flight (or after a click on it): Tab and
+    // Shift+Tab go to its first and last controls, never to the app behind it.
+    if (active === dialog.current || active === null || !dialog.current.contains(active)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+      return;
+    }
     if (first === undefined || last === undefined) return;
-    if (event.shiftKey && document.activeElement === first) {
+    if (event.shiftKey && active === first) {
       event.preventDefault();
       last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
+    } else if (!event.shiftKey && active === last) {
       event.preventDefault();
       first.focus();
     }

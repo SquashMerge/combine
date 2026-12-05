@@ -17,8 +17,9 @@ export interface LookState {
   herdr: HerdrLookReport | null;
   systemDark: boolean;
   /**
-   * True while the settings are being read (the first load, or a reload with its save of a pending
-   * change). Edits wait and Reset is refused until the read's snapshot is applied.
+   * True from the start of the newest settings operation until it applies its snapshot: the first load,
+   * a reload with its save of a pending change, or a Reset. Edits wait and Reset is refused meanwhile.
+   * herdr's look is read alongside but never holds it.
    */
   loading: boolean;
 }
@@ -46,7 +47,10 @@ export interface LookController {
    * read and the settings it replaces.
    */
   reload(): Promise<void>;
-  /** Replaces the stored settings, even an invalid file, with the defaults. Refused while `loading`. */
+  /**
+   * Replaces the stored settings, even an invalid file, with the defaults. `loading` is true until its
+   * snapshot applies; refused while `loading`, so a second Reset made while one is in flight does nothing.
+   */
   resetSettings(): Promise<void>;
   /** Whether a font family can be drawn here: bundled or installed. */
   fontAvailable(name: string): boolean;
@@ -97,13 +101,13 @@ export function createLookController({
   // that snapshot plus the edits made since, because no edit lands while a read is in flight; a save
   // sends it, so settings built on any other snapshot are refused rather than written.
   let base = NO_BASE;
-  // Reads in flight, the first load included; `loading` is true while any is.
-  let reads = 1;
-  // Edits made while loading, applied in order to the snapshot the read brings.
+  // The newest settings operation: a read (the first load or a reload) or a Reset. `loading` is true from
+  // its start until it applies its snapshot. Only the newest one applies: an older read or Reset that
+  // settles later, or earlier, is dropped, so an obsolete reply never replaces the applied snapshot and
+  // never holds the gate. The first load is operation 1.
+  let newest = 1;
+  // Edits made while loading, applied in order to the snapshot the newest operation brings.
   let waiting: SettingsChange[] = [];
-  // Orders the reads; an older read that settles after a newer one was applied is dropped.
-  let loadsStarted = 0;
-  let loadApplied = 0;
 
   function resolveFrom(from: LookState): Look {
     return resolveLook({
@@ -134,20 +138,43 @@ export function createLookController({
   const onAppearance = (): void => set({ systemDark: media?.matches ?? true });
   media?.addEventListener('change', onAppearance);
 
-  async function load(): Promise<void> {
-    loadsStarted += 1;
-    const seq = loadsStarted;
-    const [settings, herdr] = await Promise.allSettled([port.loadAppSettings(), port.getHerdrLook()]);
-    // herdr's reports are ordered by their revision; only the settings need this check.
-    if (herdr.status === 'fulfilled') takeHerdr(herdr.value);
-    if (seq < loadApplied) return;
-    loadApplied = seq;
-    if (settings.status === 'fulfilled') {
-      base = settings.value.base;
-      set({ settings: settings.value.settings, settingsError: settings.value.error });
-    } else {
-      base = NO_BASE;
-      set({ settings: NO_SETTINGS, settingsError: errorText(settings.reason) });
+  /** Starts a settings operation and turns `loading` on; returns its number. */
+  function begin(): number {
+    newest += 1;
+    if (!state.loading) set({ loading: true });
+    return newest;
+  }
+
+  /**
+   * Ends operation `seq` with its snapshot, if it is still the newest: the snapshot (and its base, when
+   * given) applies, `loading` turns off and the waiting edits apply to it, in order.
+   */
+  function finish(seq: number, snapshot: Partial<LookState>, snapshotBase?: number): void {
+    if (seq !== newest) return;
+    if (snapshotBase !== undefined) base = snapshotBase;
+    const changes = waiting;
+    waiting = [];
+    set({ ...snapshot, loading: false });
+    if (state.settingsError !== null) return;
+    for (const change of changes) apply(change);
+  }
+
+  /** Reads the settings for operation `seq`. */
+  async function readSettings(seq: number): Promise<void> {
+    try {
+      const loaded = await port.loadAppSettings();
+      finish(seq, { settings: loaded.settings, settingsError: loaded.error }, loaded.base);
+    } catch (cause) {
+      finish(seq, { settings: NO_SETTINGS, settingsError: errorText(cause) }, NO_BASE);
+    }
+  }
+
+  /** Reads herdr's look. It is ordered by its revision and has nothing to do with the settings gate. */
+  async function readHerdr(): Promise<void> {
+    try {
+      takeHerdr(await port.getHerdrLook());
+    } catch {
+      // The own look stays; the next report or read replaces it.
     }
   }
 
@@ -158,23 +185,6 @@ export function createLookController({
     set({ settings: next });
     clearTimeout(timer);
     timer = setTimeout(() => void flush(), SAVE_DELAY_MS);
-  }
-
-  /** Counts a read in; `loading` turns on with the first. */
-  function beginRead(): void {
-    reads += 1;
-    if (reads === 1) set({ loading: true });
-  }
-
-  /** Counts a read out; with the last, `loading` turns off and the waiting edits apply to the snapshot. */
-  function endRead(): void {
-    reads -= 1;
-    if (reads > 0) return;
-    const changes = waiting;
-    waiting = [];
-    set({ loading: false });
-    if (state.settingsError !== null) return;
-    for (const change of changes) apply(change);
   }
 
   async function save(settings: AppSettings, overwriteInvalid: boolean): Promise<void> {
@@ -209,11 +219,7 @@ export function createLookController({
       } catch {
         unsubscribe = null;
       }
-      try {
-        await load();
-      } finally {
-        endRead();
-      }
+      await Promise.all([readSettings(1), readHerdr()]);
       clearTimeout(timeout);
       resolve();
     })();
@@ -241,21 +247,21 @@ export function createLookController({
     flush,
     fontAvailable: isFontAvailable,
     async reload() {
-      beginRead();
-      try {
-        await flush();
-        await load();
-      } finally {
-        endRead();
-      }
+      const seq = begin();
+      await flush();
+      await Promise.all([readSettings(seq), readHerdr()]);
     },
     async resetSettings() {
+      // Single flight: a Reset holds the gate until its snapshot applies, so a second activation, or one
+      // made while a read is in flight, is refused.
       if (state.loading || disposed) return;
+      const seq = begin();
       clearTimeout(timer);
       timer = undefined;
       pending = null;
       await save(NO_SETTINGS, true);
-      if (state.saveError === null) set({ settings: NO_SETTINGS, settingsError: null });
+      // A written Reset's snapshot is the defaults, at the base the save returned.
+      finish(seq, state.saveError === null ? { settings: NO_SETTINGS, settingsError: null } : {});
     },
     dispose() {
       disposed = true;

@@ -317,6 +317,56 @@ describe('createLookController', () => {
     expect(look.getLook().theme.name).toBe('graphite');
   });
 
+  it('Reset is single flight: a second one while the first is in flight is refused, and the first edit after holds', async () => {
+    const port = new MemoryLookPort({ error: 'settings.version: must be 1' });
+    const look = make(port);
+    await look.ready;
+    port.holdSaves();
+    const first = look.resetSettings();
+    expect(look.getState().loading).toBe(true);
+    const second = look.resetSettings();
+    await vi.waitFor(() => expect(port.heldSaveCount()).toBe(1));
+    port.releaseSaves(1);
+    await Promise.all([first, second]);
+    expect(look.getState().loading).toBe(false);
+    expect(port.saves).toEqual([{ settings: { version: 1 }, overwriteInvalid: true }]);
+    look.updateSettings((current) => ({ ...current, theme: 'paper' }));
+    const flushing = look.flush();
+    port.releaseSaves();
+    await flushing;
+    expect(port.saves).toHaveLength(2);
+    expect(port.settings).toEqual({ version: 1, theme: 'paper' });
+    expect(look.getState().settings).toEqual({ version: 1, theme: 'paper' });
+    expect(look.getLook().theme.name).toBe('paper');
+    expect(look.getState().saveError).toBeNull();
+  });
+
+  it('the newest settings read releases the gate while an older herdr reply is still held', async () => {
+    vi.useFakeTimers();
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    port.holdHerdr();
+    const look = make(port, new FakeMediaQuery(true), 1000);
+    let ready = false;
+    void look.ready.then(() => {
+      ready = true;
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ready).toBe(true);
+    expect(look.getState().loading).toBe(false);
+    port.holdLoads();
+    void look.reload();
+    expect(look.getState().loading).toBe(true);
+    look.updateSettings((current) => ({ ...current, theme: 'paper' }));
+    port.releaseSettings();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(look.getState().loading).toBe(false);
+    expect(look.getState().settings.theme).toBe('paper');
+    expect(port.heldCount()).toBe(2);
+    port.releaseHerdr();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(look.getState().settings.theme).toBe('paper');
+  });
+
   it('dispose stops listening', async () => {
     const media = new FakeMediaQuery(true);
     const port = new MemoryLookPort();

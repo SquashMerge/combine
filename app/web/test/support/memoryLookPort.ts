@@ -50,7 +50,8 @@ export class MemoryLookPort implements LookPort {
   private failHerdr: Error | null = null;
   private failSave: Error | null = null;
   private held = false;
-  private readonly releases: Array<() => void> = [];
+  private herdrHeld = false;
+  private readonly releases: Array<{ herdr: boolean; resolve: () => void }> = [];
   private savesHeld = false;
   private readonly saveReleases: Array<() => void> = [];
   private baseline: { text: string; base: number } | null = null;
@@ -70,7 +71,8 @@ export class MemoryLookPort implements LookPort {
   /** Resolves every load held so far, and stops holding. */
   release(): void {
     this.held = false;
-    for (const resolve of this.releases.splice(0)) resolve();
+    this.herdrHeld = false;
+    for (const { resolve } of this.releases.splice(0)) resolve();
   }
 
   /** How many loads are held now. */
@@ -83,10 +85,10 @@ export class MemoryLookPort implements LookPort {
     this.savesHeld = true;
   }
 
-  /** Lets every held save go on, and stops holding. */
-  releaseSaves(): void {
-    this.savesHeld = false;
-    for (const resolve of this.saveReleases.splice(0)) resolve();
+  /** Lets every held save go on, and stops holding; with `count`, lets the oldest `count` go and keeps holding. */
+  releaseSaves(count?: number): void {
+    if (count === undefined) this.savesHeld = false;
+    for (const resolve of this.saveReleases.splice(0, count ?? this.saveReleases.length)) resolve();
   }
 
   heldSaveCount(): number {
@@ -100,7 +102,36 @@ export class MemoryLookPort implements LookPort {
 
   /** Resolves the last `count` held loads, newest first, and keeps holding. */
   releaseLast(count: number): void {
-    for (const resolve of this.releases.splice(-count).reverse()) resolve();
+    for (const { resolve } of this.releases.splice(-count).reverse()) resolve();
+  }
+
+  /** Resolves every settings load held so far and stops holding them; held herdr look loads stay held. */
+  releaseSettings(): void {
+    this.held = false;
+    for (let at = this.releases.length - 1; at >= 0; at -= 1) {
+      const entry = this.releases[at];
+      if (entry?.herdr === false) {
+        this.releases.splice(at, 1);
+        entry.resolve();
+      }
+    }
+  }
+
+  /** The next and later herdr look loads stay pending until `releaseHerdr`; settings loads go on. */
+  holdHerdr(): void {
+    this.herdrHeld = true;
+  }
+
+  /** Resolves every herdr look load held so far, and stops holding them. */
+  releaseHerdr(): void {
+    this.herdrHeld = false;
+    for (let at = this.releases.length - 1; at >= 0; at -= 1) {
+      const entry = this.releases[at];
+      if (entry?.herdr === true) {
+        this.releases.splice(at, 1);
+        entry.resolve();
+      }
+    }
   }
 
   rejectLoadAppSettings(reason: Error | null = new Error('settings load failed')): void {
@@ -115,9 +146,9 @@ export class MemoryLookPort implements LookPort {
     this.failSave = reason;
   }
 
-  private waitIfHeld(): Promise<void> {
-    if (!this.held) return Promise.resolve();
-    return new Promise((resolve) => this.releases.push(resolve));
+  private waitIfHeld(herdr = false): Promise<void> {
+    if (!this.held && !(herdr && this.herdrHeld)) return Promise.resolve();
+    return new Promise((resolve) => this.releases.push({ herdr, resolve }));
   }
 
   private snapshotText(): string {
@@ -156,7 +187,7 @@ export class MemoryLookPort implements LookPort {
   }
 
   async getHerdrLook(): Promise<HerdrLookReport> {
-    await this.waitIfHeld();
+    await this.waitIfHeld(true);
     if (this.failHerdr !== null) throw this.failHerdr;
     return this.herdr;
   }

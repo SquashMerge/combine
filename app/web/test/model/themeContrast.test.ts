@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { contrastRatio, opaqueOver, parseColour, type Rgba, withoutAlpha } from '../../src/model/colour';
+import { contrastRatio, opaqueOver, parseColour, type Rgba } from '../../src/model/colour';
 import { DEFAULT_LOOK, type Look, lookVariables, resolveLook } from '../../src/model/look';
 import { PRESETS, PRESET_NAMES, type PresetName, type ThemeColors } from '../../src/model/theme';
 
@@ -142,15 +142,23 @@ describe.each(PRESET_NAMES)('%s', (name) => {
   });
 });
 
-/** The default look with some theme colours replaced, as a custom theme's `colors` can. */
-function lookWith(colors: Partial<ThemeColors>): Look {
-  return { ...DEFAULT_LOOK, theme: { ...DEFAULT_LOOK.theme, colors: { ...DEFAULT_LOOK.theme.colors, ...colors } } };
+/** The default look with some theme colours replaced, as a custom theme's `colors` can, light or dark. */
+function lookWith(colors: Partial<ThemeColors>, light = false): Look {
+  return {
+    ...DEFAULT_LOOK,
+    theme: { ...DEFAULT_LOOK.theme, light, colors: { ...DEFAULT_LOOK.theme.colors, ...colors } },
+  };
 }
 
-/** The rail danger text against the rail, both as painted: --chrome over an opaque --ink, the text over that. */
+/**
+ * The rail danger text against the rail, both as the page paints them: the body is --ink, which must be
+ * opaque, the rail is --chrome over it, and the text is over the rail.
+ */
 function paintedRailDanger(look: Look): number {
   const variables = lookVariables(look);
-  const rail = opaqueOver(rgb(variables['--chrome']), withoutAlpha(rgb(variables['--ink'])));
+  const page = rgb(variables['--ink']);
+  expect(page.a, '--ink is opaque').toBe(255);
+  const rail = opaqueOver(rgb(variables['--chrome']), page);
   return contrastRatio(opaqueOver(rgb(variables['--chrome-danger']), rail), rail);
 }
 
@@ -164,8 +172,22 @@ describe('rail danger text with custom colours, as painted', () => {
     ],
     ['light blocked and text on a white rail: no mix reaches 4.5:1', { chrome: '#ffffff', blocked: '#dddddd', foreground: '#eeeeee' }],
     ['a translucent rail over a light canvas', { chrome: '#00000040', canvas: '#f0f0f0', blocked: '#ff000080', foreground: '#ffffff' }],
+    ['a translucent canvas on a dark theme', { canvas: '#ffffff80', chrome: '#ffffff20', blocked: '#ff000080' }],
   ] as const)('%s reaches 4.5:1', (_name, colors) => {
     expect(paintedRailDanger(lookWith(colors))).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it.each([
+    ['a transparent canvas and rail with white danger text', { canvas: '#00000000', chrome: '#00000000', blocked: '#ffffff' }],
+    ['a translucent canvas, rail and text', { canvas: '#00000080', chrome: '#ffffff40', blocked: '#ffffffc0', foreground: '#ffffff' }],
+  ] as const)('on a light theme, %s reaches 4.5:1', (_name, colors) => {
+    expect(paintedRailDanger(lookWith(colors, true))).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('paints a transparent canvas over white on a light theme and black on a dark one', () => {
+    expect(lookVariables(lookWith({ canvas: '#00000000' }, true))['--ink']).toBe('#ffffff');
+    expect(lookVariables(lookWith({ canvas: '#ffffff00' }, false))['--ink']).toBe('#000000');
+    expect(lookVariables(lookWith({ canvas: '#ffffff80' }, false))['--ink']).toBe('#808080');
   });
 
   it('falls back to black or white, whichever contrasts more with the painted rail', () => {

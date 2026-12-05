@@ -300,14 +300,23 @@ export function displayColours(terminal: TerminalLook): DisplayColours {
 }
 
 /**
- * Danger text on the rail, measured as painted: the rail is `--chrome` over the window's `--ink`
- * (`canvas`, taken as opaque), and the text is composited over that. It is `--danger` when that reaches
+ * The page background as painted: `canvas` composited over black for a dark theme or white for a light
+ * one, so it is always opaque. `--ink` is this colour, so the page paints exactly what the rail and its
+ * text are measured against. An opaque `canvas` is itself.
+ */
+function pageBacking(light: boolean, colors: ThemeColors): Rgba {
+  return opaqueOver(parseColourOrThrow(colors.canvas), light ? WHITE : BLACK);
+}
+
+/**
+ * Danger text on the rail, measured as painted: the rail is `--chrome` over the opaque `--ink` (the page
+ * background under it), and the text is composited over the rail. It is `--danger` when that reaches
  * 4.5:1, else the painted `--danger` mixed toward the painted `--text` in 0.05 steps until one does, else
  * black or white, whichever contrasts more with the painted rail (always at least 4.58:1). The theme's
  * own colours are not changed.
  */
-function chromeDanger(colors: ThemeColors): string {
-  const rail = opaqueOver(parseColourOrThrow(colors.chrome), withoutAlpha(parseColourOrThrow(colors.canvas)));
+function chromeDanger(colors: ThemeColors, page: Rgba): string {
+  const rail = opaqueOver(parseColourOrThrow(colors.chrome), page);
   const danger = opaqueOver(parseColourOrThrow(colors.blocked), rail);
   const text = opaqueOver(parseColourOrThrow(colors.foreground), rail);
   if (contrastRatio(danger, rail) >= TEXT_MINIMUM) return colors.blocked;
@@ -320,10 +329,11 @@ function chromeDanger(colors: ThemeColors): string {
 
 /** The look as root CSS variable values, in LOOK_VARIABLE_NAMES order. */
 export function lookVariables(look: Look): Record<string, string> {
-  const { colors } = look.theme;
-  const canvas = parseColourOrThrow(colors.canvas);
+  const { colors, light } = look.theme;
+  const page = pageBacking(light, colors);
+  const opaqueCanvas = parseColourOrThrow(colors.canvas).a === 255;
   const variables: Record<string, string> = {
-    '--ink': colors.canvas,
+    '--ink': opaqueCanvas ? colors.canvas : formatColour(page),
     '--surface': colors.surface,
     '--raised': colors.raised,
     '--chrome': colors.chrome,
@@ -336,9 +346,9 @@ export function lookVariables(look: Look): Record<string, string> {
     '--amber': colors.working,
     '--success': colors.ansi2,
     '--danger': colors.blocked,
-    '--chrome-danger': chromeDanger(colors),
+    '--chrome-danger': chromeDanger(colors, page),
     '--selection': colors.selection,
-    '--scrim': formatColour(withAlpha(canvas, SCRIM_ALPHA)),
+    '--scrim': formatColour(withAlpha(page, SCRIM_ALPHA)),
   };
   SERIES_COLOURS.forEach((name, index) => {
     variables[`--series-${index}`] = colors[name];
