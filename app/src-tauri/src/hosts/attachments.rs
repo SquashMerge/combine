@@ -39,7 +39,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use combine_protocol::{
     Ack, Attach, AttachRequestOptions, AttachmentId, ClientMessage, Cursor, DaemonMessage, Detach,
-    HostId, RequestId, Resume, TermId, MAX_AUTOMATIC_REPLY, MAX_INPUT_CHUNK,
+    HostId, ImageData, ImageFormat, PasteImage, RequestId, Resume, TermId, MAX_AUTOMATIC_REPLY,
+    MAX_IMAGE_CHUNK, MAX_IMAGE_PASTE_BYTES, MAX_INPUT_CHUNK,
 };
 
 use super::outbound::{Outbound, RequestKind, SendError};
@@ -386,6 +387,58 @@ impl Attachments {
         Ok(())
     }
 
+    /// Sends an image paste for the attachment `stream` holds: a `paste_image`, then the image's
+    /// `ImageData` frames, each at most [`MAX_IMAGE_CHUNK`]. The frames go out under the router
+    /// lock, so they are contiguous on the host's queue. The request is a terminal action, so its
+    /// reply and any refusal route like a prompt's, and nothing joins `pending`. The caller
+    /// waits for that reply.
+    pub fn paste_image(
+        &self,
+        outbound: &Outbound,
+        stream: StreamId,
+        attachment: AttachmentId,
+        format: ImageFormat,
+        bytes: Vec<u8>,
+    ) -> Result<RequestId, ForwardError> {
+        let mut state = self.state();
+        let host_id = state
+            .streams
+            .get(&stream)
+            .cloned()
+            .ok_or(ForwardError::UnknownStream)?;
+        let host = state.host(&host_id);
+        if !host.connected {
+            return Err(ForwardError::NotConnected);
+        }
+        host.routes
+            .get(&attachment.0)
+            .filter(|route| route.target == Target::Stream(stream))
+            .ok_or(ForwardError::UnknownAttachment)?;
+        if bytes.is_empty() {
+            return Err(ForwardError::Invalid);
+        }
+        let size = bytes.len() as u64;
+        if size > MAX_IMAGE_PASTE_BYTES {
+            return Err(ForwardError::TooLarge);
+        }
+        let request = outbound.send(&host_id, RequestKind::TerminalAction, |request| {
+            ClientMessage::PasteImage(PasteImage {
+                request,
+                attachment,
+                format,
+                size,
+            })
+        })?;
+        for chunk in bytes.chunks(MAX_IMAGE_CHUNK) {
+            let data = ImageData {
+                request,
+                bytes: chunk.to_vec(),
+            };
+            outbound.send_untracked(&host_id, ClientMessage::ImageData(data))?;
+        }
+        Ok(request)
+    }
+
     /// A session for `host_id` is ready for attachments: its daemon has named `instance`, the
     /// backend instance it serves, in its first `terminals` reply. Nothing from an earlier
     /// session survives. The returned number names this session for
@@ -600,7 +653,7 @@ mod tests {
     };
 
     use super::super::outbound::{Outgoing, Registration};
-    use super::super::testing::{host_id, HOST_A};
+    use super::super::testing::{host_id, HOST_A, HOST_B};
     use super::*;
 
     #[derive(Debug, PartialEq)]
@@ -1129,6 +1182,153 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, [(10, MAX_INPUT_CHUNK, 1), (10, 3, 2)]);
+    }
+
+    fn paste(
+        rig: &Rig,
+        stream: StreamId,
+        attachment: u64,
+        len: usize,
+    ) -> Result<RequestId, ForwardError> {
+        rig.router.paste_image(
+            &rig.outbound,
+            stream,
+            AttachmentId(attachment),
+            ImageFormat::Png,
+            vec![7; len],
+        )
+    }
+
+    #[test]
+    fn paste_image_refuses_in_order_and_sends_nothing() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        assert_eq!(
+            paste(&rig, StreamId(99), 10, 1),
+            Err(ForwardError::UnknownStream)
+        );
+        assert_eq!(paste(&rig, S2, 10, 1), Err(ForwardError::UnknownAttachment));
+        assert_eq!(paste(&rig, S1, 11, 1), Err(ForwardError::UnknownAttachment));
+        assert_eq!(paste(&rig, S1, 10, 0), Err(ForwardError::Invalid));
+        assert!(rig.sent().is_empty());
+        let mut disconnected = Rig::with_streams();
+        disconnected.registration = None;
+        disconnected.router.session_ended(&disconnected.host);
+        assert_eq!(
+            paste(&disconnected, S1, 10, 1),
+            Err(ForwardError::NotConnected)
+        );
+    }
+
+    #[test]
+    fn an_image_over_the_cap_is_too_large_and_one_at_the_cap_is_sent() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        assert_eq!(
+            paste(&rig, S1, 10, MAX_IMAGE_PASTE_BYTES as usize + 1),
+            Err(ForwardError::TooLarge)
+        );
+        assert!(rig.sent().is_empty());
+        paste(&rig, S1, 10, MAX_IMAGE_PASTE_BYTES as usize).expect("at the cap");
+        assert!(!rig.sent().is_empty());
+    }
+
+    #[test]
+    fn paste_image_adds_nothing_to_pending_and_forward_still_refuses_image_data() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        let request = paste(&rig, S1, 10, 3).expect("sent");
+        assert_eq!(
+            rig.outbound.kind_of(&rig.host, request),
+            Some(RequestKind::TerminalAction)
+        );
+        let error = ErrorMessage {
+            request: Some(request),
+            code: ErrorCode::NotOwner,
+            message: "not the owner".to_string(),
+            attachment: None,
+        };
+        let routed = rig.route(DaemonMessage::Error(error.clone()));
+        assert_eq!(routed, Some(DaemonMessage::Error(error)));
+        assert!(rig.seen().is_empty());
+        let data = ClientMessage::ImageData(ImageData {
+            request,
+            bytes: vec![1],
+        });
+        assert_eq!(rig.forward(S1, data), Err(ForwardError::Invalid));
+    }
+
+    #[test]
+    fn a_stream_on_host_b_pastes_only_to_host_b_in_contiguous_chunks() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        let host_b = host_id(HOST_B);
+        let (rx_b, _registration_b) = connect(&rig.outbound, &rig.router, &host_b);
+        let page = page(&rig.router, &rig.outbound);
+        let s3 = StreamId(3);
+        rig.router
+            .open_stream(s3, host_b.clone(), page)
+            .expect("opened");
+        rig.router
+            .attach(&rig.outbound, s3, TermId("t1".to_string()), options(), None)
+            .expect("attach");
+        let attach = match rx_b.try_iter().last() {
+            Some(Outgoing::Message(ClientMessage::Attach(a))) => a,
+            other => panic!("expected an attach, got {other:?}"),
+        };
+        rig.router.route(
+            &rig.outbound,
+            &host_b,
+            DaemonMessage::Attached(Attached {
+                request: attach.request,
+                attachment: AttachmentId(20),
+            }),
+        );
+        rig.sent();
+        let len = 2 * MAX_IMAGE_CHUNK + 1;
+        let request = rig
+            .router
+            .paste_image(
+                &rig.outbound,
+                s3,
+                AttachmentId(20),
+                ImageFormat::Jpeg,
+                vec![9; len],
+            )
+            .expect("sent");
+        assert!(rig.sent().is_empty(), "host A hears nothing");
+        let sent: Vec<ClientMessage> = rx_b
+            .try_iter()
+            .filter_map(|o| match o {
+                Outgoing::Message(m) => Some(m),
+                Outgoing::Stop => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(
+            sent[0],
+            ClientMessage::PasteImage(PasteImage {
+                request,
+                attachment: AttachmentId(20),
+                format: ImageFormat::Jpeg,
+                size: len as u64,
+            })
+        );
+        let lengths: Vec<_> = sent[1..]
+            .iter()
+            .map(|m| match m {
+                ClientMessage::ImageData(d) => (d.request, d.bytes.len()),
+                other => panic!("expected image data, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            lengths,
+            [
+                (request, MAX_IMAGE_CHUNK),
+                (request, MAX_IMAGE_CHUNK),
+                (request, 1)
+            ]
+        );
     }
 
     #[test]

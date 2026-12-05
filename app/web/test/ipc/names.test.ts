@@ -37,6 +37,7 @@ import {
   TERMINAL_SET_DISPLAY_COMMAND,
   TERMINAL_REQUEST_OWNERSHIP_COMMAND,
   TERMINAL_INPUT_COMMAND,
+  TERMINAL_PASTE_IMAGE_COMMAND,
   TERMINAL_AUTOMATIC_REPLY_COMMAND,
   UNWATCH_LAYOUT_COMMAND,
   WATCH_LAYOUT_COMMAND,
@@ -69,6 +70,7 @@ const contract = JSON.parse(
     terminalSetDisplay: string;
     terminalRequestOwnership: string;
     terminalInput: string;
+    terminalPasteImage: string;
     terminalAutomaticReply: string;
     openUrl: string;
     getPanel: string;
@@ -111,6 +113,7 @@ it('matches the shared ipc contract fixture', () => {
   expect(TERMINAL_REQUEST_OWNERSHIP_COMMAND).toBe(contract.commands.terminalRequestOwnership);
   expect(TERMINAL_INPUT_COMMAND).toBe(contract.commands.terminalInput);
   expect(TERMINAL_AUTOMATIC_REPLY_COMMAND).toBe(contract.commands.terminalAutomaticReply);
+  expect(TERMINAL_PASTE_IMAGE_COMMAND).toBe(contract.commands.terminalPasteImage);
   expect(OPEN_URL_COMMAND).toBe(contract.commands.openUrl);
   expect(PANELS_EVENT).toBe(contract.panelsEvent);
   expect(GET_PANEL_COMMAND).toBe(contract.commands.getPanel);

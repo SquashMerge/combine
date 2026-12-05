@@ -201,6 +201,12 @@ impl SessionPhase for LivePhase {
                                 TerminalActionReply::PromptSent(sent),
                             );
                         }
+                        DaemonMessage::ImagePasted(pasted) => {
+                            events.terminal_action_reply(
+                                host_id,
+                                TerminalActionReply::ImagePasted(pasted),
+                            );
+                        }
                         DaemonMessage::SubscriptionEnded(ended) => {
                             events.terminal_action_reply(
                                 host_id,
@@ -324,7 +330,7 @@ mod tests {
     use super::*;
     use combine_protocol::{AgentInfo, AgentKind, AgentState, TerminalInfo, TerminalState};
     use combine_protocol::{
-        EndTerminal, PromptOutcome, PromptSent, TerminalEnded, TerminalRemoved,
+        EndTerminal, ImagePasted, PromptOutcome, PromptSent, TerminalEnded, TerminalRemoved,
     };
 
     struct Rig {
@@ -1444,6 +1450,23 @@ mod tests {
         assert_eq!(
             recv(&received),
             LayoutEvent::TerminalAction(host_id(HOST_A), TerminalActionReply::PromptSent(sent))
+        );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    #[test]
+    fn image_pasted_reaches_the_terminal_action_sink() {
+        let (sink, received) = RecordingLayoutSink::new();
+        let mut rig = start(Arc::new(ActionEvents(sink)));
+        read_client(&mut rig.daemon);
+        let pasted = ImagePasted {
+            request: RequestId(32),
+            path: "/tmp/files/t7/combine-paste-1.png".to_string(),
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::ImagePasted(pasted.clone())).expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::TerminalAction(host_id(HOST_A), TerminalActionReply::ImagePasted(pasted))
         );
         assert_eq!(end_session(rig), SessionEnd::Closed);
     }

@@ -207,6 +207,7 @@ export class ScriptedDaemon {
       case 'ack':
       case 'focus':
       case 'setDisplay':
+      case 'pasteImage':
       case 'close':
         return;
     }
