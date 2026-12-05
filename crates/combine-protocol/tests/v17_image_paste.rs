@@ -149,7 +149,7 @@ fn a_short_image_data_payload_is_malformed() {
     for len in 0..8 {
         let mut bytes = ((1 + len) as u32).to_be_bytes().to_vec();
         bytes.push(5);
-        bytes.extend(std::iter::repeat(0).take(len));
+        bytes.extend(std::iter::repeat_n(0, len));
         assert_eq!(
             ClientMessage::decode(&bytes),
             Err(DecodeError::ShortPayload {
