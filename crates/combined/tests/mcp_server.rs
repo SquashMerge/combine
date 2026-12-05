@@ -1584,7 +1584,7 @@ fn server_discover_has_the_modern_shape() {
     assert_eq!(
         reply,
         format!(
-            r#"{{"jsonrpc":"2.0","id":12,"result":{{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{{"tools":{{}},"resources":{{}},"extensions":{{"io.modelcontextprotocol/skills":{{}}}}}},"instructions":{instructions},"ttlMs":3600000,"cacheScope":"public","_meta":{{"io.modelcontextprotocol/serverInfo":{{"name":"combine","version":"{version}"}}}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":12,"result":{{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{{"tools":{{}},"resources":{{}},"extensions":{{"io.modelcontextprotocol/skills":{{}},"io.modelcontextprotocol/events":{{}}}}}},"instructions":{instructions},"ttlMs":3600000,"cacheScope":"public","_meta":{{"io.modelcontextprotocol/serverInfo":{{"name":"combine","version":"{version}"}}}}}}}}"#
         )
     );
 }

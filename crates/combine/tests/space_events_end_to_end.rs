@@ -8,11 +8,14 @@ mod shim_support;
 use std::path::Path;
 use std::time::Duration;
 
+use combine_protocol::{
+    ClientMessage, DaemonMessage, JsonRpcMessage, Mcp, McpCaller, McpOpen, RequestId,
+};
 use combined::model::{AgentState, AgentStatus, BusEvent, EventSource, SpaceId};
 use combined::rpc::ServeOptions;
 use combined::testing::{FakeConfig, WireClient};
 use serde_json::{json, Value};
-use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck};
+use shim_support::{PanelServer, PanelServerConfig, Shim, ShimEnv, TestDiagramCheck, MODERN_META};
 
 fn start() -> PanelServer {
     let mut backend = FakeConfig::default();
@@ -190,4 +193,171 @@ fn subscribe_and_unsubscribe_events_are_listed_tools() {
     let ended = shim.call_tool("unsubscribe_events", json!({}));
     assert!(!ended.is_error, "{ended:?}");
     assert_eq!(ended.body, json!({"ended": false}));
+}
+
+fn is_event_of(line: &Value, id: &str) -> bool {
+    line["method"] == "notifications/events/event"
+        && line["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == id
+}
+
+#[test]
+fn an_events_stream_through_the_real_shim_carries_notifications_and_tool_replies() {
+    let server = start();
+    server.spawn_terminal();
+    server.wait_listed(Path::new(&server.space.0));
+    let mut a = shim_in(&server, Path::new(&server.space.0));
+    let mut b = shim_in(&server, Path::new(&server.space.0));
+    let timeout = Duration::from_secs(10);
+
+    a.send_modern_with_id(
+        json!("s-e2e"),
+        "events/stream",
+        json!({"name": "space.agent_events", "input": {"topics": ["agent/*"]}, "heartbeatMs": 300_000}),
+    );
+    a.read_until(timeout, |line| {
+        line["method"] == "notifications/events/active"
+            && line["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == "s-e2e"
+    });
+
+    for n in 1..=2 {
+        let emitted = b.call_tool(
+            "emit_event",
+            json!({"topic": "agent/handoff", "payload": {"n": n}}),
+        );
+        assert!(!emitted.is_error, "{emitted:?}");
+    }
+    let listed = a.call_tool("list_event_topics", json!({}));
+    assert!(!listed.is_error, "{listed:?}");
+
+    let mut lines = Vec::new();
+    while lines
+        .iter()
+        .filter(|line| is_event_of(line, "s-e2e"))
+        .count()
+        < 2
+    {
+        lines.extend(a.read_until(timeout, |_| true));
+    }
+    let events: Vec<&Value> = lines.iter().filter(|l| is_event_of(l, "s-e2e")).collect();
+    for (n, event) in events.iter().enumerate() {
+        assert_eq!(event["params"]["name"], "space.agent_events");
+        assert_eq!(event["params"]["data"]["topic"], "agent/handoff");
+        assert_eq!(event["params"]["data"]["payload"], json!({"n": n + 1}));
+    }
+    let seq = |event: &Value| -> u64 {
+        event["params"]["eventId"]
+            .as_str()
+            .unwrap()
+            .split_once(':')
+            .unwrap()
+            .1
+            .parse()
+            .unwrap()
+    };
+    assert!(seq(events[0]) < seq(events[1]));
+
+    a.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": "s-e2e"},
+    }));
+    a.request_modern("tools/list", json!({}));
+    let emitted = b.call_tool(
+        "emit_event",
+        json!({"topic": "agent/handoff", "payload": {"n": 3}}),
+    );
+    assert!(!emitted.is_error, "{emitted:?}");
+    a.request_modern("tools/list", json!({}));
+    a.request_modern("tools/list", json!({}));
+    let after = a.drain();
+    assert!(
+        after.iter().all(|line| !is_event_of(line, "s-e2e")),
+        "{after:?}"
+    );
+}
+
+/// A caller on the daemon's own socket, with no shim: it sends `mcp` frames as they are.
+fn framed_caller(server: &PanelServer) -> WireClient {
+    let (mut client, _) = WireClient::open(&server.socket);
+    client.send(&ClientMessage::McpOpen(McpOpen {
+        request: RequestId(1),
+        caller: McpCaller {
+            terminal_id: None,
+            terminal_socket: None,
+            cwd: Some(server.space.0.clone()),
+        },
+    }));
+    match client.recv() {
+        DaemonMessage::McpOpened(_) => client,
+        other => panic!("expected mcp_opened, got {other:?}"),
+    }
+}
+
+/// Sends `text` as one `mcp` frame and returns the text of the next `mcp` frame back.
+fn framed_request(client: &mut WireClient, text: String) -> String {
+    client.send(&ClientMessage::Mcp(Mcp {
+        message: JsonRpcMessage::new(text).unwrap(),
+    }));
+    loop {
+        if let DaemonMessage::Mcp(Mcp { message }) = client.recv() {
+            return message.as_str().to_owned();
+        }
+    }
+}
+
+/// A pretty-printed payload: literal CR and LF between its tokens, and an escaped newline in a
+/// string.
+const PRETTY: &str = "{\r\n  \"note\": \"two\\nlines\",\n  \"n\": 7\n}";
+
+#[test]
+fn a_multiline_payload_reaches_the_shims_stdout_as_one_line_per_message() {
+    let server = start();
+    server.spawn_terminal();
+    server.wait_listed(Path::new(&server.space.0));
+    let mut shim = shim_in(&server, Path::new(&server.space.0));
+    let timeout = Duration::from_secs(10);
+    let agents = json!({"name": "space.agent_events", "input": {"topics": ["agent/*"]}});
+
+    let mut stream = agents.clone();
+    stream["heartbeatMs"] = json!(300_000);
+    shim.send_modern_with_id(json!("s-pretty"), "events/stream", stream);
+    let active = shim.read_until(timeout, |line| {
+        line["method"] == "notifications/events/active"
+            && line["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == "s-pretty"
+    });
+    let cursor = active.last().unwrap()["params"]["cursor"].clone();
+
+    // A framed caller emits the payload as written, line breaks and all.
+    let mut framed = framed_caller(&server);
+    let emit = format!(
+        "{{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 1,\n  \"method\": \"tools/call\",\n  \"params\": {{\n    \"name\": \"emit_event\",\n    \"arguments\": {{\"topic\": \"agent/pretty\", \"payload\": {PRETTY}}}\n  }}\n}}"
+    );
+    let emitted: Value = serde_json::from_str(&framed_request(&mut framed, emit)).unwrap();
+    assert_eq!(emitted["result"]["isError"], false, "{emitted}");
+    let payload = json!({"note": "two\nlines", "n": 7});
+
+    // The push: Shim fails on any stdout line that isn't one whole JSON value, so a message cut
+    // across lines can't be read past.
+    let pushed = shim.read_until(timeout, |line| is_event_of(line, "s-pretty"));
+    let event = &pushed.last().unwrap()["params"];
+    assert_eq!(event["data"]["topic"], "agent/pretty");
+    assert_eq!(event["data"]["payload"], payload);
+
+    // The poll reply, read from the same cursor, is one line too.
+    let mut poll = agents.clone();
+    poll["cursor"] = cursor.clone();
+    let reply = shim.request_modern("events/poll", poll);
+    let events = reply["result"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{reply}");
+    assert_eq!(events[0]["data"]["payload"], payload);
+
+    // On the framed connection the payload is still its exact text.
+    let mut poll = agents;
+    poll["cursor"] = cursor;
+    poll["_meta"] = serde_json::from_str(MODERN_META).unwrap();
+    let raw = framed_request(
+        &mut framed,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "events/poll", "params": poll}).to_string(),
+    );
+    assert!(raw.contains(PRETTY), "{raw}");
 }

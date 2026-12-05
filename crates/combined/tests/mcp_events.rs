@@ -8,16 +8,17 @@ use std::sync::{Arc, Mutex};
 #[macro_use]
 mod mcp_era;
 
-use combine_protocol::TermId;
+use combine_protocol::{HostId, TermId};
 use combined::core::{
-    topic_list, unverified_app_message, CallerMatch, EmitRefusal, EventLimits, ListenedTopic,
-    Listeners, PanelApiError, PatternRefusal, ResolvedCaller, SubscribeRefusal, Subscribed,
-    TopicList, TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES, VERIFIED_APPS,
+    format_rfc3339_ms, topic_list, unverified_app_message, AppendTime, BuiltIn, BuiltInNote,
+    CallerMatch, EmitRefusal, EventBus, EventLimits, EventPoll, IdSource, ListenedTopic, Listeners,
+    PanelApiError, PatternRefusal, ResolvedCaller, SubscribeRefusal, Subscribed, TopicList,
+    TriggerRejection, BUILT_IN_TOPICS, BUILT_IN_TYPES, CTX_TYPES, VERIFIED_APPS,
 };
 use combined::mcp_server::{McpAudit, McpOptions, McpServer, PanelApi};
-use combined::model::{EventCursor, SpaceId};
+use combined::model::{EventCursor, Millis, SpaceId};
 use mcp_era::{assert_era, params_in, Era};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const SPACE: &str = "/work";
 const CAP: usize = 786_432;
@@ -1202,3 +1203,938 @@ fn subscribe_and_unsubscribe_write_one_audit_line_each(era: Era) {
 }
 
 both_eras!(subscribe_and_unsubscribe_write_one_audit_line_each);
+
+// ---- events/list and events/poll
+
+struct Counter(u64);
+
+impl IdSource for Counter {
+    fn take_id(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
+}
+
+/// A panel API over a real bus: what `events/poll` reads, with a clock the test sets.
+struct BusApi {
+    bus: Mutex<EventBus>,
+    ids: Mutex<Counter>,
+    now_ms: std::sync::atomic::AtomicU64,
+}
+
+impl BusApi {
+    fn new() -> BusApi {
+        BusApi::with_limits(EventLimits::default())
+    }
+
+    fn with_limits(limits: EventLimits) -> BusApi {
+        let limits = EventLimits {
+            append_burst: 2_000,
+            appends_per_sec: 2_000,
+            ..limits
+        };
+        BusApi {
+            bus: Mutex::new(EventBus::new(HostId("host".to_owned()), limits)),
+            ids: Mutex::new(Counter(0)),
+            now_ms: std::sync::atomic::AtomicU64::new(1_700_000_000_123),
+        }
+    }
+
+    fn set_now(&self, ms: u64) {
+        self.now_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn at(&self) -> AppendTime {
+        let now = self.now_ms.load(std::sync::atomic::Ordering::SeqCst);
+        AppendTime {
+            now: Millis(now),
+            time_ms: now,
+        }
+    }
+
+    fn append(&self, topic: &str, payload: &str, terminal: Option<&str>) -> EventCursor {
+        let terminal = terminal.map(|name| TermId(format!("fake:{name}")));
+        self.bus
+            .lock()
+            .unwrap()
+            .emit(
+                &SpaceId(SPACE.to_owned()),
+                topic,
+                payload,
+                terminal,
+                self.at(),
+                &mut *self.ids.lock().unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn publish(&self, event: BuiltIn) {
+        self.bus.lock().unwrap().publish(
+            BuiltInNote {
+                space: SpaceId(SPACE.to_owned()),
+                event,
+            },
+            self.at(),
+            &mut *self.ids.lock().unwrap(),
+        );
+    }
+
+    fn head(&self) -> Option<EventCursor> {
+        self.bus.lock().unwrap().head(&SpaceId(SPACE.to_owned()))
+    }
+}
+
+impl PanelApi for BusApi {
+    fn create(
+        &self,
+        _: combined::core::PanelCreate,
+    ) -> Result<combined::core::PanelView, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn update(
+        &self,
+        _: &str,
+        _: combined::core::PanelUpdate,
+    ) -> Result<combined::core::PanelView, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn remove(&self, _: &str) -> Result<combined::core::PanelView, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn status(&self, _: &str) -> Result<combined::core::PanelView, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn list(&self) -> Result<combined::core::PanelList, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+    fn render_status(&self, _: &str) -> Result<Vec<combined::core::ClientRender>, PanelApiError> {
+        Err(PanelApiError::Stopped)
+    }
+
+    fn emit(
+        &self,
+        topic: &str,
+        payload: &str,
+        terminal: Option<&TermId>,
+    ) -> Result<Result<EventCursor, EmitRefusal>, PanelApiError> {
+        Ok(self.bus.lock().unwrap().emit(
+            &SpaceId(SPACE.to_owned()),
+            topic,
+            payload,
+            terminal.cloned(),
+            self.at(),
+            &mut *self.ids.lock().unwrap(),
+        ))
+    }
+
+    fn poll_events(&self, after: Option<EventCursor>) -> Result<EventPoll, PanelApiError> {
+        let space = SpaceId(SPACE.to_owned());
+        let at = self.at();
+        let mut bus = self.bus.lock().unwrap();
+        let head = bus.head_cursor(&space, at, &mut *self.ids.lock().unwrap());
+        let read = after.map(|cursor| bus.read(&space, Some(cursor)));
+        Ok(match read {
+            Some(read) => EventPoll {
+                head,
+                events: read.events,
+                missed: read.missed,
+                now_ms: at.time_ms,
+            },
+            None => EventPoll {
+                head,
+                events: Vec::new(),
+                missed: false,
+                now_ms: at.time_ms,
+            },
+        })
+    }
+}
+
+/// The whole reply text of a modern request.
+fn modern_text(server: &McpServer, api: &dyn PanelApi, method: &str, params: &str) -> String {
+    let closed = AtomicBool::new(false);
+    server
+        .handle(&request_in(Era::Modern, 1, method, params), api, &closed)
+        .expect("a reply")
+        .as_str()
+        .to_owned()
+}
+
+fn modern(server: &McpServer, api: &dyn PanelApi, method: &str, params: &str) -> Value {
+    serde_json::from_str(&modern_text(server, api, method, params)).unwrap()
+}
+
+fn poll(server: &McpServer, api: &dyn PanelApi, params: Value) -> Value {
+    modern(server, api, "events/poll", &params.to_string())
+}
+
+fn agents(cursor: Option<&str>) -> Value {
+    json!({"name": "space.agent_events", "input": {"topics": ["agent/*"]}, "cursor": cursor})
+}
+
+/// The result of a poll that succeeded.
+fn ok(reply: &Value) -> &Value {
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(reply["result"]["resultType"], "complete");
+    &reply["result"]
+}
+
+fn cursor(reply: &Value) -> String {
+    ok(reply)["cursor"].as_str().unwrap().to_owned()
+}
+
+fn seqs_of(reply: &Value) -> Vec<String> {
+    ok(reply)["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["eventId"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn failure(reply: &Value) -> (i64, &str) {
+    (
+        reply["error"]["code"].as_i64().expect("an error"),
+        reply["error"]["message"].as_str().unwrap(),
+    )
+}
+
+fn assert_invalid(reply: &Value, message: &str) {
+    assert_eq!(
+        failure(reply),
+        (-32602, format!("Invalid params: {message}").as_str())
+    );
+    assert!(reply["error"].get("data").is_none());
+}
+
+#[test]
+fn the_events_methods_are_modern_only() {
+    let (server, _) = server();
+    let api = BusApi::new();
+    let closed = AtomicBool::new(false);
+    for method in [
+        "events/list",
+        "events/poll",
+        "events/stream",
+        "events/subscribe",
+        "events/unsubscribe",
+    ] {
+        let reply = server
+            .handle(
+                &request(1, method, r#"{"name":"layout.changed"}"#),
+                &api,
+                &closed,
+            )
+            .unwrap();
+        let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
+        assert_eq!(reply["error"]["code"], -32601, "{method}");
+    }
+    let discover = modern_text(&server, &api, "server/discover", "{}");
+    assert!(discover.contains(
+        r#""extensions":{"io.modelcontextprotocol/skills":{},"io.modelcontextprotocol/events":{}}"#
+    ));
+    let initialize = server
+        .handle(&request(2, "initialize", "{}"), &api, &closed)
+        .unwrap();
+    assert!(!initialize.as_str().contains("events"));
+    assert_eq!(
+        ok(&modern(&server, &api, "events/list", "{}"))["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        15
+    );
+}
+
+#[test]
+fn an_unknown_modern_events_method_is_32601() {
+    let (server, _) = server();
+    let reply = modern(&server, &BusApi::new(), "events/watch", "{}");
+    assert_eq!(failure(&reply), (-32601, "Method not found: events/watch"));
+}
+
+#[test]
+fn events_list_is_each_built_in_topic_then_space_agent_events() {
+    let (server, _) = server();
+    let reply = modern(&server, &BusApi::new(), "events/list", "{}");
+    let types = ok(&reply)["events"].as_array().unwrap();
+    assert_eq!(types.len(), BUILT_IN_TOPICS.len() + 1);
+    for (entry, topic) in types.iter().zip(BUILT_IN_TOPICS.iter()) {
+        assert_eq!(entry["name"], topic.topic);
+        assert_eq!(entry["description"], topic.description);
+        assert_eq!(entry["delivery"], json!(["poll", "push"]));
+        assert_eq!(
+            entry["inputSchema"],
+            json!({"type": "object", "properties": {}})
+        );
+        let schema: Value = serde_json::from_str(topic.schema).unwrap();
+        assert_eq!(entry["payloadSchema"], schema);
+    }
+    let agent = types.last().unwrap();
+    assert_eq!(agent["name"], "space.agent_events");
+    assert_eq!(agent["delivery"], json!(["poll", "push"]));
+    assert_eq!(agent["inputSchema"]["required"], json!(["topics"]));
+    assert_eq!(agent["inputSchema"]["additionalProperties"], false);
+    assert_eq!(agent["inputSchema"]["properties"]["topics"]["maxItems"], 16);
+    assert_eq!(
+        agent["payloadSchema"]["required"],
+        json!(["topic", "source", "payload"])
+    );
+    assert!(agent["description"]
+        .as_str()
+        .unwrap()
+        .contains("untrusted data"));
+}
+
+#[test]
+fn events_list_carries_public_caching_hints_and_no_next_cursor() {
+    let (server, _) = server();
+    let reply = modern(&server, &BusApi::new(), "events/list", "{}");
+    let result = ok(&reply);
+    assert_eq!(result["ttlMs"], 3_600_000);
+    assert_eq!(result["cacheScope"], "public");
+    assert!(result.get("nextCursor").is_none());
+    let text = modern_text(&server, &BusApi::new(), "events/list", "{}");
+    assert!(!text.contains("list_changed"));
+}
+
+#[test]
+fn poll_from_null_starts_at_the_head_and_creates_the_bus() {
+    let (server, _) = server();
+    for params in [
+        json!({"name": "layout.changed"}),
+        json!({"name": "layout.changed", "cursor": null}),
+    ] {
+        let api = BusApi::new();
+        assert_eq!(api.head(), None);
+        let reply = poll(&server, &api, params);
+        let result = ok(&reply);
+        assert_eq!(result["events"], json!([]));
+        assert_eq!(result["cursor"], "1.0");
+        assert_eq!(result["truncated"], false);
+        assert_eq!(result["hasMore"], false);
+        assert_eq!(api.head(), Some(EventCursor { epoch: 1, seq: 0 }));
+    }
+}
+
+#[test]
+fn poll_after_emit_returns_the_events_after_the_cursor() {
+    let (server, _) = cwd_server();
+    let api = BusApi::new();
+    let start = cursor(&poll(&server, &api, agents(None)));
+    for topic in ["agent/one", "agent/two"] {
+        let reply = modern(
+            &server,
+            &api,
+            "tools/call",
+            &json!({"name": "emit_event", "arguments": {"topic": topic, "payload": {"n": 1}}})
+                .to_string(),
+        );
+        assert_eq!(ok(&reply)["isError"], false, "{reply}");
+    }
+    let reply = poll(&server, &api, agents(Some(&start)));
+    assert_eq!(seqs_of(&reply), ["1:1", "1:2"]);
+    assert_eq!(cursor(&reply), "1.2");
+    let again = poll(&server, &api, agents(Some("1.2")));
+    assert!(seqs_of(&again).is_empty());
+    assert_eq!(cursor(&again), "1.2");
+    assert_eq!(ok(&again)["truncated"], false);
+}
+
+#[test]
+fn poll_occurrences_carry_event_id_timestamp_exact_data_and_combine_meta() {
+    let (server, _) = cwd_server();
+    let api = BusApi::new();
+    let start = cursor(&poll(&server, &api, json!({"name": "layout.changed"})));
+    api.publish(BuiltIn::LayoutChanged { layout_revision: 3 });
+    let reply = poll(
+        &server,
+        &api,
+        json!({"name": "layout.changed", "cursor": start}),
+    );
+    let event = &ok(&reply)["events"][0];
+    assert_eq!(event["eventId"], "1:1");
+    assert_eq!(event["name"], "layout.changed");
+    assert_eq!(event["timestamp"], "2023-11-14T22:13:20.123Z");
+    assert_eq!(event["timestamp"], format_rfc3339_ms(1_700_000_000_123));
+    assert_eq!(event["data"], json!({"layout_revision": 3}));
+    let meta = &event["_meta"]["com.squashmerge.combine/event"];
+    assert_eq!(meta["source"], json!({"type": "daemon"}));
+    assert_eq!(meta["provenance"], "daemon");
+    assert_eq!(event.as_object().unwrap().len(), 5);
+
+    let payload = r#"{"n":1e400,"k":1,"k":2}"#;
+    api.append("agent/raw", payload, Some("t2"));
+    let text = modern_text(
+        &server,
+        &api,
+        "events/poll",
+        &json!({"name": "space.agent_events", "input": {"topics": ["agent/raw"]}, "cursor": "1.1"})
+            .to_string(),
+    );
+    assert!(
+        text.contains(&format!(r#""payload":{payload}}}"#)),
+        "{text}"
+    );
+}
+
+#[test]
+fn agent_events_occurrences_carry_topic_source_and_payload_in_data() {
+    let (server, _) = cwd_server();
+    let api = BusApi::new();
+    api.append("agent/build.done", r#"{"ok":true}"#, Some("t2"));
+    api.append("agent/loose", "{}", None);
+    let reply = poll(&server, &api, agents(Some("1.0")));
+    let events = ok(&reply)["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0],
+        json!({
+            "eventId": "1:1",
+            "name": "space.agent_events",
+            "timestamp": "2023-11-14T22:13:20.123Z",
+            "data": {
+                "topic": "agent/build.done",
+                "source": {"type": "agent", "terminal": "fake:t2"},
+                "payload": {"ok": true}
+            }
+        })
+    );
+    assert_eq!(
+        events[1]["data"]["source"],
+        json!({"type": "agent", "terminal": null})
+    );
+    assert!(events[1].get("_meta").is_none());
+}
+
+fn append_many(api: &BusApi, count: usize) {
+    for _ in 0..count {
+        api.append("agent/x", "{}", None);
+    }
+}
+
+#[test]
+fn poll_truncates_when_the_ring_evicted_the_cursor() {
+    let (server, _) = cwd_server();
+    let api = BusApi::with_limits(EventLimits {
+        ring_events: 4,
+        ..EventLimits::default()
+    });
+    append_many(&api, 6);
+    let reply = poll(&server, &api, agents(Some("1.1")));
+    assert_eq!(seqs_of(&reply), ["1:3", "1:4", "1:5", "1:6"]);
+    assert_eq!(ok(&reply)["truncated"], true);
+    assert_eq!(cursor(&reply), "1.6");
+    let edge = poll(&server, &api, agents(Some("1.2")));
+    assert_eq!(seqs_of(&edge), ["1:3", "1:4", "1:5", "1:6"]);
+    assert_eq!(ok(&edge)["truncated"], false);
+}
+
+#[test]
+fn poll_truncates_a_cursor_from_another_epoch() {
+    let (server, _) = cwd_server();
+    let api = BusApi::new();
+    append_many(&api, 3);
+    let reply = poll(&server, &api, agents(Some("2.1")));
+    assert_eq!(seqs_of(&reply), ["1:1", "1:2", "1:3"]);
+    assert_eq!(ok(&reply)["truncated"], true);
+    assert_eq!(cursor(&reply), "1.3");
+}
+
+#[test]
+fn poll_truncates_a_cursor_past_the_head() {
+    let (server, _) = cwd_server();
+    let api = BusApi::new();
+    append_many(&api, 3);
+    let reply = poll(&server, &api, agents(Some("1.99")));
+    assert_eq!(seqs_of(&reply), ["1:1", "1:2", "1:3"]);
+    assert_eq!(ok(&reply)["truncated"], true);
+    assert_eq!(cursor(&reply), "1.3");
+}
+
+#[test]
+fn poll_has_more_when_max_events_cuts_it() {
+    let (server, _) = cwd_server();
+    let api = BusApi::new();
+    append_many(&api, 5);
+    let mut params = agents(Some("1.0"));
+    params["maxEvents"] = json!(2);
+    let first = poll(&server, &api, params);
+    assert_eq!(seqs_of(&first), ["1:1", "1:2"]);
+    assert_eq!(ok(&first)["hasMore"], true);
+    assert_eq!(cursor(&first), "1.2");
+    let mut params = agents(Some(&cursor(&first)));
+    params["maxEvents"] = json!(3);
+    let rest = poll(&server, &api, params);
+    assert_eq!(seqs_of(&rest), ["1:3", "1:4", "1:5"]);
+    assert_eq!(ok(&rest)["hasMore"], false);
+    assert_eq!(cursor(&rest), "1.5");
+}
+
+#[test]
+fn poll_max_events_defaults_to_50_and_allows_256() {
+    let (server, _) = cwd_server();
+    let api = BusApi::new();
+    append_many(&api, 300);
+    let default = poll(&server, &api, agents(Some("1.0")));
+    assert_eq!(seqs_of(&default).len(), 50);
+    assert_eq!(ok(&default)["hasMore"], true);
+    let mut params = agents(Some("1.0"));
+    params["maxEvents"] = json!(256);
+    let most = poll(&server, &api, params);
+    assert_eq!(seqs_of(&most).len(), 256);
+    assert_eq!(ok(&most)["hasMore"], true);
+
+    let exact = BusApi::new();
+    append_many(&exact, 50);
+    let all = poll(&server, &exact, agents(Some("1.0")));
+    assert_eq!(seqs_of(&all).len(), 50);
+    assert_eq!(ok(&all)["hasMore"], false);
+
+    for bad in [0, 257] {
+        let mut params = agents(Some("1.0"));
+        params["maxEvents"] = json!(bad);
+        assert_invalid(
+            &poll(&server, &api, params),
+            "maxEvents must be an integer from 1 to 256",
+        );
+    }
+}
+
+#[test]
+fn poll_has_more_when_the_768_kib_cap_cuts_it() {
+    let (server, _) = cwd_server();
+    let api = BusApi::new();
+    append_many(&api, 9);
+    let pad = format!(r#"{{"pad":"{}"}}"#, "x".repeat(16_000 - 10));
+    assert_eq!(pad.len(), 16_000);
+    for _ in 0..64 {
+        api.append("agent/big", &pad, None);
+    }
+    let mut params = agents(Some("1.9"));
+    params["maxEvents"] = json!(256);
+    let reply = poll(&server, &api, params);
+    let result = ok(&reply);
+    let events = result["events"].as_array().unwrap();
+    let length = serde_json::to_string(&events[0]).unwrap().len();
+    assert_eq!(result["hasMore"], true);
+    assert!(events.len() < 64, "{}", events.len());
+    let actual = serde_json::to_string(result).unwrap().len();
+    assert!(actual < CAP, "{actual}");
+    let slack = (41 - result["cursor"].as_str().unwrap().len()) + 3;
+    assert!(actual + 1 + length + slack >= CAP, "{actual} {length}");
+}
+
+#[test]
+fn poll_answers_next_poll_ms_2000_and_no_caching_hints() {
+    let (server, _) = server();
+    let reply = poll(&server, &BusApi::new(), json!({"name": "layout.changed"}));
+    let result = ok(&reply);
+    assert_eq!(result["nextPollMs"], 2000);
+    assert!(result.get("ttlMs").is_none());
+    assert!(result.get("cacheScope").is_none());
+}
+
+#[test]
+fn poll_floors_events_by_max_age_ms() {
+    let (server, _) = cwd_server();
+    let api = BusApi::new();
+    api.set_now(1_000);
+    api.append("agent/x", "{}", None);
+    api.set_now(5_000);
+    api.append("agent/x", "{}", None);
+    api.set_now(6_000);
+    let with = |age: Value| {
+        let mut params = agents(Some("1.0"));
+        params["maxAgeMs"] = age;
+        poll(&server, &api, params)
+    };
+    let young = with(json!(1_500));
+    assert_eq!(seqs_of(&young), ["1:2"]);
+    assert_eq!(cursor(&young), "1.2");
+    assert_eq!(seqs_of(&with(json!(5_000))), ["1:1", "1:2"]);
+    let none = with(json!(0));
+    assert!(seqs_of(&none).is_empty());
+    assert_eq!(cursor(&none), "1.2");
+    assert_eq!(seqs_of(&with(json!(9_007_199_254_740_991_u64))).len(), 2);
+    assert_eq!(seqs_of(&with(Value::Null)).len(), 2);
+}
+
+/// Appends, in one order, an event of each kind a terminal caller treats differently, then
+/// polls each type from `start`. It returns the event ids each poll got.
+fn polls_of_each_type(server: &McpServer) -> [Vec<String>; 4] {
+    let api = BusApi::new();
+    let start = cursor(&poll(server, &api, json!({"name": "layout.changed"})));
+    let t1 = || TermId("fake:t1".to_owned());
+    let t2 = || TermId("fake:t2".to_owned());
+    api.append("agent/x", "{}", Some("t1"));
+    api.append("agent/x", "{}", None);
+    api.append("agent/x", "{}", Some("t2"));
+    api.publish(BuiltIn::AgentTurn {
+        terminal: t1(),
+        turn: 1,
+        state: combined::model::AgentState::Done,
+    });
+    api.publish(BuiltIn::AgentTurn {
+        terminal: t2(),
+        turn: 1,
+        state: combined::model::AgentState::Done,
+    });
+    api.publish(BuiltIn::TerminalRestarted { terminal: t1() });
+    api.publish(BuiltIn::LayoutChanged { layout_revision: 9 });
+    let head = api.head().unwrap().seq;
+    let polled = |params: Value| {
+        let mut params = params;
+        params["cursor"] = json!(start);
+        let reply = poll(server, &api, params);
+        assert_eq!(cursor(&reply), format!("1.{head}"));
+        seqs_of(&reply)
+    };
+    [
+        polled(json!({"name": "space.agent_events", "input": {"topics": ["agent/*"]}})),
+        polled(json!({"name": "agent.turn"})),
+        polled(json!({"name": "terminal.restarted"})),
+        polled(json!({"name": "layout.changed"})),
+    ]
+}
+
+#[test]
+fn poll_never_returns_a_terminal_callers_own_events() {
+    let (server, _) = server();
+    let [agent_events, turns, restarted, layout] = polls_of_each_type(&server);
+    assert_eq!(agent_events, ["1:2", "1:3"]);
+    assert_eq!(turns, ["1:5"]);
+    assert!(restarted.is_empty());
+    assert_eq!(layout, ["1:7"]);
+}
+
+#[test]
+fn a_cwd_caller_polls_with_no_self_filter() {
+    let (server, _) = cwd_server();
+    let [agent_events, turns, restarted, layout] = polls_of_each_type(&server);
+    assert_eq!(agent_events, ["1:1", "1:2", "1:3"]);
+    assert_eq!(turns, ["1:4", "1:5"]);
+    assert_eq!(restarted, ["1:6"]);
+    assert_eq!(layout, ["1:7"]);
+}
+
+#[test]
+fn poll_refuses_bad_cursors_with_invalid_params() {
+    let (server, _) = server();
+    let api = BusApi::new();
+    let bad = [
+        json!(5),
+        json!(true),
+        json!([]),
+        json!({}),
+        json!(""),
+        json!("1"),
+        json!("1."),
+        json!(".1"),
+        json!("a.b"),
+        json!("01.2"),
+        json!("1.02"),
+        json!("1.2.3"),
+        json!("-1.2"),
+        json!("1.-2"),
+        json!(" 1.2"),
+        json!("1.2 "),
+        json!("+1.2"),
+        json!("1e3.2"),
+        json!("18446744073709551616.1"),
+        json!(format!("1.{}", "1".repeat(63))),
+    ];
+    for cursor in bad {
+        let reply = poll(
+            &server,
+            &api,
+            json!({"name": "layout.changed", "cursor": cursor}),
+        );
+        assert_invalid(
+            &reply,
+            "cursor must be null or a cursor this server returned",
+        );
+    }
+    for good in ["0.0", "18446744073709551615.0", "1.18446744073709551615"] {
+        let reply = poll(
+            &server,
+            &api,
+            json!({"name": "layout.changed", "cursor": good}),
+        );
+        assert_eq!(ok(&reply)["truncated"], true, "{good}");
+    }
+}
+
+#[test]
+fn poll_refuses_bad_arguments_with_invalid_params() {
+    let (server, _) = server();
+    let api = BusApi::new();
+    let raw = |params: &str| modern(&server, &api, "events/poll", params);
+    assert_invalid(&raw("{}"), "name is required");
+    assert_invalid(&raw(r#"{"name":null}"#), "name is required");
+    let reply = raw(r#"{"name":5}"#);
+    assert_eq!(failure(&reply).0, -32602);
+    assert!(failure(&reply)
+        .1
+        .starts_with("Invalid params: invalid type"));
+    let reply = raw(r#"{"name":"layout.changed","name":"layout.changed"}"#);
+    assert_eq!(failure(&reply).0, -32602);
+    assert!(failure(&reply).1.contains("duplicate field"));
+    // A repeated member is refused whether the method names it or not.
+    for repeated in [
+        r#"{"name":"layout.changed","extra":1,"extra":1}"#,
+        r#"{"extra":1,"name":"layout.changed","extra":{"a":[1]}}"#,
+        r#"{"name":"layout.changed","maxEvents":5,"maxEvents":5}"#,
+    ] {
+        let reply = raw(repeated);
+        assert_eq!(failure(&reply).0, -32602, "{repeated}");
+        assert!(
+            failure(&reply)
+                .1
+                .starts_with("Invalid params: duplicate field `"),
+            "{repeated}: {reply}"
+        );
+    }
+    // Distinct unknown members, and the same name inside two different members, are fine.
+    ok(&raw(
+        r#"{"name":"layout.changed","extra":{"k":1},"other":{"k":2}}"#,
+    ));
+
+    let layout = |extra: Value| {
+        let mut params = json!({"name": "layout.changed"});
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        poll(&server, &api, params)
+    };
+    for input in [json!("x"), json!(5), json!([]), json!(true)] {
+        assert_invalid(
+            &layout(json!({ "input": input })),
+            "input must be an object or null",
+        );
+    }
+    for input in [Value::Null, json!({}), json!({"anything": [1, 2]})] {
+        ok(&layout(json!({ "input": input })));
+    }
+    ok(&layout(json!({"extra": 1, "_note": [1]})));
+
+    let agent = |input: Value| {
+        let mut params = json!({"name": "space.agent_events"});
+        if !input.is_null() {
+            params["input"] = input;
+        }
+        poll(&server, &api, params)
+    };
+    let takes = "space.agent_events takes input {topics}: 1 to 16 agent/ patterns";
+    for input in [
+        Value::Null,
+        json!([]),
+        json!("x"),
+        json!({}),
+        json!({"topics": null}),
+        json!({"topics": "agent/*"}),
+        json!({"topics": [1]}),
+        json!({"topics": ["agent/*"], "extra": 1}),
+        // serde's positional form of the input struct is not an object.
+        json!([["agent/*"]]),
+        json!([["agent/*"], 1]),
+    ] {
+        assert_invalid(&agent(input), takes);
+    }
+    let repeated =
+        raw(r#"{"name":"space.agent_events","input":{"topics":["agent/*"],"topics":["agent/*"]}}"#);
+    assert_invalid(&repeated, takes);
+    assert_invalid(
+        &agent(json!({"topics": []})),
+        "input.topics holds 1 to 16 patterns",
+    );
+    let seventeen: Vec<String> = (0..17).map(|n| format!("agent/{n}")).collect();
+    assert_invalid(
+        &agent(json!({ "topics": seventeen })),
+        "input.topics holds 1 to 16 patterns",
+    );
+    assert_invalid(
+        &agent(json!({"topics": ["agent/*", ""]})),
+        "each pattern is 1 to 128 bytes",
+    );
+    assert_invalid(
+        &agent(json!({"topics": [format!("agent/{}", "a".repeat(123))]})),
+        "each pattern is 1 to 128 bytes",
+    );
+    assert_invalid(
+        &agent(json!({"topics": ["Agent/X"]})),
+        "a pattern is an exact topic, or a prefix ending in .* or /*, of a-z, 0-9, _, ., - and /, starting with a letter or digit",
+    );
+    for topic in ["layout.changed", "agent.*", "*", "panel/x"] {
+        let reply = agent(json!({ "topics": [topic] }));
+        assert_eq!(failure(&reply).0, -32602, "{topic}");
+    }
+    assert_invalid(
+        &agent(json!({"topics": ["layout.changed"]})),
+        "space.agent_events patterns start with agent/",
+    );
+
+    let with = |key: &str, value: Value| {
+        let mut params = json!({"name": "layout.changed"});
+        params[key] = value;
+        poll(&server, &api, params)
+    };
+    for bad in [
+        json!(0),
+        json!(257),
+        json!(-1),
+        json!(1.5),
+        json!("5"),
+        json!(true),
+        json!([]),
+    ] {
+        assert_invalid(
+            &with("maxEvents", bad),
+            "maxEvents must be an integer from 1 to 256",
+        );
+    }
+    // `null` is absent, as for every optional member: the default of 50 applies.
+    ok(&with("maxEvents", Value::Null));
+    for bad in [
+        json!(-1),
+        json!(1.5),
+        json!("5"),
+        json!(true),
+        json!(9_007_199_254_740_992_u64),
+    ] {
+        assert_invalid(
+            &with("maxAgeMs", bad),
+            "maxAgeMs must be an integer from 0 to 9007199254740991",
+        );
+    }
+    ok(&with("maxAgeMs", Value::Null));
+    ok(&with("maxAgeMs", json!(0)));
+
+    let order = |params: Value| poll(&server, &api, params);
+    let unknown = order(json!({"name": "nope", "input": 5, "cursor": 5, "maxEvents": 0}));
+    assert_eq!(failure(&unknown).0, -32023);
+    let input_first =
+        order(json!({"name": "layout.changed", "input": 5, "cursor": 5, "maxEvents": 0}));
+    assert_invalid(&input_first, "input must be an object or null");
+    let cursor_first =
+        order(json!({"name": "layout.changed", "cursor": 5, "maxEvents": 0, "maxAgeMs": -1}));
+    assert_invalid(
+        &cursor_first,
+        "cursor must be null or a cursor this server returned",
+    );
+    let events_first = order(json!({"name": "layout.changed", "maxEvents": 0, "maxAgeMs": -1}));
+    assert_invalid(&events_first, "maxEvents must be an integer from 1 to 256");
+}
+
+#[test]
+fn a_stopped_api_is_32603() {
+    let (server, _) = server();
+    let reply = poll(
+        &server,
+        &EventsApi::new(),
+        json!({"name": "layout.changed"}),
+    );
+    assert_eq!(failure(&reply), (-32603, "Internal error: stopped"));
+}
+
+#[test]
+fn an_unknown_event_name_is_32023() {
+    let (server, _) = server();
+    let api = BusApi::new();
+    for name in [
+        "nope",
+        "agent/x",
+        "space.agent_events ",
+        "Layout.Changed",
+        "",
+    ] {
+        let reply = poll(&server, &api, json!({ "name": name }));
+        assert_eq!(
+            failure(&reply),
+            (-32023, format!("Unknown event: {name}").as_str()),
+            "{name:?}"
+        );
+        assert_eq!(reply["error"]["data"], json!({"kind": "event"}));
+    }
+    let long = "n".repeat(500);
+    let reply = poll(&server, &api, json!({ "name": long }));
+    assert_eq!(
+        failure(&reply).1,
+        format!("Unknown event: {}", "n".repeat(128))
+    );
+    assert_eq!(api.head(), None);
+}
+
+#[test]
+fn events_subscribe_and_unsubscribe_are_32026_webhook() {
+    let (server, _) = server();
+    let api = BusApi::new();
+    for method in ["events/subscribe", "events/unsubscribe"] {
+        for params in [
+            "{}",
+            r#"{"name":"layout.changed","delivery":{"mode":"webhook"}}"#,
+        ] {
+            let reply = modern(&server, &api, method, params);
+            assert_eq!(
+                failure(&reply),
+                (
+                    -32026,
+                    "Unsupported: Combine delivers events by poll and push, not by webhook"
+                ),
+                "{method}"
+            );
+            assert_eq!(
+                reply["error"]["data"],
+                json!({"feature": "deliveryMode", "value": "webhook"})
+            );
+            assert!(reply["result"].is_null());
+        }
+    }
+}
+
+#[test]
+fn polls_and_lists_write_no_audit_line() {
+    let (server, audit) = server();
+    let api = BusApi::new();
+    modern(&server, &api, "events/list", "{}");
+    poll(&server, &api, agents(None));
+    poll(
+        &server,
+        &api,
+        json!({"name": "layout.changed", "cursor": "1.0"}),
+    );
+    poll(&server, &api, json!({"name": "nope"}));
+    modern(&server, &api, "events/subscribe", "{}");
+    assert_eq!(audit.lines(), Vec::<String>::new());
+}
+
+#[test]
+fn events_stream_refuses_repeated_members_and_a_positional_input() {
+    let (server, _) = server();
+    let api = BusApi::new();
+    let stream = |params: &str| modern(&server, &api, "events/stream", params);
+    for repeated in [
+        r#"{"name":"layout.changed","name":"layout.changed"}"#,
+        r#"{"name":"layout.changed","heartbeatMs":5000,"heartbeatMs":5000}"#,
+        r#"{"name":"layout.changed","extra":1,"extra":2}"#,
+    ] {
+        let reply = stream(repeated);
+        assert_eq!(failure(&reply).0, -32602, "{repeated}");
+        assert!(
+            failure(&reply)
+                .1
+                .starts_with("Invalid params: duplicate field `"),
+            "{repeated}: {reply}"
+        );
+    }
+    let takes = "space.agent_events takes input {topics}: 1 to 16 agent/ patterns";
+    for input in [
+        r#"[["agent/*"]]"#,
+        r#"{"topics":["agent/*"],"topics":["agent/x"]}"#,
+    ] {
+        let reply = stream(&format!(
+            r#"{{"name":"space.agent_events","input":{input}}}"#
+        ));
+        assert_invalid(&reply, takes);
+    }
+}

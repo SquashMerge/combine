@@ -45,8 +45,8 @@ use crate::core::{
     resolve_caller, select, space_plugins, status_push, ActionEffect, ActionFacts, ActionTicket,
     AppendMessage, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ClientRender, ConnectionId,
     CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Descriptor, Driver,
-    EmitRefusal, EventBus, EventDelivery, LayoutEffect, LayoutOp, Layouts, ListChange,
-    ListenedTopic, Listeners, ManifestRefusal, MutateError, PanelApiError, PanelCreate,
+    EmitRefusal, EventBus, EventDelivery, EventStreams, LayoutEffect, LayoutOp, Layouts,
+    ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError, PanelApiError, PanelCreate,
     PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends, PluginPanelStatus,
     ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry, RefreshRefusal, Refreshed,
     RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDone, RunInputs, RunOrder,
@@ -55,7 +55,7 @@ use crate::core::{
     SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList,
     UserApproval, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
 };
-use crate::mcp_server::{prescan, McpAudit, McpOptions, Prescan};
+use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
     EventCursor, LayoutRevision, Lifetime, Millis, PanelBody, PanelId, SpaceFile, SpaceId,
     TermEvent, TermInfo, TileId,
@@ -68,10 +68,12 @@ use crate::ports::{
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
+use mcp_events::push_event_streams;
 use picker::{ClientCreateAnswer, ClientCreateCall};
 use prompt::PromptCall;
 use streams::{StreamHost, StreamWake};
 
+mod mcp_events;
 mod picker;
 mod prompt;
 mod streams;
@@ -473,6 +475,8 @@ struct Server {
     terminal_calls: TerminalCalls,
     /// The agents' event subscriptions: core decides, this loop runs the sends.
     delivery: EventDelivery,
+    /// The open `events/stream` requests of the MCP channels: this loop is their only writer.
+    event_streams: EventStreams<CancelKey>,
     /// The subscribed terminals as the last `terminals` push showed them.
     subscribed_pushed: BTreeMap<String, SubscriptionDelivery>,
     /// The prompt sends running beside the loop, each abortable.
@@ -723,6 +727,7 @@ pub async fn serve_watched(
         terminal_actions: TerminalActions::new(),
         terminal_calls: FuturesUnordered::new(),
         delivery,
+        event_streams: EventStreams::new(event_limits.streams_per_channel),
         subscribed_pushed: BTreeMap::new(),
         delivering: FuturesUnordered::new(),
         send_aborts: BTreeMap::new(),
@@ -1457,6 +1462,7 @@ impl Server {
                 self.spawns.disconnect(conn);
                 self.terminal_actions.disconnect(conn);
                 self.delivery.end_channel(conn);
+                self.end_event_streams(conn);
                 self.render.disconnect(conn);
                 let Some(state) = self.conns.get_mut(&conn) else {
                     return;
@@ -1585,6 +1591,8 @@ impl Server {
             },
             events: self.options.events,
             queue: self.options.watch_answer_limit,
+            #[cfg(feature = "test-support")]
+            event_stream_handoffs: Arc::clone(&self.options.event_stream_handoffs),
         });
         let link = match started {
             Ok(link) => link,
@@ -1610,13 +1618,36 @@ impl Server {
         let Some(link) = self.conns.get(&conn).and_then(|state| state.mcp.as_ref()) else {
             return;
         };
-        let key = match prescan(message.as_str()) {
-            Prescan::Cancel(key) => return link.cancel(&key),
+        let (key, opens_stream) = match prescan(message.as_str()) {
+            Prescan::Cancel(key) => {
+                link.cancel(&key);
+                self.end_event_stream(conn, &key);
+                return;
+            }
             Prescan::IgnoredCancel => return,
-            Prescan::Queue { key } => key,
+            Prescan::Queue { key, opens_stream } => (key, opens_stream),
         };
-        match link.offer(message, key) {
+        if key
+            .as_ref()
+            .is_some_and(|key| self.event_streams.has_key(conn, key))
+        {
+            return self.queue_mcp_out(
+                conn,
+                DaemonMessage::Mcp(Mcp {
+                    message: id_in_flight_reply(&message),
+                }),
+            );
+        }
+        match link.offer(message, key, opens_stream) {
             Offer::Queued => return,
+            Offer::InFlight(message) => {
+                return self.queue_mcp_out(
+                    conn,
+                    DaemonMessage::Mcp(Mcp {
+                        message: id_in_flight_reply(&message),
+                    }),
+                );
+            }
             Offer::Full => eprintln!(
                 "combined: connection {} left more than {} MCP requests waiting; disconnecting",
                 conn.0, self.options.watch_answer_limit
@@ -2158,8 +2189,10 @@ impl Server {
 
     /// Appends the built-in events core derived, each to its own space.
     /// Tells the scheduler which spaces are in use: listed, watched by a client (its layout and
-    /// panels), the space of an open MCP channel, or the space of an event subscription. Every
-    /// other space's interval and event-triggered runs wait until it is used again.
+    /// panels), the space of an open MCP channel, the space of an event subscription, or the
+    /// space an open event stream was opened in (which it keeps when its channel follows its
+    /// terminal elsewhere). Every other space's interval and event-triggered runs wait until it
+    /// is used again.
     fn mark_active_spaces(&mut self) {
         let mut active: BTreeSet<SpaceId> = self.terminals.space_ids().into_iter().collect();
         active.extend(self.layouts.watched_spaces().cloned());
@@ -2170,6 +2203,7 @@ impl Server {
                 .map(McpLink::space),
         );
         active.extend(self.delivery.subscribed_spaces().cloned());
+        active.extend(self.event_streams.spaces());
         self.scheduler.set_active(&active);
     }
 
@@ -2234,6 +2268,7 @@ impl Server {
         self.spawns.disconnect(conn);
         self.terminal_actions.disconnect(conn);
         self.delivery.end_channel(conn);
+        self.end_event_streams(conn);
         self.render.disconnect(conn);
         self.panel_deferred.retain(|item| match item {
             Deferred::Client(call) => call.conn != conn,
@@ -2290,6 +2325,7 @@ impl Server {
                 || (state.plugins_stale && state.watch_unanswered.is_none())
                 || !state.mcp_out.is_empty()
                 || (!state.stream_appends.is_empty() && state.watch_unanswered.is_none())
+                || (!state.closing && self.event_streams.pending(*conn, &self.bus, now))
         })
     }
 
@@ -2956,6 +2992,15 @@ impl Server {
                 self.sync_scheduler_space(&space);
                 PanelAnswer::Topics(reply, Ok(self.topic_list(&space)))
             }
+            PanelCall::PollEvents {
+                space,
+                after,
+                reply,
+            } => {
+                let poll = self.poll_events(&space, after);
+                drop(reply.send(Ok(poll)));
+                return;
+            }
             PanelCall::Subscribe {
                 space,
                 conn,
@@ -2963,7 +3008,11 @@ impl Server {
                 patterns,
                 reply,
             } => {
-                let result = if self.channel_open(conn) {
+                let result = if !self.channel_open(conn) {
+                    Err(PanelApiError::Stopped)
+                } else if self.event_streams.has_terminal(&terminal) {
+                    Ok(Err(SubscribeRefusal::EventStreamOpen))
+                } else {
                     let at = self.append_time();
                     let facts = DeliveryFacts {
                         terminals: &self.terminals,
@@ -2982,10 +3031,20 @@ impl Server {
                         at,
                         self.driver.core_mut(),
                     ))
-                } else {
-                    Err(PanelApiError::Stopped)
                 };
                 PanelAnswer::Subscribed(reply, result)
+            }
+            PanelCall::OpenEventStream {
+                space,
+                conn,
+                key,
+                id_text,
+                spec,
+                reply,
+            } => {
+                let result = self.open_event_stream(space, conn, key, id_text, spec);
+                drop(reply.send(result));
+                return;
             }
             PanelCall::Unsubscribe { terminal, reply } => {
                 PanelAnswer::Unsubscribed(reply, Ok(self.delivery.unsubscribe(&terminal)))
@@ -3568,6 +3627,7 @@ impl Server {
         self.schedule.flushed(now);
         self.stats.flush_pass(gap);
         let max_bytes = self.options.max_pull_bytes;
+        let wall_ms = self.wall.now_unix_ms();
         let conns: Vec<ConnectionId> = self.conns.keys().copied().collect();
         // Each space's `panels` body is built once per pass and given each connection's request.
         let mut bodies: BTreeMap<SpaceId, (Panels, bool)> = BTreeMap::new();
@@ -3729,6 +3789,15 @@ impl Server {
                 });
             }
             batch.extend(state.mcp_out.drain(..));
+            push_event_streams(
+                &mut self.event_streams,
+                &self.bus,
+                conn,
+                now,
+                wall_ms,
+                self.options.events.stream_flush_bytes,
+                &mut batch,
+            );
             batch.extend(self.driver.core_mut().pull(conn, max_bytes, now));
             // A result follows the terminal output of this flush, one at most, and only once the
             // writer has written the one before: a batch the writer has taken may still be
