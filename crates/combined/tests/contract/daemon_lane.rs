@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     Attach, AttachmentId, BackendGeneration, ClientMessage, CloseReason, Cursor, DaemonMessage,
-    Detach, Epoch, Input, JsonRpcMessage, Mcp, McpCaller, McpOpen, OwnershipGeneration, RequestId,
-    Resume, TermId, WatchTerminals,
+    Detach, Epoch, ImageData, ImageFormat, Input, JsonRpcMessage, Mcp, McpCaller, McpOpen,
+    OwnershipGeneration, PasteImage, RequestId, RequestOwnership, Resume, TermId, WatchTerminals,
+    MAX_IMAGE_CHUNK,
 };
 use combined::ports::{Blocked, PromptOutcome};
 use serde_json::{json, Value};
@@ -82,6 +83,8 @@ struct Inbox {
     instances: Vec<Option<String>>,
     /// The terminals the latest snapshot listed as blocked.
     blocked: Vec<TermId>,
+    /// The path each `image_pasted` answered, by request.
+    pasted: BTreeMap<u64, String>,
 }
 
 impl Inbox {
@@ -106,6 +109,9 @@ impl Inbox {
             DaemonMessage::Attached(attached) => {
                 self.attached
                     .insert(attached.request.0, attached.attachment);
+            }
+            DaemonMessage::ImagePasted(pasted) => {
+                self.pasted.insert(pasted.request.0, pasted.path.clone());
             }
             DaemonMessage::Resumed(resumed) => {
                 self.resumed = Some((resumed.attachment, resumed.replay_through));
@@ -964,4 +970,208 @@ fn position_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .rposition(|window| window == needle)
+}
+
+/// The columns of the paste terminal: wide enough that the typed path stays on one line.
+const PASTE_COLS: u16 = 240;
+
+/// What the terminal's screen reads, through the probe.
+fn screen_text(target: &HerdrCoreTarget, address: &str) -> Result<String, String> {
+    let read = target
+        .probe()
+        .call("terminal.read", json!({"terminal": address, "lines": 200}))?;
+    Ok(read
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string())
+}
+
+fn last_line(screen: &str) -> &str {
+    screen
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+}
+
+/// AC2, AC9 and AC12: an image pasted through the daemon lands beside a real shell's terminal,
+/// the daemon answers its path, and typing that path as a bracketed paste leaves it on the
+/// shell's last line with no Enter pressed.
+pub fn paste_image(target: &mut HerdrCoreTarget, scratch: &ShortTempDir) -> Result<(), String> {
+    let cwd = target.scratch_dir("paste");
+    let mut spec = target.spawn_spec(&cwd, PASTE_COLS, 24);
+    spec.argv = Vec::new();
+    spec.env.clear();
+    let backend = target.backend();
+    let term = HerdrCoreTarget::block_on(backend.spawn(spec))
+        .map_err(|error| format!("spawning the plain shell: {error}"))?;
+    let address = term
+        .0
+        .strip_prefix("hc:")
+        .ok_or("the terminal's id is not an hc: id")?
+        .to_string();
+    if !wait_until(Duration::from_secs(30), || {
+        screen_text(target, &address).is_ok_and(|screen| screen.contains(crate::SHELL_READY))
+    }) {
+        return Err(format!(
+            "the shell never printed {} within 30 s",
+            crate::SHELL_READY
+        ));
+    }
+
+    let mut daemon = start_daemon(target, scratch);
+    let (mut bridge, _welcome) = BridgeClient::open(scratch, daemon.socket());
+    let mut inbox = Inbox::default();
+    attach(&mut bridge, 2, &term, PASTE_COLS, 24);
+    pump_until(
+        &mut bridge,
+        &mut inbox,
+        MESSAGE_WAIT,
+        "attached",
+        true,
+        |inbox| inbox.attached.contains_key(&2),
+    )?;
+    let attachment = inbox.attached[&2];
+    pump_until(
+        &mut bridge,
+        &mut inbox,
+        MESSAGE_WAIT,
+        "started",
+        true,
+        |inbox| {
+            inbox
+                .view(attachment)
+                .is_some_and(|seen| !seen.started.is_empty())
+        },
+    )?;
+    bridge.send(&ClientMessage::RequestOwnership(RequestOwnership {
+        attachment,
+        if_vacant: None,
+    }));
+    pump_until(
+        &mut bridge,
+        &mut inbox,
+        MESSAGE_WAIT,
+        "ownership",
+        true,
+        |inbox| {
+            inbox
+                .view(attachment)
+                .and_then(|seen| seen.ownership)
+                .is_some_and(|(_, owner)| owner == Some(attachment))
+        },
+    )?;
+
+    const MARKER: &[u8] = b"COMBINE-LANE-IMAGE-MARKER";
+    const SIZE: usize = 2_500_000;
+    let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
+    image.extend_from_slice(MARKER);
+    let mut next = 5u8;
+    while image.len() < SIZE {
+        next = next.wrapping_mul(31).wrapping_add(17);
+        image.push(next);
+    }
+    bridge.send(&ClientMessage::PasteImage(PasteImage {
+        request: RequestId(61),
+        attachment,
+        format: ImageFormat::Png,
+        size: SIZE as u64,
+    }));
+    for chunk in image.chunks(MAX_IMAGE_CHUNK) {
+        bridge.send(&ClientMessage::ImageData(ImageData {
+            request: RequestId(61),
+            bytes: chunk.to_vec(),
+        }));
+    }
+    pump_until(
+        &mut bridge,
+        &mut inbox,
+        MESSAGE_WAIT,
+        "image_pasted",
+        true,
+        |inbox| inbox.pasted.contains_key(&61),
+    )?;
+    let path = inbox.pasted[&61].clone();
+    let root = target
+        .lane_root()
+        .canonicalize()
+        .map_err(|error| format!("the lane root: {error}"))?;
+    let landed = std::path::Path::new(&path)
+        .canonicalize()
+        .map_err(|error| format!("the pasted file {path}: {error}"))?;
+    if !landed.starts_with(&root) {
+        return Err(format!("{} is not under the lane root", landed.display()));
+    }
+    let name = landed
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !name.starts_with("combine-paste-1") || !name.ends_with(".png") {
+        return Err(format!("the file is called {name:?}"));
+    }
+    if std::fs::read(&landed).map_err(|error| error.to_string())? != image {
+        return Err("the file's bytes differ from the image".to_string());
+    }
+
+    let mut typed = b"\x1b[200~".to_vec();
+    typed.extend_from_slice(path.as_bytes());
+    typed.extend_from_slice(b"\x1b[201~");
+    input(&mut bridge, attachment, &typed);
+    let found = |screen: &str| last_line(screen).contains(&path);
+    let mut shown = false;
+    let deadline = Instant::now() + MESSAGE_WAIT;
+    while Instant::now() < deadline {
+        pump_until(&mut bridge, &mut inbox, POLL, "nothing", true, |_| false).ok();
+        if found(&screen_text(target, &address)?) {
+            shown = true;
+            break;
+        }
+    }
+    if !shown {
+        return Err(format!(
+            "the path never reached the shell's last line:\n{}",
+            screen_text(target, &address)?
+        ));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let screen = screen_text(target, &address)?;
+    if !found(&screen) {
+        return Err(format!("the path is not the last line:\n{screen}"));
+    }
+    if screen.contains("command not found") {
+        return Err(format!("the shell ran the path:\n{screen}"));
+    }
+
+    let expected = format!(
+        "combined: paste_image terminal={:?} bytes={SIZE} result=written",
+        term.0
+    );
+    let audited = |log: &str| {
+        log.lines()
+            .filter(|line| line.starts_with("combined: paste_image "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    if !wait_until(MESSAGE_WAIT, || audited(&daemon.log()).len() == 1) {
+        return Err(format!(
+            "no audit line in the daemon's log:\n{}",
+            daemon.log()
+        ));
+    }
+    let log = daemon.log();
+    if audited(&log) != [expected] {
+        return Err(format!("the audit line is {:?}", audited(&log)));
+    }
+    let marker = String::from_utf8_lossy(MARKER).into_owned();
+    if log.contains(&path) || log.contains(&marker) || log.contains("combine-paste") {
+        return Err(format!(
+            "the daemon's log names the file or its bytes:\n{log}"
+        ));
+    }
+
+    HerdrCoreTarget::block_on(backend.kill(&term)).map_err(|error| format!("kill: {error}"))?;
+    drop(bridge);
+    daemon.terminate();
+    require_clean_exit("the daemon", daemon.wait_exit())
 }

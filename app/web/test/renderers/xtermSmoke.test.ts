@@ -66,6 +66,23 @@ describe('xterm under jsdom', () => {
     el.remove();
   });
 
+  it('paste brackets the path only after mode 2004 is set, and never adds Enter', async () => {
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    const terminal = new Terminal({ cols: 80, rows: 24 });
+    const sent: string[] = [];
+    terminal.onData((data) => sent.push(data));
+    terminal.open(el);
+
+    terminal.paste('/tmp/a.png');
+    await write(terminal, '\x1b[?2004h');
+    terminal.paste('/tmp/b.png');
+    expect(sent).toEqual(['/tmp/a.png', '\x1b[200~/tmp/b.png\x1b[201~']);
+
+    terminal.dispose();
+    el.remove();
+  });
+
   it('requires the matchMedia stub', () => {
     const el = document.createElement('div');
     document.body.appendChild(el);

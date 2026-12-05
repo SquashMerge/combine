@@ -20,6 +20,7 @@ export class FakeXterm implements XtermAdapter {
   readonly writes: FakeWrite[] = [];
   readonly resizes: TerminalSize[] = [];
   readonly looks: TerminalLook[] = [];
+  readonly pastes: string[] = [];
   size: TerminalSize;
   disposed = false;
   focused = false;
@@ -47,6 +48,10 @@ export class FakeXterm implements XtermAdapter {
 
   focus(): void {
     this.focused = true;
+  }
+
+  paste(text: string): void {
+    this.pastes.push(text);
   }
 
   applyLook(look: TerminalLook): void {
@@ -99,6 +104,10 @@ export class FakeXterm implements XtermAdapter {
   emitFocus(): void {
     this.focused = true;
     this.callbacks.onFocus();
+  }
+
+  emitImagePaste(image: Blob): void {
+    this.callbacks.onImagePaste(image);
   }
 
   emitCellSize(cell: CellSize): void {

@@ -172,6 +172,7 @@ fn core_refuses_every_layout_message_with_invalid_request() {
         agent_state: false,
         prompt_delivery: false,
         submit_guard: false,
+        file_put: false,
     };
     let messages = [
         (

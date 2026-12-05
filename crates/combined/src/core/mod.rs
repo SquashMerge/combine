@@ -12,6 +12,7 @@ mod event_reads;
 mod event_streams;
 mod event_topics;
 mod event_triggers;
+mod image_paste;
 mod kinds;
 mod layout;
 mod layout_sync;
@@ -81,6 +82,10 @@ pub use event_triggers::{
     CompiledTrigger, EventGate, GateDecision, OnAnswer, TableEntry, TriggerClass, TriggerCursor,
     TriggerEvent, TriggerListeners, TriggerRejection, Undeclared, EVENT_RUN_GAP_MS,
     REJECTION_MAX_BYTES, REJECTION_MESSAGE_MAX_BYTES, REJECTION_POINTER_MAX_BYTES,
+};
+pub use image_paste::{
+    check_paste_path, check_paste_size, paste_audit_line, paste_file_name, ImageUpload,
+    PasteRefusal, Pushed, IMAGE_PASTES_MAX, PASTE_PATH_MAX_BYTES,
 };
 pub use kinds::{
     parse_kind, Kind, KindError, KindNotFound, KindRecord, KindRefusal, KindRegistry,

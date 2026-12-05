@@ -18,6 +18,8 @@ export interface XtermCallbacks {
   onFocus(): void;
   /** The measured cell changed; never zero. */
   onCellSize(cell: CellSize): void;
+  /** The clipboard held an image and no text; xterm's own paste did not run. */
+  onImagePaste(image: Blob): void;
 }
 
 /** There is no clear method: the screen is never cleared, by structure. */
@@ -27,6 +29,8 @@ export interface XtermAdapter {
   write(bytes: Uint8Array, done: () => void): void;
   resize(size: TerminalSize): void;
   focus(): void;
+  /** xterm's paste: bracketed exactly while the application has set mode 2004. */
+  paste(text: string): void;
   /** Applies the terminal look to the live instance: no reattach, no new instance. */
   applyLook(look: TerminalLook): void;
   hasFocus(): boolean;

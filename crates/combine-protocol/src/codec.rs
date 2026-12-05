@@ -7,23 +7,23 @@ use serde::Deserialize;
 use crate::client::{
     Ack, ApprovePanel, Attach, AutomaticReply, ClientMessage, ClosePanel, CreateAndPlace, Detach,
     EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetPanel, GetPanelResult, Hello,
-    Input, ListTemplates, McpOpen, MutateLayout, PinPanel, RemoveTerminal, ReopenPanel,
-    ReportRender, RequestOwnership, Resize, Resume, SaveSetting, SendPrompt, SetDisplay,
-    SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    ImageData, Input, ListTemplates, McpOpen, MutateLayout, PasteImage, PinPanel, RemoveTerminal,
+    ReopenPanel, ReportRender, RequestOwnership, Resize, Resume, SaveSetting, SendPrompt,
+    SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 use crate::daemon::{
-    Attached, Closed, DaemonMessage, Data, ErrorMessage, ExecutionManifest, Facts, Gap, Layout,
-    Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
-    PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent, Resized, Resumed, Resynced,
-    SettingSaved, Spawned, Started, SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved,
-    Terminals, Welcome,
+    Attached, Closed, DaemonMessage, Data, ErrorMessage, ExecutionManifest, Facts, Gap,
+    ImagePasted, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed,
+    PanelCreated, PanelPinned, PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent,
+    Resized, Resumed, Resynced, SettingSaved, Spawned, Started, SubscriptionEnded, Templates,
+    TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
-    split_frame, KIND_AUTOMATIC_REPLY, KIND_CONTROL, KIND_DATA, KIND_INPUT, MAX_ERROR_DETAIL,
-    MAX_FRAME_LEN,
+    split_frame, KIND_AUTOMATIC_REPLY, KIND_CONTROL, KIND_DATA, KIND_IMAGE_DATA, KIND_INPUT,
+    MAX_ERROR_DETAIL, MAX_FRAME_LEN,
 };
-use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, Seq};
+use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, Seq};
 use crate::mcp::Mcp;
 use crate::plugins::SpacePlugins;
 
@@ -228,6 +228,7 @@ impl sealed::Sealed for ClientMessage {
                     "reopen_panel" => Self::ReopenPanel(parse::<ReopenPanel>(text)?),
                     "end_terminal" => Self::EndTerminal(parse::<EndTerminal>(text)?),
                     "send_prompt" => Self::SendPrompt(parse::<SendPrompt>(text)?),
+                    "paste_image" => Self::PasteImage(parse::<PasteImage>(text)?),
                     "remove_terminal" => Self::RemoveTerminal(parse::<RemoveTerminal>(text)?),
                     "end_subscription" => Self::EndSubscription(parse::<EndSubscription>(text)?),
                     "mcp_open" => Self::McpOpen(parse::<McpOpen>(text)?),
@@ -251,12 +252,20 @@ impl sealed::Sealed for ClientMessage {
                     bytes: payload[24..].to_vec(),
                 }))
             }
+            KIND_IMAGE_DATA => {
+                short(kind, 8, payload)?;
+                Ok(Self::ImageData(ImageData {
+                    request: RequestId(be_u64(payload)),
+                    bytes: payload[8..].to_vec(),
+                }))
+            }
             kind => Err(DecodeError::UnknownKind { kind }),
         }
     }
 
     fn to_frame(&self) -> Result<(u8, Vec<u8>), EncodeError> {
         match self {
+            Self::ImageData(m) => Ok(binary(KIND_IMAGE_DATA, &[m.request.0], &m.bytes)),
             Self::Input(m) => Ok(binary(KIND_INPUT, &[m.attachment.0], &m.bytes)),
             Self::AutomaticReply(m) => Ok(binary(
                 KIND_AUTOMATIC_REPLY,
@@ -302,6 +311,7 @@ impl sealed::Sealed for DaemonMessage {
                     "panel_reopened" => Self::PanelReopened(parse::<PanelReopened>(text)?),
                     "terminal_ended" => Self::TerminalEnded(parse::<TerminalEnded>(text)?),
                     "prompt_sent" => Self::PromptSent(parse::<PromptSent>(text)?),
+                    "image_pasted" => Self::ImagePasted(parse::<ImagePasted>(text)?),
                     "terminal_removed" => Self::TerminalRemoved(parse::<TerminalRemoved>(text)?),
                     "subscription_ended" => {
                         Self::SubscriptionEnded(parse::<SubscriptionEnded>(text)?)

@@ -87,6 +87,26 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
 
   child.addEventListener('focusin', callbacks.onFocus);
 
+  // Capture phase, so this runs before xterm's own listener on its textarea. Text, mixed and
+  // empty clipboards go on to xterm unchanged.
+  const onPaste = (event: ClipboardEvent): void => {
+    const data = event.clipboardData;
+    if (!data || data.getData('text/plain') !== '') return;
+    let image: File | null = null;
+    for (const item of Array.from(data.items ?? [])) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        image = item.getAsFile();
+        if (image) break;
+      }
+    }
+    image ??= Array.from(data.files ?? []).find((file) => file.type.startsWith('image/')) ?? null;
+    if (!image) return;
+    event.preventDefault();
+    event.stopPropagation();
+    callbacks.onImagePaste(image);
+  };
+  child.addEventListener('paste', onPaste, true);
+
   // A terminal opened before its face arrived (the first render goes ahead after 3 s) measured a
   // fallback cell. xterm measures again only when a font option changes, so once a face loads,
   // set an equivalent family and then the real one: each set measures, and a changed cell reaches
@@ -138,6 +158,9 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     focus() {
       terminal.focus();
     },
+    paste(text) {
+      terminal.paste(text);
+    },
     applyLook(next) {
       if (disposed) return;
       const previous = current;
@@ -169,6 +192,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     dispose() {
       disposed = true;
       child.removeEventListener('focusin', callbacks.onFocus);
+      child.removeEventListener('paste', onPaste, true);
       webgl?.dispose();
       webgl = null;
       unicode11.dispose();

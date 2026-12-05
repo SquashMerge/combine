@@ -16,10 +16,12 @@ export interface UseTerminalPanelOptions {
   focused: boolean;
   createAdapter: XtermAdapterFactory;
   look: TerminalLook;
+  convertImage?: (image: Blob) => Promise<Blob>;
 }
 
 export interface TerminalPanelState {
   view: PanelView;
+  pasteNotice: string | null;
   hostRef: (element: HTMLDivElement | null) => void;
   onContainerSize: (size: { width: number; height: number }) => void;
   takeInput: () => void;
@@ -39,6 +41,7 @@ export function useTerminalPanel({
   focused,
   createAdapter,
   look,
+  convertImage,
 }: UseTerminalPanelOptions): TerminalPanelState {
   const controllerRef = useRef<TerminalController | null>(null);
   controllerRef.current ??= new TerminalController({
@@ -48,6 +51,7 @@ export function useTerminalPanel({
     backendInstance,
     createAdapter,
     look,
+    convertImage,
   });
   const controller = controllerRef.current;
   const hostElement = useRef<HTMLDivElement | null>(null);
@@ -82,6 +86,11 @@ export function useTerminalPanel({
     () => controller.getView(),
   );
 
+  const pasteNotice = useSyncExternalStore(
+    useCallback((listener) => controller.subscribe(listener), [controller]),
+    () => controller.getPasteNotice(),
+  );
+
   const onContainerSize = useCallback(
     ({ width, height }: { width: number; height: number }) =>
       controller.setContainerSize(width, height),
@@ -91,5 +100,5 @@ export function useTerminalPanel({
   const reattach = useCallback(() => controller.reattach(), [controller]);
   const retry = useCallback(() => controller.retryStream(), [controller]);
 
-  return { view, hostRef, onContainerSize, takeInput, reattach, retry };
+  return { view, pasteNotice, hostRef, onContainerSize, takeInput, reattach, retry };
 }

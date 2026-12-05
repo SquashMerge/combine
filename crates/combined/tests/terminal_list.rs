@@ -285,6 +285,7 @@ fn core_answers_watch_terminals_with_invalid_request() {
         agent_state: false,
         prompt_delivery: false,
         submit_guard: false,
+        file_put: false,
     };
     let mut core = Core::new(CoreConfig::default(), capabilities).unwrap();
     let connection = core.connect();

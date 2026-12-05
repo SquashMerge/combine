@@ -1,4 +1,5 @@
 import type { Cursor, DecimalU64, HostId, TermId } from '../model/ids';
+import type { ImageFormat } from '../model/imagePaste';
 import type {
   AttachRequestOptions,
   Display,
@@ -45,6 +46,12 @@ export interface TerminalStream {
    * the request only if the terminal still has no owner under it. `null` always takes ownership.
    */
   requestOwnership(attachment: DecimalU64, ifVacant: DecimalU64 | null): Promise<void>;
+  /**
+   * Pastes an image into the terminal `attachment` holds: the host writes it beside the terminal.
+   * Resolves with the path the host wrote it to, and rejects with a `TerminalActionError` when
+   * the host refuses, doesn't answer or disconnects.
+   */
+  pasteImage(attachment: DecimalU64, format: ImageFormat, bytes: Uint8Array): Promise<string>;
   /** Ends the panel stream. */
   close(): Promise<void>;
 }

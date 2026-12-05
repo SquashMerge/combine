@@ -264,6 +264,11 @@ impl HerdrCoreTarget {
         &self.lane.socket
     }
 
+    /// The lane's scratch root, which every file the core writes must lie under.
+    pub fn lane_root(&self) -> &Path {
+        Path::new(&self.lane.root)
+    }
+
     pub fn probe(&self) -> &CoreProbe {
         &self.probe
     }

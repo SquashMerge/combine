@@ -15,6 +15,7 @@ mod fencing;
 mod frame;
 mod jsonrpc;
 mod pair;
+mod put;
 mod send;
 mod status;
 mod watch;
@@ -35,7 +36,7 @@ use self::jsonrpc::{address_of, is_remote, term_id, Hello};
 use self::pair::{OpenError, OpenParams};
 use crate::model::{SpawnSpec, TermEvent, TermInfo};
 use crate::ports::{
-    AttachOptions, Attachment, BackendError, BackendResult, Capabilities, PromptOutcome,
+    AttachOptions, Attachment, BackendError, BackendResult, Capabilities, PromptOutcome, PutResult,
     TerminalBackend,
 };
 
@@ -63,10 +64,12 @@ pub struct HerdrCoreConfig {
     pub control_connect_window: Duration,
     /// How long `send_prompt` waits for the core's reply.
     pub send_timeout: Duration,
+    /// How long `put_file` waits for the core's reply.
+    pub put_timeout: Duration,
 }
 
 impl HerdrCoreConfig {
-    /// 40 attempts 250 ms apart, control calls retry to connect for 2 s, and a send waits 90 s.
+    /// 40 attempts 250 ms apart, control calls retry to connect for 2 s, a send waits 90 s and a put 30 s.
     pub fn new(socket: PathBuf) -> Self {
         HerdrCoreConfig {
             socket,
@@ -74,6 +77,7 @@ impl HerdrCoreConfig {
             reopen_interval: Duration::from_millis(250),
             control_connect_window: Duration::from_secs(2),
             send_timeout: send::SEND_TIMEOUT,
+            put_timeout: put::PUT_TIMEOUT,
         }
     }
 }
@@ -88,6 +92,8 @@ struct Env {
     pub(super) automatic_feature: bool,
     /// The core lists `terminal.send` among its methods.
     pub(super) prompt_delivery: bool,
+    /// The core lists `terminal.put` among its methods.
+    pub(super) file_put: bool,
     /// The core lists the submit guard among its features.
     pub(super) submit_guard: bool,
     /// The core's id when the backend started, if `hello` carried a usable one.
@@ -185,6 +191,7 @@ impl HerdrCoreBackend {
                 fidelities: Mutex::new(Fidelities::default()),
                 automatic_feature: hello.has_feature("automatic_input"),
                 prompt_delivery: hello.has_method("terminal.send"),
+                file_put: hello.has_method("terminal.put"),
                 submit_guard: hello.has_feature(send::SUBMIT_GUARD_FEATURE),
                 core_id: hello.core_id,
                 #[cfg(feature = "test-support")]
@@ -253,6 +260,7 @@ fn capabilities(env: &Env) -> Capabilities {
         agent_state: true,
         prompt_delivery: env.prompt_delivery,
         submit_guard: env.submit_guard,
+        file_put: env.file_put,
     }
 }
 
@@ -381,6 +389,25 @@ impl TerminalBackend for HerdrCoreBackend {
             id,
         )
     }
+
+    async fn put_file(&self, id: &TermId, name: &str, bytes: &[u8]) -> BackendResult<PutResult> {
+        if !self.env.file_put {
+            return Err(BackendError::InvalidRequest(
+                "this herdr-core has no terminal.put".to_string(),
+            ));
+        }
+        let address = self.resolve(id)?;
+        put::outcome(
+            self.call_within(
+                "terminal.put",
+                put::params(&address, name, bytes),
+                self.env.config.put_timeout,
+            )
+            .await,
+            id,
+            bytes.len() as u64,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -437,6 +464,10 @@ mod tests {
         assert!(!other.prompt_delivery && other.submit_guard);
         let both = backend_with(&["submit_guard"], &["terminal.send"]).capabilities();
         assert!(both.prompt_delivery && both.submit_guard);
+
+        assert!(!bare.file_put);
+        assert!(backend_with(&[], &["terminal.put"]).capabilities().file_put);
+        assert!(!sends.file_put);
     }
 
     #[test]
@@ -670,6 +701,7 @@ mod tests {
             let result = match request["method"].as_str() {
                 Some("terminal.send") if silent_send.load(Ordering::SeqCst) => continue,
                 Some("terminal.send") => json!({"turn": 4, "status": "idle", "started": true}),
+                Some("terminal.put") => json!({"path": "/scratch/files/t7/a.png", "bytes": 3}),
                 Some("terminal.list") => json!({"terminals": []}),
                 _ => json!({"seq": 0, "terminals": []}),
             };
@@ -795,6 +827,58 @@ mod tests {
         assert!(
             matches!(result, Err(BackendError::InvalidRequest(_))),
             "{result:?}"
+        );
+        assert!(core.connections.lock().expect("connections").is_empty());
+    }
+
+    fn putting_backend(core: &ScriptedCore, methods: &[&str]) -> HerdrCoreBackend {
+        let hello = Hello {
+            version: "0.1.23".to_string(),
+            features: Vec::new(),
+            methods: methods.iter().map(|m| m.to_string()).collect(),
+            core_id: Some("core-a".to_string()),
+        };
+        HerdrCoreBackend::with_hello(core.config(), hello)
+    }
+
+    #[tokio::test]
+    async fn put_file_sends_terminal_put_on_its_own_connection() {
+        let core = ScriptedCore::start("core-a");
+        let backend = putting_backend(&core, &["terminal.put"]);
+        let id = TermId("hc:t7".to_string());
+        assert_eq!(
+            backend.put_file(&id, "combine-paste-1.png", b"foo").await,
+            Ok(PutResult {
+                path: "/scratch/files/t7/a.png".to_string(),
+                bytes: 3
+            })
+        );
+        assert_eq!(core.connections.lock().expect("connections").len(), 1);
+        let requests = core.requests.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["method"], "terminal.put");
+        assert_eq!(
+            requests[0]["params"],
+            json!({"terminal": "t7", "name": "combine-paste-1.png", "data": "Zm9v"})
+        );
+    }
+
+    #[tokio::test]
+    async fn put_file_without_the_capability_or_for_a_remote_id_calls_nothing() {
+        let core = ScriptedCore::start("core-a");
+        let without = putting_backend(&core, &["terminal.send"]);
+        let result = without
+            .put_file(&TermId("hc:t7".to_string()), "a.png", b"x")
+            .await;
+        assert!(
+            matches!(result, Err(BackendError::InvalidRequest(_))),
+            "{result:?}"
+        );
+        let with = putting_backend(&core, &["terminal.put"]);
+        let remote = TermId("hc:work/t7".to_string());
+        assert_eq!(
+            with.put_file(&remote, "a.png", b"x").await,
+            Err(BackendError::RemoteTerminal(remote.clone()))
         );
         assert!(core.connections.lock().expect("connections").is_empty());
     }

@@ -39,7 +39,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use combine_protocol::{
     Ack, Attach, AttachRequestOptions, AttachmentId, ClientMessage, Cursor, DaemonMessage, Detach,
-    HostId, RequestId, Resume, TermId, MAX_AUTOMATIC_REPLY, MAX_INPUT_CHUNK,
+    HostId, ImageData, ImageFormat, PasteImage, RequestId, Resume, TermId, MAX_AUTOMATIC_REPLY,
+    MAX_IMAGE_CHUNK, MAX_IMAGE_PASTE_BYTES, MAX_INPUT_CHUNK,
 };
 
 use super::outbound::{Outbound, RequestKind, SendError};
@@ -81,6 +82,8 @@ pub enum ForwardError {
     UnknownAttachment,
     TooLarge,
     Invalid,
+    /// Another image's data is still waiting on the host's queue.
+    ImageBusy,
 }
 
 impl From<SendError> for ForwardError {
@@ -88,6 +91,7 @@ impl From<SendError> for ForwardError {
         match error {
             SendError::NotConnected => ForwardError::NotConnected,
             SendError::Unencodable(_) => ForwardError::TooLarge,
+            SendError::ImageBusy => ForwardError::ImageBusy,
         }
     }
 }
@@ -386,6 +390,61 @@ impl Attachments {
         Ok(())
     }
 
+    /// Sends an image paste for the attachment `stream` holds: a `paste_image`, then the image's
+    /// `ImageData` frames, each at most [`MAX_IMAGE_CHUNK`]. They go on the host's queue as one
+    /// batch, so they are contiguous on the connection whatever else sends, and the host's
+    /// image budget allows one such batch at a time: a second paste while the first's data is
+    /// still queued is [`ForwardError::ImageBusy`]. The request is a terminal action, so its
+    /// reply and any refusal route like a prompt's, and nothing joins `pending`. The caller
+    /// waits for that reply.
+    pub fn paste_image(
+        &self,
+        outbound: &Outbound,
+        stream: StreamId,
+        attachment: AttachmentId,
+        format: ImageFormat,
+        bytes: Vec<u8>,
+    ) -> Result<RequestId, ForwardError> {
+        let mut state = self.state();
+        let host_id = state
+            .streams
+            .get(&stream)
+            .cloned()
+            .ok_or(ForwardError::UnknownStream)?;
+        let host = state.host(&host_id);
+        if !host.connected {
+            return Err(ForwardError::NotConnected);
+        }
+        host.routes
+            .get(&attachment.0)
+            .filter(|route| route.target == Target::Stream(stream))
+            .ok_or(ForwardError::UnknownAttachment)?;
+        if bytes.is_empty() {
+            return Err(ForwardError::Invalid);
+        }
+        let size = bytes.len() as u64;
+        if size > MAX_IMAGE_PASTE_BYTES {
+            return Err(ForwardError::TooLarge);
+        }
+        let request = outbound.send_image(&host_id, RequestKind::TerminalAction, |request| {
+            let mut messages = Vec::with_capacity(1 + bytes.len().div_ceil(MAX_IMAGE_CHUNK));
+            messages.push(ClientMessage::PasteImage(PasteImage {
+                request,
+                attachment,
+                format,
+                size,
+            }));
+            messages.extend(bytes.chunks(MAX_IMAGE_CHUNK).map(|chunk| {
+                ClientMessage::ImageData(ImageData {
+                    request,
+                    bytes: chunk.to_vec(),
+                })
+            }));
+            messages
+        })?;
+        Ok(request)
+    }
+
     /// A session for `host_id` is ready for attachments: its daemon has named `instance`, the
     /// backend instance it serves, in its first `terminals` reply. Nothing from an earlier
     /// session survives. The returned number names this session for
@@ -600,7 +659,7 @@ mod tests {
     };
 
     use super::super::outbound::{Outgoing, Registration};
-    use super::super::testing::{host_id, HOST_A};
+    use super::super::testing::{host_id, HOST_A, HOST_B};
     use super::*;
 
     #[derive(Debug, PartialEq)]
@@ -697,9 +756,10 @@ mod tests {
         fn sent(&self) -> Vec<ClientMessage> {
             self.rx
                 .try_iter()
-                .filter_map(|o| match o {
-                    Outgoing::Message(m) => Some(m),
-                    Outgoing::Stop => None,
+                .flat_map(|o| match o {
+                    Outgoing::Message(m) => vec![m],
+                    Outgoing::Batch(batch) => batch.into_messages(),
+                    Outgoing::Stop => Vec::new(),
                 })
                 .collect()
         }
@@ -1129,6 +1189,206 @@ mod tests {
             })
             .collect();
         assert_eq!(lengths, [(10, MAX_INPUT_CHUNK, 1), (10, 3, 2)]);
+    }
+
+    fn paste(
+        rig: &Rig,
+        stream: StreamId,
+        attachment: u64,
+        len: usize,
+    ) -> Result<RequestId, ForwardError> {
+        rig.router.paste_image(
+            &rig.outbound,
+            stream,
+            AttachmentId(attachment),
+            ImageFormat::Png,
+            vec![7; len],
+        )
+    }
+
+    #[test]
+    fn paste_image_refuses_in_order_and_sends_nothing() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        assert_eq!(
+            paste(&rig, StreamId(99), 10, 1),
+            Err(ForwardError::UnknownStream)
+        );
+        assert_eq!(paste(&rig, S2, 10, 1), Err(ForwardError::UnknownAttachment));
+        assert_eq!(paste(&rig, S1, 11, 1), Err(ForwardError::UnknownAttachment));
+        assert_eq!(paste(&rig, S1, 10, 0), Err(ForwardError::Invalid));
+        assert!(rig.sent().is_empty());
+        let mut disconnected = Rig::with_streams();
+        disconnected.registration = None;
+        disconnected.router.session_ended(&disconnected.host);
+        assert_eq!(
+            paste(&disconnected, S1, 10, 1),
+            Err(ForwardError::NotConnected)
+        );
+    }
+
+    #[test]
+    fn an_image_over_the_cap_is_too_large_and_one_at_the_cap_is_sent() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        assert_eq!(
+            paste(&rig, S1, 10, MAX_IMAGE_PASTE_BYTES as usize + 1),
+            Err(ForwardError::TooLarge)
+        );
+        assert!(rig.sent().is_empty());
+        paste(&rig, S1, 10, MAX_IMAGE_PASTE_BYTES as usize).expect("at the cap");
+        assert!(!rig.sent().is_empty());
+    }
+
+    #[test]
+    fn paste_image_adds_nothing_to_pending_and_forward_still_refuses_image_data() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        let request = paste(&rig, S1, 10, 3).expect("sent");
+        assert_eq!(
+            rig.outbound.kind_of(&rig.host, request),
+            Some(RequestKind::TerminalAction)
+        );
+        let error = ErrorMessage {
+            request: Some(request),
+            code: ErrorCode::NotOwner,
+            message: "not the owner".to_string(),
+            attachment: None,
+        };
+        let routed = rig.route(DaemonMessage::Error(error.clone()));
+        assert_eq!(routed, Some(DaemonMessage::Error(error)));
+        assert!(rig.seen().is_empty());
+        let data = ClientMessage::ImageData(ImageData {
+            request,
+            bytes: vec![1],
+        });
+        assert_eq!(rig.forward(S1, data), Err(ForwardError::Invalid));
+    }
+
+    #[test]
+    fn a_stream_on_host_b_pastes_only_to_host_b_in_contiguous_chunks() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        let host_b = host_id(HOST_B);
+        let (rx_b, _registration_b) = connect(&rig.outbound, &rig.router, &host_b);
+        let page = page(&rig.router, &rig.outbound);
+        let s3 = StreamId(3);
+        rig.router
+            .open_stream(s3, host_b.clone(), page)
+            .expect("opened");
+        rig.router
+            .attach(&rig.outbound, s3, TermId("t1".to_string()), options(), None)
+            .expect("attach");
+        let attach = match rx_b.try_iter().last() {
+            Some(Outgoing::Message(ClientMessage::Attach(a))) => a,
+            other => panic!("expected an attach, got {other:?}"),
+        };
+        rig.router.route(
+            &rig.outbound,
+            &host_b,
+            DaemonMessage::Attached(Attached {
+                request: attach.request,
+                attachment: AttachmentId(20),
+            }),
+        );
+        rig.sent();
+        let len = 2 * MAX_IMAGE_CHUNK + 1;
+        let request = rig
+            .router
+            .paste_image(
+                &rig.outbound,
+                s3,
+                AttachmentId(20),
+                ImageFormat::Jpeg,
+                vec![9; len],
+            )
+            .expect("sent");
+        assert!(rig.sent().is_empty(), "host A hears nothing");
+        let sent: Vec<ClientMessage> = rx_b
+            .try_iter()
+            .flat_map(|o| match o {
+                Outgoing::Message(m) => vec![m],
+                Outgoing::Batch(batch) => batch.into_messages(),
+                Outgoing::Stop => Vec::new(),
+            })
+            .collect();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(
+            sent[0],
+            ClientMessage::PasteImage(PasteImage {
+                request,
+                attachment: AttachmentId(20),
+                format: ImageFormat::Jpeg,
+                size: len as u64,
+            })
+        );
+        let lengths: Vec<_> = sent[1..]
+            .iter()
+            .map(|m| match m {
+                ClientMessage::ImageData(d) => (d.request, d.bytes.len()),
+                other => panic!("expected image data, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            lengths,
+            [
+                (request, MAX_IMAGE_CHUNK),
+                (request, MAX_IMAGE_CHUNK),
+                (request, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_image_is_refused_while_the_first_is_still_queued() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        rig.attached(S2, 11);
+        paste(&rig, S1, 10, 3).expect("the first image is queued");
+        let second = paste(&rig, S2, 11, 3);
+        assert!(second.is_err(), "a second image queued: {second:?}");
+        assert_eq!(second, Err(ForwardError::ImageBusy));
+        // Only the first image's frames are queued.
+        assert_eq!(rig.sent().len(), 2);
+        // Writing (here, draining) the first releases the host's budget.
+        paste(&rig, S2, 11, 3).expect("the budget came back once the first left the queue");
+    }
+
+    #[test]
+    fn an_image_paste_is_one_item_on_the_queue() {
+        let rig = Rig::with_streams();
+        rig.attached(S1, 10);
+        paste(&rig, S1, 10, 2 * MAX_IMAGE_CHUNK + 1).expect("sent");
+        // One item: no other producer's message can land between its frames.
+        assert_eq!(rig.rx.try_iter().count(), 1);
+        let other = rig.outbound.send_untracked(
+            &rig.host,
+            ClientMessage::Detach(Detach {
+                attachment: AttachmentId(10),
+            }),
+        );
+        other.expect("another producer still sends");
+        let request = paste(&rig, S1, 10, MAX_IMAGE_CHUNK + 1).expect("the budget came back");
+        rig.outbound
+            .send_untracked(
+                &rig.host,
+                ClientMessage::Detach(Detach {
+                    attachment: AttachmentId(10),
+                }),
+            )
+            .expect("sent");
+        let items: Vec<Outgoing> = rig.rx.try_iter().collect();
+        assert_eq!(items.len(), 3);
+        match &items[1] {
+            Outgoing::Batch(batch) => {
+                assert_eq!(batch.messages().len(), 3);
+                assert!(matches!(batch.messages()[0], ClientMessage::PasteImage(_)));
+                assert!(batch.messages()[1..]
+                    .iter()
+                    .all(|m| matches!(m, ClientMessage::ImageData(d) if d.request == request)));
+            }
+            other => panic!("expected the image batch, got {other:?}"),
+        }
     }
 
     #[test]
