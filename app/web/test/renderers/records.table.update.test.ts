@@ -94,6 +94,34 @@ describe('updating a live table in place', () => {
     expect(table.root.querySelector('.records-count')?.textContent).toBe('2 of 3 rows');
   });
 
+  it('update_keeps_widths_order_and_hidden_columns', () => {
+    const more = [...COLUMNS, { id: 'extra', label: 'Extra', type: 'text' }];
+    const table = mount(build(many(100), more));
+    sized(table.root, 280);
+    const scroller = table.root.querySelector('.records-scroller') as HTMLElement;
+    const labels = () =>
+      [...table.root.querySelectorAll('.records-header')].map((h) => h.firstElementChild?.textContent);
+    const template = () => table.root.style.getPropertyValue('--records-template');
+    fireEvent.keyDown(table.root.querySelector('.records-resize') as HTMLElement, { key: 'ArrowRight' });
+    fireEvent.click(within(table.root).getByRole('button', { name: 'Columns' }));
+    const chooser = within(document.body).getByRole('dialog', { name: 'Columns' });
+    fireEvent.click(within(chooser).getByRole('button', { name: 'Move Extra up' }));
+    fireEvent.click(within(chooser).getByRole('checkbox', { name: 'Status' }));
+    expect(labels()).toEqual(['Name', 'Extra']);
+    expect(template()).toBe('136px minmax(8rem, 1fr)');
+    scroller.scrollTop = 700;
+    fireEvent.scroll(scroller);
+    fireEvent.keyDown(table.root.querySelector('.records-resize') as HTMLElement, { key: 'ArrowRight' });
+    expect(scroller.scrollTop).toBe(700);
+    const nodes = [...table.root.querySelectorAll('.records-header')];
+    const grid = template();
+    table.update(build(many(120, 'Done'), more));
+    expect(labels()).toEqual(['Name', 'Extra']);
+    expect(template()).toBe(grid);
+    [...table.root.querySelectorAll('.records-header')].forEach((node, i) => expect(node).toBe(nodes[i]));
+    expect(scroller.scrollTop).toBe(700);
+  });
+
   it('update_keeps_the_scroll_position_and_the_selected_row_by_identity', () => {
     const table = mount(build(many(100)));
     sized(table.root, 280);
