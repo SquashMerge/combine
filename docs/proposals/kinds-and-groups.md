@@ -1,6 +1,6 @@
 # Proposal: kinds, groups and the M4 decisions
 
-Status: decided (owner, 2026-12-03 and 2026-12-05; #214). Based on SPEC rev 78 (main bd1780e); its SPEC changes land in the next SPEC revision, in the same change. No code.
+Status: decided (owner, 2026-12-03 and 2026-12-05; #214). Based on SPEC rev 78 (main bd1780e); its SPEC changes landed in SPEC rev 80. No code.
 
 **Starting values.** Every number, bound, rate, limit and behaviour below is a starting value, as in the earlier proposals. The owner's decisions fix the design; the numbers are tuned in practice, and a change to one is an ordinary SPEC change, not a new design. Where a choice goes beyond what the owner decided, section 18 labels it "A0, starting value", and the owner may overrule it.
 
@@ -318,7 +318,8 @@ This proposal supersedes these statements; the old text is history. Line numbers
 - line 547 (the wire `provenance` field);
 - the E4 phase (lines 686 to 694), in its group-local parts;
 - decisions 5, 16 and 19, in part;
-- section 13 "With E4" (lines 1088 to 1146).
+- section 13 "With E4" (lines 1088 to 1146);
+- lines 111, 244, 306 and 605 (group-local emits, group-local delivery before the scheduler, the group-state message and `to: "group"`).
 
 Decision 8 and line 355 are kept.
 
@@ -326,7 +327,9 @@ Decision 8 and line 355 are kept.
 - lines 20 to 23 (groups are layouts only);
 - lines 237 to 243 (refined by section 8);
 - lines 608 to 611 (the criterion wording, and the record-type naming);
-- lines 579 to 584 (applying a group opens a saved layout).
+- lines 579 to 584 (applying a group opens a saved layout);
+- line 182 (`updated_at` is required, optional in the kinds model);
+- lines 365 and 624 (E4 group-local events and their restriction to a connection and group instance; there are none).
 
 Decision 8 and lines 472 to 477 are kept.
 
