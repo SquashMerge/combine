@@ -295,6 +295,33 @@ describe('review fixes for live table updates', () => {
     expect(within(document.body).queryByRole('dialog')).toBeNull();
   });
 
+  it('a_refresh_that_removes_the_focused_column_choice_keeps_the_focus_in_the_columns_dialog', () => {
+    const table = mount(build([rec(1, 'Open')]));
+    const opener = within(table.root).getByRole('button', { name: 'Columns' });
+    opener.focus();
+    fireEvent.click(opener);
+    const chooser = within(document.body).getByRole('dialog', { name: 'Columns' });
+    (within(chooser).getByRole('checkbox', { name: 'Status' }) as HTMLElement).focus();
+    table.update(build([rec(1, 'Open')], [COLUMNS[0]]));
+    expect(within(document.body).getByRole('dialog', { name: 'Columns' })).toBe(chooser);
+    expect(chooser.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Escape' });
+    expect(within(document.body).queryByRole('dialog')).toBeNull();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it('a_refresh_that_removes_the_focused_column_choice_moves_to_the_nearest_enabled_control', () => {
+    const more = [...COLUMNS, { id: 'extra', label: 'Extra', type: 'text' }];
+    const table = mount(build([rec(1, 'Open')], more));
+    const opener = within(table.root).getByRole('button', { name: 'Columns' });
+    opener.focus();
+    fireEvent.click(opener);
+    const chooser = within(document.body).getByRole('dialog', { name: 'Columns' });
+    (within(chooser).getByRole('checkbox', { name: 'Status' }) as HTMLElement).focus();
+    table.update(build([rec(1, 'Open')], [COLUMNS[0] as object, more[2] as object]));
+    expect(document.activeElement).toBe(within(chooser).getByRole('checkbox', { name: 'Extra' }));
+  });
+
   it('a_literal_duplicate_suffix_is_not_confused_with_a_numbered_duplicate', () => {
     const records: JsonObject[] = [
       { cells: { name: 'x', status: 'first' } },

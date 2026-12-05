@@ -142,6 +142,8 @@ interface PendingTableView {
   value: JsonObject | null;
 }
 
+const pendingTableKey = (path: string, panel: string): string => JSON.stringify([path, panel]);
+
 export function App({
   port,
   clientStatePort,
@@ -503,7 +505,12 @@ export function App({
     (panel: string): unknown => {
       if (selected === null) return undefined;
       const hostState = states.get(selected.hostId);
-      if (hostState === undefined) return undefined;
+      if (hostState === undefined) {
+        // While the load is pending, a table shown again starts from its queued save, so a further
+        // change builds on it; a queued null is the default view. With nothing queued it is unknown.
+        const queued = pendingTableViews.current.get(selected.hostId)?.get(pendingTableKey(selected.path, panel));
+        return queued === undefined ? undefined : queued.value;
+      }
       return panelViewOf(storedSpaceState(hostState, selected.path), panel, TABLE_VIEW_KEY) ?? null;
     },
     [selected, states],
@@ -514,7 +521,7 @@ export function App({
       if (!statesRef.current.has(space.hostId)) {
         // The host's client state is still loading: keep the save for when it has loaded.
         const held = pendingTableViews.current.get(space.hostId) ?? new Map<string, PendingTableView>();
-        held.set(JSON.stringify([space.path, panel]), { path: space.path, panel, value });
+        held.set(pendingTableKey(space.path, panel), { path: space.path, panel, value });
         pendingTableViews.current.set(space.hostId, held);
         return;
       }

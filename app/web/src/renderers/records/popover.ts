@@ -300,6 +300,8 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
   const node = el('div', 'records-popover-columns');
   node.setAttribute('role', 'dialog');
   node.setAttribute('aria-label', 'Columns');
+  // Focusable but no Tab stop, so the focus can stay in the dialog when no control is enabled.
+  node.tabIndex = -1;
   const list = el('ul', 'records-columns');
   node.append(list);
 
@@ -336,7 +338,26 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
     return button;
   }
 
+  const controls = (): HTMLElement[] => [...list.querySelectorAll<HTMLElement>('[data-focus-id]')];
+  const enabled = (control: HTMLElement): boolean =>
+    !((control instanceof HTMLButtonElement || control instanceof HTMLInputElement) && control.disabled);
+
+  /** Focuses the enabled control nearest to `index` in the list's control order, else the dialog itself. */
+  function fallback(index: number): void {
+    const all = controls();
+    let best: HTMLElement | null = null;
+    let distance = Infinity;
+    all.forEach((control, i) => {
+      if (!enabled(control) || Math.abs(i - index) >= distance) return;
+      best = control;
+      distance = Math.abs(i - index);
+    });
+    (best ?? node).focus();
+  }
+
   function render(choices: readonly ColumnChoice[]): void {
+    const inside = node.contains(document.activeElement);
+    const heldIndex = controls().findIndex((control) => control === document.activeElement);
     const held = focusIdOf(document.activeElement);
     const wanted = moved;
     moved = null;
@@ -370,6 +391,8 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
       } else if (held !== null) {
         focusById(held);
       }
+      // The focused control went, or is now disabled: keep the focus in the dialog, so Escape works.
+      if (inside && !node.contains(document.activeElement)) fallback(Math.max(0, heldIndex));
     });
   }
   render(options.choices);

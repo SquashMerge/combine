@@ -267,6 +267,48 @@ describe('App table view state', () => {
       expect(writes(clientStatePort)).toHaveLength(1);
     });
 
+    it('a_table_shown_again_before_the_load_starts_from_its_queued_state', async () => {
+      const { clientStatePort, layoutPort, panelPort } = await mountDeferred([PATH, '/src/beta']);
+      widen();
+      fireEvent.click(screen.getByRole('button', { name: 'beta' }));
+      await waitFor(() => expect(table()).toBeNull());
+      fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+      await waitFor(() => expect(layoutPort.calls.filter((call) => call.kind === 'watch')).toHaveLength(3));
+      act(() => layoutPort.push(HOST_A, layout));
+      emitList(panelPort, list(['rec', 'other']));
+      await waitFor(() => expect(names()).toHaveLength(3));
+      fireEvent.keyDown(table().querySelectorAll('.records-resize')[1] as HTMLElement, { key: 'ArrowRight' });
+      await debounce();
+      expect(writes(clientStatePort)).toHaveLength(0);
+      await act(async () => clientStatePort.resolve(HOST_A, { ...stored(), lastSpace: null }));
+      await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1));
+      expect(lastWrite(clientStatePort).viewState).toEqual({ rec: { table: { version: 1, widths: { name: 136, status: 136 } } } });
+    });
+
+    it('a_queued_removal_wins_over_the_loaded_state_and_seeds_the_default_view', async () => {
+      const { clientStatePort, layoutPort, panelPort } = await mountDeferred([PATH, '/src/beta']);
+      // Filter, then clear: the table's queued entry is null (nothing to store).
+      fireEvent.click(within(table()).getByRole('button', { name: 'Filter Status' }));
+      const popover = within(document.body).getByRole('dialog');
+      fireEvent.click(within(popover).getAllByRole('option').find((o) => o.textContent?.startsWith('Done')) as HTMLElement);
+      await waitFor(() => expect(names()).toEqual(['beta']));
+      fireEvent.click(within(table()).getByRole('button', { name: 'Clear filters' }));
+      fireEvent.click(screen.getByRole('button', { name: 'beta' }));
+      await waitFor(() => expect(table()).toBeNull());
+      fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
+      await waitFor(() => expect(layoutPort.calls.filter((call) => call.kind === 'watch')).toHaveLength(3));
+      act(() => layoutPort.push(HOST_A, layout));
+      emitList(panelPort, list(['rec', 'other']));
+      await waitFor(() => expect(names()).toHaveLength(3));
+      await act(async () =>
+        clientStatePort.resolve(HOST_A, { ...stored(view({ version: 1, filters: { status: { values: ['Open'] } } })), lastSpace: null }),
+      );
+      await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1));
+      expect(lastWrite(clientStatePort).viewState).toBeUndefined();
+      await debounce();
+      expect(names()).toHaveLength(3);
+    });
+
     it('an_unmount_flush_before_the_load_is_merged_into_its_space', async () => {
       const { clientStatePort } = await mountDeferred([PATH, '/src/beta']);
       widen();
