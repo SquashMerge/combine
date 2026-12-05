@@ -12,11 +12,11 @@ use futures::stream::{BoxStream, Stream, StreamExt};
 
 use super::fake_attachment::FakeAttachment;
 use super::world::{address_of, is_remote, lock, Shared, World, ID_PREFIX};
-use super::{FakeConfig, FakeControl, FakePromptEnd, FakeSendAnswer};
+use super::{FakeConfig, FakeControl, FakePromptEnd, FakePutAnswer, FakeSendAnswer};
 use crate::model::{SpawnSpec, TermEvent, TermInfo};
 use crate::ports::{
     AttachOptions, Attachment, BackendError, BackendResult, Blocked, Capabilities, PromptOutcome,
-    TerminalBackend,
+    PutResult, TerminalBackend,
 };
 
 /// An in-memory [`TerminalBackend`]; see [`FakeConfig`] for what it simulates.
@@ -58,6 +58,21 @@ impl Drop for PromptEnd {
     fn drop(&mut self) {
         if !self.answered {
             lock(&self.world).end_prompt(self.index, FakePromptEnd::Cancelled);
+        }
+    }
+}
+
+/// Marks a put `Cancelled` if its future is dropped before it answers.
+struct PutEnd {
+    world: Shared,
+    index: usize,
+    answered: bool,
+}
+
+impl Drop for PutEnd {
+    fn drop(&mut self) {
+        if !self.answered {
+            lock(&self.world).end_put(self.index, FakePromptEnd::Cancelled);
         }
     }
 }
@@ -180,6 +195,51 @@ impl TerminalBackend for FakeBackend {
         };
         end.answered = true;
         lock(&self.world).end_prompt(index, FakePromptEnd::Answered);
+        result
+    }
+
+    async fn put_file(&self, id: &TermId, name: &str, bytes: &[u8]) -> BackendResult<PutResult> {
+        let (index, answer, hold, capable) = {
+            let mut world = lock(&self.world);
+            let (index, answer, hold) = world.start_put(id, name, bytes);
+            (index, answer, hold, world.capabilities().file_put)
+        };
+        let mut end = PutEnd {
+            world: Arc::clone(&self.world),
+            index,
+            answered: false,
+        };
+        if !capable {
+            end.answered = true;
+            lock(&self.world).end_put(index, FakePromptEnd::Answered);
+            return Err(BackendError::InvalidRequest(
+                "the fake has file_put off".to_string(),
+            ));
+        }
+        if let Some(mut released) = hold {
+            // `Err` means the hold was dropped, which releases the put too.
+            match released.wait_for(|released| *released).await {
+                Ok(_) | Err(_) => {}
+            }
+        }
+        let landed = |address: &str| PutResult {
+            path: format!("/fake-core/files/{address}/{name}"),
+            bytes: bytes.len() as u64,
+        };
+        let result = match answer {
+            Some(FakePutAnswer::NotFound) => Err(BackendError::UnknownTerminal(id.clone())),
+            Some(FakePutAnswer::Finished) => {
+                Err(BackendError::InvalidRequest("finished".to_string()))
+            }
+            Some(FakePutAnswer::Failed(why)) => Err(BackendError::Failed(why)),
+            Some(FakePutAnswer::Path(path)) => self.resolve(id).map(|_| PutResult {
+                path,
+                bytes: bytes.len() as u64,
+            }),
+            Some(FakePutAnswer::Put) | None => self.resolve(id).map(|address| landed(&address)),
+        };
+        end.answered = true;
+        lock(&self.world).end_put(index, FakePromptEnd::Answered);
         result
     }
 }

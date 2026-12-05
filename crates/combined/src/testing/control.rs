@@ -7,7 +7,9 @@ use crate::model::{AgentStatus, SpawnSpec};
 use crate::ports::{BackendError, Half};
 
 use super::world::{lock, Shared};
-use super::{FakeAttachmentRef, FakeCall, FakeHold, FakePrompt, FakeSendAnswer};
+use super::{
+    FakeAttachmentRef, FakeCall, FakeHold, FakePrompt, FakePut, FakePutAnswer, FakeSendAnswer,
+};
 
 /// Drives the program in each fake terminal, injects faults and reports what the fake was
 /// asked to do. Clones share one world.
@@ -99,6 +101,11 @@ impl FakeControl {
         lock(&self.world).prompts()
     }
 
+    /// Every `put_file` the fake was asked for, in order, with how each ended.
+    pub fn puts(&self) -> Vec<FakePut> {
+        lock(&self.world).puts()
+    }
+
     /// In attach order, closed ones included.
     pub fn attachments(&self, term: &TermId) -> Vec<FakeAttachmentRef> {
         lock(&self.world).attachments_of(term)
@@ -172,6 +179,21 @@ impl FakeControl {
     /// Every later `send_prompt` waits until the hold is released or dropped.
     pub fn hold_sends(&self) -> FakeHold {
         lock(&self.world).hold_sends()
+    }
+
+    /// The next `put_file` that has no earlier script answers `answer`.
+    pub fn answer_next_put(&self, answer: FakePutAnswer) {
+        lock(&self.world).script_put(answer);
+    }
+
+    /// Every later `put_file` waits until `release_puts`.
+    pub fn hold_puts(&self) {
+        lock(&self.world).hold_puts();
+    }
+
+    /// Lets the held `put_file` calls go on, and stops holding later ones.
+    pub fn release_puts(&self) {
+        lock(&self.world).release_puts();
     }
 
     /// The backend removes the terminal: a `Lost` event, and it leaves the list. Lose only a

@@ -70,6 +70,16 @@ pub struct Capabilities {
     pub prompt_delivery: bool,
     /// The backend rechecks status before the submit key and withholds it from a blocked program.
     pub submit_guard: bool,
+    /// `put_file` writes a file beside a terminal; false: `Err(InvalidRequest)`.
+    pub file_put: bool,
+}
+
+/// Where `put_file` left a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PutResult {
+    /// Absolute, as the terminal's machine sees it.
+    pub path: String,
+    pub bytes: u64,
 }
 
 /// Why a backend typed nothing: the program reported blocked at its check just before the paste.
@@ -171,6 +181,15 @@ pub trait TerminalBackend: Send + Sync {
     /// Pastes text into the program and submits it, as a person sending a message would. Never
     /// forces past a blocked program. `Err(InvalidRequest)` without `prompt_delivery`.
     async fn send_prompt(&self, id: &TermId, text: &str) -> BackendResult<PromptOutcome>;
+    /// Writes a new file called `name` beside the live terminal `id`, on the terminal's machine,
+    /// in a folder the backend owns and removes with the terminal. It types nothing. The backend
+    /// may change `name` when it is taken; the answer holds the path. `Err(InvalidRequest)`
+    /// without `file_put`.
+    async fn put_file(&self, _id: &TermId, _name: &str, _bytes: &[u8]) -> BackendResult<PutResult> {
+        Err(BackendError::InvalidRequest(
+            "this terminal backend can't put a file beside a terminal".into(),
+        ))
+    }
 }
 
 /// One viewer of one terminal. Two panels on one terminal are two attachments.

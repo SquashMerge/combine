@@ -68,11 +68,13 @@ use crate::ports::{
 };
 use crate::wiring::clock::MonotonicClock;
 use crate::wiring::ids::IdReservation;
+use image_paste::{ImagePaste, ImagePutDone, ImagePuts};
 use mcp_events::push_event_streams;
 use picker::{ClientCreateAnswer, ClientCreateCall};
 use prompt::PromptCall;
 use streams::{StreamHost, StreamWake};
 
+mod image_paste;
 mod mcp_events;
 mod picker;
 mod prompt;
@@ -167,6 +169,8 @@ struct ConnState {
     approvals: usize,
     /// The `send_prompt` requests whose send is running, at most [`PROMPT_REQUESTS_MAX`].
     prompts: usize,
+    /// The connection's open image paste, if any: uploading or being written.
+    image_paste: Option<ImagePaste>,
     /// The `save_setting` requests not answered yet, at most [`SETTING_SAVES_MAX`].
     saves: usize,
     /// The plugin listing of the watched space may have changed since the connection's last
@@ -249,6 +253,8 @@ enum Wake {
     TerminalAction(ActionTicket, BackendResult<()>),
     /// A prompt send ended: with its outcome, or `Aborted` when delivery cancelled it.
     Delivered(SendTicket, Result<BackendResult<PromptOutcome>, Aborted>),
+    /// An image paste's write ended.
+    ImagePut(ImagePutDone),
     /// A scheduled loader run ended, or the engine had no place for it.
     RunDone(RunDone),
     /// A stream's process, inbox or lines run reported.
@@ -485,6 +491,13 @@ struct Server {
     send_aborts: BTreeMap<SendTicket, AbortHandle>,
     /// The `send_prompt` requests whose send is running, to answer when it ends.
     prompt_calls: BTreeMap<SendTicket, PromptCall>,
+    /// The image pastes whose write is running, answered when each ends.
+    image_puts: ImagePuts,
+    /// The uploading and writing image pastes of every connection, at most
+    /// `IMAGE_PASTES_MAX`.
+    image_pastes_open: usize,
+    /// The paste files named so far in this run of the daemon.
+    paste_names: u64,
     host_trust: Arc<dyn HostTrust>,
     /// Which plugin panels' loaders run, when and with what: core decides, this loop runs them.
     scheduler: Scheduler,
@@ -732,6 +745,9 @@ pub async fn serve_watched(
         delivering: FuturesUnordered::new(),
         send_aborts: BTreeMap::new(),
         prompt_calls: BTreeMap::new(),
+        image_puts: FuturesUnordered::new(),
+        image_pastes_open: 0,
+        paste_names: 0,
         host_trust,
         scheduler: Scheduler::new(scheduler_settings),
         runs_tx,
@@ -1047,6 +1063,7 @@ impl Server {
                 Some((ticket, result)) = self.spawning.next(), if !self.spawning.is_empty() => Wake::Spawned(ticket, result),
                 Some((ticket, result)) = self.terminal_calls.next(), if !self.terminal_calls.is_empty() => Wake::TerminalAction(ticket, result),
                 Some((ticket, result)) = self.delivering.next(), if !self.delivering.is_empty() => Wake::Delivered(ticket, result),
+                Some(done) = self.image_puts.next(), if !self.image_puts.is_empty() => Wake::ImagePut(done),
                 Some(done) = self.runs.recv() => Wake::RunDone(done),
                 Some(wake) = self.stream_rx.recv() => Wake::Stream(wake),
                 () = &mut self.stream_timer, if self.stream_armed => Wake::StreamTimer,
@@ -1155,6 +1172,7 @@ impl Server {
                         self.delivery.outcome(ticket, result, at);
                     }
                 }
+                Wake::ImagePut(done) => self.image_put_done(done),
                 Wake::RunDone(done) => {
                     let now = self.clock.now();
                     match done {
@@ -1319,6 +1337,7 @@ impl Server {
                 stream_appends: BTreeMap::new(),
                 approvals: 0,
                 prompts: 0,
+                image_paste: None,
                 saves: 0,
                 plugins_stale: false,
                 plugins_sent: None,
@@ -1446,6 +1465,8 @@ impl Server {
                         TerminalAction::Remove,
                     ),
                     ClientMessage::SendPrompt(prompt) => self.send_prompt(conn, prompt),
+                    ClientMessage::PasteImage(paste) => self.paste_image(conn, paste),
+                    ClientMessage::ImageData(data) => self.image_data(conn, data),
                     ClientMessage::EndSubscription(end) => self.end_subscription(conn, end),
                     ClientMessage::ReportRender(report) => self.report_render(conn, report),
                     ClientMessage::McpOpen(open) => self.mcp_open(conn, open),
@@ -1461,6 +1482,7 @@ impl Server {
                 }
                 self.spawns.disconnect(conn);
                 self.terminal_actions.disconnect(conn);
+                self.image_paste_disconnect(conn);
                 self.delivery.end_channel(conn);
                 self.end_event_streams(conn);
                 self.render.disconnect(conn);
@@ -2267,6 +2289,7 @@ impl Server {
         self.layouts.unwatch(conn, self.clock.now());
         self.spawns.disconnect(conn);
         self.terminal_actions.disconnect(conn);
+        self.image_paste_disconnect(conn);
         self.delivery.end_channel(conn);
         self.end_event_streams(conn);
         self.render.disconnect(conn);

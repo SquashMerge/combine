@@ -7,7 +7,7 @@
 //!
 //! [`FakeBackend::new`] gives the backend and a [`FakeControl`] handle. The control handle
 //! drives the program in each terminal, injects faults and observes what the backend was asked
-//! to do, and each `send_prompt` it was given ([`FakePrompt`]). The fake runs no threads and reads no clock: nothing happens until a test calls into
+//! to do, and each `send_prompt` it was given ([`FakePrompt`]) and each `put_file` ([`FakePut`]). The fake runs no threads and reads no clock: nothing happens until a test calls into
 //! it, or polls an event stream.
 
 mod caller_identity;
@@ -96,6 +96,28 @@ pub enum FakeSendAnswer {
     Unsubmitted,
 }
 
+/// How a scripted `put_file` answers (`FakeControl::answer_next_put`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakePutAnswer {
+    /// The default: the file lands at `/fake-core/files/<address>/<name>`.
+    Put,
+    NotFound,
+    Finished,
+    Failed(String),
+    /// The put succeeds and answers this path, whatever it holds.
+    Path(String),
+}
+
+/// A `put_file` the fake received. It is kept apart from [`FakeCall`]. `end` reuses
+/// [`FakePromptEnd`]: still waiting on a hold, answered, or cancelled by a dropped future.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakePut {
+    pub term: TermId,
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub end: FakePromptEnd,
+}
+
 /// How a recorded `send_prompt` ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FakePromptEnd {
@@ -153,6 +175,7 @@ impl Default for FakeConfig {
                 agent_state: false,
                 prompt_delivery: true,
                 submit_guard: false,
+                file_put: true,
             },
             chunk_size: 16_384,
             backend_queue_limit: 4_194_304,

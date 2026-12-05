@@ -23,6 +23,7 @@ fn core() -> Core {
         agent_state: false,
         prompt_delivery: false,
         submit_guard: false,
+        file_put: false,
     };
     Core::new(CoreConfig::default(), capabilities).unwrap()
 }
