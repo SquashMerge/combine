@@ -274,6 +274,34 @@ impl Env {
             stats.connections()
         );
     }
+
+    /// Waits, through a probe client of its own, until the daemon's terminal list is what
+    /// `done` looks for. The daemon learns of the fake's changes from the backend's watch,
+    /// apart from the socket, so a client that connects right after a change can be answered
+    /// before the daemon has it. A test that asserts on the first answer to a watch waits here
+    /// first: every later answer is built from a list that already holds the change.
+    fn wait_listed(&self, what: &str, done: impl Fn(&Terminals) -> bool) {
+        self.wait_message(
+            what,
+            |message| matches!(message, DaemonMessage::Terminals(terminals) if done(terminals)),
+        );
+    }
+
+    /// Like [`Env::wait_listed`], but `done` sees every message the probe gets, errors included.
+    fn wait_message(&self, what: &str, done: impl Fn(&DaemonMessage) -> bool) {
+        const LISTED: Duration = Duration::from_secs(20);
+        let mut probe = self.client();
+        watch(&mut probe, 1);
+        let deadline = Instant::now() + LISTED;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match probe.recv_within(left) {
+                Some(message) if done(&message) => return,
+                Some(_) => {}
+                None => panic!("the daemon never listed {what} within {LISTED:?}"),
+            }
+        }
+    }
 }
 
 fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -733,6 +761,7 @@ fn v1_hello_gets_version_mismatch_then_close() {
 fn watch_terminals_answers_with_a_snapshot() {
     let env = Env::new();
     let term = env.spawn_terminal();
+    env.wait_listed("the terminal", |t| t.terminals.len() == 1);
     let mut client = env.client();
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
         request: RequestId(7),
@@ -752,6 +781,7 @@ fn watch_terminals_answers_with_a_snapshot() {
 fn terminal_changes_push_a_new_snapshot() {
     let env = Env::new();
     let first = env.spawn_terminal();
+    env.wait_listed("the terminal", |t| t.terminals.len() == 1);
     let mut client = env.client();
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
         request: RequestId(7),
@@ -809,13 +839,17 @@ fn herdr_tabs_follow_their_space_and_carry_its_names() {
     };
     env.control.set_group(&first, tab("claude"));
     env.control.set_group(&second, tab("OpenCode"));
+    let names = |snapshot: &Terminals| -> Vec<String> {
+        snapshot.terminals.iter().map(|t| t.name.clone()).collect()
+    };
+    env.wait_listed("the tab names", |t| names(t) == ["claude", "OpenCode"]);
     let mut client = env.client();
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
         request: RequestId(7),
     }));
     let snapshot = next_terminals(&client);
-    let names: Vec<&str> = snapshot.terminals.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(names, ["claude", "OpenCode"]);
+    assert_eq!(snapshot.request, Some(RequestId(7)));
+    assert_eq!(names(&snapshot), ["claude", "OpenCode"]);
     assert_eq!(snapshot.spaces.len(), 1);
     assert_eq!(snapshot.spaces[0].id, env.work.to_str().unwrap());
     assert_eq!(snapshot.spaces[0].name, "app");
@@ -905,6 +939,9 @@ fn oversized_snapshot_becomes_an_internal_error() {
     let mut spec = spawn_spec(env.work.to_str().unwrap(), 80, 24);
     spec.argv.push("x".repeat(MAX_FRAME_LEN as usize));
     block_on(combined::ports::TerminalBackend::spawn(&*env.backend, spec)).unwrap();
+    env.wait_message("the oversized terminal", |message| {
+        matches!(message, DaemonMessage::Error(error) if error.code == ErrorCode::Internal)
+    });
 
     let mut client = env.client();
     client.send(&ClientMessage::WatchTerminals(WatchTerminals {
@@ -967,6 +1004,7 @@ fn first_agent(terminals: &Terminals) -> Option<&combine_protocol::AgentInfo> {
 fn scripted_agent_states_reach_a_watching_client_within_the_bound() {
     let env = Env::with_config(agent_config(), ServeOptions::default());
     let term = env.spawn_terminal();
+    env.wait_listed("the terminal", |t| t.terminals.len() == 1);
     let mut client = env.client();
     watch(&mut client, 7);
     assert!(first_agent(&next_terminals(&client)).is_none());
@@ -1001,6 +1039,7 @@ fn scripted_agent_states_reach_a_watching_client_within_the_bound() {
 fn status_only_changes_push_at_most_once_per_250_ms() {
     let env = Env::with_config(agent_config(), ServeOptions::default());
     let term = env.spawn_terminal();
+    env.wait_listed("the terminal", |t| t.terminals.len() == 1);
     let mut client = env.client();
     watch(&mut client, 7);
     next_terminals(&client);
@@ -1056,6 +1095,7 @@ fn status_only_changes_wait_and_other_pushes_go_at_once() {
         },
     );
     let term = env.spawn_terminal();
+    env.wait_listed("the terminal", |t| t.terminals.len() == 1);
     let mut client = env.client();
     watch(&mut client, 7);
     next_terminals(&client);
@@ -1108,6 +1148,7 @@ fn a_status_only_push_arrives_on_its_own_deadline_without_housekeeping() {
         },
     );
     let term = env.spawn_terminal();
+    env.wait_listed("the terminal", |t| t.terminals.len() == 1);
     let mut client = env.client();
     watch(&mut client, 7);
     next_terminals(&client);
@@ -1226,6 +1267,9 @@ fn worst_case_agent_text_fits_one_frame_up_to_the_bound() {
     };
     let first = env.spawn_terminal();
     fill(&first);
+    env.wait_listed("the filled terminal", |t| {
+        t.terminals.len() == 1 && t.terminals[0].agent.is_some()
+    });
 
     let mut probe = env.client();
     watch(&mut probe, 1);
