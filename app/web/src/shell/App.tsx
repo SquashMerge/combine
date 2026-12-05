@@ -459,7 +459,7 @@ export function App({
     for (const panel of list.panels) {
       if (panel.state !== 'removed') ids.add(panel.id);
     }
-    
+
     for (const skipped of list.skipped) ids.add(skipped.panel);
     for (const closed of list.closedPanels) ids.add(closed.id);
     return { space: selectedId, ids };
