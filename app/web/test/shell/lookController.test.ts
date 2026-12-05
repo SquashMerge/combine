@@ -300,6 +300,120 @@ describe('createLookController', () => {
     expect(look.getState().loading).toBe(false);
   });
 
+  it('a read that reaches the store after a newer one applied replaces it, so the next edit saves', async () => {
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink', font_size: 16 } });
+    // The first load is delayed on its way to the store, so the reload issued after it reads first.
+    const arrive = port.delayNextArrival();
+    const look = make(port);
+    await look.reload();
+    expect(look.getState().loading).toBe(false);
+    expect(look.getLook().theme.name).toBe('ink');
+    // An edit outside Combine, then the delayed read reaches the store, reads it and moves the baseline.
+    port.settings = { version: 1, follow_herdr: false, theme: 'moss', font_size: 20 };
+    arrive();
+    await look.ready;
+    expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'moss', font_size: 20 });
+    expect(look.getLook().theme.name).toBe('moss');
+    look.updateSettings((current) => ({ ...current, font_size: 18 }));
+    await look.flush();
+    expect(look.getState().saveError).toBeNull();
+    expect(port.settings).toEqual({ version: 1, follow_herdr: false, theme: 'moss', font_size: 18 });
+    expect(look.getState().settings).toEqual(port.settings);
+  });
+
+  it('an older read the store answered last is the snapshot the gate opens on', async () => {
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink', font_size: 16 } });
+    const arrive = port.delayNextArrival();
+    const look = make(port);
+    // herdr's first read settles, so only the reads below are held.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The reload's read reaches the store first and reads Ink; its reply is held.
+    port.holdLoads();
+    const reloading = look.reload();
+    await vi.waitFor(() => expect(port.heldCount()).toBe(2));
+    // An edit outside Combine; the delayed first read then reads it, and its reply comes back first.
+    port.settings = { version: 1, follow_herdr: false, theme: 'moss', font_size: 20 };
+    arrive();
+    await vi.waitFor(() => expect(port.heldCount()).toBe(3));
+    port.releaseLast(1);
+    await look.ready;
+    expect(look.getState().loading).toBe(true);
+    port.release();
+    await reloading;
+    expect(look.getState().loading).toBe(false);
+    expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'moss', font_size: 20 });
+    look.updateSettings((current) => ({ ...current, font_size: 18 }));
+    await look.flush();
+    expect(look.getState().saveError).toBeNull();
+    expect(port.settings).toEqual({ version: 1, follow_herdr: false, theme: 'moss', font_size: 18 });
+  });
+
+  describe('a save queued behind a held one keeps the base its settings were built on', () => {
+    // Ink/16 is shown at the first base; an edit to 17 is written but its reply is held; an edit to 18 is
+    // queued behind it by `queue`; then the file is edited outside Combine and a delayed read applies that
+    // edit at a higher base before the held reply comes back.
+    async function queuedBehindHeldSave(queue: (look: LookController) => Promise<void>) {
+      const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink', font_size: 16 } });
+      const arrive = port.delayNextArrival();
+      const look = make(port);
+      await look.reload();
+      look.updateSettings((current) => ({ ...current, font_size: 17 }));
+      port.holdSaveReplies();
+      const first = look.flush();
+      await vi.waitFor(() => expect(port.saves).toHaveLength(1));
+      look.updateSettings((current) => ({ ...current, font_size: 18 }));
+      const second = queue(look);
+      port.settings = { version: 1, follow_herdr: false, theme: 'moss', font_size: 20 };
+      arrive();
+      await look.ready;
+      port.releaseSaveReplies();
+      await Promise.all([first, second]);
+      // The queued Ink/18 was built on Ink, not on the outside edit: it is refused, never written over it.
+      expect(port.settings).toEqual({ version: 1, follow_herdr: false, theme: 'moss', font_size: 20 });
+      expect(port.saves).toHaveLength(1);
+      expect(look.getState().saveError).toBe(CHANGED_ON_DISK);
+      expect(look.getState().loading).toBe(false);
+      expect(look.getState().settings).toEqual(port.settings);
+      expect(look.getLook().theme.name).toBe('moss');
+      // The next edit builds on what is shown and on disk, and saves.
+      look.updateSettings((current) => ({ ...current, font_size: 18 }));
+      await look.flush();
+      expect(look.getState().saveError).toBeNull();
+      expect(port.settings).toEqual({ version: 1, follow_herdr: false, theme: 'moss', font_size: 18 });
+    }
+
+    it('queued by flush', async () => {
+      await queuedBehindHeldSave((look) => look.flush());
+    });
+
+    it('queued by a reload that saves the pending edit', async () => {
+      await queuedBehindHeldSave((look) => look.reload());
+    });
+  });
+
+  it("a read the store answered after a Reset's write keeps its snapshot over the Reset", async () => {
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    const arrive = port.delayNextArrival();
+    const look = make(port);
+    await look.reload();
+    // The Reset is written but its reply is held; the file is edited outside Combine, and then the delayed
+    // first read reads that edit and replies before the Reset does.
+    port.holdSaveReplies();
+    const reset = look.resetSettings();
+    await vi.waitFor(() => expect(port.saves).toHaveLength(1));
+    port.settings = { version: 1, theme: 'moss' };
+    arrive();
+    await look.ready;
+    port.releaseSaveReplies();
+    await reset;
+    expect(look.getState().loading).toBe(false);
+    expect(look.getState().settings).toEqual({ version: 1, theme: 'moss' });
+    look.updateSettings((current) => ({ ...current, font_size: 18 }));
+    await look.flush();
+    expect(look.getState().saveError).toBeNull();
+    expect(port.settings).toEqual({ version: 1, theme: 'moss', font_size: 18 });
+  });
+
   it('Reset is refused while a reload is in flight', async () => {
     const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
     const look = make(port);

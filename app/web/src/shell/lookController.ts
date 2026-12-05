@@ -18,7 +18,7 @@ export interface LookState {
   systemDark: boolean;
   /**
    * The gate: true from the start of a settings operation (the first load, a reload with its save of a
-   * pending change, or a Reset) until the newest one issued applies its snapshot and no other is still
+   * pending change, or a Reset) until the newest one issued settles and no other is still
    * starting. Edits wait and Reset is refused meanwhile. herdr's look is read alongside but never holds it.
    */
   loading: boolean;
@@ -97,23 +97,31 @@ export function createLookController({
   let saving: Promise<void> = Promise.resolve();
   let unsubscribe: (() => void) | null = null;
   let disposed = false;
-  // The snapshot the live settings were built on, as the store named it. The live settings are always
-  // that snapshot plus the edits made since, because no edit lands while a read is in flight; a save
-  // sends it, so settings built on any other snapshot are refused rather than written.
-  let base = NO_BASE;
+  // The snapshot the live settings were built on, as the store named it: `chain.base`. The live settings
+  // are always that snapshot plus the edits made since, because no edit lands while the gate is closed
+  // and a late read applies only when no edit is pending. Each applied snapshot starts a new chain of
+  // local edits. A write takes the chain current when it is queued and sends that chain's base when it
+  // runs; a write that lands moves its own chain on, so the next write of the same edits names it. A read
+  // applied in between starts another chain and never moves a queued write's base, so settings built on
+  // any other snapshot are refused rather than written.
+  let chain = { base: NO_BASE };
   // Settings operations: the first load, a reload, a Reset. Each is started (the gate closes), then
   // issues its read or write, then settles. `starting` counts those started that haven't issued yet (a
   // reload saving its pending change); the first load is one from the outset. `issued` numbers the newest
-  // read or Reset write issued. Only that one applies its snapshot: an older one that settles before or
-  // after it is dropped, so an obsolete reply never replaces the applied snapshot nor holds the gate. The
-  // newest issued read is the store's current baseline, so the live settings and `base` match it. The gate
-  // opens when the newest issued operation applies and none is still starting.
+  // read or Reset write issued; the gate opens when that one settles and none is still starting, so an
+  // older reply never holds the gate.
   let starting = 1;
   let issued = 0;
+  // The highest base the store has named in a reply. Requests reach the store independently, so the
+  // order they were issued in isn't the order the store read them; the store's bases are. It hands out a
+  // higher base for each new baseline, so the read that names the highest base is the store's baseline,
+  // whichever was issued first. A read's snapshot applies by its base (see `finish`), so the live
+  // settings and their base match the store's baseline and an obsolete reply never replaces them.
+  let storeBase = NO_BASE;
   // Edits made while loading, applied in order to the snapshot when the gate opens.
   let waiting: SettingsChange[] = [];
   // While above 0, `set` defers notifying the listeners until the outermost step ends, so a listener that
-  // calls back into the controller only ever sees its local state (operation numbers, the queue, `base`,
+  // calls back into the controller only ever sees its local state (operation numbers, the queue, `chain`,
   // the timer, the pending change) final.
   let depth = 0;
   let unheard = false;
@@ -182,18 +190,32 @@ export function createLookController({
   }
 
   /**
-   * Settles operation `seq` with its snapshot, if it is the newest issued. The snapshot (and its base,
-   * when given) applies. If no other operation is still starting, the gate opens in the same change, with
-   * the waiting edits applied to the snapshot in order and pending, so an operation a listener starts on
-   * hearing it saves them first and reads them back.
+   * Settles operation `seq` with its snapshot. A store read's snapshot (one with a base) applies by its
+   * base, whichever operation issued it: while the gate is closed, when no reply has named a higher base;
+   * once it is open, a late reply only when it names a higher base and no edit is pending, since a pending
+   * edit was built on the snapshot shown and its save must be refused if the file changed under it. Any
+   * other snapshot (a Reset's, a failed read's) applies only when its operation is the newest issued.
+   * When the newest issued settles and no other operation is still starting, the gate opens in the same
+   * change, with the waiting edits applied to the live snapshot in order and pending, so an operation a
+   * listener starts on hearing it saves them first and reads them back.
    */
   function finish(seq: number, snapshot: Partial<LookState>, snapshotBase?: number): void {
     step(() => {
-      if (seq !== issued) return;
-      if (snapshotBase !== undefined) base = snapshotBase;
+      const newest = seq === issued;
+      let take = newest;
+      if (snapshotBase !== undefined && snapshotBase !== NO_BASE) {
+        take = state.loading ? snapshotBase >= storeBase : snapshotBase > storeBase && pending === null;
+        storeBase = Math.max(storeBase, snapshotBase);
+      }
+      if (take && snapshotBase !== undefined) chain = { base: snapshotBase };
+      const applied = take ? snapshot : {};
+      if (!newest) {
+        if (take) set(applied);
+        return;
+      }
       const open = starting === 0;
-      const settingsError = snapshot.settingsError !== undefined ? snapshot.settingsError : state.settingsError;
-      let settings = snapshot.settings ?? state.settings;
+      const settingsError = applied.settingsError !== undefined ? applied.settingsError : state.settingsError;
+      let settings = applied.settings ?? state.settings;
       if (open) {
         const changes = waiting;
         waiting = [];
@@ -208,13 +230,14 @@ export function createLookController({
         }
         if (edited) schedule(settings);
       }
-      set({ ...snapshot, settings, loading: !open });
+      set({ ...applied, settings, loading: !open });
     });
   }
 
   /** Issues the settings read for a started operation and settles it. */
   async function readSettings(): Promise<void> {
-    // Numbered in the same step as the call, so the number orders the reads as the store sees them.
+    // Numbered in the same step as the call. The number says which operation is the newest, not the order
+    // the store reads in: that is the base the reply names.
     const seq = issue();
     try {
       const loaded = await port.loadAppSettings();
@@ -248,12 +271,21 @@ export function createLookController({
     set({ settings: next });
   }
 
-  async function save(settings: AppSettings, overwriteInvalid: boolean): Promise<void> {
+  /**
+   * Queues a write after the others, on the chain of edits current now; `written.base` gets the base it
+   * returned, if it was written.
+   */
+  async function save(settings: AppSettings, overwriteInvalid: boolean, written?: { base: number }): Promise<void> {
+    const own = chain;
     saving = saving.then(async () => {
       try {
-        // The base is read when the save runs: an earlier save in the chain may have moved it. It is
-        // final before the listeners hear the result.
-        base = await port.saveAppSettings(settings, base, overwriteInvalid);
+        // The base is read when the write runs: an earlier write of the same chain may have moved it. A
+        // read applied since started another chain, which this write never takes the base of. The new
+        // base is final before the listeners hear the result.
+        const saved = await port.saveAppSettings(settings, own.base, overwriteInvalid);
+        if (written !== undefined) written.base = saved;
+        own.base = saved;
+        storeBase = Math.max(storeBase, saved);
         step(() => set({ saveError: null }));
       } catch (cause) {
         step(() => set({ saveError: errorText(cause) }));
@@ -335,12 +367,16 @@ export function createLookController({
         clearTimeout(timer);
         timer = undefined;
         pending = null;
-        return { seq: issue(), written: save(NO_SETTINGS, true) };
+        const written = { base: NO_BASE };
+        return { seq: issue(), written, saved: save(NO_SETTINGS, true, written) };
       });
       if (started === null) return;
-      await started.written;
-      // A written Reset's snapshot is the defaults, at the base the save returned.
-      finish(started.seq, state.saveError === null ? { settings: NO_SETTINGS, settingsError: null } : {});
+      await started.saved;
+      // A written Reset's snapshot is the defaults, at the base the save returned, unless a read the store
+      // answered after the write named a higher base.
+      const { base: resetBase } = started.written;
+      if (resetBase === NO_BASE) finish(started.seq, {});
+      else finish(started.seq, { settings: NO_SETTINGS, settingsError: null }, resetBase);
     },
     dispose() {
       disposed = true;
