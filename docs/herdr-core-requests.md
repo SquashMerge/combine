@@ -1,10 +1,10 @@
 # herdr-core requests from Combine
 
-Drafted 2026-11-20 from Combine's M0 terminal-fidelity spike (`spike/m0/FINDINGS.md`), against herdr-core 0.1.21, protocol generation 1. Combine attaches to herdr-core terminals over the framed protocol and relays each attachment's stream, unparsed, to xterm.js clients that may reconnect at any time. Both requests are about what a viewer can know after a fresh attach or a slow patch.
+Drafted 2026-11-20 from Combine's M0 terminal-fidelity spike (`spike/m0/FINDINGS.md`), against herdr-core 0.1.21, protocol generation 1. Combine attaches to herdr-core terminals over the framed protocol and relays each attachment's stream, unparsed, to xterm.js clients that may reconnect at any time. Requests 1 and 2 are about what a viewer can know after a fresh attach or a slow patch; request 3 is for the herdr app.
 
-Combine works without either change and records both gaps as known limitations (SPEC.md, "Where the first paint comes from"). The resync signal is opt-in; the saved-cursor fix changes paint bytes for every viewer, as a correctness fix.
+Combine works without any of the changes and records the first two gaps as known limitations (SPEC.md, "Where the first paint comes from"). The resync signal is opt-in; the saved-cursor fix changes paint bytes for every viewer, as a correctness fix.
 
-Target: [herdrdev/herdr-core](https://github.com/herdrdev/herdr-core) issues, as its CONTRIBUTING.md asks. Filed 2026-11-20 as #354 and #355; neither was already filed or fixed (0.1.21, plus the Unreleased changelog). Related open issues: #233 (attach has no resume position), #232 (the paint isn't one synchronized update), #91 (a new viewer's repaint drops OSC 4/10/11/12 colours), #69 (two viewers take the size from each other). The framed protocol M0 relied on is documented in herdr-core's `schema/README.md`, "Framed mode"; the second request extends what it says about falling 4 MiB behind.
+Target for requests 1 and 2: [herdrdev/herdr-core](https://github.com/herdrdev/herdr-core) issues, as its CONTRIBUTING.md asks. Filed 2026-11-20 as #354 and #355; neither was already filed or fixed (0.1.21, plus the Unreleased changelog). Related open issues: #233 (attach has no resume position), #232 (the paint isn't one synchronized update), #91 (a new viewer's repaint drops OSC 4/10/11/12 colours), #69 (two viewers take the size from each other). The framed protocol M0 relied on is documented in herdr-core's `schema/README.md`, "Framed mode"; the second request extends what it says about falling 4 MiB behind.
 
 ## 1. Include the saved cursor in every paint
 
@@ -117,6 +117,36 @@ A RESYNC frame (a new kind, for example 7) on the viewer's channel, **immediatel
 4. No RESYNC when the viewer keeps up (a byte-counting client on a 50 MB burst) and no grid change happens.
 
 Related: #233 (attach has no resume position), #232 (the paint isn't one synchronized update).
+
+## 3. Publish the resolved look (herdr app)
+
+This request is for the herdr app, not herdr-core, and is not filed yet.
+
+### Today
+
+Combine follows herdr's look by reading herdr's client config files and re-implementing how herdr resolves them (SPEC.md, "Look: themes and fonts"). Its four presets are copies of herdr's and can drift; the colours a custom theme doesn't give are derived by an approximation, within 2 per channel; and herdr's layout options are ignored.
+
+### The request
+
+herdr writes `<herdr home>/theme.json` atomically on each look change:
+
+```json
+{ "version": 1, "layout": "...", "light": false, "colors": { "...": "..." },
+  "font": "...", "font_size": 14, "zoom": 1, "font_weight": 500, "font_weight_bold": 700,
+  "ui_font": "...", "terminal_line_height": 1, "terminal_cell_width": 1, "minimum_contrast": 1 }
+```
+
+`colors` holds all 42 resolved colours, as `theme()` returns them. Or herdr exposes an equivalent local call that returns the same values.
+
+### Acceptance
+
+1. The `colors` equal what `theme()` returns for the shown layout, appearance and options.
+2. The file is written to a temporary file and renamed, so a reader never sees a partial file.
+3. It updates on a layout switch, on the theme picker, on an appearance flip and on a settings edit.
+
+### Effect
+
+Combine reads the file and drops its preset copies and its derivation, and follows layout options too.
 
 ## Not requested
 
