@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "title": "Notes (placeholder)",
+  "description": "A placeholder built-in kind with its own record schema; the starter kinds replace it.",
+  "record": {
+    "type": "object",
+    "properties": {
+      "key": { "type": "string", "minLength": 1, "maxLength": 128 },
+      "text": { "type": "string", "maxLength": 4096 }
+    },
+    "required": ["key", "text"],
+    "additionalProperties": false
+  },
+  "selection": { "reads": "selected_issue" },
+  "paging": { "mode": "append", "key": "/key" },
+  "view": {}
+}

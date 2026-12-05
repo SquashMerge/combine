@@ -1,6 +1,7 @@
 //! Daemon core: spaces, attachment logs, ownership and the driver; no I/O.
 
 mod caller;
+mod canonical;
 mod config;
 mod driver;
 mod effects;
@@ -11,6 +12,7 @@ mod event_reads;
 mod event_streams;
 mod event_topics;
 mod event_triggers;
+mod kinds;
 mod layout;
 mod layout_sync;
 mod log;
@@ -39,6 +41,7 @@ mod terminal_list;
 mod trust;
 
 pub use caller::{resolve_caller, CallerMatch, ResolvedCaller};
+pub use canonical::{canonical_json, sha256_hex};
 pub use config::{ConfigError, CoreConfig, EVENT_OVERHEAD};
 pub use driver::{Driver, MAX_QUEUED_COMMANDS};
 pub use effects::{BackendCommand, ConnectionId, Effect, RefusedCommand};
@@ -78,6 +81,10 @@ pub use event_triggers::{
     CompiledTrigger, EventGate, GateDecision, OnAnswer, TableEntry, TriggerClass, TriggerCursor,
     TriggerEvent, TriggerListeners, TriggerRejection, Undeclared, EVENT_RUN_GAP_MS,
     REJECTION_MAX_BYTES, REJECTION_MESSAGE_MAX_BYTES, REJECTION_POINTER_MAX_BYTES,
+};
+pub use kinds::{
+    parse_kind, Kind, KindError, KindNotFound, KindRecord, KindRefusal, KindRegistry,
+    KindSelection, RegisterRefusal, BUILT_IN_KINDS, BUILT_IN_KIND_MAJOR, KIND_FILE_MAX_BYTES,
 };
 pub use layout::{
     apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,
@@ -134,14 +141,16 @@ pub use plugins::{
     Availability, LockInput, PluginFacts, Resolved, EVENTS_REFERENCE,
 };
 pub use records::{
-    check_result, descriptor_canonical, descriptor_hash, empty_with_errors_summary,
-    finish_lines_run, finish_run, format_rfc3339_ms, parse_rfc3339_ms, valid_url, Column,
-    ColumnSpec, ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging,
-    PagingMode, RecordType, RecordTypeRegistry, ResultOutcome, RunFailure, RunReport, Schema,
-    SchemaError, SchemaRefusal, ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES,
-    CHECK_STATES, EXT_MAX_BYTES, FIRST_ERROR_CHARS_MAX, ISSUE_STATES, POINTER_MAX_BYTES,
-    PULL_REQUEST_STATES, RECORD_MAX_BYTES, RESULT_MAX_BYTES, RESULT_MAX_DEPTH, SCHEMA_KEYWORDS,
-    TABLE_RECORDS_MAX, TAGS_MAX, TAG_MAX_BYTES,
+    check_result, check_result_records, descriptor_canonical, descriptor_hash,
+    empty_with_errors_summary, finish_lines_run, finish_run, format_rfc3339_ms, parse_rfc3339_ms,
+    valid_url, Column, ColumnSpec, ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec,
+    InvalidOutput, Paging, PagingMode, RecordType, RecordTypeRegistry, ResultOutcome, RunFailure,
+    RunReport, Schema, SchemaError, SchemaRefusal, SchemaRoot, ValidResult, Violation, XAxis,
+    CELLS_MAX, CELL_TEXT_MAX_BYTES, CHECK_STATES, EXT_MAX_BYTES, FIRST_ERROR_CHARS_MAX,
+    ISSUE_STATES, LIMITED_SCHEMA_DEPTH_MAX, LIMITED_SCHEMA_ENUM_MAX,
+    LIMITED_SCHEMA_PATTERN_MAX_BYTES, LIMITED_SCHEMA_PROPERTIES_MAX, LIMITED_SCHEMA_TEXT_MAX_BYTES,
+    POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES, RESULT_MAX_BYTES, RESULT_MAX_DEPTH,
+    SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX, TAG_MAX_BYTES,
 };
 pub use records_panel::{
     check_records_file, records_file, records_parts, result_descriptor,
