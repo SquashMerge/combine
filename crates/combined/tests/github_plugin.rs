@@ -389,6 +389,7 @@ async fn run_panel(
         allowed_cli: Some(manifest.capabilities.clone()),
         events: LoaderEvents::default(),
         may_stream: false,
+        record_schema: None,
     };
     let run = engine
         .run_in(SpaceId("/work/space".to_owned()), request)

@@ -7,6 +7,7 @@
 mod combine_loader;
 mod diagram_check;
 mod engine;
+mod host_validator;
 mod loader_engine;
 mod loader_isolate;
 mod pele;
