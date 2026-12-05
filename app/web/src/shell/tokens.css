@@ -16,6 +16,7 @@
   --font-ui: 'Inter', system-ui, sans-serif;
   --font-mono: 'JetBrains Mono', Menlo, monospace;
   --chrome: var(--surface);
+  --chrome-danger: var(--danger);
   --terminal-background: var(--ink);
   --series-0: var(--purple);
   --series-1: var(--amber);

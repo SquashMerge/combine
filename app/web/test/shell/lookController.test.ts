@@ -190,6 +190,60 @@ describe('createLookController', () => {
     expect(look.getState().settings.theme).toBe('ink');
   });
 
+  it('a reload read that an edit overtakes never replaces the edit', async () => {
+    vi.useFakeTimers();
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    const look = make(port);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(look.getLook().theme.name).toBe('ink');
+    port.holdLoads();
+    const reloading = look.reload();
+    await vi.advanceTimersByTimeAsync(0);
+    look.updateSettings({ version: 1, follow_herdr: false, theme: 'paper' });
+    port.release();
+    await reloading;
+    expect(look.getLook().theme.name).toBe('paper');
+    expect(look.getState().settings.theme).toBe('paper');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(port.settings.theme).toBe('paper');
+    expect(look.getLook().theme.name).toBe('paper');
+    // A later read starts from the newest state.
+    await look.reload();
+    expect(look.getState().settings.theme).toBe('paper');
+  });
+
+  it('an older read that settles after a newer one is dropped', async () => {
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    const look = make(port);
+    await look.ready;
+    port.holdLoads();
+    const older = look.reload();
+    await vi.waitFor(() => expect(port.heldCount()).toBe(2));
+    port.settings = { version: 1, follow_herdr: false, theme: 'moss' };
+    const newer = look.reload();
+    await vi.waitFor(() => expect(port.heldCount()).toBe(4));
+    port.releaseLast(2);
+    await newer;
+    expect(look.getLook().theme.name).toBe('moss');
+    port.release();
+    await older;
+    expect(look.getLook().theme.name).toBe('moss');
+  });
+
+  it('a reset overtakes a reload read that started before it', async () => {
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    const look = make(port);
+    await look.ready;
+    port.holdLoads();
+    const reloading = look.reload();
+    await vi.waitFor(() => expect(port.heldCount()).toBe(2));
+    await look.resetSettings();
+    port.release();
+    await reloading;
+    expect(look.getState().settings).toEqual({ version: 1 });
+    expect(look.getLook().theme.name).toBe('graphite');
+  });
+
   it('dispose stops listening', async () => {
     const media = new FakeMediaQuery(true);
     const port = new MemoryLookPort();

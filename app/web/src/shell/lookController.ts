@@ -28,7 +28,10 @@ export interface LookController {
   updateSettings(settings: AppSettings): void;
   /** Saves a pending change now. */
   flush(): Promise<void>;
-  /** Reads the stored settings and herdr's look again, after saving any pending change. */
+  /**
+   * Reads the stored settings and herdr's look again, after saving any pending change. A settings read
+   * that an edit or reset overtakes is dropped, so it never replaces the newer edit.
+   */
   reload(): Promise<void>;
   /** Replaces the stored settings, even an invalid file, with the defaults. */
   resetSettings(): Promise<void>;
@@ -74,6 +77,12 @@ export function createLookController({
   let saving: Promise<void> = Promise.resolve();
   let unsubscribe: (() => void) | null = null;
   let disposed = false;
+  // Counts edits and resets. A settings read that started before the latest one is stale: applying it
+  // would revert the edit in the live look while the edit is still saved.
+  let edits = 0;
+  // Orders the reads; an older read that settles after a newer one was applied is dropped.
+  let loadsStarted = 0;
+  let loadApplied = 0;
 
   function resolveFrom(from: LookState): Look {
     return resolveLook({
@@ -105,13 +114,19 @@ export function createLookController({
   media?.addEventListener('change', onAppearance);
 
   async function load(): Promise<void> {
+    const editsAtStart = edits;
+    loadsStarted += 1;
+    const seq = loadsStarted;
     const [settings, herdr] = await Promise.allSettled([port.loadAppSettings(), port.getHerdrLook()]);
+    // herdr's reports are ordered by their revision; only the settings need this check.
+    if (herdr.status === 'fulfilled') takeHerdr(herdr.value);
+    if (edits !== editsAtStart || seq < loadApplied) return;
+    loadApplied = seq;
     if (settings.status === 'fulfilled') {
       set({ settings: settings.value.settings, settingsError: settings.value.error });
     } else {
       set({ settings: NO_SETTINGS, settingsError: errorText(settings.reason) });
     }
-    if (herdr.status === 'fulfilled') takeHerdr(herdr.value);
   }
 
   async function save(settings: AppSettings, overwriteInvalid: boolean): Promise<void> {
@@ -163,6 +178,7 @@ export function createLookController({
     },
     updateSettings(settings) {
       if (state.settingsError !== null || disposed) return;
+      edits += 1;
       pending = settings;
       set({ settings });
       clearTimeout(timer);
@@ -175,6 +191,7 @@ export function createLookController({
       await load();
     },
     async resetSettings() {
+      edits += 1;
       clearTimeout(timer);
       timer = undefined;
       pending = null;

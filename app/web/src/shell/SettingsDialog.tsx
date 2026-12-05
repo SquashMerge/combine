@@ -92,9 +92,14 @@ export function SettingsDialog({ controller, onClose }: SettingsDialogProps) {
     };
   }, [controller]);
 
-  // A load error disables the Follow checkbox; the focus moves to the way out.
+  // A load error disables the Follow checkbox; the focus moves to the way out. A recovery removes the
+  // focused Reset button; the focus moves back to the first enabled control, so Escape and Tab still work.
   useEffect(() => {
-    if (locked && document.activeElement === document.body) reset.current?.focus();
+    const active = document.activeElement;
+    const inside = active !== null && active !== document.body && dialog.current?.contains(active) === true;
+    if (inside) return;
+    if (locked) reset.current?.focus();
+    else if (dialog.current !== null) tabStops(dialog.current)[0]?.focus();
   }, [locked]);
 
   function commit(key: string, candidate: AppSettings, draft?: string): void {

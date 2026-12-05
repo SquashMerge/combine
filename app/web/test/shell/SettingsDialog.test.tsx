@@ -66,6 +66,44 @@ describe('SettingsDialog', () => {
     reload.mockRestore();
   });
 
+  it('a choice made while the opening reload is held is not reverted by the older snapshot', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const port = new MemoryLookPort({ settings: { version: 1, follow_herdr: false, theme: 'ink' } });
+    controller = createLookController({
+      port,
+      media: new FakeMediaQuery(true),
+      root: document.createElement('div'),
+      isFontAvailable: () => false,
+    });
+    const look = controller;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(look.getLook().theme.name).toBe('ink');
+    port.holdLoads();
+    render(<SettingsDialog controller={look} onClose={() => {}} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(port.heldCount()).toBe(2);
+    fireEvent.change(screen.getByLabelText('Theme'), { target: { value: 'paper' } });
+    expect(look.getLook().theme.name).toBe('paper');
+    await act(async () => {
+      port.release();
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(look.getLook().theme.name).toBe('paper');
+    expect((screen.getByLabelText('Theme') as HTMLSelectElement).value).toBe('paper');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(saved(port)).toEqual({ version: 1, follow_herdr: false, theme: 'paper' });
+    expect(look.getLook().theme.name).toBe('paper');
+    // The next edit starts from Paper, the newest state.
+    fireEvent.change(screen.getByLabelText('Weight'), { target: { value: '600' } });
+    expect(look.getState().settings).toEqual({ version: 1, follow_herdr: false, theme: 'paper', font_weight: 600 });
+  });
+
   it('turning Follow herdr off saves follow_herdr false and shows the own theme', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const port = new MemoryLookPort({ herdr: present(1), settings: { version: 1, theme: 'ink' } });
@@ -164,6 +202,28 @@ describe('SettingsDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Reset to defaults' }));
     await waitFor(() => expect(port.saves).toEqual([{ settings: { version: 1 }, overwriteInvalid: true }]));
     await waitFor(() => expect(screen.getByLabelText('Size').matches(':disabled')).toBe(false));
+  });
+
+  it('after a successful Reset the focus moves into the sheet, Escape closes it and the focus returns', async () => {
+    const outside = document.createElement('button');
+    document.body.append(outside);
+    outside.focus();
+    const onClose = vi.fn();
+    const port = new MemoryLookPort({ error: 'settings.version: must be 1' });
+    const look = await open(port, onClose);
+    const reset = screen.getByRole('button', { name: 'Reset to defaults' });
+    expect(document.activeElement).toBe(reset);
+    port.error = null;
+    fireEvent.click(reset);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Reset to defaults' })).toBeNull());
+    const follow = screen.getByRole('checkbox', { name: 'Follow herdr' });
+    await waitFor(() => expect(document.activeElement).toBe(follow));
+    expect(follow.matches(':disabled')).toBe(false);
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    look.unmount();
+    expect(document.activeElement).toBe(outside);
+    outside.remove();
   });
 
   it('notes that the fields are not in use while following', async () => {

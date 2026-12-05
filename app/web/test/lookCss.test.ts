@@ -25,7 +25,7 @@ const references = (text: string): string[] =>
 describe('look CSS variables', () => {
   it('equal tokens.css declarations with the two the look does not set', () => {
     expect([...LOOK_VARIABLE_NAMES, ...NOT_SET_BY_THE_LOOK].sort()).toEqual([...tokenNames].sort());
-    expect(tokenNames).toHaveLength(25);
+    expect(tokenNames).toHaveLength(26);
   });
 
   it('--font-ui and --font-mono are set by the look', () => {

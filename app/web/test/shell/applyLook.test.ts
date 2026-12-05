@@ -3,10 +3,10 @@ import { DEFAULT_LOOK, LOOK_VARIABLE_NAMES, lookVariables, resolveLook } from '.
 import { applyLookToRoot } from '../../src/shell/applyLook';
 
 describe('applyLookToRoot', () => {
-  it('sets the 23 variables and color-scheme', () => {
+  it('sets the 24 variables and color-scheme', () => {
     const root = document.createElement('div');
     applyLookToRoot(root, DEFAULT_LOOK);
-    expect(LOOK_VARIABLE_NAMES).toHaveLength(23);
+    expect(LOOK_VARIABLE_NAMES).toHaveLength(24);
     const values = lookVariables(DEFAULT_LOOK);
     for (const name of LOOK_VARIABLE_NAMES) {
       expect(root.style.getPropertyValue(name), name).toBe(values[name]);

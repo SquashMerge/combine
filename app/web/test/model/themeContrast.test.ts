@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { contrastRatio, parseColour, type Rgba } from '../../src/model/colour';
 import { lookVariables, resolveLook } from '../../src/model/look';
-import { PRESET_NAMES, type PresetName } from '../../src/model/theme';
+import { PRESETS, PRESET_NAMES, type PresetName } from '../../src/model/theme';
 
 type Kind = 'text' | 'ui';
 
@@ -28,6 +28,9 @@ const IN_USE: readonly Pair[] = [
   { kind: 'text', fg: '--danger', bg: '--raised' },
   { kind: 'text', fg: '--danger', bg: '--ink' },
   { kind: 'text', fg: '--lavender', bg: '--surface' },
+  { kind: 'text', fg: '--text', bg: '--chrome' },
+  { kind: 'text', fg: '--text-muted', bg: '--chrome' },
+  { kind: 'text', fg: '--chrome-danger', bg: '--chrome' },
   { kind: 'ui', fg: '--control-border', bg: '--surface' },
   { kind: 'ui', fg: '--control-border', bg: '--raised' },
   { kind: 'ui', fg: '--control-border', bg: '--ink' },
@@ -41,6 +44,11 @@ const IN_USE: readonly Pair[] = [
   { kind: 'ui', fg: '--amber', bg: '--raised' },
   { kind: 'ui', fg: '--success', bg: '--surface' },
   { kind: 'ui', fg: '--success', bg: '--raised' },
+  { kind: 'ui', fg: '--control-border', bg: '--chrome' },
+  { kind: 'ui', fg: '--purple', bg: '--chrome' },
+  { kind: 'ui', fg: '--lavender', bg: '--chrome' },
+  { kind: 'ui', fg: '--amber', bg: '--chrome' },
+  { kind: 'ui', fg: '--success', bg: '--chrome' },
 ];
 
 const EXTRA: readonly Pair[] = [
@@ -50,7 +58,7 @@ const EXTRA: readonly Pair[] = [
 ];
 
 const GLYPH_ROLES = ['--amber', '--lavender', '--text-muted', '--control-border', '--danger', '--success'];
-const SURFACES = ['--surface', '--raised', '--ink'];
+const SURFACES = ['--surface', '--raised', '--ink', '--chrome'];
 const SERIES = ['--series-0', '--series-1', '--series-2', '--series-3', '--series-4', '--series-5'];
 
 const minimum = (kind: Kind): number => (kind === 'text' ? 4.5 : 3);
@@ -106,11 +114,22 @@ describe.each(PRESET_NAMES)('%s', (name) => {
     expect(Number(ratio(pair.fg, pair.bg))).toBeGreaterThanOrEqual(minimum(pair.kind));
   });
 
-  it('keeps the glyph roles at 3:1 on the surface, raised and ink', () => {
+  it('keeps the glyph roles at 3:1 on the surface, raised, ink and rail', () => {
     for (const role of GLYPH_ROLES) {
       for (const surface of SURFACES) {
         expect(Number(ratio(role, surface)), `${role} on ${surface}`).toBeGreaterThanOrEqual(3);
       }
+    }
+  });
+
+  it('draws rail danger text at 4.5:1 on --chrome without changing the preset', () => {
+    expect(variables['--danger']).toBe(PRESETS[name].colors.blocked);
+    expect(Number(ratio('--chrome-danger', '--chrome'))).toBeGreaterThanOrEqual(4.5);
+    if (name === 'paper') {
+      expect(ratio('--danger', '--chrome')).toBe('4.45');
+      expect(ratio('--chrome-danger', '--chrome')).toBe('4.78');
+    } else {
+      expect(variables['--chrome-danger']).toBe(variables['--danger']);
     }
   });
 

@@ -48,6 +48,7 @@ describe('tokens', () => {
     const expected: Record<string, string> = {
       '--disabled-opacity': '0.45',
       '--chrome': 'var(--surface)',
+      '--chrome-danger': 'var(--danger)',
       '--terminal-background': 'var(--ink)',
       '--series-0': 'var(--purple)',
       '--series-1': 'var(--amber)',

@@ -270,8 +270,10 @@ nav[aria-label="Spaces"] > section > [role="status"] {
   gap: 6px;
 }
 
-nav[aria-label="Spaces"] > section[data-connection="failed"] > [role="status"] {
-  color: var(--danger);
+/* Danger text on the rail uses --chrome-danger, which reaches 4.5:1 on --chrome (docs/design/contrast.md). */
+nav[aria-label="Spaces"] > section[data-connection="failed"] > [role="status"],
+.shell > nav [role="alert"] {
+  color: var(--chrome-danger);
 }
 
 nav[aria-label="Spaces"] > section > button {

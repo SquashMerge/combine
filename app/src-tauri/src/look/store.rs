@@ -59,9 +59,35 @@ pub struct SettingsView {
     pub error: Option<String>,
 }
 
-/// The file as Combine last saw it. `bytes` is `None` when there was no file.
+/// Identity and change metadata of an oversized file, taken before its bounded read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+/// One bounded read of the file. A file within the limit is compared by its whole contents. An
+/// oversized one is read only to one byte past the limit, so a change past that prefix is seen
+/// by its `stamp` instead: a write changes its length or its change time, and a replacement its
+/// inode. `stamp` is `None` for a file within the limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snapshot {
+    bytes: Vec<u8>,
+    stamp: Option<Stamp>,
+}
+
+impl Snapshot {
+    fn oversized(&self) -> bool {
+        self.bytes.len() as u64 > MAX_FILE_BYTES
+    }
+}
+
+/// The file as Combine last saw it. `file` is `None` when there was no file.
 struct Baseline {
-    bytes: Option<Vec<u8>>,
+    file: Option<Snapshot>,
     valid: bool,
 }
 
@@ -71,26 +97,39 @@ pub struct SettingsStore {
 }
 
 /// Reads at most one byte past the limit, so an oversized file is seen without reading it whole.
-/// `None` means there is no file.
-fn read_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
+/// The open file's metadata is taken before the read, so a write during the read changes what
+/// the next read sees. `None` means there is no file.
+fn read_bounded(path: &Path) -> io::Result<Option<Snapshot>> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    let meta = file.metadata()?;
+    let stamp = Stamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime: (meta.mtime(), meta.mtime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+    };
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    let mut snapshot = Snapshot { bytes, stamp: None };
+    if snapshot.oversized() {
+        snapshot.stamp = Some(stamp);
+    }
+    Ok(Some(snapshot))
 }
 
 /// Judges what a read found: the settings, and why the file is not usable.
-fn judge(read: io::Result<Option<Vec<u8>>>) -> (Option<Vec<u8>>, SettingsView) {
-    let invalid = |bytes: Option<Vec<u8>>, error: String| {
+fn judge(read: io::Result<Option<Snapshot>>) -> (Option<Snapshot>, SettingsView) {
+    let invalid = |file: Option<Snapshot>, error: String| {
         let view = SettingsView {
             settings: AppSettings::empty(),
             error: Some(error),
         };
-        (bytes, view)
+        (file, view)
     };
     match read {
         Err(e) => invalid(None, format!("the settings file could not be read: {e}")),
@@ -101,18 +140,18 @@ fn judge(read: io::Result<Option<Vec<u8>>>) -> (Option<Vec<u8>>, SettingsView) {
             };
             (None, view)
         }
-        Ok(Some(bytes)) if bytes.len() as u64 > MAX_FILE_BYTES => {
-            invalid(Some(bytes), "the settings file is too large".to_string())
+        Ok(Some(file)) if file.oversized() => {
+            invalid(Some(file), "the settings file is too large".to_string())
         }
-        Ok(Some(bytes)) => match parse_settings(&bytes) {
+        Ok(Some(file)) => match parse_settings(&file.bytes) {
             Ok(settings) => {
                 let view = SettingsView {
                     settings,
                     error: None,
                 };
-                (Some(bytes), view)
+                (Some(file), view)
             }
-            Err(e) => invalid(Some(bytes), format!("the settings file is invalid: {e}")),
+            Err(e) => invalid(Some(file), format!("the settings file is invalid: {e}")),
         },
     }
 }
@@ -146,16 +185,17 @@ impl SettingsStore {
     /// against, so a write refuses a file that changed after this load.
     pub fn load(&self) -> SettingsView {
         let mut baseline = self.baseline.lock().unwrap_or_else(PoisonError::into_inner);
-        let (bytes, view) = judge(read_bounded(&self.path));
+        let (file, view) = judge(read_bounded(&self.path));
         *baseline = Some(Baseline {
-            bytes,
+            file,
             valid: view.error.is_none(),
         });
         view
     }
 
     /// Replaces the file with `settings`. Refuses an invalid file unless `overwrite_invalid`,
-    /// and refuses a file that is not what the last load or write left.
+    /// and refuses a file that is not what the last load or write left, with or without
+    /// `overwrite_invalid`, so Reset never replaces a file that changed after it was shown.
     pub fn save(&self, settings: &AppSettings, overwrite_invalid: bool) -> Result<(), StoreError> {
         let bytes = encode(settings)?;
         if let Some(dir) = self.path.parent() {
@@ -168,9 +208,9 @@ impl SettingsStore {
         let _lock = self.lock_file()?;
         let mut baseline = self.baseline.lock().unwrap_or_else(PoisonError::into_inner);
         let known = baseline.get_or_insert_with(|| {
-            let (bytes, view) = judge(read_bounded(&self.path));
+            let (file, view) = judge(read_bounded(&self.path));
             Baseline {
-                bytes,
+                file,
                 valid: view.error.is_none(),
             }
         });
@@ -178,13 +218,13 @@ impl SettingsStore {
             return Err(StoreError::Invalid);
         }
         let current = read_bounded(&self.path).map_err(|e| StoreError::Io(e.to_string()))?;
-        if current != known.bytes {
+        if current != known.file {
             return Err(StoreError::ChangedOnDisk);
         }
         let first = NEXT_TEMP.fetch_add(MAX_TEMP_ATTEMPTS, Ordering::Relaxed);
         self.write_safely_from(&bytes, first)?;
         *known = Baseline {
-            bytes: Some(bytes),
+            file: Some(Snapshot { bytes, stamp: None }),
             valid: true,
         };
         Ok(())
@@ -431,6 +471,87 @@ mod tests {
         fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
         fs::write(store.path(), "{\"version\": 1}").expect("create");
         assert_eq!(store.save(&sample(), false), Err(StoreError::ChangedOnDisk));
+    }
+
+    /// An oversized file whose first 65,537 bytes, and length, stay the same between the load
+    /// and Reset: only the tail changes. Reset must refuse it and leave it as it is.
+    #[test]
+    fn reset_refuses_an_oversized_file_whose_tail_changed_after_the_load() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
+        let mut text = vec![b' '; 70_000];
+        fs::write(store.path(), &text).expect("write");
+        assert!(store.load().error.expect("error").contains("too large"));
+        let at_load = fs::metadata(store.path()).expect("meta");
+        *text.last_mut().expect("tail") = b'x';
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(store.path())
+                .expect("open in place");
+            file.write_all(&text).expect("rewrite in place");
+        }
+        let after = fs::metadata(store.path()).expect("meta");
+        assert_eq!((after.ino(), after.len()), (at_load.ino(), at_load.len()));
+        assert_eq!(
+            store.save(&AppSettings::empty(), true),
+            Err(StoreError::ChangedOnDisk)
+        );
+        assert_eq!(fs::read(store.path()).expect("kept"), text);
+        // A load shows the new file; Reset then replaces it.
+        store.load();
+        store.save(&AppSettings::empty(), true).expect("reset");
+        assert_eq!(store.load().error, None);
+    }
+
+    #[test]
+    fn reset_refuses_an_oversized_file_that_grew_past_the_prefix() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
+        fs::write(store.path(), vec![b' '; 70_000]).expect("write");
+        store.load();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(store.path())
+            .expect("open");
+        file.write_all(b"tail").expect("append");
+        drop(file);
+        assert_eq!(
+            store.save(&AppSettings::empty(), true),
+            Err(StoreError::ChangedOnDisk)
+        );
+        assert_eq!(fs::metadata(store.path()).expect("kept").len(), 70_004);
+    }
+
+    #[test]
+    fn reset_replaces_an_unchanged_oversized_file() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
+        fs::write(store.path(), vec![b' '; 70_000]).expect("write");
+        store.load();
+        store.save(&AppSettings::empty(), true).expect("reset");
+        assert_eq!(store.load().error, None);
+    }
+
+    #[test]
+    fn reset_refuses_a_file_that_changed_after_the_load() {
+        let dir = TestDir::new();
+        let store = store_in(&dir);
+        fs::create_dir_all(store.path().parent().expect("folder")).expect("folder");
+        fs::write(store.path(), "{\"version\": 2}").expect("write");
+        store.load();
+        fs::write(store.path(), "{\"version\": 3}").expect("edit");
+        assert_eq!(
+            store.save(&AppSettings::empty(), true),
+            Err(StoreError::ChangedOnDisk)
+        );
+        assert_eq!(
+            fs::read_to_string(store.path()).expect("kept"),
+            "{\"version\": 3}"
+        );
     }
 
     #[test]

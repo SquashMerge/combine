@@ -1,6 +1,6 @@
 # Contrast (WCAG 2.x AA)
 
-Ratios come from the colours in `app/web/src/model/tokens.ts` and are checked by `app/web/test/contrast.test.ts`; "at 0.85" means the colour composited at 0.85 opacity over `--ink` (the offline layout).
+Ratios come from the colours in `app/web/src/model/tokens.ts` (the brand defaults) and are checked by `app/web/test/contrast.test.ts`; "at 0.85" means the colour composited at 0.85 opacity over `--ink` (the offline layout). A variable that `app/web/src/shell/tokens.css` defines as an alias takes its target's brand value: `--chrome` (the rail) is `--surface` and `--chrome-danger` (danger text on the rail) is `--danger`.
 
 ## Pairs in use
 
@@ -19,6 +19,9 @@ Ratios come from the colours in `app/web/src/model/tokens.ts` and are checked by
 | text | `--danger` | `--raised` | 7.24 | 4.5 |
 | text | `--danger` | `--ink` | 8.56 | 4.5 |
 | text | `--lavender` | `--surface` | 8.28 | 4.5 |
+| text | `--text` | `--chrome` | 17.02 | 4.5 |
+| text | `--text-muted` | `--chrome` | 9.44 | 4.5 |
+| text | `--chrome-danger` | `--chrome` | 7.97 | 4.5 |
 | ui | `--control-border` | `--surface` | 4.29 | 3 |
 | ui | `--control-border` | `--raised` | 3.90 | 3 |
 | ui | `--control-border` | `--ink` | 4.62 | 3 |
@@ -32,6 +35,11 @@ Ratios come from the colours in `app/web/src/model/tokens.ts` and are checked by
 | ui | `--amber` | `--raised` | 8.66 | 3 |
 | ui | `--success` | `--surface` | 10.06 | 3 |
 | ui | `--success` | `--raised` | 9.13 | 3 |
+| ui | `--control-border` | `--chrome` | 4.29 | 3 |
+| ui | `--purple` | `--chrome` | 4.45 | 3 |
+| ui | `--lavender` | `--chrome` | 8.28 | 3 |
+| ui | `--amber` | `--chrome` | 9.53 | 3 |
+| ui | `--success` | `--chrome` | 10.06 | 3 |
 
 ## Pairs never used
 
@@ -49,4 +57,15 @@ Ratios come from the colours in `app/web/src/model/tokens.ts` and are checked by
 - Disabled controls (`:disabled` at `--disabled-opacity`) are exempt under WCAG 2.x.
 - The stale screen at opacity 0.4 is inactive and sits under the overlay.
 - `--raised` dividers and resting tile borders (1.10) are decorative and carry no meaning.
-- On a light theme (paper), muted text in the offline layout (both at 0.85 over `--ink`) is 3.99:1; the offline tile is inactive. `app/web/test/model/themeContrast.test.ts` checks every pair in use for each preset.
+- On a light theme (paper), muted text in the offline layout (both at 0.85 over `--ink`) is 3.99:1; the offline tile is inactive. `app/web/test/model/themeContrast.test.ts` pins it at that ratio.
+
+## Themes
+
+`app/web/test/model/themeContrast.test.ts` checks, for each preset (`graphite`, `ink`, `moss`, `paper`) with the variables the look sets:
+
+- every pair in "Pairs in use" above against its minimum, with the one paper exemption under Exempt;
+- `--lavender`, `--success` and `--text-muted` text at 4.5:1 on `--ink`;
+- the state-glyph colours (`--amber`, `--lavender`, `--text-muted`, `--control-border`, `--danger`, `--success`) at 3:1 on `--surface`, `--raised`, `--ink` and `--chrome`;
+- the six chart series as distinct, and each at 3:1 on `--surface`.
+
+The presets are herdr's colours and aren't tuned. Danger text on the rail is `--chrome-danger`, not `--danger`: the look sets it to `--danger` when that reaches 4.5:1 on `--chrome`, else mixes `--danger` toward `--text` in 0.05 steps until it does. On paper, `--danger` on `--chrome` is 4.45:1, and `--chrome-danger` is 4.78:1; on the dark presets it is `--danger`.

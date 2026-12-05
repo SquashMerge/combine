@@ -1,5 +1,5 @@
 import { SETTINGS_DEFAULTS, isValidFontName, type AppSettings } from './appSettings';
-import { formatColour, parseColour, withAlpha, withoutAlpha } from './colour';
+import { contrastRatio, formatColour, mix, parseColour, withAlpha, withoutAlpha } from './colour';
 import type { HerdrLookReport } from './herdrLook';
 import {
   isPresetName,
@@ -95,6 +95,7 @@ export const LOOK_VARIABLE_NAMES = [
   '--amber',
   '--success',
   '--danger',
+  '--chrome-danger',
   '--selection',
   '--scrim',
   '--series-0',
@@ -109,6 +110,8 @@ export const LOOK_VARIABLE_NAMES = [
 
 const SERIES_COLOURS = ['ansi4', 'ansi3', 'ansi2', 'ansi1', 'ansi5', 'ansi6'] as const;
 const SCRIM_ALPHA = 0x99;
+const TEXT_MINIMUM = 4.5;
+const CHROME_DANGER_STEPS = 20;
 const LETTER_SPACING_PER_CELL = 0.6;
 
 const clamp = (value: number, min: number, max: number): number => Math.min(max, Math.max(min, value));
@@ -294,6 +297,22 @@ export function displayColours(terminal: TerminalLook): DisplayColours {
   };
 }
 
+/**
+ * Danger text on the rail (`--chrome`). It is `--danger` when that reaches 4.5:1 on the rail, else
+ * `--danger` mixed toward `--text` in 0.05 steps until it does. The theme's own colours are not changed.
+ */
+function chromeDanger(colors: ThemeColors): string {
+  const chrome = parseColourOrThrow(colors.chrome);
+  const danger = parseColourOrThrow(colors.blocked);
+  const text = parseColourOrThrow(colors.foreground);
+  if (contrastRatio(danger, chrome) >= TEXT_MINIMUM) return colors.blocked;
+  for (let step = 1; step <= CHROME_DANGER_STEPS; step += 1) {
+    const candidate = mix(danger, text, step / CHROME_DANGER_STEPS);
+    if (contrastRatio(candidate, chrome) >= TEXT_MINIMUM) return formatColour(candidate);
+  }
+  return colors.foreground;
+}
+
 /** The look as root CSS variable values, in LOOK_VARIABLE_NAMES order. */
 export function lookVariables(look: Look): Record<string, string> {
   const { colors } = look.theme;
@@ -312,6 +331,7 @@ export function lookVariables(look: Look): Record<string, string> {
     '--amber': colors.working,
     '--success': colors.ansi2,
     '--danger': colors.blocked,
+    '--chrome-danger': chromeDanger(colors),
     '--selection': colors.selection,
     '--scrim': formatColour(withAlpha(canvas, SCRIM_ALPHA)),
   };

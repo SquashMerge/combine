@@ -58,6 +58,16 @@ export class MemoryLookPort implements LookPort {
     for (const resolve of this.releases.splice(0)) resolve();
   }
 
+  /** How many loads are held now. */
+  heldCount(): number {
+    return this.releases.length;
+  }
+
+  /** Resolves the last `count` held loads, newest first, and keeps holding. */
+  releaseLast(count: number): void {
+    for (const resolve of this.releases.splice(-count).reverse()) resolve();
+  }
+
   rejectLoadAppSettings(reason: Error | null = new Error('settings load failed')): void {
     this.failLoad = reason;
   }
@@ -75,10 +85,12 @@ export class MemoryLookPort implements LookPort {
     return new Promise((resolve) => this.releases.push(resolve));
   }
 
+  /** Reads the settings when called, as the file is read; a held load returns that snapshot on release. */
   async loadAppSettings(): Promise<{ settings: AppSettings; error: string | null }> {
+    const snapshot = { settings: this.settings, error: this.error };
     await this.waitIfHeld();
     if (this.failLoad !== null) throw this.failLoad;
-    return { settings: this.settings, error: this.error };
+    return snapshot;
   }
 
   saveAppSettings(settings: AppSettings, overwriteInvalid = false): Promise<void> {

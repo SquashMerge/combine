@@ -143,7 +143,9 @@ pub type Reader = Box<dyn FnMut(&HerdrHome) -> (HerdrReport, Vec<PathBuf>) + Sen
 
 /// Notices changes to herdr's folder one check at a time. A change is read only once the
 /// fingerprints of the watched paths have held still for one more check, so a file caught
-/// half-written isn't read.
+/// half-written isn't read. A read that names paths not watched before (a switched layout, a
+/// new theme file) isn't published: those paths haven't had a quiet check yet, so the poller
+/// fingerprints them and reads again once they have.
 pub struct Poller {
     home: HerdrHome,
     reader: Reader,
@@ -181,8 +183,10 @@ impl Poller {
 
     /// One check. A fingerprint that differs from the baseline makes a change pending and waits.
     /// A quiet check with a change pending reads, with the fingerprints taken just before the
-    /// read as the new baseline, so an edit during the read is seen by the next check. Returns the
-    /// new report, revision up by 1, only when it differs from the last.
+    /// read as the new baseline, so an edit during the read is seen by the next check. A read
+    /// that names a path not watched before is dropped, and the change stays pending until the
+    /// new set has been quiet for a check too. Returns the new report, revision up by 1, only
+    /// when it differs from the last.
     pub fn poll_once(&mut self) -> Option<HerdrReport> {
         let now = fingerprints(&self.watch);
         if now != self.baseline {
@@ -198,9 +202,14 @@ impl Poller {
             self.pending = false;
         } else {
             // The new paths weren't fingerprinted before the read, so the next quiet check reads
-            // again.
+            // again. A path not watched before may be half written: what this read saw of it is
+            // not published until it has held still for a check.
+            let discovered = watch.iter().any(|path| !self.watch.contains(path));
             self.baseline = fingerprints(&watch);
             self.watch = watch;
+            if discovered {
+                return None;
+            }
         }
         next.revision = self.report.revision;
         if next == self.report {
@@ -278,9 +287,10 @@ mod tests {
         report.look.as_ref().expect("a look")
     }
 
-    /// Polls until the check publishes or two quiet checks pass: a change, then its read.
+    /// Polls until a check publishes, or three checks pass: a change, then its read, then the
+    /// read again when the first named new paths to watch.
     fn settle(poller: &mut Poller) -> Option<HerdrReport> {
-        poller.poll_once().or_else(|| poller.poll_once())
+        (0..3).find_map(|_| poller.poll_once())
     }
 
     #[test]
@@ -415,17 +425,72 @@ mod tests {
         write(&home.path, "shared.json", r#"{"layout": "work"}"#);
         write(&home.path, "layouts/work.json", r#"{"font_size": 18}"#);
         assert_eq!(poller.poll_once(), None);
-        let switched = poller.poll_once().expect("reads the new layout");
-        assert_eq!(look_of(&switched).layout, "work");
-        assert_eq!(reads.load(Ordering::SeqCst), 3);
         assert_eq!(
             poller.poll_once(),
             None,
-            "the quiet check after a switch reads again"
+            "the read that finds the new layout file is not published"
         );
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        let switched = poller
+            .poll_once()
+            .expect("the quiet check after a switch reads again and publishes");
+        assert_eq!(look_of(&switched).layout, "work");
+        assert_eq!(switched.revision, 2);
         assert_eq!(reads.load(Ordering::SeqCst), 4);
         assert_eq!(poller.poll_once(), None);
         assert_eq!(reads.load(Ordering::SeqCst), 4, "and then stays quiet");
+    }
+
+    #[test]
+    fn a_switched_layout_file_is_not_published_until_it_has_held_still() {
+        let dir = TestDir::new();
+        let home = home_in(&dir);
+        write(&home.path, "shared.json", r#"{"layout": "main"}"#);
+        write(&home.path, "layouts/main.json", r#"{"font_size": 14}"#);
+        let mut poller = Poller::new(home.clone());
+        assert_eq!(settle(&mut poller), None, "the start is confirmed");
+        let mut published = Vec::new();
+
+        write(&home.path, "shared.json", r#"{"layout": "work"}"#);
+        published.extend(poller.poll_once());
+        // herdr is still writing the new layout file when the next check reads.
+        write(&home.path, "layouts/work.json", r#"{"font_size": 1"#);
+        published.extend(poller.poll_once());
+        write(&home.path, "layouts/work.json", r#"{"font_size": 18}"#);
+        published.extend(poller.poll_once());
+        assert!(
+            published.is_empty(),
+            "nothing is published before the new file is stable: {published:?}"
+        );
+        let next = poller.poll_once().expect("the stable file is published");
+        assert_eq!(next.status, HerdrStatus::Present);
+        assert_eq!(next.revision, 2);
+        assert_eq!(look_of(&next).layout, "work");
+        assert_eq!(look_of(&next).font_size, Some(18.0));
+        assert_eq!(settle(&mut poller), None);
+    }
+
+    #[test]
+    fn a_new_layout_file_left_half_written_is_reported_once_it_holds_still() {
+        let dir = TestDir::new();
+        let home = home_in(&dir);
+        write(&home.path, "shared.json", r#"{"layout": "main"}"#);
+        write(&home.path, "layouts/main.json", r#"{"font_size": 14}"#);
+        let mut poller = Poller::new(home.clone());
+        assert_eq!(settle(&mut poller), None);
+        write(&home.path, "shared.json", r#"{"layout": "work"}"#);
+        assert_eq!(poller.poll_once(), None, "the change is pending");
+        write(&home.path, "layouts/work.json", r#"{"font_size": 1"#);
+        assert_eq!(
+            poller.poll_once(),
+            None,
+            "the new path has had no quiet check"
+        );
+        let next = poller
+            .poll_once()
+            .expect("a file that held still is read as it is");
+        assert_eq!(next.status, HerdrStatus::Unreadable);
+        assert_eq!(next.revision, 2);
     }
 
     #[test]
