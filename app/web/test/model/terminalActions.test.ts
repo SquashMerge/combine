@@ -70,6 +70,20 @@ describe('parseTerminalActionEvent', () => {
     }
   });
 
+  it('reads an image_pasted event and rejects a path that is not a string', () => {
+    expect(parseTerminalActionEvent(fixture['image_pasted'])).toEqual({
+      kind: 'image_pasted',
+      hostId: 'host-1',
+      request: '9007199254741001',
+      path: '/Users/me/.local/state/herdr-core/default/files/t7/combine-paste-1.png',
+    });
+    for (const path of [undefined, null, 3, ['/tmp/a.png']]) {
+      expect(() => parseTerminalActionEvent({ ...fixture['image_pasted'], path })).toThrow(
+        'terminal action event.path must be a string',
+      );
+    }
+  });
+
   it('reads a subscription_ended event', () => {
     expect(parseTerminalActionEvent(fixture['subscription_ended'])).toEqual({
       kind: 'subscription_ended',
@@ -123,7 +137,7 @@ describe('parseTerminalActionEvent', () => {
       expect(message).not.toContain(secret);
     }
     expect(() => parseTerminalActionEvent({ kind: 'x', hostId: 'h' })).toThrow(
-      'terminal action event.kind must be "ended", "removed", "prompt_sent", "subscription_ended", "error" or "disconnected"',
+      'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "error" or "disconnected"',
     );
   });
 });

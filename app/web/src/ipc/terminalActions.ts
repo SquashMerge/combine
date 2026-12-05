@@ -24,7 +24,21 @@ function failureText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function createTauriTerminalActionPort(): TerminalActionPort & PromptPort {
+export interface TerminalActionRequester {
+  /**
+   * Begins the call, runs `send`, which must resolve with the request ID, and waits for that
+   * request's reply. A failure to listen, to send or to read the ID rejects with a
+   * `TerminalActionError` without a code.
+   */
+  request(
+    hostId: string,
+    send: () => Promise<unknown>,
+    timeoutMs?: number,
+  ): Promise<TerminalActionEvent>;
+}
+
+/** Listens for `terminal-actions` once, when the first request needs it, and matches replies to calls. */
+export function createTerminalActionRequester(): TerminalActionRequester {
   const replies = new TerminalActionReplies();
   let listening: Promise<unknown> | null = null;
 
@@ -53,9 +67,8 @@ export function createTauriTerminalActionPort(): TerminalActionPort & PromptPort
   }
 
   async function request(
-    command: string,
     hostId: string,
-    args: Record<string, unknown>,
+    send: () => Promise<unknown>,
     timeoutMs?: number,
   ): Promise<TerminalActionEvent> {
     try {
@@ -66,15 +79,30 @@ export function createTauriTerminalActionPort(): TerminalActionPort & PromptPort
         `Couldn't listen for the host's replies: ${failureText(error)}`,
       );
     }
-    // Begun before the invoke, so a disconnect while the ID is on its way fails this call.
+    // Begun before the send, so a disconnect while the ID is on its way fails this call.
     const call = replies.begin(hostId);
     let id;
     try {
-      id = parseDecimalU64(await invoke(command, args));
+      id = parseDecimalU64(await send());
     } catch (error) {
       throw new TerminalActionError(null, failureText(error));
     }
     return replies.wait(call, id, timeoutMs);
+  }
+
+  return { request };
+}
+
+export function createTauriTerminalActionPort(): TerminalActionPort & PromptPort {
+  const requester = createTerminalActionRequester();
+
+  function request(
+    command: string,
+    hostId: string,
+    args: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<TerminalActionEvent> {
+    return requester.request(hostId, () => invoke(command, args), timeoutMs);
   }
 
   async function act(

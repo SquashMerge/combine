@@ -1,6 +1,8 @@
 import { Channel, invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { ModelError } from '../model/ids';
+import { IMAGE_PASTE_WAIT_TIMEOUT_MS } from '../model/imagePaste';
 import { parseDataFrame, parseTerminalStreamEvent } from '../model/terminal';
+import { TerminalActionError } from '../model/terminalActions';
 import {
   TERMINAL_ACK_COMMAND,
   TERMINAL_ATTACH_COMMAND,
@@ -10,12 +12,14 @@ import {
   TERMINAL_FOCUS_COMMAND,
   TERMINAL_INPUT_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
+  TERMINAL_PASTE_IMAGE_COMMAND,
   TERMINAL_REGISTER_PAGE_COMMAND,
   TERMINAL_REQUEST_OWNERSHIP_COMMAND,
   TERMINAL_RESIZE_COMMAND,
   TERMINAL_RESUME_COMMAND,
   TERMINAL_SET_DISPLAY_COMMAND,
 } from './names';
+import { type TerminalActionRequester, createTerminalActionRequester } from './terminalActions';
 import type { TerminalPort, TerminalStream, TerminalStreamListener } from './terminalPort';
 
 async function invoke<T = unknown>(
@@ -49,7 +53,11 @@ function releaseChannel(channel: Channel<unknown>): void {
   (channel as unknown as { cleanupCallback?: () => void }).cleanupCallback?.();
 }
 
-function createStream(stream: string): TerminalStream {
+function createStream(
+  stream: string,
+  hostId: string,
+  requester: TerminalActionRequester,
+): TerminalStream {
   return {
     async attach(terminal, options, instance) {
       await invoke(TERMINAL_ATTACH_COMMAND, { stream, terminal, options, instance });
@@ -96,6 +104,23 @@ function createStream(stream: string): TerminalStream {
     async requestOwnership(attachment, ifVacant) {
       await invoke(TERMINAL_REQUEST_OWNERSHIP_COMMAND, { stream, attachment, ifVacant });
     },
+    async pasteImage(attachment, format, bytes) {
+      const reply = await requester.request(
+        hostId,
+        () =>
+          invoke(TERMINAL_PASTE_IMAGE_COMMAND, bytes, {
+            headers: {
+              'Combine-Stream': stream,
+              'Combine-Attachment': attachment,
+              'Combine-Image-Format': format,
+            },
+          }),
+        IMAGE_PASTE_WAIT_TIMEOUT_MS,
+      );
+      if (reply.kind === 'image_pasted') return reply.path;
+      if (reply.kind === 'error') throw new TerminalActionError(reply.code, reply.message);
+      throw new TerminalActionError(null, 'Unexpected reply from the host.');
+    },
     async close() {
       await invoke(TERMINAL_CLOSE_STREAM_COMMAND, { stream });
     },
@@ -136,6 +161,7 @@ export function startTerminalPage(): TerminalPage {
 
 /** The port for `page`'s document. Every open waits for the page's registration and names it. */
 export function createTauriTerminalPort(page: TerminalPage): TerminalPort {
+  const requester = createTerminalActionRequester();
   return {
     async openStream(hostId, listener: TerminalStreamListener) {
       const channel = new Channel<unknown>();
@@ -169,7 +195,7 @@ export function createTauriTerminalPort(page: TerminalPage): TerminalPort {
         releaseChannel(channel);
         throw error;
       }
-      return createStream(stream);
+      return createStream(stream, hostId, requester);
     },
   };
 }

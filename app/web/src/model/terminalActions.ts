@@ -62,6 +62,7 @@ export type TerminalActionEvent =
   | { kind: 'ended'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
   | { kind: 'removed'; hostId: string; request: DecimalU64; space: string; terminal: TermId }
   | { kind: 'prompt_sent'; hostId: string; request: DecimalU64; outcome: PromptOutcome }
+  | { kind: 'image_pasted'; hostId: string; request: DecimalU64; path: string }
   | {
       kind: 'subscription_ended';
       hostId: string;
@@ -98,6 +99,13 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
       }
       return { kind: 'prompt_sent', hostId, request: parseDecimalU64(r['request']), outcome };
     }
+    case 'image_pasted':
+      return {
+        kind: 'image_pasted',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        path: str(r['path'], 'terminal action event.path'),
+      };
     case 'subscription_ended': {
       const ended = r['ended'];
       if (typeof ended !== 'boolean') throw new ModelError('terminal action event.ended must be a boolean');
@@ -122,7 +130,7 @@ export function parseTerminalActionEvent(json: unknown): TerminalActionEvent {
       return { kind: 'disconnected', hostId };
     default:
       throw new ModelError(
-        'terminal action event.kind must be "ended", "removed", "prompt_sent", "subscription_ended", "error" or "disconnected"',
+        'terminal action event.kind must be "ended", "removed", "prompt_sent", "image_pasted", "subscription_ended", "error" or "disconnected"',
       );
   }
 }

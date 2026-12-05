@@ -17,6 +17,7 @@ import {
   type TerminalSize,
   type TerminalStreamEvent,
 } from '../../src/model/terminal';
+import type { ImageFormat } from '../../src/model/imagePaste';
 import { DEFAULT_LOOK, displayColours } from '../../src/model/look';
 import { DEFAULT_CELL, displayFrom } from '../../src/renderers/terminal/geometry';
 
@@ -37,6 +38,7 @@ export type SentCommand =
   | { op: 'focus'; attachment: DecimalU64 }
   | { op: 'setDisplay'; attachment: DecimalU64; display: Display }
   | { op: 'requestOwnership'; attachment: DecimalU64; ifVacant: DecimalU64 | null }
+  | { op: 'pasteImage'; attachment: DecimalU64; format: ImageFormat; bytes: Uint8Array }
   | { op: 'close' };
 
 export type CommandOp = SentCommand['op'];
@@ -53,6 +55,8 @@ export class MemoryTerminalStream implements TerminalStream {
   readonly sent: SentCommand[] = [];
   private open = true;
   private readonly plans = new Map<CommandOp, Plan[]>();
+  /** The path `pasteImage` resolves with. */
+  pastedPath = '/tmp/combine-paste-1.png';
 
   constructor(
     readonly hostId: HostId,
@@ -128,6 +132,10 @@ export class MemoryTerminalStream implements TerminalStream {
   }
   requestOwnership(attachment: DecimalU64, ifVacant: DecimalU64 | null): Promise<void> {
     return this.record({ op: 'requestOwnership', attachment, ifVacant });
+  }
+  async pasteImage(attachment: DecimalU64, format: ImageFormat, bytes: Uint8Array): Promise<string> {
+    await this.record({ op: 'pasteImage', attachment, format, bytes });
+    return this.pastedPath;
   }
   close(): Promise<void> {
     const result = this.record({ op: 'close' });

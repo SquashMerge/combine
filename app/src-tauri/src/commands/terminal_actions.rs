@@ -46,6 +46,11 @@ pub enum IpcTerminalActionEvent {
         request: DecimalU64,
         outcome: PromptOutcome,
     },
+    ImagePasted {
+        host_id: String,
+        request: DecimalU64,
+        path: String,
+    },
     SubscriptionEnded {
         host_id: String,
         request: DecimalU64,
@@ -83,6 +88,11 @@ pub fn reply_event(host_id: &HostId, reply: TerminalActionReply) -> IpcTerminalA
             host_id,
             request: sent.request.into(),
             outcome: sent.outcome,
+        },
+        TerminalActionReply::ImagePasted(pasted) => IpcTerminalActionEvent::ImagePasted {
+            host_id,
+            request: pasted.request.into(),
+            path: pasted.path,
         },
         TerminalActionReply::SubscriptionEnded(ended) => {
             IpcTerminalActionEvent::SubscriptionEnded {
@@ -244,7 +254,7 @@ mod tests {
     use std::sync::Arc;
 
     use combine_protocol::{
-        PromptSent, RequestId, SubscriptionEnded, TerminalEnded, TerminalRemoved,
+        ImagePasted, PromptSent, RequestId, SubscriptionEnded, TerminalEnded, TerminalRemoved,
     };
     use serde_json::Value;
 
@@ -315,6 +325,18 @@ mod tests {
                 ),
             ),
             (
+                "image_pasted",
+                reply_event(
+                    &host,
+                    TerminalActionReply::ImagePasted(ImagePasted {
+                        request: RequestId(9_007_199_254_741_001),
+                        path:
+                            "/Users/me/.local/state/herdr-core/default/files/t7/combine-paste-1.png"
+                                .to_string(),
+                    }),
+                ),
+            ),
+            (
                 "subscription_ended",
                 reply_event(
                     &host,
@@ -357,6 +379,7 @@ mod tests {
                 "disconnected",
                 "ended",
                 "error",
+                "image_pasted",
                 "prompt_sent",
                 "removed",
                 "subscription_ended"

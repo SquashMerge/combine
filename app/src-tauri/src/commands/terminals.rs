@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use combine_protocol::{
     Ack, AttachRequestOptions, AttachmentId, AutomaticReply, ClientMessage, CloseReason, Cursor,
-    DaemonMessage, Data, Detach, Display, Epoch, ErrorCode, Fidelity, Focus, HostId, Input,
-    OwnershipGeneration, RequestOwnership, Resize, SetDisplay, TermId,
+    DaemonMessage, Data, Detach, Display, Epoch, ErrorCode, Fidelity, Focus, HostId, ImageFormat,
+    Input, OwnershipGeneration, RequestOwnership, Resize, SetDisplay, TermId,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -269,6 +269,7 @@ const STREAM_HEADER: &str = "Combine-Stream";
 const ATTACHMENT_HEADER: &str = "Combine-Attachment";
 const EPOCH_HEADER: &str = "Combine-Epoch";
 const OWNERSHIP_GENERATION_HEADER: &str = "Combine-Ownership-Generation";
+const IMAGE_FORMAT_HEADER: &str = "Combine-Image-Format";
 
 fn forward_error(error: ForwardError) -> String {
     match error {
@@ -336,6 +337,25 @@ fn automatic_reply_message(
         bytes: raw_body(body)?,
     };
     Ok((stream, ClientMessage::AutomaticReply(reply)))
+}
+
+/// The stream, the attachment, the format and the image bytes of a raw-body
+/// `terminal_paste_image` request. A format other than `png` or `jpeg` is `malformed`.
+fn paste_image_request(
+    headers: &HeaderMap,
+    body: &InvokeBody,
+) -> Result<(StreamId, AttachmentId, ImageFormat, Vec<u8>), String> {
+    let stream = StreamId(header(headers, STREAM_HEADER)?);
+    let attachment = AttachmentId(header(headers, ATTACHMENT_HEADER)?);
+    let format = match headers
+        .get(IMAGE_FORMAT_HEADER)
+        .and_then(|value| value.to_str().ok())
+    {
+        Some("png") => ImageFormat::Png,
+        Some("jpeg") => ImageFormat::Jpeg,
+        _ => return Err(MALFORMED.to_string()),
+    };
+    Ok((stream, attachment, format, raw_body(body)?))
 }
 
 fn send(service: &HostsService, stream: StreamId, message: ClientMessage) -> Result<(), String> {
@@ -607,6 +627,24 @@ pub fn terminal_automatic_reply(
     send(&service, stream, message)
 }
 
+/// An image pasted into the terminal an attachment holds: the body is the image, and the
+/// headers name the stream, the attachment and the format. It returns the request ID, a decimal
+/// string. The answer arrives as a `terminal-actions` event: `image_pasted` with the path, or a
+/// refusal.
+#[tauri::command]
+pub fn terminal_paste_image(
+    service: State<'_, HostsService>,
+    request: Request<'_>,
+) -> Result<DecimalU64, String> {
+    let (stream, attachment, format, bytes) =
+        paste_image_request(request.headers(), request.body())?;
+    service
+        .attachments()
+        .paste_image(&service.outbound(), stream, attachment, format, bytes)
+        .map(DecimalU64::from)
+        .map_err(forward_error)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -671,6 +709,7 @@ mod tests {
         for message in [
             json!({"type": "terminal_ended", "request": 1, "space": "/work", "terminal": "hc:t1"}),
             json!({"type": "terminal_removed", "request": 2, "space": "/work", "terminal": "hc:t1"}),
+            json!({"type": "image_pasted", "request": 3, "path": "/tmp/combine-paste-1.png"}),
         ] {
             assert_eq!(IpcTerminalEvent::from_message(&decode(&message)), None);
         }
@@ -860,6 +899,7 @@ mod tests {
             ("terminalRequestOwnership", "terminal_request_ownership"),
             ("terminalInput", "terminal_input"),
             ("terminalAutomaticReply", "terminal_automatic_reply"),
+            ("terminalPasteImage", "terminal_paste_image"),
         ];
         for (key, name) in ours {
             assert_eq!(commands[key], name, "{key}");
@@ -1110,6 +1150,49 @@ mod tests {
     }
 
     #[test]
+    fn paste_image_reads_its_headers_and_raw_body() {
+        let png = [
+            ("Combine-Stream", "7"),
+            ("Combine-Attachment", "9"),
+            ("Combine-Image-Format", "png"),
+        ];
+        let (stream, attachment, format, bytes) =
+            paste_image_request(&headers(&png), &raw(b"\x89PNG")).expect("paste");
+        assert_eq!(stream, StreamId(7));
+        assert_eq!(attachment, AttachmentId(9));
+        assert_eq!(format, ImageFormat::Png);
+        assert_eq!(bytes, b"\x89PNG");
+        let jpeg = [png[0], png[1], ("Combine-Image-Format", "jpeg")];
+        let parsed = paste_image_request(&headers(&jpeg), &raw(b"j")).expect("jpeg");
+        assert_eq!(parsed.2, ImageFormat::Jpeg);
+        for skipped in 0..png.len() {
+            let partial: Vec<_> = png
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != skipped)
+                .map(|(_, pair)| *pair)
+                .collect();
+            assert_eq!(
+                paste_image_request(&headers(&partial), &raw(b"i")).map(|_| ()),
+                Err("malformed".to_string()),
+                "without header {skipped}"
+            );
+        }
+        for bad in ["gif", "PNG", "", "image/png"] {
+            let named = [png[0], png[1], ("Combine-Image-Format", bad)];
+            assert_eq!(
+                paste_image_request(&headers(&named), &raw(b"i")).map(|_| ()),
+                Err("malformed".to_string()),
+                "format {bad:?}"
+            );
+        }
+        assert_eq!(
+            paste_image_request(&headers(&png), &InvokeBody::Json(json!([1]))).map(|_| ()),
+            Err("malformed".to_string())
+        );
+    }
+
+    #[test]
     fn automatic_reply_needs_all_four_headers() {
         let all = [
             ("Combine-Stream", "1"),
@@ -1313,6 +1396,7 @@ mod arguments {
                 terminal_request_ownership,
                 terminal_input,
                 terminal_automatic_reply,
+                terminal_paste_image,
             ])
             .build(mock_context(noop_assets()))
             .expect("a mock app");
@@ -1361,6 +1445,7 @@ mod arguments {
             "terminal_register_page" => Ok(Value::Null),
             "terminal_open_stream" => Ok(json!("1")),
             "terminal_close_stream" => Ok(Value::Null),
+            "terminal_paste_image" => Err(json!("unknown stream")),
             _ => Err(json!("unknown stream")),
         }
     }
