@@ -3,6 +3,7 @@
 Status: **draft, revised with the owner's decisions of 2026-11-29 and opencode's reviews** (#107, `.reviews/opencode-159.md` and `opencode-160.md`). No code. Based on SPEC rev 48 (main 5cfc914).
 - **Settled:** the decisions listed in section 14.
 - **Starting values:** the shapes, fields and caps elsewhere, which stay open to the owner's reaction before they go into SPEC.
+- **Superseded in part** by `kinds-and-groups.md` (#214): groups are plugins, M4's detail and diff record types, and kinds that arrive as plugin files (its section 16).
 
 #107 left one thing open: the concrete shape of what a loader returns for the common record types, including the envelope, the fields each type requires, paging, freshness and errors. This draft proposes those. It also covers:
 - the config parameters a plugin panel type declares (#141);
