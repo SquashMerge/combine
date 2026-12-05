@@ -11,6 +11,9 @@ pub const MAX_DATA_CHUNK: usize = 1_048_551;
 /// The most bytes in one typed-input frame (the cap less the kind byte and the
 /// 8-byte header).
 pub const MAX_INPUT_CHUNK: usize = 1_048_567;
+/// The most bytes in one image data frame (the cap less the kind byte and the
+/// 8-byte header).
+pub const MAX_IMAGE_CHUNK: usize = 1_048_567;
 /// The most bytes in one automatic-reply frame.
 pub const MAX_AUTOMATIC_REPLY: usize = 1_048_551;
 /// The most bytes of a `BadJson` detail or an `UnknownMessageType` name that a
@@ -21,6 +24,7 @@ pub(crate) const KIND_CONTROL: u8 = 1;
 pub(crate) const KIND_DATA: u8 = 2;
 pub(crate) const KIND_INPUT: u8 = 3;
 pub(crate) const KIND_AUTOMATIC_REPLY: u8 = 4;
+pub(crate) const KIND_IMAGE_DATA: u8 = 5;
 
 const PREFIX: usize = 4;
 

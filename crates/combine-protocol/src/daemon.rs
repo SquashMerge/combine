@@ -76,16 +76,18 @@ pub enum ErrorCode {
     /// The daemon couldn't decode a client frame. The daemon closes.
     Malformed,
     /// Sent in place of `attached` for a terminal the backend doesn't have, and
-    /// for an `end_terminal`, `remove_terminal`, `send_prompt` or
-    /// `end_subscription` naming a terminal the space or host doesn't list.
+    /// for an `end_terminal`, `remove_terminal`, `send_prompt`, `paste_image`
+    /// or `end_subscription` naming a terminal the space or host doesn't list.
     UnknownTerminal,
     /// The backend couldn't attach. Sent in place of `attached`.
     AttachFailed,
-    /// The connection doesn't hold that attachment.
+    /// The connection doesn't hold that attachment. Also answers a `paste_image`
+    /// naming an attachment that isn't live.
     UnknownAttachment,
     /// A `resize` with an older ownership generation.
     StaleGeneration,
-    /// The attachment is `observe`, and the message needs an input half.
+    /// The attachment is `observe`, and the message (an `input` or a
+    /// `paste_image`) needs an input half.
     WatchOnly,
     /// A well-formed message the daemon refuses, for example 0 columns.
     InvalidRequest,
@@ -117,7 +119,7 @@ pub enum ErrorCode {
     BackendMismatch,
     /// A remove_terminal named a terminal whose program still runs; nothing was removed.
     StillRunning,
-    /// The backend refused an end_terminal or remove_terminal because the terminal is another machine's.
+    /// The backend refused an end_terminal, remove_terminal or paste_image because the terminal is another machine's.
     RemoteTerminal,
     /// A `get_panel_result` named a result that is no longer the panel's current one.
     ResultGone,
@@ -129,12 +131,16 @@ pub enum ErrorCode {
     /// Combine can't write the project's files, so a `save_setting` wrote nothing anywhere.
     ReadOnly,
     /// A `send_prompt` the terminal's backend or agent can't take: the backend can't type a
-    /// prompt, or the agent isn't one verified to submit a multi-line paste once.
+    /// prompt, or the agent isn't one verified to submit a multi-line paste once. Also a
+    /// `paste_image` the host's backend can't write a file for.
     NotSupported,
     /// A `send_prompt` naming a terminal that reports no agent status.
     NoAgentStatus,
     /// A `send_prompt` naming a terminal that already has a send in flight; nothing was typed.
     TerminalBusy,
+    /// A `paste_image` from an attachment that isn't the terminal's input owner;
+    /// nothing was written.
+    NotOwner,
     /// Anything else.
     Internal,
 }
@@ -382,6 +388,15 @@ pub struct PromptSent {
     pub outcome: PromptOutcome,
 }
 
+/// The image was written beside the terminal, answering a `paste_image` with
+/// that `request`. `path` is where the terminal's host put it. It is control
+/// traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePasted {
+    pub request: RequestId,
+    pub path: String,
+}
+
 /// The terminal's subscription is ended, answering an `end_subscription` with
 /// that `request`. `ended` is false when it had none. It is control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,6 +550,7 @@ pub enum DaemonMessage {
     TerminalEnded(TerminalEnded),
     TerminalRemoved(TerminalRemoved),
     PromptSent(PromptSent),
+    ImagePasted(ImagePasted),
     SubscriptionEnded(SubscriptionEnded),
     McpOpened(McpOpened),
     /// One JSON-RPC message from the daemon's MCP server.
@@ -578,6 +594,7 @@ impl DaemonMessage {
             Self::TerminalEnded(_) => "terminal_ended",
             Self::TerminalRemoved(_) => "terminal_removed",
             Self::PromptSent(_) => "prompt_sent",
+            Self::ImagePasted(_) => "image_pasted",
             Self::SubscriptionEnded(_) => "subscription_ended",
             Self::McpOpened(_) => "mcp_opened",
             Self::Mcp(_) => "mcp",
@@ -620,7 +637,7 @@ impl DaemonMessage {
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
     /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
     /// `panel_created`, `setting_saved`, `space_plugins`, `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
-    /// `prompt_sent`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead of output.
+    /// `prompt_sent`, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {
         match self {
             Self::Gap(gap) if gap.request.is_none() => Some(gap.attachment),

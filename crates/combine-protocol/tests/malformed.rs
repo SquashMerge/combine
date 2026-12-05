@@ -135,7 +135,7 @@ fn reader_rejects_oversize_length_before_reading_payload() {
 
 #[test]
 fn unknown_kinds_are_typed_errors() {
-    for kind in [0u8, 5, 6, 127, 255] {
+    for kind in [0u8, 6, 7, 127, 255] {
         let buf = frame(kind, &[0; 24]);
         let expected = Err(DecodeError::UnknownKind { kind });
         assert_eq!(
@@ -157,7 +157,7 @@ fn kinds_from_the_other_direction_are_unknown() {
         ClientMessage::decode(&frame(2, &[0; 24])),
         Err(DecodeError::UnknownKind { kind: 2 })
     );
-    for kind in [3, 4] {
+    for kind in [3, 4, 5] {
         assert_eq!(
             DaemonMessage::decode(&frame(kind, &[0; 24])),
             Err(DecodeError::UnknownKind { kind })
@@ -172,7 +172,7 @@ fn every_kind_byte_fails_cleanly() {
         let client = ClientMessage::decode(&buf);
         match kind {
             1 => assert!(is_bad_json(client), "client kind {kind}"),
-            3 | 4 => assert!(client.is_ok(), "client kind {kind}"),
+            3..=5 => assert!(client.is_ok(), "client kind {kind}"),
             _ => assert_eq!(client, Err(DecodeError::UnknownKind { kind })),
         }
         let daemon = DaemonMessage::decode(&buf);
@@ -210,6 +210,14 @@ fn short_binary_payloads_are_typed_errors() {
             kind: 4,
             needed: 24,
             actual: 23
+        })
+    );
+    assert_eq!(
+        ClientMessage::decode(&frame(5, &[0; 7])),
+        Err(DecodeError::ShortPayload {
+            kind: 5,
+            needed: 8,
+            actual: 7
         })
     );
 }
@@ -607,6 +615,23 @@ fn oversize_messages_are_encode_errors() {
         reply(MAX_AUTOMATIC_REPLY + 1).encode(),
         Err(EncodeError::FrameTooLarge { .. })
     ));
+    let image = |len| {
+        ClientMessage::ImageData(ImageData {
+            request: RequestId(7),
+            bytes: vec![0; len],
+        })
+    };
+    assert_eq!(
+        image(MAX_IMAGE_CHUNK).encode().unwrap().len(),
+        4 + (1 << 20)
+    );
+    assert_eq!(
+        image(MAX_IMAGE_CHUNK + 1).encode(),
+        Err(EncodeError::FrameTooLarge {
+            length: (1 << 20) + 1,
+            max: MAX_FRAME_LEN
+        })
+    );
     let error = DaemonMessage::Error(ErrorMessage {
         code: ErrorCode::Internal,
         message: "x".repeat(1 << 20),

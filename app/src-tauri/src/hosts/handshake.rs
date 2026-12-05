@@ -118,6 +118,7 @@ fn code_name(code: ErrorCode) -> &'static str {
         ErrorCode::NotSupported => "not_supported",
         ErrorCode::NoAgentStatus => "no_agent_status",
         ErrorCode::TerminalBusy => "terminal_busy",
+        ErrorCode::NotOwner => "not_owner",
         ErrorCode::Internal => "internal",
     }
 }
@@ -296,6 +297,13 @@ mod tests {
             let code: ErrorCode = serde_json::from_str(&format!("\"{name}\"")).expect("decode");
             assert_eq!(code_name(code), name);
         }
+    }
+
+    #[test]
+    fn the_v17_codes_have_their_wire_names() {
+        assert_eq!(code_name(ErrorCode::NotOwner), "not_owner");
+        let code: ErrorCode = serde_json::from_str("\"not_owner\"").expect("decode");
+        assert_eq!(code_name(code), "not_owner");
     }
 
     #[test]
