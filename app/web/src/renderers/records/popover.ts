@@ -341,7 +341,7 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
           return row;
         }),
       );
-      if (wanted !== null) {
+      if (wanted !== null && held !== null) {
         const same = `${wanted.direction < 0 ? 'up' : 'down'}:${wanted.id}`;
         const other = `${wanted.direction < 0 ? 'down' : 'up'}:${wanted.id}`;
         if (!focusById(same)) focusById(other);

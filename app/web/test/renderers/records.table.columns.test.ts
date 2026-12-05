@@ -3,6 +3,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseDescriptor, parseResult } from '../../src/model/records';
 import { TableSession } from '../../src/model/tableSession';
 import { renderRecords } from '../../src/renderers/records/render';
+import { tableColumns, tableRow } from '../../src/model/records';
+import type { JsonObject } from '../../src/model/records';
+import type { TableDraw } from '../../src/model/tableSession';
+import { rowIdentities } from '../../src/model/tableView';
+import { drawTable } from '../../src/renderers/records/table';
 import { stubCanvas } from '../support/canvas';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
@@ -140,6 +145,17 @@ describe('the column chooser', () => {
     ]);
   });
 
+  it('a_move_does_not_take_focus_when_it_was_not_in_the_chooser', async () => {
+    const root = await draw(DESCRIPTOR, SAMPLE);
+    openChooser(root);
+    const outside = document.createElement('input');
+    document.body.append(outside);
+    outside.focus();
+    fireEvent.click(move('Name', 'down'));
+    expect(headerLabels(root)).toEqual(['Status', 'Name', 'N']);
+    expect(document.activeElement).toBe(outside);
+  });
+
   it('a_filtered_column_is_named_so_in_the_chooser', async () => {
     const session = new TableSession<DocumentFragment>(() => undefined);
     session.seed({ version: 1, filters: { status: { values: ['Done'] } } });
@@ -224,6 +240,38 @@ describe('resizing columns', () => {
     // Status: the header gives 6 * 8 + 48 = 96, the cells 4 * 8 + 16 = 48.
     fireEvent.doubleClick(separator(root, 'Status'));
     expect(template(root)).toBe('600px 96px 56px');
+  });
+
+  it('fit_after_an_in_place_update_measures_the_current_cells', () => {
+    stubCanvas();
+    const build = (records: JsonObject[]): TableDraw => {
+      const descriptor = parseDescriptor(DESCRIPTOR);
+      if (descriptor === null) throw new Error('bad fixture');
+      const columns = tableColumns(descriptor, records);
+      const rows = records.map((r) => tableRow(descriptor, columns, r));
+      return { columns, rows, keys: rowIdentities(records, rows), nowMs: NOW };
+    };
+    const first = build([record(1, 'Done', 'ab')]);
+    const table = drawTable(first.columns, first.rows, { onOpen: () => undefined, nowMs: NOW, keys: first.keys });
+    const mount = document.createElement('div');
+    mount.append(table.root);
+    document.body.append(mount);
+    table.update(build([record(1, 'Done', 'x'.repeat(30))]));
+    // The header gives 4 * 8 + 48 = 80; the cell gives 30 * 8 + 16 = 256.
+    fireEvent.doubleClick(separator(mount, 'Name'));
+    expect(template(mount)).toBe('256px minmax(8rem, 1fr) minmax(8rem, 1fr)');
+    table.update(build([record(1, 'Done', 'y'.repeat(20))]));
+    fireEvent.keyDown(separator(mount, 'Name'), { key: 'Enter' });
+    expect(template(mount)).toBe('176px minmax(8rem, 1fr) minmax(8rem, 1fr)');
+  });
+
+  it('a_plain_click_on_a_separator_stores_nothing', async () => {
+    const saved = vi.fn();
+    const root = await draw(DESCRIPTOR, SAMPLE, new TableSession<DocumentFragment>(saved));
+    const handle = separator(root, 'Name');
+    fireEvent.pointerDown(handle, { clientX: 50 });
+    fireEvent.pointerUp(handle, { clientX: 50 });
+    expect(saved).not.toHaveBeenCalled();
   });
 
   it('fit_adds_room_for_a_state_cells_glyph', async () => {
@@ -322,6 +370,9 @@ describe('stored state and the table kinds', () => {
       expect(columnsButton(root)).toBeTruthy();
       expect(root.querySelectorAll('[role="separator"]')).toHaveLength(headers.length);
       expect(headers.length).toBeGreaterThan(0);
+      const handle = root.querySelector('.records-resize') as HTMLElement;
+      fireEvent.keyDown(handle, { key: 'ArrowRight' });
+      expect(handle.getAttribute('aria-valuenow')).toBe('136');
       root.remove();
     }
   });

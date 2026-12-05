@@ -29,6 +29,7 @@ import {
   markWidth,
   measuredWidth,
   resizeHandle,
+  resizeName,
   template,
   textMeasurer,
 } from './columns';
@@ -173,8 +174,11 @@ export function drawTable(
     }
   }
 
-  function fitColumn(column: Column): void {
-    const index = draw.columns.indexOf(column);
+  /** Fits the column with this id as the current draw has it: its label and its cells. */
+  function fitColumn(id: string): void {
+    const index = draw.columns.findIndex((c) => c.id === id);
+    const column = draw.columns[index];
+    if (column === undefined) return;
     const measure = textMeasurer(root);
     let widest = measure(displayCell(column.label)) + HEADER_ROOM;
     draw.rows.forEach((row, r) => {
@@ -195,6 +199,7 @@ export function drawTable(
         header.column = shown[i] as Column;
         const label = header.node.firstElementChild;
         if (label !== null) label.textContent = displayCell(header.column.label);
+        header.handle.setAttribute('aria-label', resizeName(header.column));
       });
     } else buildHeaders();
     root.style.setProperty('--records-columns', String(shown.length));
@@ -222,7 +227,7 @@ export function drawTable(
           else applyTemplate({ id: column.id, px });
         },
         commit: (px) => change(withWidth(view(), column.id, px), 'update'),
-        fit: () => fitColumn(column),
+        fit: () => fitColumn(column.id),
       });
       node.append(el('span', 'records-header-label', column.label), mark, button, handle);
       node.addEventListener('click', (event) => {

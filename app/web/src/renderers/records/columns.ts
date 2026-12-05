@@ -94,7 +94,7 @@ export function resizeHandle(column: Column, hooks: ResizeHooks): HTMLElement {
   handle.tabIndex = 0;
   handle.dataset.focusId = `resize:${column.id}`;
 
-  let drag: { startX: number; startWidth: number; width: number } | null = null;
+  let drag: { startX: number; startWidth: number; width: number; moved: boolean } | null = null;
 
   for (const type of ['click', 'dblclick']) {
     handle.addEventListener(type, (event) => event.stopPropagation());
@@ -102,19 +102,20 @@ export function resizeHandle(column: Column, hooks: ResizeHooks): HTMLElement {
   handle.addEventListener('pointerdown', (event) => {
     event.stopPropagation();
     const start = hooks.width();
-    drag = { startX: event.clientX, startWidth: start, width: start };
+    drag = { startX: event.clientX, startWidth: start, width: start, moved: false };
     handle.setPointerCapture?.(event.pointerId);
   });
   handle.addEventListener('pointermove', (event) => {
     if (drag === null) return;
     drag.width = drag.startWidth + event.clientX - drag.startX;
+    drag.moved = true;
     hooks.preview(drag.width);
   });
   handle.addEventListener('pointerup', () => {
     if (drag === null) return;
-    const { width } = drag;
+    const { width, moved } = drag;
     drag = null;
-    hooks.commit(width);
+    if (moved) hooks.commit(width);
   });
   handle.addEventListener('pointercancel', () => {
     if (drag === null) return;
