@@ -294,7 +294,9 @@ impl Env {
         watch(&mut probe, 1);
         let deadline = Instant::now() + LISTED;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("the daemon never listed {what} within {LISTED:?}");
+            };
             match probe.recv_within(left) {
                 Some(message) if done(&message) => return,
                 Some(_) => {}
@@ -1127,10 +1129,22 @@ fn status_only_changes_wait_and_other_pushes_go_at_once() {
 
     env.control
         .set_agent(&term, Some(status(AgentState::Error)));
+    // Once the daemon has the error, time the answer to request 9 alone: the held-back
+    // status-only push may arrive first, and it neither passes nor fails the check.
+    env.wait_listed("the error status", |t| {
+        first_agent(t).is_some_and(|agent| agent.state == WireState::Error)
+    });
     let asked = Instant::now();
     watch(&mut client, 9);
-    let (arrived, terminals) = terminals_timed(&client, WAIT).expect("no answer");
-    assert_eq!(terminals.request, Some(RequestId(9)));
+    let (arrived, terminals) = loop {
+        let left = (asked + WAIT)
+            .checked_duration_since(Instant::now())
+            .expect("no answer to request 9");
+        let (arrived, terminals) = terminals_timed(&client, left).expect("no answer to request 9");
+        if terminals.request == Some(RequestId(9)) {
+            break (arrived, terminals);
+        }
+    };
     assert!(arrived.saturating_duration_since(asked) <= ARRIVES);
     assert_eq!(first_agent(&terminals).unwrap().state, WireState::Error);
 }
