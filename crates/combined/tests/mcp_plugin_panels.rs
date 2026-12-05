@@ -1439,6 +1439,7 @@ fn hold_workers(
                         allowed_cli: None,
                         events: combined::ports::LoaderEvents::default(),
                         may_stream: false,
+                        record_schema: None,
                     },
                 ))
             })

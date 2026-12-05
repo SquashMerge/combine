@@ -319,6 +319,17 @@ fn combined_connect_attach_replay_resume_on_herdr_core() {
 }
 
 #[test]
+fn image_paste_through_the_daemon_on_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    daemon_lane::run(
+        "image_paste_through_the_daemon_on_herdr_core",
+        daemon_lane::paste_image,
+    );
+}
+
+#[test]
 fn two_panels_recover_across_a_herdr_core_restart() {
     if herdr_core_target::lane().is_err() {
         return;
@@ -367,6 +378,99 @@ fn event_delivery_never_submits_into_blocked_on_herdr_core() {
     );
     if let Verdict::Fail(failure) = verdict {
         panic!("{line}\n{}", failure.message);
+    }
+}
+
+/// Bytes of a deterministic pattern, so a file read back can be compared with what was put.
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    let mut next = seed;
+    (0..len)
+        .map(|_| {
+            next = next.wrapping_mul(31).wrapping_add(17);
+            next
+        })
+        .collect()
+}
+
+/// `terminal.put` through the adapter: each file lands under the lane's root, beside its own
+/// terminal, with the bytes put; a taken name gets a suffix; another terminal gets another folder.
+async fn image_put_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
+    let backend = target.backend();
+    if !backend.capabilities().file_put {
+        return Err("the core has no terminal.put".to_string());
+    }
+    let a = spawn_one(target, backend.as_ref(), "put-a").await;
+    let b = spawn_one(target, backend.as_ref(), "put-b").await;
+    let root = target
+        .lane_root()
+        .canonicalize()
+        .map_err(|error| format!("the lane root: {error}"))?;
+    let name = "combine-paste-1.png";
+    let big = pattern(8_000_000, 3);
+    let small = pattern(1_024, 9);
+    let other = pattern(1_024, 21);
+    let puts = [
+        (&a, &big, backend.put_file(&a, name, &big).await),
+        (&a, &small, backend.put_file(&a, name, &small).await),
+        (&b, &other, backend.put_file(&b, name, &other).await),
+    ];
+    let mut landed = Vec::new();
+    for (term, bytes, result) in puts {
+        let put = result.map_err(|error| format!("put on {}: {error}", term.0))?;
+        if put.bytes != bytes.len() as u64 {
+            return Err(format!(
+                "the core counted {} bytes of {}",
+                put.bytes,
+                bytes.len()
+            ));
+        }
+        let path = std::path::Path::new(&put.path)
+            .canonicalize()
+            .map_err(|error| format!("the file {}: {error}", put.path))?;
+        if !path.starts_with(&root) {
+            return Err(format!("{} is not under the lane root", path.display()));
+        }
+        if std::fs::read(&path).map_err(|error| error.to_string())? != *bytes {
+            return Err(format!("{} differs from what was put", path.display()));
+        }
+        landed.push(path);
+    }
+    if landed[0].parent() != landed[1].parent() {
+        return Err("one terminal's files are in different folders".to_string());
+    }
+    if landed[0].parent() == landed[2].parent() {
+        return Err("two terminals share a folder".to_string());
+    }
+    let taken = landed[1]
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if taken == name || !taken.starts_with("combine-paste-1") || !taken.ends_with(".png") {
+        return Err(format!("the taken name came back as {taken:?}"));
+    }
+    backend.kill(&a).await.map_err(|error| error.to_string())?;
+    backend.kill(&b).await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[test]
+fn image_put_lands_beside_the_terminal_on_herdr_core() {
+    if herdr_core_target::lane().is_err() {
+        return;
+    }
+    let mut target = HerdrCoreTarget::from_lane();
+    let outcome = HerdrCoreTarget::block_on(image_put_scenario(&mut target));
+    let verdict = match &outcome {
+        Ok(()) => Verdict::Pass,
+        Err(reason) => Verdict::Fail(contract::Failure::new("image_put", reason.clone())),
+    };
+    let line = record(
+        "image_put_lands_beside_the_terminal_on_herdr_core",
+        &target.describe(),
+        &verdict,
+    );
+    if let Err(reason) = outcome {
+        panic!("{line}\n{reason}");
     }
 }
 

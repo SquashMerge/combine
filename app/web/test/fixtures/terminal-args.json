@@ -78,6 +78,9 @@
         "Combine-Epoch": "1",
         "Combine-Ownership-Generation": "5"
       }
+    },
+    "terminal_paste_image": {
+      "headers": { "Combine-Stream": "9", "Combine-Attachment": "4", "Combine-Image-Format": "png" }
     }
   }
 }

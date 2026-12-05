@@ -20,7 +20,7 @@ mod wall_clock;
 pub use backend::Half;
 pub use backend::{
     AttachEvent, AttachEvents, AttachOptions, Attachment, BackendError, BackendResult, Blocked,
-    Capabilities, PromptOutcome, TerminalBackend,
+    Capabilities, PromptOutcome, PutResult, TerminalBackend,
 };
 pub use caller_identity::CallerIdentity;
 pub use cli_sources::{
@@ -40,10 +40,11 @@ pub use host_trust::{
 };
 pub use loader_engine::{
     LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure, LoaderOutput, LoaderRequest,
-    LoaderRun, RecentEvent, RunErrorCode, RunFence, StreamRequest, Trace, TraceEntry, TraceKind,
-    TraceOutcome, TriggerContext, ENGINE_CONCURRENCY, LINES_PLACES, LINES_RECORDS_MAX,
-    LINES_TIME_LIMIT_MS, LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES, LOADER_PARAMS_MAX_BYTES,
-    LOADER_SOURCE_MAX_BYTES, LOADER_WORKERS, TRACE_MAX_BYTES, TRACE_MAX_ENTRIES,
+    LoaderRun, RecentEvent, RecordRefusal, RecordSchema, RunErrorCode, RunFence, StreamRequest,
+    Trace, TraceEntry, TraceKind, TraceOutcome, TriggerContext, ENGINE_CONCURRENCY, LINES_PLACES,
+    LINES_RECORDS_MAX, LINES_TIME_LIMIT_MS, LINES_WORKERS, LOADER_MESSAGE_MAX_BYTES,
+    LOADER_PARAMS_MAX_BYTES, LOADER_SOURCE_MAX_BYTES, LOADER_WORKERS, TRACE_MAX_BYTES,
+    TRACE_MAX_ENTRIES,
 };
 pub use monotonic::Monotonic;
 pub use project_dirs::{DirRefusal, ProjectDirs};

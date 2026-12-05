@@ -10,7 +10,7 @@ use super::descriptor::{ColumnType, Descriptor, XAxis};
 use super::registry::{
     RecordType, RecordTypeRegistry, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES,
 };
-use super::schema::{child, valid_url, Violation};
+use super::schema::{child, valid_url, Schema, Violation};
 use super::time::{format_rfc3339_ms, parse_rfc3339, parse_rfc3339_ms};
 use crate::core::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
 use crate::model::json_len;
@@ -106,6 +106,13 @@ pub fn finish_run(
             index: None,
             pointer: None,
         }),
+        LoaderOutput::Refused(refused) => RunReport::Failed(RunFailure {
+            code: RunErrorCode::InvalidOutput,
+            summary: refused.summary.clone(),
+            loader_message: None,
+            index: refused.index,
+            pointer: (!refused.pointer.is_empty()).then(|| refused.pointer.clone()),
+        }),
         LoaderOutput::NoValue => invalid(
             "the loader returned no value: return ok(type, records) or an array of records",
         ),
@@ -134,6 +141,42 @@ pub fn finish_run(
             }
         }
     }
+}
+
+/// The host validator's check (validation pipeline step 1): each record of a bare array, or of an
+/// envelope whose `type` is `record_type`, against `schema`, reporting the first record it
+/// refuses as the checks after the run report one. What those checks find themselves is left to
+/// them, so this returns `Ok` for text over the result caps, nested too deep or not JSON, for
+/// an envelope of another type (or none), and for any other JSON value.
+pub fn check_result_records(
+    schema: &Schema,
+    record_type: &str,
+    text: &str,
+) -> Result<(), InvalidOutput> {
+    if text.len() > RESULT_MAX_BYTES || nests_deeper_than(text, RESULT_MAX_DEPTH) {
+        return Ok(());
+    }
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Ok(());
+    };
+    let records = match &value {
+        Value::Array(records) => records,
+        Value::Object(envelope)
+            if envelope.get("type").and_then(Value::as_str) == Some(record_type) =>
+        {
+            match envelope.get("records") {
+                Some(Value::Array(records)) => records,
+                _ => return Ok(()),
+            }
+        }
+        _ => return Ok(()),
+    };
+    for (index, record) in records.iter().enumerate() {
+        schema
+            .validate(record)
+            .map_err(|violation| record_violation(index, violation))?;
+    }
+    Ok(())
 }
 
 /// Reports what an `onLines` run came to, by the stream's rules: `undefined` is no records, an

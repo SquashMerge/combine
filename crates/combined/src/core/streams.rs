@@ -1075,6 +1075,7 @@ impl Streams {
                         allowed_cli: Some(Vec::new()),
                         events: LoaderEvents::default(),
                         may_stream: false,
+                        record_schema: None,
                     },
                     lines_json: Value::Array(lines.iter().map(line_json).collect()).to_string(),
                 });

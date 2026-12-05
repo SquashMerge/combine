@@ -331,6 +331,14 @@ fn decoding_stays_within_its_allocation_bounds() {
         assert!(usage.largest <= frame_cap, "{usage:?}");
     }
 
+    let mut image = 9u64.to_be_bytes().to_vec();
+    image.resize(8 + MAX_IMAGE_CHUNK, 0xab);
+    let image = frame(5, &image);
+    for (result, usage) in decode_both::<ClientMessage>("image data", &image) {
+        assert!(matches!(result, Ok(ClientMessage::ImageData(_))));
+        assert!(usage.largest <= frame_cap, "{usage:?}");
+    }
+
     let unknown_array = full_control_frame(
         &format!(r#"{{"type":"hello","protocol_version":{PROTOCOL_VERSION},"x":["#),
         |_| "0,".to_owned(),

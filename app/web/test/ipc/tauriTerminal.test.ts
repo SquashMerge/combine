@@ -5,17 +5,22 @@ import {
   TERMINAL_AUTOMATIC_REPLY_COMMAND,
   TERMINAL_INPUT_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
+  TERMINAL_PASTE_IMAGE_COMMAND,
   TERMINAL_REGISTER_PAGE_COMMAND,
   TERMINAL_RESIZE_COMMAND,
 } from '../../src/ipc/names';
 import { createTauriTerminalPort, startTerminalPage } from '../../src/ipc/tauriTerminal';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { TerminalStreamEvent } from '../../src/model/terminal';
+import { TerminalActionError } from '../../src/model/terminalActions';
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   channels: [] as { onmessage: (message: unknown) => void; cleaned: number }[],
+  listen: vi.fn(),
 }));
+
+vi.mock('@tauri-apps/api/event', () => ({ listen: mocks.listen }));
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: mocks.invoke,
@@ -44,12 +49,20 @@ function frame(attachment: bigint, epoch: bigint, seq: bigint, payload: number[]
   return bytes;
 }
 
+/** Delivers a `terminal-actions` event to the listener the port registered. */
+const actions = { emit: (_payload: unknown): void => undefined };
+
 /** Rust's page rule: the last registration is current, and a reload ends it. */
 const rust = { page: null as string | null };
 
 beforeEach(() => {
   mocks.invoke.mockReset();
   mocks.channels.length = 0;
+  mocks.listen.mockReset();
+  mocks.listen.mockImplementation(async (_name: string, h: (event: { payload: unknown }) => void) => {
+    actions.emit = (payload) => h({ payload });
+    return () => undefined;
+  });
   rust.page = null;
   mocks.invoke.mockImplementation(async (command: string, args?: unknown) => answer(command, args));
 });
@@ -288,6 +301,186 @@ describe('createTauriTerminalPort', () => {
   });
 });
 
+const pasted = (request: string) => ({
+  kind: 'image_pasted',
+  hostId,
+  request,
+  path: '/tmp/combine-paste-1.png',
+});
+
+describe('pasteImage', () => {
+  /** Answers the paste's invoke with `request`, and runs `during` before the ID comes back. */
+  function pasteAnswers(request: string, during: () => void = () => undefined) {
+    mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command !== TERMINAL_PASTE_IMAGE_COMMAND) return answer(command, args);
+      during();
+      return request;
+    });
+  }
+
+  it('sends the raw bytes under the three headers and resolves with the path', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    pasteAnswers('41');
+    const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const pasting = stream.pasteImage(u64('4'), 'png', bytes);
+    await vi.waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith(
+      TERMINAL_PASTE_IMAGE_COMMAND,
+      bytes,
+      {
+        headers: {
+          'Combine-Stream': '7',
+          'Combine-Attachment': '4',
+          'Combine-Image-Format': 'png',
+        },
+      },
+    ));
+    await vi.waitFor(() => expect(mocks.listen).toHaveBeenCalled());
+    actions.emit(pasted('41'));
+    await expect(pasting).resolves.toBe('/tmp/combine-paste-1.png');
+  });
+
+  it('names a jpeg in the format header', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    pasteAnswers('42', () => actions.emit(pasted('42')));
+    await stream.pasteImage(u64('4'), 'jpeg', new Uint8Array([1]));
+    const call = mocks.invoke.mock.calls.find(([command]) => command === TERMINAL_PASTE_IMAGE_COMMAND);
+    expect(call?.[2]).toEqual({
+      headers: {
+        'Combine-Stream': '7',
+        'Combine-Attachment': '4',
+        'Combine-Image-Format': 'jpeg',
+      },
+    });
+  });
+
+  it('takes a reply that arrives before the request ID does', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    pasteAnswers('43', () => actions.emit(pasted('43')));
+    await expect(stream.pasteImage(u64('4'), 'png', new Uint8Array([1]))).resolves.toBe(
+      '/tmp/combine-paste-1.png',
+    );
+  });
+
+  it('rejects with the host\'s refusal as a TerminalActionError', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    pasteAnswers('44', () =>
+      actions.emit({
+        kind: 'error',
+        hostId,
+        request: '44',
+        code: 'not_owner',
+        message: 'Take input first.',
+      }),
+    );
+    const failure: unknown = await stream
+      .pasteImage(u64('4'), 'png', new Uint8Array([1]))
+      .catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(TerminalActionError);
+    expect(failure).toMatchObject({ code: 'not_owner', message: 'Take input first.' });
+  });
+
+  it('rejects when the host disconnects before it answers', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    pasteAnswers('45');
+    const pasting = stream.pasteImage(u64('4'), 'png', new Uint8Array([1]));
+    const rejected = pasting.catch((e: unknown) => e);
+    await vi.waitFor(() => expect(mocks.listen).toHaveBeenCalled());
+    await new Promise((done) => setTimeout(done, 0));
+    actions.emit({ kind: 'disconnected', hostId });
+    const failure = await rejected;
+    expect(failure).toBeInstanceOf(TerminalActionError);
+    expect(failure).toMatchObject({ code: null, message: 'The host disconnected.' });
+  });
+
+  it('rejects an unexpected reply and a failed invoke without a code', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    pasteAnswers('46', () =>
+      actions.emit({ kind: 'prompt_sent', hostId, request: '46', outcome: 'sent' }),
+    );
+    await expect(stream.pasteImage(u64('4'), 'png', new Uint8Array([1]))).rejects.toMatchObject({
+      code: null,
+      message: 'Unexpected reply from the host.',
+    });
+    mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === TERMINAL_PASTE_IMAGE_COMMAND) throw 'unknown attachment';
+      return answer(command, args);
+    });
+    const failure: unknown = await stream
+      .pasteImage(u64('4'), 'png', new Uint8Array([1]))
+      .catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(TerminalActionError);
+    expect(failure).toMatchObject({ code: null, message: 'unknown attachment' });
+  });
+
+  it('the 60 s wait starts at the send, so a held invoke times out and its late reply is dropped', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    let returnId: (id: string) => void = () => undefined;
+    mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command !== TERMINAL_PASTE_IMAGE_COMMAND) return answer(command, args);
+      return new Promise<string>((done) => {
+        returnId = done;
+      });
+    });
+    vi.useFakeTimers();
+    try {
+      let outcome: unknown = 'pending';
+      const pasting = stream.pasteImage(u64('4'), 'png', new Uint8Array([1])).then(
+        (path) => {
+          outcome = { path };
+        },
+        (e: unknown) => {
+          outcome = e;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.invoke).toHaveBeenCalledWith(TERMINAL_PASTE_IMAGE_COMMAND, expect.anything(), expect.anything());
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(outcome).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toBeInstanceOf(TerminalActionError);
+      expect(outcome).toMatchObject({ code: null, message: 'No reply from the host within 60 s.' });
+      returnId('47');
+      actions.emit(pasted('47'));
+      await vi.advanceTimersByTimeAsync(0);
+      await pasting;
+      expect(outcome).toBeInstanceOf(TerminalActionError);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('the wait for the reply is what is left of the 60 s after a slow send', async () => {
+    const stream = await port().openStream(hostId, () => undefined);
+    let returnId: (id: string) => void = () => undefined;
+    mocks.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command !== TERMINAL_PASTE_IMAGE_COMMAND) return answer(command, args);
+      return new Promise<string>((done) => {
+        returnId = done;
+      });
+    });
+    vi.useFakeTimers();
+    try {
+      let outcome: unknown = 'pending';
+      void stream.pasteImage(u64('4'), 'png', new Uint8Array([1])).then(
+        (path) => {
+          outcome = { path };
+        },
+        (e: unknown) => {
+          outcome = e;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(40_000);
+      returnId('48');
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(outcome).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toMatchObject({ code: null, message: 'No reply from the host within 60 s.' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('the terminal commands\' argument names', () => {
   const fixture = JSON.parse(
     readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'terminal-args.json'), 'utf8'),
@@ -331,6 +524,7 @@ describe('the terminal commands\' argument names', () => {
     await stream.focus(u64('4'));
     await stream.setDisplay(u64('4'), display);
     await stream.requestOwnership(u64('4'), u64('5'));
+    await stream.pasteImage(u64('4'), 'png', new Uint8Array([1])).catch(() => undefined);
     await stream.close();
 
     const expected = new Map(

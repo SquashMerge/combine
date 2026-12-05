@@ -42,6 +42,7 @@ macro_rules! with_commands {
             terminals::terminal_request_ownership,
             terminals::terminal_input,
             terminals::terminal_automatic_reply,
+            terminals::terminal_paste_image,
             open_url::open_url,
             panels::get_panel,
             panels::get_panel_result,

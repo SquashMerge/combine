@@ -31,7 +31,7 @@ use combined::model::{
     parse_space_settings, plugin_hash, Lifetime, Millis, Origin, PanelBody, PluginInstall, Release,
     Scope, SpaceId, TrustFile,
 };
-use combined::ports::HostTrust;
+use combined::ports::{HostTrust, RecordSchema};
 use combined::testing::{attach, HeldLoaderEngine, ShortTempDir, WireClient};
 use panel_support::{markdown, named, WAIT};
 use plugin_support::{
@@ -116,6 +116,19 @@ fn a_finished_run_is_announced_in_the_panels_push() {
     assert_eq!(announcement.as_of_ms, as_of_ms());
     assert_eq!(announcement.finished_ms, finished_ms());
     assert_eq!(announcement.mark, ResultMark::Current);
+}
+
+#[test]
+fn a_scheduled_run_carries_its_record_types_schema() {
+    let mut world = World::start();
+    world.panel("p", "jira@1/log");
+    world.watch_entry("p", |panel| panel.state == PanelState::Untrusted);
+    world.approve_directly("p");
+    assert!(world.engine.wait_for_runs(1));
+    assert_eq!(
+        world.engine.run(0).request.record_schema,
+        Some(RecordSchema::Registry("combine/log@1".into()))
+    );
 }
 
 #[test]

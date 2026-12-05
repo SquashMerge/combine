@@ -14,6 +14,7 @@ use combine_protocol::{
 
 use super::config::{validate, ConfigError, CoreConfig};
 use super::effects::{BackendCommand, ConnectionId, Effect, RefusedCommand};
+use super::image_paste::PasteRefusal;
 use super::log::{AckError, Appended, EventLog, LogEnd, LogLimits, LogStats};
 use super::ownership::{OwnershipChange, TerminalOwnership};
 use crate::model::Millis;
@@ -39,6 +40,7 @@ const UNEXPECTED_PANEL: &str = "panel requests are answered by the server, not b
 const UNEXPECTED_TERMINAL_ACTION: &str =
     "end and remove requests are answered by the server, not by core";
 const UNEXPECTED_PROMPT: &str = "send_prompt is answered by the server, not by core";
+const UNEXPECTED_IMAGE_PASTE: &str = "paste_image is answered by the server, not by core";
 const UNEXPECTED_END_SUBSCRIPTION: &str = "end_subscription is answered by the server, not by core";
 const UNKNOWN_TERMINAL: &str = "unknown terminal";
 const ATTACH_FAILED: &str = "the backend could not attach";
@@ -573,6 +575,13 @@ impl Core {
                 Some(prompt.request),
                 None,
             ),
+            ClientMessage::PasteImage(paste) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_IMAGE_PASTE,
+                Some(paste.request),
+                None,
+            ),
             ClientMessage::EndSubscription(end) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,
@@ -587,8 +596,11 @@ impl Core {
                 Some(remove.request),
                 None,
             ),
-            // The server answers mcp_open and mcp, and records report_render itself (rpc/server.rs); they never reach core.
-            ClientMessage::McpOpen(_) | ClientMessage::ReportRender(_) | ClientMessage::Mcp(_) => {}
+            // The server answers mcp_open and mcp, records report_render itself and takes the image data of a paste_image (rpc/server.rs); they never reach core.
+            ClientMessage::McpOpen(_)
+            | ClientMessage::ReportRender(_)
+            | ClientMessage::Mcp(_)
+            | ClientMessage::ImageData(_) => {}
             ClientMessage::UnwatchLayout(_) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,
@@ -621,6 +633,29 @@ impl Core {
             ClientMessage::Input(input) => self.on_input(connection, input.attachment, input.bytes),
             ClientMessage::AutomaticReply(reply) => self.on_automatic_reply(connection, reply),
         }
+    }
+
+    /// The terminal the connection may paste an image into through `attachment`: one it holds,
+    /// live, with input, that it owns. It changes nothing: a refusal queues no error and takes
+    /// no ownership.
+    pub fn paste_target(
+        &self,
+        connection: ConnectionId,
+        attachment: AttachmentId,
+    ) -> Result<TermId, PasteRefusal> {
+        if self.held(connection, attachment) != Some(false) {
+            return Err(PasteRefusal::UnknownAttachment);
+        }
+        let Some(held) = self.attachments.get(&attachment) else {
+            return Err(PasteRefusal::UnknownAttachment);
+        };
+        if held.watch_only {
+            return Err(PasteRefusal::WatchOnly);
+        }
+        if !self.is_owner(attachment) {
+            return Err(PasteRefusal::NotOwner);
+        }
+        Ok(held.terminal.clone())
     }
 
     /// Whether the connection holds the attachment, and if so whether it has ended. An attachment

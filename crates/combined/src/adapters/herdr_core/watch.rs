@@ -317,6 +317,7 @@ mod tests {
             automatic_feature: false,
             prompt_delivery: false,
             submit_guard: false,
+            file_put: false,
             core_id: None,
             control: Arc::new(control::Shared::default()),
         };

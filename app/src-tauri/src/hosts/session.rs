@@ -75,10 +75,20 @@ impl LivePhase {
     }
 }
 
-/// Writes queued messages until `Stop` or a write error.
+/// Writes queued messages until `Stop` or a write error. A batch's messages go out back to back,
+/// and the batch, with any image budget it holds, is dropped once they are written and flushed.
+/// Whatever is still queued when the loop returns is dropped with `rx`.
 fn writer_loop(writer: &mut (dyn Write + Send), rx: Receiver<Outgoing>) {
-    while let Ok(Outgoing::Message(message)) = rx.recv() {
-        if write_message(&mut *writer, &message).is_err() || writer.flush().is_err() {
+    while let Ok(outgoing) = rx.recv() {
+        let written = match &outgoing {
+            Outgoing::Message(message) => write_message(&mut *writer, message).is_ok(),
+            Outgoing::Batch(batch) => batch
+                .messages()
+                .iter()
+                .all(|message| write_message(&mut *writer, message).is_ok()),
+            Outgoing::Stop => return,
+        };
+        if !written || writer.flush().is_err() {
             return;
         }
     }
@@ -199,6 +209,12 @@ impl SessionPhase for LivePhase {
                             events.terminal_action_reply(
                                 host_id,
                                 TerminalActionReply::PromptSent(sent),
+                            );
+                        }
+                        DaemonMessage::ImagePasted(pasted) => {
+                            events.terminal_action_reply(
+                                host_id,
+                                TerminalActionReply::ImagePasted(pasted),
                             );
                         }
                         DaemonMessage::SubscriptionEnded(ended) => {
@@ -324,7 +340,7 @@ mod tests {
     use super::*;
     use combine_protocol::{AgentInfo, AgentKind, AgentState, TerminalInfo, TerminalState};
     use combine_protocol::{
-        EndTerminal, PromptOutcome, PromptSent, TerminalEnded, TerminalRemoved,
+        EndTerminal, ImagePasted, PromptOutcome, PromptSent, TerminalEnded, TerminalRemoved,
     };
 
     struct Rig {
@@ -1444,6 +1460,91 @@ mod tests {
         assert_eq!(
             recv(&received),
             LayoutEvent::TerminalAction(host_id(HOST_A), TerminalActionReply::PromptSent(sent))
+        );
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    #[test]
+    fn the_writer_writes_a_batch_back_to_back_and_then_releases_its_image_budget() {
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (tx, rx) = mpsc::channel();
+        let _registration = outbound.register(&host, tx.clone());
+        let before = outbound
+            .send(&host, RequestKind::Terminals, |request| {
+                ClientMessage::WatchTerminals(WatchTerminals { request })
+            })
+            .expect("sent");
+        let chunk = |request, byte| {
+            ClientMessage::ImageData(combine_protocol::ImageData {
+                request,
+                bytes: vec![byte; 3],
+            })
+        };
+        let image = outbound
+            .send_image(&host, RequestKind::TerminalAction, |request| {
+                vec![chunk(request, 1), chunk(request, 2), chunk(request, 3)]
+            })
+            .expect("queued");
+        assert_eq!(
+            outbound.send_image(&host, RequestKind::TerminalAction, |_| Vec::new()),
+            Err(SendError::ImageBusy)
+        );
+        let after = outbound
+            .send(&host, RequestKind::Terminals, |request| {
+                ClientMessage::WatchTerminals(WatchTerminals { request })
+            })
+            .expect("sent");
+        // The writer runs with the queue still open, so only its writing can free the budget.
+        let writer = thread::spawn(move || {
+            let mut written = Vec::new();
+            writer_loop(&mut written, rx);
+            written
+        });
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match outbound.send_image(&host, RequestKind::TerminalAction, |_| Vec::new()) {
+                Ok(_) => break,
+                Err(SendError::ImageBusy) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("the written batch didn't release the budget: {error}"),
+            }
+        }
+        tx.send(Outgoing::Stop).expect("stop");
+        let written = writer.join().expect("the writer");
+        let mut reader = written.as_slice();
+        let mut messages = Vec::new();
+        while let Some(message) =
+            read_message::<ClientMessage, _>(&mut reader).expect("a written frame")
+        {
+            messages.push(message);
+        }
+        assert_eq!(
+            messages,
+            [
+                ClientMessage::WatchTerminals(WatchTerminals { request: before }),
+                chunk(image, 1),
+                chunk(image, 2),
+                chunk(image, 3),
+                ClientMessage::WatchTerminals(WatchTerminals { request: after }),
+            ]
+        );
+    }
+
+    #[test]
+    fn image_pasted_reaches_the_terminal_action_sink() {
+        let (sink, received) = RecordingLayoutSink::new();
+        let mut rig = start(Arc::new(ActionEvents(sink)));
+        read_client(&mut rig.daemon);
+        let pasted = ImagePasted {
+            request: RequestId(32),
+            path: "/tmp/files/t7/combine-paste-1.png".to_string(),
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::ImagePasted(pasted.clone())).expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::TerminalAction(host_id(HOST_A), TerminalActionReply::ImagePasted(pasted))
         );
         assert_eq!(end_session(rig), SessionEnd::Closed);
     }

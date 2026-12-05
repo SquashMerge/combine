@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     read_message, write_message, Ack, AttachRequestOptions, AttachmentId, ClientMessage, Cursor,
-    DaemonMessage, Display, EndSubscription, PanelResultAppend, RequestId, SendPrompt,
-    SpacePlugins, TermId, Welcome,
+    DaemonMessage, Display, EndSubscription, ImageData, ImageFormat, PanelResultAppend, PasteImage,
+    RequestId, SendPrompt, SpacePlugins, TermId, Welcome,
 };
 
 /// How long a test waits for the daemon to send something before it fails.
@@ -87,6 +87,31 @@ impl WireClient {
             request,
             terminal,
             text: text.to_owned(),
+        }));
+    }
+
+    /// Sends a `paste_image` for the terminal `attachment` holds. Its bytes follow in
+    /// [`WireClient::image_data`] frames.
+    pub fn paste_image(
+        &mut self,
+        request: RequestId,
+        attachment: AttachmentId,
+        format: ImageFormat,
+        size: u64,
+    ) {
+        self.send(&ClientMessage::PasteImage(PasteImage {
+            request,
+            attachment,
+            format,
+            size,
+        }));
+    }
+
+    /// Sends one image data frame of the paste `request`.
+    pub fn image_data(&mut self, request: RequestId, bytes: &[u8]) {
+        self.send(&ClientMessage::ImageData(ImageData {
+            request,
+            bytes: bytes.to_vec(),
         }));
     }
 

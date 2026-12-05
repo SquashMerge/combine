@@ -37,6 +37,26 @@ const TYPE_NAMES: [&str; 7] = [
     "object", "array", "string", "integer", "number", "boolean", "null",
 ];
 
+/// The most compact JSON text a schema under the limits holds.
+pub const LIMITED_SCHEMA_TEXT_MAX_BYTES: usize = 16_384;
+/// The deepest nesting of subschemas under the limits, the root counting as 1.
+pub const LIMITED_SCHEMA_DEPTH_MAX: usize = 16;
+/// The most properties one schema object holds under the limits.
+pub const LIMITED_SCHEMA_PROPERTIES_MAX: usize = 64;
+/// The most values one `enum` lists under the limits.
+pub const LIMITED_SCHEMA_ENUM_MAX: usize = 64;
+/// The longest `pattern`, in bytes, under the limits.
+pub const LIMITED_SCHEMA_PATTERN_MAX_BYTES: usize = 1_024;
+
+/// What a limited schema's root must be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaRoot {
+    /// An object whose `type` is exactly `"object"`.
+    Object,
+    /// Any schema object.
+    Any,
+}
+
 /// Why a schema was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaRefusal {
@@ -46,6 +66,12 @@ pub enum SchemaRefusal {
     Keyword(String),
     BadValue(&'static str),
     Pattern(String),
+    TooLarge(usize),
+    RootNotObject,
+    TooDeep,
+    TooManyProperties(usize),
+    TooManyEnumValues(usize),
+    PatternTooLong(usize),
 }
 
 impl fmt::Display for SchemaRefusal {
@@ -59,6 +85,27 @@ impl fmt::Display for SchemaRefusal {
                 write!(f, "{keyword} has a value the subset refuses")
             }
             SchemaRefusal::Pattern(error) => write!(f, "pattern doesn't compile: {error}"),
+            SchemaRefusal::TooLarge(n) => write!(
+                f,
+                "is {n} bytes of compact JSON text; a schema holds at most {LIMITED_SCHEMA_TEXT_MAX_BYTES}"
+            ),
+            SchemaRefusal::RootNotObject => f.write_str("must have type object at its root"),
+            SchemaRefusal::TooDeep => write!(
+                f,
+                "nests subschemas deeper than {LIMITED_SCHEMA_DEPTH_MAX}"
+            ),
+            SchemaRefusal::TooManyProperties(n) => write!(
+                f,
+                "has {n} properties; a schema object holds at most {LIMITED_SCHEMA_PROPERTIES_MAX}"
+            ),
+            SchemaRefusal::TooManyEnumValues(n) => write!(
+                f,
+                "lists {n} enum values; the limit is {LIMITED_SCHEMA_ENUM_MAX}"
+            ),
+            SchemaRefusal::PatternTooLong(n) => write!(
+                f,
+                "pattern is {n} bytes; the limit is {LIMITED_SCHEMA_PATTERN_MAX_BYTES}"
+            ),
         }
     }
 }
@@ -115,7 +162,26 @@ impl Schema {
     /// [`Schema::load`] does for text.
     pub fn from_value(root: Value) -> Result<Schema, SchemaError> {
         let mut patterns = BTreeMap::new();
-        load_node(&root, "", &mut patterns)?;
+        load_node(&root, "", &mut patterns, None)?;
+        Ok(Schema { root, patterns })
+    }
+
+    /// Takes a schema under D13's limits: at most 16,384 bytes of compact JSON text, 16 levels
+    /// of subschemas, 64 properties and 64 enum values per node, and patterns of at most 1,024
+    /// bytes. With [`SchemaRoot::Object`] the root's `type` must be exactly `"object"`.
+    pub fn from_value_limited(root: Value, shape: SchemaRoot) -> Result<Schema, SchemaError> {
+        let length = serde_json::to_string(&root).map_or(0, |text| text.len());
+        if length > LIMITED_SCHEMA_TEXT_MAX_BYTES {
+            return Err(refuse("", SchemaRefusal::TooLarge(length)));
+        }
+        let Value::Object(map) = &root else {
+            return Err(refuse("", SchemaRefusal::NotAnObject));
+        };
+        if shape == SchemaRoot::Object && map.get("type") != Some(&Value::String("object".into())) {
+            return Err(refuse("", SchemaRefusal::RootNotObject));
+        }
+        let mut patterns = BTreeMap::new();
+        load_node(&root, "", &mut patterns, Some(1))?;
         Ok(Schema { root, patterns })
     }
 
@@ -438,7 +504,11 @@ fn load_node(
     node: &Value,
     pointer: &str,
     patterns: &mut BTreeMap<String, Regex>,
+    depth: Option<usize>,
 ) -> Result<(), SchemaError> {
+    if depth.is_some_and(|depth| depth > LIMITED_SCHEMA_DEPTH_MAX) {
+        return Err(refuse(pointer, SchemaRefusal::TooDeep));
+    }
     let Value::Object(map) = node else {
         return Err(refuse(pointer, SchemaRefusal::NotAnObject));
     };
@@ -479,11 +549,17 @@ fn load_node(
                 let Value::Object(properties) = value else {
                     return Err(refuse(pointer, SchemaRefusal::BadValue("properties")));
                 };
+                if depth.is_some() && properties.len() > LIMITED_SCHEMA_PROPERTIES_MAX {
+                    return Err(refuse(
+                        pointer,
+                        SchemaRefusal::TooManyProperties(properties.len()),
+                    ));
+                }
                 let mut names: Vec<&String> = properties.keys().collect();
                 names.sort();
                 for name in names {
                     let at = child(&child(pointer, "properties"), name);
-                    load_node(&properties[name], &at, patterns)?;
+                    load_node(&properties[name], &at, patterns, depth.map(|d| d + 1))?;
                 }
             }
             "required" => {
@@ -510,8 +586,14 @@ fn load_node(
                 }
             }
             "enum" => {
-                if !value.as_array().is_some_and(|items| !items.is_empty()) {
+                let Some(items) = value.as_array().filter(|items| !items.is_empty()) else {
                     return Err(refuse(pointer, SchemaRefusal::BadValue("enum")));
+                };
+                if depth.is_some() && items.len() > LIMITED_SCHEMA_ENUM_MAX {
+                    return Err(refuse(
+                        pointer,
+                        SchemaRefusal::TooManyEnumValues(items.len()),
+                    ));
                 }
             }
             "title" | "description" => {
@@ -549,6 +631,12 @@ fn load_node(
                 let Value::String(pattern) = value else {
                     return Err(refuse(pointer, SchemaRefusal::BadValue("pattern")));
                 };
+                if depth.is_some() && pattern.len() > LIMITED_SCHEMA_PATTERN_MAX_BYTES {
+                    return Err(refuse(
+                        pointer,
+                        SchemaRefusal::PatternTooLong(pattern.len()),
+                    ));
+                }
                 let regex = Regex::new(pattern)
                     .map_err(|error| refuse(pointer, SchemaRefusal::Pattern(error.to_string())))?;
                 patterns.insert(pattern.clone(), regex);
@@ -562,7 +650,12 @@ fn load_node(
                 if value.is_array() {
                     return Err(refuse(pointer, SchemaRefusal::BadValue("items")));
                 }
-                load_node(value, &child(pointer, "items"), patterns)?;
+                load_node(
+                    value,
+                    &child(pointer, "items"),
+                    patterns,
+                    depth.map(|d| d + 1),
+                )?;
             }
             _ => {}
         }
