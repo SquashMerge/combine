@@ -885,6 +885,7 @@ mod plugin_listing {
                 manifest,
                 hash: hash.to_owned(),
                 loaders: BTreeMap::new(),
+                kinds: BTreeMap::new(),
             })),
         }
     }

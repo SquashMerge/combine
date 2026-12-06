@@ -212,6 +212,7 @@ fn evaluate(inputs: &Inputs) -> (ExecutionManifest, String) {
             manifest,
             hash: hash.clone(),
             loaders,
+            kinds: BTreeMap::new(),
         })),
     }];
     let reference = PluginRef::parse(&format!("jira@1/{}", inputs.panel_type)).unwrap();

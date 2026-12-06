@@ -3,19 +3,24 @@
 //! and `core/canonical.rs` in check order, refusal text and `Display`; `tests/kind_parity.rs`
 //! locks the two together. Pure: no I/O.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::plugin_manifest::{valid_param_name, valid_plugin_name};
+pub use crate::plugin_manifest::valid_kind_name;
+use crate::plugin_manifest::{
+    valid_param_name, valid_plugin_name, ManifestError, ManifestErrorKind, PluginManifest,
+};
 use crate::schema_subset::{load_limited, SchemaError, SchemaRoot};
 use crate::strict_json::{parse_strict, StrictJsonError, StrictValue};
 
 /// The most bytes a kind file holds.
 pub const KIND_FILE_MAX_BYTES: usize = 65_536;
 
-/// The record types a daemon ships, as a kind file's `record` names them.
+/// The record types a daemon ships, as a kind file's `record` and a panel type's `produces`
+/// name them.
 pub const RECORD_TYPES: [&str; 6] = [
     "combine/row@1",
     "combine/issue@1",
@@ -30,17 +35,6 @@ const DESCRIPTOR_DEPENDENT: [&str; 2] = ["combine/row@1", "combine/series@1"];
 
 const KEY_WANTED: &str = "a key: a-z, 0-9 and _, 1 to 64 bytes, starting with a letter";
 const POINTER_WANTED: &str = "a JSON pointer";
-
-/// `[a-z][a-z0-9-]{0,31}`.
-pub fn valid_kind_name(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 32
-        && bytes[0].is_ascii_lowercase()
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-}
 
 /// A kind's id: the plugin that provides it and its name in that plugin.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -484,4 +478,87 @@ fn valid_pointer(text: &str) -> bool {
         .iter()
         .enumerate()
         .all(|(at, byte)| *byte != b'~' || matches!(bytes.get(at + 1), Some(b'0' | b'1')))
+}
+
+fn refuse(kind: ManifestErrorKind, detail: String) -> ManifestError {
+    ManifestError::new(kind, detail)
+}
+
+/// Phase 4 of the plugin checks, after `check_loader_files`; the first failure wins. It mirrors
+/// `combined`'s `check_plugin_kinds` and returns the parsed kinds by name.
+///
+/// 1. Each kind file parses, in list order, as `<plugin>/<name>` at the release's major.
+/// 2. A kind that sets a key sets it with the same `selection.schema` as the first earlier kind
+///    that sets it.
+/// 3. For each panel type that fills a kind, in byte order, each own `reads` entry names a kind
+///    that sets a key, and not a key an earlier own entry already names.
+pub fn check_kinds(
+    manifest: &PluginManifest,
+    files: &[(&str, &[u8])],
+) -> Result<BTreeMap<String, Kind>, ManifestError> {
+    let major = manifest.release.major;
+    let mut kinds: BTreeMap<String, Kind> = BTreeMap::new();
+    let mut setters: Vec<(String, String, String)> = Vec::new();
+    for name in &manifest.kinds {
+        let path = format!("kinds/{name}.json");
+        let Some((_, bytes)) = files.iter().find(|(file, _)| *file == path) else {
+            continue;
+        };
+        let Some(id) = KindId::new(&manifest.name, name) else {
+            continue;
+        };
+        let kind = parse_kind(id, major, bytes)
+            .map_err(|error| refuse(ManifestErrorKind::Kind, error.to_string()))?;
+        if let Some(selection) = kind.selection() {
+            if let (Some(key), Some(schema)) = (selection.sets(), selection.schema()) {
+                let text = canonical_json(schema);
+                match setters.iter().find(|(earlier, ..)| earlier == key) {
+                    Some((_, earlier_id, earlier_text)) if *earlier_text != text => {
+                        return Err(refuse(
+                            ManifestErrorKind::Kind,
+                            format!(
+                                "the kinds {earlier_id} and {} set {key} with different selection.schema",
+                                kind.id()
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => setters.push((key.to_owned(), kind.id().to_string(), text)),
+                }
+            }
+        }
+        kinds.insert(name.clone(), kind);
+    }
+
+    for (t, panel) in &manifest.panels {
+        if panel.kind.is_none() {
+            continue;
+        }
+        let Some(reads) = &panel.reads else { continue };
+        let mut keys: Vec<(usize, &str)> = Vec::new();
+        for (i, reference) in reads.iter().enumerate() {
+            if reference.plugin != manifest.name || reference.major != major {
+                continue;
+            }
+            let Some(kind) = kinds.get(&reference.kind) else {
+                continue;
+            };
+            let Some(key) = kind.selection().and_then(KindSelection::sets) else {
+                return Err(refuse(
+                    ManifestErrorKind::Panel,
+                    format!("panels.{t}.reads[{i}] names {reference}, whose kind sets no key"),
+                ));
+            };
+            if let Some((j, _)) = keys.iter().find(|(_, earlier)| *earlier == key) {
+                return Err(refuse(
+                    ManifestErrorKind::Panel,
+                    format!(
+                        "panels.{t}.reads[{i}] names {reference}, which sets {key} as reads[{j}] does"
+                    ),
+                ));
+            }
+            keys.push((i, key));
+        }
+    }
+    Ok(kinds)
 }

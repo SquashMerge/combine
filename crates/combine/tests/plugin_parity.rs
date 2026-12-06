@@ -79,7 +79,7 @@ fn kind_set(names: &[&str]) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
-/// The daemon's three phases, in its order.
+/// The daemon's four phases, in its order.
 fn daemon_outcome(bytes: &[u8], kinds: &[(String, Vec<u8>)]) -> Outcome {
     let files = files(bytes, kinds);
     let refs: Vec<(&str, &[u8])> = files
@@ -90,6 +90,7 @@ fn daemon_outcome(bytes: &[u8], kinds: &[(String, Vec<u8>)]) -> Outcome {
     let manifest = daemon::parse_plugin_manifest(bytes).map_err(fail)?;
     combined::core::check_plugin(&manifest).map_err(fail)?;
     daemon::check_loader_files(&manifest, &refs).map_err(fail)?;
+    combined::core::check_plugin_kinds(&manifest, &refs).map_err(fail)?;
     Ok(format!("{manifest:?}"))
 }
 
@@ -103,6 +104,7 @@ fn cli_outcome(bytes: &[u8], kinds: &[(String, Vec<u8>)]) -> Outcome {
     let manifest = cli::parse_plugin_manifest(bytes).map_err(fail)?;
     cli::check_plugin(&manifest).map_err(fail)?;
     cli::check_loader_files(&manifest, &refs).map_err(fail)?;
+    combine_cli::kinds::check_kinds(&manifest, &refs).map_err(fail)?;
     Ok(format!("{manifest:?}"))
 }
 
@@ -205,6 +207,145 @@ fn no_k(
         kinds: kind_set(kinds),
         ..no(what, bytes, kind, detail)
     }
+}
+
+/// A row whose kind files are the given bytes, by kind name.
+fn no_kf(
+    what: &'static str,
+    bytes: Vec<u8>,
+    kinds: Vec<(String, Vec<u8>)>,
+    kind: &'static str,
+    detail: impl Into<String>,
+) -> Row {
+    Row {
+        kinds,
+        ..no(what, bytes, kind, detail)
+    }
+}
+
+/// The shared kind file `name`, then the files `extra` adds or replaces.
+fn kind_files(names: &[&str], extra: &[(&str, &str)]) -> Vec<(String, Vec<u8>)> {
+    let mut files = kind_set(names);
+    for (name, text) in extra {
+        files.retain(|(kept, _)| kept != name);
+        files.push(((*name).to_owned(), text.as_bytes().to_vec()));
+    }
+    files
+}
+
+/// A plugin `acme` 1.0.0 that declares `kinds`, with the one panel type `mine` filling `list`
+/// and following `reads`.
+fn reading(kinds: &[&str], reads: &[&str]) -> Vec<u8> {
+    kinds_with(|v| {
+        v["kinds"] = json!(kinds);
+        v["panels"] = json!({ "mine": {
+            "title": "Mine", "kind": "acme@1/list", "loader": "l.js", "reads": reads } });
+    })
+}
+
+/// A plugin `acme` 1.0.0 that declares `kinds` and a panel type that fills `list`.
+fn declaring(kinds: &[&str]) -> Vec<u8> {
+    kinds_with(|v| {
+        v["kinds"] = json!(kinds);
+        v["panels"] =
+            json!({ "mine": { "title": "Mine", "kind": "acme@1/list", "loader": "l.js" } });
+    })
+}
+
+/// One refused kind file for each class of `KindRefusal`, in a plugin whose `list` kind it is.
+fn kind_file_rows() -> Vec<Row> {
+    let too_large = format!(
+        r#"{{"version":1,"title":"{}","record":"combine/issue@1","view":{{}}}}"#,
+        "x".repeat(65_536)
+    );
+    let lookaround = r#"{"version":1,"title":"T","record":{"type":"object","properties":{"a":{"pattern":"(?=a)a"}}},"view":{}}"#;
+    let strict_text = r#"{"version":1,"version":1}"#;
+    let strict = daemon::parse_strict(strict_text.as_bytes()).unwrap_err();
+    let refusals: Vec<(&'static str, String, String)> = vec![
+        (
+            "too large",
+            too_large.clone(),
+            format!(
+                "the kind acme/list is {} bytes; a kind file holds at most 65536",
+                too_large.len()
+            ),
+        ),
+        (
+            "not strict JSON",
+            strict_text.to_owned(),
+            format!("the kind acme/list isn't strict JSON: {strict}"),
+        ),
+        (
+            "not an object",
+            "[]".to_owned(),
+            "the kind acme/list isn't a JSON object".to_owned(),
+        ),
+        (
+            "an unknown member",
+            r#"{"version":1,"zeta":1}"#.to_owned(),
+            "the kind acme/list has /zeta, which a kind file doesn't take".to_owned(),
+        ),
+        (
+            "a missing member",
+            r#"{"version":1,"title":"T"}"#.to_owned(),
+            "the kind acme/list needs /record".to_owned(),
+        ),
+        (
+            "a wrong version",
+            r#"{"version":2,"title":"T","record":"combine/issue@1","view":{}}"#.to_owned(),
+            "the kind acme/list: /version must be 1".to_owned(),
+        ),
+        (
+            "a wrong type",
+            r#"{"version":1,"title":3,"record":"combine/issue@1","view":{}}"#.to_owned(),
+            "the kind acme/list: /title must be a string".to_owned(),
+        ),
+        (
+            "an unknown record type",
+            r#"{"version":1,"title":"T","record":"combine/nope@1","view":{}}"#.to_owned(),
+            "the kind acme/list: /record names no registry record type".to_owned(),
+        ),
+        (
+            "a descriptor dependent record type",
+            r#"{"version":1,"title":"T","record":"combine/row@1","view":{}}"#.to_owned(),
+            "the kind acme/list names combine/row@1, which needs columns or x_axis that a kind can't declare in M4".to_owned(),
+        ),
+        (
+            "a selection with only sets",
+            r#"{"version":1,"title":"T","record":"combine/issue@1","selection":{"sets":"a_b"},"view":{}}"#.to_owned(),
+            "the kind acme/list: /selection needs sets, value and schema together".to_owned(),
+        ),
+        (
+            "a record schema with a lookaround pattern",
+            lookaround.to_owned(),
+            String::new(),
+        ),
+    ];
+    let mut rows = Vec::new();
+    for (what, text, detail) in refusals {
+        let detail = if detail.is_empty() {
+            let id = daemon::KindId::new("acme", "list").unwrap();
+            let text = combined::core::parse_kind(id, 1, text.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                text.starts_with("the kind acme/list: /record/properties/a"),
+                "{text}"
+            );
+            text
+        } else {
+            detail
+        };
+        let files = kind_files(&["prs"], &[("list", text.as_str())]);
+        rows.push(no_kf(
+            what,
+            declaring(&["list", "prs"]),
+            files,
+            "kind",
+            detail,
+        ));
+    }
+    rows
 }
 
 /// A plugin `acme` 1.0.0 that declares the kinds `list` and `prs`, with two panel types that
@@ -487,6 +628,14 @@ fn rows() -> Vec<Row> {
         ok_k("a kind with on_event and no reads", kinds_with(|v| mine(v)["refresh"] = json!({ "on_event": [{ "topic": "terminal.*" }] })), &["list", "prs"]),
         // Phase 3: a kind's file.
         no_k("a kind file that is missing", kinds_with(|_| {}), &["list"], "files", "kinds[1] names no file of the plugin (kinds/prs.json)"),
+        // Phase 4: the kind files, then the plugin's own reads.
+        ok_k("kinds that set different keys", declaring(&["list", "prs"]), &["list", "prs"]),
+        Row { kinds: kind_files(&["list"], &[("twin", KINDS[0].1)]), ..ok("two kinds that set one key with one schema", declaring(&["list", "twin"])) },
+        no_k("a key set with another schema", declaring(&["list", "clash"]), &["list", "clash"], "kind", "the kinds acme/list and acme/clash set selected_issue with different selection.schema"),
+        no_k("an own read that sets no key", reading(&["list", "plain"], &["acme@1/plain"]), &["list", "plain"], "panel", "panels.mine.reads[0] names acme@1/plain, whose kind sets no key"),
+        ok_k("an own read that sets a key", reading(&["list", "prs"], &["acme@1/prs"]), &["list", "prs"]),
+        ok_k("an own read of another major sets no key", reading(&["list", "plain"], &["acme@2/plain"]), &["list", "plain"]),
+        Row { kinds: kind_files(&["list", "prs"], &[("twin", KINDS[0].1)]), ..no("two own reads of one key", reading(&["list", "prs", "twin"], &["acme@1/prs", "acme@1/twin", "acme@1/list"]), "panel", "panels.mine.reads[2] names acme@1/list, which sets selected_issue as reads[1] does") },
         // Phase 3: the loader files.
         no("a loader that names no file", with(|v| panel(v)["loader"] = json!("nope.js")), "files", format!("{issue}.loader names no file of the plugin")),
         no("a loader that isn't UTF-8", with(|v| panel(v)["loader"] = json!("bad.js")), "files", format!("{issue}.loader isn't UTF-8 text")),
@@ -574,6 +723,35 @@ fn rows() -> Vec<Row> {
         "files",
         "panels.mine.loader names no file of the plugin",
     ));
+    rows.extend(kind_file_rows());
+    rows.push(no_k(
+        "phase 1 kinds beat phase 4",
+        declaring(&["list", "clash", "A"]),
+        &["list", "clash"],
+        "kind",
+        "kinds[2] must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter",
+    ));
+    rows.push(no_k(
+        "phase 3 kind file beats phase 4",
+        declaring(&["list", "clash", "prs"]),
+        &["list", "clash"],
+        "files",
+        "kinds[2] names no file of the plugin (kinds/prs.json)",
+    ));
+    rows.push(no_kf(
+        "phase 4 kind file beats phase 4 reads",
+        reading(&["list", "plain"], &["acme@1/plain"]),
+        kind_files(&["list"], &[("plain", "[]")]),
+        "kind",
+        "the kind acme/plain isn't a JSON object",
+    ));
+    rows.push(no_k(
+        "phase 4 same key beats phase 4 reads",
+        reading(&["list", "clash", "plain"], &["acme@1/plain"]),
+        &["list", "clash", "plain"],
+        "kind",
+        "the kinds acme/list and acme/clash set selected_issue with different selection.schema",
+    ));
     rows
 }
 
@@ -616,6 +794,10 @@ fn multi_error_fixtures_fail_first_on_the_same_row() {
         "phase 1 panel error beats phase 3 kind file",
         "phase 2 beats phase 3 kind file",
         "phase 3 loader beats phase 3 kind file",
+        "phase 1 kinds beat phase 4",
+        "phase 3 kind file beats phase 4",
+        "phase 4 kind file beats phase 4 reads",
+        "phase 4 same key beats phase 4 reads",
     ];
     let rows = rows();
     for what in multi {

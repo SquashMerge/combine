@@ -10,14 +10,16 @@
 //!   caps.
 //! - Each file is opened once (`O_NOFOLLOW`, `O_NONBLOCK`, a type check on the opened file)
 //!   and read with a bound, and the files hash to the install's plugin hash.
-//! - Its plugin.json passes the three phases of checks and names the install's plugin and
+//! - Its plugin.json passes the four phases of checks and names the install's plugin and
 //!   release, and each loader is UTF-8 text.
 
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
+use crate::kinds::{check_kinds, Kind};
 use crate::plugin_manifest::{
     check_loader_files, check_plugin, parse_plugin_manifest, plugin_hash, valid_plugin_path,
     PluginManifest, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
@@ -75,10 +77,12 @@ impl StoreRefusal {
     }
 }
 
-/// An install's store folder as read: its files by path, in byte order, and its manifest.
+/// An install's store folder as read: its files by path, in byte order, its manifest and its
+/// parsed kinds by name.
 pub struct Stored {
     pub files: Vec<(String, Vec<u8>)>,
     pub manifest: PluginManifest,
+    pub kinds: BTreeMap<String, Kind>,
 }
 
 fn not_found_is_missing(error: &io::Error) -> StoreRefusal {
@@ -201,6 +205,7 @@ pub fn load_folder(folder: &Path, install: &PluginInstall) -> Result<Stored, Sto
     let manifest = parse_plugin_manifest(manifest_bytes).map_err(manifest_error)?;
     check_plugin(&manifest).map_err(manifest_error)?;
     check_loader_files(&manifest, &refs).map_err(manifest_error)?;
+    let kinds = check_kinds(&manifest, &refs).map_err(manifest_error)?;
     if manifest.name != install.name || manifest.release != install.release {
         return Err(StoreRefusal::Names {
             name: manifest.name,
@@ -212,5 +217,9 @@ pub fn load_folder(folder: &Path, install: &PluginInstall) -> Result<Stored, Sto
             std::str::from_utf8(bytes).map_err(|_| StoreRefusal::Foreign)?;
         }
     }
-    Ok(Stored { files, manifest })
+    Ok(Stored {
+        files,
+        manifest,
+        kinds,
+    })
 }

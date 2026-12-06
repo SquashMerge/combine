@@ -88,8 +88,9 @@ pub use image_paste::{
     PasteRefusal, Pushed, IMAGE_PASTES_MAX, PASTE_PATH_MAX_BYTES,
 };
 pub use kinds::{
-    parse_kind, Kind, KindError, KindNotFound, KindRecord, KindRefusal, KindRegistry,
-    KindSelection, RegisterRefusal, BUILT_IN_KINDS, BUILT_IN_KIND_MAJOR, KIND_FILE_MAX_BYTES,
+    check_plugin_kinds, parse_kind, Kind, KindError, KindNotFound, KindRecord, KindRefusal,
+    KindRegistry, KindSelection, RegisterRefusal, BUILT_IN_KINDS, BUILT_IN_KIND_MAJOR,
+    KIND_FILE_MAX_BYTES,
 };
 pub use layout::{
     apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,

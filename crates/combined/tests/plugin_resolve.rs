@@ -37,6 +37,7 @@ fn loaded(scope: Scope, name: &str, release: &str, hash: char) -> LoadedPlugin {
             manifest,
             hash,
             loaders: BTreeMap::from([("l.js".to_owned(), Arc::from("export default 1;"))]),
+            kinds: BTreeMap::new(),
         })),
     }
 }

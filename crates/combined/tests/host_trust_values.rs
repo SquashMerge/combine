@@ -1,6 +1,6 @@
 #![cfg(feature = "test-support")]
 //! `HostTrust::record_value`: `FsHostTrust` writes a value approval under the file's lock, and
-//! `NoHostTrust` and `FixedHostTrust` answer it.
+//! `NoHostTrust` and `FixedHostTrust` answer it. `FsHostTrust` also loads a plugin's kind files.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use combined::adapters::fs::host_trust::FsHostTrust;
-use combined::model::{parse_trust_file, ValueApproval};
+use combined::model::{
+    parse_trust_file, plugin_hash, PluginInstall, Release, Scope, TrustFile, ValueApproval,
+};
 use combined::ports::{HostTrust, NoHostTrust, TrustWriteError};
 use combined::testing::{FixedHostTrust, ShortTempDir};
 use serde_json::json;
@@ -123,4 +125,60 @@ fn the_fixed_host_trust_records_values_and_can_fail() {
     ));
     assert_eq!(trust.recorded_values().len(), 1);
     assert_eq!(trust.current().file.values().len(), 1);
+}
+
+const KIND: &str = r#"{"version":1,"title":"List","record":"combine/issue@1","selection":{"sets":"selected_issue","value":"/ref","schema":{"type":"object"}},"view":{}}"#;
+
+/// Writes a plugin `acme` 1.0.0 with the kind `list` holding `kind`, installs it in trust.json
+/// and returns the folder holding both.
+fn kind_plugin(kind: &str) -> ShortTempDir {
+    let dir = ShortTempDir::new();
+    let manifest = r#"{"version":1,"name":"acme","release":"1.0.0","kinds":["list"],"panels":{"mine":{"title":"Mine","kind":"acme@1/list","loader":"l.js"}}}"#;
+    let files = [
+        ("kinds/list.json", kind),
+        ("l.js", "export default async () => [];"),
+        ("plugin.json", manifest),
+    ];
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(path, text)| (*path, text.as_bytes()))
+        .collect();
+    let hash = plugin_hash(&refs);
+    let folder = dir.path().join("plugins").join(&hash);
+    for (path, text) in files {
+        let target = folder.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(target, text).unwrap();
+    }
+    let install = PluginInstall {
+        scope: Scope::Host,
+        name: "acme".to_owned(),
+        release: Release::parse("1.0.0").unwrap(),
+        hash,
+        at_ms: 1,
+    };
+    let file = TrustFile::empty().with_install(install).unwrap();
+    fs::write(dir.path().join("trust.json"), file.encode()).unwrap();
+    dir
+}
+
+#[test]
+fn a_plugin_with_kinds_loads_its_kind_files() {
+    let dir = kind_plugin(KIND);
+    let trust = open(dir.path());
+    let approved = trust.current().plugins[0].approved.clone().unwrap();
+    assert_eq!(approved.kinds.keys().collect::<Vec<_>>(), ["list"]);
+    assert_eq!(&*approved.kinds["list"], KIND.as_bytes());
+    assert_eq!(approved.loaders.keys().collect::<Vec<_>>(), ["l.js"]);
+}
+
+#[test]
+fn an_invalid_kind_file_makes_the_plugin_unavailable() {
+    let dir = kind_plugin(r#"{"version":2}"#);
+    let trust = open(dir.path());
+    let reason = trust.current().plugins[0].approved.clone().unwrap_err();
+    assert!(
+        reason.contains("the kind acme/list: /version must be 1"),
+        "{reason}"
+    );
 }

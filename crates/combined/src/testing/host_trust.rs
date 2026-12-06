@@ -96,6 +96,17 @@ impl FixedHostTrust {
                     .map(|(path, text)| ((*path).to_string(), Arc::<str>::from(*text)))
             })
             .collect();
+        let kinds = manifest
+            .kinds
+            .iter()
+            .filter_map(|name| {
+                let path = format!("kinds/{name}.json");
+                files
+                    .iter()
+                    .find(|(file, _)| *file == path)
+                    .map(|(_, text)| (name.clone(), Arc::<[u8]>::from(text.as_bytes())))
+            })
+            .collect();
         let install = PluginInstall {
             scope,
             name: manifest.name.clone(),
@@ -107,6 +118,7 @@ impl FixedHostTrust {
             manifest,
             hash: hash.clone(),
             loaders,
+            kinds,
         });
         let (file, mut plugins) = {
             let state = self.state();
