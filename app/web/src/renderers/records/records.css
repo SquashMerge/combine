@@ -182,10 +182,27 @@
   white-space: nowrap;
 }
 
-.records-column-move {
+.records-column-move,
+.records-column-rename,
+.records-column-reset {
   flex: none;
   min-height: 0;
   padding: 0 6px;
+}
+
+.records-column-renaming .records-column-choice {
+  flex: none;
+}
+
+.records-column-field {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  padding: 1px 6px;
+  font: inherit;
 }
 
 .records-values {

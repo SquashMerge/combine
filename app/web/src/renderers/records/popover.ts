@@ -1,11 +1,16 @@
 import { displayCell } from '../../model/records';
 import type { Column } from '../../model/records';
-import { EMPTY_VALUE, VALUE_LIST_MAX, offersContains } from '../../model/tableView';
+import { COLUMN_NAME_MAX, EMPTY_VALUE, VALUE_LIST_MAX, offersContains } from '../../model/tableView';
 import type { ValueList } from '../../model/tableView';
 import { el, stateNode } from './dom';
 
 /** A focus a refresh restores: it never scrolls, so the table and the list keep their scroll. */
 const NO_SCROLL: FocusOptions = { preventScroll: true };
+
+/** A key pressed while an input method composes text belongs to it, Escape and Enter included. */
+function composing(event: KeyboardEvent): boolean {
+  return event.isComposing || event.keyCode === 229;
+}
 
 interface MountOptions {
   /** The table root the popover sits in. */
@@ -49,7 +54,7 @@ function mountPopover({ root, node, opener: first, onDismiss }: MountOptions): M
     if (outside(event.target)) onDismiss(false);
   };
   const onNodeKey = (event: KeyboardEvent): void => {
-    if (event.key !== 'Escape') return;
+    if (event.key !== 'Escape' || composing(event)) return;
     event.preventDefault();
     event.stopPropagation();
     onDismiss(true);
@@ -83,6 +88,8 @@ function mountPopover({ root, node, opener: first, onDismiss }: MountOptions): M
 
 /** What the filter popover shows. */
 export interface FilterData {
+  /** What the column is called in the view: its custom name, else its label. */
+  name: string;
   list: ValueList;
   contains: string;
 }
@@ -104,8 +111,8 @@ export interface FilterPopover {
   readonly columnId: string;
   /**
    * Shows new data in place: the list node, its scroll and the focused option stay. `column` is the
-   * current draw's column under the same id; a new label or kind renames the controls and adds or
-   * removes the Contains box.
+   * current draw's column under the same id; a new name (`data.name`) renames the controls, and a new
+   * kind adds or removes the Contains box.
    */
   update: (column: Column, data: FilterData) => void;
   setOpener: (opener: HTMLElement) => void;
@@ -130,9 +137,9 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
   clear.addEventListener('click', onClear);
   node.append(list, none, more, clear);
 
-  /** Names the controls after `column`, and adds or removes the Contains box as its kind offers it. */
-  function label(column: Column): void {
-    const name = displayCell(column.label);
+  /** Names the controls after the column's `shown` name, and adds or removes the Contains box as its kind offers it. */
+  function label(column: Column, shown: string): void {
+    const name = displayCell(shown);
     node.setAttribute('aria-label', `Filter ${name}`);
     list.setAttribute('aria-label', `${name} values`);
     clear.setAttribute('aria-label', `Clear the ${name} filter`);
@@ -152,7 +159,7 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
     }
     input.setAttribute('aria-label', `${name} contains`);
   }
-  label(first);
+  label(first, options.data.name);
 
   let choices: { value: string; node: HTMLElement }[] = [];
   let current: string | null = null;
@@ -224,7 +231,7 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
     const { entries, total } = data.list;
     if (!entries.some((entry) => entry.value === current)) current = entries[0]?.value ?? null;
     mounted.quietly(() => {
-      label(column);
+      label(column, data.name);
       choices = entries.map((entry) => {
         const option = el('li', 'records-value');
         option.setAttribute('role', 'option');
@@ -271,7 +278,12 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
 /** One column in the Columns popover. */
 export interface ColumnChoice {
   id: string;
+  /** What the column is called in the view: its custom name, else its label. */
   label: string;
+  /** The column's own label, which an empty name restores. */
+  original: string;
+  /** Whether the column has a custom name. */
+  renamed: boolean;
   shown: boolean;
   filtered: boolean;
   /** The only shown column, which cannot be hidden. */
@@ -286,20 +298,59 @@ interface ColumnsPopoverOptions {
   focusIn: boolean;
   onShow: (id: string, shown: boolean) => void;
   onMove: (id: string, direction: -1 | 1) => void;
+  /** The name typed for a column; an empty one restores its label. */
+  onRename: (id: string, name: string) => void;
   onDismiss: (restoreFocus: boolean) => void;
 }
 
 export interface ColumnsPopover {
-  /** Shows the columns again in place; the focused control stays. */
+  /** Shows the columns again in place; the focused control stays, and a rename under way keeps its field. */
   update: (choices: readonly ColumnChoice[]) => void;
   setOpener: (opener: HTMLElement) => void;
   hasFocus: () => boolean;
+  /** Closes the popover. A rename under way keeps the name typed so far, as a blur would. */
   dispose: () => void;
 }
 
-/** The Columns popover: every column in order, with a checkbox that shows it and buttons that move it. */
+/** A rename under way: its text field lasts through refreshes until it ends. */
+interface Rename {
+  id: string;
+  field: HTMLInputElement;
+  /** What the field held when it opened: ending with it unchanged changes nothing. */
+  start: string;
+}
+
+/** One column's row. Its nodes last as long as the column, so a refresh updates them in place. */
+interface ChoiceRow {
+  li: HTMLLIElement;
+  label: HTMLLabelElement;
+  check: HTMLInputElement;
+  name: HTMLSpanElement;
+  rename: HTMLButtonElement;
+  reset: HTMLButtonElement;
+  up: HTMLButtonElement;
+  down: HTMLButtonElement;
+}
+
+const ONLY_SHOWN = 'At least one column stays visible.';
+
+function setAttr(node: Element, name: string, value: string): void {
+  if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+}
+
+/** Adds or removes `node`, never moving it or anything around it while it stays. */
+function present(node: Element, wanted: boolean, insert: () => void): void {
+  if (wanted && node.parentElement === null) insert();
+  else if (!wanted && node.parentElement !== null) node.remove();
+}
+
+/**
+ * The Columns popover: every column in order, with a checkbox that shows it, a button that renames it
+ * (and, once renamed, one that restores its label) and buttons that move it. A refresh updates each
+ * row's nodes in place, so a control the user is pressing, or that has the focus, is never replaced.
+ */
 export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopover {
-  const { root, onShow, onMove } = options;
+  const { root, onShow, onMove, onRename } = options;
   const node = el('div', 'records-popover-columns');
   node.setAttribute('role', 'dialog');
   node.setAttribute('aria-label', 'Columns');
@@ -308,8 +359,16 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
   const list = el('ul', 'records-columns');
   node.append(list);
 
-  /** The move button to focus after the next render, if it is still enabled. */
+  let current: readonly ColumnChoice[] = options.choices;
+  const rows = new Map<string, ChoiceRow>();
+  /** The move just pressed, whose button keeps the focus and stays in sight. */
   let moved: { id: string; direction: -1 | 1 } | null = null;
+  let rename: Rename | null = null;
+  /** The column whose Rename button takes the focus at the next render: a rename ended from inside. */
+  let renamed: string | null = null;
+  /** Set while the list is drawn, when a blur of the field is not the user's doing. */
+  let rendering = false;
+  let blurTimer: ReturnType<typeof setTimeout> | undefined;
 
   const mounted = mountPopover({ root, node, opener: options.opener, onDismiss: options.onDismiss });
 
@@ -341,18 +400,105 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
     else if (at.bottom > bottom) list.scrollTop += at.bottom - bottom;
   }
 
-  function moveButton(choice: ColumnChoice, direction: -1 | 1, enabled: boolean): HTMLButtonElement {
-    const word = direction < 0 ? 'up' : 'down';
-    const button = el('button', 'records-column-move', direction < 0 ? '↑' : '↓');
-    button.type = 'button';
-    button.disabled = !enabled;
-    button.dataset.focusId = `${direction < 0 ? 'up' : 'down'}:${choice.id}`;
-    button.setAttribute('aria-label', `Move ${choice.label} ${word}`);
-    button.addEventListener('click', () => {
-      moved = { id: choice.id, direction };
-      onMove(choice.id, direction);
+  function button(className: string, glyph: string, focusId: string): HTMLButtonElement {
+    const made = el('button', className, glyph);
+    made.type = 'button';
+    made.dataset.focusId = focusId;
+    return made;
+  }
+
+  function createRow(id: string): ChoiceRow {
+    const li = el('li', 'records-column');
+    const check = el('input', 'records-column-show');
+    check.type = 'checkbox';
+    check.dataset.focusId = `show:${id}`;
+    check.addEventListener('change', () => onShow(id, check.checked));
+    const name = el('span', 'records-column-name');
+    const label = el('label', 'records-column-choice');
+    label.append(check, name);
+    const renameButton = button('records-column-rename', '✎', `rename:${id}`);
+    renameButton.addEventListener('click', () => startRename(id));
+    const reset = button('records-column-reset', '↺', `reset:${id}`);
+    reset.addEventListener('click', () => {
+      renamed = id;
+      onRename(id, '');
+      renamed = null;
     });
-    return button;
+    const move = (direction: -1 | 1): HTMLButtonElement => {
+      const made = button('records-column-move', direction < 0 ? '↑' : '↓', `${direction < 0 ? 'up' : 'down'}:${id}`);
+      made.addEventListener('click', () => {
+        moved = { id, direction };
+        onMove(id, direction);
+        moved = null;
+      });
+      return made;
+    };
+    const up = move(-1);
+    const down = move(1);
+    li.append(label, renameButton, reset, up, down);
+    return { li, label, check, name, rename: renameButton, reset, up, down };
+  }
+
+  const choiceName = (choice: ColumnChoice): string => `${choice.label}${choice.filtered ? ' · filtered' : ''}`;
+
+  /** Brings a row up to date without replacing any node that stays: a rename swaps its name and buttons for the field. */
+  function updateRow(row: ChoiceRow, choice: ColumnChoice, i: number, count: number): void {
+    const named = choiceName(choice);
+    if (row.name.textContent !== named) row.name.textContent = named;
+    // The checkbox carries its own name, which the field takes the place of during a rename.
+    setAttr(row.check, 'aria-label', named);
+    if (row.check.checked !== choice.shown) row.check.checked = choice.shown;
+    row.check.disabled = choice.only;
+    if (row.check.title !== (choice.only ? ONLY_SHOWN : '')) row.check.title = choice.only ? ONLY_SHOWN : '';
+    for (const [control, name] of [
+      [row.rename, `Rename ${choice.label}`],
+      [row.reset, `Reset ${choice.label} to ${choice.original}`],
+    ] as const) {
+      setAttr(control, 'aria-label', name);
+      if (control.title !== name) control.title = name;
+    }
+    setAttr(row.up, 'aria-label', `Move ${choice.label} up`);
+    setAttr(row.down, 'aria-label', `Move ${choice.label} down`);
+    row.up.disabled = i === 0;
+    row.down.disabled = i === count - 1;
+    const editing = rename?.id === choice.id ? rename : null;
+    for (const field of row.li.querySelectorAll('.records-column-field')) {
+      if (field !== editing?.field) field.remove();
+    }
+    if (editing !== null) {
+      if (editing.field.parentElement !== row.li) row.label.after(editing.field);
+      if (editing.field.placeholder !== choice.original) editing.field.placeholder = choice.original;
+    }
+    row.li.classList.toggle('records-column-renaming', editing !== null);
+    present(row.name, editing === null, () => row.check.after(row.name));
+    present(row.reset, editing === null && choice.renamed, () => row.up.before(row.reset));
+    present(row.rename, editing === null, () =>
+      (row.reset.parentElement === row.li ? row.reset : row.up).before(row.rename),
+    );
+  }
+
+  /**
+   * Puts the rows in the list in order with the fewest moves. The row holding the focus stays where it
+   * is and the others go around it, since a node that moves loses the focus; a row that went is removed.
+   */
+  function place(nodes: readonly HTMLElement[]): void {
+    const keep = new Set<Element>(nodes);
+    for (const child of [...list.children]) if (!keep.has(child)) child.remove();
+    const active = document.activeElement;
+    const focused = nodes.findIndex((li) => li.parentElement === list && active !== null && li.contains(active));
+    const stays = focused >= 0 ? focused : nodes.findIndex((li) => li.parentElement === list);
+    if (stays < 0) {
+      list.append(...nodes);
+      return;
+    }
+    for (let k = stays + 1; k < nodes.length; k += 1) {
+      const before = nodes[k - 1] as HTMLElement;
+      if (before.nextElementSibling !== nodes[k]) before.after(nodes[k] as HTMLElement);
+    }
+    for (let k = stays - 1; k >= 0; k -= 1) {
+      const after = nodes[k + 1] as HTMLElement;
+      if (after.previousElementSibling !== nodes[k]) after.before(nodes[k] as HTMLElement);
+    }
   }
 
   const controls = (): HTMLElement[] => [...list.querySelectorAll<HTMLElement>('[data-focus-id]')];
@@ -372,48 +518,115 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
     (best ?? node).focus(NO_SCROLL);
   }
 
+  /** Opens a text field in place of the column's name. It only ever starts from the user's own press here. */
+  function startRename(id: string): void {
+    if (rename?.id === id) return;
+    endRename(true, false, false);
+    const choice = current.find((other) => other.id === id);
+    if (choice === undefined) return;
+    const field = el('input', 'records-column-field');
+    field.type = 'text';
+    field.maxLength = COLUMN_NAME_MAX;
+    field.value = choice.label;
+    field.placeholder = choice.original;
+    field.spellcheck = false;
+    field.autocomplete = 'off';
+    field.dataset.focusId = `name:${id}`;
+    field.setAttribute('aria-label', `Rename ${choice.label}`);
+    field.title = `Enter keeps the name and Escape cancels. An empty name restores ${choice.original}.`;
+    field.addEventListener('keydown', (event) => {
+      // A key while composing is the input method's, Escape and Enter included: it neither ends the
+      // rename nor reaches the dialog, which would close and keep the draft.
+      if (composing(event)) {
+        event.stopPropagation();
+        return;
+      }
+      if (event.key !== 'Enter' && event.key !== 'Escape') return;
+      // Escape cancels the rename only; the popover stays open.
+      event.preventDefault();
+      event.stopPropagation();
+      endRename(event.key === 'Enter', true, true);
+    });
+    field.addEventListener('blur', () => {
+      if (rendering || rename?.field !== field) return;
+      clearTimeout(blurTimer);
+      // The rename ends once the focus has moved. Its redraw only updates the rows in place, so the
+      // control taking the focus, or being pressed, stays. While the field still has the focus, only
+      // the window lost it: keep editing.
+      blurTimer = setTimeout(() => {
+        if (rename?.field === field && document.activeElement !== field) endRename(true, false, true);
+      }, 0);
+    });
+    rename = { id, field, start: field.value };
+    render(current);
+    field.focus(NO_SCROLL);
+    field.select();
+  }
+
+  /**
+   * Ends the rename under way. `keep` keeps the typed name (Enter, a blur, the popover closing) if it
+   * was edited at all: a field left as it opened changes nothing. `refocus` gives the column's Rename
+   * button the focus, and `redraw` takes the field away when no update did.
+   */
+  function endRename(keep: boolean, refocus: boolean, redraw: boolean): void {
+    const ending = rename;
+    if (ending === null) return;
+    clearTimeout(blurTimer);
+    rename = null;
+    if (refocus) renamed = ending.id;
+    if (keep && ending.field.value !== ending.start) onRename(ending.id, ending.field.value);
+    if (redraw && ending.field.isConnected) render(current);
+    renamed = null;
+  }
+
   function render(choices: readonly ColumnChoice[]): void {
+    current = choices;
+    // A column that went takes its rename with it.
+    if (rename !== null && !choices.some((choice) => choice.id === rename?.id)) {
+      clearTimeout(blurTimer);
+      rename = null;
+    }
     const inside = node.contains(document.activeElement);
     const heldIndex = controls().findIndex((control) => control === document.activeElement);
     const held = focusIdOf(document.activeElement);
     const wanted = moved;
-    moved = null;
-    mounted.quietly(() => {
-      list.replaceChildren(
-        ...choices.map((choice, i) => {
-          const row = el('li', 'records-column');
-          const check = el('input', 'records-column-show');
-          check.type = 'checkbox';
-          check.checked = choice.shown;
-          check.dataset.focusId = `show:${choice.id}`;
-          if (choice.only) {
-            check.disabled = true;
-            check.title = 'At least one column stays visible.';
+    const back = renamed;
+    renamed = null;
+    rendering = true;
+    try {
+      mounted.quietly(() => {
+        const ids = new Set(choices.map((choice) => choice.id));
+        for (const id of [...rows.keys()]) if (!ids.has(id)) rows.delete(id);
+        const nodes = choices.map((choice, i) => {
+          let row = rows.get(choice.id);
+          if (row === undefined) {
+            row = createRow(choice.id);
+            rows.set(choice.id, row);
           }
-          check.addEventListener('change', () => onShow(choice.id, check.checked));
-          const choiceLabel = el('label', 'records-column-choice');
-          choiceLabel.append(check, el('span', 'records-column-name', `${choice.label}${choice.filtered ? ' · filtered' : ''}`));
-          row.append(
-            choiceLabel,
-            moveButton(choice, -1, i > 0),
-            moveButton(choice, 1, i < choices.length - 1),
-          );
-          return row;
-        }),
-      );
-      if (wanted !== null && held !== null) {
-        // An explicit move: the focus follows the moved column, and the list scrolls to keep it in
-        // sight. A passive refresh below only puts the focus back, and the list keeps its scroll.
-        const same = `${wanted.direction < 0 ? 'up' : 'down'}:${wanted.id}`;
-        const other = `${wanted.direction < 0 ? 'down' : 'up'}:${wanted.id}`;
-        const control = focusById(same) ?? focusById(other);
-        if (control !== null) reveal(control);
-      } else if (held !== null) {
-        focusById(held);
-      }
-      // The focused control went, or is now disabled: keep the focus in the dialog, so Escape works.
-      if (inside && !node.contains(document.activeElement)) fallback(Math.max(0, heldIndex));
-    });
+          updateRow(row, choice, i, choices.length);
+          return row.li;
+        });
+        place(nodes);
+        if (back !== null && inside) {
+          // A rename ended from inside: the focus goes back to the column's Rename button.
+          focusById(`rename:${back}`);
+        } else if (wanted !== null && held !== null) {
+          // An explicit move: the focus stays with the moved column, on the other move button once
+          // this one is disabled, and the list scrolls to keep it in sight. A passive refresh leaves
+          // the focus and the list's scroll alone.
+          const same = `${wanted.direction < 0 ? 'up' : 'down'}:${wanted.id}`;
+          const other = `${wanted.direction < 0 ? 'down' : 'up'}:${wanted.id}`;
+          const control = focusById(same) ?? focusById(other);
+          if (control !== null) reveal(control);
+        }
+        // The focused control went, or is now disabled: keep the focus in the dialog, so Escape works.
+        const active = document.activeElement;
+        const lost = !node.contains(active) || (active instanceof HTMLElement && !enabled(active));
+        if (inside && lost) fallback(Math.max(0, heldIndex));
+      });
+    } finally {
+      rendering = false;
+    }
   }
   render(options.choices);
 
@@ -425,6 +638,10 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
     update: render,
     setOpener: mounted.setOpener,
     hasFocus: () => node.contains(document.activeElement),
-    dispose: mounted.dispose,
+    dispose() {
+      endRename(true, false, false);
+      clearTimeout(blurTimer);
+      mounted.dispose();
+    },
   };
 }

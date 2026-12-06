@@ -18,14 +18,14 @@ export const RESIZE_CLASS = 'records-resize';
 /** The funnel's outline, in a 12 by 12 box. */
 const FUNNEL = 'M1.5 2h9L7 6.25V10l-2 1V6.25Z';
 
-/** The accessible name of a column's filter button. */
-export function filterName(column: Column, filtered: boolean): string {
-  const label = displayCell(column.label);
-  return filtered ? `Filter ${label} (filtered)` : `Filter ${label}`;
+/** The accessible name of a column's filter button; `name` is what the column is called in the view. */
+export function filterName(name: string, filtered: boolean): string {
+  const shown = displayCell(name);
+  return filtered ? `Filter ${shown} (filtered)` : `Filter ${shown}`;
 }
 
 /** A column's filter button: a funnel, filled while the column is filtered. Its own events stay off the header. */
-export function filterButton(column: Column, filtered: boolean): HTMLButtonElement {
+export function filterButton(column: Column, name: string, filtered: boolean): HTMLButtonElement {
   const button = el('button', FILTER_BUTTON_CLASS);
   button.type = 'button';
   button.dataset.focusId = `filter:${column.id}`;
@@ -44,15 +44,15 @@ export function filterButton(column: Column, filtered: boolean): HTMLButtonEleme
   for (const type of ['click', 'dblclick', 'pointerdown']) {
     button.addEventListener(type, (event) => event.stopPropagation());
   }
-  markFiltered(button, column, filtered);
+  markFiltered(button, name, filtered);
   return button;
 }
 
 /** Sets the button's name and funnel, and the header's class, to say whether the column is filtered. */
-export function markFiltered(button: HTMLButtonElement, column: Column, filtered: boolean): void {
-  const name = filterName(column, filtered);
-  button.setAttribute('aria-label', name);
-  button.title = name;
+export function markFiltered(button: HTMLButtonElement, name: string, filtered: boolean): void {
+  const label = filterName(name, filtered);
+  if (button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
+  if (button.title !== label) button.title = label;
   button.firstElementChild?.setAttribute('fill', filtered ? 'currentColor' : 'none');
   button.parentElement?.classList.toggle('records-header-filtered', filtered);
 }
@@ -69,9 +69,9 @@ export interface ResizeHooks {
   fit: () => void;
 }
 
-/** The accessible name of a column's separator. */
-export function resizeName(column: Column): string {
-  return `Resize ${displayCell(column.label)}`;
+/** The accessible name of a column's separator; `name` is what the column is called in the view. */
+export function resizeName(name: string): string {
+  return `Resize ${displayCell(name)}`;
 }
 
 /** Shows the column's width on its separator. */
@@ -84,11 +84,11 @@ export function markWidth(handle: HTMLElement, px: number): void {
  * only previews until the pointer is released; the arrow keys (8 px, 32 px with Shift) and Enter
  * (fit) store at once. Its own events stay off the header.
  */
-export function resizeHandle(column: Column, hooks: ResizeHooks): HTMLElement {
+export function resizeHandle(column: Column, name: string, hooks: ResizeHooks): HTMLElement {
   const handle = el('div', RESIZE_CLASS);
   handle.setAttribute('role', 'separator');
   handle.setAttribute('aria-orientation', 'vertical');
-  handle.setAttribute('aria-label', resizeName(column));
+  handle.setAttribute('aria-label', resizeName(name));
   handle.setAttribute('aria-valuemin', String(COLUMN_MIN_WIDTH));
   handle.setAttribute('aria-valuemax', String(COLUMN_MAX_WIDTH));
   handle.tabIndex = 0;
