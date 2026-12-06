@@ -1,5 +1,5 @@
 import { fireEvent, within } from '@testing-library/dom';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseDescriptor, tableColumns, tableRow } from '../../src/model/records';
 import type { JsonObject } from '../../src/model/records';
 import type { TableDraw } from '../../src/model/tableSession';
@@ -70,11 +70,147 @@ describe('updating a live table in place', () => {
     const observer = new MutationObserver(() => undefined);
     observer.observe(body, { childList: true });
     table.update(build(many(6, 'Done')));
+    // Replays each change in order: the body holds rows after every one of them.
+    let rows = 5;
     for (const record of observer.takeRecords()) {
-      if (record.removedNodes.length > 0) expect(record.addedNodes.length).toBeGreaterThan(0);
+      rows += record.addedNodes.length - record.removedNodes.length;
+      expect(rows).toBeGreaterThan(0);
     }
     observer.disconnect();
+    expect(rows).toBe(6);
     expect(body.children.length).toBe(6);
+  });
+
+  it('an_update_that_changes_nothing_touches_no_row_and_a_changed_row_is_redrawn_alone', () => {
+    const table = mount(build(many(5)));
+    const body = table.root.querySelector('.records-body') as HTMLElement;
+    const before = [...body.children];
+    const observer = new MutationObserver(() => undefined);
+    observer.observe(body, { childList: true, subtree: true, characterData: true, attributes: true });
+    table.update(build(many(5)));
+    // The body's own height is set again on every update; no row or cell changes.
+    expect(observer.takeRecords().filter((r) => !(r.target === body && r.type === 'attributes'))).toEqual([]);
+    expect([...body.children]).toEqual(before);
+
+    table.update(build([rec(0, 'Open'), rec(1, 'Done'), rec(2, 'Open'), rec(3, 'Open'), rec(4, 'Open')]));
+    observer.disconnect();
+    const after = [...body.children];
+    expect(after.filter((node, i) => node !== before[i])).toHaveLength(1);
+    expect(after[1]).not.toBe(before[1]);
+    expect(after[1]?.textContent).toBe('item 1Done');
+  });
+
+  it('a_row_moved_by_an_update_keeps_its_node_in_its_new_place', () => {
+    const table = mount(build(many(3)));
+    const body = table.root.querySelector('.records-body') as HTMLElement;
+    const [first, second, third] = [...body.children] as HTMLElement[];
+    table.update(build([rec(9, 'Open'), rec(2, 'Open'), rec(0, 'Open'), rec(1, 'Open')]));
+    const rows = [...body.children] as HTMLElement[];
+    expect(names(table.root)).toEqual(['item 9', 'item 2', 'item 0', 'item 1']);
+    expect(rows.slice(1)).toEqual([third, first, second]);
+    expect(rows.map((row) => [row.dataset.position, row.getAttribute('aria-rowindex'), row.style.top])).toEqual([
+      ['0', '2', '0px'],
+      ['1', '3', '28px'],
+      ['2', '4', '56px'],
+      ['3', '5', '84px'],
+    ]);
+  });
+
+  it('a_focused_row_kept_by_an_update_keeps_the_focus', () => {
+    const table = mount(build(many(3)));
+    const row = table.root.querySelector('[data-position="1"]') as HTMLElement;
+    fireEvent.click(row);
+    expect(document.activeElement).toBe(row);
+    let blurred = false;
+    row.addEventListener('blur', () => {
+      blurred = true;
+    });
+    table.update(build(many(4)));
+    expect(document.activeElement).toBe(row);
+    expect(blurred).toBe(false);
+  });
+
+  describe('the focused row and the scroll through a refresh', () => {
+    /** Counts the focus and blur events `node` gets, and every focus() call with its options. */
+    function watchFocus(node: HTMLElement) {
+      const events: string[] = [];
+      node.addEventListener('focus', () => events.push('focus'));
+      node.addEventListener('blur', () => events.push('blur'));
+      const calls: Array<FocusOptions | undefined> = [];
+      const original = HTMLElement.prototype.focus;
+      const spy = vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (this: HTMLElement, options) {
+        calls.push(options);
+        original.call(this, options);
+      });
+      return { events, calls, stop: () => spy.mockRestore() };
+    }
+    const positionsInOrder = (root: Element) =>
+      [...root.querySelectorAll<HTMLElement>('.records-body > [data-position]')].map((row) => Number(row.dataset.position));
+    const scrolledTable = (records: JsonObject[], top: number) => {
+      const table = mount(build(records));
+      sized(table.root, 280);
+      const scroller = table.root.querySelector('.records-scroller') as HTMLElement;
+      scroller.scrollTop = top;
+      fireEvent.scroll(scroller);
+      return { table, scroller };
+    };
+
+    it('a_reorder_that_moves_the_focused_row_never_moves_its_node_fires_no_focus_event_and_keeps_the_scroll', () => {
+      const { table, scroller } = scrolledTable(many(100), 1200);
+      const row = table.root.querySelector('[data-position="45"]') as HTMLElement;
+      fireEvent.click(row);
+      expect(document.activeElement).toBe(row);
+      const watch = watchFocus(row);
+      const others = many(100).filter((_, i) => i !== 45);
+      // Within the rows in view: three new rows above it move it down to 48.
+      table.update(build([rec(500, 'Open'), rec(501, 'Open'), rec(502, 'Open'), ...many(100)]));
+      expect(row.dataset.position).toBe('48');
+      // Out of view: it moves to the top, which is drawn only because it holds the focus.
+      table.update(build([rec(45, 'Open'), ...others]));
+      expect(row.dataset.position).toBe('0');
+      // Back into the middle, among the rows in view.
+      table.update(build(many(100)));
+      watch.stop();
+      expect(document.activeElement).toBe(row);
+      expect(row.isConnected).toBe(true);
+      expect(watch.events).toEqual([]);
+      expect(watch.calls.every((options) => options?.preventScroll === true)).toBe(true);
+      expect(scroller.scrollTop).toBe(1200);
+      const order = positionsInOrder(table.root);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+      expect((table.root.querySelector('[tabindex="0"][data-position]') as HTMLElement).textContent).toContain('item 45');
+    });
+
+    it('an_offscreen_focused_row_whose_text_changes_gets_the_focus_back_without_scrolling', () => {
+      const { table, scroller } = scrolledTable(many(100), 0);
+      const row = table.root.querySelector('[data-position="5"]') as HTMLElement;
+      fireEvent.click(row);
+      scroller.scrollTop = 1200;
+      fireEvent.scroll(scroller);
+      expect(document.activeElement).toBe(row);
+      const watch = watchFocus(row);
+      table.update(build(many(100).map((record, i) => (i === 5 ? rec(5, 'Done') : record))));
+      watch.stop();
+      const now = table.root.querySelector('[data-position="5"]') as HTMLElement;
+      expect(now).not.toBe(row);
+      expect(now.textContent).toBe('item 5Done');
+      expect(document.activeElement).toBe(now);
+      expect(watch.calls.length).toBeGreaterThan(0);
+      expect(watch.calls.every((options) => options?.preventScroll === true)).toBe(true);
+      expect(scroller.scrollTop).toBe(1200);
+    });
+
+    it('an_unchanged_refresh_calls_no_focus_at_all', () => {
+      const { table, scroller } = scrolledTable(many(100), 1200);
+      const row = table.root.querySelector('[data-position="45"]') as HTMLElement;
+      fireEvent.click(row);
+      const watch = watchFocus(row);
+      table.update(build(many(100)));
+      watch.stop();
+      expect(watch.calls).toEqual([]);
+      expect(watch.events).toEqual([]);
+      expect(scroller.scrollTop).toBe(1200);
+    });
   });
 
   it('update_keeps_sort_filters_and_free_text', () => {

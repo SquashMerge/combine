@@ -228,7 +228,74 @@ describe('a plugin panel', () => {
       code: null,
     });
     expect(newer.state.plugin.drawn).toMatchObject({ resultId: '5', announcement: { recordsCapped: false } });
-    expect(newer.state.plugin.failed).toEqual({ resultId: '6', session: 1, message: 'boom' });
+    expect(newer.state.plugin.failed).toEqual({ resultId: '6', session: 1, message: 'boom', stage: 'load' });
+  });
+
+  describe('a replacement that fails to draw', () => {
+    const ok = () => ({ ok: true as const, fragment: document.createDocumentFragment() });
+    const failure = { ok: false as const, error: { message: 'bad draw' } };
+    /** Result 5 drawn (fetch 1, render 2), then result 6 pulled and being drawn (fetch 3, render 4). */
+    const drawingSix = () =>
+      run(
+        initialState(),
+        sync(pluginEntry('5')),
+        { kind: 'fetched', token: 1, content: resultContent('5') },
+        { kind: 'rendered', token: 2, outcome: ok() },
+        sync(pluginEntry('6')),
+        { kind: 'fetched', token: 3, content: resultContent('6', 3) },
+      ).state;
+
+    it('keeps the result on screen, shows and clears nothing, and says the newer one failed to draw', () => {
+      const failed = run(drawingSix(), { kind: 'rendered', token: 4, outcome: failure });
+      expect(failed.effects).toEqual([]);
+      expect(failed.state.plugin.drawn).toMatchObject({ resultId: '5', meta: { records: 2 } });
+      expect(failed.state.plugin.shown).toEqual({ resultId: '5', session: 1, ok: true, message: null });
+      expect(failed.state.plugin.failed).toEqual({ resultId: '6', session: 1, message: 'bad draw', stage: 'draw' });
+      expect(failed.state.plugin.rendering).toBeNull();
+      // It isn't pulled again for the same announcement.
+      expect(run(failed.state, sync(pluginEntry('6'))).effects).toEqual([]);
+      // A newer result is pulled and drawn as usual, and clears the failure.
+      const seven = run(failed.state, sync(pluginEntry('7')), { kind: 'fetched', token: 5, content: resultContent('7') });
+      expect(seven.state.plugin.failed).toBeNull();
+      expect(kinds(run(seven.state, { kind: 'rendered', token: 6, outcome: ok() }).effects)).toEqual(['show']);
+    });
+
+    it('draw r1, start drawing r2, start fetching r3, fail r2: the content and the r3 pull both stay', () => {
+      const pulling = run(drawingSix(), sync(pluginEntry('7')));
+      expect(pulling.effects).toEqual([{ kind: 'fetchResult', token: 5, resultId: '7', urgent: false }]);
+      const failed = run(pulling.state, { kind: 'rendered', token: 4, outcome: failure });
+      expect(failed.effects).toEqual([]);
+      expect(failed.state.plugin.drawn).toMatchObject({ resultId: '5' });
+      expect(failed.state.plugin.fetching).toMatchObject({ token: 5, resultId: '7' });
+      expect(failed.state.plugin.failed).toBeNull();
+      // The r3 pull then lands and draws over r1.
+      const drawn = run(
+        failed.state,
+        { kind: 'fetched', token: 5, content: resultContent('7') },
+        { kind: 'rendered', token: 6, outcome: ok() },
+      );
+      expect(kinds(drawn.effects)).toEqual(['render', 'show']);
+      expect(drawn.state.plugin.drawn).toMatchObject({ resultId: '7' });
+    });
+
+    it('leaves a newer failed pull its own failure', () => {
+      const pulling = run(drawingSix(), sync(pluginEntry('7')), { kind: 'fetchFailed', token: 5, message: 'timed out', code: null });
+      const failed = run(pulling.state, { kind: 'rendered', token: 4, outcome: failure });
+      expect(failed.state.plugin.failed).toEqual({ resultId: '7', session: 1, message: 'timed out', stage: 'load' });
+      expect(failed.state.plugin.drawn).toMatchObject({ resultId: '5' });
+    });
+
+    it('a first draw with nothing to keep still fails and clears', () => {
+      const failed = run(
+        initialState(),
+        sync(pluginEntry('5')),
+        { kind: 'fetched', token: 1, content: resultContent('5') },
+        { kind: 'rendered', token: 2, outcome: failure },
+      );
+      expect(failed.effects.at(-1)).toEqual({ kind: 'show', fragment: null });
+      expect(failed.state.plugin.drawn).toBeNull();
+      expect(failed.state.plugin.shown).toEqual({ resultId: '5', session: 1, ok: false, message: 'bad draw' });
+    });
   });
 
   it('does not retry a failed pull until the announcement or session changes', () => {
@@ -280,6 +347,44 @@ describe('a static records panel', () => {
     const shown = run(initialState(), sync(entry('3')), { kind: 'fetched', token: 1, content: staticContent('3') });
     expect(run(shown.state, sync(entry('2'))).effects).toEqual([]);
     expect(kinds(run(shown.state, sync(entry('4'))).effects)).toEqual(['fetchPanel']);
+  });
+
+  it('keeps the drawn revision and its meta when a newer revision fails to draw, and reports the failure', () => {
+    const ok = { ok: true as const, fragment: document.createDocumentFragment() };
+    const shown = run(
+      initialState(),
+      sync(entry('3')),
+      { kind: 'fetched', token: 1, content: staticContent('3') },
+      { kind: 'rendered', token: 2, outcome: ok },
+      { kind: 'reportDone', sent: true },
+    );
+    const four = { ...staticContent('4'), result: logResult(5) };
+    const failed = run(
+      shown.state,
+      sync(entry('4')),
+      { kind: 'fetched', token: 3, content: four },
+      { kind: 'rendered', token: 4, outcome: { ok: false, error: { message: 'bad draw' } } },
+    );
+    expect(kinds(failed.effects)).toEqual(['fetchPanel', 'render', 'report']);
+    expect(failed.effects.at(-1)).toMatchObject({ kind: 'report', shown: { revision: '4', status: 'render_failed' } });
+    expect(failed.state.view.drawn).toBe('3');
+    expect(failed.state.meta).toMatchObject({ records: 2 });
+    // A newer revision is pulled while the drawn one stays, and draws over it.
+    const five = run(failed.state, sync(entry('5')));
+    expect(kinds(five.effects)).toEqual(['fetchPanel']);
+    expect(five.state.view.drawn).toBe('3');
+  });
+
+  it('a first static draw with nothing to keep still fails and clears', () => {
+    const failed = run(
+      initialState(),
+      sync(entry('3')),
+      { kind: 'fetched', token: 1, content: staticContent('3') },
+      { kind: 'rendered', token: 2, outcome: { ok: false, error: { message: 'bad draw' } } },
+    );
+    expect(failed.effects).toContainEqual({ kind: 'show', fragment: null });
+    expect(failed.state.view.drawn).toBeNull();
+    expect(failed.state.meta).toBeNull();
   });
 
   it('draws nothing but a failure when the host sent no records', () => {

@@ -17,8 +17,30 @@
   color: var(--text);
 }
 
+/*
+ * The word, the age and the pending note, on one line that is cut with an ellipsis: a new age or
+ * the note can't wrap it, so the header keeps one height through every refresh.
+ */
+.data-panel-summary {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .data-panel-detail {
+  margin-left: 8px;
   color: var(--text-muted);
+}
+
+/* Empty, it has no margin and no text, so it takes no room. */
+.data-panel-pending {
+  color: var(--text-muted);
+}
+
+.data-panel-pending:not(:empty) {
+  margin-left: 8px;
 }
 
 .data-panel-review {

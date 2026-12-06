@@ -441,3 +441,27 @@ describe('hidden buttons and the records modal', () => {
     expect(declarations('.records-modal-footer .confirm-actions')).toMatchObject({ flex: 'none' });
   });
 });
+
+describe('the data panel header', () => {
+  it('keeps the word, the age and the pending note on one line, cut with an ellipsis', () => {
+    expect(declarations('.data-panel-summary')).toMatchObject({
+      'min-width': '0',
+      overflow: 'hidden',
+      'white-space': 'nowrap',
+      'text-overflow': 'ellipsis',
+    });
+    expect(declarations('.data-panel-header')['flex-wrap']).toBeUndefined();
+    // Nothing in the summary can turn wrapping back on.
+    for (const part of ['.data-panel-word', '.data-panel-detail', '.data-panel-pending']) {
+      expect(declarations(part)['white-space'], part).toBeUndefined();
+    }
+  });
+
+  it('gives the pending note room only when it has text: empty, it adds no gap and no width', () => {
+    const empty = declarations('.data-panel-pending');
+    for (const property of ['margin', 'margin-left', 'margin-inline-start', 'padding', 'padding-left', 'width', 'min-width', 'flex', 'gap']) {
+      expect(empty[property], property).toBeUndefined();
+    }
+    expect(declarations('.data-panel-pending:not(:empty)')).toEqual({ 'margin-left': '8px' });
+  });
+});
