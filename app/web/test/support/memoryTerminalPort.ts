@@ -17,7 +17,7 @@ import {
   type TerminalSize,
   type TerminalStreamEvent,
 } from '../../src/model/terminal';
-import type { ImageFormat } from '../../src/model/imagePaste';
+import type { ClipboardImageRead, ImageFormat } from '../../src/model/imagePaste';
 import { DEFAULT_LOOK, displayColours } from '../../src/model/look';
 import { DEFAULT_CELL, displayFrom } from '../../src/renderers/terminal/geometry';
 
@@ -175,6 +175,10 @@ export class MemoryTerminalPort implements TerminalPort {
   onOpen: ((stream: MemoryTerminalStream) => void) | null = null;
   /** The listeners of opens that `failNextOpen` refused, for tests that feed them late events. */
   readonly refusedListeners: TerminalStreamListener[] = [];
+  /** What `readClipboardImage` answers; by default, no image. */
+  clipboard: () => Promise<ClipboardImageRead> = () => Promise.resolve({ kind: 'none' });
+  /** How many times `readClipboardImage` was called. */
+  clipboardReads = 0;
   private readonly connected = new Map<HostId, boolean>();
   private readonly instances = new Map<HostId, string | null>();
   private readonly refusals: string[] = [];
@@ -208,6 +212,11 @@ export class MemoryTerminalPort implements TerminalPort {
   private connectionOf(hostId: HostId): TerminalStreamEvent {
     const connected = this.isConnected(hostId);
     return connectionEvent(connected, connected ? this.instanceOf(hostId) : null);
+  }
+
+  readClipboardImage(): Promise<ClipboardImageRead> {
+    this.clipboardReads += 1;
+    return this.clipboard();
   }
 
   openStream(hostId: HostId, listener: TerminalStreamListener): Promise<TerminalStream> {

@@ -12,6 +12,22 @@ function isFocusReport(data: string): boolean {
   return data === '\x1b[I' || data === '\x1b[O';
 }
 
+/**
+ * Ctrl+V and no other modifier, outside a composition: exactly the key xterm turns into ^V, which
+ * it reads from the key code (86) as this does.
+ */
+function isControlV(event: KeyboardEvent): boolean {
+  return (
+    event.type === 'keydown' &&
+    event.ctrlKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    !event.metaKey &&
+    !event.isComposing &&
+    event.keyCode === 86
+  );
+}
+
 export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, initial) => {
   const child = document.createElement('div');
   child.className = 'terminal-view__xterm';
@@ -62,7 +78,16 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   terminal.onBinary((data) => {
     callbacks.onInput(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff));
   });
-  terminal.attachCustomKeyEventHandler((event) => !event.metaKey);
+  // Cmd combinations are the app's. Ctrl+V goes to the panel, not to xterm: the panel sends the
+  // ^V itself once the clipboard check finds no image to paste.
+  terminal.attachCustomKeyEventHandler((event) => {
+    if (event.metaKey) return false;
+    if (!isControlV(event)) return true;
+    event.preventDefault();
+    event.stopPropagation();
+    callbacks.onControlV();
+    return false;
+  });
 
   terminal.open(child);
 

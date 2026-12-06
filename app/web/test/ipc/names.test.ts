@@ -18,6 +18,7 @@ import {
   OPEN_URL_COMMAND,
   PANELS_EVENT,
   PIN_PANEL_COMMAND,
+  READ_CLIPBOARD_IMAGE_COMMAND,
   REOPEN_PANEL_COMMAND,
   REPORT_RENDER_COMMAND,
   RETRY_HOST_COMMAND,
@@ -71,6 +72,7 @@ const contract = JSON.parse(
     terminalRequestOwnership: string;
     terminalInput: string;
     terminalPasteImage: string;
+    readClipboardImage: string;
     terminalAutomaticReply: string;
     openUrl: string;
     getPanel: string;
@@ -114,6 +116,7 @@ it('matches the shared ipc contract fixture', () => {
   expect(TERMINAL_INPUT_COMMAND).toBe(contract.commands.terminalInput);
   expect(TERMINAL_AUTOMATIC_REPLY_COMMAND).toBe(contract.commands.terminalAutomaticReply);
   expect(TERMINAL_PASTE_IMAGE_COMMAND).toBe(contract.commands.terminalPasteImage);
+  expect(READ_CLIPBOARD_IMAGE_COMMAND).toBe(contract.commands.readClipboardImage);
   expect(OPEN_URL_COMMAND).toBe(contract.commands.openUrl);
   expect(PANELS_EVENT).toBe(contract.panelsEvent);
   expect(GET_PANEL_COMMAND).toBe(contract.commands.getPanel);

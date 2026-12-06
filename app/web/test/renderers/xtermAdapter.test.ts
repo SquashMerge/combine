@@ -78,6 +78,7 @@ interface Harness {
   focusReports: string[];
   focus: ReturnType<typeof vi.fn>;
   images: Blob[];
+  controlVs: number[];
   term: () => HTMLTextAreaElement;
 }
 
@@ -91,6 +92,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
   const focusReports: string[] = [];
   const focus = vi.fn();
   const images: Blob[] = [];
+  const controlVs: number[] = [];
   const callbacks: XtermCallbacks = {
     onInput: (b) => {
       inputs.push(decoder.decode(b));
@@ -101,6 +103,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
     onFocus: focus,
     onCellSize: (c) => cells.push(c),
     onImagePaste: (image) => images.push(image),
+    onControlV: () => controlVs.push(inputs.length),
   };
   const adapter = createXtermAdapter(host, { cols: 80, rows: 24 }, callbacks, look);
   return {
@@ -113,6 +116,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
     focusReports,
     focus,
     images,
+    controlVs,
     term: () => host.querySelector('textarea') as HTMLTextAreaElement,
   };
 }
@@ -253,6 +257,76 @@ describe('createXtermAdapter', () => {
     }
     expect(h.inputs).toEqual([]);
     h.adapter.dispose();
+  });
+
+  describe('Ctrl+V', () => {
+    function key(init: KeyboardEventInit & { keyCode?: number }): KeyboardEvent {
+      return new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+    }
+
+    it('goes to onControlV, is prevented and sends no ^V', () => {
+      const h = make();
+      const event = key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true });
+      h.term().dispatchEvent(event);
+      h.term().dispatchEvent(
+        new KeyboardEvent('keyup', { key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true, bubbles: true }),
+      );
+      expect(h.controlVs).toEqual([0]);
+      expect(event.defaultPrevented).toBe(true);
+      expect(h.inputs).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    it('keeps the order of the keys around it', () => {
+      const h = make();
+      h.term().dispatchEvent(key({ key: 'Enter', code: 'Enter', keyCode: 13 }));
+      h.term().dispatchEvent(key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true }));
+      h.term().dispatchEvent(key({ key: 'a', code: 'KeyA', keyCode: 65, ctrlKey: true }));
+      expect(h.inputs).toEqual(['\r', '\x01']);
+      expect(h.controlVs).toEqual([1]);
+      h.adapter.dispose();
+    });
+
+    it('during a composition stays xterm\'s', () => {
+      const h = make();
+      h.term().dispatchEvent(
+        key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true, isComposing: true }),
+      );
+      expect(h.controlVs).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    it('with another modifier stays xterm\'s', () => {
+      const h = make();
+      h.term().dispatchEvent(
+        key({ key: 'V', code: 'KeyV', keyCode: 86, ctrlKey: true, shiftKey: true }),
+      );
+      h.term().dispatchEvent(
+        key({ key: '√', code: 'KeyV', keyCode: 86, ctrlKey: true, altKey: true }),
+      );
+      const cmd = key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true, metaKey: true });
+      h.term().dispatchEvent(cmd);
+      expect(h.controlVs).toEqual([]);
+      expect(cmd.defaultPrevented).toBe(false);
+      h.adapter.dispose();
+    });
+
+    it('plain v and other Ctrl keys are typed as before', () => {
+      const h = make();
+      h.term().dispatchEvent(key({ key: 'c', code: 'KeyC', keyCode: 67, ctrlKey: true }));
+      h.term().dispatchEvent(key({ key: 'v', code: 'KeyV', keyCode: 86 }));
+      expect(h.controlVs).toEqual([]);
+      expect(h.inputs).toEqual(['\x03', 'v']);
+      h.adapter.dispose();
+    });
+
+    it('stops after dispose', () => {
+      const h = make();
+      const term = h.term();
+      h.adapter.dispose();
+      term.dispatchEvent(key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true }));
+      expect(h.controlVs).toEqual([]);
+    });
   });
 
   it('routes onBinary data to onInput as bytes', () => {

@@ -1,5 +1,5 @@
 import type { Cursor, DecimalU64, HostId, TermId } from '../model/ids';
-import type { ImageFormat } from '../model/imagePaste';
+import type { ClipboardImageRead, ImageFormat } from '../model/imagePaste';
 import type {
   AttachRequestOptions,
   Display,
@@ -63,4 +63,10 @@ export interface TerminalPort {
    * promise resolves.
    */
   openStream(hostId: HostId, listener: TerminalStreamListener): Promise<TerminalStream>;
+  /**
+   * Ctrl+V's look at this Mac's clipboard, read natively by the app, never by the webview: an
+   * image and no text, an image over the cap by its size alone, or `none`. Rejects when the app
+   * can't answer.
+   */
+  readClipboardImage(): Promise<ClipboardImageRead>;
 }

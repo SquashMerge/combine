@@ -6,7 +6,7 @@ use tauri::webview::PageLoadEvent;
 use tauri::{generate_handler, AppHandle, Manager, RunEvent, WindowEvent};
 
 use super::terminals::{self, TauriTerminalSink};
-use super::{hosts, layout, look, open_url, panels, spawn, state, terminal_actions};
+use super::{clipboard, hosts, layout, look, open_url, panels, spawn, state, terminal_actions};
 use crate::hosts::service::{HostsService, ServiceDeps};
 use crate::look::service::LookService;
 use crate::state::service::ClientStates;
@@ -43,6 +43,7 @@ macro_rules! with_commands {
             terminals::terminal_input,
             terminals::terminal_automatic_reply,
             terminals::terminal_paste_image,
+            clipboard::read_clipboard_image,
             open_url::open_url,
             panels::get_panel,
             panels::get_panel_result,

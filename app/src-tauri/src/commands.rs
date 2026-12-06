@@ -1,4 +1,5 @@
 mod app;
+mod clipboard;
 #[cfg(feature = "csp-probe")]
 mod csp_probe;
 mod hosts;

@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { TermId } from '../../src/model/ids';
 import { parseTermId } from '../../src/model/ids';
-import { ImageRefusedError } from '../../src/model/imagePaste';
+import { ImageRefusedError, type ClipboardImageRead } from '../../src/model/imagePaste';
 import { DEFAULT_LOOK, displayColours, resolveLook, type TerminalLook } from '../../src/model/look';
 import { AttachmentMachine } from '../../src/panels/attachmentMachine';
 import { TerminalController } from '../../src/panels/terminalController';
 import { displayFrom } from '../../src/renderers/terminal/geometry';
 import { TERMINAL_HISTORY_LINES } from '../../src/renderers/terminal/settings';
-import { fakeXtermFactory } from '../support/fakeXterm';
+import { fakeXtermFactory, type FakeXterm } from '../support/fakeXterm';
 import {
   HOST_ID,
   MemoryTerminalPort,
@@ -1547,5 +1547,294 @@ describe('terminalController image paste', () => {
     expect(t.controller.getPasteNotice()).not.toBeNull();
     vi.advanceTimersByTime(1);
     expect(t.controller.getPasteNotice()).toBeNull();
+  });
+});
+
+describe('terminalController Ctrl+V', () => {
+  const CONTROL_V = '\x16';
+  const decoder = new TextDecoder();
+
+  async function ownerRig(convertImage?: (image: Blob) => Promise<Blob>) {
+    const port = new MemoryTerminalPort();
+    const fake = fakeXtermFactory();
+    const controller = new TerminalController({
+      port,
+      hostId: HOST_ID,
+      termId: TERM,
+      createAdapter: fake.factory,
+      convertImage,
+    });
+    const host = document.createElement('div');
+    await controller.start(host);
+    controller.setVisible(true);
+    const stream = port.streams[0]!;
+    stream.emit(attachedEvent(1, 7));
+    stream.emit(startedEvent(cursor(7, 1, 0)));
+    await Promise.resolve();
+    vi.advanceTimersByTime(16);
+    stream.emit(ownershipEvent(7, 1, 7));
+    const xterm = (): FakeXterm => fake.instances[fake.instances.length - 1]!;
+    /** The typed input sent so far, one string per `input` command. */
+    const typed = (): string[] =>
+      stream.commands('input').map((command) => (command.op === 'input' ? decoder.decode(command.bytes) : ''));
+    return { controller, fake, stream, port, xterm, typed };
+  }
+
+  /** Clipboard reads the test answers one by one, in order. */
+  function heldReads(port: MemoryTerminalPort) {
+    const pending: Array<{
+      resolve(read: ClipboardImageRead): void;
+      reject(error: Error): void;
+    }> = [];
+    port.clipboard = () =>
+      new Promise<ClipboardImageRead>((resolve, reject) => {
+        pending.push({ resolve, reject });
+      });
+    return pending;
+  }
+
+  function imageRead(size: number, type = 'image/png'): ClipboardImageRead {
+    return { kind: 'image', type, bytes: new Uint8Array(size).fill(1) };
+  }
+
+  it('an image and no text pastes the image, as a pasted one, and sends no ^V', async () => {
+    const t = await ownerRig();
+    t.port.clipboard = () => Promise.resolve(imageRead(4));
+    t.xterm().emitControlV();
+    await settle();
+    expect(t.port.clipboardReads).toBe(1);
+    expect(t.stream.commands('pasteImage')).toEqual([
+      { op: 'pasteImage', attachment: '7', format: 'png', bytes: new Uint8Array(4).fill(1) },
+    ]);
+    expect(t.xterm().pastes).toEqual(['/tmp/combine-paste-1.png']);
+    expect(t.typed()).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBeNull();
+    expect(t.xterm().focused).toBe(false);
+  });
+
+  it('a type other than PNG or JPEG goes through the converter', async () => {
+    const t = await ownerRig(async () => new Blob([new Uint8Array([5, 5])], { type: 'image/png' }));
+    t.port.clipboard = () => Promise.resolve(imageRead(9, 'image/tiff'));
+    t.xterm().emitControlV();
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([
+      { op: 'pasteImage', attachment: '7', format: 'png', bytes: new Uint8Array([5, 5]) },
+    ]);
+    expect(t.typed()).toEqual([]);
+  });
+
+  it('a JPEG goes as it is', async () => {
+    const t = await ownerRig();
+    t.port.clipboard = () => Promise.resolve(imageRead(3, 'image/jpeg'));
+    t.xterm().emitControlV();
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([
+      { op: 'pasteImage', attachment: '7', format: 'jpeg', bytes: new Uint8Array(3).fill(1) },
+    ]);
+  });
+
+  it('text, an empty clipboard, a failed read or a throwing port sends ^V', async () => {
+    const reads: Array<() => Promise<ClipboardImageRead>> = [
+      () => Promise.resolve({ kind: 'none' }),
+      () => Promise.reject(new Error('no clipboard')),
+      () => {
+        throw new Error('thrown');
+      },
+    ];
+    for (const read of reads) {
+      const t = await ownerRig();
+      t.port.clipboard = read;
+      t.xterm().emitControlV();
+      await settle();
+      expect(t.typed()).toEqual([CONTROL_V]);
+      expect(t.stream.commands('pasteImage')).toEqual([]);
+      expect(t.controller.getPasteNotice()).toBeNull();
+    }
+  });
+
+  it('an image over the cap shows the size notice and sends neither the image nor ^V', async () => {
+    const t = await ownerRig();
+    t.port.clipboard = () => Promise.resolve({ kind: 'tooLarge', type: 'image/tiff', size: 9_500_000 });
+    t.xterm().emitControlV();
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    expect(t.typed()).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBe("Can't paste this image: it's 9.5 MB; the limit is 8 MB.");
+  });
+
+  it('an empty image is refused as a pasted one is', async () => {
+    const t = await ownerRig();
+    t.port.clipboard = () => Promise.resolve(imageRead(0));
+    t.xterm().emitControlV();
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    expect(t.typed()).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBe("Can't paste this image: it's empty.");
+  });
+
+  it('keys typed during the check wait for its ^V and keep their order', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    t.xterm().emitInput('a');
+    t.xterm().emitControlV();
+    t.xterm().emitInput('b');
+    t.xterm().emitFocusReport('\x1b[O');
+    t.xterm().emitInput('c');
+    await settle();
+    expect(t.typed()).toEqual(['a']);
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual(['a', CONTROL_V, 'b', '\x1b[O', 'c']);
+    t.xterm().emitInput('d');
+    expect(t.typed()).toEqual(['a', CONTROL_V, 'b', '\x1b[O', 'c', 'd']);
+  });
+
+  it('keys typed during the check go after the image paste has started', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    const noticeAtInput: Array<string | null> = [];
+    t.port.onCommand = (_stream, command) => {
+      if (command.op === 'input') noticeAtInput.push(t.controller.getPasteNotice());
+    };
+    t.xterm().emitControlV();
+    t.xterm().emitInput('x');
+    await settle();
+    expect(t.typed()).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBeNull();
+    reads[0]!.resolve(imageRead(4));
+    await settle();
+    expect(noticeAtInput).toEqual(['Pasting image…']);
+    expect(t.typed()).toEqual(['x']);
+    expect(t.stream.commands('pasteImage')).toHaveLength(1);
+    expect(t.xterm().pastes).toEqual(['/tmp/combine-paste-1.png']);
+  });
+
+  it('a pasted image during the check waits behind it too', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.xterm().emitImagePaste(new Blob([new Uint8Array(2).fill(1)], { type: 'image/png' }));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V]);
+    expect(t.stream.commands('pasteImage')).toHaveLength(1);
+  });
+
+  it('a second Ctrl+V waits for the first and gets its own check', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.xterm().emitInput('x');
+    t.xterm().emitControlV();
+    t.xterm().emitInput('y');
+    await settle();
+    expect(t.port.clipboardReads).toBe(1);
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.port.clipboardReads).toBe(2);
+    expect(t.typed()).toEqual([CONTROL_V, 'x']);
+    reads[1]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V, 'x', CONTROL_V, 'y']);
+  });
+
+  it('a check with no answer in 500 ms sends ^V, and its late answer is dropped', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.xterm().emitInput('a');
+    vi.advanceTimersByTime(499);
+    await settle();
+    expect(t.typed()).toEqual([]);
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V, 'a']);
+    reads[0]!.resolve(imageRead(4));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    expect(t.typed()).toEqual([CONTROL_V, 'a']);
+    expect(t.controller.getPasteNotice()).toBeNull();
+  });
+
+  it('a tile without input gets the take-input notice for an image, and ^V for text, as Cmd+V does', async () => {
+    const t = await ownerRig();
+    t.stream.emit(ownershipEvent(7, 2, 8));
+    t.port.clipboard = () => Promise.resolve(imageRead(4));
+    t.xterm().emitControlV();
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    expect(t.typed()).toEqual([]);
+    expect(t.controller.getPasteNotice()).toBe(
+      "Can't paste an image: this panel doesn't have input. Take input first.",
+    );
+    t.port.clipboard = () => Promise.resolve({ kind: 'none' });
+    t.xterm().emitControlV();
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V]);
+  });
+
+  it('a busy paste refuses a Ctrl+V image with the busy notice', async () => {
+    const t = await ownerRig();
+    const held = t.stream.holdNext('pasteImage');
+    t.port.clipboard = () => Promise.resolve(imageRead(4));
+    t.xterm().emitControlV();
+    await settle();
+    t.xterm().emitControlV();
+    await settle();
+    expect(t.controller.getPasteNotice()).toBe(
+      "Can't paste an image: another image is still being pasted.",
+    );
+    held.resolve();
+    await settle();
+    expect(t.stream.commands('pasteImage')).toHaveLength(1);
+    expect(t.typed()).toEqual([]);
+  });
+
+  it('Cmd+V, the paste event, never reads the clipboard natively', async () => {
+    const t = await ownerRig();
+    t.xterm().emitImagePaste(new Blob([new Uint8Array(4).fill(1)], { type: 'image/png' }));
+    await settle();
+    expect(t.port.clipboardReads).toBe(0);
+    expect(t.stream.commands('pasteImage')).toHaveLength(1);
+    expect(t.typed()).toEqual([]);
+  });
+
+  it('a new xterm instance drops what the old one held and its check', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    const first = t.xterm();
+    first.emitControlV();
+    first.emitInput('old');
+    t.stream.emit(lostEvent(cursor(7, 1, 1)));
+    t.controller.reattach();
+    t.stream.emit(attachedEvent(2, 8));
+    t.stream.emit(startedEvent(cursor(8, 1, 0)));
+    await Promise.resolve();
+    vi.advanceTimersByTime(16);
+    t.stream.emit(ownershipEvent(8, 2, 8));
+    await settle();
+    expect(t.fake.instances).toHaveLength(2);
+    t.xterm().emitInput('new');
+    reads[0]!.resolve(imageRead(4));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    expect(t.typed()).toEqual(['new']);
+  });
+
+  it('stopping the panel drops what was held', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.xterm().emitInput('a');
+    const stopping = t.controller.stop();
+    t.stream.emit(closedEvent(cursor(7, 1, 1), 'detached'));
+    await settle();
+    await stopping;
+    reads[0]!.resolve({ kind: 'none' });
+    vi.advanceTimersByTime(1_000);
+    await settle();
+    expect(t.typed()).toEqual([]);
   });
 });

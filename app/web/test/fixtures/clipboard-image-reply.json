@@ -1,0 +1,104 @@
+{
+  "command": "read_clipboard_image",
+  "cases": [
+    {
+      "name": "no image",
+      "read": {
+        "kind": "none"
+      },
+      "reply": [
+        0
+      ]
+    },
+    {
+      "name": "a png",
+      "read": {
+        "kind": "image",
+        "type": "image/png",
+        "bytes": [
+          137,
+          80,
+          78,
+          71,
+          13,
+          10,
+          26,
+          10
+        ]
+      },
+      "reply": [
+        1,
+        9,
+        105,
+        109,
+        97,
+        103,
+        101,
+        47,
+        112,
+        110,
+        103,
+        137,
+        80,
+        78,
+        71,
+        13,
+        10,
+        26,
+        10
+      ]
+    },
+    {
+      "name": "an empty jpeg",
+      "read": {
+        "kind": "image",
+        "type": "image/jpeg",
+        "bytes": []
+      },
+      "reply": [
+        1,
+        10,
+        105,
+        109,
+        97,
+        103,
+        101,
+        47,
+        106,
+        112,
+        101,
+        103
+      ]
+    },
+    {
+      "name": "a tiff over the cap",
+      "read": {
+        "kind": "tooLarge",
+        "type": "image/tiff",
+        "size": 8000001
+      },
+      "reply": [
+        2,
+        10,
+        105,
+        109,
+        97,
+        103,
+        101,
+        47,
+        116,
+        105,
+        102,
+        102,
+        0,
+        0,
+        0,
+        0,
+        0,
+        122,
+        18,
+        1
+      ]
+    }
+  ]
+}

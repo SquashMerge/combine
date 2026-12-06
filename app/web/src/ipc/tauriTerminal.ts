@@ -1,9 +1,10 @@
 import { Channel, invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { ModelError } from '../model/ids';
-import { IMAGE_PASTE_WAIT_TIMEOUT_MS } from '../model/imagePaste';
+import { IMAGE_PASTE_WAIT_TIMEOUT_MS, parseClipboardImageReply } from '../model/imagePaste';
 import { parseDataFrame, parseTerminalStreamEvent } from '../model/terminal';
 import { TerminalActionError } from '../model/terminalActions';
 import {
+  READ_CLIPBOARD_IMAGE_COMMAND,
   TERMINAL_ACK_COMMAND,
   TERMINAL_ATTACH_COMMAND,
   TERMINAL_AUTOMATIC_REPLY_COMMAND,
@@ -40,6 +41,16 @@ function decodeMessage(message: unknown) {
     return parseDataFrame(new Uint8Array(message.buffer, message.byteOffset, message.byteLength));
   }
   return parseTerminalStreamEvent(message);
+}
+
+/** A raw command reply: an `ArrayBuffer` through the IPC protocol, a byte array through its fallback. */
+function rawReply(reply: unknown): Uint8Array {
+  if (reply instanceof ArrayBuffer) return new Uint8Array(reply);
+  if (ArrayBuffer.isView(reply)) return new Uint8Array(reply.buffer, reply.byteOffset, reply.byteLength);
+  if (Array.isArray(reply) && reply.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+    return Uint8Array.from(reply as number[]);
+  }
+  throw new ModelError('the clipboard reply is not bytes');
 }
 
 /**
@@ -197,6 +208,9 @@ export function createTauriTerminalPort(page: TerminalPage): TerminalPort {
         throw error;
       }
       return createStream(stream, hostId, requester);
+    },
+    async readClipboardImage() {
+      return parseClipboardImageReply(rawReply(await invoke<unknown>(READ_CLIPBOARD_IMAGE_COMMAND)));
     },
   };
 }
