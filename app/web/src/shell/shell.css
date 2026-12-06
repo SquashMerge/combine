@@ -667,8 +667,11 @@ button[aria-current="true"] .read-only {
   box-shadow: inset 0 0 0 1px var(--purple);
 }
 
+/* The bar never shrinks: its explicit min-height replaces the flex item's content minimum, so a
+   shrinkable bar over a tall panel would drop back to 40px and draw its wrapped row over the body. */
 .tile-bar {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   gap: 6px 12px;
   align-items: center;

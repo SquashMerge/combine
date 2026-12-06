@@ -9,6 +9,7 @@ import type { PanelSummary } from '../../src/model/panels';
 import { OFFLINE_NOTICE, OFFLINE_TITLE, type OfflineReason } from '../../src/shell/offlineLayout';
 import { TileTree } from '../../src/shell/TileTree';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
+import { stripComments } from '../support/css';
 import { loadLayoutEventFixture } from '../support/memoryLayoutPort';
 import { MemoryTerminalPort } from '../support/memoryTerminalPort';
 
@@ -311,7 +312,7 @@ describe('TileTree panel controls', () => {
 });
 
 describe('tile bar containment (shell.css)', () => {
-  const css = readFileSync(join(import.meta.dirname, '../../src/shell/shell.css'), 'utf8');
+  const css = stripComments(readFileSync(join(import.meta.dirname, '../../src/shell/shell.css'), 'utf8'));
 
   const declarations = (selector: string): string[] => {
     const rule = css
@@ -333,6 +334,12 @@ describe('tile bar containment (shell.css)', () => {
     expect(declarations('.tile-bar [role="tablist"]')).toEqual(
       expect.arrayContaining(['flex-wrap: wrap', 'min-width: 0']),
     );
+  });
+
+  it('never shrinks the bar under its wrapped rows, so they push the body down instead of covering it', () => {
+    expect(declarations('.tile')).toContain('flex-direction: column');
+    expect(declarations('.tile-bar')).toEqual(expect.arrayContaining(['flex: none', 'flex-wrap: wrap']));
+    expect(declarations('.tile-body')).toEqual(expect.arrayContaining(['flex: 1 1 auto', 'min-height: 0']));
   });
 
   it('keeps tile buttons and tab controls at their natural size', () => {

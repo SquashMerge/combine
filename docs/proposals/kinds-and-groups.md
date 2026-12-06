@@ -1,6 +1,6 @@
 # Proposal: kinds, groups and the M4 decisions
 
-Status: decided (owner, 2026-12-03 and 2026-12-05; #214). Based on SPEC rev 78 (main bd1780e); its SPEC changes landed in SPEC rev 80. No code.
+Status: decided (owner, 2026-12-03 and 2026-12-05; #214). Based on SPEC rev 78 (main bd1780e); its SPEC changes landed in SPEC rev 80. No code. Superseded in part by SPEC rev 88 (the M4 re-plan, owner, 2026-12-06): there are no panel groups or group instances, a selection is held per connection and per space and reaches every panel in the space that follows its key, a panel type declares the keys it follows (several if it likes, its kind's read being the default), and S4 #232 is dropped. The text it replaces is the short version's group and selection bullets, section 2's `group` naming S4 (D7), section 5's groups as a plugin's panel types applied together and group instances (D16, D17), section 6's per-instance group state, schema rule and one read per kind (D19, D20), section 12's S4 row and `group` payload field, the S4 rows of sections 1 and 14, and section 15's milestone paragraph.
 
 **Starting values.** Every number, bound, rate, limit and behaviour below is a starting value, as in the earlier proposals. The owner's decisions fix the design; the numbers are tuned in practice, and a change to one is an ordinary SPEC change, not a new design. Where a choice goes beyond what the owner decided, section 18 labels it "A0, starting value", and the owner may overrule it.
 
