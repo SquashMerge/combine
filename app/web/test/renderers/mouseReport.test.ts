@@ -1,21 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { isMotionReport } from '../../src/renderers/terminal/mouseReport';
+import { isSgrMotionReport, isX10MotionReport } from '../../src/renderers/terminal/mouseReport';
 
 /** An X10 report: CSI M, then the button code, column and row (1-based), each plus 32. */
 function x10(code: number, col: number, row: number): string {
   return `\x1b[M${String.fromCharCode(code + 32, col + 32, row + 32)}`;
 }
 
-describe('isMotionReport', () => {
+describe('isSgrMotionReport and isX10MotionReport', () => {
   it('SGR: a move with no button, or with one held, is motion', () => {
-    expect(isMotionReport('\x1b[<35;5;3M')).toBe(true);
-    expect(isMotionReport('\x1b[<32;5;3M')).toBe(true);
-    expect(isMotionReport('\x1b[<33;5;3M')).toBe(true);
-    expect(isMotionReport('\x1b[<34;5;3M')).toBe(true);
+    expect(isSgrMotionReport('\x1b[<35;5;3M')).toBe(true);
+    expect(isSgrMotionReport('\x1b[<32;5;3M')).toBe(true);
+    expect(isSgrMotionReport('\x1b[<33;5;3M')).toBe(true);
+    expect(isSgrMotionReport('\x1b[<34;5;3M')).toBe(true);
     // With shift, alt and ctrl (4, 8, 16).
-    expect(isMotionReport('\x1b[<63;5;3M')).toBe(true);
+    expect(isSgrMotionReport('\x1b[<63;5;3M')).toBe(true);
     // SGR pixels has the same shape.
-    expect(isMotionReport('\x1b[<35;640;480M')).toBe(true);
+    expect(isSgrMotionReport('\x1b[<35;640;480M')).toBe(true);
   });
 
   it('SGR: presses, releases and wheel steps are not motion', () => {
@@ -30,19 +30,19 @@ describe('isMotionReport', () => {
       '\x1b[<67;5;3M',
       '\x1b[<92;5;3M',
     ]) {
-      expect(isMotionReport(report)).toBe(false);
+      expect(isSgrMotionReport(report)).toBe(false);
     }
   });
 
   it('X10: a move with no button, or a drag, is motion', () => {
-    expect(isMotionReport(x10(35, 5, 3))).toBe(true);
-    expect(isMotionReport(x10(32, 5, 3))).toBe(true);
-    expect(isMotionReport(x10(34, 223, 223))).toBe(true);
+    expect(isX10MotionReport(x10(35, 5, 3))).toBe(true);
+    expect(isX10MotionReport(x10(32, 5, 3))).toBe(true);
+    expect(isX10MotionReport(x10(34, 223, 223))).toBe(true);
   });
 
   it('X10: presses, releases and wheel steps are not motion', () => {
     for (const code of [0, 1, 2, 3, 4, 16, 64, 65]) {
-      expect(isMotionReport(x10(code, 5, 3))).toBe(false);
+      expect(isX10MotionReport(x10(code, 5, 3))).toBe(false);
     }
   });
 
@@ -64,7 +64,13 @@ describe('isMotionReport', () => {
       '\x1b[MC%Ā',
       '\x1b[I',
     ]) {
-      expect(isMotionReport(data)).toBe(false);
+      expect(isSgrMotionReport(data)).toBe(false);
+      expect(isX10MotionReport(data)).toBe(false);
     }
+  });
+
+  it('each reads only its own encoding', () => {
+    expect(isSgrMotionReport(x10(35, 5, 3))).toBe(false);
+    expect(isX10MotionReport('\x1b[<35;5;3M')).toBe(false);
   });
 });

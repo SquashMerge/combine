@@ -4,7 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import type { CellSize, XtermAdapter, XtermAdapterFactory, XtermCallbacks } from './adapter';
 import type { TerminalLook } from '../../model/look';
-import { isMotionReport } from './mouseReport';
+import { isSgrMotionReport, isX10MotionReport } from './mouseReport';
 import { TERMINAL_HISTORY_LINES } from './settings';
 
 const encoder = new TextEncoder();
@@ -87,6 +87,20 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     return mode === 'drag' || mode === 'any';
   };
 
+  // Pasted text is text, even text shaped like a focus or mouse report. xterm sends a paste
+  // through onData synchronously, as one piece: its lines end in CR, and it is bracketed while
+  // the program has mode 2004. `pasted` holds the data a paste is about to make; the next onData
+  // takes it, and a paste xterm doesn't send (input disabled) is forgotten after this task.
+  let pasted: string | null = null;
+  const expectPaste = (text: string): void => {
+    const prepared = text.replace(/\r?\n/g, '\r');
+    const data = terminal.modes.bracketedPasteMode ? `\x1b[200~${prepared}\x1b[201~` : prepared;
+    pasted = data;
+    setTimeout(() => {
+      if (pasted === data) pasted = null;
+    }, 0);
+  };
+
   // Ctrl+V is xterm's to handle, as any key: it commits a pending composition first, scrolls to the
   // bottom and makes its ^V. xterm names the data a keydown makes in `onKey`, just before it sends
   // that data, so only the ^V that onKey names for a Ctrl+V keydown goes to the panel; what xterm
@@ -106,23 +120,28 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   terminal.onData((data) => {
     const named = keyControlV;
     keyControlV = null;
+    const paste = pasted;
+    pasted = null;
     if (capturing) {
       capturing = false;
       callbacks.onAutomaticReply(encoder.encode(data));
+    } else if (paste !== null && data === paste) {
+      callbacks.onInput(encoder.encode(data));
     } else if (named !== null && data === CONTROL_V) {
       callbacks.onControlV(named.repeat);
     } else if (isFocusReport(data)) {
       if (paintedFocusReports > 0) paintedFocusReports -= 1;
       else callbacks.onFocusReport(encoder.encode(data));
-    } else if (motionTracking() && isMotionReport(data)) {
+    } else if (motionTracking() && isSgrMotionReport(data)) {
       callbacks.onMouseMotion(encoder.encode(data));
     } else {
       callbacks.onInput(encoder.encode(data));
     }
   });
+  // xterm sends only X10 mouse reports through onBinary.
   terminal.onBinary((data) => {
     const bytes = Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff);
-    if (motionTracking() && isMotionReport(data)) callbacks.onMouseMotion(bytes);
+    if (motionTracking() && isX10MotionReport(data)) callbacks.onMouseMotion(bytes);
     else callbacks.onInput(bytes);
   });
   // Cmd combinations are the app's.
@@ -152,10 +171,15 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   child.addEventListener('focusin', callbacks.onFocus);
 
   // Capture phase, so this runs before xterm's own listener on its textarea. Text, mixed and
-  // empty clipboards go on to xterm unchanged.
+  // empty clipboards go on to xterm unchanged, and the text it sends for them is input.
   const onPaste = (event: ClipboardEvent): void => {
     const data = event.clipboardData;
-    if (!data || data.getData('text/plain') !== '') return;
+    if (!data) return;
+    const text = data.getData('text/plain');
+    if (text !== '') {
+      expectPaste(text);
+      return;
+    }
     let image: File | null = null;
     for (const item of Array.from(data.items ?? [])) {
       if (item.kind === 'file' && item.type.startsWith('image/')) {
@@ -223,7 +247,9 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
       terminal.focus();
     },
     paste(text) {
+      expectPaste(text);
       terminal.paste(text);
+      pasted = null;
     },
     applyLook(next) {
       if (disposed) return;

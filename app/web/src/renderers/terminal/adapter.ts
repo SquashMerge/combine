@@ -14,12 +14,14 @@ export interface XtermCallbacks {
   onAutomaticReply(bytes: Uint8Array): void;
   /**
    * Mode-1004 focus in and out reports (CSI I, CSI O) for a DOM focus change of the instance.
-   * Never the report xterm makes when output sets mode 1004: that one is dropped.
+   * Never the report xterm makes when output sets mode 1004 (that one is dropped), and never
+   * pasted text, which is `onInput` whatever it reads like.
    */
   onFocusReport(bytes: Uint8Array): void;
   /**
    * A mouse report that only moves the pointer (its motion bit set, no button changed), while the
-   * program has button-motion (1002) or any-motion (1003) tracking on. SGR and X10 encodings.
+   * program has button-motion (1002) or any-motion (1003) tracking on: SGR from onData, X10 from
+   * onBinary. Never pasted text.
    */
   onMouseMotion(bytes: Uint8Array): void;
   /** DOM focus entered the instance. */

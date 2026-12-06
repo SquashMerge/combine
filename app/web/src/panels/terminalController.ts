@@ -18,6 +18,7 @@ import type {
 } from '../renderers/terminal/adapter';
 import {
   AttachmentMachine,
+  type FencedReport,
   type MachineEffect,
   type MachineInput,
   type PanelView,
@@ -452,11 +453,19 @@ export class TerminalController {
       if (this.check !== null) this.held.push(item);
       else this.runTyped(item, token);
     };
+    // A focus or motion report is fenced when xterm makes it, not when it leaves: one the panel
+    // may not send then is dropped at once, and one held behind a check goes only under the
+    // attachment, epoch and ownership generation it was made under.
+    const fenced = (report: FencedReport, bytes: Uint8Array): void => {
+      if (token !== this.instanceToken || this.stopped) return;
+      const fence = this.machine.replyFence(report);
+      if (fence !== null) typed({ kind: 'input', input: { kind: 'fencedReply', fence, bytes } });
+    };
     return {
       onInput: (bytes) => typed({ kind: 'input', input: { kind: 'userInput', bytes } }),
       onAutomaticReply: (bytes) => forward({ kind: 'automaticReply', bytes }),
-      onFocusReport: (bytes) => typed({ kind: 'input', input: { kind: 'focusReport', bytes } }),
-      onMouseMotion: (bytes) => typed({ kind: 'input', input: { kind: 'mouseMotion', bytes } }),
+      onFocusReport: (bytes) => fenced('focusReport', bytes),
+      onMouseMotion: (bytes) => fenced('mouseMotion', bytes),
       onFocus: () => forward({ kind: 'domFocus' }),
       onCellSize: (cell) => forward({ kind: 'cellSize', cell }),
       onImagePaste: (image) => typed({ kind: 'image', image }),

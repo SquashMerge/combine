@@ -396,9 +396,10 @@ pub struct ImageData {
     pub bytes: Vec<u8>,
 }
 
-/// An emulator's reply to a terminal query, or its focus report (mode 1004):
+/// An emulator's reply to a terminal query, or a focus report (mode 1004) or
+/// pointer-motion report that must reach the program without taking input:
 /// frame kind 4, never JSON. The daemon drops one whose epoch or ownership
-/// generation is stale, with no error. Over
+/// generation is stale, or that isn't the owner's, with no error. Over
 /// [`MAX_AUTOMATIC_REPLY`](crate::MAX_AUTOMATIC_REPLY) bytes is an encode
 /// error.
 #[derive(Debug, Clone, PartialEq, Eq)]

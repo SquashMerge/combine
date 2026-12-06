@@ -1009,13 +1009,16 @@ describe('terminalController ownership and resize', () => {
     ).toEqual(['\x1b[<0;5;3M', '\x1b[<64;5;3M']);
   });
 
-  it("the owner's mouse motion is input (#293)", async () => {
+  it("the owner's mouse motion goes as an automatic reply, never as input (#293)", async () => {
     const t = rig();
-    await goLiveWithOwner(t, 7);
+    await goLiveWithOwner(t, 7, 3);
     t.fake.instances[0]?.emitMouseMotion('\x1b[<35;5;3M');
-    expect(
-      t.stream().commands('input').map((command) => command.op === 'input' && decoder.decode(command.bytes)),
-    ).toEqual(['\x1b[<35;5;3M']);
+    const replies = t.stream().commands('automaticReply');
+    expect(replies).toMatchObject([
+      { op: 'automaticReply', attachment: '7', epoch: '1', ownershipGeneration: '3' },
+    ]);
+    expect(replies[0]?.op === 'automaticReply' && decoder.decode(replies[0].bytes)).toBe('\x1b[<35;5;3M');
+    expect(t.stream().commands('input')).toEqual([]);
   });
 
   it('take input sends request_ownership', async () => {
@@ -1807,9 +1810,58 @@ describe('terminalController Ctrl+V', () => {
     expect(sent()).toEqual(['a']);
     reads[0]!.resolve({ kind: 'none' });
     await settle();
-    expect(sent()).toEqual(['a', CONTROL_V, 'b', 'reply \x1b[O', '\x1b[<35;5;3M', 'c']);
+    expect(sent()).toEqual(['a', CONTROL_V, 'b', 'reply \x1b[O', 'reply \x1b[<35;5;3M', 'c']);
     t.xterm().emitInput('d');
-    expect(sent()).toEqual(['a', CONTROL_V, 'b', 'reply \x1b[O', '\x1b[<35;5;3M', 'c', 'd']);
+    expect(sent()).toEqual(['a', CONTROL_V, 'b', 'reply \x1b[O', 'reply \x1b[<35;5;3M', 'c', 'd']);
+  });
+
+  it('a focus report made during a replay, held behind the check, is never sent (#293)', async () => {
+    const t = await ownerRig();
+    t.stream.emit(dataEvent(cursor(7, 1, 1), 'd1'));
+    t.xterm().completeAll();
+    t.port.setConnected(HOST_ID, false);
+    t.port.setConnected(HOST_ID, true);
+    t.stream.emit(resumedEvent(2, 7, cursor(7, 1, 3)));
+    t.stream.emit(ownershipEvent(7, 1, 7));
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.stream.emit(dataEvent(cursor(7, 1, 2), 'replayed'));
+    t.xterm().emitFocusReport('\x1b[O');
+    t.stream.emit(dataEvent(cursor(7, 1, 3), 'replayed'));
+    t.xterm().completeAll();
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V]);
+    expect(t.stream.commands('automaticReply')).toEqual([]);
+    // A report made once the replay is applied goes.
+    t.xterm().emitFocusReport('\x1b[I');
+    expect(t.stream.commands('automaticReply')).toHaveLength(1);
+  });
+
+  it('a focus report held behind the check across an ownership loss and regain is dropped (#293)', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.xterm().emitFocusReport('\x1b[O');
+    t.stream.emit(ownershipEvent(7, 2, 8));
+    t.stream.emit(ownershipEvent(7, 3, 7));
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V]);
+    expect(t.stream.commands('automaticReply')).toEqual([]);
+  });
+
+  it('motion made as a non-owner is never sent, even when input comes back before the check answers (#293)', async () => {
+    const t = await ownerRig();
+    t.stream.emit(ownershipEvent(7, 2, 8));
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.xterm().emitMouseMotion('\x1b[<35;5;3M');
+    t.stream.emit(ownershipEvent(7, 3, 7));
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V]);
+    expect(t.stream.commands('automaticReply')).toEqual([]);
   });
 
   it('keys typed during the check go after the image paste has started', async () => {

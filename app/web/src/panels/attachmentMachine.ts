@@ -39,8 +39,8 @@ export type MachineInput =
   | { kind: 'sendFailed'; op: 'attach' | 'resume'; notConnected: boolean }
   | { kind: 'userInput'; bytes: Uint8Array }
   | { kind: 'automaticReply'; bytes: Uint8Array }
-  | { kind: 'focusReport'; bytes: Uint8Array }
-  | { kind: 'mouseMotion'; bytes: Uint8Array }
+  /** A focus or motion report fenced by `replyFence` when xterm made it. */
+  | { kind: 'fencedReply'; fence: ReplyFence; bytes: Uint8Array }
   | { kind: 'domFocus' }
   | { kind: 'containerSize'; width: number; height: number }
   | { kind: 'cellSize'; cell: CellSize }
@@ -88,6 +88,20 @@ export type MachineEffect =
   /** (Re)starts that timer. */
   | { kind: 'startTimer'; timer: TimerName; ms: number }
   | { kind: 'cancelTimer'; timer: TimerName };
+
+/**
+ * What a report that must not take input or the PTY size was made under: the live owner's
+ * attachment, its instance's epoch and the ownership generation. It is sent as an automatic reply
+ * under exactly these, and only while they are all still current.
+ */
+export interface ReplyFence {
+  attachment: DecimalU64;
+  epoch: DecimalU64;
+  ownershipGeneration: DecimalU64;
+}
+
+/** Bytes from xterm that go to the program as an automatic reply, never as typed input. */
+export type FencedReport = 'focusReport' | 'mouseMotion';
 
 export interface PanelView {
   phase: Phase;
@@ -270,6 +284,43 @@ export class AttachmentMachine {
     return this.canSendBytes() ? this.attachment : null;
   }
 
+  /**
+   * The fence for a focus report (mode 1004) or a mouse motion report xterm has just made, or
+   * `null` to drop it: the panel isn't the live, connected owner with a usable screen, or, for a
+   * focus report, a new instance's `started` or a replayed event is being applied. The panel asks
+   * when xterm makes the report, so what it holds behind a Ctrl+V check keeps the fence it was
+   * made under. Changes no state.
+   */
+  replyFence(report: FencedReport): ReplyFence | null {
+    const fence = this.currentFence();
+    const applying = this.applying;
+    if (
+      report === 'focusReport' &&
+      applying !== null &&
+      (applying.type !== 'data' || this.isReplay(applying.cursor))
+    ) {
+      return null;
+    }
+    return fence;
+  }
+
+  private currentFence(): ReplyFence | null {
+    if (
+      !this.canSendBytes() ||
+      this.attachment === null ||
+      this.instance === null ||
+      this.ownership === null ||
+      !this.isOwner()
+    ) {
+      return null;
+    }
+    return {
+      attachment: this.attachment,
+      epoch: this.instance.epoch,
+      ownershipGeneration: this.ownership.generation,
+    };
+  }
+
   private isOwner(): boolean {
     return this.attachment !== null && this.ownership?.owner === this.attachment;
   }
@@ -355,10 +406,8 @@ export class AttachmentMachine {
         return this.onUserInput(input.bytes);
       case 'automaticReply':
         return this.onAutomaticReply(input.bytes);
-      case 'focusReport':
-        return this.onFocusReport(input.bytes);
-      case 'mouseMotion':
-        return this.onMouseMotion(input.bytes);
+      case 'fencedReply':
+        return this.onFencedReply(input.fence, input.bytes);
       case 'domFocus':
         return this.onDomFocus();
       case 'takeInput':
@@ -382,36 +431,22 @@ export class AttachmentMachine {
   }
 
   /**
-   * A focus change report (mode 1004) reaches the program as an automatic reply, from the owner
-   * only, so it never takes input or the PTY size: typed bytes would make this viewer the one
-   * herdr-core sizes the terminal for. It carries the epoch of the instance that made it. One
-   * that comes while a new instance's `started` or a replayed event is being applied is dropped.
+   * A focus report or a mouse motion report reaches the program as an automatic reply, so it never
+   * takes input or the PTY size: typed bytes would make this viewer the one herdr-core sizes the
+   * terminal for, and a non-owner's would take ownership. It goes under the fence it was made
+   * under, and only while that is still the current one; the daemon checks it again.
    */
-  private onFocusReport(bytes: Uint8Array): void {
-    const applying = this.applying;
-    const instance = this.instance;
+  private onFencedReply(fence: ReplyFence, bytes: Uint8Array): void {
+    const current = this.currentFence();
     if (
-      !this.canSendBytes() ||
-      this.attachment === null ||
-      instance === null ||
-      this.ownership === null ||
-      !this.isOwner() ||
-      (applying !== null && (applying.type !== 'data' || this.isReplay(applying.cursor)))
+      current === null ||
+      current.attachment !== fence.attachment ||
+      current.epoch !== fence.epoch ||
+      current.ownershipGeneration !== fence.ownershipGeneration
     ) {
       return;
     }
-    this.effects.push({
-      kind: 'automaticReply',
-      attachment: this.attachment,
-      epoch: instance.epoch,
-      ownershipGeneration: this.ownership.generation,
-      bytes,
-    });
-  }
-
-  /** A motion-only mouse report goes out from the owner only: from a non-owner it would take input. */
-  private onMouseMotion(bytes: Uint8Array): void {
-    if (this.isOwner()) this.onUserInput(bytes);
+    this.effects.push({ kind: 'automaticReply', ...fence, bytes });
   }
 
   private onAutomaticReply(bytes: Uint8Array): void {

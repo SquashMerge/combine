@@ -29,7 +29,7 @@ const terminals = vi.hoisted(
   () =>
     [] as Array<{
       _core: {
-        coreService: { triggerBinaryEvent(data: string): void };
+        coreService: { triggerBinaryEvent(data: string): void; triggerDataEvent(data: string): void };
         coreMouseService: { triggerMouseEvent(event: MouseReport): boolean };
         _charSizeService: { measure(): void };
       };
@@ -309,6 +309,20 @@ describe('createXtermAdapter', () => {
       h.adapter.dispose();
     });
 
+    it('pasted text shaped like a focus report stays input', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1004h');
+      const event = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent;
+      Object.defineProperty(event, 'clipboardData', {
+        value: { getData: (type: string) => (type === 'text/plain' ? '\x1b[I' : ''), items: [], files: [] },
+      });
+      h.term().dispatchEvent(event);
+      h.adapter.paste('\x1b[O');
+      expect(h.focusReports).toEqual([]);
+      expect(h.inputs).toEqual(['\x1b[I', '\x1b[O']);
+      h.adapter.dispose();
+    });
+
     it('nothing is reported once the program turns 1004 off', async () => {
       const h = make();
       await write(h.adapter, '\x1b[?1004h\x1b[?1004l');
@@ -379,6 +393,50 @@ describe('createXtermAdapter', () => {
       mouse(NONE, MOVE, 4, 2);
       expect(h.motions).toEqual(['\x1b[MC%#']);
       expect(h.binary).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    /** A DOM paste of `text`, which xterm pastes itself. */
+    function domPaste(h: Harness, text: string): void {
+      const event = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent;
+      Object.defineProperty(event, 'clipboardData', {
+        value: { getData: (type: string) => (type === 'text/plain' ? text : ''), items: [], files: [] },
+      });
+      h.term().dispatchEvent(event);
+    }
+
+    it('pasted text shaped like a motion report stays input, by DOM paste or adapter.paste', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1003h\x1b[?1006h');
+      domPaste(h, '\x1b[<35;5;3M');
+      domPaste(h, '\x1b[MC%#');
+      h.adapter.paste('\x1b[<35;5;3M');
+      h.adapter.paste('\x1b[MC%#');
+      expect(h.motions).toEqual([]);
+      expect(h.inputs).toEqual(['\x1b[<35;5;3M', '\x1b[MC%#', '\x1b[<35;5;3M', '\x1b[MC%#']);
+      // A real move right after a paste is still motion.
+      mouse(NONE, MOVE, 4, 2);
+      expect(h.motions).toEqual(['\x1b[<35;5;3M']);
+      h.adapter.dispose();
+    });
+
+    it('a bracketed paste is input', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1003h\x1b[?1006h\x1b[?2004h');
+      domPaste(h, '\x1b[<35;5;3M');
+      expect(h.motions).toEqual([]);
+      expect(h.inputs).toEqual(['\x1b[200~\x1b[<35;5;3M\x1b[201~']);
+      h.adapter.dispose();
+    });
+
+    it('the X10 shape is read only from onBinary: the same text through onData is input', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1003h');
+      terminals.at(-1)?._core.coreService.triggerDataEvent('\x1b[MC%#');
+      expect(h.motions).toEqual([]);
+      expect(h.inputs).toEqual(['\x1b[MC%#']);
+      terminals.at(-1)?._core.coreService.triggerBinaryEvent('\x1b[MC%#');
+      expect(h.motions).toEqual(['\x1b[MC%#']);
       h.adapter.dispose();
     });
 
