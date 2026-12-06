@@ -230,7 +230,7 @@ function pluginView(
       return base('missing-plugin', { glyph: 'square', word: 'Plugin missing', lines });
     }
     if (code === 'kind_missing') {
-      const lines: DataLine[] = message === null ? [] : [{ text: message, alert: true }];
+      const lines: DataLine[] = message === null ? [] : [{ text: message, alert: false }];
       if (announcement !== null && drawn !== null) {
         const newer = replacement(state, drawn, announcement);
         return base('kind-missing', {

@@ -250,13 +250,13 @@ describe('dataView', () => {
     const entry = pluginEntry('5', { state: 'failed', error: kindMissing, announce: { mark: 'failed' } });
     const v = view(drawn(['5']), entry);
     expect([v.state, v.glyph, v.word, v.greyed, v.content]).toEqual(['kind-missing', 'square', 'Kind missing', true, true]);
-    expect(v.lines).toEqual([{ text: KIND_MESSAGE, alert: true }]);
+    expect(v.lines).toEqual([{ text: KIND_MESSAGE, alert: false }]);
   });
 
   it('kind missing with nothing drawn shows the word and the message', () => {
     const v = view(initialState(), pluginEntry(null, { state: 'failed', error: kindMissing }));
     expect([v.state, v.glyph, v.word, v.greyed, v.content]).toEqual(['kind-missing', 'square', 'Kind missing', false, false]);
-    expect(v.lines).toEqual([{ text: KIND_MESSAGE, alert: true }]);
+    expect(v.lines).toEqual([{ text: KIND_MESSAGE, alert: false }]);
   });
 
   it('dropped: announced, gone, nothing drawn', () => {
