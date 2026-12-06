@@ -26,6 +26,8 @@ macro_rules! with_commands {
             state::client_state,
             state::set_client_space_state,
             state::set_last_space,
+            state::set_space_order,
+            state::set_host_collapsed,
             look::app_settings,
             look::set_app_settings,
             look::herdr_look,

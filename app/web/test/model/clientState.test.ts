@@ -5,13 +5,17 @@ import {
   type ClientSpaceState,
   type LayoutTiles,
   defaultClientState,
+  isCollapsed,
   newestLastSpace,
   panelViewOf,
   parseClientState,
   prunePanelViews,
   restoreSpaceState,
+  spaceOrderOf,
   storedSpaceState,
+  withCollapsed,
   withPanelView,
+  withSpaceOrder,
   withoutActiveTabs,
 } from '../../src/model/clientState';
 import { dictGet } from '../../src/model/dict';
@@ -260,5 +264,64 @@ describe('view state', () => {
     expect(prunePanelViews(pruned, new Set()).viewState).toBeUndefined();
     const bare = stored();
     expect(prunePanelViews(bare, new Set())).toBe(bare);
+  });
+});
+
+function railFixture(): Record<string, unknown> {
+  const file = resolve(import.meta.dirname, '..', 'fixtures', 'client-state-rail.json');
+  return JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+}
+
+describe('the rail fields (#290)', () => {
+  it('reads the space order and the collapse from the shared fixture', () => {
+    const state = parseClientState(railFixture());
+    expect(state.spaceOrder).toEqual(['/work/b', '/work/a']);
+    expect(state.collapsed).toBe(true);
+    expect(spaceOrderOf(state)).toEqual(['/work/b', '/work/a']);
+    expect(isCollapsed(state)).toBe(true);
+  });
+
+  it('an older file without them loads unchanged, with no order and expanded', () => {
+    const file = resolve(import.meta.dirname, '..', 'fixtures', 'client-state.json');
+    const state = parseClientState(JSON.parse(readFileSync(file, 'utf8')));
+    expect('spaceOrder' in state).toBe(false);
+    expect('collapsed' in state).toBe(false);
+    expect(spaceOrderOf(state)).toEqual([]);
+    expect(isCollapsed(state)).toBe(false);
+    expect(state.spaces['/work/a']?.activeTabs).toEqual({ t1: 'p2' });
+    expect(spaceOrderOf(undefined)).toEqual([]);
+    expect(isCollapsed(undefined)).toBe(false);
+  });
+
+  it('an empty order and a false collapse read as absent', () => {
+    const state = parseClientState({ ...railFixture(), spaceOrder: [], collapsed: false });
+    expect('spaceOrder' in state).toBe(false);
+    expect('collapsed' in state).toBe(false);
+  });
+
+  it('rejects an order that isn’t an array of strings and a collapse that isn’t a boolean', () => {
+    const bad = [{ spaceOrder: '/a' }, { spaceOrder: [1] }, { spaceOrder: null }, { collapsed: 'yes' }, { collapsed: null }];
+    for (const fields of bad) {
+      expect(() => parseClientState({ ...railFixture(), ...fields }), JSON.stringify(fields)).toThrow(ModelError);
+    }
+  });
+
+  it('withSpaceOrder sets and clears the order, the same object when unchanged', () => {
+    const base = defaultClientState();
+    const set = withSpaceOrder(base, ['/b', '/a']);
+    expect(set.spaceOrder).toEqual(['/b', '/a']);
+    expect(base.spaceOrder).toBeUndefined();
+    expect(withSpaceOrder(set, ['/b', '/a'])).toBe(set);
+    expect(withSpaceOrder(base, [])).toBe(base);
+    expect('spaceOrder' in withSpaceOrder(set, [])).toBe(false);
+  });
+
+  it('withCollapsed sets and clears the collapse, the same object when unchanged', () => {
+    const base = defaultClientState();
+    const set = withCollapsed(base, true);
+    expect(set.collapsed).toBe(true);
+    expect(withCollapsed(set, true)).toBe(set);
+    expect(withCollapsed(base, false)).toBe(base);
+    expect('collapsed' in withCollapsed(set, false)).toBe(false);
   });
 });

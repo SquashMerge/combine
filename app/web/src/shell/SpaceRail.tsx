@@ -1,5 +1,19 @@
-import { type ReactNode, useState } from 'react';
-import { NO_SEEN, type Seen, attentionParts, spaceAttention } from '../model/agent';
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
+import {
+  type AttentionPart,
+  NO_SEEN,
+  type Seen,
+  attentionParts,
+  hostAttention,
+  spaceAttention,
+} from '../model/agent';
 import {
   type HostView,
   type HostsSnapshot,
@@ -7,14 +21,15 @@ import {
   isConnected,
   isLive,
 } from '../model/hosts';
-import type { TermId } from '../model/ids';
+import type { HostId, TermId } from '../model/ids';
 import { type SpaceKey, sameSpace, spaceKeyId } from '../model/space';
 import type { ActionSession, TerminalActionKind } from '../model/terminalActions';
 import type { HostsPort } from '../ipc/port';
 import { StateGlyph, type GlyphShape } from '../panels/StateGlyph';
 import { connectionShape, describeConnection } from './connectionText';
 import type { CloseOpener } from './closeQuestion';
-import { sortSpaces } from './order';
+import { moveSpace, sortSpaces } from './order';
+import { useSpaceDrag } from './useSpaceDrag';
 import { type ActiveTerminals, TerminalList } from './TerminalList';
 import logoUrl from './combine-icon-small.svg';
 
@@ -48,7 +63,24 @@ interface SpaceRailProps {
   busyTerminals?: ReadonlySet<string>;
   /** Opens Settings; the rail shows its button last. */
   onOpenSettings?: () => void;
+  /** Each host's choices from its client state: the user's space order and whether it is collapsed. */
+  rails?: ReadonlyMap<HostId, HostRail>;
+  /**
+   * Moves a host's spaces into a new order: the IDs of every space the rail lists for it, in their
+   * new order. Without it the rows can't be moved.
+   */
+  onMoveSpaces?: (hostId: HostId, order: string[]) => void;
+  /** Collapses or expands a host's section. Without it the hosts have no disclosure. */
+  onToggleHost?: (hostId: HostId, collapsed: boolean) => void;
 }
+
+/** A host's rail choices, kept in its client state file. */
+export interface HostRail {
+  spaceOrder: readonly string[];
+  collapsed: boolean;
+}
+
+const NO_RAIL: HostRail = { spaceOrder: [], collapsed: false };
 
 const ATTENTION_SHAPES: Record<'blocked' | 'error' | 'done', GlyphShape> = {
   blocked: 'bang',
@@ -77,6 +109,26 @@ interface HostSectionProps {
   seen: Seen;
   onTerminalAction: SpaceRailProps['onTerminalAction'];
   busyTerminals: ReadonlySet<string> | undefined;
+  rail: HostRail;
+  onMoveSpaces: SpaceRailProps['onMoveSpaces'];
+  onToggleHost: SpaceRailProps['onToggleHost'];
+}
+
+function AttentionParts({ parts }: { parts: readonly AttentionPart[] }) {
+  return parts.map((part) => (
+    <span key={part.state} data-state={part.state}>
+      <StateGlyph shape={ATTENTION_SHAPES[part.state]} />
+      {part.text}
+    </span>
+  ));
+}
+
+/** Alt+Up or Alt+Down, and no other modifier: the keys that move a focused space row. */
+function moveStep(event: KeyboardEvent<HTMLElement>): -1 | 1 | 0 {
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return 0;
+  if (event.key === 'ArrowUp') return -1;
+  if (event.key === 'ArrowDown') return 1;
+  return 0;
 }
 
 function HostSection({
@@ -94,12 +146,57 @@ function HostSection({
   seen,
   onTerminalAction,
   busyTerminals,
+  rail,
+  onMoveSpaces,
+  onToggleHost,
 }: HostSectionProps) {
-  const { connection } = host;
+  const { connection, hostId } = host;
   const [retryError, setRetryError] = useState<string | null>(null);
+  const listId = useId();
+  const section = useRef<HTMLElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  // The row control a key moved: kept in view once the move is drawn.
+  const moved = useRef<HTMLElement | null>(null);
   const connected = isConnected(host);
   const live = isLive(host);
   const dimmed = connected ? 'false' : 'true';
+  // A host with no host ID has no client state file, so nothing to collapse or order it by.
+  const collapsible = hostId !== null && onToggleHost !== undefined;
+  const collapsed = collapsible && rail.collapsed;
+  const spaces = sortSpaces(host.spaces, rail.spaceOrder);
+  const ids = spaces.map((space) => space.key.path);
+  const movable = hostId !== null && onMoveSpaces !== undefined;
+  const move = (id: string, to: number): boolean => {
+    if (hostId === null || onMoveSpaces === undefined) return false;
+    const next = moveSpace(ids, id, to);
+    if (next === null) return false;
+    onMoveSpaces(hostId, next);
+    return true;
+  };
+  const { drag, handle, swallowClick } = useSpaceDrag({
+    section,
+    list,
+    ids,
+    enabled: movable && !collapsed,
+    onDrop: move,
+  });
+  const moveByKey = (event: KeyboardEvent<HTMLElement>, id: string): void => {
+    const step = moveStep(event);
+    if (step === 0 || !movable) return;
+    event.preventDefault();
+    const from = ids.indexOf(id);
+    const row = event.currentTarget;
+    if (move(id, step < 0 ? from - 1 : from + 2)) moved.current = row;
+  };
+  useLayoutEffect(() => {
+    const element = moved.current;
+    if (element === null) return;
+    moved.current = null;
+    // The row keeps its node, and React gives the focus back to it; it may now be out of view.
+    if (typeof element.scrollIntoView === 'function') element.scrollIntoView({ block: 'nearest' });
+  });
+  const summary =
+    collapsed && live && hostId !== null ? attentionParts(hostAttention(host.spaces, seen, hostId)) : [];
   const retry = (): void => {
     setRetryError(null);
     port.retryHost(host.name).catch((cause: unknown) => {
@@ -109,12 +206,38 @@ function HostSection({
   const detail =
     connection.kind === 'dropped' || connection.kind === 'failed' ? connection.detail : null;
   return (
-    <section aria-label={host.name} data-connection={connection.kind} data-dimmed={dimmed}>
-      <h2>{host.name}</h2>
+    <section
+      ref={section}
+      aria-label={host.name}
+      data-connection={connection.kind}
+      data-dimmed={dimmed}
+      data-collapsed={collapsed ? 'true' : undefined}
+      data-dragging={drag === null ? undefined : 'true'}
+    >
+      <div className="host-header">
+        {collapsible && hostId !== null && (
+          <button
+            type="button"
+            className="host-disclosure"
+            aria-label={`Spaces on ${host.name}`}
+            aria-expanded={!collapsed}
+            aria-controls={listId}
+            onClick={() => onToggleHost?.(hostId, !collapsed)}
+          >
+            <span aria-hidden="true">{collapsed ? '▸' : '▾'}</span>
+          </button>
+        )}
+        <h2>{host.name}</h2>
+      </div>
       <p role="status">
         <StateGlyph shape={connectionShape(connection.kind)} />
         {describeConnection(connection)}
       </p>
+      {summary.length > 0 && (
+        <p className="host-attention">
+          <AttentionParts parts={summary} />
+        </p>
+      )}
       {detail !== null && <p className="detail">{detail}</p>}
       {connection.kind === 'failed' && (
         <>
@@ -128,9 +251,10 @@ function HostSection({
           )}
         </>
       )}
-      <ul>
-        {sortSpaces(host.spaces).map((space) => {
+      <ul ref={list} id={listId} hidden={collapsed}>
+        {spaces.map((space, index) => {
           const id = spaceKeyId(space.key);
+          const path = space.key.path;
           const name = space.name;
           const isSelected = selected !== null && sameSpace(selected, space.key);
           const readOnly = readOnlySpaces.has(id);
@@ -143,8 +267,16 @@ function HostSection({
             (allSpaces ||
               disclosure.opened.has(id) ||
               (isSelected && !disclosure.closed.has(id)));
+          const dropAt = drag?.target ?? null;
+          const drop =
+            dropAt === index ? 'before' : dropAt === spaces.length && index === spaces.length - 1 ? 'after' : undefined;
           return (
-            <li key={id} data-space-id={id}>
+            <li
+              key={id}
+              data-space-id={id}
+              data-dragging={drag?.id === path ? 'true' : undefined}
+              data-drop={drop}
+            >
               <div className="space-row">
                 {onSelectTerminal !== undefined && (
                   <button
@@ -155,6 +287,7 @@ function HostSection({
                     disabled={allSpaces}
                     title={allSpaces ? 'All spaces is on' : undefined}
                     onClick={() => onToggleSpace(id, expanded)}
+                    onKeyDown={(event) => moveByKey(event, path)}
                   >
                     <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
                   </button>
@@ -166,19 +299,19 @@ function HostSection({
                   data-dimmed={dimmed}
                   data-read-only={readOnly ? 'true' : undefined}
                   aria-current={isSelected ? 'true' : undefined}
-                  onClick={() => onSelect(space.key)}
+                  aria-keyshortcuts={movable ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
+                  {...handle(path)}
+                  onClick={(event) => {
+                    if (!swallowClick(event)) onSelect(space.key);
+                  }}
+                  onKeyDown={(event) => moveByKey(event, path)}
                 >
                   <span className="space-name">{name}</span>
                   {readOnly && <span className="read-only">read-only</span>}
                 </button>
                 {parts.length > 0 && (
                   <span className="space-attention">
-                    {parts.map((part) => (
-                      <span key={part.state} data-state={part.state}>
-                        <StateGlyph shape={ATTENTION_SHAPES[part.state]} />
-                        {part.text}
-                      </span>
-                    ))}
+                    <AttentionParts parts={parts} />
                   </span>
                 )}
                 {isSelected && addTerminal}
@@ -203,7 +336,7 @@ function HostSection({
           );
         })}
       </ul>
-      {connected && host.spaces.length === 0 && <p>No spaces</p>}
+      {connected && host.spaces.length === 0 && !collapsed && <p>No spaces</p>}
     </section>
   );
 }
@@ -237,6 +370,9 @@ export function SpaceRail({
   onTerminalAction,
   busyTerminals,
   onOpenSettings,
+  rails,
+  onMoveSpaces,
+  onToggleHost,
 }: SpaceRailProps) {
   const { config, hosts } = snapshot;
   const [disclosure, setDisclosure] = useState<Disclosure>({
@@ -298,6 +434,9 @@ export function SpaceRail({
             seen={seen}
             onTerminalAction={onTerminalAction}
             busyTerminals={busyTerminals}
+            rail={(host.hostId === null ? undefined : rails?.get(host.hostId)) ?? NO_RAIL}
+            onMoveSpaces={onMoveSpaces}
+            onToggleHost={onToggleHost}
           />
         ))
       )}

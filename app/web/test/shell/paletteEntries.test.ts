@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { plainText } from '../../src/model/markedText';
 import type { HostView } from '../../src/model/hosts';
+import type { HostId } from '../../src/model/ids';
 import { spaceKeyId } from '../../src/model/space';
 import type { ActionSession } from '../../src/model/terminalActions';
 import type { PanelState, PanelSummary } from '../../src/model/panels';
@@ -98,6 +99,30 @@ describe('paletteEntries', () => {
     const order = entries.map((entry) => entry.id.split(':')[0]);
     expect(order.indexOf('blocked')).toBeGreaterThan(order.lastIndexOf('space'));
     expect(order.lastIndexOf('blocked')).toBeLessThan(order.indexOf('terminal'));
+  });
+
+  it('lists each host’s spaces, terminals and blocked terminals in the rail’s order', () => {
+    const blocked = (id: string, name: string) => terminal(id, name, name, 'running', agent('blocked'));
+    const listing = snapshot([
+      host('mac', HOST_A, connected, [
+        space(HOST_A, '/src/alpha', [blocked('t1', 'first')]),
+        space(HOST_A, '/src/beta', [blocked('t2', 'second')]),
+        space(HOST_A, '/src/gamma', [blocked('t3', 'third')]),
+      ]),
+      host('mini', HOST_B, connected, [space(HOST_B, '/src/delta'), space(HOST_B, '/src/eps')]),
+    ]);
+    const ids = (kind: string, orders?: ReadonlyMap<HostId, readonly string[]>) =>
+      buildPaletteEntries(listing, null, null, null, false, orders)
+        .filter((entry) => entry.id.startsWith(`${kind}:`))
+        .map((entry) => entry.label);
+    expect(ids('space')).toEqual(['alpha', 'beta', 'gamma', 'delta', 'eps']);
+    const orders = new Map([
+      [HOST_A, ['/src/gamma', '/src/alpha']],
+      [HOST_B, ['/src/eps']],
+    ]);
+    expect(ids('space', orders)).toEqual(['gamma', 'alpha', 'beta', 'eps', 'delta']);
+    expect(ids('terminal', orders)).toEqual(['third', 'first', 'second']);
+    expect(ids('blocked', orders)).toEqual(['Blocked: third', 'Blocked: first', 'Blocked: second']);
   });
 
   it('a dropped host’s blocked terminals get none', () => {

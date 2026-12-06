@@ -31,6 +31,10 @@ export interface ClientStatePort {
   load(hostId: HostId): Promise<ClientState>;
   setSpaceState(hostId: HostId, path: string, state: ClientSpaceState): Promise<void>;
   setLastSpace(hostId: HostId, spaceId: string, selectedAtMs: DecimalU64): Promise<void>;
+  /** Stores the user's order of the host's spaces in the rail, by space ID; an empty order clears it. */
+  setSpaceOrder(hostId: HostId, spaceOrder: readonly string[]): Promise<void>;
+  /** Stores whether the host's rail section is collapsed. */
+  setCollapsed(hostId: HostId, collapsed: boolean): Promise<void>;
 }
 
 export interface LayoutPort {
