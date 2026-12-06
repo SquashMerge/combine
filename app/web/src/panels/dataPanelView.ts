@@ -11,6 +11,7 @@ export type DataViewState =
   | 'loading'
   | 'untrusted'
   | 'missing-plugin'
+  | 'kind-missing'
   | 'failed'
   | 'current'
   | 'stale'
@@ -227,6 +228,22 @@ function pluginView(
       ];
       if (message !== null) lines.push({ text: message, alert: true });
       return base('missing-plugin', { glyph: 'square', word: 'Plugin missing', lines });
+    }
+    if (code === 'kind_missing') {
+      const lines: DataLine[] = message === null ? [] : [{ text: message, alert: true }];
+      if (announcement !== null && drawn !== null) {
+        const newer = replacement(state, drawn, announcement);
+        return base('kind-missing', {
+          glyph: 'square',
+          word: 'Kind missing',
+          lines: [...lines, ...newer.lines],
+          pending: newer.pending,
+          greyed: true,
+          content: true,
+          notices: noticesOf(drawn.meta, describing(drawn, announcement, state.session)),
+        });
+      }
+      return base('kind-missing', { glyph: 'square', word: 'Kind missing', lines });
     }
     if (announcement !== null && drawn !== null) {
       const newer = replacement(state, drawn, announcement);
