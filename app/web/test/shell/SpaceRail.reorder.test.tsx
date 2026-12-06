@@ -95,11 +95,19 @@ function mountHarness(initial?: ReadonlyMap<HostId, HostRail>) {
 }
 
 const press = (element: Element, y: number, x = 100) =>
-  fireEvent.pointerDown(element, { pointerId: 1, button: 0, clientX: x, clientY: y });
+  fireEvent.pointerDown(element, { pointerId: 1, button: 0, buttons: 1, clientX: x, clientY: y });
+/** A move with the primary button held. */
 const moveTo = (element: Element, y: number, x = 100) =>
-  fireEvent.pointerMove(element, { pointerId: 1, clientX: x, clientY: y });
+  fireEvent.pointerMove(element, { pointerId: 1, buttons: 1, clientX: x, clientY: y });
+/** A move with no button held. */
+const hover = (element: Element, y: number, x = 100) =>
+  fireEvent.pointerMove(element, { pointerId: 1, buttons: 0, clientX: x, clientY: y });
 const lift = (element: Element, y: number, x = 100) =>
-  fireEvent.pointerUp(element, { pointerId: 1, button: 0, clientX: x, clientY: y });
+  fireEvent.pointerUp(element, { pointerId: 1, button: 0, buttons: 0, clientX: x, clientY: y });
+/** The click a pointer release makes (`detail` 1), and the one a key on the focused button makes (`detail` 0). */
+const pointerClick = (element: Element) => fireEvent.click(element, { detail: 1 });
+const keyClick = (element: Element) => fireEvent.click(element, { detail: 0 });
+const nextTask = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
 
 describe('re-ordering spaces by dragging', () => {
   it('lists the user order first, then the rest by name', () => {
@@ -120,7 +128,7 @@ describe('re-ordering spaces by dragging', () => {
     moveTo(gamma, 105);
     expect(drops()).toEqual([['alpha', 'before']]);
     lift(gamma, 105);
-    fireEvent.click(gamma);
+    pointerClick(gamma);
     expect(moves).toEqual([[HOST_A, ['/src/gamma', '/src/alpha', '/src/beta']]]);
     expect(names()).toEqual(['gamma', 'alpha', 'beta']);
     expect(drops()).toEqual([]);
@@ -146,7 +154,7 @@ describe('re-ordering spaces by dragging', () => {
     expect(drops()).toEqual([]);
     expect(sectionOf('a').hasAttribute('data-dragging')).toBe(false);
     lift(beta, 152, 102);
-    fireEvent.click(beta);
+    pointerClick(beta);
     expect(moves).toEqual([]);
     expect(selected).toEqual([{ hostId: HOST_A, path: '/src/beta' }]);
   });
@@ -164,14 +172,14 @@ describe('re-ordering spaces by dragging', () => {
     moveTo(gamma, 110);
     expect(drops()).toEqual([]);
     lift(gamma, 110);
-    fireEvent.click(gamma);
+    pointerClick(gamma);
     expect(moves).toEqual([]);
     expect(selected).toEqual([]);
     expect(names()).toEqual(['alpha', 'beta', 'gamma']);
     // The next press is a fresh click again.
     press(gamma, 190);
     lift(gamma, 190);
-    fireEvent.click(gamma);
+    pointerClick(gamma);
     expect(selected).toEqual([{ hostId: HOST_A, path: '/src/gamma' }]);
   });
 
@@ -215,6 +223,71 @@ describe('re-ordering spaces by dragging', () => {
     expect(drops()).toEqual([]);
     lift(gamma, 105);
     expect(moves).toEqual([]);
+  });
+
+  it('a press released off its button ends there: a later hover over another row drags nothing', () => {
+    const { moves, selected } = mountHarness();
+    const alpha = button('alpha');
+    // Just inside alpha's top edge, 2 px up and off the button, and released off it.
+    press(alpha, 101);
+    moveTo(sectionOf('a'), 99);
+    lift(document.body, 99);
+    hover(button('beta'), 160);
+    hover(button('beta'), 170);
+    expect(drops()).toEqual([]);
+    expect(sectionOf('a').hasAttribute('data-dragging')).toBe(false);
+    expect(document.querySelector('li[data-dragging]')).toBeNull();
+    expect(moves).toEqual([]);
+    pointerClick(button('beta'));
+    expect(selected).toEqual([{ hostId: HOST_A, path: '/src/beta' }]);
+  });
+
+  it('a move with no button held ends a press whose release was never seen', () => {
+    const { moves } = mountHarness();
+    const alpha = button('alpha');
+    press(alpha, 101);
+    moveTo(sectionOf('a'), 99);
+    // No pointerup reached the page (released over another window, say).
+    hover(button('gamma'), 190);
+    expect(drops()).toEqual([]);
+    expect(sectionOf('a').hasAttribute('data-dragging')).toBe(false);
+    moveTo(button('gamma'), 105);
+    lift(button('gamma'), 105);
+    expect(moves).toEqual([]);
+  });
+
+  it('Escape, then a release outside the rail, leaves no swallowed click: the next Enter selects', async () => {
+    const { moves, selected } = mountHarness();
+    const gamma = button('gamma');
+    press(gamma, 190);
+    moveTo(gamma, 105);
+    moveTo(document.body, 105, 400);
+    expect(drops()).toEqual([]);
+    fireEvent.keyDown(document.body, { key: 'Escape' });
+    lift(document.body, 105, 400);
+    expect(moves).toEqual([]);
+    // Enter on a focused row button makes a click with no pointer behind it.
+    const beta = button('beta');
+    beta.focus();
+    keyClick(beta);
+    expect(selected).toEqual([{ hostId: HOST_A, path: '/src/beta' }]);
+    // A pointer click after the gesture's own task selects too.
+    await nextTask();
+    pointerClick(button('alpha'));
+    expect(selected).toEqual([
+      { hostId: HOST_A, path: '/src/beta' },
+      { hostId: HOST_A, path: '/src/alpha' },
+    ]);
+  });
+
+  it('a key on the focused button is never swallowed, even right after a drag', () => {
+    const { selected } = mountHarness();
+    const gamma = button('gamma');
+    press(gamma, 190);
+    moveTo(gamma, 105);
+    lift(gamma, 105);
+    keyClick(button('beta'));
+    expect(selected).toEqual([{ hostId: HOST_A, path: '/src/beta' }]);
   });
 });
 
@@ -406,6 +479,31 @@ describe('the space order in the app', () => {
     expect(names()).toEqual(['beta', 'alpha', 'gamma']);
     expect(clientStatePort.writes).toEqual([
       { kind: 'order', hostId: HOST_A, spaceOrder: ['/src/beta', '/src/alpha', '/src/gamma'] },
+    ]);
+  });
+
+  it('a move on a dropped host before its state loads keeps the loaded IDs its list doesn’t show', async () => {
+    const clientStatePort = new DeferredClientStatePort();
+    const hostsPort = new MemoryHostsPort(hosts());
+    render(
+      <App
+        terminalPort={new MemoryTerminalPort()}
+        layoutPort={new MemoryLayoutPort()}
+        port={hostsPort}
+        clientStatePort={clientStatePort}
+      />,
+    );
+    await screen.findByRole('navigation', { name: 'Spaces' });
+    act(() => hostsPort.setConnection('a', { kind: 'dropped', reason: 'gone', detail: null, retryInMs: 1000 }));
+    const alpha = button('alpha');
+    alpha.focus();
+    fireEvent.keyDown(alpha, { key: 'ArrowDown', altKey: true });
+    expect(names()).toEqual(['beta', 'alpha', 'gamma']);
+    expect(clientStatePort.writes).toEqual([]);
+    await act(async () => clientStatePort.resolve(HOST_A, saved({ spaceOrder: ['/src/missing', '/src/gamma'] })));
+    expect(names()).toEqual(['beta', 'alpha', 'gamma']);
+    expect(clientStatePort.writes).toEqual([
+      { kind: 'order', hostId: HOST_A, spaceOrder: ['/src/beta', '/src/alpha', '/src/gamma', '/src/missing'] },
     ]);
   });
 });

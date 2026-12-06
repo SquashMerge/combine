@@ -149,9 +149,19 @@ interface PendingTableView {
 
 const pendingTableKey = (path: string, panel: string): string => JSON.stringify([path, panel]);
 
-/** Rail choices made before their host's client state loaded; the newest of each kind wins. */
-interface PendingRail {
+/** A change to a host's rail choices: its stored space order, whether it is collapsed, or both. */
+interface RailChange {
   spaceOrder?: readonly string[];
+  collapsed?: boolean;
+}
+
+/**
+ * Rail choices made before their host's client state loaded; the newest of each kind wins. A move
+ * is held as the order the rail showed after it, and whether that list was live: the stored order
+ * isn't known yet, so what to keep of it is decided when it loads.
+ */
+interface PendingRail {
+  move?: { shown: readonly string[]; authoritative: boolean };
   collapsed?: boolean;
 }
 
@@ -287,17 +297,22 @@ export function App({
     );
   }, []);
 
+  /** Holds a rail choice made before the host's client state has loaded, and shows it. */
+  const holdRail = useCallback((hostId: HostId, change: PendingRail) => {
+    const held = { ...pendingRail.current.get(hostId), ...change };
+    pendingRail.current = new Map(pendingRail.current).set(hostId, held);
+    setPendingRailShown(pendingRail.current);
+  }, []);
+
   /**
-   * Changes a host's rail choices: its space order, whether it is collapsed, or both. Before the
-   * host's client state has loaded the change is held, and shown, until it has.
+   * Changes a loaded host's rail choices: its stored space order, whether it is collapsed, or both.
+   * Before the host's client state has loaded a collapse is held, and shown, until it has.
    */
   const changeHostRail = useCallback(
-    (hostId: HostId, change: PendingRail) => {
+    (hostId: HostId, change: RailChange) => {
       const current = statesRef.current.get(hostId);
       if (current === undefined) {
-        const held = { ...pendingRail.current.get(hostId), ...change };
-        pendingRail.current = new Map(pendingRail.current).set(hostId, held);
-        setPendingRailShown(pendingRail.current);
+        if (change.collapsed !== undefined) holdRail(hostId, { collapsed: change.collapsed });
         return;
       }
       const ordered = change.spaceOrder === undefined ? current : withSpaceOrder(current, change.spaceOrder);
@@ -310,7 +325,7 @@ export function App({
       if (next !== ordered) writes.push(clientStatePort.setCollapsed(hostId, isCollapsed(next)));
       persist(Promise.all(writes).then(() => undefined), hostId);
     },
-    [clientStatePort, persist, updateStates],
+    [clientStatePort, holdRail, persist, updateStates],
   );
 
   const applySelection = useCallback(
@@ -360,7 +375,13 @@ export function App({
         rest.delete(hostId);
         pendingRail.current = rest;
         setPendingRailShown(rest);
-        changeHostRail(hostId, rail);
+        const { move, collapsed } = rail;
+        // A held move is stored against the order just loaded: against a list that wasn't live,
+        // the loaded IDs it doesn't show are kept, as for a move made after the load.
+        changeHostRail(hostId, {
+          ...(move === undefined ? {} : { spaceOrder: orderToStore(move.shown, spaceOrderOf(statesRef.current.get(hostId)), move.authoritative) }),
+          ...(collapsed === undefined ? {} : { collapsed }),
+        });
       }
     },
     [applySelection, changeHostRail, updateStates],
@@ -427,7 +448,7 @@ export function App({
       all.set(
         hostId,
         loaded === undefined
-          ? { spaceOrder: held?.spaceOrder ?? [], collapsed: held?.collapsed ?? false }
+          ? { spaceOrder: held?.move?.shown ?? [], collapsed: held?.collapsed ?? false }
           : { spaceOrder: spaceOrderOf(loaded), collapsed: isCollapsed(loaded) },
       );
     }
@@ -439,16 +460,21 @@ export function App({
   );
 
   // A move stores every space the rail lists for the host, in the new order. The IDs of spaces it
-  // doesn't list are dropped only against a live list; a list kept through a drop keeps them.
+  // doesn't list are dropped only against a live list; a list kept through a drop keeps them. Before
+  // the host's client state loads, the move is held with the list's liveness and stored on load.
   const moveSpaces = useCallback(
     (hostId: HostId, order: string[]) => {
       const host = snapshotRef.current?.hosts.find((candidate) => candidate.hostId === hostId);
       if (host === undefined) return;
+      const authoritative = isLive(host);
       const loaded = statesRef.current.get(hostId);
-      const stored = loaded === undefined ? (pendingRail.current.get(hostId)?.spaceOrder ?? []) : spaceOrderOf(loaded);
-      changeHostRail(hostId, { spaceOrder: orderToStore(order, stored, isLive(host)) });
+      if (loaded === undefined) {
+        holdRail(hostId, { move: { shown: order, authoritative } });
+        return;
+      }
+      changeHostRail(hostId, { spaceOrder: orderToStore(order, spaceOrderOf(loaded), authoritative) });
     },
-    [changeHostRail],
+    [changeHostRail, holdRail],
   );
   const toggleHost = useCallback(
     (hostId: HostId, collapsed: boolean) => changeHostRail(hostId, { collapsed }),

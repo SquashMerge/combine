@@ -3,14 +3,19 @@ import { type MouseEvent, type PointerEvent, type RefObject, useEffect, useRef, 
 /** How far a press must move before it is a drag, so a click still selects. */
 export const SPACE_DRAG_THRESHOLD_PX = 4;
 
-interface Press {
+/** One press on a row button, from its pointer down until its pointer goes up or is cancelled. */
+interface Gesture {
   id: string;
   pointer: number;
   x: number;
   y: number;
   element: HTMLElement;
+  /** It has moved past the threshold: it is a drag. */
   moved: boolean;
+  /** The drag was cancelled; the gesture lasts until its pointer goes up, so its click is still the drag's. */
   cancelled: boolean;
+  captured: boolean;
+  detach: () => void;
 }
 
 /** A drag in progress: the space dragged, and where it would land (null: nowhere, or where it is). */
@@ -21,14 +26,12 @@ export interface SpaceDragState {
 
 export interface SpaceDrag {
   drag: SpaceDragState | null;
-  /** The pointer handlers of the row button that drags space `id`. */
-  handle: (id: string) => {
-    onPointerDown: (event: PointerEvent<HTMLElement>) => void;
-    onPointerMove: (event: PointerEvent<HTMLElement>) => void;
-    onPointerUp: (event: PointerEvent<HTMLElement>) => void;
-    onPointerCancel: (event: PointerEvent<HTMLElement>) => void;
-  };
-  /** True for the click a drag's release makes, which must not select; the caller then ignores it. */
+  /** The pointer handler of the row button that drags space `id`. */
+  handle: (id: string) => { onPointerDown: (event: PointerEvent<HTMLElement>) => void };
+  /**
+   * True for the pointer click a drag's release makes, which must not select; the caller then
+   * ignores it. A click with no pointer behind it (a key on the focused button) is never swallowed.
+   */
   swallowClick: (event: MouseEvent<HTMLElement>) => boolean;
 }
 
@@ -47,11 +50,15 @@ interface Options {
 /**
  * Drags a space row up or down within its host's section with pointer events (HTML5 drag and drop
  * fights the webview's own file drops). A press becomes a drag only once it has moved a few pixels,
- * so a click still selects; the click a drag's release makes is swallowed. Escape, a pointer cancel
- * or the window losing the focus cancel the drag, and a release outside the section does nothing.
+ * so a click still selects; the click a drag's release makes is swallowed. The gesture is followed
+ * on the window from its pointer down, so a release or cancel anywhere ends it, and a move with no
+ * button held ends a press whose release was never seen. Escape, a pointer cancel or the window
+ * losing the focus cancel the drag, and a release outside the section does nothing.
  */
 export function useSpaceDrag({ section, list, ids, enabled, onDrop }: Options): SpaceDrag {
-  const press = useRef<Press | null>(null);
+  const gesture = useRef<Gesture | null>(null);
+  // Set while a drag's own release click may still come; cleared by the next press, or just after
+  // the gesture ends.
   const swallow = useRef(false);
   const [drag, setDrag] = useState<SpaceDragState | null>(null);
   const latest = useRef({ ids, onDrop });
@@ -74,112 +81,137 @@ export function useSpaceDrag({ section, list, ids, enabled, onDrop }: Options): 
     return from < 0 || to === from || to === from + 1 ? null : to;
   };
 
-  const release = (current: Press): void => {
-    if (typeof current.element.releasePointerCapture === 'function') {
-      try {
-        current.element.releasePointerCapture(current.pointer);
-      } catch {
-        // The capture is already gone.
-      }
+  const releaseCapture = (current: Gesture): void => {
+    if (!current.captured) return;
+    current.captured = false;
+    if (typeof current.element.releasePointerCapture !== 'function') return;
+    try {
+      current.element.releasePointerCapture(current.pointer);
+    } catch {
+      // The capture is already gone.
     }
   };
 
-  const cancel = (): void => {
-    const current = press.current;
-    if (current === null || !current.moved || current.cancelled) return;
+  /** Ends the gesture: no more listening, no drag shown, and its swallowed click cleared soon after. */
+  const finish = (current: Gesture): void => {
+    if (gesture.current !== current) return;
+    gesture.current = null;
+    current.detach();
+    releaseCapture(current);
+    setDrag(null);
+    if (!current.moved) return;
+    // The click this release makes comes in the same task; a later click is a new one.
+    setTimeout(() => {
+      if (gesture.current === null) swallow.current = false;
+    }, 0);
+  };
+
+  /** Cancels a drag but keeps the gesture until its pointer goes up, so its click is still swallowed. */
+  const cancel = (current: Gesture): void => {
+    if (!current.moved) {
+      finish(current);
+      return;
+    }
+    if (current.cancelled) return;
     current.cancelled = true;
-    release(current);
+    releaseCapture(current);
     setDrag(null);
   };
-  const cancelRef = useRef(cancel);
-  cancelRef.current = cancel;
 
-  const dragging = drag !== null;
+  const finishRef = useRef(finish);
+  finishRef.current = finish;
   useEffect(() => {
-    if (!dragging) return;
-    function onKeyDown(event: KeyboardEvent): void {
-      if (event.key !== 'Escape') return;
-      // The Escape is the drag's: nothing under it closes or acts on it.
-      event.preventDefault();
-      event.stopPropagation();
-      cancelRef.current();
-    }
-    function onBlur(): void {
-      cancelRef.current();
-    }
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('blur', onBlur);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('blur', onBlur);
-    };
-  }, [dragging]);
-
-  useEffect(() => {
-    if (!enabled) cancelRef.current();
+    if (!enabled && gesture.current !== null) finishRef.current(gesture.current);
   }, [enabled]);
-
-  const handle: SpaceDrag['handle'] = (id) => ({
-    onPointerDown: (event) => {
-      if (!enabled || event.button !== 0) return;
-      swallow.current = false;
-      press.current = {
-        id,
-        pointer: event.pointerId,
-        x: event.clientX,
-        y: event.clientY,
-        element: event.currentTarget,
-        moved: false,
-        cancelled: false,
-      };
+  useEffect(
+    () => () => {
+      if (gesture.current !== null) finishRef.current(gesture.current);
     },
-    onPointerMove: (event) => {
-      const current = press.current;
-      if (current === null || current.pointer !== event.pointerId || current.cancelled) return;
+    [],
+  );
+
+  const start = (id: string, event: PointerEvent<HTMLElement>): void => {
+    if (gesture.current !== null) finish(gesture.current);
+    swallow.current = false;
+    const current: Gesture = {
+      id,
+      pointer: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      element: event.currentTarget,
+      moved: false,
+      cancelled: false,
+      captured: false,
+      detach: () => undefined,
+    };
+    const onMove = (move: globalThis.PointerEvent): void => {
+      if (move.pointerId !== current.pointer) return;
+      // No button is held: the release happened where it wasn't seen.
+      if (move.buttons === 0) {
+        finish(current);
+        return;
+      }
+      if (current.cancelled) return;
       if (!current.moved) {
         const far =
-          Math.abs(event.clientX - current.x) >= SPACE_DRAG_THRESHOLD_PX ||
-          Math.abs(event.clientY - current.y) >= SPACE_DRAG_THRESHOLD_PX;
+          Math.abs(move.clientX - current.x) >= SPACE_DRAG_THRESHOLD_PX ||
+          Math.abs(move.clientY - current.y) >= SPACE_DRAG_THRESHOLD_PX;
         if (!far) return;
         current.moved = true;
         swallow.current = true;
         if (typeof current.element.setPointerCapture === 'function') {
           try {
             current.element.setPointerCapture(current.pointer);
+            current.captured = true;
           } catch {
-            // No capture: moves over the row still drive the drag.
+            // No capture: the window still sees the gesture.
           }
         }
       }
-      const target = targetAt(current.id, event.clientX, event.clientY);
+      const target = targetAt(current.id, move.clientX, move.clientY);
       setDrag((shown) => (shown?.id === current.id && shown.target === target ? shown : { id: current.id, target }));
-    },
-    onPointerUp: (event) => {
-      const current = press.current;
-      if (current === null || current.pointer !== event.pointerId) return;
-      press.current = null;
-      if (!current.moved) return;
-      release(current);
-      // The click this release makes comes in the same task; a later one is a new click.
-      setTimeout(() => {
-        if (press.current === null) swallow.current = false;
-      }, 0);
-      if (current.cancelled) return;
-      setDrag(null);
-      const to = targetAt(current.id, event.clientX, event.clientY);
+    };
+    const onUp = (up: globalThis.PointerEvent): void => {
+      if (up.pointerId !== current.pointer) return;
+      const to = current.moved && !current.cancelled ? targetAt(current.id, up.clientX, up.clientY) : null;
+      finish(current);
       if (to !== null) latest.current.onDrop(current.id, to);
-    },
-    onPointerCancel: (event) => {
-      const current = press.current;
-      if (current === null || current.pointer !== event.pointerId) return;
-      cancel();
-      press.current = null;
-      swallow.current = false;
+    };
+    const onCancel = (cancelled: globalThis.PointerEvent): void => {
+      if (cancelled.pointerId === current.pointer) finish(current);
+    };
+    const onKeyDown = (key: KeyboardEvent): void => {
+      if (key.key !== 'Escape' || !current.moved || current.cancelled) return;
+      // The Escape is the drag's: nothing under it closes or acts on it.
+      key.preventDefault();
+      key.stopPropagation();
+      cancel(current);
+    };
+    const onBlur = (): void => cancel(current);
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onUp, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onBlur);
+    current.detach = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onUp, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', onBlur);
+    };
+    gesture.current = current;
+  };
+
+  const handle: SpaceDrag['handle'] = (id) => ({
+    onPointerDown: (event) => {
+      if (!enabled || event.button !== 0) return;
+      start(id, event);
     },
   });
 
   const swallowClick = (event: MouseEvent<HTMLElement>): boolean => {
-    if (!swallow.current) return false;
+    if (!swallow.current || event.detail === 0) return false;
     swallow.current = false;
     event.preventDefault();
     return true;
