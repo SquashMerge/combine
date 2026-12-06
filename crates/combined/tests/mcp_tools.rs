@@ -295,27 +295,46 @@ both_eras!(create_panel_states_the_records_form);
 
 // AC13
 
-fn create_refuses_later_milestone_fields_naming_the_milestone(era: Era) {
+fn create_refuses_kind_and_group_for_good(era: Era) {
     let (rig, mut wire) = rig_and_wire(era);
-    for (field, milestone) in [
-        ("kind", "M4"),
-        ("group", "M4"),
-        ("loader", "M3"),
-        ("sources", "M3"),
-        ("refresh", "M3"),
+    for (field, text) in [
+        (
+            "kind",
+            "kind isn't a create_panel argument: only a plugin panel type fills a kind; create a plugin panel with plugin instead",
+        ),
+        (
+            "group",
+            "group isn't a create_panel argument: there are no panel groups, so each panel is placed on its own",
+        ),
     ] {
+        let mut args = markdown_args("later", "x");
+        args[field] = json!("anything");
+        let result = wire.tool("create_panel", args);
+        assert_eq!(result.code(), "invalid_arguments", "{field}");
+        assert_eq!(result.body["error"]["message"], text, "{field}");
+    }
+    for field in ["loader", "sources", "refresh"] {
         let mut args = markdown_args("later", "x");
         args[field] = json!("anything");
         let result = wire.tool("create_panel", args);
         assert_eq!(result.code(), "not_supported", "{field}");
         let message = result.body["error"]["message"].as_str().unwrap();
-        assert!(message.contains(milestone), "{field}: {message}");
+        assert!(message.contains("M3"), "{field}: {message}");
     }
     assert!(rig.list_ids().is_empty());
     assert_eq!(rig.write_count(&file_path("later")), 0);
+    let listed = wire.call("tools/list", json!({}));
+    let description = listed["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == "create_panel")
+        .and_then(|tool| tool["description"].as_str())
+        .expect("create_panel is listed");
+    assert!(!description.contains("Kind and group come with milestone M4"));
 }
 
-both_eras!(create_refuses_later_milestone_fields_naming_the_milestone);
+both_eras!(create_refuses_kind_and_group_for_good);
 
 fn create_refuses_terminals(era: Era) {
     let (rig, mut wire) = rig_and_wire(era);

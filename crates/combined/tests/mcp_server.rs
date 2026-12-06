@@ -274,7 +274,7 @@ fn descriptions_state_the_rules(era: Era) {
         "idempotency_key",
         "placement",
         "M3",
-        "M4",
+        "there are no panel groups",
     ] {
         assert!(create.contains(needle), "{needle}");
     }
@@ -371,21 +371,22 @@ both_eras!(show_diagram_makes_a_scratch_mermaid_panel);
 fn create_refuses_later_milestones_and_terminals(era: Era) {
     let (server, audit) = server();
     let api = Fake::new();
-    for (field, milestone) in [
-        ("kind", "M4"),
-        ("group", "M4"),
-        ("loader", "M3"),
-        ("sources", "M3"),
-        ("refresh", "M3"),
-    ] {
+    for field in ["kind", "group"] {
+        let arguments = format!(r#"{{"renderer":"mermaid","content":"x","{field}":{{}}}}"#);
+        let (result, is_error) = tool(era, &server, &api, "create_panel", &arguments);
+        assert!(is_error);
+        assert_eq!(result["error"]["code"], "invalid_arguments");
+        assert!(result["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{field} isn't a create_panel argument")));
+    }
+    for field in ["loader", "sources", "refresh"] {
         let arguments = format!(r#"{{"renderer":"mermaid","content":"x","{field}":{{}}}}"#);
         let (result, is_error) = tool(era, &server, &api, "create_panel", &arguments);
         assert!(is_error);
         assert_eq!(result["error"]["code"], "not_supported");
-        assert!(result["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains(milestone));
+        assert!(result["error"]["message"].as_str().unwrap().contains("M3"));
     }
     let (result, _) = tool(
         era,
