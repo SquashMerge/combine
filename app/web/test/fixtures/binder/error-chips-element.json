@@ -1,0 +1,31 @@
+{
+  "name": "error-chips-element",
+  "description": "A chips element that is an object is an error at the element.",
+  "view": {
+    "node": "chips",
+    "value": "/labels"
+  },
+  "records": [
+    {
+      "labels": [
+        "a",
+        {
+          "x": 1
+        }
+      ]
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "errors": [
+      {
+        "at": "result",
+        "pointer": "/0/labels/1",
+        "message": "must be a string, number, boolean or null"
+      }
+    ]
+  }
+}

@@ -1,0 +1,114 @@
+{
+  "name": "formatter-relative",
+  "description": "relative equals the records table age text, for epoch milliseconds and RFC 3339.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "{/ms0:relative}"
+      },
+      {
+        "node": "text",
+        "value": "{/ms1:relative}"
+      },
+      {
+        "node": "text",
+        "value": "{/ms2:relative}"
+      },
+      {
+        "node": "text",
+        "value": "{/ms3:relative}"
+      },
+      {
+        "node": "text",
+        "value": "{/ms4:relative}"
+      },
+      {
+        "node": "text",
+        "value": "{/ms5:relative}"
+      },
+      {
+        "node": "text",
+        "value": "{/ms6:relative}"
+      },
+      {
+        "node": "text",
+        "value": "{/ms7:relative}"
+      },
+      {
+        "node": "text",
+        "value": "{/str:relative}"
+      }
+    ]
+  },
+  "records": [
+    {
+      "ms0": 1796558405000,
+      "ms1": 1796558400000,
+      "ms2": 1796558340001,
+      "ms3": 1796558340000,
+      "ms4": 1796554800001,
+      "ms5": 1796554800000,
+      "ms6": 1796385600001,
+      "ms7": 1796385600000,
+      "str": "2026-12-06T10:00:00Z"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "just now",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "just now",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "just now",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1 min ago",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "59 min ago",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1 h ago",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "47 h ago",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2 d ago",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2 h ago",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

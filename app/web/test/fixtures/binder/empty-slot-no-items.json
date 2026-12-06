@@ -1,0 +1,108 @@
+{
+  "name": "empty-slot-no-items",
+  "description": "A list with items absent, null or empty shows its empty node; without one it has no items.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "list",
+        "items": "/absent",
+        "item": {
+          "node": "text",
+          "value": "/x"
+        },
+        "empty": {
+          "node": "empty",
+          "text": "absent"
+        }
+      },
+      {
+        "node": "list",
+        "items": "/nul",
+        "item": {
+          "node": "text",
+          "value": "/x"
+        },
+        "empty": {
+          "node": "empty",
+          "text": "null"
+        }
+      },
+      {
+        "node": "list",
+        "items": "/none",
+        "item": {
+          "node": "text",
+          "value": "/x"
+        },
+        "empty": {
+          "node": "empty",
+          "text": "empty list"
+        }
+      },
+      {
+        "node": "list",
+        "items": "/none",
+        "item": {
+          "node": "text",
+          "value": "/x"
+        }
+      },
+      {
+        "node": "table",
+        "items": "/none",
+        "columns": [
+          {
+            "label": "X",
+            "cell": {
+              "node": "text",
+              "value": "/x"
+            }
+          }
+        ],
+        "empty": {
+          "node": "empty",
+          "text": "no rows"
+        }
+      }
+    ]
+  },
+  "records": [
+    {
+      "nul": null,
+      "none": []
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "empty",
+          "text": "absent"
+        },
+        {
+          "node": "empty",
+          "text": "null"
+        },
+        {
+          "node": "empty",
+          "text": "empty list"
+        },
+        {
+          "node": "list",
+          "paging": "button",
+          "items": []
+        },
+        {
+          "node": "empty",
+          "text": "no rows"
+        }
+      ]
+    }
+  }
+}

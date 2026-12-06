@@ -1,0 +1,134 @@
+{
+  "name": "formatter-number",
+  "description": "number: grouping, rounding half away from zero, fixed decimals and the large-magnitude form.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "{/a:number}"
+      },
+      {
+        "node": "text",
+        "value": "{/b:number}"
+      },
+      {
+        "node": "text",
+        "value": "{/c:number}"
+      },
+      {
+        "node": "text",
+        "value": "{/d:number}"
+      },
+      {
+        "node": "text",
+        "value": "{/e:number}"
+      },
+      {
+        "node": "text",
+        "value": "{/three:number(2)}"
+      },
+      {
+        "node": "text",
+        "value": "{/p:number(0)}"
+      },
+      {
+        "node": "text",
+        "value": "{/q:number(0)}"
+      },
+      {
+        "node": "text",
+        "value": "{/tiny:number}"
+      },
+      {
+        "node": "text",
+        "value": "{/huge:number}"
+      },
+      {
+        "node": "text",
+        "value": "{/nz:number(1)}"
+      }
+    ]
+  },
+  "records": [
+    {
+      "a": 1234567.891,
+      "b": 1234.5,
+      "c": 0.12345,
+      "d": 999.9996,
+      "e": -1234,
+      "three": 3,
+      "p": 2.5,
+      "q": -2.5,
+      "tiny": -0.0004,
+      "huge": 1e+21,
+      "nz": -0.04
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "1,234,567.891",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1,234.5",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "0.123",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1,000",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "-1,234",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "3.00",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "3",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "-3",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "0",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1e+21",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "0.0",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

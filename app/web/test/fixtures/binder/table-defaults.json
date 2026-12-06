@@ -1,0 +1,49 @@
+{
+  "name": "table-defaults",
+  "description": "A table with no paging, sort or filter: the defaults are filled in.",
+  "view": {
+    "node": "table",
+    "columns": [
+      {
+        "label": "Title",
+        "cell": {
+          "node": "text",
+          "value": "/title"
+        }
+      }
+    ]
+  },
+  "records": [
+    {
+      "title": "only"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "table",
+      "paging": "button",
+      "columns": [
+        {
+          "label": "Title",
+          "filter": false
+        }
+      ],
+      "rows": [
+        {
+          "at": "/0",
+          "cells": [
+            {
+              "node": "text",
+              "text": "only",
+              "tone": "neutral"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

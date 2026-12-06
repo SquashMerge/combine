@@ -1,0 +1,28 @@
+{
+  "name": "error-object-as-text",
+  "description": "An object cannot be shown as text.",
+  "view": {
+    "node": "text",
+    "value": "/ref"
+  },
+  "records": [
+    {
+      "ref": {
+        "id": 1
+      }
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "errors": [
+      {
+        "at": "result",
+        "pointer": "/0/ref",
+        "message": "must be a string, number, boolean or null"
+      }
+    ]
+  }
+}

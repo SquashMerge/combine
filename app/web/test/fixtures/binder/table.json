@@ -1,0 +1,195 @@
+{
+  "name": "table",
+  "description": "An issue table with every cell piece, sort and filter, paging and a per-row action.",
+  "view": {
+    "node": "table",
+    "paging": "infinite",
+    "columns": [
+      {
+        "label": "Ref",
+        "cell": {
+          "node": "link",
+          "label": "{/ref}",
+          "url": "/url"
+        },
+        "sort": "/ref",
+        "filter": true
+      },
+      {
+        "label": "Title",
+        "cell": {
+          "node": "text",
+          "value": "{/title}"
+        }
+      },
+      {
+        "label": "State",
+        "cell": {
+          "node": "badge",
+          "value": "/state",
+          "tones": {
+            "open": "success",
+            "closed": "muted"
+          },
+          "tone": "info"
+        },
+        "filter": false
+      },
+      {
+        "label": "Labels",
+        "cell": {
+          "node": "chips",
+          "value": "/labels"
+        }
+      },
+      {
+        "label": "Updated",
+        "cell": {
+          "node": "time",
+          "value": "/updated"
+        },
+        "sort": "/updated"
+      }
+    ],
+    "on": {
+      "click": [
+        {
+          "type": "select",
+          "value": ""
+        }
+      ]
+    }
+  },
+  "records": [
+    {
+      "ref": "ISS-1",
+      "title": "Fix it",
+      "state": "open",
+      "labels": [
+        "bug"
+      ],
+      "updated": "2026-12-06T11:00:00Z",
+      "url": "https://x.test/1"
+    },
+    {
+      "ref": "ISS-2",
+      "title": "Plan",
+      "state": "paused",
+      "labels": [],
+      "updated": 1796550000000,
+      "url": "https://x.test/2"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "table",
+      "paging": "infinite",
+      "columns": [
+        {
+          "label": "Ref",
+          "filter": true,
+          "sort": "/ref"
+        },
+        {
+          "label": "Title",
+          "filter": false
+        },
+        {
+          "label": "State",
+          "filter": false
+        },
+        {
+          "label": "Labels",
+          "filter": false
+        },
+        {
+          "label": "Updated",
+          "filter": false,
+          "sort": "/updated"
+        }
+      ],
+      "rows": [
+        {
+          "at": "/0",
+          "cells": [
+            {
+              "node": "link",
+              "label": "ISS-1",
+              "url": "https://x.test/1"
+            },
+            {
+              "node": "text",
+              "text": "Fix it",
+              "tone": "neutral"
+            },
+            {
+              "node": "badge",
+              "text": "open",
+              "tone": "success"
+            },
+            {
+              "node": "chips",
+              "texts": [
+                "bug"
+              ]
+            },
+            {
+              "node": "time",
+              "format": "relative",
+              "text": "1 h ago"
+            }
+          ],
+          "on": {
+            "click": [
+              {
+                "type": "select",
+                "value": "/0"
+              }
+            ]
+          }
+        },
+        {
+          "at": "/1",
+          "cells": [
+            {
+              "node": "link",
+              "label": "ISS-2",
+              "url": "https://x.test/2"
+            },
+            {
+              "node": "text",
+              "text": "Plan",
+              "tone": "neutral"
+            },
+            {
+              "node": "badge",
+              "text": "paused",
+              "tone": "info"
+            },
+            {
+              "node": "chips",
+              "texts": []
+            },
+            {
+              "node": "time",
+              "format": "relative",
+              "text": "2 h ago"
+            }
+          ],
+          "on": {
+            "click": [
+              {
+                "type": "select",
+                "value": "/1"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

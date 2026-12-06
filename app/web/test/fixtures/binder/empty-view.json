@@ -1,0 +1,17 @@
+{
+  "name": "empty-view",
+  "description": "The view {} is no view: the tree is null.",
+  "view": {},
+  "records": [
+    {
+      "title": "x"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": null
+  }
+}
