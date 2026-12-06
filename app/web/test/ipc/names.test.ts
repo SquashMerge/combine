@@ -25,7 +25,9 @@ import {
   SAVE_SETTING_COMMAND,
   SEND_PROMPT_COMMAND,
   SET_CLIENT_SPACE_STATE_COMMAND,
+  SET_HOST_COLLAPSED_COMMAND,
   SET_LAST_SPACE_COMMAND,
+  SET_SPACE_ORDER_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
   TERMINAL_REGISTER_PAGE_COMMAND,
   TERMINAL_CLOSE_STREAM_COMMAND,
@@ -56,6 +58,8 @@ const contract = JSON.parse(
     clientState: string;
     setClientSpaceState: string;
     setLastSpace: string;
+    setSpaceOrder: string;
+    setHostCollapsed: string;
     watchLayout: string;
     unwatchLayout: string;
     mutateLayout: string;
@@ -98,6 +102,8 @@ it('matches the shared ipc contract fixture', () => {
   expect(CLIENT_STATE_COMMAND).toBe(contract.commands.clientState);
   expect(SET_CLIENT_SPACE_STATE_COMMAND).toBe(contract.commands.setClientSpaceState);
   expect(SET_LAST_SPACE_COMMAND).toBe(contract.commands.setLastSpace);
+  expect(SET_SPACE_ORDER_COMMAND).toBe(contract.commands.setSpaceOrder);
+  expect(SET_HOST_COLLAPSED_COMMAND).toBe(contract.commands.setHostCollapsed);
   expect(LAYOUT_EVENT).toBe(contract.layoutEvent);
   expect(WATCH_LAYOUT_COMMAND).toBe(contract.commands.watchLayout);
   expect(UNWATCH_LAYOUT_COMMAND).toBe(contract.commands.unwatchLayout);

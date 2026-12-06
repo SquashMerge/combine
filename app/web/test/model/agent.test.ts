@@ -3,10 +3,12 @@ import {
   NOTICE_CAP,
   NO_BASELINE,
   NO_SEEN,
+  type Seen,
   addNotices,
   agentBadge,
   attentionParts,
   blockedTerminals,
+  hostAttention,
   keepLiveNotices,
   markSeen,
   observeAgents,
@@ -281,5 +283,26 @@ describe('space counts', () => {
       host('mini', HOST_B, dropped, [space(HOST_B, '/x', [terminal('t3', 'c', 'c', 'running', agent('blocked'))])]),
     ]);
     expect(blockedTerminals(snap).map((b) => [b.host.name, b.terminal.id, b.kind])).toEqual([['mac', 't1', 'auth']]);
+  });
+
+  it('hostAttention sums what the host’s space rows count', () => {
+    const turn = '3' as DecimalU64;
+    const spaces = [
+      space(HOST_A, PATH, [
+        terminal('t1', 'a', 'a', 'running', agent('blocked')),
+        terminal('t2', 'b', 'b', 'running', agent('done', { turn })),
+        terminal('t3', 'c', 'c', 'running', agent('done', { turn })),
+      ]),
+      space(HOST_A, '/src/beta', [
+        terminal('t4', 'd', 'd', 'running', agent('blocked')),
+        terminal('t5', 'e', 'e', 'running', agent('error')),
+        terminal('t6', 'f', 'f', 'running', agent('working')),
+        terminal('t7', 'g', 'g', 'running'),
+      ]),
+    ];
+    // t3's done was viewed, so it counts in neither its row nor the host.
+    const seen: Seen = new Map([[terminalKey(HOST_A, 't3' as TermId), { turn, instance: null }]]);
+    expect(hostAttention(spaces, seen, HOST_A)).toEqual({ blocked: 2, error: 1, done: 1 });
+    expect(hostAttention([], NO_SEEN, HOST_A)).toEqual({ blocked: 0, error: 0, done: 0 });
   });
 });

@@ -13,6 +13,17 @@ pub struct ClientStateFile {
     pub version: u32,
     pub last_space: Option<LastSpace>,
     pub spaces: BTreeMap<String, ClientSpaceState>,
+    /// The user's order of this host's spaces in the rail, by space ID (#290). Stored and
+    /// returned, never read; left out while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub space_order: Vec<String>,
+    /// The host's rail section is collapsed (#290); left out while false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collapsed: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Default for ClientStateFile {
@@ -21,6 +32,8 @@ impl Default for ClientStateFile {
             version: VERSION,
             last_space: None,
             spaces: BTreeMap::new(),
+            space_order: Vec::new(),
+            collapsed: false,
         }
     }
 }

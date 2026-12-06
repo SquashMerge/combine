@@ -16,7 +16,17 @@ pub struct ClientStateDto {
     pub version: u32,
     pub last_space: Option<LastSpaceDto>,
     pub spaces: BTreeMap<String, ClientSpaceStateDto>,
+    /// The user's order of the host's spaces in the rail; left out while empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub space_order: Vec<String>,
+    /// The host's rail section is collapsed; left out while false.
+    #[serde(skip_serializing_if = "is_false")]
+    pub collapsed: bool,
     pub error: Option<String>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -70,6 +80,8 @@ impl From<ClientStateView> for ClientStateDto {
             version,
             last_space,
             spaces,
+            space_order,
+            collapsed,
         } = view.file;
         ClientStateDto {
             version,
@@ -78,6 +90,8 @@ impl From<ClientStateView> for ClientStateDto {
                 selected_at_ms: DecimalU64(l.selected_at_ms),
             }),
             spaces: spaces.into_iter().map(|(k, v)| (k, v.into())).collect(),
+            space_order,
+            collapsed,
             error: view.error,
         }
     }
@@ -127,6 +141,31 @@ pub fn set_last_space(
         .map_err(|err| err.to_string())
 }
 
+/// Stores the user's order of the host's spaces in the rail, by space ID; an empty order
+/// clears it.
+#[tauri::command]
+pub fn set_space_order(
+    states: State<'_, ClientStates>,
+    host_id: String,
+    space_order: Vec<String>,
+) -> Result<(), String> {
+    states
+        .set_space_order(&host_id, space_order)
+        .map_err(|err| err.to_string())
+}
+
+/// Records whether the host's rail section is collapsed.
+#[tauri::command]
+pub fn set_host_collapsed(
+    states: State<'_, ClientStates>,
+    host_id: String,
+    collapsed: bool,
+) -> Result<(), String> {
+    states
+        .set_collapsed(&host_id, collapsed)
+        .map_err(|err| err.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,6 +195,8 @@ mod tests {
                     view_state: BTreeMap::new(),
                 },
             )]),
+            space_order: Vec::new(),
+            collapsed: false,
             error: None,
         };
         assert_eq!(serde_json::to_value(&dto).expect("serialize"), fixture);
@@ -200,6 +241,8 @@ mod tests {
                 selected_at_ms: DecimalU64(18_446_744_073_709_551_615),
             }),
             spaces: BTreeMap::from([("/work/a".to_string(), space)]),
+            space_order: Vec::new(),
+            collapsed: false,
             error: None,
         };
         assert_eq!(serde_json::to_value(&dto).expect("serialize"), fixture);
@@ -216,5 +259,44 @@ mod tests {
         assert!(without.view_state.is_empty());
         let state: ClientSpaceState = without.into();
         assert!(state.view_state.is_empty());
+    }
+
+    fn rail_fixture() -> Value {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../web/test/fixtures/client-state-rail.json"
+        );
+        let text = std::fs::read_to_string(path).expect("fixture is readable");
+        serde_json::from_str(&text).expect("fixture is JSON")
+    }
+
+    #[test]
+    fn dto_with_the_rail_fields_matches_fixture() {
+        let dto = ClientStateDto::from(ClientStateView {
+            file: ClientStateFile {
+                version: 1,
+                last_space: None,
+                spaces: BTreeMap::new(),
+                space_order: vec!["/work/b".to_string(), "/work/a".to_string()],
+                collapsed: true,
+            },
+            error: None,
+        });
+        assert_eq!(
+            serde_json::to_value(&dto).expect("serialize"),
+            rail_fixture()
+        );
+    }
+
+    #[test]
+    fn a_file_without_the_rail_fields_gives_a_dto_without_them() {
+        let dto = ClientStateDto::from(ClientStateView {
+            file: ClientStateFile::default(),
+            error: None,
+        });
+        let json = serde_json::to_value(&dto).expect("serialize");
+        let object = json.as_object().expect("object");
+        assert!(!object.contains_key("spaceOrder"), "{json}");
+        assert!(!object.contains_key("collapsed"), "{json}");
     }
 }

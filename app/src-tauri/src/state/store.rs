@@ -178,6 +178,16 @@ impl ClientStateStore {
         self.update(|file| file.last_space = Some(last))
     }
 
+    /// Stores the user's order of the host's spaces; an empty order leaves the field out.
+    pub fn set_space_order(&self, order: Vec<String>) -> Result<(), StateError> {
+        self.update(|file| file.space_order = order)
+    }
+
+    /// Stores whether the host's rail section is collapsed; false leaves the field out.
+    pub fn set_collapsed(&self, collapsed: bool) -> Result<(), StateError> {
+        self.update(|file| file.collapsed = collapsed)
+    }
+
     fn update(&self, change: impl FnOnce(&mut ClientStateFile)) -> Result<(), StateError> {
         let mut inner = self.lock();
         let Status::Loaded { bytes: loaded } = &inner.status else {
@@ -484,6 +494,96 @@ mod tests {
         let dir = TestDir::new();
         let text = write_one_space(&dir, space_state("s1"));
         assert!(!text.contains("view_state"), "{text}");
+    }
+
+    fn seed_file(dir: &TestDir, contents: &str) -> PathBuf {
+        let path = client_state_path(dir.path(), ID_A).expect("path");
+        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        fs::write(&path, contents).expect("seed");
+        path
+    }
+
+    #[test]
+    fn a_file_without_the_rail_fields_loads_and_a_write_leaves_them_out() {
+        let dir = TestDir::new();
+        let space = r#"{"space_id":"s","focused_tile":null,"active_terminal":null,"active_tabs":{},"group_state":{}}"#;
+        let before = format!(r#"{{"version":1,"last_space":null,"spaces":{{"/p":{space}}}}}"#);
+        let path = seed_file(&dir, &before);
+        let (store, outcome) = ClientStateStore::load(path.clone());
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        let file = store.snapshot();
+        assert!(file.space_order.is_empty());
+        assert!(!file.collapsed);
+        // A write of something else leaves both fields out.
+        store.set_last_space(last_space("s", 3)).expect("write");
+        let text = fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("space_order"), "{text}");
+        assert!(!text.contains("collapsed"), "{text}");
+        let (again, _) = ClientStateStore::load(path);
+        assert_eq!(again.snapshot().spaces, file.spaces);
+    }
+
+    #[test]
+    fn the_rail_fields_round_trip_through_the_file() {
+        let dir = TestDir::new();
+        let (store, _) = store_at(&dir, ID_A);
+        store
+            .set_space_state("/work/a", space_state("s1"))
+            .expect("space");
+        store
+            .set_space_order(vec!["/work/b".to_string(), "/work/a".to_string()])
+            .expect("order");
+        store.set_collapsed(true).expect("collapsed");
+        let text = fs::read_to_string(store.path()).expect("read");
+        assert!(text.contains("\"space_order\""), "{text}");
+        assert!(text.contains("\"collapsed\": true"), "{text}");
+        let (again, outcome) = store_at(&dir, ID_A);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        let file = again.snapshot();
+        assert_eq!(file.space_order, ["/work/b", "/work/a"]);
+        assert!(file.collapsed);
+        assert_eq!(file.spaces.get("/work/a"), Some(&space_state("s1")));
+    }
+
+    #[test]
+    fn an_empty_order_and_an_expanded_host_are_left_out_of_the_file() {
+        let dir = TestDir::new();
+        let (store, _) = store_at(&dir, ID_A);
+        store
+            .set_space_order(vec!["/work/a".to_string()])
+            .expect("order");
+        store.set_collapsed(true).expect("collapse");
+        store.set_space_order(Vec::new()).expect("clear order");
+        store.set_collapsed(false).expect("expand");
+        let text = fs::read_to_string(store.path()).expect("read");
+        assert!(!text.contains("space_order"), "{text}");
+        assert!(!text.contains("collapsed"), "{text}");
+    }
+
+    #[test]
+    fn present_but_empty_rail_fields_load() {
+        let dir = TestDir::new();
+        let path = seed_file(
+            &dir,
+            r#"{"version":1,"last_space":null,"spaces":{},"space_order":[],"collapsed":false}"#,
+        );
+        let (store, outcome) = ClientStateStore::load(path);
+        assert_eq!(outcome, LoadOutcome::Loaded);
+        assert_eq!(store.snapshot(), ClientStateFile::default());
+    }
+
+    #[test]
+    fn rail_fields_of_the_wrong_type_are_invalid() {
+        for contents in [
+            r#"{"version":1,"last_space":null,"spaces":{},"space_order":"/p"}"#,
+            r#"{"version":1,"last_space":null,"spaces":{},"space_order":[1]}"#,
+            r#"{"version":1,"last_space":null,"spaces":{},"space_order":null}"#,
+            r#"{"version":1,"last_space":null,"spaces":{},"collapsed":"yes"}"#,
+            r#"{"version":1,"last_space":null,"spaces":{},"collapsed":null}"#,
+        ] {
+            let dir = TestDir::new();
+            assert_invalid_file(&dir, contents);
+        }
     }
 
     #[test]

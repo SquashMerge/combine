@@ -1,6 +1,6 @@
 import { blockedTerminals } from '../model/agent';
-import type { HostsSnapshot } from '../model/hosts';
-import type { TermId } from '../model/ids';
+import type { HostView, HostsSnapshot, SpaceView } from '../model/hosts';
+import type { HostId, TermId } from '../model/ids';
 import { type MarkedText, plainText } from '../model/markedText';
 import type { ClosedPanel, PanelSummary } from '../model/panels';
 import { type ActionSession, actionSessionOf, sessionKey } from '../model/terminalActions';
@@ -75,6 +75,8 @@ export interface PalettePanels {
   focusedTile?: string | null;
   editable: boolean;
 }
+
+const NO_ORDERS: ReadonlyMap<HostId, readonly string[]> = new Map();
 
 const GROUP_PANEL_ACTION = 0;
 const GROUP_SPACE = 1;
@@ -232,7 +234,9 @@ function terminalActionEntries(snapshot: HostsSnapshot, space: SpaceKey): Palett
  * `addTerminal` is the space whose Add terminal button is enabled (selected, its host
  * connected), or null. The entry opens that menu; the menu's click stays the approval.
  * `terminalActions` is the space whose terminals may be ended or removed, or have their event
- * subscriptions stopped, on the same terms. `includeSettings` adds the Settings entry.
+ * subscriptions stopped, on the same terms. `includeSettings` adds the Settings entry. Spaces,
+ * and the terminals and blocked terminals under them, come in rail order: each host's
+ * `spaceOrders` entry first, then by name.
  */
 export function buildPaletteEntries(
   snapshot: HostsSnapshot,
@@ -240,7 +244,10 @@ export function buildPaletteEntries(
   addTerminal: SpaceKey | null = null,
   terminalActions: SpaceKey | null = null,
   includeSettings = false,
+  spaceOrders: ReadonlyMap<HostId, readonly string[]> = NO_ORDERS,
 ): PaletteEntry[] {
+  const ordered = (host: HostView): SpaceView[] =>
+    sortSpaces(host.spaces, host.hostId === null ? [] : (spaceOrders.get(host.hostId) ?? []));
   const entries: PaletteEntry[] = panels === null ? [] : panelActionEntries(panels);
   if (addTerminal !== null) {
     entries.push({
@@ -252,7 +259,7 @@ export function buildPaletteEntries(
     });
   }
   for (const host of snapshot.hosts) {
-    for (const space of sortSpaces(host.spaces)) {
+    for (const space of ordered(host)) {
       entries.push({
         id: `space:${spaceKeyId(space.key)}`,
         group: GROUP_SPACE,
@@ -262,7 +269,7 @@ export function buildPaletteEntries(
       });
     }
   }
-  for (const { host, space, terminal, kind } of blockedTerminals(snapshot, sortSpaces)) {
+  for (const { host, space, terminal, kind } of blockedTerminals(snapshot, ordered)) {
     entries.push({
       id: `blocked:${spaceKeyId(space.key)}:${terminal.id}`,
       group: GROUP_TERMINAL,
@@ -272,7 +279,7 @@ export function buildPaletteEntries(
     });
   }
   for (const host of snapshot.hosts) {
-    for (const space of sortSpaces(host.spaces)) {
+    for (const space of ordered(host)) {
       for (const terminal of space.terminals) {
         entries.push({
           id: `terminal:${spaceKeyId(space.key)}:${terminal.id}`,
