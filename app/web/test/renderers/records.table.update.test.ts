@@ -70,11 +70,64 @@ describe('updating a live table in place', () => {
     const observer = new MutationObserver(() => undefined);
     observer.observe(body, { childList: true });
     table.update(build(many(6, 'Done')));
+    // Replays each change in order: the body holds rows after every one of them.
+    let rows = 5;
     for (const record of observer.takeRecords()) {
-      if (record.removedNodes.length > 0) expect(record.addedNodes.length).toBeGreaterThan(0);
+      rows += record.addedNodes.length - record.removedNodes.length;
+      expect(rows).toBeGreaterThan(0);
     }
     observer.disconnect();
+    expect(rows).toBe(6);
     expect(body.children.length).toBe(6);
+  });
+
+  it('an_update_that_changes_nothing_touches_no_row_and_a_changed_row_is_redrawn_alone', () => {
+    const table = mount(build(many(5)));
+    const body = table.root.querySelector('.records-body') as HTMLElement;
+    const before = [...body.children];
+    const observer = new MutationObserver(() => undefined);
+    observer.observe(body, { childList: true, subtree: true, characterData: true, attributes: true });
+    table.update(build(many(5)));
+    // The body's own height is set again on every update; no row or cell changes.
+    expect(observer.takeRecords().filter((r) => !(r.target === body && r.type === 'attributes'))).toEqual([]);
+    expect([...body.children]).toEqual(before);
+
+    table.update(build([rec(0, 'Open'), rec(1, 'Done'), rec(2, 'Open'), rec(3, 'Open'), rec(4, 'Open')]));
+    observer.disconnect();
+    const after = [...body.children];
+    expect(after.filter((node, i) => node !== before[i])).toHaveLength(1);
+    expect(after[1]).not.toBe(before[1]);
+    expect(after[1]?.textContent).toBe('item 1Done');
+  });
+
+  it('a_row_moved_by_an_update_keeps_its_node_in_its_new_place', () => {
+    const table = mount(build(many(3)));
+    const body = table.root.querySelector('.records-body') as HTMLElement;
+    const [first, second, third] = [...body.children] as HTMLElement[];
+    table.update(build([rec(9, 'Open'), rec(2, 'Open'), rec(0, 'Open'), rec(1, 'Open')]));
+    const rows = [...body.children] as HTMLElement[];
+    expect(names(table.root)).toEqual(['item 9', 'item 2', 'item 0', 'item 1']);
+    expect(rows.slice(1)).toEqual([third, first, second]);
+    expect(rows.map((row) => [row.dataset.position, row.getAttribute('aria-rowindex'), row.style.top])).toEqual([
+      ['0', '2', '0px'],
+      ['1', '3', '28px'],
+      ['2', '4', '56px'],
+      ['3', '5', '84px'],
+    ]);
+  });
+
+  it('a_focused_row_kept_by_an_update_keeps_the_focus', () => {
+    const table = mount(build(many(3)));
+    const row = table.root.querySelector('[data-position="1"]') as HTMLElement;
+    fireEvent.click(row);
+    expect(document.activeElement).toBe(row);
+    let blurred = false;
+    row.addEventListener('blur', () => {
+      blurred = true;
+    });
+    table.update(build(many(4)));
+    expect(document.activeElement).toBe(row);
+    expect(blurred).toBe(false);
   });
 
   it('update_keeps_sort_filters_and_free_text', () => {

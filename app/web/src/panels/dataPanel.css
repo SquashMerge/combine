@@ -25,6 +25,19 @@
   margin-left: auto;
 }
 
+/*
+ * Takes only the room the other parts leave (a zero basis, so it never squeezes them) and stays
+ * one line, cut with an ellipsis: showing or clearing it never changes the header's height.
+ */
+.data-panel-pending {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-muted);
+}
+
 .data-panel-status,
 .data-panel-error {
   flex: none;

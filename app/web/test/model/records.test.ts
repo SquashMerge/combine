@@ -9,6 +9,7 @@ import {
   parseResult,
   partialNotice,
   showingFirst,
+  STALE_GRACE_MIN_MS,
   stateCell,
   tableColumns,
   tableRow,
@@ -303,10 +304,22 @@ describe('isStale', () => {
     expect(isStale('failed', null, 0, 0)).toBe(true);
   });
 
-  it('is stale for an interval panel at its interval, and not before', () => {
-    expect(isStale('current', 60, 1_000, 60_999)).toBe(false);
-    expect(isStale('current', 60, 1_000, 61_000)).toBe(true);
+  it('is not stale when its interval comes round: the next run, its pull and draw have a grace', () => {
+    expect(isStale('current', 60, 1_000, 61_000)).toBe(false);
+    expect(isStale('current', 60, 1_000, 90_999)).toBe(false);
     expect(isStale('current', null, 0, 10_000_000)).toBe(false);
+  });
+
+  it('is stale at the interval plus half of it, at least 30 s, after the run finished', () => {
+    // 60 s: 60 + 30.
+    expect(isStale('current', 60, 1_000, 91_000)).toBe(true);
+    // 10 s: 10 + 30, the least grace.
+    expect(isStale('current', 10, 1_000, 40_999)).toBe(false);
+    expect(isStale('current', 10, 1_000, 41_000)).toBe(true);
+    // 600 s: 600 + 300.
+    expect(isStale('current', 600, 1_000, 900_999)).toBe(false);
+    expect(isStale('current', 600, 1_000, 901_000)).toBe(true);
+    expect(STALE_GRACE_MIN_MS).toBe(30_000);
   });
 });
 

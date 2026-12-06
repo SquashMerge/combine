@@ -444,8 +444,8 @@ describe('DataPanel', () => {
       toggle(mounted.section()).click();
       mounted.rerender(pluginEntry('6'));
       await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
-      // While the newer result is pulled, the panel says so.
-      expect(mounted.section().textContent).toContain('Loading a newer result');
+      // While the newer result is pulled, the header says so.
+      expect(mounted.section().querySelector('.data-panel-pending')?.textContent).toBe('· loading newer…');
       act(() =>
         mounted.port.resultSends[1]?.resolve(resultContent('6', 4, [{ source: 'jira', code: 'timeout', message: 'slow' }])),
       );

@@ -205,10 +205,19 @@ describe('dataView', () => {
     expect(view(drawn(['5']), entry, NOW + 3 * 60_000).detail).toBe('· updated 3 min ago');
   });
 
-  it('stale once the interval has passed, and the age keeps counting', () => {
+  it('stale once the interval and its grace have passed, and the age keeps counting', () => {
     const entry = pluginEntry('5');
     const v = view(drawn(['5']), entry, NOW + 2 * 60_000);
     expect([v.state, v.glyph, v.word, v.detail]).toEqual(['stale', 'dashed-ring', 'Stale', '· updated 2 min ago']);
+  });
+
+  it('still current while the next run of a 60 s panel is due, pulled and drawn: stale from 90 s after it finished', () => {
+    const finished = NOW - 5_000;
+    const entry = pluginEntry('5', { announce: { asOfMs: finished - 2_000, finishedMs: finished } });
+    const state = drawn(['5', { announce: { asOfMs: finished - 2_000, finishedMs: finished } }]);
+    expect(view(state, entry, finished + 60_000).state).toBe('current');
+    expect(view(state, entry, finished + 89_999).state).toBe('current');
+    expect(view(state, entry, finished + 90_000).state).toBe('stale');
   });
 
   it('a manual panel is never stale by age', () => {
@@ -282,7 +291,7 @@ describe('dataView', () => {
 
   describe('a newer result announced while an older one is drawn', () => {
     const TEN_MIN = 10 * 60_000;
-    const older = () => drawn(['5', { announce: { asOfMs: NOW - TEN_MIN } }], 1);
+    const older = () => drawn(['5', { announce: { asOfMs: NOW - TEN_MIN, finishedMs: NOW - TEN_MIN } }], 1);
     const newer = pluginEntry('6', {
       announce: { asOfMs: NOW, records: 1_000, recordsCapped: true, recordType: 'combine/row@1' },
     });
@@ -295,25 +304,38 @@ describe('dataView', () => {
       expect([v.state, v.word, v.detail, v.content]).toEqual(['stale', 'Stale', '· updated 10 min ago', true]);
       expect(v.notices).toEqual([]);
       expect(v.lines).toEqual([{ text: "Couldn't load the newer result: timed out", alert: true }]);
+      expect(v.pending).toBe(false);
     });
 
-    it('says the newer one is loading while its pull is pending, then describes it once drawn', () => {
+    it('marks the newer one pending, with no line, while it is pulled and drawn, then describes it once drawn', () => {
       const pending = pulled(older());
       const v = view(pending, newer);
-      expect([v.state, v.detail, v.notices]).toEqual(['stale', '· updated 10 min ago', []]);
-      expect(v.lines).toEqual([{ text: 'Loading a newer result…', alert: false }]);
+      expect([v.state, v.detail, v.notices, v.lines, v.pending]).toEqual(['stale', '· updated 10 min ago', [], [], true]);
 
       let state = decide(pending, { kind: 'fetched', token: 3, content: resultContent('6', 1_000, [], 'combine/row@1') }).state;
-      expect(view(state, newer).lines).toEqual([{ text: 'Loading a newer result…', alert: false }]);
+      expect([view(state, newer).lines, view(state, newer).pending]).toEqual([[], true]);
       expect(view(state, newer).detail).toBe('· updated 10 min ago');
       state = decide(state, { kind: 'rendered', token: 4, outcome: { ok: true, fragment: document.createDocumentFragment() } }).state;
       const shown = view(state, newer);
-      expect([shown.state, shown.detail, shown.notices, shown.lines]).toEqual([
+      expect([shown.state, shown.detail, shown.notices, shown.lines, shown.pending]).toEqual([
         'current',
         '· updated just now',
         ['Showing the first 1,000 records.', 'Filters and sort apply to the loaded rows only.'],
         [],
+        false,
       ]);
+    });
+
+    it('a failed run whose newer result is pulled stays pending in the header, with only its own line', () => {
+      const entry = pluginEntry('6', {
+        state: 'failed',
+        error: { code: 'loader_error', message: 'boom', line: null, column: null, snippet: null },
+        announce: { mark: 'failed' },
+      });
+      const state = decide(older(), { kind: 'sync', entry, session: 1, connected: true, focused: false }).state;
+      const v = view(state, entry);
+      expect([v.state, v.pending]).toEqual(['last-run-failed', true]);
+      expect(text(v.lines)).toEqual(["Couldn't refresh: boom"]);
     });
 
     it('keeps the kept result of a failed run described by its own announcement', () => {
@@ -390,7 +412,7 @@ describe('dataView', () => {
       const v = dataView(state, entryOf('4'), 'p', NOW);
       expect([v.state, v.word, v.detail, v.content]).toEqual(['current', 'Current', '· updated just now', true]);
       expect(v.notices).toEqual(['Showing the first 1,000 records.', LOADED_ROWS]);
-      expect(v.lines).toEqual([{ text: 'Loading a newer result…', alert: false }]);
+      expect([v.lines, v.pending]).toEqual([[], true]);
     });
 
     it('a_static_panel_whose_newer_revision_fails_to_fetch_keeps_its_rows', () => {
@@ -403,7 +425,7 @@ describe('dataView', () => {
       }).state;
       state = decide(state, { kind: 'fetchFailed', token: 3, message: 'timed out', code: null }).state;
       const v = dataView(state, entryOf('4'), 'p', NOW);
-      expect([v.state, v.word, v.content, v.notices]).toEqual(['current', 'Current', true, []]);
+      expect([v.state, v.word, v.content, v.notices, v.pending]).toEqual(['current', 'Current', true, [], false]);
       expect(v.lines).toEqual([{ text: "Couldn't load the newer result: timed out", alert: true }]);
     });
 

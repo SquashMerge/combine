@@ -4,12 +4,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
 import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
-import type {
-  PanelContent,
-  PanelEntry,
-  PanelResultContent,
-  PanelSummary,
-  ResultAnnouncement,
+import {
+  type PanelContent,
+  type PanelEntry,
+  PanelRequestError,
+  type PanelResultContent,
+  type PanelSummary,
+  type ResultAnnouncement,
 } from '../../src/model/panels';
 import { type JsonObject, parseDescriptor, parseResult } from '../../src/model/records';
 
@@ -38,7 +39,12 @@ function tableResult(records: JsonObject[], recordType = 'combine/row@1') {
 
 const many = (n: number, from = 0, status = 'Open') => Array.from({ length: n }, (_, i) => rec(from + i, status));
 
-function announcement(resultId: string): ResultAnnouncement {
+interface RunTimes {
+  asOfMs: number;
+  finishedMs: number;
+}
+
+function announcement(resultId: string, times: RunTimes = { asOfMs: NOW - 5_000, finishedMs: NOW - 5_000 }): ResultAnnouncement {
   return {
     resultId: resultId as DecimalU64,
     generation: '1' as DecimalU64,
@@ -48,13 +54,12 @@ function announcement(resultId: string): ResultAnnouncement {
     records: 2,
     errors: 0,
     recordsCapped: false,
-    asOfMs: NOW - 5_000,
-    finishedMs: NOW - 5_000,
+    ...times,
     mark: 'current',
   };
 }
 
-function pluginEntry(resultId: string): PanelEntry {
+function pluginEntry(resultId: string, times?: RunTimes): PanelEntry {
   const summary: PanelSummary = {
     id: 'p',
     title: null,
@@ -68,7 +73,7 @@ function pluginEntry(resultId: string): PanelEntry {
       reference: 'jira@1/table',
       refresh: { policy: 'interval', intervalSecs: 60 },
       manifestHash: 'abc',
-      announcement: announcement(resultId),
+      announcement: announcement(resultId, times),
     },
   };
   return { kind: 'listed', summary };
@@ -146,7 +151,35 @@ function watch(section: HTMLElement): Seen {
   return seen;
 }
 
-type Extra = Pick<DataPanelProps, 'storedTable' | 'onTableView'>;
+/**
+ * Records every element added to or removed from the panel's section other than its content. Each
+ * sits ahead of the content, so adding or removing one moves the table and changes its height.
+ */
+function aheadOfContent(section: HTMLElement): { stop: () => string[] } {
+  const seen: string[] = [];
+  const take = (records: MutationRecord[]): void => {
+    for (const record of records) {
+      for (const [sign, nodes] of [['+', record.addedNodes], ['-', record.removedNodes]] as const) {
+        for (const node of nodes) {
+          if (node instanceof Element && !node.classList.contains('data-panel-content')) {
+            seen.push(`${sign}${node.className}: ${node.textContent ?? ''}`);
+          }
+        }
+      }
+    }
+  };
+  const observer = new MutationObserver(take);
+  observer.observe(section, { childList: true });
+  return {
+    stop: () => {
+      take(observer.takeRecords());
+      observer.disconnect();
+      return seen;
+    },
+  };
+}
+
+type Extra = Pick<DataPanelProps, 'storedTable' | 'onTableView' | 'now'>;
 
 function mount(entry: PanelEntry, extra: Extra = {}) {
   const port = new MemoryPanelPort();
@@ -177,9 +210,11 @@ const table = (section: HTMLElement) => section.querySelector('.records-table') 
 const names = (root: Element) =>
   [...root.querySelectorAll('[role="row"][data-position]')].map((row) => row.querySelector('[role="gridcell"]')?.textContent);
 const template = (root: HTMLElement) => root.style.getPropertyValue('--records-template');
+const pendingNote = (section: HTMLElement) => section.querySelector('.data-panel-header .data-panel-pending');
+const PENDING = '· loading newer…';
 
-async function shownPlugin(first: PanelResultContent, extra: Extra = {}) {
-  const mounted = mount(pluginEntry('5'), extra);
+async function shownPlugin(first: PanelResultContent, extra: Extra = {}, times?: RunTimes) {
+  const mounted = mount(pluginEntry('5', times), extra);
   await waitFor(() => expect(mounted.port.resultSends).toHaveLength(1));
   act(() => mounted.port.resultSends[0]?.resolve(first));
   await waitFor(() => expect(state(mounted.section())).toBe('current'));
@@ -215,11 +250,12 @@ describe('a table panel refreshing in place', () => {
     const seen = watch(mounted.section());
     mounted.rerender(pluginEntry('6'));
     await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
-    expect(mounted.section().textContent).toContain('Loading a newer result…');
+    expect(pendingNote(mounted.section())?.textContent).toBe(PENDING);
     expect(table(mounted.section())).toBe(before);
     expect(names(before)).toHaveLength(3);
     act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', many(5))));
     await waitFor(() => expect(names(before)).toHaveLength(5));
+    expect(pendingNote(mounted.section())?.textContent).toBe('');
     expect(table(mounted.section())).toBe(before);
     expect(template(before)).toBe(grid);
     expectKept(seen, mounted.section());
@@ -232,11 +268,11 @@ describe('a table panel refreshing in place', () => {
     const seen = watch(mounted.section());
     mounted.rerender(staticEntry('4'));
     await waitFor(() => expect(mounted.port.sends).toHaveLength(2));
-    expect(mounted.section().textContent).toContain('Loading a newer result…');
+    expect(pendingNote(mounted.section())?.textContent).toBe(PENDING);
     expect(table(mounted.section())).toBe(before);
     act(() => mounted.port.sends[1]?.resolve(staticContent('4', many(6))));
     await waitFor(() => expect(names(before)).toHaveLength(6));
-    expect(mounted.section().textContent).not.toContain('Loading a newer result…');
+    expect(pendingNote(mounted.section())?.textContent).toBe('');
     expect(table(mounted.section())).toBe(before);
     expect(template(before)).toBe(grid);
     expectKept(seen, mounted.section());
@@ -392,5 +428,107 @@ describe('a table panel saving and seeding its view', () => {
     act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', many(5))));
     await waitFor(() => expect(names(table(mounted.section()))).toHaveLength(5));
     expect(document.activeElement).toBe(input);
+  });
+});
+
+describe('a table panel refreshing on its interval', () => {
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  /** Waits on real time, so it works while only the clock's interval is faked. */
+  async function until(check: () => boolean, what: string): Promise<void> {
+    for (let i = 0; i < 200; i += 1) {
+      if (check()) return;
+      await act(() => sleep(10));
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  }
+
+  it('a_plugin_refresh_adds_or_removes_nothing_ahead_of_the_table_and_says_pending_in_the_header', async () => {
+    const mounted = await shownPlugin(resultContent('5', many(40)));
+    const section = mounted.section();
+    const before = table(section);
+    const header = section.querySelector('.data-panel-header');
+    const note = pendingNote(section);
+    expect(note?.getAttribute('role')).toBe('status');
+    expect(note?.textContent).toBe('');
+    const moved = aheadOfContent(section);
+    mounted.rerender(pluginEntry('6'));
+    await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+    expect(note?.textContent).toBe(PENDING);
+    act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', many(40))));
+    await waitFor(() => expect(note?.textContent).toBe(''));
+    expect(moved.stop()).toEqual([]);
+    expect(section.querySelector('.data-panel-header')).toBe(header);
+    expect(pendingNote(section)).toBe(note);
+    expect(table(section)).toBe(before);
+  });
+
+  it('a_static_revision_adds_or_removes_nothing_ahead_of_the_table_and_says_pending_in_the_header', async () => {
+    const mounted = await shownStatic(staticContent('3', many(40)));
+    const section = mounted.section();
+    const header = section.querySelector('.data-panel-header');
+    const note = pendingNote(section);
+    const moved = aheadOfContent(section);
+    mounted.rerender(staticEntry('4'));
+    await waitFor(() => expect(mounted.port.sends).toHaveLength(2));
+    expect(note?.textContent).toBe(PENDING);
+    act(() => mounted.port.sends[1]?.resolve(staticContent('4', many(41))));
+    await waitFor(() => expect(names(table(section)).length).toBeGreaterThan(0));
+    await waitFor(() => expect(note?.textContent).toBe(''));
+    expect(moved.stop()).toEqual([]);
+    expect(section.querySelector('.data-panel-header')).toBe(header);
+    expect(pendingNote(section)).toBe(note);
+  });
+
+  it('a_failed_newer_pull_still_says_so_above_the_table', async () => {
+    const mounted = await shownStatic(staticContent('3', many(3)));
+    mounted.rerender(staticEntry('4'));
+    await waitFor(() => expect(mounted.port.sends).toHaveLength(2));
+    act(() => mounted.port.sends[1]?.reject(new PanelRequestError(null, 'timed out')));
+    await waitFor(() =>
+      expect(mounted.section().querySelector('.data-panel-error')?.textContent).toBe(
+        "Couldn't load the newer result: timed out",
+      ),
+    );
+    expect(pendingNote(mounted.section())?.textContent).toBe('');
+    expect(names(table(mounted.section()))).toHaveLength(3);
+  });
+
+  it('a_refresh_on_time_never_reads_stale_and_a_late_one_does', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const clock = { now: NOW };
+    const now = () => clock.now;
+    // Run 1 fetched at NOW - 2 s and finished at NOW - 0.5 s, so run 2 is due at NOW + 59.5 s.
+    const mounted = mount(pluginEntry('5', { asOfMs: NOW - 2_000, finishedMs: NOW - 500 }), { now });
+    await until(() => mounted.port.resultSends.length === 1, 'the first pull');
+    act(() => mounted.port.resultSends[0]?.resolve(resultContent('5', many(40))));
+    const section = mounted.section();
+    await until(() => state(section) === 'current', 'the first draw');
+    const states: Array<string | null> = [];
+    const observer = new MutationObserver(() => states.push(state(section)));
+    observer.observe(section, { attributes: true, attributeFilter: ['data-view-state'] });
+
+    // The panel's 30 s clock ticks at NOW + 30 s and NOW + 60 s, while run 2 is still running.
+    clock.now = NOW + 30_000;
+    act(() => void vi.advanceTimersByTime(30_000));
+    clock.now = NOW + 60_000;
+    act(() => void vi.advanceTimersByTime(30_000));
+    expect(state(section)).toBe('current');
+    // Run 2 fetched at NOW + 60 s and finished at NOW + 61.5 s; it is pulled and drawn.
+    clock.now = NOW + 61_500;
+    mounted.rerender(pluginEntry('6', { asOfMs: NOW + 60_000, finishedMs: NOW + 61_500 }), 1, { now });
+    await until(() => mounted.port.resultSends.length === 2, 'the second pull');
+    act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', many(40))));
+    await until(() => pendingNote(section)?.textContent === '', 'the second draw');
+    expect(state(section)).toBe('current');
+
+    // Run 3 never comes: 90 s after run 2 finished, the next tick reads Stale.
+    clock.now = NOW + 61_500 + 89_999;
+    act(() => void vi.advanceTimersByTime(30_000));
+    expect(state(section)).toBe('current');
+    clock.now = NOW + 61_500 + 90_000;
+    act(() => void vi.advanceTimersByTime(30_000));
+    expect(state(section)).toBe('stale');
+    observer.disconnect();
+    expect(states.slice(0, -1)).not.toContain('stale');
   });
 });

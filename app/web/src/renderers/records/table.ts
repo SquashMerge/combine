@@ -132,6 +132,8 @@ export function drawTable(
   let shownAt: number[] = [];
   let templateText = '';
   let disposed = false;
+  /** The rows last painted, by row identity, each with what its cells show. */
+  let rowNodes = new Map<string, { node: HTMLElement; shows: string }>();
 
   function focusById(container: Element, id: string): boolean {
     for (const node of container.querySelectorAll<HTMLElement>('[data-focus-id]')) {
@@ -364,15 +366,23 @@ export function drawTable(
     return height === 0 ? UNMEASURED_PAGE : Math.max(1, Math.floor(height / ROW_HEIGHT) - 1);
   }
 
-  function rowElement(position: number): HTMLElement {
-    const index = order[position] as number;
+  /** Everything a row's node shows apart from its place: equal for two rows that draw the same. */
+  function rowShows(index: number): string {
+    const row = draw.rows[index] as TableRow;
+    const cells = shownAt.map((c) => {
+      const cell = row.cells[c];
+      if (cell === undefined) return null;
+      const title = cell.kind === 'time' && cell.time !== null ? cell.text : null;
+      if (cell.state !== null) return [cell.kind, cell.state.shape, cell.state.tone, cell.state.word, cell.detail, title];
+      return [cell.kind, texts[index]?.[c] ?? '', title];
+    });
+    return JSON.stringify([row.url !== null, cells]);
+  }
+
+  function buildRow(index: number): HTMLElement {
     const row = draw.rows[index] as TableRow;
     const node = el('div', row.url === null ? 'records-row' : 'records-row records-row-link');
     node.setAttribute('role', 'row');
-    node.setAttribute('aria-rowindex', String(position + 2));
-    node.dataset.position = String(position);
-    node.tabIndex = position === active ? 0 : -1;
-    node.style.top = `${position * ROW_HEIGHT}px`;
     for (const c of shownAt) {
       const cell = row.cells[c];
       if (cell === undefined) continue;
@@ -383,6 +393,27 @@ export function drawTable(
       if (cell.kind === 'time' && cell.time !== null) node2.title = cell.text;
       node.append(node2);
     }
+    return node;
+  }
+
+  /**
+   * The node for the row at `position`: the one last painted for the same row when it still shows
+   * the same, else a new one. Either way it is placed and marked for `position`.
+   */
+  function rowElement(position: number, painted: Map<string, { node: HTMLElement; shows: string }>): HTMLElement {
+    const index = order[position] as number;
+    const identity = draw.keys[index] ?? `#${index}`;
+    const shows = rowShows(index);
+    const last = rowNodes.get(identity);
+    const node = last !== undefined && last.shows === shows ? last.node : buildRow(index);
+    painted.set(identity, { node, shows });
+    const rowIndex = String(position + 2);
+    if (node.getAttribute('aria-rowindex') !== rowIndex) node.setAttribute('aria-rowindex', rowIndex);
+    if (node.dataset.position !== String(position)) node.dataset.position = String(position);
+    const tabIndex = position === active ? 0 : -1;
+    if (node.tabIndex !== tabIndex) node.tabIndex = tabIndex;
+    const top = `${position * ROW_HEIGHT}px`;
+    if (node.style.top !== top) node.style.top = top;
     return node;
   }
 
@@ -398,7 +429,19 @@ export function drawTable(
       positions.push(active);
       positions.sort((a, b) => a - b);
     }
-    body.replaceChildren(...positions.map(rowElement));
+    const next = new Map<string, { node: HTMLElement; shows: string }>();
+    const nodes = positions.map((position) => rowElement(position, next));
+    rowNodes = next;
+    // An unchanged row keeps its node where it is, so a refresh that changes nothing touches no row.
+    // The new rows go in first and the rows that went come out last, so the body is never empty.
+    const keep = new Set<Element>(nodes);
+    let at = body.firstElementChild;
+    for (const node of nodes) {
+      while (at !== null && !keep.has(at)) at = at.nextElementSibling;
+      if (node === at) at = at.nextElementSibling;
+      else body.insertBefore(node, at);
+    }
+    for (const child of [...body.children]) if (!keep.has(child)) child.remove();
     if (!hadFocus) return;
     // With no row left to hold it, the focus goes to the free-text box, still inside the table.
     if (order.length > 0) focusActive();

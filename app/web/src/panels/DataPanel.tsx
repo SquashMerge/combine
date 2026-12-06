@@ -17,7 +17,7 @@ import {
   decide,
   initialState,
 } from './dataPanelMachine';
-import { dataView } from './dataPanelView';
+import { PENDING_COPY, dataView } from './dataPanelView';
 import { useNow } from './useNow';
 import { INERT_OPEN_URL } from './ViewPanel';
 import './dataPanel.css';
@@ -307,6 +307,16 @@ export function DataPanel({
           <StateGlyph shape={view.glyph} />
           <span className="data-panel-word">{view.word}</span>
           {view.detail !== null && <span className="data-panel-detail">{view.detail}</span>}
+          {/* Always there, so a refresh changes only its text: the header keeps its height and the
+              content never moves. A polite status, so it is announced without taking the focus. */}
+          <span className="data-panel-pending" role="status">
+            {view.pending && (
+              <>
+                <span aria-hidden="true">· </span>
+                {PENDING_COPY}
+              </>
+            )}
+          </span>
           {view.reviewable && (
             <button
               type="button"
