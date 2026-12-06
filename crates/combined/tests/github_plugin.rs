@@ -114,7 +114,7 @@ fn the_daemon_accepts_the_shipped_manifest() {
     let types: Vec<&str> = manifest.panels.keys().map(String::as_str).collect();
     assert_eq!(types, PANELS);
     for (name, panel) in &manifest.panels {
-        assert_eq!(panel.produces, "combine/row@1", "{name}");
+        assert_eq!(panel.produces.as_deref(), Some("combine/row@1"), "{name}");
         assert_eq!(panel.loader, format!("{name}.js"));
         assert_eq!(
             panel.refresh,

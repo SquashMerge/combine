@@ -562,7 +562,7 @@ fn listed_type() -> ListedType {
         reference: "jira@1/issues".to_owned(),
         panel_type: "issues".to_owned(),
         title: panel.title.clone(),
-        produces: panel.produces.clone(),
+        produces: panel.produces.clone().unwrap_or_default(),
         params: panel.params.clone(),
     }
 }

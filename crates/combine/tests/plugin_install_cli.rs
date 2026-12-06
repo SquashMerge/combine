@@ -686,6 +686,52 @@ fn install_refuses_the_on_event_checks_and_the_reserved_name() {
     assert!(!scene.cfg().exists());
 }
 
+const KIND_FILE: &str = r#"{"version":1,"title":"Acme list","record":"combine/issue@1","view":{}}"#;
+
+fn kinds_plugin(name: &str) -> String {
+    format!(
+        r#"{{"version":1,"name":"{name}","release":"1.0.0","kinds":["list"],"panels":{{"mine":{{"title":"Mine","kind":"{name}@1/list","loader":"l.js","reads":["jira@2/detail"]}}}}}}"#
+    )
+}
+
+#[test]
+fn install_refuses_a_kind_under_combine() {
+    let scene = Scene::new();
+    scene.write("l.js", LOADER);
+    scene.write("kinds/list.json", KIND_FILE);
+    scene.write("plugin.json", &kinds_plugin("combine"));
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(
+        outcome.err,
+        format!(
+            "combine: {}/plugin.json can't be used (plugin): name combine is reserved for Combine's built-in panel types\n",
+            scene.plugin().display()
+        )
+    );
+    assert_eq!(outcome.code, 1);
+    assert!(confirm.shown.is_empty());
+    assert!(!scene.cfg().exists());
+}
+
+#[test]
+fn install_shows_a_kind_panel_type_with_the_kinds_it_fills_and_follows() {
+    let scene = Scene::new();
+    scene.write("l.js", LOADER);
+    scene.write("kinds/list.json", KIND_FILE);
+    scene.write("plugin.json", &kinds_plugin("acme"));
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert!(
+        confirm.shown[0].contains(
+            "    mine: fills acme@1/list, follows jira@2/detail, loader l.js, refresh on request\n"
+        ),
+        "{}",
+        confirm.shown[0]
+    );
+}
+
 #[test]
 fn walk_refusals_exit_1_with_their_detail() {
     let scene = Scene::new();

@@ -32,7 +32,7 @@ pub use event_trigger::{
     parse_on_event, EventTrigger, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX, ON_EVENT_MAX,
 };
 pub use events::{BusEvent, EventCursor, EventSource, Provenance};
-pub use kind_id::{valid_kind_name, KindId};
+pub use kind_id::{valid_kind_name, KindId, KindRef};
 pub use layout::{
     InvalidId, LayoutRevision, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId,
     ACTIVE_TERMINAL_TAB,
@@ -45,9 +45,9 @@ pub use plugin_manifest::{
     ManifestError, ManifestErrorKind, PanelType, ParamFormat, ParamKind, ParamPattern,
     ParamProperty, ParamSchema, PluginManifest, PluginRef, RefreshPolicy, Release,
     CAPABILITIES_MAX, DESCRIPTION_MAX_BYTES, ENUM_MAX, INTERVAL_MAX_SECS, INTERVAL_MIN_SECS,
-    PANEL_TYPES_MAX, PARAMS_MAX, PARAM_PATTERN_MAX_BYTES, PARAM_STRING_MAX_BYTES, PLUGIN_BYTES_MAX,
-    PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES, PLUGIN_MANIFEST_MAX_BYTES,
-    PLUGIN_MANIFEST_VERSION, PLUGIN_PATH_MAX_BYTES, TITLE_MAX_BYTES,
+    KINDS_MAX, PANEL_TYPES_MAX, PARAMS_MAX, PARAM_PATTERN_MAX_BYTES, PARAM_STRING_MAX_BYTES,
+    PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
+    PLUGIN_MANIFEST_MAX_BYTES, PLUGIN_MANIFEST_VERSION, PLUGIN_PATH_MAX_BYTES, TITLE_MAX_BYTES,
 };
 pub use space::{RootKind, Space, SpaceId};
 pub use space_files::{

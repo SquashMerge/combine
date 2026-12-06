@@ -19,9 +19,9 @@ use crate::approvals::{quote_word, Confirm, ConfirmError};
 use crate::host_files;
 use crate::plugin_manifest::{
     check_loader_files, check_plugin, parse_plugin_manifest, plugin_hash, sha256_hex,
-    valid_plugin_segment, ParamFormat, ParamKind, ParamProperty, ParamSchema, PluginManifest,
-    RefreshPolicy, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
-    PLUGIN_PATH_MAX_BYTES,
+    valid_plugin_segment, PanelType, ParamFormat, ParamKind, ParamProperty, ParamSchema,
+    PluginManifest, RefreshPolicy, PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX,
+    PLUGIN_FILE_MAX_BYTES, PLUGIN_PATH_MAX_BYTES,
 };
 use crate::plugin_store::{self, PLUGINS_DIR};
 use crate::trust_file::{parse_trust_file, PluginInstall, Scope, TrustFile, TRUST_MAX_BYTES};
@@ -448,7 +448,7 @@ fn fresh_display(scope: &Scope, new: &Checked, tree: &Tree) -> String {
     for (name, panel) in &manifest.panels {
         text.push_str(&format!(
             "    {name}: {}, loader {}, {}\n      params: {}\n",
-            panel.produces,
+            panel_subject(panel),
             panel.loader,
             refresh_text(&panel.refresh),
             params_line(&panel.params)
@@ -459,6 +459,23 @@ fn fresh_display(scope: &Scope, new: &Checked, tree: &Tree) -> String {
         capabilities_text(manifest),
         new.hash
     ));
+    text
+}
+
+/// What a panel type's install line starts with: the record type it produces, or the kind it
+/// fills and the kinds it follows.
+fn panel_subject(panel: &PanelType) -> String {
+    if let Some(produces) = &panel.produces {
+        return produces.clone();
+    }
+    let Some(kind) = &panel.kind else {
+        return String::new();
+    };
+    let mut text = format!("fills {kind}");
+    if let Some(reads) = &panel.reads {
+        let reads: Vec<String> = reads.iter().map(ToString::to_string).collect();
+        text.push_str(&format!(", follows {}", reads.join(" and ")));
+    }
     text
 }
 

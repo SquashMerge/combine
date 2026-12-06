@@ -26,23 +26,26 @@ fn refuse(detail: String) -> ManifestError {
 }
 
 /// Phase 2 of the manifest checks, for each panel type in byte order: what it `produces` against
-/// the record types this daemon ships, then `min_minor`, then its descriptor.
+/// the record types this daemon ships, then `min_minor`, then its descriptor. A panel type that
+/// fills a kind has none of these checks: its kind decides them.
 pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
     let registry = RecordTypeRegistry::shipped()
         .map_err(|error| refuse(format!("the record types failed to load: {error}")))?;
     for (t, panel) in &manifest.panels {
-        if registry.lookup(&panel.produces).is_none() {
-            return Err(refuse(format!(
-                "panels.{t}.produces must be one of {PRODUCES}"
-            )));
+        if let Some(produces) = &panel.produces {
+            if registry.lookup(produces).is_none() {
+                return Err(refuse(format!(
+                    "panels.{t}.produces must be one of {PRODUCES}"
+                )));
+            }
+            if panel.min_minor != 0 {
+                return Err(refuse(format!(
+                    "panels.{t}.min_minor is {}; this daemon ships minor 0 of {produces}",
+                    panel.min_minor
+                )));
+            }
+            panel_descriptor(&manifest.name, t, panel)?;
         }
-        if panel.min_minor != 0 {
-            return Err(refuse(format!(
-                "panels.{t}.min_minor is {}; this daemon ships minor 0 of {}",
-                panel.min_minor, panel.produces
-            )));
-        }
-        panel_descriptor(&manifest.name, t, panel)?;
         if let RefreshPolicy::OnEvent { triggers } = &panel.refresh {
             check_on_event(t, triggers)?;
         }
@@ -60,6 +63,11 @@ pub fn panel_descriptor(
     panel: &PanelType,
 ) -> Result<Descriptor, ManifestError> {
     let shape = |what: &str| refuse(format!("panels.{panel_type}: {what}"));
+    let Some(produces) = &panel.produces else {
+        return Err(refuse(format!(
+            "panels.{panel_type} fills a kind; this daemon doesn't run kind panels yet"
+        )));
+    };
     let paging = match &panel.paging {
         None => None,
         Some(value) => {
@@ -100,7 +108,7 @@ pub fn panel_descriptor(
         ),
     };
     Descriptor::check(&DescriptorSpec {
-        record_type: &panel.produces,
+        record_type: produces,
         paging,
         columns,
         x_axis,

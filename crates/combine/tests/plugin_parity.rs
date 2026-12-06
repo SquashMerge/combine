@@ -22,23 +22,70 @@ fn hex(bytes: &[u8]) -> String {
 
 type Outcome = Result<String, (String, String)>;
 
-/// The files a fixture's loader may name: one that exists, and one that isn't text.
-fn files(manifest: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
-    vec![
-        ("plugin.json", manifest.to_vec()),
-        ("l.js", b"export default async () => [];".to_vec()),
+/// The files a fixture's loader may name: one that exists, and one that isn't text. Each of
+/// `kinds` is a `kinds/<name>.json`.
+fn files(manifest: &[u8], kinds: &[(String, Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    let mut files = vec![
+        ("plugin.json".to_owned(), manifest.to_vec()),
         (
-            "panels/issue-list/loader.js",
+            "l.js".to_owned(),
             b"export default async () => [];".to_vec(),
         ),
-        ("bad.js", vec![0xff, 0xfe]),
-    ]
+        (
+            "panels/issue-list/loader.js".to_owned(),
+            b"export default async () => [];".to_vec(),
+        ),
+        ("bad.js".to_owned(), vec![0xff, 0xfe]),
+    ];
+    for (name, bytes) in kinds {
+        files.push((format!("kinds/{name}.json"), bytes.clone()));
+    }
+    files
+}
+
+/// The kind files the fixtures share, all valid: `list` and `prs` set a key, `detail` reads one,
+/// `plain` has no selection and `clash` sets the key `list` sets with another schema.
+const KINDS: [(&str, &str); 5] = [
+    (
+        "list",
+        r#"{"version":1,"title":"Acme list","record":"combine/issue@1","selection":{"sets":"selected_issue","value":"/ref","schema":{"type":"object"}},"paging":{"mode":"snapshot","key":"/ref"},"view":{}}"#,
+    ),
+    (
+        "prs",
+        r#"{"version":1,"title":"Acme pull requests","record":"combine/pull_request@1","selection":{"sets":"selected_pr","value":"/ref","schema":{"type":"object"}},"paging":{"mode":"snapshot","key":"/ref"},"view":{}}"#,
+    ),
+    (
+        "detail",
+        r#"{"version":1,"title":"Issue detail","record":"combine/issue@1","selection":{"reads":"selected_issue"},"view":{}}"#,
+    ),
+    (
+        "plain",
+        r#"{"version":1,"title":"Plain","record":"combine/issue@1","view":{}}"#,
+    ),
+    (
+        "clash",
+        r#"{"version":1,"title":"Clash","record":"combine/issue@1","selection":{"sets":"selected_issue","value":"/ref","schema":{"type":"string"}},"view":{}}"#,
+    ),
+];
+
+/// The shared kind files named in `names`, as a fixture carries them.
+fn kind_set(names: &[&str]) -> Vec<(String, Vec<u8>)> {
+    names
+        .iter()
+        .map(|name| {
+            let (_, text) = KINDS.iter().find(|(kind, _)| kind == name).expect(name);
+            ((*name).to_owned(), text.as_bytes().to_vec())
+        })
+        .collect()
 }
 
 /// The daemon's three phases, in its order.
-fn daemon_outcome(bytes: &[u8]) -> Outcome {
-    let files = files(bytes);
-    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+fn daemon_outcome(bytes: &[u8], kinds: &[(String, Vec<u8>)]) -> Outcome {
+    let files = files(bytes, kinds);
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
     let fail = |e: daemon::ManifestError| (e.kind.as_str().to_owned(), e.detail);
     let manifest = daemon::parse_plugin_manifest(bytes).map_err(fail)?;
     combined::core::check_plugin(&manifest).map_err(fail)?;
@@ -46,9 +93,12 @@ fn daemon_outcome(bytes: &[u8]) -> Outcome {
     Ok(format!("{manifest:?}"))
 }
 
-fn cli_outcome(bytes: &[u8]) -> Outcome {
-    let files = files(bytes);
-    let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+fn cli_outcome(bytes: &[u8], kinds: &[(String, Vec<u8>)]) -> Outcome {
+    let files = files(bytes, kinds);
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
     let fail = |e: cli::ManifestError| (e.kind.as_str().to_owned(), e.detail);
     let manifest = cli::parse_plugin_manifest(bytes).map_err(fail)?;
     cli::check_plugin(&manifest).map_err(fail)?;
@@ -113,6 +163,8 @@ fn columns(n: usize) -> Value {
 struct Row {
     what: &'static str,
     bytes: Vec<u8>,
+    /// The kind files the plugin carries, by kind name; empty by default.
+    kinds: Vec<(String, Vec<u8>)>,
     /// `None` for a manifest both crates accept; else the kind and detail both must give.
     refusal: Option<(&'static str, String)>,
 }
@@ -121,7 +173,15 @@ fn ok(what: &'static str, bytes: Vec<u8>) -> Row {
     Row {
         what,
         bytes,
+        kinds: Vec::new(),
         refusal: None,
+    }
+}
+
+fn ok_k(what: &'static str, bytes: Vec<u8>, kinds: &[&str]) -> Row {
+    Row {
+        kinds: kind_set(kinds),
+        ..ok(what, bytes)
     }
 }
 
@@ -129,8 +189,41 @@ fn no(what: &'static str, bytes: Vec<u8>, kind: &'static str, detail: impl Into<
     Row {
         what,
         bytes,
+        kinds: Vec::new(),
         refusal: Some((kind, detail.into())),
     }
+}
+
+fn no_k(
+    what: &'static str,
+    bytes: Vec<u8>,
+    kinds: &[&str],
+    kind: &'static str,
+    detail: impl Into<String>,
+) -> Row {
+    Row {
+        kinds: kind_set(kinds),
+        ..no(what, bytes, kind, detail)
+    }
+}
+
+/// A plugin `acme` 1.0.0 that declares the kinds `list` and `prs`, with two panel types that
+/// fill and follow kinds.
+fn kinds_with(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut value = json!({
+        "version": 1, "name": "acme", "release": "1.0.0", "kinds": ["list", "prs"],
+        "panels": {
+            "mine": { "title": "Mine", "kind": "acme@1/list", "loader": "l.js" },
+            "both": { "title": "Both", "kind": "acme@1/list", "loader": "l.js",
+                "reads": ["acme@1/prs", "jira@2/detail"] }
+        }
+    });
+    edit(&mut value);
+    value.to_string().into_bytes()
+}
+
+fn mine(value: &mut Value) -> &mut Value {
+    &mut value["panels"]["mine"]
 }
 
 fn raw(text: &str) -> Vec<u8> {
@@ -194,7 +287,7 @@ fn rows() -> Vec<Row> {
         no("an extra field", with(|v| v["SECRET-156"] = json!(1)), "schema", "plugin.json has a field that isn't part of the manifest"),
         no("no name", with(|v| { v.as_object_mut().unwrap().remove("name"); }), "schema", "name is missing"),
         no("no release", with(|v| { v.as_object_mut().unwrap().remove("release"); }), "schema", "release is missing"),
-        no("no panels", with(|v| { v.as_object_mut().unwrap().remove("panels"); }), "schema", "panels is missing"),
+        no("no panels", with(|v| { v.as_object_mut().unwrap().remove("panels"); }), "panel", "a plugin declares at least one panel type or kind"),
         no("name not a string", with(|v| v["name"] = json!(5)), "schema", "name must be a string"),
         no("description not a string", with(|v| v["description"] = json!(5)), "schema", "description must be a string"),
         no("capabilities not an object", with(|v| v["capabilities"] = json!([])), "schema", "capabilities must be an object"),
@@ -213,8 +306,8 @@ fn rows() -> Vec<Row> {
         no("a bad label", with(|v| v["capabilities"] = json!({ "cli": ["gh", "-x"] })), "capabilities", "capabilities.cli[1] must be 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit"),
         no("a repeated label", with(|v| v["capabilities"] = json!({ "cli": ["gh", "x", "gh"] })), "capabilities", "capabilities.cli[2] repeats capabilities.cli[0]"),
         // Rows 7 and 8.
-        no("no panel types", with(|v| v["panels"] = json!({})), "panel", "panels must hold 1 to 16 panel types; it holds 0"),
-        no("17 panel types", with(|v| v["panels"] = json!((0..17).map(|i| (format!("t{i}"), json!({}))).collect::<serde_json::Map<_, _>>())), "panel", "panels must hold 1 to 16 panel types; it holds 17"),
+        no("no panel types", with(|v| v["panels"] = json!({})), "panel", "a plugin declares at least one panel type or kind"),
+        no("17 panel types", with(|v| v["panels"] = json!((0..17).map(|i| (format!("t{i}"), json!({}))).collect::<serde_json::Map<_, _>>())), "panel", "panels holds 17 panel types; the limit is 16"),
         no("a bad panel type name", with(|v| v["panels"] = json!({ "Bad": {} })), "panel", "panels has a name that isn't 1 to 64 bytes of a-z, 0-9 and -, starting with a letter"),
         no("a panel type that isn't an object", with(|v| v["panels"]["issue-list"] = json!(1)), "panel", format!("{issue} must be an object")),
         no("a panel type with another field", with(|v| panel(v)["SECRET-156"] = json!(1)), "panel", format!("{issue} has a field that isn't part of a panel type")),
@@ -352,6 +445,48 @@ fn rows() -> Vec<Row> {
         // The first of two rows wins inside the descriptor: columns, then x_axis, then paging.
         no("columns before x_axis", descriptor("combine/series@1", json!({ "columns": columns(1) })), "panel", format!("{issue}: columns are only for combine/row@1")),
         no("x_axis before paging", with(|v| { panel(v)["x_axis"] = json!("time"); panel(v)["paging"] = json!({ "mode": "page", "key": "/x" }); }), "panel", format!("{issue}: x_axis is only for combine/series@1")),
+        // Kinds: phase 1, in the daemon's order.
+        ok_k("kinds only", kinds_with(|v| { v.as_object_mut().unwrap().remove("panels"); }), &["list", "prs"]),
+        ok_k("panel types that fill and follow kinds", kinds_with(|_| {}), &["list", "prs"]),
+        ok_k("a reference to another major and plugin", kinds_with(|v| { mine(v)["kind"] = json!("acme@2/x"); mine(v)["reads"] = json!(["acme@2/y", "other@1/z"]); }), &["list", "prs"]),
+        Row {
+            kinds: (0..16).map(|i| (format!("k{i}"), KINDS[0].1.as_bytes().to_vec())).collect(),
+            ..ok("16 kinds", kinds_with(|v| { v["kinds"] = json!((0..16).map(|i| format!("k{i}")).collect::<Vec<_>>()); v.as_object_mut().unwrap().remove("panels"); }))
+        },
+        ok_k("16 panel types", kinds_with(|v| v["panels"] = json!((0..16).map(|i| (format!("t{i}"), json!({ "title": "T", "kind": "acme@1/list", "loader": "l.js" }))).collect::<serde_json::Map<_, _>>())), &["list", "prs"]),
+        no_k("kinds not a list", kinds_with(|v| v["kinds"] = json!({})), &[], "schema", "kinds must be a list"),
+        no_k("a kind that isn't a string", kinds_with(|v| v["kinds"] = json!(["list", 1])), &[], "kind", "kinds must be a list of kind names"),
+        no_k("17 kinds", kinds_with(|v| v["kinds"] = json!((0..17).map(|i| format!("k{i}")).collect::<Vec<_>>())), &[], "kind", "kinds holds 17 kinds; the limit is 16"),
+        no_k("a kind name in capitals", kinds_with(|v| v["kinds"] = json!(["list", "A"])), &[], "kind", "kinds[1] must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter"),
+        no_k("a kind name with a slash", kinds_with(|v| v["kinds"] = json!(["combine/x"])), &[], "kind", "kinds[0] must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter"),
+        no_k("a repeated kind", kinds_with(|v| v["kinds"] = json!(["list", "prs", "list"])), &["list", "prs"], "kind", "kinds[2] repeats kinds[0]"),
+        no_k("a plugin named combine with kinds", kinds_with(|v| v["name"] = json!("combine")), &["list", "prs"], "plugin", "name combine is reserved for Combine's built-in panel types"),
+        no_k("neither panel types nor kinds", kinds_with(|v| { v["kinds"] = json!([]); v["panels"] = json!({}); }), &[], "panel", "a plugin declares at least one panel type or kind"),
+        no_k("kinds empty and no panels", kinds_with(|v| { v["kinds"] = json!([]); v.as_object_mut().unwrap().remove("panels"); }), &[], "panel", "a plugin declares at least one panel type or kind"),
+        // Kinds: the fields a kind panel type can't have, in the daemon's order.
+        no_k("a kind with produces", kinds_with(|v| mine(v)["produces"] = json!("combine/issue@1")), &["list", "prs"], "panel", "panels.mine.produces can't go with kind: a panel type that fills a kind takes its record type and paging from the kind"),
+        no_k("a kind with min_minor", kinds_with(|v| mine(v)["min_minor"] = json!(0)), &["list", "prs"], "panel", "panels.mine.min_minor can't go with kind: a panel type that fills a kind takes its record type and paging from the kind"),
+        no_k("a kind with paging", kinds_with(|v| mine(v)["paging"] = json!({ "mode": "snapshot", "key": "/ref" })), &["list", "prs"], "panel", "panels.mine.paging can't go with kind: a panel type that fills a kind takes its record type and paging from the kind"),
+        no_k("a kind with columns", kinds_with(|v| mine(v)["columns"] = columns(1)), &["list", "prs"], "panel", "panels.mine.columns can't go with kind: a panel type that fills a kind takes its record type and paging from the kind"),
+        no_k("a kind with an x_axis", kinds_with(|v| mine(v)["x_axis"] = json!("time")), &["list", "prs"], "panel", "panels.mine.x_axis can't go with kind: a panel type that fills a kind takes its record type and paging from the kind"),
+        no("reads without kind", with(|v| panel(v)["reads"] = json!(["acme@1/list"])), "panel", format!("{issue}.reads goes only with kind")),
+        no("neither produces nor kind", with(|v| { panel(v).as_object_mut().unwrap().remove("produces"); }), "panel", format!("{issue}.produces is missing")),
+        // Kinds: the grammar of kind and reads, in the daemon's order.
+        no_k("a kind of combine/x", kinds_with(|v| mine(v)["kind"] = json!("combine/x")), &["list", "prs"], "panel", "panels.mine.kind must be a kind reference: <plugin>@<major>/<kind>"),
+        no_k("a kind with a leading zero major", kinds_with(|v| mine(v)["kind"] = json!("acme@01/list")), &["list", "prs"], "panel", "panels.mine.kind must be a kind reference: <plugin>@<major>/<kind>"),
+        no_k("a kind that is a number", kinds_with(|v| mine(v)["kind"] = json!(3)), &["list", "prs"], "panel", "panels.mine.kind must be a kind reference: <plugin>@<major>/<kind>"),
+        no_k("an own kind that isn't declared", kinds_with(|v| mine(v)["kind"] = json!("acme@1/other")), &["list", "prs"], "panel", "panels.mine.kind names acme@1/other, which this plugin's kinds don't declare"),
+        no_k("no reads listed", kinds_with(|v| mine(v)["reads"] = json!([])), &["list", "prs"], "panel", "panels.mine.reads must be a list of 1 to 4 kind references"),
+        no_k("5 reads", kinds_with(|v| mine(v)["reads"] = json!(["a@1/a", "a@1/b", "a@1/c", "a@1/d", "a@1/e"])), &["list", "prs"], "panel", "panels.mine.reads must be a list of 1 to 4 kind references"),
+        no_k("reads that isn't a list", kinds_with(|v| mine(v)["reads"] = json!("acme@1/prs")), &["list", "prs"], "panel", "panels.mine.reads must be a list of 1 to 4 kind references"),
+        ok_k("4 reads", kinds_with(|v| mine(v)["reads"] = json!(["a@1/a", "a@1/b", "a@1/c", "a@1/d"])), &["list", "prs"]),
+        no_k("a reads entry that isn't a reference", kinds_with(|v| mine(v)["reads"] = json!(["acme@1/prs", "x"])), &["list", "prs"], "panel", "panels.mine.reads[1] must be a kind reference: <plugin>@<major>/<kind>"),
+        no_k("a repeated reads entry", kinds_with(|v| mine(v)["reads"] = json!(["jira@2/d", "jira@2/d"])), &["list", "prs"], "panel", "panels.mine.reads[1] repeats reads[0]"),
+        no_k("an own reads entry that isn't declared", kinds_with(|v| mine(v)["reads"] = json!(["acme@1/nope"])), &["list", "prs"], "panel", "panels.mine.reads[0] names acme@1/nope, which this plugin's kinds don't declare"),
+        no_k("reads with on_event", kinds_with(|v| { mine(v)["reads"] = json!(["jira@2/detail"]); mine(v)["refresh"] = json!({ "on_event": [{ "topic": "terminal.*" }] }); }), &["list", "prs"], "panel", "panels.mine: a panel type can't both follow selection keys and refresh on events in M4"),
+        ok_k("a kind with on_event and no reads", kinds_with(|v| mine(v)["refresh"] = json!({ "on_event": [{ "topic": "terminal.*" }] })), &["list", "prs"]),
+        // Phase 3: a kind's file.
+        no_k("a kind file that is missing", kinds_with(|_| {}), &["list"], "files", "kinds[1] names no file of the plugin (kinds/prs.json)"),
         // Phase 3: the loader files.
         no("a loader that names no file", with(|v| panel(v)["loader"] = json!("nope.js")), "files", format!("{issue}.loader names no file of the plugin")),
         no("a loader that isn't UTF-8", with(|v| panel(v)["loader"] = json!("bad.js")), "files", format!("{issue}.loader isn't UTF-8 text")),
@@ -405,14 +540,48 @@ fn rows() -> Vec<Row> {
         "panel",
         "panels.b.produces is missing",
     ));
+    rows.push(no_k(
+        "phase 1 kinds beat a phase 1 panel error",
+        kinds_with(|v| {
+            v["kinds"] = json!(["A"]);
+            mine(v)["title"] = json!("");
+        }),
+        &[],
+        "kind",
+        "kinds[0] must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter",
+    ));
+    rows.push(no_k(
+        "phase 1 panel error beats phase 3 kind file",
+        kinds_with(|v| mine(v)["title"] = json!("")),
+        &[],
+        "panel",
+        "panels.mine.title must be 1 to 256 bytes with no control characters",
+    ));
+    rows.push(no_k(
+        "phase 2 beats phase 3 kind file",
+        kinds_with(|v| {
+            v["panels"]["both"] =
+                json!({ "title": "T", "produces": "combine/nope@1", "loader": "l.js" });
+        }),
+        &[],
+        "panel",
+        format!("panels.both.produces must be one of {produces_list}"),
+    ));
+    rows.push(no_k(
+        "phase 3 loader beats phase 3 kind file",
+        kinds_with(|v| mine(v)["loader"] = json!("nope.js")),
+        &[],
+        "files",
+        "panels.mine.loader names no file of the plugin",
+    ));
     rows
 }
 
 #[test]
 fn both_parsers_agree_on_every_manifest_fixture() {
     for row in rows() {
-        let daemon = daemon_outcome(&row.bytes);
-        let cli = cli_outcome(&row.bytes);
+        let daemon = daemon_outcome(&row.bytes, &row.kinds);
+        let cli = cli_outcome(&row.bytes, &row.kinds);
         assert_eq!(cli, daemon, "{}", row.what);
         match (&row.refusal, &cli) {
             (None, Ok(_)) => {}
@@ -443,14 +612,18 @@ fn multi_error_fixtures_fail_first_on_the_same_row() {
         "row 8 runs for every panel type before row 9a",
         "x_axis before paging",
         "columns before x_axis",
+        "phase 1 kinds beat a phase 1 panel error",
+        "phase 1 panel error beats phase 3 kind file",
+        "phase 2 beats phase 3 kind file",
+        "phase 3 loader beats phase 3 kind file",
     ];
     let rows = rows();
     for what in multi {
         let row = rows.iter().find(|row| row.what == what).expect(what);
         let (kind, detail) = row.refusal.clone().expect(what);
         let expected = Err((kind.to_owned(), detail));
-        assert_eq!(daemon_outcome(&row.bytes), expected, "{what}");
-        assert_eq!(cli_outcome(&row.bytes), expected, "{what}");
+        assert_eq!(daemon_outcome(&row.bytes, &row.kinds), expected, "{what}");
+        assert_eq!(cli_outcome(&row.bytes, &row.kinds), expected, "{what}");
     }
 }
 
@@ -462,8 +635,8 @@ fn a_manifest_parses_to_the_same_value_in_both() {
     assert_eq!(manifest.release.to_string(), "1.2.0");
     assert_eq!(manifest.capabilities, ["gh", "jira-search"]);
     assert_eq!(
-        cli_outcome(&bytes).unwrap(),
-        daemon_outcome(&bytes).unwrap()
+        cli_outcome(&bytes, &[]).unwrap(),
+        daemon_outcome(&bytes, &[]).unwrap()
     );
 }
 
