@@ -1,6 +1,6 @@
 import { emptyDict } from './dict';
 import type { Dict } from './dict';
-import { agoText } from './records';
+import { agoText, displayCell } from './records';
 import type { Cell, Column, ColumnKind, JsonObject, StateView, TableRow } from './records';
 
 export const TABLE_VIEW_KEY = 'table';
@@ -18,6 +18,8 @@ export const VALUE_LIST_MAX = 200;
 /** A stored entry longer than this is stored without its filters, then not at all. */
 export const TABLE_VIEW_MAX_CHARS = 16_384;
 export const EMPTY_VALUE = '(empty)';
+/** The longest custom column name, in UTF-16 code units, as an input's `maxLength` counts them. */
+export const COLUMN_NAME_MAX = 64;
 
 export interface ColumnFilter {
   /** The checked values; empty means no value filter. */
@@ -26,11 +28,13 @@ export interface ColumnFilter {
   contains: string;
 }
 
-/** One panel's column order, hidden columns, widths and column filters. */
+/** One panel's column order, hidden columns, widths, custom column names and column filters. */
 export interface TableViewState {
   order: readonly string[];
   hidden: readonly string[];
   widths: Dict<number>;
+  /** Custom names by column id, each already cleaned (`cleanColumnName`) and never empty. */
+  names: Dict<string>;
   filters: Dict<ColumnFilter>;
 }
 
@@ -60,7 +64,13 @@ export interface TableRowsInput {
 }
 
 export function emptyTableView(): TableViewState {
-  return { order: [], hidden: [], widths: emptyDict<number>(), filters: emptyDict<ColumnFilter>() };
+  return {
+    order: [],
+    hidden: [],
+    widths: emptyDict<number>(),
+    names: emptyDict<string>(),
+    filters: emptyDict<ColumnFilter>(),
+  };
 }
 
 function isObject(value: unknown): value is JsonObject {
@@ -80,6 +90,36 @@ function clampWidth(px: number, max: number): number {
   return Math.min(max, Math.max(COLUMN_MIN_WIDTH, px));
 }
 
+/**
+ * A custom column name made plain text: control and direction characters become spaces, then it is
+ * trimmed and cut to `COLUMN_NAME_MAX`, never inside a surrogate pair. Empty means no custom name.
+ */
+export function cleanColumnName(raw: string): string {
+  const name = displayCell(raw).trim();
+  if (name.length <= COLUMN_NAME_MAX) return name;
+  let cut = name.slice(0, COLUMN_NAME_MAX);
+  const last = cut.charCodeAt(cut.length - 1);
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
+  return cut.trimEnd();
+}
+
+/** A column's label as drawn when it has no custom name. */
+export function columnLabel(column: Column): string {
+  return displayCell(column.label);
+}
+
+/** The column's custom name, or null when it has none or the name is its label. */
+export function customName(view: TableViewState, column: Column): string | null {
+  if (!Object.hasOwn(view.names, column.id)) return null;
+  const name = view.names[column.id] as string;
+  return name === columnLabel(column) ? null : name;
+}
+
+/** What the column is called in this view: its custom name, else its label. Always plain text. */
+export function columnName(view: TableViewState, column: Column): string {
+  return customName(view, column) ?? columnLabel(column);
+}
+
 /** Reads a stored entry. Junk, and another version, read as the default view; it never throws. */
 export function parseTableView(stored: unknown): TableViewState {
   const view = emptyTableView();
@@ -88,6 +128,15 @@ export function parseTableView(stored: unknown): TableViewState {
   if (isObject(stored.widths)) {
     for (const [id, px] of Object.entries(stored.widths)) {
       if (typeof px === 'number' && Number.isFinite(px)) widths[id] = Math.round(clampWidth(px, COLUMN_MAX_WIDTH));
+    }
+  }
+  // An entry stored before names existed has none; a name that isn't a string, or is blank, is dropped.
+  const names = emptyDict<string>();
+  if (isObject(stored.names)) {
+    for (const [id, raw] of Object.entries(stored.names)) {
+      if (typeof raw !== 'string') continue;
+      const name = cleanColumnName(raw);
+      if (name !== '') names[id] = name;
     }
   }
   const filters = emptyDict<ColumnFilter>();
@@ -99,7 +148,7 @@ export function parseTableView(stored: unknown): TableViewState {
       if (values.length > 0 || contains.trim() !== '') filters[id] = { values, contains };
     }
   }
-  return { order: strings(stored.order), hidden: strings(stored.hidden), widths, filters };
+  return { order: strings(stored.order), hidden: strings(stored.hidden), widths, names, filters };
 }
 
 /** Every column: stored ids that exist first, in stored order, then the rest in default order. */
@@ -161,6 +210,28 @@ export function withWidth(view: TableViewState, id: string, px: number): TableVi
   for (const [key, value] of Object.entries(view.widths)) widths[key] = value;
   widths[id] = Math.round(clampWidth(px, COLUMN_MAX_WIDTH));
   return { ...view, widths };
+}
+
+/**
+ * Gives the column a custom name, cleaned (`cleanColumnName`). A name that is empty once cleaned, or
+ * that is the column's label, restores the label. An unchanged name gives back the same object.
+ */
+export function withName(view: TableViewState, column: Column, raw: string): TableViewState {
+  const name = cleanColumnName(raw);
+  const keep = name !== '' && name !== columnLabel(column);
+  const current = Object.hasOwn(view.names, column.id) ? view.names[column.id] : undefined;
+  if (keep ? current === name : current === undefined) return view;
+  const names = emptyDict<string>();
+  for (const [key, value] of Object.entries(view.names)) {
+    if (key !== column.id) names[key] = value;
+  }
+  if (keep) names[column.id] = name;
+  return { ...view, names };
+}
+
+/** Restores the column's label. */
+export function withoutName(view: TableViewState, column: Column): TableViewState {
+  return withName(view, column, '');
 }
 
 /** The width a column fits to, from the widest content in px. */
@@ -347,6 +418,12 @@ export function serializeTableView(view: TableViewState, columns: readonly Colum
     if (Object.hasOwn(view.widths, column.id)) widths[column.id] = view.widths[column.id];
   }
   if (Object.keys(widths).length > 0) entry.widths = widths;
+  const names = emptyDict<unknown>();
+  for (const column of columns) {
+    const name = customName(view, column);
+    if (name !== null) names[column.id] = name;
+  }
+  if (Object.keys(names).length > 0) entry.names = names;
   const filters = emptyDict<unknown>();
   for (const column of columns) {
     if (!ids.has(column.id)) continue;

@@ -4,10 +4,14 @@ import {
   COLUMN_FIT_MAX,
   COLUMN_MAX_WIDTH,
   COLUMN_MIN_WIDTH,
+  COLUMN_NAME_MAX,
   TABLE_VIEW_MAX_CHARS,
   VALUE_LIST_MAX,
   anyFiltered,
+  cleanColumnName,
+  columnName,
   columnOrder,
+  customName,
   emptyTableView,
   fitWidth,
   isFiltered,
@@ -22,10 +26,12 @@ import {
   withContains,
   withHidden,
   withMoved,
+  withName,
   withValueToggled,
   withWidth,
   withoutFilter,
   withoutFilters,
+  withoutName,
 } from '../../src/model/tableView';
 import type { TableRowsInput, TableViewState } from '../../src/model/tableView';
 
@@ -290,6 +296,132 @@ describe('stored entry', () => {
     expect(serializeTableView(big, columns)).toEqual({ version: 1, widths: { n: 100 } });
     const onlyFilters = withValueToggled(emptyTableView(), 'title', huge);
     expect(serializeTableView(onlyFilters, columns)).toBeNull();
+  });
+});
+
+describe('column names', () => {
+  const title = columns[0] as Column;
+  const status = columns[1] as Column;
+
+  it('rename_sets_the_name_the_view_shows_and_reset_restores_the_label', () => {
+    const view = withName(emptyTableView(), status, 'Stage');
+    expect(columnName(view, status)).toBe('Stage');
+    expect(customName(view, status)).toBe('Stage');
+    expect(columnName(view, title)).toBe('Title');
+    expect(customName(view, title)).toBeNull();
+    const reset = withoutName(view, status);
+    expect(columnName(reset, status)).toBe('Status');
+    expect(customName(reset, status)).toBeNull();
+    expect({ ...reset.names }).toEqual({});
+    // The rest of the view is untouched.
+    const wide = withName(withWidth(emptyTableView(), 'n', 100), status, 'Stage');
+    expect(wide.widths.n).toBe(100);
+  });
+
+  it('a_name_is_trimmed_and_an_empty_or_blank_name_restores_the_label', () => {
+    const view = withName(emptyTableView(), status, '  Stage \t ');
+    expect(view.names.status).toBe('Stage');
+    for (const blank of ['', '   ', '\t\n']) {
+      const cleared = withName(view, status, blank);
+      expect(columnName(cleared, status)).toBe('Status');
+      expect(Object.hasOwn(cleared.names, 'status')).toBe(false);
+    }
+  });
+
+  it('a_name_is_at_most_64_characters_and_never_cut_inside_a_surrogate_pair', () => {
+    expect(COLUMN_NAME_MAX).toBe(64);
+    expect(cleanColumnName('x'.repeat(100))).toBe('x'.repeat(64));
+    expect(cleanColumnName('x'.repeat(64))).toBe('x'.repeat(64));
+    // The emoji's first half would be the 64th unit: it is dropped whole.
+    expect(cleanColumnName(`${'x'.repeat(63)}😀`)).toBe('x'.repeat(63));
+    expect(cleanColumnName(`${'x'.repeat(62)}😀`)).toBe(`${'x'.repeat(62)}😀`);
+    // A cut that leaves a space at the end is trimmed again.
+    expect(cleanColumnName(`${'x'.repeat(63)} yz`)).toBe('x'.repeat(63));
+    expect(withName(emptyTableView(), status, 'y'.repeat(70)).names.status).toBe('y'.repeat(64));
+  });
+
+  it('a_name_is_plain_text_with_control_and_direction_characters_as_spaces', () => {
+    expect(cleanColumnName('a\u0000b\u202ec\u2066d\n')).toBe('a b c d');
+    expect(cleanColumnName('<b>x</b>')).toBe('<b>x</b>');
+  });
+
+  it('the_label_itself_or_an_unchanged_name_changes_nothing', () => {
+    const base = emptyTableView();
+    expect(withName(base, status, 'Status')).toBe(base);
+    expect(withName(base, status, '  Status ')).toBe(base);
+    expect(withName(base, status, '')).toBe(base);
+    expect(withoutName(base, status)).toBe(base);
+    const named = withName(base, status, 'Stage');
+    expect(withName(named, status, ' Stage ')).toBe(named);
+    // Renaming back to the label removes the name.
+    expect(Object.hasOwn(withName(named, status, 'Status').names, 'status')).toBe(false);
+  });
+
+  it('parse_reads_names_and_drops_junk', () => {
+    const view = parseTableView({
+      version: 1,
+      names: { title: '  Heading  ', status: 4, n: '   ', gone: 'Gone', long: 'z'.repeat(90), ctl: 'a\u0000b' },
+    });
+    expect({ ...view.names }).toEqual({ title: 'Heading', gone: 'Gone', long: 'z'.repeat(64), ctl: 'a b' });
+    for (const junk of ['names', 7, [], null]) {
+      expect({ ...parseTableView({ version: 1, names: junk }).names }).toEqual({});
+    }
+    const proto = parseTableView(JSON.parse('{"version":1,"names":{"__proto__":"P"}}'));
+    expect(proto.names.__proto__).toBe('P');
+    expect(Object.getPrototypeOf(proto.names)).toBeNull();
+  });
+
+  it('an_entry_stored_without_names_still_loads_whole', () => {
+    const stored = {
+      version: 1,
+      order: ['status', 'title', 'n'],
+      hidden: ['n'],
+      widths: { title: 120 },
+      filters: { title: { values: ['Alpha'] } },
+    };
+    const view = parseTableView(stored);
+    expect({ ...view.names }).toEqual({});
+    expect(view.order).toEqual(['status', 'title', 'n']);
+    expect(view.hidden).toEqual(['n']);
+    expect(view.widths.title).toBe(120);
+    expect(view.filters.title?.values).toEqual(['Alpha']);
+    expect(columnName(view, title)).toBe('Title');
+    expect(serializeTableView(view, columns)).toEqual(stored);
+  });
+
+  it('serialize_keeps_names_of_current_columns_only_and_never_the_label', () => {
+    const view = parseTableView({
+      version: 1,
+      widths: { gone: 90 },
+      names: { status: 'Stage', gone: 'Gone', title: 'Title' },
+    });
+    expect(serializeTableView(view, columns)).toEqual({ version: 1, names: { status: 'Stage' } });
+    expect(serializeTableView(parseTableView({ version: 1, names: { gone: 'Gone', title: 'Title' } }), columns)).toBeNull();
+  });
+
+  it('names_round_trip_through_the_stored_entry', () => {
+    let view = withName(emptyTableView(), status, 'Stage');
+    view = withName(view, columns[2] as Column, '# of items');
+    view = withWidth(withHidden(view, columns, 'title', true), 'n', 80);
+    const entry = serializeTableView(view, columns);
+    expect(entry).toEqual({
+      version: 1,
+      hidden: ['title'],
+      widths: { n: 80 },
+      names: { status: 'Stage', n: '# of items' },
+    });
+    const back = parseTableView(JSON.parse(JSON.stringify(entry)));
+    expect(columns.map((column) => columnName(back, column))).toEqual(['Title', 'Stage', '# of items']);
+    expect(serializeTableView(back, columns)).toEqual(entry);
+    const cols: Column[] = [{ id: '__proto__', label: 'P', kind: 'text' }];
+    const proto = parseTableView(JSON.parse(JSON.stringify(serializeTableView(withName(emptyTableView(), cols[0] as Column, 'Q'), cols))));
+    expect(columnName(proto, cols[0] as Column)).toBe('Q');
+  });
+
+  it('names_stay_when_filters_are_dropped_over_16384_characters', () => {
+    const huge = 'x'.repeat(TABLE_VIEW_MAX_CHARS);
+    const big = withValueToggled(withName(emptyTableView(), status, 'Stage'), 'title', huge);
+    expect(serializeTableView(big, columns)).toEqual({ version: 1, names: { status: 'Stage' } });
   });
 });
 

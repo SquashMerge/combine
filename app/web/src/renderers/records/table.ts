@@ -1,10 +1,12 @@
-import { displayCell } from '../../model/records';
 import type { Cell, Column, TableRow } from '../../model/records';
 import type { TableDraw, TableHandle, TableSession } from '../../model/tableSession';
 import {
   anyFiltered,
+  columnLabel,
+  columnName,
   columnOrder,
   compareCells,
+  customName,
   emptyTableView,
   fitWidth,
   isFiltered,
@@ -15,6 +17,7 @@ import {
   withContains,
   withHidden,
   withMoved,
+  withName,
   withValueToggled,
   withWidth,
   withoutFilter,
@@ -106,6 +109,7 @@ export function drawTable(
   clear.hidden = true;
   const columnsButton = el('button', 'records-columns-button', 'Columns');
   columnsButton.type = 'button';
+  columnsButton.title = 'Show, hide, move and rename columns';
   columnsButton.dataset.focusId = 'table-columns';
   columnsButton.setAttribute('aria-haspopup', 'dialog');
   columnsButton.setAttribute('aria-expanded', 'false');
@@ -182,13 +186,18 @@ export function drawTable(
     }
   }
 
-  /** Fits the column with this id as the current draw has it: its label and its cells. */
+  /** What the column is called in the view: its custom name, else its label. */
+  function nameOf(column: Column): string {
+    return columnName(view(), column);
+  }
+
+  /** Fits the column with this id as the current draw has it: its header's name and its cells. */
   function fitColumn(id: string): void {
     const index = draw.columns.findIndex((c) => c.id === id);
     const column = draw.columns[index];
     if (column === undefined) return;
     const measure = textMeasurer(root);
-    let widest = measure(displayCell(column.label)) + HEADER_ROOM;
+    let widest = measure(nameOf(column)) + HEADER_ROOM;
     draw.rows.forEach((row, r) => {
       const cell = row.cells[index];
       if (cell === undefined) return;
@@ -205,9 +214,11 @@ export function drawTable(
     if (headers.length === shown.length && headers.every((header, i) => header.column.id === shown[i]?.id)) {
       headers.forEach((header, i) => {
         header.column = shown[i] as Column;
+        const name = nameOf(header.column);
         const label = header.node.firstElementChild;
-        if (label !== null) label.textContent = displayCell(header.column.label);
-        header.handle.setAttribute('aria-label', resizeName(header.column));
+        if (label !== null && label.textContent !== name) label.textContent = name;
+        const resize = resizeName(name);
+        if (header.handle.getAttribute('aria-label') !== resize) header.handle.setAttribute('aria-label', resize);
       });
     } else buildHeaders();
     root.style.setProperty('--records-columns', String(shown.length));
@@ -227,8 +238,9 @@ export function drawTable(
       node.tabIndex = 0;
       node.dataset.focusId = `sort:${column.id}`;
       const mark = el('span', 'records-sort');
-      const button = filterButton(column, false);
-      const handle = resizeHandle(column, {
+      const name = nameOf(column);
+      const button = filterButton(column, name, false);
+      const handle = resizeHandle(column, name, {
         width: () => widthOf(column, node),
         preview: (px) => {
           if (px === null) applyTemplate();
@@ -237,7 +249,7 @@ export function drawTable(
         commit: (px) => change(withWidth(view(), column.id, px), 'update'),
         fit: () => fitColumn(column.id),
       });
-      node.append(el('span', 'records-header-label', column.label), mark, button, handle);
+      node.append(el('span', 'records-header-label', name), mark, button, handle);
       node.addEventListener('click', (event) => {
         if ((event.target as Element).closest(`.${FILTER_BUTTON_CLASS}, .${RESIZE_CLASS}`) !== null) return;
         cycle(column);
@@ -264,7 +276,7 @@ export function drawTable(
     const v = view();
     const list = valueList({ columns: draw.columns, rows: draw.rows, texts, view: v, query: filter.value }, column);
     const contains = Object.hasOwn(v.filters, column.id) ? (v.filters[column.id]?.contains ?? '') : '';
-    return { list, contains };
+    return { name: columnName(v, column), list, contains };
   }
 
   function closePopover(restoreFocus: boolean): void {
@@ -307,7 +319,9 @@ export function drawTable(
     const ids = new Set(shown.map((column) => column.id));
     return columnOrder(draw.columns, v).map((column) => ({
       id: column.id,
-      label: displayCell(column.label),
+      label: columnName(v, column),
+      original: columnLabel(column),
+      renamed: customName(v, column) !== null,
       shown: ids.has(column.id),
       filtered: isFiltered(v, column),
       only: shown.length === 1 && ids.has(column.id),
@@ -340,6 +354,12 @@ export function drawTable(
         change(withHidden(view(), draw.columns, id, !show), 'update');
       },
       onMove: (id, direction) => change(withMoved(view(), draw.columns, id, direction), 'update'),
+      onRename: (id, name) => {
+        const column = draw.columns.find((c) => c.id === id);
+        if (column === undefined) return;
+        const next = withName(view(), column, name);
+        if (next !== view()) change(next, 'update');
+      },
       onDismiss: closeChooser,
     });
     columnsButton.setAttribute('aria-expanded', 'true');
@@ -526,7 +546,7 @@ export function drawTable(
       const state = sort?.id === column.id ? (sort.descending ? 'descending' : 'ascending') : 'none';
       node.setAttribute('aria-sort', state);
       mark.textContent = state === 'ascending' ? '▲' : state === 'descending' ? '▼' : '';
-      markFiltered(button, column, isFiltered(v, column));
+      markFiltered(button, columnName(v, column), isFiltered(v, column));
     }
     const found =
       cause === 'update' && activeKey !== null
