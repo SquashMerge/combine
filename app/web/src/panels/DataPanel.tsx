@@ -146,7 +146,8 @@ export function DataPanel({
       if (focusId === null) return;
       for (const node of root.querySelectorAll<HTMLElement>('[data-focus-id]')) {
         if (node.getAttribute('data-focus-id') === focusId) {
-          node.focus();
+          // Without scrolling: the scroll carried over above stays.
+          node.focus({ preventScroll: true });
           return;
         }
       }
@@ -305,17 +306,22 @@ export function DataPanel({
       {view.word !== null && (
         <p className="data-panel-header">
           <StateGlyph shape={view.glyph} />
-          <span className="data-panel-word">{view.word}</span>
-          {view.detail !== null && <span className="data-panel-detail">{view.detail}</span>}
-          {/* Always there, so a refresh changes only its text: the header keeps its height and the
-              content never moves. A polite status, so it is announced without taking the focus. */}
-          <span className="data-panel-pending" role="status">
-            {view.pending && (
-              <>
-                <span aria-hidden="true">· </span>
-                {PENDING_COPY}
-              </>
-            )}
+          {/* The word, the age and the pending note share one line, cut with `…` when it is too
+              narrow: a longer or shorter age, or the note, never wraps the header, so its height
+              never changes and the content never moves. */}
+          <span className="data-panel-summary">
+            <span className="data-panel-word">{view.word}</span>
+            {view.detail !== null && <span className="data-panel-detail">{view.detail}</span>}
+            {/* Always there, so a refresh changes only its text; empty, it takes no room. A polite
+                status, so it is announced without taking the focus. */}
+            <span className="data-panel-pending" role="status">
+              {view.pending && (
+                <>
+                  <span aria-hidden="true">· </span>
+                  {PENDING_COPY}
+                </>
+              )}
+            </span>
           </span>
           {view.reviewable && (
             <button

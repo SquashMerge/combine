@@ -4,6 +4,9 @@ import { EMPTY_VALUE, VALUE_LIST_MAX, offersContains } from '../../model/tableVi
 import type { ValueList } from '../../model/tableView';
 import { el, stateNode } from './dom';
 
+/** A focus a refresh restores: it never scrolls, so the table and the list keep their scroll. */
+const NO_SCROLL: FocusOptions = { preventScroll: true };
+
 interface MountOptions {
   /** The table root the popover sits in. */
   root: HTMLElement;
@@ -240,10 +243,10 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
       list.scrollTop = scrollTop;
       if (hadFocus) {
         const held = choices.find((choice) => choice.value === current) ?? choices[0];
-        (held?.node ?? fallback()).focus();
+        (held?.node ?? fallback()).focus(NO_SCROLL);
       } else if (inside && !node.contains(document.activeElement)) {
         // The focused control went with the column's old kind; keep the focus in the dialog.
-        fallback().focus();
+        fallback().focus(NO_SCROLL);
       }
     });
     none.hidden = entries.length > 0;
@@ -318,7 +321,7 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
     for (const control of list.querySelectorAll<HTMLElement>('[data-focus-id]')) {
       if (control.getAttribute('data-focus-id') !== id) continue;
       if (control instanceof HTMLButtonElement && control.disabled) return false;
-      control.focus();
+      control.focus(NO_SCROLL);
       return true;
     }
     return false;
@@ -352,7 +355,7 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
       best = control;
       distance = Math.abs(i - index);
     });
-    (best ?? node).focus();
+    (best ?? node).focus(NO_SCROLL);
   }
 
   function render(choices: readonly ColumnChoice[]): void {

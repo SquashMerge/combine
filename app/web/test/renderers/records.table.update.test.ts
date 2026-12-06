@@ -1,5 +1,5 @@
 import { fireEvent, within } from '@testing-library/dom';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseDescriptor, tableColumns, tableRow } from '../../src/model/records';
 import type { JsonObject } from '../../src/model/records';
 import type { TableDraw } from '../../src/model/tableSession';
@@ -128,6 +128,89 @@ describe('updating a live table in place', () => {
     table.update(build(many(4)));
     expect(document.activeElement).toBe(row);
     expect(blurred).toBe(false);
+  });
+
+  describe('the focused row and the scroll through a refresh', () => {
+    /** Counts the focus and blur events `node` gets, and every focus() call with its options. */
+    function watchFocus(node: HTMLElement) {
+      const events: string[] = [];
+      node.addEventListener('focus', () => events.push('focus'));
+      node.addEventListener('blur', () => events.push('blur'));
+      const calls: Array<FocusOptions | undefined> = [];
+      const original = HTMLElement.prototype.focus;
+      const spy = vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (this: HTMLElement, options) {
+        calls.push(options);
+        original.call(this, options);
+      });
+      return { events, calls, stop: () => spy.mockRestore() };
+    }
+    const positionsInOrder = (root: Element) =>
+      [...root.querySelectorAll<HTMLElement>('.records-body > [data-position]')].map((row) => Number(row.dataset.position));
+    const scrolledTable = (records: JsonObject[], top: number) => {
+      const table = mount(build(records));
+      sized(table.root, 280);
+      const scroller = table.root.querySelector('.records-scroller') as HTMLElement;
+      scroller.scrollTop = top;
+      fireEvent.scroll(scroller);
+      return { table, scroller };
+    };
+
+    it('a_reorder_that_moves_the_focused_row_never_moves_its_node_fires_no_focus_event_and_keeps_the_scroll', () => {
+      const { table, scroller } = scrolledTable(many(100), 1200);
+      const row = table.root.querySelector('[data-position="45"]') as HTMLElement;
+      fireEvent.click(row);
+      expect(document.activeElement).toBe(row);
+      const watch = watchFocus(row);
+      const others = many(100).filter((_, i) => i !== 45);
+      // Within the rows in view: three new rows above it move it down to 48.
+      table.update(build([rec(500, 'Open'), rec(501, 'Open'), rec(502, 'Open'), ...many(100)]));
+      expect(row.dataset.position).toBe('48');
+      // Out of view: it moves to the top, which is drawn only because it holds the focus.
+      table.update(build([rec(45, 'Open'), ...others]));
+      expect(row.dataset.position).toBe('0');
+      // Back into the middle, among the rows in view.
+      table.update(build(many(100)));
+      watch.stop();
+      expect(document.activeElement).toBe(row);
+      expect(row.isConnected).toBe(true);
+      expect(watch.events).toEqual([]);
+      expect(watch.calls.every((options) => options?.preventScroll === true)).toBe(true);
+      expect(scroller.scrollTop).toBe(1200);
+      const order = positionsInOrder(table.root);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+      expect((table.root.querySelector('[tabindex="0"][data-position]') as HTMLElement).textContent).toContain('item 45');
+    });
+
+    it('an_offscreen_focused_row_whose_text_changes_gets_the_focus_back_without_scrolling', () => {
+      const { table, scroller } = scrolledTable(many(100), 0);
+      const row = table.root.querySelector('[data-position="5"]') as HTMLElement;
+      fireEvent.click(row);
+      scroller.scrollTop = 1200;
+      fireEvent.scroll(scroller);
+      expect(document.activeElement).toBe(row);
+      const watch = watchFocus(row);
+      table.update(build(many(100).map((record, i) => (i === 5 ? rec(5, 'Done') : record))));
+      watch.stop();
+      const now = table.root.querySelector('[data-position="5"]') as HTMLElement;
+      expect(now).not.toBe(row);
+      expect(now.textContent).toBe('item 5Done');
+      expect(document.activeElement).toBe(now);
+      expect(watch.calls.length).toBeGreaterThan(0);
+      expect(watch.calls.every((options) => options?.preventScroll === true)).toBe(true);
+      expect(scroller.scrollTop).toBe(1200);
+    });
+
+    it('an_unchanged_refresh_calls_no_focus_at_all', () => {
+      const { table, scroller } = scrolledTable(many(100), 1200);
+      const row = table.root.querySelector('[data-position="45"]') as HTMLElement;
+      fireEvent.click(row);
+      const watch = watchFocus(row);
+      table.update(build(many(100)));
+      watch.stop();
+      expect(watch.calls).toEqual([]);
+      expect(watch.events).toEqual([]);
+      expect(scroller.scrollTop).toBe(1200);
+    });
   });
 
   it('update_keeps_sort_filters_and_free_text', () => {

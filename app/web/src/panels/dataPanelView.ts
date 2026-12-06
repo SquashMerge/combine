@@ -131,7 +131,8 @@ function staticView(state: DataState, entry: PanelEntry, id: string, nowMs: numb
       word: 'Failed',
       lines: marked.error === null ? [] : [{ text: marked.error, alert: true }],
     });
-  const keptRendered = state.view.shown?.status === 'rendered';
+  // A revision that drew is on screen, and stays while a newer one is pulled, drawn or fails.
+  const kept = state.view.drawn !== null;
   const shown = (overrides: Partial<DataView> = {}): DataView =>
     base('current', {
       glyph: 'check',
@@ -145,18 +146,23 @@ function staticView(state: DataState, entry: PanelEntry, id: string, nowMs: numb
     case 'rendered':
       return shown();
     case 'render_failed':
+      if (kept) {
+        return shown({
+          lines: [{ text: `Couldn't draw the newer result: ${state.view.shown?.error?.message ?? ''}`, alert: true }],
+        });
+      }
       return failure('render-failed');
     case 'failed':
       return failure('failed');
     case 'fetch_failed':
-      if (keptRendered) {
+      if (kept) {
         return shown({
           lines: [{ text: `Couldn't load the newer result: ${state.view.fetchFailed?.message ?? ''}`, alert: true }],
         });
       }
       return failure('fetch-failed');
     default:
-      return keptRendered ? shown({ pending: true }) : base('loading', LOADING);
+      return kept ? shown({ pending: true }) : base('loading', LOADING);
   }
 }
 
@@ -185,7 +191,8 @@ function replacement(
   if (drawn.resultId === resultId && drawn.session === session) return { lines: [], pending: false };
   const { fetching, rendering, failed } = state.plugin;
   if (failed !== null && failed.resultId === resultId && failed.session === session) {
-    return { lines: [{ text: `Couldn't load the newer result: ${failed.message}`, alert: true }], pending: false };
+    const what = failed.stage === 'draw' ? 'draw' : 'load';
+    return { lines: [{ text: `Couldn't ${what} the newer result: ${failed.message}`, alert: true }], pending: false };
   }
   const pending =
     (fetching !== null && fetching.resultId === resultId && fetching.session === session) ||

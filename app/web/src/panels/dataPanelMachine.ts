@@ -63,7 +63,11 @@ export interface PluginState {
   drawn: DrawnResult | null;
   /** The announced result the daemon no longer holds: wait for the next announcement. */
   gone: { resultId: DecimalU64; session: number } | null;
-  failed: { resultId: DecimalU64; session: number; message: string } | null;
+  /**
+   * The newest result that couldn't be pulled (`load`), or drawn over a result still on screen
+   * (`draw`). It isn't pulled again in the same host session.
+   */
+  failed: { resultId: DecimalU64; session: number; message: string; stage: 'load' | 'draw' } | null;
   /** Appends that arrived for the result being fetched or rendered, oldest first. */
   appends: BufferedAppend[];
 }
@@ -188,7 +192,8 @@ function viaView(state: DataState, input: ViewInput, content: PanelContent | nul
         return effect;
     }
   });
-  const presented = input.kind === 'rendered' && state.view.rendering?.token === input.token;
+  // A failed draw leaves the drawn result, and so its meta, on screen.
+  const presented = input.kind === 'rendered' && state.view.rendering?.token === input.token && input.outcome.ok;
   return {
     state: {
       ...state,
@@ -281,14 +286,35 @@ function pluginFetchFailed(state: DataState, token: number, message: string, cod
       : {
           ...state.plugin,
           fetching: null,
-          failed: { resultId: fetching.resultId, session: fetching.session, message },
+          failed: { resultId: fetching.resultId, session: fetching.session, message, stage: 'load' },
         };
   return { state: { ...state, plugin }, effects: [] };
 }
 
 function pluginRendered(state: DataState, token: number, outcome: RenderOutcome): Decision {
-  const { rendering, shown } = state.plugin;
+  const { rendering, shown, drawn, fetching, failed } = state.plugin;
   if (rendering?.token !== token || shown === null) return { state, effects: [] };
+  if (!outcome.ok && drawn !== null) {
+    // A result that couldn't be drawn over one on screen: that one stays, nothing is shown or
+    // cleared, and the failure is the panel's line, unless a newer pull is under way or has failed
+    // already, which the failure of an older result must not hide.
+    const newer = fetching !== null || failed !== null;
+    return {
+      state: {
+        ...state,
+        plugin: {
+          ...state.plugin,
+          rendering: null,
+          appends: [],
+          shown: { resultId: drawn.resultId, session: drawn.session, ok: true, message: null },
+          failed: newer
+            ? failed
+            : { resultId: rendering.resultId, session: rendering.drawn.session, message: outcome.error.message, stage: 'draw' },
+        },
+      },
+      effects: [],
+    };
+  }
   const presented: DataState = {
     ...state,
     plugin: {

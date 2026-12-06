@@ -326,6 +326,14 @@ describe('dataView', () => {
       ]);
     });
 
+    it('keeps the drawn result when the newer one fails to draw, and says so in a line', () => {
+      let state = decide(pulled(older()), { kind: 'fetched', token: 3, content: resultContent('6', 1_000, [], 'combine/row@1') }).state;
+      state = decide(state, { kind: 'rendered', token: 4, outcome: { ok: false, error: { message: 'bad draw' } } }).state;
+      const v = view(state, newer);
+      expect([v.state, v.detail, v.content, v.pending, v.notices]).toEqual(['stale', '· updated 10 min ago', true, false, []]);
+      expect(v.lines).toEqual([{ text: "Couldn't draw the newer result: bad draw", alert: true }]);
+    });
+
     it('a failed run whose newer result is pulled stays pending in the header, with only its own line', () => {
       const entry = pluginEntry('6', {
         state: 'failed',
@@ -427,6 +435,34 @@ describe('dataView', () => {
       const v = dataView(state, entryOf('4'), 'p', NOW);
       expect([v.state, v.word, v.content, v.notices, v.pending]).toEqual(['current', 'Current', true, [], false]);
       expect(v.lines).toEqual([{ text: "Couldn't load the newer result: timed out", alert: true }]);
+    });
+
+    it('a_static_panel_whose_newer_revision_fails_to_draw_keeps_its_rows_and_says_so', () => {
+      let state = decide(shown(tableContent('3', 2)), {
+        kind: 'sync',
+        entry: entryOf('4'),
+        session: 1,
+        connected: true,
+        focused: false,
+      }).state;
+      state = decide(state, { kind: 'fetched', token: 3, content: tableContent('4', 5) }).state;
+      state = decide(state, { kind: 'rendered', token: 4, outcome: { ok: false, error: { message: 'bad draw' } } }).state;
+      const v = dataView(state, entryOf('4'), 'p', NOW);
+      expect([v.state, v.word, v.detail, v.content, v.pending]).toEqual(['current', 'Current', '· updated just now', true, false]);
+      expect(v.lines).toEqual([{ text: "Couldn't draw the newer result: bad draw", alert: true }]);
+      // A still newer revision is pending over the kept rows, not Loading.
+      const five = decide(state, { kind: 'sync', entry: entryOf('5'), session: 1, connected: true, focused: false }).state;
+      const pending = dataView(five, entryOf('5'), 'p', NOW);
+      expect([pending.state, pending.content, pending.pending, pending.lines]).toEqual(['current', true, true, []]);
+    });
+
+    it('a_static_panel_whose_first_draw_fails_says_failed_with_nothing_shown', () => {
+      let state = initialState();
+      state = decide(state, { kind: 'sync', entry: entryOf('3'), session: 1, connected: true, focused: false }).state;
+      state = decide(state, { kind: 'fetched', token: 1, content: tableContent('3', 2) }).state;
+      state = decide(state, { kind: 'rendered', token: 2, outcome: { ok: false, error: { message: 'bad draw' } } }).state;
+      const v = dataView(state, entryOf('3'), 'p', NOW);
+      expect([v.state, v.word, v.content]).toEqual(['render-failed', 'Failed', false]);
     });
 
     it('a_capped_table_says_filters_and_sort_apply_to_the_loaded_rows_only', () => {

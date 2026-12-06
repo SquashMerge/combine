@@ -2,7 +2,8 @@ import { fireEvent, within } from '@testing-library/dom';
 import { act, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
+import { DataPanel, type DataPanelProps, type DrawRecords } from '../../src/panels/DataPanel';
+import { renderRecords } from '../../src/renderers/lazy';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import {
   type PanelContent,
@@ -179,7 +180,7 @@ function aheadOfContent(section: HTMLElement): { stop: () => string[] } {
   };
 }
 
-type Extra = Pick<DataPanelProps, 'storedTable' | 'onTableView' | 'now'>;
+type Extra = Pick<DataPanelProps, 'storedTable' | 'onTableView' | 'now' | 'draw'>;
 
 function mount(entry: PanelEntry, extra: Extra = {}) {
   const port = new MemoryPanelPort();
@@ -462,6 +463,30 @@ describe('a table panel refreshing on its interval', () => {
     expect(table(section)).toBe(before);
   });
 
+  it('the_header_keeps_the_word_age_and_note_in_one_line_box_and_an_idle_note_is_empty', async () => {
+    const mounted = await shownPlugin(resultContent('5', many(3)));
+    const section = mounted.section();
+    const header = section.querySelector('.data-panel-header') as HTMLElement;
+    const classes = (node: Element) => [...node.children].map((child) => child.getAttribute('class'));
+    const summary = header.querySelector(':scope > .data-panel-summary') as HTMLElement;
+    // The glyph and one summary are the header's only flex items: the note adds no flex gap.
+    expect(classes(header)).toEqual([header.firstElementChild?.getAttribute('class'), 'data-panel-summary']);
+    expect(header.firstElementChild?.tagName.toLowerCase()).toBe('svg');
+    expect(classes(summary)).toEqual(['data-panel-word', 'data-panel-detail', 'data-panel-pending']);
+    const note = pendingNote(section) as HTMLElement;
+    // Idle, the note has no child at all, so `:empty` takes its margin away.
+    expect(note.childNodes).toHaveLength(0);
+    expect(note.matches(':empty')).toBe(true);
+    mounted.rerender(pluginEntry('6'));
+    await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+    expect(note.matches(':empty')).toBe(false);
+    expect(note.firstElementChild?.getAttribute('aria-hidden')).toBe('true');
+    expect(classes(summary)).toEqual(['data-panel-word', 'data-panel-detail', 'data-panel-pending']);
+    act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', many(3))));
+    await waitFor(() => expect(note.matches(':empty')).toBe(true));
+    expect(header.querySelector(':scope > .data-panel-summary')).toBe(summary);
+  });
+
   it('a_static_revision_adds_or_removes_nothing_ahead_of_the_table_and_says_pending_in_the_header', async () => {
     const mounted = await shownStatic(staticContent('3', many(40)));
     const section = mounted.section();
@@ -530,5 +555,45 @@ describe('a table panel refreshing on its interval', () => {
     expect(state(section)).toBe('stale');
     observer.disconnect();
     expect(states.slice(0, -1)).not.toContain('stale');
+  });
+});
+
+describe('a table panel whose newer result fails to draw', () => {
+  /** Draws as the app does, but fails the draw of a result of `count` records. */
+  const failingAt = (count: number): DrawRecords => (descriptor, result, options) =>
+    result.records.length === count
+      ? Promise.resolve({ ok: false, error: { message: 'bad draw' } })
+      : renderRecords(descriptor, result, options);
+  const errorLine = (section: HTMLElement) => section.querySelector('.data-panel-error')?.textContent;
+
+  it('a_plugin_table_keeps_its_rows_and_says_the_newer_result_failed_to_draw', async () => {
+    const mounted = await shownPlugin(resultContent('5', many(3)), { draw: failingAt(7) });
+    const section = mounted.section();
+    const before = table(section);
+    const seen = watch(section);
+    mounted.rerender(pluginEntry('6'), 1, { draw: failingAt(7) });
+    await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+    act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', many(7))));
+    await waitFor(() => expect(errorLine(section)).toBe("Couldn't draw the newer result: bad draw"));
+    expect(table(section)).toBe(before);
+    expect(names(before)).toHaveLength(3);
+    expect(state(section)).toBe('current');
+    expect(pendingNote(section)?.textContent).toBe('');
+    expectKept(seen, section);
+  });
+
+  it('a_static_table_keeps_its_rows_and_says_the_newer_revision_failed_to_draw', async () => {
+    const mounted = await shownStatic(staticContent('3', many(3)), { draw: failingAt(7) });
+    const section = mounted.section();
+    const before = table(section);
+    const seen = watch(section);
+    mounted.rerender(staticEntry('4'), 1, { draw: failingAt(7) });
+    await waitFor(() => expect(mounted.port.sends).toHaveLength(2));
+    act(() => mounted.port.sends[1]?.resolve(staticContent('4', many(7))));
+    await waitFor(() => expect(errorLine(section)).toBe("Couldn't draw the newer result: bad draw"));
+    expect(table(section)).toBe(before);
+    expect(names(before)).toHaveLength(3);
+    expect(state(section)).toBe('current');
+    expectKept(seen, section);
   });
 });
