@@ -786,7 +786,7 @@ fn parse_panel_type(
                 })?;
             if only.0 == "on_event" {
                 RefreshPolicy::OnEvent {
-                    triggers: parse_on_event(t, &only.1)?.into(),
+                    triggers: parse_on_event(t, &only.1)?,
                 }
             } else {
                 let interval = &only.1;
