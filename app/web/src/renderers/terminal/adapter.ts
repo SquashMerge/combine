@@ -20,6 +20,12 @@ export interface XtermCallbacks {
   onCellSize(cell: CellSize): void;
   /** The clipboard held an image and no text; xterm's own paste did not run. */
   onImagePaste(image: Blob): void;
+  /**
+   * Ctrl+V with no other modifier made its ^V, after anything xterm sent before it (such as a
+   * finished composition), and the ^V was not sent. The panel checks the clipboard, then pastes an
+   * image or sends the ^V. `repeat` is the keydown's: the key is being held down.
+   */
+  onControlV(repeat: boolean): void;
 }
 
 /** There is no clear method: the screen is never cleared, by structure. */

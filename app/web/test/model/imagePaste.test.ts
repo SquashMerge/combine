@@ -1,7 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { ModelError } from '../../src/model/ids';
 import {
   ImageRefusedError,
   MAX_IMAGE_PASTE_BYTES,
+  oversizeRefusal,
+  parseClipboardImageReply,
   prepareImagePaste,
 } from '../../src/model/imagePaste';
 
@@ -102,5 +107,61 @@ describe('prepareImagePaste', () => {
         Promise.reject(new ImageRefusedError(refusal)),
       ),
     ).toEqual({ refused: refusal });
+  });
+});
+
+describe('parseClipboardImageReply', () => {
+  const fixture = JSON.parse(
+    readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'clipboard-image-reply.json'), 'utf8'),
+  ) as {
+    cases: Array<{
+      name: string;
+      read: { kind: string; type?: string; bytes?: number[]; size?: number };
+      reply: number[];
+    }>;
+  };
+
+  it('reads every reply in the fixture the Rust side encodes', () => {
+    expect(fixture.cases.length).toBeGreaterThanOrEqual(3);
+    for (const { name, read, reply } of fixture.cases) {
+      const expected =
+        read.kind === 'image' ? { ...read, bytes: new Uint8Array(read.bytes ?? []) } : read;
+      expect(parseClipboardImageReply(new Uint8Array(reply)), name).toEqual(expected);
+    }
+  });
+
+  it("copies an image's bytes out of the reply", () => {
+    const reply = new Uint8Array([1, 9, ...new TextEncoder().encode('image/png'), 7, 8]);
+    const read = parseClipboardImageReply(reply);
+    reply[11] = 0;
+    expect(read).toEqual({ kind: 'image', type: 'image/png', bytes: new Uint8Array([7, 8]) });
+  });
+
+  it('refuses a malformed reply', () => {
+    const png = [...new TextEncoder().encode('image/png')];
+    for (const reply of [
+      [],
+      [0, 0],
+      [3],
+      [1],
+      [1, 9, 105, 109],
+      [1, 3, 0x20, 0x41, 0x42],
+      [2, 9, ...png],
+      [2, 9, ...png, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+    ]) {
+      expect(() => parseClipboardImageReply(new Uint8Array(reply)), JSON.stringify(reply)).toThrow(
+        ModelError,
+      );
+    }
+  });
+});
+
+describe('oversizeRefusal', () => {
+  it('is the size notice of a pasted image over the cap', async () => {
+    const pasted = await prepareImagePaste(blob(MAX_IMAGE_PASTE_BYTES + 1, 'image/png'), unused);
+    expect(oversizeRefusal(MAX_IMAGE_PASTE_BYTES + 1)).toEqual(pasted);
+    expect(oversizeRefusal(12_340_000)).toEqual({
+      refused: "Can't paste this image: it's 12.3 MB; the limit is 8 MB.",
+    });
   });
 });

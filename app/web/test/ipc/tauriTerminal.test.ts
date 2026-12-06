@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  READ_CLIPBOARD_IMAGE_COMMAND,
   TERMINAL_AUTOMATIC_REPLY_COMMAND,
   TERMINAL_INPUT_COMMAND,
   TERMINAL_OPEN_STREAM_COMMAND,
@@ -9,7 +10,11 @@ import {
   TERMINAL_REGISTER_PAGE_COMMAND,
   TERMINAL_RESIZE_COMMAND,
 } from '../../src/ipc/names';
-import { createTauriTerminalPort, startTerminalPage } from '../../src/ipc/tauriTerminal';
+import {
+  CLIPBOARD_READ_RUNNING,
+  createTauriTerminalPort,
+  startTerminalPage,
+} from '../../src/ipc/tauriTerminal';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { TerminalStreamEvent } from '../../src/model/terminal';
 import { TerminalActionError } from '../../src/model/terminalActions';
@@ -88,6 +93,72 @@ function port() {
 }
 
 const PAGE_ID = /^[0-9a-f]{32}$/;
+
+describe('readClipboardImage', () => {
+  const png = [...new TextEncoder().encode('image/png')];
+
+  it('invokes read_clipboard_image with no arguments and reads its raw reply', async () => {
+    mocks.invoke.mockImplementation(async () => new Uint8Array([1, 9, ...png, 4, 5]).buffer);
+    const terminals = port();
+    await expect(terminals.readClipboardImage()).resolves.toEqual({
+      kind: 'image',
+      type: 'image/png',
+      bytes: new Uint8Array([4, 5]),
+    });
+    expect(mocks.invoke.mock.calls.at(-1)).toEqual([READ_CLIPBOARD_IMAGE_COMMAND]);
+  });
+
+  it('takes the reply as a byte view or as an array of bytes', async () => {
+    mocks.invoke.mockImplementation(async () => new Uint8Array([9, 0, 0]).subarray(1, 2));
+    await expect(port().readClipboardImage()).resolves.toEqual({ kind: 'none' });
+    mocks.invoke.mockImplementation(async () => [2, 9, ...png, 0, 0, 0, 0, 0, 0x7a, 0x12, 0x01]);
+    await expect(port().readClipboardImage()).resolves.toEqual({
+      kind: 'tooLarge',
+      type: 'image/png',
+      size: 8_000_001,
+    });
+  });
+
+  it('runs one native read at a time: a read while one is unanswered is refused', async () => {
+    let answer: (reply: ArrayBuffer) => void = () => undefined;
+    mocks.invoke.mockImplementation(async (command: string) =>
+      command === READ_CLIPBOARD_IMAGE_COMMAND
+        ? new Promise<ArrayBuffer>((resolve) => {
+            answer = resolve;
+          })
+        : undefined,
+    );
+    const terminals = port();
+    const first = terminals.readClipboardImage();
+    await expect(terminals.readClipboardImage()).rejects.toThrow(CLIPBOARD_READ_RUNNING);
+    const reads = mocks.invoke.mock.calls.filter(
+      ([command]) => command === READ_CLIPBOARD_IMAGE_COMMAND,
+    );
+    expect(reads).toHaveLength(1);
+    answer(new Uint8Array([0]).buffer);
+    await expect(first).resolves.toEqual({ kind: 'none' });
+    const second = terminals.readClipboardImage();
+    answer(new Uint8Array([0]).buffer);
+    await expect(second).resolves.toEqual({ kind: 'none' });
+    mocks.invoke.mockImplementation(async () => {
+      throw 'refused';
+    });
+    await expect(terminals.readClipboardImage()).rejects.toThrow('refused');
+    mocks.invoke.mockImplementation(async () => new Uint8Array([0]).buffer);
+    await expect(terminals.readClipboardImage()).resolves.toEqual({ kind: 'none' });
+  });
+
+  it('rejects when the app refuses or answers with something else', async () => {
+    mocks.invoke.mockImplementation(async () => {
+      throw 'the clipboard read stopped';
+    });
+    await expect(port().readClipboardImage()).rejects.toThrow('the clipboard read stopped');
+    for (const reply of [null, 'none', { kind: 'none' }, [256], [-1]]) {
+      mocks.invoke.mockImplementation(async () => reply);
+      await expect(port().readClipboardImage(), JSON.stringify(reply)).rejects.toThrow();
+    }
+  });
+});
 
 describe('createTauriTerminalPort', () => {
   it('picks a 128-bit page ID, registers it at once, and names it in every open', async () => {

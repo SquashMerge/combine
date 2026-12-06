@@ -1,6 +1,13 @@
 import type { Cursor, HostId, TermId } from '../model/ids';
 import { DEFAULT_LOOK, displayColours, sameTerminalLook, type TerminalLook } from '../model/look';
-import { PASTE_NOTICE_MS, prepareImagePaste } from '../model/imagePaste';
+import {
+  CONTROL_V_CHECK_TIMEOUT_MS,
+  PASTE_NOTICE_MS,
+  oversizeRefusal,
+  prepareImagePaste,
+  type ClipboardImageRead,
+  type ImageRefusal,
+} from '../model/imagePaste';
 import { sameSize, type TerminalSize, type TerminalStreamEvent } from '../model/terminal';
 import type { TerminalPort, TerminalStream } from '../ipc/terminalPort';
 import type {
@@ -28,6 +35,27 @@ export interface TerminalControllerOptions {
   look?: TerminalLook;
   /** Re-encodes an image that isn't PNG or JPEG as PNG; rejects when it can't. */
   convertImage?: (image: Blob) => Promise<Blob>;
+}
+
+/** The byte Ctrl+V sends when it pastes no image. */
+const CONTROL_V = 0x16;
+
+const NO_CLIPBOARD_IMAGE: ClipboardImageRead = { kind: 'none' };
+
+/** What the user typed or pasted into the current xterm instance: held behind a Ctrl+V's check. */
+type TypedInput =
+  | { kind: 'input'; input: MachineInput }
+  | { kind: 'image'; image: Blob }
+  | { kind: 'controlV'; repeat: boolean };
+
+/**
+ * One Ctrl+V's clipboard check, for one xterm instance. While it is the controller's current check,
+ * what that instance sends waits behind it. Its own identity, so an answer for a check that timed
+ * out or was retired can't release a later one.
+ */
+interface ControlVCheck {
+  readonly token: number;
+  readonly timer: ReturnType<typeof setTimeout>;
 }
 
 const PASTE_TARGET_CHANGED =
@@ -96,6 +124,13 @@ export class TerminalController {
   private pasteNotice: string | null = null;
   private pasteBusy = false;
   private pasteTimer: ReturnType<typeof setTimeout> | null = null;
+  /** What waits behind `check`, in order. Empty whenever `check` is null. */
+  private readonly held: TypedInput[] = [];
+  private check: ControlVCheck | null = null;
+  /** A native clipboard read is unanswered; there is never more than one. */
+  private clipboardReading = false;
+  /** What the last answered Ctrl+V did, which its key repeats do too. */
+  private lastControlV: 'controlV' | 'image' = 'controlV';
 
   constructor(private readonly options: TerminalControllerOptions) {
     this.look = options.look ?? DEFAULT_LOOK.terminal;
@@ -210,6 +245,7 @@ export class TerminalController {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
     this.clearPasteTimer();
+    this.retireControlV();
     await this.stream?.close().catch(() => undefined);
   }
 
@@ -303,6 +339,7 @@ export class TerminalController {
         return this.createInstance(effect.size, effect.cursor);
       case 'disposeInstance':
         this.instanceToken += 1;
+        this.retireControlV();
         this.adapter?.dispose();
         this.adapter = null;
         return;
@@ -361,6 +398,7 @@ export class TerminalController {
 
   private createInstance(size: TerminalSize, cursor: Cursor): void {
     this.instanceToken += 1;
+    this.retireControlV();
     const token = this.instanceToken;
     queueMicrotask(() => {
       if (token !== this.instanceToken || this.stopped || this.host === null) return;
@@ -376,24 +414,132 @@ export class TerminalController {
     const forward = (input: MachineInput): void => {
       if (token === this.instanceToken) this.input(input);
     };
+    // What the user typed or pasted waits behind a Ctrl+V whose clipboard check is running, so
+    // nothing overtakes the ^V or the image paste it becomes.
+    const typed = (item: TypedInput): void => {
+      if (token !== this.instanceToken || this.stopped) return;
+      if (this.check !== null) this.held.push(item);
+      else this.runTyped(item, token);
+    };
     return {
-      onInput: (bytes) => forward({ kind: 'userInput', bytes }),
+      onInput: (bytes) => typed({ kind: 'input', input: { kind: 'userInput', bytes } }),
       onAutomaticReply: (bytes) => forward({ kind: 'automaticReply', bytes }),
-      onFocusReport: (bytes) => forward({ kind: 'focusReport', bytes }),
+      onFocusReport: (bytes) => typed({ kind: 'input', input: { kind: 'focusReport', bytes } }),
       onFocus: () => forward({ kind: 'domFocus' }),
       onCellSize: (cell) => forward({ kind: 'cellSize', cell }),
-      onImagePaste: (image) => {
-        if (token === this.instanceToken) void this.pasteImage(image, token);
-      },
+      onImagePaste: (image) => typed({ kind: 'image', image }),
+      onControlV: (repeat) => typed({ kind: 'controlV', repeat }),
     };
+  }
+
+  private runTyped(item: TypedInput, token: number): void {
+    switch (item.kind) {
+      case 'input':
+        this.input(item.input);
+        return;
+      case 'image':
+        void this.pasteImage(item.image, token);
+        return;
+      case 'controlV':
+        this.controlV(item.repeat, token);
+        return;
+    }
+  }
+
+  /**
+   * A Ctrl+V with no check running. A key repeat never reads the clipboard: it does what the press
+   * it repeats did. A press while an earlier native read is still unanswered sends ^V at once, so
+   * there is never more than one read. Otherwise the press starts a check.
+   */
+  private controlV(repeat: boolean, token: number): void {
+    if (repeat) {
+      if (this.lastControlV === 'controlV') this.sendControlV();
+      return;
+    }
+    if (this.clipboardReading) {
+      this.lastControlV = 'controlV';
+      this.sendControlV();
+      return;
+    }
+    this.startCheck(token);
+  }
+
+  /**
+   * The app reads the clipboard natively. What the instance sends meanwhile waits, at most
+   * `CONTROL_V_CHECK_TIMEOUT_MS` from the press, since nothing held starts another check.
+   */
+  private startCheck(token: number): void {
+    const check: ControlVCheck = {
+      token,
+      timer: setTimeout(() => this.answerCheck(check, NO_CLIPBOARD_IMAGE), CONTROL_V_CHECK_TIMEOUT_MS),
+    };
+    this.check = check;
+    this.clipboardReading = true;
+    const reading = (async () => this.options.port.readClipboardImage())();
+    reading
+      .then(
+        (read) => this.answerCheck(check, read),
+        () => this.answerCheck(check, NO_CLIPBOARD_IMAGE),
+      )
+      .finally(() => {
+        this.clipboardReading = false;
+      });
+  }
+
+  /**
+   * An image and no text is pasted as a pasted image is; anything else, a failed read or no answer
+   * in time sends ^V. Every Ctrl+V held behind the check takes the same answer: with no image each
+   * sends its ^V in its place, and with an image only the first pastes it. Then what was held goes
+   * on, in order. An answer for a check that is no longer current is dropped.
+   */
+  private answerCheck(check: ControlVCheck, read: ClipboardImageRead): void {
+    if (this.check !== check) return;
+    clearTimeout(check.timer);
+    this.check = null;
+    const held = this.held.splice(0);
+    if (this.stopped || check.token !== this.instanceToken) return;
+    this.lastControlV = read.kind === 'none' ? 'controlV' : 'image';
+    this.applyControlV(read, check.token);
+    for (const item of held) {
+      if (item.kind !== 'controlV') this.runTyped(item, check.token);
+      else if (this.lastControlV === 'controlV') this.sendControlV();
+    }
+  }
+
+  /** The instance ended or the panel stopped: its check and what it held go, unanswered. */
+  private retireControlV(): void {
+    if (this.check !== null) clearTimeout(this.check.timer);
+    this.check = null;
+    this.held.length = 0;
+    this.lastControlV = 'controlV';
+  }
+
+  private sendControlV(): void {
+    this.input({ kind: 'userInput', bytes: new Uint8Array([CONTROL_V]) });
+  }
+
+  private applyControlV(read: ClipboardImageRead, token: number): void {
+    switch (read.kind) {
+      case 'image':
+        void this.pasteImage(new Blob([read.bytes], { type: read.type }), token);
+        return;
+      case 'tooLarge':
+        void this.pasteImage(oversizeRefusal(read.size), token);
+        return;
+      case 'none':
+        this.sendControlV();
+        return;
+    }
   }
 
   /**
    * One paste at a time. The path is typed through xterm only after the host has written the
    * file, and only into the attachment and the xterm instance the paste started on: a paste
    * whose attachment was lost, reattached or hidden meanwhile sends nothing, or types nothing.
+   * A Ctrl+V image over the cap arrives already refused, so it gets the panel's checks first,
+   * as a pasted one does, and then its size notice.
    */
-  private async pasteImage(image: Blob, token: number): Promise<void> {
+  private async pasteImage(image: Blob | ImageRefusal, token: number): Promise<void> {
     if (this.stopped) return;
     if (this.pasteBusy) {
       this.showPasteNotice("Can't paste an image: another image is still being pasted.", true);
@@ -422,10 +568,13 @@ export class TerminalController {
     this.pasteBusy = true;
     this.showPasteNotice('Pasting image…', false);
     try {
-      const prepared = await prepareImagePaste(
-        image,
-        this.options.convertImage ?? (() => Promise.reject(new Error('no converter'))),
-      );
+      const prepared =
+        'refused' in image
+          ? image
+          : await prepareImagePaste(
+              image,
+              this.options.convertImage ?? (() => Promise.reject(new Error('no converter'))),
+            );
       if (this.stopped) return;
       if ('refused' in prepared) {
         this.showPasteNotice(prepared.refused, true);

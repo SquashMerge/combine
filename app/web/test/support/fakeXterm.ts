@@ -110,6 +110,11 @@ export class FakeXterm implements XtermAdapter {
     this.callbacks.onImagePaste(image);
   }
 
+  /** Ctrl+V's ^V, which the real adapter hands to the panel instead of sending it. */
+  emitControlV(repeat = false): void {
+    this.callbacks.onControlV(repeat);
+  }
+
   emitCellSize(cell: CellSize): void {
     this.callbacks.onCellSize(cell);
   }

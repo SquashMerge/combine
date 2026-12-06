@@ -25,6 +25,7 @@ export const TERMINAL_REQUEST_OWNERSHIP_COMMAND = 'terminal_request_ownership';
 export const TERMINAL_INPUT_COMMAND = 'terminal_input';
 export const TERMINAL_AUTOMATIC_REPLY_COMMAND = 'terminal_automatic_reply';
 export const TERMINAL_PASTE_IMAGE_COMMAND = 'terminal_paste_image';
+export const READ_CLIPBOARD_IMAGE_COMMAND = 'read_clipboard_image';
 export const OPEN_URL_COMMAND = 'open_url';
 export const PANELS_EVENT = 'panels-changed';
 export const GET_PANEL_COMMAND = 'get_panel';

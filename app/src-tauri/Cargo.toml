@@ -16,6 +16,14 @@ serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 tauri = { version = "=2.13.0", features = [] }
 url = "=2.5.9"
 
+# Ctrl+V's clipboard read in a terminal tile (SPEC, Terminal panel behavior): NSPasteboard through
+# the AppKit bindings Tauri itself builds on, at the versions it pins.
+[target.'cfg(target_os = "macos")'.dependencies]
+# `exception` puts an Objective-C exception boundary around each AppKit call.
+objc2 = { version = "=0.6.5", features = ["exception"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
+
 [dev-dependencies]
 combined = { path = "../../crates/combined", version = "=0.0.0", features = ["test-support"] }
 futures = { version = "=0.3.34", default-features = false, features = ["std", "executor"] }
