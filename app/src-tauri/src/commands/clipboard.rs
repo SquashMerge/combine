@@ -3,7 +3,8 @@
 //! an image's bytes only when the clipboard offers an image and no text. It never reads text, and
 //! never copies more than the image paste cap: a bigger image is reported by its size alone. A
 //! read stands only when the clipboard's generation (`changeCount`) is the same before and after
-//! it, and an AppKit exception is an unreadable clipboard, never a crash.
+//! it, and an AppKit exception is an unreadable clipboard, never a crash. There is one native read
+//! at a time in the whole app: a call while one runs, from any document, answers no image at once.
 //!
 //! The reply is a raw body, so an image crosses IPC as bytes, not as a JSON value:
 //!
@@ -12,6 +13,8 @@
 //! - `1`, a length byte, that many bytes of the image's MIME type, then the image;
 //! - `2`, a length byte, the MIME type, then the image's size as a big-endian `u64`: an image
 //!   over the cap, which the webview refuses with the paste notice.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use combine_protocol::MAX_IMAGE_PASTE_BYTES;
 use tauri::ipc::Response;
@@ -77,13 +80,52 @@ enum ClipboardRead {
     },
 }
 
+/// Taken while a native read runs, process-wide. A webview reload makes a new document and a new
+/// port, but a read held by macOS's paste alert or a slow provider keeps running; this is what
+/// bounds the reads to one across documents.
+static READING: AtomicBool = AtomicBool::new(false);
+
 /// Ctrl+V's look at this Mac's clipboard.
 #[tauri::command]
 pub async fn read_clipboard_image() -> Result<Response, String> {
-    let read = tauri::async_runtime::spawn_blocking(|| read_with(&system::SystemPasteboard))
-        .await
-        .map_err(|_| "the clipboard read stopped".to_string())?;
+    let read = read_alone(&READING, || read_with(&system::SystemPasteboard)).await?;
     Ok(Response::new(encode(read)))
+}
+
+/// The one read slot, held from before the blocking worker starts until it finishes. It is moved
+/// into the worker, so a worker that ends by a panic releases it too, and so does one that never
+/// starts (its closure is dropped).
+struct ReadSlot(&'static AtomicBool);
+
+impl ReadSlot {
+    fn take(flag: &'static AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for ReadSlot {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Runs `read` on a blocking worker, unless a read already holds `flag`: then the answer is no
+/// image at once, which sends ^V, and nothing else is read.
+async fn read_alone<F>(flag: &'static AtomicBool, read: F) -> Result<ClipboardRead, String>
+where
+    F: FnOnce() -> ClipboardRead + Send + 'static,
+{
+    let Some(slot) = ReadSlot::take(flag) else {
+        return Ok(ClipboardRead::NoImage);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _slot = slot;
+        read()
+    })
+    .await
+    .map_err(|_| "the clipboard read stopped".to_string())
 }
 
 /// One look at the clipboard, which stands only if no write came between its reads.
@@ -229,6 +271,8 @@ mod system {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use serde_json::Value;
 
@@ -546,6 +590,72 @@ mod tests {
             Some("public.png".to_string())
         );
         assert_eq!(system::guarded(|| None::<u8>), None);
+    }
+
+    #[test]
+    fn a_read_while_another_runs_answers_no_image_at_once_and_the_slot_frees_when_it_ends() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let (started, has_started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let first = tauri::async_runtime::spawn(read_alone(&FLAG, move || {
+            started.send(()).expect("the test waits");
+            released.recv().expect("the test releases");
+            ClipboardRead::Image {
+                mime: "image/png",
+                bytes: png(),
+            }
+        }));
+        has_started
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the first worker started");
+
+        let second = tauri::async_runtime::block_on(read_alone(&FLAG, || {
+            panic!("a second read must not start while the first runs")
+        }));
+        assert_eq!(second, Ok(ClipboardRead::NoImage));
+        assert!(
+            FLAG.load(Ordering::Acquire),
+            "the first worker still holds the slot"
+        );
+
+        release.send(()).expect("the worker waits");
+        let first = tauri::async_runtime::block_on(first).expect("the task joined");
+        assert_eq!(
+            first,
+            Ok(ClipboardRead::Image {
+                mime: "image/png",
+                bytes: png()
+            })
+        );
+        assert!(
+            !FLAG.load(Ordering::Acquire),
+            "the slot is free once the worker ended"
+        );
+        let third = tauri::async_runtime::block_on(read_alone(&FLAG, || ClipboardRead::NoImage));
+        assert_eq!(third, Ok(ClipboardRead::NoImage));
+        assert!(!FLAG.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_worker_that_panics_frees_the_slot() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let read = tauri::async_runtime::block_on(read_alone(&FLAG, || {
+            panic!("a worker that panics (expected in this test)")
+        }));
+        assert_eq!(read, Err("the clipboard read stopped".to_string()));
+        assert!(!FLAG.load(Ordering::Acquire));
+        let next = tauri::async_runtime::block_on(read_alone(&FLAG, || ClipboardRead::NoImage));
+        assert_eq!(next, Ok(ClipboardRead::NoImage));
+    }
+
+    #[test]
+    fn the_slot_is_taken_once_and_freed_on_drop() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let slot = ReadSlot::take(&FLAG).expect("free");
+        assert!(ReadSlot::take(&FLAG).is_none());
+        drop(slot);
+        assert!(ReadSlot::take(&FLAG).is_some());
+        assert!(!FLAG.load(Ordering::Acquire));
     }
 
     fn fixture(name: &str) -> Value {

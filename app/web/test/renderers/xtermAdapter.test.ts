@@ -323,6 +323,32 @@ describe('createXtermAdapter', () => {
       h.adapter.dispose();
     });
 
+    it("a committed composition that holds a ^V stays input, and only the key's own ^V is taken", async () => {
+      const h = make();
+      const term = h.term();
+      term.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+      term.value = 'a\x16b';
+      term.dispatchEvent(new CompositionEvent('compositionupdate', { data: 'a\x16b' }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      term.dispatchEvent(new CompositionEvent('compositionend', { data: 'a\x16b' }));
+      term.dispatchEvent(key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true }));
+      expect(h.inputs).toEqual(['a\x16b']);
+      expect(h.controlVs).toEqual([1]);
+
+      term.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+      term.value = 'a\x16b\x16';
+      term.dispatchEvent(new CompositionEvent('compositionupdate', { data: '\x16' }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      term.dispatchEvent(new CompositionEvent('compositionend', { data: '\x16' }));
+      term.dispatchEvent(key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true }));
+      expect(h.inputs).toEqual(['a\x16b', '\x16']);
+      expect(h.controlVs).toEqual([1, 2]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(h.inputs).toEqual(['a\x16b', '\x16']);
+      expect(h.controlVs).toEqual([1, 2]);
+      h.adapter.dispose();
+    });
+
     it('a ^V that no Ctrl+V keydown made is input', () => {
       const h = make();
       h.adapter.paste('\x16');

@@ -63,19 +63,30 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     return false;
   });
 
-  // Ctrl+V is xterm's to handle, as any key: it finishes a composition first (sending the
-  // committed text), scrolls to the bottom and makes its ^V. The ^V that this keydown makes goes to
-  // the panel instead of out, and the panel sends it, or pastes an image, once the clipboard check
-  // answers. The mark lasts only while xterm handles the keydown, which it does synchronously.
-  let controlVKey: KeyboardEvent | null = null;
+  // Ctrl+V is xterm's to handle, as any key: it commits a pending composition first, scrolls to the
+  // bottom and makes its ^V. xterm names the data a keydown makes in `onKey`, just before it sends
+  // that data, so only the ^V that onKey names for a Ctrl+V keydown goes to the panel; what xterm
+  // sends before it, such as a committed composition, even one holding a ^V, stays input. The
+  // panel sends the ^V, or pastes an image, once the clipboard check answers.
+  let keyControlV: KeyboardEvent | null = null;
+  terminal.onKey(({ key, domEvent }) => {
+    keyControlV = key === CONTROL_V && isControlV(domEvent) ? domEvent : null;
+    const named = keyControlV;
+    if (named !== null) {
+      // xterm sends the named data at once, or not at all (with input disabled).
+      queueMicrotask(() => {
+        if (keyControlV === named) keyControlV = null;
+      });
+    }
+  });
   terminal.onData((data) => {
+    const named = keyControlV;
+    keyControlV = null;
     if (capturing) {
       capturing = false;
       callbacks.onAutomaticReply(encoder.encode(data));
-    } else if (controlVKey !== null && data === CONTROL_V) {
-      const key = controlVKey;
-      controlVKey = null;
-      callbacks.onControlV(key.repeat);
+    } else if (named !== null && data === CONTROL_V) {
+      callbacks.onControlV(named.repeat);
     } else if (isFocusReport(data)) {
       callbacks.onFocusReport(encoder.encode(data));
     } else {
@@ -86,17 +97,7 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     callbacks.onInput(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff));
   });
   // Cmd combinations are the app's.
-  terminal.attachCustomKeyEventHandler((event) => {
-    if (event.metaKey) return false;
-    controlVKey = isControlV(event) ? event : null;
-    if (controlVKey !== null) {
-      const key = controlVKey;
-      queueMicrotask(() => {
-        if (controlVKey === key) controlVKey = null;
-      });
-    }
-    return true;
-  });
+  terminal.attachCustomKeyEventHandler((event) => !event.metaKey);
 
   terminal.open(child);
 

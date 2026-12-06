@@ -178,7 +178,8 @@ export function startTerminalPage(): TerminalPage {
 export function createTauriTerminalPort(page: TerminalPage): TerminalPort {
   const requester = createTerminalActionRequester();
   // One native clipboard read at a time for the whole document: a read still unanswered (held by
-  // macOS's paste alert, say) refuses the next, which then sends ^V.
+  // macOS's paste alert, say) refuses the next, which then sends ^V. The app's own slot bounds the
+  // reads across documents, since a reload makes a new port while an old read may still run.
   let clipboardReading = false;
   return {
     async openStream(hostId, listener: TerminalStreamListener) {
