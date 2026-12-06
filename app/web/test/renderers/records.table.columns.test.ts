@@ -145,6 +145,105 @@ describe('the column chooser', () => {
     ]);
   });
 
+  describe('the chooser list scroll', () => {
+    const ROW = 28;
+    const LIST_TOP = 100;
+    const LIST_HEIGHT = 240;
+    const WIDE = {
+      record_type: 'combine/row@1',
+      columns: Array.from({ length: 32 }, (_, i) => ({ id: `c${i}`, label: `C${i}`, type: 'text' })),
+    };
+    const wideDraw = (): TableDraw => {
+      const descriptor = parseDescriptor(WIDE);
+      if (descriptor === null) throw new Error('bad fixture');
+      const records: JsonObject[] = [{ key: 'k1', cells: Object.fromEntries(WIDE.columns.map((c) => [c.id, 'x'])) }];
+      const columns = tableColumns(descriptor, records);
+      const rows = records.map((r) => tableRow(descriptor, columns, r));
+      return { columns, rows, keys: rowIdentities(records, rows), nowMs: NOW };
+    };
+    const rect = (top: number, height: number) =>
+      ({ top, bottom: top + height, left: 0, right: 200, width: 200, height, x: 0, y: top, toJSON: () => ({}) }) as DOMRect;
+
+    /**
+     * A 32-column table with its chooser open, laid out like a browser would: the list is 240 px
+     * tall at y = 100 and scrolls, each column's row is 28 px. Records every focus() call's options.
+     */
+    function openWide() {
+      const first = wideDraw();
+      const table = drawTable(first.columns, first.rows, { onOpen: () => undefined, nowMs: NOW, keys: first.keys });
+      const mount = document.createElement('div');
+      mount.append(table.root);
+      document.body.append(mount);
+      const scroller = table.root.querySelector('.records-scroller') as HTMLElement;
+      scroller.scrollTop = 40;
+      columnsButton(mount).focus();
+      openChooser(mount);
+      const list = chooser().querySelector('.records-columns') as HTMLElement;
+      Object.defineProperty(list, 'clientHeight', { configurable: true, value: LIST_HEIGHT });
+      const original = HTMLElement.prototype.getBoundingClientRect;
+      vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+        if (this === list) return rect(LIST_TOP, LIST_HEIGHT);
+        const row = this.closest('.records-column');
+        if (row !== null && row.parentElement === list) {
+          return rect(LIST_TOP + [...list.children].indexOf(row) * ROW - list.scrollTop, ROW);
+        }
+        return original.call(this);
+      });
+      const calls: Array<FocusOptions | undefined> = [];
+      const focus = HTMLElement.prototype.focus;
+      vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (this: HTMLElement, options) {
+        calls.push(options);
+        focus.call(this, options);
+      });
+      const labelAt = (i: number) => list.children[i]?.querySelector('.records-column-name')?.textContent ?? '';
+      return { table, list, scroller, calls, labelAt };
+    }
+
+    it('an_explicit_move_down_scrolls_only_the_list_to_keep_the_moved_button_in_sight', () => {
+      const { list, scroller, calls, labelAt } = openWide();
+      // Row 7 is the last fully in sight (y 296 to 324); moving its column down puts it at row 8 (324 to 352).
+      expect(labelAt(7)).toBe('C7');
+      const down = move('C7', 'down');
+      down.focus();
+      calls.length = 0;
+      fireEvent.click(down);
+      expect(labelAt(8)).toBe('C7');
+      expect(document.activeElement).toBe(move('C7', 'down'));
+      expect(list.scrollTop).toBe(12);
+      expect(scroller.scrollTop).toBe(40);
+      expect(calls.length).toBeGreaterThan(0);
+      expect(calls.every((options) => options?.preventScroll === true)).toBe(true);
+    });
+
+    it('an_explicit_move_up_scrolls_the_list_back_to_the_moved_button', () => {
+      const { list, scroller, labelAt } = openWide();
+      list.scrollTop = 56;
+      // Row 2 is the first in sight (y 100 to 128); moving its column up puts it at row 1 (72 to 100).
+      expect(labelAt(2)).toBe('C2');
+      const up = move('C2', 'up');
+      up.focus();
+      fireEvent.click(up);
+      expect(labelAt(1)).toBe('C2');
+      expect(document.activeElement).toBe(move('C2', 'up'));
+      expect(list.scrollTop).toBe(28);
+      expect(scroller.scrollTop).toBe(40);
+    });
+
+    it('a_passive_refresh_keeps_the_list_scroll_even_with_the_focused_control_out_of_sight', () => {
+      const { table, list, scroller, calls } = openWide();
+      const down = move('C20', 'down');
+      down.focus();
+      calls.length = 0;
+      list.scrollTop = 0;
+      table.update(wideDraw());
+      expect(document.activeElement).toBe(move('C20', 'down'));
+      expect(list.scrollTop).toBe(0);
+      expect(scroller.scrollTop).toBe(40);
+      expect(calls.length).toBeGreaterThan(0);
+      expect(calls.every((options) => options?.preventScroll === true)).toBe(true);
+    });
+  });
+
   it('a_move_does_not_take_focus_when_it_was_not_in_the_chooser', async () => {
     const root = await draw(DESCRIPTOR, SAMPLE);
     openChooser(root);

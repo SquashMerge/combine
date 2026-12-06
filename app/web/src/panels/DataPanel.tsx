@@ -45,7 +45,10 @@ export interface DataPanelProps {
   openUrlPort?: OpenUrlPort;
   /** Asked for by the Review and approve button of an untrusted panel. */
   onReviewApprove?: (panel: string) => void;
-  /** Told the revision a static panel shows, or null while it shows none. */
+  /**
+   * Told the revision a static panel shows on screen, the last that drew, or null while none has:
+   * a newer revision that failed to draw is reported to the host but is not this one.
+   */
   onShownRevision?: (revision: DecimalU64 | null) => void;
   /**
    * The stored table view state of this panel: undefined while the client state is unknown, null
@@ -295,7 +298,9 @@ export function DataPanel({
     [dispatch],
   );
 
-  const shownRevision = state.view.shown?.revision ?? null;
+  // The revision on screen, which the records modal's Close names: never a newer one that failed to
+  // draw and is only reported, so Close can't delete a revision the user never saw.
+  const shownRevision = state.view.drawn;
   useEffect(() => {
     onShownRevision?.(shownRevision);
   }, [onShownRevision, shownRevision]);

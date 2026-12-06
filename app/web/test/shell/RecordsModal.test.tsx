@@ -101,6 +101,36 @@ describe('RecordsModal', () => {
     expect(onClose).toHaveBeenCalledWith('3');
   });
 
+  it('modal_close_sends_the_drawn_revision_when_a_newer_one_fails_to_draw', async () => {
+    const { port, onClose, rerender } = mount();
+    await waitFor(() => expect(port.sends).toHaveLength(1));
+    act(() => port.sends[0]?.resolve(content('3')));
+    await waitFor(() => expect(document.querySelector('[data-view-state="current"]')).not.toBeNull());
+    rerender(summary('4', 'Findings'));
+    await waitFor(() => expect(port.sends).toHaveLength(2));
+    // Revision 4 comes without records, so it can't be drawn: revision 3 stays on screen.
+    act(() => port.sends[1]?.resolve({ ...content('4'), descriptor: null, result: null }));
+    await waitFor(() =>
+      expect(screen.getByRole('alert').textContent).toBe(
+        "Couldn't draw the newer result: The host sent no records for this panel.",
+      ),
+    );
+    // The host is told revision 4 failed to draw, but Close names revision 3, the one the user sees.
+    await waitFor(() => expect(port.reports.map((r) => [r.report.revision, r.report.status])).toContainEqual(['4', 'render_failed']));
+    expect(document.querySelector('.records-log-line')?.textContent).toContain('hello');
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onClose).toHaveBeenLastCalledWith('3');
+  });
+
+  it('modal_close_falls_back_to_the_listed_revision_when_nothing_ever_drew', async () => {
+    const { port, onClose } = mount();
+    await waitFor(() => expect(port.sends).toHaveLength(1));
+    act(() => port.sends[0]?.resolve({ ...content('3'), descriptor: null, result: null }));
+    await waitFor(() => expect(document.querySelector('[data-view-state="render-failed"]')).not.toBeNull());
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(onClose).toHaveBeenLastCalledWith('3');
+  });
+
   it('modal_close_stays_on_the_shown_revision_while_a_log_is_paused', async () => {
     const { port, onClose, rerender } = mount();
     await waitFor(() => expect(port.sends).toHaveLength(1));
