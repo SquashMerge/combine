@@ -40,6 +40,11 @@ export interface DataView {
   content: boolean;
   /** The partial-result and "showing first" lines, as status lines. */
   notices: string[];
+  /**
+   * A newer result or revision is being pulled or drawn while this one stays shown. The header
+   * says so beside the age; nothing is added above the content, so the content never moves.
+   */
+  pending: boolean;
 }
 
 /** The `error.code`s of a plugin panel whose plugin this host can't run. */
@@ -72,7 +77,8 @@ export function shownError(message: string): string {
 
 const UNTRUSTED_COPY = "This panel's loader isn't approved on this host.";
 const DROPPED_COPY = 'The result was dropped to save memory; it comes back at the next refresh.';
-const NEWER_LOADING_COPY = 'Loading a newer result…';
+/** What the header says, after a `·`, while a newer result or revision is pulled or drawn. */
+export const PENDING_COPY = 'loading newer…';
 const LOADED_ROWS_COPY = 'Filters and sort apply to the loaded rows only.';
 
 function base(state: DataViewState, overrides: Partial<DataView> = {}): DataView {
@@ -86,6 +92,7 @@ function base(state: DataViewState, overrides: Partial<DataView> = {}): DataView
     greyed: false,
     content: false,
     notices: [],
+    pending: false,
     ...overrides,
   };
 }
@@ -124,36 +131,38 @@ function staticView(state: DataState, entry: PanelEntry, id: string, nowMs: numb
       word: 'Failed',
       lines: marked.error === null ? [] : [{ text: marked.error, alert: true }],
     });
-  const keptRendered = state.view.shown?.status === 'rendered';
-  const kept = (line: DataLine): DataView =>
+  // A revision that drew is on screen, and stays while a newer one is pulled, drawn or fails.
+  const kept = state.view.drawn !== null;
+  const shown = (overrides: Partial<DataView> = {}): DataView =>
     base('current', {
       glyph: 'check',
       word: 'Current',
       detail: age(state.meta?.asOf ?? null, nowMs),
       content: true,
       notices: noticesOf(state.meta, null),
-      lines: [line],
+      ...overrides,
     });
   switch (viewState(state.view, entry)) {
     case 'rendered':
-      return base('current', {
-        glyph: 'check',
-        word: 'Current',
-        detail: age(state.meta?.asOf ?? null, nowMs),
-        content: true,
-        notices: noticesOf(state.meta, null),
-      });
+      return shown();
     case 'render_failed':
+      if (kept) {
+        return shown({
+          lines: [{ text: `Couldn't draw the newer result: ${state.view.shown?.error?.message ?? ''}`, alert: true }],
+        });
+      }
       return failure('render-failed');
     case 'failed':
       return failure('failed');
     case 'fetch_failed':
-      if (keptRendered) {
-        return kept({ text: `Couldn't load the newer result: ${state.view.fetchFailed?.message ?? ''}`, alert: true });
+      if (kept) {
+        return shown({
+          lines: [{ text: `Couldn't load the newer result: ${state.view.fetchFailed?.message ?? ''}`, alert: true }],
+        });
       }
       return failure('fetch-failed');
     default:
-      return keptRendered ? kept({ text: NEWER_LOADING_COPY, alert: false }) : base('loading', LOADING);
+      return kept ? shown({ pending: true }) : base('loading', LOADING);
   }
 }
 
@@ -168,21 +177,27 @@ function describing(drawn: DrawnResult, announcement: ResultAnnouncement | null,
 }
 
 /**
- * What the panel says of a newer announced result while an older one stays drawn: that it is
- * being pulled, or why its pull failed. Nothing once it is drawn, or when the daemon dropped it.
+ * Where a newer announced result stands while an older one stays drawn: being pulled or drawn
+ * (`pending`, said in the header), or failed to load (a line). Neither once it is drawn, or when
+ * the daemon dropped it.
  */
-function replacementLines(state: DataState, drawn: DrawnResult, announcement: ResultAnnouncement): DataLine[] {
+function replacement(
+  state: DataState,
+  drawn: DrawnResult,
+  announcement: ResultAnnouncement,
+): Pick<DataView, 'lines' | 'pending'> {
   const { resultId } = announcement;
   const { session } = state;
-  if (drawn.resultId === resultId && drawn.session === session) return [];
+  if (drawn.resultId === resultId && drawn.session === session) return { lines: [], pending: false };
   const { fetching, rendering, failed } = state.plugin;
   if (failed !== null && failed.resultId === resultId && failed.session === session) {
-    return [{ text: `Couldn't load the newer result: ${failed.message}`, alert: true }];
+    const what = failed.stage === 'draw' ? 'draw' : 'load';
+    return { lines: [{ text: `Couldn't ${what} the newer result: ${failed.message}`, alert: true }], pending: false };
   }
-  const pulling =
+  const pending =
     (fetching !== null && fetching.resultId === resultId && fetching.session === session) ||
     (rendering !== null && rendering.resultId === resultId && rendering.drawn.session === session);
-  return pulling ? [{ text: NEWER_LOADING_COPY, alert: false }] : [];
+  return { lines: [], pending };
 }
 
 function pluginView(
@@ -214,13 +229,12 @@ function pluginView(
       return base('missing-plugin', { glyph: 'square', word: 'Plugin missing', lines });
     }
     if (announcement !== null && drawn !== null) {
+      const newer = replacement(state, drawn, announcement);
       return base('last-run-failed', {
         glyph: 'cross',
         word: 'Last run failed',
-        lines: [
-          { text: `Couldn't refresh: ${message ?? 'the last run failed'}`, alert: true },
-          ...replacementLines(state, drawn, announcement),
-        ],
+        lines: [{ text: `Couldn't refresh: ${message ?? 'the last run failed'}`, alert: true }, ...newer.lines],
+        pending: newer.pending,
         greyed: true,
         content: true,
         notices: noticesOf(drawn.meta, describing(drawn, announcement, state.session)),
@@ -255,11 +269,11 @@ function pluginView(
     return base('loading', LOADING);
   }
   const described = describing(drawn, announcement, state.session);
-  const stale = isStale(described.mark, plugin.refresh?.intervalSecs ?? null, described.asOfMs, nowMs);
+  const stale = isStale(described.mark, plugin.refresh?.intervalSecs ?? null, described.finishedMs, nowMs);
   const common = {
     content: true,
     notices: noticesOf(drawn.meta, described),
-    lines: replacementLines(state, drawn, announcement),
+    ...replacement(state, drawn, announcement),
   };
   const ago = `· ${updatedAgo(described.asOfMs, nowMs)}`;
   if (stale) return base('stale', { glyph: 'dashed-ring', word: 'Stale', detail: ago, ...common });

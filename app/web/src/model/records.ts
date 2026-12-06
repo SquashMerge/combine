@@ -285,15 +285,25 @@ export function updatedAgo(asOfMs: number, nowMs: number): string {
   return `updated ${agoText(asOfMs, nowMs)}`;
 }
 
-/** A failed last run, or an interval panel whose result is older than its interval. */
+/** The least time past its interval before an interval panel's result reads stale. */
+export const STALE_GRACE_MIN_MS = 30_000;
+
+/**
+ * A failed last run, or an interval panel whose result is overdue: now is at least the interval,
+ * plus a grace of half the interval and at least {@link STALE_GRACE_MIN_MS}, after `finishedMs`,
+ * the end of the run that made it. The daemon starts the next run an interval after that end, so
+ * the grace covers that run, its pull and its draw, and a refresh on time never reads stale.
+ */
 export function isStale(
   mark: 'current' | 'failed',
   intervalSecs: number | null,
-  asOfMs: number,
+  finishedMs: number,
   nowMs: number,
 ): boolean {
   if (mark === 'failed') return true;
-  return intervalSecs !== null && nowMs - asOfMs >= intervalSecs * 1000;
+  if (intervalSecs === null) return false;
+  const intervalMs = intervalSecs * 1000;
+  return nowMs - finishedMs >= intervalMs + Math.max(STALE_GRACE_MIN_MS, intervalMs / 2);
 }
 
 const NOTICE_SOURCES = 5;

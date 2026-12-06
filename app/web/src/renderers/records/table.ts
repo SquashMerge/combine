@@ -44,6 +44,11 @@ export const UNMEASURED_ROWS = 40;
 const UNMEASURED_PAGE = 10;
 /** What a fitted column adds to its header's text: room for the sort mark, funnel and padding. */
 const HEADER_ROOM = 48;
+/**
+ * Every focus the table moves: it never scrolls to the control, so a refresh can't move the
+ * scroller. A keyboard move scrolls the row into view itself first (`ensureVisible`).
+ */
+const NO_SCROLL: FocusOptions = { preventScroll: true };
 
 interface TableOptions {
   onOpen: (url: string) => void;
@@ -132,11 +137,13 @@ export function drawTable(
   let shownAt: number[] = [];
   let templateText = '';
   let disposed = false;
+  /** The rows last painted, by row identity, each with what its cells show. */
+  let rowNodes = new Map<string, { node: HTMLElement; shows: string }>();
 
   function focusById(container: Element, id: string): boolean {
     for (const node of container.querySelectorAll<HTMLElement>('[data-focus-id]')) {
       if (node.getAttribute('data-focus-id') === id) {
-        node.focus();
+        node.focus(NO_SCROLL);
         return true;
       }
     }
@@ -250,7 +257,7 @@ export function drawTable(
       open.button.setAttribute('aria-expanded', 'true');
     }
     // A focused header whose column went hands the focus to the free-text box.
-    if (focused !== null && !focusById(head, focused)) filter.focus();
+    if (focused !== null && !focusById(head, focused)) filter.focus(NO_SCROLL);
   }
 
   function popoverData(column: Column): FilterData {
@@ -267,7 +274,7 @@ export function drawTable(
     const header = headers.find((h) => h.column.id === closing.columnId);
     header?.button.setAttribute('aria-expanded', 'false');
     closing.dispose();
-    if (restoreFocus) header?.button.focus();
+    if (restoreFocus) header?.button.focus(NO_SCROLL);
   }
 
   function togglePopover(id: string): void {
@@ -313,7 +320,7 @@ export function drawTable(
     chooser = null;
     columnsButton.setAttribute('aria-expanded', 'false');
     closing.dispose();
-    if (restoreFocus) columnsButton.focus();
+    if (restoreFocus) columnsButton.focus(NO_SCROLL);
   }
 
   function toggleChooser(): void {
@@ -345,7 +352,7 @@ export function drawTable(
     if (column === undefined) {
       const hadFocus = popover.hasFocus();
       closePopover(false);
-      if (hadFocus) filter.focus();
+      if (hadFocus) filter.focus(NO_SCROLL);
       return;
     }
     popover.update(column, popoverData(column));
@@ -364,15 +371,23 @@ export function drawTable(
     return height === 0 ? UNMEASURED_PAGE : Math.max(1, Math.floor(height / ROW_HEIGHT) - 1);
   }
 
-  function rowElement(position: number): HTMLElement {
-    const index = order[position] as number;
+  /** Everything a row's node shows apart from its place: equal for two rows that draw the same. */
+  function rowShows(index: number): string {
+    const row = draw.rows[index] as TableRow;
+    const cells = shownAt.map((c) => {
+      const cell = row.cells[c];
+      if (cell === undefined) return null;
+      const title = cell.kind === 'time' && cell.time !== null ? cell.text : null;
+      if (cell.state !== null) return [cell.kind, cell.state.shape, cell.state.tone, cell.state.word, cell.detail, title];
+      return [cell.kind, texts[index]?.[c] ?? '', title];
+    });
+    return JSON.stringify([row.url !== null, cells]);
+  }
+
+  function buildRow(index: number): HTMLElement {
     const row = draw.rows[index] as TableRow;
     const node = el('div', row.url === null ? 'records-row' : 'records-row records-row-link');
     node.setAttribute('role', 'row');
-    node.setAttribute('aria-rowindex', String(position + 2));
-    node.dataset.position = String(position);
-    node.tabIndex = position === active ? 0 : -1;
-    node.style.top = `${position * ROW_HEIGHT}px`;
     for (const c of shownAt) {
       const cell = row.cells[c];
       if (cell === undefined) continue;
@@ -383,6 +398,27 @@ export function drawTable(
       if (cell.kind === 'time' && cell.time !== null) node2.title = cell.text;
       node.append(node2);
     }
+    return node;
+  }
+
+  /**
+   * The node for the row at `position`: the one last painted for the same row when it still shows
+   * the same, else a new one. Either way it is placed and marked for `position`.
+   */
+  function rowElement(position: number, painted: Map<string, { node: HTMLElement; shows: string }>): HTMLElement {
+    const index = order[position] as number;
+    const identity = draw.keys[index] ?? `#${index}`;
+    const shows = rowShows(index);
+    const last = rowNodes.get(identity);
+    const node = last !== undefined && last.shows === shows ? last.node : buildRow(index);
+    painted.set(identity, { node, shows });
+    const rowIndex = String(position + 2);
+    if (node.getAttribute('aria-rowindex') !== rowIndex) node.setAttribute('aria-rowindex', rowIndex);
+    if (node.dataset.position !== String(position)) node.dataset.position = String(position);
+    const tabIndex = position === active ? 0 : -1;
+    if (node.tabIndex !== tabIndex) node.tabIndex = tabIndex;
+    const top = `${position * ROW_HEIGHT}px`;
+    if (node.style.top !== top) node.style.top = top;
     return node;
   }
 
@@ -398,15 +434,54 @@ export function drawTable(
       positions.push(active);
       positions.sort((a, b) => a - b);
     }
-    body.replaceChildren(...positions.map(rowElement));
+    const next = new Map<string, { node: HTMLElement; shows: string }>();
+    const nodes = positions.map((position) => rowElement(position, next));
+    rowNodes = next;
+    place(nodes);
     if (!hadFocus) return;
     // With no row left to hold it, the focus goes to the free-text box, still inside the table.
     if (order.length > 0) focusActive();
-    else filter.focus();
+    else filter.focus(NO_SCROLL);
   }
 
+  /**
+   * Puts `nodes` in the body, in their order, with the fewest moves. One row stays where it is and
+   * the others are placed around it: the focused row, else the first row already there. A node that
+   * moves loses the focus and the browser may scroll to it when it gets it back, so the focused row
+   * never moves. An unchanged row keeps its node and its place, so a refresh that changes nothing
+   * touches no row. New rows go in first and the rows that went come out last, so the body is never
+   * empty.
+   */
+  function place(nodes: readonly HTMLElement[]): void {
+    const keep = new Set<Element>(nodes);
+    const neighbour = (node: Element, after: boolean): Element | null => {
+      let at = after ? node.nextElementSibling : node.previousElementSibling;
+      while (at !== null && !keep.has(at)) at = after ? at.nextElementSibling : at.previousElementSibling;
+      return at;
+    };
+    const focused = document.activeElement;
+    const anchor = nodes.findIndex((node) => node === focused && node.parentElement === body);
+    const stays = anchor >= 0 ? anchor : nodes.findIndex((node) => node.parentElement === body);
+    if (stays < 0) body.append(...nodes);
+    else {
+      for (let k = stays + 1; k < nodes.length; k += 1) {
+        const node = nodes[k] as HTMLElement;
+        const before = nodes[k - 1] as HTMLElement;
+        if (neighbour(before, true) !== node) before.after(node);
+      }
+      for (let k = stays - 1; k >= 0; k -= 1) {
+        const node = nodes[k] as HTMLElement;
+        const after = nodes[k + 1] as HTMLElement;
+        if (neighbour(after, false) !== node) after.before(node);
+      }
+    }
+    for (const child of [...body.children]) if (!keep.has(child)) child.remove();
+  }
+
+  /** Focuses the active row, unless it has the focus already, without scrolling: the table keeps its scroll. */
   function focusActive(): void {
-    body.querySelector<HTMLElement>(`[data-position="${active}"]`)?.focus();
+    const row = body.querySelector<HTMLElement>(`[data-position="${active}"]`);
+    if (row !== null && row !== document.activeElement) row.focus(NO_SCROLL);
   }
 
   function ensureVisible(): void {
@@ -482,7 +557,7 @@ export function drawTable(
     const inside = root.contains(document.activeElement);
     filter.value = '';
     change(withoutFilters(view()));
-    if (inside) filter.focus();
+    if (inside) filter.focus(NO_SCROLL);
   });
   scroller.addEventListener('scroll', () => paint(false));
   body.addEventListener('click', (event) => {

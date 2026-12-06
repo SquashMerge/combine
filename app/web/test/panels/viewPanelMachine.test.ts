@@ -206,6 +206,19 @@ describe('viewPanelMachine fetching', () => {
     });
   });
 
+  it('F5 keeps the drawn revision when a newer one fails to draw, and still reports the failure', () => {
+    const run = new Run();
+    run.show('5');
+    expect(run.state.drawn).toBe('5');
+    run.entry(listed('6'));
+    run.send({ kind: 'fetched', token: run.state.fetching?.token ?? 0, content: content('6') });
+    const effects = run.send({ kind: 'rendered', token: run.state.rendering?.token ?? 0, outcome: failOutcome });
+    expect(effects.find((e) => e.kind === 'show')).toBeUndefined();
+    expect(run.state.drawn).toBe('5');
+    expect(run.state.shown).toMatchObject({ revision: '6', status: 'render_failed' });
+    expect(viewState(run.state, listed('6'))).toBe('render_failed');
+  });
+
   it('F7 resets on missing or skipped and clears the content', () => {
     for (const entry of [{ kind: 'missing' }, { kind: 'skipped', reason: 'r' }] as PanelEntry[]) {
       const run = new Run();

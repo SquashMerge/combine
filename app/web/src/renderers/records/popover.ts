@@ -4,6 +4,9 @@ import { EMPTY_VALUE, VALUE_LIST_MAX, offersContains } from '../../model/tableVi
 import type { ValueList } from '../../model/tableView';
 import { el, stateNode } from './dom';
 
+/** A focus a refresh restores: it never scrolls, so the table and the list keep their scroll. */
+const NO_SCROLL: FocusOptions = { preventScroll: true };
+
 interface MountOptions {
   /** The table root the popover sits in. */
   root: HTMLElement;
@@ -240,10 +243,10 @@ export function openFilterPopover(options: FilterPopoverOptions): FilterPopover 
       list.scrollTop = scrollTop;
       if (hadFocus) {
         const held = choices.find((choice) => choice.value === current) ?? choices[0];
-        (held?.node ?? fallback()).focus();
+        (held?.node ?? fallback()).focus(NO_SCROLL);
       } else if (inside && !node.contains(document.activeElement)) {
         // The focused control went with the column's old kind; keep the focus in the dialog.
-        fallback().focus();
+        fallback().focus(NO_SCROLL);
       }
     });
     none.hidden = entries.length > 0;
@@ -314,14 +317,28 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
     return target !== null && node.contains(target) ? target.getAttribute('data-focus-id') : null;
   }
 
-  function focusById(id: string): boolean {
+  /** Focuses the enabled control with this focus ID without scrolling; it is null when there is none. */
+  function focusById(id: string): HTMLElement | null {
     for (const control of list.querySelectorAll<HTMLElement>('[data-focus-id]')) {
       if (control.getAttribute('data-focus-id') !== id) continue;
-      if (control instanceof HTMLButtonElement && control.disabled) return false;
-      control.focus();
-      return true;
+      if (control instanceof HTMLButtonElement && control.disabled) return null;
+      control.focus(NO_SCROLL);
+      return control;
     }
-    return false;
+    return null;
+  }
+
+  /**
+   * Scrolls the list, and nothing around it, just enough to show `control`: a moved column's button
+   * stays in sight, while the table and the page keep their scroll.
+   */
+  function reveal(control: HTMLElement): void {
+    const box = list.getBoundingClientRect();
+    const top = box.top + list.clientTop;
+    const bottom = top + list.clientHeight;
+    const at = control.getBoundingClientRect();
+    if (at.top < top) list.scrollTop -= top - at.top;
+    else if (at.bottom > bottom) list.scrollTop += at.bottom - bottom;
   }
 
   function moveButton(choice: ColumnChoice, direction: -1 | 1, enabled: boolean): HTMLButtonElement {
@@ -352,7 +369,7 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
       best = control;
       distance = Math.abs(i - index);
     });
-    (best ?? node).focus();
+    (best ?? node).focus(NO_SCROLL);
   }
 
   function render(choices: readonly ColumnChoice[]): void {
@@ -385,9 +402,12 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
         }),
       );
       if (wanted !== null && held !== null) {
+        // An explicit move: the focus follows the moved column, and the list scrolls to keep it in
+        // sight. A passive refresh below only puts the focus back, and the list keeps its scroll.
         const same = `${wanted.direction < 0 ? 'up' : 'down'}:${wanted.id}`;
         const other = `${wanted.direction < 0 ? 'down' : 'up'}:${wanted.id}`;
-        if (!focusById(same)) focusById(other);
+        const control = focusById(same) ?? focusById(other);
+        if (control !== null) reveal(control);
       } else if (held !== null) {
         focusById(held);
       }

@@ -15,7 +15,13 @@ export interface MachineState {
   fetching: { token: number; revision: DecimalU64; session: number } | null;
   fetchFailed: { revision: DecimalU64; session: number; message: string } | null;
   rendering: { token: number; revision: DecimalU64 } | null;
+  /** The revision whose render is reported: the last one drawn, or that failed to draw. */
   shown: Shown | null;
+  /**
+   * The revision on screen: the last one that drew. A revision that fails to draw after it leaves it
+   * there, below the failure, so a good draw is never blanked.
+   */
+  drawn: DecimalU64 | null;
   /** The host session in which the shown revision's report was accepted. */
   reportedSession: number | null;
   reportInFlight: { revision: DecimalU64; session: number } | null;
@@ -56,6 +62,7 @@ export function initialState(): MachineState {
     fetchFailed: null,
     rendering: null,
     shown: null,
+    drawn: null,
     reportedSession: null,
     reportInFlight: null,
     reportBlockedSession: null,
@@ -169,13 +176,15 @@ export function decide(state: MachineState, input: Input): Decision {
     case 'rendered': {
       const { rendering } = state;
       if (rendering?.token !== input.token) return { state, effects }; // F6
-      // F5
+      // F5: a failure is reported and said, but blanks only a panel with nothing drawn to keep.
       const shown = shownFrom(rendering.revision, input.outcome);
-      effects.push({ kind: 'show', fragment: input.outcome.ok ? input.outcome.fragment : null });
+      if (input.outcome.ok) effects.push({ kind: 'show', fragment: input.outcome.fragment });
+      else if (state.drawn === null) effects.push({ kind: 'show', fragment: null });
       const next: MachineState = {
         ...state,
         rendering: null,
         shown,
+        drawn: input.outcome.ok ? rendering.revision : state.drawn,
         reportedSession: null,
         reportBlockedSession: null,
       };

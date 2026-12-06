@@ -200,6 +200,7 @@ function mount(entry: PanelEntry) {
 }
 
 const state = (section: HTMLElement) => section.getAttribute('data-view-state');
+const pending = (section: HTMLElement) => section.querySelector('.data-panel-pending')?.textContent;
 const staticEntry = (revision: string): PanelEntry => ({ kind: 'listed', summary: staticSummary(revision) });
 
 async function shownPlugin(first: PanelResultContent, id = '5') {
@@ -225,7 +226,7 @@ describe('a data panel refreshing', () => {
     const seen = watch(mounted.section());
     mounted.rerender(pluginEntry('6'));
     await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
-    expect(mounted.section().textContent).toContain('Loading a newer result…');
+    expect(pending(mounted.section())).toBe('· loading newer…');
     expect(mounted.section().textContent).toContain('line 1');
     act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', 3)));
     await waitFor(() => expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(3));
@@ -266,9 +267,9 @@ describe('a data panel refreshing', () => {
       const seen = watch(mounted.section());
       mounted.rerender(staticEntry('4'));
       await waitFor(() => expect(mounted.port.sends).toHaveLength(2));
-      expect(mounted.section().textContent).toContain('Loading a newer result…');
+      expect(pending(mounted.section())).toBe('· loading newer…');
       act(() => mounted.port.sends[1]?.resolve({ ...first, revision: '4' as DecimalU64 }));
-      await waitFor(() => expect(mounted.section().textContent).not.toContain('Loading a newer result…'));
+      await waitFor(() => expect(pending(mounted.section())).toBe(''));
       expectKept(seen, mounted.section(), rows);
     }
   });
