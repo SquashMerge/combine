@@ -1,10 +1,26 @@
-# Combine — Spec (rev 89)
+# Combine — Spec (rev 90)
 
 Updated 2026-12-06
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 89 (#217: the view-language core):**
+
+- **The view language's form** (The view language). V1 #217 fixes it, as A0 left it to: a node is an object whose `node` member names it, and an action one whose `type` does. The core nodes are `stack`, `row`, `section`, `empty`, `list`, `table`, `fields`, `markdown`, `text`, `badge`, `chips`, `time` and `link`, each with a closed set of members (Node members). The view check recognizes `tabs`, `diff`, `chart`, `log`, `avatar` and `image` and refuses them as not supported yet; `diff` comes with V6 #233.
+- **Bindings.** A binding that starts with `/` is a pointer; any other is a template, whose substitutions are `{pointer:formatter(argument)|default}`, each part after the pointer optional, with `\` escaping `{ } \ | : / ( )`. Pointers walk own members only. An absent value or `null` shows as empty text, `true` and `false` as `yes` and `no`, a number in ECMAScript's shortest form, and an object or a list is an error unless `join` shows the list; a default replaces empty text. The outputs of `time`, `relative` (the records table's age text), `number`, `bytes`, `join` and `truncate` are fixed, and the clock and the zone are the binder's inputs, never read from the environment.
+- **Item contexts.** A `list` or `table` iterates the result's records, or the list at its `items` pointer, which a collection inside an item template must name. Inside an item template, pointers are relative to the item, and nothing outside it is reachable.
+- **`empty` is a member.** Every node but `empty` takes an `empty` node, drawn instead of the node when it has no data: a collection with no items, or a result with no records. A view's `empty` node is its root's.
+- **Actions and triggers.** `select { value }`, `open_url { url }`, `copy { value }`, `set_state { key, value }` and `refresh`, 1 to 8 per trigger. `on` holds `click`, `double_click`, `context_menu`, `key` (key names such as `Ctrl+c`) and `appear` and `disappear` (`{ do, threshold, dwell_ms }`: a fraction from 0 to 1, default 0.5, and 0 to 60,000 ms, default 0). Every node but `empty` and `link` takes `on`; on `list` and `table` it applies to each item. The view check enforces the gesture-only table.
+- **Reserved.** The node members `tooltip` (V7 #246), `timer` and `countdown` (V8 #247) and `animate` (V9 #248), and the `emit` action (E4 #245), are recognized and refused, naming the ticket that turns them on. A gesture-only action under `timer` or `countdown` is refused as well, so both errors are reported.
+- **The empty view.** A view that is exactly `{}` is no view: it passes the check, binds to nothing, and the panel is drawn with its record type's default renderer. K1 #215's two placeholder kinds ship it.
+- **Errors.** One shape, `{ at, pointer, message }`: the view check returns every error, `at` `"view"`, in a fixed order; the binder returns its first, `at` `"result"`, with a pointer into the result's records.
+- **The bound tree and the fixtures.** The binder's output is a fixed tree whose bound values are strings; `select` carries a pointer, and the dispatcher reads the value (V4 #226). Binder fixtures are in `app/web/test/fixtures/binder/` and view-check fixtures in `app/web/test/fixtures/view-check/`, plain JSON that V2 #218's daemon test reads unchanged (Conformance fixtures).
+- **Files.** `app/web/src/renderers/view/binder.ts` has no imports; `schema.ts` and `validate.ts` import only it and each other. All three are in the ES2020 subset QuickJS runs, with no DOM, `Date`, `Intl` or locale call (One binder).
+- The example view in `docs/proposals/kinds-and-groups.md` section 2 is illustrative, as it says, and isn't a valid view in this form.
+- **The merged check and binder are the record.** Where the merged, reviewed code and fixtures say more than the first text, SPEC follows them: a `set_state` key is its own kind of member, checked for `[a-z][a-z0-9_]{0,63}` (`must match [a-z][a-z0-9_]{0,63}`), and a non-object `on`, `key` map, visibility trigger, `tones`, column or field is `must be an object`. An absent or `null` `chips` value gives no chips and its `null` elements are left out. `schema.ts` takes only types from `binder.ts`; the defaults are the binder's.
+- No protocol, wire or daemon change.
 
 **Changes from rev 88 (#290: re-order spaces, collapse hosts):**
 
@@ -2006,9 +2022,9 @@ A panel kind is a data contract that several services can fill. The kind fixes t
 - **Kind is optional.** Step 1 runs only when the panel declares a kind or its loader a record type. A panel that names a single renderer, such as a Mermaid diagram, has no record schema and starts at step 3.
 - **Errors.** A failure at any step is an error on the panel, with the step and the JSON pointer. It is never a broken view.
 - **Where each step runs.** With M4 (K1 #215, V2 #218), step 1 runs in the daemon's isolate: after `load` returns, the run harness calls the daemon's Rust schema validator as a host function, which the loader's code can't reach, for every record type (K1 #215), and the text it validates is the run's result. It checks each record of a bare array, or of an envelope whose `type` is the run's record type, and reports the first record its schema refuses as `invalid_output` with the record's index and pointer, before any other fault the checks after the run would find. An envelope whose `type` isn't the run's record type, a result over the result caps, and text that isn't JSON are left to the checks after the run. An `onLines` run isn't checked in the isolate; its records are checked after the run. A registry type's result is checked again in Rust after the run, as today, with Combine's own checks (Loader output). The validator is Rust's because QuickJS's RegExp backtracks and the subset's `pattern` must not. Steps 2 and 3 run in the isolate, so validation works with no client attached. The client runs step 2 again to draw.
-- **One binder.** The isolate and the client run the same binder: one pure, generic implementation of pointer resolution, item contexts, defaults and formatters. It ships as a single TypeScript module, compiled for the isolate and imported by the client. The source is `app/web/src/renderers/view/binder.ts`, one file with no imports (V1 #217). `tools/build-binder` compiles it with `app/web`'s TypeScript compiler into `crates/combined/src/adapters/loader/vendor/binder.js`, which is committed like Pele and embedded by the loader adapter (V2 #218), so the daemon never reads `app/web/`. `tools/build-binder --check` runs in `./tools/verify`.
-  - A set of conformance fixtures pins its behaviour, so the two sides can't drift. Each fixture gives a view, records and the expected bound tree, and includes nested lists such as an issue's comments. The fixtures live in `app/web/test/fixtures/binder/`, read by the web tests and, as data, by a daemon test.
-- **Checking the view itself.** A kind's `view` (nodes, actions, bindings) is validated against the view-language schema in the isolate when the daemon loads the kind. An unknown node or action is a kind error. A plugin kind whose view fails makes its plugin `plugin_unavailable`, naming the kind, and other plugins' panels that fill it get `kind_missing`; Rust (the daemon and `combine`) checks the rest at install.
+- **One binder.** The isolate and the client run the same binder: one pure, generic implementation of pointer resolution, item contexts, defaults and formatters. It ships as a single TypeScript module, compiled for the isolate and imported by the client. The source is `app/web/src/renderers/view/binder.ts`, one file with no imports, not even of types (V1 #217). Its siblings `schema.ts`, the nodes, actions and triggers as data, and `validate.ts`, the view check (`validateView`), import only `binder.ts` and each other. All three are written in the ES2020 subset QuickJS runs, with no DOM, `Date`, `Intl` or locale call: the clock and the zone are the binder's inputs (The view language, Bindings). `tools/build-binder` compiles it with `app/web`'s TypeScript compiler into `crates/combined/src/adapters/loader/vendor/binder.js`, which is committed like Pele and embedded by the loader adapter (V2 #218), so the daemon never reads `app/web/`. `tools/build-binder --check` runs in `./tools/verify`.
+  - A set of conformance fixtures pins its behaviour, so the two sides can't drift. Each fixture gives a view, records, the clock and the zone, and the expected bound tree or error, and they include nested lists such as an issue's comments. The fixtures live in `app/web/test/fixtures/binder/`, read by the web tests and, as data, by a daemon test; the view check's own fixtures live in `app/web/test/fixtures/view-check/` (The view language, Conformance fixtures).
+- **Checking the view itself.** A kind's `view` (nodes, actions, bindings) is validated against the view-language schema in the isolate when the daemon loads the kind (The view language, Checking a view). An unknown node or action is a kind error, as is every other error the view check reports. A plugin kind whose view fails makes its plugin `plugin_unavailable`, naming the kind, and other plugins' panels that fill it get `kind_missing`; Rust (the daemon and `combine`) checks the rest at install.
 - **Rust interprets every schema Combine checks.**
   - record schemas, through the isolate's host validator and, for registry types, again after the run;
   - `selection.schema`, on arrival;
@@ -2079,21 +2095,84 @@ A view is a JSON tree of built-in nodes, rendered by the client's React componen
 | Data | `fields` (label → value pairs), `table`, `list` (an item template repeated per record), `markdown`, `diff`, `chart`, `log` |
 | Pieces | `text`, `badge` (value → tone mapping), `chips` (a string list), `time` (absolute or relative), `link`, `avatar`, `image` (`data:` URLs only; see the action dispatcher) |
 
+A node is a JSON object whose `node` member names it. The core nodes are those that list and detail views need: `stack`, `row`, `section`, `empty`, `list`, `table`, `fields`, `markdown`, `text`, `badge`, `chips`, `time` and `link` (V1 #217). The view check recognizes `tabs`, `diff`, `chart`, `log`, `avatar` and `image` and refuses them as not supported yet; `diff` comes with V6 #233.
+
+*Node members*
+
+A member's value is one of these:
+- **binding**: a string, a pointer when it starts with `/` and a template otherwise (Bindings);
+- **pointer**: a string that is an RFC 6901 pointer, `""` or starting with `/`, and never a template;
+- **text**: a literal string, never bound;
+- **node**, **nodes** (a list of nodes), or **piece**: a `text`, `badge`, `chips`, `time` or `link` node;
+- **tone**: `neutral`, `info`, `success`, `warning`, `danger` or `muted` (Theming).
+
+| Node | Required members | Optional members (default) |
+|---|---|---|
+| `stack` (vertical) | `children`: nodes | `on`, `empty` |
+| `row` (horizontal) | `children`: nodes | `on`, `empty` |
+| `section` | `title`: binding; `children`: nodes | `collapsible`: boolean (`true`); `on`, `empty` |
+| `empty` | `text`: text | none |
+| `list` | `item`: node, the item template | `items`: pointer to the list to iterate (the result's records), required inside an item template; `paging`: `"button"` or `"infinite"` (`"button"`); `on`, applied to each item; `empty` |
+| `table` | `columns`: a list of columns | `items`, `paging`, `on` (applied to each row) and `empty`, as for `list` |
+| `fields` | `fields`: a list of fields | `on`, `empty` |
+| `markdown` | `value`: binding | `on`, `empty` |
+| `text` | `value`: binding | `tone` (`neutral`); `on`, `empty` |
+| `badge` | `value`: binding | `tones`: an object from text to tone (`{}`); `tone`, for text with no entry (`neutral`); `on`, `empty` |
+| `chips` | `value`: pointer to a list; an absent or `null` value gives no chips, and `null` elements are left out | `on`, `empty` |
+| `time` | `value`: pointer to a time | `format`: `"relative"`, `"datetime"` or `"date"` (`"relative"`); `on`, `empty` |
+| `link` | `label`: binding; `url`: pointer | `empty`. A click on it runs `open_url` with its `url` (V4 #226), so it takes no `on` |
+
+- A column is `{ label: text, cell: piece, sort?: pointer, filter?: boolean }`. `sort` declares the column sortable by that value, relative to the row; `filter` (default `false`) declares it filterable on its cell's text (Collections).
+- A field is `{ label: text, value: piece }`.
+- `empty` holds an `empty` node, drawn instead of its node when the node has no data: a `list` or `table` with no items, or any node bound while the result holds no records. A view's `empty` node (Selection contract) is its root's `empty`. An `empty` node anywhere else is an error.
+- `children`, `fields` and `columns` may be empty lists.
+- Every node also has the reserved members `tooltip`, `animate`, `timer` and `countdown` (Animation, Timers, Tooltips). Any other member is an error.
+
 *Bindings*
 - Values are JSON pointers into the record (`/title`, `/ref/id`), or small templates (`"{/ref/id} · {/native_state}"`). There is no expression language beyond pointer substitution, defaults (`{/native_priority|none}`) and the formatters `time`, `relative`, `number`, `bytes`, `join` and `truncate`.
-- A list or table iterates records. Inside an item template, pointers are relative to that item.
+- **Pointer or template.** A binding that starts with `/` is one pointer, the whole string, in which only `~0` (`~`) and `~1` (`/`) are escapes. Any other binding is a template; one that should start with a literal `/` starts with `\/`.
+- **Templates.** Text outside braces is literal. A substitution is `{pointer:formatter(argument)|default}`:
+  - the pointer is `""`, the whole context, or starts with `/`, and runs to the first unescaped `:`, `|` or `}`;
+  - `:formatter`, at most one, names a formatter, followed by `(argument)` where it takes one, the argument running to the first unescaped `)`;
+  - `|default` runs to the closing brace and is literal text.
+  - A backslash escapes the next character, which must be one of `{ } \ | : / ( )`, anywhere in a template. In a pointer, a key containing one of them is written with its backslash (`{/ext/jira\:sprint}`); the template's escapes are removed before the pointer's `~0` and `~1` are read.
+  - An unclosed `{`, a `}` with no `{`, a `{` inside a substitution, a backslash before any other character or at the end, an unknown formatter, text after a formatter, or a bad argument is an error of the view check.
+- **Resolving a pointer.** It walks own members only: an object member the object itself holds, so `/__proto__` and `/constructor` find only members of those names, and an array index written in decimal without leading zeros, below the length. A missing member, `-`, an index out of range, `length`, or a step through a string, number, boolean or `null` gives nothing: the value is absent.
+- **Text.** A substitution, or a pointer binding, becomes text in four steps:
+  1. An absent value or `null` gives empty text, and no formatter runs.
+  2. A formatter gives its output (below).
+  3. Without one, a string is itself; a number is ECMAScript's shortest form (`String(n)`: `0.1`, `1e+21`, and `-0` as `0`); `true` is `yes` and `false` is `no`; an object or a list is a binder error, since only `join` shows a list.
+  4. A default replaces empty text.
+
+  A template's text is its parts in order. A bound string is never read again as a template, an action or markup.
+- **Formatters.** A value of a type a formatter doesn't take is a binder error.
+  - `time`: an RFC 3339 time (`T`, `t` or a space between date and time; a date that exists, hours `00` to `23`, minutes and seconds `00` to `59`; an optional fraction; `Z`, `z` or `±hh:mm`) or epoch milliseconds (a number within ±8.64 × 10¹⁵), shown in the zone as `YYYY-MM-DD HH:MM`; `time(date)` shows `YYYY-MM-DD`.
+  - `relative`: the same values, as the records table's age text: `just now` under a minute, a future time included; `N min ago` under an hour; `N h ago` under 48 hours; else `N d ago`; N rounded down.
+  - `number`: a number, rounded half away from zero on its exact value (as ECMAScript's `toFixed`) to at most three decimals with trailing zeros dropped, its integer part grouped by `,` in threes (`1,234,567.891`); `number(N)`, N a digit from 0 to 6, shows exactly N decimals. A result whose digits are all zeros has no sign; a magnitude of 10²¹ or more is shown as `String(n)`.
+  - `bytes`: a number, 0 or more: under 1,024 as a whole number of `B` (`512 B`), else with one decimal in `KiB`, `MiB`, `GiB`, `TiB`, `PiB` or `EiB`, a trailing `.0` dropped (`1.5 KiB`, `2 MiB`); a value that rounds to 1,024 of a unit is shown in the next (`1048575` is `1 MiB`).
+  - `join`: a list of strings, numbers, booleans and `null`s, each shown as text, `null`s left out, joined by `, ` or by the argument (`join( · )`).
+  - `truncate(N)`: N from 1 to 10,000; the text of a string, number or boolean, cut to N − 1 code points and `…` when it has more than N, so never inside a surrogate pair.
+- **Clock and zone.** The binder's inputs are `now_ms`, the clock in epoch milliseconds, which `relative` reads, and `zone`, minutes east of UTC, which `time` reads: a fixed offset (the fixtures) or a function from an instant to its offset (the client, so a summer time shows its summer offset). It reads neither from the environment and uses no `Date`, `Intl` or locale call, so the isolate and the client agree.
+- **Item contexts.** A list or table iterates records: without `items`, the result's records; with it, the list at that pointer, an absent value or `null` being no items. Inside an item template, pointers are relative to that item, and nothing outside it is reachable: a nested list names its items from its own item (`/comments`, then `/replies`), and a collection inside an item template must have `items`. Outside every item template, pointers are relative to the result's first record.
 
 *Actions* (`on: { click, double_click, context_menu, key: { "Enter": ... } }`)
 
-An action is one of a closed set:
+An action is an object whose `type` names one of a closed set:
 - `select { value: <pointer> }`: sets the kind's selection key. It is validated by the selection contract.
 - `open_url { url: <pointer> }`: opened by the host in the system browser. The webview never navigates.
-- `set_state { key, value }`: view-local state, per client. Examples: expanding a row, switching a tab.
-- `refresh`: requests a new run of this panel. It is subject to the refresh policy.
-- `copy { value }`: copies to the clipboard.
-- `emit { topic, payload }` (E4 #245): emits a plugin topic that the shipping plugin declares with `view` among its emitters, into the space's bus. It is gesture-only: a timer, countdown or visibility trigger naming it is a validation error. A built-in kind's view emits nothing.
+- `set_state { key, value }`: view-local state, per client. `key` matches `[a-z][a-z0-9_]{0,63}`, and `value` is a binding, stored as its text. Examples: expanding a row, switching a tab.
+- `refresh`: requests a new run of this panel. It is subject to the refresh policy. It takes no arguments.
+- `copy { value }`: copies `value`, a binding, as its text, to the clipboard.
+- `emit { topic, payload }` (E4 #245): emits a plugin topic that the shipping plugin declares with `view` among its emitters, into the space's bus. It is gesture-only: a timer, countdown or visibility trigger naming it is a validation error. A built-in kind's view emits nothing. Until E4 it is reserved, and the view check refuses it.
 
-Several actions can be listed in order. Unknown action types are a validation error.
+Several actions can be listed in order, 1 to 8 for a trigger. Unknown action types are a validation error.
+
+*Triggers*
+- `on` is an object with any of these members:
+  - `click`, `double_click` and `context_menu`: a list of actions;
+  - `key`: an object from key names to lists of actions. A key name is `Ctrl+`, `Alt+`, `Shift+` and `Meta+`, each optional and in that order, then `Enter`, `Space`, `Escape`, `Tab`, `Backspace`, `Delete`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `F1` to `F12`, a lower-case letter or a digit (`Enter`, `Ctrl+c`, `Shift+F2`);
+  - `appear` and `disappear`: `{ do: <a list of actions>, threshold?, dwell_ms? }` (Visibility actions).
+- Every node but `empty` and `link` takes `on`. On a `list` or `table`, `on` applies to each item or row, with pointers relative to it; it is the `on.click` that Enter runs (Collections).
 
 *The action dispatcher* is the one boundary for effects. Built-in nodes, Template `data-action` attributes and the CustomHtml SDK all send actions through it. It runs in the client's trusted host code, outside any view.
 - **Arguments are checked at dispatch.** An action's arguments are validated when it is dispatched, not only when the view is checked.
@@ -2107,7 +2186,7 @@ Several actions can be listed in order. Unknown action types are a validation er
   | `open_url`, `copy`, `select`, `emit` | A direct user gesture only: click, key or context menu |
   | `set_state`, `refresh` | Any trigger, including timers and visibility (see Scheduling) |
 
-  A timer, a countdown or a visibility trigger that names a gesture-only action is a validation error.
+  A timer, a countdown or a visibility trigger that names a gesture-only action is a validation error. The view check enforces it for `appear`, `disappear`, `timer` and `countdown`.
 - **What `open_url` accepts.** `open_url { url }` is a host command in `app/src-tauri`, not routed to a daemon.
   - It refuses an empty URL, whitespace at either end and any C0 control character, without trimming.
   - It parses with the WHATWG URL parser (`url` 2.5.9) and allows only `https:` and `http:`, after the parser lowercases the scheme. Anything else is refused, including `javascript:`, `data:`, `file:` and other app schemes.
@@ -2128,7 +2207,7 @@ Several actions can be listed in order. Unknown action types are a validation er
 Views stay outside the execution manifest, because these rules bound what any view can cause, approved or not.
 
 *Visibility actions* (`on: { appear, disappear }`)
-- Backed by IntersectionObserver, with `threshold` (the visible fraction, default 0.5) and `dwell_ms` (default 0).
+- Written `appear: { do, threshold, dwell_ms }` (or `disappear`), backed by IntersectionObserver: `threshold` is the visible fraction, a number from 0 to 1 (default 0.5), and `dwell_ms` an integer from 0 to 60,000 (default 0). `do` is a list of 1 to 8 actions.
 - They fire once per appearance and are debounced while scrolling.
 - Uses: lazy-loading a section and loading the next page at a list's end.
 - They can trigger only the actions that don't need a user gesture, and they are scheduled as automatic triggers.
@@ -2149,23 +2228,76 @@ Views stay outside the execution manifest, because these rules bound what any vi
 - Named transitions only: `fade`, `slide-up`, `slide-down`, `expand` and `highlight`. `highlight` flashes a value that changed on refresh.
 - They are applied with CSS classes from the app's own stylesheet, so they work under the strict CSP.
 - With `prefers-reduced-motion`, they become instant.
+- Reserved until V9 #248: the view check refuses `animate`.
 
 *Timers*
 - `time` nodes in `relative` mode tick on a shared client clock: every second under a minute, then every minute.
-- `timer { every_ms, do: <action> }` and `countdown { until: <pointer>, then: <action> }` are client-side only:
+- `timer { every_ms, do: <action> }` and `countdown { until: <pointer>, then: <action> }` are node members, client-side only:
   - They pause while the panel is hidden.
   - They can't fire faster than once a second.
   - Whatever they cause is admitted under *Scheduling of automatic triggers* above.
   - They can't open URLs, copy, select or emit.
+  - Both are reserved until V8 #247: the view check refuses them, and reports a gesture-only action under `do` or `then` as a second error.
 - Notices can auto-dismiss after `dismiss_after_ms`.
 
 *Tooltips* (`tooltip: <template>` on any node)
 - They show on hover after a short delay, and on keyboard focus, so they are accessible.
 - They are text only and not interactive. Truncated cells show their full value as a tooltip by default.
+- Reserved until V7 #246: the view check refuses `tooltip`.
 
 *Theming*
 - Nodes take semantic tones (`neutral`, `info`, `success`, `warning`, `danger`, `muted`), not colours. Tones map to the look's CSS variables (Look: themes and fonts), so every theme, light or dark, applies.
 - A view can't set arbitrary colours or fonts.
+
+*Checking a view* (`validateView`, V1 #217)
+- **The empty view.** A view that is exactly `{}` is no view: the check passes it, the binder gives no tree, and the client draws the panel with its record type's default renderer. K1 #215's placeholder kinds ship it. Any other object without `node`, at the root or below, is an error.
+- **Strict.** Nodes, members, triggers, key names, actions and formatters outside the sets above are errors. Names are looked up as own entries only, so `constructor` or `__proto__` is never a node, an action, a formatter or a tone.
+- **Errors.** The check returns every error it finds, each `{ "at": "view", "pointer": <an RFC 6901 pointer into the view>, "message" }`, shown as `the view at <pointer> <message>`, or `the view <message>` at the root. The daemon prefixes `the kind <id>: ` (V2 #218).
+
+  | Error | Pointer | Message |
+  |---|---|---|
+  | Wrong type or value | the value | `must be <what>`, such as `must be a string`, `must be a node object`, `must be a list`, `must be an object` (a non-object `on`, `key`, `tones`, column, field or visibility trigger), `must be an action object`, `must be a list of 1 to 8 actions`, `must be a number from 0 to 1`, `must be an integer from 0 to 60000` (`dwell_ms`), `must be "button" or "infinite"`, `must match [a-z][a-z0-9_]{0,63}` (a `set_state` key) or `must be a tone: neutral, info, success, warning, danger or muted` |
+  | Missing member | the object | `needs <member>`, including `needs node` for an object with no `node` and `needs type` for an action with none; a collection inside an item template with no `items` is `needs items`, at the collection |
+  | Unknown node | its `node` | `names no node the view language has` |
+  | Unsupported node | its `node` | `names <node>, which isn't supported yet`, with ` (V6 #233)` for `diff` |
+  | Node out of place | its `node` | `names empty, which goes only in an empty member`; `names <node>, which isn't a piece (text, badge, chips, time or link)`; `names <node>; an empty member holds an empty node` |
+  | Unknown member | the member | `isn't a member of <a text node, an empty node, a column, a field, a copy action, a visibility trigger, …>` |
+  | Unknown trigger | the member of `on` | `isn't a trigger` |
+  | Bad key name | the member of `key` | `isn't a key name` |
+  | Unknown action | its `type` | `names no action the view language has` |
+  | Reserved member | the member | `is reserved for tooltips (V7 #246)`, `animations (V9 #248)`, `timers (V8 #247)` or `countdowns (V8 #247)` |
+  | Reserved action | its `type` | `names emit, which is reserved for plugin topics (E4 #245)` |
+  | Gesture-only action | the action | `names <action>, which needs a user gesture, and <trigger> isn't one` |
+  | Bad binding | the binding | `isn't a valid pointer: <reason>` or `isn't a valid template: <reason>`, the reason being a parse reason (`has a { with no }`, `has an unknown formatter`, `has text after a formatter`, …) or a formatter argument's (`number takes a digit from 0 to 6`, `relative takes no argument`, `truncate needs a length from 1 to 10000`) |
+
+- **Order.** Depth first. In a node the check reads `node` first, and in an action `type`, and on an error there it goes no further into that object. Then it visits, in UTF-16 code-unit order, the members present together with the required members that are missing, each where its name sorts; list items go in index order. An action is checked for its type, then the gesture rule, then its arguments. A reserved member's content isn't checked, except that the gesture rule runs on the actions under `timer`'s `do` and `countdown`'s `then` (one action or a list).
+- Checks that need the kind, such as `select` in a kind that sets no key or `emit`'s topics, are V2 #218's and the K tickets'.
+
+*The bound tree* (`bindView`, V1 #217)
+- `bindView(view, records, { now_ms, zone })` binds a checked view to a result's records and returns `{ ok: true, tree }`, `tree` being `null` for the empty view, or `{ ok: false, errors: [<the first error>] }`.
+- A binder error is `{ "at": "result", "pointer", "message" }`, its pointer into the result's records, so its first step is the record's index, shown as `the result at <pointer> <message>` (`the result at /0/comments must be a list`). The messages are `must be a list`, `must be a string, number, boolean or null`, `must be an RFC 3339 time or epoch milliseconds`, `must be a number` and `must be a number, 0 or more`. The binder stops at the first, walking depth first: a node's own bindings, then its `on`, then its children, fields, items or rows; an item's template or a row's cells before its `on`; triggers and key names in UTF-16 code-unit order.
+
+  | Node | Bound |
+  |---|---|
+  | `stack`, `row` | `{ node, children, on? }` |
+  | `section` | `{ node, title, collapsible, children, on? }` |
+  | `empty` | `{ node, text }` |
+  | `list` | `{ node, paging, items: [{ at, item, on? }] }` |
+  | `table` | `{ node, paging, columns: [{ label, sort?, filter }], rows: [{ at, cells, on? }] }` |
+  | `fields` | `{ node, fields: [{ label, value }], on? }` |
+  | `markdown` | `{ node, text, on? }` |
+  | `text`, `badge` | `{ node, text, tone, on? }`, a badge's tone being its `tones` entry for the text, else its `tone` |
+  | `chips` | `{ node, texts, on? }`: an absent or `null` value gives `texts: []`; a `null` element is left out (as `join` does), and a string, number or boolean element shows by the Text steps; an object or list element is an error at the element's pointer (`must be a string, number, boolean or null`), and a value that isn't a list is `must be a list` |
+  | `time` | `{ node, format, text, on? }` |
+  | `link` | `{ node, label, url }` |
+
+- A bound `on` has the view's triggers, a visibility trigger as `{ do, threshold, dwell_ms }` with the defaults filled in, and each action bound: `select` as `{ type, value: <the value's pointer into the result> }`, `open_url` as `{ type, url }`, `copy` as `{ type, value }`, `set_state` as `{ type, key, value }` and `refresh` as `{ type }`. `at` is an item's pointer into the result (`/3`, `/0/comments/2`). A node whose `empty` is drawn is replaced by the bound `empty` node; otherwise the `empty` member is left out.
+- **Bound values are strings:** every text, title, label, URL, chip, `at`, `sort` and action argument. Settings copied from the view keep their JSON type, with defaults filled in (`collapsible`, `paging`, `tone`, `format`, `filter`, `threshold`, `dwell_ms`). `select` carries the pointer, not the value: the dispatcher reads the value from the result when it runs (V4 #226), so the bound tree holds only text. A column's `sort` is as written; the client sorts by the value at the row's `at` followed by it.
+
+*Conformance fixtures*
+- **Binder fixtures**, `app/web/test/fixtures/binder/<name>.json`: `{ "name": <the file's name without .json>, "description"?: <text>, "view": <a view the check passes>, "records": [<record>, ...], "inputs": { "now_ms": <integer>, "zone": <integer> }, "expected": { "tree": <bound tree or null> } or { "errors": [<error>] } }`.
+- **View-check fixtures**, `app/web/test/fixtures/view-check/<name>.json`: `{ "name", "description"?, "view": <any JSON>, "errors": [<error>, ...] }`, `[]` for a valid view, in the check's order.
+- Both are plain JSON, with nothing a parser outside JavaScript can't read, and are read with a JSON parser, not as modules (a module's `__proto__` member would set a prototype). The web tests run both (V1 #217); the daemon test reads them as data (V2 #218), comparing values as JSON: member order doesn't count, list order does.
 
 *Fallbacks*, for layouts the view language can't express:
 1. **Template:** `view.html`, a logic-less (Mustache-style) template filled from the record by the client.
@@ -2900,7 +3032,7 @@ app/
   web/                              TypeScript frontend (package.json)
     src/main.ts, src/shell/         rail, palette, layout
     src/panels/                     panel host: lifetime, attach, data delivery
-    src/renderers/                  view language (the binder's source, `view/binder.ts`, from V1 #217), terminal, Mermaid, Markdown, table, diff, chart, log, Template, CustomHtml
+    src/renderers/                  view language (V1 #217: the binder's source `view/binder.ts`, the schema `view/schema.ts` and the view check `view/validate.ts`), terminal, Mermaid, Markdown, table, diff, chart, log, Template, CustomHtml
     src/ipc/                        the only code that calls Tauri
     src/model/                      shared types and the look model (themes, presets, app settings); the space event store is deferred with `watch_events`
     test/
