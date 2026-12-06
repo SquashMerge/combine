@@ -119,6 +119,8 @@ const names = () =>
   [...(table()?.querySelectorAll('[role="row"][data-position]') ?? [])].map(
     (row) => row.querySelector('[role="gridcell"]')?.textContent,
   );
+const headers = () =>
+  [...(table()?.querySelectorAll('.records-header') ?? [])].map((header) => header.firstElementChild?.textContent);
 const writes = (clientStatePort: { writes: ClientStateWrite[] }) =>
   clientStatePort.writes.filter((write) => write.kind === 'space');
 const lastWrite = (clientStatePort: { writes: ClientStateWrite[] }) => {
@@ -148,6 +150,43 @@ describe('App table view state', () => {
     await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1), SAVED);
     expect(lastWrite(clientStatePort).viewState).toEqual(view({ version: 1, filters: { status: { values: ['Done'] } } }));
     await waitFor(() => expect(names()).toEqual(['beta']));
+  });
+
+  it('a_stored_column_name_is_applied_after_a_restart', async () => {
+    await mount(stored(view({ version: 1, names: { status: 'Stage' } })));
+    await waitFor(() => expect(headers()).toEqual(['Name', 'Stage']));
+    expect(within(table()).getByRole('button', { name: 'Filter Stage' })).toBeTruthy();
+  });
+
+  it('a_rename_is_written_to_the_space_view_state_and_a_reconnect_keeps_it', async () => {
+    const { clientStatePort, panelPort } = await mount(stored(view({ version: 1, widths: { name: 200 } })));
+    await waitFor(() => expect(names()).toHaveLength(3));
+    const columns = within(table()).getByRole('button', { name: 'Columns' });
+    columns.focus();
+    fireEvent.click(columns);
+    const chooser = within(document.body).getByRole('dialog', { name: 'Columns' });
+    const rename = within(chooser).getByRole('button', { name: 'Rename Status' });
+    rename.focus();
+    fireEvent.click(rename);
+    const field = within(chooser).getByRole('textbox', { name: 'Rename Status' }) as HTMLInputElement;
+    fireEvent.input(Object.assign(field, { value: 'Stage' }));
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(headers()).toEqual(['Name', 'Stage']);
+    // Focusing the tile writes the space state too, so wait for the write that carries the name.
+    await waitFor(
+      () =>
+        expect(lastWrite(clientStatePort).viewState).toEqual(
+          view({ version: 1, widths: { name: 200 }, names: { status: 'Stage' } }),
+        ),
+      SAVED,
+    );
+    const before = table();
+    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    emitList(panelPort, list([], { error: PANELS_LOADING }));
+    emitList(panelPort, list(['rec']));
+    await waitFor(() => expect(names()).toHaveLength(3));
+    expect(table()).toBe(before);
+    expect(headers()).toEqual(['Name', 'Stage']);
   });
 
   it('the_next_write_prunes_view_state_of_gone_panels_and_keeps_layout_listed_skipped_and_closed_ones', async () => {

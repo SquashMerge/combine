@@ -332,6 +332,51 @@ describe('a table panel refreshing in place', () => {
     expect(document.activeElement).toBe(filterButton);
   });
 
+  it('a_refresh_while_a_column_is_renamed_keeps_the_field_its_text_and_its_caret', async () => {
+    const saved: Array<JsonObject | null> = [];
+    const mounted = await shownPlugin(resultContent('5', many(3)), { onTableView: (v) => saved.push(v) });
+    const root = table(mounted.section());
+    const columns = within(root).getByRole('button', { name: 'Columns' });
+    columns.focus();
+    fireEvent.click(columns);
+    const rename = within(document.body).getByRole('button', { name: 'Rename Status' });
+    rename.focus();
+    fireEvent.click(rename);
+    const field = within(document.body).getByRole('textbox', { name: 'Rename Status' }) as HTMLInputElement;
+    fireEvent.input(Object.assign(field, { value: 'Stage' }));
+    field.setSelectionRange(3, 3);
+
+    mounted.rerender(pluginEntry('6'));
+    await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+    act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', many(5))));
+    await waitFor(() => expect(names(root)).toHaveLength(5));
+
+    expect(table(mounted.section())).toBe(root);
+    expect(within(document.body).getByRole('textbox', { name: 'Rename Status' })).toBe(field);
+    expect(document.activeElement).toBe(field);
+    expect([field.value, field.selectionStart, field.selectionEnd]).toEqual(['Stage', 3, 3]);
+    fireEvent.keyDown(field, { key: 'Enter' });
+    expect(root.querySelectorAll('.records-header')[1]?.firstElementChild?.textContent).toBe('Stage');
+    mounted.unmount();
+    expect(saved.at(-1)).toEqual({ version: 1, names: { status: 'Stage' } });
+  });
+
+  it('an_unmount_while_a_column_is_renamed_saves_the_name_typed', async () => {
+    const saved: Array<JsonObject | null> = [];
+    const mounted = await shownPlugin(resultContent('5', many(3)), { onTableView: (v) => saved.push(v) });
+    const root = table(mounted.section());
+    const columns = within(root).getByRole('button', { name: 'Columns' });
+    columns.focus();
+    fireEvent.click(columns);
+    const rename = within(document.body).getByRole('button', { name: 'Rename Status' });
+    rename.focus();
+    fireEvent.click(rename);
+    const field = within(document.body).getByRole('textbox', { name: 'Rename Status' }) as HTMLInputElement;
+    fireEvent.input(Object.assign(field, { value: 'Stage' }));
+    mounted.unmount();
+    expect(saved).toEqual([{ version: 1, names: { status: 'Stage' } }]);
+  });
+
   it('plugin_and_static_tables_of_every_kind_filter_and_save', async () => {
     const kinds = ['combine/row@1', 'combine/issue@1', 'combine/pull_request@1', 'combine/check@1'];
     for (const kind of kinds) {

@@ -292,8 +292,9 @@ export function DataPanel({
   useEffect(
     () => () => {
       dispatch({ kind: 'unmount' });
-      flushSave.current();
+      // Clearing closes an open Columns popover, which keeps a column name being typed; the flush saves it.
       tables.current?.clear();
+      flushSave.current();
     },
     [dispatch],
   );
