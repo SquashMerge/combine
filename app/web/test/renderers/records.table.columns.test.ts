@@ -236,11 +236,12 @@ describe('the column chooser', () => {
       calls.length = 0;
       list.scrollTop = 0;
       table.update(wideDraw());
-      expect(document.activeElement).toBe(move('C20', 'down'));
+      // The rows are updated in place: the focused button is the same node, so nothing is focused again.
+      expect(move('C20', 'down')).toBe(down);
+      expect(document.activeElement).toBe(down);
       expect(list.scrollTop).toBe(0);
       expect(scroller.scrollTop).toBe(40);
-      expect(calls.length).toBeGreaterThan(0);
-      expect(calls.every((options) => options?.preventScroll === true)).toBe(true);
+      expect(calls).toEqual([]);
     });
   });
 

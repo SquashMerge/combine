@@ -214,11 +214,14 @@ export function withWidth(view: TableViewState, id: string, px: number): TableVi
 
 /**
  * Gives the column a custom name, cleaned (`cleanColumnName`). A name that is empty once cleaned, or
- * that is the column's label, restores the label. An unchanged name gives back the same object.
+ * that is the column's label, restores the label; the label is matched before the name is cut to
+ * `COLUMN_NAME_MAX`, so a longer label is never stored cut short. An unchanged name gives back the
+ * same object.
  */
 export function withName(view: TableViewState, column: Column, raw: string): TableViewState {
+  const label = columnLabel(column);
   const name = cleanColumnName(raw);
-  const keep = name !== '' && name !== columnLabel(column);
+  const keep = name !== '' && displayCell(raw).trim() !== label.trim() && name !== label;
   const current = Object.hasOwn(view.names, column.id) ? view.names[column.id] : undefined;
   if (keep ? current === name : current === undefined) return view;
   const names = emptyDict<string>();

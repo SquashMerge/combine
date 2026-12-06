@@ -357,6 +357,17 @@ describe('column names', () => {
     expect(Object.hasOwn(withName(named, status, 'Status').names, 'status')).toBe(false);
   });
 
+  it('a_label_over_64_characters_given_as_the_name_is_matched_before_the_cut_and_never_stored', () => {
+    const label = `Long ${'y'.repeat(70)}`;
+    const long: Column = { id: 'long', label, kind: 'text' };
+    const base = emptyTableView();
+    expect(withName(base, long, label)).toBe(base);
+    expect(withName(base, long, `  ${label} `)).toBe(base);
+    expect(columnName(base, long)).toBe(label);
+    // An edited name is cut to 64 as any other.
+    expect(withName(base, long, `${label}!`).names.long).toBe(label.slice(0, COLUMN_NAME_MAX));
+  });
+
   it('parse_reads_names_and_drops_junk', () => {
     const view = parseTableView({
       version: 1,

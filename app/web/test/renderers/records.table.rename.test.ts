@@ -276,6 +276,151 @@ describe('renaming a column from the chooser', () => {
   });
 });
 
+describe('a press that ends a rename', () => {
+  /**
+   * Presses `target` as a pointer does: down, the focus moving (to the button, as Chromium does, or
+   * to nothing, as WebKit does for a button), the rename ending while the pointer is still down, then
+   * up and the click, on the node pressed.
+   */
+  async function press(target: HTMLElement, focusesButton: boolean, input: HTMLInputElement): Promise<void> {
+    fireEvent.pointerDown(target);
+    fireEvent.mouseDown(target);
+    if (focusesButton) target.focus();
+    else input.blur();
+    await tick();
+    // The rename has ended and the pressed button is still the one in the chooser.
+    expect(within(chooser()).queryByRole('textbox')).toBeNull();
+    expect(target.isConnected).toBe(true);
+    expect(chooser().contains(target)).toBe(true);
+    fireEvent.pointerUp(target);
+    fireEvent.mouseUp(target);
+    fireEvent.click(target);
+  }
+
+  it.each([
+    ['focuses the pressed button', true],
+    ['leaves nothing focused', false],
+  ] as const)('a_move_pressed_in_another_row_keeps_the_name_and_moves_when_the_press_%s', async (_how, focuses) => {
+    const saved = vi.fn();
+    const table = mount(build(SAMPLE), new TableSession<DocumentFragment>(saved));
+    openChooser(table.root);
+    const input = startRename('Status');
+    type(input, 'Stage');
+    await press(within(chooser()).getByRole('button', { name: 'Move N up' }), focuses, input);
+    expect(headerLabels(table.root)).toEqual(['Name', 'N', 'Stage']);
+    expect(saved).toHaveBeenLastCalledWith({ version: 1, order: ['name', 'n', 'status'], names: { status: 'Stage' } });
+  });
+
+  it.each([
+    ['focuses the pressed button', true],
+    ['leaves nothing focused', false],
+  ] as const)('a_move_pressed_in_the_renamed_row_keeps_the_name_and_moves_when_the_press_%s', async (_how, focuses) => {
+    const table = mount();
+    openChooser(table.root);
+    const input = startRename('Status');
+    type(input, 'Stage');
+    const up = within(chooser()).getByRole('button', { name: 'Move Status up' }) as HTMLButtonElement;
+    await press(up, focuses, input);
+    expect(up.getAttribute('aria-label')).toBe('Move Stage up');
+    expect(headerLabels(table.root)).toEqual(['Stage', 'Name', 'N']);
+    // First now, its up button is disabled and the focus moves to its down button, as for any move.
+    expect(up.disabled).toBe(true);
+    if (focuses) expect(document.activeElement).toBe(within(chooser()).getByRole('button', { name: 'Move Stage down' }));
+  });
+
+  it('a_checkbox_pressed_in_another_row_keeps_the_name_and_toggles', async () => {
+    const table = mount();
+    openChooser(table.root);
+    const input = startRename('Status');
+    type(input, 'Stage');
+    const check = within(chooser()).getByRole('checkbox', { name: 'N' }) as HTMLInputElement;
+    await press(check, true, input);
+    expect(check.checked).toBe(false);
+    expect(headerLabels(table.root)).toEqual(['Name', 'Stage']);
+  });
+});
+
+describe('a rename left as it opened', () => {
+  const LONG = `A label longer than sixty-four characters, ${'x'.repeat(40)}`;
+  const LONG_COLUMNS = [COLUMNS[0], { id: 'status', label: LONG, type: 'text' }, COLUMNS[2]];
+
+  it('enter_on_an_untouched_long_label_stores_nothing_and_keeps_the_label', () => {
+    expect(LONG.length).toBeGreaterThan(COLUMN_NAME_MAX);
+    const saved = vi.fn();
+    const table = mount(build(SAMPLE, LONG_COLUMNS), new TableSession<DocumentFragment>(saved));
+    openChooser(table.root);
+    const input = startRename(LONG);
+    expect(input.value).toBe(LONG);
+    press(input, 'Enter');
+    expect(saved).not.toHaveBeenCalled();
+    expect(headerLabels(table.root)).toEqual(['Name', LONG, 'N']);
+    expect(within(chooser()).queryByRole('button', { name: /^Reset / })).toBeNull();
+    expect(document.activeElement).toBe(renameButton(LONG));
+  });
+
+  it('a_blur_of_an_untouched_long_label_stores_nothing_and_keeps_the_label', async () => {
+    const saved = vi.fn();
+    const table = mount(build(SAMPLE, LONG_COLUMNS), new TableSession<DocumentFragment>(saved));
+    openChooser(table.root);
+    startRename(LONG);
+    within(chooser()).getByRole('button', { name: `Move ${LONG} up` }).focus();
+    await tick();
+    expect(within(chooser()).queryByRole('textbox')).toBeNull();
+    expect(saved).not.toHaveBeenCalled();
+    expect(headerLabels(table.root)).toEqual(['Name', LONG, 'N']);
+  });
+
+  it('closing_the_chooser_on_an_untouched_rename_stores_nothing', () => {
+    const saved = vi.fn();
+    const session = new TableSession<DocumentFragment>(saved);
+    session.seed({ version: 1, names: { status: 'Stage' } });
+    const table = mount(build(SAMPLE), session);
+    openChooser(table.root);
+    startRename('Stage');
+    fireEvent.pointerDown(document.body);
+    expect(queryChooser()).toBeNull();
+    expect(saved).not.toHaveBeenCalled();
+    expect(headerLabels(table.root)).toEqual(['Name', 'Stage', 'N']);
+  });
+});
+
+describe('a key while an input method composes', () => {
+  it.each([
+    ['isComposing', { isComposing: true }],
+    ['keyCode 229', { keyCode: 229 }],
+  ] as const)('escape_or_enter_composing_(%s)_neither_ends_the_rename_nor_closes_the_chooser', (_how, flags) => {
+    const saved = vi.fn();
+    const table = mount(build(SAMPLE), new TableSession<DocumentFragment>(saved));
+    openChooser(table.root);
+    const input = startRename('Status');
+    type(input, 'Stage');
+    fireEvent.keyDown(input, { key: 'Escape', ...flags });
+    fireEvent.keyDown(input, { key: 'Enter', ...flags });
+    expect(queryChooser()).not.toBeNull();
+    expect(field('Status')).toBe(input);
+    expect(input.value).toBe('Stage');
+    expect(document.activeElement).toBe(input);
+    expect(headerLabels(table.root)).toEqual(['Name', 'Status', 'N']);
+    expect(saved).not.toHaveBeenCalled();
+    // Once composition is over, Escape cancels as usual.
+    press(input, 'Escape');
+    expect(headerLabels(table.root)).toEqual(['Name', 'Status', 'N']);
+    expect(queryChooser()).not.toBeNull();
+  });
+
+  it('escape_composing_in_a_filter_contains_box_leaves_the_filter_open', () => {
+    const table = mount();
+    const filter = within(table.root).getByRole('button', { name: 'Filter Status' });
+    filter.focus();
+    fireEvent.click(filter);
+    const box = within(document.body).getByRole('searchbox', { name: 'Status contains' });
+    fireEvent.keyDown(box, { key: 'Escape', isComposing: true });
+    expect(within(document.body).queryByRole('dialog', { name: 'Filter Status' })).not.toBeNull();
+    fireEvent.keyDown(box, { key: 'Escape' });
+    expect(within(document.body).queryByRole('dialog', { name: 'Filter Status' })).toBeNull();
+  });
+});
+
 describe('a refresh while a column is being renamed', () => {
   it('keeps_the_field_its_text_its_caret_and_its_focus', () => {
     const table = mount();
