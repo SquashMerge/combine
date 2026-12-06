@@ -1,0 +1,91 @@
+{
+  "name": "formatter-truncate",
+  "description": "truncate: cut to N - 1 code points and an ellipsis, never inside a surrogate pair.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "{/s:truncate(20)}"
+      },
+      {
+        "node": "text",
+        "value": "{/s:truncate(12)}"
+      },
+      {
+        "node": "text",
+        "value": "{/s:truncate(5)}"
+      },
+      {
+        "node": "text",
+        "value": "{/emoji:truncate(3)}"
+      },
+      {
+        "node": "text",
+        "value": "{/s:truncate(1)}"
+      },
+      {
+        "node": "text",
+        "value": "{/n:truncate(3)}"
+      },
+      {
+        "node": "text",
+        "value": "{/b:truncate(10)}"
+      }
+    ]
+  },
+  "records": [
+    {
+      "s": "Hello, world",
+      "emoji": "😀😀😀😀😀😀",
+      "n": 12345,
+      "b": true
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "Hello, world",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "Hello, world",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "Hell…",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "😀😀…",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "…",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "12…",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "yes",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

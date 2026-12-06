@@ -1,0 +1,26 @@
+{
+  "name": "error-chips-not-list",
+  "description": "chips over a value that is not a list is an error at the value.",
+  "view": {
+    "node": "chips",
+    "value": "/labels"
+  },
+  "records": [
+    {
+      "labels": "a,b"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "errors": [
+      {
+        "at": "result",
+        "pointer": "/0/labels",
+        "message": "must be a list"
+      }
+    ]
+  }
+}

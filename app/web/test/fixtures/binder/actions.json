@@ -1,0 +1,176 @@
+{
+  "name": "actions",
+  "description": "All five actions bound, appear with defaults, disappear explicit, and a key map.",
+  "view": {
+    "node": "text",
+    "value": "/title",
+    "on": {
+      "click": [
+        {
+          "type": "select",
+          "value": "/ref"
+        },
+        {
+          "type": "open_url",
+          "url": "/url"
+        },
+        {
+          "type": "copy",
+          "value": "{/title} ({/ref/id})"
+        },
+        {
+          "type": "set_state",
+          "key": "expanded",
+          "value": "{/title}"
+        },
+        {
+          "type": "refresh"
+        }
+      ],
+      "double_click": [
+        {
+          "type": "refresh"
+        }
+      ],
+      "context_menu": [
+        {
+          "type": "copy",
+          "value": "/ref/id"
+        }
+      ],
+      "key": {
+        "Enter": [
+          {
+            "type": "select",
+            "value": ""
+          }
+        ],
+        "Ctrl+Shift+F2": [
+          {
+            "type": "refresh"
+          }
+        ],
+        "a": [
+          {
+            "type": "set_state",
+            "key": "k",
+            "value": "v"
+          }
+        ]
+      },
+      "appear": {
+        "do": [
+          {
+            "type": "set_state",
+            "key": "seen",
+            "value": "1"
+          }
+        ]
+      },
+      "disappear": {
+        "do": [
+          {
+            "type": "refresh"
+          }
+        ],
+        "threshold": 0.25,
+        "dwell_ms": 500
+      }
+    }
+  },
+  "records": [
+    {
+      "title": "T",
+      "ref": {
+        "id": "R-1"
+      },
+      "url": "https://x.test"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "text",
+      "text": "T",
+      "tone": "neutral",
+      "on": {
+        "appear": {
+          "do": [
+            {
+              "type": "set_state",
+              "key": "seen",
+              "value": "1"
+            }
+          ],
+          "threshold": 0.5,
+          "dwell_ms": 0
+        },
+        "click": [
+          {
+            "type": "select",
+            "value": "/0/ref"
+          },
+          {
+            "type": "open_url",
+            "url": "https://x.test"
+          },
+          {
+            "type": "copy",
+            "value": "T (R-1)"
+          },
+          {
+            "type": "set_state",
+            "key": "expanded",
+            "value": "T"
+          },
+          {
+            "type": "refresh"
+          }
+        ],
+        "context_menu": [
+          {
+            "type": "copy",
+            "value": "R-1"
+          }
+        ],
+        "disappear": {
+          "do": [
+            {
+              "type": "refresh"
+            }
+          ],
+          "threshold": 0.25,
+          "dwell_ms": 500
+        },
+        "double_click": [
+          {
+            "type": "refresh"
+          }
+        ],
+        "key": {
+          "Ctrl+Shift+F2": [
+            {
+              "type": "refresh"
+            }
+          ],
+          "Enter": [
+            {
+              "type": "select",
+              "value": "/0"
+            }
+          ],
+          "a": [
+            {
+              "type": "set_state",
+              "key": "k",
+              "value": "v"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
