@@ -1,0 +1,29 @@
+{
+  "name": "reserved-members",
+  "description": "animate and tooltip are reserved; their content is not checked.",
+  "view": {
+    "node": "stack",
+    "animate": {
+      "enter": "fade"
+    },
+    "children": [
+      {
+        "node": "text",
+        "value": "/t",
+        "tooltip": "{/t}"
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/animate",
+      "message": "is reserved for animations (V9 #248)"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/0/tooltip",
+      "message": "is reserved for tooltips (V7 #246)"
+    }
+  ]
+}

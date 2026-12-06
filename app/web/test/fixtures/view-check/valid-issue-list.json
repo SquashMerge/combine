@@ -1,0 +1,64 @@
+{
+  "name": "valid-issue-list",
+  "description": "The SPEC issue-list view: a table with every piece as a cell.",
+  "view": {
+    "node": "table",
+    "paging": "infinite",
+    "columns": [
+      {
+        "label": "Ref",
+        "cell": {
+          "node": "link",
+          "label": "{/ref}",
+          "url": "/url"
+        },
+        "sort": "/ref",
+        "filter": true
+      },
+      {
+        "label": "Title",
+        "cell": {
+          "node": "text",
+          "value": "{/title}"
+        }
+      },
+      {
+        "label": "State",
+        "cell": {
+          "node": "badge",
+          "value": "/state",
+          "tones": {
+            "open": "success",
+            "closed": "muted"
+          },
+          "tone": "info"
+        },
+        "filter": false
+      },
+      {
+        "label": "Labels",
+        "cell": {
+          "node": "chips",
+          "value": "/labels"
+        }
+      },
+      {
+        "label": "Updated",
+        "cell": {
+          "node": "time",
+          "value": "/updated"
+        },
+        "sort": "/updated"
+      }
+    ],
+    "on": {
+      "click": [
+        {
+          "type": "select",
+          "value": ""
+        }
+      ]
+    }
+  },
+  "errors": []
+}

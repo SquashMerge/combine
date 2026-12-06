@@ -1,0 +1,125 @@
+{
+  "name": "prototype-names",
+  "description": "constructor, toString and __proto__ are never a node, action, trigger, key name, formatter or tone.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "constructor"
+      },
+      {
+        "node": "toString"
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "__proto__": 1
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": [
+            {
+              "type": "toString"
+            }
+          ]
+        }
+      },
+      {
+        "node": "text",
+        "value": "{/x:constructor}"
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "tone": "constructor"
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "key": {
+            "constructor": [
+              {
+                "type": "refresh"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "constructor": [
+            {
+              "type": "refresh"
+            }
+          ]
+        }
+      },
+      {
+        "node": "badge",
+        "value": "/t",
+        "tones": {
+          "__proto__": "info"
+        }
+      },
+      {
+        "node": "badge",
+        "value": "/t",
+        "tones": {
+          "constructor": "constructor"
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0/node",
+      "message": "names no node the view language has"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/node",
+      "message": "names no node the view language has"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/__proto__",
+      "message": "isn't a member of a text node"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/3/on/click/0/type",
+      "message": "names no action the view language has"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/4/value",
+      "message": "isn't a valid template: has an unknown formatter"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/5/tone",
+      "message": "must be a tone: neutral, info, success, warning, danger or muted"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/6/on/key/constructor",
+      "message": "isn't a key name"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/7/on/constructor",
+      "message": "isn't a trigger"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/9/tones/constructor",
+      "message": "must be a tone: neutral, info, success, warning, danger or muted"
+    }
+  ]
+}

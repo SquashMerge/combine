@@ -1,0 +1,14 @@
+{
+  "name": "root-without-node",
+  "description": "An object root with members but no node.",
+  "view": {
+    "children": []
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "",
+      "message": "needs node"
+    }
+  ]
+}
