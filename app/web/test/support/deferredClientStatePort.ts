@@ -38,4 +38,14 @@ export class DeferredClientStatePort implements ClientStatePort {
     this.writes.push({ kind: 'last', hostId, spaceId, selectedAtMs });
     return this.failWrites === null ? Promise.resolve() : Promise.reject(this.failWrites);
   }
+
+  setSpaceOrder(hostId: HostId, spaceOrder: readonly string[]): Promise<void> {
+    this.writes.push({ kind: 'order', hostId, spaceOrder: [...spaceOrder] });
+    return this.failWrites === null ? Promise.resolve() : Promise.reject(this.failWrites);
+  }
+
+  setCollapsed(hostId: HostId, collapsed: boolean): Promise<void> {
+    this.writes.push({ kind: 'collapsed', hostId, collapsed });
+    return this.failWrites === null ? Promise.resolve() : Promise.reject(this.failWrites);
+  }
 }

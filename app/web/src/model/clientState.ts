@@ -27,6 +27,10 @@ export interface ClientState {
   version: number;
   lastSpace: LastSpace | null;
   spaces: Dict<ClientSpaceState>;
+  /** The user's order of the host's spaces in the rail, by space ID; absent while empty (#290). */
+  spaceOrder?: readonly string[];
+  /** The host's rail section is collapsed; absent while false (#290). */
+  collapsed?: boolean;
   error: string | null;
 }
 
@@ -105,7 +109,7 @@ export function parseClientState(json: unknown): ClientState {
   if (typeof version !== 'number' || !Number.isInteger(version)) {
     throw new ModelError('client state.version must be an integer');
   }
-  return {
+  const state: ClientState = {
     version,
     lastSpace:
       lastRecord === null
@@ -117,6 +121,45 @@ export function parseClientState(json: unknown): ClientState {
     spaces,
     error: nullableStr(r['error'], 'client state.error'),
   };
+  const order = parseSpaceOrder(r['spaceOrder']);
+  if (order.length > 0) state.spaceOrder = order;
+  const collapsed = r['collapsed'];
+  if (collapsed !== undefined) {
+    if (typeof collapsed !== 'boolean') throw new ModelError('client state.collapsed must be a boolean');
+    if (collapsed) state.collapsed = true;
+  }
+  return state;
+}
+
+function parseSpaceOrder(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new ModelError('client state.spaceOrder must be an array');
+  return value.map((id, index) => str(id, `client state.spaceOrder[${index}]`));
+}
+
+/** The host's stored space order; empty when it has none. */
+export function spaceOrderOf(state: ClientState | undefined): readonly string[] {
+  return state?.spaceOrder ?? [];
+}
+
+/** Whether the host's rail section is stored as collapsed. */
+export function isCollapsed(state: ClientState | undefined): boolean {
+  return state?.collapsed === true;
+}
+
+/** The host's state with `order` as its space order, left out when empty; the same object when unchanged. */
+export function withSpaceOrder(state: ClientState, order: readonly string[]): ClientState {
+  const current = spaceOrderOf(state);
+  if (current.length === order.length && current.every((id, index) => id === order[index])) return state;
+  const { spaceOrder: _old, ...rest } = state;
+  return order.length === 0 ? rest : { ...rest, spaceOrder: [...order] };
+}
+
+/** The host's state with its section collapsed or not, left out when not; the same object when unchanged. */
+export function withCollapsed(state: ClientState, collapsed: boolean): ClientState {
+  if (isCollapsed(state) === collapsed) return state;
+  const { collapsed: _old, ...rest } = state;
+  return collapsed ? { ...rest, collapsed: true } : rest;
 }
 
 export function newestLastSpace<T extends { lastSpace: LastSpace | null }>(

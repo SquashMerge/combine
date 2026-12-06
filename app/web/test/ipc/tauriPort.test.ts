@@ -10,7 +10,9 @@ import {
   HOSTS_SNAPSHOT_COMMAND,
   RETRY_HOST_COMMAND,
   SET_CLIENT_SPACE_STATE_COMMAND,
+  SET_HOST_COLLAPSED_COMMAND,
   SET_LAST_SPACE_COMMAND,
+  SET_SPACE_ORDER_COMMAND,
 } from '../../src/ipc/names';
 import { createTauriClientStatePort, createTauriHostsPort } from '../../src/ipc/tauri';
 import { type DecimalU64, type HostId, ModelError, type TermId } from '../../src/model/ids';
@@ -146,6 +148,30 @@ describe('createTauriClientStatePort', () => {
         cmd: SET_LAST_SPACE_COMMAND,
         args: { hostId, spaceId: '/work/a', selectedAtMs: '18446744073709551615' },
       },
+    ]);
+  });
+
+  it('parses the rail fields of the client_state result', async () => {
+    const railFixture: unknown = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'client-state-rail.json'), 'utf8'),
+    );
+    mockIPC(() => railFixture);
+    const state = await createTauriClientStatePort().load(hostId);
+    expect(state.spaceOrder).toEqual(['/work/b', '/work/a']);
+    expect(state.collapsed).toBe(true);
+  });
+
+  it('sends the space order and the collapse', async () => {
+    const calls: { cmd: string; args: unknown }[] = [];
+    mockIPC((cmd, args) => {
+      calls.push({ cmd, args });
+    });
+    const port = createTauriClientStatePort();
+    await port.setSpaceOrder(hostId, ['/work/b', '/work/a']);
+    await port.setCollapsed(hostId, true);
+    expect(calls).toEqual([
+      { cmd: SET_SPACE_ORDER_COMMAND, args: { hostId, spaceOrder: ['/work/b', '/work/a'] } },
+      { cmd: SET_HOST_COLLAPSED_COMMAND, args: { hostId, collapsed: true } },
     ]);
   });
 });

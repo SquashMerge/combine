@@ -97,6 +97,22 @@ impl ClientStates {
             .set_last_space(last)
             .map_err(ServiceError::State)
     }
+
+    pub fn set_space_order(&self, host_id: &str, order: Vec<String>) -> Result<(), ServiceError> {
+        let entry = self.entry(host_id)?;
+        entry
+            .store
+            .set_space_order(order)
+            .map_err(ServiceError::State)
+    }
+
+    pub fn set_collapsed(&self, host_id: &str, collapsed: bool) -> Result<(), ServiceError> {
+        let entry = self.entry(host_id)?;
+        entry
+            .store
+            .set_collapsed(collapsed)
+            .map_err(ServiceError::State)
+    }
 }
 
 #[cfg(test)]
@@ -123,6 +139,24 @@ mod tests {
         assert_eq!(view.error, None);
         assert_eq!(view.file.last_space, Some(last_space("s1", 42)));
         assert_eq!(view.file.spaces.get("/work/a"), Some(&space_state("s1")));
+    }
+
+    #[test]
+    fn restart_restores_the_rail_choices() {
+        let dir = TestDir::new();
+        {
+            let states = ClientStates::new(dir.path().to_path_buf());
+            states
+                .set_space_order(ID_A, vec!["/b".to_string(), "/a".to_string()])
+                .expect("order");
+            states.set_collapsed(ID_A, true).expect("collapsed");
+        }
+        let view = ClientStates::new(dir.path().to_path_buf())
+            .client_state(ID_A)
+            .expect("view");
+        assert_eq!(view.error, None);
+        assert_eq!(view.file.space_order, ["/b", "/a"]);
+        assert!(view.file.collapsed);
     }
 
     #[test]
@@ -166,6 +200,14 @@ mod tests {
         ));
         assert!(matches!(
             states.set_space_state(ID_A, "/p", space_state("s1")),
+            Err(ServiceError::State(StateError::Invalid))
+        ));
+        assert!(matches!(
+            states.set_space_order(ID_A, vec!["/p".to_string()]),
+            Err(ServiceError::State(StateError::Invalid))
+        ));
+        assert!(matches!(
+            states.set_collapsed(ID_A, true),
             Err(ServiceError::State(StateError::Invalid))
         ));
         assert_eq!(fs::read(&path).expect("read"), b"{ not json");

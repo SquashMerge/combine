@@ -13,7 +13,9 @@ import {
   OPEN_URL_COMMAND,
   RETRY_HOST_COMMAND,
   SET_CLIENT_SPACE_STATE_COMMAND,
+  SET_HOST_COLLAPSED_COMMAND,
   SET_LAST_SPACE_COMMAND,
+  SET_SPACE_ORDER_COMMAND,
   UNWATCH_LAYOUT_COMMAND,
   WATCH_LAYOUT_COMMAND,
 } from './names';
@@ -52,6 +54,12 @@ export function createTauriClientStatePort(): ClientStatePort {
     },
     async setLastSpace(hostId, spaceId, selectedAtMs) {
       await invoke(SET_LAST_SPACE_COMMAND, { hostId, spaceId, selectedAtMs });
+    },
+    async setSpaceOrder(hostId, spaceOrder) {
+      await invoke(SET_SPACE_ORDER_COMMAND, { hostId, spaceOrder: [...spaceOrder] });
+    },
+    async setCollapsed(hostId, collapsed) {
+      await invoke(SET_HOST_COLLAPSED_COMMAND, { hostId, collapsed });
     },
   };
 }

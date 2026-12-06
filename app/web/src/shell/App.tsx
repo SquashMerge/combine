@@ -5,13 +5,17 @@ import {
   defaultClientState,
   type LayoutTiles,
   emptySpaceState,
+  isCollapsed,
   newestLastSpace,
   panelViewOf,
   prunePanelViews,
   restoreSpaceState,
+  spaceOrderOf,
   storedSpaceState,
+  withCollapsed,
   withoutActiveTabs,
   withPanelView,
+  withSpaceOrder,
 } from '../model/clientState';
 import { dictGet, dictWith, emptyDict } from '../model/dict';
 import { type DecimalU64, type HostId, type TermId, decimalU64FromBigInt } from '../model/ids';
@@ -33,7 +37,7 @@ import { TABLE_VIEW_KEY } from '../model/tableView';
 import { TerminalLookContext } from '../panels/terminalLookContext';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
-import { type HostsSnapshot, type TerminalSummary, isConnected } from '../model/hosts';
+import { type HostsSnapshot, type TerminalSummary, isConnected, isLive } from '../model/hosts';
 import {
   type LayoutNode,
   type LayoutSnapshot,
@@ -77,7 +81,8 @@ import { SettingsDialog } from './SettingsDialog';
 import { TileChooser } from './TileChooser';
 import { RecordsModal } from './RecordsModal';
 import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
-import { SpaceRail } from './SpaceRail';
+import { orderToStore } from './order';
+import { type HostRail, SpaceRail } from './SpaceRail';
 import { READ_ONLY_TITLE, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
@@ -144,6 +149,22 @@ interface PendingTableView {
 
 const pendingTableKey = (path: string, panel: string): string => JSON.stringify([path, panel]);
 
+/** A change to a host's rail choices: its stored space order, whether it is collapsed, or both. */
+interface RailChange {
+  spaceOrder?: readonly string[];
+  collapsed?: boolean;
+}
+
+/**
+ * Rail choices made before their host's client state loaded; the newest of each kind wins. A move
+ * is held as the order the rail showed after it, and whether that list was live: the stored order
+ * isn't known yet, so what to keep of it is decided when it loads.
+ */
+interface PendingRail {
+  move?: { shown: readonly string[]; authoritative: boolean };
+  collapsed?: boolean;
+}
+
 export function App({
   port,
   clientStatePort,
@@ -193,6 +214,10 @@ export function App({
   // panel; the newest save for a panel wins. They are merged into the loaded state.
   const pendingTableViews = useRef(new Map<HostId, Map<string, PendingTableView>>());
   const replayTableViews = useRef<(hostId: HostId) => void>(() => undefined);
+  // Rail choices (a space order, a collapse) made before their host's client state loaded. They are
+  // shown at once and applied to the loaded state when it arrives.
+  const pendingRail = useRef<ReadonlyMap<HostId, PendingRail>>(new Map());
+  const [pendingRailShown, setPendingRailShown] = useState<ReadonlyMap<HostId, PendingRail>>(new Map());
   const mounted = useRef(false);
   const restored = useRef(false);
   const pendingFocus = useRef<{ space: string; panel: string } | null>(null);
@@ -272,24 +297,58 @@ export function App({
     );
   }, []);
 
+  /** Holds a rail choice made before the host's client state has loaded, and shows it. */
+  const holdRail = useCallback((hostId: HostId, change: PendingRail) => {
+    const held = { ...pendingRail.current.get(hostId), ...change };
+    pendingRail.current = new Map(pendingRail.current).set(hostId, held);
+    setPendingRailShown(pendingRail.current);
+  }, []);
+
+  /**
+   * Changes a loaded host's rail choices: its stored space order, whether it is collapsed, or both.
+   * Before the host's client state has loaded a collapse is held, and shown, until it has.
+   */
+  const changeHostRail = useCallback(
+    (hostId: HostId, change: RailChange) => {
+      const current = statesRef.current.get(hostId);
+      if (current === undefined) {
+        if (change.collapsed !== undefined) holdRail(hostId, { collapsed: change.collapsed });
+        return;
+      }
+      const ordered = change.spaceOrder === undefined ? current : withSpaceOrder(current, change.spaceOrder);
+      const next = change.collapsed === undefined ? ordered : withCollapsed(ordered, change.collapsed);
+      if (next === current) return;
+      updateStates((all) => new Map(all).set(hostId, next));
+      if (current.error !== null) return;
+      const writes: Promise<void>[] = [];
+      if (ordered !== current) writes.push(clientStatePort.setSpaceOrder(hostId, spaceOrderOf(next)));
+      if (next !== ordered) writes.push(clientStatePort.setCollapsed(hostId, isCollapsed(next)));
+      persist(Promise.all(writes).then(() => undefined), hostId);
+    },
+    [clientStatePort, holdRail, persist, updateStates],
+  );
+
   const applySelection = useCallback(
     ({ space, terminalId, selectedAtMs }: PendingSelection) => {
       const { hostId, path } = space;
       const current = statesRef.current.get(hostId) ?? defaultClientState();
       const spaceState = dictGet(current.spaces, path) ?? emptySpaceState(path);
       const nextSpace = terminalId === null ? spaceState : { ...spaceState, activeTerminal: terminalId };
+      // Selecting a space or a terminal shows it: a collapsed host expands.
+      const expand = isCollapsed(current);
       updateStates((all) =>
         new Map(all).set(hostId, {
-          ...current,
+          ...withCollapsed(current, false),
           lastSpace: { spaceId: path, selectedAtMs },
           spaces: terminalId === null ? current.spaces : dictWith(current.spaces, path, nextSpace),
         }),
       );
       if (current.error !== null) return;
-      // One outcome for both writes, so the one that settles last can't clear the other's error.
+      // One outcome for all the writes, so the one that settles last can't clear another's error.
       const writes: Promise<void>[] = [];
       if (terminalId !== null) writes.push(clientStatePort.setSpaceState(hostId, path, nextSpace));
       writes.push(clientStatePort.setLastSpace(hostId, path, selectedAtMs));
+      if (expand) writes.push(clientStatePort.setCollapsed(hostId, false));
       persist(Promise.all(writes).then(() => undefined), hostId);
     },
     [clientStatePort, persist, updateStates],
@@ -310,8 +369,22 @@ export function App({
         });
       }
       replayTableViews.current(hostId);
+      const rail = pendingRail.current.get(hostId);
+      if (rail !== undefined) {
+        const rest = new Map(pendingRail.current);
+        rest.delete(hostId);
+        pendingRail.current = rest;
+        setPendingRailShown(rest);
+        const { move, collapsed } = rail;
+        // A held move is stored against the order just loaded: against a list that wasn't live,
+        // the loaded IDs it doesn't show are kept, as for a move made after the load.
+        changeHostRail(hostId, {
+          ...(move === undefined ? {} : { spaceOrder: orderToStore(move.shown, spaceOrderOf(statesRef.current.get(hostId)), move.authoritative) }),
+          ...(collapsed === undefined ? {} : { collapsed }),
+        });
+      }
     },
-    [applySelection, updateStates],
+    [applySelection, changeHostRail, updateStates],
   );
 
   useEffect(() => {
@@ -364,6 +437,50 @@ export function App({
     return active;
   }, [snapshot, states, unsettled]);
 
+  // Each host's rail choices: its loaded client state, else what was chosen before it loaded.
+  const rails = useMemo(() => {
+    const all = new Map<HostId, HostRail>();
+    for (const host of snapshot?.hosts ?? []) {
+      const { hostId } = host;
+      if (hostId === null) continue;
+      const loaded = states.get(hostId);
+      const held = pendingRailShown.get(hostId);
+      all.set(
+        hostId,
+        loaded === undefined
+          ? { spaceOrder: held?.move?.shown ?? [], collapsed: held?.collapsed ?? false }
+          : { spaceOrder: spaceOrderOf(loaded), collapsed: isCollapsed(loaded) },
+      );
+    }
+    return all;
+  }, [snapshot, states, pendingRailShown]);
+  const spaceOrders = useMemo(
+    () => new Map([...rails].map(([hostId, rail]) => [hostId, rail.spaceOrder] as const)),
+    [rails],
+  );
+
+  // A move stores every space the rail lists for the host, in the new order. The IDs of spaces it
+  // doesn't list are dropped only against a live list; a list kept through a drop keeps them. Before
+  // the host's client state loads, the move is held with the list's liveness and stored on load.
+  const moveSpaces = useCallback(
+    (hostId: HostId, order: string[]) => {
+      const host = snapshotRef.current?.hosts.find((candidate) => candidate.hostId === hostId);
+      if (host === undefined) return;
+      const authoritative = isLive(host);
+      const loaded = statesRef.current.get(hostId);
+      if (loaded === undefined) {
+        holdRail(hostId, { move: { shown: order, authoritative } });
+        return;
+      }
+      changeHostRail(hostId, { spaceOrder: orderToStore(order, spaceOrderOf(loaded), authoritative) });
+    },
+    [changeHostRail, holdRail],
+  );
+  const toggleHost = useCallback(
+    (hostId: HostId, collapsed: boolean) => changeHostRail(hostId, { collapsed }),
+    [changeHostRail],
+  );
+
   const recordSelection = useCallback(
     (space: SpaceKey, terminalId: TermId | null) => {
       restored.current = true;
@@ -379,11 +496,13 @@ export function App({
         return;
       }
       pending.current.set(hostId, [...(pending.current.get(hostId) ?? []), selection]);
+      // The selection expands its host once the state loads; a collapse held from before it is undone.
+      if (pendingRail.current.get(hostId)?.collapsed === true) changeHostRail(hostId, { collapsed: false });
       if (terminalId !== null) {
         setUnsettled((current) => new Map(current).set(spaceKeyId(space), terminalId));
       }
     },
-    [applySelection, now],
+    [applySelection, changeHostRail, now],
   );
 
   const selectSpace = useCallback(
@@ -1058,9 +1177,11 @@ export function App({
   const openAddTerminal = useCallback(
     (space: SpaceKey) => {
       if (selectedIdRef.current !== spaceKeyId(space)) return;
+      // The menu is on the space's row: a collapsed host expands to show it.
+      changeHostRail(space.hostId, { collapsed: false });
       setAddTerminalRequest((n) => n + 1);
     },
-    [],
+    [changeHostRail],
   );
 
   // The row actions and the palette's entries for ending and removing a terminal follow the same
@@ -1295,6 +1416,9 @@ export function App({
         onTerminalAction={terminalActionSpace === null ? undefined : onTerminalAction}
         busyTerminals={busyTerminals}
         onOpenSettings={openSettings}
+        rails={rails}
+        onMoveSpaces={moveSpaces}
+        onToggleHost={toggleHost}
         notices={
           <Notices
             notices={agent.notices}
@@ -1372,6 +1496,7 @@ export function App({
         onStopEvents={stopEvents}
         onOpenSettings={openSettings}
         blocked={modalOpen || settingsOpen}
+        spaceOrders={spaceOrders}
       />
       {shownEndQuestion !== null && (
         <ConfirmEndTerminal

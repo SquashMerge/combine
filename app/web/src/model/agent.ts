@@ -149,6 +149,18 @@ export function spaceAttention(space: SpaceView, seen: Seen, hostId: HostId): Sp
   return counts;
 }
 
+/** A host's attention: the sum over its spaces of what each space's row counts. */
+export function hostAttention(spaces: readonly SpaceView[], seen: Seen, hostId: HostId): SpaceAttention {
+  const total: SpaceAttention = { blocked: 0, error: 0, done: 0 };
+  for (const space of spaces) {
+    const counts = spaceAttention(space, seen, hostId);
+    total.blocked += counts.blocked;
+    total.error += counts.error;
+    total.done += counts.done;
+  }
+  return total;
+}
+
 export interface AttentionPart {
   state: 'blocked' | 'error' | 'done';
   text: string;
@@ -191,10 +203,10 @@ export const NO_BASELINE: NoticeBaseline = new Map();
 
 function* liveTerminals(
   host: HostView,
-  orderSpaces: (spaces: readonly SpaceView[]) => readonly SpaceView[] = (spaces) => spaces,
+  orderSpaces: (host: HostView) => readonly SpaceView[] = (listed) => listed.spaces,
 ): Generator<{ hostId: HostId; space: SpaceView; terminal: TerminalSummary }> {
   if (!isLive(host) || host.hostId === null) return;
-  for (const space of orderSpaces(host.spaces)) {
+  for (const space of orderSpaces(host)) {
     for (const terminal of space.terminals) yield { hostId: host.hostId, space, terminal };
   }
 }
@@ -273,10 +285,10 @@ export interface BlockedTerminal {
   kind: AgentKind | null;
 }
 
-/** Blocked terminals of live hosts, hosts in snapshot order and spaces in `orderSpaces` order. */
+/** Blocked terminals of live hosts, hosts in snapshot order and each host's spaces in `orderSpaces` order. */
 export function blockedTerminals(
   snapshot: HostsSnapshot,
-  orderSpaces?: (spaces: readonly SpaceView[]) => readonly SpaceView[],
+  orderSpaces?: (host: HostView) => readonly SpaceView[],
 ): BlockedTerminal[] {
   const blocked: BlockedTerminal[] = [];
   for (const host of snapshot.hosts) {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { HostsSnapshot } from '../model/hosts';
+import type { HostId } from '../model/ids';
 import type { SpaceKey } from '../model/space';
 import { MarkedTextView } from '../panels/MarkedTextView';
 import { fuzzyFilter } from './fuzzy';
@@ -22,7 +23,11 @@ interface CommandPaletteProps extends PaletteHandlers {
   terminalActions?: SpaceKey | null;
   /** Another modal dialog is open: Cmd+K doesn't open the palette over it. */
   blocked?: boolean;
+  /** Each host's space order in the rail, so spaces are listed as the rail lists them. */
+  spaceOrders?: ReadonlyMap<HostId, readonly string[]>;
 }
+
+const NO_ORDERS: ReadonlyMap<HostId, readonly string[]> = new Map();
 
 interface PaletteDialogProps extends Omit<CommandPaletteProps, 'blocked'> {
   onClose: () => void;
@@ -33,6 +38,7 @@ function PaletteDialog({
   panels = null,
   addTerminal = null,
   terminalActions = null,
+  spaceOrders = NO_ORDERS,
   onClose,
   ...handlers
 }: PaletteDialogProps) {
@@ -43,8 +49,16 @@ function PaletteDialog({
   // a change of its entry (keyed on the entry ID, it shouldn't) runs the action it was pressed for.
   const pressed = useRef<{ option: Element; action: PaletteAction } | null>(null);
   const entries = useMemo(
-    () => buildPaletteEntries(snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings !== undefined),
-    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings],
+    () =>
+      buildPaletteEntries(
+        snapshot,
+        panels,
+        addTerminal,
+        terminalActions,
+        handlers.onOpenSettings !== undefined,
+        spaceOrders,
+      ),
+    [snapshot, panels, addTerminal, terminalActions, handlers.onOpenSettings, spaceOrders],
   );
   const results = useMemo(() => fuzzyFilter(entries, query), [entries, query]);
   const active = Math.min(index, Math.max(results.length - 1, 0));
