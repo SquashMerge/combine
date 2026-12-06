@@ -1,0 +1,12 @@
+{
+  "name": "root-not-a-node",
+  "description": "A root that is not an object.",
+  "view": [],
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "",
+      "message": "must be a node object"
+    }
+  ]
+}

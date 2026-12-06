@@ -1,0 +1,187 @@
+{
+  "name": "visibility-ranges",
+  "description": "threshold and dwell_ms outside their ranges, and the edges that are accepted.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "threshold": -0.01
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "threshold": 1.01
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "threshold": "0.5"
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "dwell_ms": -1
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "dwell_ms": 1.5
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "dwell_ms": 60001
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "dwell_ms": "10"
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "threshold": 0,
+            "dwell_ms": 0
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "threshold": 1
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "dwell_ms": 60000
+          }
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0/on/appear/threshold",
+      "message": "must be a number from 0 to 1"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/on/appear/threshold",
+      "message": "must be a number from 0 to 1"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/on/appear/threshold",
+      "message": "must be a number from 0 to 1"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/3/on/appear/dwell_ms",
+      "message": "must be an integer from 0 to 60000"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/4/on/appear/dwell_ms",
+      "message": "must be an integer from 0 to 60000"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/5/on/appear/dwell_ms",
+      "message": "must be an integer from 0 to 60000"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/6/on/appear/dwell_ms",
+      "message": "must be an integer from 0 to 60000"
+    }
+  ]
+}

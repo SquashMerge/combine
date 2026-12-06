@@ -1,0 +1,304 @@
+{
+  "name": "valid-every-member",
+  "description": "Every node with every optional member, and every trigger, action and key-name form.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "row",
+        "children": [
+          {
+            "node": "text",
+            "value": "/a",
+            "tone": "success"
+          },
+          {
+            "node": "badge",
+            "value": "{/state}",
+            "tones": {
+              "open": "info",
+              "done": "success"
+            },
+            "tone": "muted"
+          }
+        ],
+        "on": {
+          "click": [
+            {
+              "type": "select",
+              "value": "/ref"
+            }
+          ]
+        }
+      },
+      {
+        "node": "section",
+        "title": "Details: {/title|none}",
+        "collapsible": false,
+        "children": [
+          {
+            "node": "markdown",
+            "value": "{/body:truncate(200)}"
+          },
+          {
+            "node": "chips",
+            "value": "/labels"
+          },
+          {
+            "node": "time",
+            "value": "/created",
+            "format": "date"
+          },
+          {
+            "node": "link",
+            "label": "Open {/ref/id}",
+            "url": "/url",
+            "empty": {
+              "node": "empty",
+              "text": "No link"
+            }
+          }
+        ]
+      },
+      {
+        "node": "list",
+        "item": {
+          "node": "text",
+          "value": "{/title}"
+        },
+        "items": "/comments",
+        "paging": "infinite",
+        "empty": {
+          "node": "empty",
+          "text": "No comments"
+        },
+        "on": {
+          "double_click": [
+            {
+              "type": "open_url",
+              "url": "/url"
+            }
+          ]
+        }
+      },
+      {
+        "node": "list",
+        "item": {
+          "node": "stack",
+          "children": [
+            {
+              "node": "text",
+              "value": "{/title}"
+            }
+          ]
+        }
+      },
+      {
+        "node": "table",
+        "items": "/rows",
+        "paging": "button",
+        "columns": [
+          {
+            "label": "Title",
+            "cell": {
+              "node": "text",
+              "value": "/title"
+            },
+            "sort": "/title",
+            "filter": true
+          },
+          {
+            "label": "State",
+            "cell": {
+              "node": "badge",
+              "value": "/state"
+            },
+            "filter": false
+          },
+          {
+            "label": "Labels",
+            "cell": {
+              "node": "chips",
+              "value": "/labels"
+            }
+          },
+          {
+            "label": "Age",
+            "cell": {
+              "node": "time",
+              "value": "/created",
+              "format": "datetime"
+            }
+          },
+          {
+            "label": "Link",
+            "cell": {
+              "node": "link",
+              "label": "{/id}",
+              "url": "/url"
+            }
+          }
+        ],
+        "on": {
+          "context_menu": [
+            {
+              "type": "copy",
+              "value": "{/ref/id}"
+            }
+          ]
+        },
+        "empty": {
+          "node": "empty",
+          "text": "No rows"
+        }
+      },
+      {
+        "node": "fields",
+        "fields": [
+          {
+            "label": "Title",
+            "value": {
+              "node": "text",
+              "value": "/title"
+            }
+          },
+          {
+            "label": "Age",
+            "value": {
+              "node": "time",
+              "value": "/created"
+            }
+          }
+        ]
+      },
+      {
+        "node": "fields",
+        "fields": []
+      },
+      {
+        "node": "stack",
+        "children": []
+      },
+      {
+        "node": "text",
+        "value": "/title",
+        "on": {
+          "click": [
+            {
+              "type": "set_state",
+              "key": "expanded",
+              "value": "{/ref/id}"
+            },
+            {
+              "type": "refresh"
+            }
+          ],
+          "key": {
+            "Enter": [
+              {
+                "type": "select",
+                "value": "/ref"
+              }
+            ],
+            "Ctrl+c": [
+              {
+                "type": "copy",
+                "value": "/title"
+              }
+            ],
+            "Ctrl+Alt+Shift+Meta+F12": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "Shift+F2": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "Space": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "a": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "0": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "ArrowUp": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "PageDown": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "Escape": [
+              {
+                "type": "refresh"
+              }
+            ]
+          },
+          "appear": {
+            "do": [
+              {
+                "type": "set_state",
+                "key": "seen",
+                "value": "yes"
+              }
+            ]
+          },
+          "disappear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "threshold": 0.25,
+            "dwell_ms": 500
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/title",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "refresh"
+              }
+            ],
+            "threshold": 0,
+            "dwell_ms": 60000
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "",
+        "empty": {
+          "node": "empty",
+          "text": "Nothing"
+        }
+      },
+      {
+        "node": "text",
+        "value": "\\/not a pointer"
+      }
+    ],
+    "empty": {
+      "node": "empty",
+      "text": "No records"
+    }
+  },
+  "errors": []
+}

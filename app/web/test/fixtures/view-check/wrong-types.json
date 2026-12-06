@@ -1,0 +1,366 @@
+{
+  "name": "wrong-types",
+  "description": "Each \"must be ...\" variant.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "stack",
+        "children": "x"
+      },
+      {
+        "node": "text",
+        "value": 5
+      },
+      {
+        "node": 5
+      },
+      {
+        "node": "stack",
+        "children": [
+          5
+        ]
+      },
+      {
+        "node": "section",
+        "title": "t",
+        "children": [],
+        "collapsible": "yes"
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "tone": "loud"
+      },
+      {
+        "node": "list",
+        "item": {
+          "node": "text",
+          "value": "/t"
+        },
+        "paging": "x"
+      },
+      {
+        "node": "time",
+        "value": "/t",
+        "format": "x"
+      },
+      {
+        "node": "badge",
+        "value": "/t",
+        "tones": []
+      },
+      {
+        "node": "badge",
+        "value": "/t",
+        "tones": {
+          "a": "loud"
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": []
+      },
+      {
+        "node": "table",
+        "columns": [
+          5
+        ]
+      },
+      {
+        "node": "fields",
+        "fields": [
+          5
+        ]
+      },
+      {
+        "node": "table",
+        "columns": "x"
+      },
+      {
+        "node": "fields",
+        "fields": "x"
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "key": []
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": []
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": [
+            {
+              "type": "refresh"
+            },
+            {
+              "type": "refresh"
+            },
+            {
+              "type": "refresh"
+            },
+            {
+              "type": "refresh"
+            },
+            {
+              "type": "refresh"
+            },
+            {
+              "type": "refresh"
+            },
+            {
+              "type": "refresh"
+            },
+            {
+              "type": "refresh"
+            },
+            {
+              "type": "refresh"
+            }
+          ]
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": "x"
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": [
+            5
+          ]
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": [
+            {
+              "type": 5
+            }
+          ]
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": [
+            {
+              "type": "set_state",
+              "key": "Bad",
+              "value": "v"
+            }
+          ]
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": 5
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "empty": 5
+      },
+      {
+        "node": "link",
+        "label": "l",
+        "url": 5
+      },
+      {
+        "node": "table",
+        "columns": [
+          {
+            "label": 5,
+            "cell": {
+              "node": "text",
+              "value": "/t"
+            },
+            "filter": "x",
+            "sort": 5
+          }
+        ]
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": [
+            {
+              "type": "copy",
+              "value": 5
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0/children",
+      "message": "must be a list"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/value",
+      "message": "must be a string"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/node",
+      "message": "must be a string"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/3/children/0",
+      "message": "must be a node object"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/4/collapsible",
+      "message": "must be a boolean"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/5/tone",
+      "message": "must be a tone: neutral, info, success, warning, danger or muted"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/6/paging",
+      "message": "must be \"button\" or \"infinite\""
+    },
+    {
+      "at": "view",
+      "pointer": "/children/7/format",
+      "message": "must be \"relative\", \"datetime\" or \"date\""
+    },
+    {
+      "at": "view",
+      "pointer": "/children/8/tones",
+      "message": "must be an object"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/9/tones/a",
+      "message": "must be a tone: neutral, info, success, warning, danger or muted"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/10/on",
+      "message": "must be an object"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/11/columns/0",
+      "message": "must be an object"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/12/fields/0",
+      "message": "must be an object"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/13/columns",
+      "message": "must be a list"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/14/fields",
+      "message": "must be a list"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/15/on/key",
+      "message": "must be an object"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/16/on/click",
+      "message": "must be a list of 1 to 8 actions"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/17/on/click",
+      "message": "must be a list of 1 to 8 actions"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/18/on/click",
+      "message": "must be a list of 1 to 8 actions"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/19/on/click/0",
+      "message": "must be an action object"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/20/on/click/0/type",
+      "message": "must be a string"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/21/on/click/0/key",
+      "message": "must match [a-z][a-z0-9_]{0,63}"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/22/on/appear",
+      "message": "must be an object"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/23/empty",
+      "message": "must be a node object"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/24/url",
+      "message": "must be a string"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/25/columns/0/filter",
+      "message": "must be a boolean"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/25/columns/0/label",
+      "message": "must be a string"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/25/columns/0/sort",
+      "message": "must be a string"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/26/on/click/0/value",
+      "message": "must be a string"
+    }
+  ]
+}
