@@ -1,4 +1,4 @@
-# Combine — Spec (rev 87)
+# Combine — Spec (rev 86)
 
 Updated 2026-12-06
 
