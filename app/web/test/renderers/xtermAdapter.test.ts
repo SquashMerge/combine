@@ -78,7 +78,9 @@ interface Harness {
   focusReports: string[];
   focus: ReturnType<typeof vi.fn>;
   images: Blob[];
+  /** Each Ctrl+V: how many inputs had gone out before it. */
   controlVs: number[];
+  repeats: boolean[];
   term: () => HTMLTextAreaElement;
 }
 
@@ -93,6 +95,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
   const focus = vi.fn();
   const images: Blob[] = [];
   const controlVs: number[] = [];
+  const repeats: boolean[] = [];
   const callbacks: XtermCallbacks = {
     onInput: (b) => {
       inputs.push(decoder.decode(b));
@@ -103,7 +106,10 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
     onFocus: focus,
     onCellSize: (c) => cells.push(c),
     onImagePaste: (image) => images.push(image),
-    onControlV: () => controlVs.push(inputs.length),
+    onControlV: (repeat) => {
+      controlVs.push(inputs.length);
+      repeats.push(repeat);
+    },
   };
   const adapter = createXtermAdapter(host, { cols: 80, rows: 24 }, callbacks, look);
   return {
@@ -117,6 +123,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
     focus,
     images,
     controlVs,
+    repeats,
     term: () => host.querySelector('textarea') as HTMLTextAreaElement,
   };
 }
@@ -287,11 +294,55 @@ describe('createXtermAdapter', () => {
       h.adapter.dispose();
     });
 
-    it('during a composition stays xterm\'s', () => {
+    it('passes on whether the keydown is a key repeat', () => {
       const h = make();
+      h.term().dispatchEvent(key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true }));
       h.term().dispatchEvent(
-        key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true, isComposing: true }),
+        key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true, repeat: true }),
       );
+      expect(h.repeats).toEqual([false, true]);
+      expect(h.inputs).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    it('comes after a composition xterm commits on that keydown, as its ^V would', async () => {
+      const h = make();
+      const term = h.term();
+      term.dispatchEvent(new CompositionEvent('compositionstart', { data: '' }));
+      term.value = 'あ';
+      term.dispatchEvent(new CompositionEvent('compositionupdate', { data: 'あ' }));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      term.dispatchEvent(new CompositionEvent('compositionend', { data: 'あ' }));
+      // Before xterm's commit timer runs.
+      term.dispatchEvent(key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true }));
+      expect(h.inputs).toEqual(['あ']);
+      expect(h.controlVs).toEqual([1]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(h.inputs).toEqual(['あ']);
+      expect(h.controlVs).toEqual([1]);
+      h.adapter.dispose();
+    });
+
+    it('a ^V that no Ctrl+V keydown made is input', () => {
+      const h = make();
+      h.adapter.paste('\x16');
+      h.term().dispatchEvent(key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true }));
+      expect(h.inputs).toEqual(['\x16']);
+      expect(h.controlVs).toEqual([1]);
+      h.adapter.dispose();
+    });
+
+    it('the mark ends with its keydown, even when xterm made no ^V for it', async () => {
+      const h = make();
+      const terminal = terminals[terminals.length - 1] as unknown as {
+        options: { disableStdin?: boolean };
+      };
+      terminal.options.disableStdin = true;
+      h.term().dispatchEvent(key({ key: 'v', code: 'KeyV', keyCode: 86, ctrlKey: true }));
+      terminal.options.disableStdin = false;
+      await Promise.resolve();
+      h.adapter.paste('\x16');
+      expect(h.inputs).toEqual(['\x16']);
       expect(h.controlVs).toEqual([]);
       h.adapter.dispose();
     });

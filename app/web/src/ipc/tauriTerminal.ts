@@ -43,6 +43,9 @@ function decodeMessage(message: unknown) {
   return parseTerminalStreamEvent(message);
 }
 
+/** Why a Ctrl+V's clipboard read was refused: an earlier one is still unanswered. */
+export const CLIPBOARD_READ_RUNNING = 'an earlier clipboard read is still running';
+
 /** A raw command reply: an `ArrayBuffer` through the IPC protocol, a byte array through its fallback. */
 function rawReply(reply: unknown): Uint8Array {
   if (reply instanceof ArrayBuffer) return new Uint8Array(reply);
@@ -174,6 +177,9 @@ export function startTerminalPage(): TerminalPage {
 /** The port for `page`'s document. Every open waits for the page's registration and names it. */
 export function createTauriTerminalPort(page: TerminalPage): TerminalPort {
   const requester = createTerminalActionRequester();
+  // One native clipboard read at a time for the whole document: a read still unanswered (held by
+  // macOS's paste alert, say) refuses the next, which then sends ^V.
+  let clipboardReading = false;
   return {
     async openStream(hostId, listener: TerminalStreamListener) {
       const channel = new Channel<unknown>();
@@ -210,7 +216,15 @@ export function createTauriTerminalPort(page: TerminalPage): TerminalPort {
       return createStream(stream, hostId, requester);
     },
     async readClipboardImage() {
-      return parseClipboardImageReply(rawReply(await invoke<unknown>(READ_CLIPBOARD_IMAGE_COMMAND)));
+      if (clipboardReading) throw new Error(CLIPBOARD_READ_RUNNING);
+      clipboardReading = true;
+      try {
+        return parseClipboardImageReply(
+          rawReply(await invoke<unknown>(READ_CLIPBOARD_IMAGE_COMMAND)),
+        );
+      } finally {
+        clipboardReading = false;
+      }
     },
   };
 }

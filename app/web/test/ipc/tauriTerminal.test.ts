@@ -10,7 +10,11 @@ import {
   TERMINAL_REGISTER_PAGE_COMMAND,
   TERMINAL_RESIZE_COMMAND,
 } from '../../src/ipc/names';
-import { createTauriTerminalPort, startTerminalPage } from '../../src/ipc/tauriTerminal';
+import {
+  CLIPBOARD_READ_RUNNING,
+  createTauriTerminalPort,
+  startTerminalPage,
+} from '../../src/ipc/tauriTerminal';
 import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
 import type { TerminalStreamEvent } from '../../src/model/terminal';
 import { TerminalActionError } from '../../src/model/terminalActions';
@@ -113,6 +117,35 @@ describe('readClipboardImage', () => {
       type: 'image/png',
       size: 8_000_001,
     });
+  });
+
+  it('runs one native read at a time: a read while one is unanswered is refused', async () => {
+    let answer: (reply: ArrayBuffer) => void = () => undefined;
+    mocks.invoke.mockImplementation(async (command: string) =>
+      command === READ_CLIPBOARD_IMAGE_COMMAND
+        ? new Promise<ArrayBuffer>((resolve) => {
+            answer = resolve;
+          })
+        : undefined,
+    );
+    const terminals = port();
+    const first = terminals.readClipboardImage();
+    await expect(terminals.readClipboardImage()).rejects.toThrow(CLIPBOARD_READ_RUNNING);
+    const reads = mocks.invoke.mock.calls.filter(
+      ([command]) => command === READ_CLIPBOARD_IMAGE_COMMAND,
+    );
+    expect(reads).toHaveLength(1);
+    answer(new Uint8Array([0]).buffer);
+    await expect(first).resolves.toEqual({ kind: 'none' });
+    const second = terminals.readClipboardImage();
+    answer(new Uint8Array([0]).buffer);
+    await expect(second).resolves.toEqual({ kind: 'none' });
+    mocks.invoke.mockImplementation(async () => {
+      throw 'refused';
+    });
+    await expect(terminals.readClipboardImage()).rejects.toThrow('refused');
+    mocks.invoke.mockImplementation(async () => new Uint8Array([0]).buffer);
+    await expect(terminals.readClipboardImage()).resolves.toEqual({ kind: 'none' });
   });
 
   it('rejects when the app refuses or answers with something else', async () => {

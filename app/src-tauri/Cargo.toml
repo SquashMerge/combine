@@ -19,7 +19,8 @@ url = "=2.5.9"
 # Ctrl+V's clipboard read in a terminal tile (SPEC, Terminal panel behavior): NSPasteboard through
 # the AppKit bindings Tauri itself builds on, at the versions it pins.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = "=0.6.5"
+# `exception` puts an Objective-C exception boundary around each AppKit call.
+objc2 = { version = "=0.6.5", features = ["exception"] }
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSString"] }
 

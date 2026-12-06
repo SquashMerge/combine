@@ -12,10 +12,9 @@ function isFocusReport(data: string): boolean {
   return data === '\x1b[I' || data === '\x1b[O';
 }
 
-/**
- * Ctrl+V and no other modifier, outside a composition: exactly the key xterm turns into ^V, which
- * it reads from the key code (86) as this does.
- */
+const CONTROL_V = '\x16';
+
+/** A Ctrl+V keydown with no other modifier: the key xterm turns into ^V, read from its key code. */
 function isControlV(event: KeyboardEvent): boolean {
   return (
     event.type === 'keydown' &&
@@ -23,7 +22,6 @@ function isControlV(event: KeyboardEvent): boolean {
     !event.altKey &&
     !event.shiftKey &&
     !event.metaKey &&
-    !event.isComposing &&
     event.keyCode === 86
   );
 }
@@ -65,10 +63,19 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     return false;
   });
 
+  // Ctrl+V is xterm's to handle, as any key: it finishes a composition first (sending the
+  // committed text), scrolls to the bottom and makes its ^V. The ^V that this keydown makes goes to
+  // the panel instead of out, and the panel sends it, or pastes an image, once the clipboard check
+  // answers. The mark lasts only while xterm handles the keydown, which it does synchronously.
+  let controlVKey: KeyboardEvent | null = null;
   terminal.onData((data) => {
     if (capturing) {
       capturing = false;
       callbacks.onAutomaticReply(encoder.encode(data));
+    } else if (controlVKey !== null && data === CONTROL_V) {
+      const key = controlVKey;
+      controlVKey = null;
+      callbacks.onControlV(key.repeat);
     } else if (isFocusReport(data)) {
       callbacks.onFocusReport(encoder.encode(data));
     } else {
@@ -78,15 +85,17 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
   terminal.onBinary((data) => {
     callbacks.onInput(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff));
   });
-  // Cmd combinations are the app's. Ctrl+V goes to the panel, not to xterm: the panel sends the
-  // ^V itself once the clipboard check finds no image to paste.
+  // Cmd combinations are the app's.
   terminal.attachCustomKeyEventHandler((event) => {
     if (event.metaKey) return false;
-    if (!isControlV(event)) return true;
-    event.preventDefault();
-    event.stopPropagation();
-    callbacks.onControlV();
-    return false;
+    controlVKey = isControlV(event) ? event : null;
+    if (controlVKey !== null) {
+      const key = controlVKey;
+      queueMicrotask(() => {
+        if (controlVKey === key) controlVKey = null;
+      });
+    }
+    return true;
   });
 
   terminal.open(child);

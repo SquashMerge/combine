@@ -1,9 +1,11 @@
 //! The `read_clipboard_image` host command: what Ctrl+V in a terminal tile finds on this Mac's
 //! clipboard (SPEC, Terminal panel behavior, "Ctrl+V"). It reads the clipboard's type list, and
 //! an image's bytes only when the clipboard offers an image and no text. It never reads text, and
-//! never copies more than the image paste cap: a bigger image is reported by its size alone.
+//! never copies more than the image paste cap: a bigger image is reported by its size alone. A
+//! read stands only when the clipboard's generation (`changeCount`) is the same before and after
+//! it, and an AppKit exception is an unreadable clipboard, never a crash.
 //!
-//! The reply is a raw body, so an image crosses IPC as bytes, never as JSON:
+//! The reply is a raw body, so an image crosses IPC as bytes, not as a JSON value:
 //!
 //! - `0`: no image to paste (text on the clipboard, no image, or a clipboard that can't be
 //!   read); the webview sends the key's own `^V`;
@@ -49,9 +51,12 @@ enum Data {
     Over(u64),
 }
 
-/// The clipboard as the command sees it.
+/// The clipboard as the command sees it. Every method answers `None` when the clipboard can't be
+/// read.
 trait Pasteboard {
-    /// The types the clipboard offers, or `None` when it can't be read.
+    /// The clipboard's generation, which every write to it changes.
+    fn change_count(&self) -> Option<isize>;
+    /// The types the clipboard offers.
     fn types(&self) -> Option<Vec<String>>;
     /// One type's data, copied only when it is at most `max` bytes; `None` when it can't be read.
     fn data(&self, kind: &str, max: u64) -> Option<Data>;
@@ -81,7 +86,27 @@ pub async fn read_clipboard_image() -> Result<Response, String> {
     Ok(Response::new(encode(read)))
 }
 
+/// One look at the clipboard, which stands only if no write came between its reads.
 fn read_with(pasteboard: &dyn Pasteboard) -> ClipboardRead {
+    let Some(before) = pasteboard.change_count() else {
+        return ClipboardRead::NoImage;
+    };
+    let read = read_contents(pasteboard);
+    same_generation(before, pasteboard.change_count(), read)
+}
+
+/// A read whose clipboard changed while it ran, or whose generation can't be read afterwards, is
+/// dropped: it could pair one write's type list with another's data, an image picked while no
+/// text was offered with a clipboard that now offers text.
+fn same_generation(before: isize, after: Option<isize>, read: ClipboardRead) -> ClipboardRead {
+    if after == Some(before) {
+        read
+    } else {
+        ClipboardRead::NoImage
+    }
+}
+
+fn read_contents(pasteboard: &dyn Pasteboard) -> ClipboardRead {
     let Some(types) = pasteboard.types() else {
         return ClipboardRead::NoImage;
     };
@@ -133,6 +158,9 @@ fn encode(read: ClipboardRead) -> Vec<u8> {
 /// clipboard; reading an image's data does.
 #[cfg(target_os = "macos")]
 mod system {
+    use std::panic::AssertUnwindSafe;
+
+    use objc2::exception::catch;
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSPasteboard;
     use objc2_foundation::NSString;
@@ -141,16 +169,28 @@ mod system {
 
     pub(super) struct SystemPasteboard;
 
+    /// Runs AppKit calls in an autorelease pool and behind an Objective-C exception boundary. An
+    /// exception, such as the `NSPasteboardCommunicationException` that `dataForType:` documents,
+    /// would abort the app if it unwound into Rust; here it is `None`, an unreadable clipboard.
+    /// Rust panics pass through `catch` unchanged.
+    pub(super) fn guarded<R>(call: impl FnOnce() -> Option<R>) -> Option<R> {
+        autoreleasepool(|_| catch(AssertUnwindSafe(call)).ok().flatten())
+    }
+
     impl Pasteboard for SystemPasteboard {
+        fn change_count(&self) -> Option<isize> {
+            guarded(|| Some(NSPasteboard::generalPasteboard().changeCount()))
+        }
+
         fn types(&self) -> Option<Vec<String>> {
-            autoreleasepool(|_| {
+            guarded(|| {
                 let types = NSPasteboard::generalPasteboard().types()?;
                 Some(types.to_vec().iter().map(|kind| kind.to_string()).collect())
             })
         }
 
         fn data(&self, kind: &str, max: u64) -> Option<Data> {
-            autoreleasepool(|_| {
+            guarded(|| {
                 let data =
                     NSPasteboard::generalPasteboard().dataForType(&NSString::from_str(kind))?;
                 let size = data.len() as u64;
@@ -172,6 +212,10 @@ mod system {
     pub(super) struct SystemPasteboard;
 
     impl Pasteboard for SystemPasteboard {
+        fn change_count(&self) -> Option<isize> {
+            None
+        }
+
         fn types(&self) -> Option<Vec<String>> {
             None
         }
@@ -184,17 +228,24 @@ mod system {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use serde_json::Value;
 
     use super::*;
 
-    /// A clipboard holding these types and data, recording which types were read.
+    /// A clipboard holding these types and data, recording which types were read. Its generation
+    /// is 7 unless a test says otherwise: `written_during_read` makes a write land between the
+    /// type check and the data read, and `generation_after` is what every read of the generation
+    /// after the first answers.
     struct FakePasteboard {
         types: Option<Vec<&'static str>>,
         data: Vec<(&'static str, Data)>,
         reads: RefCell<Vec<(String, u64)>>,
+        generation: Cell<Option<isize>>,
+        written_during_read: bool,
+        generation_after: Option<Option<isize>>,
+        generation_reads: Cell<usize>,
     }
 
     impl FakePasteboard {
@@ -203,6 +254,10 @@ mod tests {
                 types: Some(types.to_vec()),
                 data: Vec::new(),
                 reads: RefCell::new(Vec::new()),
+                generation: Cell::new(Some(7)),
+                written_during_read: false,
+                generation_after: None,
+                generation_reads: Cell::new(0),
             }
         }
 
@@ -224,6 +279,15 @@ mod tests {
     }
 
     impl Pasteboard for FakePasteboard {
+        fn change_count(&self) -> Option<isize> {
+            let reads = self.generation_reads.get() + 1;
+            self.generation_reads.set(reads);
+            match (reads, self.generation_after) {
+                (2.., Some(after)) => after,
+                _ => self.generation.get(),
+            }
+        }
+
         fn types(&self) -> Option<Vec<String>> {
             self.types
                 .as_ref()
@@ -232,6 +296,10 @@ mod tests {
 
         fn data(&self, kind: &str, max: u64) -> Option<Data> {
             self.reads.borrow_mut().push((kind.to_string(), max));
+            if self.written_during_read {
+                self.generation
+                    .set(self.generation.get().map(|count| count + 1));
+            }
             let data = self.data.iter().find(|(offered, _)| *offered == kind)?;
             Some(match &data.1 {
                 Data::Bytes(bytes) if bytes.len() as u64 > max => Data::Over(bytes.len() as u64),
@@ -366,6 +434,9 @@ mod tests {
     fn a_reader_that_ignores_the_cap_still_sends_no_more_than_it() {
         struct Careless;
         impl Pasteboard for Careless {
+            fn change_count(&self) -> Option<isize> {
+                Some(1)
+            }
             fn types(&self) -> Option<Vec<String>> {
                 Some(vec!["public.png".to_string()])
             }
@@ -392,6 +463,89 @@ mod tests {
                 bytes: vec![]
             }
         );
+    }
+
+    #[test]
+    fn a_write_between_the_type_check_and_the_data_read_drops_the_read() {
+        let mut board = FakePasteboard::new(&["public.png"]).with("public.png", Data::Bytes(png()));
+        board.written_during_read = true;
+        assert_eq!(read_with(&board), ClipboardRead::NoImage);
+        assert_eq!(board.reads().len(), 1);
+
+        let mut board = FakePasteboard::new(&["public.tiff"])
+            .with("public.tiff", Data::Over(MAX_IMAGE_PASTE_BYTES + 1));
+        board.written_during_read = true;
+        assert_eq!(read_with(&board), ClipboardRead::NoImage);
+    }
+
+    #[test]
+    fn a_generation_that_cant_be_read_is_no_image() {
+        let board = FakePasteboard::new(&["public.png"]).with("public.png", Data::Bytes(png()));
+        board.generation.set(None);
+        assert_eq!(read_with(&board), ClipboardRead::NoImage);
+        assert!(
+            board.reads().is_empty(),
+            "nothing is read without a generation"
+        );
+
+        let mut board = FakePasteboard::new(&["public.png"]).with("public.png", Data::Bytes(png()));
+        board.generation_after = Some(None);
+        assert_eq!(read_with(&board), ClipboardRead::NoImage);
+    }
+
+    #[test]
+    fn the_generation_is_read_before_and_after() {
+        let board = FakePasteboard::new(&["public.png"]).with("public.png", Data::Bytes(png()));
+        assert_eq!(
+            read_with(&board),
+            ClipboardRead::Image {
+                mime: "image/png",
+                bytes: png()
+            }
+        );
+        assert_eq!(board.generation_reads.get(), 2);
+    }
+
+    #[test]
+    fn a_read_stands_only_in_one_generation() {
+        let image = || ClipboardRead::Image {
+            mime: "image/png",
+            bytes: png(),
+        };
+        let large = || ClipboardRead::TooLarge {
+            mime: "image/tiff",
+            size: MAX_IMAGE_PASTE_BYTES + 1,
+        };
+        assert_eq!(same_generation(7, Some(7), image()), image());
+        assert_eq!(same_generation(7, Some(7), large()), large());
+        assert_eq!(same_generation(7, Some(8), image()), ClipboardRead::NoImage);
+        assert_eq!(same_generation(7, Some(6), large()), ClipboardRead::NoImage);
+        assert_eq!(same_generation(7, None, image()), ClipboardRead::NoImage);
+        assert_eq!(
+            same_generation(7, Some(8), ClipboardRead::NoImage),
+            ClipboardRead::NoImage
+        );
+    }
+
+    /// An Objective-C exception in a guarded call is an unreadable clipboard, not an abort. An
+    /// empty `NSArray`'s `objectAtIndex:` raises `NSRangeException`; nothing touches the
+    /// pasteboard.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_objective_c_exception_is_an_unreadable_clipboard() {
+        use objc2_foundation::{NSArray, NSString};
+
+        let empty = NSArray::<NSString>::new();
+        assert_eq!(
+            system::guarded(|| Some(empty.objectAtIndex(0).to_string())),
+            None
+        );
+        let one = NSArray::from_retained_slice(&[NSString::from_str("public.png")]);
+        assert_eq!(
+            system::guarded(|| Some(one.objectAtIndex(0).to_string())),
+            Some("public.png".to_string())
+        );
+        assert_eq!(system::guarded(|| None::<u8>), None);
     }
 
     fn fixture(name: &str) -> Value {

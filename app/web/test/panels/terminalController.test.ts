@@ -1722,7 +1722,7 @@ describe('terminalController Ctrl+V', () => {
     expect(t.stream.commands('pasteImage')).toHaveLength(1);
   });
 
-  it('a second Ctrl+V waits for the first and gets its own check', async () => {
+  it('a Ctrl+V held behind a check takes its answer: ^V in its place, with no second read', async () => {
     const t = await ownerRig();
     const reads = heldReads(t.port);
     t.xterm().emitControlV();
@@ -1730,14 +1730,100 @@ describe('terminalController Ctrl+V', () => {
     t.xterm().emitControlV();
     t.xterm().emitInput('y');
     await settle();
-    expect(t.port.clipboardReads).toBe(1);
     reads[0]!.resolve({ kind: 'none' });
     await settle();
-    expect(t.port.clipboardReads).toBe(2);
-    expect(t.typed()).toEqual([CONTROL_V, 'x']);
-    reads[1]!.resolve({ kind: 'none' });
-    await settle();
+    expect(t.port.clipboardReads).toBe(1);
     expect(t.typed()).toEqual([CONTROL_V, 'x', CONTROL_V, 'y']);
+  });
+
+  it('with an image, only the first held Ctrl+V pastes it and the rest send nothing', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.xterm().emitControlV();
+    t.xterm().emitInput('x');
+    t.xterm().emitControlV(true);
+    await settle();
+    reads[0]!.resolve(imageRead(4));
+    await settle();
+    expect(t.port.clipboardReads).toBe(1);
+    expect(t.stream.commands('pasteImage')).toHaveLength(1);
+    expect(t.typed()).toEqual(['x']);
+    expect(t.controller.getPasteNotice()).toBeNull();
+  });
+
+  it('a held-down Ctrl+V reads once and never holds typing past 500 ms from the press', async () => {
+    const t = await ownerRig();
+    heldReads(t.port);
+    t.xterm().emitControlV();
+    for (let i = 1; i < 30; i += 1) {
+      vi.advanceTimersByTime(20);
+      t.xterm().emitControlV(true);
+      await settle();
+    }
+    t.xterm().emitInput('x');
+    expect(t.typed()).toEqual(Array(30).fill(CONTROL_V).concat('x'));
+    expect(t.port.clipboardReads).toBe(1);
+    expect(t.port.maxClipboardReadsInFlight).toBe(1);
+  });
+
+  it('repeats of a held Ctrl+V go before typing that follows, within 500 ms of the press', async () => {
+    const t = await ownerRig();
+    heldReads(t.port);
+    t.xterm().emitControlV();
+    for (let i = 1; i < 30; i += 1) t.xterm().emitControlV(true);
+    t.xterm().emitInput('x');
+    vi.advanceTimersByTime(499);
+    await settle();
+    expect(t.typed()).toEqual([]);
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(t.typed()).toEqual(Array(30).fill(CONTROL_V).concat('x'));
+    expect(t.port.clipboardReads).toBe(1);
+  });
+
+  it('a key repeat after the answer does what its press did, with no read', async () => {
+    const t = await ownerRig();
+    t.port.clipboard = () => Promise.resolve({ kind: 'none' });
+    t.xterm().emitControlV();
+    await settle();
+    t.xterm().emitControlV(true);
+    t.xterm().emitControlV(true);
+    expect(t.typed()).toEqual([CONTROL_V, CONTROL_V, CONTROL_V]);
+    expect(t.port.clipboardReads).toBe(1);
+
+    const u = await ownerRig();
+    u.port.clipboard = () => Promise.resolve(imageRead(4));
+    u.xterm().emitControlV();
+    await settle();
+    u.xterm().emitControlV(true);
+    u.xterm().emitControlV(true);
+    await settle();
+    expect(u.port.clipboardReads).toBe(1);
+    expect(u.stream.commands('pasteImage')).toHaveLength(1);
+    expect(u.typed()).toEqual([]);
+    expect(u.controller.getPasteNotice()).toBeNull();
+  });
+
+  it('a press while a timed-out read is unanswered sends ^V at once, with no second read', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    vi.advanceTimersByTime(500);
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V]);
+    t.xterm().emitControlV();
+    t.xterm().emitInput('a');
+    expect(t.typed()).toEqual([CONTROL_V, CONTROL_V, 'a']);
+    expect(t.port.clipboardReads).toBe(1);
+    reads[0]!.resolve(imageRead(4));
+    await settle();
+    expect(t.stream.commands('pasteImage')).toEqual([]);
+    t.port.clipboard = () => Promise.resolve(imageRead(4));
+    t.xterm().emitControlV();
+    await settle();
+    expect(t.port.clipboardReads).toBe(2);
+    expect(t.stream.commands('pasteImage')).toHaveLength(1);
   });
 
   it('a check with no answer in 500 ms sends ^V, and its late answer is dropped', async () => {
@@ -1801,7 +1887,7 @@ describe('terminalController Ctrl+V', () => {
     expect(t.typed()).toEqual([]);
   });
 
-  it('a new xterm instance drops what the old one held and its check', async () => {
+  it('a new xterm instance drops what the old one held, and its input never waits for the old check', async () => {
     const t = await ownerRig();
     const reads = heldReads(t.port);
     const first = t.xterm();
@@ -1817,10 +1903,42 @@ describe('terminalController Ctrl+V', () => {
     await settle();
     expect(t.fake.instances).toHaveLength(2);
     t.xterm().emitInput('new');
+    expect(t.typed()).toEqual(['new']);
+    // The old read is still unanswered, so a Ctrl+V on the new instance sends ^V at once.
+    t.xterm().emitControlV();
+    t.xterm().emitInput('more');
+    expect(t.typed()).toEqual(['new', CONTROL_V, 'more']);
+    expect(t.port.clipboardReads).toBe(1);
     reads[0]!.resolve(imageRead(4));
+    vi.advanceTimersByTime(1_000);
     await settle();
     expect(t.stream.commands('pasteImage')).toEqual([]);
-    expect(t.typed()).toEqual(['new']);
+    expect(t.typed()).toEqual(['new', CONTROL_V, 'more']);
+  });
+
+  it("a retired check's late timeout or answer can't release a newer check", async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.stream.emit(lostEvent(cursor(7, 1, 1)));
+    t.controller.reattach();
+    t.stream.emit(attachedEvent(2, 8));
+    t.stream.emit(startedEvent(cursor(8, 1, 0)));
+    await Promise.resolve();
+    vi.advanceTimersByTime(16);
+    t.stream.emit(ownershipEvent(8, 2, 8));
+    await settle();
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    // The old read has settled; the new instance's check is its own.
+    t.xterm().emitControlV();
+    t.xterm().emitInput('b');
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual([]);
+    reads[1]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V, 'b']);
   });
 
   it('stopping the panel drops what was held', async () => {

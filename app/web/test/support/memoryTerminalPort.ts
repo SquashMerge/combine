@@ -179,6 +179,9 @@ export class MemoryTerminalPort implements TerminalPort {
   clipboard: () => Promise<ClipboardImageRead> = () => Promise.resolve({ kind: 'none' });
   /** How many times `readClipboardImage` was called. */
   clipboardReads = 0;
+  /** Reads not yet answered, and the most there ever were at once. */
+  clipboardReadsInFlight = 0;
+  maxClipboardReadsInFlight = 0;
   private readonly connected = new Map<HostId, boolean>();
   private readonly instances = new Map<HostId, string | null>();
   private readonly refusals: string[] = [];
@@ -216,7 +219,17 @@ export class MemoryTerminalPort implements TerminalPort {
 
   readClipboardImage(): Promise<ClipboardImageRead> {
     this.clipboardReads += 1;
-    return this.clipboard();
+    this.clipboardReadsInFlight += 1;
+    this.maxClipboardReadsInFlight = Math.max(
+      this.maxClipboardReadsInFlight,
+      this.clipboardReadsInFlight,
+    );
+    const read = (async () => this.clipboard())();
+    const answered = (): void => {
+      this.clipboardReadsInFlight -= 1;
+    };
+    read.then(answered, answered);
+    return read;
   }
 
   openStream(hostId: HostId, listener: TerminalStreamListener): Promise<TerminalStream> {
