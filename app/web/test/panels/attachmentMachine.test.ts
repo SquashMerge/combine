@@ -6,6 +6,7 @@ import {
   attachedEvent,
   connectionEvent,
   cursor,
+  dataEvent,
   errorEvent,
   gapEvent,
   ownershipEvent,
@@ -326,5 +327,121 @@ describe('attachmentMachine pasteTarget', () => {
     const t = liveMachine();
     t.ownership(4, 7);
     expect(t.machine.pasteTarget()).toEqual({ attachment: '7' });
+  });
+});
+
+const encoder = new TextEncoder();
+const FOCUS_IN = encoder.encode('\x1b[I');
+const FOCUS_OUT = encoder.encode('\x1b[O');
+
+/** What the panel would send: everything but timers and xterm work. */
+function sends(effects: MachineEffect[]): MachineEffect[] {
+  return effects.filter(
+    (effect) =>
+      effect.kind !== 'startTimer' &&
+      effect.kind !== 'cancelTimer' &&
+      effect.kind !== 'write' &&
+      effect.kind !== 'createInstance',
+  );
+}
+
+describe('attachmentMachine focus reports (#293)', () => {
+  it("the owner's focus report goes as an automatic reply with its epoch and generation, never as input", () => {
+    const t = liveMachine();
+    t.ownership(4, 7);
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_IN }))).toEqual([
+      { kind: 'automaticReply', attachment: '7', epoch: '1', ownershipGeneration: '4', bytes: FOCUS_IN },
+    ]);
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_OUT }))).toEqual([
+      { kind: 'automaticReply', attachment: '7', epoch: '1', ownershipGeneration: '4', bytes: FOCUS_OUT },
+    ]);
+  });
+
+  it('a focus report while live output is being applied still goes', () => {
+    const t = liveMachine();
+    t.ownership(4, 7);
+    t.feed({ kind: 'event', event: dataEvent(cursor(7, 1, 1), 'live') });
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_IN }))).toEqual([
+      { kind: 'automaticReply', attachment: '7', epoch: '1', ownershipGeneration: '4', bytes: FOCUS_IN },
+    ]);
+  });
+
+  it("a non-owner's focus report, or one before the first ownership, sends nothing", () => {
+    const t = liveMachine();
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_IN }))).toEqual([]);
+    t.ownership(4, 8);
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_IN }))).toEqual([]);
+    t.ownership(5, null);
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_OUT }))).toEqual([]);
+  });
+
+  it('a focus report while replayed events are applied is dropped', () => {
+    const t = liveMachine();
+    t.ownership(4, 7);
+    t.feed({ kind: 'event', event: dataEvent(cursor(7, 1, 1), 'd1') });
+    t.feed({ kind: 'applied', cursor: cursor(7, 1, 1) });
+    t.feed({ kind: 'event', event: connectionEvent(false) });
+    t.feed({ kind: 'event', event: connectionEvent(true) });
+    t.feed({ kind: 'event', event: resumedEvent(2, 7, cursor(7, 1, 3)) });
+    t.ownership(4, 7);
+    t.feed({ kind: 'event', event: dataEvent(cursor(7, 1, 2), 'replayed') });
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_IN }))).toEqual([]);
+    t.feed({ kind: 'event', event: dataEvent(cursor(7, 1, 3), 'replayed') });
+    t.feed({ kind: 'applied', cursor: cursor(7, 1, 2) });
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_IN }))).toEqual([]);
+    t.feed({ kind: 'applied', cursor: cursor(7, 1, 3) });
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_IN }))).toEqual([
+      { kind: 'automaticReply', attachment: '7', epoch: '1', ownershipGeneration: '4', bytes: FOCUS_IN },
+    ]);
+  });
+
+  it("a focus report while a new epoch's instance is being made is dropped, then carries the new epoch", () => {
+    const t = liveMachine();
+    t.ownership(4, 7);
+    t.feed({ kind: 'event', event: startedEvent(cursor(7, 2, 0)) });
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_IN }))).toEqual([]);
+    t.feed({ kind: 'applied', cursor: cursor(7, 2, 0) });
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_IN }))).toEqual([
+      { kind: 'automaticReply', attachment: '7', epoch: '2', ownershipGeneration: '4', bytes: FOCUS_IN },
+    ]);
+  });
+
+  it('a focus report while disconnected sends nothing', () => {
+    const t = liveMachine();
+    t.ownership(4, 7);
+    t.feed({ kind: 'event', event: connectionEvent(false) });
+    expect(sends(t.feed({ kind: 'focusReport', bytes: FOCUS_IN }))).toEqual([]);
+  });
+});
+
+describe('attachmentMachine mouse motion (#293)', () => {
+  const MOTION = encoder.encode('\x1b[<35;5;3M');
+  const CLICK = encoder.encode('\x1b[<0;5;3M');
+  const WHEEL = encoder.encode('\x1b[<64;5;3M');
+
+  it("the owner's motion is sent as input", () => {
+    const t = liveMachine();
+    t.ownership(4, 7);
+    expect(sends(t.feed({ kind: 'mouseMotion', bytes: MOTION }))).toEqual([
+      { kind: 'input', attachment: '7', bytes: MOTION },
+    ]);
+  });
+
+  it("a non-owner's motion is dropped, so it never asks for input", () => {
+    const t = liveMachine({ focused: true });
+    expect(sends(t.feed({ kind: 'mouseMotion', bytes: MOTION }))).toEqual([]);
+    t.ownership(4, 8);
+    expect(sends(t.feed({ kind: 'mouseMotion', bytes: MOTION }))).toEqual([]);
+  });
+
+  it("a non-owner's click and wheel are still input, which asks for ownership", () => {
+    const t = liveMachine();
+    t.ownership(4, 8);
+    expect(sends(t.feed({ kind: 'userInput', bytes: CLICK }))).toEqual([
+      { kind: 'input', attachment: '7', bytes: CLICK },
+    ]);
+    expect(sends(t.feed({ kind: 'userInput', bytes: WHEEL }))).toEqual([
+      { kind: 'input', attachment: '7', bytes: WHEEL },
+    ]);
   });
 });

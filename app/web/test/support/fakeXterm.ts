@@ -46,8 +46,11 @@ export class FakeXterm implements XtermAdapter {
     this.resizes.push(size);
   }
 
+  /** As the real adapter's: DOM focus entering the instance calls `onFocus`. */
   focus(): void {
+    if (this.focused) return;
     this.focused = true;
+    this.callbacks.onFocus();
   }
 
   paste(text: string): void {
@@ -99,6 +102,11 @@ export class FakeXterm implements XtermAdapter {
 
   emitFocusReport(text: string): void {
     this.callbacks.onFocusReport(encoder.encode(text));
+  }
+
+  /** A motion-only mouse report, which the real adapter tells apart from other input. */
+  emitMouseMotion(text: string): void {
+    this.callbacks.onMouseMotion(encoder.encode(text));
   }
 
   emitFocus(): void {

@@ -396,10 +396,11 @@ pub struct ImageData {
     pub bytes: Vec<u8>,
 }
 
-/// An emulator's reply to a terminal query: frame kind 4, never JSON. The
-/// daemon drops one whose epoch or ownership generation is stale, with no
-/// error. Over [`MAX_AUTOMATIC_REPLY`](crate::MAX_AUTOMATIC_REPLY) bytes is an
-/// encode error.
+/// An emulator's reply to a terminal query, or its focus report (mode 1004):
+/// frame kind 4, never JSON. The daemon drops one whose epoch or ownership
+/// generation is stale, with no error. Over
+/// [`MAX_AUTOMATIC_REPLY`](crate::MAX_AUTOMATIC_REPLY) bytes is an encode
+/// error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutomaticReply {
     pub attachment: AttachmentId,

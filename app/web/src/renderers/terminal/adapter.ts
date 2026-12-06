@@ -8,12 +8,20 @@ export interface CellSize {
 }
 
 export interface XtermCallbacks {
-  /** Keys, paste and mouse (xterm's onData and onBinary). */
+  /** Keys, paste, and mouse presses, releases and wheel (xterm's onData and onBinary). */
   onInput(bytes: Uint8Array): void;
   /** DECXCPR replies only. */
   onAutomaticReply(bytes: Uint8Array): void;
-  /** Mode-1004 focus in and out reports (CSI I, CSI O). */
+  /**
+   * Mode-1004 focus in and out reports (CSI I, CSI O) for a DOM focus change of the instance.
+   * Never the report xterm makes when output sets mode 1004: that one is dropped.
+   */
   onFocusReport(bytes: Uint8Array): void;
+  /**
+   * A mouse report that only moves the pointer (its motion bit set, no button changed), while the
+   * program has button-motion (1002) or any-motion (1003) tracking on. SGR and X10 encodings.
+   */
+  onMouseMotion(bytes: Uint8Array): void;
   /** DOM focus entered the instance. */
   onFocus(): void;
   /** The measured cell changed; never zero. */

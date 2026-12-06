@@ -4,6 +4,7 @@ import { Terminal } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import type { CellSize, XtermAdapter, XtermAdapterFactory, XtermCallbacks } from './adapter';
 import type { TerminalLook } from '../../model/look';
+import { isMotionReport } from './mouseReport';
 import { TERMINAL_HISTORY_LINES } from './settings';
 
 const encoder = new TextEncoder();
@@ -63,6 +64,29 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     return false;
   });
 
+  // xterm answers every DECSET 1004 with a focus report, through onData, synchronously, once
+  // per 1004 in the sequence, right after this handler returns false. That report answers
+  // output, not the user: the program set the mode, or herdr-core set it again in a paint (it
+  // does in every paint, a first paint and a replay included). It is dropped, never sent: the
+  // program gets the next real focus change.
+  let paintedFocusReports = 0;
+  terminal.parser.registerCsiHandler({ prefix: '?', final: 'h' }, (params) => {
+    const count = params.filter((param) => param === 1004).length;
+    if (count > 0) {
+      paintedFocusReports += count;
+      queueMicrotask(() => {
+        paintedFocusReports = 0;
+      });
+    }
+    return false;
+  });
+
+  // Motion reports exist only under button-motion (1002) and any-motion (1003) tracking.
+  const motionTracking = (): boolean => {
+    const mode = terminal.modes.mouseTrackingMode;
+    return mode === 'drag' || mode === 'any';
+  };
+
   // Ctrl+V is xterm's to handle, as any key: it commits a pending composition first, scrolls to the
   // bottom and makes its ^V. xterm names the data a keydown makes in `onKey`, just before it sends
   // that data, so only the ^V that onKey names for a Ctrl+V keydown goes to the panel; what xterm
@@ -88,13 +112,18 @@ export const createXtermAdapter: XtermAdapterFactory = (host, size, callbacks, i
     } else if (named !== null && data === CONTROL_V) {
       callbacks.onControlV(named.repeat);
     } else if (isFocusReport(data)) {
-      callbacks.onFocusReport(encoder.encode(data));
+      if (paintedFocusReports > 0) paintedFocusReports -= 1;
+      else callbacks.onFocusReport(encoder.encode(data));
+    } else if (motionTracking() && isMotionReport(data)) {
+      callbacks.onMouseMotion(encoder.encode(data));
     } else {
       callbacks.onInput(encoder.encode(data));
     }
   });
   terminal.onBinary((data) => {
-    callbacks.onInput(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff));
+    const bytes = Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff);
+    if (motionTracking() && isMotionReport(data)) callbacks.onMouseMotion(bytes);
+    else callbacks.onInput(bytes);
   });
   // Cmd combinations are the app's.
   terminal.attachCustomKeyEventHandler((event) => !event.metaKey);

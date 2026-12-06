@@ -40,6 +40,7 @@ export type MachineInput =
   | { kind: 'userInput'; bytes: Uint8Array }
   | { kind: 'automaticReply'; bytes: Uint8Array }
   | { kind: 'focusReport'; bytes: Uint8Array }
+  | { kind: 'mouseMotion'; bytes: Uint8Array }
   | { kind: 'domFocus' }
   | { kind: 'containerSize'; width: number; height: number }
   | { kind: 'cellSize'; cell: CellSize }
@@ -356,6 +357,8 @@ export class AttachmentMachine {
         return this.onAutomaticReply(input.bytes);
       case 'focusReport':
         return this.onFocusReport(input.bytes);
+      case 'mouseMotion':
+        return this.onMouseMotion(input.bytes);
       case 'domFocus':
         return this.onDomFocus();
       case 'takeInput':
@@ -378,7 +381,36 @@ export class AttachmentMachine {
     }
   }
 
+  /**
+   * A focus change report (mode 1004) reaches the program as an automatic reply, from the owner
+   * only, so it never takes input or the PTY size: typed bytes would make this viewer the one
+   * herdr-core sizes the terminal for. It carries the epoch of the instance that made it. One
+   * that comes while a new instance's `started` or a replayed event is being applied is dropped.
+   */
   private onFocusReport(bytes: Uint8Array): void {
+    const applying = this.applying;
+    const instance = this.instance;
+    if (
+      !this.canSendBytes() ||
+      this.attachment === null ||
+      instance === null ||
+      this.ownership === null ||
+      !this.isOwner() ||
+      (applying !== null && (applying.type !== 'data' || this.isReplay(applying.cursor)))
+    ) {
+      return;
+    }
+    this.effects.push({
+      kind: 'automaticReply',
+      attachment: this.attachment,
+      epoch: instance.epoch,
+      ownershipGeneration: this.ownership.generation,
+      bytes,
+    });
+  }
+
+  /** A motion-only mouse report goes out from the owner only: from a non-owner it would take input. */
+  private onMouseMotion(bytes: Uint8Array): void {
     if (this.isOwner()) this.onUserInput(bytes);
   }
 

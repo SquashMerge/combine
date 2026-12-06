@@ -10,11 +10,27 @@ const webgl = vi.hoisted(() => ({
   contextLoss: [] as Array<() => void>,
 }));
 
+/** xterm's own mouse event, which its mouse service encodes as the program's modes say. */
+interface MouseReport {
+  col: number;
+  row: number;
+  x: number;
+  y: number;
+  /** 0 left, 1 middle, 2 right, 3 none, 4 wheel. */
+  button: number;
+  /** 0 up, 1 down, 32 move. */
+  action: number;
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+}
+
 const terminals = vi.hoisted(
   () =>
     [] as Array<{
       _core: {
         coreService: { triggerBinaryEvent(data: string): void };
+        coreMouseService: { triggerMouseEvent(event: MouseReport): boolean };
         _charSizeService: { measure(): void };
       };
       options: {
@@ -76,6 +92,7 @@ interface Harness {
   cells: Array<{ width: number; height: number }>;
   replies: string[];
   focusReports: string[];
+  motions: string[];
   focus: ReturnType<typeof vi.fn>;
   images: Blob[];
   /** Each Ctrl+V: how many inputs had gone out before it. */
@@ -92,6 +109,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
   const cells: Array<{ width: number; height: number }> = [];
   const replies: string[] = [];
   const focusReports: string[] = [];
+  const motions: string[] = [];
   const focus = vi.fn();
   const images: Blob[] = [];
   const controlVs: number[] = [];
@@ -103,6 +121,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
     },
     onAutomaticReply: (b) => replies.push(decoder.decode(b)),
     onFocusReport: (b) => focusReports.push(decoder.decode(b)),
+    onMouseMotion: (b) => motions.push(String.fromCharCode(...b)),
     onFocus: focus,
     onCellSize: (c) => cells.push(c),
     onImagePaste: (image) => images.push(image),
@@ -120,6 +139,7 @@ function make(look: TerminalLook = DEFAULT_LOOK.terminal): Harness {
     cells,
     replies,
     focusReports,
+    motions,
     focus,
     images,
     controlVs,
@@ -234,15 +254,143 @@ describe('createXtermAdapter', () => {
     h.adapter.dispose();
   });
 
-  it('routes focus in and out reports to onFocusReport', async () => {
-    const h = make();
-    await write(h.adapter, '\x1b[?1004h');
-    h.focusReports.length = 0;
-    h.term().dispatchEvent(new FocusEvent('focus'));
-    h.term().dispatchEvent(new FocusEvent('blur'));
-    expect(h.focusReports).toEqual(['\x1b[I', '\x1b[O']);
-    expect(h.inputs).toEqual([]);
-    h.adapter.dispose();
+  describe('focus reports (#293)', () => {
+    /** Everything the adapter handed on, of any kind. */
+    function sent(h: Harness): string[] {
+      return [...h.inputs, ...h.replies, ...h.focusReports, ...h.motions];
+    }
+
+    it('the report xterm makes for DECSET 1004 in output goes nowhere', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1004h');
+      await Promise.resolve();
+      expect(sent(h)).toEqual([]);
+      h.term().dispatchEvent(new FocusEvent('focus'));
+      expect(h.focusReports).toEqual(['\x1b[I']);
+      h.focusReports.length = 0;
+      // Focused now: xterm makes a focus-in report for each 1004 below.
+      await write(h.adapter, '\x1b[?1004h\x1b[?1000;1004;1006h\x1b[?1004;1004h');
+      await Promise.resolve();
+      expect(sent(h)).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    it('a first paint, a replay or a repaint that sets 1004 sends nothing, focused or not', async () => {
+      const h = make();
+      // A herdr-core paint: CAN, the screen, then the modes, 1004 among them.
+      const paint = '\x18\x1b[H\x1b[2J$ agent\r\n\x1b[?1003h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[?25h';
+      await write(h.adapter, paint);
+      h.term().dispatchEvent(new FocusEvent('focus'));
+      h.focusReports.length = 0;
+      for (let i = 0; i < 3; i++) await write(h.adapter, paint);
+      await Promise.resolve();
+      expect(sent(h)).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    it('a DOM focus and blur while 1004 is on go to onFocusReport, never onInput', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1004h');
+      h.term().dispatchEvent(new FocusEvent('focus'));
+      h.term().dispatchEvent(new FocusEvent('blur'));
+      expect(h.focusReports).toEqual(['\x1b[I', '\x1b[O']);
+      expect(h.inputs).toEqual([]);
+      expect(h.replies).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    it('a real focus change right after a DECSET 1004 is still reported', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1004h');
+      h.term().dispatchEvent(new FocusEvent('focus'));
+      await write(h.adapter, '\x1b[?1004h');
+      h.term().dispatchEvent(new FocusEvent('blur'));
+      expect(h.focusReports).toEqual(['\x1b[I', '\x1b[O']);
+      h.adapter.dispose();
+    });
+
+    it('nothing is reported once the program turns 1004 off', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1004h\x1b[?1004l');
+      h.term().dispatchEvent(new FocusEvent('focus'));
+      h.term().dispatchEvent(new FocusEvent('blur'));
+      expect(sent(h)).toEqual([]);
+      h.adapter.dispose();
+    });
+  });
+
+  describe('mouse motion (#293)', () => {
+    const LEFT = 0;
+    const NONE = 3;
+    const WHEEL = 4;
+    const UP = 0;
+    const DOWN = 1;
+    const MOVE = 32;
+
+    /** A mouse event at 0-based `col`, `row`, encoded by xterm's own mouse service. */
+    function mouse(button: number, action: number, col: number, row: number): void {
+      const report = { col, row, x: 0, y: 0, button, action, ctrl: false, alt: false, shift: false };
+      terminals.at(-1)?._core.coreMouseService.triggerMouseEvent(report);
+    }
+
+    const latin1 = (bytes: number[]): string => String.fromCharCode(...bytes);
+
+    it('SGR, any-motion: motion goes to onMouseMotion; press, release and wheel stay input', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1003h\x1b[?1006h');
+      mouse(NONE, MOVE, 4, 2);
+      mouse(LEFT, DOWN, 4, 2);
+      mouse(LEFT, MOVE, 6, 2);
+      mouse(LEFT, UP, 6, 2);
+      mouse(WHEEL, UP, 6, 2);
+      mouse(WHEEL, DOWN, 6, 2);
+      expect(h.motions).toEqual(['\x1b[<35;5;3M', '\x1b[<32;7;3M']);
+      expect(h.inputs).toEqual(['\x1b[<0;5;3M', '\x1b[<0;7;3m', '\x1b[<64;7;3M', '\x1b[<65;7;3M']);
+      h.adapter.dispose();
+    });
+
+    it('SGR, button-motion: a drag goes to onMouseMotion', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1002h\x1b[?1006h');
+      mouse(LEFT, DOWN, 4, 2);
+      mouse(LEFT, MOVE, 5, 2);
+      mouse(LEFT, UP, 5, 2);
+      expect(h.motions).toEqual(['\x1b[<32;6;3M']);
+      expect(h.inputs).toEqual(['\x1b[<0;5;3M', '\x1b[<0;6;3m']);
+      h.adapter.dispose();
+    });
+
+    it('X10, button-motion: a drag goes to onMouseMotion; press, release and wheel stay input', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1002h');
+      mouse(LEFT, DOWN, 4, 2);
+      mouse(LEFT, MOVE, 6, 2);
+      mouse(LEFT, UP, 6, 2);
+      mouse(WHEEL, UP, 6, 2);
+      // CSI M, then the button code, column and row (1-based), each plus 32.
+      expect(h.motions).toEqual(["\x1b[M@'#"]);
+      expect(h.binary.map(latin1)).toEqual(['\x1b[M %#', "\x1b[M#'#", "\x1b[M`'#"]);
+      h.adapter.dispose();
+    });
+
+    it('X10, any-motion: a move with no button held goes to onMouseMotion', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1003h');
+      mouse(NONE, MOVE, 4, 2);
+      expect(h.motions).toEqual(['\x1b[MC%#']);
+      expect(h.binary).toEqual([]);
+      h.adapter.dispose();
+    });
+
+    it('without motion tracking, text that looks like a motion report is input', async () => {
+      const h = make();
+      await write(h.adapter, '\x1b[?1000h\x1b[?1006h');
+      h.adapter.paste('\x1b[<35;5;3M');
+      mouse(LEFT, DOWN, 4, 2);
+      expect(h.motions).toEqual([]);
+      expect(h.inputs).toEqual(['\x1b[<35;5;3M', '\x1b[<0;5;3M']);
+      h.adapter.dispose();
+    });
   });
 
   it('does not consume Cmd key combinations', () => {
