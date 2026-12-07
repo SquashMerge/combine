@@ -105,6 +105,7 @@ export function sanitize(markup: string, profile: SanitizeProfile): DocumentFrag
     ...SHARED_CONFIG,
     ...(profile === 'svg' ? SVG_CONFIG : HTML_CONFIG),
   });
+  if (fragment === null) throw new Error('The sanitizer could not process the markup.');
   for (const img of fragment.querySelectorAll('img')) {
     if (!img.hasAttribute('src')) img.remove();
   }
