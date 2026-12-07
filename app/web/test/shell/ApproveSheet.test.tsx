@@ -9,15 +9,16 @@ const HOST = 'host-1' as HostId;
 const HASH = 'ab'.repeat(32);
 
 const MANIFEST = JSON.stringify({
-  capabilities: { cli: ['gh'] },
+  capabilities: { cli: ['gh'], mcp: [] },
+  kind: null,
   paging: null,
   panel_type: 'log',
   params: { limit: 50 },
   plugin: { hash: 'cc'.repeat(32), name: 'jira', release: '1.2.0', scope: 'host' },
-  selection: null,
+  reads: [],
   settings: { 'jira.site': 'x' },
   space: '/work',
-  version: 1,
+  version: 2,
 });
 
 function manifest(overrides: Partial<ExecutionManifest> = {}): ExecutionManifest {
