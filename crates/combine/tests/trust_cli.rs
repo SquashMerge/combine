@@ -219,6 +219,8 @@ fn list_shows_pending_manifests_with_inputs_and_levels() {
          plugin: jira 1.2.0 for this host, plugin hash {plugin_hash}\n  \
          capabilities: cli jira-search\n  \
          paging: none\n  \
+         kind: none\n  \
+         reads: none\n  \
          params:\n    \
          limit = 100 (default)\n    \
          project = \"PROJ\" (setting jira.project)\n  \
@@ -430,7 +432,7 @@ fn stub_tool(tool: &str, panel: Option<&StubPanel>) -> Value {
 }
 
 fn stub_manifest() -> String {
-    r#"{"capabilities":{"cli":[]},"paging":null,"panel_type":"proj","params":{"limit":100},"plugin":{"hash":"aaaa","name":"jira","release":"1.2.0","scope":"host"},"selection":null,"settings":{},"space":"/stub/space","version":1}"#.to_owned()
+    r#"{"capabilities":{"cli":[],"mcp":[]},"kind":null,"paging":null,"panel_type":"proj","params":{"limit":100},"plugin":{"hash":"aaaa","name":"jira","release":"1.2.0","scope":"host"},"reads":[],"settings":{},"space":"/stub/space","version":2}"#.to_owned()
 }
 
 fn stub_panel(manifest: String, hash: String, limit: i64) -> StubPanel {
@@ -499,12 +501,69 @@ fn the_confirmation_shows_the_panel_type_and_paging_from_the_hashed_manifest() {
              plugin: jira 1.2.0 for this host, plugin hash aaaa\n  \
              capabilities: none\n  \
              paging: mode \"snapshot\", key \"/ref\"\n  \
+             kind: none\n  \
+             reads: none\n  \
              params:\n    \
              limit = 100 (default)\n  \
              space settings read: none\n  \
              manifest hash: {hash}\n"
         )]
     );
+}
+
+#[test]
+fn approve_shows_and_verifies_a_v2_manifest_with_kind_and_reads() {
+    let contract = "ab".repeat(32);
+    let manifest = stub_manifest()
+        .replace(
+            r#""kind":null"#,
+            &format!(
+                r#""kind":{{"contract":"{contract}","id":"acme/list","major":1,"paging":{{"key":"/ref","mode":"snapshot"}},"record":"combine/issue@1","selection":{{"reads":"selected_pr","schema":{{"type":"object"}},"sets":"selected_issue","value":"/ref"}}}}"#
+            ),
+        )
+        .replace(
+            r#""reads":[]"#,
+            r#""reads":[{"key":"selected_pr","kind":null,"schema":null,"value":null},{"key":"selected_issue","kind":"jira@2/detail","schema":{"type":"object"},"value":"/ref"}]"#,
+        )
+        .replace(
+            r#""cli":[],"mcp":[]"#,
+            r#""cli":["jira-search"],"mcp":["gh/pr_list"]"#,
+        );
+    let hash = sha256_hex(&manifest);
+    let stub = Stub::start(Some(stub_panel(manifest, hash.clone(), 100)), false);
+    let cfg = ShortTempDir::new();
+    let mut confirm = Scripted::answering(true);
+    let outcome = trust(
+        &approve(&hash),
+        None,
+        &stub.socket,
+        cfg.path(),
+        &mut confirm,
+    );
+    assert_eq!((outcome.code, outcome.err.as_str()), (0, ""));
+    assert_eq!(
+        confirm.shown,
+        [format!(
+            "p1: untrusted, jira@1/proj\n  \
+             space: /stub/space\n  \
+             plugin: jira 1.2.0 for this host, plugin hash aaaa\n  \
+             capabilities: cli jira-search; mcp gh/pr_list\n  \
+             paging: none\n  \
+             kind: acme@1/list, contract hash {contract}\n    \
+             record: \"combine/issue@1\"\n    \
+             selection: {{\"reads\":\"selected_pr\",\"schema\":{{\"type\":\"object\"}},\"sets\":\"selected_issue\",\"value\":\"/ref\"}}\n    \
+             paging: mode \"snapshot\", key \"/ref\"\n  \
+             reads:\n    \
+             selected_pr (the kind's default)\n    \
+             selected_issue from jira@2/detail, value \"/ref\", schema {{\"type\":\"object\"}}\n  \
+             params:\n    \
+             limit = 100 (default)\n  \
+             space settings read: none\n  \
+             manifest hash: {hash}\n"
+        )]
+    );
+    let file = parse_trust_file(&fs::read(cfg.path().join("trust.json")).unwrap()).unwrap();
+    assert_eq!(file.approval(&hash).unwrap().origin, Origin::User);
 }
 
 #[test]
@@ -534,8 +593,15 @@ fn list_shows_the_hash_of_the_manifest_text_not_the_status() {
 #[test]
 fn a_manifest_with_a_field_the_confirmation_doesnt_show_is_refused() {
     for manifest in [
-        stub_manifest().replace(r#""selection":null"#, r#""selection":{"x":1}"#),
-        stub_manifest().replace(r#""version":1"#, r#""version":1,"zz":true"#),
+        stub_manifest().replace(
+            r#""reads":[]"#,
+            r#""reads":[{"key":"k","kind":null,"schema":null,"value":"/x"}]"#,
+        ),
+        stub_manifest().replace(r#""version":2"#, r#""version":2,"zz":true"#),
+        stub_manifest()
+            .replace(r#""version":2"#, r#""version":1"#)
+            .replace(r#""kind":null,"#, "")
+            .replace(r#""reads":[],"#, r#""selection":null,"#),
         stub_manifest().replace(r#""scope":"host""#, r#""scope":"host","extra":1"#),
     ] {
         let hash = sha256_hex(&manifest);

@@ -4,18 +4,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use combined::core::{
-    agent_approval, resolve, resolve_params, ExecutionManifest, LockInput, ParamLevel,
-    ResolvedParam, SettingsInput, TrustView, VALUE_DERIVE_CANDIDATES_MAX,
+    agent_approval, input_hash, parse_kind, resolve, resolve_params, ExecutionManifest, Kind,
+    LockInput, ManifestKind, ManifestRead, PanelKinds, ParamLevel, ResolvedParam, SettingsInput,
+    TrustView, VALUE_DERIVE_CANDIDATES_MAX,
 };
 use combined::model::{
     check_loader_files, parse_plugin_manifest, parse_space_settings, plugin_hash, ApprovedPlugin,
-    ManifestApproval, Origin, PluginInstall, PluginRef, Release, Scope, TrustFile, ValueApproval,
+    KindId, KindRef, ManifestApproval, Origin, PluginInstall, PluginRef, Release, Scope, TrustFile,
+    ValueApproval,
 };
 use combined::ports::LoadedPlugin;
 use serde_json::{json, Value};
 
 type Edit = Box<dyn Fn(&mut ExecutionManifest)>;
 type InputEdit = Box<dyn Fn(&mut Inputs)>;
+type DefinitionEdit = Box<dyn Fn(&mut Value)>;
 
 fn manifest() -> ExecutionManifest {
     ExecutionManifest {
@@ -37,20 +40,22 @@ fn manifest() -> ExecutionManifest {
             ("project".to_owned(), json!("PROJ")),
         ]),
         settings: BTreeMap::from([("jira.project".to_owned(), json!("PROJ"))]),
+        kind: None,
+        reads: Vec::new(),
     }
 }
 
 #[test]
 fn the_manifest_is_canonical_json_with_a_pinned_hash() {
     let text = format!(
-        "{{\"capabilities\":{{\"cli\":[\"jira-search\"]}},\"paging\":{{\"key\":\"/ref\",\"mode\":\"snapshot\"}},\"panel_type\":\"issue-list\",\"params\":{{\"jql\":\"statusCategory != Done\",\"limit\":100,\"project\":\"PROJ\"}},\"plugin\":{{\"hash\":\"{}\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"}},\"selection\":null,\"settings\":{{\"jira.project\":\"PROJ\"}},\"space\":\"/work/p\",\"version\":1}}",
+        "{{\"capabilities\":{{\"cli\":[\"jira-search\"],\"mcp\":[]}},\"kind\":null,\"paging\":{{\"key\":\"/ref\",\"mode\":\"snapshot\"}},\"panel_type\":\"issue-list\",\"params\":{{\"jql\":\"statusCategory != Done\",\"limit\":100,\"project\":\"PROJ\"}},\"plugin\":{{\"hash\":\"{}\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"}},\"reads\":[],\"settings\":{{\"jira.project\":\"PROJ\"}},\"space\":\"/work/p\",\"version\":2}}",
         "a".repeat(64)
     );
     assert_eq!(manifest().canonical_json(), text);
     // Pinned: a change to the canonical form changes every approval on every host.
     assert_eq!(
         manifest().manifest_hash(),
-        "e68ac72c165a553e11a7aa8b15aa6286b2ceaeb44297a5e5cb3cf41a40de6e98"
+        "6a6b2bf267f27e0014e6808c3cd364454eb5d63be721fc11b87c0206d61919a5"
     );
     assert_eq!(manifest().manifest_hash(), sha256_hex(text.as_bytes()));
     assert_eq!(manifest().manifest_hash().len(), 64);
@@ -61,7 +66,7 @@ fn the_manifest_is_canonical_json_with_a_pinned_hash() {
     bare.settings.clear();
     assert_eq!(
         bare.canonical_json(),
-        format!("{{\"capabilities\":{{\"cli\":[]}},\"paging\":null,\"panel_type\":\"issue-list\",\"params\":{{}},\"plugin\":{{\"hash\":\"{}\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"}},\"selection\":null,\"settings\":{{}},\"space\":\"/work/p\",\"version\":1}}", "a".repeat(64))
+        format!("{{\"capabilities\":{{\"cli\":[],\"mcp\":[]}},\"kind\":null,\"paging\":null,\"panel_type\":\"issue-list\",\"params\":{{}},\"plugin\":{{\"hash\":\"{}\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"}},\"reads\":[],\"settings\":{{}},\"space\":\"/work/p\",\"version\":2}}", "a".repeat(64))
     );
     // Text that needs escaping is escaped.
     let mut quoted = manifest();
@@ -133,6 +138,292 @@ fn every_input_changes_the_hash() {
         assert!(!seen.contains(&hash), "{what} left the hash as it was");
         seen.push(hash);
     }
+}
+
+fn kind(id: &str, major: u32, definition: &Value) -> Kind {
+    parse_kind(
+        KindId::parse(id).unwrap(),
+        major,
+        definition.to_string().as_bytes(),
+    )
+    .unwrap()
+}
+
+/// A kind that sets `selected_issue` and reads `selected_pr`.
+fn filled_definition() -> Value {
+    json!({
+        "version": 1, "title": "Acme list", "record": "combine/issue@1",
+        "selection": { "sets": "selected_issue", "value": "/ref", "schema": { "type": "object" },
+            "reads": "selected_pr" },
+        "paging": { "mode": "snapshot", "key": "/ref" },
+        "view": {}
+    })
+}
+
+/// A kind that sets `selected_pr`.
+fn followed_definition() -> Value {
+    json!({
+        "version": 1, "title": "Acme prs", "record": "combine/pull_request@1",
+        "selection": { "sets": "selected_pr", "value": "/ref", "schema": { "type": "object" } },
+        "paging": { "mode": "snapshot", "key": "/ref" },
+        "view": {}
+    })
+}
+
+fn followed_reference(definition: &Value) -> ManifestRead {
+    ManifestRead::reference(
+        &KindRef::parse("acme@1/prs").unwrap(),
+        &kind("acme/prs", 1, definition),
+    )
+    .unwrap()
+}
+
+/// The manifest of a panel that fills the kind `filled` and follows the kind `followed`.
+fn kind_manifest(filled: &Value, followed: &Value) -> ExecutionManifest {
+    let filled = kind("acme/list", 1, filled);
+    let mut m = manifest();
+    m.kind = Some(ManifestKind::of(&filled));
+    m.reads = vec![
+        ManifestRead::default_of(&filled).unwrap(),
+        followed_reference(followed),
+    ];
+    m
+}
+
+#[test]
+fn a_selection_edit_changes_the_hash_only_when_the_manifest_holds_it() {
+    let base = kind_manifest(&filled_definition(), &followed_definition()).manifest_hash();
+    let changes = |edit: &dyn Fn(&mut Value), followed: bool| {
+        let (mut filled, mut other) = (filled_definition(), followed_definition());
+        edit(if followed { &mut other } else { &mut filled });
+        kind_manifest(&filled, &other).manifest_hash() != base
+    };
+    let edits = |list: Vec<(&'static str, DefinitionEdit)>| list;
+    // What the filled kind sets and reads is in the manifest, and so are its record and paging.
+    for (what, edit) in edits(vec![
+        (
+            "sets",
+            Box::new(|d| d["selection"]["sets"] = json!("other_key")),
+        ),
+        (
+            "value",
+            Box::new(|d| d["selection"]["value"] = json!("/other")),
+        ),
+        (
+            "schema",
+            Box::new(|d| d["selection"]["schema"] = json!({ "type": "string" })),
+        ),
+        (
+            "reads",
+            Box::new(|d| d["selection"]["reads"] = json!("other_read")),
+        ),
+        (
+            "record",
+            Box::new(|d| d["record"] = json!("combine/pull_request@1")),
+        ),
+        ("paging", Box::new(|d| d["paging"]["key"] = json!("/other"))),
+    ]) {
+        assert!(changes(&*edit, false), "the filled kind's {what}");
+    }
+    // What a followed kind sets is in the manifest.
+    for (what, edit) in edits(vec![
+        (
+            "sets",
+            Box::new(|d| d["selection"]["sets"] = json!("other_key")),
+        ),
+        (
+            "value",
+            Box::new(|d| d["selection"]["value"] = json!("/other")),
+        ),
+        (
+            "schema",
+            Box::new(|d| d["selection"]["schema"] = json!({ "type": "string" })),
+        ),
+    ]) {
+        assert!(changes(&*edit, true), "the followed kind's {what}");
+    }
+    // The rest of a followed kind is not.
+    for (what, edit) in edits(vec![
+        (
+            "record",
+            Box::new(|d| d["record"] = json!("combine/issue@1")),
+        ),
+        (
+            "paging",
+            Box::new(|d| d["paging"] = json!({ "mode": "append", "key": "/other" })),
+        ),
+        ("view", Box::new(|d| d["view"] = json!({ "x": 1 }))),
+        ("title", Box::new(|d| d["title"] = json!("Other"))),
+    ]) {
+        assert!(!changes(&*edit, true), "the followed kind's {what}");
+    }
+    // Nor are the filled kind's view, title and description.
+    for (what, edit) in edits(vec![
+        ("view", Box::new(|d| d["view"] = json!({ "x": 1 }))),
+        ("title", Box::new(|d| d["title"] = json!("Other"))),
+        (
+            "description",
+            Box::new(|d| d["description"] = json!("About it")),
+        ),
+    ]) {
+        assert!(!changes(&*edit, false), "the filled kind's {what}");
+    }
+    // A kind file's input hash moves with its view, which the manifest hash doesn't.
+    let (plain, viewed) = (kind("acme/list", 1, &filled_definition()), {
+        let mut definition = filled_definition();
+        definition["view"] = json!({ "x": 1 });
+        kind("acme/list", 1, &definition)
+    });
+    assert_eq!(plain.contract_hash(), viewed.contract_hash());
+    assert_ne!(
+        input_hash(&base, Some(plain.kind_hash())),
+        input_hash(&base, Some(viewed.kind_hash()))
+    );
+    assert_eq!(input_hash(&base, None), base);
+}
+
+#[test]
+fn reordering_reads_changes_the_hash() {
+    let prs = followed_reference(&followed_definition());
+    let list = ManifestRead::reference(
+        &KindRef::parse("acme@1/list").unwrap(),
+        &kind(
+            "acme/list",
+            1,
+            &json!({
+                "version": 1, "title": "Acme list", "record": "combine/issue@1",
+                "selection": { "sets": "selected_issue", "value": "/ref", "schema": { "type": "object" } },
+                "view": {}
+            }),
+        ),
+    )
+    .unwrap();
+    let mut one = manifest();
+    one.reads = vec![list.clone(), prs.clone()];
+    let mut other = manifest();
+    other.reads = vec![prs, list];
+    assert_ne!(one.manifest_hash(), other.manifest_hash());
+    assert_ne!(one.canonical_json(), other.canonical_json());
+}
+
+#[test]
+fn a_kind_manifest_has_the_canonical_text_of_the_worked_examples() {
+    let acme_list = kind(
+        "acme/list",
+        1,
+        &json!({
+            "version": 1, "title": "Acme list", "record": "combine/issue@1",
+            "selection": { "sets": "selected_issue", "value": "/ref", "schema": { "type": "object" } },
+            "paging": { "mode": "snapshot", "key": "/ref" }, "view": {}
+        }),
+    );
+    let acme_prs = kind(
+        "acme/prs",
+        1,
+        &json!({
+            "version": 1, "title": "Acme prs", "record": "combine/pull_request@1",
+            "selection": { "sets": "selected_pr", "value": "/ref", "schema": { "type": "object" } },
+            "paging": { "mode": "snapshot", "key": "/ref" }, "view": {}
+        }),
+    );
+    let jira_detail = kind(
+        "jira/detail",
+        2,
+        &json!({
+            "version": 1, "title": "Issue detail", "record": "combine/issue@1",
+            "selection": { "reads": "selected_issue" }, "view": {}
+        }),
+    );
+    let at = |name: &str, release: (u32, u32, u32), hash: char, panel_type: &str| {
+        let mut m = manifest();
+        m.plugin_name = name.into();
+        m.plugin_release = Release {
+            major: release.0,
+            minor: release.1,
+            patch: release.2,
+        };
+        m.plugin_hash = hash.to_string().repeat(64);
+        m.panel_type = panel_type.into();
+        m.capabilities.clear();
+        m.paging = None;
+        m.params.clear();
+        m.settings.clear();
+        m
+    };
+
+    let mut follows_nothing = at("acme", (1, 0, 0), '1', "issues");
+    follows_nothing.capabilities = vec!["acme-issues".into()];
+    follows_nothing.paging = Some(("snapshot".into(), "/ref".into()));
+    follows_nothing.params = BTreeMap::from([("state".to_owned(), json!("open"))]);
+    assert_eq!(
+        follows_nothing.canonical_json(),
+        format!(
+            "{{\"capabilities\":{{\"cli\":[\"acme-issues\"],\"mcp\":[]}},\"kind\":null,\"paging\":{{\"key\":\"/ref\",\"mode\":\"snapshot\"}},\"panel_type\":\"issues\",\"params\":{{\"state\":\"open\"}},\"plugin\":{{\"hash\":\"{}\",\"name\":\"acme\",\"release\":\"1.0.0\",\"scope\":\"host\"}},\"reads\":[],\"settings\":{{}},\"space\":\"/work/p\",\"version\":2}}",
+            "1".repeat(64)
+        )
+    );
+
+    let mut default_read = at("jira", (2, 0, 0), '2', "detail-default");
+    default_read.kind = Some(ManifestKind::of(&jira_detail));
+    default_read.reads = vec![ManifestRead::default_of(&jira_detail).unwrap()];
+    let contract = jira_detail.contract_hash();
+    assert_eq!(
+        contract,
+        sha256_hex(
+            br#"{"paging":null,"record":"combine/issue@1","selection":{"reads":"selected_issue"}}"#
+        )
+    );
+    let default_text = format!(
+        "{{\"capabilities\":{{\"cli\":[],\"mcp\":[]}},\"kind\":{{\"contract\":\"{contract}\",\"id\":\"jira/detail\",\"major\":2,\"paging\":null,\"record\":\"combine/issue@1\",\"selection\":{{\"reads\":\"selected_issue\"}}}},\"paging\":null,\"panel_type\":\"detail-default\",\"params\":{{}},\"plugin\":{{\"hash\":\"{}\",\"name\":\"jira\",\"release\":\"2.0.0\",\"scope\":\"host\"}},\"reads\":[{{\"key\":\"selected_issue\",\"kind\":null,\"schema\":null,\"value\":null}}],\"settings\":{{}},\"space\":\"/work/p\",\"version\":2}}",
+        "2".repeat(64)
+    );
+    assert_eq!(default_read.canonical_json(), default_text);
+
+    let mut two = default_read.clone();
+    two.panel_type = "issue-detail".into();
+    two.reads = vec![
+        ManifestRead::reference(&KindRef::parse("acme@1/list").unwrap(), &acme_list).unwrap(),
+        ManifestRead::reference(&KindRef::parse("acme@1/prs").unwrap(), &acme_prs).unwrap(),
+    ];
+    assert_eq!(
+        two.canonical_json(),
+        default_text.replace("detail-default", "issue-detail").replace(
+            "[{\"key\":\"selected_issue\",\"kind\":null,\"schema\":null,\"value\":null}]",
+            "[{\"key\":\"selected_issue\",\"kind\":\"acme@1/list\",\"schema\":{\"type\":\"object\"},\"value\":\"/ref\"},{\"key\":\"selected_pr\",\"kind\":\"acme@1/prs\",\"schema\":{\"type\":\"object\"},\"value\":\"/ref\"}]"
+        )
+    );
+
+    let mut fills = at("b", (1, 0, 0), '4', "mine");
+    fills.kind = Some(ManifestKind::of(&acme_list));
+    let contract = acme_list.contract_hash();
+    assert_eq!(
+        fills.canonical_json(),
+        format!(
+            "{{\"capabilities\":{{\"cli\":[],\"mcp\":[]}},\"kind\":{{\"contract\":\"{contract}\",\"id\":\"acme/list\",\"major\":1,\"paging\":{{\"key\":\"/ref\",\"mode\":\"snapshot\"}},\"record\":\"combine/issue@1\",\"selection\":{{\"schema\":{{\"type\":\"object\"}},\"sets\":\"selected_issue\",\"value\":\"/ref\"}}}},\"paging\":null,\"panel_type\":\"mine\",\"params\":{{}},\"plugin\":{{\"hash\":\"{}\",\"name\":\"b\",\"release\":\"1.0.0\",\"scope\":\"host\"}},\"reads\":[],\"settings\":{{}},\"space\":\"/work/p\",\"version\":2}}",
+            "4".repeat(64)
+        )
+    );
+    // Pinned: a change to a kind's contract changes every approval of a panel that fills it.
+    assert_eq!(
+        contract,
+        "d89b0ed2312e3d8c895e3a86eceeb3cae39a98f562486d0209288762849c37ac"
+    );
+    assert_eq!(
+        fills.manifest_hash(),
+        "6190499c5db9dc8f0614a756cf52bcd0c78201ef584bb06d0e61438799b50b42"
+    );
+    assert_eq!(
+        follows_nothing.manifest_hash(),
+        "7b9cd66c09087ae145f9722dd54b32a2ac1ef243820273587ae8b9eb66ad29f9"
+    );
+    assert_eq!(
+        default_read.manifest_hash(),
+        "d761968d23c4bd2f9d98308791e8a6b088fbb8717a322e51366e5c027d0d4e3b"
+    );
+    assert_eq!(
+        two.manifest_hash(),
+        "c9edfa167e1e9e213865e8b6a8c7fb639304ffa435516931f89d7f79adba3a1c"
+    );
 }
 
 /// Every input of a plugin panel's evaluation, as the pipeline takes them.
@@ -231,7 +522,12 @@ fn evaluate(inputs: &Inputs) -> (ExecutionManifest, String) {
     )
     .unwrap();
     (
-        ExecutionManifest::from_resolution(inputs.space, &resolved, &resolution),
+        ExecutionManifest::from_resolution(
+            inputs.space,
+            &resolved,
+            &resolution,
+            &PanelKinds::none(),
+        ),
         hash,
     )
 }
@@ -241,7 +537,7 @@ fn the_manifest_built_from_the_real_pipeline_is_canonical_and_pinned() {
     let (manifest, hash) = evaluate(&inputs());
     assert_eq!(hash.len(), 64);
     let expected = format!(
-        "{{\"capabilities\":{{\"cli\":[\"jira-search\"]}},\"paging\":{{\"key\":\"/ref\",\"mode\":\"snapshot\"}},\"panel_type\":\"issue-list\",\"params\":{{\"jql\":\"statusCategory != Done\",\"limit\":100,\"project\":\"PROJ\"}},\"plugin\":{{\"hash\":\"{hash}\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"}},\"selection\":null,\"settings\":{{\"jira.project\":\"PROJ\"}},\"space\":\"/work/p\",\"version\":1}}"
+        "{{\"capabilities\":{{\"cli\":[\"jira-search\"],\"mcp\":[]}},\"kind\":null,\"paging\":{{\"key\":\"/ref\",\"mode\":\"snapshot\"}},\"panel_type\":\"issue-list\",\"params\":{{\"jql\":\"statusCategory != Done\",\"limit\":100,\"project\":\"PROJ\"}},\"plugin\":{{\"hash\":\"{hash}\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"}},\"reads\":[],\"settings\":{{\"jira.project\":\"PROJ\"}},\"space\":\"/work/p\",\"version\":2}}"
     );
     assert_eq!(manifest.canonical_json(), expected);
     assert_eq!(manifest.manifest_hash(), sha256_hex(expected.as_bytes()));
@@ -298,7 +594,16 @@ fn every_pipeline_input_changes_the_hash_and_title_placement_and_id_dont() {
     other.panel_type = issue.panel_type.clone();
     assert_eq!(issue, other);
     let text = issue.canonical_json();
-    for outside in ["title", "placement", "panel", "id", "columns", "x_axis"] {
+    for outside in [
+        "title",
+        "description",
+        "view",
+        "placement",
+        "panel",
+        "id",
+        "columns",
+        "x_axis",
+    ] {
         assert!(!text.contains(&format!("\"{outside}\"")), "{outside}");
     }
 }

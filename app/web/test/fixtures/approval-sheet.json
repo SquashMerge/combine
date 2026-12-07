@@ -4,9 +4,9 @@
     "input": {
       "space": "/work/p",
       "panel": "p1",
-      "manifestHash": "4a9e5aece1cf3e469c7ea54513e3d2f6fb05e5253e076ca64a04dacdec90a9ee",
+      "manifestHash": "5217a60cb72aea5d9904d95c652cf0e2b6ea3d5c4f1ab2e6268f64f0223ddbb7",
       "approved": false,
-      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\",\"gh\"]},\"paging\":{\"key\":\"next\",\"mode\":\"cursor\"},\"panel_type\":\"log\",\"params\":{\"label\":\"a \\\"b\\\"\\n\",\"limit\":50,\"opts\":{\"a\":[1,2],\"b\":1},\"project\":\"APP\"},\"plugin\":{\"hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{\"jira.project\":\"APP\",\"jira.site\":\"é\"},\"space\":\"/work/p\",\"version\":1}",
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\",\"gh\"],\"mcp\":[]},\"kind\":null,\"paging\":{\"key\":\"next\",\"mode\":\"cursor\"},\"panel_type\":\"log\",\"params\":{\"label\":\"a \\\"b\\\"\\n\",\"limit\":50,\"opts\":{\"a\":[1,2],\"b\":1},\"project\":\"APP\"},\"plugin\":{\"hash\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"reads\":[],\"settings\":{\"jira.project\":\"APP\",\"jira.site\":\"é\"},\"space\":\"/work/p\",\"version\":2}",
       "params": [
         {
           "name": "limit",
@@ -53,6 +53,8 @@
       "  plugin: jira 1.2.0 for this host, plugin hash cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "  capabilities: cli jira-search, gh",
       "  paging: mode \"cursor\", key \"next\"",
+      "  kind: none",
+      "  reads: none",
       "  params:",
       "    label = \"a \\\"b\\\"\\n\" (panel)",
       "    limit = 50 (default)",
@@ -62,7 +64,7 @@
       "    jira.project = \"APP\" (approved)",
       "    jira.site = \"\\u{00E9}\" (not approved yet)",
       "  also: p2, p3",
-      "  manifest hash: 4a9e5aece1cf3e469c7ea54513e3d2f6fb05e5253e076ca64a04dacdec90a9ee"
+      "  manifest hash: 5217a60cb72aea5d9904d95c652cf0e2b6ea3d5c4f1ab2e6268f64f0223ddbb7"
     ]
   },
   {
@@ -70,9 +72,9 @@
     "input": {
       "space": "/my work/é",
       "panel": "my panel",
-      "manifestHash": "1eec2ec5b1a7ee1d921ed08ae94b912a6a909915c4d6098ce10ccac8be9c968a",
+      "manifestHash": "f9712cad9952b246f5d9e9052d553266687737518269b4386c8f7b5c89dc4b25",
       "approved": false,
-      "manifest": "{\"capabilities\":{\"cli\":[]},\"paging\":null,\"panel_type\":\"x y\",\"params\":{},\"plugin\":{\"hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"name\":\"it's\",\"release\":\"2.0.1\",\"scope\":\"project\"},\"selection\":null,\"settings\":{},\"space\":\"/my work/é\",\"version\":1}",
+      "manifest": "{\"capabilities\":{\"cli\":[],\"mcp\":[]},\"kind\":null,\"paging\":null,\"panel_type\":\"x y\",\"params\":{},\"plugin\":{\"hash\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"name\":\"it's\",\"release\":\"2.0.1\",\"scope\":\"project\"},\"reads\":[],\"settings\":{},\"space\":\"/my work/é\",\"version\":2}",
       "params": [],
       "unapprovedSettings": [],
       "also": []
@@ -83,9 +85,11 @@
       "  plugin: \"it's\" 2.0.1 for this project, plugin hash dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "  capabilities: none",
       "  paging: none",
+      "  kind: none",
+      "  reads: none",
       "  params: none",
       "  space settings read: none",
-      "  manifest hash: 1eec2ec5b1a7ee1d921ed08ae94b912a6a909915c4d6098ce10ccac8be9c968a"
+      "  manifest hash: f9712cad9952b246f5d9e9052d553266687737518269b4386c8f7b5c89dc4b25"
     ]
   },
   {
@@ -93,9 +97,9 @@
     "input": {
       "space": "/work/p",
       "panel": "p1",
-      "manifestHash": "e0fead770ccecc74b59e61b329d30e4252a48cb54d137b498844103212fe2008",
+      "manifestHash": "4cd3a591ea746eea2f78b1cfb5e427ff0adb45769e1f7eb2b9f415edb6d61a91",
       "approved": false,
-      "manifest": "{\"capabilities\":{\"cli\":[\"a\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{\"n\":1,\"s\":\"x\"},\"plugin\":{\"hash\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"name\":\"jira\",\"release\":\"1.0.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{},\"space\":\"/work/p\",\"version\":1}",
+      "manifest": "{\"capabilities\":{\"cli\":[\"a\"],\"mcp\":[]},\"kind\":null,\"paging\":null,\"panel_type\":\"log\",\"params\":{\"n\":1,\"s\":\"x\"},\"plugin\":{\"hash\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"name\":\"jira\",\"release\":\"1.0.0\",\"scope\":\"host\"},\"reads\":[],\"settings\":{},\"space\":\"/work/p\",\"version\":2}",
       "params": [
         {
           "name": "n",
@@ -119,11 +123,13 @@
       "  plugin: jira 1.0.0 for this host, plugin hash eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "  capabilities: cli a",
       "  paging: none",
+      "  kind: none",
+      "  reads: none",
       "  params:",
       "    n = 1 (level unknown)",
       "    s = \"x\" (level unknown)",
       "  space settings read: none",
-      "  manifest hash: e0fead770ccecc74b59e61b329d30e4252a48cb54d137b498844103212fe2008"
+      "  manifest hash: 4cd3a591ea746eea2f78b1cfb5e427ff0adb45769e1f7eb2b9f415edb6d61a91"
     ]
   },
   {
@@ -131,9 +137,9 @@
     "input": {
       "space": "/work/p",
       "panel": "p1",
-      "manifestHash": "ab6b80eee2cff657a35db6788fc91a90cac5a3784de6b05058edfc1b5947d7c4",
+      "manifestHash": "ae7770151360ef38d123960f95129346b59d26c668429bc4cbee8a74bb71f9b9",
       "approved": false,
-      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{\"big\":9007199254740993,\"ratio\":1.0,\"tiny\":1e-7},\"plugin\":{\"hash\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{\"jira.limit\":9007199254740993,\"jira.range\":{\"hi\":9007199254740993,\"lo\":-9007199254740993,\"step\":1.0},\"jira.tiny\":1e-7},\"space\":\"/work/p\",\"version\":1}",
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\"],\"mcp\":[]},\"kind\":null,\"paging\":null,\"panel_type\":\"log\",\"params\":{\"big\":9007199254740993,\"ratio\":1.0,\"tiny\":1e-7},\"plugin\":{\"hash\":\"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"reads\":[],\"settings\":{\"jira.limit\":9007199254740993,\"jira.range\":{\"hi\":9007199254740993,\"lo\":-9007199254740993,\"step\":1.0},\"jira.tiny\":1e-7},\"space\":\"/work/p\",\"version\":2}",
       "params": [
         {
           "name": "big",
@@ -165,6 +171,8 @@
       "  plugin: jira 1.2.0 for this host, plugin hash ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
       "  capabilities: cli jira-search",
       "  paging: none",
+      "  kind: none",
+      "  reads: none",
       "  params:",
       "    big = 9007199254740993 (panel)",
       "    ratio = 1.0 (default)",
@@ -173,7 +181,7 @@
       "    jira.limit = 9007199254740993 (not approved yet)",
       "    jira.range = {\"hi\":9007199254740993,\"lo\":-9007199254740993,\"step\":1.0} (approved)",
       "    jira.tiny = 1e-7 (approved)",
-      "  manifest hash: ab6b80eee2cff657a35db6788fc91a90cac5a3784de6b05058edfc1b5947d7c4"
+      "  manifest hash: ae7770151360ef38d123960f95129346b59d26c668429bc4cbee8a74bb71f9b9"
     ]
   },
   {
@@ -181,9 +189,9 @@
     "input": {
       "space": "/work/p",
       "panel": "p1",
-      "manifestHash": "26837dec3739045b6be799bdcacb0436d885e2f94e8ce17fdf919d7b8fc73156",
+      "manifestHash": "ea8fad1f9cfe3501f4be13d63de6e376649c47fa64ff0402f5316d2ab2b925ad",
       "approved": false,
-      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{\"ratio\":1.3663405394252965},\"plugin\":{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{\"jira.near\":1.3663405394252963,\"jira.ratio\":1.3663405394252965},\"space\":\"/work/p\",\"version\":1}",
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\"],\"mcp\":[]},\"kind\":null,\"paging\":null,\"panel_type\":\"log\",\"params\":{\"ratio\":1.3663405394252965},\"plugin\":{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"reads\":[],\"settings\":{\"jira.near\":1.3663405394252963,\"jira.ratio\":1.3663405394252965},\"space\":\"/work/p\",\"version\":2}",
       "params": [
         {
           "name": "ratio",
@@ -203,13 +211,169 @@
       "  plugin: jira 1.2.0 for this host, plugin hash aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "  capabilities: cli jira-search",
       "  paging: none",
+      "  kind: none",
+      "  reads: none",
       "  params:",
       "    ratio = 1.3663405394252965 (setting jira.ratio)",
       "  space settings read:",
       "    jira.near = 1.3663405394252963 (not approved yet)",
       "    jira.ratio = 1.3663405394252965 (approved)",
-      "  manifest hash: 26837dec3739045b6be799bdcacb0436d885e2f94e8ce17fdf919d7b8fc73156"
+      "  manifest hash: ea8fad1f9cfe3501f4be13d63de6e376649c47fa64ff0402f5316d2ab2b925ad"
     ]
+  },
+  {
+    "name": "kind_default_read",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "d761968d23c4bd2f9d98308791e8a6b088fbb8717a322e51366e5c027d0d4e3b",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[],\"mcp\":[]},\"kind\":{\"contract\":\"99808ab2eba797b976574ffd725f75acdee5e75bb27a0e4f161f51abcda314c3\",\"id\":\"jira/detail\",\"major\":2,\"paging\":null,\"record\":\"combine/issue@1\",\"selection\":{\"reads\":\"selected_issue\"}},\"paging\":null,\"panel_type\":\"detail-default\",\"params\":{},\"plugin\":{\"hash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"name\":\"jira\",\"release\":\"2.0.0\",\"scope\":\"host\"},\"reads\":[{\"key\":\"selected_issue\",\"kind\":null,\"schema\":null,\"value\":null}],\"settings\":{},\"space\":\"/work/p\",\"version\":2}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, jira@2/detail-default",
+      "  space: /work/p",
+      "  plugin: jira 2.0.0 for this host, plugin hash 2222222222222222222222222222222222222222222222222222222222222222",
+      "  capabilities: none",
+      "  paging: none",
+      "  kind: jira@2/detail, contract hash 99808ab2eba797b976574ffd725f75acdee5e75bb27a0e4f161f51abcda314c3",
+      "    record: \"combine/issue@1\"",
+      "    selection: {\"reads\":\"selected_issue\"}",
+      "    paging: none",
+      "  reads:",
+      "    selected_issue (the kind's default)",
+      "  params: none",
+      "  space settings read: none",
+      "  manifest hash: d761968d23c4bd2f9d98308791e8a6b088fbb8717a322e51366e5c027d0d4e3b"
+    ]
+  },
+  {
+    "name": "kind_two_reads",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "c9edfa167e1e9e213865e8b6a8c7fb639304ffa435516931f89d7f79adba3a1c",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[],\"mcp\":[]},\"kind\":{\"contract\":\"99808ab2eba797b976574ffd725f75acdee5e75bb27a0e4f161f51abcda314c3\",\"id\":\"jira/detail\",\"major\":2,\"paging\":null,\"record\":\"combine/issue@1\",\"selection\":{\"reads\":\"selected_issue\"}},\"paging\":null,\"panel_type\":\"issue-detail\",\"params\":{},\"plugin\":{\"hash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"name\":\"jira\",\"release\":\"2.0.0\",\"scope\":\"host\"},\"reads\":[{\"key\":\"selected_issue\",\"kind\":\"acme@1/list\",\"schema\":{\"type\":\"object\"},\"value\":\"/ref\"},{\"key\":\"selected_pr\",\"kind\":\"acme@1/prs\",\"schema\":{\"type\":\"object\"},\"value\":\"/ref\"}],\"settings\":{},\"space\":\"/work/p\",\"version\":2}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, jira@2/issue-detail",
+      "  space: /work/p",
+      "  plugin: jira 2.0.0 for this host, plugin hash 2222222222222222222222222222222222222222222222222222222222222222",
+      "  capabilities: none",
+      "  paging: none",
+      "  kind: jira@2/detail, contract hash 99808ab2eba797b976574ffd725f75acdee5e75bb27a0e4f161f51abcda314c3",
+      "    record: \"combine/issue@1\"",
+      "    selection: {\"reads\":\"selected_issue\"}",
+      "    paging: none",
+      "  reads:",
+      "    selected_issue from acme@1/list, value \"/ref\", schema {\"type\":\"object\"}",
+      "    selected_pr from acme@1/prs, value \"/ref\", schema {\"type\":\"object\"}",
+      "  params: none",
+      "  space settings read: none",
+      "  manifest hash: c9edfa167e1e9e213865e8b6a8c7fb639304ffa435516931f89d7f79adba3a1c"
+    ]
+  },
+  {
+    "name": "own_record_schema",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "1184d63565bd26a0c738bbb4d6faee8e8038076e05af90367e3e6ac6b8215513",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[],\"mcp\":[]},\"kind\":{\"contract\":\"f3cb191ff435da05722066af7cb323be5695c2b28625743db6856ac2dea70562\",\"id\":\"acme/events\",\"major\":1,\"paging\":{\"key\":\"/id\",\"mode\":\"append\"},\"record\":{\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"],\"type\":\"object\"},\"selection\":null},\"paging\":null,\"panel_type\":\"feed\",\"params\":{},\"plugin\":{\"hash\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"name\":\"b\",\"release\":\"1.0.0\",\"scope\":\"project\"},\"reads\":[],\"settings\":{},\"space\":\"/work/p\",\"version\":2}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, b@1/feed",
+      "  space: /work/p",
+      "  plugin: b 1.0.0 for this project, plugin hash 3333333333333333333333333333333333333333333333333333333333333333",
+      "  capabilities: none",
+      "  paging: none",
+      "  kind: acme@1/events, contract hash f3cb191ff435da05722066af7cb323be5695c2b28625743db6856ac2dea70562",
+      "    record: {\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"],\"type\":\"object\"}",
+      "    selection: none",
+      "    paging: mode \"append\", key \"/id\"",
+      "  reads: none",
+      "  params: none",
+      "  space settings read: none",
+      "  manifest hash: 1184d63565bd26a0c738bbb4d6faee8e8038076e05af90367e3e6ac6b8215513"
+    ]
+  },
+  {
+    "name": "mcp_capabilities",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "5567f1682b3d70838be662ddc5200cf403f4110a564799264e1e3741e79078be",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\"],\"mcp\":[\"gh/pr_list\",\"gh/pr_view\"]},\"kind\":null,\"paging\":null,\"panel_type\":\"log\",\"params\":{},\"plugin\":{\"hash\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"reads\":[],\"settings\":{},\"space\":\"/work/p\",\"version\":2}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": [
+      "p1: untrusted, jira@1/log",
+      "  space: /work/p",
+      "  plugin: jira 1.2.0 for this host, plugin hash 4444444444444444444444444444444444444444444444444444444444444444",
+      "  capabilities: cli jira-search; mcp gh/pr_list, gh/pr_view",
+      "  paging: none",
+      "  kind: none",
+      "  reads: none",
+      "  params: none",
+      "  space settings read: none",
+      "  manifest hash: 5567f1682b3d70838be662ddc5200cf403f4110a564799264e1e3741e79078be"
+    ]
+  },
+  {
+    "name": "v1_text",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "d38301aec8e4825002c175082a6f58b70c6d843af20e453ec148e5643bd7c7d5",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[\"jira-search\"]},\"paging\":null,\"panel_type\":\"log\",\"params\":{},\"plugin\":{\"hash\":\"5555555555555555555555555555555555555555555555555555555555555555\",\"name\":\"jira\",\"release\":\"1.2.0\",\"scope\":\"host\"},\"selection\":null,\"settings\":{},\"space\":\"/work/p\",\"version\":1}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": null
+  },
+  {
+    "name": "unknown_kind_field",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "ccfb70b999e151dbbe4666e8c12522d962ea8146d88fb4ec5eed2b0c4951f4d2",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[],\"mcp\":[]},\"kind\":{\"contract\":\"99808ab2eba797b976574ffd725f75acdee5e75bb27a0e4f161f51abcda314c3\",\"id\":\"jira/detail\",\"major\":2,\"paging\":null,\"record\":\"combine/issue@1\",\"selection\":{\"reads\":\"selected_issue\"},\"extra\":1},\"paging\":null,\"panel_type\":\"detail-default\",\"params\":{},\"plugin\":{\"hash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"name\":\"jira\",\"release\":\"2.0.0\",\"scope\":\"host\"},\"reads\":[{\"key\":\"selected_issue\",\"kind\":null,\"schema\":null,\"value\":null}],\"settings\":{},\"space\":\"/work/p\",\"version\":2}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": null
+  },
+  {
+    "name": "half_null_read",
+    "input": {
+      "space": "/work/p",
+      "panel": "p1",
+      "manifestHash": "b0bc4522c3318cf1ed41e0d5981c79d541318c94569c05029785924c481c791f",
+      "approved": false,
+      "manifest": "{\"capabilities\":{\"cli\":[],\"mcp\":[]},\"kind\":{\"contract\":\"99808ab2eba797b976574ffd725f75acdee5e75bb27a0e4f161f51abcda314c3\",\"id\":\"jira/detail\",\"major\":2,\"paging\":null,\"record\":\"combine/issue@1\",\"selection\":{\"reads\":\"selected_issue\"}},\"paging\":null,\"panel_type\":\"issue-detail\",\"params\":{},\"plugin\":{\"hash\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"name\":\"jira\",\"release\":\"2.0.0\",\"scope\":\"host\"},\"reads\":[{\"key\":\"selected_issue\",\"kind\":\"acme@1/list\",\"schema\":{\"type\":\"object\"},\"value\":\"/ref\"},{\"key\":\"selected_pr\",\"kind\":\"acme@1/prs\",\"schema\":null,\"value\":null}],\"settings\":{},\"space\":\"/work/p\",\"version\":2}",
+      "params": [],
+      "unapprovedSettings": [],
+      "also": []
+    },
+    "lines": null
   },
   {
     "name": "unreadable",
