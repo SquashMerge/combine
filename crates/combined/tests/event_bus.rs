@@ -788,6 +788,58 @@ fn topic_grammar_and_reserved_namespaces() {
 }
 
 #[test]
+fn s1_record_topic_reservation() {
+    let mut bus = bus(EventLimits::default());
+    let mut ids = Ids::new();
+    let project = space("a");
+    let too_large = payload(16_385);
+
+    for namespace in ["issue", "pull_request"] {
+        let selected = format!("{namespace}.selected");
+        let other = format!("{namespace}.other");
+        let slash = format!("{namespace}/selected");
+        for (topic, body, refusal) in [
+            (
+                selected.as_str(),
+                "{}",
+                EmitRefusal::Topic(TopicRefusal::Forbidden),
+            ),
+            (&other, "{}", EmitRefusal::Topic(TopicRefusal::Forbidden)),
+            (
+                &selected,
+                &too_large,
+                EmitRefusal::TooLarge {
+                    bytes: 16_385,
+                    max: 16_384,
+                },
+            ),
+            (&selected, "not json", EmitRefusal::NotJson),
+            (&selected, "[]", EmitRefusal::NotAnObject),
+            (&slash, "{}", EmitRefusal::Topic(TopicRefusal::Unknown)),
+        ] {
+            assert_eq!(
+                bus.emit(&project, topic, body, None, at(0), &mut ids),
+                Err(refusal),
+                "{topic}"
+            );
+        }
+    }
+    assert_eq!(bus.ring_len(&project), 0);
+    assert_eq!((bus.epoch(&project), ids.drawn), (None, 0));
+
+    for (index, topic) in ["agent/issue.selected", "agent/pull_request.selected"]
+        .into_iter()
+        .enumerate()
+    {
+        let cursor = bus
+            .emit(&project, topic, "{}", None, at(0), &mut ids)
+            .unwrap();
+        assert_eq!(cursor.seq, index as u64 + 1);
+    }
+    assert_eq!(seqs(&bus, "a"), [1, 2]);
+}
+
+#[test]
 fn the_payload_cap_is_16384_bytes_of_json_text_checked_first() {
     let limits = EventLimits::default();
     assert_eq!(check_emit("agent/x", &payload(16_384), &limits), Ok(()));

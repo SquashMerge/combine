@@ -325,6 +325,55 @@ fn the_event_tool_descriptions_state_their_limits_and_that_payloads_are_untruste
 
 both_eras!(the_event_tool_descriptions_state_their_limits_and_that_payloads_are_untrusted);
 
+#[test]
+fn s1_emit_tools_list_contract() {
+    for era in [Era::Legacy, Era::Modern] {
+        let (server, _) = server();
+        let reply = server
+            .handle(
+                &request_in(era, 1, "tools/list", "{}"),
+                &EventsApi::new(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let reply: Value = serde_json::from_str(reply.as_str()).unwrap();
+        assert_era(era, &reply);
+        let emit = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "emit_event")
+            .unwrap();
+        let description = emit["description"].as_str().unwrap();
+        assert!(
+            description.contains("reserves the dotted namespaces")
+                && description.contains(
+                    "issue.* and pull_request.*; an emit in any of them is refused with forbidden_topic"
+                ),
+            "{era:?}: {description}"
+        );
+        assert_eq!(
+            emit["inputSchema"],
+            json!({
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "description": "agent/<name>, where <name> is 1 to 64 bytes of a-z, 0-9, _, . and -."
+                    },
+                    "payload": {
+                        "type": "object",
+                        "description": "A JSON object of at most 16,384 bytes of JSON text."
+                    }
+                },
+                "required": ["topic", "payload"],
+                "additionalProperties": false
+            }),
+            "{era:?}"
+        );
+    }
+}
+
 fn emit_event_answers_its_space_and_cursor(era: Era) {
     let (server, _) = server();
     let api = EventsApi::answering(Ok(Ok(EventCursor { epoch: 42, seq: 7 })));
@@ -550,6 +599,39 @@ fn a_refusal_by_check_spends_no_channel_token(era: Era) {
 }
 
 both_eras!(a_refusal_by_check_spends_no_channel_token);
+
+#[test]
+fn s1_record_topics_are_reserved() {
+    let too_large = object(16_385);
+    for era in [Era::Legacy, Era::Modern] {
+        let limits = EventLimits {
+            emit_per_sec: 0,
+            emit_burst: 1,
+            ..EventLimits::default()
+        };
+        let (server, _) = server_with(Some("t1"), limits);
+        let api = EventsApi::new();
+        for namespace in ["issue", "pull_request"] {
+            let topic = format!("{namespace}.selected");
+            for (body, expected) in [
+                ("{}", "forbidden_topic"),
+                (too_large.as_str(), "payload_too_large"),
+                ("[]", "invalid_payload"),
+            ] {
+                let result = emit(era, &server, &api, &topic, body);
+                assert_eq!(code(&result), expected, "{era:?}: {topic}");
+            }
+            let slash = format!("{namespace}/selected");
+            let result = emit(era, &server, &api, &slash, "{}");
+            assert_eq!(code(&result), "unknown_topic", "{era:?}: {slash}");
+        }
+        assert!(api.emits().is_empty(), "{era:?}: a refusal reached the API");
+
+        let accepted = emit(era, &server, &api, "agent/issue.selected", "{}");
+        assert!(!accepted.1, "{era:?}: {}", accepted.0);
+        assert_eq!(api.emits().len(), 1);
+    }
+}
 
 fn the_emit_audit_line_never_holds_the_payload(era: Era) {
     let (server, audit) = server();
