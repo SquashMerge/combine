@@ -776,6 +776,8 @@ fn manifest(settings: &[(&str, Value)]) -> ExecutionManifest {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), value.clone()))
             .collect(),
+        kind: None,
+        reads: Vec::new(),
     }
 }
 

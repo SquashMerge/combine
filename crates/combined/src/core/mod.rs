@@ -197,6 +197,7 @@ pub use terminal_actions::{
 };
 pub use terminal_list::{Departure, ListChange, TerminalList};
 pub use trust::{
-    agent_approval, creation_approval, user_approval, ExecutionManifest, Problem, ProblemCode,
-    TrustView, EXECUTION_MANIFEST_VERSION, VALUE_DERIVE_CANDIDATES_MAX,
+    agent_approval, creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind,
+    ManifestRead, PanelKinds, Problem, ProblemCode, TrustView, EXECUTION_MANIFEST_VERSION,
+    VALUE_DERIVE_CANDIDATES_MAX,
 };

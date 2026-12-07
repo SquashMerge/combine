@@ -844,7 +844,12 @@ fn evaluate(
         ));
         return Evaluation::stopped(resolved.facts, policy, problem);
     };
-    let execution = ExecutionManifest::from_resolution(&space.0, &resolved, &resolution);
+    let execution = ExecutionManifest::from_resolution(
+        &space.0,
+        &resolved,
+        &resolution,
+        &super::trust::PanelKinds::none(),
+    );
     let hash = execution.manifest_hash();
     let view = TrustView {
         file: &trust.file,

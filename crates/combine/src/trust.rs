@@ -3,6 +3,7 @@
 //! terminal, after seeing the manifest the daemon hashed. The daemon is asked over its MCP
 //! channel, one space at a time; only this module writes the approval.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::DirBuilderExt;
@@ -10,11 +11,12 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use combine_protocol::ErrorCode;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::approvals::{quote_word, Confirm, ConfirmError};
 use crate::daemon_tools::{self, Channel, ToolReply, ToolsError};
+use crate::execution_manifest::{self, Manifest};
 use crate::host_files;
 use crate::trust_file::{
     parse_trust_file, ManifestApproval, Origin, TrustFile, TRUST_MAX_BYTES, TRUST_PATH_MAX_BYTES,
@@ -82,92 +84,18 @@ pub fn quote_value(value: &Value) -> String {
     quoted
 }
 
-/// An execution manifest as the display and the approval use it. Every field of the hashed text
-/// is here: the display is drawn from it alone, never from the panel's status.
-struct Manifest {
-    /// The SHA-256 of the manifest text: what an approval names.
+/// The manifest the daemon hashed, as the display shows it, with the hash of its text: what an
+/// approval names.
+struct Shown {
     hash: String,
-    space: String,
-    /// `<plugin>@<major>/<panel type>`.
-    reference: String,
-    plugin_line: String,
-    capabilities: Vec<String>,
-    /// (mode, key).
-    paging: Option<(String, String)>,
-    params: Map<String, Value>,
-    settings: Map<String, Value>,
+    manifest: Manifest,
 }
 
-/// The object's fields, when it has exactly `names`.
-fn exactly<'a>(value: &'a Value, names: &[&str]) -> Option<&'a Map<String, Value>> {
-    let object = value.as_object()?;
-    (object.len() == names.len() && names.iter().all(|name| object.contains_key(*name)))
-        .then_some(object)
-}
-
-/// The manifest, or `None` when it holds anything the display doesn't show: a field it doesn't
-/// know, a version other than 1, or a selection.
-fn parse_manifest(text: &str) -> Option<Manifest> {
-    let value: Value = serde_json::from_str(text).ok()?;
-    let top = exactly(
-        &value,
-        &[
-            "capabilities",
-            "paging",
-            "panel_type",
-            "params",
-            "plugin",
-            "selection",
-            "settings",
-            "space",
-            "version",
-        ],
-    )?;
-    if top["version"] != json!(1) || !top["selection"].is_null() {
-        return None;
-    }
-    let plugin = exactly(&top["plugin"], &["hash", "name", "release", "scope"])?;
-    let scope = match plugin["scope"].as_str()? {
-        "host" => "for this host",
-        "project" => "for this project",
-        _ => return None,
-    };
-    let capabilities = exactly(&top["capabilities"], &["cli"])?["cli"]
-        .as_array()?
-        .iter()
-        .map(|label| label.as_str().map(str::to_owned))
-        .collect::<Option<Vec<_>>>()?;
-    let paging = match &top["paging"] {
-        Value::Null => None,
-        paging => {
-            let paging = exactly(paging, &["key", "mode"])?;
-            Some((
-                paging["mode"].as_str()?.to_owned(),
-                paging["key"].as_str()?.to_owned(),
-            ))
-        }
-    };
-    let name = plugin["name"].as_str()?;
-    let release = plugin["release"].as_str()?;
-    let major = release.split('.').next()?;
-    Some(Manifest {
+/// The manifest, or `None` when it holds anything the display doesn't show.
+fn parse_manifest(text: &str) -> Option<Shown> {
+    Some(Shown {
         hash: sha256_hex(text),
-        space: top["space"].as_str()?.to_owned(),
-        reference: format!(
-            "{}@{major}/{}",
-            quote_word(name),
-            quote_word(top["panel_type"].as_str()?)
-        ),
-        plugin_line: format!(
-            "{} {} {scope}, plugin hash {}",
-            quote_word(name),
-            quote_word(release),
-            quote_word(plugin["hash"].as_str()?)
-        ),
-        capabilities,
-        paging,
-        params: top["params"].as_object()?.clone(),
-        settings: top["settings"].as_object()?.clone(),
+        manifest: execution_manifest::parse(text)?,
     })
 }
 
@@ -217,31 +145,18 @@ fn level_of(status: &[Value], name: &str, value: &Value) -> String {
 /// The block of one panel waiting for approval. Every value shown, its hash included, is the
 /// hashed manifest's; the panel's status adds only its ID, the level each parameter came from
 /// and whether each setting value is approved already.
-fn block(panel: &Panel, manifest: &Manifest) -> Vec<String> {
+fn block(panel: &Panel, shown: &Shown) -> Vec<String> {
+    let manifest = &shown.manifest;
     let mut lines = vec![format!(
         "{}: untrusted, {}",
         quote_word(&panel.id),
-        manifest.reference
+        manifest.reference()
     )];
-    lines.push(format!("  plugin: {}", manifest.plugin_line));
-    lines.push(if manifest.capabilities.is_empty() {
-        "  capabilities: none".to_owned()
-    } else {
-        let labels: Vec<String> = manifest
-            .capabilities
-            .iter()
-            .map(|l| quote_word(l))
-            .collect();
-        format!("  capabilities: cli {}", labels.join(", "))
-    });
-    lines.push(match &manifest.paging {
-        None => "  paging: none".to_owned(),
-        Some((mode, key)) => format!(
-            "  paging: mode {}, key {}",
-            quote_value(&Value::String(mode.clone())),
-            quote_value(&Value::String(key.clone()))
-        ),
-    });
+    lines.push(format!("  plugin: {}", manifest.plugin_line()));
+    lines.push(execution_manifest::capabilities_line(manifest));
+    lines.push(execution_manifest::paging_line(manifest));
+    lines.extend(execution_manifest::kind_lines(manifest));
+    lines.extend(execution_manifest::read_lines(manifest));
     if manifest.params.is_empty() {
         lines.push("  params: none".to_owned());
     } else {
@@ -267,15 +182,15 @@ fn block(panel: &Panel, manifest: &Manifest) -> Vec<String> {
             lines.push(format!("    {key} = {} ({state})", quote_value(value)));
         }
     }
-    lines.push(format!("  manifest hash: {}", manifest.hash));
+    lines.push(format!("  manifest hash: {}", shown.hash));
     lines
 }
 
 /// What `approve` shows: the panel's block, with its space after the first line and the other
 /// panels of the space with the same manifest before the hash.
-fn sheet(panel: &Panel, manifest: &Manifest, also: &[String]) -> Vec<String> {
-    let mut lines = block(panel, manifest);
-    lines.insert(1, format!("  space: {}", quote_word(&manifest.space)));
+fn sheet(panel: &Panel, shown: &Shown, also: &[String]) -> Vec<String> {
+    let mut lines = block(panel, shown);
+    lines.insert(1, format!("  space: {}", quote_word(&shown.manifest.space)));
     if !also.is_empty() {
         let at = lines.len() - 1;
         lines.insert(at, format!("  also: {}", also.join(", ")));
@@ -291,7 +206,7 @@ fn sha256_hex(text: &str) -> String {
 }
 
 /// Whether the status's resolved parameters are the manifest's, by name and value.
-fn params_agree(status: &[Value], manifest: &Map<String, Value>) -> bool {
+fn params_agree(status: &[Value], manifest: &BTreeMap<String, Value>) -> bool {
     status.len() == manifest.len()
         && status.iter().all(|param| {
             param["name"]
@@ -448,7 +363,7 @@ fn list(session: &mut Session) -> Step<()> {
 /// The panel to approve and the other panels of its space that share the hash.
 struct Found {
     status: Panel,
-    manifest: Manifest,
+    manifest: Shown,
     also: Vec<String>,
 }
 
@@ -484,7 +399,7 @@ fn find(session: &mut Session, hash: &str) -> Step<Result<Found, String>> {
                 "the daemon's manifest for {hash} holds something approve can't show; nothing was approved"
             ));
         };
-        if !params_agree(&status.params, &manifest.params) {
+        if !params_agree(&status.params, &manifest.manifest.params) {
             return failed(format!(
                 "the daemon's panel status doesn't match the manifest for {hash}; nothing was approved"
             ));
@@ -589,7 +504,7 @@ fn approve(session: &mut Session, confirm: &mut dyn Confirm, hash: &str) -> Step
         }
         Err(ConfirmError::Io(e)) => return failed(format!("cannot ask on the terminal: {e}")),
     }
-    let space = found.manifest.space;
+    let space = found.manifest.manifest.space;
     if space.len() > TRUST_PATH_MAX_BYTES {
         return failed("the manifest's space path is too long to record");
     }
@@ -599,7 +514,7 @@ fn approve(session: &mut Session, confirm: &mut dyn Confirm, hash: &str) -> Step
         panel: found.status.id,
         origin: Origin::User,
         at_ms: now_ms(),
-        settings: found.manifest.settings.into_iter().collect(),
+        settings: found.manifest.manifest.settings.into_iter().collect(),
     };
     if record(session.trust_dir, approval)? {
         session.say(&format!("approved {hash}"));
