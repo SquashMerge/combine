@@ -524,6 +524,9 @@ struct Record {
     scratch_failure: Option<String>,
     before_remove: Option<(PanelState, Option<PanelError>)>,
     selection_member: Option<SelectionIncarnation>,
+    /// Complete discovery excluded this retained record. A directory observation must
+    /// arrange a read again, even if the ordinary omission read left the record in place.
+    selection_omitted: bool,
     /// A symlink observed during a provisional delete ends membership even if a directory
     /// was observed again before the delete conflicted.
     selection_delete_symlink: bool,
@@ -570,6 +573,7 @@ impl Record {
             scratch_failure: None,
             before_remove: None,
             selection_member: None,
+            selection_omitted: false,
             selection_delete_symlink: false,
             closed: false,
             reopen_wanted: false,
@@ -606,6 +610,7 @@ impl Record {
         {
             *counter = counter.checked_add(1).expect("panel incarnation exhausted");
             self.selection_member = Some(SelectionIncarnation(*counter));
+            self.selection_omitted = false;
         }
     }
 
@@ -619,6 +624,23 @@ struct Parsed {
     file: ViewPanelFile,
     json_mark: FileMark,
     json_fallback: bool,
+}
+
+/// Workspace results arrive in panel-lane order. A write can abandon a prefix of reads;
+/// a content read or an abandoned JSON read cannot serve in place of a fresh JSON read.
+#[derive(Default)]
+struct WorkspaceReads {
+    pending: VecDeque<&'static str>,
+    abandoned: usize,
+}
+
+impl WorkspaceReads {
+    fn has_eligible_json(&self) -> bool {
+        self.pending
+            .iter()
+            .skip(self.abandoned)
+            .any(|file| *file == PANEL_FILE)
+    }
 }
 
 struct RemovedId {
@@ -873,17 +895,15 @@ struct SpaceState {
     folders: BTreeMap<String, FolderState>,
     records: BTreeMap<String, Record>,
     selection_incarnation: u64,
-    /// Typed observations for retained workspace IDs, independent of the scratch shadow flag.
+    /// Typed observations survive shadow release and partial omission, independently of
+    /// the ordinary folder state.
     selection_symlinks: BTreeSet<String>,
     skipped: BTreeMap<String, String>,
     reading: BTreeMap<String, Parsed>,
     debounce: Debounce,
     reread_at: BTreeMap<String, Millis>,
     deferred: BTreeSet<String>,
-    /// How many `Read`s of each panel were emitted and not yet answered.
-    reads_out: BTreeMap<String, u32>,
-    /// How many of those were emitted before a Save or Delete began; their results are dropped.
-    stale_reads: BTreeMap<String, u32>,
+    reads_out: BTreeMap<String, WorkspaceReads>,
     removed: VecDeque<RemovedId>,
     /// Scratch folders of this space waiting for its first listing, or for workspace reads that
     /// may still free a slot. `loaded` waits until this is empty.
@@ -916,7 +936,6 @@ impl SpaceState {
             reread_at: BTreeMap::new(),
             deferred: BTreeSet::new(),
             reads_out: BTreeMap::new(),
-            stale_reads: BTreeMap::new(),
             removed: VecDeque::new(),
             waiting_scratch: Vec::new(),
             scratch_reading: BTreeMap::new(),
@@ -1123,7 +1142,11 @@ impl SpaceState {
     }
 
     fn emit_read(&mut self, out: &mut Out, id: &str, file: &'static str) {
-        *self.reads_out.entry(id.to_owned()).or_insert(0) += 1;
+        self.reads_out
+            .entry(id.to_owned())
+            .or_default()
+            .pending
+            .push_back(file);
         out.effects.push(PanelEffect::Read {
             at: PanelFolder::Workspace {
                 space: self.id.clone(),
@@ -1651,11 +1674,10 @@ impl SpaceState {
     /// is applied.
     fn abandon_reads(&mut self, id: &str) {
         let half = self.reading.remove(id).is_some();
-        let out = self.reads_out.get(id).copied().unwrap_or(0);
-        if out > 0 {
-            self.stale_reads.insert(id.to_owned(), out);
+        if let Some(reads) = self.reads_out.get_mut(id) {
+            reads.abandoned = reads.pending.len();
         }
-        if half || out > 0 {
+        if half || self.reads_out.contains_key(id) {
             self.deferred.insert(id.to_owned());
         }
     }
@@ -1910,18 +1932,13 @@ impl SpaceState {
     /// Counts a result in and tells whether it must be dropped: it was asked for before a Save
     /// or Delete began, or the panel is busy or has a remove pending.
     fn stale_result(&mut self, id: &str) -> bool {
-        if let Some(count) = self.reads_out.get_mut(id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.reads_out.remove(id);
-            }
-        }
         let mut stale = false;
-        if let Some(count) = self.stale_reads.get_mut(id) {
-            *count -= 1;
-            stale = true;
-            if *count == 0 {
-                self.stale_reads.remove(id);
+        if let Some(reads) = self.reads_out.get_mut(id) {
+            reads.pending.pop_front();
+            stale = reads.abandoned != 0;
+            reads.abandoned = reads.abandoned.saturating_sub(1);
+            if reads.pending.is_empty() {
+                self.reads_out.remove(id);
             }
         }
         stale
@@ -1978,9 +1995,9 @@ impl SpaceState {
         self.reread_at.remove(id);
         self.deferred.remove(id);
         self.skipped.remove(id);
-        self.selection_symlinks.remove(id);
         match self.records.remove(id) {
             Some(rec) => {
+                self.selection_symlinks.remove(id);
                 let listed = rec.live() || rec.closed;
                 self.remember(id, rec.lifetime, rec.file.clone(), rec.revision);
                 if listed {
@@ -2221,6 +2238,9 @@ impl SpaceState {
                 rec.conflict_read = false;
                 rec.revision = ids.take_id();
                 rec.file = parsed.file;
+                if rec.selection_reference().is_none() {
+                    rec.selection_omitted = false;
+                }
                 rec.source = source;
                 rec.hidden = false;
                 rec.known = pair;
@@ -2398,7 +2418,10 @@ impl SpaceState {
                 self.admit_folder(out, name, self.held());
             } else if returned.contains(name)
                 && self.records.contains_key(name)
-                && !self.reads_out.contains_key(name)
+                && !self
+                    .reads_out
+                    .get(name)
+                    .is_some_and(WorkspaceReads::has_eligible_json)
             {
                 self.request_read(out, name);
             }
@@ -2406,14 +2429,6 @@ impl SpaceState {
         for (name, kind) in &shadowed {
             self.shadow(name, *kind == EntryKind::Symlink);
         }
-        let mut symlinks = take(&mut self.selection_symlinks);
-        symlinks.retain(|id| {
-            self.records.contains_key(id)
-                || self.folders.contains_key(id)
-                || self.reads_out.contains_key(id)
-                || self.scratch_held(id)
-        });
-        self.selection_symlinks = symlinks;
         self.admit_waiting(out);
     }
 
@@ -2426,8 +2441,12 @@ impl SpaceState {
         if complete {
             self.selection_symlinks.retain(|id| listed.contains(id));
             for (id, rec) in &mut self.records {
-                if !listed.contains(id) && rec.before_remove.is_none() {
+                if !listed.contains(id)
+                    && rec.before_remove.is_none()
+                    && rec.selection_reference().is_some()
+                {
                     rec.selection_member = None;
+                    rec.selection_omitted = true;
                 }
             }
         }
@@ -2436,14 +2455,22 @@ impl SpaceState {
             if *kind == EntryKind::Symlink {
                 self.selection_symlinks.insert(id.clone());
                 if let Some(rec) = self.records.get_mut(id) {
+                    rec.selection_omitted = false;
                     if rec.before_remove.is_some() {
                         rec.selection_delete_symlink = true;
                     } else {
                         rec.selection_member = None;
                     }
                 }
-            } else if self.selection_symlinks.remove(id) {
-                returned.insert(id.clone());
+            } else {
+                let symlink = self.selection_symlinks.remove(id);
+                let omitted = self
+                    .records
+                    .get_mut(id)
+                    .is_some_and(|rec| take(&mut rec.selection_omitted));
+                if symlink || omitted {
+                    returned.insert(id.clone());
+                }
             }
         }
         returned

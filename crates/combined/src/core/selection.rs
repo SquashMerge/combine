@@ -476,7 +476,6 @@ impl SelectionStore {
         };
         let state = self.spaces.entry(space.clone()).or_default();
         let mut previous = mem::take(&mut state.panels);
-        let lock = lock.filter(|_| !matches!(trust.state, TrustState::Invalid(_)));
         for member in inventory {
             let mut facts = previous
                 .remove(member.id)
@@ -489,13 +488,13 @@ impl SelectionStore {
                 });
             facts.revision = member.revision;
             facts.visible = member.visible;
-            if let Some(lock) = lock {
+            if !matches!(trust.state, TrustState::Invalid(_)) {
                 resolve_selection_kinds(
                     &mut facts.kinds,
                     member.reference,
                     &space.0,
                     &trust.plugins,
-                    &lock,
+                    lock.as_ref(),
                     index,
                 );
             }

@@ -258,6 +258,20 @@ impl Rig {
             .apply_read(&at, file, read, self.now, &mut self.ids);
     }
 
+    fn workspace_reads(&mut self, id: &str) -> Vec<&'static str> {
+        self.panels
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                PanelEffect::Read {
+                    at: PanelFolder::Workspace { panel, .. },
+                    file,
+                } if panel == id => Some(file),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn request_read(&mut self, id: &str) {
         self.panels
             .apply_change(&self.space, &format!("panels/{id}/{PANEL_FILE}"), self.now);
@@ -431,19 +445,25 @@ fn s1_workspace_typed_exclusion() {
         PanelBody::Static(Renderer::Markdown),
     );
     rig.panels.apply_saved(ticket, saved, rig.now);
-    rig.listing(&[("shadow", EntryKind::Symlink)], true);
+    rig.listing(&[("shadow", EntryKind::Symlink)], false);
     rig.workspace_read("shadow", PANEL_FILE, found(panel_json(reference)));
     rig.panels.close(&rig.space, "shadow", rig.now).unwrap();
     assert_eq!(
         rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),
         no_setter()
     );
+    assert_eq!(rig.workspace_reads("shadow"), [PANEL_FILE]);
+    rig.workspace_read("shadow", PANEL_FILE, PanelRead::Missing);
+    assert!(rig.panels.plugin_panels(&rig.space).is_empty());
+    rig.request_read("shadow");
+    rig.listing(&[], true); // no directory evidence, even after Missing without record removal
     rig.workspace_read("shadow", PANEL_FILE, found(panel_json(reference)));
     assert_eq!(
         rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),
         no_setter()
     );
     rig.listing(&[("shadow", EntryKind::Directory)], true);
+    assert_eq!(rig.workspace_reads("shadow"), [PANEL_FILE]);
     assert_eq!(
         rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),
         no_setter()
@@ -557,9 +577,13 @@ fn s1_canonical_values() {
 }
 
 fn pair_plugin(schema: Value) -> LoadedPlugin {
+    pair_plugin_at('b', schema)
+}
+
+fn pair_plugin_at(hash: char, schema: Value) -> LoadedPlugin {
     installed(
         "pair",
-        'b',
+        hash,
         &[
             ("issue", setter("selected_issue", schema)),
             ("pr", setter("selected_pr", json!({"type": "number"}))),
@@ -636,6 +660,41 @@ fn s1_validate_arrivals() {
         }
         assert_eq!(turn.view(CLIENT, "lens", revision).unwrap(), before);
     }
+
+    let mut rig = pair_rig(json!({"type": "array"}));
+    let revision = rig.revision("lens");
+    let mut turn = rig.turn();
+    let padding = "x".repeat(4088);
+    let raw = format!(r#" [ 1.000e0 , "{padding}" ] "#);
+    assert!(raw.len() > 4096);
+    let fits = parsed(&raw);
+    assert_eq!(fits.canonical(), format!(r#"[1.0,"{padding}"]"#));
+    assert_eq!(
+        turn.apply(
+            CLIENT,
+            "selected_issue",
+            SelectionOperation::Gesture(Some(fits))
+        ),
+        applied(true)
+    );
+    assert_eq!(
+        turn.apply(CLIENT, "selected_pr", gesture(json!(1))),
+        applied(true)
+    );
+    let before = turn.view(CLIENT, "lens", revision).unwrap();
+    let too_big = parsed(&format!(r#" [ -0 , "{padding}" ] "#));
+    assert_eq!(
+        turn.apply(
+            CLIENT,
+            "selected_issue",
+            SelectionOperation::Gesture(Some(too_big))
+        ),
+        SelectionOutcome::Refused(SelectionRefusal::TooLarge {
+            bytes: 4097,
+            limit: 4096
+        })
+    );
+    assert_eq!(turn.view(CLIENT, "lens", revision).unwrap(), before);
 }
 
 #[test]
@@ -875,50 +934,96 @@ fn s1_space_agreement() {
 
 #[test]
 fn s1_automatic_clears() {
-    let plugin = pair_plugin(json!({"type": "string"}));
-    let mut rig = pair_rig(json!({"type": "string"}));
-    let lens = rig.revision("lens");
-    for connection in [ConnectionId(8), CLIENT] {
-        let mut turn = rig.turn();
-        assert_eq!(
-            turn.apply(connection, "selected_issue", gesture(json!("first"))),
-            applied(true)
-        );
-        assert_eq!(
-            turn.apply(connection, "selected_pr", gesture(json!(8))),
-            applied(true)
-        );
-    }
-    rig.listing(&[("lens", EntryKind::Directory)], false);
-    let (reports, turn) = rig.reconcile();
-    assert_eq!(
-        reports
-            .iter()
-            .map(|report| (report.connection, report.key.as_str()))
-            .collect::<Vec<_>>(),
-        [
-            (CLIENT, "selected_issue"),
-            (CLIENT, "selected_pr"),
-            (ConnectionId(8), "selected_issue"),
-            (ConnectionId(8), "selected_pr")
-        ]
+    let other = ConnectionId(8);
+    let conflict = installed(
+        "conflict",
+        'd',
+        &[
+            (
+                "number",
+                setter("selected_issue", json!({"type": "number"})),
+            ),
+            ("lens", kind("combine/log@1", json!({}))),
+        ],
+        json!({"lens": { "title": "Lens", "loader": "l.js", "kind": "conflict@1/lens",
+            "reads": ["conflict@1/number"] }}),
     );
-    for report in reports {
-        let expected = if report.key == "selected_issue" {
-            json!("first")
-        } else {
-            json!(8)
-        };
-        assert_eq!(report.previous_value, non_null(expected));
-        assert_eq!(report.previous_ref_key, None);
-        assert_eq!(report.reason, ClearReason::LastSetterLost);
-        assert!(report.selected_event().is_none());
+    for reason in [
+        ClearReason::LastSetterLost,
+        ClearReason::AgreementLost,
+        ClearReason::AgreedSchemaChanged,
+    ] {
+        let mut rig = pair_rig(json!({"type": "string"}));
+        if reason == ClearReason::AgreementLost {
+            rig.trust(vec![
+                pair_plugin(json!({"type": "string"})),
+                conflict.clone(),
+            ]);
+        }
+        let lens = rig.revision("lens");
+        let mut turn = rig.turn();
+        for (connection, key, value) in [
+            (other, "selected_issue", json!("other")),
+            (CLIENT, "selected_pr", json!(2)),
+            (other, "selected_pr", json!(8)),
+            (CLIENT, "selected_issue", json!("first")),
+        ] {
+            assert_eq!(turn.apply(connection, key, gesture(value)), applied(true));
+        }
+        assert_eq!(
+            turn.view(CLIENT, "lens", lens).unwrap().last.as_deref(),
+            Some("selected_issue")
+        );
+        assert_eq!(
+            turn.view(other, "lens", lens).unwrap().last.as_deref(),
+            Some("selected_pr")
+        );
+
+        match reason {
+            ClearReason::LastSetterLost => {
+                rig.panels.close(&rig.space, "issue", NOW).unwrap();
+            }
+            ClearReason::AgreementLost => {
+                rig.listing(&[("clash", EntryKind::Directory)], true);
+                assert_eq!(rig.workspace_reads("clash"), [PANEL_FILE]);
+                rig.workspace_read("clash", PANEL_FILE, found(panel_json("conflict@1/lens")));
+            }
+            ClearReason::AgreedSchemaChanged => {
+                rig.trust(vec![pair_plugin_at('e', json!({"type": "boolean"}))])
+            }
+        }
+        let (reports, turn) = rig.reconcile();
+        assert_eq!(
+            reports,
+            [
+                AutomaticClear {
+                    connection: CLIENT,
+                    space: SpaceId("/work/project".to_owned()),
+                    key: "selected_issue".to_owned(),
+                    previous_value: non_null(json!("first")),
+                    previous_ref_key: None,
+                    reason,
+                },
+                AutomaticClear {
+                    connection: other,
+                    space: SpaceId("/work/project".to_owned()),
+                    key: "selected_issue".to_owned(),
+                    previous_value: non_null(json!("other")),
+                    previous_ref_key: None,
+                    reason,
+                },
+            ]
+        );
+        for (connection, pr) in [(CLIENT, 2), (other, 8)] {
+            let view = turn.view(connection, "lens", lens).unwrap();
+            assert_eq!(view.last.as_deref(), Some("selected_pr"));
+            assert_eq!(
+                view.values,
+                BTreeMap::from([("selected_pr".to_owned(), non_null(json!(pr)))])
+            );
+        }
+        rig.turn(); // no duplicate reports
     }
-    assert_eq!(turn.view(CLIENT, "lens", lens).unwrap().last, None);
-    assert!(turn.view(CLIENT, "lens", lens).unwrap().values.is_empty());
-    rig.turn();
-    rig.trust(vec![plugin]); // no duplicate reports
-    rig.turn();
 }
 
 #[test]
@@ -974,6 +1079,90 @@ fn s1_inventory_authority() {
         no_setter()
     );
     rig.turn();
+}
+
+#[test]
+fn s1_directory_return_after_omission() {
+    let plugin = single(json!({"type": "string"}));
+    let reference = "example@1/list";
+    for saw_symlink in [false, true] {
+        let mut rig = Rig::ready(vec![plugin.clone()], &[("list", reference)]);
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(json!("old"))),
+            applied(true)
+        );
+        if saw_symlink {
+            rig.listing(&[("list", EntryKind::Symlink)], true);
+            assert_eq!(rig.reconcile().0[0].reason, ClearReason::LastSetterLost);
+        }
+        rig.listing(&[], false);
+        let (reports, _) = rig.reconcile();
+        assert_eq!(reports.len(), usize::from(!saw_symlink));
+        assert_eq!(rig.workspace_reads("list"), [PANEL_FILE]);
+        rig.workspace_read("list", PANEL_FILE, PanelRead::TooLarge { size: 70_000 });
+        assert_eq!(rig.panels.plugin_panels(&rig.space).len(), 1);
+
+        rig.trust(vec![unavailable(plugin.clone())]);
+        rig.listing(&[("list", EntryKind::Directory)], false);
+        assert_eq!(
+            rig.workspace_reads("list"),
+            [PANEL_FILE],
+            "a retained record excluded by complete omission needs a new panel.json read"
+        );
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),
+            no_setter()
+        );
+        rig.workspace_read("list", PANEL_FILE, found(panel_json(reference)));
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),
+            no_setter()
+        );
+        rig.trust(vec![plugin.clone()]);
+        assert_eq!(
+            rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),
+            applied(false)
+        );
+    }
+}
+
+#[test]
+fn s1_directory_return_with_content_read_pending() {
+    let reference = "example@1/list";
+    let mut rig = Rig::ready(
+        vec![single(json!({"type": "string"}))],
+        &[("list", reference)],
+    );
+    assert_eq!(
+        rig.turn().apply(CLIENT, "picked", gesture(json!("old"))),
+        applied(true)
+    );
+    rig.listing(&[], false);
+    assert_eq!(rig.reconcile().0[0].reason, ClearReason::LastSetterLost);
+    assert_eq!(rig.workspace_reads("list"), [PANEL_FILE]);
+    rig.workspace_read(
+        "list",
+        PANEL_FILE,
+        found(json!({"version": 1, "renderer": "markdown"})),
+    );
+    assert_eq!(rig.workspace_reads("list"), ["content.md"]);
+
+    rig.listing(&[("list", EntryKind::Directory)], false);
+    assert_eq!(rig.workspace_reads("list"), [PANEL_FILE]);
+    assert_eq!(
+        rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),
+        no_setter()
+    );
+    rig.workspace_read("list", "content.md", found_bytes(b"static"));
+    assert_eq!(
+        rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),
+        no_setter()
+    );
+    rig.workspace_read("list", PANEL_FILE, found(panel_json(reference)));
+    assert_eq!(
+        rig.turn().apply(CLIENT, "picked", gesture(Value::Null)),
+        applied(false)
+    );
 }
 
 #[test]
@@ -1114,41 +1303,62 @@ fn s1_inventory_read_outcomes() {
 fn s1_delete_outcomes() {
     let plugin = single(json!({"type": "string"}));
     let reference = "example@1/list";
-    for end in [
-        SaveEnd::Done,
-        SaveEnd::Failed {
-            file: PANEL_FILE,
-            error: StoreError::InvalidPath,
-        },
-    ] {
-        let mut rig = Rig::ready(vec![plugin.clone()], &[("list", reference)]);
-        let revision = rig.revision("list");
-        assert_eq!(
-            rig.turn().apply(CLIENT, "picked", gesture(json!("held"))),
-            applied(true)
-        );
-        let ticket = rig.remove("list");
-        rig.listing(&[], false);
-        let turn = rig.turn();
-        assert_eq!(
-            turn.view(CLIENT, "list", revision),
-            Err(SelectionViewError::NotVisible)
-        );
-        rig.panels.apply_deleted(
-            ticket,
-            SaveReport {
-                end,
-                written: Vec::new(),
+    for saw_symlink in [false, true] {
+        for end in [
+            SaveEnd::Done,
+            SaveEnd::Failed {
+                file: PANEL_FILE,
+                error: StoreError::InvalidPath,
             },
-            NOW,
-        );
-        let (reports, mut turn) = rig.reconcile();
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].reason, ClearReason::LastSetterLost);
-        assert_eq!(
-            turn.apply(CLIENT, "picked", gesture(Value::Null)),
-            no_setter()
-        );
+        ] {
+            let mut rig = Rig::ready(vec![plugin.clone()], &[("list", reference)]);
+            let revision = rig.revision("list");
+            let holders = [(CLIENT, "first"), (ConnectionId(3), "second")];
+            for (connection, value) in holders {
+                assert_eq!(
+                    rig.turn()
+                        .apply(connection, "picked", gesture(json!(value))),
+                    applied(true)
+                );
+            }
+            let ticket = rig.remove("list");
+            if saw_symlink {
+                rig.listing(&[("list", EntryKind::Symlink)], true);
+            } else {
+                rig.listing(&[], false);
+            }
+            let mut turn = rig.turn(); // a provisional remove doesn't clear either holder
+            assert_eq!(
+                turn.view(CLIENT, "list", revision),
+                Err(SelectionViewError::NotVisible)
+            );
+            for (connection, value) in holders {
+                assert_eq!(
+                    turn.apply(connection, "picked", gesture(json!(value))),
+                    applied(false)
+                );
+            }
+            rig.panels.apply_deleted(
+                ticket,
+                SaveReport {
+                    end,
+                    written: Vec::new(),
+                },
+                NOW,
+            );
+            let (reports, mut turn) = rig.reconcile();
+            assert_eq!(reports.len(), holders.len());
+            for (report, (connection, value)) in reports.iter().zip(holders) {
+                assert_eq!(report.connection, connection);
+                assert_eq!(report.previous_value, non_null(json!(value)));
+                assert_eq!(report.reason, ClearReason::LastSetterLost);
+            }
+            assert_eq!(
+                turn.apply(CLIENT, "picked", gesture(Value::Null)),
+                no_setter()
+            );
+            rig.turn();
+        }
     }
 
     for symlink_during_delete in [false, true] {
@@ -1255,7 +1465,13 @@ fn s1_fact_ownership() {
         ["b", "a"]
     );
 
-    rig.trust(vec![dep, unavailable(after)]);
+    let replaced = reader('d', "dep@1/new", &["dep@1/new", "dep@1/a"]);
+    rig.trust(vec![unavailable(dep.clone()), replaced.clone()]);
+    assert_eq!(
+        rig.turn().view(CLIENT, "lens", revision).unwrap().follows,
+        ["a"]
+    );
+    rig.trust(vec![dep, unavailable(replaced)]);
     rig.request_read("lens");
     let view = rig
         .panels
@@ -1277,14 +1493,11 @@ fn s1_fact_ownership() {
         turn.view(CLIENT, "lens", revision),
         Err(SelectionViewError::StaleRevision { current: updated })
     );
-    assert_eq!(
-        turn.view(CLIENT, "lens", updated).unwrap().follows,
-        ["b", "a"]
-    );
+    assert_eq!(turn.view(CLIENT, "lens", updated).unwrap().follows, ["a"]);
     rig.workspace_read("lens", PANEL_FILE, found(panel_json("other@1/lens"))); // stale reply
     assert_eq!(
         rig.turn().view(CLIENT, "lens", updated).unwrap().follows,
-        ["b", "a"]
+        ["a"]
     );
     let (ticket, written) = rig
         .panels
@@ -1435,6 +1648,201 @@ fn s1_resolver_last_good() {
 }
 
 #[test]
+fn s1_independent_exclusions_without_usable_lock() {
+    let text = json!({"type": "string"});
+    let dep = installed(
+        "dep",
+        'a',
+        &[
+            ("owner", setter("owned", text.clone())),
+            ("steady", setter("kept", text.clone())),
+            (
+                "fill",
+                kind(
+                    "combine/log@1",
+                    json!({
+                        "sets": "filled", "value": "/message", "schema": text, "reads": "shared"
+                    }),
+                ),
+            ),
+            ("read", setter("shared", text.clone())),
+        ],
+        json!({
+            "owner": { "title": "Owner", "loader": "l.js", "kind": "dep@1/owner",
+                "reads": ["other@1/steady"] },
+            "steady": panel("dep@1/steady"),
+        }),
+    );
+    let other = installed(
+        "other",
+        'b',
+        &[
+            ("shared", setter("shared", text)),
+            ("steady", setter("steady", json!({"type":"number"}))),
+        ],
+        json!({
+            "default": panel("dep@1/fill"),
+            "shared": panel("other@1/shared"),
+            "reader": { "title": "Reader", "loader": "l.js", "kind": "other@1/steady",
+                "reads": ["dep@1/read", "other@1/steady"] },
+        }),
+    );
+    let edited = |hash: char, edit: fn(&mut ApprovedPlugin)| {
+        let mut plugin = dep.clone();
+        plugin.install.hash = hash.to_string().repeat(64);
+        let approved = Arc::make_mut(plugin.approved.as_mut().unwrap());
+        approved.hash.clone_from(&plugin.install.hash);
+        edit(approved);
+        plugin
+    };
+    let unindexed = edited('c', |p| {
+        for kind in ["fill", "read"] {
+            p.kinds.insert(kind.to_owned(), Arc::from(&b"{"[..]));
+        }
+    });
+    let omitted = edited('e', |p| {
+        p.manifest.panels.remove("owner");
+        p.manifest
+            .kinds
+            .retain(|kind| !matches!(kind.as_str(), "fill" | "read"));
+        p.kinds.remove("fill");
+        p.kinds.remove("read");
+    });
+    let pin = json!({"version": 1, "plugins": {
+        "dep": {"release": "1.0.0", "hash": dep.install.hash}
+    }});
+
+    for unusable in [false, true] {
+        let mut rig = Rig::ready(
+            vec![dep.clone(), other.clone()],
+            &[
+                ("owner", "dep@1/owner"),
+                ("kept", "dep@1/steady"),
+                ("default", "other@1/default"),
+                ("reader", "other@1/reader"),
+                ("shared", "other@1/shared"),
+            ],
+        );
+        let owner = rig.revision("owner");
+        let default = rig.revision("default");
+        let reader = rig.revision("reader");
+        for key in ["owned", "filled", "kept", "shared"] {
+            assert_eq!(
+                rig.turn().apply(CLIENT, key, gesture(json!(key))),
+                applied(true)
+            );
+        }
+        rig.trust(vec![unindexed.clone(), other.clone()]);
+        let mut turn = rig.turn();
+        assert_eq!(
+            turn.apply(CLIENT, "filled", gesture(json!("filled"))),
+            applied(false)
+        );
+        assert_eq!(
+            turn.view(CLIENT, "reader", reader).unwrap().follows,
+            ["shared", "steady"]
+        );
+
+        rig.trust(vec![dep.clone(), other.clone()]);
+        rig.turn();
+        rig.lock(Ok(Some(stored(pin.to_string().as_bytes()))));
+        rig.turn();
+        rig.scheduler
+            .space_file_changed(&rig.space, SpaceFile::Lock);
+        if unusable {
+            rig.lock(Err(StoreError::InvalidPath));
+        }
+        rig.trust(vec![unavailable(dep.clone()), other.clone()]);
+        let mut turn = rig.turn();
+        assert_eq!(
+            turn.apply(CLIENT, "owned", gesture(json!("owned"))),
+            applied(false)
+        );
+        assert_eq!(
+            turn.view(CLIENT, "owner", owner).unwrap().follows,
+            ["steady"]
+        );
+        assert_eq!(
+            turn.view(CLIENT, "default", default).unwrap().follows,
+            ["shared"]
+        );
+        assert_eq!(
+            turn.view(CLIENT, "reader", reader).unwrap().follows,
+            ["shared", "steady"]
+        );
+
+        // The owner type and two external kinds are absent from accepted declarations.
+        // The old pin neither rules out the remaining declared setter nor authorizes new facts.
+        rig.trust(vec![omitted.clone(), other.clone()]);
+        let (reports, mut turn) = rig.reconcile();
+        assert_eq!(
+            reports
+                .iter()
+                .map(|report| report.key.as_str())
+                .collect::<Vec<_>>(),
+            ["filled", "owned"]
+        );
+        assert!(reports
+            .iter()
+            .all(|report| report.reason == ClearReason::LastSetterLost
+                && report.previous_value.json().as_str() == Some(report.key.as_str())));
+        assert_eq!(
+            turn.view(CLIENT, "owner", owner),
+            Ok(SelectionView::default())
+        );
+        assert_eq!(
+            turn.view(CLIENT, "default", default),
+            Ok(SelectionView::default())
+        );
+        assert_eq!(
+            turn.view(CLIENT, "reader", reader).unwrap().follows,
+            ["steady"]
+        );
+        for key in ["kept", "shared"] {
+            assert_eq!(turn.apply(CLIENT, key, gesture(json!(key))), applied(false));
+        }
+
+        rig.trust(vec![other.clone()]); // now there is no chosen install at all
+        let (reports, _) = rig.reconcile();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].key, "kept");
+        assert_eq!(reports[0].reason, ClearReason::LastSetterLost);
+        assert_eq!(reports[0].previous_value, non_null(json!("kept")));
+
+        rig.trust(vec![dep.clone(), other.clone()]); // recovery while the lock is still unsettled
+        let mut turn = rig.turn();
+        assert_eq!(
+            turn.apply(CLIENT, "owned", gesture(json!("new"))),
+            no_setter()
+        );
+        assert_eq!(
+            turn.apply(CLIENT, "filled", gesture(json!("new"))),
+            no_setter()
+        );
+        assert_eq!(
+            turn.view(CLIENT, "reader", reader).unwrap().follows,
+            ["steady"]
+        );
+        rig.lock(Ok(None));
+        let mut turn = rig.turn();
+        assert_eq!(
+            turn.view(CLIENT, "reader", reader).unwrap().follows,
+            ["shared", "steady"]
+        );
+        assert_eq!(
+            turn.view(CLIENT, "default", default).unwrap().values["shared"],
+            non_null(json!("shared"))
+        );
+        for key in ["owned", "filled", "kept"] {
+            assert_eq!(
+                turn.apply(CLIENT, key, gesture(Value::Null)),
+                applied(false)
+            );
+        }
+    }
+}
+
+#[test]
 fn s1_same_revision_authority() {
     let mut rig = pair_rig(json!({"type": "string"}));
     let lens = rig.revision("lens");
@@ -1448,12 +1856,7 @@ fn s1_same_revision_authority() {
         applied(true)
     );
     rig.request_read("issue"); // a pending panel read doesn't block an accepted resolver change
-    let mut changed = pair_plugin(json!({"type": "boolean"}));
-    changed.install.hash = "c".repeat(64);
-    Arc::make_mut(changed.approved.as_mut().unwrap())
-        .hash
-        .clone_from(&changed.install.hash);
-    rig.trust(vec![changed]);
+    rig.trust(vec![pair_plugin_at('c', json!({"type": "boolean"}))]);
     assert_eq!(rig.revision("lens"), lens);
     let (reports, mut turn) = rig.reconcile();
     assert_eq!(reports.len(), 1);
@@ -1492,7 +1895,8 @@ fn s1_accepted_pin_exclusion() {
                 ),
                 ("shared", setter("shared", strings.clone())),
             ],
-            json!({"owner": panel("target@1/owner")}),
+            json!({"owner": {"title": "Owner", "loader": "l.js", "kind": "target@1/owner",
+                "reads": ["other@1/side"]}}),
         );
         let mut host = target.clone();
         host.install.release = Release::parse(release).unwrap();
@@ -1531,6 +1935,7 @@ fn s1_accepted_pin_exclusion() {
             ],
         );
         let mixed = rig.revision("mixed");
+        let owner = rig.revision("owner");
         let default = rig.revision("default");
         let reader = rig.revision("reader");
         for key in ["owned", "filled", "shared"] {
@@ -1561,6 +1966,7 @@ fn s1_accepted_pin_exclusion() {
             turn.view(CLIENT, "reader", reader).unwrap().follows,
             ["shared", "side"]
         );
+        assert_eq!(turn.view(CLIENT, "owner", owner).unwrap().follows, ["side"]);
 
         rig.scheduler
             .space_file_changed(&rig.space, SpaceFile::Lock);
@@ -1598,6 +2004,10 @@ fn s1_accepted_pin_exclusion() {
             Vec::<String>::new()
         );
         assert_eq!(turn.view(CLIENT, "mixed", mixed).unwrap().follows, ["side"]);
+        assert_eq!(
+            turn.view(CLIENT, "owner", owner),
+            Ok(SelectionView::default())
+        );
         assert_eq!(
             turn.view(CLIENT, "reader", reader).unwrap().follows,
             ["side"]
@@ -1819,6 +2229,38 @@ fn s1_ref_keys_and_selected_events() {
             json!({"key": "chosen", "value": null}),
         );
     }
+}
+
+#[test]
+fn s1_registry_ref_pointer_with_a_different_schema_emits_nothing() {
+    let plugin = installed(
+        "forge",
+        'f',
+        &[(
+            "issue",
+            kind(
+                "combine/issue@1",
+                json!({
+                    "sets": "selected_issue", "value": "/ref", "schema": {"type": "object"}
+                }),
+            ),
+        )],
+        json!({"issue": panel("forge@1/issue")}),
+    );
+    let mut rig = Rig::ready(vec![plugin], &[("issue", "forge@1/issue")]);
+    let value = issue_ref("9");
+    assert_eq!(
+        rig.turn()
+            .apply(CLIENT, "selected_issue", gesture(value.clone())),
+        applied(true)
+    );
+    rig.panels.close(&rig.space, "issue", NOW).unwrap();
+    let (reports, _) = rig.reconcile();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].previous_value, non_null(value));
+    assert_eq!(reports[0].reason, ClearReason::LastSetterLost);
+    assert_eq!(reports[0].previous_ref_key, None);
+    assert!(reports[0].selected_event().is_none());
 }
 
 #[test]

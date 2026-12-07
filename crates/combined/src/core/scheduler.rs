@@ -1149,7 +1149,7 @@ impl Scheduler {
     }
 
     /// The first accepted lock and host snapshots gate selection. Subsequent reads don't
-    /// revoke readiness, but a pending or unusable lock supplies no resolver evidence.
+    /// revoke readiness. A pending or unusable lock supplies no pin evidence.
     pub(crate) fn selection_inputs(
         &self,
         space: &SpaceId,

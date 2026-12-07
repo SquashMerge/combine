@@ -168,18 +168,24 @@ impl SelectionKinds {
 
 /// Merge one member's binding facts. Unlike K2's runnable resolver, unavailable input
 /// leaves matching facts in place, and an excluded or unavailable slot can't mask its peers.
+/// Without usable lock evidence, an accepted catalogue or declaration can rule out a
+/// binding, but can't supply a replacement kind.
 pub(crate) fn resolve_selection_kinds(
     held: &mut SelectionKinds,
     reference: &PluginRef,
     space: &str,
     plugins: &[LoadedPlugin],
-    lock: &LockInput<'_>,
+    lock: Option<&LockInput<'_>>,
     index: &KindIndex,
 ) {
+    let candidate = |name: &str, major| {
+        chosen_install(name, major, space, plugins).filter(|candidate| {
+            !lock.is_some_and(|lock| mismatched_pin(&candidate.install, lock).is_some())
+        })
+    };
     let owner = (!is_events_reference(reference))
-        .then(|| chosen_install(&reference.plugin, reference.major, space, plugins))
-        .flatten()
-        .filter(|owner| mismatched_pin(&owner.install, lock).is_none());
+        .then(|| candidate(&reference.plugin, reference.major))
+        .flatten();
     let Some(owner) = owner else {
         *held = SelectionKinds::default();
         return;
@@ -196,23 +202,26 @@ pub(crate) fn resolve_selection_kinds(
         return;
     };
     let bind = |reference: &KindRef, previous: Option<SelectionBinding>| {
+        let previous = previous.and_then(|binding| binding.kind);
         let kind = if reference.plugin == "combine" {
-            index.built_in(reference.major, &reference.kind)
+            if lock.is_some() {
+                index.built_in(reference.major, &reference.kind)
+            } else {
+                previous
+            }
         } else {
-            let previous = previous.and_then(|binding| binding.kind);
             let install = if reference.plugin == plugin.manifest.name
                 && reference.major == plugin.manifest.release.major
             {
                 Some(owner)
             } else {
-                chosen_install(&reference.plugin, reference.major, space, plugins)
-                    .filter(|candidate| mismatched_pin(&candidate.install, lock).is_none())
+                candidate(&reference.plugin, reference.major)
             };
             match install.map(|candidate| &candidate.approved) {
                 None => None,
                 Some(Err(_)) => previous,
-                Some(Ok(plugin)) if plugin.manifest.kinds.contains(&reference.kind) => index
-                    .plugin_kind(&plugin.hash, &reference.kind)
+                Some(Ok(plugin)) if plugin.manifest.kinds.contains(&reference.kind) => lock
+                    .and_then(|_| index.plugin_kind(&plugin.hash, &reference.kind))
                     .or(previous),
                 Some(Ok(_)) => None,
             }
