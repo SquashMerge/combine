@@ -1,0 +1,6 @@
+{
+  "name": "empty-view",
+  "description": "The view {} is no view and is valid.",
+  "view": {},
+  "errors": []
+}

@@ -1,0 +1,95 @@
+{
+  "name": "time-node",
+  "description": "time nodes: relative by default, datetime, date, and absent as empty text.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "time",
+        "value": "/t"
+      },
+      {
+        "node": "time",
+        "value": "/t",
+        "format": "relative"
+      },
+      {
+        "node": "time",
+        "value": "/t",
+        "format": "datetime"
+      },
+      {
+        "node": "time",
+        "value": "/t",
+        "format": "date"
+      },
+      {
+        "node": "time",
+        "value": "/ms",
+        "format": "datetime"
+      },
+      {
+        "node": "time",
+        "value": "/missing"
+      },
+      {
+        "node": "time",
+        "value": "/nul",
+        "format": "date"
+      }
+    ]
+  },
+  "records": [
+    {
+      "t": "2026-12-05T08:15:00Z",
+      "ms": 1796558400000,
+      "nul": null
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 120
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "time",
+          "format": "relative",
+          "text": "27 h ago"
+        },
+        {
+          "node": "time",
+          "format": "relative",
+          "text": "27 h ago"
+        },
+        {
+          "node": "time",
+          "format": "datetime",
+          "text": "2026-12-05 10:15"
+        },
+        {
+          "node": "time",
+          "format": "date",
+          "text": "2026-12-05"
+        },
+        {
+          "node": "time",
+          "format": "datetime",
+          "text": "2026-12-06 14:00"
+        },
+        {
+          "node": "time",
+          "format": "relative",
+          "text": ""
+        },
+        {
+          "node": "time",
+          "format": "date",
+          "text": ""
+        }
+      ]
+    }
+  }
+}

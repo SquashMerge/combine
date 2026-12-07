@@ -1,0 +1,684 @@
+// @vitest-environment node
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { agoText } from '../../../src/model/records';
+import {
+  DEFAULT_COLLAPSIBLE,
+  DEFAULT_DWELL_MS,
+  DEFAULT_FILTER,
+  DEFAULT_PAGING,
+  DEFAULT_THRESHOLD,
+  DEFAULT_TIME_FORMAT,
+  DEFAULT_TONE,
+  FORMATTERS,
+  bindView,
+  errorText,
+  formatPointer,
+  parseBinding,
+  parsePointer,
+  resolvePointer,
+} from '../../../src/renderers/view/binder';
+import type {
+  BindInputs,
+  BindResult,
+  Binding,
+  BindingParse,
+  BoundAction,
+  BoundColumn,
+  BoundItem,
+  BoundNode,
+  BoundOn,
+  BoundRow,
+  BoundVisibility,
+  Formatter,
+  Paging,
+  PointerParse,
+  TemplatePart,
+  TimeFormat,
+  Tone,
+  ViewError,
+  Zone,
+} from '../../../src/renderers/view/binder';
+
+const fixtureDir = resolve(import.meta.dirname, '../../fixtures/binder');
+const NOW = 1796558400000;
+
+interface Fixture {
+  name: string;
+  view: unknown;
+  records: unknown[];
+  inputs: BindInputs;
+  expected: { tree: BoundNode | null } | { errors: ViewError[] };
+}
+
+function fixtureFiles(): string[] {
+  return readdirSync(fixtureDir)
+    .filter((name) => name.endsWith('.json'))
+    .sort();
+}
+
+function loadFixture(file: string): Fixture {
+  return JSON.parse(readFileSync(join(fixtureDir, file), 'utf8')) as Fixture;
+}
+
+function bindFixture(fixture: Fixture): BindResult {
+  return bindView(fixture.view, fixture.records, fixture.inputs);
+}
+
+function bindOne(view: unknown, record: unknown, zone: Zone = 0): BindResult {
+  return bindView(view, [record], { now_ms: NOW, zone });
+}
+
+function text(value: string): { node: 'text'; value: string } {
+  return { node: 'text', value };
+}
+
+function boundText(result: BindResult): string {
+  if (!result.ok || result.tree === null || result.tree.node !== 'text') {
+    throw new Error('expected a bound text node');
+  }
+  return result.tree.text;
+}
+
+describe('conformance fixtures', () => {
+  const files = fixtureFiles();
+
+  it('has at least 25 fixtures, including nested-lists and empty-view', () => {
+    expect(files.length).toBeGreaterThanOrEqual(25);
+    expect(files).toContain('nested-lists.json');
+    expect(files).toContain('empty-view.json');
+  });
+
+  it.each(files)('%s binds to its expected result', (file) => {
+    const fixture = loadFixture(file);
+    expect(fixture.name).toBe(file.replace(/\.json$/, ''));
+    const result = bindFixture(fixture);
+    if ('tree' in fixture.expected) {
+      expect(result).toEqual({ ok: true, tree: fixture.expected.tree });
+    } else {
+      expect(result).toEqual({ ok: false, errors: fixture.expected.errors });
+    }
+  });
+
+  it('binds the same under a stubbed environment and under any clock', () => {
+    const all = files.map(loadFixture);
+    const run = (): BindResult[] => all.map(bindFixture);
+    const baseline = run();
+
+    const thrower = (): never => {
+      throw new Error('the environment was read');
+    };
+    const globals = globalThis as Record<string, unknown>;
+    const saved = new Map<string, PropertyDescriptor | undefined>();
+    for (const name of ['Date', 'Intl']) {
+      saved.set(name, Object.getOwnPropertyDescriptor(globals, name));
+      Object.defineProperty(globals, name, { configurable: true, get: thrower });
+    }
+    const localeString = Number.prototype.toLocaleString;
+    const localeCompare = String.prototype.localeCompare;
+    let stubbed: BindResult[] = [];
+    try {
+      Number.prototype.toLocaleString = thrower;
+      String.prototype.localeCompare = thrower;
+      stubbed = run();
+    } finally {
+      Number.prototype.toLocaleString = localeString;
+      String.prototype.localeCompare = localeCompare;
+      for (const [name, descriptor] of saved) {
+        if (descriptor === undefined) Reflect.deleteProperty(globals, name);
+        else Object.defineProperty(globals, name, descriptor);
+      }
+    }
+    expect(stubbed).toEqual(baseline);
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(0);
+      const atZero = run();
+      vi.setSystemTime(9e12);
+      const late = run();
+      expect(atZero).toEqual(baseline);
+      expect(late).toEqual(baseline);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('bound values are text', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function strings(value: unknown, found: unknown[]): void {
+    found.push(value);
+  }
+
+  /** Every value the binder computed in a node, by the bound tree table's shape. */
+  function boundValues(node: BoundNode, found: unknown[]): void {
+    const onValues = (on: BoundOn | undefined): void => {
+      if (on === undefined) return;
+      const lists: BoundAction[][] = [];
+      for (const [trigger, value] of Object.entries(on)) {
+        if (trigger === 'key') lists.push(...Object.values(value as Record<string, BoundAction[]>));
+        else if (trigger === 'appear' || trigger === 'disappear') lists.push((value as BoundVisibility).do);
+        else lists.push(value as BoundAction[]);
+      }
+      for (const action of lists.flat()) {
+        for (const [key, value] of Object.entries(action)) if (key !== 'type') strings(value, found);
+      }
+    };
+    switch (node.node) {
+      case 'stack':
+      case 'row':
+        onValues(node.on);
+        node.children.forEach((child) => boundValues(child, found));
+        break;
+      case 'section':
+        strings(node.title, found);
+        onValues(node.on);
+        node.children.forEach((child) => boundValues(child, found));
+        break;
+      case 'empty':
+        strings(node.text, found);
+        break;
+      case 'list':
+        for (const item of node.items) {
+          strings(item.at, found);
+          boundValues(item.item, found);
+          onValues(item.on);
+        }
+        break;
+      case 'table':
+        for (const column of node.columns) {
+          strings(column.label, found);
+          if (column.sort !== undefined) strings(column.sort, found);
+        }
+        for (const row of node.rows) {
+          strings(row.at, found);
+          row.cells.forEach((cell) => boundValues(cell, found));
+          onValues(row.on);
+        }
+        break;
+      case 'fields':
+        onValues(node.on);
+        for (const field of node.fields) {
+          strings(field.label, found);
+          boundValues(field.value, found);
+        }
+        break;
+      case 'markdown':
+      case 'text':
+      case 'badge':
+      case 'time':
+        strings(node.text, found);
+        onValues(node.on);
+        break;
+      case 'chips':
+        found.push(...node.texts);
+        onValues(node.on);
+        break;
+      case 'link':
+        strings(node.label, found);
+        strings(node.url, found);
+        break;
+    }
+  }
+
+  function actionCount(on: unknown): number {
+    if (typeof on !== 'object' || on === null) return 0;
+    let count = 0;
+    for (const [trigger, value] of Object.entries(on)) {
+      if (trigger === 'key') {
+        for (const list of Object.values(value as Record<string, unknown[]>)) count += list.length;
+      } else if (trigger === 'appear' || trigger === 'disappear') {
+        count += (value as { do: unknown[] }).do.length;
+      } else count += (value as unknown[]).length;
+    }
+    return count;
+  }
+
+  function treeActions(node: BoundNode): number {
+    switch (node.node) {
+      case 'stack':
+      case 'row':
+      case 'section':
+        return actionCount(node.on) + node.children.reduce((n, c) => n + treeActions(c), 0);
+      case 'list':
+        return node.items.reduce((n, i) => n + treeActions(i.item) + actionCount(i.on), 0);
+      case 'table':
+        return node.rows.reduce(
+          (n, r) => n + r.cells.reduce((m, c) => m + treeActions(c), 0) + actionCount(r.on),
+          0,
+        );
+      case 'fields':
+        return actionCount(node.on) + node.fields.reduce((n, f) => n + treeActions(f.value), 0);
+      case 'empty':
+      case 'link':
+        return 0;
+      default:
+        return actionCount(node.on);
+    }
+  }
+
+  it('is a string in every fixture tree', () => {
+    for (const file of fixtureFiles()) {
+      const result = bindFixture(loadFixture(file));
+      if (!result.ok || result.tree === null) continue;
+      const found: unknown[] = [];
+      boundValues(result.tree, found);
+      for (const value of found) expect({ file, value, type: typeof value }).toMatchObject({ type: 'string' });
+    }
+  });
+
+  it('binds a bound string verbatim, never as a template, an action or markup', () => {
+    const fixture = loadFixture('text-is-never-markup.json');
+    const result = bindFixture(fixture);
+    if (!result.ok || result.tree === null) throw new Error('expected a tree');
+    expect(JSON.stringify(result.tree)).toContain('{/secret}');
+    expect(JSON.stringify(result.tree)).toContain('<img src=x onerror=alert(1)>');
+    expect(treeActions(result.tree)).toBe(2);
+  });
+
+  it('refuses an action-shaped record value, and the tree has only the view\'s actions', () => {
+    const action = { type: 'open_url', url: 'https://evil.test' };
+    expect(bindOne(text('/act'), { act: action })).toEqual({
+      ok: false,
+      errors: [
+        { at: 'result', pointer: '/0/act', message: 'must be a string, number, boolean or null' },
+      ],
+    });
+    const view = {
+      node: 'stack',
+      children: [{ ...text('/s'), on: { click: [{ type: 'refresh' }] } }],
+    };
+    const result = bindOne(view, { s: JSON.stringify(action) });
+    if (!result.ok || result.tree === null) throw new Error('expected a tree');
+    expect(treeActions(result.tree)).toBe(1);
+  });
+
+  it('carries a bound select as a pointer string, and reads no state', () => {
+    const view = { ...text('/title'), on: { click: [{ type: 'select', value: '/ref/id' }] } };
+    const result = bindOne(view, { title: 't', ref: { id: 'R-1' } });
+    if (!result.ok || result.tree === null || result.tree.node !== 'text') throw new Error('no tree');
+    expect(result.tree.on?.click).toEqual([{ type: 'select', value: '/0/ref/id' }]);
+  });
+
+  it('keeps settings copied from the view in their JSON types', () => {
+    const view = {
+      node: 'section',
+      title: 't',
+      collapsible: false,
+      children: [{ node: 'text', value: '/x', tone: 'danger' }],
+      on: { appear: { do: [{ type: 'refresh' }], threshold: 0.25, dwell_ms: 500 } },
+    };
+    const result = bindOne(view, { x: 'a' });
+    expect(result).toEqual({
+      ok: true,
+      tree: {
+        node: 'section',
+        title: 't',
+        collapsible: false,
+        children: [{ node: 'text', text: 'a', tone: 'danger' }],
+        on: { appear: { do: [{ type: 'refresh' }], threshold: 0.25, dwell_ms: 500 } },
+      },
+    });
+  });
+});
+
+describe('defaults', () => {
+  it('pins every default', () => {
+    expect(DEFAULT_THRESHOLD).toBe(0.5);
+    expect(DEFAULT_DWELL_MS).toBe(0);
+    expect(DEFAULT_TONE).toBe('neutral');
+    expect(DEFAULT_PAGING).toBe('button');
+    expect(DEFAULT_TIME_FORMAT).toBe('relative');
+    expect(DEFAULT_COLLAPSIBLE).toBe(true);
+    expect(DEFAULT_FILTER).toBe(false);
+  });
+
+  it('fills the visibility defaults into appear and disappear', () => {
+    const view = {
+      ...text('/t'),
+      on: {
+        appear: { do: [{ type: 'refresh' }] },
+        disappear: { do: [{ type: 'refresh' }], threshold: 0 },
+      },
+    };
+    const result = bindOne(view, { t: 'x' });
+    if (!result.ok || result.tree === null || result.tree.node !== 'text') throw new Error('no tree');
+    expect(result.tree.on?.appear).toEqual({
+      do: [{ type: 'refresh' }],
+      threshold: DEFAULT_THRESHOLD,
+      dwell_ms: DEFAULT_DWELL_MS,
+    });
+    expect(result.tree.on?.disappear?.threshold).toBe(0);
+    expect(result.tree.on?.disappear?.dwell_ms).toBe(DEFAULT_DWELL_MS);
+  });
+
+  it('fills the node defaults', () => {
+    expect(bindOne({ node: 'section', title: 'a', children: [] }, {})).toEqual({
+      ok: true,
+      tree: { node: 'section', title: 'a', collapsible: true, children: [] },
+    });
+    expect(bindOne({ node: 'time', value: '/t' }, {})).toEqual({
+      ok: true,
+      tree: { node: 'time', format: 'relative', text: '' },
+    });
+  });
+});
+
+describe('formatters', () => {
+  it('names the six formatters', () => {
+    expect(FORMATTERS).toEqual(['time', 'relative', 'number', 'bytes', 'join', 'truncate']);
+  });
+
+  it('relative is the records table age text', () => {
+    const ages = [
+      -86400000, -1, 0, 1, 59999, 60000, 60001, 119999, 120000, 3599999, 3600000, 3600001,
+      7200000, 86400000, 172799999, 172800000, 172800001, 259200000, 86400000 * 400,
+    ];
+    for (const age of ages) {
+      const result = bindOne(text(`{/t:relative}`), { t: NOW - age });
+      expect({ age, text: boundText(result) }).toEqual({ age, text: agoText(NOW - age, NOW) });
+    }
+  });
+
+  it('calls a zone function with the instant, each time it is used', () => {
+    const seen: number[] = [];
+    const summer = (ms: number): number => {
+      seen.push(ms);
+      return ms < Date.parse('2026-06-01T00:00:00Z') ? 60 : 120;
+    };
+    const view = { node: 'stack', children: [text('{/w:time}'), text('{/s:time}')] };
+    const result = bindOne(view, { w: '2026-01-15T10:00:00Z', s: '2026-07-15T10:00:00Z' }, summer);
+    expect(result).toMatchObject({
+      ok: true,
+      tree: { children: [{ text: '2026-01-15 11:00' }, { text: '2026-07-15 12:00' }] },
+    });
+    expect(seen).toEqual([Date.parse('2026-01-15T10:00:00Z'), Date.parse('2026-07-15T10:00:00Z')]);
+  });
+
+  it('shows years below 1000 and before 0 with four digits and a sign', () => {
+    expect(boundText(bindOne(text('{/t:time}'), { t: '0999-01-02T03:04:05Z' }))).toBe('0999-01-02 03:04');
+    expect(boundText(bindOne(text('{/t:time}'), { t: -62167219200000 - 86400000 }))).toBe('-0001-12-31 00:00');
+  });
+
+  it('refuses times that do not exist', () => {
+    for (const bad of [
+      '2023-02-29T00:00:00Z', '2026-13-01T00:00:00Z', '2026-12-32T00:00:00Z', '2026-12-06T24:00:00Z',
+      '2026-12-06T12:60:00Z', '2026-12-06T12:00:60Z', '2026-12-06T12:00:00', '2026-12-06T12:00:00+24:00',
+      '2026-12-06T12:00:00+01:60', '12/06/2026', 'yesterday', true,
+    ]) {
+      expect({ bad, result: bindOne(text('{/t:time}'), { t: bad }) }).toMatchObject({
+        result: { ok: false, errors: [{ message: 'must be an RFC 3339 time or epoch milliseconds' }] },
+      });
+    }
+    expect(bindOne(text('{/t:time}'), { t: 8.64e15 + 1 }).ok).toBe(false);
+    expect(bindOne(text('{/t:time}'), { t: 8.64e15 }).ok).toBe(true);
+  });
+
+  it('refuses values of a type a formatter does not take', () => {
+    const message = (binding: string, value: unknown): string | undefined => {
+      const result = bindOne(text(binding), { v: value });
+      return result.ok ? undefined : result.errors[0]?.message;
+    };
+    expect(message('{/v:number}', '1')).toBe('must be a number');
+    expect(message('{/v:bytes}', -1)).toBe('must be a number, 0 or more');
+    expect(message('{/v:bytes}', 'x')).toBe('must be a number, 0 or more');
+    expect(message('{/v:join}', 'a')).toBe('must be a list');
+    expect(message('{/v:join}', [[1]])).toBe('must be a string, number, boolean or null');
+    expect(message('{/v:truncate(3)}', { a: 1 })).toBe('must be a string, number, boolean or null');
+  });
+
+  it('reports a bad list element at its own pointer', () => {
+    expect(bindOne(text('{/v:join}'), { v: ['a', { x: 1 }] })).toEqual({
+      ok: false,
+      errors: [{ at: 'result', pointer: '/0/v/1', message: 'must be a string, number, boolean or null' }],
+    });
+  });
+});
+
+describe('bad inputs', () => {
+  it('throws on a view the check would refuse', () => {
+    expect(() => bindView({ node: 'nope' }, [{}], { now_ms: NOW, zone: 0 })).toThrow(
+      'bindView needs a view the view check accepts',
+    );
+    expect(() => bindView([], [{}], { now_ms: NOW, zone: 0 })).toThrow();
+  });
+
+  it('throws on records that are not an array', () => {
+    expect(() => bindView({}, {} as never, { now_ms: NOW, zone: 0 })).toThrow(TypeError);
+  });
+
+  it('throws a RangeError on a bad clock or zone', () => {
+    const run = (inputs: BindInputs): unknown => bindView({}, [], inputs);
+    expect(() => run({ now_ms: NaN, zone: 0 })).toThrow(RangeError);
+    expect(() => run({ now_ms: Infinity, zone: 0 })).toThrow(RangeError);
+    expect(() => run({ now_ms: NOW, zone: 1440 })).toThrow(RangeError);
+    expect(() => run({ now_ms: NOW, zone: -1440 })).toThrow(RangeError);
+    expect(() => run({ now_ms: NOW, zone: 1.5 })).toThrow(RangeError);
+    expect(run({ now_ms: NOW, zone: 1439 })).toEqual({ ok: true, tree: null });
+    expect(() => bindOne(text('{/t:time}'), { t: 0 }, () => 2000)).toThrow(RangeError);
+  });
+});
+
+describe('prototype pollution', () => {
+  it('reads an own __proto__ member and leaves Object.prototype alone', () => {
+    const record: unknown = JSON.parse('{"__proto__":{"polluted":"x"}}');
+    expect(boundText(bindOne(text('{/__proto__/polluted}'), record))).toBe('x');
+    expect(({} as { polluted?: string }).polluted).toBeUndefined();
+  });
+
+  it('does not find inherited members', () => {
+    for (const pointer of ['/constructor', '/__proto__', '/toString', '/hasOwnProperty']) {
+      expect(boundText(bindOne(text(pointer), {}))).toBe('');
+    }
+    expect(boundText(bindOne(text('/length'), { length: 0, a: 1 }))).toBe('0');
+    expect(boundText(bindOne(text('/length'), ['a']))).toBe('');
+  });
+});
+
+describe('item contexts', () => {
+  it('resolves pointers against the item, and rejects outer data inside it', () => {
+    const view = {
+      node: 'list',
+      item: { node: 'list', items: '/inner', item: text('{/n}|{/outer|none}') },
+    };
+    const result = bindOne(view, { outer: 'o', inner: [{ n: 1 }, { n: 2 }] });
+    expect(result).toEqual({
+      ok: true,
+      tree: {
+        node: 'list',
+        paging: 'button',
+        items: [
+          {
+            at: '/0',
+            item: {
+              node: 'list',
+              paging: 'button',
+              items: [
+                { at: '/0/inner/0', item: { node: 'text', text: '1|none', tone: 'neutral' } },
+                { at: '/0/inner/1', item: { node: 'text', text: '2|none', tone: 'neutral' } },
+              ],
+            },
+          },
+        ],
+      },
+    });
+  });
+
+  it('resolves outside every item against the first record', () => {
+    const view = { node: 'stack', children: [text('/a')] };
+    expect(bindView(view, [{ a: 'first' }, { a: 'second' }], { now_ms: NOW, zone: 0 })).toMatchObject({
+      tree: { children: [{ text: 'first' }] },
+    });
+  });
+});
+
+describe('pointers', () => {
+  const ok = (tokens: string[]): PointerParse => ({ ok: true, tokens });
+  const no = (reason: string): PointerParse => ({ ok: false, reason });
+
+  it('parses RFC 6901 pointers', () => {
+    expect(parsePointer('')).toEqual(ok([]));
+    expect(parsePointer('/')).toEqual(ok(['']));
+    expect(parsePointer('/a/b')).toEqual(ok(['a', 'b']));
+    expect(parsePointer('/a~1b/m~0n')).toEqual(ok(['a/b', 'm~n']));
+    expect(parsePointer('/~01')).toEqual(ok(['~1']));
+    expect(parsePointer('/a//b')).toEqual(ok(['a', '', 'b']));
+  });
+
+  it('gives each pointer reason verbatim', () => {
+    expect(parsePointer('a')).toEqual(no("doesn't start with /"));
+    expect(parsePointer('~0')).toEqual(no("doesn't start with /"));
+    expect(parsePointer('/~')).toEqual(no("has a ~ that isn't ~0 or ~1"));
+    expect(parsePointer('/a~2')).toEqual(no("has a ~ that isn't ~0 or ~1"));
+  });
+
+  it('formats tokens, and round-trips', () => {
+    expect(formatPointer([])).toBe('');
+    expect(formatPointer([''])).toBe('/');
+    expect(formatPointer(['a', 'b'])).toBe('/a/b');
+    expect(formatPointer(['a/b', 'm~n', '~1'])).toBe('/a~1b/m~0n/~01');
+    for (const tokens of [[], [''], ['a/b'], ['~'], ['~0', '/~1'], ['0', 'x y']]) {
+      expect(parsePointer(formatPointer(tokens))).toEqual(ok(tokens));
+    }
+  });
+
+  it('resolves own members and array indexes only', () => {
+    const root = { a: { b: [10, 20] }, 'x/y': 1, n: null, s: 'str' };
+    expect(resolvePointer(root, '')).toBe(root);
+    expect(resolvePointer(root, '/a/b/1')).toBe(20);
+    expect(resolvePointer(root, '/x~1y')).toBe(1);
+    for (const pointer of ['/a/b/2', '/a/b/-', '/a/b/01', '/a/b/length', '/n/x', '/s/0', '/s/length', '/zz']) {
+      expect(resolvePointer(root, pointer)).toBeUndefined();
+    }
+    expect(resolvePointer(root, '/n')).toBeNull();
+  });
+
+  it('throws on a malformed pointer', () => {
+    expect(() => resolvePointer({}, 'a')).toThrow();
+    expect(() => resolvePointer({}, '/~')).toThrow();
+  });
+});
+
+describe('bindings', () => {
+  const reason = (text: string): string | null => {
+    const parsed: BindingParse = parseBinding(text);
+    return parsed.ok ? null : parsed.reason;
+  };
+
+  it('treats a binding that starts with / as one pointer', () => {
+    expect(parseBinding('/a~1b')).toEqual({ ok: true, binding: { kind: 'pointer', tokens: ['a/b'] } });
+    expect(parseBinding('/a\\{')).toEqual({ ok: true, binding: { kind: 'pointer', tokens: ['a\\{'] } });
+    expect(reason('/a~')).toBe("has a ~ that isn't ~0 or ~1");
+  });
+
+  it('treats any other binding as a template, even an empty one', () => {
+    expect(parseBinding('')).toEqual({ ok: true, binding: { kind: 'template', parts: [] } });
+    expect(parseBinding('\\/x')).toEqual({
+      ok: true,
+      binding: { kind: 'template', parts: [{ kind: 'text', text: '/x' }] },
+    });
+  });
+
+  it('parses substitutions', () => {
+    const binding: Binding = {
+      kind: 'template',
+      parts: [
+        { kind: 'text', text: 'a ' },
+        { kind: 'sub', tokens: [], formatter: null, default: null },
+        { kind: 'sub', tokens: ['x', 'jira:sprint'], formatter: { name: 'number', arg: '2' }, default: 'n|o' },
+        { kind: 'sub', tokens: ['y'], formatter: null, default: '' },
+        { kind: 'sub', tokens: ['z'], formatter: { name: 'join', arg: '' }, default: null },
+        { kind: 'text', text: ' b' },
+      ],
+    };
+    expect(parseBinding('a {}{/x/jira\\:sprint:number(2)|n\\|o}{/y|}{/z:join()} b')).toEqual({ ok: true, binding });
+  });
+
+  it('gives each template reason verbatim', () => {
+    const cases: [string, string][] = [
+      ['{/a', 'has a { with no }'],
+      ['{/a|b', 'has a { with no }'],
+      ['{/a:time', 'has a { with no }'],
+      ['a}', 'has a } with no {'],
+      ['{{', 'has a { inside a substitution'],
+      ['{/a|{}', 'has a { inside a substitution'],
+      ['a\\q', 'has a \\ that escapes nothing'],
+      ['a\\', 'has a \\ that escapes nothing'],
+      ['{/a\\q}', 'has a \\ that escapes nothing'],
+      ['{a}', "has a pointer that doesn't start with /"],
+      ['{/~}', "has a ~ that isn't ~0 or ~1"],
+      ['{/a:constructor}', 'has an unknown formatter'],
+      ['{/a:}', 'has an unknown formatter'],
+      ['{/a:Time}', 'has an unknown formatter'],
+      ['{/a:nope}', 'has an unknown formatter'],
+      ['{/a:join(x}', 'has a formatter argument with no )'],
+      ['{/a:time x}', 'has text after a formatter'],
+      ['{/a:time(date)x}', 'has text after a formatter'],
+      ['{/a:join(x)y}', 'has text after a formatter'],
+      ['{/a:time(utc)}', 'time takes no argument but date'],
+      ['{/a:relative(1)}', 'relative takes no argument'],
+      ['{/a:number(7)}', 'number takes a digit from 0 to 6'],
+      ['{/a:number()}', 'number takes a digit from 0 to 6'],
+      ['{/a:number(12)}', 'number takes a digit from 0 to 6'],
+      ['{/a:bytes(1)}', 'bytes takes no argument'],
+      ['{/a:truncate}', 'truncate needs a length from 1 to 10000'],
+      ['{/a:truncate()}', 'truncate needs a length from 1 to 10000'],
+      ['{/a:truncate(0)}', 'truncate needs a length from 1 to 10000'],
+      ['{/a:truncate(01)}', 'truncate needs a length from 1 to 10000'],
+      ['{/a:truncate(10001)}', 'truncate needs a length from 1 to 10000'],
+      ['{/a:truncate(x)}', 'truncate needs a length from 1 to 10000'],
+    ];
+    for (const [input, expected] of cases) expect({ input, reason: reason(input) }).toEqual({ input, reason: expected });
+  });
+
+  it('accepts the arguments at their limits', () => {
+    for (const input of [
+      '{/a:truncate(1)}', '{/a:truncate(10000)}', '{/a:number(0)}', '{/a:number(6)}', '{/a:time(date)}',
+      '{/a:join(\\))}', '{/a:relative}', '{/a:bytes|x}', '{/a:join( · )|none}',
+    ]) {
+      expect({ input, reason: reason(input) }).toEqual({ input, reason: null });
+    }
+  });
+});
+
+describe('errors', () => {
+  it('shows the view and the result, with the pointer when there is one', () => {
+    expect(errorText({ at: 'view', pointer: '', message: 'must be a node object' })).toBe(
+      'the view must be a node object',
+    );
+    expect(errorText({ at: 'view', pointer: '/children/0/value', message: 'must be a string' })).toBe(
+      'the view at /children/0/value must be a string',
+    );
+    expect(errorText({ at: 'result', pointer: '/0/comments', message: 'must be a list' })).toBe(
+      'the result at /0/comments must be a list',
+    );
+    expect(errorText({ at: 'result', pointer: '', message: 'must be a list' })).toBe('the result must be a list');
+  });
+});
+
+describe('exported types', () => {
+  it('has every type the view check builds on', () => {
+    const tone: Tone = 'muted';
+    const paging: Paging = 'infinite';
+    const format: TimeFormat = 'datetime';
+    const formatter: Formatter = { name: 'time', arg: null };
+    const part: TemplatePart = { kind: 'sub', tokens: [], formatter, default: null };
+    const binding: Binding = { kind: 'template', parts: [part] };
+    const action: BoundAction = { type: 'refresh' };
+    const visibility: BoundVisibility = { do: [action], threshold: 1, dwell_ms: 0 };
+    const on: BoundOn = { click: [action], appear: visibility };
+    const leaf: BoundNode = { node: 'text', text: '', tone };
+    const item: BoundItem = { at: '/0', item: leaf, on };
+    const column: BoundColumn = { label: '', filter: false };
+    const row: BoundRow = { at: '/0', cells: [leaf], on };
+    const error: ViewError = { at: 'view', pointer: '', message: '' };
+    const result: BindResult = { ok: false, errors: [error] };
+    const inputs: BindInputs = { now_ms: 0, zone: (ms: number): number => ms * 0 };
+    expect([paging, format, binding, item, column, row, result, inputs]).toHaveLength(8);
+  });
+});

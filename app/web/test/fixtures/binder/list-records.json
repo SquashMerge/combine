@@ -1,0 +1,194 @@
+{
+  "name": "list-records",
+  "description": "A top-level list over three records, with a per-item select and a key action.",
+  "view": {
+    "node": "list",
+    "item": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "value": "{/title}"
+        },
+        {
+          "node": "text",
+          "value": "/ref/id"
+        }
+      ]
+    },
+    "on": {
+      "click": [
+        {
+          "type": "select",
+          "value": "/ref"
+        }
+      ],
+      "key": {
+        "Enter": [
+          {
+            "type": "select",
+            "value": "/ref"
+          }
+        ],
+        "Ctrl+c": [
+          {
+            "type": "copy",
+            "value": "{/ref/id}"
+          }
+        ]
+      }
+    }
+  },
+  "records": [
+    {
+      "title": "one",
+      "ref": {
+        "id": "A-1"
+      }
+    },
+    {
+      "title": "two",
+      "ref": {
+        "id": "A-2"
+      }
+    },
+    {
+      "title": "three",
+      "ref": {
+        "id": "A-3"
+      }
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "list",
+      "paging": "button",
+      "items": [
+        {
+          "at": "/0",
+          "item": {
+            "node": "stack",
+            "children": [
+              {
+                "node": "text",
+                "text": "one",
+                "tone": "neutral"
+              },
+              {
+                "node": "text",
+                "text": "A-1",
+                "tone": "neutral"
+              }
+            ]
+          },
+          "on": {
+            "click": [
+              {
+                "type": "select",
+                "value": "/0/ref"
+              }
+            ],
+            "key": {
+              "Ctrl+c": [
+                {
+                  "type": "copy",
+                  "value": "A-1"
+                }
+              ],
+              "Enter": [
+                {
+                  "type": "select",
+                  "value": "/0/ref"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "at": "/1",
+          "item": {
+            "node": "stack",
+            "children": [
+              {
+                "node": "text",
+                "text": "two",
+                "tone": "neutral"
+              },
+              {
+                "node": "text",
+                "text": "A-2",
+                "tone": "neutral"
+              }
+            ]
+          },
+          "on": {
+            "click": [
+              {
+                "type": "select",
+                "value": "/1/ref"
+              }
+            ],
+            "key": {
+              "Ctrl+c": [
+                {
+                  "type": "copy",
+                  "value": "A-2"
+                }
+              ],
+              "Enter": [
+                {
+                  "type": "select",
+                  "value": "/1/ref"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "at": "/2",
+          "item": {
+            "node": "stack",
+            "children": [
+              {
+                "node": "text",
+                "text": "three",
+                "tone": "neutral"
+              },
+              {
+                "node": "text",
+                "text": "A-3",
+                "tone": "neutral"
+              }
+            ]
+          },
+          "on": {
+            "click": [
+              {
+                "type": "select",
+                "value": "/2/ref"
+              }
+            ],
+            "key": {
+              "Ctrl+c": [
+                {
+                  "type": "copy",
+                  "value": "A-3"
+                }
+              ],
+              "Enter": [
+                {
+                  "type": "select",
+                  "value": "/2/ref"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

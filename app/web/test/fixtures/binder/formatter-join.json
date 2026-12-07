@@ -1,0 +1,91 @@
+{
+  "name": "formatter-join",
+  "description": "join: default separator, an argument, nulls left out and an empty separator.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "{/l:join}"
+      },
+      {
+        "node": "text",
+        "value": "{/l:join( · )}"
+      },
+      {
+        "node": "text",
+        "value": "{/m:join}"
+      },
+      {
+        "node": "text",
+        "value": "{/m:join()}"
+      },
+      {
+        "node": "text",
+        "value": "{/e:join}"
+      },
+      {
+        "node": "text",
+        "value": "{/l:join(\\))}"
+      }
+    ]
+  },
+  "records": [
+    {
+      "l": [
+        "a",
+        "b",
+        "c"
+      ],
+      "m": [
+        "x",
+        null,
+        1,
+        true,
+        2.5
+      ],
+      "e": []
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "a, b, c",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "a · b · c",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "x, 1, yes, 2.5",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "x1yes2.5",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "a)b)c",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

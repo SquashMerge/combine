@@ -1,0 +1,101 @@
+{
+  "name": "pointers-absent",
+  "description": "Anything that is not an own member, in range, is absent and shows as empty text.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "/missing"
+      },
+      {
+        "node": "text",
+        "value": "/labels/9"
+      },
+      {
+        "node": "text",
+        "value": "/labels/-"
+      },
+      {
+        "node": "text",
+        "value": "/labels/01"
+      },
+      {
+        "node": "text",
+        "value": "/title/0"
+      },
+      {
+        "node": "text",
+        "value": "/n/x"
+      },
+      {
+        "node": "text",
+        "value": "/labels/length"
+      },
+      {
+        "node": "text",
+        "value": "/n/x/y"
+      }
+    ]
+  },
+  "records": [
+    {
+      "title": "Fix",
+      "labels": [
+        "bug"
+      ],
+      "n": null
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

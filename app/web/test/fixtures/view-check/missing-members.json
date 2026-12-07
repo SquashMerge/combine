@@ -1,0 +1,227 @@
+{
+  "name": "missing-members",
+  "description": "Every required member missing once.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "stack"
+      },
+      {
+        "node": "row"
+      },
+      {
+        "node": "section"
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "empty": {
+          "node": "empty"
+        }
+      },
+      {
+        "node": "list"
+      },
+      {
+        "node": "table"
+      },
+      {
+        "node": "fields"
+      },
+      {
+        "node": "markdown"
+      },
+      {
+        "node": "text"
+      },
+      {
+        "node": "badge"
+      },
+      {
+        "node": "chips"
+      },
+      {
+        "node": "time"
+      },
+      {
+        "node": "link"
+      },
+      {
+        "node": "table",
+        "columns": [
+          {}
+        ]
+      },
+      {
+        "node": "fields",
+        "fields": [
+          {}
+        ]
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": [
+            {
+              "type": "set_state"
+            },
+            {
+              "type": "select"
+            },
+            {
+              "type": "open_url"
+            },
+            {
+              "type": "copy"
+            },
+            {
+              "type": "refresh"
+            },
+            {}
+          ]
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {}
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0",
+      "message": "needs children"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1",
+      "message": "needs children"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2",
+      "message": "needs children"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2",
+      "message": "needs title"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/3/empty",
+      "message": "needs text"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/4",
+      "message": "needs item"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/5",
+      "message": "needs columns"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/6",
+      "message": "needs fields"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/7",
+      "message": "needs value"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/8",
+      "message": "needs value"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/9",
+      "message": "needs value"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/10",
+      "message": "needs value"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/11",
+      "message": "needs value"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/12",
+      "message": "needs label"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/12",
+      "message": "needs url"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/13/columns/0",
+      "message": "needs cell"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/13/columns/0",
+      "message": "needs label"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/14/fields/0",
+      "message": "needs label"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/14/fields/0",
+      "message": "needs value"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/15/on/click/0",
+      "message": "needs key"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/15/on/click/0",
+      "message": "needs value"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/15/on/click/1",
+      "message": "needs value"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/15/on/click/2",
+      "message": "needs url"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/15/on/click/3",
+      "message": "needs value"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/15/on/click/5",
+      "message": "needs type"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/16/on/appear",
+      "message": "needs do"
+    }
+  ]
+}

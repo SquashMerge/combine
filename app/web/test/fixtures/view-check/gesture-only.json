@@ -1,0 +1,125 @@
+{
+  "name": "gesture-only",
+  "description": "select, open_url and copy under appear and disappear.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "select",
+                "value": "/ref"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "disappear": {
+            "do": [
+              {
+                "type": "select",
+                "value": "/ref"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "open_url",
+                "url": "/url"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "disappear": {
+            "do": [
+              {
+                "type": "open_url",
+                "url": "/url"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "appear": {
+            "do": [
+              {
+                "type": "copy",
+                "value": "/title"
+              }
+            ]
+          }
+        }
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "disappear": {
+            "do": [
+              {
+                "type": "copy",
+                "value": "/title"
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0/on/appear/do/0",
+      "message": "names select, which needs a user gesture, and appear isn't one"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/on/disappear/do/0",
+      "message": "names select, which needs a user gesture, and disappear isn't one"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/on/appear/do/0",
+      "message": "names open_url, which needs a user gesture, and appear isn't one"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/3/on/disappear/do/0",
+      "message": "names open_url, which needs a user gesture, and disappear isn't one"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/4/on/appear/do/0",
+      "message": "names copy, which needs a user gesture, and appear isn't one"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/5/on/disappear/do/0",
+      "message": "names copy, which needs a user gesture, and disappear isn't one"
+    }
+  ]
+}

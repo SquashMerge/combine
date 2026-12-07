@@ -1,0 +1,100 @@
+{
+  "name": "items-required-in-item-template",
+  "description": "A collection inside an item template needs items; a top-level list does not.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "list",
+        "item": {
+          "node": "text",
+          "value": "{/title}"
+        }
+      },
+      {
+        "node": "list",
+        "items": "/a",
+        "item": {
+          "node": "list",
+          "item": {
+            "node": "text",
+            "value": "{/title}"
+          }
+        }
+      },
+      {
+        "node": "list",
+        "items": "/a",
+        "item": {
+          "node": "stack",
+          "children": [
+            {
+              "node": "list",
+              "item": {
+                "node": "text",
+                "value": "{/title}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "node": "list",
+        "items": "/a",
+        "item": {
+          "node": "list",
+          "items": "/b",
+          "item": {
+            "node": "list",
+            "item": {
+              "node": "text",
+              "value": "{/title}"
+            }
+          }
+        }
+      },
+      {
+        "node": "list",
+        "items": "/a",
+        "item": {
+          "node": "table",
+          "columns": []
+        }
+      },
+      {
+        "node": "list",
+        "items": "/a",
+        "item": {
+          "node": "list",
+          "items": "/b",
+          "item": {
+            "node": "text",
+            "value": "{/title}"
+          }
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/1/item",
+      "message": "needs items"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/item/children/0",
+      "message": "needs items"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/3/item/item",
+      "message": "needs items"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/4/item",
+      "message": "needs items"
+    }
+  ]
+}

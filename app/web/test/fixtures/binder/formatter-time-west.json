@@ -1,0 +1,53 @@
+{
+  "name": "formatter-time-west",
+  "description": "time in a zone 480 minutes west of UTC.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "{/a:time}"
+      },
+      {
+        "node": "text",
+        "value": "{/b:time}"
+      },
+      {
+        "node": "text",
+        "value": "{/b:time(date)}"
+      }
+    ]
+  },
+  "records": [
+    {
+      "a": "2026-12-06T13:05:09Z",
+      "b": "2026-12-06T03:00:00Z"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": -480
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "2026-12-06 05:05",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2026-12-05 19:00",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2026-12-05",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

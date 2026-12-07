@@ -1,0 +1,214 @@
+{
+  "name": "detail-view",
+  "description": "An issue detail view: fields, markdown, a section, a link, a datetime and comments.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "row",
+        "children": [
+          {
+            "node": "text",
+            "value": "{/issue/ref} · {/issue/state|unknown}",
+            "tone": "info"
+          },
+          {
+            "node": "badge",
+            "value": "/issue/state",
+            "tones": {
+              "open": "success"
+            }
+          }
+        ],
+        "on": {
+          "click": [
+            {
+              "type": "select",
+              "value": "/issue/ref"
+            }
+          ]
+        }
+      },
+      {
+        "node": "fields",
+        "fields": [
+          {
+            "label": "Assignee",
+            "value": {
+              "node": "text",
+              "value": "{/issue/assignee|nobody}"
+            }
+          },
+          {
+            "label": "Updated",
+            "value": {
+              "node": "time",
+              "value": "/issue/updated",
+              "format": "datetime"
+            }
+          },
+          {
+            "label": "Link",
+            "value": {
+              "node": "link",
+              "label": "Open",
+              "url": "/issue/url"
+            }
+          }
+        ]
+      },
+      {
+        "node": "section",
+        "title": "Description",
+        "children": [
+          {
+            "node": "markdown",
+            "value": "/issue/body"
+          }
+        ]
+      },
+      {
+        "node": "section",
+        "title": "Comments ({/issue/comments:join})",
+        "collapsible": false,
+        "children": [
+          {
+            "node": "list",
+            "items": "/issue/comments_full",
+            "item": {
+              "node": "text",
+              "value": "{/body}"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "records": [
+    {
+      "issue": {
+        "ref": "ISS-7",
+        "state": "open",
+        "assignee": null,
+        "updated": "2026-12-06T09:30:00Z",
+        "url": "https://x.test/7",
+        "body": "# Heading\n\nText",
+        "comments": [
+          "a",
+          "b"
+        ],
+        "comments_full": [
+          {
+            "body": "a"
+          },
+          {
+            "body": "b"
+          }
+        ]
+      }
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "row",
+          "children": [
+            {
+              "node": "text",
+              "text": "ISS-7 · open",
+              "tone": "info"
+            },
+            {
+              "node": "badge",
+              "text": "open",
+              "tone": "success"
+            }
+          ],
+          "on": {
+            "click": [
+              {
+                "type": "select",
+                "value": "/0/issue/ref"
+              }
+            ]
+          }
+        },
+        {
+          "node": "fields",
+          "fields": [
+            {
+              "label": "Assignee",
+              "value": {
+                "node": "text",
+                "text": "nobody",
+                "tone": "neutral"
+              }
+            },
+            {
+              "label": "Updated",
+              "value": {
+                "node": "time",
+                "format": "datetime",
+                "text": "2026-12-06 09:30"
+              }
+            },
+            {
+              "label": "Link",
+              "value": {
+                "node": "link",
+                "label": "Open",
+                "url": "https://x.test/7"
+              }
+            }
+          ]
+        },
+        {
+          "node": "section",
+          "title": "Description",
+          "collapsible": true,
+          "children": [
+            {
+              "node": "markdown",
+              "text": "# Heading\n\nText"
+            }
+          ]
+        },
+        {
+          "node": "section",
+          "title": "Comments (a, b)",
+          "collapsible": false,
+          "children": [
+            {
+              "node": "list",
+              "paging": "button",
+              "items": [
+                {
+                  "at": "/0/issue/comments_full/0",
+                  "item": {
+                    "node": "text",
+                    "text": "a",
+                    "tone": "neutral"
+                  }
+                },
+                {
+                  "at": "/0/issue/comments_full/1",
+                  "item": {
+                    "node": "text",
+                    "text": "b",
+                    "tone": "neutral"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

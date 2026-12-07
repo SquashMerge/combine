@@ -1,0 +1,42 @@
+{
+  "name": "reserved-emit",
+  "description": "emit is reserved; under appear it is also a gesture error.",
+  "view": {
+    "node": "text",
+    "value": "/title",
+    "on": {
+      "appear": {
+        "do": [
+          {
+            "type": "emit",
+            "topic": "t",
+            "payload": {}
+          }
+        ]
+      },
+      "click": [
+        {
+          "type": "emit",
+          "topic": "t"
+        }
+      ]
+    }
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/on/appear/do/0/type",
+      "message": "names emit, which is reserved for plugin topics (E4, issue 245)"
+    },
+    {
+      "at": "view",
+      "pointer": "/on/appear/do/0",
+      "message": "names emit, which needs a user gesture, and appear isn't one"
+    },
+    {
+      "at": "view",
+      "pointer": "/on/click/0/type",
+      "message": "names emit, which is reserved for plugin topics (E4, issue 245)"
+    }
+  ]
+}

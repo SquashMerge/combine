@@ -1,0 +1,30 @@
+{
+  "name": "error-items-not-list",
+  "description": "items that resolve to a string are a binder error at the items pointer.",
+  "view": {
+    "node": "list",
+    "items": "/comments",
+    "item": {
+      "node": "text",
+      "value": "/body"
+    }
+  },
+  "records": [
+    {
+      "comments": "oops"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "errors": [
+      {
+        "at": "result",
+        "pointer": "/0/comments",
+        "message": "must be a list"
+      }
+    ]
+  }
+}

@@ -1,0 +1,68 @@
+{
+  "name": "unknown-node-action-member",
+  "description": "An unknown member, node, action, trigger and key name, in check order.",
+  "view": {
+    "node": "stack",
+    "bogus": 1,
+    "children": [
+      {
+        "node": "nope"
+      }
+    ],
+    "on": {
+      "hover": [
+        {
+          "type": "refresh"
+        }
+      ],
+      "key": {
+        "Bad": [
+          {
+            "type": "refresh"
+          }
+        ]
+      },
+      "click": [
+        {
+          "type": "zap"
+        },
+        {
+          "type": "refresh",
+          "x": 1
+        }
+      ]
+    }
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/bogus",
+      "message": "isn't a member of a stack node"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/0/node",
+      "message": "names no node the view language has"
+    },
+    {
+      "at": "view",
+      "pointer": "/on/click/0/type",
+      "message": "names no action the view language has"
+    },
+    {
+      "at": "view",
+      "pointer": "/on/click/1/x",
+      "message": "isn't a member of a refresh action"
+    },
+    {
+      "at": "view",
+      "pointer": "/on/hover",
+      "message": "isn't a trigger"
+    },
+    {
+      "at": "view",
+      "pointer": "/on/key/Bad",
+      "message": "isn't a key name"
+    }
+  ]
+}
