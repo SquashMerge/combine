@@ -718,6 +718,83 @@ describe('App focus request checked as it is claimed (#295)', () => {
     expect(fake.instances[1]?.focused).toBe(false);
   });
 
+  /**
+   * Picks term-2 on the follow-active tab and delivers its `attached`; then, with React rendering in
+   * its own task, `event` and the `started` arrive before React can draw `event`.
+   */
+  async function claimAfter(event: (mounted: Mounted) => void, over: { state?: ClientState; layout?: LayoutSnapshot } = {}) {
+    const mounted = await mountApp(over);
+    await goLive(mounted.fake, await streamFor(mounted.terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    const stream = await streamFor(mounted.terminalPort, 'term-2');
+    act(() => stream.emit(attachedEvent(1, 8)));
+    await act(async () => {});
+    let seen: { focused: boolean | undefined; focus: unknown[] } | null = null;
+    await beforeReactRenders(async () => {
+      event(mounted);
+      await microtasks();
+      stream.emit(startedEvent(cursor(8, 1, 0)));
+      await microtasks();
+      seen = { focused: mounted.fake.instances[1]?.focused, focus: stream.commands('focus') };
+    });
+    return { seen, stream, fake: mounted.fake };
+  }
+
+  /** Alpha's tile holds the follow-active tab and notes, and the user chose the terminal's tab. */
+  const chosenTab = {
+    state: {
+      ...stored(),
+      spaces: {
+        ...stored().spaces,
+        [ALPHA]: { ...spaceState(ALPHA, 'term-1'), activeTabs: { main: ACTIVE_TERMINAL_TAB } },
+      },
+    },
+    layout: layoutOf(ALPHA, tile('main', [ACTIVE_TERMINAL_TAB, 'notes'], 'notes')),
+  };
+
+  it.each([
+    ['a newer layout removes the tile', ({ layoutPort }: Mounted) => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('replacement', []), '2'))],
+    [
+      'a newer layout puts an agent panel in front of the terminal',
+      ({ layoutPort }: Mounted) =>
+        layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [ACTIVE_TERMINAL_TAB, 'agent-notes'], 'agent-notes'), '2')),
+    ],
+    ['a newer hosts snapshot says the host is reconnecting', ({ hostsPort }: Mounted) => hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 })],
+  ])('the newest accepted event stops the claim before React draws it: %s', async (_name, event) => {
+    const { seen, fake } = await claimAfter(event);
+    expect(seen).toEqual({ focused: false, focus: [] });
+    expect(fake.instances[1]?.focused).toBe(false);
+  });
+
+  it('the daemon putting a panel in front of a tab the user chose stops the claim before React draws it', async () => {
+    const { seen } = await claimAfter(
+      ({ layoutPort }) =>
+        layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [ACTIVE_TERMINAL_TAB, 'notes', 'agent-notes'], 'agent-notes'), '2')),
+      chosenTab,
+    );
+    expect(seen).toEqual({ focused: false, focus: [] });
+  });
+
+  it('control: newer events that leave the request standing let the claim take the focus, once', async () => {
+    const { seen, stream, fake } = await claimAfter(({ layoutPort, hostsPort }) => {
+      // Another layout revision that still shows the terminal in front, and another hosts revision.
+      layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [ACTIVE_TERMINAL_TAB, 'notes'], ACTIVE_TERMINAL_TAB), '2'));
+      hostsPort.setConnection('mac', connected);
+    });
+    expect(seen).toEqual({ focused: true, focus: [{ op: 'focus', attachment: '8' }] });
+    expect(stream.commands('focus')).toHaveLength(1);
+    expect(fake.instances.filter((instance) => instance.focused)).toHaveLength(1);
+  });
+
+  it('control: a tab the user chose stays in front through a newer layout, and the claim takes the focus', async () => {
+    const { seen } = await claimAfter(
+      ({ layoutPort }) => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [ACTIVE_TERMINAL_TAB, 'notes'], 'notes'), '2')),
+      chosenTab,
+    );
+    expect(seen).toEqual({ focused: true, focus: [{ op: 'focus', attachment: '8' }] });
+  });
+
   it('control: with no disconnect, the same started takes the focus as it is claimed', async () => {
     const { terminalPort, fake } = await mountApp();
     await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
