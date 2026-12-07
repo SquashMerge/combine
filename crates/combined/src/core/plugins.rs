@@ -10,10 +10,11 @@ use sha2::{Digest, Sha256};
 
 use super::event_delivery::{PATTERNS_MAX, PATTERN_MAX_BYTES};
 use super::event_triggers::check_on_event;
+use super::kinds::{Kind, KindRecord};
 use super::records::{ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry};
 use super::trust::{Problem, ProblemCode};
 use crate::model::{
-    ApprovedPlugin, ContentHash, ManifestError, ManifestErrorKind, PanelType, ParamKind,
+    ApprovedPlugin, ContentHash, KindRef, ManifestError, ManifestErrorKind, PanelType, ParamKind,
     ParamProperty, ParamSchema, PluginInstall, PluginLock, PluginManifest, PluginRef,
     RefreshPolicy, Release, Scope, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX,
 };
@@ -117,6 +118,26 @@ pub fn panel_descriptor(
     .map_err(|refusal| shape(&refusal.message()))
 }
 
+/// The descriptor of a panel type that fills `kind`, which `reference` names: the kind's record
+/// type and paging. A kind with its own record schema has none in this release.
+pub fn kind_descriptor(
+    plugin_name: &str,
+    panel_type: &str,
+    reference: &KindRef,
+    kind: &Kind,
+) -> Result<Descriptor, ManifestError> {
+    match kind.record() {
+        KindRecord::Registry(record_type) => Ok(Descriptor::of_kind(
+            *record_type,
+            kind.paging().cloned(),
+            Some(plugin_name),
+        )),
+        KindRecord::Own(_) => Err(refuse(format!(
+            "panels.{panel_type} fills {reference}, which has its own record schema; this release runs only panels whose kind names a registry record type"
+        ))),
+    }
+}
+
 /// What a plugin reference resolves to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Availability {
@@ -177,7 +198,7 @@ pub struct Resolved<'a> {
     pub facts: PluginFacts,
 }
 
-fn scope_word(scope: &Scope) -> &'static str {
+pub(crate) fn scope_word(scope: &Scope) -> &'static str {
     match scope {
         Scope::Host => "for this host",
         Scope::Project(_) => "for this project",
@@ -203,7 +224,7 @@ fn facts_of(
 }
 
 /// The project's install of `name` for `space` and the host's, if there are any.
-fn installs_named<'a>(
+pub(crate) fn installs_named<'a>(
     name: &str,
     space: &str,
     plugins: &'a [LoadedPlugin],
@@ -340,13 +361,13 @@ pub fn resolve<'a>(
     })
 }
 
-fn not_installed(
-    reference: &PluginRef,
+/// What this host has of a plugin, as `<release> <scope word>` for the host's install and then
+/// the project's.
+pub(crate) fn installed_releases(
     project: Option<&LoadedPlugin>,
     host: Option<&LoadedPlugin>,
-) -> (PluginFacts, Problem) {
-    let name = &reference.plugin;
-    let has: Vec<String> = [host, project]
+) -> Vec<String> {
+    [host, project]
         .into_iter()
         .flatten()
         .map(|loaded| {
@@ -356,7 +377,16 @@ fn not_installed(
                 scope_word(&loaded.install.scope)
             )
         })
-        .collect();
+        .collect()
+}
+
+fn not_installed(
+    reference: &PluginRef,
+    project: Option<&LoadedPlugin>,
+    host: Option<&LoadedPlugin>,
+) -> (PluginFacts, Problem) {
+    let name = &reference.plugin;
+    let has = installed_releases(project, host);
     if has.is_empty() {
         return (
             facts_of(reference, Availability::Missing, None),

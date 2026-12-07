@@ -88,9 +88,9 @@ pub use image_paste::{
     PasteRefusal, Pushed, IMAGE_PASTES_MAX, PASTE_PATH_MAX_BYTES,
 };
 pub use kinds::{
-    check_plugin_kinds, parse_kind, Kind, KindError, KindNotFound, KindRecord, KindRefusal,
-    KindRegistry, KindSelection, RegisterRefusal, BUILT_IN_KINDS, BUILT_IN_KIND_MAJOR,
-    KIND_FILE_MAX_BYTES,
+    check_plugin_kinds, parse_kind, resolve_panel_kinds, Kind, KindError, KindIndex, KindNotFound,
+    KindRecord, KindRefusal, KindRegistry, KindSelection, RegisterRefusal, BUILT_IN_KINDS,
+    BUILT_IN_KIND_MAJOR, KIND_FILE_MAX_BYTES,
 };
 pub use layout::{
     apply_ops, default_layout, diff_fields, encode_layout, first_tile, identity_origins,
@@ -143,8 +143,8 @@ pub use plugin_listing::{
 };
 pub use plugins::{
     check_plugin, chosen_install, events_descriptor, events_facts, events_param_schema,
-    events_params_digest, is_events_reference, panel_descriptor, resolve, usable_install,
-    Availability, LockInput, PluginFacts, Resolved, EVENTS_REFERENCE,
+    events_params_digest, is_events_reference, kind_descriptor, panel_descriptor, resolve,
+    usable_install, Availability, LockInput, PluginFacts, Resolved, EVENTS_REFERENCE,
 };
 pub use records::{
     check_result, check_result_records, descriptor_canonical, descriptor_hash,

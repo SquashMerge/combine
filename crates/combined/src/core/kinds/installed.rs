@@ -1,11 +1,15 @@
 //! The kinds a plugin ships: phase 4 of the install checks, which parses each kind file and
-//! checks the plugin's own `reads` against them (SPEC.md, Kinds across plugins).
+//! checks the plugin's own `reads` against them, and the index of the kinds the installed
+//! plugins hold (SPEC.md, Kinds across plugins).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use super::built_in::{built_in_kinds, BUILT_IN_KIND_MAJOR};
 use crate::core::canonical::canonical_json;
 use crate::core::kinds::{parse_kind, Kind};
 use crate::model::{KindId, ManifestError, ManifestErrorKind, PluginManifest};
+use crate::ports::LoadedPlugin;
 
 fn refuse(kind: ManifestErrorKind, detail: String) -> ManifestError {
     ManifestError::new(kind, detail)
@@ -87,4 +91,66 @@ pub fn check_plugin_kinds(
         }
     }
     Ok(())
+}
+
+/// The kinds a panel can fill or follow: the built-in kinds, and the kinds of each loaded plugin,
+/// by plugin hash. A kind file that fails to parse is absent from its plugin.
+#[derive(Debug, Clone, Default)]
+pub struct KindIndex {
+    plugins: BTreeMap<String, BTreeMap<String, Arc<Kind>>>,
+}
+
+impl KindIndex {
+    /// An index holding the built-in kinds only.
+    pub fn new() -> KindIndex {
+        KindIndex::default()
+    }
+
+    /// Brings the index to `plugins`: it keeps the kinds of a plugin hash that is still loaded,
+    /// parses those of a new one and forgets the rest.
+    pub fn refresh(&mut self, plugins: &[LoadedPlugin]) {
+        let mut next: BTreeMap<String, BTreeMap<String, Arc<Kind>>> = BTreeMap::new();
+        for loaded in plugins {
+            let Ok(approved) = &loaded.approved else {
+                continue;
+            };
+            let hash = &approved.hash;
+            if next.contains_key(hash) {
+                continue;
+            }
+            if let Some(kept) = self.plugins.remove(hash) {
+                next.insert(hash.clone(), kept);
+                continue;
+            }
+            let manifest = &approved.manifest;
+            let parsed = approved
+                .kinds
+                .iter()
+                .filter_map(|(name, bytes)| {
+                    let id = KindId::new(&manifest.name, name)?;
+                    let kind = parse_kind(id, manifest.release.major, bytes).ok()?;
+                    Some((name.clone(), Arc::new(kind)))
+                })
+                .collect();
+            next.insert(hash.clone(), parsed);
+        }
+        self.plugins = next;
+    }
+
+    /// The built-in kind `combine/<name>` at `major`.
+    pub fn built_in(&self, major: u32, name: &str) -> Option<Arc<Kind>> {
+        if major != BUILT_IN_KIND_MAJOR {
+            return None;
+        }
+        built_in_kinds()
+            .ok()?
+            .iter()
+            .find(|kind| kind.id().kind() == name)
+            .cloned()
+    }
+
+    /// The kind `name` of the loaded plugin whose hash is `plugin_hash`.
+    pub fn plugin_kind(&self, plugin_hash: &str, name: &str) -> Option<Arc<Kind>> {
+        self.plugins.get(plugin_hash)?.get(name).cloned()
+    }
 }

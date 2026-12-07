@@ -32,6 +32,7 @@ pub enum ProblemCode {
     SettingsUnusable,
     InvalidParams,
     Untrusted,
+    KindMissing,
 }
 
 impl ProblemCode {
@@ -47,6 +48,7 @@ impl ProblemCode {
             ProblemCode::SettingsUnusable => "settings_unusable",
             ProblemCode::InvalidParams => "invalid_params",
             ProblemCode::Untrusted => "untrusted",
+            ProblemCode::KindMissing => "kind_missing",
         }
     }
 }
