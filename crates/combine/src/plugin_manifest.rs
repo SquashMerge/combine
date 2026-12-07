@@ -1,11 +1,12 @@
-//! plugin.json as `combine plugin install` checks it: the strict parse, the three phases of
+//! plugin.json as `combine plugin install` checks it: the strict parse, the four phases of
 //! checks, the file list text and plugin hash, and the name, release and path grammars. It
 //! mirrors `combined`'s `model/plugin_manifest.rs`, plus the `produces`, `min_minor` and
 //! descriptor rules of `core/plugins.rs` (phase 2), byte for byte in what it accepts and what it
 //! says; `tests/plugin_parity.rs` locks the two together. Pure: no I/O.
 //!
-//! The checks run in three phases and the first failure wins: [`parse_plugin_manifest`] (phase
-//! 1), [`check_plugin`] (phase 2) and [`check_loader_files`] (phase 3).
+//! The checks run in four phases and the first failure wins: [`parse_plugin_manifest`] (phase
+//! 1), [`check_plugin`] (phase 2), [`check_loader_files`] (phase 3) and
+//! `kinds::check_kinds` (phase 4).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1284,16 +1285,6 @@ pub fn json_len(text: &str) -> usize {
         .sum()
 }
 
-/// The record types a daemon ships, as a `produces` names them.
-const RECORD_TYPES: [&str; 6] = [
-    "combine/row@1",
-    "combine/issue@1",
-    "combine/pull_request@1",
-    "combine/check@1",
-    "combine/log@1",
-    "combine/series@1",
-];
-
 const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1";
 
 fn refuse(detail: String) -> ManifestError {
@@ -1306,7 +1297,7 @@ fn refuse(detail: String) -> ManifestError {
 pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
     for (t, panel) in &manifest.panels {
         if let Some(produces) = &panel.produces {
-            if !RECORD_TYPES.contains(&produces.as_str()) {
+            if !crate::kinds::RECORD_TYPES.contains(&produces.as_str()) {
                 return Err(refuse(format!(
                     "panels.{t}.produces must be one of {PRODUCES}"
                 )));

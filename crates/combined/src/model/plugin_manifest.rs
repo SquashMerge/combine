@@ -1,9 +1,10 @@
 //! plugin.json: the strict parse and its checks, the file list text and the plugin hash, and the
 //! name, release, reference and path grammars (SPEC.md, Plugins). Pure: no I/O.
 //!
-//! The checks run in three phases and the first failure wins: [`parse_plugin_manifest`] (phase
-//! 1), core's `check_plugin` (phase 2, which needs the record type registry) and
-//! [`check_loader_files`] (phase 3).
+//! The checks run in four phases and the first failure wins: [`parse_plugin_manifest`] (phase
+//! 1), core's `check_plugin` (phase 2, which needs the record type registry),
+//! [`check_loader_files`] (phase 3) and core's `check_plugin_kinds` (phase 4, which parses the
+//! kind files).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -312,13 +313,15 @@ pub struct PluginManifest {
 }
 
 /// An installed plugin the daemon verified against its plugin hash, and what it keeps in memory:
-/// the manifest and the loader sources, built from the bytes it hashed.
+/// the manifest, the loader sources and the kind files, built from the bytes it hashed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovedPlugin {
     pub manifest: PluginManifest,
     pub hash: String,
     /// Only the files some `loader` names, by path.
     pub loaders: BTreeMap<String, Arc<str>>,
+    /// The raw bytes of each `kinds/<name>.json`, by kind name. Core parses them.
+    pub kinds: BTreeMap<String, Arc<[u8]>>,
 }
 
 /// `[a-z][a-z0-9-]{0,31}`.

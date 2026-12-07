@@ -17,6 +17,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::approvals::{quote_word, Confirm, ConfirmError};
 use crate::host_files;
+use crate::kinds::{check_kinds, Kind, KindRecord, KindSelection, Paging, PagingMode};
 use crate::plugin_manifest::{
     check_loader_files, check_plugin, parse_plugin_manifest, plugin_hash, sha256_hex,
     valid_plugin_segment, PanelType, ParamFormat, ParamKind, ParamProperty, ParamSchema,
@@ -212,9 +213,10 @@ fn walk(root: &Path) -> Step<Tree> {
     })
 }
 
-/// A walked folder whose plugin.json passed the three phases of checks.
+/// A walked folder whose plugin.json passed the four phases of checks.
 struct Checked {
     manifest: PluginManifest,
+    kinds: BTreeMap<String, Kind>,
     hash: String,
 }
 
@@ -224,9 +226,10 @@ fn check_tree(dir: &Path, tree: &Tree) -> Step<Checked> {
         .iter()
         .find(|(path, _)| *path == MANIFEST_FILE)
         .map_or(&[][..], |(_, bytes)| *bytes);
-    let manifest = parse_plugin_manifest(manifest_bytes)
+    let checked = parse_plugin_manifest(manifest_bytes)
         .and_then(|manifest| check_plugin(&manifest).map(|()| manifest))
         .and_then(|manifest| check_loader_files(&manifest, &refs).map(|()| manifest))
+        .and_then(|manifest| check_kinds(&manifest, &refs).map(|kinds| (manifest, kinds)))
         .map_err(|e| {
             Stop::Refused(format!(
                 "{} can't be used ({}): {}",
@@ -235,8 +238,10 @@ fn check_tree(dir: &Path, tree: &Tree) -> Step<Checked> {
                 e.detail
             ))
         })?;
+    let (manifest, kinds) = checked;
     Ok(Checked {
         manifest,
+        kinds,
         hash: plugin_hash(&refs),
     })
 }
@@ -245,6 +250,7 @@ fn check_tree(dir: &Path, tree: &Tree) -> Step<Checked> {
 struct Installed {
     files: Vec<(String, String)>,
     manifest: PluginManifest,
+    kinds: BTreeMap<String, Kind>,
 }
 
 /// The installed plugin's store folder, read by the daemon's rules, when it still holds it.
@@ -257,6 +263,7 @@ fn read_installed(trust_dir: &Path, install: &PluginInstall) -> Option<Installed
             .map(|(path, bytes)| (path.clone(), sha256_hex(bytes)))
             .collect(),
         manifest: stored.manifest,
+        kinds: stored.kinds,
     })
 }
 
@@ -454,12 +461,118 @@ fn fresh_display(scope: &Scope, new: &Checked, tree: &Tree) -> String {
             params_line(&panel.params)
         ));
     }
+    text.push_str(&kinds_section(&new.kinds));
     text.push_str(&format!(
         "  capabilities: {}\n  plugin hash: {}\n",
         capabilities_text(manifest),
         new.hash
     ));
     text
+}
+
+/// The `kinds:` section of a first install: `none`, or one line per kind in name order.
+fn kinds_section(kinds: &BTreeMap<String, Kind>) -> String {
+    if kinds.is_empty() {
+        return "  kinds: none\n".to_owned();
+    }
+    let mut text = "  kinds:\n".to_owned();
+    for kind in kinds.values() {
+        text.push_str(&format!(
+            "    {}: record {}, selection {}, paging {}, contract hash {}\n",
+            kind.id(),
+            match kind.record() {
+                KindRecord::Registry(name) => (*name).to_owned(),
+                KindRecord::Own(_) => "own schema".to_owned(),
+            },
+            selection_text(kind.selection()),
+            paging_text(kind.paging()),
+            kind.contract_hash()
+        ));
+    }
+    text
+}
+
+fn selection_text(selection: Option<&KindSelection>) -> String {
+    let Some(selection) = selection else {
+        return "none".to_owned();
+    };
+    let reads = selection.reads().map(quote_word);
+    match (selection.sets(), selection.value(), reads) {
+        (Some(key), Some(at), reads) => {
+            let mut text = format!("sets {} at {}", quote_word(key), quote_word(at));
+            if let Some(reads) = reads {
+                text.push_str(&format!(" and reads {reads}"));
+            }
+            text
+        }
+        (_, _, Some(reads)) => format!("reads {reads}"),
+        _ => "none".to_owned(),
+    }
+}
+
+fn paging_text(paging: Option<&Paging>) -> String {
+    match paging {
+        None => "none".to_owned(),
+        Some(paging) => {
+            let mode = match paging.mode {
+                PagingMode::Append => "append",
+                PagingMode::Snapshot => "snapshot",
+            };
+            format!("{mode} {}", quote_word(&paging.key))
+        }
+    }
+}
+
+/// The reinstall's kind lines: the kinds added and removed, then a note for each kind whose
+/// contract changed, in name order. Other plugins' panels aren't read: the note says what
+/// they need.
+fn kinds_diff(before: &BTreeMap<String, Kind>, now: &BTreeMap<String, Kind>) -> String {
+    let added: Vec<&str> = now
+        .keys()
+        .filter(|name| !before.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    let removed: Vec<&str> = before
+        .keys()
+        .filter(|name| !now.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    let mut text = format!(
+        "  kinds: {}\n",
+        change_list(&[("+", &added), ("-", &removed)])
+    );
+    for (name, kind) in now {
+        let Some(was) = before.get(name) else {
+            continue;
+        };
+        if was.contract_hash() == kind.contract_hash() {
+            continue;
+        }
+        let who = if key_changed(was, kind) {
+            "fill it or follow its key"
+        } else {
+            "fill it"
+        };
+        text.push_str(&format!(
+            "  kind {}: contract changed; panels of other plugins that {who} need approval again\n",
+            kind.id()
+        ));
+    }
+    text
+}
+
+/// Whether what a kind sets (its key, value pointer or schema) differs between two copies.
+fn key_changed(was: &Kind, now: &Kind) -> bool {
+    let sets = |kind: &Kind| {
+        kind.selection().map(|selection| {
+            (
+                selection.sets().map(str::to_owned),
+                selection.value().map(str::to_owned),
+                selection.schema().cloned(),
+            )
+        })
+    };
+    sets(was) != sets(now)
 }
 
 /// What a panel type's install line starts with: the record type it produces, or the kind it
@@ -563,6 +676,10 @@ fn reinstall_display(
             .collect::<Vec<_>>()
             .join("; ")
     };
+    text.push_str(&kinds_diff(
+        before.map_or(&BTreeMap::new(), |before| &before.kinds),
+        &new.kinds,
+    ));
     text.push_str(&format!("  capabilities: {caps}\n"));
     text.push_str(&format!("  plugin hash: {} -> {}\n", old.hash, new.hash));
     text

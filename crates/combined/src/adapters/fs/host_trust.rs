@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
 use super::safe_write;
-use crate::core::check_plugin;
+use crate::core::{check_plugin, check_plugin_kinds};
 use crate::model::{
     check_loader_files, parse_plugin_manifest, parse_trust_file, plugin_hash, valid_plugin_path,
     ApprovedPlugin, ManifestApproval, PluginInstall, TrustFile, TrustFileError, TrustFileErrorKind,
@@ -614,6 +614,7 @@ fn load_plugin(
     let manifest = parse_plugin_manifest(manifest_bytes).map_err(manifest_error)?;
     check_plugin(&manifest).map_err(manifest_error)?;
     check_loader_files(&manifest, &refs).map_err(manifest_error)?;
+    check_plugin_kinds(&manifest, &refs).map_err(manifest_error)?;
     if manifest.name != install.name || manifest.release != install.release {
         return Err(Refusal::Names {
             name: manifest.name,
@@ -628,10 +629,21 @@ fn load_plugin(
             loaders.insert(panel.loader.clone(), Arc::<str>::from(text));
         }
     }
+    let kinds = manifest
+        .kinds
+        .iter()
+        .filter_map(|name| {
+            let path = format!("kinds/{name}.json");
+            refs.iter()
+                .find(|(file, _)| *file == path)
+                .map(|(_, bytes)| (name.clone(), Arc::<[u8]>::from(*bytes)))
+        })
+        .collect();
     let approved = Arc::new(ApprovedPlugin {
         manifest,
         hash: install.hash.clone(),
         loaders,
+        kinds,
     });
     Ok((fingerprint, approved))
 }
