@@ -1,0 +1,126 @@
+{
+  "name": "templates",
+  "description": "Literals, no expressions, escapes and a key containing a colon.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "plain text"
+      },
+      {
+        "node": "list",
+        "items": "/words",
+        "item": {
+          "node": "text",
+          "value": "{} item"
+        }
+      },
+      {
+        "node": "text",
+        "value": "{/a + /b}"
+      },
+      {
+        "node": "text",
+        "value": "{/a}{/b}"
+      },
+      {
+        "node": "text",
+        "value": "\\{/a\\} \\\\ \\| \\: \\/x"
+      },
+      {
+        "node": "text",
+        "value": "\\/leading"
+      },
+      {
+        "node": "text",
+        "value": "{/ext/jira\\:sprint}"
+      },
+      {
+        "node": "text",
+        "value": ""
+      }
+    ]
+  },
+  "records": [
+    {
+      "words": [
+        "w1",
+        "w2"
+      ],
+      "a": 1,
+      "b": 2,
+      "ext": {
+        "jira:sprint": "S7"
+      }
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "plain text",
+          "tone": "neutral"
+        },
+        {
+          "node": "list",
+          "paging": "button",
+          "items": [
+            {
+              "at": "/0/words/0",
+              "item": {
+                "node": "text",
+                "text": "w1 item",
+                "tone": "neutral"
+              }
+            },
+            {
+              "at": "/0/words/1",
+              "item": {
+                "node": "text",
+                "text": "w2 item",
+                "tone": "neutral"
+              }
+            }
+          ]
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "12",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "{/a} \\ | : /x",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "/leading",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "S7",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

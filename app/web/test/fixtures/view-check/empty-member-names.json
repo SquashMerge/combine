@@ -1,0 +1,74 @@
+{
+  "name": "empty-member-names",
+  "description": "A member named \"\" is an unknown member of a node, a column, a field and an action; the check skips only a node's node and an action's type, which it reads first.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "/t",
+        "": 1
+      },
+      {
+        "node": "table",
+        "columns": [
+          {
+            "label": "X",
+            "cell": {
+              "node": "text",
+              "value": "/x"
+            },
+            "": true
+          }
+        ]
+      },
+      {
+        "node": "fields",
+        "fields": [
+          {
+            "label": "X",
+            "value": {
+              "node": "text",
+              "value": "/x"
+            },
+            "": true
+          }
+        ]
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": [
+            {
+              "type": "refresh",
+              "": 1
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0/",
+      "message": "isn't a member of a text node"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/columns/0/",
+      "message": "isn't a member of a column"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/fields/0/",
+      "message": "isn't a member of a field"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/3/on/click/0/",
+      "message": "isn't a member of a refresh action"
+    }
+  ]
+}

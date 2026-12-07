@@ -1,0 +1,123 @@
+{
+  "name": "formatter-time",
+  "description": "time in a zone 60 minutes east of UTC.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "{/a:time}"
+      },
+      {
+        "node": "text",
+        "value": "{/b:time}"
+      },
+      {
+        "node": "text",
+        "value": "{/b:time(date)}"
+      },
+      {
+        "node": "text",
+        "value": "{/c:time}"
+      },
+      {
+        "node": "text",
+        "value": "{/d:time}"
+      },
+      {
+        "node": "text",
+        "value": "{/e:time}"
+      },
+      {
+        "node": "text",
+        "value": "{/f:time}"
+      },
+      {
+        "node": "text",
+        "value": "{/g:time}"
+      },
+      {
+        "node": "text",
+        "value": "{/h:time}"
+      },
+      {
+        "node": "text",
+        "value": "{/zero:time}"
+      }
+    ]
+  },
+  "records": [
+    {
+      "a": "2026-12-06T13:05:09Z",
+      "b": "2026-12-06T23:30:00Z",
+      "c": "2024-02-29T12:00:00+05:30",
+      "d": "2026-12-06t13:05:09z",
+      "e": "2026-12-06 13:05:09Z",
+      "f": "2026-12-06T13:05:09.999Z",
+      "g": "2026-12-06T13:05:09.5Z",
+      "h": "2026-12-06T13:05:09.123456789-02:00",
+      "zero": 0
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 60
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "2026-12-06 14:05",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2026-12-07 00:30",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2026-12-07",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2024-02-29 07:30",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2026-12-06 14:05",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2026-12-06 14:05",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2026-12-06 14:05",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2026-12-06 14:05",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2026-12-06 16:05",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1970-01-01 01:00",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

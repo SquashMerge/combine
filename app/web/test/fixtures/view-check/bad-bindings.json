@@ -1,0 +1,310 @@
+{
+  "name": "bad-bindings",
+  "description": "One binding per parser reason, with the exact message.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "chips",
+        "value": "title"
+      },
+      {
+        "node": "chips",
+        "value": "/a~2"
+      },
+      {
+        "node": "time",
+        "value": "/a~"
+      },
+      {
+        "node": "link",
+        "label": "l",
+        "url": "url"
+      },
+      {
+        "node": "text",
+        "value": "/a~"
+      },
+      {
+        "node": "text",
+        "value": "{/a"
+      },
+      {
+        "node": "text",
+        "value": "a}"
+      },
+      {
+        "node": "text",
+        "value": "{/a{"
+      },
+      {
+        "node": "text",
+        "value": "a\\b"
+      },
+      {
+        "node": "text",
+        "value": "a\\"
+      },
+      {
+        "node": "text",
+        "value": "{a}"
+      },
+      {
+        "node": "text",
+        "value": "{/a~}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:nope}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:join(x}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:number(2)x}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:time(x)}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:relative(1)}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:number(9)}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:bytes(1)}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:truncate}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:truncate(0)}"
+      },
+      {
+        "node": "text",
+        "value": "{/a:truncate(10001)}"
+      },
+      {
+        "node": "section",
+        "title": "{/a",
+        "children": []
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "on": {
+          "click": [
+            {
+              "type": "select",
+              "value": "ref"
+            },
+            {
+              "type": "open_url",
+              "url": "/u~"
+            },
+            {
+              "type": "copy",
+              "value": "{/a"
+            },
+            {
+              "type": "set_state",
+              "key": "k",
+              "value": "x}"
+            }
+          ]
+        }
+      },
+      {
+        "node": "table",
+        "columns": [
+          {
+            "label": "L",
+            "cell": {
+              "node": "text",
+              "value": "{/a"
+            },
+            "sort": "a"
+          }
+        ]
+      },
+      {
+        "node": "list",
+        "items": "items",
+        "item": {
+          "node": "text",
+          "value": "/t"
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0/value",
+      "message": "isn't a valid pointer: doesn't start with /"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/value",
+      "message": "isn't a valid pointer: has a ~ that isn't ~0 or ~1"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/value",
+      "message": "isn't a valid pointer: has a ~ that isn't ~0 or ~1"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/3/url",
+      "message": "isn't a valid pointer: doesn't start with /"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/4/value",
+      "message": "isn't a valid pointer: has a ~ that isn't ~0 or ~1"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/5/value",
+      "message": "isn't a valid template: has a { with no }"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/6/value",
+      "message": "isn't a valid template: has a } with no {"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/7/value",
+      "message": "isn't a valid template: has a { inside a substitution"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/8/value",
+      "message": "isn't a valid template: has a \\ that escapes nothing"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/9/value",
+      "message": "isn't a valid template: has a \\ that escapes nothing"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/10/value",
+      "message": "isn't a valid template: has a pointer that doesn't start with /"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/11/value",
+      "message": "isn't a valid template: has a ~ that isn't ~0 or ~1"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/12/value",
+      "message": "isn't a valid template: has an unknown formatter"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/13/value",
+      "message": "isn't a valid template: has an unknown formatter"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/14/value",
+      "message": "isn't a valid template: has a formatter argument with no )"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/15/value",
+      "message": "isn't a valid template: has text after a formatter"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/16/value",
+      "message": "isn't a valid template: time takes no argument but date"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/17/value",
+      "message": "isn't a valid template: relative takes no argument"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/18/value",
+      "message": "isn't a valid template: number takes a digit from 0 to 6"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/19/value",
+      "message": "isn't a valid template: bytes takes no argument"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/20/value",
+      "message": "isn't a valid template: truncate needs a length from 1 to 10000"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/21/value",
+      "message": "isn't a valid template: truncate needs a length from 1 to 10000"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/22/value",
+      "message": "isn't a valid template: truncate needs a length from 1 to 10000"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/23/title",
+      "message": "isn't a valid template: has a { with no }"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/24/on/click/0/value",
+      "message": "isn't a valid pointer: doesn't start with /"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/24/on/click/1/url",
+      "message": "isn't a valid pointer: has a ~ that isn't ~0 or ~1"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/24/on/click/2/value",
+      "message": "isn't a valid template: has a { with no }"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/24/on/click/3/value",
+      "message": "isn't a valid template: has a } with no {"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/25/columns/0/cell/value",
+      "message": "isn't a valid template: has a { with no }"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/25/columns/0/sort",
+      "message": "isn't a valid pointer: doesn't start with /"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/26/items",
+      "message": "isn't a valid pointer: doesn't start with /"
+    }
+  ]
+}

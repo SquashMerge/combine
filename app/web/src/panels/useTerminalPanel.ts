@@ -4,6 +4,7 @@ import type { TerminalLook } from '../model/look';
 import type { TerminalPort } from '../ipc/terminalPort';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { PanelView } from './attachmentMachine';
+import type { FocusRequest } from './focusRequest';
 import { TerminalController } from './terminalController';
 
 export interface UseTerminalPanelOptions {
@@ -17,6 +18,8 @@ export interface UseTerminalPanelOptions {
   createAdapter: XtermAdapterFactory;
   look: TerminalLook;
   convertImage?: (image: Blob) => Promise<Blob>;
+  /** A user action's request for the keyboard focus, for this panel's terminal (#295); null for none. */
+  focusRequest?: FocusRequest | null;
 }
 
 export interface TerminalPanelState {
@@ -42,6 +45,7 @@ export function useTerminalPanel({
   createAdapter,
   look,
   convertImage,
+  focusRequest = null,
 }: UseTerminalPanelOptions): TerminalPanelState {
   const controllerRef = useRef<TerminalController | null>(null);
   controllerRef.current ??= new TerminalController({
@@ -80,6 +84,13 @@ export function useTerminalPanel({
   useEffect(() => {
     controller.setLook(look);
   }, [controller, look]);
+
+  // A request ends with the panel: one that is unmounted, or no longer handed it, never takes it.
+  useEffect(() => {
+    if (focusRequest === null) return;
+    controller.requestFocus(focusRequest);
+    return () => controller.dropFocusRequest(focusRequest);
+  }, [controller, focusRequest]);
 
   const view = useSyncExternalStore(
     useCallback((listener) => controller.subscribe(listener), [controller]),

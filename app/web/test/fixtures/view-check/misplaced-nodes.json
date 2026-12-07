@@ -1,0 +1,50 @@
+{
+  "name": "misplaced-nodes",
+  "description": "An empty node as a child, a stack as a cell, a text node in an empty member.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "empty",
+        "text": "x"
+      },
+      {
+        "node": "table",
+        "columns": [
+          {
+            "label": "L",
+            "cell": {
+              "node": "stack",
+              "children": []
+            }
+          }
+        ]
+      },
+      {
+        "node": "text",
+        "value": "/t",
+        "empty": {
+          "node": "text",
+          "value": "/t"
+        }
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0/node",
+      "message": "names empty, which goes only in an empty member"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/columns/0/cell/node",
+      "message": "names stack, which isn't a piece (text, badge, chips, time or link)"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/empty/node",
+      "message": "names text; an empty member holds an empty node"
+    }
+  ]
+}

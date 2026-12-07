@@ -1,0 +1,230 @@
+{
+  "name": "nested-lists",
+  "description": "Comments and replies are lists inside item templates; the issue title is out of reach inside them.",
+  "view": {
+    "node": "list",
+    "item": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "value": "{/title}"
+        },
+        {
+          "node": "list",
+          "items": "/comments",
+          "item": {
+            "node": "stack",
+            "children": [
+              {
+                "node": "text",
+                "value": "{/body} / {/title|no outer}"
+              },
+              {
+                "node": "chips",
+                "value": "/labels"
+              },
+              {
+                "node": "list",
+                "items": "/replies",
+                "item": {
+                  "node": "text",
+                  "value": "{/body}"
+                },
+                "empty": {
+                  "node": "empty",
+                  "text": "No replies"
+                }
+              }
+            ]
+          },
+          "empty": {
+            "node": "empty",
+            "text": "No comments"
+          }
+        }
+      ]
+    }
+  },
+  "records": [
+    {
+      "title": "Issue A",
+      "comments": [
+        {
+          "body": "c0",
+          "labels": [
+            "x",
+            "y"
+          ],
+          "replies": [
+            {
+              "body": "r0"
+            },
+            {
+              "body": "r1"
+            }
+          ]
+        },
+        {
+          "body": "c1",
+          "labels": [],
+          "replies": []
+        },
+        {
+          "body": "c2",
+          "replies": [
+            {
+              "body": "r2"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Issue B",
+      "comments": []
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "list",
+      "paging": "button",
+      "items": [
+        {
+          "at": "/0",
+          "item": {
+            "node": "stack",
+            "children": [
+              {
+                "node": "text",
+                "text": "Issue A",
+                "tone": "neutral"
+              },
+              {
+                "node": "list",
+                "paging": "button",
+                "items": [
+                  {
+                    "at": "/0/comments/0",
+                    "item": {
+                      "node": "stack",
+                      "children": [
+                        {
+                          "node": "text",
+                          "text": "c0 / no outer",
+                          "tone": "neutral"
+                        },
+                        {
+                          "node": "chips",
+                          "texts": [
+                            "x",
+                            "y"
+                          ]
+                        },
+                        {
+                          "node": "list",
+                          "paging": "button",
+                          "items": [
+                            {
+                              "at": "/0/comments/0/replies/0",
+                              "item": {
+                                "node": "text",
+                                "text": "r0",
+                                "tone": "neutral"
+                              }
+                            },
+                            {
+                              "at": "/0/comments/0/replies/1",
+                              "item": {
+                                "node": "text",
+                                "text": "r1",
+                                "tone": "neutral"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "at": "/0/comments/1",
+                    "item": {
+                      "node": "stack",
+                      "children": [
+                        {
+                          "node": "text",
+                          "text": "c1 / no outer",
+                          "tone": "neutral"
+                        },
+                        {
+                          "node": "chips",
+                          "texts": []
+                        },
+                        {
+                          "node": "empty",
+                          "text": "No replies"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "at": "/0/comments/2",
+                    "item": {
+                      "node": "stack",
+                      "children": [
+                        {
+                          "node": "text",
+                          "text": "c2 / no outer",
+                          "tone": "neutral"
+                        },
+                        {
+                          "node": "chips",
+                          "texts": []
+                        },
+                        {
+                          "node": "list",
+                          "paging": "button",
+                          "items": [
+                            {
+                              "at": "/0/comments/2/replies/0",
+                              "item": {
+                                "node": "text",
+                                "text": "r2",
+                                "tone": "neutral"
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "at": "/1",
+          "item": {
+            "node": "stack",
+            "children": [
+              {
+                "node": "text",
+                "text": "Issue B",
+                "tone": "neutral"
+              },
+              {
+                "node": "empty",
+                "text": "No comments"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

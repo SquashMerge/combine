@@ -1,0 +1,115 @@
+{
+  "name": "badge-tones",
+  "description": "A mapped tone, the fallback tone, the default tone and prototype names as values.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "badge",
+        "value": "/open",
+        "tones": {
+          "open": "success"
+        },
+        "tone": "info"
+      },
+      {
+        "node": "badge",
+        "value": "/other",
+        "tones": {
+          "open": "success"
+        },
+        "tone": "info"
+      },
+      {
+        "node": "badge",
+        "value": "/other",
+        "tones": {
+          "open": "success"
+        }
+      },
+      {
+        "node": "badge",
+        "value": "/other"
+      },
+      {
+        "node": "badge",
+        "value": "/c",
+        "tones": {
+          "open": "success"
+        },
+        "tone": "warning"
+      },
+      {
+        "node": "badge",
+        "value": "/ts",
+        "tones": {
+          "open": "success"
+        },
+        "tone": "warning"
+      },
+      {
+        "node": "badge",
+        "value": "/p",
+        "tones": {
+          "__proto__": "danger"
+        },
+        "tone": "warning"
+      }
+    ]
+  },
+  "records": [
+    {
+      "open": "open",
+      "other": "closed",
+      "c": "constructor",
+      "ts": "toString",
+      "p": "__proto__"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "badge",
+          "text": "open",
+          "tone": "success"
+        },
+        {
+          "node": "badge",
+          "text": "closed",
+          "tone": "info"
+        },
+        {
+          "node": "badge",
+          "text": "closed",
+          "tone": "neutral"
+        },
+        {
+          "node": "badge",
+          "text": "closed",
+          "tone": "neutral"
+        },
+        {
+          "node": "badge",
+          "text": "constructor",
+          "tone": "warning"
+        },
+        {
+          "node": "badge",
+          "text": "toString",
+          "tone": "warning"
+        },
+        {
+          "node": "badge",
+          "text": "__proto__",
+          "tone": "danger"
+        }
+      ]
+    }
+  }
+}

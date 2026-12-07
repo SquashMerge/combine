@@ -1,0 +1,28 @@
+{
+  "name": "empty-slot-no-records",
+  "description": "With no records, the root empty node replaces the view.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "/title"
+      }
+    ],
+    "empty": {
+      "node": "empty",
+      "text": "Nothing here"
+    }
+  },
+  "records": [],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "empty",
+      "text": "Nothing here"
+    }
+  }
+}

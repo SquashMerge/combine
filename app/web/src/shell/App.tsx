@@ -34,10 +34,11 @@ import type { TerminalPort } from '../ipc/terminalPort';
 import { DEFAULT_LOOK } from '../model/look';
 import type { JsonObject } from '../model/records';
 import { TABLE_VIEW_KEY } from '../model/tableView';
+import { FocusRequest } from '../panels/focusRequest';
 import { TerminalLookContext } from '../panels/terminalLookContext';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
-import { type HostsSnapshot, type TerminalSummary, isConnected, isLive } from '../model/hosts';
+import { type HostsSnapshot, type SpaceView, type TerminalSummary, isConnected, isLive } from '../model/hosts';
 import {
   type LayoutNode,
   type LayoutSnapshot,
@@ -50,12 +51,14 @@ import {
 } from '../model/layout';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
 import { closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
+import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, pinTarget } from '../model/tileChooser';
 import { type ActionSession, type TerminalActionKind, sameSession } from '../model/terminalActions';
 import {
   ACTIVE_TERMINAL_TAB,
   type TerminalTabsContext,
   isTerminalTab,
+  parseTerminalTabId,
   terminalTabEntry,
   terminalTabId,
   terminalTabLabel,
@@ -83,7 +86,7 @@ import { RecordsModal } from './RecordsModal';
 import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
-import { READ_ONLY_TITLE, TileTree } from './TileTree';
+import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
 import { useGlobalShortcut } from './useGlobalShortcut';
@@ -125,6 +128,11 @@ function findHostName(snapshot: HostsSnapshot | null, hostId: HostId): string {
   return (snapshot?.hosts ?? []).find((host) => host.hostId === hostId)?.name ?? hostId;
 }
 
+/** The host's connection number, which goes up with each new connection; null when it isn't listed. */
+function hostConnectionNumber(snapshot: HostsSnapshot | null, hostId: HostId): DecimalU64 | null {
+  return (snapshot?.hosts ?? []).find((host) => host.hostId === hostId)?.connectionNumber ?? null;
+}
+
 /**
  * A close question, and whether the Enter that asked for it may still be held: the palette's Enter,
  * or Enter on a focused ×. A pointer click, or a click with no key down, holds nothing.
@@ -138,6 +146,136 @@ interface PendingSelection {
   space: SpaceKey;
   terminalId: TermId | null;
   selectedAtMs: DecimalU64;
+}
+
+/**
+ * A user action's request for the keyboard focus (#295), made in the selected space: for a terminal
+ * picked from a tile's dropdown, that terminal in that tile; for a space clicked in the rail, the
+ * terminal its focused tile shows, decided once its layout is drawn (`target` is null until then).
+ */
+interface FocusIntent {
+  space: string;
+  target: TerminalFocusTarget | null;
+  request: FocusRequest;
+  /** A pinned tab's pick waits for its own re-pin to be applied; no panel gets it until then. */
+  awaitingRepin: boolean;
+  /** The layout session and the host's connection number it was made in: a new one of either ends it. */
+  layoutSession: number;
+  connection: DecimalU64 | null;
+}
+
+/** What a focus intent is checked against, as `focusStateOf` builds it. */
+interface FocusState {
+  selectedId: string | null;
+  hostConnected: boolean;
+  /** The layout is offline: the shown one is the last kept through a drop, or none is live. */
+  offline: boolean;
+  layoutSession: number;
+  connection: DecimalU64 | null;
+  /** The tiles of the layout; null while there is none. */
+  tiles: LayoutTiles | null;
+  /** The terminal a tile shows in front, null when it shows none, undefined when that can't be told. */
+  shown: (tile: string) => TermId | null | undefined;
+}
+
+/** What `focusStateOf` reads: the rendered values at a render, the newest accepted ones at a claim. */
+interface FocusInputs {
+  selected: SpaceKey | null;
+  snapshot: HostsSnapshot | null;
+  states: ClientStates;
+  unsettled: ReadonlyMap<string, TermId>;
+  layout: LayoutSnapshot | null;
+  offline: boolean;
+  /** The layout root the daemon's changes were last judged against (see `newlyActiveTiles`). */
+  before: { space: string; root: LayoutNode } | null;
+  layoutSession: number;
+}
+
+/**
+ * The one builder of a focus state, from either the rendered values or the newest accepted ones,
+ * so the render, the effect and a panel's claim judge a request by the same rule. A tile shows what
+ * the app would draw there: its stored tab, unless the daemon has since put a panel in front of it.
+ */
+function focusStateOf(inputs: FocusInputs): FocusState {
+  const { selected, snapshot, states, unsettled, layout, offline, before, layoutSession } = inputs;
+  const selectedId = selected === null ? null : spaceKeyId(selected);
+  const host = selected === null ? undefined : snapshot?.hosts.find((candidate) => candidate.hostId === selected.hostId);
+  const tiles = layout === null ? null : layoutTiles(layout.root);
+  let shown: FocusState['shown'] = () => undefined;
+  if (selected !== null && selectedId !== null && layout !== null && tiles !== null) {
+    const space = host?.spaces.find((candidate) => candidate.key.path === selected.path);
+    const stored = states.get(selected.hostId);
+    const activeTerminal = space === undefined ? null : spaceActiveTerminal(stored, space, unsettled.get(selectedId));
+    const ctx = terminalTabsOf(snapshot, selected, activeTerminal);
+    const fronted = before !== null && before.space === selectedId ? newlyActiveTiles(before.root, layout.root) : [];
+    const spaceState = storedSpaceState(stored, selected.path);
+    const terminalIds = new Set<string>(space?.terminals.map((terminal) => terminal.id) ?? []);
+    const { activeTabs } = restoreSpaceState(
+      spaceState === undefined ? undefined : withoutActiveTabs(spaceState, fronted),
+      tiles,
+      terminalIds,
+    );
+    if (ctx !== null) shown = (tile) => shownTerminal(layout.root, tile, activeTabs, ctx)?.id ?? null;
+  }
+  return {
+    selectedId,
+    hostConnected: host !== undefined && isConnected(host),
+    offline,
+    layoutSession,
+    connection: host?.connectionNumber ?? null,
+    tiles,
+    shown,
+  };
+}
+
+/**
+ * Whether a focus intent still stands (#295): its space is selected on a connected host whose
+ * layout isn't offline, in the layout session and host connection it was made in; its tile, if it
+ * has one yet, is in the layout; and, once eligible, that tile shows its terminal in front. The one
+ * rule for every site: a render that knows the intent is stale hands no panel its request, the
+ * effect then ends it, and a panel claiming it checks it against the newest accepted events.
+ */
+function focusIntentStands(intent: FocusIntent, state: FocusState): boolean {
+  if (intent.space !== state.selectedId || !state.hostConnected || state.offline) return false;
+  if (intent.layoutSession !== state.layoutSession || intent.connection !== state.connection) return false;
+  const { target } = intent;
+  if (target === null || state.tiles === null) return true;
+  if (!state.tiles.has(target.tile)) return false;
+  // A pinned tab's pick still shows the old pin until its re-pin is applied.
+  if (intent.awaitingRepin) return true;
+  const shown = state.shown(target.tile);
+  return shown === undefined || shown === target.terminal;
+}
+
+/** A space's active terminal: one selected before its host's state loaded, else the stored one it lists. */
+function spaceActiveTerminal(stored: ClientState | undefined, space: SpaceView, local: TermId | undefined): TermId | null {
+  if (local !== undefined) return local;
+  const terminalIds = new Set<string>(space.terminals.map((terminal) => terminal.id));
+  return restoreSpaceState(storedSpaceState(stored, space.key.path), NO_LAYOUT, terminalIds).activeTerminal;
+}
+
+/** What the selected space's terminal tabs resolve against; null when its host isn't listed. */
+function terminalTabsOf(
+  snapshot: HostsSnapshot | null,
+  selected: SpaceKey,
+  activeTerminal: TermId | null,
+): TerminalTabsContext | null {
+  const hostView = snapshot?.hosts.find((candidate) => candidate.hostId === selected.hostId);
+  if (hostView === undefined) return null;
+  const terminals = new Map<TermId, TerminalSummary>();
+  for (const hostSpace of hostView.spaces) {
+    for (const terminal of hostSpace.terminals) terminals.set(terminal.id, terminal);
+  }
+  const spaceTerminals =
+    hostView.spaces.find((candidate) => candidate.key.path === selected.path)?.terminals ?? [];
+  return {
+    hostId: selected.hostId,
+    hostName: hostView.name,
+    backend: hostView.backend ?? null,
+    terminals,
+    spaceTerminals,
+    activeTerminal,
+  };
 }
 
 /** A table view save made before its host's client state loaded. */
@@ -180,13 +318,27 @@ export function App({
   now = Date.now,
   lookController = DEFAULT_LOOK_CONTROLLER,
 }: AppProps) {
-  const { snapshot, error } = useHostsSnapshot(port);
+  const { snapshot, error, currentSnapshot: currentHosts } = useHostsSnapshot(port);
   const look = useSyncExternalStore(lookController.subscribe, lookController.getLook);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [selected, setSelected] = useState<SpaceKey | null>(null);
   const [allSpaces, setAllSpaces] = useState(false);
   const [states, setStates] = useState<ClientStates>(new Map());
   const [unsettled, setUnsettled] = useState<ReadonlyMap<string, TermId>>(new Map());
+  // Mirrors of `selected` and `unsettled`, written as they are set, before React renders them.
+  const selectedRef = useRef<SpaceKey | null>(null);
+  const unsettledRef = useRef<ReadonlyMap<string, TermId>>(new Map());
+  const chooseSpace = useCallback((space: SpaceKey) => {
+    selectedRef.current = space;
+    setSelected(space);
+  }, []);
+  const updateUnsettled = useCallback(
+    (change: (current: ReadonlyMap<string, TermId>) => ReadonlyMap<string, TermId>) => {
+      unsettledRef.current = change(unsettledRef.current);
+      setUnsettled(unsettledRef.current);
+    },
+    [],
+  );
   const [writeErrors, setWriteErrors] = useState<ReadonlyMap<HostId, string>>(new Map());
   const [panelActionError, setPanelActionError] = useState<string | null>(null);
   const [busyActions, setBusyActions] = useState<ReadonlySet<string>>(new Set());
@@ -206,6 +358,11 @@ export function App({
   const [focusGesture, setFocusGesture] = useState<{ tile: string; n: number } | null>(null);
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
   const [busyTerminals, setBusyTerminals] = useState<ReadonlySet<string>>(new Set());
+  const [focusIntent, setFocusIntent] = useState<FocusIntent | null>(null);
+  // The newest intent made, at once: a re-pin made in the same handler as its pick reads it.
+  const focusIntentRef = useRef<FocusIntent | null>(null);
+  // The focus state by the newest accepted events, rendered or not (set once the hooks it reads exist).
+  const latestFocusState = useRef<() => FocusState | null>(() => null);
   const statesRef = useRef<ClientStates>(new Map());
   const snapshotRef = useRef<HostsSnapshot | null>(null);
   const requested = useRef(new Set<HostId>());
@@ -268,7 +425,41 @@ export function App({
     mounted.current = true;
     return () => {
       mounted.current = false;
+      focusIntentRef.current?.request.cancel();
     };
+  }, []);
+
+  // Only a user action asks for the focus, in its own handler, and a newer request replaces the
+  // older one. The intent goes when its request ends: taken, lapsed or cancelled.
+  const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null, awaitingRepin = false) => {
+    focusIntentRef.current?.request.cancel();
+    // As a panel claims it, the intent must still stand by the newest accepted events, rendered or not.
+    const stands = (): boolean => {
+      const intent = focusIntentRef.current;
+      const state = latestFocusState.current();
+      return intent?.request === request && state !== null && focusIntentStands(intent, state);
+    };
+    const request: FocusRequest = new FocusRequest(() => {
+      if (focusIntentRef.current?.request === request) focusIntentRef.current = null;
+      setFocusIntent((current) => (current?.request === request ? null : current));
+    }, stands);
+    const intent: FocusIntent = {
+      space: spaceKeyId(space),
+      target,
+      request,
+      awaitingRepin,
+      layoutSession: latestFocusState.current()?.layoutSession ?? 0,
+      connection: hostConnectionNumber(currentHosts(), space.hostId),
+    };
+    focusIntentRef.current = intent;
+    setFocusIntent(intent);
+  }, [currentHosts]);
+
+  /** Changes the intent of `request`, if it is still the current one, at once and in the state. */
+  const updateFocusIntent = useCallback((request: FocusRequest, change: (intent: FocusIntent) => FocusIntent) => {
+    const current = focusIntentRef.current;
+    if (current?.request === request) focusIntentRef.current = change(current);
+    setFocusIntent((shown) => (shown?.request === request ? change(shown) : shown));
   }, []);
 
   const updateStates = useCallback((change: (current: ClientStates) => ClientStates) => {
@@ -362,7 +553,7 @@ export function App({
       pending.current.delete(hostId);
       for (const selection of replay) applySelection(selection);
       if (replay.length > 0) {
-        setUnsettled((current) => {
+        updateUnsettled((current) => {
           const next = new Map(current);
           for (const { space } of replay) next.delete(spaceKeyId(space));
           return next;
@@ -384,7 +575,7 @@ export function App({
         });
       }
     },
-    [applySelection, changeHostRail, updateStates],
+    [applySelection, changeHostRail, updateStates, updateUnsettled],
   );
 
   useEffect(() => {
@@ -413,8 +604,8 @@ export function App({
     const newest = newestLastSpace(candidates);
     if (newest === null) return;
     restored.current = true;
-    setSelected(newest.key);
-  }, [snapshot, states]);
+    chooseSpace(newest.key);
+  }, [snapshot, states, chooseSpace]);
 
   const activeTerminals = useMemo<ActiveTerminals>(() => {
     const active = new Map<string, TermId>();
@@ -422,16 +613,9 @@ export function App({
       if (host.hostId === null) continue;
       const stored = states.get(host.hostId);
       for (const space of host.spaces) {
-        const terminalIds = new Set<string>(space.terminals.map((terminal) => terminal.id));
-        const { activeTerminal } = restoreSpaceState(
-          storedSpaceState(stored, space.key.path),
-          NO_LAYOUT,
-          terminalIds,
-        );
         const id = spaceKeyId(space.key);
-        const local = unsettled.get(id);
-        if (local !== undefined) active.set(id, local);
-        else if (activeTerminal !== null) active.set(id, activeTerminal);
+        const activeTerminal = spaceActiveTerminal(stored, space, unsettled.get(id));
+        if (activeTerminal !== null) active.set(id, activeTerminal);
       }
     }
     return active;
@@ -484,7 +668,7 @@ export function App({
   const recordSelection = useCallback(
     (space: SpaceKey, terminalId: TermId | null) => {
       restored.current = true;
-      setSelected(space);
+      chooseSpace(space);
       const selection: PendingSelection = {
         space,
         terminalId,
@@ -499,10 +683,10 @@ export function App({
       // The selection expands its host once the state loads; a collapse held from before it is undone.
       if (pendingRail.current.get(hostId)?.collapsed === true) changeHostRail(hostId, { collapsed: false });
       if (terminalId !== null) {
-        setUnsettled((current) => new Map(current).set(spaceKeyId(space), terminalId));
+        updateUnsettled((current) => new Map(current).set(spaceKeyId(space), terminalId));
       }
     },
-    [applySelection, changeHostRail, now],
+    [applySelection, changeHostRail, chooseSpace, now, updateUnsettled],
   );
 
   const selectSpace = useCallback(
@@ -512,6 +696,14 @@ export function App({
   const selectTerminal = useCallback(
     (space: SpaceKey, id: TermId) => recordSelection(space, id),
     [recordSelection],
+  );
+  // A click on a space in the rail also asks for the focus for the terminal its focused tile shows.
+  const selectSpaceFromRail = useCallback(
+    (space: SpaceKey) => {
+      requestFocus(space, null);
+      selectSpace(space);
+    },
+    [requestFocus, selectSpace],
   );
   const layout = useSpaceLayout(layoutPort, snapshot, selected, newTileId, panelPort);
 
@@ -545,25 +737,10 @@ export function App({
     return { ...result, focusedTile: result.focusedTile ?? firstTileId(root) };
   }, [shownLayout, selected, snapshot, states]);
 
-  const terminalTabs = useMemo<TerminalTabsContext | null>(() => {
-    if (selected === null) return null;
-    const hostView = snapshot?.hosts.find((candidate) => candidate.hostId === selected.hostId);
-    if (hostView === undefined) return null;
-    const terminals = new Map<TermId, TerminalSummary>();
-    for (const hostSpace of hostView.spaces) {
-      for (const terminal of hostSpace.terminals) terminals.set(terminal.id, terminal);
-    }
-    const spaceTerminals =
-      hostView.spaces.find((candidate) => candidate.key.path === selected.path)?.terminals ?? [];
-    return {
-      hostId: selected.hostId,
-      hostName: hostView.name,
-      backend: hostView.backend ?? null,
-      terminals,
-      spaceTerminals,
-      activeTerminal: activeTerminals.get(spaceKeyId(selected)) ?? null,
-    };
-  }, [activeTerminals, selected, snapshot]);
+  const terminalTabs = useMemo<TerminalTabsContext | null>(
+    () => (selected === null ? null : terminalTabsOf(snapshot, selected, activeTerminals.get(spaceKeyId(selected)) ?? null)),
+    [activeTerminals, selected, snapshot],
+  );
 
   const shownKey = useMemo(() => {
     if (shownLayout === null || restoredTiles === null || selected === null || terminalTabs === null) {
@@ -709,6 +886,62 @@ export function App({
   // The controls are disabled in both cases too; this check doesn't rely on them.
   const layoutEditable = layout.snapshot !== null && !layout.snapshot.readOnly;
   const panelList = layout.panels?.list ?? null;
+
+  // A focus intent lasts only while it stands (`focusIntentStands`): a reconnect never takes the
+  // focus, even one whose disconnect React never drew. A space's intent is settled on the first
+  // layout drawn for it: the terminal its focused tile shows, or nothing, when that tile shows no
+  // terminal, so a terminal that appears there later never takes it.
+  const judgedRoot = previousRoot.current;
+  const focusState = useMemo<FocusState>(
+    () =>
+      focusStateOf({
+        selected,
+        snapshot,
+        states,
+        unsettled,
+        layout: shownLayout,
+        offline: offline !== null,
+        before: judgedRoot,
+        layoutSession: layout.layoutSession,
+      }),
+    [selected, snapshot, states, unsettled, shownLayout, offline, judgedRoot, layout.layoutSession],
+  );
+  // The same builder, from what the event handlers last wrote: the selected space, the hosts
+  // snapshot, the client state, the space's live layout and its session.
+  const { currentSnapshot: currentLayout, currentLayoutSession } = layout;
+  latestFocusState.current = () => {
+    const space = selectedRef.current;
+    const live = space === null ? null : currentLayout(space);
+    return focusStateOf({
+      selected: space,
+      snapshot: currentHosts(),
+      states: statesRef.current,
+      unsettled: unsettledRef.current,
+      layout: live,
+      offline: live === null,
+      before: previousRoot.current,
+      layoutSession: currentLayoutSession(),
+    });
+  };
+  useEffect(() => {
+    const intent = focusIntent;
+    if (intent === null) return;
+    if (!focusIntentStands(intent, focusState)) {
+      intent.request.cancel();
+      return;
+    }
+    if (intent.target !== null || shownLayout === null || restoredTiles === null || terminalTabs === null) return;
+    const target = spaceFocusTarget(shownLayout.root, restoredTiles.focusedTile, restoredTiles.activeTabs, terminalTabs);
+    if (target === null) intent.request.cancel();
+    else if (target !== 'wait') updateFocusIntent(intent.request, (current) => ({ ...current, target }));
+  }, [focusIntent, focusState, shownLayout, restoredTiles, terminalTabs, updateFocusIntent]);
+  // The same rule as the effect's, in the render: a render that knows the intent is stale hands no
+  // panel its request, since the panel's effect, which may claim it at once, runs before this one's.
+  const focusTarget = useMemo<TerminalFocus | null>(() => {
+    if (focusIntent === null || focusIntent.target === null || focusIntent.awaitingRepin) return null;
+    if (!focusIntentStands(focusIntent, focusState)) return null;
+    return { ...focusIntent.target, request: focusIntent.request };
+  }, [focusIntent, focusState]);
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -1134,9 +1367,27 @@ export function App({
     }));
   });
 
+  // The pick's focus request, made just before in the same handler, waits for this re-pin. Only the
+  // daemon applying this re-pin lets a panel take it, not a layout from elsewhere that shows the
+  // chosen pin first; a re-pin given up on, or discarded on a disconnect, ends it.
   const repinTerminal = useCallback(
-    (previous: string, next: string, tile: string) => layout.replacePanel(previous, next, tile),
-    [layout],
+    (previous: string, next: string, tile: string) => {
+      const intent = focusIntentRef.current;
+      const terminal = parseTerminalTabId(next)?.terminal ?? null;
+      const request =
+        intent !== null && intent.awaitingRepin && intent.target?.tile === tile && intent.target.terminal === terminal
+          ? intent.request
+          : null;
+      if (request === null) {
+        layout.replacePanel(previous, next, tile);
+        return;
+      }
+      layout.replacePanel(previous, next, tile, {
+        onApplied: () => updateFocusIntent(request, (current) => ({ ...current, awaitingRepin: false })),
+        onRefused: () => request.cancel(),
+      });
+    },
+    [layout, updateFocusIntent],
   );
 
   const selectActiveTerminal = useCallback(
@@ -1144,6 +1395,15 @@ export function App({
       if (selected !== null) selectTerminal(selected, id as TermId);
     },
     [selectTerminal, selected],
+  );
+
+  // A terminal picked from a tile's dropdown asks for the focus for it, in that tile; a pinned tab's
+  // pick waits for its re-pin (`repinTerminal`).
+  const focusPickedTerminal = useCallback(
+    (tile: string, terminal: TermId, repin: boolean) => {
+      if (selected !== null) requestFocus(selected, { tile, terminal }, repin);
+    },
+    [requestFocus, selected],
   );
 
   const showActiveTerminalHere = useCallback(
@@ -1407,7 +1667,7 @@ export function App({
         selected={selected}
         port={port}
         readOnlySpaces={layout.readOnlySpaces}
-        onSelect={selectSpace}
+        onSelect={selectSpaceFromRail}
         active={activeTerminals}
         onSelectTerminal={openAndView}
         allSpaces={allSpaces}
@@ -1461,6 +1721,8 @@ export function App({
           terminalTabs={terminalTabs}
           onSelectActiveTerminal={selectActiveTerminal}
           onRepinTerminal={repinTerminal}
+          onPickTerminal={focusPickedTerminal}
+          focusTarget={focusTarget}
           space={selected}
           panels={layout.panels}
           offline={offline}

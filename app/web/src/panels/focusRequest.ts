@@ -1,0 +1,73 @@
+/**
+ * A user action's request to put the keyboard focus in one terminal panel (#295): a click on a
+ * space in the rail, or a terminal picked from a tile's dropdown. The panel it is for may not be
+ * mounted or attached yet, so its controller takes the focus once its xterm instance exists.
+ *
+ * It is made in the action's own handler, and it lapses, never to fire, once the user may have
+ * moved on: at the next pointer press anywhere, at the next focus change to any element but the
+ * one that had the focus when it was made, or when the window loses the focus, even if it gets it
+ * back before the terminal is ready. Taking the focus also needs the window to have it, and
+ * the focus to be where the request found it, on the page body or nowhere, or already in the panel.
+ * Only a user action makes one, so nothing automatic ever moves the focus this way.
+ */
+export class FocusRequest {
+  private live = true;
+  private readonly origin: Element | null;
+
+  /**
+   * `onEnd` runs once, when the request is claimed, lapses or is cancelled. `stands` says, as the
+   * request is claimed, whether what it was made for still holds by the newest events received,
+   * which may not have been rendered yet.
+   */
+  constructor(
+    private readonly onEnd: () => void = () => undefined,
+    private readonly stands: () => boolean = () => true,
+  ) {
+    this.origin = document.activeElement;
+    document.addEventListener('pointerdown', this.lapse, true);
+    document.addEventListener('focusin', this.onFocusIn, true);
+    window.addEventListener('blur', this.onWindowBlur);
+  }
+
+  /** Whether it may still take the focus. */
+  get pending(): boolean {
+    return this.live;
+  }
+
+  /** Ends it without taking the focus. Later calls do nothing. */
+  cancel(): void {
+    if (!this.live) return;
+    this.live = false;
+    document.removeEventListener('pointerdown', this.lapse, true);
+    document.removeEventListener('focusin', this.onFocusIn, true);
+    window.removeEventListener('blur', this.onWindowBlur);
+    this.onEnd();
+  }
+
+  /**
+   * Ends it, and says whether the panel drawn in `host` may take the focus now: the request is
+   * still pending and still stands, the window has the focus, and the focus is where the request
+   * found it, on the page body or nowhere, or already in `host`.
+   */
+  claim(host: Element): boolean {
+    if (!this.live) return false;
+    const stands = this.stands();
+    this.cancel();
+    if (!stands || !document.hasFocus()) return false;
+    const active = document.activeElement;
+    return active === null || active === document.body || active === this.origin || host.contains(active);
+  }
+
+  private readonly lapse = (): void => {
+    this.cancel();
+  };
+
+  private readonly onFocusIn = (event: FocusEvent): void => {
+    if (event.target !== this.origin) this.cancel();
+  };
+
+  /** The window's own blur only: an element's blur doesn't bubble up to the window. */
+  private readonly onWindowBlur = (event: FocusEvent): void => {
+    if (event.target === event.currentTarget) this.cancel();
+  };
+}

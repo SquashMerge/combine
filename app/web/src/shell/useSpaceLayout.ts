@@ -3,7 +3,7 @@ import type { LayoutPort, PanelPort } from '../ipc/port';
 import { type HostsSnapshot, isConnected } from '../model/hosts';
 import { type DecimalU64, type HostId, compareDecimalU64 } from '../model/ids';
 import type { LayoutEvent, LayoutSnapshot, SplitDirection } from '../model/layout';
-import { LayoutQueue } from '../model/layoutQueue';
+import { type IntentOutcome, LayoutQueue } from '../model/layoutQueue';
 import {
   type PanelList,
   type PanelsEvent,
@@ -23,6 +23,14 @@ export interface SpaceLayoutView {
   panels: SpacePanelsView | null;
   readOnlySpaces: ReadonlySet<string>;
   /**
+   * Goes up each time the layout watch loses its connection: a `disconnected` event, or the watch
+   * ending because its host isn't connected. It survives React batching, so a disconnect and the
+   * next layout delivered together still show as a change.
+   */
+  layoutSession: number;
+  /** `layoutSession` as the newest event left it, even one React hasn't rendered yet. */
+  currentLayoutSession: () => number;
+  /**
    * Splits the tile and returns the new tile's ID, or null when there is no watch to send it on.
    * `onRefused` runs if the split is given up on.
    */
@@ -36,8 +44,11 @@ export interface SpaceLayoutView {
   addPanelTo: (panel: string, tile: string) => void;
   /** Splits the tile to the right and puts the panel in the new tile, as one batch. */
   openBeside: (tile: string, panel: string) => void;
-  /** Adds `next` to the tile, then removes `previous`. */
-  replacePanel: (previous: string, next: string, tile: string) => void;
+  /**
+   * Adds `next` to the tile, then removes `previous`. `outcome.onApplied` runs once the daemon has
+   * applied it, and `outcome.onRefused` if it is given up on, discarded on a disconnect, or can't be sent.
+   */
+  replacePanel: (previous: string, next: string, tile: string, outcome?: IntentOutcome) => void;
   /** Sets the ratio of the split over the tiles; `onRefused` runs if the change is given up on. */
   setRatio: (leaves: string[], ratio: number, onRefused?: () => void) => void;
   /** Moves the panel to the tile at the index. */
@@ -139,6 +150,13 @@ export function useSpaceLayout(
   // older watch is ignored.
   const watchGeneration = useRef(0);
   const queue = useRef<LayoutQueue | null>(null);
+  const [layoutSession, setLayoutSession] = useState(0);
+  const layoutSessionRef = useRef(0);
+  const endLayoutSession = useCallback(() => {
+    layoutSessionRef.current += 1;
+    setLayoutSession(layoutSessionRef.current);
+  }, []);
+  const currentLayoutSession = useCallback(() => layoutSessionRef.current, []);
 
   const ready = listening === port && (panelPort === undefined || panelsListening === panelPort);
   const watchHost =
@@ -198,6 +216,7 @@ export function useSpaceLayout(
     }
     if (next === null) {
       watchGeneration.current += 1;
+      if (prev !== null) endLayoutSession();
       queue.current?.onDisconnected();
       queue.current = null;
       updateHeld(() => null);
@@ -208,7 +227,7 @@ export function useSpaceLayout(
         current === null || !current.connected ? current : { ...current, connected: false },
       );
     }
-  }, [port, watchHost, watchPath, newTileId, updateHeld, updatePanelsHeld, updatePluginsHeld]);
+  }, [port, watchHost, watchPath, newTileId, updateHeld, updatePanelsHeld, updatePluginsHeld, endLayoutSession]);
 
   useEffect(
     () => () => {
@@ -254,6 +273,7 @@ export function useSpaceLayout(
           else if (event.request === watchRequest.current) setError(event.message);
           return;
         case 'disconnected':
+          endLayoutSession();
           queue.current?.onDisconnected();
           updateHeld(() => null);
       }
@@ -276,7 +296,7 @@ export function useSpaceLayout(
       active = false;
       unsubscribe?.();
     };
-  }, [port, updateHeld]);
+  }, [port, updateHeld, endLayoutSession]);
 
   useEffect(() => {
     if (panelPort === undefined) return undefined;
@@ -359,10 +379,11 @@ export function useSpaceLayout(
     (tile: string, panel: string) => queue.current?.openBeside(tile, panel),
     [],
   );
-  const replacePanel = useCallback(
-    (previous: string, next: string, tile: string) => queue.current?.replacePanel(previous, next, tile),
-    [],
-  );
+  const replacePanel = useCallback((previous: string, next: string, tile: string, outcome: IntentOutcome = {}) => {
+    const current = queue.current;
+    if (current === null) outcome.onRefused?.();
+    else current.replacePanel(previous, next, tile, outcome);
+  }, []);
   const setRatio = useCallback(
     (leaves: string[], ratio: number, onRefused?: () => void) => queue.current?.setRatio(leaves, ratio, onRefused),
     [],
@@ -443,6 +464,8 @@ export function useSpaceLayout(
       panels,
       plugins,
       readOnlySpaces: readOnly,
+      layoutSession,
+      currentLayoutSession,
       split,
       close,
       addPanel,
@@ -463,6 +486,8 @@ export function useSpaceLayout(
       panels,
       plugins,
       readOnly,
+      layoutSession,
+      currentLayoutSession,
       split,
       close,
       addPanel,

@@ -1,0 +1,111 @@
+{
+  "name": "defaults",
+  "description": "A default replaces empty text only.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "{/x|none}"
+      },
+      {
+        "node": "text",
+        "value": "{/n|none}"
+      },
+      {
+        "node": "text",
+        "value": "{/e|none}"
+      },
+      {
+        "node": "text",
+        "value": "{/v|none}"
+      },
+      {
+        "node": "text",
+        "value": "{/zero|none}"
+      },
+      {
+        "node": "text",
+        "value": "{/f|none}"
+      },
+      {
+        "node": "text",
+        "value": "{/l:join|none}"
+      },
+      {
+        "node": "text",
+        "value": "{/x|a\\:b\\|c}"
+      },
+      {
+        "node": "text",
+        "value": "{/x|}"
+      }
+    ]
+  },
+  "records": [
+    {
+      "n": null,
+      "e": "",
+      "v": "v",
+      "zero": 0,
+      "f": false,
+      "l": []
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "none",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "none",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "none",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "v",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "0",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "no",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "none",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "a:b|c",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,114 @@
+{
+  "name": "formatter-bytes",
+  "description": "bytes: units, one decimal with a trailing .0 dropped, and rounding into the next unit.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "{/b0:bytes}"
+      },
+      {
+        "node": "text",
+        "value": "{/b1:bytes}"
+      },
+      {
+        "node": "text",
+        "value": "{/b2:bytes}"
+      },
+      {
+        "node": "text",
+        "value": "{/b3:bytes}"
+      },
+      {
+        "node": "text",
+        "value": "{/b4:bytes}"
+      },
+      {
+        "node": "text",
+        "value": "{/b5:bytes}"
+      },
+      {
+        "node": "text",
+        "value": "{/b6:bytes}"
+      },
+      {
+        "node": "text",
+        "value": "{/b7:bytes}"
+      },
+      {
+        "node": "text",
+        "value": "{/b8:bytes}"
+      }
+    ]
+  },
+  "records": [
+    {
+      "b0": 0,
+      "b1": 1023,
+      "b2": 1023.5,
+      "b3": 1024,
+      "b4": 1536,
+      "b5": 1048575,
+      "b6": 1.5,
+      "b7": 5368709120,
+      "b8": 1152921504606847000
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "0 B",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1023 B",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1 KiB",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1 KiB",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1.5 KiB",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1 MiB",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "2 B",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "5 GiB",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1 EiB",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

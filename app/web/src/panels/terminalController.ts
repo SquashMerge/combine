@@ -18,11 +18,13 @@ import type {
 } from '../renderers/terminal/adapter';
 import {
   AttachmentMachine,
+  type FencedReport,
   type MachineEffect,
   type MachineInput,
   type PanelView,
   type TimerName,
 } from './attachmentMachine';
+import type { FocusRequest } from './focusRequest';
 
 export interface TerminalControllerOptions {
   port: TerminalPort;
@@ -131,6 +133,14 @@ export class TerminalController {
   private clipboardReading = false;
   /** What the last answered Ctrl+V did, which its key repeats do too. */
   private lastControlV: 'controlV' | 'image' = 'controlV';
+  /** Removes the window focus listener of a re-focus that waits for the window. */
+  private pendingRefocus: (() => void) | null = null;
+  /** A user action's request for the focus, waiting for an instance (#295). */
+  private focusRequest: FocusRequest | null = null;
+  /** How many attaches this panel has sent. */
+  private attaches = 0;
+  /** The attach a waiting focus request is for: the one in flight when it came, else the next one. */
+  private focusAttach = 0;
 
   constructor(private readonly options: TerminalControllerOptions) {
     this.look = options.look ?? DEFAULT_LOOK.terminal;
@@ -185,6 +195,38 @@ export class TerminalController {
 
   takeInput(): void {
     this.input({ kind: 'takeInput' });
+  }
+
+  /**
+   * A user action asked for the keyboard focus here (#295). The live instance takes it at once.
+   * With none yet, it waits for one attach: the one in flight, else the next one the panel sends.
+   * That attach's first instance takes it, once, as it is created; any other attach drops it (see
+   * `run`). A panel that is stopped, ended with no instance, or whose open stream says
+   * the host isn't connected takes none, so no later reattach or reconnect does: an instance kept
+   * through a drop would carry DOM focus into the reconnect's instance (see `refocus`). A newer request
+   * replaces an older one, which is cancelled.
+   */
+  requestFocus(request: FocusRequest): void {
+    if (this.focusRequest !== request) this.focusRequest?.cancel();
+    const { phase, connected } = this.view;
+    if (this.stopped || (this.stream !== null && !connected) || (this.adapter === null && phase === 'ended')) {
+      this.focusRequest = null;
+      request.cancel();
+      return;
+    }
+    this.focusRequest = request;
+    if (this.adapter !== null) {
+      this.takeRequestedFocus();
+      return;
+    }
+    const inFlight = phase === 'attaching' || phase === 'live' || phase === 'resuming';
+    this.focusAttach = inFlight ? this.attaches : this.attaches + 1;
+  }
+
+  /** Cancels a request this panel holds or held: its panel no longer shows the terminal it was for. */
+  dropFocusRequest(request: FocusRequest): void {
+    if (this.focusRequest === request) this.focusRequest = null;
+    request.cancel();
   }
 
   reattach(): void {
@@ -246,6 +288,8 @@ export class TerminalController {
     this.timers.clear();
     this.clearPasteTimer();
     this.retireControlV();
+    this.cancelRefocus();
+    this.abandonFocusRequest();
     await this.stream?.close().catch(() => undefined);
   }
 
@@ -263,6 +307,7 @@ export class TerminalController {
         if (next.kind === 'event' && !this.answersOutstandingRequest(next.event)) continue;
         for (const effect of this.machine.handle(next)) this.run(effect);
         this.refresh();
+        this.keepFocusRequest(next);
       }
     } finally {
       this.draining = false;
@@ -304,6 +349,10 @@ export class TerminalController {
     const stream = this.stream;
     switch (effect.kind) {
       case 'attach':
+        // An attach after the one a waiting request is for retires that one, even when the
+        // machine attaches again in the same step (a gap before the first `started`).
+        this.attaches += 1;
+        if (this.attaches > this.focusAttach) this.abandonFocusRequest();
         return this.request(
           'attach',
           stream?.attach(effect.terminal, effect.options, effect.instance),
@@ -340,6 +389,7 @@ export class TerminalController {
       case 'disposeInstance':
         this.instanceToken += 1;
         this.retireControlV();
+        this.cancelRefocus();
         this.adapter?.dispose();
         this.adapter = null;
         return;
@@ -399,15 +449,76 @@ export class TerminalController {
   private createInstance(size: TerminalSize, cursor: Cursor): void {
     this.instanceToken += 1;
     this.retireControlV();
+    this.cancelRefocus();
     const token = this.instanceToken;
     queueMicrotask(() => {
       if (token !== this.instanceToken || this.stopped || this.host === null) return;
       const hadFocus = this.adapter?.hasFocus() ?? false;
       this.adapter?.dispose();
       this.adapter = this.options.createAdapter(this.host, size, this.callbacks(token), this.look);
-      if (hadFocus) this.adapter.focus();
+      if (hadFocus) this.refocus(token);
+      this.takeRequestedFocus();
       this.dispatch({ kind: 'applied', cursor });
     });
+  }
+
+  /**
+   * The instance that had DOM focus was replaced. DOM focus sends `focus`, which makes this
+   * viewer herdr-core's active one and takes the PTY size, so the new instance takes the focus
+   * at once only while the window has it. Otherwise it waits for the window to get the focus
+   * back, as the old instance would have, and takes it then if nothing else has it.
+   */
+  private refocus(token: number): void {
+    if (document.hasFocus()) {
+      this.adapter?.focus();
+      return;
+    }
+    const onWindowFocus = (): void => {
+      this.cancelRefocus();
+      if (token !== this.instanceToken || this.stopped) return;
+      const active = document.activeElement;
+      if (active === null || active === document.body) this.adapter?.focus();
+    };
+    window.addEventListener('focus', onWindowFocus);
+    this.pendingRefocus = () => window.removeEventListener('focus', onWindowFocus);
+  }
+
+  private cancelRefocus(): void {
+    this.pendingRefocus?.();
+    this.pendingRefocus = null;
+  }
+
+  /**
+   * The instance takes a requested focus if the request may still take it (see `FocusRequest`).
+   * The request ends either way. DOM focus sends `focus`, which makes this viewer herdr-core's
+   * active one and takes the PTY size: right after the user's own action.
+   */
+  private takeRequestedFocus(): void {
+    const request = this.focusRequest;
+    if (request === null) return;
+    this.focusRequest = null;
+    if (this.adapter !== null && this.host !== null && request.claim(this.host)) this.adapter.focus();
+    else request.cancel();
+  }
+
+  /**
+   * A request waits only for the attach it was made for: another attach drops it (see `run`), and
+   * so do the stream saying the host isn't connected (or serves another backend instance), a
+   * stream that couldn't open, an attachment that ended, or the panel hiding. So an automatic
+   * reattach, a reconnect, a Retry, a Reattach or a later show never takes the focus.
+   */
+  private keepFocusRequest(input: MachineInput): void {
+    if (this.focusRequest === null) return;
+    const dropped = input.kind === 'event' && input.event.type === 'connection' && !this.view.connected;
+    if (dropped || input.kind === 'streamFailed' || input.kind === 'hide' || this.view.phase === 'ended') {
+      this.abandonFocusRequest();
+    }
+  }
+
+  private abandonFocusRequest(): void {
+    const request = this.focusRequest;
+    this.focusRequest = null;
+    request?.cancel();
   }
 
   private callbacks(token: number): XtermCallbacks {
@@ -421,10 +532,19 @@ export class TerminalController {
       if (this.check !== null) this.held.push(item);
       else this.runTyped(item, token);
     };
+    // A focus or motion report is fenced when xterm makes it, not when it leaves: one the panel
+    // may not send then is dropped at once, and one held behind a check goes only under the
+    // attachment, epoch and ownership generation it was made under.
+    const fenced = (report: FencedReport, bytes: Uint8Array): void => {
+      if (token !== this.instanceToken || this.stopped) return;
+      const fence = this.machine.replyFence(report);
+      if (fence !== null) typed({ kind: 'input', input: { kind: 'fencedReply', fence, bytes } });
+    };
     return {
       onInput: (bytes) => typed({ kind: 'input', input: { kind: 'userInput', bytes } }),
       onAutomaticReply: (bytes) => forward({ kind: 'automaticReply', bytes }),
-      onFocusReport: (bytes) => typed({ kind: 'input', input: { kind: 'focusReport', bytes } }),
+      onFocusReport: (bytes) => fenced('focusReport', bytes),
+      onMouseMotion: (bytes) => fenced('mouseMotion', bytes),
       onFocus: () => forward({ kind: 'domFocus' }),
       onCellSize: (cell) => forward({ kind: 'cellSize', cell }),
       onImagePaste: (image) => typed({ kind: 'image', image }),
