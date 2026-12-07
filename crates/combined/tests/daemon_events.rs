@@ -13,7 +13,7 @@ use combine_protocol::{
     ClientMessage, DaemonMessage, ErrorCode, GetPanel, PanelError, PanelState, RenderStatus,
     ReportRender, RequestId,
 };
-use combined::core::{EmitRefusal, EventLimits};
+use combined::core::{EmitRefusal, EventLimits, TopicRefusal};
 use combined::model::{
     AgentKind, AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Provenance, SpaceId,
 };
@@ -484,6 +484,34 @@ fn a_state_change_is_appended_while_a_text_change_waits() {
     assert_eq!(statuses[0]["progress"], Value::Null);
     assert_eq!(statuses[1]["state"], "blocked");
     assert_eq!(statuses[1]["progress"], 40);
+}
+
+#[test]
+fn s1_record_topic_server_emit_does_not_append() {
+    let server = serving(PanelServer::start(PanelServerConfig::default()));
+    let first = emitted(&server, "agent/issue.selected");
+    let before = server.events(&server.space, None);
+
+    for topic in ["issue.selected", "pull_request.selected"] {
+        let refused = server
+            .panels
+            .emit(&server.space, topic, "{}", None)
+            .unwrap();
+        assert_eq!(
+            refused,
+            Err(EmitRefusal::Topic(TopicRefusal::Forbidden)),
+            "{topic}"
+        );
+    }
+    assert_eq!(server.events(&server.space, None), before);
+
+    let next = emitted(&server, "agent/pull_request.selected");
+    assert_eq!(next.epoch, first.epoch);
+    assert_eq!(next.seq, first.seq + 1);
+    assert_eq!(
+        topics(&server.events(&server.space, Some(first)).events),
+        ["agent/pull_request.selected"]
+    );
 }
 
 #[test]
