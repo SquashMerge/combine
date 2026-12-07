@@ -256,13 +256,41 @@ export interface ParsedManifest {
   /** `<plugin>@<major>/<panel type>`, each word quoted. */
   reference: string;
   pluginLine: string;
+  /** The CLI labels. */
   capabilities: string[];
+  /** The MCP tools. */
+  mcp: string[];
   /** The paging mode and key, or null. */
   paging: { mode: string; key: string } | null;
+  /** The kind the panel type fills, or null. */
+  kind: ParsedKind | null;
+  /** The selection keys the panel reads. */
+  reads: ParsedRead[];
   /** Each value exactly as the hashed text holds it. */
   params: [string, ExactValue][];
   settings: [string, ExactValue][];
 }
+
+/** The kind a panel type fills, as the manifest holds it. */
+export interface ParsedKind {
+  /** `<plugin>/<kind>`. */
+  id: string;
+  major: string;
+  contract: string;
+  /** A registry record type's name or a schema object. */
+  record: ExactValue;
+  /** The kind file's `selection` member as written, or null. */
+  selection: ExactObject | null;
+  paging: { mode: string; key: string } | null;
+}
+
+/** One selection key a panel reads: the kind's own default, or a kind it names. */
+export type ParsedRead =
+  | { key: string; reference: null }
+  | {
+      key: string;
+      reference: { kind: string; value: string; schema: ExactObject };
+    };
 
 /** The object's fields, when it has exactly `names`. */
 function exactly(value: ExactValue | undefined, names: readonly string[]): ExactObject | null {
@@ -275,27 +303,76 @@ function sortedEntries(value: ExactValue | undefined): [string, ExactValue][] | 
   return [...value.entries()].sort(([a], [b]) => byteOrder(a, b));
 }
 
+function pagingOf(value: ExactValue | undefined): ParsedManifest['paging'] | undefined {
+  if (value === null) return null;
+  const found = exactly(value, ['key', 'mode']);
+  const mode = found?.get('mode');
+  const key = found?.get('key');
+  return typeof mode === 'string' && typeof key === 'string' ? { mode, key } : undefined;
+}
+
+const MAX_U64 = 2n ** 64n - 1n;
+
+function kindOf(value: ExactValue | undefined): ParsedKind | null | undefined {
+  if (value === null) return null;
+  const found = exactly(value, ['contract', 'id', 'major', 'paging', 'record', 'selection']);
+  if (found === null) return undefined;
+  const id = found.get('id');
+  const contract = found.get('contract');
+  const major = found.get('major');
+  const record = found.get('record');
+  const selection = found.get('selection');
+  const paging = pagingOf(found.get('paging'));
+  if (
+    typeof id !== 'string' ||
+    !id.includes('/') ||
+    typeof contract !== 'string' ||
+    !(major instanceof ExactNumber) ||
+    !/^(?:0|[1-9][0-9]*)$/.test(major.text) ||
+    BigInt(major.text) > MAX_U64 ||
+    (typeof record !== 'string' && !isMap(record)) ||
+    (selection !== null && !isMap(selection)) ||
+    paging === undefined
+  ) {
+    return undefined;
+  }
+  return { id, major: major.text, contract, record, selection, paging };
+}
+
+function readOf(value: ExactValue | undefined): ParsedRead | null {
+  const found = exactly(value, ['key', 'kind', 'schema', 'value']);
+  const key = found?.get('key');
+  if (found === null || typeof key !== 'string') return null;
+  const kind = found.get('kind');
+  const schema = found.get('schema');
+  const pointer = found.get('value');
+  if (kind === null && schema === null && pointer === null) return { key, reference: null };
+  if (typeof kind === 'string' && isMap(schema) && typeof pointer === 'string') {
+    return { key, reference: { kind, value: pointer, schema } };
+  }
+  return null;
+}
+
 /**
  * The manifest, or null when it holds anything the display doesn't show: a field it doesn't know,
- * a version other than 1, or a selection.
+ * a version other than 2, or a kind or a read that isn't whole.
  */
 export function parseManifest(text: string): ParsedManifest | null {
   const top = exactly(parseExact(text), [
     'capabilities',
+    'kind',
     'paging',
     'panel_type',
     'params',
     'plugin',
-    'selection',
+    'reads',
     'settings',
     'space',
     'version',
   ]);
   if (top === null) return null;
   const version = top.get('version');
-  if (!(version instanceof ExactNumber) || version.text !== '1' || top.get('selection') !== null) {
-    return null;
-  }
+  if (!(version instanceof ExactNumber) || version.text !== '2') return null;
   const plugin = exactly(top.get('plugin'), ['hash', 'name', 'release', 'scope']);
   if (plugin === null) return null;
   let scope: string;
@@ -309,17 +386,23 @@ export function parseManifest(text: string): ParsedManifest | null {
     default:
       return null;
   }
-  const cli = exactly(top.get('capabilities'), ['cli']);
-  const labels = cli?.get('cli');
-  if (!Array.isArray(labels) || !labels.every((label) => typeof label === 'string')) return null;
-  let paging: ParsedManifest['paging'] = null;
-  if (top.get('paging') !== null) {
-    const found = exactly(top.get('paging'), ['key', 'mode']);
-    const mode = found?.get('mode');
-    const key = found?.get('key');
-    if (typeof mode !== 'string' || typeof key !== 'string') return null;
-    paging = { mode, key };
+  const capabilities = exactly(top.get('capabilities'), ['cli', 'mcp']);
+  const labels = capabilities?.get('cli');
+  const tools = capabilities?.get('mcp');
+  if (
+    !Array.isArray(labels) ||
+    !labels.every((label) => typeof label === 'string') ||
+    !Array.isArray(tools) ||
+    !tools.every((tool) => typeof tool === 'string')
+  ) {
+    return null;
   }
+  const paging = pagingOf(top.get('paging'));
+  const kind = kindOf(top.get('kind'));
+  const found = top.get('reads');
+  if (paging === undefined || kind === undefined || !Array.isArray(found)) return null;
+  const reads = found.map(readOf);
+  if (reads.some((read) => read === null)) return null;
   const name = plugin.get('name');
   const release = plugin.get('release');
   const hash = plugin.get('hash');
@@ -343,7 +426,10 @@ export function parseManifest(text: string): ParsedManifest | null {
     reference: `${quoteWord(name)}@${major}/${quoteWord(panelType)}`,
     pluginLine: `${quoteWord(name)} ${quoteWord(release)} ${scope}, plugin hash ${quoteWord(hash)}`,
     capabilities: labels as string[],
+    mcp: tools as string[],
     paging,
+    kind,
+    reads: reads as ParsedRead[],
     params,
     settings,
   };
@@ -369,6 +455,37 @@ function levelOf(params: readonly ManifestParam[], name: string, value: ExactVal
   }
 }
 
+function pagingText(paging: ParsedManifest['paging']): string {
+  return paging === null
+    ? 'none'
+    : `mode ${quoteValue(paging.mode)}, key ${quoteValue(paging.key)}`;
+}
+
+function kindLines(kind: ParsedKind | null): string[] {
+  if (kind === null) return ['  kind: none'];
+  const slash = kind.id.indexOf('/');
+  return [
+    `  kind: ${quoteWord(kind.id.slice(0, slash))}@${kind.major}/${quoteWord(kind.id.slice(slash + 1))}, contract hash ${quoteWord(kind.contract)}`,
+    `    record: ${quoteValue(kind.record)}`,
+    kind.selection === null
+      ? '    selection: none'
+      : `    selection: ${quoteValue(kind.selection)}`,
+    `    paging: ${pagingText(kind.paging)}`,
+  ];
+}
+
+function readLines(reads: readonly ParsedRead[]): string[] {
+  if (reads.length === 0) return ['  reads: none'];
+  return [
+    '  reads:',
+    ...reads.map(({ key, reference }) =>
+      reference === null
+        ? `    ${quoteWord(key)} (the kind's default)`
+        : `    ${quoteWord(key)} from ${quoteWord(reference.kind)}, value ${quoteValue(reference.value)}, schema ${quoteValue(reference.schema)}`,
+    ),
+  ];
+}
+
 /**
  * The sheet's lines for `execution`: identical to what `combine trust approve` shows for the same
  * manifest. Null when the manifest text is one the display can't show, which the sheet refuses to
@@ -382,16 +499,19 @@ export function sheetLines(execution: ExecutionManifest): string[] | null {
     `  space: ${quoteWord(manifest.space)}`,
     `  plugin: ${manifest.pluginLine}`,
   ];
+  const capabilities = [
+    ...(manifest.capabilities.length > 0
+      ? [`cli ${manifest.capabilities.map(quoteWord).join(', ')}`]
+      : []),
+    ...(manifest.mcp.length > 0 ? [`mcp ${manifest.mcp.map(quoteWord).join(', ')}`] : []),
+  ];
   lines.push(
-    manifest.capabilities.length === 0
+    capabilities.length === 0
       ? '  capabilities: none'
-      : `  capabilities: cli ${manifest.capabilities.map(quoteWord).join(', ')}`,
+      : `  capabilities: ${capabilities.join('; ')}`,
   );
-  lines.push(
-    manifest.paging === null
-      ? '  paging: none'
-      : `  paging: mode ${quoteValue(manifest.paging.mode)}, key ${quoteValue(manifest.paging.key)}`,
-  );
+  lines.push(`  paging: ${pagingText(manifest.paging)}`);
+  lines.push(...kindLines(manifest.kind), ...readLines(manifest.reads));
   if (manifest.params.length === 0) {
     lines.push('  params: none');
   } else {

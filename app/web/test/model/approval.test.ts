@@ -75,15 +75,16 @@ describe('quoteWord', () => {
 describe('parseManifest', () => {
   const ok = (extra: object = {}): string =>
     JSON.stringify({
-      capabilities: { cli: [] },
+      capabilities: { cli: [], mcp: [] },
+      kind: null,
       paging: null,
       panel_type: 'log',
       params: {},
       plugin: { hash: 'h', name: 'jira', release: '1.2.0', scope: 'host' },
-      selection: null,
+      reads: [],
       settings: {},
       space: '/w',
-      version: 1,
+      version: 2,
       ...extra,
     });
 
@@ -94,8 +95,10 @@ describe('parseManifest', () => {
   it.each([
     ['not json', 'nope'],
     ['an unknown field', ok({ extra: 1 })],
-    ['another version', ok({ version: 2 })],
-    ['a selection', ok({ selection: {} })],
+    ['version 1', ok({ version: 1 })],
+    ['a version 1 selection', ok({ selection: null })],
+    ['a kind that is not whole', ok({ kind: { id: 'a/b' } })],
+    ['a read with a half-null triple', ok({ reads: [{ key: 'k', kind: 'a@1/b', schema: null, value: null }] })],
     ['an unknown scope', ok({ plugin: { hash: 'h', name: 'j', release: '1.0.0', scope: 'x' } })],
     ['a paging with a stray field', ok({ paging: { key: 'k', mode: 'm', more: 1 } })],
   ])('refuses_%s', (_name, text) => {
