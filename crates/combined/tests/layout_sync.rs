@@ -4,8 +4,8 @@
 mod layout_support;
 
 use combined::core::{
-    diff_fields, ConnectionId, FieldPath, LayoutEffect, LayoutOp, LayoutRead, LayoutTiming,
-    LayoutWritten, MutateError, SplitKey, WatchError, WriteStart, LAYOUT_MAX_BYTES,
+    diff_fields, layout_snapshot, ConnectionId, FieldPath, LayoutEffect, LayoutOp, LayoutRead,
+    LayoutTiming, LayoutWritten, MutateError, SplitKey, WatchError, WriteStart, LAYOUT_MAX_BYTES,
 };
 use combined::model::{LayoutRevision, Millis, SpaceId, SpaceLayout, SplitNode};
 use layout_support::*;
@@ -363,6 +363,59 @@ fn outside_edit_disjoint_fields_reapplies_pending() {
     assert_eq!(
         write_effects(&sim.layouts.take_effects()),
         [("main".to_string(), 1)]
+    );
+}
+
+#[test]
+fn s1_groups_rebase_as_extra() {
+    let main = space("main");
+    let mut outside: Value = serde_json::from_slice(&bytes_of(&two_tiles())).unwrap();
+    outside["groups"] = json!([{ "id": "old", "plugin": "github@1" }]);
+    let mut sim = Sim::new(LayoutTiming::default());
+    sim.disk
+        .insert(main.clone(), serde_json::to_vec(&outside).unwrap());
+    sim.watch(MAIN, "main", Millis(0));
+    sim.mutate(vec![set_active("a", "p3")], Millis(0)).unwrap();
+
+    outside["groups"] = json!([{ "id": "g", "plugin": "github@1" }]);
+    sim.outside_write(serde_json::to_vec(&outside).unwrap(), Millis(100));
+
+    let status = sim.layouts.status(&main).unwrap();
+    assert_eq!(status.dropped, None);
+    assert_eq!(active_of(&status.layout, "a").as_deref(), Some("p3"));
+    sim.layouts.tick(Millis(500));
+    sim.settle(Millis(500));
+    assert_eq!(sim.written(), 1);
+    let stored: Value = serde_json::from_slice(&sim.disk[&main]).unwrap();
+    outside["root"]["a"]["active"] = json!("p3");
+    assert_eq!(stored, outside);
+}
+
+#[test]
+fn s1_layout_snapshot_omits_legacy_extras() {
+    let main = space("main");
+    let value = json!({
+        "version": 1,
+        "groups": [{ "id": "g", "plugin": "github@1" }],
+        "future": true,
+        "root": {
+            "type": "tile", "id": "a", "panels": ["p1"], "active": "p1", "color": "red"
+        }
+    });
+    let mut sim = Sim::new(LayoutTiming::default());
+    sim.disk
+        .insert(main.clone(), serde_json::to_vec(&value).unwrap());
+    sim.watch(MAIN, "main", Millis(0));
+
+    let status = sim.layouts.status(&main).unwrap();
+    assert_eq!(status.error, None);
+    assert_eq!(status.layout.extra.get("groups"), value.get("groups"));
+    let snapshot = serde_json::to_value(layout_snapshot(&main, &status).unwrap()).unwrap();
+    assert!(snapshot.get("groups").is_none());
+    assert!(snapshot.get("future").is_none());
+    assert_eq!(
+        snapshot["root"],
+        json!({ "type": "tile", "id": "a", "panels": ["p1"], "active": "p1" })
     );
 }
 
