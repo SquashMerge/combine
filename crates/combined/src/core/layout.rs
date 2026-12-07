@@ -129,12 +129,11 @@ pub fn default_layout() -> SpaceLayout {
             active: Some(PanelId::active_terminal()),
             extra: Map::new(),
         }),
-        groups: Value::Array(Vec::new()),
         extra: Map::new(),
     }
 }
 
-/// Reads the structure of a layout. Unknown keys go to `extra`; `groups` is kept as it is.
+/// Reads the structure of a layout. Unknown keys go to `extra`.
 /// Whether the layout is acceptable beyond its shape is [`validate_layout`]'s question.
 pub fn parse_layout(value: &Value) -> Result<SpaceLayout, LayoutError> {
     let object = value
@@ -152,18 +151,13 @@ pub fn parse_layout(value: &Value) -> Result<SpaceLayout, LayoutError> {
     let root = object
         .get("root")
         .ok_or_else(|| LayoutError::Malformed("root is missing".to_string()))?;
-    let groups = object
-        .get("groups")
-        .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
     let mut extra = object.clone();
-    for known in ["version", "root", "groups"] {
+    for known in ["version", "root"] {
         extra.remove(known);
     }
     Ok(SpaceLayout {
         version: SUPPORTED_VERSION,
         root: parse_node(root, 1)?,
-        groups,
         extra,
     })
 }
@@ -309,7 +303,6 @@ pub fn encode_layout(layout: &SpaceLayout) -> Result<Vec<u8>, LayoutError> {
     let mut object = layout.extra.clone();
     object.insert("version".to_string(), Value::from(layout.version));
     object.insert("root".to_string(), node_value(&layout.root)?);
-    object.insert("groups".to_string(), layout.groups.clone());
     let mut bytes = serde_json::to_vec_pretty(&Value::Object(object))
         .map_err(|why| LayoutError::Encode(why.to_string()))?;
     bytes.push(b'\n');
@@ -366,7 +359,6 @@ pub enum FieldPath {
     Ratio(SplitKey),
     TilePanels(TileId),
     TileActive(TileId),
-    Groups,
     Extra,
 }
 
@@ -868,9 +860,6 @@ pub fn diff_fields(disk: &SpaceLayout, new: &SpaceLayout) -> BTreeSet<FieldPath>
             }
             extra_differs |= old.extra != current.extra;
         }
-    }
-    if disk.groups != new.groups {
-        fields.insert(FieldPath::Groups);
     }
     if extra_differs {
         fields.insert(FieldPath::Extra);

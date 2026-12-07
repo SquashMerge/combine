@@ -18,7 +18,7 @@ fn tile(id: &str, panels: &[&str], active: Option<&str>) -> Value {
 }
 
 fn file(root: Value) -> Value {
-    json!({ "version": 1, "root": root, "groups": [] })
+    json!({ "version": 1, "root": root })
 }
 
 fn split(ratio: f64, a: Value, b: Value) -> Value {
@@ -38,31 +38,37 @@ fn parses_minimal_layout() {
 }
 
 #[test]
-fn unknown_fields_and_groups_round_trip() {
-    let value = json!({
+fn s1_groups_are_unknown() {
+    let mut value = json!({
         "version": 1,
         "future": { "k": [1, 2] },
-        "groups": [{ "name": "g", "panels": ["p1"] }],
         "root": {
             "type": "split", "dir": "v", "ratio": 0.25, "note": "n",
             "a": { "type": "tile", "id": "t1", "panels": ["p1"], "active": "p1", "color": "red" },
             "b": tile("t2", &[], None)
         }
     });
-    let layout = load(&value).unwrap();
-    assert_eq!(layout.extra.get("future"), Some(&json!({ "k": [1, 2] })));
-    let bytes = encode_layout(&layout).unwrap();
-    let again: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(again, value);
+    for groups in [
+        json!([{ "id": "g", "plugin": "github@1" }]),
+        json!({ "arbitrary": [false, 3] }),
+        Value::Null,
+    ] {
+        value["groups"] = groups;
+        let layout = load(&value).unwrap();
+        assert_eq!(layout.extra.get("groups"), value.get("groups"));
+        assert_eq!(layout.extra.get("future"), value.get("future"));
+        let bytes = encode_layout(&layout).unwrap();
+        let again: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(again, value);
+    }
 }
 
 #[test]
-fn missing_groups_defaults_to_empty_list_and_is_written() {
-    let value = json!({ "version": 1, "root": tile("main", &[], None) });
+fn missing_groups_stays_absent_on_rewrite() {
+    let value = file(tile("main", &[], None));
     let layout = load(&value).unwrap();
-    assert_eq!(layout.groups, json!([]));
     let again: Value = serde_json::from_slice(&encode_layout(&layout).unwrap()).unwrap();
-    assert_eq!(again["groups"], json!([]));
+    assert_eq!(again, value);
 }
 
 #[test]
@@ -108,7 +114,8 @@ fn default_layout_holds_the_follow_active_tab() {
     assert_eq!(root.active, Some(PanelId::active_terminal()));
     assert_eq!(ACTIVE_TERMINAL_TAB, ".active-terminal");
     assert_eq!(PanelId::active_terminal().as_str(), ACTIVE_TERMINAL_TAB);
-    assert_eq!(layout.groups, json!([]));
+    let written: Value = serde_json::from_slice(&encode_layout(&layout).unwrap()).unwrap();
+    assert_eq!(written.get("groups"), None);
 }
 
 #[test]
@@ -195,12 +202,18 @@ fn rejects_oversized_file() {
 #[test]
 fn size_limit_holds_at_its_exact_edge() {
     let mut layout = default_layout();
-    layout.groups = json!([""]);
+    layout.extra.insert("groups".to_string(), json!([""]));
     let bare = encode_layout(&layout).unwrap().len();
-    layout.groups = json!(["x".repeat(LAYOUT_MAX_BYTES - bare)]);
+    layout.extra.insert(
+        "groups".to_string(),
+        json!(["x".repeat(LAYOUT_MAX_BYTES - bare)]),
+    );
     assert_eq!(encode_layout(&layout).unwrap().len(), LAYOUT_MAX_BYTES);
     validate_layout(&layout).unwrap();
-    layout.groups = json!(["x".repeat(LAYOUT_MAX_BYTES - bare + 1)]);
+    layout.extra.insert(
+        "groups".to_string(),
+        json!(["x".repeat(LAYOUT_MAX_BYTES - bare + 1)]),
+    );
     assert_eq!(
         validate_layout(&layout).unwrap_err(),
         LayoutError::TooLarge(LAYOUT_MAX_BYTES + 1)

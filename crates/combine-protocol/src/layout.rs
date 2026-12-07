@@ -1,9 +1,9 @@
 //! A space's layout on the wire: the tile tree, the ops that change it and the
 //! snapshot the daemon sends.
 //!
-//! The tree is the daemon's `layout.json` without its `groups` and unknown
-//! keys, which the daemon keeps to itself. IDs are opaque strings the daemon
-//! validates, not the codec.
+//! Only the tile tree from the daemon's `layout.json` is sent. The daemon keeps
+//! unknown keys, including legacy `groups`, on disk. IDs are opaque strings
+//! the daemon validates, not the codec.
 
 use serde::{Deserialize, Serialize};
 

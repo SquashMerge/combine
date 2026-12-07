@@ -121,8 +121,7 @@ pub enum SplitNode {
 pub struct SpaceLayout {
     pub version: u32,
     pub root: SplitNode,
-    /// Kept untouched. Defaults to `[]` and is always written.
-    pub groups: Value,
+    /// Unknown top-level keys, kept so a rewrite doesn't lose them.
     pub extra: Map<String, Value>,
 }
 
