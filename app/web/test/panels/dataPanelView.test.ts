@@ -237,6 +237,28 @@ describe('dataView', () => {
     expect(text(v.lines)).toEqual(["Couldn't refresh: the loader threw"]);
   });
 
+  const KIND_MESSAGE = "This panel fills acme@1/x, which isn't installed on this host: the plugin acme isn't installed";
+  const kindMissing = {
+    code: 'kind_missing',
+    message: KIND_MESSAGE,
+    line: null,
+    column: null,
+    snippet: null,
+  };
+
+  it('kind missing keeps the last result greyed', () => {
+    const entry = pluginEntry('5', { state: 'failed', error: kindMissing, announce: { mark: 'failed' } });
+    const v = view(drawn(['5']), entry);
+    expect([v.state, v.glyph, v.word, v.greyed, v.content]).toEqual(['kind-missing', 'square', 'Kind missing', true, true]);
+    expect(v.lines).toEqual([{ text: KIND_MESSAGE, alert: false }]);
+  });
+
+  it('kind missing with nothing drawn shows the word and the message', () => {
+    const v = view(initialState(), pluginEntry(null, { state: 'failed', error: kindMissing }));
+    expect([v.state, v.glyph, v.word, v.greyed, v.content]).toEqual(['kind-missing', 'square', 'Kind missing', false, false]);
+    expect(v.lines).toEqual([{ text: KIND_MESSAGE, alert: false }]);
+  });
+
   it('dropped: announced, gone, nothing drawn', () => {
     let state = initialState();
     state = decide(state, { kind: 'sync', entry: pluginEntry('5'), session: 1, connected: true, focused: false }).state;

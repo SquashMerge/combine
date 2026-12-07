@@ -3,7 +3,7 @@
 use combined::core::check_plugin;
 use combined::model::{
     check_loader_files, file_list_text, parse_plugin_manifest, parse_strict, plugin_hash,
-    valid_param_name, valid_plugin_path, valid_settings_key, ManifestErrorKind, ParamKind,
+    valid_param_name, valid_plugin_path, valid_settings_key, KindRef, ManifestErrorKind, ParamKind,
     PluginRef, RefreshPolicy, Release, StrictJsonError,
 };
 use serde_json::{json, Value};
@@ -61,7 +61,7 @@ fn a_valid_manifest_parses_every_field() {
     assert_eq!(manifest.capabilities, ["gh", "jira-search"]);
     let issue = &manifest.panels["issue-list"];
     assert_eq!(issue.title, "Issues");
-    assert_eq!(issue.produces, "combine/issue@1");
+    assert_eq!(issue.produces.as_deref(), Some("combine/issue@1"));
     assert_eq!(issue.min_minor, 0);
     assert_eq!(issue.loader, "panels/issue-list/loader.js");
     assert_eq!(issue.refresh, RefreshPolicy::Interval { secs: 120 });
@@ -183,7 +183,8 @@ fn each_refusal_has_its_kind_and_message() {
         (with(|v| v["description"] = json!("a\nb")), Plugin,
             "description must be a string of at most 1024 bytes with no control characters".into()),
         (with(|v| { v.as_object_mut().unwrap().remove("name"); }), Schema, "name is missing".into()),
-        (with(|v| { v.as_object_mut().unwrap().remove("panels"); }), Schema, "panels is missing".into()),
+        (with(|v| { v.as_object_mut().unwrap().remove("panels"); }), Panel,
+            "a plugin declares at least one panel type or kind".into()),
         (with(|v| v["panels"] = json!([])), Schema, "panels must be an object".into()),
         (with(|v| v["name"] = json!(5)), Schema, "name must be a string".into()),
         (with(|v| v["SECRET-156"] = json!(1)), Schema,
@@ -202,7 +203,7 @@ fn each_refusal_has_its_kind_and_message() {
             "capabilities.cli[1] must be 1 to 64 bytes of a-z, 0-9 and -, starting with a letter or digit".into()),
         (with(|v| v["capabilities"] = json!({ "cli": ["gh", "x", "gh"] })), Capabilities,
             "capabilities.cli[2] repeats capabilities.cli[0]".into()),
-        (with(|v| v["panels"] = json!({})), Panel, "panels must hold 1 to 16 panel types; it holds 0".into()),
+        (with(|v| v["panels"] = json!({})), Panel, "a plugin declares at least one panel type or kind".into()),
         (with(|v| v["panels"] = json!({ "Bad": {} })), Panel,
             "panels has a name that isn't 1 to 64 bytes of a-z, 0-9 and -, starting with a letter".into()),
         (with(|v| v["panels"]["issue-list"] = json!(1)), Panel, "panels.issue-list must be an object".into()),
@@ -595,4 +596,155 @@ fn strict_parse_refuses_repeats_and_depth() {
         parse_strict(nest(33).as_bytes()),
         Err(StrictJsonError::TooDeep)
     );
+}
+
+fn kinds_plugin() -> Value {
+    json!({
+        "version": 1, "name": "acme", "release": "1.0.0", "kinds": ["list", "prs"],
+        "panels": {
+            "mine": { "title": "Mine", "kind": "acme@1/list", "loader": "l.js" },
+            "both": { "title": "Both", "kind": "acme@1/list", "loader": "l.js",
+                "reads": ["acme@1/prs", "jira@2/detail"] }
+        }
+    })
+}
+
+fn kinds_with(edit: impl FnOnce(&mut Value)) -> Value {
+    let mut value = kinds_plugin();
+    edit(&mut value);
+    value
+}
+
+fn panel_of(value: &mut Value) -> &mut Value {
+    &mut value["panels"]["mine"]
+}
+
+#[test]
+fn a_plugin_declares_kinds_and_panel_types_that_fill_them() {
+    let manifest = parse(&kinds_plugin()).unwrap();
+    assert_eq!(manifest.kinds, ["list", "prs"]);
+    let mine = &manifest.panels["mine"];
+    assert_eq!(mine.produces, None);
+    assert_eq!(mine.kind, KindRef::parse("acme@1/list"));
+    assert_eq!(mine.reads, None);
+    let both = &manifest.panels["both"];
+    assert_eq!(
+        both.reads,
+        Some(vec![
+            KindRef::parse("acme@1/prs").unwrap(),
+            KindRef::parse("jira@2/detail").unwrap()
+        ])
+    );
+    let only_kinds = kinds_with(|v| {
+        v.as_object_mut().unwrap().remove("panels");
+    });
+    assert!(parse(&only_kinds).unwrap().panels.is_empty());
+    let only_panels = with(|_| {});
+    assert!(parse(&only_panels).unwrap().kinds.is_empty());
+}
+
+#[test]
+fn each_kind_refusal_has_its_kind_and_message() {
+    use ManifestErrorKind::*;
+    let own = "acme@1/list";
+    let cases: Vec<(Value, ManifestErrorKind, String)> = vec![
+        (kinds_with(|v| v["kinds"] = json!({})), Schema, "kinds must be a list".into()),
+        (kinds_with(|v| v["kinds"] = json!(["a", 1])), Kind, "kinds must be a list of kind names".into()),
+        (kinds_with(|v| v["kinds"] = json!((0..17).map(|i| format!("k{i}")).collect::<Vec<_>>())), Kind,
+            "kinds holds 17 kinds; the limit is 16".into()),
+        (kinds_with(|v| v["kinds"] = json!(["list", "A"])), Kind,
+            "kinds[1] must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter".into()),
+        (kinds_with(|v| v["kinds"] = json!(["combine/x"])), Kind,
+            "kinds[0] must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter".into()),
+        (kinds_with(|v| v["kinds"] = json!(["list", "prs", "list"])), Kind, "kinds[2] repeats kinds[0]".into()),
+        (kinds_with(|v| v["panels"] = json!((0..17).map(|i| (format!("t{i}"), json!({}))).collect::<serde_json::Map<_, _>>())),
+            Panel, "panels holds 17 panel types; the limit is 16".into()),
+        (kinds_with(|v| { v["kinds"] = json!([]); v["panels"] = json!({}); }), Panel,
+            "a plugin declares at least one panel type or kind".into()),
+        (kinds_with(|v| panel_of(v)["produces"] = json!("combine/issue@1")), Panel,
+            "panels.mine.produces can't go with kind: a panel type that fills a kind takes its record type and paging from the kind".into()),
+        (kinds_with(|v| panel_of(v)["min_minor"] = json!(0)), Panel,
+            "panels.mine.min_minor can't go with kind: a panel type that fills a kind takes its record type and paging from the kind".into()),
+        (kinds_with(|v| panel_of(v)["paging"] = json!({})), Panel,
+            "panels.mine.paging can't go with kind: a panel type that fills a kind takes its record type and paging from the kind".into()),
+        (kinds_with(|v| panel_of(v)["columns"] = json!([])), Panel,
+            "panels.mine.columns can't go with kind: a panel type that fills a kind takes its record type and paging from the kind".into()),
+        (kinds_with(|v| panel_of(v)["x_axis"] = json!("time")), Panel,
+            "panels.mine.x_axis can't go with kind: a panel type that fills a kind takes its record type and paging from the kind".into()),
+        (with(|v| panel(v)["reads"] = json!([own])), Panel, "panels.issue-list.reads goes only with kind".into()),
+        (with(|v| { panel(v).as_object_mut().unwrap().remove("produces"); }), Panel,
+            "panels.issue-list.produces is missing".into()),
+        (kinds_with(|v| panel_of(v)["kind"] = json!("combine/x")), Panel,
+            "panels.mine.kind must be a kind reference: <plugin>@<major>/<kind>".into()),
+        (kinds_with(|v| panel_of(v)["kind"] = json!("acme@01/list")), Panel,
+            "panels.mine.kind must be a kind reference: <plugin>@<major>/<kind>".into()),
+        (kinds_with(|v| panel_of(v)["kind"] = json!(3)), Panel,
+            "panels.mine.kind must be a kind reference: <plugin>@<major>/<kind>".into()),
+        (kinds_with(|v| panel_of(v)["kind"] = json!("acme@1/other")), Panel,
+            "panels.mine.kind names acme@1/other, which this plugin's kinds don't declare".into()),
+        (kinds_with(|v| panel_of(v)["reads"] = json!([])), Panel,
+            "panels.mine.reads must be a list of 1 to 4 kind references".into()),
+        (kinds_with(|v| panel_of(v)["reads"] = json!(["a@1/a", "a@1/b", "a@1/c", "a@1/d", "a@1/e"])), Panel,
+            "panels.mine.reads must be a list of 1 to 4 kind references".into()),
+        (kinds_with(|v| panel_of(v)["reads"] = json!("acme@1/prs")), Panel,
+            "panels.mine.reads must be a list of 1 to 4 kind references".into()),
+        (kinds_with(|v| panel_of(v)["reads"] = json!(["acme@1/prs", "x"])), Panel,
+            "panels.mine.reads[1] must be a kind reference: <plugin>@<major>/<kind>".into()),
+        (kinds_with(|v| panel_of(v)["reads"] = json!(["jira@2/d", "jira@2/d"])), Panel,
+            "panels.mine.reads[1] repeats reads[0]".into()),
+        (kinds_with(|v| panel_of(v)["reads"] = json!(["acme@1/nope"])), Panel,
+            "panels.mine.reads[0] names acme@1/nope, which this plugin's kinds don't declare".into()),
+    ];
+    for (value, kind, detail) in cases {
+        assert_eq!(parse(&value), Err((kind, detail)), "{value}");
+    }
+}
+
+#[test]
+fn a_reference_to_another_major_or_plugin_isnt_own() {
+    let value = kinds_with(|v| {
+        panel_of(v)["kind"] = json!("acme@2/other");
+        panel_of(v)["reads"] = json!(["acme@2/nope", "other@1/list"]);
+    });
+    assert!(parse(&value).is_ok());
+}
+
+#[test]
+fn reads_and_on_event_refuse_together() {
+    let value = kinds_with(|v| {
+        panel_of(v)["reads"] = json!(["jira@2/detail"]);
+        panel_of(v)["refresh"] = json!({ "on_event": [{ "topic": "terminal.*" }] });
+    });
+    assert_eq!(
+        parse(&value),
+        Err((
+            ManifestErrorKind::Panel,
+            "panels.mine: a panel type can't both follow selection keys and refresh on events in M4"
+                .to_owned()
+        ))
+    );
+}
+
+#[test]
+fn a_kinds_file_is_checked_in_the_third_phase() {
+    let manifest = parse(&kinds_plugin()).unwrap();
+    let files: &[(&str, &[u8])] = &[("l.js", b"x"), ("kinds/list.json", b"{}")];
+    let error = check_loader_files(&manifest, files).unwrap_err();
+    assert_eq!(error.kind, ManifestErrorKind::Files);
+    assert_eq!(
+        error.detail,
+        "kinds[1] names no file of the plugin (kinds/prs.json)"
+    );
+    let all: &[(&str, &[u8])] = &[
+        ("l.js", b"x"),
+        ("kinds/list.json", b"{}"),
+        ("kinds/prs.json", b"{}"),
+    ];
+    assert_eq!(check_loader_files(&manifest, all), Ok(()));
+}
+
+#[test]
+fn a_panel_type_that_fills_a_kind_skips_the_produces_checks() {
+    let manifest = parse(&kinds_plugin()).unwrap();
+    assert_eq!(check_plugin(&manifest), Ok(()));
 }

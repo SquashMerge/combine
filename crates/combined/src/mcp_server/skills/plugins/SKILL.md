@@ -40,9 +40,9 @@ Rules:
 
 - `plugin.json` is at most 65,536 bytes. `version` is the file's format number, 1. The plugin's own version is `release`.
 - `name` is `[a-z][a-z0-9-]{0,31}`. `release` is `MAJOR.MINOR.PATCH`.
-- A plugin has 1 to 16 panel types and at most 64 capability labels.
+- A plugin has 0 to 16 panel types and 0 to 16 kinds (`kinds/<name>.json`), at least one of either, and at most 64 capability labels.
 - A plugin has at most 64 files of at most 204,800 bytes each, 1 MiB in all. Paths are 1 to 512 bytes, at most 8 segments deep, of `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`, and none starts with a dot.
-- `produces` is a shipped record type. `min_minor` is optional and only 0 is accepted.
+- `produces` is a shipped record type. `min_minor` is optional and only 0 is accepted. A panel type that fills a kind has `kind` (`<plugin>@<major>/<kind>`) instead of `produces`, and may follow 1 to 4 keys with `reads`.
 - A repeated key in an object is refused, and nesting is at most 32 levels.
 
 ## Capabilities
@@ -95,13 +95,13 @@ A matching event is dropped, not queued, while the panel has a run queued or run
 
 `create_panel` with `plugin` as `<plugin>@<major>/<panel type>`, and optionally `params`, `title`, `id`, `idempotency_key` and `placement`. The panel has no content and is persistent: `lifetime` "scratch" is refused with `invalid_field`. `placement` works as for any panel: the panel becomes the active tab of the tile it names, or of the first tile when it names none or a tile that is gone.
 
-Problems are reported with these codes: `plugin_missing`, `plugin_wrong_major`, `plugin_unavailable`, `lockfile_mismatch`, `lockfile_unusable`, `unknown_panel_type`, `untrusted`, `invalid_params` and `settings_unusable`.
+Problems are reported with these codes: `plugin_missing`, `plugin_wrong_major`, `plugin_unavailable`, `lockfile_mismatch`, `lockfile_unusable`, `unknown_panel_type`, `untrusted`, `invalid_params`, `settings_unusable` and `kind_missing`.
 
 Follow a plugin panel with `panel_status` and `list_panels`. `update_panel` changes only its title, and `remove_panel` deletes its folder.
 
 ## In the app
 
-The app draws a plugin panel in a tile like any other panel, with the `records` renderer: a table for rows, issues, pull requests and checks, a log for logs and a chart for series. The panel's header says its state: loading, untrusted, plugin missing, failed, current (with its age), stale or last run failed. The user closes and reopens it like any panel.
+The app draws a plugin panel in a tile like any other panel, with the `records` renderer: a table for rows, issues, pull requests and checks, a log for logs and a chart for series. The panel's header says its state: loading, untrusted, plugin missing, kind missing, failed, current (with its age), stale or last run failed. The user closes and reopens it like any panel.
 
 ## Approval
 
@@ -116,7 +116,7 @@ These are facts about who approves what.
 - An agent's `create_panel` with `plugin` earns an approval recorded as an agent's, never the user's, for its first manifest when the manifest's plugin hash is the one the call resolved and every space-settings value it reads is already approved by the user for that space. Otherwise the panel waits for the user's approval.
 - `update_panel` and a repeated `create_panel` approve nothing.
 - No tool approves a repo panel, a setting value or a plugin install. The user's approval stays with the user: an agent can't grant it or approve anything else.
-- A changed plugin, params or setting value the user has not approved makes a new manifest, which is `untrusted` until approved.
+- A changed plugin, params or setting value the user has not approved makes a new manifest, which is `untrusted` until approved. So does a change to the contract of the kind it fills, or to the key, value or schema of a kind it follows.
 
 ## Untrusted data
 

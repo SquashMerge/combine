@@ -4,10 +4,10 @@
 //! and the schema subset's load refusals copied from `core`; `tests/plugin_parity.rs` locks the
 //! two together. Pure: no I/O.
 
-use regex::Regex;
 use serde_json::Value;
 
 use crate::plugin_manifest::{ManifestError, ManifestErrorKind};
+use crate::schema_subset::load_schema;
 use crate::strict_json::StrictValue;
 
 /// The most triggers one panel type's `on_event` holds.
@@ -36,32 +36,6 @@ const BUILT_IN_TOPICS: [&str; 14] = [
     "panel.removed",
     "panel.pinned",
     "layout.changed",
-];
-
-/// The keywords a trigger schema may use.
-const SCHEMA_KEYWORDS: [&str; 18] = [
-    "type",
-    "properties",
-    "required",
-    "additionalProperties",
-    "enum",
-    "const",
-    "default",
-    "title",
-    "description",
-    "minLength",
-    "maxLength",
-    "minimum",
-    "maximum",
-    "pattern",
-    "format",
-    "items",
-    "minItems",
-    "maxItems",
-];
-
-const TYPE_NAMES: [&str; 7] = [
-    "object", "array", "string", "integer", "number", "boolean", "null",
 ];
 
 /// One `refresh.on_event` entry: a topic pattern, and for `agent/` topics the JSON Schema the
@@ -239,151 +213,6 @@ pub fn check_on_event(t: &str, triggers: &[EventTrigger]) -> Result<(), Manifest
                     "{at}.schema must have \"type\": \"object\" at its root: an event payload is a JSON object"
                 )));
             }
-        }
-    }
-    Ok(())
-}
-
-fn child(pointer: &str, segment: &str) -> String {
-    let mut out = String::with_capacity(pointer.len() + segment.len() + 1);
-    out.push_str(pointer);
-    out.push('/');
-    for c in segment.chars() {
-        match c {
-            '~' => out.push_str("~0"),
-            '/' => out.push_str("~1"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn bad_value(pointer: &str, keyword: &str) -> (String, String) {
-    (
-        pointer.to_owned(),
-        format!("{keyword} has a value the subset refuses"),
-    )
-}
-
-/// Loads a schema as `combined`'s `Schema::from_value` does and keeps only the refusal: the
-/// pointer of the node that failed and the refusal's text.
-fn load_schema(node: &Value, pointer: &str) -> Result<(), (String, String)> {
-    let Value::Object(map) = node else {
-        return Err((pointer.to_owned(), "isn't an object".to_owned()));
-    };
-    if map.contains_key("$ref") {
-        return Err((
-            pointer.to_owned(),
-            "$ref isn't in the schema subset".to_owned(),
-        ));
-    }
-    let mut keys: Vec<&String> = map.keys().collect();
-    keys.sort();
-    if let Some(key) = keys
-        .iter()
-        .find(|key| !SCHEMA_KEYWORDS.contains(&key.as_str()))
-    {
-        return Err((
-            pointer.to_owned(),
-            format!("{key} isn't in the schema subset"),
-        ));
-    }
-    for key in keys {
-        let value = &map[key];
-        match key.as_str() {
-            "type" => {
-                let names: Option<Vec<&str>> = match value {
-                    Value::String(name) => Some(vec![name.as_str()]),
-                    Value::Array(names) if !names.is_empty() => {
-                        names.iter().map(Value::as_str).collect()
-                    }
-                    _ => None,
-                };
-                let distinct = names.as_ref().is_some_and(|names| {
-                    names.iter().all(|name| TYPE_NAMES.contains(name))
-                        && names
-                            .iter()
-                            .enumerate()
-                            .all(|(at, name)| !names[..at].contains(name))
-                });
-                if !distinct {
-                    return Err(bad_value(pointer, "type"));
-                }
-            }
-            "properties" => {
-                let Value::Object(properties) = value else {
-                    return Err(bad_value(pointer, "properties"));
-                };
-                let mut names: Vec<&String> = properties.keys().collect();
-                names.sort();
-                for name in names {
-                    let at = child(&child(pointer, "properties"), name);
-                    load_schema(&properties[name], &at)?;
-                }
-            }
-            "required" => {
-                let names: Option<Vec<&str>> = match value {
-                    Value::Array(names) => names.iter().map(Value::as_str).collect(),
-                    _ => None,
-                };
-                let distinct = names.as_ref().is_some_and(|names| {
-                    names
-                        .iter()
-                        .enumerate()
-                        .all(|(at, name)| !names[..at].contains(name))
-                });
-                if !distinct {
-                    return Err(bad_value(pointer, "required"));
-                }
-            }
-            "additionalProperties" => {
-                if value != &Value::Bool(false) {
-                    return Err(bad_value(pointer, "additionalProperties"));
-                }
-            }
-            "enum" => {
-                if !value.as_array().is_some_and(|items| !items.is_empty()) {
-                    return Err(bad_value(pointer, "enum"));
-                }
-            }
-            "title" | "description" => {
-                if !value.is_string() {
-                    return Err(bad_value(pointer, key));
-                }
-            }
-            "minLength" | "maxLength" | "minItems" | "maxItems" => {
-                if value.as_u64().is_none() {
-                    return Err(bad_value(pointer, key));
-                }
-            }
-            "minimum" | "maximum" => {
-                if !value.is_number() {
-                    return Err(bad_value(pointer, key));
-                }
-            }
-            "pattern" => {
-                let Value::String(pattern) = value else {
-                    return Err(bad_value(pointer, "pattern"));
-                };
-                Regex::new(pattern).map_err(|error| {
-                    (
-                        pointer.to_owned(),
-                        format!("pattern doesn't compile: {error}"),
-                    )
-                })?;
-            }
-            "format" => {
-                if !matches!(value.as_str(), Some("date-time" | "uri")) {
-                    return Err(bad_value(pointer, "format"));
-                }
-            }
-            "items" => {
-                if value.is_array() {
-                    return Err(bad_value(pointer, "items"));
-                }
-                load_schema(value, &child(pointer, "items"))?;
-            }
-            _ => {}
         }
     }
     Ok(())

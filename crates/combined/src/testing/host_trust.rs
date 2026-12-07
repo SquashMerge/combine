@@ -96,6 +96,17 @@ impl FixedHostTrust {
                     .map(|(path, text)| ((*path).to_string(), Arc::<str>::from(*text)))
             })
             .collect();
+        let kinds = manifest
+            .kinds
+            .iter()
+            .filter_map(|name| {
+                let path = format!("kinds/{name}.json");
+                files
+                    .iter()
+                    .find(|(file, _)| *file == path)
+                    .map(|(_, text)| (name.clone(), Arc::<[u8]>::from(text.as_bytes())))
+            })
+            .collect();
         let install = PluginInstall {
             scope,
             name: manifest.name.clone(),
@@ -107,6 +118,7 @@ impl FixedHostTrust {
             manifest,
             hash: hash.clone(),
             loaders,
+            kinds,
         });
         let (file, mut plugins) = {
             let state = self.state();
@@ -127,6 +139,16 @@ impl FixedHostTrust {
         });
         self.set(file, plugins);
         hash
+    }
+
+    /// Removes the install of the plugin `name` in `scope` from the loaded plugins, as an
+    /// uninstall does; the trust file keeps its record.
+    pub fn uninstall(&self, scope: &Scope, name: &str) {
+        self.update(|state| {
+            let mut plugins = (*state.snapshot.plugins).clone();
+            plugins.retain(|plugin| plugin.install.scope != *scope || plugin.install.name != name);
+            state.snapshot.plugins = Arc::new(plugins);
+        });
     }
 
     /// Makes every install of `hash` unavailable for `reason`.

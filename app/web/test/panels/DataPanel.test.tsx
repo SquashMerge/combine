@@ -225,6 +225,27 @@ describe('DataPanel', () => {
     expect(status.getAttribute('role')).toBe('status');
   });
 
+  it('keeps the last good result greyed when a kind is missing', async () => {
+    const message = "This panel fills acme@1/x, which isn't installed on this host: the plugin acme isn't installed";
+    const { port, section, rerender } = mount(pluginEntry('5'));
+    await waitFor(() => expect(port.resultSends).toHaveLength(1));
+    act(() => port.resultSends[0]?.resolve(resultContent('5')));
+    await waitFor(() => expect(state(section())).toBe('current'));
+    rerender(
+      pluginEntry('5', {
+        state: 'failed',
+        error: { code: 'kind_missing', message, line: null, column: null, snippet: null },
+        announce: { mark: 'failed' },
+      }),
+    );
+    expect(state(section())).toBe('kind-missing');
+    expect(section().textContent).toContain('Kind missing');
+    expect(section().textContent).toContain(message);
+    const content = section().querySelector('.data-panel-content') as HTMLElement;
+    expect(content.getAttribute('data-greyed')).toBe('true');
+    expect(content.hidden).toBe(false);
+  });
+
   it('keeps the last good result greyed when the last run failed', async () => {
     const { port, section, rerender } = mount(pluginEntry('5'));
     await waitFor(() => expect(port.resultSends).toHaveLength(1));

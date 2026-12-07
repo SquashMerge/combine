@@ -321,6 +321,7 @@ fn install_shows_files_capabilities_and_the_plugin_hash_then_records() {
   panel types:
     issue-list: combine/issue@1, loader panels/issue-list/loader.js, refresh every 120 s
       params: jql (string, default), limit (integer, default), project (string, setting jira.project, required)
+  kinds: none
   capabilities: cli jira-search
   plugin hash: {hash}
 ",
@@ -423,6 +424,7 @@ fn reinstall_shows_the_change() {
   params: issue-list changed
     was: {{\"additionalProperties\":false,\"properties\":{{\"jql\":{{\"default\":\"x\",\"type\":\"string\"}},\"limit\":{{\"default\":100,\"type\":\"integer\"}},\"project\":{{\"type\":\"string\",\"x-combine-setting\":\"jira.project\"}}}},\"required\":[\"project\"],\"type\":\"object\"}}
     now: {{\"additionalProperties\":false,\"properties\":{{\"limit\":{{\"default\":100,\"maximum\":500,\"type\":\"integer\"}},\"project\":{{\"type\":\"string\",\"x-combine-setting\":\"jira.project\"}}}},\"required\":[\"project\"],\"type\":\"object\"}}
+  kinds: unchanged
   capabilities: + cli jq; - cli jira-search
   plugin hash: {before} -> {after}
 ",
@@ -684,6 +686,52 @@ fn install_refuses_the_on_event_checks_and_the_reserved_name() {
         assert!(confirm.shown.is_empty());
     }
     assert!(!scene.cfg().exists());
+}
+
+const KIND_FILE: &str = r#"{"version":1,"title":"Acme list","record":"combine/issue@1","view":{}}"#;
+
+fn kinds_plugin(name: &str) -> String {
+    format!(
+        r#"{{"version":1,"name":"{name}","release":"1.0.0","kinds":["list"],"panels":{{"mine":{{"title":"Mine","kind":"{name}@1/list","loader":"l.js","reads":["jira@2/detail"]}}}}}}"#
+    )
+}
+
+#[test]
+fn install_refuses_a_kind_under_combine() {
+    let scene = Scene::new();
+    scene.write("l.js", LOADER);
+    scene.write("kinds/list.json", KIND_FILE);
+    scene.write("plugin.json", &kinds_plugin("combine"));
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(
+        outcome.err,
+        format!(
+            "combine: {}/plugin.json can't be used (plugin): name combine is reserved for Combine's built-in panel types\n",
+            scene.plugin().display()
+        )
+    );
+    assert_eq!(outcome.code, 1);
+    assert!(confirm.shown.is_empty());
+    assert!(!scene.cfg().exists());
+}
+
+#[test]
+fn install_shows_a_kind_panel_type_with_the_kinds_it_fills_and_follows() {
+    let scene = Scene::new();
+    scene.write("l.js", LOADER);
+    scene.write("kinds/list.json", KIND_FILE);
+    scene.write("plugin.json", &kinds_plugin("acme"));
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert!(
+        confirm.shown[0].contains(
+            "    mine: fills acme@1/list, follows jira@2/detail, loader l.js, refresh on request\n"
+        ),
+        "{}",
+        confirm.shown[0]
+    );
 }
 
 #[test]
@@ -1039,5 +1087,226 @@ fn a_trust_file_that_is_a_fifo_fails_without_blocking() {
             )
         )),
         "the install waited on a FIFO with no writer"
+    );
+}
+
+fn kinds_scene(manifest: &str, kinds: &[(&str, &str)]) -> Scene {
+    let scene = Scene::new();
+    scene.write("l.js", LOADER);
+    scene.write("plugin.json", manifest);
+    for (name, text) in kinds {
+        scene.write(&format!("kinds/{name}.json"), text);
+    }
+    scene
+}
+
+fn acme(kinds: &str, reads: &str) -> String {
+    format!(
+        r#"{{"version":1,"name":"acme","release":"1.0.0","kinds":{kinds},"panels":{{"mine":{{"title":"Mine","kind":"acme@1/list","loader":"l.js"{reads}}}}}}}"#
+    )
+}
+
+fn setting(key: &str, schema: &str) -> String {
+    format!(
+        r#"{{"version":1,"title":"K","record":"combine/issue@1","selection":{{"sets":"{key}","value":"/ref","schema":{schema}}},"view":{{}}}}"#
+    )
+}
+
+fn refused_with(scene: &Scene, detail: &str) {
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(
+        outcome.err,
+        format!(
+            "combine: {}/plugin.json can't be used ({detail}\n",
+            scene.plugin().display()
+        )
+    );
+    assert_eq!(outcome.code, 1);
+    assert!(confirm.shown.is_empty());
+    assert!(!scene.cfg().exists());
+}
+
+#[test]
+fn install_refuses_bad_reads() {
+    let list = setting("selected_issue", r#"{"type":"object"}"#);
+    let twin = setting("selected_issue", r#"{"type":"object"}"#);
+    let plain = r#"{"version":1,"title":"Plain","record":"combine/issue@1","view":{}}"#;
+    let scene = kinds_scene(
+        &acme(r#"["list","plain"]"#, r#","reads":["acme@1/plain"]"#),
+        &[("list", &list), ("plain", plain)],
+    );
+    refused_with(
+        &scene,
+        "panel): panels.mine.reads[0] names acme@1/plain, whose kind sets no key",
+    );
+    let scene = kinds_scene(
+        &acme(
+            r#"["list","twin","other"]"#,
+            r#","reads":["acme@1/twin","acme@1/other"]"#,
+        ),
+        &[
+            ("list", &list),
+            ("twin", &twin),
+            ("other", &setting("selected_issue", r#"{"type":"object"}"#)),
+        ],
+    );
+    refused_with(
+        &scene,
+        "panel): panels.mine.reads[1] names acme@1/other, which sets selected_issue as reads[0] does",
+    );
+    let scene = kinds_scene(
+        &acme(r#"["list","clash"]"#, ""),
+        &[
+            ("list", &list),
+            ("clash", &setting("selected_issue", r#"{"type":"string"}"#)),
+        ],
+    );
+    refused_with(
+        &scene,
+        "kind): the kinds acme/list and acme/clash set selected_issue with different selection.schema",
+    );
+    let scene = kinds_scene(
+        &acme(r#"["list"]"#, ""),
+        &[("list", r#"{"version":1,"title":"K"}"#)],
+    );
+    refused_with(&scene, "kind): the kind acme/list needs /record");
+}
+
+#[test]
+fn kind_files_count_toward_the_plugin_caps() {
+    let list = setting("selected_issue", r#"{"type":"object"}"#);
+    let scene = kinds_scene(&acme(r#"["list"]"#, ""), &[("list", &list)]);
+    // plugin.json, l.js, kinds/list.json and the loader Scene::new() wrote: 4 files.
+    for n in 0..60 {
+        fs::write(scene.plugin().join(format!("f{n}.js")), "x").unwrap();
+    }
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+
+    let scene = kinds_scene(&acme(r#"["list"]"#, ""), &[("list", &list)]);
+    for n in 0..61 {
+        fs::write(scene.plugin().join(format!("f{n}.js")), "x").unwrap();
+    }
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 1);
+    assert!(
+        outcome.err.contains("the plugin holds more than 64 files"),
+        "{}",
+        outcome.err
+    );
+
+    let big = format!(r#"{{"version":1,"title":"{}"}}"#, "x".repeat(204_800));
+    let scene = kinds_scene(&acme(r#"["list"]"#, ""), &[("list", &big)]);
+    let outcome = scene.install(None, &mut Scripted::answering(true));
+    assert_eq!(outcome.code, 1);
+    assert!(
+        outcome.err.contains(&format!(
+            "kinds/list.json is {} bytes; a plugin file is at most 204800",
+            big.len()
+        )),
+        "{}",
+        outcome.err
+    );
+}
+
+fn contract_hash(text: &str) -> String {
+    let id = combine_cli::kinds::KindId::new("acme", "k").unwrap();
+    combine_cli::kinds::parse_kind(id, 1, text.as_bytes())
+        .unwrap()
+        .contract_hash()
+        .to_owned()
+}
+
+const DETAIL: &str = r#"{"version":1,"title":"Detail","record":"combine/issue@1","selection":{"reads":"selected_issue"},"view":{}}"#;
+const OWN: &str = r#"{"version":1,"title":"Own","record":{"type":"object"},"paging":{"mode":"append","key":"/id"},"view":{}}"#;
+const BOTH: &str = r#"{"version":1,"title":"Both","record":"combine/pull_request@1","selection":{"sets":"selected_pr","value":"/ref","schema":{"type":"object"},"reads":"selected_issue"},"view":{}}"#;
+
+#[test]
+fn install_shows_each_kind() {
+    let list = setting("selected_issue", r#"{"type":"object"}"#);
+    let scene = kinds_scene(
+        &acme(r#"["list","detail","own","both"]"#, ""),
+        &[
+            ("list", &list),
+            ("detail", DETAIL),
+            ("own", OWN),
+            ("both", BOTH),
+        ],
+    );
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    let expected = format!(
+        "  kinds:
+    acme/both: record combine/pull_request@1, selection sets selected_pr at /ref and reads selected_issue, paging none, contract hash {both}
+    acme/detail: record combine/issue@1, selection reads selected_issue, paging none, contract hash {detail}
+    acme/list: record combine/issue@1, selection sets selected_issue at /ref, paging none, contract hash {list}
+    acme/own: record own schema, selection none, paging append /id, contract hash {own}
+  capabilities: none
+",
+        both = contract_hash(BOTH),
+        detail = contract_hash(DETAIL),
+        list = contract_hash(&list),
+        own = contract_hash(OWN),
+    );
+    assert!(confirm.shown[0].contains(&expected), "{}", confirm.shown[0]);
+}
+
+#[test]
+fn a_reinstall_shows_the_kinds_added_and_removed() {
+    let list = setting("selected_issue", r#"{"type":"object"}"#);
+    let scene = kinds_scene(
+        &acme(r#"["list","detail"]"#, ""),
+        &[("list", &list), ("detail", DETAIL)],
+    );
+    assert_eq!(scene.install(None, &mut Scripted::answering(true)).code, 0);
+    scene.write("plugin.json", &acme(r#"["list","own"]"#, ""));
+    scene.write("kinds/own.json", OWN);
+    fs::remove_file(scene.plugin().join("kinds/detail.json")).unwrap();
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert!(
+        confirm.shown[0].contains("  kinds: + own; - detail\n  capabilities: unchanged\n"),
+        "{}",
+        confirm.shown[0]
+    );
+    assert!(!confirm.shown[0].contains("contract changed"));
+}
+
+#[test]
+fn a_reinstall_marks_every_kind_whose_contract_changed() {
+    let list = setting("selected_issue", r#"{"type":"object"}"#);
+    let scene = kinds_scene(
+        &acme(r#"["list","own","detail"]"#, ""),
+        &[("list", &list), ("own", OWN), ("detail", DETAIL)],
+    );
+    assert_eq!(scene.install(None, &mut Scripted::answering(true)).code, 0);
+    // list: its schema changes (a key change); own: its paging changes; detail: only its title.
+    let changed = setting(
+        "selected_issue",
+        r#"{"type":"object","properties":{"a":{"type":"string"}}}"#,
+    );
+    scene.write("kinds/list.json", &changed);
+    scene.write("kinds/own.json", &OWN.replace("append", "snapshot"));
+    scene.write("kinds/detail.json", &DETAIL.replace("Detail", "Details"));
+    scene.write(
+        "plugin.json",
+        &acme(r#"["list","own","detail"]"#, "").replace("1.0.0", "1.1.0"),
+    );
+    let mut confirm = Scripted::answering(true);
+    let outcome = scene.install(None, &mut confirm);
+    assert_eq!(outcome.code, 0, "{}", outcome.err);
+    assert!(
+        confirm.shown[0].contains(
+            "  kinds: unchanged
+  kind acme/list: contract changed; panels of other plugins that fill it or follow its key need approval again
+  kind acme/own: contract changed; panels of other plugins that fill it need approval again
+  capabilities: unchanged
+"
+        ),
+        "{}",
+        confirm.shown[0]
     );
 }

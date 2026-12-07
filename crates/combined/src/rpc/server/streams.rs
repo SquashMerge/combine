@@ -349,7 +349,7 @@ impl StreamWorld for ServerWorld<'_> {
     }
 
     fn last_good(&self, key: &StreamKey) -> Option<u64> {
-        self.scheduler.last_good_id(&key.space, key.panel.as_str())
+        self.scheduler.streamable_id(&key.space, key.panel.as_str())
     }
 
     fn approves(&self, spec: &StreamSpec) -> bool {

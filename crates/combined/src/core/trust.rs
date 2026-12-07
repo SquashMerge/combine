@@ -3,16 +3,20 @@
 //! over trust.json and the reasons a panel doesn't run. Pure: no I/O.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use super::canonical::{canonical_json, sha256_hex};
+use super::kinds::Kind;
 use super::params::{compact_json, ParamLevel, ParamResolution, ResolvedParam};
 use super::plugins::Resolved;
-use crate::model::{ContentHash, ManifestApproval, Origin, Release, Scope, TrustFile};
+use super::records::PagingMode;
+use crate::model::{ContentHash, KindRef, ManifestApproval, Origin, Release, Scope, TrustFile};
 
 /// The one execution manifest version.
-pub const EXECUTION_MANIFEST_VERSION: u64 = 1;
+pub const EXECUTION_MANIFEST_VERSION: u64 = 2;
 /// The most earlier approvals [`TrustView::value_derived_approval`] tries.
 pub const VALUE_DERIVE_CANDIDATES_MAX: usize = 16;
 
@@ -28,6 +32,7 @@ pub enum ProblemCode {
     SettingsUnusable,
     InvalidParams,
     Untrusted,
+    KindMissing,
 }
 
 impl ProblemCode {
@@ -43,6 +48,7 @@ impl ProblemCode {
             ProblemCode::SettingsUnusable => "settings_unusable",
             ProblemCode::InvalidParams => "invalid_params",
             ProblemCode::Untrusted => "untrusted",
+            ProblemCode::KindMissing => "kind_missing",
         }
     }
 }
@@ -83,8 +89,114 @@ impl Problem {
     }
 }
 
+/// The kind a panel type fills, as the manifest holds it: everything that decides how the
+/// panel's records are checked and which selection it sets. A kind's view and title are
+/// outside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestKind {
+    /// `<plugin>/<kind>`.
+    pub id: String,
+    pub major: u32,
+    /// The kind's contract hash.
+    pub contract: String,
+    /// The kind file's `record`: a registry record type's name or a schema object.
+    pub record: Value,
+    /// The kind file's `selection` member as written, when it has one.
+    pub selection: Option<Value>,
+    /// The kind's paging as (mode, key).
+    pub paging: Option<(String, String)>,
+}
+
+impl ManifestKind {
+    /// The manifest's view of `kind`.
+    pub fn of(kind: &Kind) -> ManifestKind {
+        let member = |name: &str| kind.definition().get(name).cloned();
+        ManifestKind {
+            id: kind.id().to_string(),
+            major: kind.major(),
+            contract: kind.contract_hash().to_owned(),
+            record: member("record").unwrap_or(Value::Null),
+            selection: member("selection"),
+            paging: kind.paging().map(|paging| {
+                let mode = match paging.mode {
+                    PagingMode::Append => "append",
+                    PagingMode::Snapshot => "snapshot",
+                };
+                (mode.to_owned(), paging.key.clone())
+            }),
+        }
+    }
+}
+
+/// One selection key a panel reads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ManifestRead {
+    /// The filled kind's own default read: `selection.reads` of the kind file.
+    Default { key: String },
+    /// A kind the panel type names in `reads`: the key it sets, the pointer of the value it
+    /// sets there and that value's schema.
+    Reference {
+        key: String,
+        /// The reference as the panel type wrote it.
+        kind: String,
+        value: String,
+        schema: Value,
+    },
+}
+
+impl ManifestRead {
+    /// The read of the key the kind `kind` sets, for the reference `r`; none when the kind sets
+    /// no key.
+    pub fn reference(r: &KindRef, kind: &Kind) -> Option<ManifestRead> {
+        let selection = kind.selection()?;
+        Some(ManifestRead::Reference {
+            key: selection.sets()?.to_owned(),
+            kind: r.to_string(),
+            value: selection.value()?.to_owned(),
+            schema: kind.definition().get("selection")?.get("schema")?.clone(),
+        })
+    }
+
+    /// The read of the key the kind's own selection reads; none when it reads none.
+    pub fn default_of(kind: &Kind) -> Option<ManifestRead> {
+        Some(ManifestRead::Default {
+            key: kind.selection()?.reads()?.to_owned(),
+        })
+    }
+}
+
+/// The kinds a plugin panel's manifest holds: the kind its panel type fills and the keys it
+/// reads, in the panel type's order.
+#[derive(Debug, Clone)]
+pub struct PanelKinds {
+    pub filled: Option<Arc<Kind>>,
+    pub reads: Vec<ManifestRead>,
+}
+
+impl PanelKinds {
+    /// A panel type that fills no kind and reads no key.
+    pub fn none() -> PanelKinds {
+        PanelKinds {
+            filled: None,
+            reads: Vec::new(),
+        }
+    }
+}
+
+/// What decides whether a panel runs again: the manifest hash, and the filled kind's hash when
+/// the panel fills one.
+pub fn input_hash(manifest_hash: &str, kind_hash: Option<&str>) -> String {
+    match kind_hash {
+        None => manifest_hash.to_owned(),
+        Some(kind_hash) => sha256_hex(&format!("{manifest_hash}\n{kind_hash}")),
+    }
+}
+
 /// The normalized manifest of one plugin panel: everything that decides what its loader runs
 /// and what it may reach. A title, a placement and a panel ID are outside it.
+///
+/// Its canonical text is version 2 (SPEC.md, Security model): `capabilities.mcp` is always
+/// empty until the MCP capability labels land.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExecutionManifest {
     pub space: String,
@@ -100,15 +212,20 @@ pub struct ExecutionManifest {
     pub params: BTreeMap<String, Value>,
     /// The space settings values the resolution read.
     pub settings: BTreeMap<String, Value>,
+    /// The kind the panel type fills, when it fills one.
+    pub kind: Option<ManifestKind>,
+    /// The selection keys the panel reads, in order.
+    pub reads: Vec<ManifestRead>,
 }
 
 impl ExecutionManifest {
-    /// The manifest of a panel in `space` whose plugin resolved to `resolved` and whose
-    /// parameters resolved to `resolution`.
+    /// The manifest of a panel in `space` whose plugin resolved to `resolved`, whose parameters
+    /// resolved to `resolution` and whose kinds resolved to `kinds`.
     pub fn from_resolution(
         space: &str,
         resolved: &Resolved<'_>,
         resolution: &ParamResolution,
+        kinds: &PanelKinds,
     ) -> ExecutionManifest {
         let manifest = &resolved.plugin.manifest;
         let paging = resolved.panel_type.paging.as_ref().and_then(|paging| {
@@ -130,6 +247,8 @@ impl ExecutionManifest {
                 .map(|param| (param.name.clone(), param.value.clone()))
                 .collect(),
             settings: resolution.settings_read.clone(),
+            kind: kinds.filled.as_deref().map(ManifestKind::of),
+            reads: kinds.reads.clone(),
         }
     }
 
@@ -137,20 +256,60 @@ impl ExecutionManifest {
     pub fn canonical_json(&self) -> String {
         let text = |value: &str| serde_json::to_string(value).unwrap_or_default();
         let capabilities: Vec<String> = self.capabilities.iter().map(|label| text(label)).collect();
-        let paging = match &self.paging {
+        let paging = |paging: &Option<(String, String)>| match paging {
             Some((mode, key)) => format!("{{\"key\":{},\"mode\":{}}}", text(key), text(mode)),
             None => "null".to_owned(),
         };
+        let kind = match &self.kind {
+            Some(kind) => format!(
+                "{{\"contract\":{},\"id\":{},\"major\":{},\"paging\":{},\"record\":{},\"selection\":{}}}",
+                text(&kind.contract),
+                text(&kind.id),
+                kind.major,
+                paging(&kind.paging),
+                canonical_json(&kind.record),
+                kind.selection
+                    .as_ref()
+                    .map_or("null".to_owned(), canonical_json),
+            ),
+            None => "null".to_owned(),
+        };
+        let reads: Vec<String> = self
+            .reads
+            .iter()
+            .map(|read| match read {
+                ManifestRead::Default { key } => {
+                    format!(
+                        "{{\"key\":{},\"kind\":null,\"schema\":null,\"value\":null}}",
+                        text(key)
+                    )
+                }
+                ManifestRead::Reference {
+                    key,
+                    kind,
+                    value,
+                    schema,
+                } => format!(
+                    "{{\"key\":{},\"kind\":{},\"schema\":{},\"value\":{}}}",
+                    text(key),
+                    text(kind),
+                    canonical_json(schema),
+                    text(value),
+                ),
+            })
+            .collect();
         format!(
-            "{{\"capabilities\":{{\"cli\":[{}]}},\"paging\":{},\"panel_type\":{},\"params\":{},\"plugin\":{{\"hash\":{},\"name\":{},\"release\":{},\"scope\":{}}},\"selection\":null,\"settings\":{},\"space\":{},\"version\":{}}}",
+            "{{\"capabilities\":{{\"cli\":[{}],\"mcp\":[]}},\"kind\":{},\"paging\":{},\"panel_type\":{},\"params\":{},\"plugin\":{{\"hash\":{},\"name\":{},\"release\":{},\"scope\":{}}},\"reads\":[{}],\"settings\":{},\"space\":{},\"version\":{}}}",
             capabilities.join(","),
-            paging,
+            kind,
+            paging(&self.paging),
             text(&self.panel_type),
             compact_json(&self.params),
             text(&self.plugin_hash),
             text(&self.plugin_name),
             text(&self.plugin_release.to_string()),
             text(self.scope.as_str()),
+            reads.join(","),
             compact_json(&self.settings),
             text(&self.space),
             EXECUTION_MANIFEST_VERSION,

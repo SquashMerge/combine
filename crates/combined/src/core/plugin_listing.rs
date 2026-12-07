@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use super::kinds::{find_kind, KindIndex};
 use super::plugins::{chosen_install, usable_install, Availability, LockInput};
 use crate::model::{ParamSchema, Release, Scope};
 use crate::ports::LoadedPlugin;
@@ -61,7 +62,15 @@ pub struct SpaceListing {
     pub settings: SettingsView,
 }
 
-fn types_of(loaded: &LoadedPlugin) -> Vec<ListedType> {
+/// The panel types of `loaded`. A type that fills a kind `produces` that kind's record type as
+/// `space` resolves it, else the kind's reference text.
+fn types_of(
+    loaded: &LoadedPlugin,
+    space: &str,
+    plugins: &[LoadedPlugin],
+    lock: &LockInput<'_>,
+    kinds: &KindIndex,
+) -> Vec<ListedType> {
     let Ok(plugin) = &loaded.approved else {
         return Vec::new();
     };
@@ -75,7 +84,19 @@ fn types_of(loaded: &LoadedPlugin) -> Vec<ListedType> {
             reference: format!("{name}@{major}/{panel_type}"),
             panel_type: panel_type.clone(),
             title: panel.title.clone(),
-            produces: panel.produces.clone(),
+            produces: match (&panel.produces, &panel.kind) {
+                (Some(produces), _) => produces.clone(),
+                (None, Some(reference)) => find_kind(
+                    reference,
+                    (plugin, &loaded.install),
+                    space,
+                    plugins,
+                    lock,
+                    kinds,
+                )
+                .map_or_else(|_| reference.to_string(), |kind| kind.record_type_name()),
+                (None, None) => String::new(),
+            },
             params: panel.params.clone(),
         })
         .collect()
@@ -106,11 +127,12 @@ fn listed(
 /// The plugins `space` can place, sorted by name and major: for each (name, major) the host
 /// installs or the space's own project installs, the project's winning as `resolve` chooses it.
 /// A plugin the lockfile can't be checked against is `lockfile_unusable`, and its types are listed
-/// when its files loaded.
+/// when its files loaded. A kind panel type's `produces` comes from `kinds`.
 pub fn list_plugins(
     space: &str,
     plugins: &[LoadedPlugin],
     lock: &LockInput<'_>,
+    kinds: &KindIndex,
 ) -> Vec<ListedPlugin> {
     let offered: BTreeSet<(&str, u32)> = plugins
         .iter()
@@ -130,7 +152,7 @@ pub fn list_plugins(
                     loaded,
                     ListedAvailability::LockfileUnusable,
                     Some(message),
-                    types_of(loaded),
+                    types_of(loaded, space, plugins, lock, kinds),
                 );
             }
             match usable_install(loaded, lock) {
@@ -138,7 +160,7 @@ pub fn list_plugins(
                     loaded,
                     ListedAvailability::Available,
                     None,
-                    types_of(loaded),
+                    types_of(loaded, space, plugins, lock, kinds),
                 ),
                 Err(stopped) => {
                     let (availability, problem) = *stopped;
@@ -147,7 +169,7 @@ pub fn list_plugins(
                             loaded,
                             ListedAvailability::LockfileMismatch,
                             Some(problem.message),
-                            types_of(loaded),
+                            types_of(loaded, space, plugins, lock, kinds),
                         ),
                         _ => listed(
                             loaded,

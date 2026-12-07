@@ -376,6 +376,46 @@ fn a_broken_plugin_stops_running(era: Era) {
 
 both_eras!(a_broken_plugin_stops_running);
 
+const KIND_OWNER: &str = r#"{"version":1,"name":"acme","release":"1.0.0","kinds":["list"],
+"panels":{"issues":{"title":"Issues","produces":"combine/issue@1","loader":"l.js"}}}"#;
+const KIND_FILE: &str = r#"{"version":1,"title":"List","record":"combine/issue@1","selection":{"sets":"selected_issue","value":"/ref","schema":{"type":"object"}},"view":{}}"#;
+const KIND_FILLER: &str = r#"{"version":1,"name":"zed","release":"1.0.0",
+"panels":{"fills":{"title":"Fills","kind":"acme@1/list","loader":"l.js"}}}"#;
+
+fn panel_status_shows_kind_missing_with_the_last_good_marked_failed(era: Era) {
+    let mut world = World::start(era);
+    world.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", KIND_OWNER),
+            ("l.js", LOADER),
+            ("kinds/list.json", KIND_FILE),
+        ],
+    );
+    world.trust.install(
+        Scope::Host,
+        &[("plugin.json", KIND_FILLER), ("l.js", LOADER)],
+    );
+    world.panel("k1", &panel_json("zed@1/fills"));
+    world.approve("k1");
+    assert!(world.engine.wait_for_runs(1));
+    world.finish_ok(0);
+    world.wait_state("k1", "validated");
+
+    world.trust.uninstall(&Scope::Host, "acme");
+    let missing = world.wait_state("k1", "failed");
+    assert_eq!(missing["problem"]["code"], "kind_missing");
+    assert_eq!(
+        missing["problem"]["message"],
+        "This panel fills acme@1/list, which isn't installed on this host: the plugin acme isn't installed"
+    );
+    assert_eq!(missing["run"]["last_good"]["mark"], "failed");
+    quiet();
+    assert_eq!(world.engine.runs(), 1, "a kind_missing panel runs nothing");
+}
+
+both_eras!(panel_status_shows_kind_missing_with_the_last_good_marked_failed);
+
 fn each_state_reaches_both_tools(era: Era) {
     let mut world = World::start(era);
     let check = |world: &mut World, id: &str, state: &str, avail: &Value, code: &Value| {
