@@ -4,7 +4,8 @@ import type { BackendView } from '../../src/model/hosts';
 import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import { ACTIVE_TERMINAL_TAB, type TerminalTabsContext } from '../../src/model/terminalTabs';
-import { TileTree } from '../../src/shell/TileTree';
+import { FocusRequest } from '../../src/panels/focusRequest';
+import { type TerminalFocus, TileTree } from '../../src/shell/TileTree';
 import { fakeXtermFactory } from '../support/fakeXterm';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import {
@@ -67,6 +68,8 @@ interface Handlers {
   onCloseTab?: (tile: string, panel: string) => void;
   onSelectActiveTerminal?: (terminal: string) => void;
   onRepinTerminal?: (previous: string, terminal: string, tile: string) => void;
+  onPickTerminal?: (tile: string, terminal: TermId, repin: boolean) => void;
+  focusTarget?: TerminalFocus | null;
 }
 
 function tree(
@@ -517,5 +520,103 @@ describe('TileTree terminal tabs', () => {
       port.streams[1]?.commands('attach').flatMap((command) => (command.op === 'attach' ? [command.terminal] : [])),
     ).toEqual(['term-2' as TermId]);
     expect(screen.getAllByTestId('terminal-panel')).toHaveLength(1);
+  });
+});
+
+describe('TileTree terminal focus (#295)', () => {
+  const term = (id: string) => id as TermId;
+
+  /** Each stream's attach answers and its `started` creates an instance. */
+  async function goLive(port: MemoryTerminalPort): Promise<void> {
+    act(() => {
+      port.streams.forEach((stream, index) => {
+        stream.emit(attachedEvent(1, 7 + index));
+        stream.emit(startedEvent(cursor(7 + index, 1, 0)));
+      });
+    });
+    await flush();
+  }
+
+  const focusedIn = (fake: ReturnType<typeof fakeXtermFactory>, tile: string): boolean[] =>
+    fake.instances.filter((instance) => bodyOf(tile).contains(instance.host)).map((instance) => instance.focused);
+
+  it('the follow-active dropdown reports the pick for its tile before it switches', async () => {
+    const calls: string[] = [];
+    const handlers: Handlers = {
+      onPickTerminal: (tile, terminal, repin) => calls.push(`pick ${tile} ${terminal}${repin ? ' repin' : ''}`),
+      onSelectActiveTerminal: (terminal) => calls.push(`select ${terminal}`),
+    };
+    render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', ['p1']), tile('t2', [ACTIVE_TERMINAL_TAB])), handlers));
+    await flush();
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    expect(calls).toEqual(['pick t2 term-2', 'select term-2']);
+  });
+
+  it('the pinned dropdown reports the pick before it re-pins, and only a pick it can pin', async () => {
+    const calls: string[] = [];
+    const handlers: Handlers = {
+      onPickTerminal: (tile, terminal, repin) => calls.push(`pick ${tile} ${terminal}${repin ? ' repin' : ''}`),
+      onRepinTerminal: (previous, next, tile) => calls.push(`repin ${previous} ${next} ${tile}`),
+    };
+    const long = terminal('x'.repeat(300), 'long', 'sh', 'idle');
+    const ctx = context({ spaceTerminals: [BUILD, DONE, long] });
+    render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', [PIN_1])), handlers, { ctx }));
+    await flush();
+    const select = screen.getByTestId('terminal-switcher');
+    fireEvent.change(select, { target: { value: 'term-3' } });
+    expect(calls).toEqual([`pick t1 term-3 repin`, `repin ${PIN_1} ${PIN_3} t1`]);
+    calls.length = 0;
+    // A disabled option can't be picked; a change naming it anyway re-pins nothing and asks for no focus.
+    fireEvent.change(select, { target: { value: long.id } });
+    expect(calls).toEqual([]);
+  });
+
+  it('a focus target reaches only the panel of its tile showing its terminal', async () => {
+    const port = new MemoryTerminalPort();
+    const fake = fakeXtermFactory();
+    const request = new FocusRequest();
+    const focusTarget: TerminalFocus = { tile: 't2', terminal: term('term-2'), request };
+    render(tree(port, fake, layout(tile('t1', [PIN_1]), tile('t2', [PIN_2])), { focusTarget }));
+    await flush();
+    await goLive(port);
+    expect(focusedIn(fake, 't1')).toEqual([false]);
+    expect(focusedIn(fake, 't2')).toEqual([true]);
+    expect(request.pending).toBe(false);
+  });
+
+  it('a tile still showing another terminal never takes it, and takes it once it shows that terminal', async () => {
+    const port = new MemoryTerminalPort();
+    const fake = fakeXtermFactory();
+    const request = new FocusRequest();
+    const focusTarget: TerminalFocus = { tile: 't1', terminal: term('term-2'), request };
+    const view = render(tree(port, fake, layout(tile('t1', [PIN_1])), { focusTarget }));
+    await flush();
+    await goLive(port);
+    expect(focusedIn(fake, 't1')).toEqual([false]);
+    expect(request.pending).toBe(true);
+    // The layout now holds the re-pin.
+    view.rerender(tree(port, fake, layout(tile('t1', [PIN_2])), { focusTarget }));
+    await flush();
+    const stream = port.streams[1];
+    if (stream === undefined) throw new Error('stream not open');
+    act(() => {
+      stream.emit(attachedEvent(1, 9));
+      stream.emit(startedEvent(cursor(9, 1, 0)));
+    });
+    await flush();
+    expect(fake.instances.map((instance) => instance.focused)).toEqual([false, true]);
+    expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '9' }]);
+  });
+
+  it('a panel that stops showing the terminal before it is live drops the request', async () => {
+    const port = new MemoryTerminalPort();
+    const fake = fakeXtermFactory();
+    const request = new FocusRequest();
+    const focusTarget: TerminalFocus = { tile: 't1', terminal: term('term-1'), request };
+    const view = render(tree(port, fake, layout(tile('t1', [PIN_1, 'p1'], PIN_1)), { focusTarget }));
+    await flush();
+    view.rerender(tree(port, fake, layout(tile('t1', [PIN_1, 'p1'], 'p1')), { focusTarget }));
+    await flush();
+    expect(request.pending).toBe(false);
   });
 });

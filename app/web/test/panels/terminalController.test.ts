@@ -4,6 +4,7 @@ import { parseTermId } from '../../src/model/ids';
 import { ImageRefusedError, type ClipboardImageRead } from '../../src/model/imagePaste';
 import { DEFAULT_LOOK, displayColours, resolveLook, type TerminalLook } from '../../src/model/look';
 import { AttachmentMachine } from '../../src/panels/attachmentMachine';
+import { FocusRequest } from '../../src/panels/focusRequest';
 import { TerminalController } from '../../src/panels/terminalController';
 import { displayFrom } from '../../src/renderers/terminal/geometry';
 import { TERMINAL_HISTORY_LINES } from '../../src/renderers/terminal/settings';
@@ -527,6 +528,227 @@ describe('terminalController epochs and instances', () => {
     await flush();
     expect(t.fake.instances).toHaveLength(0);
     expect(t.controller.getView().hasInstance).toBe(false);
+  });
+});
+
+describe('terminalController requested focus (#295)', () => {
+  let windowFocused = true;
+  beforeEach(() => {
+    windowFocused = true;
+    vi.spyOn(document, 'hasFocus').mockImplementation(() => windowFocused);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Shown and attaching, with no instance yet: as a panel just mounted for a user's choice. */
+  async function attaching(t: Rig): Promise<void> {
+    await t.open();
+    t.controller.setVisible(true);
+  }
+
+  /** The attach answers and its `started` creates the instance. */
+  async function started(t: Rig, epoch = 1): Promise<void> {
+    if (epoch === 1) t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(startedEvent(cursor(7, epoch, 0)));
+    await Promise.resolve();
+  }
+
+  it('waits for the instance, which takes it as it is created and sends focus', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    expect(request.pending).toBe(true);
+    await started(t);
+    expect(t.fake.instances[0]?.focused).toBe(true);
+    expect(t.stream().commands('focus')).toEqual([{ op: 'focus', attachment: '7' }]);
+    expect(request.pending).toBe(false);
+  });
+
+  it('a live instance takes it at once', async () => {
+    const t = rig();
+    await t.goLive();
+    t.controller.requestFocus(new FocusRequest());
+    expect(t.fake.instances[0]?.focused).toBe(true);
+    expect(t.stream().commands('focus')).toHaveLength(1);
+  });
+
+  it('is taken once: a rebuilt instance after the user moved the focus away takes none', async () => {
+    const t = rig();
+    await attaching(t);
+    t.controller.requestFocus(new FocusRequest());
+    await started(t);
+    t.fake.instances[0]!.focused = false;
+    await started(t, 2);
+    expect(t.fake.instances[1]?.focused).toBe(false);
+    expect(t.stream().commands('focus')).toHaveLength(1);
+  });
+
+  it('a stream that says the host is not connected drops it, so the reconnect takes no focus', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.port.setConnected(HOST_ID, false);
+    expect(request.pending).toBe(false);
+    t.port.setConnected(HOST_ID, true);
+    t.stream().emit(attachedEvent(2, 7));
+    t.stream().emit(startedEvent(cursor(7, 1, 0)));
+    await Promise.resolve();
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    expect(t.stream().commands('focus')).toEqual([]);
+  });
+
+  it('a stream that opens not connected drops it', async () => {
+    const t = rig();
+    t.port.setConnected(HOST_ID, false);
+    const opening = t.controller.start(t.host);
+    t.controller.setVisible(true);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    await opening;
+    expect(request.pending).toBe(false);
+  });
+
+  it('an attach that ends without an instance drops it', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.stream().emit(errorEvent({ code: 'unknown_terminal', request: 1 }));
+    expect(t.controller.getView().phase).toBe('ended');
+    expect(request.pending).toBe(false);
+  });
+
+  it('stopping or hiding the panel drops it, and a stopped panel takes none', async () => {
+    const hidden = rig();
+    await attaching(hidden);
+    const first = new FocusRequest();
+    hidden.controller.requestFocus(first);
+    hidden.controller.setVisible(false);
+    expect(first.pending).toBe(false);
+
+    const t = rig();
+    await attaching(t);
+    const second = new FocusRequest();
+    t.controller.requestFocus(second);
+    void t.controller.stop();
+    expect(second.pending).toBe(false);
+    const late = new FocusRequest();
+    t.controller.requestFocus(late);
+    expect(late.pending).toBe(false);
+  });
+
+  it('dropFocusRequest cancels it: the panel no longer shows its terminal', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.controller.dropFocusRequest(request);
+    expect(request.pending).toBe(false);
+    await started(t);
+    expect(t.fake.instances[0]?.focused).toBe(false);
+  });
+
+  it('a request that lapsed at a later pointer press is not taken', async () => {
+    const t = rig();
+    await attaching(t);
+    t.controller.requestFocus(new FocusRequest());
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    await started(t);
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    expect(t.stream().commands('focus')).toEqual([]);
+  });
+
+  it('without window focus the instance takes none, and none later', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    windowFocused = false;
+    await started(t);
+    expect(request.pending).toBe(false);
+    windowFocused = true;
+    window.dispatchEvent(new FocusEvent('focus'));
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    expect(t.stream().commands('focus')).toEqual([]);
+  });
+
+  it('a gap before the first started retires the attach it waited for: the automatic reattach takes none', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(gapEvent(7, null));
+    expect(t.ops().filter((op) => op === 'attach')).toHaveLength(2);
+    expect(request.pending).toBe(false);
+    t.stream().emit(attachedEvent(2, 8));
+    t.stream().emit(startedEvent(cursor(8, 1, 0)));
+    await Promise.resolve();
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    expect(t.stream().commands('focus')).toEqual([]);
+  });
+
+  it('a request that comes while the attach is in flight is for that attach', async () => {
+    const t = rig();
+    await attaching(t);
+    t.stream().emit(attachedEvent(1, 7));
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.stream().emit(startedEvent(cursor(7, 1, 0)));
+    await Promise.resolve();
+    expect(t.fake.instances[0]?.focused).toBe(true);
+    expect(t.stream().commands('focus')).toEqual([{ op: 'focus', attachment: '7' }]);
+  });
+
+  it('a panel whose attach ended with no instance takes none, nor its later attach', async () => {
+    const t = rig();
+    await attaching(t);
+    t.stream().emit(errorEvent({ code: 'unknown_terminal', request: 1 }));
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    expect(request.pending).toBe(false);
+  });
+
+  it('a panel whose open stream says the host is not connected takes none, so the reconnect takes none', async () => {
+    const t = rig();
+    t.port.setConnected(HOST_ID, false);
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    expect(request.pending).toBe(false);
+    t.port.setConnected(HOST_ID, true);
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(startedEvent(cursor(7, 1, 0)));
+    await Promise.resolve();
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    expect(t.stream().commands('focus')).toEqual([]);
+  });
+
+  it('a panel whose stream reports the host not connected takes none, even with the instance it kept', async () => {
+    const t = rig();
+    await t.goLive();
+    t.port.setConnected(HOST_ID, false);
+    expect(t.controller.getView().hasInstance).toBe(true);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    expect(request.pending).toBe(false);
+    expect(t.fake.instances[0]?.focused).toBe(false);
+  });
+
+  it('a newer request replaces an older one', async () => {
+    const t = rig();
+    await attaching(t);
+    const older = new FocusRequest();
+    const newer = new FocusRequest();
+    t.controller.requestFocus(older);
+    t.controller.requestFocus(newer);
+    expect(older.pending).toBe(false);
+    await started(t);
+    expect(newer.pending).toBe(false);
+    expect(t.fake.instances[0]?.focused).toBe(true);
   });
 });
 

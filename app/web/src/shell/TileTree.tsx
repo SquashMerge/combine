@@ -8,6 +8,7 @@ import type { TerminalPort } from '../ipc/terminalPort';
 import { type SpaceKey } from '../model/space';
 import type { JsonObject } from '../model/records';
 import { type SpacePanelsView, panelEntry, tabLabel, tabLabelMarked } from '../model/panels';
+import type { TerminalFocusTarget } from '../model/terminalFocus';
 import {
   type TerminalTabEntry,
   type TerminalTabsContext,
@@ -20,6 +21,7 @@ import {
 import { OFFLINE_NOTICE, OFFLINE_TITLE, type OfflineReason } from './offlineLayout';
 import { GoneTerminal } from '../panels/GoneTerminal';
 import { MarkedTextView } from '../panels/MarkedTextView';
+import type { FocusRequest } from '../panels/focusRequest';
 import { goneMarked } from '../panels/panelText';
 import { TerminalPanel } from '../panels/TerminalPanel';
 import { DataPanel } from '../panels/DataPanel';
@@ -37,6 +39,8 @@ const PENDING_TERMINALS = "Waiting for the host's terminal list…";
 const ALREADY_OPEN_TITLE = 'Already open in this layout';
 const UNPINNABLE_TITLE = "This terminal can't be pinned: its ID is invalid or too long";
 
+/** A user action's focus request (#295), with the terminal, as one tile shows it, that it is for. */
+export type TerminalFocus = TerminalFocusTarget & { request: FocusRequest };
 
 interface TileTreeProps {
   layout: LayoutSnapshot;
@@ -61,6 +65,13 @@ interface TileTreeProps {
   onSelectActiveTerminal?: (terminal: string) => void;
   /** Re-pins a pinned terminal tab of a tile to another terminal. */
   onRepinTerminal?: (previous: string, terminal: string, tile: string) => void;
+  /**
+   * The user picked a terminal for a tile from its dropdown; called before the switch itself.
+   * `repin` is true on a pinned tab, whose switch is a re-pin, false on the follow-active tab.
+   */
+  onPickTerminal?: (tile: string, terminal: TermId, repin: boolean) => void;
+  /** Handed to the terminal panel of `tile` while it shows `terminal`, and to no other. */
+  focusTarget?: TerminalFocus | null;
   createAdapter?: XtermAdapterFactory;
   space?: SpaceKey | null;
   panels?: SpacePanelsView | null;
@@ -105,6 +116,9 @@ interface TerminalTabBodyProps {
   onCloseTab?: ((tile: string, panel: string, opener?: CloseOpener) => void) | undefined;
   onSelectActiveTerminal?: ((terminal: string) => void) | undefined;
   onRepinTerminal?: ((previous: string, terminal: string, tile: string) => void) | undefined;
+  onPickTerminal?: ((tile: string, terminal: TermId, repin: boolean) => void) | undefined;
+  /** The focus request for this tile, if any; its panel takes it only while it shows its terminal. */
+  focusTarget: TerminalFocus | null;
   createAdapter?: XtermAdapterFactory;
 }
 
@@ -120,6 +134,8 @@ function TerminalTabBody({
   onCloseTab,
   onSelectActiveTerminal,
   onRepinTerminal,
+  onPickTerminal,
+  focusTarget,
   createAdapter,
 }: TerminalTabBodyProps) {
   const offlineTitle = offline === null ? undefined : OFFLINE_TITLE[offline];
@@ -179,12 +195,16 @@ function TerminalTabBody({
   });
   const onSwitch = (id: string): void => {
     if (!pinned) {
+      onPickTerminal?.(tile, id as TermId, false);
       onSelectActiveTerminal?.(id);
       return;
     }
     const next = backendInstance === null ? null : terminalTabId(backendInstance, id as TermId);
-    if (next !== null) onRepinTerminal?.(tabId, next, tile);
+    if (next === null) return;
+    onPickTerminal?.(tile, id as TermId, true);
+    onRepinTerminal?.(tabId, next, tile);
   };
+  const focusRequest = focusTarget !== null && focusTarget.terminal === terminal.id ? focusTarget.request : null;
   // A pinned panel names its backend instance, so it never attaches to another core's terminal
   // that reuses the ID; the follow-active tab names none.
   const panelInstance = pinned ? backendInstance : null;
@@ -199,6 +219,7 @@ function TerminalTabBody({
       visible
       label={{ name: terminal.name, host: ctx.hostName, state: terminal.state, backend: ctx.backend?.id ?? null }}
       focused={focused}
+      focusRequest={focusRequest}
       switcher={{ options, onSwitch }}
       {...(pinned
         ? {
@@ -273,6 +294,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     terminalTabs = null,
     onSelectActiveTerminal,
     onRepinTerminal,
+    onPickTerminal,
+    focusTarget = null,
     createAdapter,
     space = null,
     panels = null,
@@ -443,6 +466,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
             onCloseTab={onCloseTab}
             onSelectActiveTerminal={onSelectActiveTerminal}
             onRepinTerminal={onRepinTerminal}
+            onPickTerminal={onPickTerminal}
+            focusTarget={focusTarget !== null && focusTarget.tile === node.id ? focusTarget : null}
             {...(createAdapter === undefined ? {} : { createAdapter })}
           />
         ) : activeEntry !== null ? (

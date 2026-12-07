@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { HostsSnapshot } from '../model/hosts';
 import { compareDecimalU64 } from '../model/ids';
 import type { HostsPort } from '../ipc/port';
@@ -6,11 +6,16 @@ import type { HostsPort } from '../ipc/port';
 export interface HostsSnapshotState {
   snapshot: HostsSnapshot | null;
   error: string | null;
+  /** The newest snapshot accepted, even one React hasn't rendered yet. */
+  currentSnapshot: () => HostsSnapshot | null;
 }
 
 export function useHostsSnapshot(port: HostsPort): HostsSnapshotState {
   const [snapshot, setSnapshot] = useState<HostsSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Written as each snapshot is accepted, before React renders it.
+  const latest = useRef<HostsSnapshot | null>(null);
+  const currentSnapshot = useCallback(() => latest.current, []);
 
   useEffect(() => {
     let active = true;
@@ -18,9 +23,10 @@ export function useHostsSnapshot(port: HostsPort): HostsSnapshotState {
 
     const apply = (next: HostsSnapshot): void => {
       if (!active) return;
-      setSnapshot((current) =>
-        current === null || compareDecimalU64(next.revision, current.revision) > 0 ? next : current,
-      );
+      const current = latest.current;
+      if (current !== null && compareDecimalU64(next.revision, current.revision) <= 0) return;
+      latest.current = next;
+      setSnapshot(next);
     };
 
     const fail = (cause: unknown): void => {
@@ -42,5 +48,5 @@ export function useHostsSnapshot(port: HostsPort): HostsSnapshotState {
     };
   }, [port]);
 
-  return { snapshot, error };
+  return { snapshot, error, currentSnapshot };
 }
