@@ -298,7 +298,7 @@ fn a_panel_type_that_fills_no_kind_resolves_to_none() {
 fn a_panel_type_fills_its_own_kind_and_reads_the_kinds_default_key() {
     let plugins = [jira(
         r#"{"title":"P","kind":"jira@2/detail","loader":"l.js"}"#,
-        &[("detail", &DETAIL)],
+        &[("detail", DETAIL)],
     )];
     let kinds = resolved_kinds(&plugins, &indexed(&plugins)).unwrap();
     assert_eq!(kinds.filled.unwrap().id().to_string(), "jira/detail");
@@ -314,7 +314,7 @@ fn a_panel_type_fills_its_own_kind_and_reads_the_kinds_default_key() {
 fn a_kind_with_no_default_read_reads_nothing_and_so_does_on_event() {
     let plain = [jira(
         r#"{"title":"P","kind":"jira@2/list","loader":"l.js"}"#,
-        &[("list", &LIST)],
+        &[("list", LIST)],
     )];
     assert!(resolved_kinds(&plain, &indexed(&plain))
         .unwrap()
@@ -322,7 +322,7 @@ fn a_kind_with_no_default_read_reads_nothing_and_so_does_on_event() {
         .is_empty());
     let events = [jira(
         r#"{"title":"P","kind":"jira@2/detail","loader":"l.js","refresh":{"on_event":[{"topic":"terminal.*"}]}}"#,
-        &[("detail", &DETAIL)],
+        &[("detail", DETAIL)],
     )];
     let kinds = resolved_kinds(&events, &indexed(&events)).unwrap();
     assert!(kinds.filled.is_some() && kinds.reads.is_empty());
@@ -364,7 +364,7 @@ fn a_panel_type_fills_a_built_in_kind_and_another_plugins_kind() {
 fn reads_resolve_in_order_across_plugins() {
     let list = setter("selected_issue", r#"{"type":"object"}"#);
     let panel = r#"{"title":"P","kind":"jira@2/detail","loader":"l.js","reads":["acme@1/list","acme@1/prs"]}"#;
-    let plugins = [jira(panel, &[("detail", &DETAIL)]), acme('a', &list)];
+    let plugins = [jira(panel, &[("detail", DETAIL)]), acme('a', &list)];
     let kinds = resolved_kinds(&plugins, &indexed(&plugins)).unwrap();
     let keys: Vec<&str> = kinds
         .reads
@@ -479,7 +479,7 @@ fn r6_and_r7_the_built_in_kinds() {
 fn a_self_reference_at_another_major_resolves_like_another_plugins_kind() {
     let panel = r#"{"title":"P","kind":"jira@1/detail","loader":"l.js"}"#;
     assert_eq!(
-        missing(panel, &[("detail", &DETAIL)], vec![]),
+        missing(panel, &[("detail", DETAIL)], vec![]),
         "This panel fills jira@1/detail, which isn't installed on this host: this host has jira 2.0.0 for this host"
     );
 }
@@ -488,7 +488,7 @@ fn a_self_reference_at_another_major_resolves_like_another_plugins_kind() {
 fn a_followed_kind_that_is_missing_says_follows() {
     let panel = r#"{"title":"P","kind":"jira@2/detail","loader":"l.js","reads":["acme@1/list"]}"#;
     assert_eq!(
-        missing(panel, &[("detail", &DETAIL)], vec![]),
+        missing(panel, &[("detail", DETAIL)], vec![]),
         "This panel follows acme@1/list, which isn't installed on this host: the plugin acme isn't installed"
     );
 }
@@ -498,7 +498,7 @@ fn a_followed_kind_that_sets_no_key_is_refused() {
     let list = setter("selected_issue", r#"{"type":"object"}"#);
     let panel = r#"{"title":"P","kind":"jira@2/detail","loader":"l.js","reads":["acme@1/detail"]}"#;
     assert_eq!(
-        missing(panel, &[("detail", &DETAIL)], vec![acme('a', &list)]),
+        missing(panel, &[("detail", DETAIL)], vec![acme('a', &list)]),
         "This panel follows acme@1/detail, whose kind sets no key"
     );
 }
@@ -515,7 +515,7 @@ fn two_followed_kinds_may_not_set_one_key() {
     );
     let panel = r#"{"title":"P","kind":"jira@2/detail","loader":"l.js","reads":["acme@1/list","zed@1/tickets"]}"#;
     assert_eq!(
-        missing(panel, &[("detail", &DETAIL)], vec![acme('a', &list), other]),
+        missing(panel, &[("detail", DETAIL)], vec![acme('a', &list), other]),
         "This panel follows zed@1/tickets, which sets selected_issue as acme@1/list does"
     );
 }
