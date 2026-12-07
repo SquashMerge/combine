@@ -76,7 +76,7 @@ import {
   endQuestionStillMatches,
   listedTerminal,
 } from './endQuestion';
-import { offlineReason } from './offlineLayout';
+import { type OfflineReason, offlineReason } from './offlineLayout';
 import type { PalettePanels } from './paletteEntries';
 import { Notices } from './Notices';
 import { PanelPicker } from './PanelPicker';
@@ -164,6 +164,30 @@ interface FocusIntent {
   connection: DecimalU64 | null;
 }
 
+/** What a focus intent is checked against: the newest the app knows of, rendered or not. */
+interface FocusState {
+  selectedId: string | null;
+  hostConnected: boolean;
+  offline: OfflineReason | null;
+  layoutSession: number;
+  connection: DecimalU64 | null;
+  /** The tiles of the layout shown; null while none is. */
+  tiles: LayoutTiles | null;
+}
+
+/**
+ * Whether a focus intent still stands (#295): its space is selected on a connected host whose
+ * layout isn't offline, in the layout session and host connection it was made in, and its tile, if
+ * it has one yet, is in the layout shown. The one rule for every site: a render that knows the
+ * intent is stale hands no panel its request, the effect then ends it, and a panel claiming it
+ * checks again against the newest events, which may not have been rendered yet.
+ */
+function focusIntentStands(intent: FocusIntent, state: FocusState): boolean {
+  if (intent.space !== state.selectedId || !state.hostConnected || state.offline !== null) return false;
+  if (intent.layoutSession !== state.layoutSession || intent.connection !== state.connection) return false;
+  return intent.target === null || state.tiles === null || state.tiles.has(intent.target.tile);
+}
+
 /** A table view save made before its host's client state loaded. */
 interface PendingTableView {
   path: string;
@@ -233,7 +257,9 @@ export function App({
   const [focusIntent, setFocusIntent] = useState<FocusIntent | null>(null);
   // The newest intent made, at once: a re-pin made in the same handler as its pick reads it.
   const focusIntentRef = useRef<FocusIntent | null>(null);
-  const layoutSessionRef = useRef(0);
+  // The newest focus state rendered, and the layout session as the newest event left it.
+  const focusStateRef = useRef<FocusState | null>(null);
+  const currentLayoutSession = useRef<() => number>(() => 0);
   const statesRef = useRef<ClientStates>(new Map());
   const snapshotRef = useRef<HostsSnapshot | null>(null);
   const requested = useRef(new Set<HostId>());
@@ -304,20 +330,34 @@ export function App({
   // older one. The intent goes when its request ends: taken, lapsed or cancelled.
   const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null, awaitingRepin = false) => {
     focusIntentRef.current?.request.cancel();
+    // As a panel claims it, the intent must still stand with the layout session the newest event left.
+    const stands = (): boolean => {
+      const intent = focusIntentRef.current;
+      const state = focusStateRef.current;
+      if (intent?.request !== request || state === null) return false;
+      return focusIntentStands(intent, { ...state, layoutSession: currentLayoutSession.current() });
+    };
     const request: FocusRequest = new FocusRequest(() => {
       if (focusIntentRef.current?.request === request) focusIntentRef.current = null;
       setFocusIntent((current) => (current?.request === request ? null : current));
-    });
+    }, stands);
     const intent: FocusIntent = {
       space: spaceKeyId(space),
       target,
       request,
       awaitingRepin,
-      layoutSession: layoutSessionRef.current,
+      layoutSession: focusStateRef.current?.layoutSession ?? 0,
       connection: hostConnectionNumber(snapshotRef.current, space.hostId),
     };
     focusIntentRef.current = intent;
     setFocusIntent(intent);
+  }, []);
+
+  /** Changes the intent of `request`, if it is still the current one, at once and in the state. */
+  const updateFocusIntent = useCallback((request: FocusRequest, change: (intent: FocusIntent) => FocusIntent) => {
+    const current = focusIntentRef.current;
+    if (current?.request === request) focusIntentRef.current = change(current);
+    setFocusIntent((shown) => (shown?.request === request ? change(shown) : shown));
   }, []);
 
   const updateStates = useCallback((change: (current: ClientStates) => ClientStates) => {
@@ -571,7 +611,7 @@ export function App({
     [requestFocus, selectSpace],
   );
   const layout = useSpaceLayout(layoutPort, snapshot, selected, newTileId, panelPort);
-  layoutSessionRef.current = layout.layoutSession;
+  currentLayoutSession.current = layout.currentLayoutSession;
 
   // useSpaceLayout drops its layout on any disconnect. Rendering the tree from the last layout of the
   // selected space keeps the terminal panel mounted through a host drop, so its controller reconnects
@@ -768,41 +808,42 @@ export function App({
   const layoutEditable = layout.snapshot !== null && !layout.snapshot.readOnly;
   const panelList = layout.panels?.list ?? null;
 
-  // A focus intent lasts only while its space is selected on a connected host with a live layout, in
-  // the layout session and host connection it was made in (a reconnect never takes the focus, even
-  // one whose disconnect React never drew), and while its tile is in the layout shown. A space's
-  // intent is settled on the first layout drawn for it: the terminal its focused tile shows, or
-  // nothing, when that tile shows no terminal, so a terminal that appears there later never takes it.
+  // A focus intent lasts only while it stands (`focusIntentStands`): a reconnect never takes the
+  // focus, even one whose disconnect React never drew. A space's intent is settled on the first
+  // layout drawn for it: the terminal its focused tile shows, or nothing, when that tile shows no
+  // terminal, so a terminal that appears there later never takes it.
   const selectedConnection = selected === null ? null : hostConnectionNumber(snapshot, selected.hostId);
+  const focusState = useMemo<FocusState>(
+    () => ({
+      selectedId,
+      hostConnected,
+      offline,
+      layoutSession: layout.layoutSession,
+      connection: selectedConnection,
+      tiles: shownLayout === null ? null : layoutTiles(shownLayout.root),
+    }),
+    [selectedId, hostConnected, offline, layout.layoutSession, selectedConnection, shownLayout],
+  );
+  focusStateRef.current = focusState;
   useEffect(() => {
     const intent = focusIntent;
     if (intent === null) return;
-    if (
-      intent.space !== selectedId ||
-      !hostConnected ||
-      offline !== null ||
-      intent.layoutSession !== layout.layoutSession ||
-      intent.connection !== selectedConnection
-    ) {
+    if (!focusIntentStands(intent, focusState)) {
       intent.request.cancel();
       return;
     }
-    if (shownLayout === null || restoredTiles === null || terminalTabs === null) return;
-    if (intent.target !== null) {
-      if (!layoutTiles(shownLayout.root).has(intent.target.tile)) intent.request.cancel();
-      return;
-    }
+    if (intent.target !== null || shownLayout === null || restoredTiles === null || terminalTabs === null) return;
     const target = spaceFocusTarget(shownLayout.root, restoredTiles.focusedTile, restoredTiles.activeTabs, terminalTabs);
     if (target === null) intent.request.cancel();
-    else if (target !== 'wait') setFocusIntent((current) => (current === intent ? { ...intent, target } : current));
-  }, [focusIntent, selectedId, hostConnected, offline, layout.layoutSession, selectedConnection, shownLayout, restoredTiles, terminalTabs]);
-  const focusTarget = useMemo<TerminalFocus | null>(
-    () =>
-      focusIntent?.target == null || focusIntent.awaitingRepin
-        ? null
-        : { ...focusIntent.target, request: focusIntent.request },
-    [focusIntent],
-  );
+    else if (target !== 'wait') updateFocusIntent(intent.request, (current) => ({ ...current, target }));
+  }, [focusIntent, focusState, shownLayout, restoredTiles, terminalTabs, updateFocusIntent]);
+  // The same rule as the effect's, in the render: a render that knows the intent is stale hands no
+  // panel its request, since the panel's effect, which may claim it at once, runs before this one's.
+  const focusTarget = useMemo<TerminalFocus | null>(() => {
+    if (focusIntent === null || focusIntent.target === null || focusIntent.awaitingRepin) return null;
+    if (!focusIntentStands(focusIntent, focusState)) return null;
+    return { ...focusIntent.target, request: focusIntent.request };
+  }, [focusIntent, focusState]);
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -1244,15 +1285,11 @@ export function App({
         return;
       }
       layout.replacePanel(previous, next, tile, {
-        onApplied: () => {
-          const current = focusIntentRef.current;
-          if (current?.request === request) focusIntentRef.current = { ...current, awaitingRepin: false };
-          setFocusIntent((shown) => (shown?.request === request ? { ...shown, awaitingRepin: false } : shown));
-        },
+        onApplied: () => updateFocusIntent(request, (current) => ({ ...current, awaitingRepin: false })),
         onRefused: () => request.cancel(),
       });
     },
-    [layout],
+    [layout, updateFocusIntent],
   );
 
   const selectActiveTerminal = useCallback(

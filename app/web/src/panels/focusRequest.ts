@@ -14,8 +14,15 @@ export class FocusRequest {
   private live = true;
   private readonly origin: Element | null;
 
-  /** `onEnd` runs once, when the request is claimed, lapses or is cancelled. */
-  constructor(private readonly onEnd: () => void = () => undefined) {
+  /**
+   * `onEnd` runs once, when the request is claimed, lapses or is cancelled. `stands` says, as the
+   * request is claimed, whether what it was made for still holds by the newest events received,
+   * which may not have been rendered yet.
+   */
+  constructor(
+    private readonly onEnd: () => void = () => undefined,
+    private readonly stands: () => boolean = () => true,
+  ) {
     this.origin = document.activeElement;
     document.addEventListener('pointerdown', this.lapse, true);
     document.addEventListener('focusin', this.onFocusIn, true);
@@ -39,13 +46,14 @@ export class FocusRequest {
 
   /**
    * Ends it, and says whether the panel drawn in `host` may take the focus now: the request is
-   * still pending, the window has the focus, and the focus is where the request found it, on the
-   * page body or nowhere, or already in `host`.
+   * still pending and still stands, the window has the focus, and the focus is where the request
+   * found it, on the page body or nowhere, or already in `host`.
    */
   claim(host: Element): boolean {
     if (!this.live) return false;
+    const stands = this.stands();
     this.cancel();
-    if (!document.hasFocus()) return false;
+    if (!stands || !document.hasFocus()) return false;
     const active = document.activeElement;
     return active === null || active === document.body || active === this.origin || host.contains(active);
   }

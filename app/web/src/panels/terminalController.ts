@@ -202,13 +202,14 @@ export class TerminalController {
    * With none yet, it waits for one attach: the one in flight, else the next one the panel sends.
    * That attach's first instance takes it, once, as it is created; any other attach drops it (see
    * `run`). A panel that is stopped, ended with no instance, or whose open stream says
-   * the host isn't connected takes none, so no later reattach or reconnect does. A newer request
+   * the host isn't connected takes none, so no later reattach or reconnect does: an instance kept
+   * through a drop would carry DOM focus into the reconnect's instance (see `refocus`). A newer request
    * replaces an older one, which is cancelled.
    */
   requestFocus(request: FocusRequest): void {
     if (this.focusRequest !== request) this.focusRequest?.cancel();
     const { phase, connected } = this.view;
-    if (this.stopped || (this.adapter === null && (phase === 'ended' || (this.stream !== null && !connected)))) {
+    if (this.stopped || (this.stream !== null && !connected) || (this.adapter === null && phase === 'ended')) {
       this.focusRequest = null;
       request.cancel();
       return;

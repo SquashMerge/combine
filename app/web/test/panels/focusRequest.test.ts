@@ -92,6 +92,16 @@ describe('FocusRequest (#295)', () => {
     expect(request.claim(host)).toBe(false);
   });
 
+  it('never takes the focus once what it was made for no longer stands, and the request ends', () => {
+    let stands = true;
+    const onEnd = vi.fn();
+    const request = new FocusRequest(onEnd, () => stands);
+    stands = false;
+    expect(request.claim(host)).toBe(false);
+    expect(request.pending).toBe(false);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
   it('cancel ends it once and stops listening', () => {
     const onEnd = vi.fn();
     const request = new FocusRequest(onEnd);

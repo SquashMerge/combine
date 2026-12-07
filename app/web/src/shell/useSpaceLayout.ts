@@ -28,6 +28,8 @@ export interface SpaceLayoutView {
    * next layout delivered together still show as a change.
    */
   layoutSession: number;
+  /** `layoutSession` as the newest event left it, even one React hasn't rendered yet. */
+  currentLayoutSession: () => number;
   /**
    * Splits the tile and returns the new tile's ID, or null when there is no watch to send it on.
    * `onRefused` runs if the split is given up on.
@@ -154,6 +156,7 @@ export function useSpaceLayout(
     layoutSessionRef.current += 1;
     setLayoutSession(layoutSessionRef.current);
   }, []);
+  const currentLayoutSession = useCallback(() => layoutSessionRef.current, []);
 
   const ready = listening === port && (panelPort === undefined || panelsListening === panelPort);
   const watchHost =
@@ -462,6 +465,7 @@ export function useSpaceLayout(
       plugins,
       readOnlySpaces: readOnly,
       layoutSession,
+      currentLayoutSession,
       split,
       close,
       addPanel,
@@ -483,6 +487,7 @@ export function useSpaceLayout(
       plugins,
       readOnly,
       layoutSession,
+      currentLayoutSession,
       split,
       close,
       addPanel,

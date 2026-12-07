@@ -727,6 +727,17 @@ describe('terminalController requested focus (#295)', () => {
     expect(t.stream().commands('focus')).toEqual([]);
   });
 
+  it('a panel whose stream reports the host not connected takes none, even with the instance it kept', async () => {
+    const t = rig();
+    await t.goLive();
+    t.port.setConnected(HOST_ID, false);
+    expect(t.controller.getView().hasInstance).toBe(true);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    expect(request.pending).toBe(false);
+    expect(t.fake.instances[0]?.focused).toBe(false);
+  });
+
   it('a newer request replaces an older one', async () => {
     const t = rig();
     await attaching(t);

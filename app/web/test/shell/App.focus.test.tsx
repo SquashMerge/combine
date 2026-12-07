@@ -582,3 +582,155 @@ describe('App focus request and event ordering (#295)', () => {
     expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '8' }]);
   });
 });
+
+describe('App focus request made stale in the commit that would deliver it (#295)', () => {
+  /**
+   * Picks term-2 on a tab pinned to term-1 while the re-pin's mutation call stays unsettled. The
+   * daemon's reply, showing the chosen pin, arrives first (the queue holds such an early reply), and
+   * the chosen terminal goes live unfocused. `settle` lets the call's promise settle, which applies
+   * the re-pin and makes the request eligible.
+   */
+  async function repinAnsweredEarly() {
+    const mounted = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
+    await goLive(mounted.fake, await streamFor(mounted.terminalPort, 'term-1'), 7);
+    const mutate = mounted.layoutPort.mutateLayout.bind(mounted.layoutPort);
+    let settle: (() => void) | null = null;
+    vi.spyOn(mounted.layoutPort, 'mutateLayout').mockImplementation(async (...args) => {
+      const request = await mutate(...args);
+      await new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      return request;
+    });
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    const revised = layoutOf(ALPHA, tile('main', [pin('term-2')]), '2');
+    // The re-pin's own reply (request 2) arrives before the call's promise gives its request ID.
+    act(() => mounted.layoutPort.push(HOST_A, revised, '2' as DecimalU64));
+    await act(async () => {});
+    const stream = await streamFor(mounted.terminalPort, 'term-2');
+    const instance = await goLive(mounted.fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(settle).not.toBeNull();
+    return { ...mounted, stream, instance, revised, settle: () => (settle as unknown as () => void)() };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('control: once the call settles with no disconnect, the applied re-pin focuses the live terminal', async () => {
+    const { stream, instance, settle } = await repinAnsweredEarly();
+    await act(async () => {
+      settle();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(instance.focused).toBe(true);
+    expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '8' }]);
+  });
+
+  it.each(['the offline layout', 'a fresh layout'])(
+    'a layout disconnect in the commit that applies the re-pin gives the live terminal nothing (%s)',
+    async (scenario) => {
+      const { layoutPort, stream, instance, revised, settle } = await repinAnsweredEarly();
+      await act(async () => {
+        settle();
+        await Promise.resolve();
+        await Promise.resolve();
+        layoutPort.emit({ kind: 'disconnected', hostId: HOST_A });
+        if (scenario === 'a fresh layout') layoutPort.push(HOST_A, revised);
+      });
+      expect(instance.focused).toBe(false);
+      expect(stream.commands('focus')).toEqual([]);
+    },
+  );
+
+  it('a terminal stream that reports the drop first sends no FOCUS, and its xterm takes no DOM focus either', async () => {
+    const { layoutPort, stream, instance, settle } = await repinAnsweredEarly();
+    await act(async () => {
+      settle();
+      await Promise.resolve();
+      await Promise.resolve();
+      stream.emit(connectionEvent(false));
+      layoutPort.emit({ kind: 'disconnected', hostId: HOST_A });
+    });
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('a follow-active pick waiting for its attach takes no focus when a layout disconnect and its started share a batch', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp();
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    await act(async () => {
+      layoutPort.emit({ kind: 'disconnected', hostId: HOST_A });
+      layoutPort.push(HOST_A, followActive(ALPHA, '2'));
+      stream.emit(attachedEvent(1, 8));
+      stream.emit(startedEvent(cursor(8, 1, 0)));
+      await Promise.resolve();
+    });
+    expect(fake.instances).toHaveLength(2);
+    expect(fake.instances[1]?.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+});
+
+describe('App focus request checked as it is claimed (#295)', () => {
+  /**
+   * Runs `events` as the app gets them, with React rendering in its own task afterwards rather
+   * than inside `act`: what a panel claims meanwhile is checked against events React hasn't drawn.
+   */
+  async function beforeReactRenders(events: () => Promise<void>): Promise<void> {
+    const flags = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    flags.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      await events();
+    } finally {
+      flags.IS_REACT_ACT_ENVIRONMENT = true;
+    }
+    await act(async () => {});
+  }
+
+  const microtasks = async (): Promise<void> => {
+    for (let i = 0; i < 5; i += 1) await Promise.resolve();
+  };
+
+  it('a layout disconnect handled before the started of a pick waiting in its panel ends the claim', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp();
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    act(() => stream.emit(attachedEvent(1, 8)));
+    await act(async () => {});
+    let seen: { focused: boolean | undefined; focus: unknown[] } | null = null;
+    await beforeReactRenders(async () => {
+      layoutPort.emit({ kind: 'disconnected', hostId: HOST_A });
+      await microtasks();
+      stream.emit(startedEvent(cursor(8, 1, 0)));
+      await microtasks();
+      seen = { focused: fake.instances[1]?.focused, focus: stream.commands('focus') };
+    });
+    expect(seen).toEqual({ focused: false, focus: [] });
+    expect(fake.instances[1]?.focused).toBe(false);
+  });
+
+  it('control: with no disconnect, the same started takes the focus as it is claimed', async () => {
+    const { terminalPort, fake } = await mountApp();
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    act(() => stream.emit(attachedEvent(1, 8)));
+    await act(async () => {});
+    await beforeReactRenders(async () => {
+      stream.emit(startedEvent(cursor(8, 1, 0)));
+      await microtasks();
+    });
+    expect(fake.instances[1]?.focused).toBe(true);
+    expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '8' }]);
+  });
+});
