@@ -26,7 +26,7 @@
     {
       "at": "view",
       "pointer": "/on/appear/do/0/type",
-      "message": "names emit, which is reserved for plugin topics (E4 #245)"
+      "message": "names emit, which is reserved for plugin topics (E4, issue 245)"
     },
     {
       "at": "view",
@@ -36,7 +36,7 @@
     {
       "at": "view",
       "pointer": "/on/click/0/type",
-      "message": "names emit, which is reserved for plugin topics (E4 #245)"
+      "message": "names emit, which is reserved for plugin topics (E4, issue 245)"
     }
   ]
 }

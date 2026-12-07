@@ -2259,14 +2259,14 @@ Views stay outside the execution manifest, because these rules bound what any vi
   | Wrong type or value | the value | `must be <what>`, such as `must be a string`, `must be a node object`, `must be a list`, `must be an object` (a non-object `on`, `key`, `tones`, column, field or visibility trigger), `must be an action object`, `must be a list of 1 to 8 actions`, `must be a number from 0 to 1`, `must be an integer from 0 to 60000` (`dwell_ms`), `must be "button" or "infinite"`, `must match [a-z][a-z0-9_]{0,63}` (a `set_state` key) or `must be a tone: neutral, info, success, warning, danger or muted` |
   | Missing member | the object | `needs <member>`, including `needs node` for an object with no `node` and `needs type` for an action with none; a collection inside an item template with no `items` is `needs items`, at the collection |
   | Unknown node | its `node` | `names no node the view language has` |
-  | Unsupported node | its `node` | `names <node>, which isn't supported yet`, with ` (V6 #233)` for `diff` |
+  | Unsupported node | its `node` | `names <node>, which isn't supported yet`, with ` (V6, issue 233)` for `diff` |
   | Node out of place | its `node` | `names empty, which goes only in an empty member`; `names <node>, which isn't a piece (text, badge, chips, time or link)`; `names <node>; an empty member holds an empty node` |
   | Unknown member | the member | `isn't a member of <a text node, an empty node, a column, a field, a copy action, a visibility trigger, …>` |
   | Unknown trigger | the member of `on` | `isn't a trigger` |
   | Bad key name | the member of `key` | `isn't a key name` |
   | Unknown action | its `type` | `names no action the view language has` |
-  | Reserved member | the member | `is reserved for tooltips (V7 #246)`, `animations (V9 #248)`, `timers (V8 #247)` or `countdowns (V8 #247)` |
-  | Reserved action | its `type` | `names emit, which is reserved for plugin topics (E4 #245)` |
+  | Reserved member | the member | `is reserved for tooltips (V7, issue 246)`, `animations (V9, issue 248)`, `timers (V8, issue 247)` or `countdowns (V8, issue 247)` |
+  | Reserved action | its `type` | `names emit, which is reserved for plugin topics (E4, issue 245)` |
   | Gesture-only action | the action | `names <action>, which needs a user gesture, and <trigger> isn't one` |
   | Bad binding | the binding | `isn't a valid pointer: <reason>` or `isn't a valid template: <reason>`, the reason being a parse reason (`has a { with no }`, `has an unknown formatter`, `has text after a formatter`, …) or a formatter argument's (`number takes a digit from 0 to 6`, `relative takes no argument`, `truncate needs a length from 1 to 10000`) |
 

@@ -33,7 +33,7 @@
     {
       "at": "view",
       "pointer": "/children/1/node",
-      "message": "names diff, which isn't supported yet (V6 #233)"
+      "message": "names diff, which isn't supported yet (V6, issue 233)"
     },
     {
       "at": "view",

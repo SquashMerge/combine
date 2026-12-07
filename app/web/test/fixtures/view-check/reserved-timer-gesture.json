@@ -28,7 +28,7 @@
     {
       "at": "view",
       "pointer": "/countdown",
-      "message": "is reserved for countdowns (V8 #247)"
+      "message": "is reserved for countdowns (V8, issue 247)"
     },
     {
       "at": "view",
@@ -38,7 +38,7 @@
     {
       "at": "view",
       "pointer": "/timer",
-      "message": "is reserved for timers (V8 #247)"
+      "message": "is reserved for timers (V8, issue 247)"
     },
     {
       "at": "view",

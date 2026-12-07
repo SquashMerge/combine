@@ -18,12 +18,12 @@
     {
       "at": "view",
       "pointer": "/animate",
-      "message": "is reserved for animations (V9 #248)"
+      "message": "is reserved for animations (V9, issue 248)"
     },
     {
       "at": "view",
       "pointer": "/children/0/tooltip",
-      "message": "is reserved for tooltips (V7 #246)"
+      "message": "is reserved for tooltips (V7, issue 246)"
     }
   ]
 }
