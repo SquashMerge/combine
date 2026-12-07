@@ -852,7 +852,7 @@ fn setting_saved_ignores_a_space_it_does_not_track() {
 mod plugin_listing {
     use std::sync::Arc;
 
-    use combined::core::{list_plugins, ListedAvailability, LockInput};
+    use combined::core::{list_plugins, KindIndex, ListedAvailability, LockInput};
     use combined::model::{
         parse_plugin_manifest, ApprovedPlugin, LockEntry, PluginInstall, PluginLock, Scope,
     };
@@ -903,7 +903,7 @@ mod plugin_listing {
             loaded(project("/p"), &manifest("jira", "2.0.0", PANELS), "j2"),
             loaded(Scope::Host, &manifest("jira", "1.4.0", PANELS), "j1"),
         ];
-        let listing = list_plugins("/p", &plugins, &LockInput::Missing);
+        let listing = list_plugins("/p", &plugins, &LockInput::Missing, &KindIndex::new());
         let names: Vec<(&str, u32)> = listing
             .iter()
             .map(|plugin| (plugin.name.as_str(), plugin.major))
@@ -925,11 +925,11 @@ mod plugin_listing {
             loaded(Scope::Host, &manifest("jira", "1.0.0", PANELS), "host"),
             loaded(project("/p"), &manifest("jira", "1.1.0", PANELS), "proj"),
         ];
-        let own = list_plugins("/p", &plugins, &LockInput::Missing);
+        let own = list_plugins("/p", &plugins, &LockInput::Missing, &KindIndex::new());
         assert_eq!(own.len(), 1);
         assert_eq!(own[0].scope, project("/p"));
         assert_eq!(own[0].release.to_string(), "1.1.0");
-        let other = list_plugins("/q", &plugins, &LockInput::Missing);
+        let other = list_plugins("/q", &plugins, &LockInput::Missing, &KindIndex::new());
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].scope, Scope::Host);
     }
@@ -940,7 +940,7 @@ mod plugin_listing {
             loaded(Scope::Host, &manifest("jira", "1.0.0", PANELS), "host"),
             loaded(project("/p"), &manifest("jira", "2.0.0", PANELS), "proj"),
         ];
-        let listing = list_plugins("/p", &plugins, &LockInput::Missing);
+        let listing = list_plugins("/p", &plugins, &LockInput::Missing, &KindIndex::new());
         let seen: Vec<(u32, Scope)> = listing
             .iter()
             .map(|plugin| (plugin.major, plugin.scope.clone()))
@@ -952,7 +952,7 @@ mod plugin_listing {
     fn an_install_whose_files_cant_be_used_is_unavailable_with_no_types() {
         let mut broken = loaded(Scope::Host, &manifest("jira", "1.0.0", PANELS), "h");
         broken.approved = Err("a file changed".to_owned());
-        let listing = list_plugins("/p", &[broken], &LockInput::Missing);
+        let listing = list_plugins("/p", &[broken], &LockInput::Missing, &KindIndex::new());
         assert_eq!(
             listing[0].availability,
             ListedAvailability::PluginUnavailable
@@ -985,6 +985,7 @@ mod plugin_listing {
             "/p",
             std::slice::from_ref(&plugin),
             &LockInput::Loaded(&lock),
+            &KindIndex::new(),
         );
         assert_eq!(
             listing[0].availability,
@@ -1003,7 +1004,12 @@ mod plugin_listing {
                 },
             )]),
         };
-        let listing = list_plugins("/p", &[plugin], &LockInput::Loaded(&lock));
+        let listing = list_plugins(
+            "/p",
+            &[plugin],
+            &LockInput::Loaded(&lock),
+            &KindIndex::new(),
+        );
         assert_eq!(listing[0].availability, ListedAvailability::Available);
     }
 
@@ -1012,7 +1018,12 @@ mod plugin_listing {
         let good = loaded(Scope::Host, &manifest("jira", "1.0.0", PANELS), "a");
         let mut broken = loaded(Scope::Host, &manifest("zed", "1.0.0", PANELS), "z");
         broken.approved = Err("gone".to_owned());
-        let listing = list_plugins("/p", &[good, broken], &LockInput::Unusable("bad json"));
+        let listing = list_plugins(
+            "/p",
+            &[good, broken],
+            &LockInput::Unusable("bad json"),
+            &KindIndex::new(),
+        );
         for plugin in &listing {
             assert_eq!(plugin.availability, ListedAvailability::LockfileUnusable);
             assert_eq!(

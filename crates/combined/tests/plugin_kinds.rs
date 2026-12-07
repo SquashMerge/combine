@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use combined::core::{
-    check_plugin, check_plugin_kinds, input_hash, kind_descriptor, panel_descriptor, resolve,
-    resolve_panel_kinds, resolve_params, Descriptor, ExecutionManifest, KindIndex, LockInput,
-    ManifestRead, PanelKinds, ProblemCode, SettingsInput,
+    check_plugin, check_plugin_kinds, input_hash, kind_descriptor, resolve, resolve_panel_kinds,
+    resolve_params, Descriptor, ExecutionManifest, KindIndex, LockInput, ManifestRead, PanelKinds,
+    ProblemCode, SettingsInput,
 };
 use combined::model::{
     parse_plugin_manifest, ApprovedPlugin, KindRef, ParamSchema, PluginInstall, PluginRef, Release,
@@ -21,16 +21,6 @@ const PLUGIN: &str = r#"{"version":1,"name":"acme","release":"1.0.0","kinds":["l
 fn a_kind_panel_type_passes_the_install_check_without_a_record_type() {
     let manifest = parse_plugin_manifest(PLUGIN.as_bytes()).unwrap();
     assert_eq!(check_plugin(&manifest), Ok(()));
-}
-
-#[test]
-fn a_kind_panel_types_descriptor_says_this_daemon_does_not_run_kind_panels_yet() {
-    let manifest = parse_plugin_manifest(PLUGIN.as_bytes()).unwrap();
-    let error = panel_descriptor("acme", "mine", &manifest.panels["mine"]).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "panel: panels.mine fills a kind; this daemon doesn't run kind panels yet"
-    );
 }
 
 fn plugin(kinds: &str, panels: &str) -> combined::model::PluginManifest {

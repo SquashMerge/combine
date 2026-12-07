@@ -2418,3 +2418,185 @@ fn both_build_the_same_v2_manifest() {
     );
     assert!(text.contains(r#""capabilities":{"cli":["gh","jira-search"],"mcp":[]}"#));
 }
+
+/// A plugin as the daemon loads it: its `plugin.json`, its kind files and a hash letter.
+struct Installed {
+    manifest: Value,
+    kinds: Vec<(&'static str, String)>,
+    hash: char,
+}
+
+/// The text the daemon builds for the panel type `panel_type` of the plugin `owner`, through its
+/// own resolution (`resolve`, `resolve_panel_kinds`, `from_resolution`), and the text the CLI
+/// builds with `panel_manifest` over the same installs. Requires both to be the same text and
+/// hash, and returns it.
+fn resolved_both(plugins: &[Installed], owner: &str, panel_type: &str) -> String {
+    let loaded: Vec<combined::ports::LoadedPlugin> = plugins
+        .iter()
+        .map(|plugin| {
+            let manifest =
+                daemon::parse_plugin_manifest(plugin.manifest.to_string().as_bytes()).unwrap();
+            let hash = plugin.hash.to_string().repeat(64);
+            combined::ports::LoadedPlugin {
+                install: daemon::PluginInstall {
+                    scope: daemon::Scope::Host,
+                    name: manifest.name.clone(),
+                    release: manifest.release,
+                    hash: hash.clone(),
+                    at_ms: 1,
+                },
+                approved: Ok(std::sync::Arc::new(daemon::ApprovedPlugin {
+                    manifest,
+                    hash,
+                    loaders: BTreeMap::new(),
+                    kinds: plugin
+                        .kinds
+                        .iter()
+                        .map(|(name, text)| {
+                            ((*name).to_owned(), std::sync::Arc::from(text.as_bytes()))
+                        })
+                        .collect(),
+                })),
+            }
+        })
+        .collect();
+    let mut index = combined::core::KindIndex::new();
+    index.refresh(&loaded);
+    let reference = daemon::PluginRef::parse(&format!(
+        "{owner}@{}/{panel_type}",
+        loaded
+            .iter()
+            .find(|plugin| plugin.install.name == owner)
+            .unwrap()
+            .install
+            .release
+            .major
+    ))
+    .unwrap();
+    let lock = combined::core::LockInput::Missing;
+    let resolved = combined::core::resolve(&reference, "/work/p", &loaded, &lock).unwrap();
+    let resolution = combined::core::resolve_params(
+        &resolved.panel_type.params,
+        &BTreeMap::new(),
+        combined::core::SettingsInput::Missing,
+    )
+    .unwrap();
+    let kinds =
+        combined::core::resolve_panel_kinds(&resolved, "/work/p", &loaded, &lock, &index).unwrap();
+    let daemon_side = combined::core::ExecutionManifest::from_resolution(
+        "/work/p",
+        &resolved,
+        &resolution,
+        &kinds,
+    );
+
+    let bytes = plugins
+        .iter()
+        .find(|plugin| plugin.manifest["name"] == owner)
+        .unwrap()
+        .manifest
+        .to_string()
+        .into_bytes();
+    let cli_plugin = cli::parse_plugin_manifest(&bytes).unwrap();
+    let cli_kind = |reference: &cli::KindRef| {
+        let plugin = plugins.iter().find(|plugin| {
+            plugin.manifest["name"] == reference.plugin.as_str()
+                && cli::parse_plugin_manifest(plugin.manifest.to_string().as_bytes())
+                    .is_ok_and(|parsed| parsed.release.major == reference.major)
+        })?;
+        let text = &plugin
+            .kinds
+            .iter()
+            .find(|(name, _)| *name == reference.kind)?
+            .1;
+        let id = combine_cli::kinds::KindId::new(&reference.plugin, &reference.kind)?;
+        combine_cli::kinds::parse_kind(id, reference.major, text.as_bytes()).ok()
+    };
+    let owner_hash = plugins
+        .iter()
+        .find(|plugin| plugin.manifest["name"] == owner)
+        .unwrap()
+        .hash
+        .to_string()
+        .repeat(64);
+    let cli_side = combine_cli::execution_manifest::panel_manifest(
+        "/work/p",
+        "host",
+        &cli_plugin,
+        &owner_hash,
+        panel_type,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &cli_kind,
+    )
+    .unwrap();
+
+    assert_eq!(cli_side.canonical_json(), daemon_side.canonical_json());
+    assert_eq!(cli_side.manifest_hash(), daemon_side.manifest_hash());
+    daemon_side.canonical_json()
+}
+
+#[test]
+fn the_daemon_resolution_builds_the_text_the_cli_builds() {
+    let acme = || Installed {
+        manifest: json!({ "version": 1, "name": "acme", "release": "1.0.0",
+            "kinds": ["list", "prs"],
+            "panels": { "issues": { "title": "Issues", "produces": "combine/issue@1",
+                "loader": "l.js" } } }),
+        kinds: vec![("list", kind_text("list")), ("prs", kind_text("prs"))],
+        hash: 'a',
+    };
+    let jira = |panels: Value| Installed {
+        manifest: json!({ "version": 1, "name": "jira", "release": "2.0.0",
+            "kinds": ["detail"], "panels": panels }),
+        kinds: vec![("detail", kind_text("detail"))],
+        hash: 'b',
+    };
+
+    // The filled kind's own selection.reads is the one read when the type declares none.
+    let text = resolved_both(
+        &[jira(
+            json!({ "p": { "title": "P", "kind": "jira@2/detail", "loader": "l.js" } }),
+        )],
+        "jira",
+        "p",
+    );
+    assert!(text
+        .contains(r#""reads":[{"key":"selected_issue","kind":null,"schema":null,"value":null}]"#));
+
+    // Declared reads, in order, from kinds of another plugin.
+    let text = resolved_both(
+        &[
+            acme(),
+            jira(
+                json!({ "p": { "title": "P", "kind": "jira@2/detail", "loader": "l.js",
+                "reads": ["acme@1/prs", "acme@1/list"] } }),
+            ),
+        ],
+        "jira",
+        "p",
+    );
+    assert!(text.contains(r#""kind":"acme@1/prs""#) && text.contains(r#""kind":"acme@1/list""#));
+
+    // A panel type that fills another plugin's kind.
+    let text = resolved_both(
+        &[
+            acme(),
+            jira(json!({ "p": { "title": "P", "kind": "acme@1/list", "loader": "l.js" } })),
+        ],
+        "jira",
+        "p",
+    );
+    assert!(text.contains(r#""id":"acme/list","major":1"#));
+
+    // A panel type that refreshes on events follows no key, though its kind has a default.
+    let text = resolved_both(
+        &[jira(
+            json!({ "p": { "title": "P", "kind": "jira@2/detail", "loader": "l.js",
+            "refresh": { "on_event": [{ "topic": "terminal.*" }] } } }),
+        )],
+        "jira",
+        "p",
+    );
+    assert!(text.contains(r#""reads":[]"#));
+}

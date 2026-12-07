@@ -16,17 +16,20 @@ use super::event_triggers::{
     check_payload, compile_triggers, payload_passes, trigger_listeners, CompiledTrigger, EventGate,
     GateDecision, TableEntry, TriggerCursor, TriggerEvent, TriggerListeners, TriggerRejection,
 };
+use super::kinds::{resolve_panel_kinds, KindIndex};
 use super::panel_store::{PanelApiError, PluginPanelEntry};
 use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
 use super::plugin_listing::{list_plugins, SettingsView, SpaceListing};
 use super::plugins::{
     events_descriptor, events_facts, events_param_schema, events_params_digest,
-    is_events_reference, panel_descriptor, resolve, Availability, LockInput, PluginFacts,
+    is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability, LockInput,
+    PluginFacts,
 };
 use super::records::{descriptor_hash, Descriptor, Schema, TABLE_RECORDS_MAX};
 use super::streams::{RunInputs, StreamStatus};
 use super::trust::{
-    creation_approval, user_approval, ExecutionManifest, Problem, ProblemCode, TrustView,
+    creation_approval, input_hash, user_approval, ExecutionManifest, Problem, ProblemCode,
+    TrustView,
 };
 use crate::model::EventTrigger;
 use crate::model::{
@@ -551,7 +554,11 @@ struct Evaluation {
     policy: Option<RefreshPolicy>,
     params: Option<Vec<ResolvedParam>>,
     manifest: Option<ExecutionManifest>,
+    /// What the panel's approval is of: the manifest hash.
     hash: Option<String>,
+    /// What the panel's run depends on: the manifest hash, and the hash of the kind it fills. A
+    /// change to it re-runs the panel; the approval and the last good result follow `hash`.
+    input: Option<String>,
     approved: Option<Origin>,
     unapproved: Vec<String>,
     problem: Option<Problem>,
@@ -577,6 +584,7 @@ impl Evaluation {
             params: None,
             manifest: None,
             hash: None,
+            input: None,
             approved: None,
             unapproved: Vec::new(),
             problem: None,
@@ -592,6 +600,7 @@ impl Evaluation {
             params: None,
             manifest: None,
             hash: None,
+            input: None,
             approved: None,
             unapproved: Vec::new(),
             problem: Some(problem),
@@ -615,7 +624,7 @@ struct PanelSched {
     last: Option<LastRun>,
     last_good: Option<LastGood>,
     ever_admitted: bool,
-    prev_runnable_hash: Option<String>,
+    prev_runnable_input: Option<String>,
     /// Admission of matching events: the last event run's start and the drops since.
     gate: EventGate,
     /// The event the panel's waiting run was admitted for.
@@ -730,6 +739,8 @@ pub struct Scheduler {
     next_ticket: u64,
     next_projection: u64,
     trust: HostTrustSnapshot,
+    /// The kinds of the loaded plugins and the built-in kinds, as of `trust`.
+    kinds: KindIndex,
     overlay: BTreeMap<String, ManifestApproval>,
     effects: Vec<SchedulerEffect>,
     /// The next result ID; counted from 1.
@@ -778,6 +789,7 @@ fn evaluate(
     file: &PluginPanelFile,
     trust: &HostTrustSnapshot,
     overlay: &BTreeMap<String, ManifestApproval>,
+    kinds: &KindIndex,
 ) -> Evaluation {
     if is_events_reference(&file.reference) {
         return evaluate_events(file);
@@ -794,6 +806,10 @@ fn evaluate(
         }
     };
     let policy = Some(resolved.panel_type.refresh.clone());
+    let panel_kinds = match resolve_panel_kinds(&resolved, &space.0, &trust.plugins, &lock, kinds) {
+        Ok(panel_kinds) => panel_kinds,
+        Err(problem) => return Evaluation::stopped(resolved.facts, policy, problem),
+    };
     let settings = settings_input(&sp.settings);
     let resolution = match resolve_params(&resolved.panel_type.params, &file.params, settings) {
         Ok(resolution) => resolution,
@@ -809,11 +825,17 @@ fn evaluate(
             ),
         )
     };
-    let descriptor = match panel_descriptor(
-        &manifest.name,
-        &resolved.panel_type_name,
-        resolved.panel_type,
-    ) {
+    let described = match (&resolved.panel_type.kind, &panel_kinds.filled) {
+        (Some(reference), Some(kind)) => {
+            kind_descriptor(&manifest.name, &resolved.panel_type_name, reference, kind)
+        }
+        _ => panel_descriptor(
+            &manifest.name,
+            &resolved.panel_type_name,
+            resolved.panel_type,
+        ),
+    };
+    let descriptor = match described {
         Ok(descriptor) => descriptor,
         Err(error) => {
             let problem = unusable(error.detail);
@@ -844,13 +866,13 @@ fn evaluate(
         ));
         return Evaluation::stopped(resolved.facts, policy, problem);
     };
-    let execution = ExecutionManifest::from_resolution(
-        &space.0,
-        &resolved,
-        &resolution,
-        &super::trust::PanelKinds::none(),
-    );
+    let execution =
+        ExecutionManifest::from_resolution(&space.0, &resolved, &resolution, &panel_kinds);
     let hash = execution.manifest_hash();
+    let input = input_hash(
+        &hash,
+        panel_kinds.filled.as_ref().map(|kind| kind.kind_hash()),
+    );
     let view = TrustView {
         file: &trust.file,
         overlay,
@@ -867,6 +889,7 @@ fn evaluate(
         unapproved: view.unapproved_settings(&execution),
         manifest: Some(execution),
         hash: Some(hash),
+        input: Some(input),
         approved,
         problem,
         launch: Some(Launch {
@@ -941,6 +964,7 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
         params: Some(resolution.params),
         manifest: None,
         hash: Some(events_params_digest(&resolution.json)),
+        input: Some(events_params_digest(&resolution.json)),
         approved: None,
         unapproved: Vec::new(),
         problem: None,
@@ -977,6 +1001,7 @@ impl Scheduler {
             next_ticket: 1,
             next_projection: 1,
             trust: HostTrustSnapshot::missing(),
+            kinds: KindIndex::new(),
             overlay: BTreeMap::new(),
             effects: Vec::new(),
             next_result_id: 1,
@@ -1286,7 +1311,7 @@ impl Scheduler {
                                 last: None,
                                 last_good: None,
                                 ever_admitted: false,
-                                prev_runnable_hash: None,
+                                prev_runnable_input: None,
                                 gate: EventGate::default(),
                                 trigger: None,
                                 projection: ProjectionState::default(),
@@ -1315,6 +1340,7 @@ impl Scheduler {
     /// The host's trust state changed: every panel is evaluated again.
     pub fn trust_changed(&mut self, snapshot: HostTrustSnapshot, now: Millis, wall: u64) {
         self.trust = snapshot;
+        self.kinds.refresh(&self.trust.plugins);
         let file = Arc::clone(&self.trust.file);
         self.overlay.retain(|hash, _| file.approval(hash).is_none());
         for key in self.all_keys() {
@@ -1613,6 +1639,17 @@ impl Scheduler {
         self.last_good(space, panel).map(|good| good.result_id)
     }
 
+    /// The result ID a stream of the panel may serve: its last good result's, unless the panel
+    /// stopped on `kind_missing`. That panel runs nothing, so its stream ends while the result
+    /// stays shown, greyed.
+    pub fn streamable_id(&self, space: &SpaceId, panel: &str) -> Option<u64> {
+        let entry = self.spaces.get(space)?.panels.get(panel)?;
+        if entry.eval.as_ref().is_some_and(is_kind_missing) {
+            return None;
+        }
+        entry.last_good.as_ref().map(|good| good.result_id)
+    }
+
     /// What each plugin panel of `space` announces on the wire, by ID.
     pub fn announcements(&self, space: &SpaceId) -> &BTreeMap<String, PanelAnnouncement> {
         self.announced.get(space).unwrap_or(&NO_ANNOUNCEMENTS)
@@ -1743,7 +1780,15 @@ impl Scheduler {
         let Some(panel) = sp.panels.get(id) else {
             return;
         };
-        let mut eval = evaluate(space, id, sp, &panel.file, &self.trust, &self.overlay);
+        let mut eval = evaluate(
+            space,
+            id,
+            sp,
+            &panel.file,
+            &self.trust,
+            &self.overlay,
+            &self.kinds,
+        );
         let mark = sp.marks.get(id).cloned();
         let mut drop_mark = mark.as_ref().is_some_and(|m| m.revision < panel.revision);
         let mut earned = None;
@@ -1809,6 +1854,8 @@ impl Scheduler {
     fn apply_evaluation(&mut self, key: &Key, eval: Evaluation) {
         let runnable = eval.runnable();
         let hash = eval.hash.clone();
+        let input = eval.input.clone();
+        let kind_missing = is_kind_missing(&eval);
         let created = self
             .spaces
             .get(&key.0)
@@ -1817,15 +1864,17 @@ impl Scheduler {
             return;
         };
         let prev_runnable = panel.eval.as_ref().is_some_and(Evaluation::runnable);
-        let prev_hash = panel.eval.as_ref().and_then(|prev| prev.hash.clone());
+        let prev_input = panel.eval.as_ref().and_then(|prev| prev.input.clone());
         panel.eval = Some(eval);
         if !runnable {
-            if prev_runnable || prev_hash != hash {
+            if prev_runnable || prev_input != input {
                 panel.generation += 1;
             }
             panel.due = None;
-            panel.last_good = None;
-            panel.prev_runnable_hash = None;
+            if !kind_missing {
+                panel.last_good = None;
+            }
+            panel.prev_runnable_input = None;
             panel.trigger = None;
             panel.projection.wanted = false;
             self.projections.remove(key);
@@ -1845,12 +1894,12 @@ impl Scheduler {
             } else {
                 Priority::Initial
             })
-        } else if panel.prev_runnable_hash != hash {
+        } else if panel.prev_runnable_input != input {
             Some(Priority::Jump)
         } else {
             None
         };
-        panel.prev_runnable_hash = hash;
+        panel.prev_runnable_input = input;
         if let Some(priority) = admit {
             self.admit(key, priority, Cause::Request);
         }
@@ -2589,9 +2638,10 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
         dropped: panel.gate.dropped(),
         last: panel.last.clone(),
         last_good: panel.last_good.as_ref().map(|good| {
-            let failed = panel.last.as_ref().is_some_and(|last| {
-                last.outcome == RunOutcome::Failed && last.generation >= good.generation
-            });
+            let failed = is_kind_missing(eval)
+                || panel.last.as_ref().is_some_and(|last| {
+                    last.outcome == RunOutcome::Failed && last.generation >= good.generation
+                });
             let stale = waiting
                 || matches!(policy, RefreshPolicy::OnEvent { .. } if panel.gate.dropped() > 0)
                 || matches!(policy, RefreshPolicy::Interval { secs }
@@ -2624,6 +2674,14 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
         run,
         problem: eval.problem.clone(),
     }
+}
+
+/// Whether the panel stopped because a kind it fills or follows doesn't resolve: its last good
+/// result is kept, marked failed.
+fn is_kind_missing(eval: &Evaluation) -> bool {
+    eval.problem
+        .as_ref()
+        .is_some_and(|problem| problem.code == ProblemCode::KindMissing)
 }
 
 /// A plugin panel's state as a client is told it: never a queued or running loader.
@@ -2690,7 +2748,8 @@ fn announcement_of(id: &str, panel: &PanelSched) -> PanelAnnouncement {
             && good.records == Some(TABLE_RECORDS_MAX),
         as_of_unix_ms: good.as_of_unix_ms,
         finished_unix_ms: good.finished_unix_ms,
-        failed: failed_last.is_some_and(|last| last.generation >= good.generation),
+        failed: eval.is_some_and(is_kind_missing)
+            || failed_last.is_some_and(|last| last.generation >= good.generation),
     });
     PanelAnnouncement {
         panel: id.to_owned(),
@@ -2757,6 +2816,14 @@ impl Scheduler {
             &lock_input(&sp.lock),
         )
         .map_err(|stopped| refuse("plugin", stopped.1.message))?;
+        resolve_panel_kinds(
+            &resolved,
+            &space.0,
+            &self.trust.plugins,
+            &lock_input(&sp.lock),
+            &self.kinds,
+        )
+        .map_err(|problem| refuse("plugin", problem.message))?;
         resolve_params(
             &resolved.panel_type.params,
             &file.params,
@@ -2813,7 +2880,7 @@ impl Scheduler {
             _ => SettingsView::Loading,
         };
         SpaceListing {
-            plugins: list_plugins(&space.0, &self.trust.plugins, &lock),
+            plugins: list_plugins(&space.0, &self.trust.plugins, &lock, &self.kinds),
             settings,
         }
     }

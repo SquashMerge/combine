@@ -14,4 +14,5 @@ pub use definition::{
 };
 pub use installed::{check_plugin_kinds, KindIndex};
 pub use registry::{KindNotFound, KindRegistry, RegisterRefusal};
+pub(crate) use resolve::find_kind;
 pub use resolve::resolve_panel_kinds;

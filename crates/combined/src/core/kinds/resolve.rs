@@ -10,7 +10,7 @@ use crate::core::plugins::{
     Resolved,
 };
 use crate::core::trust::{ManifestRead, PanelKinds, Problem, ProblemCode};
-use crate::model::{KindRef, RefreshPolicy};
+use crate::model::{ApprovedPlugin, KindRef, PluginInstall, RefreshPolicy};
 use crate::ports::LoadedPlugin;
 
 /// The kinds the panel type of `resolved` fills and follows, in `space`: the kind it fills first,
@@ -28,7 +28,16 @@ pub fn resolve_panel_kinds(
     let Some(reference) = &panel.kind else {
         return Ok(PanelKinds::none());
     };
-    let kind_of = |reference: &KindRef| find_kind(reference, resolved, space, plugins, lock, index);
+    let kind_of = |reference: &KindRef| {
+        find_kind(
+            reference,
+            (&resolved.plugin, resolved.install),
+            space,
+            plugins,
+            lock,
+            index,
+        )
+    };
     let missing = |message: String| Problem::new(ProblemCode::KindMissing, message);
 
     let filled = kind_of(reference).map_err(|reason| {
@@ -74,10 +83,11 @@ pub fn resolve_panel_kinds(
     })
 }
 
-/// One reference, resolved for `space`. The error is the reason it doesn't.
-fn find_kind(
+/// One reference, resolved for `space` from the panel type of `owner`, a plugin and its install.
+/// The error is the reason it doesn't.
+pub(crate) fn find_kind(
     reference: &KindRef,
-    resolved: &Resolved<'_>,
+    owner: (&ApprovedPlugin, &PluginInstall),
     space: &str,
     plugins: &[LoadedPlugin],
     lock: &LockInput<'_>,
@@ -94,13 +104,14 @@ fn find_kind(
             .built_in(reference.major, &reference.kind)
             .ok_or_else(|| format!("Combine has no built-in kind combine/{}", reference.kind));
     }
-    let manifest = &resolved.plugin.manifest;
+    let (plugin, install) = owner;
+    let manifest = &plugin.manifest;
     let own = name == manifest.name && reference.major == manifest.release.major;
     let (hash, release, scope) = if own {
         (
-            resolved.plugin.hash.as_str(),
-            resolved.install.release,
-            scope_word(&resolved.install.scope),
+            plugin.hash.as_str(),
+            install.release,
+            scope_word(&install.scope),
         )
     } else {
         let Some(loaded) = chosen_install(name, reference.major, space, plugins) else {
