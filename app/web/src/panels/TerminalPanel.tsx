@@ -7,6 +7,7 @@ import { convertToPng } from '../renderers/terminal/pngConverter';
 import { createXtermAdapter } from '../renderers/terminal/xtermAdapter';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph, panelStatusShape, terminalStateShape } from './StateGlyph';
+import type { FocusRequest } from './focusRequest';
 import { badges, overlayText, ownershipText, panelStatusMarked } from './panelText';
 import { TerminalLookContext } from './terminalLookContext';
 import { useTerminalPanel } from './useTerminalPanel';
@@ -32,6 +33,8 @@ export interface TerminalPanelProps {
   closeDisabledTitle?: string;
   createAdapter?: XtermAdapterFactory;
   convertImage?: (image: Blob) => Promise<Blob>;
+  /** A user action's request to put the keyboard focus in this terminal once it can take it (#295). */
+  focusRequest?: FocusRequest | null;
 }
 
 /** `hostId`, `termId` and `backendInstance` are fixed for the panel's lifetime: key the panel by all three. */
@@ -48,6 +51,7 @@ export function TerminalPanel({
   closeDisabledTitle,
   createAdapter = createXtermAdapter,
   convertImage = convertToPng,
+  focusRequest = null,
 }: TerminalPanelProps) {
   const look = useContext(TerminalLookContext);
   const { view, pasteNotice, hostRef, onContainerSize, takeInput, reattach, retry } = useTerminalPanel({
@@ -60,6 +64,7 @@ export function TerminalPanel({
     createAdapter,
     look,
     convertImage,
+    focusRequest,
   });
   const status = panelStatusMarked(view, termId);
   const canClose =

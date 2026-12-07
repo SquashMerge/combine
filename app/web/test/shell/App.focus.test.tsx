@@ -1,0 +1,356 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { type ClientState, type ClientSpaceState, defaultClientState } from '../../src/model/clientState';
+import type { BackendView, HostsSnapshot, TerminalSummary } from '../../src/model/hosts';
+import type { DecimalU64, HostId, TermId } from '../../src/model/ids';
+import type { LayoutNode, LayoutSnapshot } from '../../src/model/layout';
+import { ACTIVE_TERMINAL_TAB, terminalTabId } from '../../src/model/terminalTabs';
+import { App } from '../../src/shell/App';
+import { type FakeXterm, fakeXtermFactory } from '../support/fakeXterm';
+import { MemoryClientStatePort } from '../support/memoryClientStatePort';
+import { MemoryHostsPort } from '../support/memoryHostsPort';
+import { MemoryLayoutPort } from '../support/memoryLayoutPort';
+import {
+  MemoryTerminalPort,
+  type MemoryTerminalStream,
+  attachedEvent,
+  connectionEvent,
+  cursor,
+  startedEvent,
+} from '../support/memoryTerminalPort';
+import { HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
+import { installTerminalDom } from '../support/terminalDom';
+
+// Selecting a space or a terminal puts the keyboard focus in the terminal (#295), and nothing
+// automatic ever does.
+
+const ALPHA = '/src/alpha';
+const BETA = '/src/beta';
+const INSTANCE = 'core-a';
+const BACKEND: BackendView = { id: 'herdr-core', instance: INSTANCE };
+const connected = { kind: 'connected' } as const;
+const ALPHA_TERMINALS = [terminal('term-1', 'build', 'make', 'running'), terminal('term-2', 'deploy', 'ship', 'idle')];
+const BETA_TERMINALS = [terminal('term-3', 'shell', 'sh', 'running')];
+
+const pin = (id: string): string => {
+  const tab = terminalTabId(INSTANCE, id as TermId);
+  if (tab === null) throw new Error('no tab ID');
+  return tab;
+};
+
+function hostsOf(beta: TerminalSummary[] = BETA_TERMINALS, revision = '1'): HostsSnapshot {
+  return snapshot(
+    [host('mac', HOST_A, connected, [space(HOST_A, ALPHA, ALPHA_TERMINALS), space(HOST_A, BETA, beta)], BACKEND)],
+    revision,
+  );
+}
+
+function spaceState(path: string, activeTerminal: string | null): ClientSpaceState {
+  return { spaceId: path, focusedTile: null, activeTerminal: activeTerminal as TermId | null, activeTabs: {}, groupState: {} };
+}
+
+function stored(betaActive: string | null = 'term-3'): ClientState {
+  return {
+    ...defaultClientState(),
+    lastSpace: { spaceId: ALPHA, selectedAtMs: '5' as DecimalU64 },
+    spaces: { [ALPHA]: spaceState(ALPHA, 'term-1'), [BETA]: spaceState(BETA, betaActive) },
+  };
+}
+
+function tile(id: string, panels: string[], active: string | null = panels[0] ?? null): LayoutNode {
+  return { type: 'tile', id, panels, active };
+}
+
+function layoutOf(path: string, root: LayoutNode, revision = '1'): LayoutSnapshot {
+  return { space: path, layoutRevision: revision as DecimalU64, root, readOnly: false, error: null, dropped: null };
+}
+
+const followActive = (path: string, revision = '1') => layoutOf(path, tile('main', [ACTIVE_TERMINAL_TAB]), revision);
+
+interface Mounted {
+  hostsPort: MemoryHostsPort;
+  layoutPort: MemoryLayoutPort;
+  terminalPort: MemoryTerminalPort;
+  fake: ReturnType<typeof fakeXtermFactory>;
+}
+
+async function mountApp({
+  hosts = hostsOf(),
+  state = stored(),
+  layout = followActive(ALPHA),
+}: { hosts?: HostsSnapshot; state?: ClientState; layout?: LayoutSnapshot } = {}): Promise<Mounted> {
+  const hostsPort = new MemoryHostsPort(hosts);
+  const layoutPort = new MemoryLayoutPort();
+  const terminalPort = new MemoryTerminalPort();
+  const fake = fakeXtermFactory();
+  render(
+    <App
+      port={hostsPort}
+      clientStatePort={new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, state]]))}
+      layoutPort={layoutPort}
+      terminalPort={terminalPort}
+      createAdapter={fake.factory}
+      newTileId={() => 't-new'}
+      now={() => 9}
+    />,
+  );
+  await waitFor(() => expect(layoutPort.listenerCount()).toBe(1));
+  await waitFor(() => expect(layoutPort.calls).toHaveLength(1));
+  act(() => layoutPort.push(HOST_A, layout));
+  await act(async () => {});
+  return { hostsPort, layoutPort, terminalPort, fake };
+}
+
+/** The newest stream that attached the terminal. */
+async function streamFor(port: MemoryTerminalPort, id: string): Promise<MemoryTerminalStream> {
+  let found: MemoryTerminalStream | undefined;
+  await waitFor(() => {
+    found = [...port.streams]
+      .reverse()
+      .find((stream) => stream.commands('attach').some((command) => command.op === 'attach' && command.terminal === id));
+    expect(found).toBeDefined();
+  });
+  return found as MemoryTerminalStream;
+}
+
+/** The attach answers and its `started` creates the panel's instance, which is returned. */
+async function goLive(fake: Mounted['fake'], stream: MemoryTerminalStream, attachment: number): Promise<FakeXterm> {
+  const before = fake.instances.length;
+  act(() => {
+    stream.emit(attachedEvent(1, attachment));
+    stream.emit(startedEvent(cursor(attachment, 1, 0)));
+  });
+  await act(async () => {});
+  const instance = fake.instances[before];
+  if (instance === undefined) throw new Error('no instance created');
+  return instance;
+}
+
+/** A pointer click as a user makes it: press, release, click. */
+function pointerClick(element: Element): void {
+  fireEvent.pointerDown(element, { pointerId: 1, button: 0, buttons: 1 });
+  fireEvent.pointerUp(element, { pointerId: 1, button: 0, buttons: 0 });
+  fireEvent.click(element, { detail: 1 });
+}
+
+async function clickSpace(name: string): Promise<void> {
+  pointerClick(screen.getByRole('button', { name }));
+  await act(async () => {});
+}
+
+const layoutWatches = (port: MemoryLayoutPort) => port.calls.filter((call) => call.kind === 'watch').length;
+
+beforeEach(() => {
+  installTerminalDom();
+});
+
+afterEach(() => {
+  (document.activeElement as HTMLElement | null)?.blur();
+});
+
+describe('App focus on a user choice (#295)', () => {
+  it('restoring the last space at start takes no focus', async () => {
+    const { terminalPort, fake } = await mountApp();
+    const stream = await streamFor(terminalPort, 'term-1');
+    const instance = await goLive(fake, stream, 7);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it("clicking a space focuses the terminal its focused tile shows, once that terminal is live", async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp();
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    await clickSpace('beta');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-3');
+    expect(stream.commands('focus')).toEqual([]);
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(true);
+    // DOM focus sends `focus`: the viewer the user just chose becomes herdr-core's active one.
+    expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '8' }]);
+  });
+
+  it('clicking the selected space focuses its live terminal at once', async () => {
+    const { terminalPort, fake } = await mountApp();
+    const stream = await streamFor(terminalPort, 'term-1');
+    const instance = await goLive(fake, stream, 7);
+    expect(instance.focused).toBe(false);
+    await clickSpace('alpha');
+    expect(instance.focused).toBe(true);
+    expect(stream.commands('focus')).toHaveLength(1);
+  });
+
+  it('focuses the focused tile only, not another tile showing a terminal', async () => {
+    const root: LayoutNode = { type: 'split', dir: 'h', ratio: 0.5, a: tile('t1', [pin('term-1')]), b: tile('t2', [pin('term-2')]) };
+    const state = stored();
+    const { terminalPort, fake } = await mountApp({
+      state: { ...state, spaces: { ...state.spaces, [ALPHA]: { ...spaceState(ALPHA, 'term-1'), focusedTile: 't2' } } },
+      layout: layoutOf(ALPHA, root),
+    });
+    const first = await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    const second = await goLive(fake, await streamFor(terminalPort, 'term-2'), 8);
+    await clickSpace('alpha');
+    expect(first.focused).toBe(false);
+    expect(second.focused).toBe(true);
+  });
+
+  it('picking a terminal from the follow-active dropdown focuses it once it is live', async () => {
+    const { terminalPort, fake } = await mountApp();
+    const old = await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    const instance = await goLive(fake, stream, 8);
+    expect(old.focused).toBe(false);
+    expect(instance.focused).toBe(true);
+    expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '8' }]);
+  });
+
+  it('picking a terminal from a pinned tab\'s dropdown focuses it once the re-pin is shown, never the old pin', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
+    const oldStream = await streamFor(terminalPort, 'term-1');
+    const old = await goLive(fake, oldStream, 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    expect(old.focused).toBe(false);
+    act(() => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-2')]), '2')));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(true);
+    expect(oldStream.commands('focus')).toEqual([]);
+  });
+});
+
+describe('App focus never moves on its own (#295)', () => {
+  it('a space whose focused tile shows no terminal focuses nothing, nor the terminal auto-opened there later', async () => {
+    const { hostsPort, layoutPort, terminalPort, fake } = await mountApp({ hosts: hostsOf([]), state: stored(null) });
+    await clickSpace('beta');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    expect(screen.getByText('No active terminal. Pick one in the rail.')).toBeTruthy();
+    // A terminal starts in the space: the app makes it the active one, and the tile shows it.
+    act(() => hostsPort.push(hostsOf([terminal('term-5', 'agent', 'claude', 'running')], '2')));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-5');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('a panel an agent puts in front of the tile before the terminal is live drops the request', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp();
+    await clickSpace('beta');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    await streamFor(terminalPort, 'term-3');
+    // The agent's panel takes the front of the tile, then goes; the terminal shows again.
+    act(() => layoutPort.push(HOST_A, layoutOf(BETA, tile('main', [ACTIVE_TERMINAL_TAB, 'agent-notes'], 'agent-notes'), '2')));
+    await act(async () => {});
+    expect(screen.queryByTestId('terminal-panel')).toBeNull();
+    act(() => layoutPort.push(HOST_A, followActive(BETA, '3')));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-3');
+    const instance = await goLive(fake, stream, 9);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('a reconnect never takes the focus', async () => {
+    const { hostsPort, layoutPort, terminalPort, fake } = await mountApp();
+    await clickSpace('beta');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-3');
+    act(() => hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 }));
+    act(() => stream.emit(connectionEvent(false)));
+    await act(async () => {});
+    act(() => hostsPort.setConnection('mac', connected));
+    act(() => stream.emit(connectionEvent(true)));
+    await act(async () => {});
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+});
+
+describe('App focus request goes stale (#295)', () => {
+  it('lapses at a later pointer press elsewhere', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp();
+    await clickSpace('beta');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-3');
+    pointerClick(screen.getByRole('button', { name: 'All spaces' }));
+    await act(async () => {});
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('lapses when the user puts the focus in a field, which keeps it', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp();
+    await clickSpace('beta');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    const field = document.createElement('input');
+    document.body.appendChild(field);
+    field.focus();
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    const instance = await goLive(fake, await streamFor(terminalPort, 'term-3'), 8);
+    expect(instance.focused).toBe(false);
+    expect(document.activeElement).toBe(field);
+    field.remove();
+  });
+
+  it('a second space click replaces the first: only the last space clicked takes the focus', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp();
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    await clickSpace('beta');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    const betaStream = await streamFor(terminalPort, 'term-3');
+    await clickSpace('alpha');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(3));
+    // Beta's attach answers late, after its panel is gone: nothing takes the focus there.
+    act(() => {
+      betaStream.emit(attachedEvent(1, 8));
+      betaStream.emit(startedEvent(cursor(8, 1, 0)));
+    });
+    act(() => layoutPort.push(HOST_A, followActive(ALPHA, '2')));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-1');
+    const instance = await goLive(fake, stream, 9);
+    expect(instance.focused).toBe(true);
+    expect(fake.instances.filter((candidate) => candidate.focused)).toEqual([instance]);
+    expect(betaStream.commands('focus')).toEqual([]);
+  });
+
+  it('lapses when the window has lost the focus by the time the terminal is live', async () => {
+    const hasFocus = vi.spyOn(document, 'hasFocus');
+    try {
+      const { layoutPort, terminalPort, fake } = await mountApp();
+      await clickSpace('beta');
+      await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+      act(() => layoutPort.push(HOST_A, followActive(BETA)));
+      await act(async () => {});
+      const stream = await streamFor(terminalPort, 'term-3');
+      hasFocus.mockReturnValue(false);
+      const instance = await goLive(fake, stream, 8);
+      expect(instance.focused).toBe(false);
+      hasFocus.mockReturnValue(true);
+      window.dispatchEvent(new FocusEvent('focus'));
+      expect(instance.focused).toBe(false);
+      expect(stream.commands('focus')).toEqual([]);
+    } finally {
+      hasFocus.mockRestore();
+    }
+  });
+});

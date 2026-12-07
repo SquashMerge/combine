@@ -34,6 +34,7 @@ import type { TerminalPort } from '../ipc/terminalPort';
 import { DEFAULT_LOOK } from '../model/look';
 import type { JsonObject } from '../model/records';
 import { TABLE_VIEW_KEY } from '../model/tableView';
+import { FocusRequest } from '../panels/focusRequest';
 import { TerminalLookContext } from '../panels/terminalLookContext';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import { terminalKey } from '../model/agent';
@@ -50,6 +51,7 @@ import {
 } from '../model/layout';
 import { type LastAgents, currentLastAgent, noteFocusedTerminal, shownTerminal } from '../model/lastAgent';
 import { closedPanelLabel, panelEntry, tabLabel } from '../model/panels';
+import { type TerminalFocusTarget, spaceFocusTarget } from '../model/terminalFocus';
 import { type DescribeOption, describeOption, pinTarget } from '../model/tileChooser';
 import { type ActionSession, type TerminalActionKind, sameSession } from '../model/terminalActions';
 import {
@@ -83,7 +85,7 @@ import { RecordsModal } from './RecordsModal';
 import { type FirstSeen, noteFirstSeen, recordsModalQueue } from './recordsModalQueue';
 import { orderToStore } from './order';
 import { type HostRail, SpaceRail } from './SpaceRail';
-import { READ_ONLY_TITLE, TileTree } from './TileTree';
+import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
 import { useGlobalShortcut } from './useGlobalShortcut';
@@ -138,6 +140,17 @@ interface PendingSelection {
   space: SpaceKey;
   terminalId: TermId | null;
   selectedAtMs: DecimalU64;
+}
+
+/**
+ * A user action's request for the keyboard focus (#295), made in the selected space: for a terminal
+ * picked from a tile's dropdown, that terminal in that tile; for a space clicked in the rail, the
+ * terminal its focused tile shows, decided once its layout is drawn (`target` is null until then).
+ */
+interface FocusIntent {
+  space: string;
+  target: TerminalFocusTarget | null;
+  request: FocusRequest;
 }
 
 /** A table view save made before its host's client state loaded. */
@@ -206,6 +219,8 @@ export function App({
   const [focusGesture, setFocusGesture] = useState<{ tile: string; n: number } | null>(null);
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
   const [busyTerminals, setBusyTerminals] = useState<ReadonlySet<string>>(new Set());
+  const [focusIntent, setFocusIntent] = useState<FocusIntent | null>(null);
+  const focusRequestRef = useRef<FocusRequest | null>(null);
   const statesRef = useRef<ClientStates>(new Map());
   const snapshotRef = useRef<HostsSnapshot | null>(null);
   const requested = useRef(new Set<HostId>());
@@ -268,7 +283,20 @@ export function App({
     mounted.current = true;
     return () => {
       mounted.current = false;
+      focusRequestRef.current?.cancel();
     };
+  }, []);
+
+  // Only a user action asks for the focus, in its own handler, and a newer request replaces the
+  // older one. The intent goes when its request ends: taken, lapsed or cancelled.
+  const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null) => {
+    focusRequestRef.current?.cancel();
+    const request: FocusRequest = new FocusRequest(() => {
+      if (focusRequestRef.current === request) focusRequestRef.current = null;
+      setFocusIntent((current) => (current?.request === request ? null : current));
+    });
+    focusRequestRef.current = request;
+    setFocusIntent({ space: spaceKeyId(space), target, request });
   }, []);
 
   const updateStates = useCallback((change: (current: ClientStates) => ClientStates) => {
@@ -513,6 +541,14 @@ export function App({
     (space: SpaceKey, id: TermId) => recordSelection(space, id),
     [recordSelection],
   );
+  // A click on a space in the rail also asks for the focus for the terminal its focused tile shows.
+  const selectSpaceFromRail = useCallback(
+    (space: SpaceKey) => {
+      requestFocus(space, null);
+      selectSpace(space);
+    },
+    [requestFocus, selectSpace],
+  );
   const layout = useSpaceLayout(layoutPort, snapshot, selected, newTileId, panelPort);
 
   // useSpaceLayout drops its layout on any disconnect. Rendering the tree from the last layout of the
@@ -709,6 +745,31 @@ export function App({
   // The controls are disabled in both cases too; this check doesn't rely on them.
   const layoutEditable = layout.snapshot !== null && !layout.snapshot.readOnly;
   const panelList = layout.panels?.list ?? null;
+
+  // A focus intent lasts only while its space is selected on a connected host (a reconnect never
+  // takes the focus) and while its tile is in the layout shown. A space's intent is settled on the
+  // first layout drawn for it: the terminal its focused tile shows, or nothing, when that tile shows
+  // no terminal, so a terminal that appears there later never takes the focus.
+  useEffect(() => {
+    const intent = focusIntent;
+    if (intent === null) return;
+    if (intent.space !== selectedId || !hostConnected) {
+      intent.request.cancel();
+      return;
+    }
+    if (shownLayout === null || restoredTiles === null || terminalTabs === null) return;
+    if (intent.target !== null) {
+      if (!layoutTiles(shownLayout.root).has(intent.target.tile)) intent.request.cancel();
+      return;
+    }
+    const target = spaceFocusTarget(shownLayout.root, restoredTiles.focusedTile, restoredTiles.activeTabs, terminalTabs);
+    if (target === null) intent.request.cancel();
+    else if (target !== 'wait') setFocusIntent((current) => (current === intent ? { ...intent, target } : current));
+  }, [focusIntent, selectedId, hostConnected, shownLayout, restoredTiles, terminalTabs]);
+  const focusTarget = useMemo<TerminalFocus | null>(
+    () => (focusIntent?.target == null ? null : { ...focusIntent.target, request: focusIntent.request }),
+    [focusIntent],
+  );
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -1146,6 +1207,14 @@ export function App({
     [selectTerminal, selected],
   );
 
+  // A terminal picked from a tile's dropdown asks for the focus for it, in that tile.
+  const focusPickedTerminal = useCallback(
+    (tile: string, terminal: TermId) => {
+      if (selected !== null) requestFocus(selected, { tile, terminal });
+    },
+    [requestFocus, selected],
+  );
+
   const showActiveTerminalHere = useCallback(
     (space: SpaceKey, tile: string) => {
       if (shownLayout === null || selectedId === null || spaceKeyId(space) !== selectedId) return;
@@ -1407,7 +1476,7 @@ export function App({
         selected={selected}
         port={port}
         readOnlySpaces={layout.readOnlySpaces}
-        onSelect={selectSpace}
+        onSelect={selectSpaceFromRail}
         active={activeTerminals}
         onSelectTerminal={openAndView}
         allSpaces={allSpaces}
@@ -1461,6 +1530,8 @@ export function App({
           terminalTabs={terminalTabs}
           onSelectActiveTerminal={selectActiveTerminal}
           onRepinTerminal={repinTerminal}
+          onPickTerminal={focusPickedTerminal}
+          focusTarget={focusTarget}
           space={selected}
           panels={layout.panels}
           offline={offline}

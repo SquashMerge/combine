@@ -1,0 +1,94 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FocusRequest } from '../../src/panels/focusRequest';
+
+let host: HTMLElement;
+let inside: HTMLInputElement;
+let other: HTMLInputElement;
+let windowFocused = true;
+
+beforeEach(() => {
+  windowFocused = true;
+  vi.spyOn(document, 'hasFocus').mockImplementation(() => windowFocused);
+  host = document.createElement('div');
+  inside = document.createElement('input');
+  host.appendChild(inside);
+  other = document.createElement('input');
+  document.body.append(host, other);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  (document.activeElement as HTMLElement | null)?.blur();
+  host.remove();
+  other.remove();
+});
+
+describe('FocusRequest (#295)', () => {
+  it('with the focus on the page body, the first claim takes it and ends the request', () => {
+    const onEnd = vi.fn();
+    const request = new FocusRequest(onEnd);
+    expect(request.pending).toBe(true);
+    expect(request.claim(host)).toBe(true);
+    expect(request.pending).toBe(false);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    expect(request.claim(host)).toBe(false);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it('lapses at the next pointer press anywhere', () => {
+    const onEnd = vi.fn();
+    const request = new FocusRequest(onEnd);
+    other.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    expect(request.pending).toBe(false);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    expect(request.claim(host)).toBe(false);
+  });
+
+  it('lapses when the focus moves to another element, a dialog or a field', () => {
+    const request = new FocusRequest();
+    other.focus();
+    expect(request.pending).toBe(false);
+    expect(request.claim(host)).toBe(false);
+  });
+
+  it('keeps through the focus coming back to the element it was made on, and takes it from there', () => {
+    other.focus();
+    const request = new FocusRequest();
+    other.blur();
+    other.focus();
+    expect(request.pending).toBe(true);
+    expect(request.claim(host)).toBe(true);
+  });
+
+  it('may take the focus from inside the panel it is for', () => {
+    const request = new FocusRequest();
+    vi.spyOn(document, 'activeElement', 'get').mockReturnValue(inside);
+    expect(request.claim(host)).toBe(true);
+  });
+
+  it('never takes the focus from an element it was not made on', () => {
+    const request = new FocusRequest();
+    vi.spyOn(document, 'activeElement', 'get').mockReturnValue(other);
+    expect(request.claim(host)).toBe(false);
+  });
+
+  it('never takes the focus while the window lacks it, and the request ends', () => {
+    const request = new FocusRequest();
+    windowFocused = false;
+    expect(request.claim(host)).toBe(false);
+    expect(request.pending).toBe(false);
+    windowFocused = true;
+    expect(request.claim(host)).toBe(false);
+  });
+
+  it('cancel ends it once and stops listening', () => {
+    const onEnd = vi.fn();
+    const request = new FocusRequest(onEnd);
+    request.cancel();
+    request.cancel();
+    other.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    other.focus();
+    expect(onEnd).toHaveBeenCalledTimes(1);
+    expect(request.claim(host)).toBe(false);
+  });
+});
