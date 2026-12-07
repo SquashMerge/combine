@@ -1,0 +1,641 @@
+//! Per-connection selections over a space's accepted panel and kind bindings. Pure: callers
+//! reconcile source changes in order and consume reports before operating on the ready turn.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::fmt;
+use std::mem;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use super::canonical::canonical_json;
+use super::effects::ConnectionId;
+use super::kinds::{resolve_selection_kinds, Kind, KindRecord, SelectionKinds};
+use super::panel_store::{PanelStore, SelectionIncarnation};
+use super::records::{RecordType, RecordTypeRegistry, SchemaError, Violation};
+use super::scheduler::Scheduler;
+use crate::model::{EventSource, Provenance, SpaceId};
+use crate::ports::TrustState;
+
+const VALUE_MAX_BYTES: usize = 4_096;
+
+/// A parsed non-null value, compared by its canonical JSON rather than by `Value` equality.
+#[derive(Debug, Clone)]
+pub struct NonNullSelectionValue {
+    value: Value,
+    canonical: String,
+}
+
+impl NonNullSelectionValue {
+    /// Null is a clear sentinel, not a value. Validation belongs to the ready space turn.
+    pub fn from_json(value: Value) -> Option<Self> {
+        if value.is_null() {
+            return None;
+        }
+        Some(Self {
+            canonical: canonical_json(&value),
+            value,
+        })
+    }
+
+    pub fn json(&self) -> &Value {
+        &self.value
+    }
+
+    pub fn canonical(&self) -> &str {
+        &self.canonical
+    }
+}
+
+impl PartialEq for NonNullSelectionValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.canonical == other.canonical
+    }
+}
+
+impl Eq for NonNullSelectionValue {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionOperation {
+    Gesture(Option<NonNullSelectionValue>),
+    Cleared { expected: NonNullSelectionValue },
+    Restore(NonNullSelectionValue),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionOutcome {
+    Applied {
+        value_changed: bool,
+        selected: Option<SelectedEvent>,
+    },
+    IgnoredEmpty,
+    IgnoredStale,
+    IgnoredOccupied,
+    Refused(SelectionRefusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionRefusal {
+    NoSetter,
+    Disagrees { key: String },
+    TooLarge { bytes: usize, limit: usize },
+    InvalidSchema(Violation),
+}
+
+impl fmt::Display for SelectionRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSetter => f.write_str("no kind in this space sets the key"),
+            Self::Disagrees { key } => {
+                write!(
+                    f,
+                    "the space already has a kind that sets {key} with another schema"
+                )
+            }
+            Self::TooLarge { bytes, limit } => {
+                write!(
+                    f,
+                    "the selection is {bytes} bytes of canonical JSON; the limit is {limit}"
+                )
+            }
+            Self::InvalidSchema(violation) => {
+                write!(
+                    f,
+                    "the selection at {} {}",
+                    violation.pointer, violation.message
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SelectionRefusal {}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SelectionView {
+    pub follows: Vec<String>,
+    pub values: BTreeMap<String, NonNullSelectionValue>,
+    pub last: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionViewError {
+    NotVisible,
+    StaleRevision { current: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotLoaded;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearReason {
+    LastSetterLost,
+    AgreementLost,
+    AgreedSchemaChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefKey {
+    Issue,
+    PullRequest,
+}
+
+impl RefKey {
+    fn of_setter(kind: &Kind) -> Option<Self> {
+        if kind.selection()?.value() != Some("/ref") {
+            return None;
+        }
+        match kind.record() {
+            KindRecord::Registry(RecordType::Issue) => Some(Self::Issue),
+            KindRecord::Registry(RecordType::PullRequest) => Some(Self::PullRequest),
+            _ => None,
+        }
+    }
+
+    fn topic(self) -> &'static str {
+        match self {
+            Self::Issue => "issue.selected",
+            Self::PullRequest => "pull_request.selected",
+        }
+    }
+}
+
+/// A descriptor for S3 to append, without an allocated time or sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedEvent {
+    pub topic: &'static str,
+    pub space: SpaceId,
+    pub source: EventSource,
+    pub provenance: Provenance,
+    pub cause: Option<Infallible>,
+    pub v: u32,
+    pub payload: Value,
+}
+
+impl SelectedEvent {
+    fn new(
+        ref_key: RefKey,
+        connection: ConnectionId,
+        space: &SpaceId,
+        key: &str,
+        value: Option<&NonNullSelectionValue>,
+        provenance: Provenance,
+    ) -> Self {
+        Self {
+            topic: ref_key.topic(),
+            space: space.clone(),
+            source: EventSource::Client {
+                connection: connection.0,
+            },
+            provenance,
+            cause: None,
+            v: 1,
+            payload: json!({ "key": key, "value": value.map(NonNullSelectionValue::json) }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomaticClear {
+    pub connection: ConnectionId,
+    pub space: SpaceId,
+    pub key: String,
+    pub previous_value: NonNullSelectionValue,
+    pub previous_ref_key: Option<RefKey>,
+    pub reason: ClearReason,
+}
+
+impl AutomaticClear {
+    pub fn selected_event(&self) -> Option<SelectedEvent> {
+        Some(SelectedEvent::new(
+            self.previous_ref_key?,
+            self.connection,
+            &self.space,
+            &self.key,
+            None,
+            Provenance::Automatic,
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionInitError {
+    Registry(&'static SchemaError),
+    MissingRefSchema(RecordType),
+    DifferentRefSchemas,
+}
+
+impl fmt::Display for SelectionInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Registry(error) => write!(f, "couldn't load the record schemas: {error}"),
+            Self::MissingRefSchema(record) => write!(f, "{} has no Ref schema", record.name()),
+            Self::DifferentRefSchemas => {
+                f.write_str("the issue and pull request Ref schemas differ")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SelectionInitError {}
+
+struct PanelFacts {
+    incarnation: SelectionIncarnation,
+    revision: u64,
+    visible: bool,
+    kinds: SelectionKinds,
+}
+
+impl PanelFacts {
+    fn follows(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        self.kinds
+            .explicit_reads()
+            .filter_map(|kind| kind.selection()?.sets())
+            .chain(self.kinds.default_read())
+            .filter(|key| seen.insert(*key))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+enum KeyFacts {
+    NoSetter,
+    Disagrees,
+    Agreed {
+        canonical_schema: String,
+        setter: Arc<Kind>,
+        ref_key: Option<RefKey>,
+    },
+}
+
+impl KeyFacts {
+    fn invalidation(&self, next: Option<&Self>) -> Option<(ClearReason, Option<RefKey>)> {
+        let Self::Agreed {
+            canonical_schema,
+            ref_key,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let reason = match next {
+            None | Some(Self::NoSetter) => ClearReason::LastSetterLost,
+            Some(Self::Disagrees) => ClearReason::AgreementLost,
+            Some(Self::Agreed {
+                canonical_schema: next,
+                ..
+            }) if canonical_schema != next => ClearReason::AgreedSchemaChanged,
+            Some(Self::Agreed { .. }) => return None,
+        };
+        Some((reason, *ref_key))
+    }
+
+    fn validate(&self, key: &str, value: &NonNullSelectionValue) -> Result<(), SelectionRefusal> {
+        let setter = match self {
+            Self::NoSetter => return Err(SelectionRefusal::NoSetter),
+            Self::Disagrees => {
+                return Err(SelectionRefusal::Disagrees {
+                    key: key.to_owned(),
+                })
+            }
+            Self::Agreed { setter, .. } => setter,
+        };
+        let bytes = value.canonical.len();
+        if bytes > VALUE_MAX_BYTES {
+            return Err(SelectionRefusal::TooLarge {
+                bytes,
+                limit: VALUE_MAX_BYTES,
+            });
+        }
+        setter
+            .selection()
+            .and_then(|selection| selection.schema())
+            .expect("a setter has a schema")
+            .validate(value.json())
+            .map_err(SelectionRefusal::InvalidSchema)
+    }
+
+    fn ref_key(&self) -> Option<RefKey> {
+        match self {
+            Self::Agreed { ref_key, .. } => *ref_key,
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Contributions {
+    schema: Option<String>,
+    disagrees: bool,
+    setter: Option<Arc<Kind>>,
+    ref_key: Option<RefKey>,
+}
+
+fn reduce(panels: &BTreeMap<String, PanelFacts>, ref_schema: &str) -> BTreeMap<String, KeyFacts> {
+    let mut keys = BTreeMap::<String, Contributions>::new();
+    for panel in panels.values() {
+        let fill = panel.kinds.filled().into_iter().map(|kind| (kind, true));
+        let reads = panel.kinds.explicit_reads().map(|kind| (kind, false));
+        for (kind, setter) in fill.chain(reads) {
+            let Some((key, schema)) = kind
+                .selection()
+                .and_then(|s| Some((s.sets()?, s.schema()?)))
+            else {
+                continue;
+            };
+            let canonical = canonical_json(schema.json());
+            let contributions = keys.entry(key.to_owned()).or_default();
+            if setter {
+                let ref_key = RefKey::of_setter(kind);
+                if contributions.setter.is_none() {
+                    contributions.setter = Some(Arc::clone(kind));
+                    contributions.ref_key = ref_key;
+                } else if contributions.ref_key != ref_key {
+                    contributions.ref_key = None;
+                }
+            }
+            let first = contributions
+                .schema
+                .get_or_insert_with(|| canonical.clone());
+            contributions.disagrees |= *first != canonical;
+        }
+    }
+    keys.into_iter()
+        .map(|(key, facts)| {
+            let binding = match (facts.setter, facts.schema, facts.disagrees) {
+                (None, _, _) => KeyFacts::NoSetter,
+                (Some(_), _, true) => KeyFacts::Disagrees,
+                (Some(setter), Some(canonical_schema), false) => KeyFacts::Agreed {
+                    ref_key: (canonical_schema == ref_schema)
+                        .then_some(facts.ref_key)
+                        .flatten(),
+                    canonical_schema,
+                    setter,
+                },
+                (Some(_), None, false) => unreachable!("a setter contributes a schema"),
+            };
+            (key, binding)
+        })
+        .collect()
+}
+
+struct HeldValue {
+    value: NonNullSelectionValue,
+    rank: Option<u64>,
+}
+
+#[derive(Default)]
+struct ClientSelection {
+    gestures: u64,
+    values: BTreeMap<String, HeldValue>,
+}
+
+#[derive(Default)]
+struct SpaceSelection {
+    panels: BTreeMap<String, PanelFacts>,
+    keys: BTreeMap<String, KeyFacts>,
+    clients: BTreeMap<ConnectionId, ClientSelection>,
+}
+
+impl SpaceSelection {
+    fn replace_keys(
+        &mut self,
+        space: &SpaceId,
+        keys: BTreeMap<String, KeyFacts>,
+    ) -> Vec<AutomaticClear> {
+        let previous = mem::replace(&mut self.keys, keys);
+        let excluded: Vec<_> = previous
+            .iter()
+            .filter_map(|(key, facts)| {
+                let (reason, ref_key) = facts.invalidation(self.keys.get(key))?;
+                Some((key, reason, ref_key))
+            })
+            .collect();
+        let mut reports = Vec::new();
+        if !excluded.is_empty() {
+            for (&connection, client) in &mut self.clients {
+                for &(key, reason, previous_ref_key) in &excluded {
+                    if let Some(held) = client.values.remove(key) {
+                        reports.push(AutomaticClear {
+                            connection,
+                            space: space.clone(),
+                            key: key.clone(),
+                            previous_value: held.value,
+                            previous_ref_key,
+                            reason,
+                        });
+                    }
+                }
+            }
+        }
+        reports
+    }
+}
+
+pub struct SelectionStore {
+    spaces: BTreeMap<SpaceId, SpaceSelection>,
+    ref_schema: String,
+}
+
+impl SelectionStore {
+    pub fn new() -> Result<Self, SelectionInitError> {
+        let registry = RecordTypeRegistry::shipped().map_err(SelectionInitError::Registry)?;
+        let schema = |record| {
+            registry
+                .schema(record)
+                .json()
+                .pointer("/properties/ref")
+                .map(canonical_json)
+                .ok_or(SelectionInitError::MissingRefSchema(record))
+        };
+        let ref_schema = schema(RecordType::Issue)?;
+        if ref_schema != schema(RecordType::PullRequest)? {
+            return Err(SelectionInitError::DifferentRefSchemas);
+        }
+        Ok(Self {
+            spaces: BTreeMap::new(),
+            ref_schema,
+        })
+    }
+
+    /// Reconcile after each accepted source change, before acting on another change. The
+    /// returned turn fences both sources; stage reports for both consumers before using it.
+    pub fn reconcile<'a>(
+        &'a mut self,
+        space: &'a SpaceId,
+        panels: &'a PanelStore,
+        scheduler: &'a Scheduler,
+    ) -> (Vec<AutomaticClear>, Result<SelectionTurn<'a>, NotLoaded>) {
+        let (Some(inventory), Some((lock, trust, index))) = (
+            panels.selection_inventory(space),
+            scheduler.selection_inputs(space),
+        ) else {
+            return (Vec::new(), Err(NotLoaded));
+        };
+        let state = self.spaces.entry(space.clone()).or_default();
+        let mut previous = mem::take(&mut state.panels);
+        for member in inventory {
+            let mut facts = previous
+                .remove(member.id)
+                .filter(|old| old.incarnation == member.incarnation)
+                .unwrap_or(PanelFacts {
+                    incarnation: member.incarnation,
+                    revision: member.revision,
+                    visible: member.visible,
+                    kinds: SelectionKinds::default(),
+                });
+            facts.revision = member.revision;
+            facts.visible = member.visible;
+            if !matches!(trust.state, TrustState::Invalid(_)) {
+                resolve_selection_kinds(
+                    &mut facts.kinds,
+                    member.reference,
+                    &space.0,
+                    &trust.plugins,
+                    lock.as_ref(),
+                    index,
+                );
+            }
+            state.panels.insert(member.id.to_owned(), facts);
+        }
+        let keys = reduce(&state.panels, &self.ref_schema);
+        let reports = state.replace_keys(space, keys);
+        (
+            reports,
+            Ok(SelectionTurn {
+                space,
+                state,
+                _panels: panels,
+                _scheduler: scheduler,
+            }),
+        )
+    }
+
+    /// Teardown needs no ready turn and never produces reports.
+    pub fn disconnect(&mut self, connection: ConnectionId) {
+        for state in self.spaces.values_mut() {
+            state.clients.remove(&connection);
+        }
+    }
+}
+
+/// Intake and projections for one space against the same accepted source state.
+pub struct SelectionTurn<'a> {
+    space: &'a SpaceId,
+    state: &'a mut SpaceSelection,
+    _panels: &'a PanelStore,
+    _scheduler: &'a Scheduler,
+}
+
+impl SelectionTurn<'_> {
+    pub fn apply(
+        &mut self,
+        connection: ConnectionId,
+        key: &str,
+        operation: SelectionOperation,
+    ) -> SelectionOutcome {
+        let Some(binding) = self.state.keys.get(key) else {
+            return SelectionOutcome::Refused(SelectionRefusal::NoSetter);
+        };
+        if matches!(binding, KeyFacts::NoSetter) {
+            return SelectionOutcome::Refused(SelectionRefusal::NoSetter);
+        }
+        let current = self
+            .state
+            .clients
+            .get(&connection)
+            .and_then(|client| client.values.get(key))
+            .map(|held| &held.value);
+        let (value, provenance) = match operation {
+            SelectionOperation::Gesture(value) => (value, Some(Provenance::Gesture)),
+            SelectionOperation::Cleared { expected } => match current {
+                None => return SelectionOutcome::IgnoredEmpty,
+                Some(current) if current != &expected => return SelectionOutcome::IgnoredStale,
+                Some(_) => (None, Some(Provenance::Automatic)),
+            },
+            SelectionOperation::Restore(_) if current.is_some() => {
+                return SelectionOutcome::IgnoredOccupied;
+            }
+            SelectionOperation::Restore(value) => (Some(value), None),
+        };
+        if let Some(value) = &value {
+            if let Err(refusal) = binding.validate(key, value) {
+                return SelectionOutcome::Refused(refusal);
+            }
+        }
+        let value_changed = current != value.as_ref();
+        let selected = match (value_changed, binding.ref_key(), provenance) {
+            (true, Some(ref_key), Some(provenance)) => Some(SelectedEvent::new(
+                ref_key,
+                connection,
+                self.space,
+                key,
+                value.as_ref(),
+                provenance,
+            )),
+            _ => None,
+        };
+        let client = self.state.clients.entry(connection).or_default();
+        let rank = if provenance == Some(Provenance::Gesture) {
+            client.gestures = client
+                .gestures
+                .checked_add(1)
+                .expect("gesture count exhausted");
+            Some(client.gestures)
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            client
+                .values
+                .insert(key.to_owned(), HeldValue { value, rank });
+        } else {
+            client.values.remove(key);
+        }
+        SelectionOutcome::Applied {
+            value_changed,
+            selected,
+        }
+    }
+
+    pub fn view(
+        &self,
+        connection: ConnectionId,
+        panel: &str,
+        revision: u64,
+    ) -> Result<SelectionView, SelectionViewError> {
+        let panel = self
+            .state
+            .panels
+            .get(panel)
+            .filter(|panel| panel.visible)
+            .ok_or(SelectionViewError::NotVisible)?;
+        if panel.revision != revision {
+            return Err(SelectionViewError::StaleRevision {
+                current: panel.revision,
+            });
+        }
+        let follows = panel.follows();
+        let mut values = BTreeMap::new();
+        let mut latest = None;
+        if let Some(client) = self.state.clients.get(&connection) {
+            for key in &follows {
+                if let Some(held) = client.values.get(key) {
+                    if let Some(rank) = held.rank {
+                        if latest.as_ref().is_none_or(|(previous, _)| rank > *previous) {
+                            latest = Some((rank, key.clone()));
+                        }
+                    }
+                    values.insert(key.clone(), held.value.clone());
+                }
+            }
+        }
+        Ok(SelectionView {
+            follows,
+            values,
+            last: latest.map(|(_, key)| key),
+        })
+    }
+}

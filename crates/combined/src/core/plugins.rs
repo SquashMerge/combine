@@ -14,8 +14,8 @@ use super::kinds::{Kind, KindRecord};
 use super::records::{ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry};
 use super::trust::{Problem, ProblemCode};
 use crate::model::{
-    ApprovedPlugin, ContentHash, KindRef, ManifestError, ManifestErrorKind, PanelType, ParamKind,
-    ParamProperty, ParamSchema, PluginInstall, PluginLock, PluginManifest, PluginRef,
+    ApprovedPlugin, ContentHash, KindRef, LockEntry, ManifestError, ManifestErrorKind, PanelType,
+    ParamKind, ParamProperty, ParamSchema, PluginInstall, PluginLock, PluginManifest, PluginRef,
     RefreshPolicy, Release, Scope, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX,
 };
 use crate::ports::LoadedPlugin;
@@ -256,6 +256,19 @@ pub fn chosen_install<'a>(
         .find(|loaded| loaded.install.release.major == major)
 }
 
+pub(crate) fn mismatched_pin<'a>(
+    install: &PluginInstall,
+    lock: &LockInput<'a>,
+) -> Option<&'a LockEntry> {
+    let LockInput::Loaded(pinned) = lock else {
+        return None;
+    };
+    pinned
+        .entries
+        .get(&install.name)
+        .filter(|entry| entry.release != install.release || entry.hash != install.hash)
+}
+
 /// The approved copy of a chosen install when it can be used: its files verified, and the
 /// lockfile, if it pins the plugin, agreeing with it. The error is what stops it and the problem
 /// to show.
@@ -281,26 +294,20 @@ pub fn usable_install<'a>(
             )));
         }
     };
-    if let LockInput::Loaded(pinned) = lock {
-        let mismatch = pinned
-            .entries
-            .get(name)
-            .filter(|entry| entry.release != install.release || entry.hash != install.hash);
-        if let Some(entry) = mismatch {
-            return Err(Box::new((
-                Availability::LockfileMismatch,
-                Problem::new(
-                    ProblemCode::LockfileMismatch,
-                    format!(
+    if let Some(entry) = mismatched_pin(install, lock) {
+        return Err(Box::new((
+            Availability::LockfileMismatch,
+            Problem::new(
+                ProblemCode::LockfileMismatch,
+                format!(
                         "the project's plugins.lock.json pins {name} {} with plugin hash {}\u{2026}, but the installed {name} is {} with plugin hash {}\u{2026} ({word})",
                         entry.release,
                         short(&entry.hash),
                         install.release,
                         short(&install.hash),
-                    ),
                 ),
-            )));
-        }
+            ),
+        )));
     }
     Ok(plugin)
 }

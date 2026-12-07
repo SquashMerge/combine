@@ -668,6 +668,7 @@ impl PanelSched {
 struct SpaceSched {
     settings: FileSlot<SpaceSettings>,
     lock: FileSlot<PluginLock>,
+    lock_accepted: bool,
     panels: BTreeMap<String, PanelSched>,
     running: usize,
     marks: BTreeMap<String, CreationMark>,
@@ -739,6 +740,7 @@ pub struct Scheduler {
     next_ticket: u64,
     next_projection: u64,
     trust: HostTrustSnapshot,
+    trust_accepted: bool,
     /// The kinds of the loaded plugins and the built-in kinds, as of `trust`.
     kinds: KindIndex,
     overlay: BTreeMap<String, ManifestApproval>,
@@ -1001,6 +1003,7 @@ impl Scheduler {
             next_ticket: 1,
             next_projection: 1,
             trust: HostTrustSnapshot::missing(),
+            trust_accepted: false,
             kinds: KindIndex::new(),
             overlay: BTreeMap::new(),
             effects: Vec::new(),
@@ -1132,6 +1135,7 @@ impl Scheduler {
             SpaceSched {
                 settings,
                 lock,
+                lock_accepted: false,
                 panels: BTreeMap::new(),
                 running: 0,
                 marks: BTreeMap::new(),
@@ -1142,6 +1146,24 @@ impl Scheduler {
             },
         );
         self.listing_changed.insert(space.clone());
+    }
+
+    /// The first accepted lock and host snapshots gate selection. Subsequent reads don't
+    /// revoke readiness. A pending or unusable lock supplies no pin evidence.
+    pub(crate) fn selection_inputs(
+        &self,
+        space: &SpaceId,
+    ) -> Option<(Option<LockInput<'_>>, &HostTrustSnapshot, &KindIndex)> {
+        let sp = self.spaces.get(space)?;
+        if !sp.lock_accepted || !self.trust_accepted {
+            return None;
+        }
+        let lock = match &sp.lock.state {
+            SlotState::Missing if !sp.lock.in_flight => Some(LockInput::Missing),
+            SlotState::Loaded(lock) if !sp.lock.in_flight => Some(LockInput::Loaded(lock)),
+            _ => None,
+        };
+        Some((lock, &self.trust, &self.kinds))
     }
 }
 
@@ -1258,6 +1280,7 @@ impl Scheduler {
                     Err(error) => SlotState::Unusable(error.to_string()),
                 };
                 sp.lock.in_flight = false;
+                sp.lock_accepted = true;
             }
         }
         self.listing_changed.insert(space.clone());
@@ -1341,6 +1364,7 @@ impl Scheduler {
     pub fn trust_changed(&mut self, snapshot: HostTrustSnapshot, now: Millis, wall: u64) {
         self.trust = snapshot;
         self.kinds.refresh(&self.trust.plugins);
+        self.trust_accepted = true;
         let file = Arc::clone(&self.trust.file);
         self.overlay.retain(|hash, _| file.approval(hash).is_none());
         for key in self.all_keys() {
