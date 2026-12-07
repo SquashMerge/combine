@@ -1843,6 +1843,109 @@ fn s1_independent_exclusions_without_usable_lock() {
 }
 
 #[test]
+fn s1_new_default_requires_usable_lock() {
+    let setter = single(json!({"type": "string"}));
+    let dep = installed(
+        "dep",
+        'd',
+        &[(
+            "lens",
+            kind(
+                "combine/log@1",
+                json!({
+                    "sets": "fill_key", "value": "/message", "schema": {"type": "string"},
+                    "reads": "picked"
+                }),
+            ),
+        )],
+        json!({"lens": panel("dep@1/lens")}),
+    );
+    let lens = |hash, declaration| installed("reader", hash, &[], json!({"lens": declaration}));
+    let implicit = panel("dep@1/lens");
+    let mismatch = json!({"version": 1, "plugins": {
+        "dep": {"release": "1.0.0", "hash": "f".repeat(64)}
+    }})
+    .to_string();
+    for on_event in [false, true] {
+        let mut original = implicit.clone();
+        if on_event {
+            original["refresh"] = json!({"on_event": [{"topic": "terminal.*"}]});
+        } else {
+            original["reads"] = json!(["dep@1/lens"]);
+        }
+        let mut rig = Rig::ready(
+            vec![setter.clone(), dep.clone(), lens('c', original)],
+            &[("setter", "example@1/list"), ("lens", "reader@1/lens")],
+        );
+        let revision = rig.revision("lens");
+        let mut turn = rig.turn();
+        assert_eq!(
+            turn.apply(CLIENT, "picked", gesture(json!("held"))),
+            applied(true)
+        );
+        let original = turn.view(CLIENT, "lens", revision).unwrap();
+        assert_eq!(
+            original.follows,
+            if on_event { vec![] } else { vec!["fill_key"] }
+        );
+        assert!(original.values.is_empty());
+        assert_eq!(original.last, None);
+
+        rig.scheduler
+            .space_file_changed(&rig.space, SpaceFile::Lock);
+        rig.trust(vec![
+            setter.clone(),
+            dep.clone(),
+            lens('e', implicit.clone()),
+        ]);
+        let mut turn = rig.turn();
+        assert_eq!(
+            turn.apply(CLIENT, "fill_key", gesture(Value::Null)),
+            applied(false)
+        );
+        assert_eq!(
+            turn.view(CLIENT, "lens", revision),
+            Ok(SelectionView::default()),
+            "a held fill must not expose its default key, value or last while the lock is pending"
+        );
+        rig.lock(Err(StoreError::InvalidPath));
+        assert_eq!(
+            rig.turn().view(CLIENT, "lens", revision),
+            Ok(SelectionView::default())
+        );
+
+        rig.scheduler
+            .space_file_changed(&rig.space, SpaceFile::Lock);
+        rig.lock(Ok(Some(stored(mismatch.as_bytes()))));
+        let mut turn = rig.turn();
+        assert_eq!(
+            turn.view(CLIENT, "lens", revision),
+            Ok(SelectionView::default())
+        );
+        assert_eq!(
+            turn.apply(CLIENT, "fill_key", gesture(Value::Null)),
+            no_setter()
+        );
+
+        rig.scheduler
+            .space_file_changed(&rig.space, SpaceFile::Lock);
+        rig.lock(Ok(None));
+        let accepted = SelectionView {
+            follows: vec!["picked".to_owned()],
+            values: BTreeMap::from([("picked".to_owned(), non_null(json!("held")))]),
+            last: Some("picked".to_owned()),
+        };
+        assert_eq!(
+            rig.turn().view(CLIENT, "lens", revision),
+            Ok(accepted.clone())
+        );
+        rig.scheduler
+            .space_file_changed(&rig.space, SpaceFile::Lock);
+        assert_eq!(rig.turn().view(CLIENT, "lens", revision), Ok(accepted));
+    }
+}
+
+#[test]
 fn s1_same_revision_authority() {
     let mut rig = pair_rig(json!({"type": "string"}));
     let lens = rig.revision("lens");

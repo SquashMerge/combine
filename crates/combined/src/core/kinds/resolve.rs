@@ -232,10 +232,15 @@ pub(crate) fn resolve_selection_kinds(
         }
     };
 
+    let had_default = held.default_read().is_some();
     let previous = held.fill.take().filter(|slot| slot.reference == *fill);
+    let same_fill = previous.is_some();
     held.fill = Some(bind(fill, previous));
     let on_event = matches!(panel.refresh, RefreshPolicy::OnEvent { .. });
-    held.reads_default = panel.reads.is_none() && !on_event;
+    // Without usable lock evidence, keep a default only if its established fill survives.
+    held.reads_default = panel.reads.is_none()
+        && !on_event
+        && (lock.is_some() || (had_default && same_fill && held.filled().is_some()));
     let mut previous = mem::take(&mut held.reads);
     if let Some(reads) = panel.reads.as_ref().filter(|_| !on_event) {
         held.reads = reads
