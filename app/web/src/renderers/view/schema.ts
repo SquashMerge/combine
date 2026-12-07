@@ -131,7 +131,7 @@ export const PIECES: ReadonlySet<string> = new Set(['text', 'badge', 'chips', 't
 /** Recognised and refused; the value is the suffix of the message. */
 export const UNSUPPORTED_NODES: ReadonlyMap<string, string> = new Map([
   ['tabs', ''],
-  ['diff', ' (V6 #233)'],
+  ['diff', ' (V6, issue 233)'],
   ['chart', ''],
   ['log', ''],
   ['avatar', ''],
@@ -140,10 +140,10 @@ export const UNSUPPORTED_NODES: ReadonlyMap<string, string> = new Map([
 
 /** Reserved node members, each with the feature and ticket that will take it. */
 export const RESERVED_MEMBERS: ReadonlyMap<string, string> = new Map([
-  ['tooltip', 'tooltips (V7 #246)'],
-  ['animate', 'animations (V9 #248)'],
-  ['timer', 'timers (V8 #247)'],
-  ['countdown', 'countdowns (V8 #247)'],
+  ['tooltip', 'tooltips (V7, issue 246)'],
+  ['animate', 'animations (V9, issue 248)'],
+  ['timer', 'timers (V8, issue 247)'],
+  ['countdown', 'countdowns (V8, issue 247)'],
 ]);
 
 /** The member of a reserved member that holds actions. */
@@ -187,7 +187,7 @@ export const ACTIONS: ReadonlyMap<string, ActionSpec> = new Map<string, ActionSp
 ]);
 
 export const RESERVED_ACTIONS: ReadonlyMap<string, { gestureOnly: boolean; reason: string }> =
-  new Map([['emit', { gestureOnly: true, reason: 'plugin topics (E4 #245)' }]]);
+  new Map([['emit', { gestureOnly: true, reason: 'plugin topics (E4, issue 245)' }]]);
 
 export const COLUMN_MEMBERS: ReadonlyMap<string, MemberSpec> = members([
   ['label', member('text', true)],

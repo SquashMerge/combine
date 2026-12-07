@@ -133,7 +133,7 @@ describe('error classes', () => {
     [
       'unsupported node',
       { node: 'stack', children: [{ node: 'diff' }] },
-      [err('/children/0/node', "names diff, which isn't supported yet (V6 #233)")],
+      [err('/children/0/node', "names diff, which isn't supported yet (V6, issue 233)")],
     ],
     [
       'node out of place',
@@ -163,12 +163,12 @@ describe('error classes', () => {
     [
       'reserved member',
       { ...LEAF, tooltip: 'x' },
-      [err('/tooltip', 'is reserved for tooltips (V7 #246)')],
+      [err('/tooltip', 'is reserved for tooltips (V7, issue 246)')],
     ],
     [
       'reserved action',
       { ...LEAF, on: { click: [{ type: 'emit', topic: 't' }] } },
-      [err('/on/click/0/type', 'names emit, which is reserved for plugin topics (E4 #245)')],
+      [err('/on/click/0/type', 'names emit, which is reserved for plugin topics (E4, issue 245)')],
     ],
     [
       'gesture-only action',
@@ -311,10 +311,10 @@ describe('gesture-only matrix', () => {
 
   function expected(action: string, trigger: string): string[] {
     const gesture = `names ${action}, which needs a user gesture, and ${trigger} isn't one`;
-    const reservedAction = 'names emit, which is reserved for plugin topics (E4 #245)';
+    const reservedAction = 'names emit, which is reserved for plugin topics (E4, issue 245)';
     const gestureOnly = GESTURE_ONLY.includes(action);
     if (trigger === 'timer' || trigger === 'countdown') {
-      const reservedMember = `is reserved for ${trigger}s (V8 #247)`;
+      const reservedMember = `is reserved for ${trigger}s (V8, issue 247)`;
       return gestureOnly ? [reservedMember, gesture] : [reservedMember];
     }
     const out: string[] = [];
@@ -338,7 +338,7 @@ describe('gesture-only matrix', () => {
   it('reports the gesture error at the action, and the reserved error first', () => {
     const view = { ...LEAF, timer: { do: [{ type: 'refresh' }, ACTIONS.copy] } };
     expect(validateView(view)).toEqual([
-      err('/timer', 'is reserved for timers (V8 #247)'),
+      err('/timer', 'is reserved for timers (V8, issue 247)'),
       err('/timer/do/1', "names copy, which needs a user gesture, and timer isn't one"),
     ]);
   });
@@ -346,10 +346,10 @@ describe('gesture-only matrix', () => {
 
 describe('reserved', () => {
   it.each([
-    ['animate', { enter: 'fade' }, 'animations (V9 #248)'],
-    ['tooltip', '{/t}', 'tooltips (V7 #246)'],
-    ['timer', { every_ms: 1000 }, 'timers (V8 #247)'],
-    ['countdown', { until: '/due' }, 'countdowns (V8 #247)'],
+    ['animate', { enter: 'fade' }, 'animations (V9, issue 248)'],
+    ['tooltip', '{/t}', 'tooltips (V7, issue 246)'],
+    ['timer', { every_ms: 1000 }, 'timers (V8, issue 247)'],
+    ['countdown', { until: '/due' }, 'countdowns (V8, issue 247)'],
   ])('refuses the member %s and ignores its content', (member, content, what) => {
     expect(validateView({ ...LEAF, [member]: content })).toEqual([
       err('/' + member, `is reserved for ${what}`),
@@ -360,13 +360,13 @@ describe('reserved', () => {
     expect(
       validateView({ ...LEAF, on: { click: [{ type: 'emit', topic: 't', payload: 1 }] } }),
     ).toEqual([
-      err('/on/click/0/type', 'names emit, which is reserved for plugin topics (E4 #245)'),
+      err('/on/click/0/type', 'names emit, which is reserved for plugin topics (E4, issue 245)'),
     ]);
   });
 
   it('refuses a reserved member on a nested node', () => {
     expect(validateView({ node: 'stack', children: [{ ...LEAF, animate: {} }] })).toEqual([
-      err('/children/0/animate', 'is reserved for animations (V9 #248)'),
+      err('/children/0/animate', 'is reserved for animations (V9, issue 248)'),
     ]);
   });
 });
