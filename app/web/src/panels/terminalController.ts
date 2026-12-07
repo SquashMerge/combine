@@ -18,6 +18,7 @@ import type {
 } from '../renderers/terminal/adapter';
 import {
   AttachmentMachine,
+  type FencedReport,
   type MachineEffect,
   type MachineInput,
   type PanelView,
@@ -131,6 +132,8 @@ export class TerminalController {
   private clipboardReading = false;
   /** What the last answered Ctrl+V did, which its key repeats do too. */
   private lastControlV: 'controlV' | 'image' = 'controlV';
+  /** Removes the window focus listener of a re-focus that waits for the window. */
+  private pendingRefocus: (() => void) | null = null;
 
   constructor(private readonly options: TerminalControllerOptions) {
     this.look = options.look ?? DEFAULT_LOOK.terminal;
@@ -246,6 +249,7 @@ export class TerminalController {
     this.timers.clear();
     this.clearPasteTimer();
     this.retireControlV();
+    this.cancelRefocus();
     await this.stream?.close().catch(() => undefined);
   }
 
@@ -340,6 +344,7 @@ export class TerminalController {
       case 'disposeInstance':
         this.instanceToken += 1;
         this.retireControlV();
+        this.cancelRefocus();
         this.adapter?.dispose();
         this.adapter = null;
         return;
@@ -399,15 +404,42 @@ export class TerminalController {
   private createInstance(size: TerminalSize, cursor: Cursor): void {
     this.instanceToken += 1;
     this.retireControlV();
+    this.cancelRefocus();
     const token = this.instanceToken;
     queueMicrotask(() => {
       if (token !== this.instanceToken || this.stopped || this.host === null) return;
       const hadFocus = this.adapter?.hasFocus() ?? false;
       this.adapter?.dispose();
       this.adapter = this.options.createAdapter(this.host, size, this.callbacks(token), this.look);
-      if (hadFocus) this.adapter.focus();
+      if (hadFocus) this.refocus(token);
       this.dispatch({ kind: 'applied', cursor });
     });
+  }
+
+  /**
+   * The instance that had DOM focus was replaced. DOM focus sends `focus`, which makes this
+   * viewer herdr-core's active one and takes the PTY size, so the new instance takes the focus
+   * at once only while the window has it. Otherwise it waits for the window to get the focus
+   * back, as the old instance would have, and takes it then if nothing else has it.
+   */
+  private refocus(token: number): void {
+    if (document.hasFocus()) {
+      this.adapter?.focus();
+      return;
+    }
+    const onWindowFocus = (): void => {
+      this.cancelRefocus();
+      if (token !== this.instanceToken || this.stopped) return;
+      const active = document.activeElement;
+      if (active === null || active === document.body) this.adapter?.focus();
+    };
+    window.addEventListener('focus', onWindowFocus);
+    this.pendingRefocus = () => window.removeEventListener('focus', onWindowFocus);
+  }
+
+  private cancelRefocus(): void {
+    this.pendingRefocus?.();
+    this.pendingRefocus = null;
   }
 
   private callbacks(token: number): XtermCallbacks {
@@ -421,10 +453,19 @@ export class TerminalController {
       if (this.check !== null) this.held.push(item);
       else this.runTyped(item, token);
     };
+    // A focus or motion report is fenced when xterm makes it, not when it leaves: one the panel
+    // may not send then is dropped at once, and one held behind a check goes only under the
+    // attachment, epoch and ownership generation it was made under.
+    const fenced = (report: FencedReport, bytes: Uint8Array): void => {
+      if (token !== this.instanceToken || this.stopped) return;
+      const fence = this.machine.replyFence(report);
+      if (fence !== null) typed({ kind: 'input', input: { kind: 'fencedReply', fence, bytes } });
+    };
     return {
       onInput: (bytes) => typed({ kind: 'input', input: { kind: 'userInput', bytes } }),
       onAutomaticReply: (bytes) => forward({ kind: 'automaticReply', bytes }),
-      onFocusReport: (bytes) => typed({ kind: 'input', input: { kind: 'focusReport', bytes } }),
+      onFocusReport: (bytes) => fenced('focusReport', bytes),
+      onMouseMotion: (bytes) => fenced('mouseMotion', bytes),
       onFocus: () => forward({ kind: 'domFocus' }),
       onCellSize: (cell) => forward({ kind: 'cellSize', cell }),
       onImagePaste: (image) => typed({ kind: 'image', image }),

@@ -1981,6 +1981,48 @@ fn automatic_reply_fence() {
     assert!(rig.effects().is_empty());
 }
 
+/// #293: the panel sends its owner's pointer motion as an automatic reply. One that arrives after
+/// another viewer took input, still carrying the generation the panel saw, is dropped and grants
+/// nothing; the same bytes as typed input are a keystroke and take input back.
+#[test]
+fn motion_sent_as_an_automatic_reply_never_takes_ownership() {
+    const MOTION: &[u8] = b"\x1b[<35;5;3M";
+    let mut rig = Rig::new();
+    let (c1, c2) = (rig.core.connect(), rig.core.connect());
+    let a = rig.open(c1, 1, false);
+    let b = rig.open(c2, 1, false);
+    rig.request_ownership(c1, a);
+    rig.effects();
+    let seen = rig.generation(1);
+    rig.request_ownership(c2, b);
+    rig.effects();
+    rig.pull(c1);
+    rig.pull(c2);
+    assert_eq!(rig.owner(1), Some(b));
+    let now = rig.generation(1);
+    assert_ne!(now, seen);
+
+    for generation in [seen, now] {
+        rig.send(
+            c1,
+            ClientMessage::AutomaticReply(AutomaticReply {
+                attachment: a,
+                epoch: Epoch(1),
+                ownership_generation: generation,
+                bytes: MOTION.to_vec(),
+            }),
+        );
+        assert!(rig.effects().is_empty(), "{generation:?}");
+        assert!(rig.pull(c1).is_empty(), "{generation:?}");
+        assert_eq!(rig.owner(1), Some(b), "{generation:?}");
+        assert_eq!(rig.generation(1), now, "{generation:?}");
+    }
+
+    rig.input(c1, a, MOTION);
+    assert_eq!(rig.owner(1), Some(a));
+    assert_ne!(rig.generation(1), now);
+}
+
 #[test]
 fn credit_flows_to_the_backend() {
     let config = CoreConfig {
