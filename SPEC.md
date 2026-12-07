@@ -1,10 +1,18 @@
-# Combine — Spec (rev 93)
+# Combine — Spec (rev 94)
 
-Updated 2026-12-06
+Updated 2026-12-07
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 93 (#220: selection bindings and canonical values):**
+
+- **Selection bindings per space.** Placed and unplaced plugin panels contribute the keys their kinds set and the schemas named by their explicit `reads`. A default read names a key and no schema. The core waits for the first panel listing and accepted lock and trust outcomes, then uses each binding's last good facts through pending, failed or unusable inputs. Accepted exclusions and replacements update those facts; a failed read alone doesn't prove loss.
+- **Canonical values per connection and space.** Rust checks non-null values against the agreed schema and caps the canonical UTF-8 JSON at 4,096 bytes, inclusive. Equality uses the execution manifest's canonical JSON, including the pinned serializer's number representation. A key with no setter refuses even `null`; a key with a setter can still clear while schemas disagree.
+- **Clears, restores and recency.** Each accepted gesture counts, including one that repeats the value. Only a held value set by a gesture can be a panel's `last`, and clearing it falls back to the next most recent followed key. A conditional clear names the current value; a restore only fills an empty key and sets no recency. Last-setter loss, a change of agreed schema, or lost agreement clears every holder and returns one report per connection, without setting recency.
+- **Record events.** S1 reserves the `issue` and `pull_request` namespaces and supplies the Ref classification and `{ key, value }` descriptor for selected events. Automatic clear reports carry the previous classification. S2 wires loader projection and scheduling; S3 wires selection messages, client notifications, and selected-event publication and catalogue entries.
+- **Layout compatibility.** `layout.json` no longer treats `groups` as a known key. Existing values survive rewrites as unknown JSON; a new layout omits it. No wire, protocol or app change.
 
 **Changes from rev 92 (#216: kinds in plugins, cross-plugin kind references and the execution manifest v2):**
 
