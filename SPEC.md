@@ -1,10 +1,14 @@
-# Combine — Spec (rev 94)
+# Combine — Spec (rev 95)
 
 Updated 2026-12-07
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 94 (#300: DOMPurify 3.5.1):**
+
+- **Sanitizing.** Pin DOMPurify to 3.5.1. If it returns no fragment, the render fails and no markup from that render is drawn.
 
 **Changes from rev 93 (#220: selection bindings and canonical values):**
 
@@ -1891,7 +1895,7 @@ A panel is a loader (optional JS, run in the daemon) that produces data, plus a 
   - Pele's `rel` and `target` on links are dropped, because links become link markers; its `data-*` attributes such as `data-id` are dropped too.
   - A link whose raw `href` is an absolute `https:` or `http:` URL with no edge whitespace and no C0 control character (U+0000 to U+001F) becomes a link marker: `data-combine-open-url` holds the normalized URL, with `role="link"` and `tabindex="0"`. Any other link has no marker and does nothing, and any `role` or `tabindex` it came with is removed.
 - **Links.** `attachRenderedLinks(container, port)` in `src/panels/renderedLinks.ts` routes a click or an Enter press on a marked link to `open_url` and prevents the default action. Other anchors are never followed. The view panel host mounts it on its content element, the parent of the fragment's `combine-mermaid` or `combine-markdown` wrapper.
-- **Failure messages.** A failure carries the renderer's own message (Pele's, with its position) or one of these: `The source is larger than 204,800 bytes.` (Size); `The diagram has no SVG after sanitizing.` when nothing of a Mermaid render survives sanitizing; `The mermaid renderer is not available.` or `The markdown renderer is not available.` when its chunk fails to load; `The sanitizer is not available.` when DOMPurify reports itself unsupported, so nothing unsanitized is drawn; and `The source could not be rendered.` for a throw with no message.
+- **Failure messages.** A failure carries the renderer's own message (Pele's, with its position) or one of these: `The source is larger than 204,800 bytes.` (Size); `The diagram has no SVG after sanitizing.` when nothing of a Mermaid render survives sanitizing; `The mermaid renderer is not available.` or `The markdown renderer is not available.` when its chunk fails to load; `The sanitizer is not available.` when DOMPurify reports itself unsupported; `The sanitizer could not process the markup.` when DOMPurify returns no fragment; and `The source could not be rendered.` for a throw with no message. Neither sanitizer failure draws unsanitized markup.
 - **Theme.** The `.combine-mermaid` wrapper maps Pele's colour variables (`--pele-bg`, `--pele-fg`, `--pele-muted`, `--pele-line`, `--pele-surface`, `--pele-surface-alt`, `--pele-border`, `--pele-accent`, `--pele-error`, `--pele-critical`) to the look's CSS variables, whose defaults are the brand tokens in `shell/tokens.css`; its font and radius variables keep Pele's defaults. `mermaid.css` declares no `:root` and no `color-scheme`.
 
 **View panel host (M2-S5).** `src/panels/ViewPanel.tsx` shows the view panel a tile's active tab names.
@@ -2930,7 +2934,7 @@ Agents call their own host's daemon through the MCP shim; the client sees their 
 - Only visible terminal panels are attached. Hidden ones detach and `attach` again on show.
 - The client renders Mermaid with Pele and draws xterm.js; daemons send Mermaid source, loader output and raw bytes, never rendered output.
 
-**Suggested stack:** daemon in Rust with `tokio` (one task owns core; each client connection has a blocking reader and writer thread over `combine-protocol`'s codec), `serde_json`, a hand-written MCP subset for the agents' server (see Agent integration), `notify`, and `rquickjs` (QuickJS) for loaders and headless Mermaid validation, and `regex` for the record schemas' patterns and `url` (the WHATWG parser `open_url` uses) for their `uri` format. Client: Tauri 2, TypeScript with React (as in mimir and trellis), xterm.js (WebGL and Unicode 11 addons), AppKit's `NSPasteboard` through `objc2-app-kit` for Ctrl+V's clipboard read, Pele 1.13.0, DOMPurify 3.5.0, markdown-it 15.0.3, highlight.js 11.12.0 (core, nine languages), and uPlot or ECharts. Remote transport: the system `ssh` binary.
+**Suggested stack:** daemon in Rust with `tokio` (one task owns core; each client connection has a blocking reader and writer thread over `combine-protocol`'s codec), `serde_json`, a hand-written MCP subset for the agents' server (see Agent integration), `notify`, and `rquickjs` (QuickJS) for loaders and headless Mermaid validation, and `regex` for the record schemas' patterns and `url` (the WHATWG parser `open_url` uses) for their `uri` format. Client: Tauri 2, TypeScript with React (as in mimir and trellis), xterm.js (WebGL and Unicode 11 addons), AppKit's `NSPasteboard` through `objc2-app-kit` for Ctrl+V's clipboard read, Pele 1.13.0, DOMPurify 3.5.1, markdown-it 15.0.3, highlight.js 11.12.0 (core, nine languages), and uPlot or ECharts. Remote transport: the system `ssh` binary.
 
 ## Security model
 
