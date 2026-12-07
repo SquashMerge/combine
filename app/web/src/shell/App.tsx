@@ -58,6 +58,7 @@ import {
   ACTIVE_TERMINAL_TAB,
   type TerminalTabsContext,
   isTerminalTab,
+  parseTerminalTabId,
   terminalTabEntry,
   terminalTabId,
   terminalTabLabel,
@@ -220,7 +221,8 @@ export function App({
   const [approveTarget, setApproveTarget] = useState<{ space: SpaceKey; panel: string } | null>(null);
   const [busyTerminals, setBusyTerminals] = useState<ReadonlySet<string>>(new Set());
   const [focusIntent, setFocusIntent] = useState<FocusIntent | null>(null);
-  const focusRequestRef = useRef<FocusRequest | null>(null);
+  // The newest intent made, at once: a re-pin made in the same handler as its pick reads it.
+  const focusIntentRef = useRef<FocusIntent | null>(null);
   const statesRef = useRef<ClientStates>(new Map());
   const snapshotRef = useRef<HostsSnapshot | null>(null);
   const requested = useRef(new Set<HostId>());
@@ -283,20 +285,21 @@ export function App({
     mounted.current = true;
     return () => {
       mounted.current = false;
-      focusRequestRef.current?.cancel();
+      focusIntentRef.current?.request.cancel();
     };
   }, []);
 
   // Only a user action asks for the focus, in its own handler, and a newer request replaces the
   // older one. The intent goes when its request ends: taken, lapsed or cancelled.
   const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null) => {
-    focusRequestRef.current?.cancel();
+    focusIntentRef.current?.request.cancel();
     const request: FocusRequest = new FocusRequest(() => {
-      if (focusRequestRef.current === request) focusRequestRef.current = null;
+      if (focusIntentRef.current?.request === request) focusIntentRef.current = null;
       setFocusIntent((current) => (current?.request === request ? null : current));
     });
-    focusRequestRef.current = request;
-    setFocusIntent({ space: spaceKeyId(space), target, request });
+    const intent: FocusIntent = { space: spaceKeyId(space), target, request };
+    focusIntentRef.current = intent;
+    setFocusIntent(intent);
   }, []);
 
   const updateStates = useCallback((change: (current: ClientStates) => ClientStates) => {
@@ -746,14 +749,14 @@ export function App({
   const layoutEditable = layout.snapshot !== null && !layout.snapshot.readOnly;
   const panelList = layout.panels?.list ?? null;
 
-  // A focus intent lasts only while its space is selected on a connected host (a reconnect never
-  // takes the focus) and while its tile is in the layout shown. A space's intent is settled on the
-  // first layout drawn for it: the terminal its focused tile shows, or nothing, when that tile shows
-  // no terminal, so a terminal that appears there later never takes the focus.
+  // A focus intent lasts only while its space is selected on a connected host with a live layout
+  // (a reconnect never takes the focus) and while its tile is in the layout shown. A space's intent
+  // is settled on the first layout drawn for it: the terminal its focused tile shows, or nothing,
+  // when that tile shows no terminal, so a terminal that appears there later never takes the focus.
   useEffect(() => {
     const intent = focusIntent;
     if (intent === null) return;
-    if (intent.space !== selectedId || !hostConnected) {
+    if (intent.space !== selectedId || !hostConnected || offline !== null) {
       intent.request.cancel();
       return;
     }
@@ -765,7 +768,7 @@ export function App({
     const target = spaceFocusTarget(shownLayout.root, restoredTiles.focusedTile, restoredTiles.activeTabs, terminalTabs);
     if (target === null) intent.request.cancel();
     else if (target !== 'wait') setFocusIntent((current) => (current === intent ? { ...intent, target } : current));
-  }, [focusIntent, selectedId, hostConnected, shownLayout, restoredTiles, terminalTabs]);
+  }, [focusIntent, selectedId, hostConnected, offline, shownLayout, restoredTiles, terminalTabs]);
   const focusTarget = useMemo<TerminalFocus | null>(
     () => (focusIntent?.target == null ? null : { ...focusIntent.target, request: focusIntent.request }),
     [focusIntent],
@@ -1195,8 +1198,16 @@ export function App({
     }));
   });
 
+  // The pick's focus request, made just before in the same handler, waits for this re-pin: it ends
+  // if the re-pin is given up on, so a later layout showing that terminal there never takes it.
   const repinTerminal = useCallback(
-    (previous: string, next: string, tile: string) => layout.replacePanel(previous, next, tile),
+    (previous: string, next: string, tile: string) => {
+      const intent = focusIntentRef.current;
+      const terminal = parseTerminalTabId(next)?.terminal ?? null;
+      const request =
+        intent !== null && intent.target?.tile === tile && intent.target.terminal === terminal ? intent.request : null;
+      layout.replacePanel(previous, next, tile, request === null ? undefined : () => request.cancel());
+    },
     [layout],
   );
 

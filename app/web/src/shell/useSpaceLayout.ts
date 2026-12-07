@@ -36,8 +36,8 @@ export interface SpaceLayoutView {
   addPanelTo: (panel: string, tile: string) => void;
   /** Splits the tile to the right and puts the panel in the new tile, as one batch. */
   openBeside: (tile: string, panel: string) => void;
-  /** Adds `next` to the tile, then removes `previous`. */
-  replacePanel: (previous: string, next: string, tile: string) => void;
+  /** Adds `next` to the tile, then removes `previous`; `onRefused` runs if that is given up on or can't be sent. */
+  replacePanel: (previous: string, next: string, tile: string, onRefused?: () => void) => void;
   /** Sets the ratio of the split over the tiles; `onRefused` runs if the change is given up on. */
   setRatio: (leaves: string[], ratio: number, onRefused?: () => void) => void;
   /** Moves the panel to the tile at the index. */
@@ -359,10 +359,11 @@ export function useSpaceLayout(
     (tile: string, panel: string) => queue.current?.openBeside(tile, panel),
     [],
   );
-  const replacePanel = useCallback(
-    (previous: string, next: string, tile: string) => queue.current?.replacePanel(previous, next, tile),
-    [],
-  );
+  const replacePanel = useCallback((previous: string, next: string, tile: string, onRefused?: () => void) => {
+    const current = queue.current;
+    if (current === null) onRefused?.();
+    else current.replacePanel(previous, next, tile, onRefused);
+  }, []);
   const setRatio = useCallback(
     (leaves: string[], ratio: number, onRefused?: () => void) => queue.current?.setRatio(leaves, ratio, onRefused),
     [],

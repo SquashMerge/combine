@@ -137,6 +137,10 @@ export class TerminalController {
   private pendingRefocus: (() => void) | null = null;
   /** A user action's request for the focus, waiting for an instance (#295). */
   private focusRequest: FocusRequest | null = null;
+  /** How many attaches this panel has sent. */
+  private attaches = 0;
+  /** The attach a waiting focus request is for: the one in flight when it came, else the next one. */
+  private focusAttach = 0;
 
   constructor(private readonly options: TerminalControllerOptions) {
     this.look = options.look ?? DEFAULT_LOOK.terminal;
@@ -194,18 +198,28 @@ export class TerminalController {
   }
 
   /**
-   * A user action asked for the keyboard focus here (#295). The live instance takes it at once;
-   * with none yet, the next instance created takes it, once, as it is created. A newer request
+   * A user action asked for the keyboard focus here (#295). The live instance takes it at once.
+   * With none yet, it waits for one attach: the one in flight, else the next one the panel sends.
+   * That attach's first instance takes it, once, as it is created; any other attach drops it (see
+   * `run`). A panel that is stopped, ended with no instance, or whose open stream says
+   * the host isn't connected takes none, so no later reattach or reconnect does. A newer request
    * replaces an older one, which is cancelled.
    */
   requestFocus(request: FocusRequest): void {
-    if (this.stopped) {
+    if (this.focusRequest !== request) this.focusRequest?.cancel();
+    const { phase, connected } = this.view;
+    if (this.stopped || (this.adapter === null && (phase === 'ended' || (this.stream !== null && !connected)))) {
+      this.focusRequest = null;
       request.cancel();
       return;
     }
-    if (this.focusRequest !== request) this.focusRequest?.cancel();
     this.focusRequest = request;
-    if (this.adapter !== null) this.takeRequestedFocus();
+    if (this.adapter !== null) {
+      this.takeRequestedFocus();
+      return;
+    }
+    const inFlight = phase === 'attaching' || phase === 'live' || phase === 'resuming';
+    this.focusAttach = inFlight ? this.attaches : this.attaches + 1;
   }
 
   /** Cancels a request this panel holds or held: its panel no longer shows the terminal it was for. */
@@ -334,6 +348,10 @@ export class TerminalController {
     const stream = this.stream;
     switch (effect.kind) {
       case 'attach':
+        // An attach after the one a waiting request is for retires that one, even when the
+        // machine attaches again in the same step (a gap before the first `started`).
+        this.attaches += 1;
+        if (this.attaches > this.focusAttach) this.abandonFocusRequest();
         return this.request(
           'attach',
           stream?.attach(effect.terminal, effect.options, effect.instance),
@@ -483,10 +501,10 @@ export class TerminalController {
   }
 
   /**
-   * A request waits only for the attach it was made for. The stream saying the host isn't
-   * connected (or serves another backend instance), a stream that couldn't open, an attachment
-   * that ended, or the panel hiding drops it, so a reconnect, a Retry, a Reattach or a later show
-   * never takes the focus.
+   * A request waits only for the attach it was made for: another attach drops it (see `run`), and
+   * so do the stream saying the host isn't connected (or serves another backend instance), a
+   * stream that couldn't open, an attachment that ended, or the panel hiding. So an automatic
+   * reattach, a reconnect, a Retry, a Reattach or a later show never takes the focus.
    */
   private keepFocusRequest(input: MachineInput): void {
     if (this.focusRequest === null) return;

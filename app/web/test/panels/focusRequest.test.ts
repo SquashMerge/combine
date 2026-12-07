@@ -51,6 +51,17 @@ describe('FocusRequest (#295)', () => {
     expect(request.claim(host)).toBe(false);
   });
 
+  it('lapses when the window loses the focus, even if it gets it back before the claim', () => {
+    other.focus();
+    const onEnd = vi.fn();
+    const request = new FocusRequest(onEnd);
+    window.dispatchEvent(new FocusEvent('blur'));
+    expect(request.pending).toBe(false);
+    window.dispatchEvent(new FocusEvent('focus'));
+    expect(request.claim(host)).toBe(false);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps through the focus coming back to the element it was made on, and takes it from there', () => {
     other.focus();
     const request = new FocusRequest();

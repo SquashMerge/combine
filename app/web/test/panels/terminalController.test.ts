@@ -675,6 +675,58 @@ describe('terminalController requested focus (#295)', () => {
     expect(t.stream().commands('focus')).toEqual([]);
   });
 
+  it('a gap before the first started retires the attach it waited for: the automatic reattach takes none', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(gapEvent(7, null));
+    expect(t.ops().filter((op) => op === 'attach')).toHaveLength(2);
+    expect(request.pending).toBe(false);
+    t.stream().emit(attachedEvent(2, 8));
+    t.stream().emit(startedEvent(cursor(8, 1, 0)));
+    await Promise.resolve();
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    expect(t.stream().commands('focus')).toEqual([]);
+  });
+
+  it('a request that comes while the attach is in flight is for that attach', async () => {
+    const t = rig();
+    await attaching(t);
+    t.stream().emit(attachedEvent(1, 7));
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.stream().emit(startedEvent(cursor(7, 1, 0)));
+    await Promise.resolve();
+    expect(t.fake.instances[0]?.focused).toBe(true);
+    expect(t.stream().commands('focus')).toEqual([{ op: 'focus', attachment: '7' }]);
+  });
+
+  it('a panel whose attach ended with no instance takes none, nor its later attach', async () => {
+    const t = rig();
+    await attaching(t);
+    t.stream().emit(errorEvent({ code: 'unknown_terminal', request: 1 }));
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    expect(request.pending).toBe(false);
+  });
+
+  it('a panel whose open stream says the host is not connected takes none, so the reconnect takes none', async () => {
+    const t = rig();
+    t.port.setConnected(HOST_ID, false);
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    expect(request.pending).toBe(false);
+    t.port.setConnected(HOST_ID, true);
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(startedEvent(cursor(7, 1, 0)));
+    await Promise.resolve();
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    expect(t.stream().commands('focus')).toEqual([]);
+  });
+
   it('a newer request replaces an older one', async () => {
     const t = rig();
     await attaching(t);

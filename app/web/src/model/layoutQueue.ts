@@ -120,15 +120,17 @@ export class LayoutQueue {
   /**
    * Adds `next` to the tile, then removes `previous`. Sent only while the tile still holds
    * `previous`: once another client has moved it, or closed the tile, the batch would remove
-   * `previous` from wherever it went now, or put `next` in the first tile.
+   * `previous` from wherever it went now, or put `next` in the first tile. `onRefused` runs if the
+   * re-pin is given up on.
    */
-  replacePanel(previous: string, next: string, tile: string): void {
+  replacePanel(previous: string, next: string, tile: string, onRefused?: () => void): void {
     this.enqueue(
       [
         { op: 'add_panel', panel: next, tile },
         { op: 'remove_panel', panel: previous },
       ],
       [{ tile, panel: previous }],
+      onRefused,
     );
   }
 

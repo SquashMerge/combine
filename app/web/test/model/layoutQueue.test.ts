@@ -427,6 +427,39 @@ describe('LayoutQueue', () => {
     expect(notices).toEqual([STALE_NOTICE]);
   });
 
+  it('a refused re-pin runs its onRefused once, after its notice (#295)', async () => {
+    const { queue, notices } = setup();
+    const refused: string[] = [];
+    queue.onSnapshot(null, withPanels('5', ['old']));
+    queue.replacePanel('old', 'new', 't2', () => refused.push(`refused after ${notices.length} notice`));
+    await flush();
+    queue.onError(rid(1), 'invalid_op', 'Repin refused');
+    await flush();
+    expect(notices).toEqual(['Repin refused']);
+    expect(refused).toEqual(['refused after 1 notice']);
+  });
+
+  it('a re-pin that is never sent, its tile no longer holding the old pin, runs its onRefused (#295)', async () => {
+    const { queue, sent } = setup();
+    let refused = 0;
+    queue.onSnapshot(null, withPanels('5', ['other']));
+    queue.replacePanel('old', 'new', 't2', () => (refused += 1));
+    await flush();
+    expect(sent).toEqual([]);
+    expect(refused).toBe(1);
+  });
+
+  it('an applied re-pin never runs its onRefused (#295)', async () => {
+    const { queue } = setup();
+    let refused = 0;
+    queue.onSnapshot(null, withPanels('5', ['old']));
+    queue.replacePanel('old', 'new', 't2', () => (refused += 1));
+    await flush();
+    queue.onSnapshot(rid(1), withPanels('6', ['new']));
+    await flush();
+    expect(refused).toBe(0);
+  });
+
   it('a_stale_re_pin_is_retried_while_its_tile_still_holds_the_old_pin', async () => {
     const { queue, sent, notices } = setup();
     queue.onSnapshot(null, withPanels('5', ['old']));

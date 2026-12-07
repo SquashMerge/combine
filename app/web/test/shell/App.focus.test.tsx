@@ -16,6 +16,7 @@ import {
   attachedEvent,
   connectionEvent,
   cursor,
+  gapEvent,
   startedEvent,
 } from '../support/memoryTerminalPort';
 import { HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
@@ -352,5 +353,116 @@ describe('App focus request goes stale (#295)', () => {
     } finally {
       hasFocus.mockRestore();
     }
+  });
+});
+
+describe('App focus request ends on a window blur, a retired attach or a refused re-pin (#295)', () => {
+  /** A window blur and return, as when the user switches to another app and back. */
+  function blurAndReturn(hasFocus: ReturnType<typeof vi.spyOn>): void {
+    hasFocus.mockReturnValue(false);
+    act(() => window.dispatchEvent(new FocusEvent('blur')));
+    hasFocus.mockReturnValue(true);
+    act(() => window.dispatchEvent(new FocusEvent('focus')));
+  }
+
+  it('a window blur while the space waits for its layout ends the request, even once the window is back', async () => {
+    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      const { layoutPort, terminalPort, fake } = await mountApp();
+      const button = screen.getByRole('button', { name: 'beta' });
+      button.focus();
+      await clickSpace('beta');
+      await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+      blurAndReturn(hasFocus);
+      act(() => layoutPort.push(HOST_A, followActive(BETA)));
+      await act(async () => {});
+      const stream = await streamFor(terminalPort, 'term-3');
+      const instance = await goLive(fake, stream, 8);
+      expect(instance.focused).toBe(false);
+      expect(stream.commands('focus')).toEqual([]);
+    } finally {
+      hasFocus.mockRestore();
+    }
+  });
+
+  it('a window blur while the attach is pending ends the request, even once the window is back', async () => {
+    const hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      const { layoutPort, terminalPort, fake } = await mountApp();
+      const button = screen.getByRole('button', { name: 'beta' });
+      button.focus();
+      await clickSpace('beta');
+      await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+      act(() => layoutPort.push(HOST_A, followActive(BETA)));
+      await act(async () => {});
+      const stream = await streamFor(terminalPort, 'term-3');
+      blurAndReturn(hasFocus);
+      const instance = await goLive(fake, stream, 8);
+      expect(instance.focused).toBe(false);
+      expect(stream.commands('focus')).toEqual([]);
+    } finally {
+      hasFocus.mockRestore();
+    }
+  });
+
+  it('clicking the selected space while its terminal attaches focuses it once live', async () => {
+    const { terminalPort, fake } = await mountApp();
+    const stream = await streamFor(terminalPort, 'term-1');
+    await clickSpace('alpha');
+    const instance = await goLive(fake, stream, 7);
+    expect(instance.focused).toBe(true);
+    expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '7' }]);
+  });
+
+  it('an attachment gap before the first started ends the request: the automatic reattach takes no focus', async () => {
+    const { terminalPort, fake } = await mountApp();
+    const stream = await streamFor(terminalPort, 'term-1');
+    await clickSpace('alpha');
+    act(() => {
+      stream.emit(attachedEvent(1, 7));
+      stream.emit(gapEvent(7, null));
+    });
+    await act(async () => {});
+    expect(stream.commands('attach')).toHaveLength(2);
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('a refused re-pin ends its request: a later layout showing that terminal in the tile takes no focus', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    const mutate = layoutPort.calls.findIndex((call) => call.kind === 'mutate');
+    expect(mutate).toBeGreaterThan(-1);
+    // The watch was request 1; the re-pin is request 2.
+    act(() =>
+      layoutPort.emit({ kind: 'error', hostId: HOST_A, request: '2' as DecimalU64, code: 'invalid_op', message: 'Repin refused' }),
+    );
+    await act(async () => {});
+    expect(screen.getByText('Repin refused')).toBeTruthy();
+    // Later, unrelated to the pick, a layout shows that terminal in the tile.
+    act(() => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-2')]), '2')));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('a layout that goes offline ends a re-pin\'s request: the layout shown again later takes no focus', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    await act(async () => {});
+    act(() => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-2')]), '2')));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
   });
 });
