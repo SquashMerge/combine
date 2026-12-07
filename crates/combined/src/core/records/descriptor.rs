@@ -158,6 +158,22 @@ const COLUMN_LABEL_MAX_BYTES: usize = 512;
 const PLUGIN_MAX_BYTES: usize = 64;
 
 impl Descriptor {
+    /// The descriptor of a panel that fills a kind: the kind's record type and paging as they
+    /// are. A kind declares no columns or x axis.
+    pub fn of_kind(
+        record_type: RecordType,
+        paging: Option<Paging>,
+        plugin: Option<&str>,
+    ) -> Descriptor {
+        Descriptor {
+            record_type,
+            paging,
+            columns: Vec::new(),
+            x_axis: None,
+            plugin: plugin.map(str::to_owned),
+        }
+    }
+
     /// Checks a declaration, in the order the refusals are listed.
     pub fn check(spec: &DescriptorSpec<'_>) -> Result<Descriptor, DescriptorRefusal> {
         let record_type =
