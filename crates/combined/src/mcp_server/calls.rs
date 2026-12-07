@@ -968,13 +968,22 @@ fn records_content(args: &CreateArgs<'_>) -> Result<String, ToolError> {
     })
 }
 
+fn refused_arguments(args: &CreateArgs<'_>) -> Option<ToolError> {
+    if args.kind.is_some() {
+        return Some(ToolError::invalid(
+            "kind isn't a create_panel argument: only a plugin panel type fills a kind; create a plugin panel with plugin instead",
+        ));
+    }
+    if args.group.is_some() {
+        return Some(ToolError::invalid(
+            "group isn't a create_panel argument: there are no panel groups, so each panel is placed on its own",
+        ));
+    }
+    None
+}
+
 fn later_milestone(args: &CreateArgs<'_>) -> Option<ToolError> {
-    let refusals: [(bool, &str); 5] = [
-        (
-            args.kind.is_some(),
-            "kind panels come with milestone M4 (panel kinds and the view language)",
-        ),
-        (args.group.is_some(), "panel groups come with milestone M4"),
+    let refusals: [(bool, &str); 3] = [
         (
             args.loader.is_some(),
             "loaders come with milestone M3 (loaders and data panels)",
@@ -1058,6 +1067,9 @@ impl McpServer {
             Err(error) => return refused(error, None),
         };
         let named = args.id.clone();
+        if let Some(error) = refused_arguments(&args) {
+            return refused(error, named);
+        }
         if let Some(error) = later_milestone(&args) {
             return refused(error, named);
         }
