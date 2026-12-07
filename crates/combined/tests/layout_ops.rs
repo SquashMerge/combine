@@ -40,7 +40,6 @@ fn layout(root: SplitNode) -> SpaceLayout {
     SpaceLayout {
         version: 1,
         root,
-        groups: json!([]),
         extra: Map::new(),
     }
 }
@@ -375,12 +374,14 @@ fn ops_exceeding_depth_rejected() {
     );
 }
 
-/// `layout` with its groups padded so it encodes to `size` bytes.
+/// `layout` padded with an unknown key so it encodes to `size` bytes.
 fn padded_to(layout: &SpaceLayout, size: usize) -> SpaceLayout {
     let mut padded = layout.clone();
-    padded.groups = json!([""]);
+    padded.extra.insert("pad".to_string(), json!(""));
     let bare = encode_layout(&padded).unwrap().len();
-    padded.groups = json!(["x".repeat(size - bare)]);
+    padded
+        .extra
+        .insert("pad".to_string(), json!("x".repeat(size - bare)));
     assert_eq!(encode_layout(&padded).unwrap().len(), size);
     padded
 }
@@ -525,11 +526,26 @@ fn diff_fields_reports_ratio_active_panels_structure() {
         [FieldPath::Structure].into_iter().collect()
     );
 
-    let mut grouped = two_tiles();
-    grouped.groups = json!([1]);
-    grouped.extra.insert("k".to_string(), json!(1));
-    let fields = diff_fields(&disk, &grouped);
-    assert!(fields.contains(&FieldPath::Groups) && fields.contains(&FieldPath::Extra));
+    let mut extra = two_tiles();
+    extra.extra.insert("k".to_string(), json!(1));
+    assert_eq!(
+        diff_fields(&disk, &extra),
+        BTreeSet::from([FieldPath::Extra])
+    );
+}
+
+#[test]
+fn s1_groups_only_diff_is_extra() {
+    let disk = two_tiles();
+    let mut edited = disk.clone();
+    edited.extra.insert(
+        "groups".to_string(),
+        json!([{ "id": "g", "plugin": "github@1" }]),
+    );
+    assert_eq!(
+        diff_fields(&disk, &edited),
+        BTreeSet::from([FieldPath::Extra])
+    );
 }
 
 fn add(panel: &str, tile: Option<&str>, activate: bool) -> LayoutOp {

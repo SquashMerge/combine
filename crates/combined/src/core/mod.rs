@@ -31,6 +31,7 @@ mod records;
 mod records_panel;
 mod render_status;
 mod scheduler;
+mod selection;
 mod settings_edit;
 mod sources;
 mod spaces;
@@ -174,6 +175,11 @@ pub use scheduler::{
     SchedulerSettings, SchedulerTiming, TrustStatus, UserApproval, APPROVAL_OVERLAY_MAX,
     BUSY_RETRY_MS, JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES,
     SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+};
+pub use selection::{
+    AutomaticClear, ClearReason, NonNullSelectionValue, NotLoaded, RefKey, SelectedEvent,
+    SelectionInitError, SelectionOperation, SelectionOutcome, SelectionRefusal, SelectionStore,
+    SelectionTurn, SelectionView, SelectionViewError,
 };
 pub use settings_edit::{
     check_setting, edit_setting, same_setting_value, SaveRefusal, SettingEdit,

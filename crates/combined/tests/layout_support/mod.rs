@@ -13,7 +13,7 @@ use combined::model::{
     ContentHash, LayoutRevision, Millis, PanelId, SpaceId, SpaceLayout, Split, SplitDir, SplitNode,
     Tile, TileId,
 };
-use serde_json::{json, Map};
+use serde_json::Map;
 use sha2::{Digest, Sha256};
 
 pub fn hash(bytes: &[u8]) -> ContentHash {
@@ -55,7 +55,6 @@ pub fn layout(root: SplitNode) -> SpaceLayout {
     SpaceLayout {
         version: 1,
         root,
-        groups: json!([]),
         extra: Map::new(),
     }
 }

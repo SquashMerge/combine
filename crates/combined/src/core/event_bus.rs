@@ -21,7 +21,15 @@ pub const TOPIC_MAX_BYTES: usize = 128;
 /// The most bytes of an `agent/` topic's name, after the slash.
 pub const TOPIC_NAME_MAX_BYTES: usize = 64;
 /// The first segments only the daemon uses.
-pub const RESERVED_NAMESPACES: [&str; 5] = ["agent", "terminal", "panel", "layout", "space"];
+pub const RESERVED_NAMESPACES: [&str; 7] = [
+    "agent",
+    "terminal",
+    "panel",
+    "layout",
+    "space",
+    "issue",
+    "pull_request",
+];
 
 /// The most bytes of a built-in event's payload JSON text. Only `terminal.created` carries
 /// text that can grow past it (the program's `argv` and `cwd`), and it is cut to fit.

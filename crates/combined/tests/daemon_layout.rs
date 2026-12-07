@@ -25,7 +25,7 @@ use daemon_support::{
     ShortTempDir, WireClient,
 };
 use panel_support::settled_read_count;
-use serde_json::{json, Map};
+use serde_json::Map;
 
 const WAIT: Duration = Duration::from_secs(10);
 /// How long a test waits to be sure nothing more arrives.
@@ -236,7 +236,6 @@ fn outside_layout(ratio: f64) -> Vec<u8> {
             b: Box::new(model_tile("side")),
             extra: Map::new(),
         }),
-        groups: json!([]),
         extra: Map::new(),
     };
     encode_layout(&layout).unwrap()

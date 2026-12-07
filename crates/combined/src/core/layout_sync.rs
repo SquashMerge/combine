@@ -201,8 +201,8 @@ pub const MAX_WIRE_OPS: usize = 32;
 /// The file a space's layout lives in, relative to `<space>/.workspace/`.
 pub const LAYOUT_FILE: &str = "layout.json";
 
-/// The wire form of a space's layout for its clients. The wire tree has no `groups` or unknown
-/// keys. It fails only on a ratio the wire can't carry, which a validated layout never holds.
+/// The wire form of a space's layout for its clients. Only the tile tree is projected, without
+/// unknown keys. It fails only on a ratio the wire can't carry, which a validated layout never holds.
 pub fn layout_snapshot(
     space: &SpaceId,
     status: &SpaceLayoutStatus,
