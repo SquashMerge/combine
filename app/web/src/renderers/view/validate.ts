@@ -60,18 +60,22 @@ function fail(out: ViewError[], path: readonly string[], message: string): void 
   out.push({ at: 'view', pointer: formatPointer(path), message });
 }
 
-/** Visits the sorted union of the object's own keys and its missing required members. */
+/**
+ * Visits the sorted union of the object's own keys and its missing required members. `skip` is the
+ * discriminator already checked (`node` or `type`); a column or a field has none, so every key,
+ * `""` included, is checked.
+ */
 function checkMembers(
   out: ViewError[],
   obj: Obj,
   path: readonly string[],
   specs: ReadonlyMap<string, MemberSpec>,
   options: {
-    skip: string;
+    skip?: string;
     phrase: string;
     inItem: boolean;
     reserved: boolean;
-    template: string;
+    template?: string;
   },
 ): void {
   const names = Object.keys(obj).filter((key) => key !== options.skip);
@@ -217,13 +221,7 @@ function checkRows(
       fail(out, here, 'must be an object');
       return;
     }
-    checkMembers(out, row, here, specs, {
-      skip: '',
-      phrase,
-      inItem,
-      reserved: false,
-      template: '',
-    });
+    checkMembers(out, row, here, specs, { phrase, inItem, reserved: false });
   });
 }
 
@@ -275,7 +273,7 @@ function checkNode(
     phrase: nodePhrase(name),
     inItem,
     reserved: true,
-    template: spec.itemTemplate ?? '',
+    template: spec.itemTemplate,
   });
 }
 
@@ -424,7 +422,6 @@ function checkAction(
     phrase: actionPhrase(type),
     inItem: false,
     reserved: false,
-    template: '',
   });
 }
 

@@ -399,3 +399,15 @@ describe('own names only', () => {
     expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
   });
 });
+
+describe('the empty member name', () => {
+  const X = { node: 'text', value: '/x' };
+
+  it.each([
+    ['column', { node: 'table', columns: [{ label: 'X', cell: X, '': true }] }, '/columns/0/'],
+    ['field', { node: 'fields', fields: [{ label: 'X', value: X, '': true }] }, '/fields/0/'],
+  ])('refuses "" in a %s, at its own pointer', (row, view, pointer) => {
+    expect(resolvePointer(view, pointer)).toBe(true);
+    expect(validateView(view)).toEqual([err(pointer, `isn't a member of a ${row}`)]);
+  });
+});
