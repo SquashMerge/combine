@@ -1,0 +1,59 @@
+{
+  "name": "unsupported-nodes",
+  "description": "Nodes the view check recognises and refuses as not supported yet.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "tabs"
+      },
+      {
+        "node": "diff"
+      },
+      {
+        "node": "chart"
+      },
+      {
+        "node": "log"
+      },
+      {
+        "node": "avatar"
+      },
+      {
+        "node": "image"
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0/node",
+      "message": "names tabs, which isn't supported yet"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/node",
+      "message": "names diff, which isn't supported yet (V6, issue 233)"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/2/node",
+      "message": "names chart, which isn't supported yet"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/3/node",
+      "message": "names log, which isn't supported yet"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/4/node",
+      "message": "names avatar, which isn't supported yet"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/5/node",
+      "message": "names image, which isn't supported yet"
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "name": "error-time-invalid",
+  "description": "time refuses a date that does not exist.",
+  "view": {
+    "node": "text",
+    "value": "{/when:time}"
+  },
+  "records": [
+    {
+      "when": "2023-02-29T00:00:00Z"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "errors": [
+      {
+        "at": "result",
+        "pointer": "/0/when",
+        "message": "must be an RFC 3339 time or epoch milliseconds"
+      }
+    ]
+  }
+}

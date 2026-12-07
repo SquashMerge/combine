@@ -1,0 +1,87 @@
+{
+  "name": "chips",
+  "description": "chips: absent and null give none, null elements are left out, scalars show as text.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "chips",
+        "value": "/labels"
+      },
+      {
+        "node": "chips",
+        "value": "/mixed"
+      },
+      {
+        "node": "chips",
+        "value": "/missing"
+      },
+      {
+        "node": "chips",
+        "value": "/nul"
+      },
+      {
+        "node": "chips",
+        "value": "/empty"
+      }
+    ]
+  },
+  "records": [
+    {
+      "labels": [
+        "a",
+        "b"
+      ],
+      "mixed": [
+        "x",
+        null,
+        1,
+        true,
+        false,
+        0.5
+      ],
+      "nul": null,
+      "empty": []
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "chips",
+          "texts": [
+            "a",
+            "b"
+          ]
+        },
+        {
+          "node": "chips",
+          "texts": [
+            "x",
+            "1",
+            "yes",
+            "no",
+            "0.5"
+          ]
+        },
+        {
+          "node": "chips",
+          "texts": []
+        },
+        {
+          "node": "chips",
+          "texts": []
+        },
+        {
+          "node": "chips",
+          "texts": []
+        }
+      ]
+    }
+  }
+}

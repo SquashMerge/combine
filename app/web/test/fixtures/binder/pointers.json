@@ -1,0 +1,88 @@
+{
+  "name": "pointers",
+  "description": "Pointers as bare bindings and inside templates, with ~0 and ~1 escapes.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "/title"
+      },
+      {
+        "node": "text",
+        "value": "/ref/id"
+      },
+      {
+        "node": "text",
+        "value": "/labels/0"
+      },
+      {
+        "node": "text",
+        "value": "/a~1b"
+      },
+      {
+        "node": "text",
+        "value": "/m~0n"
+      },
+      {
+        "node": "text",
+        "value": "{/title}|{/ref/id}|{/labels/0}|{/a~1b}|{/m~0n}"
+      }
+    ]
+  },
+  "records": [
+    {
+      "title": "Fix",
+      "ref": {
+        "id": "ISS-1"
+      },
+      "labels": [
+        "bug",
+        "ui"
+      ],
+      "a/b": "slash",
+      "m~n": "tilde"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "Fix",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "ISS-1",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "bug",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "slash",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "tilde",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "Fix|ISS-1|bug|slash|tilde",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

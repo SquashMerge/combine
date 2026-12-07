@@ -1,0 +1,26 @@
+{
+  "name": "error-formatter-type",
+  "description": "number refuses a string.",
+  "view": {
+    "node": "text",
+    "value": "{/title:number}"
+  },
+  "records": [
+    {
+      "title": "abc"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "errors": [
+      {
+        "at": "result",
+        "pointer": "/0/title",
+        "message": "must be a number"
+      }
+    ]
+  }
+}

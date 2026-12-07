@@ -1,0 +1,88 @@
+{
+  "name": "valid-issue-detail",
+  "description": "The SPEC issue-detail view: fields, markdown, a section, a link, a time and a comment list.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "row",
+        "children": [
+          {
+            "node": "text",
+            "value": "{/issue/ref} · {/issue/state|unknown}",
+            "tone": "info"
+          },
+          {
+            "node": "badge",
+            "value": "/issue/state",
+            "tones": {
+              "open": "success"
+            }
+          }
+        ],
+        "on": {
+          "click": [
+            {
+              "type": "select",
+              "value": "/issue/ref"
+            }
+          ]
+        }
+      },
+      {
+        "node": "fields",
+        "fields": [
+          {
+            "label": "Assignee",
+            "value": {
+              "node": "text",
+              "value": "{/issue/assignee|nobody}"
+            }
+          },
+          {
+            "label": "Updated",
+            "value": {
+              "node": "time",
+              "value": "/issue/updated",
+              "format": "datetime"
+            }
+          },
+          {
+            "label": "Link",
+            "value": {
+              "node": "link",
+              "label": "Open",
+              "url": "/issue/url"
+            }
+          }
+        ]
+      },
+      {
+        "node": "section",
+        "title": "Description",
+        "children": [
+          {
+            "node": "markdown",
+            "value": "/issue/body"
+          }
+        ]
+      },
+      {
+        "node": "section",
+        "title": "Comments ({/issue/comments:join})",
+        "collapsible": false,
+        "children": [
+          {
+            "node": "list",
+            "items": "/issue/comments_full",
+            "item": {
+              "node": "text",
+              "value": "{/body}"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "errors": []
+}

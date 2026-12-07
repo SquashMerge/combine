@@ -1,0 +1,49 @@
+{
+  "name": "reserved-timer-gesture",
+  "description": "timer and countdown are reserved; a gesture-only action in their slot is a second error.",
+  "view": {
+    "node": "text",
+    "value": "/title",
+    "timer": {
+      "every_ms": 1000,
+      "do": {
+        "type": "open_url",
+        "url": "/url"
+      }
+    },
+    "countdown": {
+      "until": "/due",
+      "then": [
+        {
+          "type": "refresh"
+        },
+        {
+          "type": "copy",
+          "value": "/title"
+        }
+      ]
+    }
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/countdown",
+      "message": "is reserved for countdowns (V8, issue 247)"
+    },
+    {
+      "at": "view",
+      "pointer": "/countdown/then/1",
+      "message": "names copy, which needs a user gesture, and countdown isn't one"
+    },
+    {
+      "at": "view",
+      "pointer": "/timer",
+      "message": "is reserved for timers (V8, issue 247)"
+    },
+    {
+      "at": "view",
+      "pointer": "/timer/do",
+      "message": "names open_url, which needs a user gesture, and timer isn't one"
+    }
+  ]
+}

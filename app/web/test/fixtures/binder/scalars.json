@@ -1,0 +1,104 @@
+{
+  "name": "scalars",
+  "description": "Scalars as text: null, booleans and numbers in their shortest form.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "/nul"
+      },
+      {
+        "node": "text",
+        "value": "/yes"
+      },
+      {
+        "node": "text",
+        "value": "/no"
+      },
+      {
+        "node": "text",
+        "value": "/int"
+      },
+      {
+        "node": "text",
+        "value": "/frac"
+      },
+      {
+        "node": "text",
+        "value": "/negzero"
+      },
+      {
+        "node": "text",
+        "value": "/big"
+      },
+      {
+        "node": "text",
+        "value": "/small"
+      }
+    ]
+  },
+  "records": [
+    {
+      "nul": null,
+      "yes": true,
+      "no": false,
+      "int": 1234,
+      "frac": 0.1,
+      "negzero": -0,
+      "big": 1e+21,
+      "small": 1.5e-7
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "yes",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "no",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1234",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "0.1",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "0",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1e+21",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "1.5e-7",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

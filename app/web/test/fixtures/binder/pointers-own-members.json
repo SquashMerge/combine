@@ -1,0 +1,71 @@
+{
+  "name": "pointers-own-members",
+  "description": "Pointers walk own members only; __proto__ is an ordinary member when it is own.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "/__proto__"
+      },
+      {
+        "node": "text",
+        "value": "/constructor"
+      },
+      {
+        "node": "text",
+        "value": "/toString"
+      },
+      {
+        "node": "text",
+        "value": "/hasOwnProperty"
+      },
+      {
+        "node": "text",
+        "value": "/title/length"
+      }
+    ]
+  },
+  "records": [
+    {
+      "__proto__": "own proto",
+      "title": "abc"
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "children": [
+        {
+          "node": "text",
+          "text": "own proto",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        },
+        {
+          "node": "text",
+          "text": "",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}
