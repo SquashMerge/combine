@@ -1,16 +1,16 @@
 //! Resolving the kinds a panel type names, across the installed plugins and the built-in kinds
 //! (SPEC.md, Kinds across plugins). Pure: no I/O.
 
-use std::sync::Arc;
+use std::{mem, sync::Arc};
 
 use super::installed::KindIndex;
 use super::{Kind, BUILT_IN_KIND_MAJOR};
 use crate::core::plugins::{
-    chosen_install, installed_releases, installs_named, scope_word, usable_install, LockInput,
-    Resolved,
+    chosen_install, installed_releases, installs_named, is_events_reference, mismatched_pin,
+    scope_word, usable_install, LockInput, Resolved,
 };
 use crate::core::trust::{ManifestRead, PanelKinds, Problem, ProblemCode};
-use crate::model::{ApprovedPlugin, KindRef, PluginInstall, RefreshPolicy};
+use crate::model::{ApprovedPlugin, KindRef, PluginInstall, PluginRef, RefreshPolicy};
 use crate::ports::LoadedPlugin;
 
 /// The kinds the panel type of `resolved` fills and follows, in `space`: the kind it fills first,
@@ -133,4 +133,112 @@ pub(crate) fn find_kind(
     index
         .plugin_kind(hash, &reference.kind)
         .ok_or_else(|| format!("{name} {release} ({scope}) has no kind {}", reference.kind))
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SelectionKinds {
+    fill: Option<SelectionBinding>,
+    reads: Vec<SelectionBinding>,
+    reads_default: bool,
+}
+
+#[derive(Debug)]
+struct SelectionBinding {
+    reference: KindRef,
+    kind: Option<Arc<Kind>>,
+}
+
+impl SelectionKinds {
+    pub(crate) fn filled(&self) -> Option<&Arc<Kind>> {
+        self.fill.as_ref()?.kind.as_ref()
+    }
+
+    pub(crate) fn explicit_reads(&self) -> impl Iterator<Item = &Arc<Kind>> {
+        self.reads.iter().filter_map(|read| read.kind.as_ref())
+    }
+
+    pub(crate) fn default_read(&self) -> Option<&str> {
+        if self.reads_default {
+            self.filled()?.selection()?.reads()
+        } else {
+            None
+        }
+    }
+}
+
+/// Merge one member's binding facts. Unlike K2's runnable resolver, unavailable input
+/// leaves matching facts in place, and an excluded or unavailable slot can't mask its peers.
+pub(crate) fn resolve_selection_kinds(
+    held: &mut SelectionKinds,
+    reference: &PluginRef,
+    space: &str,
+    plugins: &[LoadedPlugin],
+    lock: &LockInput<'_>,
+    index: &KindIndex,
+) {
+    let owner = (!is_events_reference(reference))
+        .then(|| chosen_install(&reference.plugin, reference.major, space, plugins))
+        .flatten()
+        .filter(|owner| mismatched_pin(&owner.install, lock).is_none());
+    let Some(owner) = owner else {
+        *held = SelectionKinds::default();
+        return;
+    };
+    let Ok(plugin) = &owner.approved else {
+        return;
+    };
+    let Some(panel) = plugin.manifest.panels.get(&reference.panel_type) else {
+        *held = SelectionKinds::default();
+        return;
+    };
+    let Some(fill) = &panel.kind else {
+        *held = SelectionKinds::default();
+        return;
+    };
+    let bind = |reference: &KindRef, previous: Option<SelectionBinding>| {
+        let kind = if reference.plugin == "combine" {
+            index.built_in(reference.major, &reference.kind)
+        } else {
+            let previous = previous.and_then(|binding| binding.kind);
+            let install = if reference.plugin == plugin.manifest.name
+                && reference.major == plugin.manifest.release.major
+            {
+                Some(owner)
+            } else {
+                chosen_install(&reference.plugin, reference.major, space, plugins)
+                    .filter(|candidate| mismatched_pin(&candidate.install, lock).is_none())
+            };
+            match install.map(|candidate| &candidate.approved) {
+                None => None,
+                Some(Err(_)) => previous,
+                Some(Ok(plugin)) if plugin.manifest.kinds.contains(&reference.kind) => index
+                    .plugin_kind(&plugin.hash, &reference.kind)
+                    .or(previous),
+                Some(Ok(_)) => None,
+            }
+        };
+        SelectionBinding {
+            reference: reference.clone(),
+            kind,
+        }
+    };
+
+    let previous = held.fill.take().filter(|slot| slot.reference == *fill);
+    held.fill = Some(bind(fill, previous));
+    let on_event = matches!(panel.refresh, RefreshPolicy::OnEvent { .. });
+    held.reads_default = panel.reads.is_none() && !on_event;
+    let mut previous = mem::take(&mut held.reads);
+    if let Some(reads) = panel.reads.as_ref().filter(|_| !on_event) {
+        held.reads = reads
+            .iter()
+            .map(|reference| {
+                // Removing the first match pairs equal references by occurrence, not position.
+                let old = previous
+                    .iter()
+                    .position(|slot| slot.reference == *reference)
+                    .map(|at| previous.remove(at));
+                bind(reference, old)
+            })
+            .collect();
+    }
 }
