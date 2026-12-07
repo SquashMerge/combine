@@ -608,8 +608,11 @@ impl Record {
             && !self.is_create_save()
             && self.selection_reference().is_some()
         {
-            *counter = counter.checked_add(1).expect("panel incarnation exhausted");
-            self.selection_member = Some(SelectionIncarnation(*counter));
+            let Some(next) = counter.checked_add(1) else {
+                return;
+            };
+            *counter = next;
+            self.selection_member = Some(SelectionIncarnation(next));
             self.selection_omitted = false;
         }
     }

@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::mem;
-use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -13,7 +12,7 @@ use super::canonical::canonical_json;
 use super::effects::ConnectionId;
 use super::kinds::{resolve_selection_kinds, Kind, KindRecord, SelectionKinds};
 use super::panel_store::{PanelStore, SelectionIncarnation};
-use super::records::{RecordType, RecordTypeRegistry, SchemaError, Violation};
+use super::records::{RecordType, RecordTypeRegistry, Schema, SchemaError, Violation};
 use super::scheduler::Scheduler;
 use crate::model::{EventSource, Provenance, SpaceId};
 use crate::ports::TrustState;
@@ -260,47 +259,43 @@ impl PanelFacts {
     }
 }
 
-enum KeyFacts {
+enum KeyFacts<'a> {
     NoSetter,
     Disagrees,
     Agreed {
-        canonical_schema: String,
-        setter: Arc<Kind>,
-        ref_key: Option<RefKey>,
+        schema: &'a Schema,
+        agreement: Agreement,
     },
 }
 
-impl KeyFacts {
-    fn invalidation(&self, next: Option<&Self>) -> Option<(ClearReason, Option<RefKey>)> {
-        let Self::Agreed {
-            canonical_schema,
-            ref_key,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        let reason = match next {
-            None | Some(Self::NoSetter) => ClearReason::LastSetterLost,
-            Some(Self::Disagrees) => ClearReason::AgreementLost,
-            Some(Self::Agreed {
-                canonical_schema: next,
-                ..
-            }) if canonical_schema != next => ClearReason::AgreedSchemaChanged,
-            Some(Self::Agreed { .. }) => return None,
-        };
-        Some((reason, *ref_key))
-    }
+#[derive(Clone)]
+struct Agreement {
+    canonical_schema: String,
+    ref_key: Option<RefKey>,
+}
 
+impl Agreement {
+    fn invalidation(&self, next: Option<&KeyFacts<'_>>) -> Option<ClearReason> {
+        match next {
+            None | Some(KeyFacts::NoSetter) => Some(ClearReason::LastSetterLost),
+            Some(KeyFacts::Disagrees) => Some(ClearReason::AgreementLost),
+            Some(KeyFacts::Agreed { agreement, .. }) => (self.canonical_schema
+                != agreement.canonical_schema)
+                .then_some(ClearReason::AgreedSchemaChanged),
+        }
+    }
+}
+
+impl KeyFacts<'_> {
     fn validate(&self, key: &str, value: &NonNullSelectionValue) -> Result<(), SelectionRefusal> {
-        let setter = match self {
+        let schema = match self {
             Self::NoSetter => return Err(SelectionRefusal::NoSetter),
             Self::Disagrees => {
                 return Err(SelectionRefusal::Disagrees {
                     key: key.to_owned(),
                 })
             }
-            Self::Agreed { setter, .. } => setter,
+            Self::Agreed { schema, .. } => schema,
         };
         let bytes = value.canonical.len();
         if bytes > VALUE_MAX_BYTES {
@@ -309,32 +304,31 @@ impl KeyFacts {
                 limit: VALUE_MAX_BYTES,
             });
         }
-        setter
-            .selection()
-            .and_then(|selection| selection.schema())
-            .expect("a setter has a schema")
+        schema
             .validate(value.json())
             .map_err(SelectionRefusal::InvalidSchema)
     }
 
     fn ref_key(&self) -> Option<RefKey> {
         match self {
-            Self::Agreed { ref_key, .. } => *ref_key,
+            Self::Agreed { agreement, .. } => agreement.ref_key,
             _ => None,
         }
     }
 }
 
-#[derive(Default)]
-struct Contributions {
-    schema: Option<String>,
+struct Contributions<'a> {
+    canonical_schema: String,
     disagrees: bool,
-    setter: Option<Arc<Kind>>,
+    setter_schema: Option<&'a Schema>,
     ref_key: Option<RefKey>,
 }
 
-fn reduce(panels: &BTreeMap<String, PanelFacts>, ref_schema: &str) -> BTreeMap<String, KeyFacts> {
-    let mut keys = BTreeMap::<String, Contributions>::new();
+fn reduce<'a>(
+    panels: &'a BTreeMap<String, PanelFacts>,
+    ref_schema: &str,
+) -> BTreeMap<&'a str, KeyFacts<'a>> {
+    let mut keys = BTreeMap::new();
     for panel in panels.values() {
         let fill = panel.kinds.filled().into_iter().map(|kind| (kind, true));
         let reads = panel.kinds.explicit_reads().map(|kind| (kind, false));
@@ -346,35 +340,38 @@ fn reduce(panels: &BTreeMap<String, PanelFacts>, ref_schema: &str) -> BTreeMap<S
                 continue;
             };
             let canonical = canonical_json(schema.json());
-            let contributions = keys.entry(key.to_owned()).or_default();
+            let contributions = keys.entry(key).or_insert_with(|| Contributions {
+                canonical_schema: canonical.clone(),
+                disagrees: false,
+                setter_schema: None,
+                ref_key: None,
+            });
             if setter {
                 let ref_key = RefKey::of_setter(kind);
-                if contributions.setter.is_none() {
-                    contributions.setter = Some(Arc::clone(kind));
+                if contributions.setter_schema.is_none() {
+                    contributions.setter_schema = Some(schema);
                     contributions.ref_key = ref_key;
                 } else if contributions.ref_key != ref_key {
                     contributions.ref_key = None;
                 }
             }
-            let first = contributions
-                .schema
-                .get_or_insert_with(|| canonical.clone());
-            contributions.disagrees |= *first != canonical;
+            contributions.disagrees |= contributions.canonical_schema != canonical;
         }
     }
     keys.into_iter()
         .map(|(key, facts)| {
-            let binding = match (facts.setter, facts.schema, facts.disagrees) {
-                (None, _, _) => KeyFacts::NoSetter,
-                (Some(_), _, true) => KeyFacts::Disagrees,
-                (Some(setter), Some(canonical_schema), false) => KeyFacts::Agreed {
-                    ref_key: (canonical_schema == ref_schema)
-                        .then_some(facts.ref_key)
-                        .flatten(),
-                    canonical_schema,
-                    setter,
+            let binding = match (facts.setter_schema, facts.disagrees) {
+                (None, _) => KeyFacts::NoSetter,
+                (Some(_), true) => KeyFacts::Disagrees,
+                (Some(schema), false) => KeyFacts::Agreed {
+                    schema,
+                    agreement: Agreement {
+                        ref_key: (facts.canonical_schema == ref_schema)
+                            .then_some(facts.ref_key)
+                            .flatten(),
+                        canonical_schema: facts.canonical_schema,
+                    },
                 },
-                (Some(_), None, false) => unreachable!("a setter contributes a schema"),
             };
             (key, binding)
         })
@@ -395,22 +392,34 @@ struct ClientSelection {
 #[derive(Default)]
 struct SpaceSelection {
     panels: BTreeMap<String, PanelFacts>,
-    keys: BTreeMap<String, KeyFacts>,
+    connections: ConnectionSelections,
+}
+
+#[derive(Default)]
+struct ConnectionSelections {
+    agreed: BTreeMap<String, Agreement>,
     clients: BTreeMap<ConnectionId, ClientSelection>,
 }
 
-impl SpaceSelection {
+impl ConnectionSelections {
     fn replace_keys(
         &mut self,
         space: &SpaceId,
-        keys: BTreeMap<String, KeyFacts>,
+        keys: &BTreeMap<&str, KeyFacts<'_>>,
     ) -> Vec<AutomaticClear> {
-        let previous = mem::replace(&mut self.keys, keys);
+        let previous = mem::take(&mut self.agreed);
         let excluded: Vec<_> = previous
             .iter()
-            .filter_map(|(key, facts)| {
-                let (reason, ref_key) = facts.invalidation(self.keys.get(key))?;
-                Some((key, reason, ref_key))
+            .filter_map(|(key, agreement)| {
+                let reason = agreement.invalidation(keys.get(key.as_str()))?;
+                Some((key, reason, agreement.ref_key))
+            })
+            .collect();
+        self.agreed = keys
+            .iter()
+            .filter_map(|(&key, facts)| match facts {
+                KeyFacts::Agreed { agreement, .. } => Some((key.to_owned(), agreement.clone())),
+                _ => None,
             })
             .collect();
         let mut reports = Vec::new();
@@ -501,12 +510,14 @@ impl SelectionStore {
             state.panels.insert(member.id.to_owned(), facts);
         }
         let keys = reduce(&state.panels, &self.ref_schema);
-        let reports = state.replace_keys(space, keys);
+        let reports = state.connections.replace_keys(space, &keys);
         (
             reports,
             Ok(SelectionTurn {
                 space,
-                state,
+                panels: &state.panels,
+                keys,
+                clients: &mut state.connections.clients,
                 _panels: panels,
                 _scheduler: scheduler,
             }),
@@ -516,7 +527,7 @@ impl SelectionStore {
     /// Teardown needs no ready turn and never produces reports.
     pub fn disconnect(&mut self, connection: ConnectionId) {
         for state in self.spaces.values_mut() {
-            state.clients.remove(&connection);
+            state.connections.clients.remove(&connection);
         }
     }
 }
@@ -524,7 +535,9 @@ impl SelectionStore {
 /// Intake and projections for one space against the same accepted source state.
 pub struct SelectionTurn<'a> {
     space: &'a SpaceId,
-    state: &'a mut SpaceSelection,
+    panels: &'a BTreeMap<String, PanelFacts>,
+    keys: BTreeMap<&'a str, KeyFacts<'a>>,
+    clients: &'a mut BTreeMap<ConnectionId, ClientSelection>,
     _panels: &'a PanelStore,
     _scheduler: &'a Scheduler,
 }
@@ -536,16 +549,14 @@ impl SelectionTurn<'_> {
         key: &str,
         operation: SelectionOperation,
     ) -> SelectionOutcome {
-        let Some(binding) = self.state.keys.get(key) else {
+        let Some(binding) = self.keys.get(key) else {
             return SelectionOutcome::Refused(SelectionRefusal::NoSetter);
         };
         if matches!(binding, KeyFacts::NoSetter) {
             return SelectionOutcome::Refused(SelectionRefusal::NoSetter);
         }
-        let current = self
-            .state
-            .clients
-            .get(&connection)
+        let client = self.clients.get(&connection);
+        let current = client
             .and_then(|client| client.values.get(key))
             .map(|held| &held.value);
         let (value, provenance) = match operation {
@@ -565,6 +576,15 @@ impl SelectionTurn<'_> {
                 return SelectionOutcome::Refused(refusal);
             }
         }
+        let rank = if provenance == Some(Provenance::Gesture) {
+            let Some(next) = client.map_or(0, |client| client.gestures).checked_add(1) else {
+                // This connection cannot rank another gesture.
+                return SelectionOutcome::IgnoredStale;
+            };
+            Some(next)
+        } else {
+            None
+        };
         let value_changed = current != value.as_ref();
         let selected = match (value_changed, binding.ref_key(), provenance) {
             (true, Some(ref_key), Some(provenance)) => Some(SelectedEvent::new(
@@ -577,16 +597,10 @@ impl SelectionTurn<'_> {
             )),
             _ => None,
         };
-        let client = self.state.clients.entry(connection).or_default();
-        let rank = if provenance == Some(Provenance::Gesture) {
-            client.gestures = client
-                .gestures
-                .checked_add(1)
-                .expect("gesture count exhausted");
-            Some(client.gestures)
-        } else {
-            None
-        };
+        let client = self.clients.entry(connection).or_default();
+        if let Some(rank) = rank {
+            client.gestures = rank;
+        }
         if let Some(value) = value {
             client
                 .values
@@ -607,7 +621,6 @@ impl SelectionTurn<'_> {
         revision: u64,
     ) -> Result<SelectionView, SelectionViewError> {
         let panel = self
-            .state
             .panels
             .get(panel)
             .filter(|panel| panel.visible)
@@ -620,7 +633,7 @@ impl SelectionTurn<'_> {
         let follows = panel.follows();
         let mut values = BTreeMap::new();
         let mut latest = None;
-        if let Some(client) = self.state.clients.get(&connection) {
+        if let Some(client) = self.clients.get(&connection) {
             for key in &follows {
                 if let Some(held) = client.values.get(key) {
                     if let Some(rank) = held.rank {
