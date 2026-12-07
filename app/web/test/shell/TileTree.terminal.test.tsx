@@ -68,7 +68,7 @@ interface Handlers {
   onCloseTab?: (tile: string, panel: string) => void;
   onSelectActiveTerminal?: (terminal: string) => void;
   onRepinTerminal?: (previous: string, terminal: string, tile: string) => void;
-  onPickTerminal?: (tile: string, terminal: TermId) => void;
+  onPickTerminal?: (tile: string, terminal: TermId, repin: boolean) => void;
   focusTarget?: TerminalFocus | null;
 }
 
@@ -543,7 +543,7 @@ describe('TileTree terminal focus (#295)', () => {
   it('the follow-active dropdown reports the pick for its tile before it switches', async () => {
     const calls: string[] = [];
     const handlers: Handlers = {
-      onPickTerminal: (tile, terminal) => calls.push(`pick ${tile} ${terminal}`),
+      onPickTerminal: (tile, terminal, repin) => calls.push(`pick ${tile} ${terminal}${repin ? ' repin' : ''}`),
       onSelectActiveTerminal: (terminal) => calls.push(`select ${terminal}`),
     };
     render(tree(new MemoryTerminalPort(), fakeXtermFactory(), layout(tile('t1', ['p1']), tile('t2', [ACTIVE_TERMINAL_TAB])), handlers));
@@ -555,7 +555,7 @@ describe('TileTree terminal focus (#295)', () => {
   it('the pinned dropdown reports the pick before it re-pins, and only a pick it can pin', async () => {
     const calls: string[] = [];
     const handlers: Handlers = {
-      onPickTerminal: (tile, terminal) => calls.push(`pick ${tile} ${terminal}`),
+      onPickTerminal: (tile, terminal, repin) => calls.push(`pick ${tile} ${terminal}${repin ? ' repin' : ''}`),
       onRepinTerminal: (previous, next, tile) => calls.push(`repin ${previous} ${next} ${tile}`),
     };
     const long = terminal('x'.repeat(300), 'long', 'sh', 'idle');
@@ -564,7 +564,7 @@ describe('TileTree terminal focus (#295)', () => {
     await flush();
     const select = screen.getByTestId('terminal-switcher');
     fireEvent.change(select, { target: { value: 'term-3' } });
-    expect(calls).toEqual([`pick t1 term-3`, `repin ${PIN_1} ${PIN_3} t1`]);
+    expect(calls).toEqual([`pick t1 term-3 repin`, `repin ${PIN_1} ${PIN_3} t1`]);
     calls.length = 0;
     // A disabled option can't be picked; a change naming it anyway re-pins nothing and asks for no focus.
     fireEvent.change(select, { target: { value: long.id } });

@@ -65,8 +65,11 @@ interface TileTreeProps {
   onSelectActiveTerminal?: (terminal: string) => void;
   /** Re-pins a pinned terminal tab of a tile to another terminal. */
   onRepinTerminal?: (previous: string, terminal: string, tile: string) => void;
-  /** The user picked a terminal for a tile from its dropdown; called before the switch itself. */
-  onPickTerminal?: (tile: string, terminal: TermId) => void;
+  /**
+   * The user picked a terminal for a tile from its dropdown; called before the switch itself.
+   * `repin` is true on a pinned tab, whose switch is a re-pin, false on the follow-active tab.
+   */
+  onPickTerminal?: (tile: string, terminal: TermId, repin: boolean) => void;
   /** Handed to the terminal panel of `tile` while it shows `terminal`, and to no other. */
   focusTarget?: TerminalFocus | null;
   createAdapter?: XtermAdapterFactory;
@@ -113,7 +116,7 @@ interface TerminalTabBodyProps {
   onCloseTab?: ((tile: string, panel: string, opener?: CloseOpener) => void) | undefined;
   onSelectActiveTerminal?: ((terminal: string) => void) | undefined;
   onRepinTerminal?: ((previous: string, terminal: string, tile: string) => void) | undefined;
-  onPickTerminal?: ((tile: string, terminal: TermId) => void) | undefined;
+  onPickTerminal?: ((tile: string, terminal: TermId, repin: boolean) => void) | undefined;
   /** The focus request for this tile, if any; its panel takes it only while it shows its terminal. */
   focusTarget: TerminalFocus | null;
   createAdapter?: XtermAdapterFactory;
@@ -192,13 +195,13 @@ function TerminalTabBody({
   });
   const onSwitch = (id: string): void => {
     if (!pinned) {
-      onPickTerminal?.(tile, id as TermId);
+      onPickTerminal?.(tile, id as TermId, false);
       onSelectActiveTerminal?.(id);
       return;
     }
     const next = backendInstance === null ? null : terminalTabId(backendInstance, id as TermId);
     if (next === null) return;
-    onPickTerminal?.(tile, id as TermId);
+    onPickTerminal?.(tile, id as TermId, true);
     onRepinTerminal?.(tabId, next, tile);
   };
   const focusRequest = focusTarget !== null && focusTarget.terminal === terminal.id ? focusTarget.request : null;

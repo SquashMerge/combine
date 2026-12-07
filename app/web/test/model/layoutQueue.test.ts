@@ -427,37 +427,103 @@ describe('LayoutQueue', () => {
     expect(notices).toEqual([STALE_NOTICE]);
   });
 
-  it('a refused re-pin runs its onRefused once, after its notice (#295)', async () => {
+  /** A re-pin's outcome as the queue reports it, in order. */
+  function outcome(log: string[], notices: string[] = []) {
+    return {
+      onApplied: () => log.push('applied'),
+      onRefused: () => log.push(`refused after ${notices.length} notice`),
+    };
+  }
+
+  it('a refused re-pin runs its onRefused once, after its notice, and never onApplied (#295)', async () => {
     const { queue, notices } = setup();
-    const refused: string[] = [];
+    const log: string[] = [];
     queue.onSnapshot(null, withPanels('5', ['old']));
-    queue.replacePanel('old', 'new', 't2', () => refused.push(`refused after ${notices.length} notice`));
+    queue.replacePanel('old', 'new', 't2', outcome(log, notices));
     await flush();
     queue.onError(rid(1), 'invalid_op', 'Repin refused');
     await flush();
     expect(notices).toEqual(['Repin refused']);
-    expect(refused).toEqual(['refused after 1 notice']);
+    expect(log).toEqual(['refused after 1 notice']);
   });
 
   it('a re-pin that is never sent, its tile no longer holding the old pin, runs its onRefused (#295)', async () => {
     const { queue, sent } = setup();
-    let refused = 0;
+    const log: string[] = [];
     queue.onSnapshot(null, withPanels('5', ['other']));
-    queue.replacePanel('old', 'new', 't2', () => (refused += 1));
+    queue.replacePanel('old', 'new', 't2', outcome(log));
     await flush();
     expect(sent).toEqual([]);
-    expect(refused).toBe(1);
+    expect(log).toEqual(['refused after 0 notice']);
   });
 
-  it('an applied re-pin never runs its onRefused (#295)', async () => {
+  it('an applied re-pin runs onApplied with its own reply, never onRefused (#295)', async () => {
     const { queue } = setup();
-    let refused = 0;
+    const log: string[] = [];
     queue.onSnapshot(null, withPanels('5', ['old']));
-    queue.replacePanel('old', 'new', 't2', () => (refused += 1));
+    queue.replacePanel('old', 'new', 't2', outcome(log));
     await flush();
+    // A layout from elsewhere that already shows the new pin is not this re-pin's reply.
+    queue.onSnapshot(null, withPanels('6', ['old', 'new']));
+    expect(log).toEqual([]);
+    queue.onSnapshot(rid(1), withPanels('7', ['new']));
+    await flush();
+    expect(log).toEqual(['applied']);
+  });
+
+  it('a stale re-pin is applied on its retry while the tile still holds the old pin (#295)', async () => {
+    const { queue, sent } = setup();
+    const log: string[] = [];
+    queue.onSnapshot(null, withPanels('5', ['old']));
+    queue.replacePanel('old', 'new', 't2', outcome(log));
+    await flush();
+    queue.onSnapshot(null, withPanels('6', ['old', 'more']));
+    queue.onError(rid(1), 'stale_layout', 'stale');
+    await flush();
+    expect(log).toEqual([]);
+    expect(sent.map((s) => s.base)).toEqual(['5', '6']);
+    queue.onSnapshot(rid(2), withPanels('7', ['new', 'more']));
+    expect(log).toEqual(['applied']);
+  });
+
+  it('a stale re-pin whose old pin another writer replaced is refused, not retried (#295)', async () => {
+    const { queue, sent, notices } = setup();
+    const log: string[] = [];
+    queue.onSnapshot(null, withPanels('5', ['old']));
+    queue.replacePanel('old', 'new', 't2', outcome(log, notices));
+    await flush();
+    queue.onSnapshot(null, withPanels('6', ['new']));
+    queue.onError(rid(1), 'stale_layout', 'stale');
+    await flush();
+    expect(sent).toHaveLength(1);
+    expect(notices).toEqual([STALE_NOTICE]);
+    expect(log).toEqual(['refused after 1 notice']);
+  });
+
+  it('a disconnect gives up every change not yet applied and runs each onRefused, with no notice (#295)', async () => {
+    const { queue, notices } = setup();
+    const log: string[] = [];
+    queue.onSnapshot(null, withPanels('5', ['old']));
+    queue.replacePanel('old', 'new', 't2', { onRefused: () => log.push('in flight') });
+    queue.enqueue(setActive('t1'), [], () => log.push('queued'));
+    await flush();
+    queue.onDisconnected();
+    expect(log).toEqual(['in flight', 'queued']);
+    expect(notices).toEqual([]);
+    // A late reply for the discarded flight applies nothing.
     queue.onSnapshot(rid(1), withPanels('6', ['new']));
+    expect(log).toEqual(['in flight', 'queued']);
+  });
+
+  it('a disconnect gives up a stale change waiting for a newer layout (#295)', async () => {
+    const { queue } = setup();
+    const log: string[] = [];
+    queue.onSnapshot(null, withPanels('5', ['old']));
+    queue.replacePanel('old', 'new', 't2', { onRefused: () => log.push('waiting') });
     await flush();
-    expect(refused).toBe(0);
+    queue.onError(rid(1), 'stale_layout', 'stale');
+    queue.onDisconnected();
+    expect(log).toEqual(['waiting']);
   });
 
   it('a_stale_re_pin_is_retried_while_its_tile_still_holds_the_old_pin', async () => {

@@ -35,7 +35,15 @@ interface Intent {
   ops: LayoutOp[];
   requires: Requirement[];
   stale: boolean;
-  /** Called when the intent is given up on instead of applied, after its notice. */
+  /** Called when the intent is given up on instead of applied, after its notice if it has one. */
+  onRefused?: () => void;
+  /** Called when the daemon has applied the intent: its reply arrived with the layout holding it. */
+  onApplied?: () => void;
+}
+
+/** What a caller hears of an intent's outcome: applied, or given up on. */
+export interface IntentOutcome {
+  onApplied?: () => void;
   onRefused?: () => void;
 }
 
@@ -77,8 +85,14 @@ export class LayoutQueue {
     this.newTileId = newTileId;
   }
 
-  enqueue(ops: LayoutOp[], requires: Requirement[] = [], onRefused?: () => void): void {
-    this.intents.push({ ops, requires, stale: false, ...(onRefused === undefined ? {} : { onRefused }) });
+  enqueue(ops: LayoutOp[], requires: Requirement[] = [], onRefused?: () => void, onApplied?: () => void): void {
+    this.intents.push({
+      ops,
+      requires,
+      stale: false,
+      ...(onRefused === undefined ? {} : { onRefused }),
+      ...(onApplied === undefined ? {} : { onApplied }),
+    });
     this.pump();
   }
 
@@ -120,17 +134,18 @@ export class LayoutQueue {
   /**
    * Adds `next` to the tile, then removes `previous`. Sent only while the tile still holds
    * `previous`: once another client has moved it, or closed the tile, the batch would remove
-   * `previous` from wherever it went now, or put `next` in the first tile. `onRefused` runs if the
-   * re-pin is given up on.
+   * `previous` from wherever it went now, or put `next` in the first tile. `outcome.onApplied` runs
+   * once the daemon has applied this re-pin, and `outcome.onRefused` if it is given up on.
    */
-  replacePanel(previous: string, next: string, tile: string, onRefused?: () => void): void {
+  replacePanel(previous: string, next: string, tile: string, outcome: IntentOutcome = {}): void {
     this.enqueue(
       [
         { op: 'add_panel', panel: next, tile },
         { op: 'remove_panel', panel: previous },
       ],
       [{ tile, panel: previous }],
-      onRefused,
+      outcome.onRefused,
+      outcome.onApplied,
     );
   }
 
@@ -168,13 +183,23 @@ export class LayoutQueue {
     this.pump();
   }
 
+  /**
+   * The connection ended, or the queue is dropped: every intent not yet applied (in flight, waiting
+   * for a newer layout, or queued) is given up on, with no notice, and its `onRefused` runs.
+   */
   onDisconnected(): void {
+    const dropped = [
+      ...(this.flight === null ? [] : [this.flight.intent]),
+      ...(this.waiting === null ? [] : [this.waiting.intent]),
+      ...this.intents,
+    ];
     this.generation += 1;
     this.held = null;
     this.intents.length = 0;
     this.flight = null;
     this.waiting = null;
     this.early.clear();
+    for (const intent of dropped) intent.onRefused?.();
   }
 
   private reply(request: DecimalU64, reply: Reply): void {
@@ -186,7 +211,10 @@ export class LayoutQueue {
     }
     if (flight.request !== request) return;
     this.flight = null;
-    if (reply.kind === 'ok') return;
+    if (reply.kind === 'ok') {
+      flight.intent.onApplied?.();
+      return;
+    }
     if (reply.code !== STALE_LAYOUT) {
       this.refuse(flight.intent, reply.message);
       return;

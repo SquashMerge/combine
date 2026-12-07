@@ -128,6 +128,11 @@ function findHostName(snapshot: HostsSnapshot | null, hostId: HostId): string {
   return (snapshot?.hosts ?? []).find((host) => host.hostId === hostId)?.name ?? hostId;
 }
 
+/** The host's connection number, which goes up with each new connection; null when it isn't listed. */
+function hostConnectionNumber(snapshot: HostsSnapshot | null, hostId: HostId): DecimalU64 | null {
+  return (snapshot?.hosts ?? []).find((host) => host.hostId === hostId)?.connectionNumber ?? null;
+}
+
 /**
  * A close question, and whether the Enter that asked for it may still be held: the palette's Enter,
  * or Enter on a focused ×. A pointer click, or a click with no key down, holds nothing.
@@ -152,6 +157,11 @@ interface FocusIntent {
   space: string;
   target: TerminalFocusTarget | null;
   request: FocusRequest;
+  /** A pinned tab's pick waits for its own re-pin to be applied; no panel gets it until then. */
+  awaitingRepin: boolean;
+  /** The layout session and the host's connection number it was made in: a new one of either ends it. */
+  layoutSession: number;
+  connection: DecimalU64 | null;
 }
 
 /** A table view save made before its host's client state loaded. */
@@ -223,6 +233,7 @@ export function App({
   const [focusIntent, setFocusIntent] = useState<FocusIntent | null>(null);
   // The newest intent made, at once: a re-pin made in the same handler as its pick reads it.
   const focusIntentRef = useRef<FocusIntent | null>(null);
+  const layoutSessionRef = useRef(0);
   const statesRef = useRef<ClientStates>(new Map());
   const snapshotRef = useRef<HostsSnapshot | null>(null);
   const requested = useRef(new Set<HostId>());
@@ -291,13 +302,20 @@ export function App({
 
   // Only a user action asks for the focus, in its own handler, and a newer request replaces the
   // older one. The intent goes when its request ends: taken, lapsed or cancelled.
-  const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null) => {
+  const requestFocus = useCallback((space: SpaceKey, target: TerminalFocusTarget | null, awaitingRepin = false) => {
     focusIntentRef.current?.request.cancel();
     const request: FocusRequest = new FocusRequest(() => {
       if (focusIntentRef.current?.request === request) focusIntentRef.current = null;
       setFocusIntent((current) => (current?.request === request ? null : current));
     });
-    const intent: FocusIntent = { space: spaceKeyId(space), target, request };
+    const intent: FocusIntent = {
+      space: spaceKeyId(space),
+      target,
+      request,
+      awaitingRepin,
+      layoutSession: layoutSessionRef.current,
+      connection: hostConnectionNumber(snapshotRef.current, space.hostId),
+    };
     focusIntentRef.current = intent;
     setFocusIntent(intent);
   }, []);
@@ -553,6 +571,7 @@ export function App({
     [requestFocus, selectSpace],
   );
   const layout = useSpaceLayout(layoutPort, snapshot, selected, newTileId, panelPort);
+  layoutSessionRef.current = layout.layoutSession;
 
   // useSpaceLayout drops its layout on any disconnect. Rendering the tree from the last layout of the
   // selected space keeps the terminal panel mounted through a host drop, so its controller reconnects
@@ -749,14 +768,22 @@ export function App({
   const layoutEditable = layout.snapshot !== null && !layout.snapshot.readOnly;
   const panelList = layout.panels?.list ?? null;
 
-  // A focus intent lasts only while its space is selected on a connected host with a live layout
-  // (a reconnect never takes the focus) and while its tile is in the layout shown. A space's intent
-  // is settled on the first layout drawn for it: the terminal its focused tile shows, or nothing,
-  // when that tile shows no terminal, so a terminal that appears there later never takes the focus.
+  // A focus intent lasts only while its space is selected on a connected host with a live layout, in
+  // the layout session and host connection it was made in (a reconnect never takes the focus, even
+  // one whose disconnect React never drew), and while its tile is in the layout shown. A space's
+  // intent is settled on the first layout drawn for it: the terminal its focused tile shows, or
+  // nothing, when that tile shows no terminal, so a terminal that appears there later never takes it.
+  const selectedConnection = selected === null ? null : hostConnectionNumber(snapshot, selected.hostId);
   useEffect(() => {
     const intent = focusIntent;
     if (intent === null) return;
-    if (intent.space !== selectedId || !hostConnected || offline !== null) {
+    if (
+      intent.space !== selectedId ||
+      !hostConnected ||
+      offline !== null ||
+      intent.layoutSession !== layout.layoutSession ||
+      intent.connection !== selectedConnection
+    ) {
       intent.request.cancel();
       return;
     }
@@ -768,9 +795,12 @@ export function App({
     const target = spaceFocusTarget(shownLayout.root, restoredTiles.focusedTile, restoredTiles.activeTabs, terminalTabs);
     if (target === null) intent.request.cancel();
     else if (target !== 'wait') setFocusIntent((current) => (current === intent ? { ...intent, target } : current));
-  }, [focusIntent, selectedId, hostConnected, offline, shownLayout, restoredTiles, terminalTabs]);
+  }, [focusIntent, selectedId, hostConnected, offline, layout.layoutSession, selectedConnection, shownLayout, restoredTiles, terminalTabs]);
   const focusTarget = useMemo<TerminalFocus | null>(
-    () => (focusIntent?.target == null ? null : { ...focusIntent.target, request: focusIntent.request }),
+    () =>
+      focusIntent?.target == null || focusIntent.awaitingRepin
+        ? null
+        : { ...focusIntent.target, request: focusIntent.request },
     [focusIntent],
   );
 
@@ -1198,15 +1228,29 @@ export function App({
     }));
   });
 
-  // The pick's focus request, made just before in the same handler, waits for this re-pin: it ends
-  // if the re-pin is given up on, so a later layout showing that terminal there never takes it.
+  // The pick's focus request, made just before in the same handler, waits for this re-pin. Only the
+  // daemon applying this re-pin lets a panel take it, not a layout from elsewhere that shows the
+  // chosen pin first; a re-pin given up on, or discarded on a disconnect, ends it.
   const repinTerminal = useCallback(
     (previous: string, next: string, tile: string) => {
       const intent = focusIntentRef.current;
       const terminal = parseTerminalTabId(next)?.terminal ?? null;
       const request =
-        intent !== null && intent.target?.tile === tile && intent.target.terminal === terminal ? intent.request : null;
-      layout.replacePanel(previous, next, tile, request === null ? undefined : () => request.cancel());
+        intent !== null && intent.awaitingRepin && intent.target?.tile === tile && intent.target.terminal === terminal
+          ? intent.request
+          : null;
+      if (request === null) {
+        layout.replacePanel(previous, next, tile);
+        return;
+      }
+      layout.replacePanel(previous, next, tile, {
+        onApplied: () => {
+          const current = focusIntentRef.current;
+          if (current?.request === request) focusIntentRef.current = { ...current, awaitingRepin: false };
+          setFocusIntent((shown) => (shown?.request === request ? { ...shown, awaitingRepin: false } : shown));
+        },
+        onRefused: () => request.cancel(),
+      });
     },
     [layout],
   );
@@ -1218,10 +1262,11 @@ export function App({
     [selectTerminal, selected],
   );
 
-  // A terminal picked from a tile's dropdown asks for the focus for it, in that tile.
+  // A terminal picked from a tile's dropdown asks for the focus for it, in that tile; a pinned tab's
+  // pick waits for its re-pin (`repinTerminal`).
   const focusPickedTerminal = useCallback(
-    (tile: string, terminal: TermId) => {
-      if (selected !== null) requestFocus(selected, { tile, terminal });
+    (tile: string, terminal: TermId, repin: boolean) => {
+      if (selected !== null) requestFocus(selected, { tile, terminal }, repin);
     },
     [requestFocus, selected],
   );

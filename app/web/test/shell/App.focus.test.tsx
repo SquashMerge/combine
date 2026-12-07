@@ -216,7 +216,8 @@ describe('App focus on a user choice (#295)', () => {
     fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
     await act(async () => {});
     expect(old.focused).toBe(false);
-    act(() => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-2')]), '2')));
+    // The re-pin's own reply: the watch was request 1, the re-pin is request 2.
+    act(() => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-2')]), '2'), '2' as DecimalU64));
     await act(async () => {});
     const stream = await streamFor(terminalPort, 'term-2');
     const instance = await goLive(fake, stream, 8);
@@ -464,5 +465,120 @@ describe('App focus request ends on a window blur, a retired attach or a refused
     const instance = await goLive(fake, stream, 8);
     expect(instance.focused).toBe(false);
     expect(stream.commands('focus')).toEqual([]);
+  });
+});
+
+describe('App focus request and event ordering (#295)', () => {
+  /** Picks term-2 on a tab pinned to term-1, whose old pin is live; the re-pin is request 2. */
+  async function pickOnPinnedTab(): Promise<Mounted> {
+    const mounted = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
+    await goLive(mounted.fake, await streamFor(mounted.terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    expect(mounted.layoutPort.calls.filter((call) => call.kind === 'mutate')).toHaveLength(1);
+    return mounted;
+  }
+
+  it('a layout disconnect batched with a fresh layout showing the re-pin ends its request', async () => {
+    const { layoutPort, terminalPort, fake } = await pickOnPinnedTab();
+    act(() => {
+      layoutPort.emit({ kind: 'disconnected', hostId: HOST_A });
+      layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-2')]), '2'));
+    });
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('a layout disconnect batched with the clicked space\'s fresh layout ends its request', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp();
+    await clickSpace('beta');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => {
+      layoutPort.emit({ kind: 'disconnected', hostId: HOST_A });
+      layoutPort.push(HOST_A, followActive(BETA));
+    });
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-3');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('a layout disconnect batched with a fresh layout ends a follow-active pick waiting for its attach', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp();
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    act(() => {
+      layoutPort.emit({ kind: 'disconnected', hostId: HOST_A });
+      layoutPort.push(HOST_A, followActive(ALPHA, '2'));
+    });
+    await act(async () => {});
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('a host reconnect React never drew as a drop (a new connection number) ends the request', async () => {
+    const { hostsPort, layoutPort, terminalPort, fake } = await mountApp();
+    await clickSpace('beta');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    const reconnected = hostsOf(BETA_TERMINALS, '2');
+    act(() => {
+      hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 });
+      hostsPort.push({
+        ...reconnected,
+        revision: '3' as DecimalU64,
+        hosts: reconnected.hosts.map((candidate) => ({ ...candidate, connectionNumber: '2' as DecimalU64 })),
+      });
+    });
+    await act(async () => {});
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-3');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('a layout from another writer showing the chosen pin before the re-pin is refused never takes the focus', async () => {
+    const { layoutPort, terminalPort, fake } = await pickOnPinnedTab();
+    // Another writer's revision 2 replaces the old pin with the chosen one, unasked.
+    act(() => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-2')]), '2')));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(false);
+    act(() =>
+      layoutPort.emit({ kind: 'error', hostId: HOST_A, request: '2' as DecimalU64, code: 'stale_layout', message: 'Stale layout' }),
+    );
+    await act(async () => {});
+    expect(screen.getByText("Layout changed elsewhere; your change wasn't applied.")).toBeTruthy();
+    expect(instance.focused).toBe(false);
+    expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it('a stale re-pin retried while the tile still holds the old pin focuses the chosen terminal once applied', async () => {
+    const { layoutPort, terminalPort, fake } = await pickOnPinnedTab();
+    // Another writer's revision 2 adds a tab; the tile still holds the old pin.
+    act(() => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-1'), 'notes'], pin('term-1')), '2')));
+    act(() =>
+      layoutPort.emit({ kind: 'error', hostId: HOST_A, request: '2' as DecimalU64, code: 'stale_layout', message: 'Stale layout' }),
+    );
+    await act(async () => {});
+    await waitFor(() => expect(layoutPort.calls.filter((call) => call.kind === 'mutate')).toHaveLength(2));
+    // The retry is request 3; its reply holds the re-pin.
+    act(() =>
+      layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-2'), 'notes'], pin('term-2')), '3'), '3' as DecimalU64),
+    );
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    const instance = await goLive(fake, stream, 8);
+    expect(instance.focused).toBe(true);
+    expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '8' }]);
   });
 });
