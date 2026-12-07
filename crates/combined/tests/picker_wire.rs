@@ -642,3 +642,50 @@ fn save_setting_approves_no_plugin_or_manifest() {
     std::thread::sleep(QUIET);
     assert_eq!(picker.engine.runs(), 0);
 }
+
+const ACME: &str = r#"{"version":1,"name":"acme","release":"1.0.0","kinds":["list"],
+"panels":{"issues":{"title":"Issues","kind":"acme@1/list","loader":"l.js"}}}"#;
+const ACME_LIST: &str = r#"{"version":1,"title":"List","record":"combine/issue@1","selection":{"sets":"selected_issue","value":"/ref","schema":{"type":"object"}},"view":{}}"#;
+const ZED: &str = r#"{"version":1,"name":"zed","release":"1.0.0",
+"panels":{"fills":{"title":"Fills","kind":"acme@1/list","loader":"l.js"},
+"lost":{"title":"Lost","kind":"nope@1/list","loader":"l.js"}}}"#;
+
+#[test]
+fn a_kind_panel_type_lists_its_kinds_record_type() {
+    let mut picker = ready();
+    picker.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", ACME),
+            ("l.js", LOADER),
+            ("kinds/list.json", ACME_LIST),
+        ],
+    );
+    picker
+        .trust
+        .install(Scope::Host, &[("plugin.json", ZED), ("l.js", LOADER)]);
+    let listing = listing_until(&picker, |listing| listing.plugins.len() == 3);
+    let produces = |plugin: &str, panel_type: &str| {
+        listing
+            .plugins
+            .iter()
+            .find(|listed| listed.name == plugin)
+            .and_then(|listed| listed.types.iter().find(|t| t.panel_type == panel_type))
+            .map(|listed| listed.produces.clone())
+    };
+    assert_eq!(
+        produces("acme", "issues").as_deref(),
+        Some("combine/issue@1")
+    );
+    assert_eq!(produces("zed", "fills").as_deref(), Some("combine/issue@1"));
+    assert_eq!(produces("zed", "lost").as_deref(), Some("nope@1/list"));
+
+    let error = picker.create("zed@1/lost", json!({}), None).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "This panel fills nope@1/list, which isn't installed on this host: the plugin nope isn't installed"
+    );
+    assert!(picker.rig.list_ids().is_empty());
+    picker.create("zed@1/fills", json!({}), None).unwrap();
+}

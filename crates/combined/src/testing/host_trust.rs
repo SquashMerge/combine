@@ -141,6 +141,16 @@ impl FixedHostTrust {
         hash
     }
 
+    /// Removes the install of the plugin `name` in `scope` from the loaded plugins, as an
+    /// uninstall does; the trust file keeps its record.
+    pub fn uninstall(&self, scope: &Scope, name: &str) {
+        self.update(|state| {
+            let mut plugins = (*state.snapshot.plugins).clone();
+            plugins.retain(|plugin| plugin.install.scope != *scope || plugin.install.name != name);
+            state.snapshot.plugins = Arc::new(plugins);
+        });
+    }
+
     /// Makes every install of `hash` unavailable for `reason`.
     pub fn break_plugin(&self, hash: &str, reason: &str) {
         self.update(|state| {

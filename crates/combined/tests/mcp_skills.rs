@@ -41,7 +41,7 @@ const HIDDEN_TOOLS: [&str; 5] = [
 
 /// The snake_case words in the skills' code text that are not tools or record types: error
 /// codes, field names and states. A new one must be added here on purpose.
-const NOT_TOOLS: [&str; 49] = [
+const NOT_TOOLS: [&str; 50] = [
     "approve_panel",
     "as_of",
     "bad_args",
@@ -58,6 +58,7 @@ const NOT_TOOLS: [&str; 49] = [
     "invalid_output",
     "invalid_params",
     "invalid_payload",
+    "kind_missing",
     "loader_error",
     "lockfile_mismatch",
     "lockfile_unusable",

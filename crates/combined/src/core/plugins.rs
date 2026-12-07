@@ -66,7 +66,7 @@ pub fn panel_descriptor(
     let shape = |what: &str| refuse(format!("panels.{panel_type}: {what}"));
     let Some(produces) = &panel.produces else {
         return Err(refuse(format!(
-            "panels.{panel_type} fills a kind; this daemon doesn't run kind panels yet"
+            "panels.{panel_type} fills a kind, which decides its record type: use kind_descriptor"
         )));
     };
     let paging = match &panel.paging {
