@@ -390,6 +390,87 @@ describe('terminalController epochs and instances', () => {
     expect(t.fake.log).toEqual(['create 0', 'dispose 0', 'create 1']);
   });
 
+  describe('re-focus of a new instance (#293)', () => {
+    let windowFocused = true;
+    beforeEach(() => {
+      windowFocused = true;
+      vi.spyOn(document, 'hasFocus').mockImplementation(() => windowFocused);
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    /** Live as the owner with DOM focus in the instance, then a new epoch replaces it. */
+    async function newEpochWhileFocused(t: Rig): Promise<void> {
+      await goLiveWithOwner(t, 7);
+      t.fake.instances[0]?.emitFocus();
+      t.stream().emit(startedEvent(cursor(7, 2, 0)));
+      await Promise.resolve();
+    }
+
+    it('takes the focus at once, sending focus, while the window has the focus', async () => {
+      const t = rig();
+      await newEpochWhileFocused(t);
+      expect(t.fake.instances[1]?.focused).toBe(true);
+      expect(t.stream().commands('focus')).toHaveLength(2);
+    });
+
+    it('without window focus, neither focuses nor sends focus', async () => {
+      const t = rig();
+      windowFocused = false;
+      await newEpochWhileFocused(t);
+      expect(t.fake.instances[1]?.focused).toBe(false);
+      expect(t.stream().commands('focus')).toHaveLength(1);
+    });
+
+    it('takes the focus when the window gets it back, if nothing else has it', async () => {
+      const t = rig();
+      windowFocused = false;
+      await newEpochWhileFocused(t);
+      windowFocused = true;
+      window.dispatchEvent(new FocusEvent('focus'));
+      expect(t.fake.instances[1]?.focused).toBe(true);
+      expect(t.stream().commands('focus')).toHaveLength(2);
+      // Once only.
+      t.fake.instances[1]!.focused = false;
+      window.dispatchEvent(new FocusEvent('focus'));
+      expect(t.fake.instances[1]?.focused).toBe(false);
+    });
+
+    it('leaves the focus where it is when something else took it first', async () => {
+      const t = rig();
+      windowFocused = false;
+      await newEpochWhileFocused(t);
+      const other = document.createElement('input');
+      document.body.appendChild(other);
+      other.focus();
+      window.dispatchEvent(new FocusEvent('focus'));
+      expect(t.fake.instances[1]?.focused).toBe(false);
+      expect(t.stream().commands('focus')).toHaveLength(1);
+      other.remove();
+    });
+
+    it('a re-focus that waits is dropped with its instance', async () => {
+      const t = rig();
+      windowFocused = false;
+      await newEpochWhileFocused(t);
+      t.controller.setVisible(false);
+      window.dispatchEvent(new FocusEvent('focus'));
+      expect(t.fake.instances[1]?.focused).toBe(false);
+      expect(t.stream().commands('focus')).toHaveLength(1);
+    });
+
+    it('an instance that had no DOM focus is not focused', async () => {
+      const t = rig();
+      await goLiveWithOwner(t, 7);
+      t.stream().emit(startedEvent(cursor(7, 2, 0)));
+      await Promise.resolve();
+      window.dispatchEvent(new FocusEvent('focus'));
+      expect(t.fake.instances[1]?.focused).toBe(false);
+      expect(t.stream().commands('focus')).toEqual([]);
+    });
+  });
+
   it('an in-order gap keeps the old screen dimmed until the new Started', async () => {
     const t = rig();
     await t.goLive();
@@ -887,13 +968,21 @@ describe('terminalController ownership and resize', () => {
     expect(t.stream().commands('requestOwnership')).toEqual([]);
   });
 
-  it('the owner forwards focus reports as input', async () => {
+  it('the owner sends focus reports as automatic replies, never as input (#293)', async () => {
     const t = rig();
-    await goLiveWithOwner(t, 7);
+    await goLiveWithOwner(t, 7, 3);
     t.fake.instances[0]?.emitFocusReport('\x1b[I');
-    const inputs = t.stream().commands('input');
-    expect(inputs).toHaveLength(1);
-    expect(inputs[0]?.op === 'input' && decoder.decode(inputs[0].bytes)).toBe('\x1b[I');
+    t.fake.instances[0]?.emitFocusReport('\x1b[O');
+    const replies = t.stream().commands('automaticReply');
+    expect(replies).toMatchObject([
+      { op: 'automaticReply', attachment: '7', epoch: '1', ownershipGeneration: '3' },
+      { op: 'automaticReply', attachment: '7', epoch: '1', ownershipGeneration: '3' },
+    ]);
+    expect(replies.map((reply) => reply.op === 'automaticReply' && decoder.decode(reply.bytes))).toEqual([
+      '\x1b[I',
+      '\x1b[O',
+    ]);
+    expect(t.stream().commands('input')).toEqual([]);
   });
 
   it('a non-owner drops focus reports', async () => {
@@ -902,7 +991,34 @@ describe('terminalController ownership and resize', () => {
     t.fake.instances[0]?.emitFocusReport('\x1b[I');
     t.fake.instances[0]?.emitFocusReport('\x1b[O');
     expect(t.stream().commands('input')).toEqual([]);
+    expect(t.stream().commands('automaticReply')).toEqual([]);
     expect(t.stream().commands('requestOwnership')).toEqual([]);
+  });
+
+  it("a non-owner's mouse motion sends nothing; its click and wheel are input (#293)", async () => {
+    const t = rig();
+    await goLiveWithOwner(t, 8);
+    t.fake.instances[0]?.emitMouseMotion('\x1b[<35;5;3M');
+    t.fake.instances[0]?.emitMouseMotion('\x1b[MC%#');
+    expect(t.stream().commands('input')).toEqual([]);
+    expect(t.stream().commands('requestOwnership')).toEqual([]);
+    t.fake.instances[0]?.emitInput('\x1b[<0;5;3M');
+    t.fake.instances[0]?.emitInput('\x1b[<64;5;3M');
+    expect(
+      t.stream().commands('input').map((command) => command.op === 'input' && decoder.decode(command.bytes)),
+    ).toEqual(['\x1b[<0;5;3M', '\x1b[<64;5;3M']);
+  });
+
+  it("the owner's mouse motion goes as an automatic reply, never as input (#293)", async () => {
+    const t = rig();
+    await goLiveWithOwner(t, 7, 3);
+    t.fake.instances[0]?.emitMouseMotion('\x1b[<35;5;3M');
+    const replies = t.stream().commands('automaticReply');
+    expect(replies).toMatchObject([
+      { op: 'automaticReply', attachment: '7', epoch: '1', ownershipGeneration: '3' },
+    ]);
+    expect(replies[0]?.op === 'automaticReply' && decoder.decode(replies[0].bytes)).toBe('\x1b[<35;5;3M');
+    expect(t.stream().commands('input')).toEqual([]);
   });
 
   it('take input sends request_ownership', async () => {
@@ -1679,14 +1795,73 @@ describe('terminalController Ctrl+V', () => {
     t.xterm().emitControlV();
     t.xterm().emitInput('b');
     t.xterm().emitFocusReport('\x1b[O');
+    t.xterm().emitMouseMotion('\x1b[<35;5;3M');
     t.xterm().emitInput('c');
+    // Typed input and the focus report, which goes as an automatic reply, in the order sent.
+    const sent = (): string[] =>
+      t.stream.sent.flatMap((command) =>
+        command.op === 'input'
+          ? [decoder.decode(command.bytes)]
+          : command.op === 'automaticReply'
+            ? [`reply ${decoder.decode(command.bytes)}`]
+            : [],
+      );
     await settle();
-    expect(t.typed()).toEqual(['a']);
+    expect(sent()).toEqual(['a']);
     reads[0]!.resolve({ kind: 'none' });
     await settle();
-    expect(t.typed()).toEqual(['a', CONTROL_V, 'b', '\x1b[O', 'c']);
+    expect(sent()).toEqual(['a', CONTROL_V, 'b', 'reply \x1b[O', 'reply \x1b[<35;5;3M', 'c']);
     t.xterm().emitInput('d');
-    expect(t.typed()).toEqual(['a', CONTROL_V, 'b', '\x1b[O', 'c', 'd']);
+    expect(sent()).toEqual(['a', CONTROL_V, 'b', 'reply \x1b[O', 'reply \x1b[<35;5;3M', 'c', 'd']);
+  });
+
+  it('a focus report made during a replay, held behind the check, is never sent (#293)', async () => {
+    const t = await ownerRig();
+    t.stream.emit(dataEvent(cursor(7, 1, 1), 'd1'));
+    t.xterm().completeAll();
+    t.port.setConnected(HOST_ID, false);
+    t.port.setConnected(HOST_ID, true);
+    t.stream.emit(resumedEvent(2, 7, cursor(7, 1, 3)));
+    t.stream.emit(ownershipEvent(7, 1, 7));
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.stream.emit(dataEvent(cursor(7, 1, 2), 'replayed'));
+    t.xterm().emitFocusReport('\x1b[O');
+    t.stream.emit(dataEvent(cursor(7, 1, 3), 'replayed'));
+    t.xterm().completeAll();
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V]);
+    expect(t.stream.commands('automaticReply')).toEqual([]);
+    // A report made once the replay is applied goes.
+    t.xterm().emitFocusReport('\x1b[I');
+    expect(t.stream.commands('automaticReply')).toHaveLength(1);
+  });
+
+  it('a focus report held behind the check across an ownership loss and regain is dropped (#293)', async () => {
+    const t = await ownerRig();
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.xterm().emitFocusReport('\x1b[O');
+    t.stream.emit(ownershipEvent(7, 2, 8));
+    t.stream.emit(ownershipEvent(7, 3, 7));
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V]);
+    expect(t.stream.commands('automaticReply')).toEqual([]);
+  });
+
+  it('motion made as a non-owner is never sent, even when input comes back before the check answers (#293)', async () => {
+    const t = await ownerRig();
+    t.stream.emit(ownershipEvent(7, 2, 8));
+    const reads = heldReads(t.port);
+    t.xterm().emitControlV();
+    t.xterm().emitMouseMotion('\x1b[<35;5;3M');
+    t.stream.emit(ownershipEvent(7, 3, 7));
+    reads[0]!.resolve({ kind: 'none' });
+    await settle();
+    expect(t.typed()).toEqual([CONTROL_V]);
+    expect(t.stream.commands('automaticReply')).toEqual([]);
   });
 
   it('keys typed during the check go after the image paste has started', async () => {
