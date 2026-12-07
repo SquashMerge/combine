@@ -144,7 +144,7 @@ fn the_daemon_accepts_the_shipped_manifest() {
     assert_eq!(types, [PANEL]);
     let panel = &manifest.panels[PANEL];
     assert_eq!(panel.title, "Open issues");
-    assert_eq!(panel.produces, "combine/row@1");
+    assert_eq!(panel.produces.as_deref(), Some("combine/row@1"));
     assert_eq!(panel.loader, "open-issues.js");
     assert_eq!(panel.refresh, RefreshPolicy::Interval { secs: 60 });
     assert!(panel.paging.is_none());

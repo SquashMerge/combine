@@ -10,7 +10,7 @@ use combined::core::{
     RegisterRefusal, Schema, BUILT_IN_KINDS, BUILT_IN_KIND_MAJOR, KIND_FILE_MAX_BYTES,
 };
 use combined::core::{PagingMode, RecordType};
-use combined::model::{valid_kind_name, KindId};
+use combined::model::{valid_kind_name, KindId, KindRef};
 use combined::ports::RecordSchema;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -84,6 +84,45 @@ fn a_kind_id_is_plugin_slash_kind() {
         assert_eq!(KindId::parse(text), None, "{text}");
     }
     assert!(valid_kind_name("a-b9") && !valid_kind_name(""));
+}
+
+#[test]
+fn kind_reference_grammar() {
+    for text in [
+        "combine@1/issues",
+        "acme@12/sprint",
+        "a-1@0/b-2",
+        "acme@999999999/x",
+    ] {
+        let parsed = KindRef::parse(text).unwrap();
+        assert_eq!(parsed.to_string(), text);
+        assert_eq!(KindRef::parse(&parsed.to_string()), Some(parsed));
+    }
+    let parsed = KindRef::parse("acme@3/sprint").unwrap();
+    assert_eq!(
+        (parsed.plugin.as_str(), parsed.major, parsed.kind.as_str()),
+        ("acme", 3, "sprint")
+    );
+    assert_eq!(parsed.id(), id("acme/sprint"));
+    for text in [
+        "acme/sprint",
+        "acme@/sprint",
+        "acme@1",
+        "acme@1/",
+        "@1/x",
+        "acme@01/x",
+        "acme@-1/x",
+        "acme@1000000000/x",
+        "acme@x/x",
+        "Acme@1/x",
+        "acme@1/X",
+        "acme@1/a/b",
+        "acme@1@2/x",
+        "ac_me@1/x",
+        "acme@1/x_y",
+    ] {
+        assert_eq!(KindRef::parse(text), None, "{text}");
+    }
 }
 
 #[test]

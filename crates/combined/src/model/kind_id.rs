@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use super::plugin_manifest::{valid_plugin_name, BUILT_IN_PLUGIN};
+use super::plugin_manifest::{number_part, valid_plugin_name, BUILT_IN_PLUGIN};
 
 /// `[a-z][a-z0-9-]{0,31}`.
 pub fn valid_kind_name(text: &str) -> bool {
@@ -59,5 +59,44 @@ impl KindId {
 impl fmt::Display for KindId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.plugin, self.kind)
+    }
+}
+
+/// `<plugin>@<major>/<kind>`: a kind as a panel type names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KindRef {
+    pub plugin: String,
+    pub major: u32,
+    pub kind: String,
+}
+
+impl KindRef {
+    /// Parses `<plugin>@<major>/<kind>`.
+    pub fn parse(text: &str) -> Option<KindRef> {
+        let (plugin, rest) = text.split_once('@')?;
+        let (major, kind) = rest.split_once('/')?;
+        let major = number_part(major)?;
+        if !valid_plugin_name(plugin) || !valid_kind_name(kind) {
+            return None;
+        }
+        Some(KindRef {
+            plugin: plugin.to_owned(),
+            major,
+            kind: kind.to_owned(),
+        })
+    }
+
+    /// The kind's id, without the major.
+    pub fn id(&self) -> KindId {
+        KindId {
+            plugin: self.plugin.clone(),
+            kind: self.kind.clone(),
+        }
+    }
+}
+
+impl fmt::Display for KindRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}/{}", self.plugin, self.major, self.kind)
     }
 }

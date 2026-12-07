@@ -40,9 +40,9 @@ Rules:
 
 - `plugin.json` is at most 65,536 bytes. `version` is the file's format number, 1. The plugin's own version is `release`.
 - `name` is `[a-z][a-z0-9-]{0,31}`. `release` is `MAJOR.MINOR.PATCH`.
-- A plugin has 1 to 16 panel types and at most 64 capability labels.
+- A plugin has 0 to 16 panel types and 0 to 16 kinds (`kinds/<name>.json`), at least one of either, and at most 64 capability labels.
 - A plugin has at most 64 files of at most 204,800 bytes each, 1 MiB in all. Paths are 1 to 512 bytes, at most 8 segments deep, of `A-Z`, `a-z`, `0-9`, `_`, `.` and `-`, and none starts with a dot.
-- `produces` is a shipped record type. `min_minor` is optional and only 0 is accepted.
+- `produces` is a shipped record type. `min_minor` is optional and only 0 is accepted. A panel type that fills a kind has `kind` (`<plugin>@<major>/<kind>`) instead of `produces`, and may follow 1 to 4 keys with `reads`.
 - A repeated key in an object is refused, and nesting is at most 32 levels.
 
 ## Capabilities

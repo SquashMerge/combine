@@ -75,7 +75,12 @@ fn types_of(loaded: &LoadedPlugin) -> Vec<ListedType> {
             reference: format!("{name}@{major}/{panel_type}"),
             panel_type: panel_type.clone(),
             title: panel.title.clone(),
-            produces: panel.produces.clone(),
+            produces: panel.produces.clone().unwrap_or_else(|| {
+                panel
+                    .kind
+                    .as_ref()
+                    .map_or_else(String::new, ToString::to_string)
+            }),
             params: panel.params.clone(),
         })
         .collect()

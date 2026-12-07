@@ -31,6 +31,10 @@ pub const PLUGIN_PATH_MAX_BYTES: usize = 512;
 pub const PLUGIN_DEPTH_MAX: usize = 8;
 /// The most panel types a plugin declares.
 pub const PANEL_TYPES_MAX: usize = 16;
+/// The most kinds a plugin declares.
+pub const KINDS_MAX: usize = 16;
+/// The most kinds a panel type follows with `reads`.
+const READS_MAX: usize = 4;
 /// The most parameters a panel type declares.
 pub const PARAMS_MAX: usize = 32;
 /// The most values an `enum` lists.
@@ -65,6 +69,7 @@ pub enum ManifestErrorKind {
     Schema,
     Plugin,
     Capabilities,
+    Kind,
     Panel,
     Params,
     Files,
@@ -81,6 +86,7 @@ impl ManifestErrorKind {
             ManifestErrorKind::Schema => "schema",
             ManifestErrorKind::Plugin => "plugin",
             ManifestErrorKind::Capabilities => "capabilities",
+            ManifestErrorKind::Kind => "kind",
             ManifestErrorKind::Panel => "panel",
             ManifestErrorKind::Params => "params",
             ManifestErrorKind::Files => "files",
@@ -154,6 +160,48 @@ fn number_part(text: &str) -> Option<u32> {
 impl fmt::Display for Release {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// `[a-z][a-z0-9-]{0,31}`.
+pub fn valid_kind_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// `<plugin>@<major>/<kind>`: a kind as a panel type names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KindRef {
+    pub plugin: String,
+    pub major: u32,
+    pub kind: String,
+}
+
+impl KindRef {
+    /// Parses `<plugin>@<major>/<kind>`.
+    pub fn parse(text: &str) -> Option<KindRef> {
+        let (plugin, rest) = text.split_once('@')?;
+        let (major, kind) = rest.split_once('/')?;
+        let major = number_part(major)?;
+        if !valid_plugin_name(plugin) || !valid_kind_name(kind) {
+            return None;
+        }
+        Some(KindRef {
+            plugin: plugin.to_owned(),
+            major,
+            kind: kind.to_owned(),
+        })
+    }
+}
+
+impl fmt::Display for KindRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}@{}/{}", self.plugin, self.major, self.kind)
     }
 }
 
@@ -243,7 +291,8 @@ pub struct ParamSchema {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelType {
     pub title: String,
-    pub produces: String,
+    /// `None` exactly when the panel type fills a kind.
+    pub produces: Option<String>,
     pub min_minor: u32,
     pub loader: String,
     pub refresh: RefreshPolicy,
@@ -251,6 +300,10 @@ pub struct PanelType {
     pub columns: Option<Value>,
     pub x_axis: Option<Value>,
     pub params: ParamSchema,
+    /// The kind this panel type fills.
+    pub kind: Option<KindRef>,
+    /// The kinds whose selection keys this panel type follows; `None` when it declares none.
+    pub reads: Option<Vec<KindRef>>,
 }
 
 /// A parsed plugin.json.
@@ -261,6 +314,8 @@ pub struct PluginManifest {
     pub description: Option<String>,
     /// The CLI labels the plugin's loaders may call, in byte order.
     pub capabilities: Vec<String>,
+    /// The kinds the plugin declares, in declared order.
+    pub kinds: Vec<String>,
     pub panels: BTreeMap<String, PanelType>,
 }
 
@@ -419,12 +474,13 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
             format!("plugin.json must be an object whose version is {PLUGIN_MANIFEST_VERSION}"),
         ));
     };
-    const TOP: [&str; 6] = [
+    const TOP: [&str; 7] = [
         "version",
         "name",
         "release",
         "description",
         "capabilities",
+        "kinds",
         "panels",
     ];
     if top.iter().any(|(key, _)| !TOP.contains(&key.as_str())) {
@@ -433,7 +489,7 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
             "plugin.json has a field that isn't part of the manifest",
         ));
     }
-    for name in ["name", "release", "panels"] {
+    for name in ["name", "release"] {
         if field(top, name).is_none() {
             return Err(fail(
                 ManifestErrorKind::Schema,
@@ -446,15 +502,16 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
         ("release", "a string"),
         ("description", "a string"),
         ("capabilities", "an object"),
+        ("kinds", "a list"),
         ("panels", "an object"),
     ] {
         let Some(value) = field(top, name) else {
             continue;
         };
-        let right = if article == "a string" {
-            value.as_str().is_some()
-        } else {
-            value.as_object().is_some()
+        let right = match article {
+            "a string" => value.as_str().is_some(),
+            "a list" => value.as_array().is_some(),
+            _ => value.as_object().is_some(),
         };
         if !right {
             return Err(fail(
@@ -500,16 +557,26 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
         Some(value) => parse_capabilities(value)?,
         None => Vec::new(),
     };
+    let kinds = match field(top, "kinds") {
+        Some(value) => parse_kinds(value)?,
+        None => Vec::new(),
+    };
     let panels = field(top, "panels")
         .and_then(StrictValue::as_object)
         .unwrap_or(&[]);
-    if panels.is_empty() || panels.len() > PANEL_TYPES_MAX {
+    if panels.len() > PANEL_TYPES_MAX {
         return Err(fail(
             ManifestErrorKind::Panel,
             format!(
-                "panels must hold 1 to {PANEL_TYPES_MAX} panel types; it holds {}",
+                "panels holds {} panel types; the limit is {PANEL_TYPES_MAX}",
                 panels.len()
             ),
+        ));
+    }
+    if panels.is_empty() && kinds.is_empty() {
+        return Err(fail(
+            ManifestErrorKind::Panel,
+            "a plugin declares at least one panel type or kind",
         ));
     }
     let panels = sorted(panels);
@@ -524,15 +591,46 @@ pub fn parse_plugin_manifest(bytes: &[u8]) -> Result<PluginManifest, ManifestErr
     }
     let mut parsed = BTreeMap::new();
     for (t, value) in &panels {
-        parsed.insert((*t).to_owned(), parse_panel_type(t, value)?);
+        parsed.insert(
+            (*t).to_owned(),
+            parse_panel_type(t, name, release.major, &kinds, value)?,
+        );
     }
     Ok(PluginManifest {
         name: name.to_owned(),
         release,
         description,
         capabilities,
+        kinds,
         panels: parsed,
     })
+}
+
+fn parse_kinds(value: &StrictValue) -> Result<Vec<String>, ManifestError> {
+    let kind = |detail: String| fail(ManifestErrorKind::Kind, detail);
+    let names: Option<Vec<&str>> = value
+        .as_array()
+        .and_then(|items| items.iter().map(StrictValue::as_str).collect());
+    let Some(names) = names else {
+        return Err(kind("kinds must be a list of kind names".to_owned()));
+    };
+    if names.len() > KINDS_MAX {
+        return Err(kind(format!(
+            "kinds holds {} kinds; the limit is {KINDS_MAX}",
+            names.len()
+        )));
+    }
+    for (i, name) in names.iter().enumerate() {
+        if !valid_kind_name(name) {
+            return Err(kind(format!(
+                "kinds[{i}] must be 1 to 32 bytes of a-z, 0-9 and -, starting with a letter"
+            )));
+        }
+        if let Some(j) = names[..i].iter().position(|earlier| earlier == name) {
+            return Err(kind(format!("kinds[{i}] repeats kinds[{j}]")));
+        }
+    }
+    Ok(names.into_iter().map(str::to_owned).collect())
 }
 
 fn parse_capabilities(value: &StrictValue) -> Result<Vec<String>, ManifestError> {
@@ -575,7 +673,7 @@ fn parse_capabilities(value: &StrictValue) -> Result<Vec<String>, ManifestError>
     Ok(labels)
 }
 
-const PANEL_FIELDS: [&str; 9] = [
+const PANEL_FIELDS: [&str; 11] = [
     "title",
     "produces",
     "min_minor",
@@ -585,7 +683,12 @@ const PANEL_FIELDS: [&str; 9] = [
     "columns",
     "x_axis",
     "params",
+    "kind",
+    "reads",
 ];
+
+/// The fields a panel type that fills a kind can't have: it takes them from the kind.
+const KIND_EXCLUDED: [&str; 5] = ["produces", "min_minor", "paging", "columns", "x_axis"];
 
 fn check_panel_fields(t: &str, value: &StrictValue) -> Result<(), ManifestError> {
     let panel = |detail: String| fail(ManifestErrorKind::Panel, detail);
@@ -600,15 +703,36 @@ fn check_panel_fields(t: &str, value: &StrictValue) -> Result<(), ManifestError>
             "panels.{t} has a field that isn't part of a panel type"
         )));
     }
+    let fills_kind = field(entries, "kind").is_some();
     for name in ["title", "produces", "loader"] {
+        if name == "produces" && fills_kind {
+            continue;
+        }
         if field(entries, name).is_none() {
             return Err(panel(format!("panels.{t}.{name} is missing")));
         }
     }
+    if fills_kind {
+        for name in KIND_EXCLUDED {
+            if field(entries, name).is_some() {
+                return Err(panel(format!(
+                    "panels.{t}.{name} can't go with kind: a panel type that fills a kind takes its record type and paging from the kind"
+                )));
+            }
+        }
+    } else if field(entries, "reads").is_some() {
+        return Err(panel(format!("panels.{t}.reads goes only with kind")));
+    }
     Ok(())
 }
 
-fn parse_panel_type(t: &str, value: &StrictValue) -> Result<PanelType, ManifestError> {
+fn parse_panel_type(
+    t: &str,
+    plugin: &str,
+    major: u32,
+    kinds: &[String],
+    value: &StrictValue,
+) -> Result<PanelType, ManifestError> {
     let panel = |detail: String| fail(ManifestErrorKind::Panel, detail);
     let entries = value.as_object().unwrap_or(&[]);
     let title = field(entries, "title")
@@ -619,9 +743,14 @@ fn parse_panel_type(t: &str, value: &StrictValue) -> Result<PanelType, ManifestE
                 "panels.{t}.title must be 1 to {TITLE_MAX_BYTES} bytes with no control characters"
             ))
         })?;
-    let produces = field(entries, "produces")
-        .and_then(StrictValue::as_str)
-        .ok_or_else(|| panel(format!("panels.{t}.produces must be a string")))?;
+    let produces = match field(entries, "produces") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| panel(format!("panels.{t}.produces must be a string")))?,
+        ),
+    };
     let min_minor = match field(entries, "min_minor") {
         None => 0,
         Some(value) => value
@@ -679,10 +808,37 @@ fn parse_panel_type(t: &str, value: &StrictValue) -> Result<PanelType, ManifestE
         Some(value) => parse_param_schema(t, value)?,
         None => ParamSchema::default(),
     };
+    let own = |reference: &KindRef| reference.plugin == plugin && reference.major == major;
+    let declared = |reference: &KindRef| kinds.contains(&reference.kind);
+    let kind = match field(entries, "kind") {
+        None => None,
+        Some(value) => {
+            let reference = value.as_str().and_then(KindRef::parse).ok_or_else(|| {
+                panel(format!(
+                    "panels.{t}.kind must be a kind reference: <plugin>@<major>/<kind>"
+                ))
+            })?;
+            if own(&reference) && !declared(&reference) {
+                return Err(panel(format!(
+                    "panels.{t}.kind names {reference}, which this plugin's kinds don't declare"
+                )));
+            }
+            Some(reference)
+        }
+    };
+    let reads = match field(entries, "reads") {
+        None => None,
+        Some(value) => Some(parse_reads(t, value, &own, &declared)?),
+    };
+    if reads.is_some() && matches!(refresh, RefreshPolicy::OnEvent { .. }) {
+        return Err(panel(format!(
+            "panels.{t}: a panel type can't both follow selection keys and refresh on events in M4"
+        )));
+    }
     let plain = |name: &str| field(entries, name).map(StrictValue::to_value);
     Ok(PanelType {
         title: title.to_owned(),
-        produces: produces.to_owned(),
+        produces: produces.map(str::to_owned),
         min_minor,
         loader: loader.to_owned(),
         refresh,
@@ -690,7 +846,45 @@ fn parse_panel_type(t: &str, value: &StrictValue) -> Result<PanelType, ManifestE
         columns: plain("columns"),
         x_axis: plain("x_axis"),
         params,
+        kind,
+        reads,
     })
+}
+
+fn parse_reads(
+    t: &str,
+    value: &StrictValue,
+    own: &dyn Fn(&KindRef) -> bool,
+    declared: &dyn Fn(&KindRef) -> bool,
+) -> Result<Vec<KindRef>, ManifestError> {
+    let panel = |detail: String| fail(ManifestErrorKind::Panel, detail);
+    let items: Option<Vec<&str>> = value
+        .as_array()
+        .filter(|items| (1..=READS_MAX).contains(&items.len()))
+        .and_then(|items| items.iter().map(StrictValue::as_str).collect());
+    let Some(items) = items else {
+        return Err(panel(format!(
+            "panels.{t}.reads must be a list of 1 to {READS_MAX} kind references"
+        )));
+    };
+    let mut reads: Vec<KindRef> = Vec::new();
+    for (i, text) in items.iter().enumerate() {
+        let reference = KindRef::parse(text).ok_or_else(|| {
+            panel(format!(
+                "panels.{t}.reads[{i}] must be a kind reference: <plugin>@<major>/<kind>"
+            ))
+        })?;
+        if let Some(j) = reads.iter().position(|earlier| *earlier == reference) {
+            return Err(panel(format!("panels.{t}.reads[{i}] repeats reads[{j}]")));
+        }
+        if own(&reference) && !declared(&reference) {
+            return Err(panel(format!(
+                "panels.{t}.reads[{i}] names {reference}, which this plugin's kinds don't declare"
+            )));
+        }
+        reads.push(reference);
+    }
+    Ok(reads)
 }
 
 const PARAM_TOP_KEYWORDS: [&str; 6] = [
@@ -1016,7 +1210,8 @@ fn parse_property(prefix: &str, value: &StrictValue) -> Result<ParamProperty, Ma
     })
 }
 
-/// Phase 3: each loader names a file of the plugin, and the file is UTF-8 text.
+/// Phase 3: each loader names a file of the plugin, and the file is UTF-8 text; then each kind
+/// has its `kinds/<name>.json`.
 pub fn check_loader_files(
     manifest: &PluginManifest,
     files: &[(&str, &[u8])],
@@ -1032,6 +1227,15 @@ pub fn check_loader_files(
             return Err(fail(
                 ManifestErrorKind::Files,
                 format!("panels.{t}.loader isn't UTF-8 text"),
+            ));
+        }
+    }
+    for (i, name) in manifest.kinds.iter().enumerate() {
+        let path = format!("kinds/{name}.json");
+        if !files.iter().any(|(file, _)| *file == path) {
+            return Err(fail(
+                ManifestErrorKind::Files,
+                format!("kinds[{i}] names no file of the plugin ({path})"),
             ));
         }
     }
@@ -1097,21 +1301,24 @@ fn refuse(detail: String) -> ManifestError {
 }
 
 /// Phase 2 of the checks, for each panel type in byte order: what it `produces` against the
-/// record types a daemon ships, then `min_minor`, then its descriptor.
+/// record types a daemon ships, then `min_minor`, then its descriptor. A panel type that fills a
+/// kind has none of these checks: its kind decides them.
 pub fn check_plugin(manifest: &PluginManifest) -> Result<(), ManifestError> {
     for (t, panel) in &manifest.panels {
-        if !RECORD_TYPES.contains(&panel.produces.as_str()) {
-            return Err(refuse(format!(
-                "panels.{t}.produces must be one of {PRODUCES}"
-            )));
+        if let Some(produces) = &panel.produces {
+            if !RECORD_TYPES.contains(&produces.as_str()) {
+                return Err(refuse(format!(
+                    "panels.{t}.produces must be one of {PRODUCES}"
+                )));
+            }
+            if panel.min_minor != 0 {
+                return Err(refuse(format!(
+                    "panels.{t}.min_minor is {}; this daemon ships minor 0 of {produces}",
+                    panel.min_minor
+                )));
+            }
+            check_descriptor(&manifest.name, t, produces, panel)?;
         }
-        if panel.min_minor != 0 {
-            return Err(refuse(format!(
-                "panels.{t}.min_minor is {}; this daemon ships minor 0 of {}",
-                panel.min_minor, panel.produces
-            )));
-        }
-        check_descriptor(&manifest.name, t, panel)?;
         if let RefreshPolicy::OnEvent { triggers } = &panel.refresh {
             check_on_event(t, triggers)?;
         }
@@ -1130,6 +1337,7 @@ const PLUGIN_NAME_MAX_BYTES: usize = 64;
 fn check_descriptor(
     plugin_name: &str,
     panel_type: &str,
+    produces: &str,
     panel: &PanelType,
 ) -> Result<(), ManifestError> {
     let shape = |what: &str| refuse(format!("panels.{panel_type}: {what}"));
@@ -1170,7 +1378,7 @@ fn check_descriptor(
                 .ok_or_else(|| shape("x_axis must be a string"))?,
         ),
     };
-    let record_type = panel.produces.as_str();
+    let record_type = produces;
     let is_row = record_type == "combine/row@1";
     let is_series = record_type == "combine/series@1";
     let is_table = !is_series && record_type != "combine/log@1";
