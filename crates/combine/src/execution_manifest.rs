@@ -5,8 +5,11 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::approvals::quote_word;
+use crate::kinds::{canonical_json, Kind, PagingMode};
+use crate::plugin_manifest::{KindRef, PluginManifest, RefreshPolicy};
 use crate::trust::quote_value;
 
 /// The one manifest version the CLI reads.
@@ -194,7 +197,206 @@ pub fn parse(text: &str) -> Option<Manifest> {
     })
 }
 
+fn text(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
+
+fn paging_json(paging: &Option<(String, String)>) -> String {
+    match paging {
+        Some((mode, key)) => format!("{{\"key\":{},\"mode\":{}}}", text(key), text(mode)),
+        None => "null".to_owned(),
+    }
+}
+
+/// A map of values as compact JSON with its keys in byte order.
+fn compact_json(values: &BTreeMap<String, Value>) -> String {
+    let entries: Vec<String> = values
+        .iter()
+        .map(|(key, value)| {
+            format!(
+                "{}:{}",
+                text(key),
+                serde_json::to_string(value).unwrap_or_default()
+            )
+        })
+        .collect();
+    format!("{{{}}}", entries.join(","))
+}
+
+impl FilledKind {
+    /// The manifest's view of `kind`.
+    pub fn of(kind: &Kind) -> FilledKind {
+        let member = |name: &str| kind.definition().get(name).cloned();
+        FilledKind {
+            id: kind.id().to_string(),
+            major: u64::from(kind.major()),
+            contract: kind.contract_hash().to_owned(),
+            record: member("record").unwrap_or(Value::Null),
+            selection: member("selection"),
+            paging: kind.paging().map(|paging| {
+                let mode = match paging.mode {
+                    PagingMode::Append => "append",
+                    PagingMode::Snapshot => "snapshot",
+                };
+                (mode.to_owned(), paging.key.clone())
+            }),
+        }
+    }
+}
+
+impl Read {
+    /// The read of the key the kind `kind` sets, for the reference `reference`; none when the
+    /// kind sets no key.
+    fn of_reference(reference: &KindRef, kind: &Kind) -> Option<Read> {
+        let selection = kind.selection()?;
+        Some(Read::Reference {
+            key: selection.sets()?.to_owned(),
+            kind: reference.to_string(),
+            value: selection.value()?.to_owned(),
+            schema: kind.definition().get("selection")?.get("schema")?.clone(),
+        })
+    }
+
+    /// The read of the key the kind's own selection reads; none when it reads none.
+    fn of_default(kind: &Kind) -> Option<Read> {
+        Some(Read::Default {
+            key: kind.selection()?.reads()?.to_owned(),
+        })
+    }
+}
+
+/// The manifest of the panel type `panel_type` of an approved plugin, for a panel in `space`
+/// under `scope` (`host` or `project`). `resolve` finds the kind a reference names. A kind that
+/// doesn't resolve, or a reference that sets no key, is an error.
+#[allow(clippy::too_many_arguments)]
+pub fn panel_manifest(
+    space: &str,
+    scope: &str,
+    plugin: &PluginManifest,
+    plugin_hash: &str,
+    panel_type: &str,
+    params: &BTreeMap<String, Value>,
+    settings: &BTreeMap<String, Value>,
+    resolve: &dyn Fn(&KindRef) -> Option<Kind>,
+) -> Result<Manifest, String> {
+    let panel = plugin
+        .panels
+        .get(panel_type)
+        .ok_or_else(|| format!("the plugin has no panel type \"{panel_type}\""))?;
+    let paging = panel.paging.as_ref().and_then(|paging| {
+        let text = |name: &str| paging.get(name)?.as_str().map(str::to_owned);
+        Some((text("mode")?, text("key")?))
+    });
+    let find = |reference: &KindRef| {
+        resolve(reference).ok_or_else(|| format!("the kind {reference} doesn't resolve"))
+    };
+    let mut kind = None;
+    let mut reads = Vec::new();
+    if let Some(filled) = &panel.kind {
+        let found = find(filled)?;
+        match &panel.reads {
+            Some(references) => {
+                for reference in references {
+                    let followed = find(reference)?;
+                    reads
+                        .push(Read::of_reference(reference, &followed).ok_or_else(|| {
+                            format!("the kind {reference} sets no selection key")
+                        })?);
+                }
+            }
+            None if matches!(panel.refresh, RefreshPolicy::OnEvent { .. }) => {}
+            None => reads.extend(Read::of_default(&found)),
+        }
+        kind = Some(FilledKind::of(&found));
+    }
+    Ok(Manifest {
+        space: space.to_owned(),
+        plugin_name: plugin.name.clone(),
+        release: plugin.release.to_string(),
+        scope: scope.to_owned(),
+        plugin_hash: plugin_hash.to_owned(),
+        panel_type: panel_type.to_owned(),
+        cli: plugin.capabilities.clone(),
+        mcp: Vec::new(),
+        paging,
+        params: params.clone(),
+        settings: settings.clone(),
+        kind,
+        reads,
+    })
+}
+
 impl Manifest {
+    /// Compact JSON with its keys in byte order at every level: the text the hash covers, the
+    /// same bytes the daemon writes.
+    pub fn canonical_json(&self) -> String {
+        let labels = |labels: &[String]| {
+            let labels: Vec<String> = labels.iter().map(|label| text(label)).collect();
+            labels.join(",")
+        };
+        let kind = match &self.kind {
+            Some(kind) => format!(
+                "{{\"contract\":{},\"id\":{},\"major\":{},\"paging\":{},\"record\":{},\"selection\":{}}}",
+                text(&kind.contract),
+                text(&kind.id),
+                kind.major,
+                paging_json(&kind.paging),
+                canonical_json(&kind.record),
+                kind.selection
+                    .as_ref()
+                    .map_or("null".to_owned(), canonical_json),
+            ),
+            None => "null".to_owned(),
+        };
+        let reads: Vec<String> = self
+            .reads
+            .iter()
+            .map(|read| match read {
+                Read::Default { key } => format!(
+                    "{{\"key\":{},\"kind\":null,\"schema\":null,\"value\":null}}",
+                    text(key)
+                ),
+                Read::Reference {
+                    key,
+                    kind,
+                    value,
+                    schema,
+                } => format!(
+                    "{{\"key\":{},\"kind\":{},\"schema\":{},\"value\":{}}}",
+                    text(key),
+                    text(kind),
+                    canonical_json(schema),
+                    text(value),
+                ),
+            })
+            .collect();
+        format!(
+            "{{\"capabilities\":{{\"cli\":[{}],\"mcp\":[{}]}},\"kind\":{},\"paging\":{},\"panel_type\":{},\"params\":{},\"plugin\":{{\"hash\":{},\"name\":{},\"release\":{},\"scope\":{}}},\"reads\":[{}],\"settings\":{},\"space\":{},\"version\":{}}}",
+            labels(&self.cli),
+            labels(&self.mcp),
+            kind,
+            paging_json(&self.paging),
+            text(&self.panel_type),
+            compact_json(&self.params),
+            text(&self.plugin_hash),
+            text(&self.plugin_name),
+            text(&self.release),
+            text(&self.scope),
+            reads.join(","),
+            compact_json(&self.settings),
+            text(&self.space),
+            EXECUTION_MANIFEST_VERSION,
+        )
+    }
+
+    /// The lowercase hex SHA-256 of the canonical text.
+    pub fn manifest_hash(&self) -> String {
+        Sha256::digest(self.canonical_json().as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
     /// `<plugin>@<major>/<panel type>`, the plugin's major being the release's first number.
     pub fn reference(&self) -> String {
         let major = self.release.split('.').next().unwrap_or_default();

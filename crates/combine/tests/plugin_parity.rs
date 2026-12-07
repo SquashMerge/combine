@@ -2215,3 +2215,206 @@ fn both_handle_value_approvals_alike() {
     // Existing approvals and installs keep their bytes: a file with no values encodes none.
     assert!(!build_cli(&spec()).encode().contains("values"));
 }
+
+// --- The execution manifest version 2: both crates write the same text and hash.
+
+/// The text of the shared kind file `name`.
+fn kind_text(name: &str) -> String {
+    KINDS
+        .iter()
+        .find(|(kind, _)| *kind == name)
+        .map(|(_, text)| (*text).to_owned())
+        .expect(name)
+}
+
+/// The manifest both crates build for the panel type `panel_type` of the plugin `plugin`, whose
+/// kinds are `kinds` (a reference and the kind file it names). Returns the text after requiring
+/// the same text and hash from both.
+fn both_manifest(
+    plugin: Value,
+    panel_type: &str,
+    kinds: &[(&str, String)],
+    params: &[(&str, Value)],
+    settings: &[(&str, Value)],
+) -> String {
+    let bytes = plugin.to_string().into_bytes();
+    let params: BTreeMap<String, Value> = params
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+        .collect();
+    let settings: BTreeMap<String, Value> = settings
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+        .collect();
+    let hash = "c".repeat(64);
+    let text_of = |reference: &str| {
+        kinds
+            .iter()
+            .find(|(named, _)| *named == reference)
+            .map(|(_, text)| text.clone())
+    };
+
+    let cli_plugin = cli::parse_plugin_manifest(&bytes).unwrap();
+    let cli_kind = |reference: &cli::KindRef| {
+        let text = text_of(&reference.to_string())?;
+        let id = combine_cli::kinds::KindId::new(&reference.plugin, &reference.kind)?;
+        combine_cli::kinds::parse_kind(id, reference.major, text.as_bytes()).ok()
+    };
+    let built = combine_cli::execution_manifest::panel_manifest(
+        "/work/p",
+        "host",
+        &cli_plugin,
+        &hash,
+        panel_type,
+        &params,
+        &settings,
+        &cli_kind,
+    )
+    .unwrap();
+
+    let daemon_plugin = daemon::parse_plugin_manifest(&bytes).unwrap();
+    let daemon_kind = |reference: &daemon::KindRef| {
+        let text = text_of(&reference.to_string()).unwrap();
+        let id = daemon::KindId::new(&reference.plugin, &reference.kind).unwrap();
+        combined::core::parse_kind(id, reference.major, text.as_bytes()).unwrap()
+    };
+    let panel = &daemon_plugin.panels[panel_type];
+    let filled = panel.kind.as_ref().map(daemon_kind);
+    let mut reads = Vec::new();
+    if let Some(filled) = &filled {
+        match &panel.reads {
+            Some(references) => {
+                for reference in references {
+                    reads.push(
+                        combined::core::ManifestRead::reference(reference, &daemon_kind(reference))
+                            .unwrap(),
+                    );
+                }
+            }
+            None => reads.extend(combined::core::ManifestRead::default_of(filled)),
+        }
+    }
+    let paging = panel.paging.as_ref().and_then(|paging| {
+        let text = |name: &str| paging.get(name)?.as_str().map(str::to_owned);
+        Some((text("mode")?, text("key")?))
+    });
+    let expected = combined::core::ExecutionManifest {
+        space: "/work/p".to_owned(),
+        plugin_name: daemon_plugin.name.clone(),
+        plugin_release: daemon_plugin.release,
+        scope: daemon::Scope::Host,
+        plugin_hash: hash,
+        panel_type: panel_type.to_owned(),
+        capabilities: daemon_plugin.capabilities.clone(),
+        paging,
+        params,
+        settings,
+        kind: filled.as_ref().map(combined::core::ManifestKind::of),
+        reads,
+    };
+
+    assert_eq!(built.canonical_json(), expected.canonical_json());
+    assert_eq!(built.manifest_hash(), expected.manifest_hash());
+    assert_eq!(
+        combine_cli::execution_manifest::parse(&built.canonical_json()).as_ref(),
+        Some(&built)
+    );
+    built.canonical_json()
+}
+
+#[test]
+fn both_build_the_same_v2_manifest() {
+    let acme = |name: &str| (format!("acme@1/{name}"), kind_text(name));
+    let jira_detail = ("jira@2/detail".to_owned(), kind_text("detail"));
+    let known = |names: &[&str]| -> Vec<(String, String)> {
+        let mut kinds: Vec<(String, String)> = names.iter().map(|name| acme(name)).collect();
+        kinds.push(jira_detail.clone());
+        kinds
+    };
+    let run = |plugin: Value, panel_type: &str, kinds: Vec<(String, String)>| {
+        let kinds: Vec<(&str, String)> = kinds
+            .iter()
+            .map(|(reference, text)| (reference.as_str(), text.clone()))
+            .collect();
+        both_manifest(
+            plugin,
+            panel_type,
+            &kinds,
+            &[("state", json!("open"))],
+            &[("acme.site", json!("é"))],
+        )
+    };
+    let jira = |panels: Value| {
+        json!({ "version": 1, "name": "jira", "release": "2.0.0", "kinds": ["detail"],
+            "panels": panels })
+    };
+
+    // A panel type that produces fills no kind and reads nothing.
+    let text = run(
+        json!({ "version": 1, "name": "acme", "release": "1.0.0",
+            "capabilities": { "cli": ["acme-issues"] },
+            "panels": { "issues": { "title": "Issues", "produces": "combine/issue@1",
+                "loader": "l.js", "paging": { "mode": "snapshot", "key": "/ref" } } } }),
+        "issues",
+        known(&[]),
+    );
+    assert!(text.contains(r#""kind":null"#) && text.contains(r#""reads":[]"#));
+    assert!(text.contains(r#""capabilities":{"cli":["acme-issues"],"mcp":[]}"#));
+
+    // A kind with no declared reads reads its own default.
+    let text = run(
+        jira(
+            json!({ "detail-default": { "title": "Issue", "kind": "jira@2/detail",
+            "loader": "d.js" } }),
+        ),
+        "detail-default",
+        known(&[]),
+    );
+    assert!(text
+        .contains(r#""reads":[{"key":"selected_issue","kind":null,"schema":null,"value":null}]"#));
+
+    // Two references, in the order the panel type gives them.
+    let text = run(
+        jira(
+            json!({ "issue-detail": { "title": "Issue", "kind": "jira@2/detail",
+            "loader": "d.js", "reads": ["acme@1/list", "acme@1/prs"] } }),
+        ),
+        "issue-detail",
+        known(&["list", "prs"]),
+    );
+    assert!(text.contains(r#""reads":[{"key":"selected_issue","kind":"acme@1/list","schema":{"type":"object"},"value":"/ref"},{"key":"selected_pr","kind":"acme@1/prs""#));
+
+    // A plugin fills another plugin's kind.
+    let text = run(
+        json!({ "version": 1, "name": "b", "release": "1.0.0",
+            "panels": { "mine": { "title": "Mine", "kind": "acme@1/list", "loader": "l.js" } } }),
+        "mine",
+        known(&["list"]),
+    );
+    assert!(text.contains(r#""id":"acme/list","major":1"#));
+    assert!(text.contains(r#""reads":[]"#));
+
+    // An own record schema is written in its canonical form.
+    let own = r#"{"version":1,"title":"Own","record":{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"integer"}}},"view":{}}"#;
+    let text = run(
+        json!({ "version": 1, "name": "acme", "release": "1.0.0", "kinds": ["own"],
+            "panels": { "mine": { "title": "Mine", "kind": "acme@1/own", "loader": "l.js" } } }),
+        "mine",
+        vec![("acme@1/own".to_owned(), own.to_owned())],
+    );
+    assert!(text.contains(
+        r#""record":{"properties":{"a":{"type":"integer"},"z":{"type":"string"}},"type":"object"}"#
+    ));
+    assert!(text.contains(r#""selection":null"#));
+
+    // Capabilities are in byte order and the mcp list is empty.
+    let text = run(
+        json!({ "version": 1, "name": "acme", "release": "1.0.0",
+            "capabilities": { "cli": ["gh", "jira-search"] },
+            "panels": { "issues": { "title": "Issues", "produces": "combine/issue@1",
+                "loader": "l.js" } } }),
+        "issues",
+        known(&[]),
+    );
+    assert!(text.contains(r#""capabilities":{"cli":["gh","jira-search"],"mcp":[]}"#));
+}
