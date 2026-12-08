@@ -788,6 +788,12 @@ pub(super) struct Caught {
     pub(super) source_code: Option<String>,
 }
 
+impl Caught {
+    fn signals_memory_limit(&self) -> bool {
+        self.thrown_null || self.message.as_deref() == Some("out of memory")
+    }
+}
+
 /// What a settled run's promise held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Settled {
@@ -803,7 +809,8 @@ pub(super) enum Settled {
 pub(super) enum Raw {
     Settled(Settled),
     Threw(Stage, Caught),
-    NeverSettled(Stage),
+    /// A promise remained pending, with the first failed job's exception if any.
+    NeverSettled(Stage, Option<Caught>),
     NotAFunction,
     /// A lines run's module has no `onLines` function.
     NoOnLines,
@@ -884,12 +891,10 @@ pub(super) fn classify(
         );
     }
     let out_of_memory = match &raw {
-        Raw::Threw(_, caught) => {
-            caught.thrown_null
-                || heap_near_limit
-                || caught.message.as_deref() == Some("out of memory")
+        Raw::Threw(_, caught) => caught.signals_memory_limit() || heap_near_limit,
+        Raw::NeverSettled(_, job_error) => {
+            job_error.as_ref().is_some_and(Caught::signals_memory_limit) || heap_near_limit
         }
-        Raw::NeverSettled(_) => heap_near_limit,
         _ => false,
     };
     if out_of_memory {
@@ -932,7 +937,7 @@ pub(super) fn classify(
             ),
             Ending::Keep,
         ),
-        Raw::NeverSettled(Stage::Load) => (
+        Raw::NeverSettled(Stage::Load, _) => (
             failed(
                 RunErrorCode::LoaderError,
                 "the loader module's top-level await never settled".to_owned(),
@@ -940,7 +945,7 @@ pub(super) fn classify(
             ),
             Ending::Keep,
         ),
-        Raw::NeverSettled(_) => (
+        Raw::NeverSettled(..) => (
             failed(
                 RunErrorCode::LoaderError,
                 "the loader's promise never settled: with no timers or I/O, nothing is left that could settle it".to_owned(),
@@ -1479,7 +1484,11 @@ mod tests {
                 false,
             ),
             (Raw::Threw(Stage::Load, caught(Some("E"), Some("x"))), true),
-            (Raw::NeverSettled(Stage::Run), true),
+            (Raw::NeverSettled(Stage::Run, None), true),
+            (
+                Raw::NeverSettled(Stage::Run, Some(caught(None, Some("out of memory")))),
+                false,
+            ),
         ];
         for (raw, heap) in rows {
             let (output, ending) = classify(raw.clone(), false, heap, &limits());
@@ -1591,11 +1600,11 @@ mod tests {
     fn classify_never_settled_and_not_a_function() {
         let rows = [
             (
-                Raw::NeverSettled(Stage::Load),
+                Raw::NeverSettled(Stage::Load, None),
                 "the loader module's top-level await never settled",
             ),
             (
-                Raw::NeverSettled(Stage::Run),
+                Raw::NeverSettled(Stage::Run, None),
                 "the loader's promise never settled: with no timers or I/O, nothing is left that could settle it",
             ),
             (

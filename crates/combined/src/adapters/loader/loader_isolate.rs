@@ -419,8 +419,16 @@ fn caught_from(ctx: &Ctx<'_>, error: Error) -> Caught {
 
 /// Runs every pending promise job, new ones included, until none is left. Nothing here waits:
 /// with no timers or I/O, a promise that is still pending when the queue is empty never settles.
-fn pump(ctx: &Ctx<'_>) {
-    while ctx.execute_pending_job() {}
+fn pump<'js>(ctx: &Ctx<'js>, first_job_error: &mut Option<Value<'js>>) {
+    while let Err(error) = ctx.drain_jobs() {
+        // rquickjs stops a drain at the first failing job and retains its exception in
+        // the runtime. Save the first exception before later jobs can evict it.
+        first_job_error.get_or_insert_with(|| {
+            error
+                .into_value(ctx)
+                .unwrap_or_else(|_| Value::new_undefined(ctx.clone()))
+        });
+    }
 }
 
 fn rejection<'js>(ctx: &Ctx<'js>, promise: &Promise<'js>) -> Caught {
@@ -653,6 +661,7 @@ fn run_in<'js>(
     events: EventsHost,
     lines: Option<&str>,
     validator: Option<Rc<HostValidator>>,
+    first_job_error: &mut Option<Value<'js>>,
 ) -> Raw {
     let mut options = EvalOptions::default();
     options.global = true;
@@ -723,9 +732,9 @@ fn run_in<'js>(
         Ok(evaluated) => evaluated,
         Err(error) => return Raw::Threw(Stage::Load, caught_from(ctx, error)),
     };
-    pump(ctx);
+    pump(ctx, first_job_error);
     match loaded.state() {
-        PromiseState::Pending => return Raw::NeverSettled(Stage::Load),
+        PromiseState::Pending => return Raw::NeverSettled(Stage::Load, None),
         PromiseState::Rejected => return Raw::Threw(Stage::Load, rejection(ctx, &loaded)),
         PromiseState::Resolved => {}
     }
@@ -781,9 +790,9 @@ fn run_in<'js>(
         Ok(promise) => promise,
         Err(error) => return Raw::Threw(Stage::Run, caught_from(ctx, error)),
     };
-    pump(ctx);
+    pump(ctx, first_job_error);
     match promise.state() {
-        PromiseState::Pending => Raw::NeverSettled(Stage::Run),
+        PromiseState::Pending => Raw::NeverSettled(Stage::Run, None),
         PromiseState::Rejected => Raw::Threw(Stage::Run, rejection(ctx, &promise)),
         PromiseState::Resolved => settled(ctx, &promise),
     }
@@ -814,8 +823,8 @@ impl IsolateState {
     }
 
     /// Runs one loader in a fresh context under the time and memory caps, its CLI calls going to
-    /// `sources` in `space`'s folder. A runtime that ended over a cap, or with a job still
-    /// pending, is dropped; the next run builds anew. Answers the output and the calls made.
+    /// `sources` in `space`'s folder. A runtime that ended over a cap, or with a failed or
+    /// pending job, is dropped; the next run builds anew. Answers the output and the calls made.
     #[cfg(test)]
     pub(super) fn run(
         &mut self,
@@ -884,8 +893,26 @@ impl IsolateState {
             events: request.events.clone(),
             record: Rc::clone(&record),
         };
-        let mut raw =
-            context.with(|ctx| run_in(&ctx, request, host, events, lines, validator.clone()));
+        let (mut raw, job_failed) = context.with(|ctx| {
+            let mut first_job_error = None;
+            let raw = run_in(
+                &ctx,
+                request,
+                host,
+                events,
+                lines,
+                validator.clone(),
+                &mut first_job_error,
+            );
+            let job_failed = first_job_error.is_some();
+            let raw = match raw {
+                Raw::NeverSettled(stage, None) => {
+                    Raw::NeverSettled(stage, first_job_error.map(|error| thrown_from(&ctx, error)))
+                }
+                other => other,
+            };
+            (raw, job_failed)
+        });
         let mut record = std::mem::take(&mut *record.borrow_mut());
         if record.refused_not_approved {
             record.trace.note_refused_not_approved();
@@ -908,7 +935,7 @@ impl IsolateState {
         if let Some(validator) = &validator {
             output = validator.verdict(output);
         }
-        if ending == Ending::Keep && !runtime.rt.is_job_pending() {
+        if ending == Ending::Keep && !job_failed && !runtime.rt.is_job_pending() {
             self.runtime = Some(runtime);
         }
         let stream = match (&output, record.stream) {
@@ -1009,7 +1036,14 @@ mod tests {
         for _ in 0..3 {
             let output = run(
                 &mut state,
-                "export default async function load(ctx) { const a = []; for (;;) a.push(new Array(1e5).fill(0)); }",
+                r#"export default async function load(ctx) {
+  try {
+    const a = [];
+    for (;;) a.push(new Array(1e5).fill(0));
+  } catch (e) {
+    return "caught";
+  }
+}"#,
             );
             assert_eq!(failure(output).code, RunErrorCode::MemoryLimit);
             assert!(state.runtime.is_none());
@@ -1034,6 +1068,65 @@ mod tests {
         );
         assert!(state.runtime.is_none());
         assert_eq!(returned(run(&mut state, GOOD)), "[]");
+    }
+
+    #[test]
+    fn stack_overflow_is_catchable_but_internal_error_is_not() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let overflow = run(
+            &mut state,
+            r#"function recurse(n) { return recurse(n + 1) + 1; }
+export default async function load(ctx) {
+  try { return recurse(0); } catch (e) { return e.name; }
+}"#,
+        );
+        assert_eq!(returned(overflow), r#""RangeError""#);
+
+        let guest_error = run(
+            &mut state,
+            r#"export default async function load(ctx) {
+  try { throw new InternalError("guest error"); } catch (e) { return "caught"; }
+}"#,
+        );
+        let guest_error = failure(guest_error);
+        assert_eq!(guest_error.code, RunErrorCode::LoaderError);
+        assert!(state.runtime.is_none());
+    }
+
+    #[test]
+    fn allocation_failure_in_a_job_is_detected_even_far_below_the_heap_cap() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = run(
+            &mut state,
+            r#"export default async function load(ctx) {
+  await null;
+  try {
+    return new ArrayBuffer(16 * 1024 * 1024).byteLength;
+  } catch (e) {
+    return "caught";
+  }
+}"#,
+        );
+        assert_eq!(failure(output).code, RunErrorCode::MemoryLimit);
+        assert!(state.runtime.is_none());
+    }
+
+    #[test]
+    fn a_throwing_job_leaves_later_jobs_running_but_discards_the_runtime() {
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let output = run(
+            &mut state,
+            r#"queueMicrotask(() => { throw new Error("out of memory"); });
+const value = await new Promise(resolve => queueMicrotask(() => resolve(42)));
+export default async function load(ctx) { return value; }"#,
+        );
+        assert_eq!(returned(output), "42");
+        assert!(state.runtime.is_none());
+        assert_eq!(returned(run(&mut state, GOOD)), "[]");
+        assert_eq!(state.builds, 2);
     }
 
     #[test]
