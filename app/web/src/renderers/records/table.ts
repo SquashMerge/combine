@@ -11,6 +11,7 @@ import {
   fitWidth,
   isFiltered,
   matchingRows,
+  offersContains,
   shownColumns,
   shownText,
   valueList,
@@ -47,6 +48,7 @@ export const UNMEASURED_ROWS = 40;
 const UNMEASURED_PAGE = 10;
 /** What a fitted column adds to its header's text: room for the sort mark, funnel and padding. */
 const HEADER_ROOM = 48;
+const CONTAINS_CONTROL = '.records-popover-contains';
 /**
  * Every focus the table moves: it never scrolls to the control, so a refresh can't move the
  * scroller. A keyboard move scrolls the row into view itself first (`ensureVisible`).
@@ -313,6 +315,7 @@ export function drawTable(
       } else if (presentation === undefined || focused.startsWith('sort:') || focused.startsWith('filter:')) {
         filter.focus(NO_SCROLL);
       }
+      if (inactive()) return;
     }
     root.style.setProperty('--records-columns', String(shown.length));
     grid.setAttribute('aria-colcount', String(shown.length));
@@ -375,6 +378,14 @@ export function drawTable(
     return { name: columnName(v, column), list, contains };
   }
 
+  // Closing or focusing a dialog can synchronously dispose the table or open a different dialog.
+  const canOpenOrRestore = () => presentation === undefined || (!disposed && popover === null && chooser === null);
+
+  function filterHeader(id: string): Header | undefined {
+    const header = headers.find((h) => h.column.id === id);
+    return header !== undefined && !header.button.disabled && canFilter(header.column) ? header : undefined;
+  }
+
   function closePopover(restoreFocus: boolean): void {
     const closing = popover;
     if (closing === null) return;
@@ -382,37 +393,47 @@ export function drawTable(
     const header = headers.find((h) => h.column.id === closing.columnId);
     header?.button.setAttribute('aria-expanded', 'false');
     closing.dispose();
-    if (restoreFocus && !inactive()) header?.button.focus(NO_SCROLL);
+    if (!restoreFocus || !canOpenOrRestore()) return;
+    const opener = presentation === undefined ? header : filterHeader(closing.columnId);
+    opener?.button.focus(NO_SCROLL);
   }
 
   function togglePopover(id: string): void {
     if (inactive()) return;
-    const header = headers.find((h) => h.column.id === id);
-    if (header === undefined || header.button.disabled || !canFilter(header.column)) return;
+    let header = filterHeader(id);
+    if (header === undefined) return;
     if (popover?.columnId === id) {
       closePopover(false);
       return;
     }
     const focusIn = root.contains(document.activeElement);
+    const priorChooser = chooser;
     closePopover(false);
-    closeChooser(false);
+    if (presentation === undefined || chooser === priorChooser) closeChooser(false);
+    if (presentation !== undefined) {
+      if (!canOpenOrRestore()) return;
+      header = filterHeader(id);
+      if (header === undefined) return;
+    }
     const column = currentColumn(id) ?? header.column;
-    const changeFilter = (next: (state: TableViewState) => TableViewState): void => {
+    const changeFilter = (next: (state: TableViewState) => TableViewState, contains = false): void => {
       if (presentation !== undefined) {
         if (inactive() || popover !== opened) return;
         const current = shown.find((candidate) => candidate.id === id);
-        if (current === undefined || !canFilter(current)) return;
+        if (current === undefined || !canFilter(current) || (contains && !offersContains(current.kind))) return;
       }
       change(next(view()));
     };
+    const changeContains = (text: string) => changeFilter((state) => withContains(state, id, text), true);
     const opened = openFilterPopover({
       root,
       opener: header.button,
       column,
       data: popoverData(column),
-      focusIn,
+      // Publish the handle before moving focus, which can dismiss or dispose the dialog.
+      focusIn: presentation === undefined && focusIn,
       onToggle: (value) => changeFilter((state) => withValueToggled(state, id, value)),
-      onContains: (text) => changeFilter((state) => withContains(state, id, text)),
+      onContains: presentation === undefined ? changeContains : () => undefined,
       onClear: () => changeFilter((state) => withoutFilter(state, id)),
       onDismiss: (restoreFocus) => {
         if (presentation === undefined || (!inactive() && popover === opened)) closePopover(restoreFocus);
@@ -420,6 +441,19 @@ export function drawTable(
     });
     popover = opened;
     header.button.setAttribute('aria-expanded', 'true');
+    if (presentation === undefined) return;
+    const dialog = root.querySelector(':scope > .records-popover-filter');
+    // Observe input on the dialog, not on a box that may outlive its column kind.
+    dialog?.addEventListener('input', (event) => {
+      const input = dialog.querySelector<HTMLInputElement>(CONTAINS_CONTROL);
+      if (input !== null && event.target === input) changeContains(input.value);
+    });
+    if (focusIn) {
+      const target = dialog?.querySelector<HTMLElement>(CONTAINS_CONTROL)
+        ?? dialog?.querySelector<HTMLElement>('[role="option"][tabindex="0"]')
+        ?? dialog?.querySelector<HTMLElement>('.records-popover-clear');
+      target?.focus();
+    }
   }
 
   function choices(): ColumnChoice[] {
@@ -442,7 +476,16 @@ export function drawTable(
     chooser = null;
     columnsButton.setAttribute('aria-expanded', 'false');
     closing.dispose();
-    if (restoreFocus && !inactive()) columnsButton.focus(NO_SCROLL);
+    if (restoreFocus && canOpenOrRestore()) columnsButton.focus(NO_SCROLL);
+  }
+
+  function renameColumn(id: string, name: string): void {
+    if (inactive()) return;
+    const column = currentColumn(id);
+    if (column === undefined) return;
+    const state = view();
+    const next = withName(state, column, name);
+    if (next !== state) change(next, 'update');
   }
 
   function toggleChooser(): void {
@@ -453,13 +496,16 @@ export function drawTable(
     }
     const focusIn = root.contains(document.activeElement);
     closePopover(false);
+    if (!canOpenOrRestore()) return;
+    let closingDraft: ((id: string, name: string) => void) | undefined;
+    const ownsChooser = () => !inactive() && chooser === owned;
     const opened = openColumnsPopover({
       root,
       opener: columnsButton,
       choices: choices(),
-      focusIn,
+      focusIn: presentation === undefined && focusIn,
       onShow: (id, show) => {
-        if (inactive() || (presentation !== undefined && chooser !== opened)) return;
+        if (presentation !== undefined && !ownsChooser()) return;
         const state = view();
         const next = withHidden(state, draw.columns, id, !show);
         if (presentation !== undefined && next === state) return;
@@ -467,24 +513,39 @@ export function drawTable(
         change(next, 'update');
       },
       onMove: (id, direction) => {
-        if (inactive() || (presentation !== undefined && chooser !== opened)) return;
+        if (presentation !== undefined && !ownsChooser()) return;
         const state = view();
         const next = withMoved(state, draw.columns, id, direction);
         if (presentation === undefined || next !== state) change(next, 'update');
       },
       onRename: (id, name) => {
         if (inactive()) return;
-        const column = currentColumn(id);
-        if (column === undefined) return;
-        const next = withName(view(), column, name);
-        if (next !== view()) change(next, 'update');
+        if (presentation === undefined || ownsChooser()) renameColumn(id, name);
+        else closingDraft?.(id, name);
       },
       onDismiss: (restoreFocus) => {
-        if (presentation === undefined || (!inactive() && chooser === opened)) closeChooser(restoreFocus);
+        if (presentation === undefined || ownsChooser()) closeChooser(restoreFocus);
       },
     });
-    chooser = opened;
+    const owned: ColumnsPopover = presentation === undefined ? opened : {
+      ...opened,
+      dispose() {
+        // Normal close keeps the native draft, but redraw only after the old chooser is gone.
+        let draft: { id: string; name: string } | undefined;
+        closingDraft = (id, name) => { draft = { id, name }; };
+        try {
+          opened.dispose();
+        } finally {
+          closingDraft = undefined;
+        }
+        if (draft !== undefined) renameColumn(draft.id, draft.name);
+      },
+    };
+    chooser = owned;
     columnsButton.setAttribute('aria-expanded', 'true');
+    if (presentation !== undefined && focusIn) {
+      root.querySelector<HTMLElement>(':scope > .records-popover-columns input:not(:disabled)')?.focus();
+    }
   }
 
   function refreshPopover(): void {
@@ -494,7 +555,7 @@ export function drawTable(
     if (column === undefined || !canFilter(column)) {
       const hadFocus = popover.hasFocus();
       closePopover(false);
-      if (hadFocus) filter.focus(NO_SCROLL);
+      if (hadFocus && canOpenOrRestore()) filter.focus(NO_SCROLL);
       return;
     }
     popover.update(column, popoverData(column));
@@ -596,7 +657,7 @@ export function drawTable(
     const nodes = positions.map((position) => rowElement(position, next));
     rowNodes = next;
     place(nodes);
-    if (!hadFocus) return;
+    if (!hadFocus || inactive()) return;
     // With no row left to hold it, the focus goes to the free-text box, still inside the table.
     if (order.length > 0) focusActive();
     else filter.focus(NO_SCROLL);
@@ -638,6 +699,7 @@ export function drawTable(
 
   /** Focuses the active row, unless it has the focus already, without scrolling: the table keeps its scroll. */
   function focusActive(): void {
+    if (inactive()) return;
     const row = body.querySelector<HTMLElement>(`[data-position="${active}"]`);
     if (row !== null && row !== document.activeElement) row.focus(NO_SCROLL);
   }
@@ -715,6 +777,7 @@ export function drawTable(
   }
 
   function open(position: number): void {
+    if (inactive()) return;
     const url = draw.rows[order[position] as number]?.url ?? null;
     if (url !== null) onOpen(url);
   }
@@ -726,7 +789,7 @@ export function drawTable(
     const inside = root.contains(document.activeElement);
     filter.value = '';
     change(withoutFilters(view()));
-    if (inside) filter.focus(NO_SCROLL);
+    if (inside && !inactive()) filter.focus(NO_SCROLL);
   });
   scroller.addEventListener('scroll', () => paint(false));
   body.addEventListener('click', (event) => {

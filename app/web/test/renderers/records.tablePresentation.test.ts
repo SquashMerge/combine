@@ -632,3 +632,114 @@ it.each(['filter', 'chooser'] as const)('makes retained controls inert after dis
   expect(cell).not.toHaveBeenCalled();
   expect(column).not.toHaveBeenCalled();
 });
+
+const enabledPresentation: Presentation = {
+  cell: () => undefined,
+  column: () => ({ filterable: true }),
+};
+
+it.each(['Filter Name', 'Columns'])('cleans up %s when its initial focus disposes the table', async (name) => {
+  const other: Column = { id: 'other', label: 'Other', kind: 'text' };
+  const { root, live } = await mountPresented(projected([NAME, other], [row(plain('A'), plain('B'))]), enabledPresentation);
+  const outside = document.createElement('button');
+  document.body.append(outside);
+  const opener = within(root).getByRole('button', { name });
+  opener.focus();
+  root.addEventListener('focusin', (event) => {
+    if (!(event.target as Element).closest('[role="dialog"]')) return;
+    live.dispose();
+    outside.focus();
+  });
+  const add = vi.spyOn(document, 'addEventListener');
+  const remove = vi.spyOn(document, 'removeEventListener');
+  fireEvent.click(opener);
+  expect(within(root).queryByRole('dialog')).toBeNull();
+  expect(opener.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(outside);
+  const listeners = add.mock.calls.filter(([type]) => type === 'pointerdown');
+  expect(listeners).toHaveLength(1);
+  expect(remove).toHaveBeenCalledWith(...listeners[0]!);
+});
+
+it.each(['Filter Name', 'Columns'])('dismisses %s synchronously from its initial focus', async (name) => {
+  const other: Column = { id: 'other', label: 'Other', kind: 'text' };
+  const { root, live } = await mountPresented(projected([NAME, other], [row(plain('A'), plain('B'))]), enabledPresentation);
+  const opener = within(root).getByRole('button', { name });
+  opener.focus();
+  root.addEventListener('focusin', (event) => {
+    const target = event.target as Element;
+    if (target.closest('[role="dialog"]')) fireEvent.keyDown(target, { key: 'Escape' });
+  });
+  fireEvent.click(opener);
+  expect(within(root).queryByRole('dialog')).toBeNull();
+  expect(opener.getAttribute('aria-expanded')).toBe('false');
+  expect(document.activeElement).toBe(opener);
+  live.dispose();
+});
+
+it('does not retake focus after a row movement disposes the table', async () => {
+  const { root, live } = await mountPresented(projected([NAME], [row(plain('A')), row(plain('B'))]), enabledPresentation);
+  const outside = document.createElement('button');
+  document.body.append(outside);
+  const [first, second] = paintedRows(root);
+  second!.addEventListener('focus', () => {
+    live.dispose();
+    outside.focus();
+  }, { once: true });
+  first!.focus();
+  fireEvent.keyDown(first!, { key: 'ArrowDown' });
+  expect(document.activeElement).toBe(outside);
+});
+
+it('commits a draft on normal chooser close but ignores its retired Reset', async () => {
+  const { root, live } = await mountPresented(projected([NAME], [row(plain('A'))]), enabledPresentation);
+  const ui = within(root);
+  const opener = ui.getByRole('button', { name: 'Columns' });
+  fireEvent.click(opener);
+  const chooser = within(ui.getByRole('dialog'));
+  fireEvent.click(chooser.getByRole('button', { name: 'Rename Name' }));
+  const rename = chooser.getByRole('textbox');
+  fireEvent.input(rename, { target: { value: 'First name' } });
+  fireEvent.keyDown(rename, { key: 'Enter' });
+  const retiredReset = chooser.getByRole('button', { name: 'Reset First name to Name' });
+
+  fireEvent.click(chooser.getByRole('button', { name: 'Rename First name' }));
+  fireEvent.input(chooser.getByRole('textbox'), { target: { value: 'Kept draft' } });
+  fireEvent.click(opener);
+  expect(ui.queryByRole('dialog')).toBeNull();
+  expect(ui.getByRole('columnheader').firstElementChild?.textContent).toBe('Kept draft');
+
+  fireEvent.click(opener);
+  fireEvent.click(retiredReset);
+  expect(ui.getByRole('columnheader').firstElementChild?.textContent).toBe('Kept draft');
+  fireEvent.click(ui.getByRole('button', { name: 'Reset Kept draft to Name' }));
+  expect(ui.getByRole('columnheader').firstElementChild?.textContent).toBe('Name');
+  live.dispose();
+});
+
+it('accepts Contains only from the current box after a same-ID column kind change', async () => {
+  const projection = projected([NAME], [row(plain('1')), row(plain('2'))]);
+  const { root, live } = await mountPresented(projection, enabledPresentation);
+  const ui = within(root);
+  const texts = () => paintedRows(root).map((row) => row.textContent);
+  fireEvent.click(ui.getByRole('button', { name: 'Filter Name' }));
+  const dialog = ui.getByRole('dialog');
+  const oldBox = within(dialog).getByRole('searchbox', { name: 'Name contains' });
+  fireEvent.input(oldBox, { target: { value: '2' } });
+  expect(texts()).toEqual(['2']);
+  fireEvent.input(oldBox, { target: { value: '' } });
+
+  live.update(projected([{ ...NAME, kind: 'number' }], [row(plain('1')), row(plain('2'))]));
+  expect(within(dialog).queryByRole('searchbox')).toBeNull();
+  fireEvent.input(oldBox, { target: { value: 'missing' } });
+  live.update(projection);
+  expect(ui.getByRole('dialog')).toBe(dialog);
+  const currentBox = within(dialog).getByRole('searchbox', { name: 'Name contains' });
+  expect(currentBox).not.toBe(oldBox);
+  expect(texts()).toEqual(['1', '2']);
+  fireEvent.input(oldBox, { target: { value: 'still missing' } });
+  expect(texts()).toEqual(['1', '2']);
+  fireEvent.input(currentBox, { target: { value: '1' } });
+  expect(texts()).toEqual(['1']);
+  live.dispose();
+});
