@@ -41,6 +41,7 @@ const ACME_TWO: &str = r#"{"version":1,"name":"acme","release":"2.0.0","kinds":[
 const JIRA: &str = r#"{"version":1,"name":"jira","release":"2.0.0","kinds":["detail"],
 "panels":{
  "fills":{"title":"Fills","kind":"acme@1/list","loader":"l.js"},
+ "default-reader":{"title":"Default reader","kind":"jira@2/detail","loader":"l.js","refresh":{"interval_secs":10}},
  "follows":{"title":"Follows","kind":"jira@2/detail","reads":["acme@1/list"],"loader":"l.js"}}}"#;
 
 const DETAIL: &str = r#"{"version":1,"title":"Detail","record":"combine/issue@1","selection":{"reads":"selected_issue"},"view":{}}"#;
@@ -215,6 +216,57 @@ impl Rig {
     fn generation(&self, id: &str) -> u64 {
         self.status(id).run.unwrap().generation
     }
+}
+
+#[test]
+fn s2_legacy_k2_readers_keep_shared_runs_and_reads() {
+    let mut rig = Rig::new(&base_list());
+    rig.panels(&[
+        ("explicit", "jira@2/follows"),
+        ("default", "jira@2/default-reader"),
+    ]);
+    rig.approve_all();
+    assert_eq!(rig.runs.len(), 2);
+    assert!(rig.runs.iter().all(|run| run.s2.is_none()));
+    rig.finish_runs();
+    for panel in ["explicit", "default"] {
+        let id = rig.sched.last_good_id(&rig.space, panel).unwrap();
+        assert_eq!(
+            rig.sched
+                .current_result(&rig.space, panel, id)
+                .unwrap()
+                .text
+                .as_ref(),
+            "[]"
+        );
+        assert_eq!(
+            rig.sched.announcements(&rig.space)[panel]
+                .result
+                .as_ref()
+                .unwrap()
+                .result_id,
+            id
+        );
+        assert_eq!(rig.sched.streamable_id(&rig.space, panel), Some(id));
+    }
+    rig.sched
+        .refresh(&rig.space, "explicit", Millis(NOW))
+        .unwrap();
+    rig.step();
+    assert_eq!(rig.runs.len(), 1);
+    assert_eq!(rig.runs[0].panel, "explicit");
+    assert!(rig.runs[0].s2.is_none());
+    rig.finish_runs();
+    rig.sched.tick(Millis(NOW + 10_000));
+    rig.step();
+    assert_eq!(rig.runs.len(), 1);
+    assert_eq!(rig.runs[0].panel, "default");
+    assert!(rig.runs[0].s2.is_none());
+    rig.finish_runs();
+    assert_eq!(
+        rig.status("default").run.unwrap().last.unwrap().outcome,
+        RunOutcome::Ok
+    );
 }
 
 fn assert_suspended(rig: &Rig, id: &str) {

@@ -40,6 +40,11 @@ use serde_json::{json, Value};
 const ENTRY: &str =
     r#"{"version":1,"cli":[{"label":"tail","program":"/usr/bin/tail","mode":"stream"}]}"#;
 const QUIET: Duration = Duration::from_millis(500);
+const READER_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
+ "capabilities":{"cli":["tail"]},"kinds":["detail"],
+ "panels":{"log":{"title":"Log","kind":"jira@1/detail","loader":"l.js"}}}"#;
+const READER_KIND: &str = r#"{"version":1,"title":"Log detail","record":"combine/log@1",
+ "selection":{"reads":"picked"},"view":{}}"#;
 
 /// A server with a plugin panel `p` whose loader run is held, a stream entry and the fakes.
 struct Rig {
@@ -66,8 +71,16 @@ fn short_grace() -> StreamLimits {
 
 impl Rig {
     fn start(entries: &str, limits: StreamLimits) -> Rig {
+        Self::start_with_plugin(
+            entries,
+            limits,
+            &[("plugin.json", PLUGIN), ("l.js", LOADER)],
+        )
+    }
+
+    fn start_with_plugin(entries: &str, limits: StreamLimits, files: &[(&str, &str)]) -> Rig {
         let trust = Arc::new(FixedHostTrust::new());
-        let plugin_hash = trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
+        let plugin_hash = trust.install(Scope::Host, files);
         let engine = HeldLoaderEngine::new();
         let settings = Arc::new(FixedSettings::loaded(entries));
         let runner = Arc::new(FakeStreamRunner::new());
@@ -285,6 +298,32 @@ impl Rig {
         let request = self.request();
         watch_panels(&mut self.client, &self.space, request.0);
     }
+}
+
+#[test]
+fn s2_legacy_k2_log_reader_reloads_shared_stream() {
+    let mut rig = Rig::start_with_plugin(
+        &approve_all(ENTRY),
+        short_grace(),
+        &[
+            ("plugin.json", READER_PLUGIN),
+            ("l.js", LOADER),
+            ("kinds/detail.json", READER_KIND),
+        ],
+    );
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    rig.unwatch_until_stopped(1);
+    rig.rewatch();
+    assert!(
+        rig.engine.wait_for_runs(2),
+        "rewatching the K2 reader must reload without S1"
+    );
+    rig.finish_with_stream(1, false);
+    assert!(
+        rig.runner.wait_for_starts(2),
+        "the shared stream restarts from the reload"
+    );
 }
 
 fn count(append: &PanelResultAppend) -> u64 {
