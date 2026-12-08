@@ -41,49 +41,31 @@ interface Projection {
   key: string;
 }
 
-interface Invalidations {
-  minColumnCount: number;
-  filters: Set<string>;
-  sorts: Set<string>;
+interface PendingInvalidations {
+  removed: Set<string>;
+  lostSort: Set<string>;
+  lostFilter: Set<string>;
 }
 
-function rememberInvalidations(pending: Invalidations, displayed: Projection, next: Projection): void {
-  // Column IDs are ordinals, so a removal can only cut off a suffix.
-  pending.minColumnCount = Math.min(pending.minColumnCount, next.draw.columns.length);
+function rememberInvalidations(
+  pending: PendingInvalidations | undefined,
+  displayed: Projection,
+  next: Projection,
+): PendingInvalidations | undefined {
   for (const [id, policy] of displayed.policies) {
     const nextPolicy = next.policies.get(id);
-    if (nextPolicy === undefined) continue;
-    if (policy.filterable && !nextPolicy.filterable) pending.filters.add(id);
-    if (policy.compare !== undefined && nextPolicy.compare === undefined) pending.sorts.add(id);
-  }
-}
-
-/** The final draw handles losses still visible in it. Give records one pass for restored losses. */
-function retireRestoredState(displayed: Projection, next: Projection, pending: Invalidations): Projection | null {
-  const previous = displayed.draw.columns;
-  const columns = next.draw.columns.length > pending.minColumnCount && previous.length > pending.minColumnCount
-    ? previous.slice(0, pending.minColumnCount)
-    : previous;
-  let policies: Map<string, ColumnPolicy> | undefined;
-  for (const { id } of columns) {
-    const current = displayed.policies.get(id);
-    const restored = next.policies.get(id);
-    if (current === undefined || restored === undefined) continue;
-    const dropFilter = restored.filterable && pending.filters.has(id);
-    const dropSort = restored.compare !== undefined && pending.sorts.has(id);
-    if (dropFilter || dropSort) {
-      (policies ??= new Map(displayed.policies)).set(id, {
-        filterable: !dropFilter && current.filterable,
-        compare: dropSort ? undefined : current.compare,
-      });
+    const removed = nextPolicy === undefined;
+    const lostSort = !removed && policy.compare !== undefined && nextPolicy.compare === undefined;
+    const lostFilter = !removed && policy.filterable && !nextPolicy.filterable;
+    if (!removed && !lostSort && !lostFilter) continue;
+    pending ??= { removed: new Set(), lostSort: new Set(), lostFilter: new Set() };
+    if (removed) pending.removed.add(id);
+    else {
+      if (lostSort) pending.lostSort.add(id);
+      if (lostFilter) pending.lostFilter.add(id);
     }
   }
-  if (columns === previous && policies === undefined) return null;
-  return {
-    ...displayed,
-    draw: { ...displayed.draw, columns },
-    policies: policies ?? displayed.policies,
-  };
+  return pending;
 }
 
 function project(node: TableNode, records: readonly unknown[]): Projection {
@@ -164,7 +146,7 @@ export function ViewTable({ node, records, factory }: {
     const disclosures = enclosingDisclosures(host);
     let table: ReturnType<RecordsTableFactory> | null = null;
     let displayed: Projection | null = null;
-    let invalidations: Invalidations | null = null;
+    let invalidations: PendingInvalidations | undefined;
     let disposed = false;
     const presentation: Presentation = {
       cell: ({ rowId, columnIndex }) => displayed?.cells.get(rowId)?.[columnIndex],
@@ -177,12 +159,7 @@ export function ViewTable({ node, records, factory }: {
       if (disclosures.some((details) => !details.open) || host.clientWidth <= 0 || host.clientHeight <= 0) {
         if (!repaint && displayed !== null) {
           // Keep only state retirements from hidden commits, not their clock or data projections.
-          invalidations ??= {
-            minColumnCount: displayed.draw.columns.length,
-            filters: new Set(),
-            sorts: new Set(),
-          };
-          rememberInvalidations(invalidations, displayed, next);
+          invalidations = rememberInvalidations(invalidations, displayed, next);
         }
         return;
       }
@@ -193,19 +170,13 @@ export function ViewTable({ node, records, factory }: {
         table = factory(columns, rows, { keys, nowMs, presentation, onOpen: () => {} });
         host.append(table.root);
         table.live.setView();
-      } else if (displayed !== null) {
-        const retired = invalidations === null ? null : retireRestoredState(displayed, next, invalidations);
-        invalidations = null;
-        if (retired !== null) {
-          displayed = retired;
-          table.live.update(retired.draw);
-        }
-        if (retired !== null || displayed.key !== next.key) {
-          displayed = next;
-          table.live.update(next.draw);
-        } else if (repaint) {
-          table.live.setView();
-        }
+      } else if (invalidations !== undefined || displayed?.key !== next.key) {
+        const retired = invalidations;
+        invalidations = undefined;
+        displayed = next;
+        table.live.update(next.draw, retired);
+      } else if (repaint) {
+        table.live.setView();
       }
     };
 

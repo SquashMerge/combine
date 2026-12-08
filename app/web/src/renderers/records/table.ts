@@ -86,9 +86,17 @@ type TableOptions = ViewTableOptions | (DrawingOptions & {
   presentation?: never;
 });
 
+interface TableInvalidations {
+  removed: ReadonlySet<string>;
+  lostSort: ReadonlySet<string>;
+  lostFilter: ReadonlySet<string>;
+}
+
 /** A drawn table, which a newer result can update in place. */
 export interface LiveTable extends TableHandle {
   readonly root: HTMLElement;
+  /** Hooked tables can retire state lost between draws before laying out the new result. */
+  update(draw: TableDraw, invalidations?: TableInvalidations): void;
   /** Repaint using the current layout and controls, including after attachment. */
   setView(view?: TableViewState): void;
 }
@@ -239,19 +247,21 @@ export function drawTable(
   }
 
   /** A removed column loses its settings, and a disabled filter does not come back on re-enable. */
-  function pruneLocalView(): void {
+  function pruneLocalView(invalidations?: TableInvalidations): void {
     const ids = new Set(draw.columns.map((column) => column.id));
+    const retained = (id: string) => ids.has(id) && !invalidations?.removed.has(id);
     const retain = <T>(settings: Record<string, T>, keep: (id: string) => boolean): Record<string, T> => {
       const entries = Object.entries(settings);
       const kept = entries.filter(([id]) => keep(id));
       return kept.length === entries.length ? settings : Object.fromEntries(kept);
     };
     ownView = {
-      order: ownView.order.filter((id) => ids.has(id)),
-      hidden: ownView.hidden.filter((id) => ids.has(id)),
-      widths: retain(ownView.widths, (id) => ids.has(id)),
-      names: retain(ownView.names, (id) => ids.has(id)),
+      order: ownView.order.filter(retained),
+      hidden: ownView.hidden.filter(retained),
+      widths: retain(ownView.widths, retained),
+      names: retain(ownView.names, retained),
       filters: retain(ownView.filters, (id) => {
+        if (invalidations?.removed.has(id) || invalidations?.lostFilter.has(id)) return false;
         const column = currentColumn(id);
         return column !== undefined && canFilter(column);
       }),
@@ -277,9 +287,9 @@ export function drawTable(
   }
 
   /** Draws the shown columns: rebuilds the header when they changed, and sets the template and counts. */
-  function layout(): void {
+  function layout(invalidations?: TableInvalidations): void {
     if (inactive()) return;
-    if (presentation !== undefined) pruneLocalView();
+    if (presentation !== undefined) pruneLocalView(invalidations);
     shown = shownColumns(draw.columns, view());
     shownAt = shown.map((column) => draw.columns.indexOf(column));
     const rebuild = headers.length !== shown.length || !headers.every((header, i) => header.column.id === shown[i]?.id);
@@ -396,6 +406,12 @@ export function drawTable(
     if (!restoreFocus || !canOpenOrRestore()) return;
     const opener = presentation === undefined ? header : filterHeader(closing.columnId);
     opener?.button.focus(NO_SCROLL);
+  }
+
+  function retireFilterPopover(): void {
+    const hadFocus = popover?.hasFocus();
+    closePopover(false);
+    if (hadFocus && canOpenOrRestore()) filter.focus(NO_SCROLL);
   }
 
   function togglePopover(id: string): void {
@@ -554,9 +570,7 @@ export function drawTable(
     if (popover === null) return;
     const column = shown.find((c) => c.id === popover?.columnId);
     if (column === undefined || !canFilter(column)) {
-      const hadFocus = popover.hasFocus();
-      closePopover(false);
-      if (hadFocus && canOpenOrRestore()) filter.focus(NO_SCROLL);
+      retireFilterPopover();
       return;
     }
     popover.update(column, popoverData(column));
@@ -840,11 +854,19 @@ export function drawTable(
     event.preventDefault();
   });
 
-  function update(next: TableDraw): void {
+  function update(next: TableDraw, invalidations?: TableInvalidations): void {
     if (disposed) return;
     draw = next;
     texts = textsOf(draw);
-    layout();
+    const retired = presentation === undefined ? undefined : invalidations;
+    if (retired !== undefined) {
+      const { removed, lostSort, lostFilter } = retired;
+      if (sort !== null && (removed.has(sort.id) || lostSort.has(sort.id))) sort = null;
+      if (popover !== null && (removed.has(popover.columnId) || lostFilter.has(popover.columnId))) {
+        retireFilterPopover();
+      }
+    }
+    layout(retired);
     refresh('update');
   }
 

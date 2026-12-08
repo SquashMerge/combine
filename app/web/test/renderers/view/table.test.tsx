@@ -624,6 +624,7 @@ it.each(hiddenModes)('forgets retired table ordinals even when the final project
   expect(rowLabels()).toEqual(['row a', 'row b', 'row c']);
   expect(grid()).toBe(gridRoot);
   expect(mount).toHaveBeenCalledTimes(1);
+  expect(live.update).toHaveBeenCalledTimes(1);
   expect(screen.getByRole('dialog', { name: 'Filter ID' })).toBe(dialog);
   expect(document.activeElement).toBe(contains);
 });
@@ -680,7 +681,89 @@ it.each(hiddenModes)('retires each re-enabled policy before drawing an identical
   expect(scroller().scrollTop).toBe(7);
   expect(grid()).toBe(gridRoot);
   expect(mount).toHaveBeenCalledTimes(1);
-  expect(vi.mocked(live.update).mock.calls.length).toBeLessThanOrEqual(2);
+  expect(live.update).toHaveBeenCalledTimes(1);
+});
+
+async function tableWithTemporarilyRemovedNotes() {
+  const site = hideableTable('closed disclosure');
+  const mount = await watchTableMount();
+  const name = text('Name', '/name', { filter: true });
+  const records = [
+    { name: 'Alpha', notes: 'match first' },
+    { name: 'Beta', notes: 'match second' },
+    { name: 'Other', notes: 'unrelated' },
+  ];
+  const original = site.view(table([name, text('Notes', '/notes')]));
+  const { rerender } = render(show(original, records));
+  const originalGrid = await screen.findByRole('grid');
+  const live: ReturnType<RecordsTableFactory>['live'] = mount.mock.results[0]!.value.live;
+  return {
+    reveal() {
+      vi.mocked(live.setView).mockClear();
+      site.hide(true);
+      rerender(show(site.view(table([name])), records));
+      rerender(show(original, records));
+      expect(live.update).not.toHaveBeenCalled();
+      expect(live.setView).not.toHaveBeenCalled();
+      site.hide(false);
+    },
+    expectOneUpdate() {
+      expect(grid()).toBe(originalGrid);
+      expect(mount).toHaveBeenCalledTimes(1);
+      expect(live.update).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(live.update).mock.calls[0]?.[0].columns.map(({ label }) => label))
+        .toEqual(['Name', 'Notes']);
+    },
+  };
+}
+
+it('preserves reveal focus on the active row when only a restored column matches search', async () => {
+  const site = await tableWithTemporarilyRemovedNotes();
+  type(search(), 'match');
+  expect(rowLabels()).toEqual(['Alpha', 'Beta']);
+  const active = rows()[1]!;
+  fireEvent.click(active);
+  expect(document.activeElement).toBe(active);
+
+  site.reveal();
+
+  expect(rowLabels()).toEqual(['Alpha', 'Beta']);
+  expect(document.activeElement).toBe(rows()[1]);
+  expect(rows()[1]!.tabIndex).toBe(0);
+  site.expectOneUpdate();
+});
+
+it('preserves reveal focus on an unselected option in a surviving column filter', async () => {
+  const site = await tableWithTemporarilyRemovedNotes();
+  type(search(), 'match');
+  const dialog = showFilter('Name');
+  const option = () => within(dialog).getByRole('option', { name: /^Beta\s*1$/ });
+  option().focus();
+  expect(option().getAttribute('aria-selected')).toBe('false');
+  expect(document.activeElement).toBe(option());
+
+  site.reveal();
+
+  expect(screen.getByRole('dialog', { name: 'Filter Name' })).toBe(dialog);
+  expect(option().getAttribute('aria-selected')).toBe('false');
+  expect(document.activeElement).toBe(option());
+  site.expectOneUpdate();
+});
+
+it('preserves reveal focus on a chooser control enabled in both visible projections', async () => {
+  const site = await tableWithTemporarilyRemovedNotes();
+  fireEvent.click(columns());
+  const moveDown = chooser().getByRole<HTMLButtonElement>('button', { name: 'Move Name down' });
+  expect(moveDown.disabled).toBe(false);
+  moveDown.focus();
+  expect(document.activeElement).toBe(moveDown);
+
+  site.reveal();
+
+  expect(chooser().getByRole('button', { name: 'Move Name down' })).toBe(moveDown);
+  expect(moveDown.disabled).toBe(false);
+  expect(document.activeElement).toBe(moveDown);
+  site.expectOneUpdate();
 });
 
 it('keeps the live table, controls, scroll and focus across unchanged records, clock and zone updates', async () => {
