@@ -31,13 +31,6 @@ mod records;
 mod records_panel;
 mod render_status;
 mod scheduler;
-#[cfg_attr(
-    not(feature = "test-support"),
-    allow(
-        dead_code,
-        reason = "the selection-aware scheduler wires retention in the next #221 slice"
-    )
-)]
 mod scheduler_cache;
 mod selection;
 mod settings_edit;
