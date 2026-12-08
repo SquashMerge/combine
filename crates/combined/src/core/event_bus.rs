@@ -754,8 +754,8 @@ impl PreparedAppend<'_> {
             && (bus.ring.len() > limits.ring_events || bus.bytes > limits.ring_bytes)
         {
             if let Some((_, gone)) = bus.ring.pop_front() {
-                bus.bytes -= gone.payload.len();
-                owner.host_bytes -= gone.payload.len();
+                bus.bytes = bus.bytes.saturating_sub(gone.payload.len());
+                owner.host_bytes = owner.host_bytes.saturating_sub(gone.payload.len());
             }
         }
         if next_seq == u64::MAX {
@@ -1261,8 +1261,8 @@ impl EventBus {
             };
             if let Some(bus) = self.spaces.get_mut(&id) {
                 if let Some((_, gone)) = bus.ring.pop_front() {
-                    bus.bytes -= gone.payload.len();
-                    self.host_bytes -= gone.payload.len();
+                    bus.bytes = bus.bytes.saturating_sub(gone.payload.len());
+                    self.host_bytes = self.host_bytes.saturating_sub(gone.payload.len());
                 }
             }
         }
