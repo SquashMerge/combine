@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { readdirSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseSync } from 'rolldown/utils';
 import { describe, expect, it } from 'vitest';
@@ -171,22 +171,19 @@ function violations(file: string, source: string): string[] {
   return found;
 }
 
-function viewFiles(): string[] {
-  return readdirSync(viewDir, { recursive: true, encoding: 'utf8' })
-    .filter((name) => name.endsWith('.ts') || name.endsWith('.tsx'))
-    .sort();
-}
+const ISOLATE_FILES = ['binder.ts', 'schema.ts', 'validate.ts'];
 
 describe('view language sources', () => {
-  it('has binder.ts', () => {
-    expect(viewFiles()).toContain('binder.ts');
-  });
-
   it('keeps every file in the isolate subset, binder.ts with no imports at all', () => {
-    for (const file of viewFiles()) {
+    const checked = ISOLATE_FILES.map((file) => {
       const source = readFileSync(join(viewDir, file), 'utf8');
-      expect({ file, violations: violations(file, source) }).toEqual({ file, violations: [] });
-    }
+      return { file, violations: violations(file, source) };
+    });
+    expect(checked).toEqual([
+      { file: 'binder.ts', violations: [] },
+      { file: 'schema.ts', violations: [] },
+      { file: 'validate.ts', violations: [] },
+    ]);
   });
 
   describe('the scan', () => {

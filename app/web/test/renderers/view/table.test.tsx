@@ -1,0 +1,664 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
+import type { RecordsTableFactory } from '../../../src/renderers/lazy';
+import type { Column, TableNode } from '../../../src/renderers/view/schema';
+import { View } from '../../../src/renderers/view/View';
+
+vi.mock(import('../../../src/renderers/lazy'), { spy: true });
+
+const UNSAFE = '<img src=x onerror=alert(1)>';
+const sourceDir = resolve(import.meta.dirname, '../../../src/renderers');
+const fixture = JSON.parse(readFileSync(
+  resolve(import.meta.dirname, '../../fixtures/binder/table.json'), 'utf8',
+)) as { view: TableNode; records: unknown[]; inputs: { now_ms: number; zone: number } };
+
+afterEach(() => {
+  vi.mocked(loadRecordsTable).mockReset();
+  vi.mocked(renderSource).mockReset();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  document.head.querySelector('style[data-test-view-layout]')?.remove();
+});
+
+/** jsdom does not lay out the stylesheets; supply dimensions only for attached public hosts/scrollers. */
+function viewport() {
+  const size = { width: 640, height: 120, scroller: 84 };
+  const observers = new Map<Element, () => void>();
+  const disconnect = vi.fn();
+  vi.stubGlobal('ResizeObserver', class {
+    target?: Element;
+    constructor(private readonly notify: () => void) {}
+    observe(target: Element) {
+      this.target = target;
+      observers.set(target, this.notify);
+    }
+    disconnect() {
+      disconnect();
+      if (this.target !== undefined) observers.delete(this.target);
+    }
+  });
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.isConnected ? size.width : 0;
+  });
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) {
+    if (!this.isConnected) return 0;
+    if (this.classList.contains('records-scroller')) return size.scroller;
+    return this.classList.contains('combine-view__table') ? size.height : 0;
+  });
+  return {
+    size, observers, disconnect,
+    resize: (newSize: Partial<typeof size>) => {
+      Object.assign(size, newSize);
+      act(() => observers.forEach((notify) => notify()));
+    },
+  };
+}
+
+function table(columns: Column[]): TableNode {
+  return { node: 'table', columns };
+}
+
+function text(label: string, value: string, settings?: Pick<Column, 'sort' | 'filter'>): Column {
+  return { label, cell: { node: 'text', value }, ...settings };
+}
+
+function show(view: unknown, records: readonly unknown[], nowMs = 0, zone = 0) {
+  return <View view={view} records={records} nowMs={nowMs} zone={zone} fallback={<p>Default renderer</p>} />;
+}
+
+const grid = () => screen.getByRole('grid');
+const wrapper = () => screen.getByTestId('view-table').querySelector<HTMLElement>(':scope > .combine-records')!;
+const rows = () => within(grid()).getAllByRole('row').slice(1);
+const headers = () => within(grid()).getAllByRole('columnheader');
+const rowLabels = () => rows().map((row) => row.querySelector('[role="gridcell"]')!.textContent);
+const headerLabels = () => headers().map((header) => header.querySelector('.records-header-label')!.textContent);
+const scroller = () => wrapper().querySelector<HTMLElement>('.records-scroller')!;
+const search = () => screen.getByRole<HTMLInputElement>('searchbox', { name: 'Filter rows' });
+const resize = (name: string) => screen.getByRole('separator', { name: `Resize ${name}` });
+const columns = () => screen.getByRole('button', { name: 'Columns' });
+const chooser = () => within(screen.getByRole('dialog', { name: 'Columns' }));
+const press = (target: Element, key: string) => fireEvent.keyDown(target, { key });
+const type = (target: HTMLElement, value: string) => fireEvent.input(target, { target: { value } });
+
+function showFilter(label: string) {
+  const name = `Filter ${label}`;
+  fireEvent.click(screen.queryByRole('button', { name }) ?? screen.getByRole('button', { name: `${name} (filtered)` }));
+  return screen.getByRole('dialog', { name });
+}
+
+function rename(oldName: string, newName: string) {
+  fireEvent.click(chooser().getByRole('button', { name: `Rename ${oldName}` }));
+  const input = chooser().getByRole<HTMLInputElement>('textbox', { name: `Rename ${oldName}` });
+  expect(input.value).toBe(oldName);
+  type(input, newName);
+  press(input, 'Enter');
+}
+
+it('cold-loads the original records wrapper and styles and corrects the detached paint range', async () => {
+  const { observers } = viewport();
+  // Exercise the shipped rules, not an approximation of the scroll CSS in the harness.
+  const styles = document.createElement('style');
+  styles.dataset.testViewLayout = '';
+  const styleEntries = [['view/View.tsx', 'view.css'], ['records/render.ts', 'records.css']] as const;
+  styles.textContent = styleEntries.map(([entry, css]) => {
+    expect(readFileSync(resolve(sourceDir, entry), 'utf8')).toContain(`import './${css}';`);
+    return readFileSync(resolve(sourceDir, entry, '..', css), 'utf8');
+  }).join('\n');
+  document.head.append(styles);
+  const view = table([text('Item', '/item')]);
+  const records = Array.from({ length: 120 }, (_, i) => ({ item: `item ${i}` }));
+  expect(loadRecordsTable).not.toHaveBeenCalled();
+  render(show(view, records));
+  const host = screen.getByTestId('view-table');
+  expect(within(host).getByRole('status').textContent).toBe('Loading table…');
+  await within(host).findByRole('grid');
+  expect(loadRecordsTable).toHaveBeenCalledTimes(1);
+  expect([...observers.keys()]).toEqual([host]);
+  expect(wrapper().firstElementChild?.className).toBe('records-table');
+  expect(getComputedStyle(host).display).toBe('flex');
+  expect(getComputedStyle(host).flexDirection).toBe('column');
+  const hostRule = [...styles.sheet!.cssRules].find((rule): rule is CSSStyleRule =>
+    rule instanceof CSSStyleRule && rule.selectorText === '.combine-view__table',
+  )!;
+  expect(hostRule.style.getPropertyValue('block-size')).toBe('min(24rem, 50vh)');
+  expect(hostRule.style.getPropertyValue('inline-size')).toBe('100%');
+  expect(hostRule.style.getPropertyValue('min-block-size')).toBe('0px');
+  expect(hostRule.style.getPropertyValue('min-inline-size')).toBe('0px');
+  expect(getComputedStyle(wrapper()).height).toBe('100%');
+  expect(getComputedStyle(scroller()).overflow).toBe('auto');
+  expect(getComputedStyle(rows()[0]!).position).toBe('absolute');
+  expect(getComputedStyle(rows()[0]!).height).toBe('28px');
+  expect(rows()).toHaveLength(13);
+  expect(rowLabels().at(-1)).toBe('item 12');
+  expect(grid().getAttribute('aria-rowcount')).toBe('121');
+  scroller().scrollTop = 45 * 28;
+  fireEvent.scroll(scroller());
+  expect(rowLabels()[0]).toBe('item 0'); // Active-row exception to the virtual range.
+  expect(rowLabels()[1]).toBe('item 35');
+  expect(rowLabels().at(-1)).toBe('item 57');
+  fireEvent.click(rows()[11]!);
+  press(document.activeElement!, 'ArrowDown');
+  expect(document.activeElement?.textContent).toBe('item 46');
+});
+
+it('waits for positive geometry and all disclosures, then repaints without remounting or stealing focus', async () => {
+  const box = viewport();
+  box.size.width = 0;
+  const view = { node: 'stack', children: [
+    { node: 'section', title: 'Outer', children: [
+      { node: 'section', title: 'Inner', children: [table([text('Item', '/item')])] },
+    ] },
+    table([text('Other', '/item')]),
+  ] };
+  const records = Array.from({ length: 60 }, (_, i) => ({ item: `item ${i}` }));
+  const { container, rerender, unmount } = render(show(view, records));
+  const [outer, inner] = [...container.querySelectorAll('details')] as [HTMLDetailsElement, HTMLDetailsElement];
+  const toggle = (details: HTMLDetailsElement, open: boolean) => {
+    details.open = open;
+    fireEvent(details, new Event('toggle'));
+  };
+  toggle(outer, false);
+  toggle(inner, false);
+  await waitFor(() => expect(box.observers.size).toBe(2));
+  expect(loadRecordsTable).toHaveBeenCalledTimes(1);
+  expect(container.querySelector('.combine-records')).toBeNull();
+  box.resize({ width: 640, height: 0 });
+  expect(container.querySelector('.combine-records')).toBeNull();
+  box.resize({ height: 120 });
+  expect(container.querySelectorAll('.combine-records')).toHaveLength(1);
+  toggle(outer, true);
+  expect(inner.querySelector('.combine-records')).toBeNull();
+  toggle(inner, true);
+  const host = within(inner).getByTestId('view-table');
+  const mounted = host.firstElementChild!;
+  const localGrid = within(host).getByRole('grid');
+  expect(within(localGrid).getAllByRole('row')).toHaveLength(14);
+  const localScroller = mounted.querySelector<HTMLElement>('.records-scroller')!;
+  localScroller.scrollTop = 32 * 28;
+  fireEvent.scroll(localScroller);
+  const outside = screen.getByText('Outer', { selector: 'summary' });
+  outside.focus();
+  toggle(outer, false);
+  rerender(show(view, records.map(({ item }) => ({ item: `new ${item}` }))));
+  expect(host.textContent).not.toContain('new item');
+  box.resize({ scroller: 168 });
+  expect(host.textContent).not.toContain('new item');
+  toggle(outer, true);
+  expect(host.firstElementChild).toBe(mounted);
+  expect(within(localGrid).getAllByRole('row')).toHaveLength(28);
+  expect(host.textContent).toContain('new item 47');
+  expect(localScroller.scrollTop).toBe(32 * 28);
+  expect(document.activeElement).toBe(outside);
+  box.resize({ scroller: 84 });
+  expect(within(localGrid).getAllByRole('row')).toHaveLength(25);
+  expect(host.firstElementChild).toBe(mounted);
+  expect(document.activeElement).toBe(outside);
+  const retired = [...box.observers.values()];
+  unmount();
+  retired.forEach((notify) => notify());
+  fireEvent(inner, new Event('toggle'));
+  expect(box.disconnect).toHaveBeenCalledTimes(2);
+  expect(box.observers.size).toBe(0);
+  expect(host.childElementCount).toBe(0);
+});
+
+it('draws the rich table fixture through native controls and preserves equal rich DOM', async () => {
+  viewport();
+  const { rerender } = render(show(fixture.view, fixture.records, fixture.inputs.now_ms, fixture.inputs.zone));
+  await screen.findByRole('grid');
+  const before = rows()[0]!;
+  const [ref, title, state, labels, updated] = within(before).getAllByRole('gridcell');
+  expect(headerLabels()).toEqual(['Ref', 'Title', 'State', 'Labels', 'Updated']);
+  expect(ref?.firstElementChild?.outerHTML).toBe('<span class="combine-view__link-label">ISS-1</span>');
+  expect(title?.firstElementChild?.textContent).toBe('Fix it');
+  expect(state?.firstElementChild?.className).toBe('combine-view__badge combine-view__success');
+  expect(labels?.querySelector('.combine-view__chip')?.textContent).toBe('bug');
+  expect(updated?.querySelector('time')?.textContent).toBe('1 h ago');
+  expect(updated?.hasAttribute('title')).toBe(false);
+  expect(rows()[1]?.querySelector('.combine-view__chips')?.childNodes).toHaveLength(0);
+  expect(headers().map((h) => h.getAttribute('aria-sort'))).toEqual(['none', null, null, null, 'none']);
+  expect(screen.getByRole('button', { name: 'Filter Ref' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Filter State' })).toBeNull();
+  const samePieces = fixture.records.map((record) => ({ ...record as object, url: 'https://example.test/new' }));
+  rerender(show(fixture.view, samePieces, fixture.inputs.now_ms, fixture.inputs.zone));
+  expect(rows()[0]).toBe(before);
+  expect(within(rows()[0]!).getAllByRole('gridcell')[0]).toBe(ref);
+  expect(wrapper().querySelector('[href],[data-combine-open-url],[data-row-key],.records-row-link')).toBeNull();
+});
+
+it('uses all six piece tones in cells, and a tone or kind change invalidates only the affected row', async () => {
+  viewport();
+  const tones = ['neutral', 'info', 'success', 'warning', 'danger', 'muted'] as const;
+  const records = tones.map((tone) => ({ id: tone, value: UNSAFE }));
+  const original = table([
+    text('ID', '/id'),
+    ...tones.map((tone): Column => ({ label: tone, cell: { node: 'badge', value: '/value', tone } })),
+  ]);
+  const { rerender } = render(show(original, records));
+  await screen.findByRole('grid');
+  const row = rows()[0]!;
+  expect([...row.querySelectorAll('.combine-view__badge')].map((badge) => badge.classList.item(1)))
+    .toEqual(tones.map((tone) => `combine-view__${tone}`));
+  expect(row.querySelector('img')).toBeNull();
+  expect(row.querySelector('.combine-view__badge')?.textContent).toBe(UNSAFE);
+  const badgeView = table([text('ID', '/id'), {
+    label: 'Value',
+    cell: { node: 'badge', value: '/value', tones: { [UNSAFE]: 'info' } },
+  }]);
+  const values = [{ id: 'a', value: 'stable' }, { id: 'b', value: UNSAFE }];
+  rerender(show(badgeView, values));
+  const [stable, changed] = rows();
+  rerender(show(table([text('ID', '/id'), {
+    label: 'Value',
+    cell: { node: 'badge', value: '/value', tones: { [UNSAFE]: 'danger' } },
+  }]), values));
+  expect(rows()[0]).toBe(stable);
+  expect(rows()[1]).not.toBe(changed);
+  expect(rows()[1]?.querySelector('.combine-view__danger')?.textContent).toBe(UNSAFE);
+  rerender(show(table([text('ID', '/id'), text('Value', '/value')]), values));
+  expect(rows()[0]).not.toBe(stable);
+  expect(within(rows()[1]!).getAllByRole('gridcell')[1]?.firstElementChild?.className)
+    .toBe('combine-view__text combine-view__neutral');
+});
+
+function expectSort(ascending: string[], descending: string[], original: string[]) {
+  const sorted = headers().at(-1)!;
+  for (const [direction, expected] of [
+    ['ascending', ascending], ['descending', descending], ['none', original],
+  ] as const) {
+    fireEvent.click(sorted);
+    expect(sorted.getAttribute('aria-sort')).toBe(direction);
+    expect(rowLabels()).toEqual(expected);
+  }
+}
+
+it('sorts by raw values, not display text, across JSON kinds; unavailable values remain last', async () => {
+  viewport().size.scroller = 196;
+  const view = table([text('ID', '/id'), text('Display', '/shown', { sort: '/key' })]);
+  const keys: [id: string, key?: unknown][] = [
+    ['absent'], ['object z', { z: 0 }], ['number ten', 10], ['tie first', 2],
+    ['array z', [8]], ['true', true], ['null', null], ['string a', 'a'],
+    ['infinity', Infinity], ['false', false], ['object a', { a: 0 }], ['neg infinity', -Infinity],
+    ['string Z', 'Z'], ['array a', [10]], ['nan', NaN], ['tie second', 2],
+  ];
+  const records = keys.map(([id, key], i) => i === 0 ? { id, shown: '00' } : {
+    id, key, shown: String(100 - i),
+  });
+  render(show(view, records));
+  await screen.findByRole('grid');
+  const missing = ['absent', 'null', 'infinity', 'neg infinity', 'nan'];
+  expectSort(
+    ['false', 'true', 'tie first', 'tie second', 'number ten', 'string Z', 'string a',
+      'array a', 'array z', 'object a', 'object z', ...missing],
+    ['object z', 'object a', 'array z', 'array a', 'string a', 'string Z', 'number ten',
+      'tie first', 'tie second', 'true', 'false', ...missing],
+    keys.map(([id]) => id),
+  );
+});
+
+it('uses the row value for an empty sort pointer', async () => {
+  viewport();
+  render(show(table([text('Record', '{}', { sort: '' })]), [10, 2, -1, false, 'A']));
+  await screen.findByRole('grid');
+  expectSort(['no', '-1', '2', '10', 'A'], ['A', '10', '2', '-1', 'no'], ['10', '2', '-1', 'no', 'A']);
+});
+
+it('updates an active sort on raw data and pointer changes even with unchanged display text', async () => {
+  viewport();
+  const makeView = (sort: string) => table([text('ID', '/id'), text('Display', 'same', { sort })]);
+  const records = [{ id: 'a', x: 1, y: 5 }, { id: 'b', x: 2, y: 3 }];
+  const { rerender } = render(show(makeView('/x'), records));
+  await screen.findByRole('grid');
+  fireEvent.click(headers()[1]!);
+  expect(rowLabels()).toEqual(['a', 'b']);
+  rerender(show(makeView('/y'), records));
+  expect(rowLabels()).toEqual(['b', 'a']);
+  rerender(show(makeView('/y'), [{ ...records[0], y: 0 }, records[1]]));
+  expect(rowLabels()).toEqual(['a', 'b']);
+  expect(headers()[1]?.getAttribute('aria-sort')).toBe('ascending');
+});
+
+it.each([
+  ['/inner/a~1b~0', ['second', 'first', 'inherited'], ['first', 'second', 'inherited']],
+  ['/inner/__proto__', ['first', 'second', 'inherited'], ['second', 'first', 'inherited']],
+  ['/inner/constructor', ['second', 'inherited', 'first'], ['inherited', 'second', 'first']],
+  ['/items/1', ['second', 'first', 'inherited'], ['first', 'second', 'inherited']],
+  ['/items/01', ['first', 'inherited', 'second'], ['first', 'inherited', 'second']],
+  ['/items/length', ['first', 'inherited', 'second'], ['first', 'inherited', 'second']],
+  ['/items/-', ['first', 'inherited', 'second'], ['first', 'inherited', 'second']],
+] as const)('applies V1 pointer semantics to both sort directions for %s', async (sort, ascending, descending) => {
+  viewport();
+  const records = [
+    { id: 'first', items: [1, 9], inner: JSON.parse('{"a/b~":3,"__proto__":1}') },
+    { id: 'inherited', items: [4], inner: Object.assign(Object.create({ 'a/b~': 0 }), { constructor: 3 }) },
+    { id: 'second', items: [8, 2], inner: JSON.parse('{"a/b~":1,"__proto__":9,"constructor":1}') },
+  ];
+  render(show(table([text('ID', '/id'), text('Display', 'same', { sort })]), records));
+  await screen.findByRole('grid');
+  expectSort([...ascending], [...descending], ['first', 'inherited', 'second']);
+});
+
+it('keeps literal, empty and duplicate labels in controls, and resets a cleaned rename to the latest label', async () => {
+  viewport();
+  const makeView = (first: string) => table([
+    text(first, '/value', { sort: '/value', filter: true }),
+    text('', 'empty'),
+    text('Duplicate', 'a'),
+    text('Duplicate', 'b'),
+  ]);
+  const records = [{ value: 'a value long enough to be fitted from the projected cell' }];
+  const { rerender } = render(show(makeView(UNSAFE), records));
+  await screen.findByRole('grid');
+  expect(headerLabels()).toEqual([UNSAFE, '', 'Duplicate', 'Duplicate']);
+  const funnel = screen.getByRole('button', { name: `Filter ${UNSAFE}` });
+  expect(funnel.title).toBe(`Filter ${UNSAFE}`);
+  expect(resize(UNSAFE).getAttribute('aria-label')).toBe(`Resize ${UNSAFE}`);
+  expect(headers()[1]?.querySelector('[role="separator"]')?.getAttribute('aria-label')).toBe('Resize ');
+  expect(headers()[0]?.querySelector('img')).toBeNull();
+  fireEvent.click(columns());
+  expect(chooser().getAllByRole('checkbox').map((box) => box.getAttribute('aria-label')))
+    .toEqual([UNSAFE, '', 'Duplicate', 'Duplicate']);
+  rename(UNSAFE, '  Stage\u202e <svg>  ');
+  const clean = 'Stage  <svg>';
+  expect(headerLabels()[0]).toBe(clean);
+  expect(chooser().getByRole('checkbox', { name: 'Stage <svg>' }).getAttribute('aria-label')).toBe(clean);
+  expect(chooser().getByRole('button', { name: `Reset Stage <svg> to ${UNSAFE}` }).title)
+    .toBe(`Reset ${clean} to ${UNSAFE}`);
+  expect(screen.getByRole('button', { name: 'Filter Stage <svg>' }).title).toBe(`Filter ${clean}`);
+  press(resize('Stage <svg>'), 'Enter');
+  const fitted = String(records[0]!.value.length * 8 + 16);
+  expect(resize('Stage <svg>').getAttribute('aria-valuenow')).toBe(fitted);
+  const updatedLabel = '<b>New original</b>';
+  rerender(show(makeView(updatedLabel), records));
+  expect(headerLabels()[0]).toBe(clean);
+  expect(resize('Stage <svg>').getAttribute('aria-valuenow')).toBe(fitted);
+  fireEvent.click(chooser().getByRole('button', { name: `Reset Stage <svg> to ${updatedLabel}` }));
+  expect(headerLabels()[0]).toBe(updatedLabel);
+  const filter = showFilter(updatedLabel);
+  expect(within(filter).getByRole('listbox', { name: `${updatedLabel} values` })).toBeTruthy();
+  expect(within(filter).getByRole('searchbox', { name: `${updatedLabel} contains` })).toBeTruthy();
+  expect(within(filter).getByRole('button', { name: `Clear the ${updatedLabel} filter` })).toBeTruthy();
+  expect(wrapper().querySelector('img,b,.records-header-label svg')).toBeNull();
+});
+
+it('filters projected piece text with value counts, empty, Contains, global search and clear', async () => {
+  viewport();
+  const view = table([text('ID', '/id'), {
+    label: 'Chips', cell: { node: 'chips', value: '/chips' }, filter: true,
+  }, { label: 'Link', cell: { node: 'link', label: '/label', url: '/url' } }]);
+  const records = [
+    { id: 'one', chips: [UNSAFE, 'Tail'], label: 'Guide', url: 'https://example.test/secret1' },
+    { id: 'two', chips: [UNSAFE, 'Tail'], label: 'Other', url: 'https://example.test/secret2' },
+    { id: 'three', chips: ['Different'], label: 'Guide' },
+    { id: 'four', chips: [], label: 'Blank' },
+  ];
+  render(show(view, records));
+  await screen.findByRole('grid');
+  const filter = showFilter('Chips');
+  const options = () => within(filter).getAllByRole('option');
+  expect(options().map((option) => option.textContent)).toEqual(['(empty)1', `${UNSAFE}, Tail2`, 'Different1']);
+  expect(filter.querySelector('img')).toBeNull();
+  const contains = within(filter).getByRole('searchbox', { name: 'Chips contains' });
+  type(contains, '  IMG SRC=X ONERROR=ALERT(1)>, tail ');
+  expect((contains as HTMLInputElement).value).toBe('  IMG SRC=X ONERROR=ALERT(1)>, tail ');
+  expect(rowLabels()).toEqual(['one', 'two']);
+  type(contains, '');
+  fireEvent.click(options()[0]!);
+  expect(options()[0]?.getAttribute('aria-selected')).toBe('true');
+  expect(rowLabels()).toEqual(['four']);
+  fireEvent.click(options()[1]!);
+  expect(rowLabels()).toEqual(['one', 'two', 'four']);
+  type(search(), 'guide');
+  expect(rowLabels()).toEqual(['one']);
+  expect(options().map((option) => option.querySelector('.records-value-count')!.textContent)).toEqual(['1', '1', '0']);
+  type(search(), 'secret');
+  expect(rowLabels()).toEqual([]);
+  expect(screen.getByText('No matching rows')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+  expect(search().value).toBe('');
+  expect(rowLabels()).toEqual(['one', 'two', 'three', 'four']);
+  expect(screen.getByRole('button', { name: 'Filter Chips' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Filter Link' })).toBeNull();
+});
+
+it('retains column state by ordinal but drops it when that ordinal is removed or the site remounts', async () => {
+  viewport();
+  const first = text('ID', '/id');
+  const second = text('Source', '/source');
+  const third = text('Kind', '/kind', { filter: true, sort: '/order' });
+  const records = [
+    { id: 'a', source: 'A', kind: 'yes', order: 2 },
+    { id: 'b', source: 'B', kind: 'no', order: 3 },
+    { id: 'c', source: 'C', kind: 'yes', order: 1 },
+  ];
+  const original = table([first, second, third]);
+  const { rerender } = render(show(original, records));
+  await screen.findByRole('grid');
+  const root = wrapper();
+  fireEvent.click(headers()[2]!);
+  const filter = showFilter('Kind');
+  fireEvent.click(within(filter).getByText('yes', { selector: '.records-value-text' }));
+  expect(rowLabels()).toEqual(['c', 'a']);
+  fireEvent.click(columns());
+  rename('Kind', 'Custom');
+  fireEvent.click(chooser().getByRole('button', { name: 'Move Custom up' }));
+  fireEvent.click(chooser().getByRole('checkbox', { name: 'Source' }));
+  expect(headerLabels()).toEqual(['ID', 'Custom']);
+  press(resize('Custom'), 'ArrowRight');
+  const width = resize('Custom').getAttribute('aria-valuenow');
+  rerender(show(table([first, { ...second, label: 'Hidden latest' }, { ...third, label: 'Published' }]), [...records]));
+  expect(wrapper()).toBe(root);
+  expect(headerLabels()).toEqual(['ID', 'Custom']);
+  expect(headers()[1]?.getAttribute('aria-sort')).toBe('ascending');
+  expect(resize('Custom').getAttribute('aria-valuenow')).toBe(width);
+  expect(chooser().getByRole<HTMLInputElement>('checkbox', { name: 'Hidden latest' }).checked).toBe(false);
+  expect(chooser().getAllByRole('checkbox').map((box) => box.getAttribute('aria-label')))
+    .toEqual(['ID', 'Custom · filtered', 'Hidden latest']);
+  expect(rowLabels()).toEqual(['c', 'a']);
+  rerender(show(table([first, second]), records));
+  expect(rowLabels()).toEqual(['a', 'b', 'c']);
+  rerender(show(original, records));
+  expect(headerLabels()).toEqual(['ID', 'Kind']);
+  expect(headers()[1]?.getAttribute('aria-sort')).toBe('none');
+  expect(resize('Kind').getAttribute('aria-valuenow')).not.toBe(width);
+  expect(screen.getByRole('button', { name: 'Filter Kind' })).toBeTruthy();
+  expect(wrapper()).toBe(root);
+  rerender(show({ node: 'text', value: 'Between sites' }, records));
+  expect(root.isConnected).toBe(false);
+  rerender(show(original, records));
+  await screen.findByRole('grid');
+  expect(wrapper()).not.toBe(root);
+  expect(headerLabels()).toEqual(['ID', 'Source', 'Kind']);
+});
+
+it.each(['sort', 'filter', 'popover', 'outside'] as const)(
+  'drops retired policies, preserving scroll and moving only disabled-control focus (%s)',
+  async (focused) => {
+    viewport();
+    const records = [{ id: 'b' }, { id: 'a' }];
+    const makeView = (enabled: boolean) => table([
+      text('ID', '/id', enabled ? { sort: '/id', filter: true } : undefined),
+    ]);
+    const outside = document.body.appendChild(document.createElement('button'));
+    try {
+      const { rerender } = render(show(makeView(true), records));
+      await screen.findByRole('grid');
+      const header = headers()[0]!;
+      fireEvent.click(header);
+      const dialog = showFilter('ID');
+      const contains = within(dialog).getByRole('searchbox');
+      type(contains, 'a');
+      const funnel = screen.getByRole('button', { name: 'Filter ID (filtered)' });
+      expect(rowLabels()).toEqual(['a']);
+      scroller().scrollTop = 7;
+      ({ sort: header, filter: funnel, popover: contains, outside }[focused]).focus();
+      rerender(show(makeView(false), records));
+      expect(header.hasAttribute('aria-sort')).toBe(false);
+      expect(header.tabIndex).toBe(-1);
+      expect(dialog.isConnected).toBe(false);
+      expect(funnel.isConnected).toBe(false);
+      expect(rowLabels()).toEqual(['b', 'a']);
+      expect(document.activeElement).toBe(focused === 'outside' ? outside : search());
+      expect(scroller().scrollTop).toBe(7);
+      fireEvent.click(header);
+      fireEvent.click(funnel);
+      expect(screen.queryByRole('dialog')).toBeNull();
+      rerender(show(makeView(true), records));
+      expect(header.getAttribute('aria-sort')).toBe('none');
+      expect(screen.getByRole('button', { name: 'Filter ID' })).toBeTruthy();
+      expect(rowLabels()).toEqual(['b', 'a']);
+    } finally {
+      outside.remove();
+    }
+  },
+);
+
+it('keeps the live table, controls, scroll and focus across unchanged records, clock and zone updates', async () => {
+  viewport();
+  const actual = await vi.importActual<typeof import('../../../src/renderers/lazy')>('../../../src/renderers/lazy');
+  const nativeFactory = await actual.loadRecordsTable();
+  const handle = vi.fn((...args: Parameters<RecordsTableFactory>) => {
+    const result = nativeFactory(...args);
+    vi.spyOn(result.live, 'update');
+    return result;
+  });
+  vi.mocked(loadRecordsTable).mockResolvedValue(handle);
+  const view = table([
+    text('ID', '/id', { filter: true, sort: '/id' }),
+    { label: 'Age', cell: { node: 'time', value: '/epoch' } },
+    { label: 'When', cell: { node: 'time', value: '/epoch', format: 'datetime' } },
+  ]);
+  const records = [{ id: 'row', epoch: 0, unused: 1 }, { id: 'skip', epoch: 0, unused: 2 }];
+  const { rerender } = render(show(view, records, 59_999));
+  const gridRoot = await screen.findByRole('grid');
+  const live = handle.mock.results[0]!.value.live;
+  const dialog = showFilter('ID');
+  const contains = within(dialog).getByRole('searchbox');
+  contains.focus();
+  type(contains, 'row');
+  scroller().scrollTop = 7;
+  const times = () => [...gridRoot.querySelectorAll('time')].map((time) => time.textContent);
+  expect(times()).toEqual(['just now', '1970-01-01 00:00']);
+  const original = rows()[0];
+  rerender(show(view, records.map((record) => ({ ...record, unused: 3 })), 59_999));
+  expect(live.update).not.toHaveBeenCalled();
+  expect(rows()[0]).toBe(original);
+  rerender(show(view, records, 60_000));
+  expect(times()).toEqual(['1 min ago', '1970-01-01 00:00']);
+  rerender(show(view, records, 60_000, -60));
+  expect(times()).toEqual(['1 min ago', '1969-12-31 23:00']);
+  expect(live.update).toHaveBeenCalledTimes(2);
+  expect(handle).toHaveBeenCalledTimes(1);
+  expect(grid()).toBe(gridRoot);
+  expect(document.activeElement).toBe(contains);
+  expect(within(dialog).getByRole<HTMLInputElement>('searchbox').value).toBe('row');
+  expect(scroller().scrollTop).toBe(7);
+  expect(rowLabels()).toEqual(['row']);
+});
+
+it('ignores all authored row and cell gestures while allowing native direct-gesture copy of shown text', async () => {
+  viewport();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  vi.stubGlobal('IntersectionObserver', vi.fn());
+  const open = vi.spyOn(window, 'open').mockReturnValue(null);
+  const dispatch = vi.spyOn(window, 'dispatchEvent');
+  const actions = [
+    { type: 'select', value: '/private' },
+    { type: 'open_url', url: '/url' },
+    { type: 'copy', value: '/private' },
+    { type: 'set_state', key: 'clicked', value: '/private' },
+    { type: 'refresh' },
+  ];
+  const on = {
+    click: actions, double_click: actions, context_menu: actions, key: { Enter: actions, 'Ctrl+c': actions },
+    appear: { do: actions.slice(3) }, disappear: { do: actions.slice(3) },
+  };
+  const view = { node: 'table', paging: 'infinite', on, columns: [
+    { label: 'Link', cell: { node: 'link', label: '/value', url: '/url' } },
+    { label: 'Text', cell: { node: 'text', value: '/value', on } },
+    { label: 'Badge', cell: { node: 'badge', value: '/value', on } },
+    { label: 'Chips', cell: { node: 'chips', value: '/chips', on } },
+    { label: 'Time', cell: { node: 'time', value: '/epoch', on } },
+  ] };
+  const records = [{
+    value: UNSAFE, chips: ['one', '<b>two</b>'], epoch: 0,
+    url: 'https://example.test/private', private: 'not clipboard text',
+  }];
+  const { unmount } = render(show(view, records));
+  await screen.findByRole('grid');
+  const row = rows()[0]!;
+  const gestures = (element: Element) => {
+    fireEvent.click(element);
+    fireEvent.doubleClick(element);
+    fireEvent.contextMenu(element);
+    press(element, 'Enter');
+  };
+  gestures(row);
+  for (const cell of within(row).getAllByRole('gridcell')) gestures(cell.firstElementChild!);
+  expect(writeText).not.toHaveBeenCalled();
+  fireEvent.click(columns());
+  fireEvent.click(chooser().getByRole('checkbox', { name: 'Text' }));
+  fireEvent.click(columns());
+  expect(rows()[0]).not.toBe(row);
+  gestures(rows()[0]!);
+  expect(document.activeElement).toBe(rows()[0]);
+  expect(fireEvent.keyDown(rows()[0]!, { key: 'c', ctrlKey: true })).toBe(false);
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(`${UNSAFE}\t${UNSAFE}\tone, <b>two</b>\tjust now`);
+  expect(wrapper().querySelector('img,b,[href],[onclick],[data-combine-open-url],.records-row-link')).toBeNull();
+  expect(wrapper().innerHTML).not.toContain('private');
+  unmount();
+  expect(open).not.toHaveBeenCalled();
+  expect(dispatch).not.toHaveBeenCalled();
+  expect(IntersectionObserver).not.toHaveBeenCalled();
+});
+
+it('uses the first bound table pointer at step 3, ahead of a known Markdown error', async () => {
+  viewport();
+  let rejectLoad!: (reason: Error) => void;
+  vi.mocked(loadRecordsTable).mockImplementation(
+    () => new Promise((_resolve, reject) => { rejectLoad = reject; }),
+  );
+  vi.mocked(renderSource).mockResolvedValue({ ok: false, error: { message: UNSAFE } });
+  const nested = table([text('Value', '/value')]);
+  const view = { node: 'stack', children: [
+    { node: 'markdown', value: 'failed' },
+    { node: 'list', item: { ...nested, items: '/items' } },
+    nested,
+  ] };
+  const { rerender } = render(show(view, [{ items: [{ value: 'inside' }], value: 'outside' }]));
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toBe(`Step 3/children/0/text: Markdown: ${UNSAFE}`);
+  await act(() => rejectLoad(new Error('implementation error must stay private')));
+  expect(screen.getByRole('alert').textContent)
+    .toBe('Step 3/children/1/items/0/item: The records table renderer is not available.');
+  expect(screen.queryByTestId('view-table')).toBeNull();
+  expect(screen.queryByText('Default renderer')).toBeNull();
+  rerender(show(nested, []));
+  const rootAlert = screen.getByRole('alert');
+  expect(rootAlert.querySelector('code')?.textContent).toBe('"" (root)');
+});
+
+it('ignores a retired table-load rejection, including while a new table load is pending', async () => {
+  viewport();
+  const actual = await vi.importActual<typeof import('../../../src/renderers/lazy')>('../../../src/renderers/lazy');
+  const factory = await actual.loadRecordsTable();
+  let rejectFirst!: (error: Error) => void;
+  let finishSecond!: (next: RecordsTableFactory) => void;
+  vi.mocked(loadRecordsTable)
+    .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectFirst = reject; }))
+    .mockImplementationOnce(() => new Promise((resolve) => { finishSecond = resolve; }));
+  const view = table([text('Value', '/value')]);
+  const { rerender } = render(show(view, [{ value: 'Before' }]));
+  rerender(show({}, []));
+  expect(screen.getByText('Default renderer')).toBeTruthy();
+  rerender(show(view, [{ value: 'Current' }]));
+  await act(() => rejectFirst(new Error('late failure')));
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole('status').textContent).toBe('Loading table…');
+  await act(() => finishSecond(factory));
+  expect(rowLabels()).toEqual(['Current']);
+});
