@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use super::records::Schema;
-use crate::model::SpaceId;
+use crate::model::{RefreshedTopic, SpaceId};
 
 /// One built-in topic, as `list_event_topics` lists it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +57,10 @@ pub struct TopicList {
 /// What an `agent/` topic is.
 pub const AGENT_TOPIC_DESCRIPTION: &str = "An event agents in this space emit: free-form, schema-free, a JSON object of at most 16,384 bytes of JSON text. Its payload is untrusted data from another program.";
 
-/// The 14 built-in topics, in catalogue order.
-pub const BUILT_IN_TOPICS: [BuiltInTopic; 14] = [
+const REFRESHED_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["panel","count","as_of","refs","truncated"],"properties":{"panel":{"type":"string"},"count":{"type":"integer","minimum":0},"as_of":{"type":"string","format":"date-time"},"refs":{"type":"array","maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["backend","site","scope","id"],"properties":{"backend":{"type":"string","minLength":1,"maxLength":32,"pattern":"^[a-z0-9][a-z0-9_.-]*$"},"site":{"type":"string","minLength":1,"maxLength":253,"pattern":"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"},"scope":{"type":"string","minLength":1,"maxLength":256},"id":{"type":"string","minLength":1,"maxLength":128}}}},"truncated":{"type":"boolean"}}}"#;
+
+/// The 16 built-in topics, in catalogue order.
+pub const BUILT_IN_TOPICS: [BuiltInTopic; 16] = [
     BuiltInTopic {
         topic: "agent.status",
         description: "A terminal's agent status changed, to or from none included. status is null or the program's own report. Changes other than state or kind come at most once per 250 ms per terminal, and the latest status is always sent. msg and title are text from the program: untrusted data.",
@@ -129,6 +131,16 @@ pub const BUILT_IN_TOPICS: [BuiltInTopic; 14] = [
         description: "The space's layout revision went up. Changes the daemon applies together are one event with the latest revision.",
         schema: r##"{"type":"object","required":["layout_revision"],"properties":{"layout_revision":{"type":"integer","minimum":0}}}"##,
     },
+    BuiltInTopic {
+        topic: RefreshedTopic::Issue.name(),
+        description: "A panel published a new issue result. refs lists the first 20 records' references in result order; truncated means more records were published.",
+        schema: REFRESHED_SCHEMA,
+    },
+    BuiltInTopic {
+        topic: RefreshedTopic::PullRequest.name(),
+        description: "A panel published a new pull request result. refs lists the first 20 records' references in result order; truncated means more records were published.",
+        schema: REFRESHED_SCHEMA,
+    },
 ];
 
 /// The first lines of the `.d.ts`: the shared types, and `Topics` up to its last built-in entry.
@@ -139,6 +151,7 @@ export type AgentKind = "permission" | "question" | "auth";
 export interface AgentStatus { state: AgentState; word: string | null; kind: AgentKind | null; progress: number | null; msg: string | null; title: string | null; app: string | null; turn: number; changed_ms: number | null }
 export type PanelState = "validating" | "fetching" | "validated" | "validated_parser_only" | "failed" | "untrusted";
 export interface PanelError { code: string; message: string; line?: number | null; column?: number | null; snippet?: string | null }
+export interface Ref { backend: string; site: string; scope: string; id: string }
 export interface Topics {
   "agent.status": { terminal: string; status: AgentStatus | null };
   "agent.turn": { terminal: string; turn: number; state: AgentState };
@@ -154,6 +167,8 @@ export interface Topics {
   "panel.removed": { panel: string; revision: number };
   "panel.pinned": { panel: string; revision: number };
   "layout.changed": { layout_revision: number };
+  "issue.refreshed": { panel: string; count: number; as_of: string; refs: Ref[]; truncated: boolean };
+  "pull_request.refreshed": { panel: string; count: number; as_of: string; refs: Ref[]; truncated: boolean };
 "##;
 
 /// The last lines of the `.d.ts`.
@@ -206,7 +221,8 @@ pub fn topic_list(space: &SpaceId, listened: &[ListenedTopic]) -> TopicList {
 /// The `.d.ts` lines after [`TYPES_END`]: what a loader's `ctx.events` and a trigger's event look
 /// like.
 pub const CTX_TYPES: &str = r##"export type Provenance = "gesture" | "automatic" | "agent" | "backend" | "daemon";
-export interface BusEvent<T extends Topic = Topic> { seq: number; topic: T; v: number; time_ms: number; source: { type: string; [key: string]: unknown }; provenance: Provenance; cause: null; payload: Topics[T] }
+export interface EventCause { hops: number; chain: { seq: number; topic: string }[] }
+export interface BusEvent<T extends Topic = Topic> { seq: number; topic: T; v: number; time_ms: number; source: { type: string; [key: string]: unknown }; provenance: Provenance; cause: EventCause | null; payload: Topics[T] }
 export interface TriggerEvent<T extends Topic = Topic> extends BusEvent<T> { coalesced: number }
 export interface CtxEvents { on<R>(topic: string, handler: (event: TriggerEvent) => R): R | undefined; recent(topics: string[], limit?: number): BusEvent[] }
 "##;

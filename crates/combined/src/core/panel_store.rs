@@ -244,7 +244,8 @@ pub struct PluginPanelEntry {
     pub created_by: Option<CreatedBy>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// An accepted selection-membership episode, independent of the panel's revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SelectionIncarnation(u64);
 
 pub(crate) struct SelectionMember<'a> {

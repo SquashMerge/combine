@@ -156,7 +156,11 @@ fn built_in_events_and_an_agent_emit_land_in_one_space_ring_in_order() {
     assert_eq!(here.body["space"], root.0.as_str());
     assert_eq!(there.body["space"], other.0.as_str());
     let here_names = listed_names(&here.body);
-    assert_eq!(here_names.len(), 14, "{here_names:?}");
+    assert_eq!(here_names.len(), 16, "{here_names:?}");
+    assert_eq!(
+        &here_names[14..],
+        ["issue.refreshed", "pull_request.refreshed"]
+    );
     assert!(here_names.contains(&"agent.status".to_owned()));
     assert!(here_names.contains(&"panel.created".to_owned()));
     assert_eq!(here_names, listed_names(&there.body));

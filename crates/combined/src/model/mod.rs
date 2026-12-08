@@ -31,7 +31,10 @@ pub use content_hash::ContentHash;
 pub use event_trigger::{
     parse_on_event, EventTrigger, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX, ON_EVENT_MAX,
 };
-pub use events::{BusEvent, EventCursor, EventSource, Provenance};
+pub use events::{
+    BusEvent, EventAncestor, EventCause, EventCursor, EventSource, Provenance,
+    RefreshAppendRefusal, RefreshedEvent, RefreshedTopic, EVENT_HOPS_MAX,
+};
 pub use kind_id::{valid_kind_name, KindId, KindRef};
 pub use layout::{
     InvalidId, LayoutRevision, PanelId, SpaceLayout, Split, SplitDir, SplitNode, Tile, TileId,

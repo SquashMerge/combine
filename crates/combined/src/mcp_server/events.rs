@@ -584,3 +584,66 @@ fn occurrence(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{occurrence, poll_body, stream_notification};
+    use crate::core::{AppendTime, EventBus, EventLimits, EventStreamOut, EventType, TriggerEvent};
+    use crate::model::{Millis, RefreshedEvent, RefreshedTopic, SpaceId};
+    use combine_protocol::HostId;
+
+    #[test]
+    fn s2_refreshed_poll_and_stream_keep_occurrence_shape() {
+        let space = SpaceId("/work/app".to_owned());
+        let mut bus = EventBus::new(HostId("host".to_owned()), EventLimits::default());
+        let at = AppendTime {
+            now: Millis(0),
+            time_ms: 1_700_000_000_123,
+        };
+        let input = || RefreshedEvent {
+            topic: RefreshedTopic::Issue,
+            panel: "list",
+            count: 0,
+            as_of: "2023-11-14T22:13:20.123Z",
+            refs: &[],
+        };
+        let root = bus
+            .prepare_refreshed(&space, input(), at, None, || Some(41))
+            .unwrap()
+            .commit();
+        let parent = TriggerEvent::of(root.epoch, bus.event(&space, root.seq).unwrap());
+        let child = bus
+            .prepare_refreshed(&space, input(), at, Some(&parent), || None)
+            .unwrap()
+            .commit();
+        let event = bus.event(&space, child.seq).unwrap();
+        assert!(event.cause.is_some());
+
+        let kind = EventType::built_in(&event.topic).unwrap();
+        let prefix = r#"{"eventId":"41:2","name":"issue.refreshed","timestamp":"2023-11-14T22:13:20.123Z","data":{"panel":"list","count":0,"as_of":"2023-11-14T22:13:20.123Z","refs":[],"truncated":false},"_meta":{"#;
+        let combine = r#""com.squashmerge.combine/event":{"source":{"type":"daemon"},"provenance":"automatic"}"#;
+        let polled = occurrence(&kind, child.epoch, event, None);
+        let poll = poll_body(&[polled], "41.2", false, false, 2_000);
+        assert_eq!(
+            poll,
+            format!(
+                r#"{{"events":[{prefix}{combine}}}}}],"cursor":"41.2","truncated":false,"hasMore":false,"nextPollMs":2000}}"#
+            )
+        );
+        let notification = stream_notification(
+            r#""stream""#,
+            &EventStreamOut::Event {
+                event_type: "issue.refreshed",
+                epoch: child.epoch,
+                event,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            notification.as_str(),
+            format!(
+                r#"{{"jsonrpc":"2.0","method":"notifications/events/event","params":{prefix}"io.modelcontextprotocol/subscriptionId":"stream",{combine}}}}}}}"#
+            )
+        );
+    }
+}

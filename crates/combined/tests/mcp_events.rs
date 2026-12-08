@@ -742,7 +742,8 @@ fn list_event_topics_answers_space_topics_and_truncated(era: Era) {
     let topics = names(&list);
     let built_in: Vec<&str> = BUILT_IN_TOPICS.iter().map(|topic| topic.topic).collect();
     assert_eq!(topics, built_in);
-    assert_eq!(topics.len(), 14);
+    assert_eq!(topics.len(), 16);
+    assert_eq!(&topics[14..], ["issue.refreshed", "pull_request.refreshed"]);
     let first = &list["topics"][0];
     assert_eq!(first["topic"], "agent.status");
     assert_eq!(first["owner"], "daemon");
@@ -828,8 +829,8 @@ fn synthetic_listeners_are_listed(era: Era) {
         r#"{"typescript":true}"#,
     );
     let topics = names(&list);
-    assert_eq!(&topics[14..], ["agent/alpha", "agent/zeta"]);
-    let zeta = &list["topics"][15];
+    assert_eq!(&topics[16..], ["agent/alpha", "agent/zeta"]);
+    let zeta = &list["topics"][17];
     assert_eq!(zeta["owner"], "agent");
     assert_eq!(zeta["schema"], Value::Null);
     assert_eq!(zeta["emitters"], serde_json::json!(["agent"]));
@@ -888,14 +889,14 @@ fn a_topic_list_at_its_cap_stays_under_768_kib_as_encoded_mcp_text(era: Era) {
         let list: Value = serde_json::from_str(text).unwrap();
         assert_eq!(list["truncated"], true, "{typescript}");
         let kept = names(&list);
-        assert!(kept.len() > 14 && kept.len() < 14 + count, "{typescript}");
+        assert!(kept.len() > 16 && kept.len() < 16 + count, "{typescript}");
         let built_in: Vec<&str> = BUILT_IN_TOPICS.iter().map(|topic| topic.topic).collect();
-        assert_eq!(kept[..14], built_in, "{typescript}");
-        for (index, name) in kept[14..].iter().enumerate() {
+        assert_eq!(kept[..16], built_in, "{typescript}");
+        for (index, name) in kept[16..].iter().enumerate() {
             assert_eq!(*name, format!("agent/t{index:05}"), "a name prefix");
         }
         assert_eq!(list.get("types").is_some(), typescript);
-        let each = (result.len() - base) / (kept.len() - 14);
+        let each = (result.len() - base) / (kept.len() - 16);
         assert!(
             CAP - result.len() <= each + 1,
             "{typescript}: {} bytes short of the cap; one topic is {each}",
@@ -1524,7 +1525,7 @@ fn the_events_methods_are_modern_only() {
             .as_array()
             .unwrap()
             .len(),
-        15
+        17
     );
 }
 

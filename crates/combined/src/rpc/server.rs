@@ -4160,6 +4160,7 @@ mod tests {
             trigger: None,
             declared: Arc::from(Vec::<String>::new()),
             recent_through: None,
+            s2: None,
         }
     }
 

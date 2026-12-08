@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value};
@@ -13,7 +14,11 @@ use super::registry::{
 use super::schema::{child, valid_url, Schema, Violation};
 use super::time::{format_rfc3339_ms, parse_rfc3339, parse_rfc3339_ms};
 use crate::core::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
-use crate::model::json_len;
+use crate::core::scheduler::{
+    RunOutcome, ScheduledResult, ScheduledValidation, ValidatedRefresh,
+    ValidatedScheduledCompletion,
+};
+use crate::model::{json_len, RefreshedEvent, RefreshedTopic};
 use crate::ports::{LoaderOutput, LoaderRun, RunErrorCode, Trace, LINES_RECORDS_MAX, NOT_APPROVED};
 
 pub const RESULT_MAX_BYTES: usize = 983_040;
@@ -140,6 +145,84 @@ pub fn finish_run(
                 }),
             }
         }
+    }
+}
+
+impl ScheduledValidation {
+    /// Checks a terminal loader reply once, against the descriptor sealed at dispatch.
+    pub fn validate(
+        &self,
+        registry: &RecordTypeRegistry,
+        run: &LoaderRun,
+    ) -> ValidatedScheduledCompletion {
+        let failed = |code: &str, message: String| {
+            self.seal(
+                ScheduledResult {
+                    finished_unix_ms: run.finished_ms,
+                    outcome: RunOutcome::Failed,
+                    code: Some(code.to_owned()),
+                    message: Some(message),
+                    records: None,
+                    errors: None,
+                    as_of_unix_ms: None,
+                    text: None,
+                },
+                None,
+            )
+        };
+        let descriptor = self.descriptor();
+        let valid = match finish_run(registry, descriptor, run) {
+            RunReport::Failed(error) => return failed(error.code.as_str(), error.summary),
+            RunReport::Valid(valid) => valid,
+        };
+        let outcome = match valid.outcome() {
+            ResultOutcome::Complete => RunOutcome::Ok,
+            ResultOutcome::Partial => RunOutcome::Partial,
+            ResultOutcome::EmptyWithErrors => {
+                return failed(
+                    "empty_with_errors",
+                    empty_with_errors_summary(&valid, &run.trace),
+                );
+            }
+        };
+        let LoaderOutput::Returned(text) = &run.output else {
+            return failed("invalid_output", "the loader returned no value".to_owned());
+        };
+        let as_of_unix_ms = parse_rfc3339_ms(&valid.as_of)
+            .and_then(|ms| u64::try_from(ms).ok())
+            .unwrap_or(run.finished_ms);
+        let topic = match descriptor.record_type {
+            RecordType::Issue => Some(RefreshedTopic::Issue),
+            RecordType::PullRequest => Some(RefreshedTopic::PullRequest),
+            _ => None,
+        };
+        let count = valid.records.len();
+        let refreshed = topic.map(|topic| ValidatedRefresh {
+            topic,
+            as_of: valid.as_of,
+            refs: valid
+                .records
+                .into_iter()
+                .take(RefreshedEvent::REFS_MAX)
+                .filter_map(|record| match record {
+                    Value::Object(mut record) => record.remove("ref"),
+                    _ => None,
+                })
+                .collect(),
+        });
+        self.seal(
+            ScheduledResult {
+                finished_unix_ms: run.finished_ms,
+                outcome,
+                code: None,
+                message: None,
+                records: Some(count),
+                errors: Some(valid.errors.len()),
+                as_of_unix_ms: Some(as_of_unix_ms),
+                text: Some(Arc::from(text.as_str())),
+            },
+            refreshed,
+        )
     }
 }
 

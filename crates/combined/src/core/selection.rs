@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::mem;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -13,7 +14,8 @@ use super::effects::ConnectionId;
 use super::kinds::{resolve_selection_kinds, Kind, KindRecord, SelectionKinds};
 use super::panel_store::{PanelStore, SelectionIncarnation};
 use super::records::{RecordType, RecordTypeRegistry, Schema, SchemaError, Violation};
-use super::scheduler::Scheduler;
+use super::scheduler::{Scheduler, SelectionContext, TurnToken};
+use super::trust::ManifestRead;
 use crate::model::{EventSource, Provenance, SpaceId};
 use crate::ports::TrustState;
 
@@ -264,6 +266,7 @@ enum KeyFacts<'a> {
     Disagrees,
     Agreed {
         schema: &'a Schema,
+        setter: &'a Arc<Kind>,
         agreement: Agreement,
     },
 }
@@ -297,16 +300,7 @@ impl KeyFacts<'_> {
             }
             Self::Agreed { schema, .. } => schema,
         };
-        let bytes = value.canonical.len();
-        if bytes > VALUE_MAX_BYTES {
-            return Err(SelectionRefusal::TooLarge {
-                bytes,
-                limit: VALUE_MAX_BYTES,
-            });
-        }
-        schema
-            .validate(value.json())
-            .map_err(SelectionRefusal::InvalidSchema)
+        check_value(schema, value.json(), value.canonical.len())
     }
 
     fn ref_key(&self) -> Option<RefKey> {
@@ -317,10 +311,22 @@ impl KeyFacts<'_> {
     }
 }
 
+fn check_value(schema: &Schema, value: &Value, bytes: usize) -> Result<(), SelectionRefusal> {
+    if bytes > VALUE_MAX_BYTES {
+        return Err(SelectionRefusal::TooLarge {
+            bytes,
+            limit: VALUE_MAX_BYTES,
+        });
+    }
+    schema
+        .validate(value)
+        .map_err(SelectionRefusal::InvalidSchema)
+}
+
 struct Contributions<'a> {
     canonical_schema: String,
     disagrees: bool,
-    setter_schema: Option<&'a Schema>,
+    setter: Option<(&'a Schema, &'a Arc<Kind>)>,
     ref_key: Option<RefKey>,
 }
 
@@ -343,13 +349,13 @@ fn reduce<'a>(
             let contributions = keys.entry(key).or_insert_with(|| Contributions {
                 canonical_schema: canonical.clone(),
                 disagrees: false,
-                setter_schema: None,
+                setter: None,
                 ref_key: None,
             });
             if setter {
                 let ref_key = RefKey::of_setter(kind);
-                if contributions.setter_schema.is_none() {
-                    contributions.setter_schema = Some(schema);
+                if contributions.setter.is_none() {
+                    contributions.setter = Some((schema, kind));
                     contributions.ref_key = ref_key;
                 } else if contributions.ref_key != ref_key {
                     contributions.ref_key = None;
@@ -360,11 +366,12 @@ fn reduce<'a>(
     }
     keys.into_iter()
         .map(|(key, facts)| {
-            let binding = match (facts.setter_schema, facts.disagrees) {
+            let binding = match (facts.setter, facts.disagrees) {
                 (None, _) => KeyFacts::NoSetter,
                 (Some(_), true) => KeyFacts::Disagrees,
-                (Some(schema), false) => KeyFacts::Agreed {
+                (Some((schema, setter)), false) => KeyFacts::Agreed {
                     schema,
+                    setter,
                     agreement: Agreement {
                         ref_key: (facts.canonical_schema == ref_schema)
                             .then_some(facts.ref_key)
@@ -530,6 +537,215 @@ impl SelectionStore {
             state.connections.clients.remove(&connection);
         }
     }
+
+    /// Starts a serialized S2 turn. Mark the scheduler before a panel-store-only mutation
+    /// too, if that mutation precedes this call. Seal after the last intake, then commit
+    /// immediately, before acting on any other source change.
+    pub fn scheduling_turn<'a>(
+        &'a mut self,
+        space: &'a SpaceId,
+        panels: &'a PanelStore,
+        scheduler: &'a mut Scheduler,
+    ) -> Option<SchedulingSelectionTurn<'a>> {
+        let token = scheduler.mark_selection_dirty(space)?;
+        let (reports, ready) = self.reconcile(space, panels, scheduler);
+        let ready = ready.ok();
+        let mut emptied = BTreeMap::new();
+        if let Some(turn) = &ready {
+            for report in &reports {
+                turn.record_empty(report.connection, &report.key, &mut emptied);
+            }
+        }
+        Some(SchedulingSelectionTurn {
+            token,
+            ready,
+            reports,
+            scheduler,
+            emptied,
+        })
+    }
+
+    /// Teardown removes view authority immediately, without waiting for a ready turn.
+    pub fn disconnect_scheduling(&mut self, scheduler: &mut Scheduler, connection: ConnectionId) {
+        scheduler.disconnect_selection(connection);
+        self.disconnect(connection);
+    }
+}
+
+/// The owned S1 handoff. Only a turn borrowing both sources can seal one.
+#[derive(Clone)]
+pub struct SelectionBatch {
+    pub(super) token: TurnToken,
+    pub(super) projection: Option<Projection>,
+    pub(super) reports: Vec<AutomaticClear>,
+}
+
+impl SelectionBatch {
+    #[cfg(feature = "test-support")]
+    pub fn turn_number(&self) -> u64 {
+        self.token.number()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Projection {
+    pub panels: BTreeMap<String, ProjectedPanel>,
+    pub bindings: SelectionBindings,
+}
+
+#[derive(Clone)]
+pub(super) struct ProjectedPanel {
+    pub incarnation: SelectionIncarnation,
+    pub revision: u64,
+    pub follows: Vec<String>,
+    pub clients: BTreeMap<ConnectionId, SelectionContext>,
+    pub emptied: BTreeSet<ConnectionId>,
+    explicit_reads: BTreeMap<String, (String, String)>,
+}
+
+impl ProjectedPanel {
+    pub(super) fn agrees(&self, reads: &[ManifestRead]) -> bool {
+        reads.iter().all(|read| match read {
+            ManifestRead::Default { key } => !self.explicit_reads.contains_key(key),
+            ManifestRead::Reference {
+                key, value, schema, ..
+            } => self
+                .explicit_reads
+                .get(key)
+                .is_some_and(|(pointer, canonical)| {
+                    pointer == value && *canonical == canonical_json(schema)
+                }),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SelectionBindings(BTreeMap<String, Arc<Kind>>);
+
+impl SelectionBindings {
+    pub(super) fn validate(
+        &self,
+        follows: &[String],
+        state: BTreeMap<String, Value>,
+        last: Option<String>,
+    ) -> Option<SelectionContext> {
+        if state.is_empty() || last.as_ref().is_some_and(|key| !state.contains_key(key)) {
+            return None;
+        }
+        for (key, value) in &state {
+            if value.is_null() || !follows.contains(key) {
+                return None;
+            }
+            let schema = self.0.get(key)?.selection()?.schema()?;
+            check_value(schema, value, canonical_json(value).len()).ok()?;
+        }
+        Some(SelectionContext { state, last })
+    }
+}
+
+pub struct SchedulingSelectionTurn<'a> {
+    token: TurnToken,
+    ready: Option<SelectionTurn<'a>>,
+    reports: Vec<AutomaticClear>,
+    scheduler: &'a Scheduler,
+    emptied: BTreeMap<String, BTreeSet<ConnectionId>>,
+}
+
+impl SchedulingSelectionTurn<'_> {
+    /// Unknown connections and not-loaded spaces cannot accept input.
+    pub fn apply(
+        &mut self,
+        connection: ConnectionId,
+        key: &str,
+        operation: SelectionOperation,
+    ) -> Option<SelectionOutcome> {
+        if !self.scheduler.selection_connected(connection) {
+            return None;
+        }
+        let clearing = matches!(
+            &operation,
+            SelectionOperation::Gesture(None) | SelectionOperation::Cleared { .. }
+        );
+        let turn = self.ready.as_mut()?;
+        let outcome = turn.apply(connection, key, operation);
+        if clearing
+            && matches!(
+                &outcome,
+                SelectionOutcome::Applied {
+                    value_changed: true,
+                    ..
+                }
+            )
+        {
+            turn.record_empty(connection, key, &mut self.emptied);
+        }
+        Some(outcome)
+    }
+
+    pub fn seal(self) -> SelectionBatch {
+        let projection = self.ready.map(|turn| Projection {
+            panels: turn
+                .panels
+                .iter()
+                .filter(|(_, panel)| panel.visible)
+                .map(|(id, panel)| {
+                    let follows = panel.follows();
+                    let clients = self
+                        .scheduler
+                        .selection_connections()
+                        .map(|connection| {
+                            let (values, last) = turn.held(connection, &follows);
+                            let state = values
+                                .into_iter()
+                                .map(|(key, value)| (key, value.value))
+                                .collect();
+                            (connection, SelectionContext { state, last })
+                        })
+                        .collect();
+                    (
+                        id.clone(),
+                        ProjectedPanel {
+                            incarnation: panel.incarnation,
+                            revision: panel.revision,
+                            follows,
+                            clients,
+                            emptied: self.emptied.get(id).cloned().unwrap_or_default(),
+                            explicit_reads: panel
+                                .kinds
+                                .explicit_reads()
+                                .filter_map(|kind| {
+                                    let selection = kind.selection()?;
+                                    Some((
+                                        selection.sets()?.to_owned(),
+                                        (
+                                            selection.value()?.to_owned(),
+                                            canonical_json(selection.schema()?.json()),
+                                        ),
+                                    ))
+                                })
+                                .collect(),
+                        },
+                    )
+                })
+                .collect(),
+            bindings: SelectionBindings(
+                turn.keys
+                    .iter()
+                    .filter_map(|(&key, facts)| match facts {
+                        KeyFacts::Agreed { setter, .. } => {
+                            Some((key.to_owned(), Arc::clone(setter)))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+        });
+        SelectionBatch {
+            token: self.token,
+            projection,
+            reports: self.reports,
+        }
+    }
 }
 
 /// Intake and projections for one space against the same accepted source state.
@@ -631,10 +847,23 @@ impl SelectionTurn<'_> {
             });
         }
         let follows = panel.follows();
+        let (values, last) = self.held(connection, &follows);
+        Ok(SelectionView {
+            follows,
+            values,
+            last,
+        })
+    }
+
+    fn held(
+        &self,
+        connection: ConnectionId,
+        follows: &[String],
+    ) -> (BTreeMap<String, NonNullSelectionValue>, Option<String>) {
         let mut values = BTreeMap::new();
         let mut latest = None;
         if let Some(client) = self.clients.get(&connection) {
-            for key in &follows {
+            for key in follows {
                 if let Some(held) = client.values.get(key) {
                     if let Some(rank) = held.rank {
                         if latest.as_ref().is_none_or(|(previous, _)| rank > *previous) {
@@ -645,10 +874,25 @@ impl SelectionTurn<'_> {
                 }
             }
         }
-        Ok(SelectionView {
-            follows,
-            values,
-            last: latest.map(|(_, key)| key),
-        })
+        (values, latest.map(|(_, key)| key))
+    }
+
+    fn record_empty(
+        &self,
+        connection: ConnectionId,
+        cleared_key: &str,
+        emptied: &mut BTreeMap<String, BTreeSet<ConnectionId>>,
+    ) {
+        let client = self.clients.get(&connection);
+        for (id, panel) in self.panels.iter().filter(|(_, panel)| panel.visible) {
+            let follows = panel.follows();
+            if follows.iter().any(|key| key == cleared_key)
+                && !follows
+                    .iter()
+                    .any(|key| client.is_some_and(|client| client.values.contains_key(key)))
+            {
+                emptied.entry(id.clone()).or_default().insert(connection);
+            }
+        }
     }
 }

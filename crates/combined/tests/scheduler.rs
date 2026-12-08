@@ -8,18 +8,23 @@ use std::sync::Arc;
 use combine_protocol::{HostId, PanelState, TermId};
 use combined::core::PluginPanelEntry;
 use combined::core::{
-    descriptor_hash, render, select, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, EventBus,
-    EventLimits, IdSource, ManifestRefusal, PluginPanelStatus, ProblemCode, ProjectOrder,
-    RefreshRefusal, ResultRefusal, RunOrder, RunOutcome, RunTicket, ScheduledResult, Scheduler,
-    SchedulerEffect, SchedulerLimits, SchedulerSettings, SchedulerTiming, UserApproval,
-    EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS,
-    SPEC_SPACE_RUNS,
+    descriptor_hash, render, select, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote,
+    ConnectionId, DependentCacheLimits, EventBus, EventLimits, IdSource, LastGoodMark,
+    ManifestRefusal, NonNullSelectionValue, PanelFolder, PanelRead, PanelStore, PanelTiming,
+    PluginPanelStatus, ProblemCode, ProjectOrder, RecordTypeRegistry, RefreshRefusal,
+    ResultRefusal, RunOrder, RunOutcome, RunTicket, ScheduledResult, Scheduler, SchedulerEffect,
+    SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectionOperation, SelectionStore,
+    TriggerEvent, UserApproval, EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX,
+    RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 use combined::model::{
-    ContentHash, EventCursor, Millis, Origin, PluginPanelFile, PluginRef, Provenance, Scope,
-    SpaceFile, SpaceId,
+    ContentHash, EventCursor, EventSource, Millis, Origin, PluginPanelFile, PluginRef, Provenance,
+    RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId, TrustFile, ValueApproval,
 };
-use combined::ports::{StoreError, StoreRevision, StoredFile, ENGINE_CONCURRENCY, LOADER_WORKERS};
+use combined::ports::{
+    DirListing, EntryKind, HostTrust, HostTrustSnapshot, ListedEntry, LoaderOutput, LoaderRun,
+    StoreError, StoreRevision, StoredFile, Trace, ENGINE_CONCURRENCY, LOADER_WORKERS,
+};
 use combined::testing::FixedHostTrust;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -39,6 +44,2071 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
     "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}}}}}}"#;
 
 const LOADER: &str = "export default function load(ctx) { return ctx.params; }";
+
+const SELECTION_PLUGIN: &str = r#"{
+ "version":1,"name":"focus","release":"1.0.0",
+ "kinds":["set-pr","set-issue","set-other","detail"],
+ "panels":{
+  "prs":{"title":"PRs","kind":"focus@1/set-pr","loader":"l.js"},
+  "issues":{"title":"Issues","kind":"focus@1/set-issue","loader":"l.js"},
+  "other":{"title":"Other","kind":"focus@1/set-other","loader":"l.js"},
+  "primary":{"title":"Detail","kind":"focus@1/detail","loader":"l.js","refresh":{"interval_secs":10}},
+  "external-detail":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/set-pr","catalog@1/tag"],"loader":"l.js",
+    "params":{"type":"object","additionalProperties":false,"properties":{"view":{"type":"string","x-combine-setting":"focus.view"}}}},
+  "both":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/set-pr","focus@1/set-issue"],"loader":"l.js"},
+  "issue-only":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/set-issue"],"loader":"l.js"},
+  "plain":{"title":"Plain","produces":"combine/issue@1","loader":"l.js"},
+  "list":{"title":"Issues","produces":"combine/issue@1","loader":"l.js","refresh":{"interval_secs":10}},
+  "listen":{"title":"Listen","produces":"combine/issue@1","loader":"l.js","refresh":{"on_event":[{"topic":"issue.*"},{"topic":"terminal.finished"}]}},
+  "exact":{"title":"Exact","produces":"combine/issue@1","loader":"l.js","refresh":{"on_event":[{"topic":"issue.refreshed"}]}}
+ }
+}"#;
+const SET_PR: &str = r#"{"version":1,"title":"PRs","record":"combine/log@1",
+ "selection":{"sets":"picked_pr","value":"/message","schema":{"type":"object"}},"view":{}}"#;
+const SET_ISSUE: &str = r#"{"version":1,"title":"Issues","record":"combine/log@1",
+ "selection":{"sets":"picked_issue","value":"/message","schema":{"type":"object"}},"view":{}}"#;
+const SET_OTHER: &str = r#"{"version":1,"title":"Other","record":"combine/log@1",
+ "selection":{"sets":"other","value":"/message","schema":{"type":"object"}},"view":{}}"#;
+const DETAIL: &str = r#"{"version":1,"title":"Detail","record":"combine/pull_request@1",
+ "selection":{"reads":"picked_pr"},"view":{}}"#;
+const CATALOG: &str = r#"{"version":1,"name":"catalog","release":"1.0.0","kinds":["tag"],
+ "panels":{"tags":{"title":"Tags","kind":"catalog@1/tag","loader":"l.js"}}}"#;
+const TAG: &str = r#"{"version":1,"title":"Tags","record":"combine/log@1",
+ "selection":{"sets":"picked_tag","value":"/message","schema":{"type":"object"}},"view":{}}"#;
+const A: ConnectionId = ConnectionId(1);
+const B: ConnectionId = ConnectionId(2);
+const C: ConnectionId = ConnectionId(3);
+
+fn install_focus(trust: &FixedHostTrust, loader: &str) -> String {
+    trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", SELECTION_PLUGIN),
+            ("l.js", loader),
+            ("kinds/set-pr.json", SET_PR),
+            ("kinds/set-issue.json", SET_ISSUE),
+            ("kinds/set-other.json", SET_OTHER),
+            ("kinds/detail.json", DETAIL),
+        ],
+    )
+}
+
+struct SelectionRig {
+    rig: Rig,
+    panels: PanelStore,
+    selections: SelectionStore,
+    registry: &'static RecordTypeRegistry,
+}
+
+impl SelectionRig {
+    fn new(settings: SchedulerSettings, cache: DependentCacheLimits) -> Self {
+        let mut rig = Rig::new(settings);
+        rig.sched = Scheduler::new_selection_aware(settings, cache);
+        install_focus(&rig.trust, LOADER);
+        rig.sync_trust();
+        let mut panels = PanelStore::new(PanelTiming::default());
+        panels.start(Millis(rig.now));
+        Self {
+            rig,
+            panels,
+            selections: SelectionStore::new().unwrap(),
+            registry: RecordTypeRegistry::shipped().unwrap(),
+        }
+    }
+
+    fn listing(&mut self, space: &SpaceId, entries: &[(&str, EntryKind)]) {
+        self.rig.sched.invalidate_selection(space);
+        self.panels.apply_listing(
+            space,
+            Ok(Some(DirListing {
+                entries: entries
+                    .iter()
+                    .map(|(id, kind)| ListedEntry {
+                        name: (*id).to_owned(),
+                        kind: *kind,
+                    })
+                    .collect(),
+                truncated: false,
+            })),
+            Millis(self.rig.now),
+        );
+    }
+
+    fn read(&mut self, space: &SpaceId, id: &str, kind: &str) {
+        self.rig.sched.invalidate_selection(space);
+        let panel = format!(r#"{{"version":1,"plugin":"focus@1/{kind}"}}"#);
+        self.panels.apply_read(
+            &PanelFolder::Workspace {
+                space: space.clone(),
+                panel: id.to_owned(),
+            },
+            PANEL_FILE,
+            PanelRead::Found {
+                hash: ContentHash(Sha256::digest(panel.as_bytes()).into()),
+                bytes: panel.into_bytes(),
+            },
+            Millis(self.rig.now),
+            &mut self.rig.ids,
+        );
+    }
+
+    fn load(&mut self, path: &str, entries: &[(&str, &str)]) -> SpaceId {
+        let space = self.rig.open(path);
+        self.panels.add_space(&space, Millis(self.rig.now));
+        self.listing(
+            &space,
+            &entries
+                .iter()
+                .map(|(id, _)| (*id, EntryKind::Directory))
+                .collect::<Vec<_>>(),
+        );
+        for (id, kind) in entries {
+            self.read(&space, id, kind);
+        }
+        self.rig.sched.set_panels(
+            &space,
+            self.panels.plugin_panels(&space),
+            Millis(self.rig.now),
+            self.rig.wall,
+        );
+        self.rig.approve_all();
+        self.panels.take_effects();
+        space
+    }
+
+    fn turn(
+        &mut self,
+        space: &SpaceId,
+        ops: Vec<(ConnectionId, &str, SelectionOperation)>,
+    ) -> Vec<combined::core::AutomaticClear> {
+        let mut turn = self
+            .selections
+            .scheduling_turn(space, &self.panels, &mut self.rig.sched)
+            .unwrap();
+        for (connection, key, operation) in ops {
+            assert!(matches!(
+                turn.apply(connection, key, operation),
+                Some(combined::core::SelectionOutcome::Applied { .. })
+            ));
+        }
+        let batch = turn.seal();
+        let reports = self
+            .rig
+            .sched
+            .apply_selection_turn(
+                batch,
+                Millis(self.rig.now),
+                Scheduler::publication_context(&mut self.rig.bus, self.rig.wall, &mut || {
+                    Some(self.rig.ids.take_id())
+                }),
+            )
+            .unwrap();
+        self.rig.step();
+        reports
+    }
+
+    fn finish(&mut self, order: &RunOrder, text: &str) {
+        let mut epoch = self.rig.ids.0;
+        self.finish_with_epoch(order, LoaderOutput::Returned(text.to_owned()), &mut || {
+            epoch += 1;
+            Some(epoch)
+        });
+        self.rig.ids.0 = epoch;
+    }
+
+    fn finish_with_epoch(
+        &mut self,
+        order: &RunOrder,
+        output: LoaderOutput,
+        reserve_epoch: &mut dyn FnMut() -> Option<u64>,
+    ) {
+        let completion = order.s2.as_ref().unwrap().validation.validate(
+            self.registry,
+            &LoaderRun {
+                output,
+                trace: Trace::default(),
+                finished_ms: self.rig.wall,
+                stream: None,
+            },
+        );
+        self.rig.sched.apply_run_with_events(
+            order.ticket,
+            completion,
+            Millis(self.rig.now),
+            Scheduler::publication_context(&mut self.rig.bus, self.rig.wall, reserve_epoch),
+        );
+        self.rig.step();
+    }
+
+    fn finish_setters(&mut self) {
+        for run in self.rig.take_runs() {
+            assert_eq!(run.descriptor.record_type.name(), "combine/log@1");
+            self.finish(&run, "[]");
+        }
+    }
+
+    fn result_id(&self, space: &SpaceId, panel: &str, id: ConnectionId) -> Option<u64> {
+        self.rig
+            .sched
+            .client_view(space, panel, id, Millis(self.rig.now))
+            .result_id()
+    }
+
+    fn only_run(&mut self) -> RunOrder {
+        let [run]: [RunOrder; 1] = self.rig.take_runs().try_into().expect("one dispatch");
+        run
+    }
+
+    fn refresh_client(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        connection: ConnectionId,
+    ) -> RunOrder {
+        self.rig
+            .sched
+            .refresh_for_connection(space, panel, connection, Millis(self.rig.now))
+            .unwrap();
+        self.rig.step();
+        self.only_run()
+    }
+
+    fn refresh_explicit(&mut self, space: &SpaceId, id: u64, last: Option<String>) -> RunOrder {
+        self.rig
+            .sched
+            .refresh_explicit(space, "detail", pr_state(id), last, Millis(self.rig.now))
+            .unwrap();
+        self.rig.step();
+        self.only_run()
+    }
+}
+
+fn picked_pr(id: u64) -> Value {
+    json!({"id": id, "project": "demo"})
+}
+
+fn gesture(value: Value) -> SelectionOperation {
+    SelectionOperation::Gesture(NonNullSelectionValue::from_json(value))
+}
+
+fn restore(value: Value) -> SelectionOperation {
+    SelectionOperation::Restore(NonNullSelectionValue::from_json(value).unwrap())
+}
+
+fn pr_state(id: u64) -> BTreeMap<String, Value> {
+    BTreeMap::from([("picked_pr".to_owned(), picked_pr(id))])
+}
+
+fn pr_last() -> Option<String> {
+    Some("picked_pr".to_owned())
+}
+
+fn run_state(run: &RunOrder) -> (&BTreeMap<String, Value>, Option<&str>) {
+    let selection = run.s2.as_ref().unwrap().selection.as_ref().unwrap();
+    (&selection.state, selection.last.as_deref())
+}
+
+fn record_ref(id: &str) -> Value {
+    json!({"backend":"github","site":"github.com","scope":"demo/example","id":id})
+}
+
+fn issue_record(reference: Value) -> Value {
+    json!({
+        "ref":reference, "title":"Issue", "state":"Open", "native_state":"open",
+        "url":"https://example.test/issue", "assignees":[], "labels":[],
+        "updated_at":"1970-01-01T00:00:00Z"
+    })
+}
+
+fn pull_request_record(id: &str) -> Value {
+    json!({
+        "ref":record_ref(id), "title":"Pull request", "state":"Open", "author":"user",
+        "url":"https://example.test/pr", "head":"topic", "base":"main",
+        "updated_at":"1970-01-01T00:00:00Z"
+    })
+}
+
+#[test]
+fn s2_background_independent() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("list", "list"), ("listener", "listen")]);
+    let runs = s.rig.take_runs();
+    assert_eq!(runs.len(), 2);
+    assert!(runs
+        .iter()
+        .all(|run| run.s2.as_ref().unwrap().selection.is_none()));
+    let list = runs.iter().find(|run| run.panel == "list").unwrap();
+    let listener = runs.iter().find(|run| run.panel == "listener").unwrap();
+    s.finish(list, "[]");
+    s.finish(listener, "[]");
+    assert!(s.rig.take_runs().is_empty());
+    assert!(s.rig.sched.last_good_id(&space, "list").is_some());
+    assert_eq!(
+        s.rig.sched.next_deadline(),
+        Some(Millis(s.rig.now + 10_000))
+    );
+    s.rig.sched.set_active(&Default::default());
+    s.rig.finished(&space);
+    s.rig.tick(20_000);
+    s.rig.pull();
+    assert!(s.rig.take_runs().is_empty());
+    assert_eq!(s.rig.sched.next_deadline(), None);
+    s.rig.refresh(&space, "listener").unwrap();
+    let manual = s.only_run();
+    assert!(
+        manual.trigger.is_none(),
+        "inactive spaces still allow manual requests"
+    );
+    s.finish(&manual, "[]");
+    s.rig.sched.set_active(&[space.clone()].into());
+    s.rig.pull();
+    s.rig.tick(20_000);
+    let runs = s.rig.take_runs();
+    assert_eq!(runs.len(), 2);
+    assert!(runs
+        .iter()
+        .any(|run| run.panel == "list" && run.trigger.is_none()));
+    assert!(runs.iter().any(|run| run.panel == "listener"
+        && run
+            .trigger
+            .as_ref()
+            .is_some_and(|trigger| trigger.topic == "terminal.finished")));
+}
+
+#[test]
+fn s2_background_connected() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    assert!(s.rig.sched.connect_selection(A));
+    assert!(s.rig.sched.connect_selection(B));
+    let space = s.rig.open("/work/a");
+    s.turn(&space, vec![]);
+    assert_eq!(
+        format!(
+            "{:?}",
+            s.rig
+                .sched
+                .client_view(&space, "detail", A, Millis(s.rig.now))
+        ),
+        "NotReady"
+    );
+    s.load(
+        "/work/a",
+        &[
+            ("selector", "prs"),
+            ("issue-selector", "issues"),
+            ("detail", "primary"),
+            ("both", "both"),
+            ("issue-only", "issue-only"),
+        ],
+    );
+    s.finish_setters();
+    s.turn(&space, vec![]);
+    let empty = s
+        .rig
+        .sched
+        .client_view(&space, "detail", A, Millis(s.rig.now));
+    assert!(empty.is_empty());
+    assert_eq!(empty.generation(), None);
+    assert_eq!(s.rig.sched.next_deadline(), None);
+    s.turn(
+        &space,
+        vec![
+            (A, "picked_pr", gesture(picked_pr(123))),
+            (B, "picked_issue", gesture(json!({"id":456}))),
+        ],
+    );
+    let mut runs = s.rig.take_runs();
+    assert_eq!(runs.len(), 3); // Both followers for B, plus one for A; the space permit cap holds the fourth.
+    let first = runs.remove(0);
+    s.finish(&first, "[]");
+    runs.push(s.only_run());
+    runs.push(first);
+    assert_eq!(runs.iter().filter(|run| run.panel == "both").count(), 2);
+    assert_eq!(
+        runs.iter()
+            .filter(|run| run.panel == "detail")
+            .map(run_state)
+            .collect::<Vec<_>>(),
+        [(&pr_state(123), Some("picked_pr"))]
+    );
+    let issue = runs.iter().find(|run| run.panel == "issue-only").unwrap();
+    assert_eq!(
+        run_state(issue),
+        (
+            &BTreeMap::from([("picked_issue".to_owned(), json!({"id":456}))]),
+            Some("picked_issue")
+        )
+    );
+    assert!(s.rig.sched.panel_generation(&space, "detail").is_none());
+    assert!(s.rig.status(&space, "detail").run.is_none());
+}
+
+#[test]
+fn s2_background_disconnected() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    assert!(s.rig.sched.connect_selection(B));
+    s.turn(
+        &space,
+        vec![
+            (A, "picked_pr", restore(picked_pr(123))),
+            (B, "picked_pr", restore(picked_pr(456))),
+        ],
+    );
+    let runs = s.rig.take_runs();
+    s.finish(&runs[0], "[ ]");
+    s.finish(&runs[1], "[]");
+    let old_id = s.result_id(&space, "detail", A).unwrap();
+    let sibling = s.result_id(&space, "detail", B).unwrap();
+    let late = s.refresh_client(&space, "detail", A);
+    s.selections.disconnect_scheduling(&mut s.rig.sched, A);
+    assert!(!s.rig.sched.connect_selection(A));
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, old_id)
+        .is_err());
+    s.turn(&space, vec![]);
+    assert!(s.rig.cancels().contains(&late.ticket));
+    s.finish(&late, "[]");
+    assert_eq!(s.rig.bus.ring_len(&space), 2);
+    assert_eq!(s.result_id(&space, "detail", B), Some(sibling));
+    let still_running = s.refresh_client(&space, "detail", B);
+    s.finish(&still_running, "[]");
+    assert!(s.rig.sched.connect_selection(C));
+    s.turn(&space, vec![]);
+    assert!(s.rig.take_runs().is_empty());
+    assert_eq!(s.result_id(&space, "detail", C), None);
+    s.turn(&space, vec![(C, "picked_pr", restore(picked_pr(123)))]);
+    let fresh = s.only_run();
+    assert!(fresh.generation > late.generation);
+    assert_eq!(run_state(&fresh), (&pr_state(123), None));
+    assert_eq!(s.result_id(&space, "detail", C), Some(old_id));
+    let view = s
+        .rig
+        .sched
+        .client_view(&space, "detail", C, Millis(s.rig.now));
+    assert_eq!(view.generation(), Some(fresh.generation));
+    assert_eq!(
+        view.status().unwrap().last_good.as_ref().unwrap().mark,
+        LastGoodMark::Stale
+    );
+    assert!(view.status().unwrap().last.is_none());
+    assert_eq!(
+        s.rig.bus.ring_len(&space),
+        3,
+        "reusing a retained result is not a publication"
+    );
+    s.finish(&fresh, "[]");
+    assert_ne!(s.result_id(&space, "detail", C), Some(old_id));
+    assert_eq!(s.rig.bus.ring_len(&space), 4);
+    let other = ConnectionId(4);
+    assert!(s.rig.sched.connect_selection(other));
+    s.turn(&space, vec![(other, "picked_pr", restore(picked_pr(77)))]);
+    assert_eq!(s.result_id(&space, "detail", other), None);
+    assert_eq!(run_state(&s.only_run()), (&pr_state(77), None));
+}
+
+#[test]
+fn s2_background_agent_explicit() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    let now = Millis(s.rig.now);
+    assert!(matches!(
+        s.rig.refresh(&space, "detail"),
+        Err(RefreshRefusal::InvalidParams(_))
+    ));
+    assert!(s
+        .rig
+        .sched
+        .refresh_explicit(&space, "detail", pr_state(1), None, now)
+        .is_err());
+    s.turn(&space, vec![]);
+    for state in [
+        BTreeMap::new(),
+        BTreeMap::from([("picked_pr".to_owned(), Value::Null)]),
+        BTreeMap::from([("picked_pr".to_owned(), json!(1))]),
+        BTreeMap::from([("picked_pr".to_owned(), json!({"id":"a".repeat(4096)}))]),
+        BTreeMap::from([("picked_issue".to_owned(), json!({"id":1}))]),
+    ] {
+        assert!(s
+            .rig
+            .sched
+            .refresh_explicit(&space, "detail", state, None, now)
+            .is_err());
+    }
+    assert!(s
+        .rig
+        .sched
+        .refresh_explicit(
+            &space,
+            "detail",
+            pr_state(1),
+            Some("picked_issue".to_owned()),
+            now
+        )
+        .is_err());
+    let run = s.refresh_explicit(&space, 1, pr_last());
+    assert_eq!(run_state(&run), (&pr_state(1), Some("picked_pr")));
+    assert_eq!(
+        format!(
+            "{:?}",
+            s.rig
+                .sched
+                .refresh_explicit(&space, "detail", pr_state(2), None, now)
+                .unwrap_err()
+        ),
+        "Busy"
+    );
+    s.finish(&run, "[]");
+    let run = s.refresh_explicit(&space, 2, None);
+    assert_eq!(run_state(&run), (&pr_state(2), None));
+    s.finish(&run, "[]");
+    assert_eq!(s.rig.sched.next_deadline(), None);
+    s.rig.tick(100_000);
+    assert!(s.rig.take_runs().is_empty());
+}
+
+#[test]
+fn s2_explicit_status_uses_matching_input_across_audiences() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let client = s.only_run();
+    let check = |s: &SelectionRig, generation, outcome| {
+        let status = s
+            .rig
+            .sched
+            .explicit_status(&space, "detail", pr_state(123), None)
+            .unwrap();
+        let (actual, last) = status.attempt().unwrap();
+        assert_eq!(actual, generation);
+        assert_eq!(last.map(|last| last.outcome), outcome);
+        status
+    };
+    check(&s, client.generation, None);
+    assert!(s
+        .rig
+        .sched
+        .explicit_status(&space, "detail", pr_state(999), None)
+        .is_err());
+    s.finish(&client, "[ ]");
+    check(&s, client.generation, Some(RunOutcome::Ok));
+    assert!(s.rig.take_runs().is_empty());
+    assert!(
+        matches!(
+            s.rig.refresh(&space, "detail"),
+            Err(RefreshRefusal::InvalidParams(_))
+        ),
+        "an input-less agent refresh must not borrow the client's selection"
+    );
+    assert!(s.rig.take_runs().is_empty());
+    check(&s, client.generation, Some(RunOutcome::Ok));
+    let client_id = s.result_id(&space, "detail", A).unwrap();
+    assert!(s
+        .rig
+        .sched
+        .explicit_result(&space, "detail", pr_state(123), None, client_id)
+        .is_ok());
+    let explicit = s.refresh_explicit(&space, 123, None);
+    check(&s, explicit.generation, None);
+    let before = s.rig.bus.head(&space).unwrap();
+    let partial_pr = pull_request_record("789");
+    s.finish(
+        &explicit,
+        &json!({
+            "type": "combine/pull_request@1", "records": [partial_pr],
+            "as_of": "1970-01-01T00:00:02.6+00:00",
+            "errors": [{"source":"example","code":"source_failed","message":"unavailable"}]
+        })
+        .to_string(),
+    );
+    check(&s, explicit.generation, Some(RunOutcome::Partial));
+    assert_eq!(s.result_id(&space, "detail", A), Some(client_id));
+    assert!(s
+        .rig
+        .sched
+        .retained_client_result(&space, "detail", A, client_id + 1)
+        .is_ok());
+    let cursor = s.rig.bus.head(&space).unwrap();
+    assert_eq!(cursor.seq, before.seq + 1);
+    let event = s.rig.bus.event(&space, cursor.seq).unwrap();
+    assert_eq!(event.topic, "pull_request.refreshed");
+    assert_eq!(event.v, 1);
+    assert_eq!(event.source, EventSource::Daemon);
+    assert_eq!(event.provenance, Provenance::Automatic);
+    assert_eq!(event.cause, None);
+    assert_eq!(
+        serde_json::from_str::<Value>(&event.payload).unwrap(),
+        json!({
+            "panel": "detail", "count": 1, "as_of": "1970-01-01T00:00:02.600+00:00",
+            "refs": [partial_pr["ref"]], "truncated": false
+        })
+    );
+    let client = s.refresh_client(&space, "detail", A);
+    s.finish(&client, "not JSON");
+    let failed = check(&s, client.generation, Some(RunOutcome::Failed));
+    let last = failed.attempt().unwrap().1.unwrap();
+    assert_eq!(last.code.as_deref(), Some("invalid_output"));
+    assert_eq!(last.message.as_deref(), Some("the result isn't valid JSON"));
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(456)))]);
+    check(&s, explicit.generation, Some(RunOutcome::Partial));
+
+    // Leaving a panel's live audience discards its attempt, but not its retained outcome.
+    let other = s.load("/work/b", &[("selector", "prs"), ("detail", "primary")]);
+    // The earlier client run is already pulled out of the effect list.
+    let mut outstanding = s.rig.take_runs();
+    outstanding.retain(|run| {
+        if run.space == other {
+            s.finish(run, "[]");
+            false
+        } else {
+            true
+        }
+    });
+    s.turn(&other, vec![(A, "picked_pr", restore(picked_pr(42)))]);
+    let run = s.only_run();
+    s.finish(&run, "[]");
+    let retained = s.result_id(&other, "detail", A).unwrap();
+    s.selections.disconnect_scheduling(&mut s.rig.sched, A);
+    s.turn(&other, vec![]);
+    assert_eq!(
+        s.rig
+            .sched
+            .explicit_status(&other, "detail", pr_state(42), None)
+            .unwrap()
+            .retained(),
+        Some((retained, RunOutcome::Ok))
+    );
+
+    assert!(s.rig.sched.connect_selection(B));
+    s.turn(&space, vec![(B, "picked_pr", restore(picked_pr(123)))]);
+    assert_eq!(
+        s.result_id(&space, "detail", B),
+        Some(client_id + 1),
+        "newest matching result came from explicit work"
+    );
+}
+
+#[test]
+fn s2_late_pr_cannot_replace_current_client_result() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(123)))]);
+    let old = s.only_run();
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(456)))]);
+    let current = s.only_run();
+    assert!(current.generation > old.generation);
+    assert_eq!(run_state(&old), (&pr_state(123), Some("picked_pr")));
+    assert_eq!(run_state(&current), (&pr_state(456), Some("picked_pr")));
+    assert!(s.rig.cancels().contains(&old.ticket));
+    let pr456 = json!([pull_request_record("456")]).to_string();
+    s.finish(&current, &pr456);
+    let view = s
+        .rig
+        .sched
+        .client_view(&space, "detail", A, Millis(s.rig.now));
+    let id = view.result_id().unwrap();
+    let head = s.rig.bus.head(&space);
+    let deadline = s.rig.sched.next_deadline();
+    s.finish(&old, &json!([pull_request_record("123")]).to_string());
+    s.finish(&current, "[]");
+    s.rig.busy(&old);
+    assert_eq!(
+        s.rig
+            .sched
+            .current_client_result(&space, "detail", A, id)
+            .unwrap()
+            .text
+            .as_ref(),
+        pr456
+    );
+    assert_eq!(
+        s.rig
+            .sched
+            .client_view(&space, "detail", A, Millis(s.rig.now)),
+        view
+    );
+    assert_eq!(s.rig.sched.next_deadline(), deadline);
+    assert_eq!(s.rig.bus.head(&space), head);
+    assert!(s
+        .rig
+        .sched
+        .explicit_status(&space, "detail", pr_state(123), pr_last())
+        .is_err());
+    assert!(s.rig.take_runs().is_empty());
+}
+
+#[test]
+fn s2_two_followed_keys_and_last() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load(
+        "/work/a",
+        &[
+            ("prs", "prs"),
+            ("issues", "issues"),
+            ("other", "other"),
+            ("detail", "both"),
+        ],
+    );
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    let issue = json!({"id":"7", "weight":1.0});
+    s.turn(&space, vec![(A, "picked_issue", restore(issue.clone()))]);
+    let initial = s.only_run();
+    assert_eq!(run_state(&initial).1, None, "restore cannot rank a key");
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(123)))]);
+    let both = s.only_run();
+    assert_eq!(run_state(&both).0.len(), 2);
+    assert_eq!(run_state(&both).1, Some("picked_pr"));
+    s.turn(&space, vec![(A, "picked_issue", gesture(issue.clone()))]);
+    let last_only = s.only_run();
+    assert_eq!(run_state(&last_only).0, run_state(&both).0);
+    assert_eq!(run_state(&last_only).1, Some("picked_issue"));
+    s.finish(&initial, "[]");
+    s.finish(&both, "[]");
+    s.finish(&last_only, "[]");
+    s.turn(
+        &space,
+        vec![
+            (A, "other", gesture(json!({"id":"unused"}))),
+            (
+                A,
+                "picked_issue",
+                gesture(serde_json::from_str(r#"{"weight":1e0,"id":"7"}"#).unwrap()),
+            ),
+        ],
+    );
+    assert!(
+        s.rig.take_runs().is_empty(),
+        "only canonical followed values and last matter"
+    );
+    let issue_update = json!({"id":"8", "weight":1.0});
+    s.turn(
+        &space,
+        vec![(A, "picked_issue", gesture(issue_update.clone()))],
+    );
+    let changed_issue = s.only_run();
+    let mut expected = pr_state(123);
+    expected.insert("picked_issue".to_owned(), issue_update.clone());
+    assert_eq!(run_state(&changed_issue), (&expected, Some("picked_issue")));
+    s.finish(&changed_issue, "[]");
+    // In the same turn, reaffirm the issue so that only the PR changes in the sealed snapshot.
+    s.turn(
+        &space,
+        vec![
+            (A, "picked_pr", gesture(picked_pr(456))),
+            (A, "picked_issue", gesture(issue_update)),
+        ],
+    );
+    let changed_pr = s.only_run();
+    assert!(changed_pr.generation > changed_issue.generation);
+    s.turn(&space, vec![(A, "picked_issue", gesture(Value::Null))]);
+    let partial_clear = s.only_run();
+    assert_eq!(
+        run_state(&partial_clear),
+        (&pr_state(456), Some("picked_pr"))
+    );
+    expected.insert("picked_pr".to_owned(), picked_pr(456));
+    assert_eq!(run_state(&changed_pr), (&expected, Some("picked_issue")));
+    assert_eq!(
+        run_state(&both).0["picked_issue"],
+        issue,
+        "old orders own their input"
+    );
+}
+
+#[test]
+fn s2_clear_withdraws_without_replacement() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    for clear in [
+        Some(gesture(Value::Null)),
+        Some(SelectionOperation::Cleared {
+            expected: NonNullSelectionValue::from_json(picked_pr(123)).unwrap(),
+        }),
+        None,
+    ] {
+        s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(123)))]);
+        let baseline = s.only_run();
+        s.finish(&baseline, "[]");
+        let previous = s.result_id(&space, "detail", A).unwrap();
+        let late = s.refresh_client(&space, "detail", A);
+        let head = s.rig.bus.head(&space);
+        let automatic = clear.is_none();
+        let ops = if let Some(op) = clear {
+            vec![(A, "picked_pr", op)]
+        } else {
+            // The authoritative listing loses the setter. The follower's file and scheduler
+            // revision are unchanged; the S1 reduction still clears its held value.
+            s.listing(&space, &[("detail", EntryKind::Directory)]);
+            Vec::new()
+        };
+        let reports = s.turn(&space, ops);
+        assert_eq!(reports.len(), usize::from(automatic));
+        if let Some(report) = reports.first() {
+            assert_eq!(report.connection, A);
+            assert_eq!(report.key, "picked_pr");
+        }
+        let view = s
+            .rig
+            .sched
+            .client_view(&space, "detail", A, Millis(s.rig.now));
+        assert!(view.generation().unwrap() > late.generation);
+        assert!(view.status().is_none());
+        assert_eq!(view.result_id(), None);
+        assert!(s
+            .rig
+            .sched
+            .current_client_result(&space, "detail", A, previous)
+            .is_err());
+        assert!(s
+            .rig
+            .sched
+            .retained_client_result(&space, "detail", A, previous)
+            .is_err());
+        assert!(s.rig.cancels().contains(&late.ticket));
+        s.finish(&late, "[]");
+        assert!(s.rig.take_runs().is_empty());
+        assert_eq!(s.rig.bus.head(&space), head);
+        assert_eq!(s.rig.sched.next_deadline(), None);
+    }
+}
+
+#[test]
+fn s2_clear_fences_even_if_the_same_turn_restores_the_same_input() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let stale = s.only_run();
+    s.rig.sched.invalidate_selection(&space);
+    s.finish(&stale, "[ ]");
+    s.turn(
+        &space,
+        vec![
+            (A, "picked_pr", gesture(Value::Null)),
+            (A, "picked_pr", restore(picked_pr(123))),
+        ],
+    );
+    let fresh = s.only_run();
+    assert_eq!(run_state(&fresh), run_state(&stale));
+    assert!(fresh.generation > stale.generation);
+    assert_eq!(s.rig.bus.head(&space), None);
+    assert_eq!(s.result_id(&space, "detail", A), None);
+    s.finish(&fresh, "[]");
+    assert_eq!(s.rig.bus.ring_len(&space), 1);
+}
+
+#[test]
+fn s2_dependent_cache_evicts_deterministically() {
+    let mut s = SelectionRig::new(
+        spec(),
+        DependentCacheLimits {
+            max_bytes: 1_400,
+            max_entries: 2,
+        },
+    );
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let first = s.only_run();
+    s.finish(&first, "[]");
+    let first_id = s.result_id(&space, "detail", A).unwrap();
+    let second = s.refresh_explicit(&space, 123, None);
+    s.finish(&second, "[ ]");
+    let second_id = first_id + 1;
+    for connection in [B, C] {
+        assert!(s.rig.sched.connect_selection(connection));
+    }
+    s.turn(
+        &space,
+        vec![
+            (B, "picked_pr", restore(picked_pr(123))),
+            (C, "picked_pr", restore(picked_pr(123))),
+        ],
+    );
+    let hits = s.rig.take_runs();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(s.result_id(&space, "detail", A), Some(first_id));
+    assert_eq!(s.result_id(&space, "detail", B), Some(second_id));
+    assert_eq!(s.result_id(&space, "detail", C), Some(second_id));
+    assert_eq!(s.rig.bus.ring_len(&space), 2);
+    let oversized = s.refresh_client(&space, "detail", A);
+    s.finish(&oversized, &format!("[{}]", " ".repeat(1_400)));
+    assert_eq!(s.result_id(&space, "detail", A), Some(first_id));
+    assert_eq!(s.result_id(&space, "detail", B), Some(second_id));
+    assert_eq!(s.rig.bus.ring_len(&space), 2);
+    let third = s.refresh_client(&space, "detail", A);
+    s.finish(&third, "[]");
+    let third_id = s.result_id(&space, "detail", A).unwrap();
+    assert_eq!(
+        third_id,
+        second_id + 1,
+        "refused work did not reserve an ID"
+    );
+    assert!(
+        s.rig
+            .sched
+            .retained_client_result(&space, "detail", B, first_id)
+            .is_err(),
+        "completion tie evicts the lowest ID first"
+    );
+    assert_eq!(s.result_id(&space, "detail", B), Some(second_id));
+    assert_eq!(s.result_id(&space, "detail", C), Some(second_id));
+    let fourth = s.refresh_client(&space, "detail", A);
+    s.finish(&fourth, "[]");
+    assert_eq!(s.result_id(&space, "detail", B), None);
+    assert_eq!(s.result_id(&space, "detail", C), None);
+    assert_eq!(s.result_id(&space, "detail", A), Some(third_id + 1));
+    assert_eq!(s.rig.bus.ring_len(&space), 4);
+    s.finish(&hits[0], "[]");
+    assert_eq!(s.result_id(&space, "detail", B), Some(third_id + 2));
+    assert_eq!(s.result_id(&space, "detail", C), None);
+    assert_eq!(s.rig.bus.ring_len(&space), 5);
+
+    let mut zero = SelectionRig::new(
+        spec(),
+        DependentCacheLimits {
+            max_entries: 0,
+            ..DependentCacheLimits::default()
+        },
+    );
+    let space = zero.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    zero.finish_setters();
+    zero.turn(&space, vec![]);
+    let run = zero.refresh_explicit(&space, 123, None);
+    zero.finish_with_epoch(&run, LoaderOutput::Returned("[]".to_owned()), &mut || {
+        panic!("unretainable work asked for an epoch")
+    });
+    let attempt = zero
+        .rig
+        .sched
+        .explicit_status(&space, "detail", pr_state(123), None)
+        .unwrap();
+    assert_eq!(
+        attempt.attempt().unwrap().1.unwrap().code.as_deref(),
+        Some("result_unavailable")
+    );
+    assert_eq!(zero.rig.bus.head(&space), None);
+}
+
+#[test]
+fn s2_turn_freshness_and_terminal_ownership() {
+    let mut s = SelectionRig::new(limits(3, 3, 1), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    for id in [A, B, C] {
+        assert!(s.rig.sched.connect_selection(id));
+    }
+    s.turn(
+        &space,
+        vec![
+            (A, "picked_pr", restore(picked_pr(123))),
+            (B, "picked_pr", restore(picked_pr(456))),
+            (C, "picked_pr", restore(picked_pr(789))),
+        ],
+    );
+    let replies = s.rig.take_runs();
+    assert_eq!(replies.len(), 3);
+    let stale = s
+        .selections
+        .scheduling_turn(&space, &s.panels, &mut s.rig.sched)
+        .unwrap()
+        .seal();
+    s.rig.sched.invalidate_selection(&space);
+    s.finish(&replies[0], "[]");
+    s.rig.skip(&replies[1]);
+    s.rig.busy(&replies[2]);
+    s.rig.skip(&replies[0]); // the first reply wins
+    s.rig.busy(&replies[1]);
+    s.finish(&replies[2], "[]");
+    assert_eq!(s.rig.bus.head(&space), None);
+    assert!(
+        s.rig.cancels().is_empty(),
+        "workers that already replied are not cancelled"
+    );
+    let independent = s.load("/work/b", &[("independent", "list")]);
+    assert!(
+        s.rig.take_runs().is_empty(),
+        "stored terminal replies still hold admission"
+    );
+    assert_eq!(
+        s.rig.sched.next_deadline(),
+        None,
+        "dirty replies have not armed backoff or interval"
+    );
+    let next = s
+        .selections
+        .scheduling_turn(&space, &s.panels, &mut s.rig.sched)
+        .unwrap()
+        .seal();
+    let replied_at = s.rig.now;
+    s.rig.now += 400;
+    let clock = Millis(s.rig.now);
+    let try_turn = |scheduler: &mut Scheduler, batch, bus: &mut EventBus| {
+        scheduler.apply_selection_turn(
+            batch,
+            clock,
+            Scheduler::publication_context(bus, 5_000_000, &mut || Some(91)),
+        )
+    };
+    let mut wrong = Scheduler::new_selection_aware(spec(), DependentCacheLimits::default());
+    wrong.add_space(&space);
+    wrong.seed_selection_counters(&space, next.turn_number(), 0);
+    assert!(try_turn(&mut wrong, next.clone(), &mut s.rig.bus).is_none());
+    assert!(try_turn(&mut s.rig.sched, stale, &mut s.rig.bus).is_none());
+    assert_eq!(
+        try_turn(&mut s.rig.sched, next.clone(), &mut s.rig.bus).unwrap(),
+        []
+    );
+    assert!(try_turn(&mut s.rig.sched, next, &mut s.rig.bus).is_none());
+    s.rig.step();
+    assert_eq!(s.rig.bus.ring_len(&space), 1);
+    assert_eq!(
+        s.rig.sched.next_deadline(),
+        Some(Millis(replied_at + 1_000))
+    );
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.tick(replied_at + 1_000);
+    let runs = s.rig.take_runs();
+    assert_eq!(runs.len(), 3);
+    assert!(runs.iter().any(|run| run.space == independent));
+    assert!(runs
+        .iter()
+        .any(|run| run.generation == replies[1].generation));
+    assert!(runs
+        .iter()
+        .any(|run| run.generation == replies[2].generation));
+    for run in &runs {
+        s.finish(run, "[]");
+    }
+    let original = s.result_id(&space, "detail", A).unwrap();
+    let old = s.refresh_client(&space, "detail", A);
+    let revision = s.rig.status(&space, "detail").revision;
+    s.listing(&space, &[("selector", EntryKind::Directory)]);
+    s.turn(&space, vec![]);
+    assert_eq!(s.result_id(&space, "detail", A), None);
+    s.listing(
+        &space,
+        &[
+            ("selector", EntryKind::Directory),
+            ("detail", EntryKind::Directory),
+        ],
+    );
+    s.read(&space, "detail", "primary");
+    s.turn(&space, vec![]);
+    assert_eq!(s.rig.status(&space, "detail").revision, revision);
+    let fresh = s.rig.take_runs();
+    assert_eq!(
+        fresh.len(),
+        2,
+        "the old admission still holds one space permit"
+    );
+    assert!(fresh.iter().all(|run| run.generation > old.generation));
+    assert_eq!(
+        s.result_id(&space, "detail", A),
+        Some(original),
+        "same input can redraw after a new membership episode"
+    );
+    let before = s.rig.bus.head(&space);
+    s.finish(&old, "[]");
+    assert_eq!(s.rig.bus.head(&space), before);
+    assert_eq!(s.rig.take_runs().len(), 1);
+}
+
+#[test]
+fn s2_selection_holds_revision_and_binding_drift() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load(
+        "/work/a",
+        &[("prs", "prs"), ("issues", "issues"), ("detail", "primary")],
+    );
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let old = s.only_run();
+    let authentic = s.panels.plugin_panels(&space);
+    let mut revision_drift = authentic.clone();
+    revision_drift
+        .iter_mut()
+        .find(|panel| panel.id == "detail")
+        .unwrap()
+        .revision += 1;
+    s.rig
+        .sched
+        .set_panels(&space, revision_drift, Millis(s.rig.now), s.rig.wall);
+    s.finish(&old, "[]");
+    s.turn(&space, vec![]);
+    assert!(s.rig.take_runs().is_empty());
+    assert_eq!(s.rig.bus.head(&space), None);
+    let mut binding_drift = authentic.clone();
+    binding_drift
+        .iter_mut()
+        .find(|panel| panel.id == "detail")
+        .unwrap()
+        .file
+        .reference = PluginRef::parse("focus@1/both").unwrap();
+    s.rig
+        .sched
+        .set_panels(&space, binding_drift, Millis(s.rig.now), s.rig.wall);
+    s.rig.approve_all();
+    s.turn(&space, vec![]);
+    assert!(s.rig.take_runs().is_empty());
+    assert!(s
+        .rig
+        .sched
+        .refresh_explicit(&space, "detail", pr_state(123), None, Millis(s.rig.now))
+        .is_err());
+    s.rig
+        .sched
+        .set_panels(&space, authentic, Millis(s.rig.now), s.rig.wall);
+    s.turn(&space, vec![]);
+    let fresh = s.only_run();
+    assert!(fresh.generation > old.generation);
+    assert_eq!(run_state(&fresh), run_state(&old));
+}
+
+#[test]
+fn s2_reader_to_shared_waits_for_agreement() {
+    for next_type in ["plain", "listen"] {
+        let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+        let space = s.load(
+            "/work/a",
+            &[
+                ("selector", "prs"),
+                ("detail", "primary"),
+                ("stable", next_type),
+            ],
+        );
+        for run in s.rig.take_runs() {
+            s.finish(&run, "[]");
+        }
+        assert!(s.rig.sched.connect_selection(A));
+        s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+        let dependent = s.only_run();
+        s.finish(&dependent, "[]");
+
+        let mut candidate = s.panels.plugin_panels(&space);
+        candidate
+            .iter_mut()
+            .find(|panel| panel.id == "detail")
+            .unwrap()
+            .file
+            .reference = PluginRef::parse(&format!("focus@1/{next_type}")).unwrap();
+        s.rig
+            .sched
+            .set_panels(&space, candidate, Millis(s.rig.now), s.rig.wall);
+        s.rig.step();
+        assert!(
+            s.rig.take_runs().is_empty(),
+            "the K2 no-reads observation must not dispatch shared work before S1"
+        );
+        s.turn(&space, vec![]);
+        assert!(
+            s.rig.take_runs().is_empty(),
+            "the current S1 member still follows picked_pr"
+        );
+
+        s.rig.sched.invalidate_selection(&space);
+        if next_type == "listen" {
+            s.rig.finished(&space);
+            s.rig.pull();
+        } else {
+            s.rig.refresh(&space, "stable").unwrap();
+        }
+        let stable = s.only_run();
+        assert_eq!(stable.panel, "stable");
+        if next_type == "listen" {
+            assert_eq!(stable.trigger.as_ref().unwrap().topic, "terminal.finished");
+        }
+        s.finish(&stable, "[]");
+        assert!(s.rig.take_runs().is_empty());
+
+        let now = Millis(s.rig.now);
+        s.panels
+            .apply_change(&space, "panels/detail/panel.json", now);
+        s.rig.now += PanelTiming::default().debounce_ms;
+        s.panels.tick(Millis(s.rig.now), s.rig.wall);
+        s.read(&space, "detail", next_type);
+        s.rig.sched.set_panels(
+            &space,
+            s.panels.plugin_panels(&space),
+            Millis(s.rig.now),
+            s.rig.wall,
+        );
+        s.rig.step();
+        assert!(
+            s.rig.take_runs().is_empty(),
+            "even an agreeing source needs a sealed turn"
+        );
+        s.turn(&space, vec![]);
+        let shared = s.only_run();
+        assert_eq!(shared.panel, "detail");
+        assert!(shared.generation > dependent.generation);
+        assert!(shared.s2.unwrap().selection.is_none());
+    }
+}
+
+fn external_reader() -> (SelectionRig, SpaceId) {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    s.rig.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", CATALOG),
+            ("l.js", LOADER),
+            ("kinds/tag.json", TAG),
+        ],
+    );
+    s.rig.sync_trust();
+    let space = s.load(
+        "/work/a",
+        &[("selector", "prs"), ("detail", "external-detail")],
+    );
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    (s, space)
+}
+
+fn missing_kind_reader() -> (SelectionRig, SpaceId, HostTrustSnapshot, RunOrder, u64) {
+    let (mut s, space) = external_reader();
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let run = s.only_run();
+    assert_eq!(run_state(&run), (&pr_state(123), None));
+    s.finish(&run, "[]");
+    let id = s.result_id(&space, "detail", A).unwrap();
+    assert!(s
+        .rig
+        .sched
+        .retained_client_result(&space, "detail", A, id)
+        .is_ok());
+    let late = s.refresh_client(&space, "detail", A);
+    let repair = s.rig.trust.current();
+    s.rig.trust.uninstall(&Scope::Host, "catalog");
+    s.rig.sync_trust();
+    assert!(
+        s.turn(&space, vec![]).is_empty(),
+        "the still-present PR setter did not lose agreement"
+    );
+    assert_eq!(
+        s.rig.status(&space, "detail").problem.unwrap().code,
+        ProblemCode::KindMissing
+    );
+    let view = s
+        .rig
+        .sched
+        .client_view(&space, "detail", A, Millis(s.rig.now));
+    assert_eq!(view.result_id(), Some(id));
+    assert_eq!(
+        view.status().unwrap().last_good.as_ref().unwrap().mark,
+        LastGoodMark::Failed
+    );
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, id)
+        .is_ok());
+    (s, space, repair, late, id)
+}
+
+fn trust_without_values(file: &TrustFile, keep: impl Fn(&str) -> bool) -> TrustFile {
+    let installs = file
+        .plugins()
+        .iter()
+        .fold(TrustFile::empty(), |file, install| {
+            file.with_install(install.clone()).unwrap()
+        });
+    file.manifests()
+        .iter()
+        .filter(|approval| keep(&approval.hash))
+        .fold(installs, |file, approval| {
+            file.with_approval(approval.clone())
+        })
+}
+
+#[test]
+fn s2_kind_missing_keeps_a_fallback_only_while_authorized() {
+    for removal in [None, Some("owner"), Some("approval")] {
+        let (mut s, space, repair, late, id) = missing_kind_reader();
+        match removal {
+            Some("owner") => {
+                let old = s.rig.trust.current();
+                let next = install_focus(
+                    &s.rig.trust,
+                    "export default function load() { return []; }",
+                );
+                assert!(old.plugins.iter().all(|plugin| plugin.install.hash != next));
+            }
+            Some("approval") => {
+                let snapshot = s.rig.trust.current();
+                let old_hash = s
+                    .rig
+                    .sched
+                    .current_client_result(&space, "detail", A, id)
+                    .unwrap()
+                    .manifest_hash
+                    .clone();
+                let file = trust_without_values(&snapshot.file, |hash| hash != old_hash);
+                assert!(snapshot.file.approval(&old_hash).is_some());
+                assert!(file.approval(&old_hash).is_none());
+                s.rig.trust.set(file, (*snapshot.plugins).clone());
+            }
+            _ => {}
+        }
+        if removal.is_some() {
+            s.rig.sync_trust();
+            assert!(
+                s.turn(&space, vec![]).is_empty(),
+                "picked_pr still has its setter and agreed schema"
+            );
+            assert_eq!(
+                s.rig.status(&space, "detail").problem.unwrap().code,
+                ProblemCode::KindMissing
+            );
+            assert_eq!(
+                s.result_id(&space, "detail", A),
+                None,
+                "{removal:?} invalidates the old gray draw"
+            );
+            assert!(s
+                .rig
+                .sched
+                .current_client_result(&space, "detail", A, id)
+                .is_err());
+        }
+        s.rig
+            .trust
+            .set((*repair.file).clone(), (*repair.plugins).clone());
+        s.rig.sync_trust();
+        s.turn(&space, vec![]);
+        let detail_runs: Vec<_> = s
+            .rig
+            .take_runs()
+            .into_iter()
+            .filter(|run| run.panel == "detail")
+            .collect();
+        let [fresh]: [RunOrder; 1] = detail_runs.try_into().expect("one repaired detail run");
+        assert_eq!(
+            run_state(&fresh),
+            run_state(&late),
+            "repair kept the exact PR input"
+        );
+        assert_eq!(
+            s.result_id(&space, "detail", A),
+            removal.is_none().then_some(id)
+        );
+        assert_eq!(
+            s.rig
+                .sched
+                .retained_client_result(&space, "detail", A, id)
+                .is_ok(),
+            removal.is_none(),
+            "restoring the same identity and approval distinguishes cache purge from a hidden view"
+        );
+    }
+}
+
+#[test]
+fn s2_kind_missing_rechecks_value_derived_approval() {
+    let (mut s, space) = external_reader();
+    s.rig
+        .settings_file(&space, Some(&settings_text(json!({"focus.view":"before"}))));
+    s.rig.approve_all();
+    let before = s.rig.trust.current();
+    let file = before.file.with_value(ValueApproval {
+        space: space.0.clone(),
+        key: "focus.view".to_owned(),
+        value: json!("after"),
+        at_ms: s.rig.wall,
+    });
+    s.rig.trust.set(file, (*before.plugins).clone());
+    s.rig.sync_trust();
+    s.rig
+        .settings_file(&space, Some(&settings_text(json!({"focus.view":"after"}))));
+    let approved = s.rig.status(&space, "detail").trust.unwrap();
+    assert!(approved.approved);
+    assert!(
+        s.rig
+            .trust
+            .current()
+            .file
+            .approval(&approved.manifest_hash)
+            .is_none(),
+        "the current manifest is approved only through its setting value"
+    );
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let run = s.only_run();
+    s.finish(&run, "[]");
+    let id = s.result_id(&space, "detail", A).unwrap();
+    s.rig.trust.uninstall(&Scope::Host, "catalog");
+    s.rig.sync_trust();
+    s.turn(&space, vec![]);
+    assert!(
+        s.rig
+            .sched
+            .current_client_result(&space, "detail", A, id)
+            .is_ok(),
+        "a valid derived approval is enough to keep the gray fallback"
+    );
+    let missing = s.rig.trust.current();
+    s.rig.trust.set(
+        trust_without_values(&missing.file, |_| true),
+        (*missing.plugins).clone(),
+    );
+    s.rig.sync_trust();
+    s.turn(&space, vec![]);
+    assert_eq!(
+        s.rig.status(&space, "detail").problem.unwrap().code,
+        ProblemCode::KindMissing
+    );
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, id)
+        .is_err());
+}
+
+#[test]
+fn s2_last_clear_of_an_authorized_gray_view_is_empty() {
+    let (mut s, space, _, late, id) = missing_kind_reader();
+    let head = s.rig.bus.head(&space);
+    s.turn(&space, vec![(A, "picked_pr", gesture(Value::Null))]);
+    let view = s
+        .rig
+        .sched
+        .client_view(&space, "detail", A, Millis(s.rig.now));
+    assert!(
+        view.is_empty(),
+        "a clear ends the authorized gray view even though there is no runnable kind"
+    );
+    assert!(view.generation().unwrap() > late.generation);
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, id)
+        .is_err());
+    assert!(s.rig.cancels().contains(&late.ticket));
+    s.finish(&late, "[]");
+    assert!(s.rig.take_runs().is_empty());
+    assert_eq!(s.rig.bus.head(&space), head);
+}
+
+#[test]
+fn s2_mixed_targets_keep_turns_and_deadlines() {
+    let mut s = SelectionRig::new(limits(1, 1, 1), DependentCacheLimits::default());
+    let a = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    let b = s.load("/work/b", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    assert!(s.rig.sched.connect_selection(B));
+    s.turn(
+        &a,
+        vec![
+            (A, "picked_pr", restore(picked_pr(1))),
+            (B, "picked_pr", restore(picked_pr(2))),
+        ],
+    );
+    let stale = s.only_run();
+    s.turn(
+        &b,
+        vec![
+            (A, "picked_pr", restore(picked_pr(3))),
+            (B, "picked_pr", restore(picked_pr(4))),
+        ],
+    );
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.invalidate_selection(&a);
+    s.rig.busy(&stale);
+    assert!(
+        s.rig.take_runs().is_empty(),
+        "dirty replies retain their permit"
+    );
+    s.turn(&a, vec![(A, "picked_pr", gesture(Value::Null))]);
+    let turn_b = s.only_run();
+    assert_eq!(turn_b.space, b, "stale Busy cannot pause the ready space");
+    assert_eq!(run_state(&turn_b).0, &pr_state(3));
+    s.rig.sched.invalidate_selection(&a);
+    s.finish(&turn_b, "[]");
+    let second_b = s.only_run();
+    assert_eq!(
+        second_b.space, b,
+        "older held targets cannot mask ready deferred work"
+    );
+    assert_eq!(run_state(&second_b).0, &pr_state(4));
+    s.finish(&second_b, "[]");
+    s.turn(&a, vec![]);
+    let sibling = s.only_run();
+    assert_eq!(sibling.space, a);
+    assert_eq!(run_state(&sibling).0, &pr_state(2));
+    s.rig.now += 1_000;
+    s.finish(&sibling, "[]");
+    s.rig.sched.invalidate_selection(&b);
+    assert_eq!(
+        s.rig.sched.next_deadline(),
+        Some(Millis(s.rig.now + 10_000))
+    );
+    s.rig.tick(s.rig.now + 10_000);
+    let run = s.only_run();
+    assert_eq!(run.space, a);
+    s.finish(&run, "[]");
+    s.turn(&b, vec![]);
+    let due = s.only_run();
+    assert_eq!(due.space, b, "an accepted turn admits overdue work");
+    assert_eq!(run_state(&due).0, &pr_state(3));
+    s.finish(&due, "[]");
+    assert_eq!(run_state(&s.only_run()).0, &pr_state(4));
+}
+
+#[test]
+fn s2_counter_exhaustion_fences_and_returns_permits() {
+    let mut s = SelectionRig::new(one_permit(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let first = s.only_run();
+    s.finish(&first, "[]");
+    let result = s.result_id(&space, "detail", A).unwrap();
+    let late = s.refresh_client(&space, "detail", A);
+    s.rig.sched.invalidate_selection(&space);
+    s.finish(&late, "[]");
+    s.rig.sched.seed_selection_counters(&space, 0, u64::MAX);
+    s.turn(&space, vec![(A, "picked_pr", gesture(Value::Null))]);
+    let cleared = s
+        .rig
+        .sched
+        .client_view(&space, "detail", A, Millis(s.rig.now));
+    assert_eq!(cleared.generation(), Some(late.generation));
+    assert!(cleared.status().is_none());
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, result)
+        .is_err());
+    assert_eq!(s.rig.bus.ring_len(&space), 1);
+    s.rig.skip(&late);
+    assert!(s.rig.cancels().is_empty());
+    s.rig.sched.seed_selection_counters(&space, u64::MAX, 0);
+    assert!(s
+        .selections
+        .scheduling_turn(&space, &s.panels, &mut s.rig.sched)
+        .is_none());
+    s.rig.sched.queue_consistency().unwrap();
+
+    let mut s = SelectionRig::new(one_permit(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(1)))]);
+    let run = s.only_run();
+    s.rig.now = u64::MAX - 500;
+    s.finish(&run, "[]");
+    assert_eq!(s.rig.sched.next_deadline(), None);
+    let manual = s.refresh_client(&space, "detail", A);
+    s.rig.busy(&manual);
+    assert_eq!(
+        s.rig.sched.next_deadline(),
+        None,
+        "an impossible backoff must not spin"
+    );
+    assert!(s.rig.take_runs().is_empty());
+    let manual = s.refresh_client(&space, "detail", A);
+    let before = s.result_id(&space, "detail", A);
+    s.rig.sched.seed_run_counters(0, 0, 0, u64::MAX);
+    s.finish(&manual, "[]");
+    assert_eq!(s.result_id(&space, "detail", A), before);
+    assert_eq!(s.rig.bus.ring_len(&space), 1);
+    s.rig.sched.seed_run_counters(u64::MAX, 0, 0, 0);
+    let _ = s
+        .rig
+        .sched
+        .refresh_for_connection(&space, "detail", A, Millis(s.rig.now));
+    s.rig.step();
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.seed_run_counters(0, u64::MAX, 0, 0);
+    assert!(s
+        .rig
+        .sched
+        .refresh_for_connection(&space, "detail", A, Millis(s.rig.now))
+        .is_err());
+}
+
+#[test]
+fn s2_refused_input_switch_at_generation_exhaustion_withdraws_draw() {
+    assert_refused_input_switch("generation", |scheduler, space| {
+        scheduler.seed_selection_counters(space, 0, u64::MAX);
+    });
+}
+
+#[test]
+fn s2_refused_input_switch_at_queue_stamp_exhaustion_withdraws_draw() {
+    assert_refused_input_switch("queue stamp", |scheduler, _| {
+        scheduler.seed_run_counters(0, u64::MAX, 0, 0);
+    });
+}
+
+fn assert_refused_input_switch(counter: &str, seed: impl FnOnce(&mut Scheduler, &SpaceId)) {
+    let mut s = SelectionRig::new(one_permit(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    let now = Millis(s.rig.now);
+    let [prior, matching] = [(A, 123), (B, 456)].map(|(client, pr)| {
+        assert!(s.rig.sched.connect_selection(client));
+        s.turn(&space, vec![(client, "picked_pr", gesture(picked_pr(pr)))]);
+        let run = s.only_run();
+        s.finish(
+            &run,
+            &json!([pull_request_record(&pr.to_string())]).to_string(),
+        );
+        let view = s.rig.sched.client_view(&space, "detail", client, now);
+        assert_eq!(
+            view.status().unwrap().last_good.as_ref().unwrap().mark,
+            LastGoodMark::Current
+        );
+        s.rig
+            .sched
+            .current_client_result(&space, "detail", client, view.result_id().unwrap())
+            .unwrap()
+            .clone()
+    });
+    assert_eq!(s.rig.bus.ring_len(&space), 2);
+    let head = s.rig.bus.head(&space);
+
+    seed(&mut s.rig.sched, &space);
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(456)))]);
+
+    let diagnostic = format!("scheduler {counter} exhausted");
+    assert!(s.rig.other.iter().any(|effect| {
+        matches!(effect, SchedulerEffect::Log(message) if message == &diagnostic)
+    }));
+    let view = s.rig.sched.client_view(&space, "detail", A, now);
+    let status = view
+        .status()
+        .expect("the new input is nonempty and eligible");
+    assert_eq!(
+        view.result_id(),
+        None,
+        "refused input switch left a draw marked {:?}",
+        status.last_good.as_ref().map(|good| good.mark)
+    );
+    assert!(status.last_good.is_none());
+    assert!(status.last.is_none());
+    assert!(!status.queued && !status.deferred && !status.running);
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, prior.result_id)
+        .is_err());
+    assert!(s.rig.take_runs().is_empty());
+    assert_eq!(s.rig.bus.head(&space), head);
+
+    assert_eq!(s.result_id(&space, "detail", B), Some(matching.result_id));
+    for (pr, retained) in [(123, prior), (456, matching)] {
+        assert_eq!(
+            s.rig
+                .sched
+                .explicit_result(
+                    &space,
+                    "detail",
+                    pr_state(pr),
+                    pr_last(),
+                    retained.result_id
+                )
+                .unwrap(),
+            &retained
+        );
+    }
+}
+
+#[test]
+fn s2_refreshed_publication_appends_to_bus() {
+    let mut s = SelectionRig::new(
+        spec(),
+        DependentCacheLimits {
+            max_entries: 2,
+            ..Default::default()
+        },
+    );
+    let max_panel = "\\".repeat(255);
+    let space = s.load(
+        "/work/a",
+        &[
+            (&max_panel, "list"),
+            ("selector", "prs"),
+            ("detail", "primary"),
+        ],
+    );
+    let runs = s.rig.take_runs();
+    for run in &runs {
+        if run.panel != max_panel {
+            s.finish(run, "[]");
+        }
+    }
+    let run = runs.iter().find(|run| run.panel == max_panel).unwrap();
+    s.finish_with_epoch(run, LoaderOutput::Returned("[ ]".to_owned()), &mut || None);
+    assert_eq!(s.rig.bus.head(&space), None);
+    assert_eq!(s.rig.sched.last_good_id(&space, &max_panel), None);
+    assert_eq!(
+        s.rig
+            .status(&space, &max_panel)
+            .run
+            .unwrap()
+            .last
+            .unwrap()
+            .code
+            .as_deref(),
+        Some("result_unavailable")
+    );
+
+    let refs: Vec<Value> = (0..21)
+        .map(|n| {
+            json!({
+                "backend":"b".repeat(32),
+                "site":"s".repeat(253),
+                "scope":"\\".repeat(128),
+                "id":format!("{n:02}{}", "\"".repeat(63)),
+            })
+        })
+        .collect();
+    let time = format!("1970-01-01T00:00:01.{}+00:00", "9".repeat(4_070));
+    assert_eq!(time.len(), 4_096);
+    for count in [0, 20, 21] {
+        s.rig.refresh(&space, &max_panel).unwrap();
+        let run = s.only_run();
+        let records: Vec<_> = refs[..count].iter().cloned().map(issue_record).collect();
+        let text = if count == 0 {
+            "[ ]".to_owned()
+        } else {
+            json!({"type":"combine/issue@1", "records":records, "as_of":time}).to_string()
+        };
+        let before = s.rig.bus.head(&space).map_or(0, |cursor| cursor.seq);
+        s.finish(&run, &text);
+        let cursor = s.rig.bus.head(&space).unwrap();
+        assert_eq!(cursor.seq, before + 1);
+        let event = s.rig.bus.event(&space, cursor.seq).unwrap();
+        assert_eq!(event.topic, "issue.refreshed");
+        assert_eq!(event.v, 1);
+        assert_eq!(event.source, EventSource::Daemon);
+        assert_eq!(event.provenance, Provenance::Automatic);
+        assert_eq!(event.cause, None);
+        assert!(event.payload.len() <= 14_863);
+        let payload: Value = serde_json::from_str(&event.payload).unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "panel": max_panel, "count": count,
+                "refs": refs[..count.min(20)], "truncated": count > 20,
+                "as_of": if count == 0 { "1970-01-01T01:23:20.000Z" } else { "1970-01-01T00:00:01.999+00:00" }
+            })
+        );
+        assert_eq!(
+            s.rig
+                .sched
+                .last_good(&space, &max_panel)
+                .unwrap()
+                .text
+                .as_ref(),
+            text
+        );
+    }
+    let before = s.rig.bus.head(&space);
+    let prior = s.rig.sched.last_good_id(&space, &max_panel);
+    for output in [
+        LoaderOutput::NoValue,
+        LoaderOutput::Returned("{".to_owned()),
+        LoaderOutput::Returned(format!("[{}]", " ".repeat(983_040))),
+        LoaderOutput::Returned(
+            json!({"type":"combine/issue@1","records":[],
+            "errors":[{"source":"example","code":"source_failed","message":"unavailable"}]})
+            .to_string(),
+        ),
+    ] {
+        s.rig.refresh(&space, &max_panel).unwrap();
+        let run = s.only_run();
+        s.finish_with_epoch(&run, output, &mut || {
+            panic!("a failed run requested a reservation")
+        });
+        assert_eq!(s.rig.sched.last_good_id(&space, &max_panel), prior);
+        assert_eq!(s.rig.bus.head(&space), before);
+    }
+    assert!(s.rig.sched.connect_selection(A));
+    assert!(s.rig.sched.connect_selection(B));
+    s.turn(
+        &space,
+        vec![
+            (A, "picked_pr", restore(picked_pr(123))),
+            (B, "picked_pr", restore(picked_pr(123))),
+        ],
+    );
+    let runs = s.rig.take_runs();
+    let pr_records = [pull_request_record("901"), pull_request_record("902")];
+    let text = serde_json::to_string(&pr_records).unwrap();
+    for run in &runs {
+        s.finish(run, &text);
+    }
+    let before = before.unwrap().seq;
+    let events: Vec<_> = s.rig.bus.events_after(&space, before).collect();
+    assert_eq!(
+        events.len(),
+        2,
+        "each qualifying client publication appends, even if inputs match"
+    );
+    let expected = json!({
+        "panel": "detail", "count": 2, "as_of": "1970-01-01T01:23:20.000Z",
+        "refs": [pr_records[0]["ref"], pr_records[1]["ref"]], "truncated": false
+    });
+    for event in &events {
+        assert_eq!(event.topic, "pull_request.refreshed");
+        assert_eq!(
+            serde_json::from_str::<Value>(&event.payload).unwrap(),
+            expected
+        );
+    }
+    let head = events[1].seq;
+    let other_result = s.result_id(&space, "detail", A).unwrap();
+    let result = s.result_id(&space, "detail", B);
+    s.rig.bus.seed_append_counters(&space, u64::MAX, u64::MAX);
+    let run = s.refresh_client(&space, "detail", B);
+    s.finish(&run, "[]");
+    assert_eq!(s.rig.bus.head(&space).unwrap().seq, head);
+    assert_eq!(s.result_id(&space, "detail", B), result);
+    assert!(
+        s.rig
+            .sched
+            .current_client_result(&space, "detail", A, other_result)
+            .is_ok(),
+        "append refusal leaves planned evictions uncommitted"
+    );
+}
+
+#[test]
+fn s2_refreshed_baseline_activity_and_self_gate() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("exact", "exact"), ("prefix", "listen")]);
+    let runs = s.rig.take_runs();
+    assert_eq!(runs.len(), 2);
+    // Finish the sibling with a failure so that the first successful publication creates a ring
+    // and can be observed by an idle listener.
+    let exact = runs.iter().find(|run| run.panel == "exact").unwrap();
+    let prefix = runs.iter().find(|run| run.panel == "prefix").unwrap();
+    s.finish(prefix, "invalid");
+    s.finish(exact, "[]");
+    let heard = s.only_run();
+    assert_eq!(heard.panel, "prefix");
+    assert_eq!(heard.trigger.as_ref().unwrap().topic, "issue.refreshed");
+    assert_eq!(s.rig.status(&space, "exact").run.unwrap().dropped, 0);
+    s.rig.now += EVENT_RUN_GAP_MS;
+    s.finish(&heard, "[]");
+    let another = s.only_run();
+    assert_eq!(another.panel, "exact");
+    assert_eq!(s.rig.status(&space, "prefix").run.unwrap().dropped, 0);
+    s.finish(&another, "invalid");
+
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let baseline = SpaceId("/work/b".to_owned());
+    s.rig.finished(&baseline);
+    let loaded = s.load("/work/b", &[("prefix", "listen"), ("exact", "exact")]);
+    assert_eq!(baseline, loaded);
+    let runs = s.rig.take_runs();
+    for run in &runs {
+        s.finish(run, "invalid");
+    }
+    assert!(
+        s.rig.take_runs().is_empty(),
+        "preexisting backlog is only a baseline"
+    );
+    s.rig.sched.set_active(&Default::default());
+    s.rig.refresh(&baseline, "exact").unwrap();
+    let producer = s.only_run();
+    s.finish(&producer, "[]");
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.set_active(&[baseline.clone()].into());
+    s.rig.pull();
+    assert_eq!(s.only_run().panel, "prefix");
+}
+
+#[test]
+fn s2_refreshed_cause_survives_merge_retry_and_eviction() {
+    let mut s = SelectionRig::new(one_permit(), DependentCacheLimits::default());
+    s.rig.bus = EventBus::new(
+        HostId("host".to_owned()),
+        EventLimits {
+            ring_events: 1,
+            ..EventLimits::default()
+        },
+    );
+    let space = s.load("/work/a", &[("listener", "listen")]);
+    let initial = s.only_run();
+    s.finish(&initial, "[]"); // a root, not its own trigger
+    let head = s.rig.bus.head(&space).unwrap();
+    assert!(s.rig.bus.event(&space, head.seq).unwrap().cause.is_none());
+    let mut parent = TriggerEvent::of(head.epoch, s.rig.bus.event(&space, head.seq).unwrap());
+    for _ in 1..=3 {
+        let next = s
+            .rig
+            .bus
+            .prepare_refreshed(
+                &space,
+                RefreshedEvent {
+                    topic: RefreshedTopic::Issue,
+                    panel: "upstream",
+                    count: 0,
+                    as_of: "1970-01-01T00:00:00Z",
+                    refs: &[],
+                },
+                at(s.rig.now),
+                Some(&parent),
+                || panic!("existing ring"),
+            )
+            .unwrap()
+            .commit();
+        parent = TriggerEvent::of(next.epoch, s.rig.bus.event(&space, next.seq).unwrap());
+    }
+    s.rig.pull();
+    let admitted = s.only_run();
+    assert_eq!(admitted.trigger.as_deref().unwrap().cursor, parent.cursor);
+    s.rig.busy(&admitted);
+    s.rig.refresh(&space, "listener").unwrap(); // merges into the waiting run
+    s.rig.emit(&space, "agent/other", "{}");
+    assert!(s.rig.bus.event(&space, parent.cursor.seq).is_none());
+    s.rig.tick(s.rig.now + 1_000);
+    let retried = s.only_run();
+    assert_eq!(retried.trigger.as_deref().unwrap().cause, parent.cause);
+    s.rig.skip(&retried);
+    let retried = s.only_run();
+    assert_eq!(retried.trigger.as_deref().unwrap().cursor, parent.cursor);
+    s.finish(&retried, "[]");
+    let published = s.rig.bus.head(&space).unwrap();
+    let derived = s.rig.bus.event(&space, published.seq).unwrap();
+    let cause = derived.cause.as_ref().unwrap();
+    assert_eq!(cause.chain().len(), 4);
+    assert_eq!(&cause.chain()[..3], parent.cause.as_ref().unwrap().chain());
+    assert_eq!(cause.chain()[3].seq, parent.cursor.seq);
+    let four_hop = TriggerEvent::of(published.epoch, derived);
+    assert!(
+        s.rig.take_runs().is_empty(),
+        "the producing panel does not hear itself"
+    );
+
+    // A different panel sees a four-hop event, then keeps its result without appending hop 5.
+    let mut consumer = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let other = consumer.load("/work/a", &[("second", "exact")]);
+    let run = consumer.only_run();
+    consumer.finish(&run, "invalid");
+    assert_eq!(consumer.rig.bus.head(&other), None);
+    std::mem::swap(&mut consumer.rig.bus, &mut s.rig.bus);
+    consumer.rig.pull();
+    let five = consumer.only_run();
+    assert_eq!(five.trigger.as_deref().unwrap().cause, four_hop.cause);
+    consumer.finish(&five, "[]");
+    assert!(consumer.rig.sched.last_good_id(&other, "second").is_some());
+    assert_eq!(consumer.rig.bus.head(&other), Some(published));
+    let loop_logs = consumer
+        .rig
+        .other
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect, SchedulerEffect::Log(line) if line.contains("event loop dropped")
+            )
+        })
+        .count();
+    assert_eq!(loop_logs, 1);
+}
+
+#[test]
+fn s2_result_reads_are_scoped() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    assert!(s.rig.sched.connect_selection(B));
+    s.turn(
+        &space,
+        vec![
+            (A, "picked_pr", gesture(picked_pr(123))),
+            (B, "picked_pr", gesture(picked_pr(123))),
+        ],
+    );
+    let runs = s.rig.take_runs();
+    assert_eq!(runs.len(), 2, "equal inputs do not coalesce across views");
+    s.finish(&runs[0], "[ ]");
+    let first = s.result_id(&space, "detail", A).unwrap();
+    assert_eq!(s.result_id(&space, "detail", B), None);
+    s.finish(&runs[1], "[]");
+    let second = s.result_id(&space, "detail", B).unwrap();
+    assert_ne!(first, second);
+    let sched = &s.rig.sched;
+    assert!(
+        sched
+            .current_client_result(&space, "detail", A, second)
+            .is_err(),
+        "a live pull must match the ID drawn by this view"
+    );
+    assert_eq!(
+        &*sched
+            .retained_client_result(&space, "detail", A, second)
+            .unwrap()
+            .text,
+        "[]"
+    );
+    assert_eq!(
+        &*sched
+            .retained_client_result(&space, "detail", B, first)
+            .unwrap()
+            .text,
+        "[ ]"
+    );
+    assert!(sched.current_result(&space, "detail", first).is_err());
+    let last = Some("picked_pr".to_owned());
+    assert!(sched
+        .explicit_result(&space, "detail", pr_state(123), last.clone(), first)
+        .is_ok());
+    assert!(sched
+        .explicit_result(&space, "detail", pr_state(123), None, first)
+        .is_err());
+    assert!(sched
+        .explicit_result(&space, "detail", pr_state(123), last.clone(), second)
+        .is_ok());
+    assert!(sched
+        .explicit_result(&space, "selector", pr_state(123), last.clone(), first)
+        .is_err());
+    assert!(sched
+        .explicit_result(
+            &SpaceId("/work/b".to_owned()),
+            "detail",
+            pr_state(123),
+            last,
+            first
+        )
+        .is_err());
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(456)))]);
+    assert_eq!(s.rig.take_runs().len(), 1);
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, first)
+        .is_ok());
+    assert!(s
+        .rig
+        .sched
+        .retained_client_result(&space, "detail", A, first)
+        .is_err());
+    assert_eq!(s.result_id(&space, "detail", B), Some(second));
+    assert_eq!(s.rig.bus.events_after(&space, 0).count(), 2);
+}
 
 fn limits(host: usize, space: usize, queue: usize) -> SchedulerSettings {
     SchedulerSettings {
