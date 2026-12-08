@@ -296,6 +296,8 @@ interface ColumnsPopoverOptions {
   choices: readonly ColumnChoice[];
   /** Move the focus into the popover; set only when it was already inside the table. */
   focusIn: boolean;
+  /** Hooked tables accept gestures only from the chooser's current controls. */
+  guardControls?: boolean;
   onShow: (id: string, shown: boolean) => void;
   onMove: (id: string, direction: -1 | 1) => void;
   /** The name typed for a column; an empty one restores its label. */
@@ -350,7 +352,7 @@ function present(node: Element, wanted: boolean, insert: () => void): void {
  * row's nodes in place, so a control the user is pressing, or that has the focus, is never replaced.
  */
 export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopover {
-  const { root, onShow, onMove, onRename } = options;
+  const { root, guardControls, onShow, onMove, onRename } = options;
   const node = el('div', 'records-popover-columns');
   node.setAttribute('role', 'dialog');
   node.setAttribute('aria-label', 'Columns');
@@ -407,19 +409,30 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
     return made;
   }
 
+  function canUse(control: HTMLButtonElement | HTMLInputElement): boolean {
+    return !guardControls || (!control.disabled && root.contains(node) && node.contains(control));
+  }
+
   function createRow(id: string): ChoiceRow {
     const li = el('li', 'records-column');
+    // A later row under the same id does not revive this row or its handlers.
+    const current = (control: HTMLButtonElement | HTMLInputElement): boolean =>
+      !guardControls || (rows.get(id)?.li === li && li.contains(control) && canUse(control));
     const check = el('input', 'records-column-show');
     check.type = 'checkbox';
     check.dataset.focusId = `show:${id}`;
-    check.addEventListener('change', () => onShow(id, check.checked));
+    check.addEventListener('change', () => {
+      if (current(check)) onShow(id, check.checked);
+    });
     const name = el('span', 'records-column-name');
     const label = el('label', 'records-column-choice');
     label.append(check, name);
     const renameButton = button('records-column-rename', '✎', `rename:${id}`);
-    renameButton.addEventListener('click', () => startRename(id));
+    const canRename = () => current(renameButton);
+    renameButton.addEventListener('click', () => startRename(id, canRename));
     const reset = button('records-column-reset', '↺', `reset:${id}`);
     reset.addEventListener('click', () => {
+      if (!current(reset)) return;
       renamed = id;
       onRename(id, '');
       renamed = null;
@@ -427,6 +440,7 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
     const move = (direction: -1 | 1): HTMLButtonElement => {
       const made = button('records-column-move', direction < 0 ? '↑' : '↓', `${direction < 0 ? 'up' : 'down'}:${id}`);
       made.addEventListener('click', () => {
+        if (!current(made)) return;
         moved = { id, direction };
         onMove(id, direction);
         moved = null;
@@ -519,9 +533,10 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
   }
 
   /** Opens a text field in place of the column's name. It only ever starts from the user's own press here. */
-  function startRename(id: string): void {
-    if (rename?.id === id) return;
+  function startRename(id: string, canRename: () => boolean): void {
+    if (!canRename() || rename?.id === id) return;
     endRename(true, false, false);
+    if (guardControls && (!canRename() || rename !== null)) return;
     const choice = current.find((other) => other.id === id);
     if (choice === undefined) return;
     const field = el('input', 'records-column-field');
@@ -534,7 +549,12 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
     field.dataset.focusId = `name:${id}`;
     field.setAttribute('aria-label', `Rename ${choice.label}`);
     field.title = `Enter keeps the name and Escape cancels. An empty name restores ${choice.original}.`;
+    const isCurrentEditor = () => rename?.field === field && canUse(field);
     field.addEventListener('keydown', (event) => {
+      if (guardControls && !isCurrentEditor()) {
+        event.stopPropagation();
+        return;
+      }
       // A key while composing is the input method's, Escape and Enter included: it neither ends the
       // rename nor reaches the dialog, which would close and keep the draft.
       if (composing(event)) {
@@ -548,19 +568,20 @@ export function openColumnsPopover(options: ColumnsPopoverOptions): ColumnsPopov
       endRename(event.key === 'Enter', true, true);
     });
     field.addEventListener('blur', () => {
-      if (rendering || rename?.field !== field) return;
+      if (rendering || !isCurrentEditor()) return;
       clearTimeout(blurTimer);
       // The rename ends once the focus has moved. Its redraw only updates the rows in place, so the
       // control taking the focus, or being pressed, stays. While the field still has the focus, only
       // the window lost it: keep editing.
       blurTimer = setTimeout(() => {
-        if (rename?.field === field && document.activeElement !== field) endRename(true, false, true);
+        if (isCurrentEditor() && document.activeElement !== field) endRename(true, false, true);
       }, 0);
     });
     rename = { id, field, start: field.value };
     render(current);
+    if (guardControls && !isCurrentEditor()) return;
     field.focus(NO_SCROLL);
-    field.select();
+    if (!guardControls || isCurrentEditor()) field.select();
   }
 
   /**

@@ -504,6 +504,7 @@ export function drawTable(
       opener: columnsButton,
       choices: choices(),
       focusIn: presentation === undefined && focusIn,
+      guardControls: presentation !== undefined,
       onShow: (id, show) => {
         if (presentation !== undefined && !ownsChooser()) return;
         const state = view();

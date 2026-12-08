@@ -717,6 +717,113 @@ it('commits a draft on normal chooser close but ignores its retired Reset', asyn
   live.dispose();
 });
 
+it('ignores a Reset retired while its column is being edited', async () => {
+  const { root, live } = await mountPresented(projected([NAME], [row(plain('A'))]), enabledPresentation);
+  const ui = within(root);
+  fireEvent.click(ui.getByRole('button', { name: 'Columns' }));
+  const chooser = within(ui.getByRole('dialog'));
+  fireEvent.click(chooser.getByRole('button', { name: 'Rename Name' }));
+  const first = chooser.getByRole('textbox');
+  fireEvent.input(first, { target: { value: 'Saved name' } });
+  fireEvent.keyDown(first, { key: 'Enter' });
+
+  const retired = chooser.getByRole('button', { name: 'Reset Saved name to Name' });
+  fireEvent.click(chooser.getByRole('button', { name: 'Rename Saved name' }));
+  const editor = chooser.getByRole('textbox');
+  fireEvent.input(editor, { target: { value: 'Next name' } });
+  expect(retired.isConnected).toBe(false);
+  fireEvent.click(retired);
+  expect(ui.getByRole('columnheader').firstElementChild?.textContent).toBe('Saved name');
+  expect(chooser.getByRole('textbox')).toBe(editor);
+  expect(document.activeElement).toBe(editor);
+
+  fireEvent.keyDown(editor, { key: 'Enter' });
+  expect(ui.getByRole('columnheader').firstElementChild?.textContent).toBe('Next name');
+  fireEvent.click(chooser.getByRole('button', { name: 'Reset Next name to Name' }));
+  expect(ui.getByRole('columnheader').firstElementChild?.textContent).toBe('Name');
+  live.dispose();
+});
+
+it.each(['Enter', 'Escape'])('ignores %s from a superseded rename editor', async (key) => {
+  const { root, live } = await mountPresented(projected([NAME], [row(plain('A'))]), enabledPresentation);
+  const ui = within(root);
+  fireEvent.click(ui.getByRole('button', { name: 'Columns' }));
+  const chooser = within(ui.getByRole('dialog'));
+  fireEvent.click(chooser.getByRole('button', { name: 'Rename Name' }));
+  const retired = chooser.getByRole('textbox');
+  fireEvent.input(retired, { target: { value: 'First name' } });
+  fireEvent.keyDown(retired, { key: 'Enter' });
+
+  fireEvent.click(chooser.getByRole('button', { name: 'Rename First name' }));
+  const editor = chooser.getByRole('textbox');
+  fireEvent.input(editor, { target: { value: 'Second name' } });
+  expect(retired.isConnected).toBe(false);
+  fireEvent.keyDown(retired, { key });
+  expect(ui.getByRole('columnheader').firstElementChild?.textContent).toBe('First name');
+  expect(chooser.queryByRole('textbox')).toBe(editor);
+  expect(document.activeElement).toBe(editor);
+
+  fireEvent.keyDown(editor, { key: 'Enter' });
+  expect(ui.getByRole('columnheader').firstElementChild?.textContent).toBe('Second name');
+  expect(chooser.queryByRole('textbox')).toBeNull();
+  live.dispose();
+});
+
+it.each(['Rename', 'Reset', 'Move', 'Show'] as const)(
+  'ignores retired %s when a column returns under the same ID in the open chooser',
+  async (action) => {
+    const other: Column = { id: 'other', label: 'Other', kind: 'text' };
+    const projection = projected([NAME, other], [row(plain('A'), plain('B'))]);
+    const { root, live } = await mountPresented(projection, enabledPresentation);
+    const ui = within(root);
+    fireEvent.click(ui.getByRole('button', { name: 'Columns' }));
+    const dialog = ui.getByRole('dialog');
+    const chooser = within(dialog);
+    const rename = (name: string) => {
+      fireEvent.click(chooser.getByRole('button', { name: 'Rename Name' }));
+      const editor = chooser.getByRole('textbox');
+      fireEvent.input(editor, { target: { value: name } });
+      fireEvent.keyDown(editor, { key: 'Enter' });
+    };
+    const controls = (name: string) => ({
+      Rename: chooser.getByRole('button', { name: `Rename ${name}` }),
+      Reset: chooser.getByRole('button', { name: `Reset ${name} to Name` }),
+      Move: chooser.getByRole('button', { name: `Move ${name} down` }),
+      Show: chooser.getByRole('checkbox', { name }),
+    });
+    const activate = (control: HTMLElement) => {
+      if (control instanceof HTMLInputElement) {
+        control.checked = false;
+        fireEvent.change(control);
+      } else fireEvent.click(control);
+    };
+    const read = () => ({
+      headings: ui.getAllByRole('columnheader').map((node) => node.firstElementChild?.textContent),
+      editing: chooser.queryByRole('textbox') !== null,
+    });
+    rename('Old name');
+    const retired = controls('Old name')[action];
+    live.update(projected([other], [row(plain('B'))]));
+    live.update(projection);
+    expect(ui.getByRole('dialog')).toBe(dialog);
+    rename('Current name');
+    const current = controls('Current name')[action];
+    expect(retired.isConnected).toBe(false);
+    expect(current).not.toBe(retired);
+    activate(retired);
+    expect(read()).toEqual({ headings: ['Current name', 'Other'], editing: false });
+
+    activate(current);
+    expect(read()).toEqual({
+      Rename: { headings: ['Current name', 'Other'], editing: true },
+      Reset: { headings: ['Name', 'Other'], editing: false },
+      Move: { headings: ['Other', 'Current name'], editing: false },
+      Show: { headings: ['Other'], editing: false },
+    }[action]);
+    live.dispose();
+  },
+);
+
 it('accepts Contains only from the current box after a same-ID column kind change', async () => {
   const projection = projected([NAME], [row(plain('1')), row(plain('2'))]);
   const { root, live } = await mountPresented(projection, enabledPresentation);
