@@ -11,6 +11,7 @@ import {
   fitWidth,
   isFiltered,
   matchingRows,
+  offersContains,
   shownColumns,
   shownText,
   valueList,
@@ -47,24 +48,49 @@ export const UNMEASURED_ROWS = 40;
 const UNMEASURED_PAGE = 10;
 /** What a fitted column adds to its header's text: room for the sort mark, funnel and padding. */
 const HEADER_ROOM = 48;
+const CONTAINS_CONTROL = '.records-popover-contains';
 /**
  * Every focus the table moves: it never scrolls to the control, so a refresh can't move the
  * scroller. A keyboard move scrolls the row into view itself first (`ensureVisible`).
  */
 const NO_SCROLL: FocusOptions = { preventScroll: true };
 
-interface TableOptions {
+export interface TablePresentation {
+  /** A key for the shown contents and a fresh draw on cache misses. Undefined keeps the native cell. */
+  cell(site: {
+    row: TableRow;
+    rowId: string;
+    column: Column;
+    columnIndex: number;
+  }): { key: string; draw(owner: Document): Node | null } | undefined;
+  column(column: Column): {
+    filterable: boolean;
+    compare?: (left: TableRow, right: TableRow, descending: boolean) => number;
+  };
+}
+
+type CellPresentation = ReturnType<TablePresentation['cell']>;
+
+interface DrawingOptions {
   onOpen: (url: string) => void;
   nowMs: number;
   /** Each row's identity, so a refresh finds the active row again. */
   keys: readonly string[];
+}
+
+export type ViewTableOptions = DrawingOptions & { presentation: TablePresentation; session?: never };
+
+type TableOptions = ViewTableOptions | (DrawingOptions & {
   /** Where the view state lives, so it outlasts this drawing; without it the table keeps its own. */
   session?: TableSession<DocumentFragment>;
-}
+  presentation?: never;
+});
 
 /** A drawn table, which a newer result can update in place. */
 export interface LiveTable extends TableHandle {
   readonly root: HTMLElement;
+  /** Repaint using the current layout and controls, including after attachment. */
+  setView(view?: TableViewState): void;
 }
 
 interface Sort {
@@ -89,7 +115,7 @@ function textsOf(draw: TableDraw): string[][] {
 export function drawTable(
   columns: readonly Column[],
   rows: readonly TableRow[],
-  { onOpen, nowMs, keys, session }: TableOptions,
+  { onOpen, nowMs, keys, session, presentation }: TableOptions,
 ): LiveTable {
   let draw: TableDraw = { columns, rows, keys, nowMs };
   let texts = textsOf(draw);
@@ -141,27 +167,30 @@ export function drawTable(
   let shownAt: number[] = [];
   let templateText = '';
   let disposed = false;
+  const inactive = () => presentation !== undefined && disposed;
   /** The rows last painted, by row identity, each with what its cells show. */
   let rowNodes = new Map<string, { node: HTMLElement; shows: string }>();
 
-  function focusById(container: Element, id: string): boolean {
-    for (const node of container.querySelectorAll<HTMLElement>('[data-focus-id]')) {
-      if (node.getAttribute('data-focus-id') === id) {
-        node.focus(NO_SCROLL);
-        return true;
-      }
-    }
-    return false;
+  const currentColumn = (id: string) => draw.columns.find((column) => column.id === id);
+  const canFilter = (column: Column) => presentation?.column(column).filterable ?? true;
+  const canSort = (column: Column) => presentation === undefined || presentation.column(column).compare !== undefined;
+
+  function canCycle(id: string): boolean {
+    if (inactive()) return false;
+    if (presentation === undefined) return true;
+    const column = shown.find((candidate) => candidate.id === id);
+    return column !== undefined && canSort(column);
   }
 
-  function cycle(column: Column): void {
-    if (sort?.id !== column.id) sort = { id: column.id, descending: false };
-    else sort = sort.descending ? null : { id: column.id, descending: true };
+  function cycle(id: string): void {
+    if (sort?.id !== id) sort = { id, descending: false };
+    else sort = sort.descending ? null : { id, descending: true };
     refresh('user');
   }
 
   /** Stores a changed view. A column choice or width keeps the scroll; a filter starts the list at the top. */
   function change(next: TableViewState, cause: 'user' | 'update' = 'user'): void {
+    if (inactive()) return;
     if (session !== undefined) session.change(next, draw.columns);
     else ownView = next;
     layout();
@@ -174,6 +203,7 @@ export function drawTable(
   }
 
   function applyTemplate(override?: { id: string; px: number }): void {
+    if (inactive()) return;
     const v = view();
     const tracks = shown.map((column) => {
       if (override?.id === column.id) return withWidth(v, column.id, override.px).widths[column.id];
@@ -193,6 +223,7 @@ export function drawTable(
 
   /** Fits the column with this id as the current draw has it: its header's name and its cells. */
   function fitColumn(id: string): void {
+    if (inactive()) return;
     const index = draw.columns.findIndex((c) => c.id === id);
     const column = draw.columns[index];
     if (column === undefined) return;
@@ -207,11 +238,57 @@ export function drawTable(
     change(withWidth(view(), column.id, fitWidth(widest)), 'update');
   }
 
+  /** A removed column loses its settings, and a disabled filter does not come back on re-enable. */
+  function pruneLocalView(): void {
+    const ids = new Set(draw.columns.map((column) => column.id));
+    const retain = <T>(settings: Record<string, T>, keep: (id: string) => boolean): Record<string, T> => {
+      const entries = Object.entries(settings);
+      const kept = entries.filter(([id]) => keep(id));
+      return kept.length === entries.length ? settings : Object.fromEntries(kept);
+    };
+    ownView = {
+      order: ownView.order.filter((id) => ids.has(id)),
+      hidden: ownView.hidden.filter((id) => ids.has(id)),
+      widths: retain(ownView.widths, (id) => ids.has(id)),
+      names: retain(ownView.names, (id) => ids.has(id)),
+      filters: retain(ownView.filters, (id) => {
+        const column = currentColumn(id);
+        return column !== undefined && canFilter(column);
+      }),
+    };
+  }
+
+  function applyPolicy({ column, node, mark, button, handle }: Header): void {
+    const sortable = canSort(column);
+    const tabIndex = sortable ? 0 : -1;
+    if (node.tabIndex !== tabIndex) node.tabIndex = tabIndex;
+    if (sortable) {
+      if (mark.parentElement === null) node.insertBefore(mark, button.parentElement === node ? button : handle);
+    } else {
+      node.removeAttribute('aria-sort');
+      mark.remove();
+    }
+    const disabled = !canFilter(column);
+    if (button.disabled !== disabled) button.disabled = disabled;
+    if (button.disabled) {
+      button.remove();
+      node.classList.remove('records-header-filtered');
+    } else if (button.parentElement === null) node.insertBefore(button, handle);
+  }
+
   /** Draws the shown columns: rebuilds the header when they changed, and sets the template and counts. */
   function layout(): void {
+    if (inactive()) return;
+    if (presentation !== undefined) pruneLocalView();
     shown = shownColumns(draw.columns, view());
     shownAt = shown.map((column) => draw.columns.indexOf(column));
-    if (headers.length === shown.length && headers.every((header, i) => header.column.id === shown[i]?.id)) {
+    const rebuild = headers.length !== shown.length || !headers.every((header, i) => header.column.id === shown[i]?.id);
+    const activeElement = document.activeElement;
+    const focused = (rebuild || presentation !== undefined) && head.contains(activeElement)
+      ? activeElement?.getAttribute('data-focus-id') ?? null
+      : null;
+    if (rebuild) buildHeaders();
+    else {
       headers.forEach((header, i) => {
         header.column = shown[i] as Column;
         const name = nameOf(header.column);
@@ -220,7 +297,26 @@ export function drawTable(
         const resize = resizeName(name);
         if (header.handle.getAttribute('aria-label') !== resize) header.handle.setAttribute('aria-label', resize);
       });
-    } else buildHeaders();
+    }
+    if (presentation !== undefined) headers.forEach(applyPolicy);
+    if (rebuild) {
+      const open = headers.find((header) => header.column.id === popover?.columnId && !header.button.disabled);
+      if (open !== undefined) {
+        popover?.setOpener(open.button);
+        open.button.setAttribute('aria-expanded', 'true');
+      }
+    }
+    if (focused !== null) {
+      const control = [...head.querySelectorAll<HTMLElement>('[data-focus-id]')].find(
+        (node) => node.dataset.focusId === focused && node.tabIndex >= 0,
+      );
+      if (control !== undefined) {
+        if (control !== activeElement) control.focus(NO_SCROLL);
+      } else if (presentation === undefined || focused.startsWith('sort:') || focused.startsWith('filter:')) {
+        filter.focus(NO_SCROLL);
+      }
+      if (inactive()) return;
+    }
     root.style.setProperty('--records-columns', String(shown.length));
     grid.setAttribute('aria-colcount', String(shown.length));
     applyTemplate();
@@ -228,9 +324,6 @@ export function drawTable(
   }
 
   function buildHeaders(): void {
-    const focused = head.contains(document.activeElement)
-      ? (document.activeElement as HTMLElement).getAttribute('data-focus-id')
-      : null;
     headers = shown.map((column) => {
       const node = el('div', 'records-header');
       node.setAttribute('role', 'columnheader');
@@ -240,36 +333,42 @@ export function drawTable(
       const mark = el('span', 'records-sort');
       const name = nameOf(column);
       const button = filterButton(column, name, false);
+      const resizeTarget = () => inactive() ? undefined : headers.find((header) => header.column.id === column.id);
       const handle = resizeHandle(column, name, {
-        width: () => widthOf(column, node),
+        width: () => {
+          if (presentation === undefined) return widthOf(column, node);
+          const current = resizeTarget();
+          return current === undefined ? 0 : widthOf(current.column, current.node);
+        },
         preview: (px) => {
+          if (presentation !== undefined && resizeTarget() === undefined) return;
           if (px === null) applyTemplate();
           else applyTemplate({ id: column.id, px });
         },
-        commit: (px) => change(withWidth(view(), column.id, px), 'update'),
-        fit: () => fitColumn(column.id),
+        commit: (px) => {
+          if (presentation === undefined || resizeTarget() !== undefined) {
+            change(withWidth(view(), column.id, px), 'update');
+          }
+        },
+        fit: () => {
+          if (presentation === undefined || resizeTarget() !== undefined) fitColumn(column.id);
+        },
       });
       node.append(el('span', 'records-header-label', name), mark, button, handle);
       node.addEventListener('click', (event) => {
         if ((event.target as Element).closest(`.${FILTER_BUTTON_CLASS}, .${RESIZE_CLASS}`) !== null) return;
-        cycle(column);
+        if (canCycle(column.id)) cycle(column.id);
       });
       node.addEventListener('keydown', (event) => {
         if (event.target !== node || (event.key !== 'Enter' && event.key !== ' ')) return;
+        if (!canCycle(column.id)) return;
         event.preventDefault();
-        cycle(column);
+        cycle(column.id);
       });
       button.addEventListener('click', () => togglePopover(column.id));
       return { column, node, mark, button, handle };
     });
     head.replaceChildren(...headers.map((header) => header.node));
-    const open = headers.find((header) => header.column.id === popover?.columnId);
-    if (open !== undefined) {
-      popover?.setOpener(open.button);
-      open.button.setAttribute('aria-expanded', 'true');
-    }
-    // A focused header whose column went hands the focus to the free-text box.
-    if (focused !== null && !focusById(head, focused)) filter.focus(NO_SCROLL);
   }
 
   function popoverData(column: Column): FilterData {
@@ -279,6 +378,14 @@ export function drawTable(
     return { name: columnName(v, column), list, contains };
   }
 
+  // Closing or focusing a dialog can synchronously dispose the table or open a different dialog.
+  const canOpenOrRestore = () => presentation === undefined || (!disposed && popover === null && chooser === null);
+
+  function filterHeader(id: string): Header | undefined {
+    const header = headers.find((h) => h.column.id === id);
+    return header !== undefined && !header.button.disabled && canFilter(header.column) ? header : undefined;
+  }
+
   function closePopover(restoreFocus: boolean): void {
     const closing = popover;
     if (closing === null) return;
@@ -286,32 +393,67 @@ export function drawTable(
     const header = headers.find((h) => h.column.id === closing.columnId);
     header?.button.setAttribute('aria-expanded', 'false');
     closing.dispose();
-    if (restoreFocus) header?.button.focus(NO_SCROLL);
+    if (!restoreFocus || !canOpenOrRestore()) return;
+    const opener = presentation === undefined ? header : filterHeader(closing.columnId);
+    opener?.button.focus(NO_SCROLL);
   }
 
   function togglePopover(id: string): void {
+    if (inactive()) return;
+    let header = filterHeader(id);
+    if (header === undefined) return;
     if (popover?.columnId === id) {
       closePopover(false);
       return;
     }
-    const header = headers.find((h) => h.column.id === id);
-    if (header === undefined) return;
     const focusIn = root.contains(document.activeElement);
+    const priorChooser = chooser;
     closePopover(false);
-    closeChooser(false);
-    const column = draw.columns.find((c) => c.id === id) ?? header.column;
-    popover = openFilterPopover({
+    if (presentation === undefined || chooser === priorChooser) closeChooser(false);
+    if (presentation !== undefined) {
+      if (!canOpenOrRestore()) return;
+      header = filterHeader(id);
+      if (header === undefined) return;
+    }
+    const column = currentColumn(id) ?? header.column;
+    const changeFilter = (next: (state: TableViewState) => TableViewState, contains = false): void => {
+      if (presentation !== undefined) {
+        if (inactive() || popover !== opened) return;
+        const current = shown.find((candidate) => candidate.id === id);
+        if (current === undefined || !canFilter(current) || (contains && !offersContains(current.kind))) return;
+      }
+      change(next(view()));
+    };
+    const changeContains = (text: string) => changeFilter((state) => withContains(state, id, text), true);
+    const opened = openFilterPopover({
       root,
       opener: header.button,
       column,
       data: popoverData(column),
-      focusIn,
-      onToggle: (value) => change(withValueToggled(view(), column.id, value)),
-      onContains: (text) => change(withContains(view(), column.id, text)),
-      onClear: () => change(withoutFilter(view(), column.id)),
-      onDismiss: closePopover,
+      // Publish the handle before moving focus, which can dismiss or dispose the dialog.
+      focusIn: presentation === undefined && focusIn,
+      onToggle: (value) => changeFilter((state) => withValueToggled(state, id, value)),
+      onContains: presentation === undefined ? changeContains : () => undefined,
+      onClear: () => changeFilter((state) => withoutFilter(state, id)),
+      onDismiss: (restoreFocus) => {
+        if (presentation === undefined || (!inactive() && popover === opened)) closePopover(restoreFocus);
+      },
     });
+    popover = opened;
     header.button.setAttribute('aria-expanded', 'true');
+    if (presentation === undefined) return;
+    const dialog = root.querySelector(':scope > .records-popover-filter');
+    // Observe input on the dialog, not on a box that may outlive its column kind.
+    dialog?.addEventListener('input', (event) => {
+      const input = dialog.querySelector<HTMLInputElement>(CONTAINS_CONTROL);
+      if (input !== null && event.target === input) changeContains(input.value);
+    });
+    if (focusIn) {
+      const target = dialog?.querySelector<HTMLElement>(CONTAINS_CONTROL)
+        ?? dialog?.querySelector<HTMLElement>('[role="option"][tabindex="0"]')
+        ?? dialog?.querySelector<HTMLElement>('.records-popover-clear');
+      target?.focus();
+    }
   }
 
   function choices(): ColumnChoice[] {
@@ -334,45 +476,87 @@ export function drawTable(
     chooser = null;
     columnsButton.setAttribute('aria-expanded', 'false');
     closing.dispose();
-    if (restoreFocus) columnsButton.focus(NO_SCROLL);
+    if (restoreFocus && canOpenOrRestore()) columnsButton.focus(NO_SCROLL);
+  }
+
+  function renameColumn(id: string, name: string): void {
+    if (inactive()) return;
+    const column = currentColumn(id);
+    if (column === undefined) return;
+    const state = view();
+    const next = withName(state, column, name);
+    if (next !== state) change(next, 'update');
   }
 
   function toggleChooser(): void {
+    if (inactive()) return;
     if (chooser !== null) {
       closeChooser(false);
       return;
     }
     const focusIn = root.contains(document.activeElement);
     closePopover(false);
-    chooser = openColumnsPopover({
+    if (!canOpenOrRestore()) return;
+    let closingDraft: ((id: string, name: string) => void) | undefined;
+    const ownsChooser = () => !inactive() && chooser === owned;
+    const opened = openColumnsPopover({
       root,
       opener: columnsButton,
       choices: choices(),
-      focusIn,
+      focusIn: presentation === undefined && focusIn,
+      guardControls: presentation !== undefined,
       onShow: (id, show) => {
+        if (presentation !== undefined && !ownsChooser()) return;
+        const state = view();
+        const next = withHidden(state, draw.columns, id, !show);
+        if (presentation !== undefined && next === state) return;
         if (!show && sort?.id === id) sort = null;
-        change(withHidden(view(), draw.columns, id, !show), 'update');
+        change(next, 'update');
       },
-      onMove: (id, direction) => change(withMoved(view(), draw.columns, id, direction), 'update'),
+      onMove: (id, direction) => {
+        if (presentation !== undefined && !ownsChooser()) return;
+        const state = view();
+        const next = withMoved(state, draw.columns, id, direction);
+        if (presentation === undefined || next !== state) change(next, 'update');
+      },
       onRename: (id, name) => {
-        const column = draw.columns.find((c) => c.id === id);
-        if (column === undefined) return;
-        const next = withName(view(), column, name);
-        if (next !== view()) change(next, 'update');
+        if (inactive()) return;
+        if (presentation === undefined || ownsChooser()) renameColumn(id, name);
+        else closingDraft?.(id, name);
       },
-      onDismiss: closeChooser,
+      onDismiss: (restoreFocus) => {
+        if (presentation === undefined || ownsChooser()) closeChooser(restoreFocus);
+      },
     });
+    const owned: ColumnsPopover = presentation === undefined ? opened : {
+      ...opened,
+      dispose() {
+        // Normal close keeps the native draft, but redraw only after the old chooser is gone.
+        let draft: { id: string; name: string } | undefined;
+        closingDraft = (id, name) => { draft = { id, name }; };
+        try {
+          opened.dispose();
+        } finally {
+          closingDraft = undefined;
+        }
+        if (draft !== undefined) renameColumn(draft.id, draft.name);
+      },
+    };
+    chooser = owned;
     columnsButton.setAttribute('aria-expanded', 'true');
+    if (presentation !== undefined && focusIn) {
+      root.querySelector<HTMLElement>(':scope > .records-popover-columns input:not(:disabled)')?.focus();
+    }
   }
 
   function refreshPopover(): void {
     chooser?.update(choices());
     if (popover === null) return;
     const column = shown.find((c) => c.id === popover?.columnId);
-    if (column === undefined) {
+    if (column === undefined || !canFilter(column)) {
       const hadFocus = popover.hasFocus();
       closePopover(false);
-      if (hadFocus) filter.focus(NO_SCROLL);
+      if (hadFocus && canOpenOrRestore()) filter.focus(NO_SCROLL);
       return;
     }
     popover.update(column, popoverData(column));
@@ -392,28 +576,38 @@ export function drawTable(
   }
 
   /** Everything a row's node shows apart from its place: equal for two rows that draw the same. */
-  function rowShows(index: number): string {
+  function rowShows(index: number, descriptors: readonly CellPresentation[] | undefined): string {
     const row = draw.rows[index] as TableRow;
-    const cells = shownAt.map((c) => {
+    const cells = shownAt.map((c, i) => {
       const cell = row.cells[c];
       if (cell === undefined) return null;
       const title = cell.kind === 'time' && cell.time !== null ? cell.text : null;
-      if (cell.state !== null) return [cell.kind, cell.state.shape, cell.state.tone, cell.state.word, cell.detail, title];
-      return [cell.kind, texts[index]?.[c] ?? '', title];
+      const custom = descriptors?.[i];
+      if (custom !== undefined) return ['custom', custom.key, cell.kind, title];
+      const native = cell.state !== null
+        ? [cell.kind, cell.state.shape, cell.state.tone, cell.state.word, cell.detail, title]
+        : [cell.kind, texts[index]?.[c] ?? '', title];
+      return descriptors === undefined ? native : ['default', native];
     });
-    return JSON.stringify([row.url !== null, cells]);
+    return JSON.stringify(
+      descriptors === undefined ? [row.url !== null, cells] : [row.url !== null, shown.map((column) => column.id), cells],
+    );
   }
 
-  function buildRow(index: number): HTMLElement {
+  function buildRow(index: number, descriptors: readonly CellPresentation[] | undefined): HTMLElement {
     const row = draw.rows[index] as TableRow;
     const node = el('div', row.url === null ? 'records-row' : 'records-row records-row-link');
     node.setAttribute('role', 'row');
-    for (const c of shownAt) {
+    for (const [i, c] of shownAt.entries()) {
       const cell = row.cells[c];
       if (cell === undefined) continue;
       const node2 = el('div', `records-cell records-cell-${cell.kind}`);
       node2.setAttribute('role', 'gridcell');
-      if (cell.state !== null) node2.append(stateNode(cell.state, cell.detail));
+      const custom = descriptors?.[i];
+      if (custom !== undefined) {
+        const content = custom.draw(node2.ownerDocument);
+        if (content !== null) node2.append(content);
+      } else if (cell.state !== null) node2.append(stateNode(cell.state, cell.detail));
       else node2.textContent = texts[index]?.[c] ?? '';
       if (cell.kind === 'time' && cell.time !== null) node2.title = cell.text;
       node.append(node2);
@@ -428,9 +622,14 @@ export function drawTable(
   function rowElement(position: number, painted: Map<string, { node: HTMLElement; shows: string }>): HTMLElement {
     const index = order[position] as number;
     const identity = draw.keys[index] ?? `#${index}`;
-    const shows = rowShows(index);
+    const row = draw.rows[index] as TableRow;
+    const descriptors = presentation === undefined ? undefined : shownAt.map((columnIndex, i) =>
+      row.cells[columnIndex] === undefined ? undefined :
+        presentation.cell({ row, rowId: identity, column: shown[i] as Column, columnIndex }),
+    );
+    const shows = rowShows(index, descriptors);
     const last = rowNodes.get(identity);
-    const node = last !== undefined && last.shows === shows ? last.node : buildRow(index);
+    const node = last !== undefined && last.shows === shows ? last.node : buildRow(index, descriptors);
     painted.set(identity, { node, shows });
     const rowIndex = String(position + 2);
     if (node.getAttribute('aria-rowindex') !== rowIndex) node.setAttribute('aria-rowindex', rowIndex);
@@ -443,6 +642,7 @@ export function drawTable(
   }
 
   function paint(force: boolean): void {
+    if (inactive()) return;
     const [from, to] = visibleRange();
     const key = `${from}:${to}:${active}`;
     if (!force && key === painted) return;
@@ -458,7 +658,7 @@ export function drawTable(
     const nodes = positions.map((position) => rowElement(position, next));
     rowNodes = next;
     place(nodes);
-    if (!hadFocus) return;
+    if (!hadFocus || inactive()) return;
     // With no row left to hold it, the focus goes to the free-text box, still inside the table.
     if (order.length > 0) focusActive();
     else filter.focus(NO_SCROLL);
@@ -500,6 +700,7 @@ export function drawTable(
 
   /** Focuses the active row, unless it has the focus already, without scrolling: the table keeps its scroll. */
   function focusActive(): void {
+    if (inactive()) return;
     const row = body.querySelector<HTMLElement>(`[data-position="${active}"]`);
     if (row !== null && row !== document.activeElement) row.focus(NO_SCROLL);
   }
@@ -526,27 +727,37 @@ export function drawTable(
 
   /** `user` is a filter, sort or free-text change, which starts the list at the top; `update` is not. */
   function refresh(cause: 'user' | 'update'): void {
+    if (inactive()) return;
     const v = view();
     const { columns: cols, rows: all } = draw;
-    if (sort !== null && !shown.some((column) => column.id === sort?.id)) sort = null;
+    const sorted = sort === null ? undefined : shown.find((column) => column.id === sort?.id);
+    const compare = sorted === undefined ? undefined : presentation?.column(sorted).compare;
+    if (sorted === undefined || (presentation !== undefined && compare === undefined)) sort = null;
     order = matchingRows({ columns: cols, rows: all, texts, view: v, query: filter.value });
     if (sort !== null) {
-      const column = cols.findIndex((c) => c.id === sort?.id);
-      const sign = sort.descending ? -1 : 1;
-      order.sort(
-        (a, b) =>
-          sign *
-          compareCells(
-            (all[a] as TableRow).cells[column] as Cell,
-            (all[b] as TableRow).cells[column] as Cell,
-          ),
-      );
+      if (compare !== undefined) {
+        const { descending } = sort;
+        order.sort((a, b) => compare(all[a] as TableRow, all[b] as TableRow, descending));
+      } else {
+        const column = cols.findIndex((c) => c.id === sort?.id);
+        const sign = sort.descending ? -1 : 1;
+        order.sort(
+          (a, b) =>
+            sign *
+            compareCells(
+              (all[a] as TableRow).cells[column] as Cell,
+              (all[b] as TableRow).cells[column] as Cell,
+            ),
+        );
+      }
     }
     for (const { column, node, mark, button } of headers) {
-      const state = sort?.id === column.id ? (sort.descending ? 'descending' : 'ascending') : 'none';
-      node.setAttribute('aria-sort', state);
-      mark.textContent = state === 'ascending' ? '▲' : state === 'descending' ? '▼' : '';
-      markFiltered(button, columnName(v, column), isFiltered(v, column));
+      if (mark.parentElement === node) {
+        const state = sort?.id === column.id ? (sort.descending ? 'descending' : 'ascending') : 'none';
+        node.setAttribute('aria-sort', state);
+        mark.textContent = state === 'ascending' ? '▲' : state === 'descending' ? '▼' : '';
+      }
+      if (!button.disabled) markFiltered(button, columnName(v, column), isFiltered(v, column));
     }
     const found =
       cause === 'update' && activeKey !== null
@@ -567,6 +778,7 @@ export function drawTable(
   }
 
   function open(position: number): void {
+    if (inactive()) return;
     const url = draw.rows[order[position] as number]?.url ?? null;
     if (url !== null) onOpen(url);
   }
@@ -574,13 +786,15 @@ export function drawTable(
   filter.addEventListener('input', () => refresh('user'));
   columnsButton.addEventListener('click', toggleChooser);
   clear.addEventListener('click', () => {
+    if (inactive()) return;
     const inside = root.contains(document.activeElement);
     filter.value = '';
     change(withoutFilters(view()));
-    if (inside) filter.focus(NO_SCROLL);
+    if (inside && !inactive()) filter.focus(NO_SCROLL);
   });
   scroller.addEventListener('scroll', () => paint(false));
   body.addEventListener('click', (event) => {
+    if (inactive()) return;
     const row = (event.target as Element).closest<HTMLElement>('[data-position]');
     if (row === null) return;
     const position = Number(row.dataset.position);
@@ -588,6 +802,7 @@ export function drawTable(
     open(position);
   });
   body.addEventListener('keydown', (event) => {
+    if (inactive()) return;
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c') {
       const cells = texts[order[active] as number];
       if (cells === undefined) return;
@@ -640,10 +855,16 @@ export function drawTable(
     },
     update,
     setView: () => {
+      if (inactive()) return;
       layout();
       refresh('update');
     },
     dispose() {
+      if (presentation !== undefined) {
+        if (disposed) return;
+        disposed = true;
+        rowNodes.clear();
+      }
       closePopover(false);
       closeChooser(false);
       disposed = true;
