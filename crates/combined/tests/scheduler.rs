@@ -19,11 +19,11 @@ use combined::core::{
 };
 use combined::model::{
     ContentHash, EventCursor, EventSource, Millis, Origin, PluginPanelFile, PluginRef, Provenance,
-    RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId,
+    RefreshedEvent, RefreshedTopic, Scope, SpaceFile, SpaceId, TrustFile, ValueApproval,
 };
 use combined::ports::{
-    DirListing, EntryKind, ListedEntry, LoaderOutput, LoaderRun, StoreError, StoreRevision,
-    StoredFile, Trace, ENGINE_CONCURRENCY, LOADER_WORKERS,
+    DirListing, EntryKind, HostTrust, HostTrustSnapshot, ListedEntry, LoaderOutput, LoaderRun,
+    StoreError, StoreRevision, StoredFile, Trace, ENGINE_CONCURRENCY, LOADER_WORKERS,
 };
 use combined::testing::FixedHostTrust;
 use serde_json::{json, Value};
@@ -53,8 +53,11 @@ const SELECTION_PLUGIN: &str = r#"{
   "issues":{"title":"Issues","kind":"focus@1/set-issue","loader":"l.js"},
   "other":{"title":"Other","kind":"focus@1/set-other","loader":"l.js"},
   "primary":{"title":"Detail","kind":"focus@1/detail","loader":"l.js","refresh":{"interval_secs":10}},
+  "external-detail":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/set-pr","catalog@1/tag"],"loader":"l.js",
+    "params":{"type":"object","additionalProperties":false,"properties":{"view":{"type":"string","x-combine-setting":"focus.view"}}}},
   "both":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/set-pr","focus@1/set-issue"],"loader":"l.js"},
   "issue-only":{"title":"Detail","kind":"focus@1/detail","reads":["focus@1/set-issue"],"loader":"l.js"},
+  "plain":{"title":"Plain","produces":"combine/issue@1","loader":"l.js"},
   "list":{"title":"Issues","produces":"combine/issue@1","loader":"l.js","refresh":{"interval_secs":10}},
   "listen":{"title":"Listen","produces":"combine/issue@1","loader":"l.js","refresh":{"on_event":[{"topic":"issue.*"},{"topic":"terminal.finished"}]}},
   "exact":{"title":"Exact","produces":"combine/issue@1","loader":"l.js","refresh":{"on_event":[{"topic":"issue.refreshed"}]}}
@@ -68,9 +71,27 @@ const SET_OTHER: &str = r#"{"version":1,"title":"Other","record":"combine/log@1"
  "selection":{"sets":"other","value":"/message","schema":{"type":"object"}},"view":{}}"#;
 const DETAIL: &str = r#"{"version":1,"title":"Detail","record":"combine/pull_request@1",
  "selection":{"reads":"picked_pr"},"view":{}}"#;
+const CATALOG: &str = r#"{"version":1,"name":"catalog","release":"1.0.0","kinds":["tag"],
+ "panels":{"tags":{"title":"Tags","kind":"catalog@1/tag","loader":"l.js"}}}"#;
+const TAG: &str = r#"{"version":1,"title":"Tags","record":"combine/log@1",
+ "selection":{"sets":"picked_tag","value":"/message","schema":{"type":"object"}},"view":{}}"#;
 const A: ConnectionId = ConnectionId(1);
 const B: ConnectionId = ConnectionId(2);
 const C: ConnectionId = ConnectionId(3);
+
+fn install_focus(trust: &FixedHostTrust, loader: &str) -> String {
+    trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", SELECTION_PLUGIN),
+            ("l.js", loader),
+            ("kinds/set-pr.json", SET_PR),
+            ("kinds/set-issue.json", SET_ISSUE),
+            ("kinds/set-other.json", SET_OTHER),
+            ("kinds/detail.json", DETAIL),
+        ],
+    )
+}
 
 struct SelectionRig {
     rig: Rig,
@@ -83,17 +104,7 @@ impl SelectionRig {
     fn new(settings: SchedulerSettings, cache: DependentCacheLimits) -> Self {
         let mut rig = Rig::new(settings);
         rig.sched = Scheduler::new_selection_aware(settings, cache);
-        rig.trust.install(
-            Scope::Host,
-            &[
-                ("plugin.json", SELECTION_PLUGIN),
-                ("l.js", LOADER),
-                ("kinds/set-pr.json", SET_PR),
-                ("kinds/set-issue.json", SET_ISSUE),
-                ("kinds/set-other.json", SET_OTHER),
-                ("kinds/detail.json", DETAIL),
-            ],
-        );
+        install_focus(&rig.trust, LOADER);
         rig.sync_trust();
         let mut panels = PanelStore::new(PanelTiming::default());
         panels.start(Millis(rig.now));
@@ -1121,6 +1132,330 @@ fn s2_selection_holds_revision_and_binding_drift() {
     let fresh = s.only_run();
     assert!(fresh.generation > old.generation);
     assert_eq!(run_state(&fresh), run_state(&old));
+}
+
+#[test]
+fn s2_reader_to_shared_waits_for_agreement() {
+    for next_type in ["plain", "listen"] {
+        let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+        let space = s.load(
+            "/work/a",
+            &[
+                ("selector", "prs"),
+                ("detail", "primary"),
+                ("stable", next_type),
+            ],
+        );
+        for run in s.rig.take_runs() {
+            s.finish(&run, "[]");
+        }
+        assert!(s.rig.sched.connect_selection(A));
+        s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+        let dependent = s.only_run();
+        s.finish(&dependent, "[]");
+
+        let mut candidate = s.panels.plugin_panels(&space);
+        candidate
+            .iter_mut()
+            .find(|panel| panel.id == "detail")
+            .unwrap()
+            .file
+            .reference = PluginRef::parse(&format!("focus@1/{next_type}")).unwrap();
+        s.rig
+            .sched
+            .set_panels(&space, candidate, Millis(s.rig.now), s.rig.wall);
+        s.rig.step();
+        assert!(
+            s.rig.take_runs().is_empty(),
+            "the K2 no-reads observation must not dispatch shared work before S1"
+        );
+        s.turn(&space, vec![]);
+        assert!(
+            s.rig.take_runs().is_empty(),
+            "the current S1 member still follows picked_pr"
+        );
+
+        s.rig.sched.invalidate_selection(&space);
+        if next_type == "listen" {
+            s.rig.finished(&space);
+            s.rig.pull();
+        } else {
+            s.rig.refresh(&space, "stable").unwrap();
+        }
+        let stable = s.only_run();
+        assert_eq!(stable.panel, "stable");
+        if next_type == "listen" {
+            assert_eq!(stable.trigger.as_ref().unwrap().topic, "terminal.finished");
+        }
+        s.finish(&stable, "[]");
+        assert!(s.rig.take_runs().is_empty());
+
+        let now = Millis(s.rig.now);
+        s.panels
+            .apply_change(&space, "panels/detail/panel.json", now);
+        s.rig.now += PanelTiming::default().debounce_ms;
+        s.panels.tick(Millis(s.rig.now), s.rig.wall);
+        s.read(&space, "detail", next_type);
+        s.rig.sched.set_panels(
+            &space,
+            s.panels.plugin_panels(&space),
+            Millis(s.rig.now),
+            s.rig.wall,
+        );
+        s.rig.step();
+        assert!(
+            s.rig.take_runs().is_empty(),
+            "even an agreeing source needs a sealed turn"
+        );
+        s.turn(&space, vec![]);
+        let shared = s.only_run();
+        assert_eq!(shared.panel, "detail");
+        assert!(shared.generation > dependent.generation);
+        assert!(shared.s2.unwrap().selection.is_none());
+    }
+}
+
+fn external_reader() -> (SelectionRig, SpaceId) {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    s.rig.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", CATALOG),
+            ("l.js", LOADER),
+            ("kinds/tag.json", TAG),
+        ],
+    );
+    s.rig.sync_trust();
+    let space = s.load(
+        "/work/a",
+        &[("selector", "prs"), ("detail", "external-detail")],
+    );
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    (s, space)
+}
+
+fn missing_kind_reader() -> (SelectionRig, SpaceId, HostTrustSnapshot, RunOrder, u64) {
+    let (mut s, space) = external_reader();
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let run = s.only_run();
+    assert_eq!(run_state(&run), (&pr_state(123), None));
+    s.finish(&run, "[]");
+    let id = s.result_id(&space, "detail", A).unwrap();
+    assert!(s
+        .rig
+        .sched
+        .retained_client_result(&space, "detail", A, id)
+        .is_ok());
+    let late = s.refresh_client(&space, "detail", A);
+    let repair = s.rig.trust.current();
+    s.rig.trust.uninstall(&Scope::Host, "catalog");
+    s.rig.sync_trust();
+    assert!(
+        s.turn(&space, vec![]).is_empty(),
+        "the still-present PR setter did not lose agreement"
+    );
+    assert_eq!(
+        s.rig.status(&space, "detail").problem.unwrap().code,
+        ProblemCode::KindMissing
+    );
+    let view = s
+        .rig
+        .sched
+        .client_view(&space, "detail", A, Millis(s.rig.now));
+    assert_eq!(view.result_id(), Some(id));
+    assert_eq!(
+        view.status().unwrap().last_good.as_ref().unwrap().mark,
+        LastGoodMark::Failed
+    );
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, id)
+        .is_ok());
+    (s, space, repair, late, id)
+}
+
+fn trust_without_values(file: &TrustFile, keep: impl Fn(&str) -> bool) -> TrustFile {
+    let installs = file
+        .plugins()
+        .iter()
+        .fold(TrustFile::empty(), |file, install| {
+            file.with_install(install.clone()).unwrap()
+        });
+    file.manifests()
+        .iter()
+        .filter(|approval| keep(&approval.hash))
+        .fold(installs, |file, approval| {
+            file.with_approval(approval.clone())
+        })
+}
+
+#[test]
+fn s2_kind_missing_keeps_a_fallback_only_while_authorized() {
+    for removal in [None, Some("owner"), Some("approval")] {
+        let (mut s, space, repair, late, id) = missing_kind_reader();
+        match removal {
+            Some("owner") => {
+                let old = s.rig.trust.current();
+                let next = install_focus(
+                    &s.rig.trust,
+                    "export default function load() { return []; }",
+                );
+                assert!(old.plugins.iter().all(|plugin| plugin.install.hash != next));
+            }
+            Some("approval") => {
+                let snapshot = s.rig.trust.current();
+                let old_hash = s
+                    .rig
+                    .sched
+                    .current_client_result(&space, "detail", A, id)
+                    .unwrap()
+                    .manifest_hash
+                    .clone();
+                let file = trust_without_values(&snapshot.file, |hash| hash != old_hash);
+                assert!(snapshot.file.approval(&old_hash).is_some());
+                assert!(file.approval(&old_hash).is_none());
+                s.rig.trust.set(file, (*snapshot.plugins).clone());
+            }
+            _ => {}
+        }
+        if removal.is_some() {
+            s.rig.sync_trust();
+            assert!(
+                s.turn(&space, vec![]).is_empty(),
+                "picked_pr still has its setter and agreed schema"
+            );
+            assert_eq!(
+                s.rig.status(&space, "detail").problem.unwrap().code,
+                ProblemCode::KindMissing
+            );
+            assert_eq!(
+                s.result_id(&space, "detail", A),
+                None,
+                "{removal:?} invalidates the old gray draw"
+            );
+            assert!(s
+                .rig
+                .sched
+                .current_client_result(&space, "detail", A, id)
+                .is_err());
+        }
+        s.rig
+            .trust
+            .set((*repair.file).clone(), (*repair.plugins).clone());
+        s.rig.sync_trust();
+        s.turn(&space, vec![]);
+        let detail_runs: Vec<_> = s
+            .rig
+            .take_runs()
+            .into_iter()
+            .filter(|run| run.panel == "detail")
+            .collect();
+        let [fresh]: [RunOrder; 1] = detail_runs.try_into().expect("one repaired detail run");
+        assert_eq!(
+            run_state(&fresh),
+            run_state(&late),
+            "repair kept the exact PR input"
+        );
+        assert_eq!(
+            s.result_id(&space, "detail", A),
+            removal.is_none().then_some(id)
+        );
+        assert_eq!(
+            s.rig
+                .sched
+                .retained_client_result(&space, "detail", A, id)
+                .is_ok(),
+            removal.is_none(),
+            "restoring the same identity and approval distinguishes cache purge from a hidden view"
+        );
+    }
+}
+
+#[test]
+fn s2_kind_missing_rechecks_value_derived_approval() {
+    let (mut s, space) = external_reader();
+    s.rig
+        .settings_file(&space, Some(&settings_text(json!({"focus.view":"before"}))));
+    s.rig.approve_all();
+    let before = s.rig.trust.current();
+    let file = before.file.with_value(ValueApproval {
+        space: space.0.clone(),
+        key: "focus.view".to_owned(),
+        value: json!("after"),
+        at_ms: s.rig.wall,
+    });
+    s.rig.trust.set(file, (*before.plugins).clone());
+    s.rig.sync_trust();
+    s.rig
+        .settings_file(&space, Some(&settings_text(json!({"focus.view":"after"}))));
+    let approved = s.rig.status(&space, "detail").trust.unwrap();
+    assert!(approved.approved);
+    assert!(
+        s.rig
+            .trust
+            .current()
+            .file
+            .approval(&approved.manifest_hash)
+            .is_none(),
+        "the current manifest is approved only through its setting value"
+    );
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let run = s.only_run();
+    s.finish(&run, "[]");
+    let id = s.result_id(&space, "detail", A).unwrap();
+    s.rig.trust.uninstall(&Scope::Host, "catalog");
+    s.rig.sync_trust();
+    s.turn(&space, vec![]);
+    assert!(
+        s.rig
+            .sched
+            .current_client_result(&space, "detail", A, id)
+            .is_ok(),
+        "a valid derived approval is enough to keep the gray fallback"
+    );
+    let missing = s.rig.trust.current();
+    s.rig.trust.set(
+        trust_without_values(&missing.file, |_| true),
+        (*missing.plugins).clone(),
+    );
+    s.rig.sync_trust();
+    s.turn(&space, vec![]);
+    assert_eq!(
+        s.rig.status(&space, "detail").problem.unwrap().code,
+        ProblemCode::KindMissing
+    );
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, id)
+        .is_err());
+}
+
+#[test]
+fn s2_last_clear_of_an_authorized_gray_view_is_empty() {
+    let (mut s, space, _, late, id) = missing_kind_reader();
+    let head = s.rig.bus.head(&space);
+    s.turn(&space, vec![(A, "picked_pr", gesture(Value::Null))]);
+    let view = s
+        .rig
+        .sched
+        .client_view(&space, "detail", A, Millis(s.rig.now));
+    assert!(
+        view.is_empty(),
+        "a clear ends the authorized gray view even though there is no runnable kind"
+    );
+    assert!(view.generation().unwrap() > late.generation);
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, id)
+        .is_err());
+    assert!(s.rig.cancels().contains(&late.ticket));
+    s.finish(&late, "[]");
+    assert!(s.rig.take_runs().is_empty());
+    assert_eq!(s.rig.bus.head(&space), head);
 }
 
 #[test]

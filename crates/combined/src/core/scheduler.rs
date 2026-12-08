@@ -20,14 +20,14 @@ use super::event_triggers::{
     check_payload, compile_triggers, payload_passes, trigger_listeners, CompiledTrigger, EventGate,
     GateDecision, TableEntry, TriggerCursor, TriggerEvent, TriggerListeners, TriggerRejection,
 };
-use super::kinds::{resolve_panel_kinds, KindIndex};
+use super::kinds::{find_kind, resolve_panel_kinds, KindIndex};
 use super::panel_store::{PanelApiError, PluginPanelEntry, SelectionIncarnation};
 use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
 use super::plugin_listing::{list_plugins, SettingsView, SpaceListing};
 use super::plugins::{
     events_descriptor, events_facts, events_param_schema, events_params_digest,
     is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability, LockInput,
-    PluginFacts,
+    PluginFacts, Resolved,
 };
 use super::records::{descriptor_hash, Descriptor, Schema, TABLE_RECORDS_MAX};
 use super::scheduler_cache::{
@@ -38,8 +38,8 @@ use super::selection::{
 };
 use super::streams::{RunInputs, StreamStatus};
 use super::trust::{
-    creation_approval, input_hash, user_approval, ExecutionManifest, ManifestRead, Problem,
-    ProblemCode, TrustView,
+    creation_approval, input_hash, user_approval, ExecutionManifest, ManifestKind, ManifestRead,
+    PanelKinds, Problem, ProblemCode, TrustView,
 };
 use crate::model::EventTrigger;
 use crate::model::{
@@ -48,7 +48,9 @@ use crate::model::{
     RefreshAppendRefusal, RefreshPolicy, RefreshedEvent, RefreshedTopic, SpaceFile, SpaceId,
     SpaceSettings,
 };
-use crate::ports::{HostTrustSnapshot, StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY};
+use crate::ports::{
+    HostTrustSnapshot, LoadedPlugin, StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY,
+};
 use combine_protocol::PanelState;
 
 /// How many loader runs SPEC.md lets a host run at once.
@@ -742,6 +744,9 @@ struct Evaluation {
     reads: Vec<String>,
     kind_hash: Option<String>,
     approved: Option<Origin>,
+    /// Current resolved parameters for rechecking a missing-kind fallback. Present only if
+    /// everything we could resolve still matches the last approved dependent manifest.
+    fallback_params: Option<Vec<ResolvedParam>>,
     unapproved: Vec<String>,
     problem: Option<Problem>,
     launch: Option<Launch>,
@@ -750,6 +755,10 @@ struct Evaluation {
 impl Evaluation {
     fn runnable(&self) -> bool {
         !self.pending && self.problem.is_none() && self.launch.is_some()
+    }
+
+    fn resolved_independent(&self) -> bool {
+        self.hash.is_some() && self.reads.is_empty()
     }
 
     fn pending(reference: String) -> Evaluation {
@@ -770,6 +779,7 @@ impl Evaluation {
             reads: Vec::new(),
             kind_hash: None,
             approved: None,
+            fallback_params: None,
             unapproved: Vec::new(),
             problem: None,
             launch: None,
@@ -788,10 +798,63 @@ impl Evaluation {
             reads: Vec::new(),
             kind_hash: None,
             approved: None,
+            fallback_params: None,
             unapproved: Vec::new(),
             problem: Some(problem),
             launch: None,
         }
+    }
+}
+
+struct PriorDependentManifest {
+    manifest: ExecutionManifest,
+    hash: String,
+}
+
+impl PriorDependentManifest {
+    /// Reconstruct the manifest using current facts wherever they can be resolved. Unavailable
+    /// kinds are the only facts carried over, and this check never makes the loader runnable.
+    fn fallback_params(
+        &self,
+        file: &PluginPanelFile,
+        resolved: &Resolved<'_>,
+        settings: SettingsInput<'_>,
+        plugins: &[LoadedPlugin],
+        lock: &LockInput<'_>,
+        kinds: &KindIndex,
+    ) -> Option<Vec<ResolvedParam>> {
+        let resolution =
+            resolve_params(&resolved.panel_type.params, &file.params, settings).ok()?;
+        let space = &self.manifest.space;
+        let kind_of = |reference| {
+            find_kind(
+                reference,
+                (&resolved.plugin, resolved.install),
+                space,
+                plugins,
+                lock,
+                kinds,
+            )
+            .ok()
+        };
+        let mut candidate =
+            ExecutionManifest::from_resolution(space, resolved, &resolution, &PanelKinds::none());
+        candidate.kind = resolved
+            .panel_type
+            .kind
+            .as_ref()
+            .and_then(kind_of)
+            .map(|kind| ManifestKind::of(&kind))
+            .or_else(|| self.manifest.kind.clone());
+        candidate.reads.clone_from(&self.manifest.reads);
+        if let Some(reads) = &resolved.panel_type.reads {
+            for (reference, prior) in reads.iter().zip(&mut candidate.reads) {
+                if let Some(kind) = kind_of(reference) {
+                    *prior = ManifestRead::reference(reference, &kind)?;
+                }
+            }
+        }
+        (candidate.manifest_hash() == self.hash).then_some(resolution.params)
     }
 }
 
@@ -800,10 +863,10 @@ struct PanelSched {
     file: PluginPanelFile,
     eval: Option<Evaluation>,
     shared: TargetState,
-    /// The last resolved mode. An unresolved evaluation cannot make a reader shared.
+    /// Once K2 identifies a reader, only an agreeing S1 turn can make it shared again.
     dependent: bool,
     /// The last approved manifest, also across a temporary kind resolution failure.
-    approved_manifest: Option<String>,
+    approved_manifest: Option<PriorDependentManifest>,
     selection_priority: Priority,
     explicit_incarnation: Option<SelectionIncarnation>,
     clients: BTreeMap<ConnectionId, TargetState>,
@@ -838,6 +901,8 @@ struct TargetState {
     effective_input: Option<Arc<str>>,
     /// Hidden while the turn is dirty or the reader's binding disagrees with S1.
     eligible: bool,
+    /// The current turn permits a missing-kind view, but not a loader run.
+    fallback: bool,
     /// A live view holds an ID, not a second owner of the retained text.
     drawn: Option<u64>,
 }
@@ -955,6 +1020,9 @@ impl ProjectionState {
 impl PanelSched {
     /// The panel's compiled triggers while it is runnable and declares any.
     fn listening(&self) -> Option<&[CompiledTrigger]> {
+        if self.dependent {
+            return None;
+        }
         let launch = self
             .eval
             .as_ref()
@@ -1115,11 +1183,12 @@ fn evaluate(
     space: &SpaceId,
     panel: &str,
     sp: &SpaceSched,
-    file: &PluginPanelFile,
+    entry: &PanelSched,
     trust: &HostTrustSnapshot,
     overlay: &BTreeMap<String, ManifestApproval>,
     kinds: &KindIndex,
 ) -> Evaluation {
+    let file = &entry.file;
     if is_events_reference(&file.reference) {
         return evaluate_events(file);
     }
@@ -1135,11 +1204,18 @@ fn evaluate(
         }
     };
     let policy = Some(resolved.panel_type.refresh.clone());
+    let settings = settings_input(&sp.settings);
     let panel_kinds = match resolve_panel_kinds(&resolved, &space.0, &trust.plugins, &lock, kinds) {
         Ok(panel_kinds) => panel_kinds,
-        Err(problem) => return Evaluation::stopped(resolved.facts, policy, problem),
+        Err(problem) => {
+            let fallback_params = entry.approved_manifest.as_ref().and_then(|prior| {
+                prior.fallback_params(file, &resolved, settings, &trust.plugins, &lock, kinds)
+            });
+            let mut stopped = Evaluation::stopped(resolved.facts, policy, problem);
+            stopped.fallback_params = fallback_params;
+            return stopped;
+        }
     };
-    let settings = settings_input(&sp.settings);
     let resolution = match resolve_params(&resolved.panel_type.params, &file.params, settings) {
         Ok(resolution) => resolution,
         Err(problem) => return Evaluation::stopped(resolved.facts, policy, problem),
@@ -1215,9 +1291,7 @@ fn evaluate(
         file: &trust.file,
         overlay,
     };
-    let approved = view
-        .approval(&hash)
-        .or_else(|| view.value_derived_approval(&execution, panel, &resolution.params));
+    let approved = approval_of(&view, &execution, &hash, panel, &resolution.params);
     let problem = approved.is_none().then(|| Problem::untrusted(&hash));
     Evaluation {
         pending: false,
@@ -1231,6 +1305,7 @@ fn evaluate(
         reads,
         kind_hash,
         approved,
+        fallback_params: None,
         problem,
         launch: Some(Launch {
             descriptor,
@@ -1243,6 +1318,17 @@ fn evaluate(
             declared,
         }),
     }
+}
+
+fn approval_of(
+    view: &TrustView<'_>,
+    manifest: &ExecutionManifest,
+    hash: &str,
+    panel: &str,
+    params: &[ResolvedParam],
+) -> Option<Origin> {
+    view.approval(hash)
+        .or_else(|| view.value_derived_approval(manifest, panel, params))
 }
 
 /// The built-in Events panel: runnable as soon as its params are valid, with no plugin, no
@@ -1308,6 +1394,7 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
         reads: Vec::new(),
         kind_hash: None,
         approved: None,
+        fallback_params: None,
         unapproved: Vec::new(),
         problem: None,
         launch: Some(Launch {
@@ -1865,7 +1952,12 @@ impl Scheduler {
     }
 
     fn reconcile_targets(&mut self, space: &SpaceId, projection: &Projection) {
+        let inputs_current = self
+            .spaces
+            .get(space)
+            .is_some_and(SpaceSched::inputs_current);
         for key in self.keys_of(space) {
+            let fallback_approved = self.recheck_kind_fallback(&key);
             let Some(panel) = self.panel(&key).filter(|panel| panel.dependent) else {
                 continue;
             };
@@ -1874,6 +1966,18 @@ impl Scheduler {
                 continue;
             };
             let matches_revision = member.revision == panel.revision;
+            if panel
+                .eval
+                .as_ref()
+                .is_some_and(Evaluation::resolved_independent)
+            {
+                // K2 found no reads, but only an agreeing live S1 member can release the
+                // previous reader to shared scheduling. This still does not pump.
+                if inputs_current && matches_revision && member.follows.is_empty() {
+                    self.release_to_shared(&key);
+                }
+                continue;
+            }
             let current = matches_revision
                 && panel.eval.as_ref().is_some_and(|eval| {
                     eval.runnable()
@@ -1883,9 +1987,7 @@ impl Scheduler {
                             .as_ref()
                             .is_some_and(|manifest| member.agrees(&manifest.reads))
                 });
-            let fallback = matches_revision
-                && panel.approved_manifest.is_some()
-                && panel.eval.as_ref().is_some_and(is_kind_missing);
+            let fallback = matches_revision && fallback_approved;
             let defined = current.then_some(member.incarnation);
             let keep_explicit =
                 panel.explicit.as_ref().is_some_and(|target| {
@@ -1924,6 +2026,54 @@ impl Scheduler {
                 }
             }
         }
+    }
+
+    fn release_to_shared(&mut self, key: &Key) {
+        self.remove_dependent_targets(key);
+        self.purge_dependent(key);
+        let Some(panel) = self.panel_mut(key) else {
+            return;
+        };
+        let Some(eval) = panel.eval.take() else {
+            return;
+        };
+        panel.dependent = false;
+        panel.approved_manifest = None;
+        self.apply_evaluation(key, eval);
+        self.note_space(&key.0);
+    }
+
+    fn kind_fallback_approved(&self, id: &str, panel: &PanelSched, eval: &Evaluation) -> bool {
+        let Some((prior, params)) = panel
+            .approved_manifest
+            .as_ref()
+            .zip(eval.fallback_params.as_ref())
+        else {
+            return false;
+        };
+        let view = TrustView {
+            file: &self.trust.file,
+            overlay: &self.overlay,
+        };
+        approval_of(&view, &prior.manifest, &prior.hash, id, params).is_some()
+    }
+
+    fn recheck_kind_fallback(&mut self, key: &Key) -> bool {
+        let Some(panel) = self.panel(key).filter(|p| p.approved_manifest.is_some()) else {
+            return false;
+        };
+        let Some(eval) = panel.eval.as_ref().filter(|eval| is_kind_missing(eval)) else {
+            return false;
+        };
+        if self.kind_fallback_approved(&key.1, panel, eval) {
+            return true;
+        }
+        // The overlay can also change between evaluating the panel and committing S1.
+        self.purge_dependent(key);
+        if let Some(panel) = self.panel_mut(key) {
+            panel.approved_manifest = None;
+        }
+        false
     }
 
     fn reconcile_client(
@@ -1973,6 +2123,7 @@ impl Scheduler {
                 ..TargetState::default()
             });
         target.eligible = current;
+        target.fallback = fallback;
         let had_values = target
             .selection
             .as_ref()
@@ -2042,11 +2193,17 @@ impl Scheduler {
         let Some(eval) = &entry.eval else {
             return ClientView::Unavailable;
         };
-        if target.eligible && target.effective_input.is_none() {
+        let fallback = target.fallback && self.kind_fallback_approved(panel, entry, eval);
+        if (target.eligible || fallback)
+            && target
+                .selection
+                .as_ref()
+                .is_some_and(|context| context.state.is_empty())
+        {
             let generation = (target.generation != 0).then_some(target.generation);
             return ClientView::Empty { generation };
         }
-        if !(target.eligible || is_kind_missing(eval) && target.drawn.is_some()) {
+        if !(target.eligible || fallback && target.drawn.is_some()) {
             return ClientView::Unavailable;
         }
         let good = target
@@ -2096,11 +2253,24 @@ impl Scheduler {
         }
         self.selection_bindings(space)
             .ok_or(SelectionReadRefusal::NotReady)?;
-        self.spaces
+        let entry = self
+            .spaces
             .get(space)
             .and_then(|sp| sp.panels.get(panel))
-            .and_then(|entry| entry.clients.get(&connection))
-            .ok_or(SelectionReadRefusal::Gone)
+            .ok_or(SelectionReadRefusal::Gone)?;
+        let target = entry
+            .clients
+            .get(&connection)
+            .ok_or(SelectionReadRefusal::Gone)?;
+        if target.fallback
+            && !entry
+                .eval
+                .as_ref()
+                .is_some_and(|eval| self.kind_fallback_approved(panel, entry, eval))
+        {
+            return Err(SelectionReadRefusal::Gone);
+        }
+        Ok(target)
     }
 
     pub fn retained_client_result(
@@ -2991,7 +3161,7 @@ impl Scheduler {
             space,
             id,
             sp,
-            &panel.file,
+            panel,
             &self.trust,
             &self.overlay,
             &self.kinds,
@@ -3070,15 +3240,12 @@ impl Scheduler {
         let Some(panel) = self.panel(key) else {
             return;
         };
-        let dependent = aware
-            && if hash.is_some() {
-                !eval.reads.is_empty()
-            } else {
-                panel.dependent
-            };
+        let dependent = aware && (panel.dependent || !eval.reads.is_empty());
         let switched = panel.dependent != dependent;
         let invalid = panel.approved_manifest.as_ref().is_some_and(|approved| {
-            !eval.pending && !kind_missing && (!runnable || Some(approved) != hash.as_ref())
+            !eval.pending
+                && (!runnable || Some(&approved.hash) != hash.as_ref())
+                && !self.kind_fallback_approved(&key.1, panel, &eval)
         });
         let authoritative_input = aware
             .then(|| effective_input(&eval, panel.revision, None))
@@ -3097,7 +3264,10 @@ impl Scheduler {
             self.projections.remove(key);
             self.remove_dependent_targets(key);
         }
-        if dependent && !switched && (invalid || (!eval.pending && !runnable)) {
+        if dependent
+            && !switched
+            && (invalid || (!eval.pending && !runnable) || eval.resolved_independent())
+        {
             // A definite refusal closes the old fence now. A second trust change before
             // the S1 turn cannot make an admission live again, even for the same manifest.
             let targets: Vec<_> = self.target_keys(key).collect();
@@ -3108,6 +3278,7 @@ impl Scheduler {
                     self.fence_target(&target);
                     if let Some(target) = self.target_mut(&target) {
                         target.eligible = false;
+                        target.fallback = false;
                         target.effective_input = None;
                         target.last = None;
                     }
@@ -3131,13 +3302,17 @@ impl Scheduler {
         if invalid {
             panel.approved_manifest = None;
         }
-        if dependent && runnable {
+        if dependent && runnable && !eval.resolved_independent() {
             if created
                 || (!prev_runnable && panel.eval.as_ref().is_some_and(|eval| eval.hash.is_some()))
             {
                 panel.selection_priority = Priority::Jump;
             }
-            panel.approved_manifest = hash.clone();
+            panel.approved_manifest = eval
+                .manifest
+                .clone()
+                .zip(hash.clone())
+                .map(|(manifest, hash)| PriorDependentManifest { manifest, hash });
         }
         panel.dependent = dependent;
         panel.eval = Some(eval);
