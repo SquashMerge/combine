@@ -30,6 +30,8 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
   {"topic":"agent/build","schema":{"type":"object","required":["n"],"properties":{"n":{"type":"integer"}}}}]}},
  "terms":{"title":"Terms","produces":"combine/log@1","loader":"l.js","refresh":{"on_event":[
   {"topic":"terminal.*"}]}},
+ "records":{"title":"Records","produces":"combine/log@1","loader":"l.js","refresh":{"on_event":[
+  {"topic":"issue.*"},{"topic":"pull_request.refreshed"}]}},
  "plain":{"title":"Plain","produces":"combine/log@1","loader":"l.js"}}}"#;
 const LOADER: &str = "export default function load(ctx) { return []; }";
 const WAIT: Duration = Duration::from_secs(5);
@@ -372,6 +374,7 @@ fn list_event_topics_lists_panels_and_loaders_and_types_agent_topics_from_trigge
     let mut world = World::start(era);
     world.approved("p1", "jira@1/build", 0);
     world.approved("p2", "jira@1/terms", 1);
+    world.approved("p3", "jira@1/records", 2);
 
     let listed = world
         .wire
@@ -387,6 +390,12 @@ fn list_event_topics_lists_panels_and_loaders_and_types_agent_topics_from_trigge
     assert_eq!(created["listeners"]["panels"], json!(["p2"]));
     assert_eq!(created["listeners"]["loaders"], json!(["jira@1/terms"]));
     assert_eq!(entry("agent.status")["listeners"]["panels"], json!([]));
+    for topic in ["issue.refreshed", "pull_request.refreshed"] {
+        let refreshed = entry(topic);
+        assert_eq!(refreshed["listeners"]["panels"], json!(["p3"]));
+        assert_eq!(refreshed["listeners"]["loaders"], json!(["jira@1/records"]));
+        assert_eq!(refreshed["schema"]["properties"]["refs"]["maxItems"], 20);
+    }
 
     let types = listed.body["types"].as_str().unwrap();
     assert!(

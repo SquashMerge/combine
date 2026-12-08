@@ -13,8 +13,8 @@ use super::event_delivery::{check_patterns, pattern_matches};
 use super::event_topics::BUILT_IN_TOPICS;
 use super::records::{Schema, SchemaError, Violation};
 use crate::model::{
-    BusEvent, EventCursor, EventTrigger, ManifestError, ManifestErrorKind, Millis, Provenance,
-    SpaceId,
+    BusEvent, EventCause, EventCursor, EventTrigger, ManifestError, ManifestErrorKind, Millis,
+    Provenance, SpaceId,
 };
 use crate::ports::{LoaderEvents, RecentEvent, TriggerContext};
 
@@ -340,6 +340,7 @@ pub struct TriggerEvent {
     pub cursor: EventCursor,
     pub topic: String,
     pub provenance: Provenance,
+    pub cause: Option<EventCause>,
     pub envelope: Arc<str>,
     pub coalesced: u32,
 }
@@ -354,6 +355,7 @@ impl TriggerEvent {
             },
             topic: event.topic.clone(),
             provenance: event.provenance,
+            cause: event.cause.clone(),
             envelope: Arc::from(event.to_json()),
             coalesced: 0,
         }
@@ -416,7 +418,8 @@ impl TriggerCursor {
     /// Anchors at the bus's head, as the first [`advance`](Self::advance) does, when the
     /// cursor isn't anchored yet; an anchored cursor stays where it is. The scheduler takes
     /// its first sight of a space this way while the space is inactive, so the events that come
-    /// while it waits are read once it is used again.
+    /// while it waits are read once it is used again. Anchor before the first refreshed
+    /// append so that event, unlike existing backlog, is visible to `advance`.
     pub fn anchor(&mut self, bus: &EventBus, space: &SpaceId) {
         if self.state == CursorState::Unanchored {
             self.state = CursorState::Anchored(bus.head(space));

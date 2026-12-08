@@ -15,6 +15,7 @@ fn event(topic: &str, source: EventSource, payload: &str, time_ms: u64) -> BusEv
         time_ms,
         source,
         provenance: Provenance::Agent,
+        cause: None,
         payload: payload.to_owned(),
     }
 }
@@ -59,6 +60,24 @@ fn filter_matches_a_built_in_topic_exactly() {
     assert!(EventType::built_in("space.agent_events").is_none());
     assert!(EventType::built_in("agent/x").is_none());
     assert_eq!(filter.event_type.name(), "layout.changed");
+}
+
+#[test]
+fn s2_refreshed_filter_preserves_terminal_self_filter() {
+    let own = Some("t1");
+    let event = BusEvent {
+        provenance: Provenance::Automatic,
+        ..daemon_event(
+            "issue.refreshed",
+            r#"{"panel":"fake:t1","count":0,"as_of":"2024-06-01T00:00:00.000Z","refs":[],"truncated":false}"#,
+        )
+    };
+    assert!(built_in("issue.refreshed", own).admits(&event, None));
+    assert!(!built_in("pull_request.refreshed", own).admits(&event, None));
+    let agent = agents(&["agent/*"], own);
+    assert!(!agent.admits(&event, None));
+    assert!(!agent.admits(&agent_event("agent/issue.refreshed", own), None));
+    assert!(EventType::built_in("issue.selected").is_none());
 }
 
 #[test]

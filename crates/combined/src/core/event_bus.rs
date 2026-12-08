@@ -9,11 +9,13 @@ use combine_protocol::{
 use serde::Serialize;
 
 use super::event_topics::{topic_list, ListenedTopic, TopicList};
-use super::event_triggers::TriggerRejection;
+use super::event_triggers::{TriggerEvent, TriggerRejection};
 use super::panel_store::IdSource;
+use super::records::parse_rfc3339_ms;
 use super::terminal_list::agent_info;
 use crate::model::{
-    AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Millis, Provenance, SpaceId,
+    AgentState, AgentStatus, BusEvent, EventCause, EventCursor, EventSource, Millis, Provenance,
+    RefreshAppendRefusal, RefreshedEvent, SpaceId,
 };
 
 /// The most bytes of a topic name.
@@ -666,6 +668,17 @@ struct SpaceBus {
 }
 
 impl SpaceBus {
+    fn new(epoch: u64, limits: EventLimits, now: Millis) -> Self {
+        Self {
+            epoch,
+            next_seq: 1,
+            ring: VecDeque::new(),
+            bytes: 0,
+            bucket: TokenBucket::full(limits.appends_per_sec, limits.append_burst, now),
+            status: BTreeMap::new(),
+        }
+    }
+
     /// Whether `cursor` is of another epoch, from before the ring's oldest event, or past its
     /// newest.
     fn behind(&self, cursor: EventCursor) -> bool {
@@ -673,6 +686,126 @@ impl SpaceBus {
         let newest = self.next_seq - 1;
         cursor.epoch != self.epoch || cursor.seq.saturating_add(1) < oldest || cursor.seq > newest
     }
+}
+
+struct NewEvent {
+    topic: String,
+    source: EventSource,
+    provenance: Provenance,
+    cause: Option<EventCause>,
+    payload: String,
+}
+
+impl From<&BuiltIn> for NewEvent {
+    fn from(event: &BuiltIn) -> Self {
+        Self {
+            topic: event.topic().to_owned(),
+            source: event.source(),
+            provenance: event.provenance(),
+            cause: None,
+            payload: event.payload_text(),
+        }
+    }
+}
+
+/// A checked append holding the only mutable borrow of its bus. Dropping it leaves the bus
+/// unchanged; a caller-supplied epoch may already have been reserved.
+#[must_use]
+pub struct PreparedAppend<'a> {
+    owner: &'a mut EventBus,
+    space: SpaceId,
+    epoch: u64,
+    order: u64,
+    next_seq: u64,
+    space_bytes: usize,
+    host_bytes: usize,
+    now: Millis,
+    event: BusEvent,
+}
+
+impl PreparedAppend<'_> {
+    /// Appends the prepared event without further validation, ID allocation or refusal.
+    pub fn commit(self) -> EventCursor {
+        let Self {
+            owner,
+            space,
+            epoch,
+            order,
+            next_seq,
+            space_bytes,
+            host_bytes,
+            now,
+            event,
+        } = self;
+        let seq = event.seq;
+        let limits = owner.limits;
+        let bus = owner
+            .spaces
+            .entry(space)
+            .or_insert_with(|| SpaceBus::new(epoch, limits, now));
+        // Built-ins spend a space token when one is left, but never wait for one.
+        bus.bucket.take(now);
+        bus.next_seq = next_seq;
+        bus.ring.push_back((order, event));
+        bus.bytes = space_bytes;
+        owner.order = order;
+        owner.host_bytes = host_bytes;
+        while bus.ring.len() > 1
+            && (bus.ring.len() > limits.ring_events || bus.bytes > limits.ring_bytes)
+        {
+            if let Some((_, gone)) = bus.ring.pop_front() {
+                bus.bytes -= gone.payload.len();
+                owner.host_bytes -= gone.payload.len();
+            }
+        }
+        if next_seq == u64::MAX {
+            for slot in bus.status.values_mut() {
+                slot.pending = None;
+            }
+        }
+        if order == u64::MAX {
+            for slot in owner
+                .spaces
+                .values_mut()
+                .flat_map(|bus| bus.status.values_mut())
+            {
+                slot.pending = None;
+            }
+        }
+        owner.evict_host_overflow(order);
+        EventCursor { epoch, seq }
+    }
+}
+
+fn refreshed_payload(input: RefreshedEvent<'_>) -> Result<String, RefreshAppendRefusal> {
+    if input.refs.len() != input.count.min(RefreshedEvent::REFS_MAX) {
+        return Err(RefreshAppendRefusal::InvalidPayload);
+    }
+    let millis = parse_rfc3339_ms(input.as_of).ok_or(RefreshAppendRefusal::InvalidPayload)?;
+    // Keep the original date, offset and leap-second spelling. Only the fraction changes.
+    let (date_time, suffix) = input.as_of.split_at(19);
+    let offset = suffix.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let as_of = format!("{date_time}.{:03}{offset}", millis.rem_euclid(1_000));
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        panel: &'a str,
+        count: usize,
+        as_of: String,
+        refs: &'a [serde_json::Value],
+        truncated: bool,
+    }
+    let text = serde_json::to_string(&Payload {
+        panel: input.panel,
+        count: input.count,
+        as_of,
+        refs: input.refs,
+        truncated: input.count > RefreshedEvent::REFS_MAX,
+    })
+    .map_err(|_| RefreshAppendRefusal::InvalidPayload)?;
+    if text.len() > BUILT_IN_PAYLOAD_MAX {
+        return Err(RefreshAppendRefusal::PayloadTooLarge);
+    }
+    Ok(text)
 }
 
 /// Whether `new` differs from `old` in presence, state or kind. Anything else that differs is a
@@ -716,10 +849,10 @@ impl EventBus {
         &self.limits
     }
 
-    /// Appends a built-in event. Built-ins are never refused. `agent.status` follows the
+    /// Appends a built-in event. Built-ins bypass the rate limit. `agent.status` follows the
     /// coalescing rules; `layout.changed` appends only a revision above the last one appended;
     /// everything else is appended at once. The space's bus is created, drawing its epoch from
-    /// `ids`, when it has none.
+    /// `ids`, when it has none. An exhausted append is dropped.
     pub fn publish(&mut self, note: BuiltInNote, at: AppendTime, ids: &mut dyn IdSource) {
         let BuiltInNote { space, event } = note;
         match event {
@@ -732,8 +865,14 @@ impl EventBus {
                 {
                     return;
                 }
-                self.layout_seen.insert(space.clone(), layout_revision);
-                self.append_built_in(&space, &BuiltIn::LayoutChanged { layout_revision }, at, ids);
+                if self.append_built_in(
+                    &space,
+                    &BuiltIn::LayoutChanged { layout_revision },
+                    at,
+                    ids,
+                ) {
+                    self.layout_seen.insert(space, layout_revision);
+                }
             }
             BuiltIn::TerminalFinished {
                 terminal,
@@ -756,7 +895,9 @@ impl EventBus {
                     bus.status.remove(&terminal.0);
                 }
             }
-            other => self.append_built_in(&space, &other, at, ids),
+            other => {
+                self.append_built_in(&space, &other, at, ids);
+            }
         }
     }
 
@@ -791,16 +932,62 @@ impl EventBus {
         if !has_token {
             return Err(EmitRefusal::RateLimited);
         }
-        self.ensure_bus(space, at, ids);
-        let (epoch, seq) = self.append(
+        let append = self
+            .prepare_append(
+                space,
+                NewEvent {
+                    topic: topic.to_owned(),
+                    source: EventSource::Agent { terminal },
+                    provenance: Provenance::Agent,
+                    cause: None,
+                    payload: payload.to_owned(),
+                },
+                at,
+                |_| Ok(ids.take_id()),
+            )
+            .map_err(|_| EmitRefusal::RateLimited)?;
+        Ok(append.commit())
+    }
+
+    /// Prepares the daemon's event for one qualifying publication. Anchor the space's
+    /// trigger cursor before calling this. The supplier is called only for a missing ring
+    /// after all other checks; it must supply a fresh host-reserved epoch.
+    pub fn prepare_refreshed(
+        &mut self,
+        space: &SpaceId,
+        input: RefreshedEvent<'_>,
+        at: AppendTime,
+        parent: Option<&TriggerEvent>,
+        next_epoch: impl FnOnce() -> Option<u64>,
+    ) -> Result<PreparedAppend<'_>, RefreshAppendRefusal> {
+        let cause = parent
+            .map(|parent| {
+                if parent.topic.is_empty() || parent.topic.len() > TOPIC_MAX_BYTES {
+                    return Err(RefreshAppendRefusal::InvalidPayload);
+                }
+                EventCause::from_parent(parent.cause.as_ref(), parent.cursor.seq, &parent.topic)
+            })
+            .transpose()?;
+        let topic = input.topic.name().to_owned();
+        let payload = refreshed_payload(input)?;
+        self.prepare_append(
             space,
-            topic.to_owned(),
-            EventSource::Agent { terminal },
-            Provenance::Agent,
-            payload.to_owned(),
+            NewEvent {
+                topic,
+                source: EventSource::Daemon,
+                provenance: Provenance::Automatic,
+                cause,
+                payload,
+            },
             at,
-        );
-        Ok(EventCursor { epoch, seq })
+            |bus| {
+                let epoch = next_epoch().ok_or(RefreshAppendRefusal::EpochUnavailable)?;
+                if bus.spaces.values().any(|ring| ring.epoch == epoch) {
+                    return Err(RefreshAppendRefusal::DuplicateEpoch);
+                }
+                Ok(epoch)
+            },
+        )
     }
 
     /// Appends each pending `agent.status` that is due at `at.now`.
@@ -814,6 +1001,7 @@ impl EventBus {
             }
         }
         for (space, terminal) in waiting {
+            let exhausted = self.append_order_and_sequence(&space).is_err();
             let due = self.spaces.get(&space).is_some_and(|bus| {
                 bus.status
                     .get(&terminal)
@@ -826,7 +1014,7 @@ impl EventBus {
             else {
                 continue;
             };
-            if slot.pending.as_ref() == Some(&slot.appended) {
+            if exhausted || slot.pending.as_ref() == Some(&slot.appended) {
                 slot.pending = None;
             } else if due {
                 if let Some(status) = slot.pending.take() {
@@ -840,7 +1028,9 @@ impl EventBus {
     /// what waits needs a bucket that never refills.
     pub fn next_deadline(&self, now: Millis) -> Option<Millis> {
         self.spaces
-            .values()
+            .iter()
+            .filter(|(space, _)| self.append_order_and_sequence(space).is_ok())
+            .map(|(_, bus)| bus)
             .flat_map(|bus| bus.status.values().map(move |slot| (bus, slot)))
             .filter_map(|(bus, slot)| self.pending_deadline(bus, slot, now))
             .min()
@@ -927,8 +1117,8 @@ impl EventBus {
         }
     }
 
-    /// The `seq` of the ring's oldest event, or the next `seq` while the ring is empty. `None`
-    /// while the space has no bus.
+    /// The `seq` of the ring's oldest event, or the next `seq` while empty. `None` while the
+    /// space has no bus. The last usable seq is MAX - 1, so an empty ring may return MAX.
     pub fn oldest_seq(&self, space: &SpaceId) -> Option<u64> {
         self.spaces
             .get(space)
@@ -938,10 +1128,12 @@ impl EventBus {
     /// The ring's events with a `seq` above `seq`, oldest first. The ring's `seq`s are contiguous
     /// from its front, so the first one is found by position.
     pub fn events_after(&self, space: &SpaceId, seq: u64) -> impl Iterator<Item = &BusEvent> + '_ {
-        let ring = self.spaces.get(space).map(|bus| {
-            let front = bus.ring.front().map_or(0, |(_, e)| e.seq);
-            let start = usize::try_from((seq + 1).saturating_sub(front)).unwrap_or(usize::MAX);
-            bus.ring.range(start.min(bus.ring.len())..)
+        let ring = seq.checked_add(1).and_then(|next| {
+            self.spaces.get(space).map(|bus| {
+                let front = bus.ring.front().map_or(0, |(_, e)| e.seq);
+                let start = usize::try_from(next.saturating_sub(front)).unwrap_or(usize::MAX);
+                bus.ring.range(start.min(bus.ring.len())..)
+            })
         });
         ring.into_iter().flatten().map(|(_, event)| event)
     }
@@ -978,21 +1170,10 @@ impl EventBus {
     }
 
     fn ensure_bus(&mut self, space: &SpaceId, at: AppendTime, ids: &mut dyn IdSource) {
-        if self.spaces.contains_key(space) {
-            return;
-        }
         let limits = self.limits;
-        self.spaces.insert(
-            space.clone(),
-            SpaceBus {
-                epoch: ids.take_id(),
-                next_seq: 1,
-                ring: VecDeque::new(),
-                bytes: 0,
-                bucket: TokenBucket::full(limits.appends_per_sec, limits.append_burst, at.now),
-                status: BTreeMap::new(),
-            },
-        );
+        self.spaces
+            .entry(space.clone())
+            .or_insert_with(|| SpaceBus::new(ids.take_id(), limits, at.now));
     }
 
     fn append_built_in(
@@ -1001,81 +1182,100 @@ impl EventBus {
         event: &BuiltIn,
         at: AppendTime,
         ids: &mut dyn IdSource,
-    ) {
-        self.ensure_bus(space, at, ids);
-        self.append(
-            space,
-            event.topic().to_owned(),
-            event.source(),
-            event.provenance(),
-            event.payload_text(),
-            at,
-        );
+    ) -> bool {
+        let Ok(append) = self.prepare_append(space, event.into(), at, |_| Ok(ids.take_id())) else {
+            return false;
+        };
+        append.commit();
+        true
     }
 
-    /// Stamps and appends an event, then evicts what the limits no longer allow. Takes a space
-    /// token when one is left; an append never waits for one. Returns the bus's epoch and the
-    /// event's `seq`. The space's bus exists.
-    fn append(
+    fn append_order_and_sequence(
+        &self,
+        space: &SpaceId,
+    ) -> Result<(u64, u64), RefreshAppendRefusal> {
+        let order = self
+            .order
+            .checked_add(1)
+            .ok_or(RefreshAppendRefusal::OrderExhausted)?;
+        let seq = self.spaces.get(space).map_or(1, |bus| bus.next_seq);
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or(RefreshAppendRefusal::SequenceExhausted)?;
+        Ok((order, next_seq))
+    }
+
+    fn prepare_append(
         &mut self,
         space: &SpaceId,
-        topic: String,
-        source: EventSource,
-        provenance: Provenance,
-        payload: String,
+        event: NewEvent,
         at: AppendTime,
-    ) -> (u64, u64) {
-        self.order += 1;
-        let order = self.order;
-        let limits = self.limits;
-        let Some(bus) = self.spaces.get_mut(space) else {
-            return (0, 0);
+        missing_epoch: impl FnOnce(&Self) -> Result<u64, RefreshAppendRefusal>,
+    ) -> Result<PreparedAppend<'_>, RefreshAppendRefusal> {
+        let (order, next_seq) = self.append_order_and_sequence(space)?;
+        let bytes = event.payload.len();
+        let space_bytes = self
+            .ring_bytes(space)
+            .checked_add(bytes)
+            .ok_or(RefreshAppendRefusal::BytesExhausted)?;
+        let host_bytes = self
+            .host_bytes
+            .checked_add(bytes)
+            .ok_or(RefreshAppendRefusal::BytesExhausted)?;
+        let epoch = match self.epoch(space) {
+            Some(epoch) => epoch,
+            None => missing_epoch(self)?,
         };
-        bus.bucket.take(at.now);
-        let seq = bus.next_seq;
-        bus.next_seq += 1;
-        let bytes = payload.len();
-        bus.ring.push_back((
+        Ok(PreparedAppend {
+            owner: self,
+            space: space.clone(),
+            epoch,
             order,
-            BusEvent {
-                seq,
-                topic,
+            next_seq,
+            space_bytes,
+            host_bytes,
+            now: at.now,
+            event: BusEvent {
+                seq: next_seq - 1,
+                topic: event.topic,
                 v: 1,
                 time_ms: at.time_ms,
-                source,
-                provenance,
-                payload,
+                source: event.source,
+                provenance: event.provenance,
+                cause: event.cause,
+                payload: event.payload,
             },
-        ));
-        bus.bytes += bytes;
-        self.host_bytes += bytes;
-        while bus.ring.len() > 1
-            && (bus.ring.len() > limits.ring_events || bus.bytes > limits.ring_bytes)
-        {
-            if let Some((_, gone)) = bus.ring.pop_front() {
-                bus.bytes = bus.bytes.saturating_sub(gone.payload.len());
-                self.host_bytes = self.host_bytes.saturating_sub(gone.payload.len());
-            }
-        }
-        let epoch = bus.epoch;
-        while self.host_bytes > limits.host_bytes {
+        })
+    }
+
+    fn evict_host_overflow(&mut self, just_appended: u64) {
+        while self.host_bytes > self.limits.host_bytes {
             let oldest = self
                 .spaces
                 .iter()
                 .filter_map(|(id, bus)| bus.ring.front().map(|(order, _)| (*order, id.clone())))
-                .filter(|(front, _)| *front != order)
+                .filter(|(front, _)| *front != just_appended)
                 .min();
             let Some((_, id)) = oldest else {
                 break;
             };
             if let Some(bus) = self.spaces.get_mut(&id) {
                 if let Some((_, gone)) = bus.ring.pop_front() {
-                    bus.bytes = bus.bytes.saturating_sub(gone.payload.len());
-                    self.host_bytes = self.host_bytes.saturating_sub(gone.payload.len());
+                    bus.bytes -= gone.payload.len();
+                    self.host_bytes -= gone.payload.len();
                 }
             }
         }
-        (epoch, seq)
+    }
+
+    /// Places counters near exhaustion for integration tests; never moves an existing
+    /// sequence while the ring has entries.
+    #[cfg(feature = "test-support")]
+    pub fn seed_append_counters(&mut self, space: &SpaceId, order: u64, next_seq: u64) {
+        self.order = self.order.max(order);
+        if let Some(bus) = self.spaces.get_mut(space).filter(|bus| bus.ring.is_empty()) {
+            bus.next_seq = bus.next_seq.max(next_seq);
+        }
     }
 
     /// A terminal's `agent.status` changed, as core saw it.
@@ -1086,6 +1286,9 @@ impl EventBus {
         at: AppendTime,
         ids: &mut dyn IdSource,
     ) {
+        if self.append_order_and_sequence(space).is_err() {
+            return;
+        }
         self.ensure_bus(space, at, ids);
         let limits = self.limits;
         let StatusChange {
@@ -1206,30 +1409,39 @@ impl EventBus {
     ) {
         let Some(slot) = self
             .spaces
-            .get_mut(space)
-            .and_then(|bus| bus.status.get_mut(&terminal.0))
+            .get(space)
+            .and_then(|bus| bus.status.get(&terminal.0))
         else {
             return;
         };
-        if state_change(&slot.appended, &status) {
-            slot.bucket.take(at.now);
+        let changed_state = state_change(&slot.appended, &status);
+        let event = NewEvent {
+            topic: "agent.status".to_owned(),
+            source: EventSource::Daemon,
+            provenance: Provenance::Backend,
+            cause: None,
+            payload: json_text(&AgentStatusPayload {
+                terminal: &terminal.0,
+                status: status.as_ref().map(agent_info),
+            }),
+        };
+        let Ok(append) = self.prepare_append(space, event, at, |_| {
+            Err(RefreshAppendRefusal::EpochUnavailable)
+        }) else {
+            return;
+        };
+        append.commit();
+        if let Some(slot) = self
+            .spaces
+            .get_mut(space)
+            .and_then(|bus| bus.status.get_mut(&terminal.0))
+        {
+            if changed_state {
+                slot.bucket.take(at.now);
+            }
+            slot.appended = status;
+            slot.recorded = true;
+            slot.last_at = Some(at.now);
         }
-        let previous = std::mem::replace(&mut slot.appended, status.clone());
-        slot.recorded = true;
-        slot.last_at = Some(at.now);
-        let event = BuiltIn::AgentStatusChanged(Box::new(StatusChange {
-            terminal: terminal.clone(),
-            previous,
-            status,
-            ending: false,
-        }));
-        self.append(
-            space,
-            event.topic().to_owned(),
-            event.source(),
-            event.provenance(),
-            event.payload_text(),
-            at,
-        );
     }
 }

@@ -1,6 +1,7 @@
 //! A space event: one entry of a space's bus, as the daemon stamps it. No I/O.
 
 use combine_protocol::TermId;
+use serde::Serialize;
 
 /// A point in a space's event stream: the bus's epoch and an event's `seq` in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +43,93 @@ impl Provenance {
     }
 }
 
-/// One event of a space's bus. `cause` is always null in E2a; E4 adds its type with the cause
-/// chain. `payload` is a JSON object kept as its exact text.
+/// How many parent events a cause can name.
+pub const EVENT_HOPS_MAX: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventAncestor {
+    pub seq: u64,
+    pub topic: String,
+}
+
+/// The bounded history of a derived event, oldest ancestor first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventCause {
+    hops: usize,
+    chain: Vec<EventAncestor>,
+}
+
+impl EventCause {
+    pub fn chain(&self) -> &[EventAncestor] {
+        &self.chain
+    }
+
+    pub(crate) fn from_parent(
+        cause: Option<&Self>,
+        seq: u64,
+        topic: &str,
+    ) -> Result<Self, RefreshAppendRefusal> {
+        let chain = cause.map_or(&[][..], Self::chain);
+        if chain.len() >= EVENT_HOPS_MAX {
+            return Err(RefreshAppendRefusal::LoopLimit);
+        }
+        let mut chain = chain.to_vec();
+        chain.push(EventAncestor {
+            seq,
+            topic: topic.to_owned(),
+        });
+        Ok(Self {
+            hops: chain.len(),
+            chain,
+        })
+    }
+}
+
+/// The two registry list types that emit a refreshed event on publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshedTopic {
+    Issue,
+    PullRequest,
+}
+
+impl RefreshedTopic {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Issue => "issue.refreshed",
+            Self::PullRequest => "pull_request.refreshed",
+        }
+    }
+}
+
+/// A publication's event input. The count, resolved time and first `min(count, 20)` Refs
+/// come from the same validated result, in record order.
+pub struct RefreshedEvent<'a> {
+    pub topic: RefreshedTopic,
+    pub panel: &'a str,
+    pub count: usize,
+    pub as_of: &'a str,
+    pub refs: &'a [serde_json::Value],
+}
+
+impl RefreshedEvent<'_> {
+    pub const REFS_MAX: usize = 20;
+}
+
+/// Why a refreshed event could not be prepared. Only the hop limit permits publication
+/// without the event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshAppendRefusal {
+    LoopLimit,
+    InvalidPayload,
+    PayloadTooLarge,
+    OrderExhausted,
+    SequenceExhausted,
+    BytesExhausted,
+    EpochUnavailable,
+    DuplicateEpoch,
+}
+
+/// One event of a space's bus. `payload` is a JSON object kept as its exact text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusEvent {
     pub seq: u64,
@@ -52,6 +138,7 @@ pub struct BusEvent {
     pub time_ms: u64,
     pub source: EventSource,
     pub provenance: Provenance,
+    pub cause: Option<EventCause>,
     pub payload: String,
 }
 
@@ -77,18 +164,20 @@ impl BusEvent {
         }
     }
 
-    /// The event as one JSON object: seq, topic, v, time_ms, source, provenance, cause (null),
+    /// The event as one JSON object: seq, topic, v, time_ms, source, provenance, cause,
     /// then the payload, written as its exact text.
     pub fn to_json(&self) -> String {
         let source = self.source_json();
+        let cause = serde_json::to_string(&self.cause).unwrap_or_else(|_| "null".to_owned());
         format!(
-            "{{\"seq\":{},\"topic\":{},\"v\":{},\"time_ms\":{},\"source\":{},\"provenance\":\"{}\",\"cause\":null,\"payload\":{}}}",
+            "{{\"seq\":{},\"topic\":{},\"v\":{},\"time_ms\":{},\"source\":{},\"provenance\":\"{}\",\"cause\":{},\"payload\":{}}}",
             self.seq,
             quoted(&self.topic),
             self.v,
             self.time_ms,
             source,
             self.provenance.word(),
+            cause,
             self.payload
         )
     }
