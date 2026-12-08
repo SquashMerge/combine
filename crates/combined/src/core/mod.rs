@@ -31,6 +31,14 @@ mod records;
 mod records_panel;
 mod render_status;
 mod scheduler;
+#[cfg_attr(
+    not(feature = "test-support"),
+    allow(
+        dead_code,
+        reason = "the selection-aware scheduler wires retention in the next #221 slice"
+    )
+)]
+mod scheduler_cache;
 mod selection;
 mod settings_edit;
 mod sources;
@@ -176,6 +184,8 @@ pub use scheduler::{
     BUSY_RETRY_MS, JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES,
     SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
+#[cfg(feature = "test-support")]
+pub use scheduler_cache::{DependentCache, DependentCacheLimits, RetainedOutcome, RetainedResult};
 pub use selection::{
     AutomaticClear, ClearReason, NonNullSelectionValue, NotLoaded, RefKey, SelectedEvent,
     SelectionInitError, SelectionOperation, SelectionOutcome, SelectionRefusal, SelectionStore,
