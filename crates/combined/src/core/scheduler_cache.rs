@@ -126,7 +126,7 @@ impl<T: AsRef<str>> DependentCache<T> {
         let mut purged = Vec::new();
         self.by_id.retain(|&id, entry| {
             if entry.at_panel(space, panel) {
-                self.accounted_bytes -= entry.bytes;
+                self.accounted_bytes = self.accounted_bytes.saturating_sub(entry.bytes);
                 purged.push(id);
                 false
             } else {
@@ -191,7 +191,7 @@ impl<T: AsRef<str>> DependentCache<T> {
                 .collect();
             oldest.sort_unstable();
             for (_, id, bytes) in oldest {
-                kept_bytes -= bytes;
+                kept_bytes = kept_bytes.saturating_sub(bytes);
                 evicted.push(id);
                 if kept_bytes <= remaining_bytes
                     && self.by_id.len() - evicted.len() <= remaining_entries

@@ -599,6 +599,16 @@ fn s2_explicit_status_uses_matching_input_across_audiences() {
         .is_err());
     s.finish(&client, "[ ]");
     check(&s, client.generation, Some(RunOutcome::Ok));
+    assert!(s.rig.take_runs().is_empty());
+    assert!(
+        matches!(
+            s.rig.refresh(&space, "detail"),
+            Err(RefreshRefusal::InvalidParams(_))
+        ),
+        "an input-less agent refresh must not borrow the client's selection"
+    );
+    assert!(s.rig.take_runs().is_empty());
+    check(&s, client.generation, Some(RunOutcome::Ok));
     let client_id = s.result_id(&space, "detail", A).unwrap();
     assert!(s
         .rig
@@ -607,10 +617,15 @@ fn s2_explicit_status_uses_matching_input_across_audiences() {
         .is_ok());
     let explicit = s.refresh_explicit(&space, 123, None);
     check(&s, explicit.generation, None);
+    let before = s.rig.bus.head(&space).unwrap();
+    let partial_pr = pull_request_record("789");
     s.finish(
         &explicit,
-        &json!({"type":"combine/pull_request@1", "records":[pull_request_record("123")],
-        "errors":[{"source":"example","code":"source_failed","message":"unavailable"}]})
+        &json!({
+            "type": "combine/pull_request@1", "records": [partial_pr],
+            "as_of": "1970-01-01T00:00:02.6+00:00",
+            "errors": [{"source":"example","code":"source_failed","message":"unavailable"}]
+        })
         .to_string(),
     );
     check(&s, explicit.generation, Some(RunOutcome::Partial));
@@ -620,6 +635,21 @@ fn s2_explicit_status_uses_matching_input_across_audiences() {
         .sched
         .retained_client_result(&space, "detail", A, client_id + 1)
         .is_ok());
+    let cursor = s.rig.bus.head(&space).unwrap();
+    assert_eq!(cursor.seq, before.seq + 1);
+    let event = s.rig.bus.event(&space, cursor.seq).unwrap();
+    assert_eq!(event.topic, "pull_request.refreshed");
+    assert_eq!(event.v, 1);
+    assert_eq!(event.source, EventSource::Daemon);
+    assert_eq!(event.provenance, Provenance::Automatic);
+    assert_eq!(event.cause, None);
+    assert_eq!(
+        serde_json::from_str::<Value>(&event.payload).unwrap(),
+        json!({
+            "panel": "detail", "count": 1, "as_of": "1970-01-01T00:00:02.600+00:00",
+            "refs": [partial_pr["ref"]], "truncated": false
+        })
+    );
     let client = s.refresh_client(&space, "detail", A);
     s.finish(&client, "not JSON");
     let failed = check(&s, client.generation, Some(RunOutcome::Failed));
@@ -760,18 +790,34 @@ fn s2_two_followed_keys_and_last() {
         s.rig.take_runs().is_empty(),
         "only canonical followed values and last matter"
     );
+    let issue_update = json!({"id":"8", "weight":1.0});
     s.turn(
         &space,
-        vec![(A, "picked_issue", gesture(json!({"id":"8", "weight":1.0})))],
+        vec![(A, "picked_issue", gesture(issue_update.clone()))],
     );
     let changed_issue = s.only_run();
-    assert_eq!(run_state(&changed_issue).0["picked_issue"]["id"], "8");
+    let mut expected = pr_state(123);
+    expected.insert("picked_issue".to_owned(), issue_update.clone());
+    assert_eq!(run_state(&changed_issue), (&expected, Some("picked_issue")));
+    s.finish(&changed_issue, "[]");
+    // In the same turn, reaffirm the issue so that only the PR changes in the sealed snapshot.
+    s.turn(
+        &space,
+        vec![
+            (A, "picked_pr", gesture(picked_pr(456))),
+            (A, "picked_issue", gesture(issue_update)),
+        ],
+    );
+    let changed_pr = s.only_run();
+    assert!(changed_pr.generation > changed_issue.generation);
     s.turn(&space, vec![(A, "picked_issue", gesture(Value::Null))]);
     let partial_clear = s.only_run();
     assert_eq!(
         run_state(&partial_clear),
-        (&pr_state(123), Some("picked_pr"))
+        (&pr_state(456), Some("picked_pr"))
     );
+    expected.insert("picked_pr".to_owned(), picked_pr(456));
+    assert_eq!(run_state(&changed_pr), (&expected, Some("picked_issue")));
     assert_eq!(
         run_state(&both).0["picked_issue"],
         issue,
@@ -1660,8 +1706,10 @@ fn s2_refreshed_publication_appends_to_bus() {
         } else {
             json!({"type":"combine/issue@1", "records":records, "as_of":time}).to_string()
         };
+        let before = s.rig.bus.head(&space).map_or(0, |cursor| cursor.seq);
         s.finish(&run, &text);
         let cursor = s.rig.bus.head(&space).unwrap();
+        assert_eq!(cursor.seq, before + 1);
         let event = s.rig.bus.event(&space, cursor.seq).unwrap();
         assert_eq!(event.topic, "issue.refreshed");
         assert_eq!(event.v, 1);
@@ -1718,8 +1766,10 @@ fn s2_refreshed_publication_appends_to_bus() {
         ],
     );
     let runs = s.rig.take_runs();
+    let pr_records = [pull_request_record("901"), pull_request_record("902")];
+    let text = serde_json::to_string(&pr_records).unwrap();
     for run in &runs {
-        s.finish(run, &json!([pull_request_record("123")]).to_string());
+        s.finish(run, &text);
     }
     let before = before.unwrap().seq;
     let events: Vec<_> = s.rig.bus.events_after(&space, before).collect();
@@ -1728,10 +1778,17 @@ fn s2_refreshed_publication_appends_to_bus() {
         2,
         "each qualifying client publication appends, even if inputs match"
     );
-    assert!(events
-        .iter()
-        .all(|event| event.topic == "pull_request.refreshed"));
-    assert_eq!(events[0].payload, events[1].payload);
+    let expected = json!({
+        "panel": "detail", "count": 2, "as_of": "1970-01-01T01:23:20.000Z",
+        "refs": [pr_records[0]["ref"], pr_records[1]["ref"]], "truncated": false
+    });
+    for event in &events {
+        assert_eq!(event.topic, "pull_request.refreshed");
+        assert_eq!(
+            serde_json::from_str::<Value>(&event.payload).unwrap(),
+            expected
+        );
+    }
     let head = events[1].seq;
     let other_result = s.result_id(&space, "detail", A).unwrap();
     let result = s.result_id(&space, "detail", B);
