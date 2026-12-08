@@ -684,8 +684,8 @@ it.each(hiddenModes)('retires each re-enabled policy before drawing an identical
   expect(live.update).toHaveBeenCalledTimes(1);
 });
 
-async function tableWithTemporarilyRemovedNotes() {
-  const site = hideableTable('closed disclosure');
+async function tableWithTemporarilyRemovedNotes(mode: typeof hiddenModes[number] = 'closed disclosure') {
+  const site = hideableTable(mode);
   const mount = await watchTableMount();
   const name = text('Name', '/name', { filter: true });
   const records = [
@@ -765,6 +765,134 @@ it('preserves reveal focus on a chooser control enabled in both visible projecti
   expect(document.activeElement).toBe(moveDown);
   site.expectOneUpdate();
 });
+
+it.each(['Enter', 'closing the chooser'] as const)(
+  'discards a draft on a restored column rather than keeping it with %s',
+  async (gesture) => {
+    const site = await tableWithTemporarilyRemovedNotes('nonpositive geometry');
+    fireEvent.click(columns());
+    const dialog = screen.getByRole('dialog', { name: 'Columns' });
+    const editNotes = (name: string) => {
+      fireEvent.click(chooser().getByRole('button', { name: 'Rename Notes' }));
+      const field = chooser().getByRole('textbox', { name: 'Rename Notes' });
+      type(field, name);
+      return field;
+    };
+    const draft = editNotes('Draft from the removed column');
+    expect(document.activeElement).toBe(draft);
+    const finish = (field: HTMLElement) => {
+      if (gesture === 'Enter') press(field, 'Enter');
+      else fireEvent.click(columns());
+    };
+
+    site.reveal();
+    site.expectOneUpdate();
+    finish(draft);
+
+    expect(headerLabels()).toEqual(['Name', 'Notes']);
+    expect(draft.isConnected).toBe(false);
+    if (gesture !== 'Enter') fireEvent.click(columns());
+    else expect(screen.getByRole('dialog', { name: 'Columns' })).toBe(dialog);
+    finish(editNotes('New name'));
+    expect(headerLabels()).toEqual(['Name', 'New name']);
+  },
+);
+
+it.each(['rename', 'reset', 'move', 'show'] as const)(
+  'retires the old chooser %s control when its column returns before reveal',
+  async (action) => {
+    const site = await tableWithTemporarilyRemovedNotes('nonpositive geometry');
+    fireEvent.click(columns());
+    const dialog = screen.getByRole('dialog', { name: 'Columns' });
+    const controls = (label: string) => ({
+      rename: within(dialog).getByRole('button', { name: `Rename ${label}` }),
+      reset: within(dialog).getByRole('button', { name: `Reset ${label} to Notes` }),
+      move: within(dialog).getByRole('button', { name: `Move ${label} up` }),
+      show: within(dialog).getByRole('checkbox', { name: label }),
+    });
+    const activate = (control: HTMLElement) => {
+      if (control instanceof HTMLInputElement) {
+        control.checked = false;
+        fireEvent.change(control);
+      } else fireEvent.click(control);
+    };
+    const read = () => ({
+      labels: headerLabels(),
+      editing: within(dialog).queryByRole('textbox') !== null,
+    });
+    rename('Notes', 'Old name');
+    const retired = controls('Old name')[action];
+    const survivor = within(dialog).getByRole('button', { name: 'Move Name down' });
+    survivor.focus();
+
+    site.reveal();
+    site.expectOneUpdate();
+
+    expect(screen.getByRole('dialog', { name: 'Columns' })).toBe(dialog);
+    expect(document.activeElement).toBe(survivor);
+    expect(within(dialog).getByRole('button', { name: 'Move Name down' })).toBe(survivor);
+    rename('Notes', 'Current name');
+    const current = controls('Current name')[action];
+    activate(retired);
+    expect(read()).toEqual({ labels: ['Name', 'Current name'], editing: false });
+    expect(retired.isConnected).toBe(false);
+    expect(current).not.toBe(retired);
+
+    activate(current);
+    expect(read()).toEqual({
+      rename: { labels: ['Name', 'Current name'], editing: true },
+      reset: { labels: ['Name', 'Notes'], editing: false },
+      move: { labels: ['Current name', 'Name'], editing: false },
+      show: { labels: ['Name'], editing: false },
+    }[action]);
+  },
+);
+
+it.each(['same order', 'order reset'] as const)(
+  'discards a resize spanning a hidden column retirement and keeps its neighbor working (%s)',
+  async (order) => {
+    const site = await tableWithTemporarilyRemovedNotes('nonpositive geometry');
+    if (order === 'order reset') {
+      fireEvent.click(columns());
+      fireEvent.click(chooser().getByRole('button', { name: 'Move Notes up' }));
+      fireEvent.click(columns());
+      expect(headerLabels()).toEqual(['Notes', 'Name']);
+    }
+    const retired = resize('Notes');
+    const survivor = resize('Name');
+    const width = (handle: HTMLElement) => Number(handle.getAttribute('aria-valuenow'));
+    const initialWidth = width(retired);
+    const survivorWidth = width(survivor);
+    const template = () => wrapper().querySelector<HTMLElement>('.records-table')!.style
+      .getPropertyValue('--records-template');
+    fireEvent.pointerDown(retired, { clientX: 100, pointerId: 1 });
+    fireEvent.pointerMove(retired, { clientX: 140, pointerId: 1 });
+    expect(template()).toContain(`${initialWidth + 40}px`);
+    fireEvent.pointerDown(survivor, { clientX: 50, pointerId: 2 });
+    fireEvent.pointerMove(survivor, { clientX: 70, pointerId: 2 });
+    survivor.focus();
+
+    site.reveal();
+    site.expectOneUpdate();
+
+    const current = resize('Notes');
+    fireEvent.pointerMove(retired, { clientX: 180, pointerId: 1 });
+    expect(template()).not.toContain(`${initialWidth + 80}px`);
+    fireEvent.pointerUp(retired, { clientX: 180, pointerId: 1 });
+    press(retired, 'ArrowRight');
+    expect(width(current)).toBe(initialWidth);
+    expect(retired.isConnected).toBe(false);
+    expect(resize('Name')).toBe(survivor);
+    expect(document.activeElement).toBe(survivor);
+    fireEvent.pointerUp(survivor, { clientX: 70, pointerId: 2 });
+    expect(width(survivor)).toBe(survivorWidth + 20);
+
+    fireEvent.pointerDown(current, { clientX: 100, pointerId: 3 });
+    fireEvent.pointerMove(current, { clientX: 125, pointerId: 3 });
+    fireEvent.pointerUp(current, { clientX: 125, pointerId: 3 });
+    expect(width(current)).toBe(initialWidth + 25);
+  },
+);
 
 it('keeps the live table, controls, scroll and focus across unchanged records, clock and zone updates', async () => {
   viewport();

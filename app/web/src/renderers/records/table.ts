@@ -170,6 +170,9 @@ export function drawTable(
   let headers: Header[] = [];
   let popover: FilterPopover | null = null;
   let chooser: ColumnsPopover | null = null;
+  // An ordinal can return in the very next draw without keeping its old controls or draft.
+  const controlIds = presentation === undefined ? undefined : new Map(columns.map(({ id }) => [id, id]));
+  let controlSerial = 0;
   /** The columns drawn, in display order, and where each is in the draw's columns. */
   let shown: Column[] = [];
   let shownAt: number[] = [];
@@ -268,6 +271,33 @@ export function drawTable(
     };
   }
 
+  function updateControlIds(removed?: ReadonlySet<string>): void {
+    if (controlIds === undefined) return;
+    const ids = new Set(draw.columns.map(({ id }) => id));
+    // Do not reissue an ID a control can still report during this update.
+    const used = new Set(controlIds.values());
+    for (const id of controlIds.keys()) {
+      if (!ids.has(id) || removed?.has(id)) controlIds.delete(id);
+    }
+    for (const id of ids) {
+      if (controlIds.has(id)) continue;
+      let key = id;
+      if (removed?.has(id) || used.has(key)) {
+        do {
+          key = `column-control-${++controlSerial}`;
+        } while (ids.has(key) || used.has(key));
+      }
+      used.add(key);
+      controlIds.set(id, key);
+    }
+  }
+
+  function columnIdForChoice(key: string): string | undefined {
+    if (controlIds === undefined) return key;
+    for (const [id, controlId] of controlIds) if (controlId === key) return id;
+    return undefined;
+  }
+
   function applyPolicy({ column, node, mark, button, handle }: Header): void {
     const sortable = canSort(column);
     const tabIndex = sortable ? 0 : -1;
@@ -292,13 +322,16 @@ export function drawTable(
     if (presentation !== undefined) pruneLocalView(invalidations);
     shown = shownColumns(draw.columns, view());
     shownAt = shown.map((column) => draw.columns.indexOf(column));
-    const rebuild = headers.length !== shown.length || !headers.every((header, i) => header.column.id === shown[i]?.id);
+    const removed = invalidations?.removed;
+    const rebuild = headers.length !== shown.length || !headers.every(
+      (header, i) => header.column.id === shown[i]?.id && !removed?.has(header.column.id),
+    );
     const activeElement = document.activeElement;
     const focused = (rebuild || presentation !== undefined) && head.contains(activeElement)
       ? activeElement?.getAttribute('data-focus-id') ?? null
       : null;
-    if (rebuild) buildHeaders();
-    else {
+    if (rebuild) buildHeaders(removed);
+    if (!rebuild || removed?.size) {
       headers.forEach((header, i) => {
         header.column = shown[i] as Column;
         const name = nameOf(header.column);
@@ -333,52 +366,65 @@ export function drawTable(
     for (const { column, node, handle } of headers) markWidth(handle, widthOf(column, node));
   }
 
-  function buildHeaders(): void {
-    headers = shown.map((column) => {
-      const node = el('div', 'records-header');
-      node.setAttribute('role', 'columnheader');
-      node.setAttribute('aria-sort', 'none');
-      node.tabIndex = 0;
-      node.dataset.focusId = `sort:${column.id}`;
-      const mark = el('span', 'records-sort');
-      const name = nameOf(column);
-      const button = filterButton(column, name, false);
-      const resizeTarget = () => inactive() ? undefined : headers.find((header) => header.column.id === column.id);
-      const handle = resizeHandle(column, name, {
-        width: () => {
-          if (presentation === undefined) return widthOf(column, node);
-          const current = resizeTarget();
-          return current === undefined ? 0 : widthOf(current.column, current.node);
-        },
-        preview: (px) => {
-          if (presentation !== undefined && resizeTarget() === undefined) return;
-          if (px === null) applyTemplate();
-          else applyTemplate({ id: column.id, px });
-        },
-        commit: (px) => {
-          if (presentation === undefined || resizeTarget() !== undefined) {
-            change(withWidth(view(), column.id, px), 'update');
-          }
-        },
-        fit: () => {
-          if (presentation === undefined || resizeTarget() !== undefined) fitColumn(column.id);
-        },
-      });
-      node.append(el('span', 'records-header-label', name), mark, button, handle);
-      node.addEventListener('click', (event) => {
-        if ((event.target as Element).closest(`.${FILTER_BUTTON_CLASS}, .${RESIZE_CLASS}`) !== null) return;
-        if (canCycle(column.id)) cycle(column.id);
-      });
-      node.addEventListener('keydown', (event) => {
-        if (event.target !== node || (event.key !== 'Enter' && event.key !== ' ')) return;
-        if (!canCycle(column.id)) return;
-        event.preventDefault();
-        cycle(column.id);
-      });
-      button.addEventListener('click', () => togglePopover(column.id));
-      return { column, node, mark, button, handle };
+  function buildHeaders(removed?: ReadonlySet<string>): void {
+    const surviving = removed?.size ? new Map(headers
+      .filter(({ column }) => !removed.has(column.id))
+      .map((header) => [header.column.id, header])) : undefined;
+    headers = shown.map((column) => surviving?.get(column.id) ?? buildHeader(column));
+    const nodes = headers.map(({ node }) => node);
+    if (surviving === undefined) head.replaceChildren(...nodes);
+    else {
+      const focused = nodes.find((node) => node.contains(document.activeElement)) ?? null;
+      place(nodes, head, focused);
+    }
+  }
+
+  function buildHeader(column: Column): Header {
+    const node = el('div', 'records-header');
+    node.setAttribute('role', 'columnheader');
+    node.setAttribute('aria-sort', 'none');
+    node.tabIndex = 0;
+    node.dataset.focusId = `sort:${column.id}`;
+    const mark = el('span', 'records-sort');
+    const name = nameOf(column);
+    const button = filterButton(column, name, false);
+    const controlId = controlIds?.get(column.id);
+    const currentHeader = () => inactive() || controlIds?.get(column.id) !== controlId
+      ? undefined : headers.find((header) => header.node === node);
+    const canUseHeader = () => presentation === undefined || currentHeader() !== undefined;
+    const handle = resizeHandle(column, name, {
+      width: () => {
+        if (presentation === undefined) return widthOf(column, node);
+        const current = currentHeader();
+        return current === undefined ? 0 : widthOf(current.column, current.node);
+      },
+      preview: (px) => {
+        if (!canUseHeader()) return;
+        if (px === null) applyTemplate();
+        else applyTemplate({ id: column.id, px });
+      },
+      commit: (px) => {
+        if (canUseHeader()) change(withWidth(view(), column.id, px), 'update');
+      },
+      fit: () => {
+        if (canUseHeader()) fitColumn(column.id);
+      },
     });
-    head.replaceChildren(...headers.map((header) => header.node));
+    node.append(el('span', 'records-header-label', name), mark, button, handle);
+    node.addEventListener('click', (event) => {
+      if ((event.target as Element).closest(`.${FILTER_BUTTON_CLASS}, .${RESIZE_CLASS}`) !== null) return;
+      if (canUseHeader() && canCycle(column.id)) cycle(column.id);
+    });
+    node.addEventListener('keydown', (event) => {
+      if (event.target !== node || (event.key !== 'Enter' && event.key !== ' ')) return;
+      if (!canUseHeader() || !canCycle(column.id)) return;
+      event.preventDefault();
+      cycle(column.id);
+    });
+    button.addEventListener('click', () => {
+      if (canUseHeader()) togglePopover(column.id);
+    });
+    return { column, node, mark, button, handle };
   }
 
   function popoverData(column: Column): FilterData {
@@ -476,7 +522,7 @@ export function drawTable(
     const v = view();
     const ids = new Set(shown.map((column) => column.id));
     return columnOrder(draw.columns, v).map((column) => ({
-      id: column.id,
+      id: controlIds?.get(column.id) ?? column.id,
       label: columnName(v, column),
       original: columnLabel(column),
       renamed: customName(v, column) !== null,
@@ -495,9 +541,10 @@ export function drawTable(
     if (restoreFocus && canOpenOrRestore()) columnsButton.focus(NO_SCROLL);
   }
 
-  function renameColumn(id: string, name: string): void {
+  function renameColumn(key: string, name: string): void {
     if (inactive()) return;
-    const column = currentColumn(id);
+    const id = columnIdForChoice(key);
+    const column = id === undefined ? undefined : currentColumn(id);
     if (column === undefined) return;
     const state = view();
     const next = withName(state, column, name);
@@ -521,16 +568,20 @@ export function drawTable(
       choices: choices(),
       focusIn: presentation === undefined && focusIn,
       guardControls: presentation !== undefined,
-      onShow: (id, show) => {
+      onShow: (key, show) => {
         if (presentation !== undefined && !ownsChooser()) return;
+        const id = columnIdForChoice(key);
+        if (id === undefined) return;
         const state = view();
         const next = withHidden(state, draw.columns, id, !show);
         if (presentation !== undefined && next === state) return;
         if (!show && sort?.id === id) sort = null;
         change(next, 'update');
       },
-      onMove: (id, direction) => {
+      onMove: (key, direction) => {
         if (presentation !== undefined && !ownsChooser()) return;
+        const id = columnIdForChoice(key);
+        if (id === undefined) return;
         const state = view();
         const next = withMoved(state, draw.columns, id, direction);
         if (presentation === undefined || next !== state) change(next, 'update');
@@ -679,24 +730,22 @@ export function drawTable(
   }
 
   /**
-   * Puts `nodes` in the body, in their order, with the fewest moves. One row stays where it is and
-   * the others are placed around it: the focused row, else the first row already there. A node that
-   * moves loses the focus and the browser may scroll to it when it gets it back, so the focused row
-   * never moves. An unchanged row keeps its node and its place, so a refresh that changes nothing
-   * touches no row. New rows go in first and the rows that went come out last, so the body is never
-   * empty.
+   * Puts `nodes` in order with few moves: the focused node, else the first node already there, stays
+   * where it is and the others go around it. Moving a node can lose focus and scroll the browser.
+   * An unchanged draw doesn't touch the nodes. Insert new nodes before removing retired ones.
    */
-  function place(nodes: readonly HTMLElement[]): void {
+  function place(
+    nodes: readonly HTMLElement[], parent = body, focused: Element | null = document.activeElement,
+  ): void {
     const keep = new Set<Element>(nodes);
     const neighbour = (node: Element, after: boolean): Element | null => {
       let at = after ? node.nextElementSibling : node.previousElementSibling;
       while (at !== null && !keep.has(at)) at = after ? at.nextElementSibling : at.previousElementSibling;
       return at;
     };
-    const focused = document.activeElement;
-    const anchor = nodes.findIndex((node) => node === focused && node.parentElement === body);
-    const stays = anchor >= 0 ? anchor : nodes.findIndex((node) => node.parentElement === body);
-    if (stays < 0) body.append(...nodes);
+    const anchor = nodes.findIndex((node) => node === focused && node.parentElement === parent);
+    const stays = anchor >= 0 ? anchor : nodes.findIndex((node) => node.parentElement === parent);
+    if (stays < 0) parent.append(...nodes);
     else {
       for (let k = stays + 1; k < nodes.length; k += 1) {
         const node = nodes[k] as HTMLElement;
@@ -709,7 +758,7 @@ export function drawTable(
         if (neighbour(after, false) !== node) after.before(node);
       }
     }
-    for (const child of [...body.children]) if (!keep.has(child)) child.remove();
+    for (const child of [...parent.children]) if (!keep.has(child)) child.remove();
   }
 
   /** Focuses the active row, unless it has the focus already, without scrolling: the table keeps its scroll. */
@@ -859,6 +908,7 @@ export function drawTable(
     draw = next;
     texts = textsOf(draw);
     const retired = presentation === undefined ? undefined : invalidations;
+    updateControlIds(retired?.removed);
     if (retired !== undefined) {
       const { removed, lostSort, lostFilter } = retired;
       if (sort !== null && (removed.has(sort.id) || lostSort.has(sort.id))) sort = null;
