@@ -2151,7 +2151,12 @@ impl Scheduler {
             } else {
                 entry.selection_priority
             };
-            self.admit(&key, priority, Cause::Request);
+            if !self.admit(&key, priority, Cause::Request) {
+                if let Some(target) = self.target_mut(&key) {
+                    // No refresh attempt can mark the previous draw stale.
+                    target.drawn = None;
+                }
+            }
         }
     }
 
