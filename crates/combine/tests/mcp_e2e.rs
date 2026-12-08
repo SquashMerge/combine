@@ -785,6 +785,8 @@ fn list_event_topics_lists_the_built_ins_with_their_listeners_and_types() {
             "panel.removed",
             "panel.pinned",
             "layout.changed",
+            "issue.refreshed",
+            "pull_request.refreshed",
         ]
     );
     for topic in listed.body["topics"].as_array().unwrap() {

@@ -12,7 +12,7 @@ use combined::core::{
 };
 use combined::model::{
     parse_on_event, parse_strict, EventCursor, EventTrigger, ManifestErrorKind, Millis, Provenance,
-    SpaceId,
+    RefreshAppendRefusal, RefreshedEvent, RefreshedTopic, SpaceId,
 };
 use serde_json::{json, Value};
 
@@ -551,6 +551,90 @@ fn a_trigger_event_captures_the_envelope() {
     assert_eq!(trigger.provenance, Provenance::Agent);
     assert_eq!(trigger.coalesced, 0);
     assert_eq!(&*trigger.envelope, event.to_json());
+}
+
+fn refresh_input() -> RefreshedEvent<'static> {
+    RefreshedEvent {
+        topic: RefreshedTopic::Issue,
+        panel: "list",
+        count: 0,
+        as_of: "2024-06-01T00:00:00Z",
+        refs: &[],
+    }
+}
+
+#[test]
+fn s2_pre_append_anchor_separates_backlog_from_the_first_refresh() {
+    let mut ids = Ids(100);
+    let mut bus = bus_with(EventLimits::default());
+    let known = space();
+    let new = SpaceId("/work/new".to_owned());
+    emit(&mut bus, &mut ids, "agent/backlog", "{}", 0);
+    let mut known_cursor = TriggerCursor::default();
+    let mut new_cursor = TriggerCursor::default();
+    known_cursor.anchor(&bus, &known);
+    new_cursor.anchor(&bus, &new);
+    assert_eq!(bus.head(&new), None);
+    bus.prepare_refreshed(&known, refresh_input(), at(1), None, || None)
+        .unwrap()
+        .commit();
+    bus.prepare_refreshed(&new, refresh_input(), at(1), None, || Some(102))
+        .unwrap()
+        .commit();
+    assert_eq!(seqs(&known_cursor.advance(&bus, &known)), [2]);
+    assert_eq!(seqs(&new_cursor.advance(&bus, &new)), [1]);
+    assert!(new_cursor.advance(&bus, &new).is_empty());
+}
+
+#[test]
+fn s2_cause_is_present_in_full_event_and_recent() {
+    let mut ids = Ids(100);
+    let mut bus = bus_with(EventLimits {
+        ring_events: 1,
+        ..EventLimits::default()
+    });
+    let space = space();
+    bus.emit(&space, "agent/root", "{}", None, at(0), &mut ids)
+        .unwrap();
+    let capture = |bus: &EventBus, cursor: EventCursor| {
+        TriggerEvent::of(cursor.epoch, bus.event(&space, cursor.seq).unwrap())
+    };
+    let mut parent = capture(&bus, bus.head(&space).unwrap());
+    let mut ancestors = Vec::new();
+    let declared = ["issue.*".to_owned()];
+    for hops in 1..=4 {
+        bus.emit(&space, "agent/other", "{}", None, at(hops), &mut ids)
+            .unwrap();
+        assert!(bus.event(&space, parent.cursor.seq).is_none());
+        ancestors.push(json!({"seq": parent.cursor.seq, "topic": parent.topic}));
+        let child = bus
+            .prepare_refreshed(&space, refresh_input(), at(hops), Some(&parent), || None)
+            .unwrap()
+            .commit();
+        parent = capture(&bus, child);
+        let ctx = loader_events(&bus, &space, &declared, Some(child), Some(&parent));
+        let current = &ctx.recent[0].envelope;
+        assert_eq!(*current, ctx.trigger.unwrap().envelope);
+        let event: Value = serde_json::from_str(current).unwrap();
+        assert_eq!(event["cause"], json!({"hops": hops, "chain": ancestors}));
+        assert_eq!(parent.cause.as_ref().unwrap().chain().len(), hops as usize);
+    }
+    let head = bus.head(&space).unwrap();
+    assert!(matches!(
+        bus.prepare_refreshed(&space, refresh_input(), at(5), Some(&parent), || None),
+        Err(RefreshAppendRefusal::LoopLimit)
+    ));
+    assert_eq!(bus.head(&space), Some(head));
+    let without_parent = bus
+        .prepare_refreshed(&space, refresh_input(), at(5), None, || None)
+        .unwrap()
+        .commit();
+    assert_eq!(without_parent.seq, head.seq + 1);
+    assert!(bus
+        .event(&space, without_parent.seq)
+        .unwrap()
+        .cause
+        .is_none());
 }
 
 #[test]

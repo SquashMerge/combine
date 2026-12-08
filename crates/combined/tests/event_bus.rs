@@ -9,7 +9,7 @@ use combined::core::{
 };
 use combined::model::{
     AgentKind, AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Millis, Provenance,
-    SpaceId,
+    RefreshAppendRefusal, RefreshedEvent, RefreshedTopic, SpaceId,
 };
 
 struct Ids {
@@ -350,6 +350,7 @@ fn envelope_json_spells_every_field() {
             terminal: Some(term("1")),
         },
         provenance: Provenance::Agent,
+        cause: None,
         payload: r#"{"a":1}"#.to_owned(),
     };
     assert_eq!(
@@ -796,11 +797,17 @@ fn s1_record_topic_reservation() {
 
     for namespace in ["issue", "pull_request"] {
         let selected = format!("{namespace}.selected");
+        let refreshed = format!("{namespace}.refreshed");
         let other = format!("{namespace}.other");
         let slash = format!("{namespace}/selected");
         for (topic, body, refusal) in [
             (
                 selected.as_str(),
+                "{}",
+                EmitRefusal::Topic(TopicRefusal::Forbidden),
+            ),
+            (
+                &refreshed,
                 "{}",
                 EmitRefusal::Topic(TopicRefusal::Forbidden),
             ),
@@ -1498,7 +1505,7 @@ fn topics_with_merges_built_in_listeners() {
         },
     ];
     let list = bus.topics_with(&s, &listened);
-    assert_eq!(list.topics.len(), 15);
+    assert_eq!(list.topics.len(), 17);
     let state = list
         .topics
         .iter()
@@ -1512,5 +1519,240 @@ fn topics_with_merges_built_in_listeners() {
             .count(),
         1
     );
-    assert_eq!(list.topics[14].topic, "agent/x");
+    assert_eq!(list.topics[16].topic, "agent/x");
+}
+
+fn empty_refresh() -> RefreshedEvent<'static> {
+    RefreshedEvent {
+        topic: RefreshedTopic::Issue,
+        panel: "list",
+        count: 0,
+        as_of: "2024-06-01T00:00:00Z",
+        refs: &[],
+    }
+}
+
+#[test]
+fn s2_refresh_append_needs_fresh_epoch_but_not_rate_token() {
+    let mut ids = Ids::new();
+    let mut bus = bus(EventLimits {
+        appends_per_sec: 0,
+        append_burst: 1,
+        ..EventLimits::default()
+    });
+    let a = space("a");
+    let b = space("b");
+    let root = emit(&mut bus, &mut ids, "a", "{}", 0);
+    assert!(matches!(
+        bus.prepare_refreshed(&b, empty_refresh(), at(1), None, || None),
+        Err(RefreshAppendRefusal::EpochUnavailable)
+    ));
+    assert!(matches!(
+        bus.prepare_refreshed(&b, empty_refresh(), at(1), None, || Some(root.epoch)),
+        Err(RefreshAppendRefusal::DuplicateEpoch)
+    ));
+    assert_eq!(bus.head(&b), None);
+    let prepared = bus.prepare_refreshed(&a, empty_refresh(), at(1), None, || {
+        panic!("an existing ring already has an epoch")
+    });
+    assert!(
+        prepared.is_ok(),
+        "a refreshed built-in bypasses an empty rate bucket"
+    );
+    let refreshed = prepared.unwrap().commit();
+    assert_eq!(
+        refreshed,
+        EventCursor {
+            epoch: root.epoch,
+            seq: 2,
+        }
+    );
+    let fresh = bus
+        .prepare_refreshed(&b, empty_refresh(), at(1), None, || Some(200))
+        .unwrap()
+        .commit();
+    assert_eq!(fresh, EventCursor { epoch: 200, seq: 1 });
+    assert_eq!(
+        bus.emit(&b, "agent/x", "{}", None, at(1), &mut ids),
+        Err(EmitRefusal::RateLimited),
+        "the refreshed append spent the token when one was available"
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn s2_bus_identity_exhaustion_preserves_cursors_and_refuses_writes() {
+    let mut ids = Ids::new();
+    let mut bus = bus(EventLimits::default());
+    let a = space("a");
+    let b = space("b");
+    let epoch = bus.head_cursor(&a, at(0), &mut ids).epoch;
+    bus.seed_append_counters(&a, 0, u64::MAX - 2);
+
+    let first = status(AgentState::Working, "first", None);
+    bus.publish(
+        status_note(None, Some(first.clone()), false),
+        at(0),
+        &mut ids,
+    );
+    bus.publish(
+        status_note(
+            Some(first),
+            Some(status(AgentState::Working, "pending", None)),
+            false,
+        ),
+        at(1),
+        &mut ids,
+    );
+    assert_eq!(bus.next_deadline(Millis(1)), Some(Millis(250)));
+    let last = bus
+        .prepare_refreshed(&a, empty_refresh(), at(2), None, || None)
+        .unwrap()
+        .commit();
+    assert_eq!(
+        last,
+        EventCursor {
+            epoch,
+            seq: u64::MAX - 1,
+        }
+    );
+    assert_eq!(bus.head(&a), Some(last));
+    assert_eq!(bus.oldest_seq(&a), Some(u64::MAX - 2));
+    assert!(!bus.behind(&a, last));
+    assert!(bus.read(&a, Some(last)).events.is_empty());
+    assert_eq!(bus.events_after(&a, u64::MAX).count(), 0);
+    let past = EventCursor {
+        epoch,
+        seq: u64::MAX,
+    };
+    assert!(bus.behind(&a, past));
+    assert!(bus.read(&a, Some(past)).missed);
+    assert!(matches!(
+        bus.prepare_refreshed(&a, empty_refresh(), at(2), None, || None),
+        Err(RefreshAppendRefusal::SequenceExhausted)
+    ));
+    assert_eq!(bus.next_deadline(Millis(2)), None);
+    bus.flush(at(250));
+    assert_eq!(bus.head(&a), Some(last));
+
+    bus.seed_append_counters(&b, u64::MAX - 1, 1);
+    let fresh = emit(&mut bus, &mut ids, "b", "{}", 250);
+    assert_eq!(
+        fresh.seq, 1,
+        "one exhausted ring does not exhaust other rings"
+    );
+    let previous_bytes = bus.host_bytes();
+    let c = space("c");
+    assert!(matches!(
+        bus.prepare_refreshed(&c, empty_refresh(), at(250), None, || {
+            panic!("host exhaustion must precede epoch allocation")
+        }),
+        Err(RefreshAppendRefusal::OrderExhausted)
+    ));
+    assert_eq!(
+        bus.emit(&c, "agent/x", "{}", None, at(250), &mut ids),
+        Err(EmitRefusal::RateLimited)
+    );
+    bus.publish(
+        BuiltInNote {
+            space: c.clone(),
+            event: BuiltIn::LayoutChanged { layout_revision: 1 },
+        },
+        at(250),
+        &mut ids,
+    );
+    assert_eq!(bus.head(&c), None);
+    assert_eq!(ids.drawn, 2);
+    assert_eq!(bus.host_bytes(), previous_bytes);
+    assert_eq!(bus.head(&a), Some(last));
+    assert_eq!(bus.head(&b), Some(fresh));
+}
+
+#[test]
+fn s2_refresh_payload_preserves_whole_refs_and_normalizes_only_event_time() {
+    use serde_json::{json, Value};
+
+    let mut bus = bus(EventLimits::default());
+    let a = space("a");
+    let panel = "\"".repeat(255);
+    let as_of = format!("2024-06-30t18:59:60.123{}-05:00", "9".repeat(4_067));
+    assert_eq!(as_of.len(), 4_096);
+    let refs: Vec<_> = (0..20)
+        .map(|i| {
+            json!({
+                "backend": "git".repeat(10) + "gh",
+                "site": "a".repeat(253),
+                "scope": "\\".repeat(128),
+                "id": format!("{i:02}{}", "\"".repeat(63)),
+            })
+        })
+        .collect();
+    {
+        let _abandoned = bus
+            .prepare_refreshed(&a, empty_refresh(), at(0), None, || Some(199))
+            .unwrap();
+    }
+    assert_eq!(bus.head(&a), None);
+    assert_eq!(bus.host_bytes(), 0);
+    let too_large = "a".repeat(BUILT_IN_PAYLOAD_MAX);
+    assert!(matches!(
+        bus.prepare_refreshed(
+            &a,
+            RefreshedEvent {
+                panel: &too_large,
+                ..empty_refresh()
+            },
+            at(0),
+            None,
+            || panic!("a refused payload must not reserve an epoch"),
+        ),
+        Err(RefreshAppendRefusal::PayloadTooLarge)
+    ));
+    let zero = bus
+        .prepare_refreshed(&a, empty_refresh(), at(0), None, || Some(200))
+        .unwrap()
+        .commit();
+    assert_eq!(zero.seq, 1);
+    assert_eq!(
+        bus.event(&a, 1).unwrap().payload,
+        r#"{"panel":"list","count":0,"as_of":"2024-06-01T00:00:00.000Z","refs":[],"truncated":false}"#
+    );
+    for count in [20, 21, 983_040] {
+        let cursor = bus
+            .prepare_refreshed(
+                &a,
+                RefreshedEvent {
+                    topic: RefreshedTopic::PullRequest,
+                    panel: &panel,
+                    count,
+                    as_of: &as_of,
+                    refs: &refs,
+                },
+                at(50),
+                None,
+                || None,
+            )
+            .unwrap()
+            .commit();
+        let event = bus.event(&a, cursor.seq).unwrap();
+        assert_eq!(
+            (event.topic.as_str(), event.v, event.time_ms),
+            ("pull_request.refreshed", 1, 50)
+        );
+        assert_eq!(event.source, EventSource::Daemon);
+        assert_eq!(event.provenance, Provenance::Automatic);
+        assert!(event.cause.is_none());
+        let payload: Value = serde_json::from_str(&event.payload).unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "panel": panel, "count": count, "as_of": "2024-06-30t18:59:60.123-05:00",
+                "refs": refs, "truncated": count > 20,
+            })
+        );
+        assert!(event.payload.len() <= 14_863);
+        if count == 983_040 {
+            assert_eq!(event.payload.len(), 14_863);
+        }
+    }
 }

@@ -20,8 +20,8 @@ const TOPIC_MAX_BYTES: usize = 128;
 /// The most bytes of an `agent/` topic's name, after the slash.
 const TOPIC_NAME_MAX_BYTES: usize = 64;
 
-/// The 14 built-in space event topics.
-const BUILT_IN_TOPICS: [&str; 14] = [
+/// The 16 built-in space event topics.
+const BUILT_IN_TOPICS: [&str; 16] = [
     "agent.status",
     "agent.turn",
     "terminal.created",
@@ -36,6 +36,8 @@ const BUILT_IN_TOPICS: [&str; 14] = [
     "panel.removed",
     "panel.pinned",
     "layout.changed",
+    "issue.refreshed",
+    "pull_request.refreshed",
 ];
 
 /// One `refresh.on_event` entry: a topic pattern, and for `agent/` topics the JSON Schema the

@@ -40,6 +40,7 @@ fn event(topic: &str, payload: Value, time_ms: u64) -> BusEvent {
         time_ms,
         source: EventSource::Daemon,
         provenance: Provenance::Daemon,
+        cause: None,
         payload: payload.to_string(),
     }
 }
@@ -51,6 +52,26 @@ fn line(topic: &str, payload: Value) -> (String, String) {
 
 fn text(topic: &str, payload: Value) -> String {
     line(topic, payload).1
+}
+
+#[test]
+fn s2_refreshed_projects_with_topic_name_fallback() {
+    assert_eq!(
+        parse_topics_param("issue.refreshed pull_request.*").unwrap(),
+        ["issue.refreshed", "pull_request.*"]
+    );
+    for topic in ["issue.refreshed", "pull_request.refreshed"] {
+        let event = event(
+            topic,
+            json!({
+                "panel": "list", "count": 0, "as_of": "2024-06-01T00:00:00.000Z",
+                "refs": [], "truncated": false,
+            }),
+            0,
+        );
+        let line = projection_line(&event);
+        assert_eq!((line.level, &*line.text), ("info", topic));
+    }
 }
 
 fn status(state: &str, extra: Value) -> Value {

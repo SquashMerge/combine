@@ -9,9 +9,9 @@ use combined::core::{
     TYPES_END,
 };
 use combined::model::SpaceId;
-use serde_json::Value;
+use serde_json::{json, Value};
 
-const TOPICS: [&str; 14] = [
+const TOPICS: [&str; 16] = [
     "agent.status",
     "agent.turn",
     "terminal.created",
@@ -26,6 +26,8 @@ const TOPICS: [&str; 14] = [
     "panel.removed",
     "panel.pinned",
     "layout.changed",
+    "issue.refreshed",
+    "pull_request.refreshed",
 ];
 
 fn space() -> SpaceId {
@@ -158,6 +160,64 @@ fn the_fixed_types_name_every_built_in_topic_and_field() {
 }
 
 #[test]
+fn s2_refreshed_catalogue_schema_and_types() {
+    for (topic, registry) in [
+        (
+            "issue.refreshed",
+            include_str!("../src/core/records/schemas/issue.json"),
+        ),
+        (
+            "pull_request.refreshed",
+            include_str!("../src/core/records/schemas/pull_request.json"),
+        ),
+    ] {
+        let payload = schema(topic);
+        let registry: Value = serde_json::from_str(registry).unwrap();
+        assert_eq!(
+            payload["properties"]["refs"]["items"],
+            registry["properties"]["ref"]
+        );
+        assert_eq!(
+            payload["required"],
+            json!(["panel", "count", "as_of", "refs", "truncated"])
+        );
+        let schema = Schema::from_value(payload).unwrap();
+        let reference =
+            json!({"backend": "git", "site": "example.test", "scope": "org/project", "id": "7"});
+        let valid = json!({
+            "panel": "list", "count": 20, "as_of": "2024-06-01T00:00:00.123Z",
+            "refs": vec![reference.clone(); 20], "truncated": false,
+        });
+        assert!(schema.validate(&valid).is_ok());
+        for (field, invalid) in [
+            ("count", json!(-1)),
+            ("as_of", json!("not a date")),
+            ("refs", json!(vec![reference.clone(); 21])),
+            ("truncated", json!(0)),
+            ("extra", json!(true)),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = invalid;
+            assert!(schema.validate(&bad).is_err(), "{topic}.{field}");
+        }
+        assert_eq!(
+            line_of(topic).trim(),
+            format!(
+                r#""{topic}": {{ panel: string; count: number; as_of: string; refs: Ref[]; truncated: boolean }};"#
+            )
+        );
+    }
+    assert_eq!(
+        interface_line("Ref"),
+        "export interface Ref { backend: string; site: string; scope: string; id: string }"
+    );
+    assert!(CTX_TYPES.contains(
+        "export interface EventCause { hops: number; chain: { seq: number; topic: string }[] }"
+    ));
+    assert!(CTX_TYPES.contains("cause: EventCause | null;"));
+}
+
+#[test]
 fn the_fixed_types_name_every_state_word() {
     for word in [
         "idle",
@@ -202,10 +262,10 @@ fn listened_agent_topics_follow_sorted_with_no_schema() {
             listened("agent/B"),
         ],
     );
-    assert_eq!(list.topics.len(), 17);
-    let tail: Vec<&str> = list.topics[14..].iter().map(|t| t.topic.as_str()).collect();
+    assert_eq!(list.topics.len(), 19);
+    let tail: Vec<&str> = list.topics[16..].iter().map(|t| t.topic.as_str()).collect();
     assert_eq!(tail, ["agent/B", "agent/a", "agent/b"]);
-    for info in &list.topics[14..] {
+    for info in &list.topics[16..] {
         assert_eq!(info.owner, "agent");
         assert_eq!(info.schema, None);
         assert_eq!(info.description, AGENT_TOPIC_DESCRIPTION);
@@ -261,8 +321,8 @@ fn a_listened_built_in_is_merged_not_listed_twice() {
     assert_eq!(status.len(), 1);
     assert_eq!(status[0].listeners.agents, ["fake:t"]);
     assert_eq!(status[0].owner, "daemon");
-    assert_eq!(list.topics[14].topic, "agent/a");
-    assert_eq!(list.topics[15].topic, "agent/b");
+    assert_eq!(list.topics[16].topic, "agent/a");
+    assert_eq!(list.topics[17].topic, "agent/b");
 }
 
 fn ts(text: &str) -> String {

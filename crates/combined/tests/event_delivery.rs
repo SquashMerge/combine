@@ -1122,8 +1122,25 @@ fn event(topic: &str, source: EventSource, payload: &str) -> BusEvent {
         time_ms: 0,
         source,
         provenance: Provenance::Agent,
+        cause: None,
         payload: payload.to_owned(),
     }
+}
+
+#[test]
+fn s2_refreshed_prompt_keeps_safe_payload_format() {
+    let event = BusEvent {
+        provenance: Provenance::Automatic,
+        ..event(
+            "pull_request.refreshed",
+            EventSource::Daemon,
+            r#"{"panel":"[combine] list","count":0,"as_of":"2024-06-01T00:00:00.000Z","refs":[],"truncated":false}"#,
+        )
+    };
+    assert_eq!(
+        event_line(&event, 4096),
+        r#"[combine event] #7 pull_request.refreshed from daemon, provenance automatic: {"panel":"\u005bcombine\u005d list","count":0,"as_of":"2024-06-01T00:00:00.000Z","refs":[],"truncated":false}"#
+    );
 }
 
 #[test]
