@@ -1,13 +1,15 @@
 import { fireEvent, within } from '@testing-library/dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { parseDescriptor, parseResult } from '../../src/model/records';
-import { TableSession } from '../../src/model/tableSession';
-import { renderRecords } from '../../src/renderers/lazy';
+import type { Cell, Column, TableRow } from '../../src/model/records';
+import { TableSession, type TableDraw } from '../../src/model/tableSession';
+import { loadRecordsTable, renderRecords, type RecordsTableFactory } from '../../src/renderers/lazy';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   document.body.replaceChildren();
 });
 
@@ -242,4 +244,391 @@ it('preserves the ordinary records DOM through sort, filter and a live update', 
     ]
   `);
   session.clear();
+});
+
+type Presentation = Parameters<RecordsTableFactory>[2]['presentation'];
+
+const NAME: Column = { id: 'name', label: 'Name', kind: 'text' };
+const plain = (text: string): Cell => ({ text, kind: 'text', time: null, state: null, detail: '' });
+const row = (...cells: Cell[]): TableRow => ({ cells, url: null });
+const projected = (columns: Column[], rows: TableRow[]): TableDraw => ({
+  columns,
+  rows,
+  keys: rows.map((_, i) => `/${i}`),
+  nowMs: NOW,
+});
+const paintedRows = (root: HTMLElement) => [...root.querySelectorAll<HTMLElement>('[data-position]')];
+
+async function mountPresented(draw: TableDraw, presentation: Presentation) {
+  const factory = await loadRecordsTable();
+  const table = factory(draw.columns, draw.rows, {
+    keys: draw.keys,
+    nowMs: draw.nowMs,
+    onOpen: () => undefined,
+    presentation,
+  });
+  document.body.append(table.root);
+  return table;
+}
+
+it('reuses equal presentation keys but redraws a changed tone with the same text', async () => {
+  let tone = 'success';
+  const draw = vi.fn((owner: Document) => {
+    const piece = owner.createElement('span');
+    piece.className = `piece-${tone}`;
+    piece.textContent = 'Ready';
+    return piece;
+  });
+  const projection = projected([NAME], [row(plain('Ready'))]);
+  const { root, live } = await mountPresented(projection, {
+    cell: () => ({ key: tone, draw }),
+    column: () => ({ filterable: false }),
+  });
+  const first = paintedRows(root)[0];
+  expect(first?.firstElementChild?.firstElementChild?.className).toBe('piece-success');
+  live.update({ ...projection, nowMs: NOW + 1_000 });
+  expect(paintedRows(root)[0]).toBe(first);
+  expect(draw).toHaveBeenCalledTimes(1);
+
+  tone = 'warning';
+  live.update({ ...projection, nowMs: NOW + 2_000 });
+  const changed = paintedRows(root)[0];
+  expect(changed?.firstElementChild?.firstElementChild?.className).toBe('piece-warning');
+  expect(changed?.textContent).toBe(first?.textContent);
+  expect(changed).not.toBe(first);
+  expect(draw).toHaveBeenCalledTimes(2);
+  live.dispose();
+});
+
+it('keeps native fallback, skips missing cells and retains outer metadata on custom and blank cells', async () => {
+  const at = '2026-12-01T11:59:30Z';
+  const cols: Column[] = [NAME, { id: 'state', label: 'State', kind: 'state' }, { id: 'time', label: 'Time', kind: 'time' }];
+  const cells = [
+    plain('Ready'),
+    { ...plain('Passed'), kind: 'state', state: { shape: 'check', word: 'Passed', tone: 'success' } },
+    { ...plain(at), kind: 'time', time: Date.parse(at) },
+  ] satisfies Cell[];
+  const projection = projected(cols, [row(...cells), row(plain('Other'))]);
+  let blankTime = false;
+  const draw = vi.fn((owner: Document) => owner.createTextNode('Custom'));
+  const present = vi.fn<Presentation['cell']>(({ column, rowId }) => {
+    if (column.id === 'name' && rowId === '/0') return { key: 'name', draw };
+    if (column.id === 'time' && blankTime) return { key: 'blank', draw: () => null };
+    return undefined;
+  });
+  const { root, live } = await mountPresented(projection, {
+    cell: present,
+    column: () => ({ filterable: false }),
+  });
+  expect(present.mock.calls.map(([site]) => [site.rowId, site.columnIndex])).toEqual([
+    ['/0', 0], ['/0', 1], ['/0', 2], ['/1', 0],
+  ]);
+  expect(present.mock.calls[0]?.[0].column).toBe(NAME);
+  expect(present.mock.calls[0]?.[0].row).toBe(projection.rows[0]);
+  const before = within(paintedRows(root)[0]!).getAllByRole('gridcell');
+  expect(before.map((cell) => cell.textContent)).toEqual(['Custom', 'Passed', 'just now']);
+  expect(before[1]?.querySelector('[data-glyph="check"]')).not.toBeNull();
+  expect(before[2]?.title).toBe(at);
+  expect(draw).toHaveBeenCalledWith(document);
+  expect(within(paintedRows(root)[1]!).getAllByRole('gridcell')).toHaveLength(1);
+
+  blankTime = true;
+  live.update(projection);
+  const blank = within(paintedRows(root)[0]!).getAllByRole('gridcell')[2];
+  expect(blank?.outerHTML).toBe(`<div class="records-cell records-cell-time" role="gridcell" title="${at}"></div>`);
+  blankTime = false;
+  live.update(projection);
+  expect(within(paintedRows(root)[0]!).getByTitle(at).textContent).toBe('just now');
+
+  live.update({ ...projection, rows: [row({ ...cells[0]!, kind: 'number' })], keys: ['/0'] });
+  const custom = within(paintedRows(root)[0]!).getByRole('gridcell');
+  expect(custom.className).toBe('records-cell records-cell-number');
+  expect(custom.textContent).toBe('Custom');
+  live.dispose();
+});
+
+it('invalidates equal-text rows when the visible column order changes and passes authored indices', async () => {
+  const other: Column = { ...NAME, id: 'other' };
+  const projection = projected([NAME, other], [row(plain('Equal'), plain('Equal'))]);
+  const draw = vi.fn((owner: Document) => owner.createTextNode('Equal'));
+  const cell = vi.fn<Presentation['cell']>(() => ({ key: 'same', draw }));
+  const { root, live } = await mountPresented(projection, { cell, column: () => ({ filterable: false }) });
+  const before = paintedRows(root)[0];
+  cell.mockClear();
+  fireEvent.click(within(root).getByRole('button', { name: 'Columns' }));
+  const chooser = within(root).getByRole('dialog', { name: 'Columns' });
+  fireEvent.click(chooser.querySelector('[data-focus-id="up:other"]')!);
+  expect(cell.mock.calls.map(([site]) => [site.column.id, site.columnIndex])).toEqual([['other', 1], ['name', 0]]);
+  expect(paintedRows(root)[0]).not.toBe(before);
+  expect(paintedRows(root)[0]?.textContent).toBe(before?.textContent);
+  expect(draw).toHaveBeenCalledTimes(4);
+  live.dispose();
+});
+
+it('repaints the attached range and draws custom DOM only for painted rows and the active row', async () => {
+  const projection = projected([NAME], Array.from({ length: 100 }, (_, i) => row(plain(`item ${i}`))));
+  const draw = vi.fn((owner: Document, text: string) => owner.createTextNode(text));
+  const cell = vi.fn<Presentation['cell']>(({ row, rowId }) => ({
+    key: rowId,
+    draw: (owner) => draw(owner, row.cells[0]!.text),
+  }));
+  const { root, live } = await mountPresented(projection, { cell, column: () => ({ filterable: false }) });
+  expect(root.className).toBe('combine-records');
+  expect(root.firstElementChild).toBe(live.root);
+  expect(live.attached).toBe(true);
+  expect(paintedRows(root)).toHaveLength(40);
+  expect(cell).toHaveBeenCalledTimes(40);
+  expect(draw).toHaveBeenCalledTimes(40);
+
+  const scroller = root.querySelector<HTMLElement>('.records-scroller')!;
+  Object.defineProperty(scroller, 'clientHeight', { value: 56 });
+  const first = paintedRows(root)[0];
+  first?.focus();
+  live.setView();
+  expect(paintedRows(root)).toHaveLength(12);
+  expect(document.activeElement).toBe(first);
+  expect(draw).toHaveBeenCalledTimes(40);
+
+  cell.mockClear();
+  draw.mockClear();
+  scroller.scrollTop = 60 * 28;
+  fireEvent.scroll(scroller);
+  const positions = [0, ...Array.from({ length: 22 }, (_, i) => i + 50)];
+  expect(paintedRows(root).map((row) => Number(row.dataset.position))).toEqual(positions);
+  expect(cell.mock.calls.map(([site]) => site.rowId)).toEqual(positions.map((i) => `/${i}`));
+  expect(draw.mock.calls.map(([, text]) => text)).toEqual(positions.slice(1).map((i) => `item ${i}`));
+  expect(document.activeElement).toBe(first);
+  live.dispose();
+});
+
+it('uses the current column policy and hands focus off only when a control goes away', async () => {
+  const score: Column = { id: 'score', label: 'Score', kind: 'text' };
+  const projection = projected([NAME, score], [
+    row(plain('B'), plain('2')),
+    row(plain('A'), plain('3')),
+    row(plain('C'), plain('1')),
+  ]);
+  let sortable = true;
+  let filterable = true;
+  let direction = 1;
+  const { root, live } = await mountPresented(projection, {
+    cell: () => undefined,
+    column: (column) => column.id === NAME.id ? {
+      filterable,
+      ...(sortable ? {
+        compare: (left: TableRow, right: TableRow, descending: boolean) =>
+          direction * (descending ? -1 : 1) * (Number(left.cells[1]?.text) - Number(right.cells[1]?.text)),
+      } : {}),
+    } : { filterable: false },
+  });
+  const ui = within(root);
+  const names = () => paintedRows(root).map((row) => row.firstElementChild?.textContent);
+  const header = ui.getByRole('columnheader', { name: /Name/ });
+  const funnel = ui.getByRole('button', { name: 'Filter Name' });
+  const search = ui.getByRole('searchbox', { name: 'Filter rows' });
+  expect(ui.queryByRole('button', { name: /Filter Score/ })).toBeNull();
+  fireEvent.keyDown(header, { key: 'Enter' });
+  expect(names()).toEqual(['C', 'B', 'A']);
+  fireEvent.click(header);
+  expect(names()).toEqual(['A', 'B', 'C']);
+  fireEvent.click(header);
+  expect(names()).toEqual(['B', 'A', 'C']);
+  fireEvent.click(header);
+  direction = -1;
+  live.update(projection);
+  expect(names()).toEqual(['A', 'B', 'C']);
+
+  funnel.focus();
+  fireEvent.click(funnel);
+  const dialog = ui.getByRole('dialog', { name: 'Filter Name' });
+  const current = { ...projection, columns: [{ ...NAME, label: 'Current' }, score] };
+  live.update(current);
+  expect(ui.getByRole('dialog', { name: 'Filter Current' })).toBe(dialog);
+  expect(within(dialog).getAllByRole('option').map((option) => option.textContent)).toEqual(['A1', 'B1', 'C1']);
+  const contains = within(dialog).getByRole('searchbox', { name: 'Current contains' });
+  fireEvent.input(contains, { target: { value: 'b' } });
+  expect(names()).toEqual(['B']);
+  live.setView();
+  expect(ui.getByRole('dialog', { name: 'Filter Current' })).toBe(dialog);
+  expect(document.activeElement).toBe(contains);
+  expect(header.getAttribute('aria-sort')).toBe('ascending');
+  expect(names()).toEqual(['B']);
+
+  filterable = false;
+  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+  live.update(current);
+  expect(ui.queryByRole('dialog')).toBeNull();
+  expect(ui.queryByRole('button', { name: /Filter Current/ })).toBeNull();
+  expect(names()).toEqual(['A', 'B', 'C']);
+  expect(document.activeElement).toBe(search);
+  expect(focus).toHaveBeenLastCalledWith({ preventScroll: true });
+  fireEvent.click(funnel);
+  fireEvent.input(contains, { target: { value: 'missing' } });
+  expect(ui.queryByRole('dialog')).toBeNull();
+  expect(names()).toEqual(['A', 'B', 'C']);
+
+  (ui.getByRole('separator', { name: 'Resize Current' }) as HTMLElement).focus();
+  sortable = false;
+  live.update(current);
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Resize Current');
+  expect(header.hasAttribute('aria-sort')).toBe(false);
+  expect(header.querySelector('.records-sort')).toBeNull();
+  expect(fireEvent.keyDown(header, { key: 'Enter' })).toBe(true);
+  expect(names()).toEqual(['B', 'A', 'C']);
+  sortable = filterable = true;
+  live.update(current);
+  expect(header.getAttribute('aria-sort')).toBe('none');
+  expect(ui.getByRole('button', { name: 'Filter Current' })).toBe(funnel);
+  // A filter discarded with its capability stays gone; stale popover events cannot restore it.
+  fireEvent.input(contains, { target: { value: 'missing' } });
+  expect(names()).toEqual(['B', 'A', 'C']);
+  header.focus();
+  sortable = false;
+  live.update(current);
+  expect(document.activeElement).toBe(search);
+
+  funnel.focus();
+  live.update(projected([score], [row(plain('2')), row(plain('3')), row(plain('1'))]));
+  expect(document.activeElement).toBe(search);
+  live.dispose();
+});
+
+it('keeps the current original label under a native rename and drops settings for a removed column', async () => {
+  const other: Column = { ...NAME, id: 'other' };
+  const projection = projected([NAME, other], [row(plain('A'), plain('B'))]);
+  const { root, live } = await mountPresented(projection, {
+    cell: () => undefined,
+    column: () => ({ filterable: true }),
+  });
+  const ui = within(root);
+  const columns = ui.getByRole('button', { name: 'Columns' });
+  fireEvent.click(columns);
+  const chooser = within(ui.getByRole('dialog', { name: 'Columns' }));
+  fireEvent.click(chooser.getAllByRole('button', { name: 'Rename Name' })[0]!);
+  const field = chooser.getByRole('textbox', { name: 'Rename Name' });
+  expect((field as HTMLInputElement).value).toBe('Name');
+  fireEvent.input(field, { target: { value: '  My\u202Ename  ' } });
+  fireEvent.keyDown(field, { key: 'Enter' });
+
+  const renamed = { ...projection, columns: [{ ...NAME, label: '' }, other] };
+  live.update(renamed);
+  expect(ui.getByRole('columnheader', { name: /My name/ })).not.toBeNull();
+  expect(ui.getByRole('separator', { name: 'Resize My name' })).not.toBeNull();
+  expect(ui.getByRole('button', { name: 'Filter My name' })).not.toBeNull();
+  fireEvent.click(chooser.getByRole('button', { name: 'Reset My name to' }));
+  expect(ui.getAllByRole('columnheader')[0]?.firstElementChild?.textContent).toBe('');
+  fireEvent.click(chooser.getByRole('button', { name: 'Rename' }));
+  const unnamed = chooser.getByRole('textbox', { name: 'Rename' });
+  expect((unnamed as HTMLInputElement).value).toBe('');
+  fireEvent.input(unnamed, { target: { value: 'New name' } });
+  fireEvent.keyDown(unnamed, { key: 'Enter' });
+  fireEvent.keyDown(ui.getByRole('separator', { name: 'Resize New name' }), { key: 'ArrowRight' });
+  fireEvent.click(chooser.getByRole('button', { name: 'Move New name down' }));
+  fireEvent.click(chooser.getByRole('button', { name: 'Move New name up' }));
+  fireEvent.click(chooser.getByRole('checkbox', { name: 'New name' }));
+
+  live.update(projected([other], [row(plain('B'))]));
+  live.update(renamed);
+  expect(ui.getAllByRole('columnheader').map((node) => node.firstElementChild?.textContent)).toEqual(['Name', '']);
+  expect(ui.getByRole('separator', { name: 'Resize' }).getAttribute('aria-valuenow')).toBe('128');
+  expect(chooser.queryByRole('button', { name: /Reset New name/ })).toBeNull();
+  live.dispose();
+});
+
+it('keeps native row keyboard and direct copy on the text projection', async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  const projection = projected([NAME], [row(plain('First')), row(plain('Second'))]);
+  const { root, live } = await mountPresented(projection, {
+    cell: ({ row }) => ({
+      key: row.cells[0]!.text,
+      draw: (owner) => owner.createTextNode(`[${row.cells[0]!.text}]`),
+    }),
+    column: () => ({ filterable: false }),
+  });
+  const [first, second] = paintedRows(root);
+  first?.focus();
+  fireEvent.keyDown(first!, { key: 'ArrowDown' });
+  expect(document.activeElement).toBe(second);
+  expect(second?.textContent).toBe('[Second]');
+  fireEvent.keyDown(second!, { key: 'c', metaKey: true });
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('Second');
+  live.dispose();
+});
+
+it.each(['filter', 'chooser'] as const)('makes retained controls inert after disposal with an open %s', async (open) => {
+  const projection = projected([NAME], Array.from({ length: 80 }, (_, i) => row(plain(`item ${i}`))));
+  const cell = vi.fn<Presentation['cell']>(() => undefined);
+  const column = vi.fn<Presentation['column']>(() => ({ filterable: true, compare: () => 0 }));
+  const { root, live } = await mountPresented(projection, { cell, column });
+  const ui = within(root);
+  const header = ui.getByRole('columnheader', { name: /Name/ });
+  const funnel = ui.getByRole('button', { name: 'Filter Name' });
+  const chooser = ui.getByRole('button', { name: 'Columns' });
+  const search = ui.getByRole('searchbox', { name: 'Filter rows' });
+  fireEvent.input(search, { target: { value: 'item' } });
+  const clear = ui.getByRole('button', { name: 'Clear filters' });
+  const handle = ui.getByRole('separator', { name: 'Resize Name' });
+  const scroller = root.querySelector<HTMLElement>('.records-scroller')!;
+  const first = paintedRows(root)[0]!;
+  fireEvent.pointerDown(handle, { clientX: 100 });
+  const opener = open === 'filter' ? funnel : chooser;
+  opener.focus();
+  fireEvent.click(opener);
+  const dialog = within(ui.getByRole('dialog'));
+  let retained: () => void;
+  if (open === 'filter') {
+    const contains = dialog.getByRole('searchbox', { name: 'Name contains' });
+    const option = dialog.getAllByRole('option')[0]!;
+    const clearFilter = dialog.getByRole('button', { name: 'Clear the Name filter' });
+    retained = () => {
+      fireEvent.input(contains, { target: { value: 'missing' } });
+      fireEvent.click(option);
+      fireEvent.click(clearFilter);
+    };
+  } else {
+    fireEvent.click(dialog.getByRole('button', { name: 'Rename Name' }));
+    const draft = dialog.getByRole('textbox', { name: 'Rename Name' });
+    fireEvent.input(draft, { target: { value: 'Must not be saved' } });
+    retained = () => {
+      fireEvent.blur(draft);
+      fireEvent.keyDown(draft, { key: 'Enter' });
+    };
+  }
+
+  const before = root.querySelector('.records-body')!.innerHTML;
+  cell.mockClear();
+  column.mockClear();
+  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+  live.dispose();
+  expect(ui.queryByRole('dialog')).toBeNull();
+  expect(header.firstElementChild?.textContent).toBe('Name');
+  expect(root.querySelector('.records-body')?.innerHTML).toBe(before);
+  const disposedDOM = root.outerHTML;
+  const active = document.activeElement;
+  retained();
+  fireEvent.click(funnel);
+  fireEvent.click(chooser);
+  fireEvent.click(clear);
+  fireEvent.click(header);
+  fireEvent.keyDown(header, { key: 'Enter' });
+  fireEvent.pointerMove(handle, { clientX: 140 });
+  fireEvent.pointerUp(handle);
+  fireEvent.doubleClick(handle);
+  fireEvent.keyDown(handle, { key: 'ArrowRight' });
+  fireEvent.click(first);
+  fireEvent.keyDown(first, { key: 'End' });
+  fireEvent.input(search);
+  Object.defineProperty(scroller, 'clientHeight', { value: 56 });
+  scroller.scrollTop = 40 * 28;
+  fireEvent.scroll(scroller);
+  live.update(projected([NAME], [row(plain('Replaced'))]));
+  live.setView();
+  live.dispose();
+  expect(root.outerHTML).toBe(disposedDOM);
+  expect((search as HTMLInputElement).value).toBe('item');
+  expect(document.activeElement).toBe(active);
+  expect(focus).not.toHaveBeenCalled();
+  expect(cell).not.toHaveBeenCalled();
+  expect(column).not.toHaveBeenCalled();
 });
