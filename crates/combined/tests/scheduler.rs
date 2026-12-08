@@ -1646,6 +1646,93 @@ fn s2_counter_exhaustion_fences_and_returns_permits() {
 }
 
 #[test]
+fn s2_refused_input_switch_at_generation_exhaustion_withdraws_draw() {
+    assert_refused_input_switch("generation", |scheduler, space| {
+        scheduler.seed_selection_counters(space, 0, u64::MAX);
+    });
+}
+
+#[test]
+fn s2_refused_input_switch_at_queue_stamp_exhaustion_withdraws_draw() {
+    assert_refused_input_switch("queue stamp", |scheduler, _| {
+        scheduler.seed_run_counters(0, u64::MAX, 0, 0);
+    });
+}
+
+fn assert_refused_input_switch(counter: &str, seed: impl FnOnce(&mut Scheduler, &SpaceId)) {
+    let mut s = SelectionRig::new(one_permit(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    let now = Millis(s.rig.now);
+    let [prior, matching] = [(A, 123), (B, 456)].map(|(client, pr)| {
+        assert!(s.rig.sched.connect_selection(client));
+        s.turn(&space, vec![(client, "picked_pr", gesture(picked_pr(pr)))]);
+        let run = s.only_run();
+        s.finish(
+            &run,
+            &json!([pull_request_record(&pr.to_string())]).to_string(),
+        );
+        let view = s.rig.sched.client_view(&space, "detail", client, now);
+        assert_eq!(
+            view.status().unwrap().last_good.as_ref().unwrap().mark,
+            LastGoodMark::Current
+        );
+        s.rig
+            .sched
+            .current_client_result(&space, "detail", client, view.result_id().unwrap())
+            .unwrap()
+            .clone()
+    });
+    assert_eq!(s.rig.bus.ring_len(&space), 2);
+    let head = s.rig.bus.head(&space);
+
+    seed(&mut s.rig.sched, &space);
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(456)))]);
+
+    let diagnostic = format!("scheduler {counter} exhausted");
+    assert!(s.rig.other.iter().any(|effect| {
+        matches!(effect, SchedulerEffect::Log(message) if message == &diagnostic)
+    }));
+    let view = s.rig.sched.client_view(&space, "detail", A, now);
+    let status = view
+        .status()
+        .expect("the new input is nonempty and eligible");
+    assert_eq!(
+        view.result_id(),
+        None,
+        "refused input switch left a draw marked {:?}",
+        status.last_good.as_ref().map(|good| good.mark)
+    );
+    assert!(status.last_good.is_none());
+    assert!(status.last.is_none());
+    assert!(!status.queued && !status.deferred && !status.running);
+    assert!(s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, prior.result_id)
+        .is_err());
+    assert!(s.rig.take_runs().is_empty());
+    assert_eq!(s.rig.bus.head(&space), head);
+
+    assert_eq!(s.result_id(&space, "detail", B), Some(matching.result_id));
+    for (pr, retained) in [(123, prior), (456, matching)] {
+        assert_eq!(
+            s.rig
+                .sched
+                .explicit_result(
+                    &space,
+                    "detail",
+                    pr_state(pr),
+                    pr_last(),
+                    retained.result_id
+                )
+                .unwrap(),
+            &retained
+        );
+    }
+}
+
+#[test]
 fn s2_refreshed_publication_appends_to_bus() {
     let mut s = SelectionRig::new(
         spec(),
