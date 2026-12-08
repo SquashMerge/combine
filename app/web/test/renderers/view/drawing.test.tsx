@@ -15,6 +15,7 @@ afterEach(() => {
   vi.mocked(loadRecordsTable).mockClear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  document.head.querySelector('style[data-test-view-layout]')?.remove();
 });
 
 interface Fixture {
@@ -263,6 +264,13 @@ function watchEffects() {
 
 it('renders literal titles, duplicate field labels, chips and link labels with no authored effects', async () => {
   const assertInert = watchEffects();
+  const stylesheet = document.createElement('style');
+  stylesheet.dataset.testViewLayout = '';
+  stylesheet.textContent = readFileSync(
+    resolve(import.meta.dirname, '../../../src/renderers/view/view.css'), 'utf8',
+  );
+  document.head.append(stylesheet);
+  const source = 'A **real** fragment';
   const view = { node: 'stack', on, children: [
     { node: 'row', on, children: [
       { node: 'text', value: '/html', on },
@@ -279,11 +287,20 @@ it('renders literal titles, duplicate field labels, chips and link labels with n
     ] },
     { node: 'section', on, collapsible: false, title: '/html', children: [] },
     { node: 'list', paging: 'infinite', on, item: { node: 'text', value: '/html', on } },
-    { node: 'markdown', value: 'A **real** fragment', on },
+    { node: 'markdown', value: '/body', on },
   ] };
-  const records = [{ html: UNSAFE, chips: [UNSAFE, '', 'end'], epoch: 0, private: PAYLOAD, url: 'https://example.test/private' }];
+  const records = [{
+    html: UNSAFE, chips: [UNSAFE, '', 'end'], epoch: 0,
+    private: PAYLOAD, url: 'https://example.test/private', body: source,
+  }];
   const { container, rerender, unmount } = render(show(view, records));
   const strong = await screen.findByText('real');
+  const stack = container.firstElementChild!;
+  const row = stack.firstElementChild!;
+  expect(getComputedStyle(stack).display).toBe('flex');
+  expect(getComputedStyle(stack).flexDirection).toBe('column');
+  expect(getComputedStyle(row).display).toBe('flex');
+  expect(getComputedStyle(row).flexDirection).toBe('row');
   const fields = container.querySelector('dl')!;
   expect([...fields.querySelectorAll('dt')].map((dt) => dt.textContent)).toEqual([UNSAFE, UNSAFE]);
   expect([...fields.querySelectorAll('dd')].map((dd) => dd.textContent)).toEqual([UNSAFE, 'another']);
@@ -313,6 +330,7 @@ it('renders literal titles, duplicate field labels, chips and link labels with n
   expect(screen.queryByRole('button')).toBeNull();
   unmount();
   assertInert();
+  expect(vi.mocked(renderSource).mock.calls).toEqual([['markdown', source]]);
 });
 
 it('mounts only real sanitized Markdown; approved markers are inert even on a direct gesture', async () => {
@@ -335,6 +353,7 @@ it('mounts only real sanitized Markdown; approved markers are inert even on a di
   expect(container.querySelector('[href],[onerror],script')).toBeNull();
   expect(container.textContent).toContain(UNSAFE);
   assertInert();
+  expect(vi.mocked(renderSource).mock.calls).toEqual([['markdown', source]]);
 });
 
 function markdownRequests() {

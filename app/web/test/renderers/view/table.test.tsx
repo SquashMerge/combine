@@ -97,8 +97,7 @@ function rename(oldName: string, newName: string) {
   press(input, 'Enter');
 }
 
-it('cold-loads the original records wrapper and styles and corrects the detached paint range', async () => {
-  const { observers } = viewport();
+function installTableStyles() {
   // Exercise the shipped rules, not an approximation of the scroll CSS in the harness.
   const styles = document.createElement('style');
   styles.dataset.testViewLayout = '';
@@ -108,6 +107,12 @@ it('cold-loads the original records wrapper and styles and corrects the detached
     return readFileSync(resolve(sourceDir, entry, '..', css), 'utf8');
   }).join('\n');
   document.head.append(styles);
+  return styles.sheet!;
+}
+
+it('cold-loads the original records wrapper and styles and corrects the detached paint range', async () => {
+  const { observers } = viewport();
+  const styles = installTableStyles();
   const view = table([text('Item', '/item')]);
   const records = Array.from({ length: 120 }, (_, i) => ({ item: `item ${i}` }));
   expect(loadRecordsTable).not.toHaveBeenCalled();
@@ -120,7 +125,7 @@ it('cold-loads the original records wrapper and styles and corrects the detached
   expect(wrapper().firstElementChild?.className).toBe('records-table');
   expect(getComputedStyle(host).display).toBe('flex');
   expect(getComputedStyle(host).flexDirection).toBe('column');
-  const hostRule = [...styles.sheet!.cssRules].find((rule): rule is CSSStyleRule =>
+  const hostRule = [...styles.cssRules].find((rule): rule is CSSStyleRule =>
     rule instanceof CSSStyleRule && rule.selectorText === '.combine-view__table',
   )!;
   expect(hostRule.style.getPropertyValue('block-size')).toBe('min(24rem, 50vh)');
@@ -227,21 +232,35 @@ it('draws the rich table fixture through native controls and preserves equal ric
   expect(rows()[0]).toBe(before);
   expect(within(rows()[0]!).getAllByRole('gridcell')[0]).toBe(ref);
   expect(wrapper().querySelector('[href],[data-combine-open-url],[data-row-key],.records-row-link')).toBeNull();
+  expect(vi.mocked(renderSource).mock.calls).toEqual([]);
 });
 
 it('uses all six piece tones in cells, and a tone or kind change invalidates only the affected row', async () => {
   viewport();
-  const tones = ['neutral', 'info', 'success', 'warning', 'danger', 'muted'] as const;
-  const records = tones.map((tone) => ({ id: tone, value: UNSAFE }));
+  const stylesheet = installTableStyles();
+  const tones = [
+    ['neutral', '--text'], ['info', '--lavender'], ['success', '--success'],
+    ['warning', '--amber'], ['danger', '--danger'], ['muted', '--text-muted'],
+  ] as const;
+  // A distinct value for each token proves the mapping without pinning the default palette.
+  const color = (index: number) => `rgb(${index + 1}, 2, 3)`;
+  stylesheet.insertRule(
+    `:root { ${tones.map(([, token], index) => `${token}: ${color(index)};`).join(' ')} }`,
+    stylesheet.cssRules.length,
+  );
+  const records = tones.map(([tone]) => ({ id: tone, value: UNSAFE }));
   const original = table([
     text('ID', '/id'),
-    ...tones.map((tone): Column => ({ label: tone, cell: { node: 'badge', value: '/value', tone } })),
+    ...tones.map(([tone]): Column => ({ label: tone, cell: { node: 'badge', value: '/value', tone } })),
   ]);
   const { rerender } = render(show(original, records));
   await screen.findByRole('grid');
   const row = rows()[0]!;
-  expect([...row.querySelectorAll('.combine-view__badge')].map((badge) => badge.classList.item(1)))
-    .toEqual(tones.map((tone) => `combine-view__${tone}`));
+  const badges = [...row.querySelectorAll('.combine-view__badge')];
+  expect(badges.map((badge) => badge.classList.item(1)))
+    .toEqual(tones.map(([tone]) => `combine-view__${tone}`));
+  expect(badges.map((badge) => getComputedStyle(badge).color))
+    .toEqual(tones.map((_, index) => color(index)));
   expect(row.querySelector('img')).toBeNull();
   expect(row.querySelector('.combine-view__badge')?.textContent).toBe(UNSAFE);
   const badgeView = table([text('ID', '/id'), {
@@ -516,16 +535,157 @@ it.each(['sort', 'filter', 'popover', 'outside'] as const)(
   },
 );
 
-it('keeps the live table, controls, scroll and focus across unchanged records, clock and zone updates', async () => {
-  viewport();
+async function watchTableMount() {
   const actual = await vi.importActual<typeof import('../../../src/renderers/lazy')>('../../../src/renderers/lazy');
   const nativeFactory = await actual.loadRecordsTable();
   const handle = vi.fn((...args: Parameters<RecordsTableFactory>) => {
     const result = nativeFactory(...args);
     vi.spyOn(result.live, 'update');
+    vi.spyOn(result.live, 'setView');
     return result;
   });
   vi.mocked(loadRecordsTable).mockResolvedValue(handle);
+  return handle;
+}
+
+const hiddenModes = ['closed disclosure', 'nonpositive geometry'] as const;
+
+function hideableTable(mode: typeof hiddenModes[number]) {
+  const box = viewport();
+  return {
+    view: (node: TableNode) => mode === 'closed disclosure'
+      ? { node: 'section', title: 'Results', children: [node] }
+      : node,
+    hide(hidden: boolean) {
+      if (mode === 'closed disclosure') {
+        const details = screen.getByTestId('view-table').closest('details')!;
+        details.open = !hidden;
+        fireEvent(details, new Event('toggle'));
+      } else {
+        box.resize({ height: hidden ? 0 : 120 });
+      }
+    },
+  };
+}
+
+it.each(hiddenModes)('forgets retired table ordinals even when the final projection is unchanged (%s)', async (mode) => {
+  const site = hideableTable(mode);
+  const mount = await watchTableMount();
+  const id = text('ID', '/id', { filter: true });
+  const source = text('Source', '/id');
+  const kind = text('Kind', '/kind', { filter: true, sort: '/order' });
+  const extra = text('Extra', 'extra');
+  const records = [
+    { id: 'row a', kind: 'kept', order: 2 },
+    { id: 'row b', kind: 'kept', order: 1 },
+    { id: 'row c', kind: 'other', order: 0 },
+    { id: 'excluded', kind: 'kept', order: 3 },
+  ];
+  const original = site.view(table([id, source, kind, extra]));
+  const { rerender } = render(show(original, records));
+  const gridRoot = await screen.findByRole('grid');
+  const live = mount.mock.results[0]!.value.live;
+  const initialKindWidth = resize('Kind').getAttribute('aria-valuenow');
+  fireEvent.click(columns());
+  rename('Source', 'Saved');
+  rename('Kind', 'Temporary');
+  fireEvent.click(chooser().getByRole('button', { name: 'Move Temporary up' }));
+  fireEvent.click(chooser().getByRole('checkbox', { name: 'Extra' }));
+  fireEvent.click(columns());
+  press(resize('Saved'), 'ArrowRight');
+  press(resize('Temporary'), 'ArrowRight');
+  const savedWidth = resize('Saved').getAttribute('aria-valuenow');
+  expect(resize('Temporary').getAttribute('aria-valuenow')).not.toBe(initialKindWidth);
+  expect(headerLabels()).toEqual(['ID', 'Temporary', 'Saved']);
+  fireEvent.click(headers()[1]!);
+  type(within(showFilter('Temporary')).getByRole('searchbox'), 'kept');
+  const dialog = showFilter('ID');
+  const contains = within(dialog).getByRole('searchbox');
+  type(contains, 'row');
+  contains.focus();
+  expect(rowLabels()).toEqual(['row b', 'row a']);
+
+  vi.mocked(live.setView).mockClear();
+  site.hide(true);
+  rerender(show(site.view(table([id, source])), records));
+  rerender(show(original, records));
+  expect(live.update).not.toHaveBeenCalled();
+  expect(live.setView).not.toHaveBeenCalled();
+  expect(gridRoot.isConnected).toBe(true);
+  expect([...gridRoot.querySelectorAll('.records-header-label')].map((label) => label.textContent))
+    .toEqual(['ID', 'Temporary', 'Saved']);
+  site.hide(false);
+
+  expect(headerLabels()).toEqual(['ID', 'Saved', 'Kind', 'Extra']);
+  expect(resize('Kind').getAttribute('aria-valuenow')).toBe(initialKindWidth);
+  expect(resize('Saved').getAttribute('aria-valuenow')).toBe(savedWidth);
+  expect(headers()[2]?.getAttribute('aria-sort')).toBe('none');
+  expect(screen.getByRole('button', { name: 'Filter Kind' })).toBeTruthy();
+  expect(rowLabels()).toEqual(['row a', 'row b', 'row c']);
+  expect(grid()).toBe(gridRoot);
+  expect(mount).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('dialog', { name: 'Filter ID' })).toBe(dialog);
+  expect(document.activeElement).toBe(contains);
+});
+
+it.each(hiddenModes)('retires each re-enabled policy before drawing an identical final projection (%s)', async (mode) => {
+  const site = hideableTable(mode);
+  const mount = await watchTableMount();
+  const id = text('ID', '/id');
+  const makeView = (sort: boolean, filter: boolean) => site.view(table([
+    id, text('Kind', '/kind', sort ? { sort: '/order', filter } : { filter }),
+  ]));
+  const records = [
+    { id: 'row a', kind: 'yes', order: 2 },
+    { id: 'row b', kind: 'yes', order: 1 },
+    { id: 'row c', kind: 'no', order: 0 },
+  ];
+  const original = makeView(true, true);
+  const { rerender } = render(show(original, records));
+  const gridRoot = await screen.findByRole('grid');
+  const live = mount.mock.results[0]!.value.live;
+  fireEvent.click(columns());
+  rename('Kind', 'Saved');
+  fireEvent.click(columns());
+  press(resize('Saved'), 'ArrowRight');
+  const savedWidth = resize('Saved').getAttribute('aria-valuenow');
+  fireEvent.click(headers()[1]!);
+  const dialog = showFilter('Saved');
+  const contains = within(dialog).getByRole('searchbox');
+  type(contains, 'yes');
+  contains.focus();
+  scroller().scrollTop = 7;
+  expect(rowLabels()).toEqual(['row b', 'row a']);
+  expect(document.activeElement).toBe(contains);
+
+  vi.mocked(live.setView).mockClear();
+  site.hide(true);
+  rerender(show(makeView(false, true), records));
+  rerender(show(makeView(true, false), records));
+  for (let tick = 1; tick <= 8; tick += 1) {
+    rerender(show(original, [{ ...records[0], kind: `tick ${tick}` }, ...records.slice(1)], tick));
+  }
+  rerender(show(original, records));
+  expect(live.update).not.toHaveBeenCalled();
+  expect(live.setView).not.toHaveBeenCalled();
+  expect(dialog.isConnected).toBe(true);
+  site.hide(false);
+
+  expect(dialog.isConnected).toBe(false);
+  expect(headers()[1]?.getAttribute('aria-sort')).toBe('none');
+  expect(screen.getByRole('button', { name: 'Filter Saved' })).toBeTruthy();
+  expect(rowLabels()).toEqual(['row a', 'row b', 'row c']);
+  expect(resize('Saved').getAttribute('aria-valuenow')).toBe(savedWidth);
+  expect(document.activeElement).toBe(search());
+  expect(scroller().scrollTop).toBe(7);
+  expect(grid()).toBe(gridRoot);
+  expect(mount).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(live.update).mock.calls.length).toBeLessThanOrEqual(2);
+});
+
+it('keeps the live table, controls, scroll and focus across unchanged records, clock and zone updates', async () => {
+  viewport();
+  const handle = await watchTableMount();
   const view = table([
     text('ID', '/id', { filter: true, sort: '/id' }),
     { label: 'Age', cell: { node: 'time', value: '/epoch' } },
@@ -577,19 +737,23 @@ it('ignores all authored row and cell gestures while allowing native direct-gest
     click: actions, double_click: actions, context_menu: actions, key: { Enter: actions, 'Ctrl+c': actions },
     appear: { do: actions.slice(3) }, disappear: { do: actions.slice(3) },
   };
-  const view = { node: 'table', paging: 'infinite', on, columns: [
+  const tableNode = { node: 'table', paging: 'infinite', on, columns: [
     { label: 'Link', cell: { node: 'link', label: '/value', url: '/url' } },
-    { label: 'Text', cell: { node: 'text', value: '/value', on } },
+    { label: UNSAFE, filter: true, sort: '/value', cell: { node: 'text', value: '/value', on } },
     { label: 'Badge', cell: { node: 'badge', value: '/value', on } },
     { label: 'Chips', cell: { node: 'chips', value: '/chips', on } },
     { label: 'Time', cell: { node: 'time', value: '/epoch', on } },
   ] };
+  const view = { node: 'stack', children: [tableNode, { node: 'markdown', value: '/body' }] };
+  const source = 'A [reference](https://example.test/docs)';
   const records = [{
     value: UNSAFE, chips: ['one', '<b>two</b>'], epoch: 0,
-    url: 'https://example.test/private', private: 'not clipboard text',
+    url: 'https://example.test/private', private: 'not clipboard text', body: source,
   }];
   const { unmount } = render(show(view, records));
   await screen.findByRole('grid');
+  const marker = await screen.findByRole('link', { name: 'reference' });
+  expect(marker.getAttribute('data-combine-open-url')).toBe('https://example.test/docs');
   const row = rows()[0]!;
   const gestures = (element: Element) => {
     fireEvent.click(element);
@@ -599,9 +763,15 @@ it('ignores all authored row and cell gestures while allowing native direct-gest
   };
   gestures(row);
   for (const cell of within(row).getAllByRole('gridcell')) gestures(cell.firstElementChild!);
+  gestures(marker);
   expect(writeText).not.toHaveBeenCalled();
+  press(resize(UNSAFE), 'Enter');
+  fireEvent.click(headers()[1]!);
+  const dialog = showFilter(UNSAFE);
+  type(within(dialog).getByRole('searchbox'), UNSAFE);
+  type(search(), UNSAFE);
   fireEvent.click(columns());
-  fireEvent.click(chooser().getByRole('checkbox', { name: 'Text' }));
+  fireEvent.click(chooser().getByRole('checkbox', { name: `${UNSAFE} · filtered` }));
   fireEvent.click(columns());
   expect(rows()[0]).not.toBe(row);
   gestures(rows()[0]!);
@@ -614,6 +784,7 @@ it('ignores all authored row and cell gestures while allowing native direct-gest
   expect(open).not.toHaveBeenCalled();
   expect(dispatch).not.toHaveBeenCalled();
   expect(IntersectionObserver).not.toHaveBeenCalled();
+  expect(vi.mocked(renderSource).mock.calls).toEqual([['markdown', source]]);
 });
 
 it('uses the first bound table pointer at step 3, ahead of a known Markdown error', async () => {
