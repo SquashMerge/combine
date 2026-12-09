@@ -205,6 +205,7 @@ export function drawTable(
   const inactive = () => presentation !== undefined && disposed;
   const controlsInactive = () => inactive() || collection?.enabled() === false;
   let selected: CollectionSite | undefined;
+  let selectionReveals = 0;
   let viewportHeight = 0;
   let orderedKeys: string[] = [];
   let searchColumn: string | undefined;
@@ -892,6 +893,28 @@ export function drawTable(
     return previous?.rowId !== selected?.rowId || previous?.position !== selected?.position;
   }
 
+  function revealHeld(position: number): void {
+    selectionReveals += 1;
+    revealPosition(position);
+    keyboardReveal = null;
+  }
+
+  function remeasureCollection(height: number): void {
+    const previousHeight = viewportHeight;
+    if (height === previousHeight) return;
+    viewportHeight = height;
+    const top = scroller.scrollTop;
+    const keyboard = keyboardReveal;
+    if (selected !== undefined && keyboard === null) {
+      const selectedTop = selected.position * ROW_HEIGHT;
+      const wasVisible = selectedTop < top + previousHeight - ROW_HEIGHT && selectedTop + ROW_HEIGHT > top;
+      if (previousHeight === 0 || wasVisible) revealHeld(selected.position);
+    } else if (keyboard?.top === top && body.contains(document.activeElement)) {
+      revealPosition(active);
+      keyboard.top = scroller.scrollTop;
+    }
+  }
+
   function refreshCollection(cause: 'user' | 'update'): void {
     if (collection === undefined) return;
     const keys = order.map((index) => draw.keys[index] ?? `#${index}`);
@@ -910,20 +933,10 @@ export function drawTable(
       if (selected === undefined) scroller.scrollTop = 0;
     }
     const height = scroller.clientHeight;
-    const resized = viewportHeight !== height;
-    const top = scroller.scrollTop;
-    const selectedTop = (selected?.position ?? 0) * ROW_HEIGHT;
-    const wasVisible = selectedTop < top + viewportHeight - ROW_HEIGHT && selectedTop + ROW_HEIGHT > top;
-    const keyboard = keyboardReveal;
-    if (selected !== undefined && (selectionChanged || orderChanged || cause === 'user'
-      || (resized && keyboard === null && (viewportHeight === 0 || wasVisible)))) {
-      revealPosition(selected.position);
-      keyboardReveal = null;
-    } else if (resized && keyboard?.top === top && body.contains(document.activeElement)) {
-      revealPosition(active);
-      keyboard.top = scroller.scrollTop;
-    }
-    viewportHeight = height;
+    if (selected !== undefined && (selectionChanged || orderChanged || cause === 'user')) {
+      revealHeld(selected.position);
+      viewportHeight = height;
+    } else remeasureCollection(height);
   }
 
   /** `user` is a filter, sort or free-text change, which starts the list at the top; `update` is not. */
@@ -1009,13 +1022,15 @@ export function drawTable(
     if (trigger === null || node === null || !ownsViewEvent(node, event)) return;
     const site = currentSite(node);
     if (site === undefined) return;
+    const before = selectionReveals;
     collection.pointer(site, event);
     if (trigger.kind !== 'click') return;
     // Dispatch can synchronously replace or hide this draw.
     const current = currentSite(node);
     if (current?.row !== site.row || !viewElementIsLive(node)) return;
     collection.typeAhead.reset();
-    setActive(current.position, true, 'pointer');
+    // If intake published held selection during dispatch, keep its reveal but focus the clicked row.
+    setActive(current.position, true, selectionReveals === before ? 'pointer' : 'focus');
   }
 
   function movement(key: string, position: number): number | undefined {
@@ -1141,6 +1156,15 @@ export function drawTable(
     refresh('update');
   }
 
+  const scrollportObserver = collection !== undefined && typeof ResizeObserver !== 'undefined'
+    ? new ResizeObserver(() => {
+      if (controlsInactive()) return;
+      remeasureCollection(scroller.clientHeight);
+      paint(false);
+    })
+    : null;
+  scrollportObserver?.observe(scroller);
+
   const live: LiveTable = {
     root,
     get attached() {
@@ -1155,10 +1179,7 @@ export function drawTable(
     syncSelection(reveal = true) {
       if (inactive() || collection === undefined) return;
       const changed = syncHeld();
-      if (selected !== undefined && (reveal || changed)) {
-        revealPosition(selected.position);
-        keyboardReveal = null;
-      }
+      if (selected !== undefined && (reveal || changed)) revealHeld(selected.position);
       paint(true);
     },
     dispose() {
@@ -1167,6 +1188,7 @@ export function drawTable(
         disposed = true;
         rowNodes.clear();
       }
+      scrollportObserver?.disconnect();
       closePopover(false);
       closeChooser(false);
       disposed = true;

@@ -167,6 +167,7 @@ export function ViewTable({ node, records, factory }: {
     let invalidations: PendingInvalidations | undefined;
     let waitingForLayout = false;
     let disposed = false;
+    let visibilityObserver: MutationObserver | null = null;
     const hasGeometry = () => disclosures.every((details) => details.open)
       && host.clientWidth > 0 && host.clientHeight > 0;
     const typeAhead = createTypeAhead();
@@ -206,7 +207,21 @@ export function ViewTable({ node, records, factory }: {
       if (disposed) return;
       const snapshot = pending.current;
       const next = snapshot.projection;
-      if (!hasGeometry() || (hooked && !viewElementIsLive(host))) {
+      const hidden = hooked && !viewElementIsLive(host);
+      if (hidden && visibilityObserver === null) {
+        // A reveal can leave the host's box unchanged. Watch only its visibility inputs
+        // while a draw is staged; disclosure and size changes have their own listeners.
+        visibilityObserver = new MutationObserver(() => update(true));
+        for (let element: Element | null = host; element !== null; element = element.parentElement) {
+          visibilityObserver.observe(element, {
+            attributes: true, attributeFilter: ['class', 'style', 'hidden', 'inert'],
+          });
+        }
+      } else if (!hidden && visibilityObserver !== null) {
+        visibilityObserver.disconnect();
+        visibilityObserver = null;
+      }
+      if (!hasGeometry() || hidden) {
         waitingForLayout = true;
         if (!repaint && displayed !== null) {
           // Keep only state retirements from hidden commits, not their clock or data projections.
@@ -252,6 +267,7 @@ export function ViewTable({ node, records, factory }: {
     return () => {
       disposed = true;
       observer.disconnect();
+      visibilityObserver?.disconnect();
       disclosures.forEach((details) => details.removeEventListener('toggle', onSizeOrToggle));
       sync.current = null;
       displayed = null;

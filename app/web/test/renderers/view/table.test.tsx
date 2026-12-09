@@ -1,8 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
+import { flushSync } from 'react-dom';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createViewActionDispatcher } from '../../../src/panels/viewActionDispatcher';
+import type { ViewActionContext } from '../../../src/panels/viewActionDispatcher';
 import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
 import type { RecordsTableFactory } from '../../../src/renderers/lazy';
 import type { Column, TableNode } from '../../../src/renderers/view/schema';
@@ -59,6 +62,10 @@ function viewport() {
     resize: (newSize: Partial<typeof size>) => {
       Object.assign(size, newSize);
       act(() => observers.forEach((notify) => notify()));
+    },
+    resizeScroller: (target: HTMLElement, height: number) => {
+      size.scroller = height;
+      act(() => observers.get(target)?.());
     },
   };
 }
@@ -486,10 +493,19 @@ it('roves all six keys and searches only the first shown authored text column in
   expectActive('Beta');
   type(search(), '');
   fireEvent.click(columns());
+  fireEvent.click(chooser().getByRole('button', { name: 'Move Second up' }));
+  expect(headerLabels()).toEqual(['Link', 'Badge', 'Second', 'First']);
+  fireEvent.click(columns());
+  press(activeRow(), 'Home');
+  expect(keyAt(activeRow(), 'b', 2700)).toBe(true);
+  expect(keyAt(activeRow(), 'f', 2750)).toBe(false);
+  expectActive('Fern keep');
+  expect(interaction.send).toHaveBeenCalledTimes(2);
+  fireEvent.click(columns());
   fireEvent.click(chooser().getByRole('checkbox', { name: 'First' }));
   fireEvent.click(columns());
   press(activeRow(), 'Home');
-  expect(keyAt(activeRow(), 'f', 2700)).toBe(false);
+  expect(keyAt(activeRow(), 'f', 2800)).toBe(false);
   expectActive('Fable keep');
 });
 
@@ -640,6 +656,58 @@ it('keeps staged and retired table sites inert and commits same-label updates af
   expect(interaction.send).toHaveBeenCalledTimes(2);
 });
 
+it.each(['inert', 'visibility:hidden'])('commits the latest staged table after a layout-preserving reveal from %s', async (blocker) => {
+  viewport();
+  const before = gestures();
+  const staged = gestures();
+  const latest = gestures();
+  const view = {
+    ...table([
+      { label: 'Link', cell: { node: 'link', label: 'Details', url: '/url' } },
+      text('Status', '/status'),
+    ]),
+    on: { click: copy('/id') },
+  };
+  const draw = (status: string, interaction: ViewInteraction) => (
+    <div data-testid="visibility-gate">
+      <div>{interactive(view, [{ status, id: status, url: `https://example.test/${status}` }], interaction)}</div>
+    </div>
+  );
+  const { rerender } = render(draw('original', before));
+  const link = await screen.findByRole('link', { name: 'Details' });
+  const row = rows()[0]!;
+  const root = grid();
+  const gate = screen.getByTestId('visibility-gate');
+  if (blocker === 'inert') gate.setAttribute('inert', '');
+  else gate.style.visibility = 'hidden';
+  rerender(draw('staged', staged));
+  rerender(draw('latest', latest));
+  await act(async () => {
+    fireEvent.click(link);
+    fireEvent.click(row);
+  });
+  expect(root.textContent).toContain('original');
+  expect(before.send).not.toHaveBeenCalled();
+  expect(staged.send).not.toHaveBeenCalled();
+  expect(latest.send).not.toHaveBeenCalled();
+
+  // Neither geometry, the React snapshot nor any disclosure changes on reveal.
+  await act(async () => {
+    if (blocker === 'inert') gate.removeAttribute('inert');
+    else gate.style.removeProperty('visibility');
+  });
+  expect(grid()).toBe(root);
+  expect(rows()[0]?.textContent).toBe('Detailslatest');
+  fireEvent.click(screen.getByRole('link', { name: 'Details' }));
+  fireEvent.click(rows()[0]!);
+  expect(latest.send.mock.calls.flat()).toEqual([
+    { kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'open_url', url: 'https://example.test/latest' }] },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: copy('latest') },
+  ]);
+  expect(before.send).not.toHaveBeenCalled();
+  expect(staged.send).not.toHaveBeenCalled();
+});
+
 it('reveals only the first held duplicate after sorting and filtering without moving active focus', async () => {
   viewport();
   const interaction = gestures();
@@ -692,6 +760,66 @@ it('reveals only the first held duplicate after sorting and filtering without mo
   expect(interaction.send).not.toHaveBeenCalled();
 });
 
+it('keeps the first duplicate revealed when a click synchronously publishes validated selection', async () => {
+  viewport();
+  const first = 15;
+  const last = 99;
+  const view = {
+    ...table([text('Item', '/name')]),
+    on: { click: [{ type: 'select', value: '/candidate' }] },
+  };
+  const records = Array.from({ length: 100 }, (_, i) => ({
+    name: `item ${i}`,
+    value: i === first || i === last ? 'shared' : String(i),
+    candidate: i === last ? 'shared' : null,
+  }));
+  const send = vi.fn<(request: ViewGestureRequest) => void>();
+  const intakeCalls = vi.fn<(value: unknown) => void>();
+  function Owner() {
+    const [held, setHeld] = useState<'shared'>();
+    const intake: NonNullable<ViewActionContext['selection']>['intake'] = (candidate) => {
+      intakeCalls(candidate);
+      if (candidate !== 'shared') return 'refused';
+      flushSync(() => setHeld(candidate));
+      return 'accepted';
+    };
+    const dispatcher = createViewActionDispatcher(() => ({
+      records, selection: { key: 'item', intake },
+    }));
+    const interaction: ViewInteraction = {
+      enabled: () => true,
+      selection: { pointer: '/value', held, canClear: () => false },
+      send(request) {
+        send(request);
+        if (request.kind === 'actions') dispatcher.dispatch(request.trigger, request.actions);
+      },
+    };
+    return interactive(view, records, interaction);
+  }
+  render(<Owner />);
+  await screen.findByRole('grid');
+  activeRow().focus();
+  press(activeRow(), 'End');
+  const clicked = screen.getByRole('row', { name: `item ${last}` });
+  expect(activeRow()).toBe(clicked);
+  expect(scroller().scrollTop).toBe((last - 1) * 28);
+  search().focus();
+  expect(within(grid()).queryByRole('row', { selected: true })).toBeNull();
+  expect(intakeCalls).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+
+  expect(fireEvent.click(clicked)).toBe(false);
+  expect(scroller().scrollTop).toBe(first * 28);
+  expect(within(grid()).getAllByRole('row', { selected: true }))
+    .toEqual([screen.getByRole('row', { name: `item ${first}` })]);
+  expect(activeRow()).toBe(clicked);
+  expect(document.activeElement).toBe(clicked);
+  expect(intakeCalls).toHaveBeenCalledExactlyOnceWith('shared');
+  expect(send).toHaveBeenCalledExactlyOnceWith({
+    kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'select', value: `/${last}/candidate` }],
+  });
+});
+
 it('pins the focused descendant through a reordered paint, manual scroll and resize', async () => {
   const box = viewport();
   const interaction = gestures();
@@ -716,7 +844,7 @@ it('pins the focused descendant through a reordered paint, manual scroll and res
   scroll(60 * 28);
   expect(rows()[0]).toBe(row); // The one active-row exception, not a second window.
   expect(rows()).toHaveLength(24);
-  box.resize({ scroller: 56 });
+  box.resizeScroller(scroller(), 56);
   expect(rows()).toHaveLength(23);
   expect(activeRow()).toBe(row);
   expect(document.activeElement).toBe(link);
@@ -735,11 +863,11 @@ it('corrects keyboard reveal for a smaller viewport without snapping on later ma
   const tail = activeRow();
   expect(tail.textContent).toBe('item 99');
   expect(scroller().scrollTop).toBe(98 * 28);
-  box.resize({ scroller: 56 });
+  box.resizeScroller(scroller(), 56);
   expect(scroller().scrollTop).toBe(99 * 28);
   expect(document.activeElement).toBe(tail);
   scroll(20 * 28);
-  box.resize({ scroller: 84 });
+  box.resizeScroller(scroller(), 84);
   expect(scroller().scrollTop).toBe(20 * 28);
   expect(document.activeElement).toBe(tail);
 });
@@ -759,11 +887,11 @@ it('reveals held selection again on equal-key data and relevant geometry, not ma
   const selected = () => within(grid()).queryByRole('row', { selected: true });
   expect(selected()?.textContent).toBe('item 70');
   expect(scroller().scrollTop).toBe(69 * 28);
-  box.resize({ scroller: 56 });
+  box.resizeScroller(scroller(), 56);
   expect(scroller().scrollTop).toBe(70 * 28);
   scroll(20 * 28);
   expect(selected()).toBeNull();
-  box.resize({ scroller: 84 });
+  box.resizeScroller(scroller(), 84);
   rerender(draw(records, 60_000));
   rerender(draw(records.map((record) => ({ ...record })), 60_000));
   expect(scroller().scrollTop).toBe(20 * 28);
@@ -1509,6 +1637,39 @@ it('keeps the live table, controls, scroll and focus across unchanged records, c
   expect(within(dialog).getByRole<HTMLInputElement>('searchbox').value).toBe('row');
   expect(scroller().scrollTop).toBe(7);
   expect(rowLabels()).toEqual(['row']);
+});
+
+it('does not dispatch authored visibility actions on mount, relative-time repaint or retirement', async () => {
+  viewport();
+  const interaction = gestures();
+  const visibility = {
+    appear: { do: [{ type: 'set_state', key: 'seen', value: 'yes' }] },
+    disappear: { do: [{ type: 'refresh' }] },
+  } satisfies NonNullable<TableNode['on']>;
+  const view: TableNode = {
+    node: 'table',
+    on: { ...visibility, click: [{ type: 'copy', value: 'row' }] },
+    columns: [{ label: 'Age', cell: { node: 'time', value: '/epoch', on: visibility } }],
+  };
+  const records = [{ epoch: 0 }];
+  const draw = (nowMs: number) =>
+    <View view={view} records={records} nowMs={nowMs} zone={0} interaction={interaction} />;
+  const { rerender, unmount } = render(draw(59_999));
+  const root = await screen.findByRole('grid');
+  expect(root.querySelector('time')?.textContent).toBe('just now');
+  expect(interaction.send).not.toHaveBeenCalled();
+
+  rerender(draw(60_000));
+  expect(grid()).toBe(root);
+  expect(root.querySelector('time')?.textContent).toBe('1 min ago');
+  expect(interaction.send).not.toHaveBeenCalled();
+
+  fireEvent.click(activeRow());
+  const request = { kind: 'actions', trigger: { kind: 'click' }, actions: copy('row') };
+  expect(interaction.send).toHaveBeenCalledExactlyOnceWith(request);
+  unmount();
+  expect(root.isConnected).toBe(false);
+  expect(interaction.send).toHaveBeenCalledExactlyOnceWith(request);
 });
 
 it('ignores all authored row and cell gestures while allowing native direct-gesture copy of shown text', async () => {
