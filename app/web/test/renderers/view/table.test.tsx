@@ -684,7 +684,10 @@ it.each(hiddenModes)('retires each re-enabled policy before drawing an identical
   expect(live.update).toHaveBeenCalledTimes(1);
 });
 
-async function tableWithTemporarilyRemovedNotes(mode: typeof hiddenModes[number] = 'closed disclosure') {
+async function tableWithTemporarilyRemovedNotes(
+  mode: typeof hiddenModes[number] = 'closed disclosure',
+  notes = text('Notes', '/notes'),
+) {
   const site = hideableTable(mode);
   const mount = await watchTableMount();
   const name = text('Name', '/name', { filter: true });
@@ -693,7 +696,7 @@ async function tableWithTemporarilyRemovedNotes(mode: typeof hiddenModes[number]
     { name: 'Beta', notes: 'match second' },
     { name: 'Other', notes: 'unrelated' },
   ];
-  const original = site.view(table([name, text('Notes', '/notes')]));
+  const original = site.view(table([name, notes]));
   const { rerender } = render(show(original, records));
   const originalGrid = await screen.findByRole('grid');
   const live: ReturnType<RecordsTableFactory>['live'] = mount.mock.results[0]!.value.live;
@@ -716,6 +719,34 @@ async function tableWithTemporarilyRemovedNotes(mode: typeof hiddenModes[number]
     },
   };
 }
+
+it.each(['sort heading', 'filter button'] as const)(
+  'moves reveal focus from a retired %s to global search even when the ordinal returns',
+  async (kind) => {
+    const site = await tableWithTemporarilyRemovedNotes(
+      'nonpositive geometry', text('Notes', '/notes', { sort: '/notes', filter: true }),
+    );
+    const control = () => kind === 'sort heading'
+      ? screen.getByRole('columnheader', { name: /^Notes\b/ })
+      : screen.getByRole('button', { name: 'Filter Notes' });
+    const retired = control();
+    retired.focus();
+    expect(document.activeElement).toBe(retired);
+    const globalSearch = search();
+    const focusSearch = vi.spyOn(globalSearch, 'focus');
+    scroller().scrollTop = 7;
+
+    site.reveal();
+
+    expect(retired.isConnected).toBe(false);
+    expect(control()).not.toBe(retired);
+    expect(control().tabIndex).toBe(0);
+    expect(document.activeElement).toBe(globalSearch);
+    expect(focusSearch).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    expect(scroller().scrollTop).toBe(7);
+    site.expectOneUpdate();
+  },
+);
 
 it('preserves reveal focus on the active row when only a restored column matches search', async () => {
   const site = await tableWithTemporarilyRemovedNotes();
