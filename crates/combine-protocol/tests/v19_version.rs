@@ -1,4 +1,4 @@
-//! Exact protocol 19 handshake and definition delivery.
+//! Historical protocol 19 handshake frames and definition delivery.
 
 use combine_protocol::*;
 
@@ -12,51 +12,30 @@ fn frame(json: &str) -> Vec<u8> {
 }
 
 #[test]
-fn protocol_version_is_19() {
-    assert_eq!(PROTOCOL_VERSION, 19);
+fn protocol_19_handshake_frames_round_trip() {
     let hello = frame(r#"{"type":"hello","protocol_version":19}"#);
     let welcome = frame(&format!(
         r#"{{"type":"welcome","protocol_version":19,"host_id":"{HOST}"}}"#
     ));
-    let mut sent = Vec::new();
-    daemon_handshake(&mut hello.as_slice(), &mut sent, &HostId(HOST.into())).unwrap();
-    assert_eq!(sent, welcome);
-    let mut sent = Vec::new();
-    client_handshake(&mut welcome.as_slice(), &mut sent).unwrap();
-    assert_eq!(sent, hello);
-}
-
-#[test]
-fn version_18_is_refused_in_both_directions() {
-    let hello = frame(r#"{"type":"hello","protocol_version":18}"#);
-    let mut sent = Vec::new();
-    let error =
-        daemon_handshake(&mut hello.as_slice(), &mut sent, &HostId(HOST.into())).unwrap_err();
+    let (client, consumed) = ClientMessage::decode(&hello).unwrap();
+    assert_eq!(consumed, hello.len());
     assert_eq!(
-        error.to_string(),
-        "protocol version mismatch: client 18, daemon 19"
+        client,
+        ClientMessage::Hello(Hello {
+            protocol_version: 19
+        })
     );
+    let (daemon, consumed) = DaemonMessage::decode(&welcome).unwrap();
+    assert_eq!(consumed, welcome.len());
     assert_eq!(
-        sent,
-        frame(
-            r#"{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client 18, daemon 19","request":null,"attachment":null}"#
-        )
+        daemon,
+        DaemonMessage::Welcome(Welcome {
+            protocol_version: 19,
+            host_id: HostId(HOST.into()),
+        })
     );
-
-    for reply in [
-        frame(&format!(
-            r#"{{"type":"welcome","protocol_version":18,"host_id":"{HOST}"}}"#
-        )),
-        frame(
-            r#"{"type":"error","code":"version_mismatch","message":"protocol version mismatch: client 19, daemon 18","request":null,"attachment":null}"#,
-        ),
-    ] {
-        let error = client_handshake(&mut reply.as_slice(), &mut Vec::new()).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "protocol version mismatch: client 19, daemon 18"
-        );
-    }
+    assert_eq!(client.encode().unwrap(), hello);
+    assert_eq!(daemon.encode().unwrap(), welcome);
 }
 
 #[test]

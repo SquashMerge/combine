@@ -70,6 +70,7 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
                     refresh: None,
                     manifest_hash: None,
                     announcement: None,
+                    selection_empty: false,
                 }),
             ),
         },
@@ -107,6 +108,7 @@ fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
         }),
         manifest_hash: announced.manifest_hash.clone(),
         announcement: announced.result.as_ref().map(result_announcement),
+        selection_empty: false,
     }
 }
 
@@ -114,6 +116,7 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
     ResultAnnouncement {
         result_id: result.result_id,
         generation: result.generation,
+        target_generation: None,
         descriptor_hash: result.descriptor_hash.clone(),
         record_type: result.record_type.clone(),
         bytes: result.bytes,
@@ -127,6 +130,7 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
         } else {
             ResultMark::Current
         },
+        fresh_publication: false,
     }
 }
 

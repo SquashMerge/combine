@@ -6,6 +6,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
+use crate::codec::is_false;
 use crate::results::ResultAnnouncement;
 
 /// How a panel's source is drawn. `records` is a panel of typed records: a plugin panel's
@@ -145,7 +146,8 @@ fn optional_panel_kind<'de, D: Deserializer<'de>>(
 /// What a plugin panel adds to its `panels` entry. `reference` is
 /// `<plugin>@<major>/<panel type>`. `refresh` and `manifest_hash` are `null`
 /// until the daemon has read the panel's plugin, and `announcement` is `null`
-/// while the panel has no last good result. Every field is always present.
+/// while the panel has no visible result. `selection_empty` is omitted unless the
+/// resolved dependent panel has no followed input for this connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginPanel {
     pub reference: String,
@@ -157,6 +159,8 @@ pub struct PluginPanel {
     pub manifest_hash: Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub announcement: Option<ResultAnnouncement>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub selection_empty: bool,
 }
 
 /// One panel of a space, as `panels` lists it: its current revision, and that
