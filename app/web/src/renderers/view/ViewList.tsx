@@ -182,6 +182,7 @@ export function ViewList({ items, records, drawItem }: {
   const lastFocus = useRef<Element | null>(null);
   const focusPending = useRef(false);
   const keyboardReveal = useRef<{ at: string; top: number } | null>(null);
+  const heldReveals = useRef(0);
   const previous = useRef<{
     offsets: number[]; items: readonly BoundItem[]; height: number;
     selected: number; selection: typeof selection; records: typeof records;
@@ -205,7 +206,7 @@ export function ViewList({ items, records, drawItem }: {
     const next = Math.min(items.length - 1, Math.max(0, index));
     const item = items[next];
     if (item === undefined) return;
-    adopt(next);
+    if (origin === 'keyboard') adopt(next);
     host.scrollTop = reveal(offsets, next, host.scrollTop, host.clientHeight);
     keyboardReveal.current = origin === 'keyboard' ? { at: item.at, top: host.scrollTop } : null;
     readViewport();
@@ -223,10 +224,19 @@ export function ViewList({ items, records, drawItem }: {
     if (event instanceof MouseEvent) {
       const trigger = viewPointerTrigger(event);
       if (trigger === null) return;
+      const before = heldReveals.current;
+      // Use the active slot for the clicked row before intake can move the window.
+      if (trigger.kind === 'click') adopt(index);
       dispatchViewEvent(interaction, item.on, event);
-      if (trigger.kind === 'click' && row.parentElement === list && viewElementIsLive(row)) {
+      if (trigger.kind === 'click' && row.parentElement === list && row.dataset.viewIndex === String(index)
+        && row.dataset.viewAt === item.at && viewElementIsLive(row)) {
         typeAhead.reset();
-        move(index, 'pointer');
+        if (heldReveals.current === before) move(index, 'pointer');
+        else {
+          // Intake revealed a new held match during dispatch. Focus the clicked row without undoing it.
+          focusPending.current = false;
+          row.focus(NO_SCROLL);
+        }
       }
       return;
     }
@@ -289,6 +299,8 @@ export function ViewList({ items, records, drawItem }: {
     }
     let revealHeld = false;
     if (selected !== -1) {
+      const heldChanged = !sameSelectionValue(before?.selection?.held, selection?.held);
+      if (heldChanged) heldReveals.current += 1;
       const boxChanged = before?.offsets[selected] !== offsets[selected]
         || before?.offsets[selected + 1] !== offsets[selected + 1] || before?.height !== geometry.height;
       const wasVisible = before !== null && before.offsets[selected]! < scrollTop + before.height
@@ -301,7 +313,7 @@ export function ViewList({ items, records, drawItem }: {
       // An ordinary scroll may measure more rows. Treat that as a selection reveal only if the
       // selected row was already visible and its geometry changed.
       revealHeld = before?.selected !== selected || before.selection?.pointer !== selection?.pointer
-        || !sameSelectionValue(before.selection?.held, selection?.held) || changedData
+        || heldChanged || changedData
         || (destination === undefined && boxChanged && (wasVisible || before?.height === 0));
     }
     if (revealHeld) {
