@@ -1,4 +1,4 @@
-import { Fragment, useLayoutEffect, useMemo, useState } from 'react';
+import { Fragment, useContext, useLayoutEffect, useMemo, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { loadRecordsTable } from '../lazy';
 import type { RecordsTableFactory } from '../lazy';
@@ -8,6 +8,9 @@ import { Markdown, useMarkdown } from './markdown';
 import type { MarkdownInput } from './markdown';
 import { isPiece, Piece } from './pieces';
 import { validateView } from './validate';
+import { useViewActions, useViewBoundary, ViewInteractionContext } from './viewEvents';
+import type { ViewInteraction } from './viewInteraction';
+import { ViewList } from './ViewList';
 import { ViewTable } from './ViewTable';
 import './view.css';
 
@@ -20,6 +23,7 @@ export interface ViewProps {
   preparing?: boolean;
   onReadiness?: (readiness: ViewReadiness) => void;
   onRelativeBoundary?: (relativeUntilMs: number | null) => void;
+  interaction?: ViewInteraction;
 }
 
 function inputsOf(tree: BoundNode | null) {
@@ -71,7 +75,13 @@ interface Drawing {
 }
 
 function Empty({ text }: { text: string }) {
-  return <span className="combine-view__empty">{text}</span>;
+  const ref = useViewBoundary<HTMLSpanElement>();
+  return <span className="combine-view__empty" ref={ref}>{text}</span>;
+}
+
+function ActionBoundary({ children }: { children: ReactNode }) {
+  const ref = useViewBoundary<HTMLDivElement>();
+  return <div className="combine-view__action-boundary" ref={ref}>{children}</div>;
 }
 
 function DrawNode({ node, path, drawing }: {
@@ -79,6 +89,8 @@ function DrawNode({ node, path, drawing }: {
   path: string;
   drawing: Drawing;
 }): ReactElement {
+  const interaction = useContext(ViewInteractionContext);
+  const site = useViewActions<HTMLElement>('on' in node ? node.on : undefined, interaction);
   function children(nodes: readonly BoundNode[]) {
     return nodes.map((child, i) => (
       <DrawNode key={i} node={child} path={`${path}/children/${i}`} drawing={drawing} />
@@ -86,17 +98,17 @@ function DrawNode({ node, path, drawing }: {
   }
   switch (node.node) {
     case 'stack':
-      return <div className="combine-view__stack">{children(node.children)}</div>;
+      return <div className="combine-view__stack" {...site}>{children(node.children)}</div>;
     case 'row':
-      return <div className="combine-view__row">{children(node.children)}</div>;
+      return <div className="combine-view__row" {...site}>{children(node.children)}</div>;
     case 'section':
       return node.collapsible ? (
-        <details className="combine-view__section" open>
+        <details className="combine-view__section" open {...site}>
           <summary className="combine-view__title">{node.title}</summary>
           <div className="combine-view__stack">{children(node.children)}</div>
         </details>
       ) : (
-        <section className="combine-view__section">
+        <section className="combine-view__section" {...site}>
           <h2 className="combine-view__title">{node.title}</h2>
           <div className="combine-view__stack">{children(node.children)}</div>
         </section>
@@ -105,17 +117,13 @@ function DrawNode({ node, path, drawing }: {
       return <Empty text={node.text} />;
     case 'list':
       return (
-        <ul className="combine-view__list">
-          {node.items.map(({ at, item }, i) => (
-            <li key={at}>
-              <DrawNode node={item} path={`${path}/items/${i}/item`} drawing={drawing} />
-            </li>
-          ))}
-        </ul>
+        <ViewList items={node.items} records={drawing.records} drawItem={(item, index) => (
+          <DrawNode node={item} path={`${path}/items/${index}/item`} drawing={drawing} />
+        )} />
       );
     case 'fields':
       return (
-        <dl className="combine-view__fields">
+        <dl className="combine-view__fields" {...site}>
           {node.fields.map(({ label, value }, i) => (
             <Fragment key={i}>
               <dt>{label}</dt>
@@ -127,10 +135,12 @@ function DrawNode({ node, path, drawing }: {
           ))}
         </dl>
       );
-    case 'table':
-      return <ViewTable node={node} records={drawing.records} factory={drawing.factory} />;
+    case 'table': {
+      const table = <ViewTable node={node} records={drawing.records} factory={drawing.factory} />;
+      return interaction === undefined ? table : <ActionBoundary>{table}</ActionBoundary>;
+    }
     case 'markdown':
-      return <Markdown fragment={drawing.fragments?.get(`${path}/text`)} pending={!drawing.markdownFailed} />;
+      return <Markdown fragment={drawing.fragments?.get(`${path}/text`)} pending={!drawing.markdownFailed} on={node.on} />;
     case 'text':
     case 'badge':
     case 'chips':
@@ -152,8 +162,9 @@ export type ViewReadiness =
   | ViewFailure;
 
 function Alert({ step, errors }: ViewFailure) {
+  const ref = useViewBoundary<HTMLDivElement>();
   return (
-    <div className="combine-view__error" data-testid="view-error" role="alert">
+    <div className="combine-view__error" data-testid="view-error" role="alert" ref={ref}>
       <strong>Step {step}</strong>
       {errors.map(({ pointer, message }, i) => (
         <div key={i}>
@@ -168,7 +179,9 @@ function diagnostic(error: ViewError): Diagnostic {
   return { pointer: error.pointer, message: errorText(error) };
 }
 
-export function View({ view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary }: ViewProps) {
+export function View({
+  view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction,
+}: ViewProps) {
   const errors = useMemo(() => validateView(view), [view]);
   const bound = useMemo(
     () => errors.length === 0 ? bindView(view, records, { now_ms: nowMs, zone }, true) : null,
@@ -215,7 +228,8 @@ export function View({ view, records, nowMs, zone, fallback, preparing, onReadin
   // A live clock batch can fail independently of siblings that have already drawn.
   const liveMarkdownFailure = onRelativeBoundary !== undefined && markdown?.ok === false && table?.ok !== false;
   if (readiness.status === 'failed' && !liveMarkdownFailure) return <Alert {...readiness} />;
-  if (tree === null) return fallback ?? null;
+  if (tree === null) return interaction === undefined || fallback == null ? fallback ?? null
+    : <ActionBoundary>{fallback}</ActionBoundary>;
   const drawing: Drawing = {
     records,
     factory: table?.ok ? table.factory : null,
@@ -223,9 +237,9 @@ export function View({ view, records, nowMs, zone, fallback, preparing, onReadin
     markdownFailed: liveMarkdownFailure,
   };
   return (
-    <>
+    <ViewInteractionContext.Provider value={interaction}>
       <DrawNode node={tree} path="" drawing={drawing} />
       {readiness.status === 'failed' && <Alert {...readiness} />}
-    </>
+    </ViewInteractionContext.Provider>
   );
 }

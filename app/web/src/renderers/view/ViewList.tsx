@@ -1,0 +1,380 @@
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import { resolvePointer } from './binder';
+import type { BoundItem, BoundNode } from './binder';
+import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
+import { isPiece, pieceKey } from './pieces';
+import {
+  claimViewEvent, dispatchViewEvent, plainViewKey, useViewBoundary, useViewEvents,
+  viewElementIsLive, viewPointerTrigger, ViewInteractionContext,
+} from './viewEvents';
+
+const ESTIMATE = 28;
+const OVERSCAN = 10;
+const UNMEASURED_ROWS = 40;
+const NO_SCROLL = { preventScroll: true };
+
+/** Geometry follows what can change the displayed item, never a URL or action argument. */
+function shows(node: BoundNode): unknown {
+  if (isPiece(node)) return pieceKey(node);
+  switch (node.node) {
+    case 'stack':
+    case 'row': return [node.node, node.children.map(shows)];
+    case 'section': return [node.node, node.title, node.collapsible, node.children.map(shows)];
+    case 'fields': return [node.node, node.fields.map(({ label, value }) => [label, shows(value)])];
+    case 'list': return [node.node, node.items.map(({ item }) => shows(item))];
+    case 'table': return [node.node, node.columns.map(({ label }) => label),
+      node.rows.map(({ cells }) => cells.map(shows))];
+    default: return [node.node, node.text];
+  }
+}
+
+function lowerBound(offsets: readonly number[], value: number): number {
+  let left = 0;
+  let right = offsets.length;
+  while (left < right) {
+    const middle = Math.floor((left + right) / 2);
+    if (offsets[middle]! < value) left = middle + 1;
+    else right = middle;
+  }
+  return left;
+}
+
+function rowAt(offsets: readonly number[], top: number): number {
+  const at = lowerBound(offsets, top);
+  return Math.max(0, Math.min(offsets.length - 2, offsets[at] === top ? at : at - 1));
+}
+
+interface Geometry {
+  width: number;
+  height: number;
+  top: number;
+  measured: ReadonlyMap<string, { key: string; height: number }>;
+}
+
+function useGeometry(
+  viewport: { current: HTMLDivElement | null }, keys: ReadonlyMap<string, string>,
+) {
+  const [geometry, setGeometry] = useState<Geometry>({ width: 0, height: 0, top: 0, measured: new Map() });
+  const observer = useRef<ResizeObserver | null>(null);
+  const observed = useRef(new Set<Element>());
+  const measure = useRef<() => void>(() => {});
+
+  useLayoutEffect(() => {
+    measure.current = () => {
+      const host = viewport.current;
+      if (host === null) return;
+      const { clientWidth: width, clientHeight: height, scrollTop: top } = host;
+      const boxes = new Map<string, { key: string; height: number }>();
+      if (observer.current !== null && width > 0 && height > 0) {
+        for (const row of observed.current) {
+          if (row.parentElement !== host.firstElementChild || !(row instanceof HTMLElement)) continue;
+          const at = row.dataset.viewAt;
+          const key = at === undefined ? undefined : keys.get(at);
+          const box = row.getBoundingClientRect().height;
+          if (at !== undefined && key !== undefined && Number.isFinite(box) && box > 0) {
+            boxes.set(at, { key, height: Math.max(ESTIMATE, box) });
+          }
+        }
+      }
+      setGeometry((old) => {
+        const resized = width > 0 && old.width > 0 && width !== old.width;
+        let measured: Map<string, { key: string; height: number }> | undefined = resized ? new Map() : undefined;
+        if (!resized) {
+          for (const [at, { key }] of old.measured) {
+            if (keys.get(at) !== key) (measured ??= new Map(old.measured)).delete(at);
+          }
+        }
+        for (const [at, box] of boxes) {
+          const previous = (measured ?? old.measured).get(at);
+          if (previous?.key !== box.key || previous.height !== box.height) {
+            (measured ??= new Map(old.measured)).set(at, box);
+          }
+        }
+        const knownWidth = width || old.width;
+        if (measured === undefined && old.width === knownWidth && old.height === height && old.top === top) return old;
+        return { width: knownWidth, height, top, measured: measured ?? old.measured };
+      });
+    };
+  }, [keys, viewport]);
+
+  useLayoutEffect(() => {
+    const host = viewport.current;
+    if (host === null || typeof ResizeObserver === 'undefined') return;
+    const resize = new ResizeObserver(() => measure.current());
+    observer.current = resize;
+    resize.observe(host);
+    return () => {
+      resize.disconnect();
+      observer.current = null;
+      observed.current.clear();
+    };
+  }, [viewport]);
+
+  function measureAttached(): void {
+    const host = viewport.current;
+    const resize = observer.current;
+    if (host !== null && resize !== null) {
+      const mounted = new Set(host.firstElementChild?.children);
+      for (const row of observed.current) if (!mounted.has(row)) resize.unobserve(row);
+      for (const row of mounted) if (!observed.current.has(row)) resize.observe(row, { box: 'border-box' });
+      observed.current = mounted;
+    }
+    measure.current();
+  }
+
+  return { geometry, measureAttached, readViewport: () => measure.current() };
+}
+
+function directRow(track: HTMLElement, target: EventTarget | null): HTMLLIElement | null {
+  let child = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  while (child !== null && child !== track) {
+    if (child.parentElement === track) return child instanceof HTMLLIElement ? child : null;
+    child = child.parentElement;
+  }
+  return null;
+}
+
+function reveal(offsets: readonly number[], index: number, top: number, height: number): number {
+  const start = offsets[index]!;
+  const end = offsets[index + 1]! - height;
+  if (height === 0) return top;
+  return Math.max(Math.min(start, end), Math.min(top, Math.max(start, end)));
+}
+
+export function ViewList({ items, records, drawItem }: {
+  items: readonly BoundItem[];
+  records: readonly unknown[];
+  drawItem(item: BoundNode, index: number): ReactNode;
+}) {
+  const interaction = useContext(ViewInteractionContext);
+  const selection = interaction?.selection;
+  const viewport = useViewBoundary<HTMLDivElement>();
+  const keys = useMemo(() => new Map(items.map(({ at, item }) => [at, JSON.stringify(shows(item))])), [items]);
+  const positions = useMemo(() => new Map(items.map(({ at }, index) => [at, index])), [items]);
+  const { geometry, measureAttached, readViewport } = useGeometry(viewport, keys);
+  const offsets = useMemo(() => {
+    const next = [0];
+    for (const { at } of items) {
+      const box = geometry.measured.get(at);
+      next.push(next[next.length - 1]! + (box !== undefined && box.key === keys.get(at) ? box.height : ESTIMATE));
+    }
+    return next;
+  }, [geometry.measured, items, keys]);
+  const selected = useMemo(
+    () => items.findIndex(({ at }) => matchesViewSelection(records, selection, at)), [items, records, selection],
+  );
+  const [active, setActive] = useState<{ at?: string; index: number }>({ index: 0 });
+  const activeIndex = (active.at === undefined ? undefined : positions.get(active.at))
+    ?? Math.max(0, Math.min(active.index, items.length - 1));
+  const total = offsets[items.length]!;
+  const top = Math.min(geometry.top, Math.max(0, total - geometry.height));
+  const from = geometry.height === 0 ? 0 : Math.max(0, rowAt(offsets, top) - OVERSCAN);
+  const to = Math.min(items.length, geometry.height === 0 ? UNMEASURED_ROWS
+    : lowerBound(offsets, top + geometry.height) + OVERSCAN);
+  const mounted = Array.from({ length: to - from }, (_, index) => from + index);
+  if (items.length > 0 && (activeIndex < from || activeIndex >= to)) {
+    mounted.push(activeIndex);
+    mounted.sort((a, b) => a - b);
+  }
+
+  const typeAhead = useMemo(createTypeAhead, [records, items[0]?.at, items.length]);
+  const lastFocus = useRef<Element | null>(null);
+  const focusPending = useRef(false);
+  const keyboardReveal = useRef<{ at: string; top: number } | null>(null);
+  const previous = useRef<{
+    offsets: number[]; items: readonly BoundItem[]; height: number;
+    selected: number; selection: typeof selection; records: typeof records;
+  } | null>(null);
+
+  function adopt(index: number): void {
+    const at = items[index]?.at;
+    if (at !== undefined && (active.index !== index || active.at !== at)) setActive({ at, index });
+  }
+
+  function focusRow(index: number): boolean {
+    const row = viewport.current?.querySelector<HTMLLIElement>(`:scope > ul > li[data-view-index="${index}"]`);
+    if (row == null || !viewElementIsLive(row)) return false;
+    row.focus(NO_SCROLL);
+    return true;
+  }
+
+  function move(index: number, origin: 'keyboard' | 'pointer'): void {
+    const host = viewport.current;
+    if (host === null) return;
+    const next = Math.min(items.length - 1, Math.max(0, index));
+    const item = items[next];
+    if (item === undefined) return;
+    adopt(next);
+    host.scrollTop = reveal(offsets, next, host.scrollTop, host.clientHeight);
+    keyboardReveal.current = origin === 'keyboard' ? { at: item.at, top: host.scrollTop } : null;
+    readViewport();
+    focusPending.current = !focusRow(next);
+  }
+
+  const track = useViewEvents<HTMLUListElement>((event) => {
+    const list = viewport.current?.firstElementChild;
+    if (!(list instanceof HTMLElement) || interaction?.enabled() === false) return;
+    const row = directRow(list, event.target);
+    if (row === null) return;
+    const index = Number(row.dataset.viewIndex);
+    const item = items[index];
+    if (item === undefined || item.at !== row.dataset.viewAt) return;
+    if (event instanceof MouseEvent) {
+      const trigger = viewPointerTrigger(event);
+      if (trigger === null) return;
+      dispatchViewEvent(interaction, item.on, event);
+      if (trigger.kind === 'click' && row.parentElement === list && viewElementIsLive(row)) {
+        typeAhead.reset();
+        move(index, 'pointer');
+      }
+      return;
+    }
+    if (event.isComposing) return;
+    const onRow = event.target === row;
+    if (plainViewKey(event)) {
+      let next: number | undefined;
+      switch (event.key) {
+        case 'ArrowUp': next = index - 1; break;
+        case 'ArrowDown': next = index + 1; break;
+        case 'Home': next = 0; break;
+        case 'End': next = items.length - 1; break;
+        case 'PageUp':
+        case 'PageDown': {
+          const sign = event.key === 'PageUp' ? -1 : 1;
+          const page = rowAt(offsets, offsets[index]! + sign * geometry.height);
+          next = geometry.height === 0 ? index + sign * 10
+            : sign < 0 ? Math.min(page, index - 1) : Math.max(page, index + 1);
+          break;
+        }
+        case 'Enter':
+        case 'Escape':
+          if (onRow && !event.repeat) {
+            typeAhead.reset();
+            dispatchViewEvent(interaction, item.on, event, event.key === 'Enter' ? 'activate' : 'clear');
+          }
+          return;
+      }
+      if (next !== undefined) {
+        if (!onRow) return;
+        typeAhead.reset();
+        claimViewEvent(event);
+        move(next, 'keyboard');
+        return;
+      }
+    }
+    if (dispatchViewEvent(interaction, item.on, event) || !onRow) return;
+    const match = typeAhead.find(event, index, items.length, (i) => firstCollectionText(items[i]!.item));
+    if (match !== -1) {
+      claimViewEvent(event);
+      move(match, 'keyboard');
+    }
+  });
+
+  useLayoutEffect(() => {
+    const host = viewport.current;
+    if (host === null) return;
+    const before = previous.current;
+    const scrollTop = host.scrollTop;
+    const keyboard = keyboardReveal.current;
+    const destination = keyboard?.top === scrollTop ? positions.get(keyboard.at) : undefined;
+    if (destination === undefined) keyboardReveal.current = null;
+    let nextTop = scrollTop;
+    // Keep the same first visible item at the same point in the viewport as estimates settle.
+    if (before !== null && before.offsets !== offsets && before.height > 0) {
+      const first = rowAt(before.offsets, scrollTop);
+      const at = before.items[first]?.at;
+      const next = at === undefined ? undefined : positions.get(at);
+      if (next !== undefined) nextTop += offsets[next]! - before.offsets[first]!;
+    }
+    let revealHeld = false;
+    if (selected !== -1) {
+      const boxChanged = before?.offsets[selected] !== offsets[selected]
+        || before?.offsets[selected + 1] !== offsets[selected + 1] || before?.height !== geometry.height;
+      const wasVisible = before !== null && before.offsets[selected]! < scrollTop + before.height
+        && before.offsets[selected + 1]! > scrollTop;
+      const changedData = before !== null && before.records !== records &&
+        (before.items.length !== items.length || items.some(({ at }, index) =>
+          before.items[index]?.at !== at
+          || !sameSelectionValue(resolvePointer(before.records, at), resolvePointer(records, at)),
+        ));
+      // An ordinary scroll may measure more rows. Treat that as a selection reveal only if the
+      // selected row was already visible and its geometry changed.
+      revealHeld = before?.selected !== selected || before.selection?.pointer !== selection?.pointer
+        || !sameSelectionValue(before.selection?.held, selection?.held) || changedData
+        || (destination === undefined && boxChanged && (wasVisible || before?.height === 0));
+    }
+    if (revealHeld) {
+      nextTop = reveal(offsets, selected, nextTop, geometry.height);
+      keyboardReveal.current = null;
+    } else if (destination !== undefined && (before?.offsets !== offsets || before.height !== geometry.height)) {
+      // A keyboard jump can mount previously estimated rows. Keep the destination in view
+      // while they settle, unless the viewport has since moved away from our own scroll.
+      nextTop = reveal(offsets, destination, nextTop, geometry.height);
+    }
+    nextTop = Math.max(0, Math.min(nextTop, total - geometry.height));
+    if (nextTop !== scrollTop) host.scrollTop = nextTop;
+    if (keyboardReveal.current !== null) keyboardReveal.current.top = host.scrollTop;
+    previous.current = { offsets, items, height: geometry.height, selected, selection, records };
+    if (items.length > 0) adopt(activeIndex);
+    const focused = lastFocus.current;
+    if (focused !== null && !host.contains(focused)) {
+      lastFocus.current = null;
+      if (host.ownerDocument.activeElement === host.ownerDocument.body && focusRow(activeIndex)) {
+        focusPending.current = false;
+      }
+    }
+    if (focusPending.current && focusRow(activeIndex)) focusPending.current = false;
+    measureAttached();
+  });
+
+  return (
+    <div className="combine-view__list-scroll" data-testid="view-list" ref={viewport} onScroll={(event) => {
+      if (event.target !== event.currentTarget) return;
+      if (keyboardReveal.current?.top !== event.currentTarget.scrollTop) keyboardReveal.current = null;
+      readViewport();
+    }}>
+      <ul
+        className="combine-view__list"
+        role="list"
+        ref={track}
+        style={{ height: total }}
+        onFocus={(event) => {
+          const row = directRow(event.currentTarget, event.target);
+          if (row === null) return;
+          if (event.nativeEvent.target !== row || row.dataset.viewAt !== keyboardReveal.current?.at) {
+            keyboardReveal.current = null;
+          }
+          lastFocus.current = event.target;
+          adopt(Number(row.dataset.viewIndex));
+        }}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget) && event.target.isConnected) {
+            lastFocus.current = null;
+            keyboardReveal.current = null;
+          }
+        }}
+      >
+        {mounted.map((index) => {
+          const { at, item } = items[index]!;
+          return (
+            <li
+              key={at}
+              role="listitem"
+              aria-posinset={index + 1}
+              aria-setsize={items.length}
+              className="combine-view__list-item"
+              data-view-index={index}
+              data-view-at={at}
+              aria-current={index === selected ? 'true' : undefined}
+              tabIndex={index === activeIndex ? 0 : -1}
+              style={{ top: offsets[index] }}
+            >
+              {drawItem(item, index)}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
