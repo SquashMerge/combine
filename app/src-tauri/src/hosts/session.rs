@@ -175,11 +175,7 @@ impl SessionPhase for LivePhase {
                             panel_reply(PanelReply::Result(result));
                         }
                         DaemonMessage::Kind(kind) => {
-                            if self.outbound.kind_of(host_id, kind.request)
-                                == Some(RequestKind::Panel)
-                            {
-                                panel_reply(PanelReply::Kind(kind));
-                            }
+                            panel_reply(PanelReply::Kind(kind));
                         }
                         DaemonMessage::PanelResultAppend(append) => {
                             registration.notify(|| events.panel_result_append(host_id, &append));
@@ -324,9 +320,10 @@ mod tests {
         WatchLayout,
     };
     use combine_protocol::{
-        CreatedBy, ExecutionManifest, GetPanel, Panel, PanelApproved, PanelClosed, PanelLifetime,
-        PanelPinned, PanelReopened, PanelResult, PanelResultAppend, PanelState, PanelSummary,
-        RecordsJson, Renderer, ResultDescriptor, ResultJson,
+        CreatedBy, ExecutionManifest, GetKind, GetPanel, Kind, KindDefinition, Panel,
+        PanelApproved, PanelClosed, PanelLifetime, PanelPinned, PanelReopened, PanelResult,
+        PanelResultAppend, PanelState, PanelSummary, RecordsJson, Renderer, ResultDescriptor,
+        ResultJson,
     };
     use combine_protocol::{PanelCreated, SettingSaved, SettingsListing, SettingsState};
 
@@ -856,9 +853,66 @@ mod tests {
     }
 
     #[test]
-    fn a_retired_session_cannot_answer_the_current_sessions_kind_request_or_disconnect_it() {
-        use combine_protocol::{GetKind, Kind, KindDefinition};
+    fn current_kind_reply_survives_request_kind_eviction() {
+        let (mut rig, received) = layout_rig();
+        let host = host_id(HOST_A);
+        let hash = "ab".repeat(32);
+        let lookup = |request| {
+            ClientMessage::GetKind(GetKind {
+                request,
+                hash: hash.clone(),
+            })
+        };
+        let request = rig
+            .outbound
+            .send(&host, RequestKind::Panel, lookup)
+            .expect("queue the lookup");
+        assert_eq!(read_client(&mut rig.daemon), lookup(request));
+        assert_eq!(
+            rig.outbound.kind_of(&host, request),
+            Some(RequestKind::Panel)
+        );
 
+        // Fill the 1,024 remembered slots with newer requests while the lookup is unanswered.
+        for _ in 0..1024 {
+            rig.outbound
+                .send(&host, RequestKind::Layout, |request| {
+                    ClientMessage::WatchLayout(WatchLayout {
+                        request,
+                        space: "/work".to_string(),
+                    })
+                })
+                .expect("queue a newer request");
+            read_client(&mut rig.daemon);
+        }
+        assert_eq!(rig.outbound.kind_of(&host, request), None);
+
+        let reply = Kind {
+            request,
+            hash,
+            definition: KindDefinition::new(r#"{"view":{}}"#.to_string()).expect("definition"),
+        };
+        write_message(&mut rig.daemon, &DaemonMessage::Kind(reply.clone())).expect("write");
+        // This later event makes a dropped reply an assertion failure rather than a timeout.
+        let layout = snapshot(3);
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::Layout(Layout {
+                request: None,
+                layout: layout.clone(),
+            }),
+        )
+        .expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host.clone(), PanelReply::Kind(reply))
+        );
+        assert_eq!(recv(&received), LayoutEvent::Layout(host, None, layout));
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+    }
+
+    #[test]
+    fn a_retired_session_cannot_answer_the_current_sessions_kind_request_or_disconnect_it() {
         let (sink, received) = RecordingLayoutSink::new();
         let events: Arc<dyn HostEvents> = Arc::new(LayoutEvents(sink));
         let mut retired = start(Arc::clone(&events));
