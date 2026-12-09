@@ -153,7 +153,7 @@ describe('TileTree panel tabs', () => {
     const records: PanelSummary = {
       ...summary('rec', null, 'untrusted'),
       renderer: 'records',
-      plugin: { reference: 'jira@1/log', refresh: null, manifestHash: 'h', announcement: null },
+      plugin: { reference: 'jira@1/log', kind: null, refresh: null, manifestHash: 'h', announcement: null },
     };
     render(
       <TileTree

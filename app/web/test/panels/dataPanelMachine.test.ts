@@ -75,6 +75,7 @@ function pluginSummary(
     lifetime: 'persistent',
     plugin: {
       reference: 'jira@1/log',
+      kind: null,
       refresh: { policy: 'interval', intervalSecs: 60 },
       manifestHash: 'abc',
       announcement: resultId === null ? null : announcement(resultId, options.announce),
@@ -98,6 +99,7 @@ function resultContent(
     panel: 'p',
     resultId: resultId as DecimalU64,
     descriptorHash: 'h',
+    kindHash: null,
     descriptor: descriptor(recordType),
     result: logResult(count, errors, recordType),
     appended: '0' as DecimalU64,
@@ -157,6 +159,26 @@ const sync = (entry: PanelEntry, session = 1, connected = true): Input => ({
 const kinds = (effects: Effect[]) => effects.map((effect) => effect.kind);
 
 describe('a plugin panel', () => {
+  it('never sends a result with an unmatched kind hash to the kindless renderer', () => {
+    const first = run(
+      initialState(),
+      sync(pluginEntry('5')),
+      { kind: 'fetched', token: 1, content: resultContent('5') },
+      { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } },
+    );
+    const refresh = run(first.state, sync(pluginEntry('6')));
+    const candidate = resultContent('6');
+    const unmatched = run(refresh.state, {
+      kind: 'fetched',
+      token: 3,
+      content: { ...candidate, kindHash: 'ab'.repeat(32) },
+    });
+
+    // The list currently names no kind. The exact result still must not draw as an ordinary log.
+    expect(kinds(unmatched.effects)).not.toContain('render');
+    expect(unmatched.state.plugin.drawn).toBe(first.state.plugin.drawn);
+  });
+
   it('fetches the announced result once, and draws it', () => {
     const first = run(initialState(), sync(pluginEntry('5')), sync(pluginEntry('5')));
     expect(first.effects).toEqual([{ kind: 'fetchResult', token: 1, resultId: '5', urgent: false }]);

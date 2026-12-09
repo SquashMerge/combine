@@ -120,6 +120,7 @@ impl SessionPhase for LivePhase {
         // backend instance: a pinned panel must not attach or resume before it knows the
         // session's instance, whatever the registry still shows from the last session.
         let mut session: Option<u64> = None;
+        let panel_reply = |reply| registration.notify(|| events.panel_reply(host_id, reply));
         thread::scope(|scope| {
             let writer_thread = scope.spawn(move || writer_loop(writer, rx));
             let end = if watch.is_err() {
@@ -161,40 +162,48 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::Layout(reply) => {
                             events.layout(host_id, reply.request, reply.layout);
                         }
-                        DaemonMessage::Panels(panels) => events.panels(host_id, panels),
+                        DaemonMessage::Panels(panels) => {
+                            registration.notify(|| events.panels(host_id, panels));
+                        }
                         DaemonMessage::SpacePlugins(plugins) => {
-                            events.space_plugins(host_id, plugins);
+                            registration.notify(|| events.space_plugins(host_id, plugins));
                         }
                         DaemonMessage::Panel(panel) => {
-                            events.panel_reply(host_id, PanelReply::Panel(panel));
+                            panel_reply(PanelReply::Panel(panel));
                         }
                         DaemonMessage::PanelResult(result) => {
-                            events.panel_reply(host_id, PanelReply::Result(result));
+                            panel_reply(PanelReply::Result(result));
                         }
-                        DaemonMessage::Kind(_) => {}
+                        DaemonMessage::Kind(kind) => {
+                            if self.outbound.kind_of(host_id, kind.request)
+                                == Some(RequestKind::Panel)
+                            {
+                                panel_reply(PanelReply::Kind(kind));
+                            }
+                        }
                         DaemonMessage::PanelResultAppend(append) => {
-                            events.panel_result_append(host_id, &append);
+                            registration.notify(|| events.panel_result_append(host_id, &append));
                         }
                         DaemonMessage::ExecutionManifest(manifest) => {
-                            events.panel_reply(host_id, PanelReply::Manifest(manifest));
+                            panel_reply(PanelReply::Manifest(manifest));
                         }
                         DaemonMessage::PanelApproved(approved) => {
-                            events.panel_reply(host_id, PanelReply::Approved(approved));
+                            panel_reply(PanelReply::Approved(approved));
                         }
                         DaemonMessage::PanelClosed(closed) => {
-                            events.panel_reply(host_id, PanelReply::Closed(closed));
+                            panel_reply(PanelReply::Closed(closed));
                         }
                         DaemonMessage::PanelPinned(pinned) => {
-                            events.panel_reply(host_id, PanelReply::Pinned(pinned));
+                            panel_reply(PanelReply::Pinned(pinned));
                         }
                         DaemonMessage::PanelReopened(reopened) => {
-                            events.panel_reply(host_id, PanelReply::Reopened(reopened));
+                            panel_reply(PanelReply::Reopened(reopened));
                         }
                         DaemonMessage::PanelCreated(created) => {
-                            events.panel_reply(host_id, PanelReply::Created(created));
+                            panel_reply(PanelReply::Created(created));
                         }
                         DaemonMessage::SettingSaved(saved) => {
-                            events.panel_reply(host_id, PanelReply::SettingSaved(saved));
+                            panel_reply(PanelReply::SettingSaved(saved));
                         }
                         DaemonMessage::TerminalEnded(ended) => {
                             events
@@ -239,14 +248,11 @@ impl SessionPhase for LivePhase {
                                         error.code,
                                         display_text(error.trimmed_message()),
                                     ),
-                                    Some(RequestKind::Panel) => events.panel_reply(
-                                        host_id,
-                                        PanelReply::Error {
-                                            request,
-                                            code: error.code,
-                                            message: display_text(error.trimmed_message()),
-                                        },
-                                    ),
+                                    Some(RequestKind::Panel) => panel_reply(PanelReply::Error {
+                                        request,
+                                        code: error.code,
+                                        message: display_text(error.trimmed_message()),
+                                    }),
                                     Some(RequestKind::TerminalAction) => events
                                         .terminal_action_reply(
                                             host_id,
@@ -281,12 +287,13 @@ impl SessionPhase for LivePhase {
                     }
                 }
             };
-            drop(registration);
             if let Some(session) = session {
                 self.attachments.session_ended_by(host_id, session);
             }
-            events.layout_disconnected(host_id);
-            events.panel_reply(host_id, PanelReply::Disconnected);
+            registration.retire(|| {
+                events.layout_disconnected(host_id);
+                events.panel_reply(host_id, PanelReply::Disconnected);
+            });
             events.spawn_reply(host_id, SpawnReply::Disconnected);
             events.terminal_action_reply(host_id, TerminalActionReply::Disconnected);
             // The reads are over, so nothing the writer still holds will be answered. End the
@@ -846,6 +853,77 @@ mod tests {
         let mut rig = start(Arc::new(LayoutEvents(sink)));
         read_client(&mut rig.daemon);
         (rig, received)
+    }
+
+    #[test]
+    fn a_retired_session_cannot_answer_the_current_sessions_kind_request_or_disconnect_it() {
+        use combine_protocol::{GetKind, Kind, KindDefinition};
+
+        let (sink, received) = RecordingLayoutSink::new();
+        let events: Arc<dyn HostEvents> = Arc::new(LayoutEvents(sink));
+        let mut retired = start(Arc::clone(&events));
+        read_client(&mut retired.daemon);
+        let mut current = start_on(
+            events,
+            Arc::clone(&retired.outbound),
+            Arc::clone(&retired.attachments),
+            Arc::clone(&retired.terminals),
+        );
+        read_client(&mut current.daemon);
+        let host = host_id(HOST_A);
+        let hash = "ab".repeat(32);
+        let request = current
+            .outbound
+            .send(&host, RequestKind::Panel, |request| {
+                ClientMessage::GetKind(GetKind {
+                    request,
+                    hash: hash.clone(),
+                })
+            })
+            .expect("registered");
+        assert_eq!(
+            read_client(&mut current.daemon),
+            ClientMessage::GetKind(GetKind {
+                request,
+                hash: hash.clone()
+            })
+        );
+        let answer = |definition: &str| Kind {
+            request,
+            hash: hash.clone(),
+            definition: KindDefinition::new(definition.to_string()).expect("definition"),
+        };
+        write_message(
+            &mut retired.daemon,
+            &DaemonMessage::Kind(answer(r#"{"view":null}"#)),
+        )
+        .expect("write retired reply with the current ID");
+        write_message(
+            &mut retired.daemon,
+            &error_for(request, ErrorCode::InvalidRequest, "retired error"),
+        )
+        .expect("write retired error with the current ID");
+        // Half-close so the reader processes the replies before it tries to announce its end.
+        retired
+            .daemon
+            .shutdown(Shutdown::Write)
+            .expect("close writes");
+        assert_eq!(
+            retired.ended.recv_timeout(WAIT).expect("session end"),
+            SessionEnd::Closed
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "nothing from the retired session"
+        );
+
+        let reply = answer(r#"{"view":{}}"#);
+        write_message(&mut current.daemon, &DaemonMessage::Kind(reply.clone())).expect("write");
+        assert_eq!(
+            recv(&received),
+            LayoutEvent::PanelReply(host, PanelReply::Kind(reply))
+        );
+        assert_eq!(end_session(current), SessionEnd::Closed);
     }
 
     fn snapshot(revision: u64) -> LayoutSnapshot {

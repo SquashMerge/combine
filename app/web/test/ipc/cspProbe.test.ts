@@ -112,6 +112,19 @@ describe('withCspProbe', () => {
     await expect(Promise.all([closed, pinned])).resolves.toEqual([undefined, undefined]);
   });
 
+  it('forwards kind lookups without reporting a render', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const hash = 'ab'.repeat(32);
+    const fetched = port.fetchKind(host, hash);
+    expect(inner.kindSends).toMatchObject([{ hostId: host, hash }]);
+    inner.kindSends[0]?.resolve({ view: {} });
+    await expect(fetched).resolves.toEqual({ view: {} });
+    vi.advanceTimersByTime(PROBE_SETTLE_MS);
+    expect(inner.reports).toEqual([]);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
   it('forwards_create_and_save_to_the_wrapped_port', async () => {
     const inner = new MemoryPanelPort();
     const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));

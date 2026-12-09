@@ -216,6 +216,11 @@ impl PanelDaemon {
 const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
 "capabilities":{"cli":["jira-search"]},
 "panels":{"log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#;
+const PLUGIN_WITH_LOG_KIND: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
+"kinds":["issues"],"capabilities":{"cli":["jira-search"]},
+"panels":{"log":{"title":"Log","kind":"jira@1/issues","loader":"l.js"}}}"#;
+pub const LOG_KIND_DEFINITION: &str =
+    r#"{"version":1, "title":"Issues", "record":"combine/log@1", "view":{}}"#;
 const LOADER: &str = "export default function load(ctx) { return []; }";
 
 /// A `combine/log@1` result of `lines` lines, as a loader returns it.
@@ -242,6 +247,33 @@ pub struct PluginDaemon {
 
 impl PluginDaemon {
     pub fn start(scratch: &ScratchDir, host_id: &str, panel: &str) -> PluginDaemon {
+        Self::start_with(
+            scratch,
+            host_id,
+            panel,
+            &[("plugin.json", PLUGIN), ("l.js", LOADER)],
+        )
+    }
+
+    pub fn start_with_log_kind(scratch: &ScratchDir, host_id: &str, panel: &str) -> PluginDaemon {
+        Self::start_with(
+            scratch,
+            host_id,
+            panel,
+            &[
+                ("plugin.json", PLUGIN_WITH_LOG_KIND),
+                ("l.js", LOADER),
+                ("kinds/issues.json", LOG_KIND_DEFINITION),
+            ],
+        )
+    }
+
+    fn start_with(
+        scratch: &ScratchDir,
+        host_id: &str,
+        panel: &str,
+        files: &[(&str, &str)],
+    ) -> PluginDaemon {
         let root = scratch.path.join("plugin");
         let data_path = root.join("data");
         let work = root.join("work");
@@ -265,7 +297,7 @@ impl PluginDaemon {
             br#"{"version":1,"plugin":"jira@1/log","title":"Issues"}"#.to_vec(),
         );
         let trust = Arc::new(FixedHostTrust::new());
-        trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
+        trust.install(Scope::Host, files);
         let engine = HeldLoaderEngine::new();
 
         let data_dir = DataDir::open(&data_path).expect("open the data dir");

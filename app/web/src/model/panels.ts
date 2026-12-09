@@ -54,9 +54,16 @@ export interface ResultAnnouncement {
 /** `reference` is `<plugin>@<major>/<panel type>`. */
 export interface PluginPanel {
   reference: string;
+  kind: PanelKind | null;
   refresh: PanelRefresh | null;
   manifestHash: string | null;
   announcement: ResultAnnouncement | null;
+}
+
+/** The currently resolved fill, which need not have produced the last good result. */
+export interface PanelKind {
+  id: string;
+  hash: string;
 }
 
 export interface PanelSummary {
@@ -107,6 +114,8 @@ export interface PanelResultContent {
   panel: string;
   resultId: DecimalU64;
   descriptorHash: string;
+  /** The kind that produced this exact result, not the current fill from the panel list. */
+  kindHash: string | null;
   descriptor: RecordsDescriptor;
   result: RecordsResult;
   /** How many records a stream has appended to this result, which is the next append's `fromSeq`. */
@@ -229,6 +238,7 @@ export type PanelsChanged =
   | { kind: 'list'; hostId: string; request: DecimalU64 | null; list: PanelList }
   | { kind: 'panel'; hostId: string; request: DecimalU64; panel: PanelContent }
   | { kind: 'result'; hostId: string; request: DecimalU64; result: PanelResultContent }
+  | { kind: 'kind'; hostId: string; request: DecimalU64; hash: unknown; definitionJson: unknown }
   | { kind: 'manifest'; hostId: string; request: DecimalU64; manifest: ExecutionManifest }
   | { kind: 'approved'; hostId: string; request: DecimalU64; space: string; panel: string; manifestHash: string }
   | { kind: 'closed' | 'pinned' | 'reopened'; hostId: string; request: DecimalU64; space: string; panel: string }
@@ -270,6 +280,25 @@ function str(value: unknown, what: string): string {
 
 function nullableStr(value: unknown, what: string): string | null {
   return value === null ? null : str(value, what);
+}
+
+function isKindHash(value: unknown): value is string {
+  return typeof value === 'string' && value.length === 64 && /^[0-9a-f]+$/.test(value);
+}
+
+function kindHash(value: unknown, what: string): string {
+  if (!isKindHash(value)) throw new ModelError(`${what} must be a kind hash`);
+  return value;
+}
+
+function parsePanelKind(value: unknown, what: string): PanelKind | null {
+  if (value === null) return null;
+  const r = asRecord(value, what);
+  const id = str(r['id'], `${what}.id`);
+  if (!/^[a-z][a-z0-9-]{0,31}\/[a-z][a-z0-9-]{0,31}$/.test(id)) {
+    throw new ModelError(`${what}.id must be a kind ID`);
+  }
+  return { id, hash: kindHash(r['hash'], `${what}.hash`) };
 }
 
 function nullableCount(value: unknown, what: string): number | null {
@@ -379,6 +408,7 @@ function parsePlugin(value: unknown, what: string): PluginPanel | null {
   const r = asRecord(value, what);
   return {
     reference: str(r['reference'], `${what}.reference`),
+    kind: parsePanelKind(r['kind'], `${what}.kind`),
     refresh: parseRefresh(r['refresh'], `${what}.refresh`),
     manifestHash: nullableStr(r['manifestHash'], `${what}.manifestHash`),
     announcement: parseAnnouncement(r['announcement'], `${what}.announcement`),
@@ -479,6 +509,7 @@ function parseResultContent(value: unknown): PanelResultContent {
     panel: str(r['panel'], 'panel result.panel'),
     resultId: parseDecimalU64(r['resultId']),
     descriptorHash: str(r['descriptorHash'], 'panel result.descriptorHash'),
+    kindHash: r['kindHash'] === null ? null : kindHash(r['kindHash'], 'panel result.kindHash'),
     descriptor: parseRecordsDescriptor(r['descriptor'], 'panel result.descriptor'),
     result: parseRecordsResult(r['result'], 'panel result.result', r['recordBytes'], r['envelopeBytes']),
     appended: parseDecimalU64(r['appended']),
@@ -683,6 +714,14 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         request: parseDecimalU64(r['request']),
         result: parseResultContent(r['result']),
       };
+    case 'kind':
+      return {
+        kind: 'kind',
+        hostId,
+        request: parseDecimalU64(r['request']),
+        hash: r['hash'],
+        definitionJson: r['definitionJson'],
+      };
     case 'manifest':
       return {
         kind: 'manifest',
@@ -755,7 +794,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
     case 'disconnected':
       return { kind: 'disconnected', hostId };
     default:
-      throw new ModelError('panels event.kind must be "list", "panel", "result", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "setting_saved", "error", "append" or "disconnected"');
+      throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "setting_saved", "error", "append" or "disconnected"');
   }
 }
 
@@ -841,7 +880,7 @@ function replyKey(hostId: string, request: DecimalU64): string {
 }
 
 /**
- * Matches each reply to a `get_panel`, `get_panel_result`, `get_execution_manifest`, `approve_panel`,
+ * Matches each reply to a `get_panel`, `get_panel_result`, `get_kind`, `get_execution_manifest`, `approve_panel`,
  * `close_panel`, `pin_panel`, `reopen_panel`, `create_and_place` or `save_setting` request to the call that waits for it, whichever of the two comes first.
  */
 export class PanelReplies {
@@ -860,6 +899,23 @@ export class PanelReplies {
     const event = await this.waitEvent(hostId, request);
     if (event.kind === 'result') return event.result;
     throw unexpectedReply();
+  }
+
+  /** Validates the definition only after matching its host and request, including early replies. */
+  async waitKind(hostId: HostId | string, request: DecimalU64, hash: string): Promise<JsonObject> {
+    const event = await this.waitEvent(hostId, request);
+    if (event.kind !== 'kind') throw unexpectedReply();
+    const invalid = () => new PanelRequestError(null, 'the kind definition reply is invalid');
+    if (!isKindHash(event.hash)) throw invalid();
+    if (event.hash !== hash) {
+      throw new PanelRequestError(null, 'the kind reply did not match the requested hash');
+    }
+    if (typeof event.definitionJson !== 'string') throw invalid();
+    try {
+      return asRecord(JSON.parse(event.definitionJson), 'kind definition');
+    } catch {
+      throw invalid();
+    }
   }
 
   /** Resolves with the manifest a `get_execution_manifest` request asked for. */

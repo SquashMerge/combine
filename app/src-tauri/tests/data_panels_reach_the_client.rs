@@ -1,7 +1,7 @@
 //! A plugin panel's data reaches the client through the hosts service: the panel list announces
-//! the result once a run finishes, a pull returns the result, the execution manifest shows what
-//! approving would approve, and the approval lands in the daemon. In-process daemon on the fake
-//! backend with a held loader engine; no ssh, no network listener and no herdr-core.
+//! the result once a run finishes, a pull returns the result, and a lookup returns its exact kind
+//! definition. The manifest shows what approving would approve, and the approval lands in the
+//! daemon. In-process daemon on the fake backend with a held loader engine; no herdr-core.
 
 mod support;
 
@@ -20,10 +20,13 @@ use combine_app::hosts::panels::PanelReply;
 use combine_app::hosts::service::{HostsService, ServiceDeps, SnapshotSink};
 use combine_app::hosts::spawn::{SpawnReply, SpawnSink};
 use combine_protocol::{
-    ApprovePanel, ClientMessage, GetExecutionManifest, GetPanelResult, HostId, PanelState, Panels,
-    RequestId, ResultMark, WatchLayout,
+    ApprovePanel, ClientMessage, ErrorCode, GetExecutionManifest, GetKind, GetPanelResult, HostId,
+    PanelState, Panels, RequestId, ResultMark, WatchLayout,
 };
-use support::{log_result, write_hosts, PanelEvent, PluginDaemon, RecordingPanels, ScratchDir};
+use support::{
+    log_result, write_hosts, PanelEvent, PluginDaemon, RecordingPanels, ScratchDir,
+    LOG_KIND_DEFINITION,
+};
 
 const HOST: &str = "00000000-0000-4000-8000-000000000157";
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -97,6 +100,7 @@ fn reply_to(events: &Receiver<PanelEvent>, request: RequestId, what: &str) -> Pa
         };
         let answered = match &reply {
             PanelReply::Result(r) => r.request == request,
+            PanelReply::Kind(k) => k.request == request,
             PanelReply::Manifest(m) => m.request == request,
             PanelReply::Approved(a) => a.request == request,
             PanelReply::Error { request: asked, .. } => *asked == request,
@@ -109,9 +113,9 @@ fn reply_to(events: &Receiver<PanelEvent>, request: RequestId, what: &str) -> Pa
 }
 
 #[test]
-fn an_announcement_a_result_a_manifest_and_an_approval_reach_the_client() {
+fn an_announcement_a_result_its_kind_a_manifest_and_an_approval_reach_the_client() {
     let scratch = ScratchDir::new();
-    let mut daemon = PluginDaemon::start(&scratch, HOST, "p");
+    let mut daemon = PluginDaemon::start_with_log_kind(&scratch, HOST, "p");
     let client_dir = scratch.path.join("client");
     write_hosts(
         &client_dir,
@@ -150,6 +154,8 @@ fn an_announcement_a_result_a_manifest_and_an_approval_reach_the_client() {
     let plugin = waiting.plugin.expect("a plugin panel");
     assert_eq!(plugin.reference, "jira@1/log");
     assert!(plugin.announcement.is_none());
+    let kind = plugin.kind.expect("a resolved kind even before approval");
+    assert_eq!(kind.id, "jira/issues");
 
     let manifest = loop {
         let request = outbound
@@ -220,9 +226,31 @@ fn an_announcement_a_result_a_manifest_and_an_approval_reach_the_client() {
     assert_eq!(result.result_id, announcement.result_id);
     assert_eq!(result.descriptor_hash, announcement.descriptor_hash);
     assert_eq!(result.descriptor.record_type, "combine/log@1");
+    assert_eq!(result.kind_hash.as_deref(), Some(kind.hash.as_str()));
     let pulled: serde_json::Value = serde_json::from_str(result.result.as_str()).expect("JSON");
     let sent: serde_json::Value = serde_json::from_str(&text).expect("JSON");
     assert_eq!(pulled["records"], sent["records"]);
+
+    let lookup = |hash: String| {
+        let request = outbound
+            .send(&host, RequestKind::Panel, |request| {
+                ClientMessage::GetKind(GetKind { request, hash })
+            })
+            .expect("send the lookup");
+        reply_to(&events, request, "the kind lookup")
+    };
+    let PanelReply::Kind(definition) =
+        lookup(result.kind_hash.expect("the producing hash").into_string())
+    else {
+        panic!("expected the kind definition");
+    };
+    assert_eq!(definition.hash, kind.hash);
+    assert_eq!(definition.definition.as_str(), LOG_KIND_DEFINITION);
+    assert!(matches!(
+        lookup("0".repeat(64)),
+        PanelReply::Error { code: ErrorCode::InvalidRequest, message, .. }
+            if message == "the kind definition is not available"
+    ));
 
     service.stop();
     daemon.stop();

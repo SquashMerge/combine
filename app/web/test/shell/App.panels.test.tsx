@@ -1028,7 +1028,7 @@ describe('App records modal and approval', () => {
       ...records('plug'),
       lifetime: 'persistent',
       state: 'untrusted',
-      plugin: { reference: 'jira@1/log', refresh: null, manifestHash: 'h', announcement: null },
+      plugin: { reference: 'jira@1/log', kind: null, refresh: null, manifestHash: 'h', announcement: null },
     };
     emitList(panelPort, [untrusted]);
     expect(screen.queryByRole('dialog')).toBeNull();

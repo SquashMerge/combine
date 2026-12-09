@@ -57,6 +57,7 @@ export function withCspProbe(port: PanelPort, win: Window = window): PanelPort {
     fetchPanel: (hostId, space, panel, urgent) => port.fetchPanel(hostId, space, panel, urgent),
     fetchResult: (hostId, space, panel, resultId, urgent) =>
       port.fetchResult(hostId, space, panel, resultId, urgent),
+    fetchKind: (hostId, hash) => port.fetchKind(hostId, hash),
     fetchExecutionManifest: (hostId, space, panel) =>
       port.fetchExecutionManifest(hostId, space, panel),
     approvePanel: (hostId, space, panel, manifestHash) =>

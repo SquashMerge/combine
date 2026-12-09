@@ -72,6 +72,7 @@ function pluginEntry(resultId: string, times?: RunTimes): PanelEntry {
     lifetime: 'persistent',
     plugin: {
       reference: 'jira@1/table',
+      kind: null,
       refresh: { policy: 'interval', intervalSecs: 60 },
       manifestHash: 'abc',
       announcement: announcement(resultId, times),
@@ -86,6 +87,7 @@ function resultContent(resultId: string, records: JsonObject[], recordType = 'co
     panel: 'p',
     resultId: resultId as DecimalU64,
     descriptorHash: 'h',
+    kindHash: null,
     descriptor: descriptor(recordType),
     result: tableResult(records, recordType),
     appended: '0' as DecimalU64,

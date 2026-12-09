@@ -269,16 +269,36 @@ pub struct Registration {
     generation: u64,
 }
 
-impl Drop for Registration {
-    fn drop(&mut self) {
-        let mut state = self.outbound.state();
-        let current = state
+impl Registration {
+    fn is_current(&self, state: &State) -> bool {
+        state
             .slots
             .get(&self.host_id.0)
-            .is_some_and(|slot| slot.generation == self.generation);
-        if current {
-            state.slots.remove(&self.host_id.0);
+            .is_some_and(|slot| slot.generation == self.generation)
+    }
+
+    /// Enqueues a notification only while this session still owns the host slot. Keep the lock
+    /// through notification so a replacement cannot register and start replying first.
+    pub(super) fn notify(&self, emit: impl FnOnce()) {
+        let state = self.outbound.state();
+        if self.is_current(&state) {
+            emit();
         }
+    }
+
+    /// Removes the slot and announces its end before another session can register.
+    pub(super) fn retire(&self, disconnected: impl FnOnce()) {
+        let mut state = self.outbound.state();
+        if self.is_current(&state) {
+            state.slots.remove(&self.host_id.0);
+            disconnected();
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.retire(|| {});
     }
 }
 

@@ -245,6 +245,10 @@ function pluginFetched(state: DataState, token: number, content: PanelContent | 
   const effects: Effect[] = [];
   const { fetching } = state.plugin;
   if (fetching?.token !== token || !isResult(content)) return { state, effects };
+  // Until the matched View route is available, never pass a kind result to the kindless renderer.
+  if (content.kindHash !== null) {
+    return pluginFetchFailed(state, token, 'The matching kind view is not available.', null);
+  }
   const renderToken = state.nextToken;
   effects.push({
     kind: 'render',

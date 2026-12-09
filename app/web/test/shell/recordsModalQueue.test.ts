@@ -33,7 +33,7 @@ describe('recordsModalQueue', () => {
         panel('persistent', { lifetime: 'persistent' }),
         panel('doc', { renderer: 'markdown' }),
         panel('plugin', {
-          plugin: { reference: 'x@1/y', refresh: null, manifestHash: null, announcement: null },
+          plugin: { reference: 'x@1/y', kind: null, refresh: null, manifestHash: null, announcement: null },
         }),
         panel('gone', { state: 'removed' }),
         panel('placed'),
