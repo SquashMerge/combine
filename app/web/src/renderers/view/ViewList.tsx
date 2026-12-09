@@ -1,5 +1,6 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { resolvePointer } from './binder';
 import type { BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { isPiece, pieceKey } from './pieces';
@@ -180,9 +181,10 @@ export function ViewList({ items, records, drawItem }: {
   const typeAhead = useMemo(createTypeAhead, [records, items[0]?.at, items.length]);
   const lastFocus = useRef<Element | null>(null);
   const focusPending = useRef(false);
+  const keyboardReveal = useRef<{ at: string; top: number } | null>(null);
   const previous = useRef<{
-    offsets: number[]; items: readonly BoundItem[]; top: number; height: number;
-    selected: number; selection: typeof selection; records: typeof records; keys: typeof keys;
+    offsets: number[]; items: readonly BoundItem[]; height: number;
+    selected: number; selection: typeof selection; records: typeof records;
   } | null>(null);
 
   function adopt(index: number): void {
@@ -197,16 +199,16 @@ export function ViewList({ items, records, drawItem }: {
     return true;
   }
 
-  function move(index: number, scroll: boolean): void {
+  function move(index: number, origin: 'keyboard' | 'pointer'): void {
     const host = viewport.current;
     if (host === null) return;
     const next = Math.min(items.length - 1, Math.max(0, index));
-    if (next < 0) return;
+    const item = items[next];
+    if (item === undefined) return;
     adopt(next);
-    if (scroll) {
-      host.scrollTop = reveal(offsets, next, host.scrollTop, host.clientHeight);
-      readViewport();
-    }
+    host.scrollTop = reveal(offsets, next, host.scrollTop, host.clientHeight);
+    keyboardReveal.current = origin === 'keyboard' ? { at: item.at, top: host.scrollTop } : null;
+    readViewport();
     focusPending.current = !focusRow(next);
   }
 
@@ -224,11 +226,12 @@ export function ViewList({ items, records, drawItem }: {
       dispatchViewEvent(interaction, item.on, event);
       if (trigger.kind === 'click' && row.parentElement === list && viewElementIsLive(row)) {
         typeAhead.reset();
-        move(index, true);
+        move(index, 'pointer');
       }
       return;
     }
-    if (event.target !== row || event.isComposing) return;
+    if (event.isComposing) return;
+    const onRow = event.target === row;
     if (plainViewKey(event)) {
       let next: number | undefined;
       switch (event.key) {
@@ -246,24 +249,25 @@ export function ViewList({ items, records, drawItem }: {
         }
         case 'Enter':
         case 'Escape':
-          if (!event.repeat) {
+          if (onRow && !event.repeat) {
             typeAhead.reset();
             dispatchViewEvent(interaction, item.on, event, event.key === 'Enter' ? 'activate' : 'clear');
           }
           return;
       }
       if (next !== undefined) {
+        if (!onRow) return;
         typeAhead.reset();
         claimViewEvent(event);
-        move(next, true);
+        move(next, 'keyboard');
         return;
       }
     }
-    if (dispatchViewEvent(interaction, item.on, event)) return;
+    if (dispatchViewEvent(interaction, item.on, event) || !onRow) return;
     const match = typeAhead.find(event, index, items.length, (i) => firstCollectionText(items[i]!.item));
     if (match !== -1) {
       claimViewEvent(event);
-      move(match, true);
+      move(match, 'keyboard');
     }
   });
 
@@ -271,34 +275,47 @@ export function ViewList({ items, records, drawItem }: {
     const host = viewport.current;
     if (host === null) return;
     const before = previous.current;
-    let nextTop = top;
+    const scrollTop = host.scrollTop;
+    const keyboard = keyboardReveal.current;
+    const destination = keyboard?.top === scrollTop ? positions.get(keyboard.at) : undefined;
+    if (destination === undefined) keyboardReveal.current = null;
+    let nextTop = scrollTop;
     // Keep the same first visible item at the same point in the viewport as estimates settle.
     if (before !== null && before.offsets !== offsets && before.height > 0) {
-      const first = rowAt(before.offsets, before.top);
+      const first = rowAt(before.offsets, scrollTop);
       const at = before.items[first]?.at;
       const next = at === undefined ? undefined : positions.get(at);
       if (next !== undefined) nextTop += offsets[next]! - before.offsets[first]!;
     }
+    let revealHeld = false;
     if (selected !== -1) {
       const boxChanged = before?.offsets[selected] !== offsets[selected]
         || before?.offsets[selected + 1] !== offsets[selected + 1] || before?.height !== geometry.height;
-      const wasVisible = before !== null && before.offsets[selected]! < before.top + before.height
-        && before.offsets[selected + 1]! > before.top;
+      const wasVisible = before !== null && before.offsets[selected]! < scrollTop + before.height
+        && before.offsets[selected + 1]! > scrollTop;
       const changedData = before !== null && before.records !== records &&
         (before.items.length !== items.length || items.some(({ at }, index) =>
-          before.items[index]?.at !== at || before.keys.get(at) !== keys.get(at),
+          before.items[index]?.at !== at
+          || !sameSelectionValue(resolvePointer(before.records, at), resolvePointer(records, at)),
         ));
       // An ordinary scroll may measure more rows. Treat that as a selection reveal only if the
       // selected row was already visible and its geometry changed.
-      if (before?.selected !== selected || before.selection?.pointer !== selection?.pointer
-          || !sameSelectionValue(before.selection?.held, selection?.held) || changedData
-          || (boxChanged && (wasVisible || before?.height === 0))) {
-        nextTop = reveal(offsets, selected, nextTop, geometry.height);
-      }
+      revealHeld = before?.selected !== selected || before.selection?.pointer !== selection?.pointer
+        || !sameSelectionValue(before.selection?.held, selection?.held) || changedData
+        || (destination === undefined && boxChanged && (wasVisible || before?.height === 0));
+    }
+    if (revealHeld) {
+      nextTop = reveal(offsets, selected, nextTop, geometry.height);
+      keyboardReveal.current = null;
+    } else if (destination !== undefined && (before?.offsets !== offsets || before.height !== geometry.height)) {
+      // A keyboard jump can mount previously estimated rows. Keep the destination in view
+      // while they settle, unless the viewport has since moved away from our own scroll.
+      nextTop = reveal(offsets, destination, nextTop, geometry.height);
     }
     nextTop = Math.max(0, Math.min(nextTop, total - geometry.height));
-    if (nextTop !== geometry.top) host.scrollTop = nextTop;
-    previous.current = { offsets, items, top: nextTop, height: geometry.height, selected, selection, records, keys };
+    if (nextTop !== scrollTop) host.scrollTop = nextTop;
+    if (keyboardReveal.current !== null) keyboardReveal.current.top = host.scrollTop;
+    previous.current = { offsets, items, height: geometry.height, selected, selection, records };
     if (items.length > 0) adopt(activeIndex);
     const focused = lastFocus.current;
     if (focused !== null && !host.contains(focused)) {
@@ -313,7 +330,9 @@ export function ViewList({ items, records, drawItem }: {
 
   return (
     <div className="combine-view__list-scroll" data-testid="view-list" ref={viewport} onScroll={(event) => {
-      if (event.target === event.currentTarget) readViewport();
+      if (event.target !== event.currentTarget) return;
+      if (keyboardReveal.current?.top !== event.currentTarget.scrollTop) keyboardReveal.current = null;
+      readViewport();
     }}>
       <ul
         className="combine-view__list"
@@ -323,11 +342,17 @@ export function ViewList({ items, records, drawItem }: {
         onFocus={(event) => {
           const row = directRow(event.currentTarget, event.target);
           if (row === null) return;
+          if (event.nativeEvent.target !== row || row.dataset.viewAt !== keyboardReveal.current?.at) {
+            keyboardReveal.current = null;
+          }
           lastFocus.current = event.target;
           adopt(Number(row.dataset.viewIndex));
         }}
         onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget) && event.target.isConnected) lastFocus.current = null;
+          if (!event.currentTarget.contains(event.relatedTarget) && event.target.isConnected) {
+            lastFocus.current = null;
+            keyboardReveal.current = null;
+          }
         }}
       >
         {mounted.map((index) => {

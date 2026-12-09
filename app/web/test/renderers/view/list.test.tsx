@@ -41,8 +41,17 @@ function geometry({ observe = true, height = HEIGHT, width = 640, size = () => R
   clientSize('clientWidth', 'width');
   const rect = HTMLElement.prototype.getBoundingClientRect;
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-    if (!this.isConnected || !this.classList.contains('combine-view__list-item')) return rect.call(this);
-    return new DOMRect(0, 0, dimensions.width, size(Number(this.dataset.viewIndex)));
+    if (this.isConnected) {
+      if (this.classList.contains('combine-view__list-scroll')) {
+        return new DOMRect(0, 0, dimensions.width, dimensions.height);
+      }
+      if (this.classList.contains('combine-view__list-item')) {
+        const host = this.parentElement!.parentElement!;
+        return new DOMRect(0, parseFloat(this.style.top) - host.scrollTop, dimensions.width,
+          size(Number(this.dataset.viewIndex)));
+      }
+    }
+    return rect.call(this);
   });
   return {
     dimensions, observers, disconnect,
@@ -89,16 +98,21 @@ function gestures(selection?: ViewInteraction['selection']) {
   return { enabled: () => true, send: vi.fn<(request: ViewGestureRequest) => void>(), selection };
 }
 
-it('keeps a bounded DOM and the correct visible indices at three stops across 5,000 public View records', () => {
-  const layout = geometry();
+function installViewStyles() {
   const style = document.createElement('style');
   style.dataset.testViewList = '';
   style.textContent = readFileSync(resolve(import.meta.dirname, '../../../src/renderers/view/view.css'), 'utf8');
   document.head.append(style);
+  return style.sheet!;
+}
+
+it('keeps a bounded DOM and the correct visible indices at three stops across 5,000 public View records', () => {
+  const layout = geometry();
+  const styles = installViewStyles();
   const { unmount } = render(show(list(text('/name')), records(5000)));
   expect(viewport().firstElementChild).toBe(screen.getByRole('list'));
   expect(getComputedStyle(viewport()).overflow).toBe('auto');
-  const scrollRule = [...style.sheet!.cssRules].find((rule): rule is CSSStyleRule =>
+  const scrollRule = [...styles.cssRules].find((rule): rule is CSSStyleRule =>
     rule instanceof CSSStyleRule && rule.selectorText === '.combine-view__list-scroll');
   expect(scrollRule?.style.getPropertyValue('max-block-size')).toBe('min(24rem, 50vh)');
   expect(getComputedStyle(track()).position).toBe('relative');
@@ -131,6 +145,69 @@ it('keeps a bounded DOM and the correct visible indices at three stops across 5,
   unmount();
   expect(layout.disconnect).toHaveBeenCalledOnce();
   expect(layout.observers.size).toBe(0);
+});
+
+it('gives a horizontal View row list a flex basis independent of its absolute items', () => {
+  installViewStyles();
+  render(show({ node: 'row', children: [text('Label'), list(text('/name'))] }, records(2)));
+  const host = viewport();
+  const parent = host.parentElement!;
+  expect(parent.classList.contains('combine-view__row')).toBe(true);
+  expect(parent.children).toHaveLength(2);
+  expect(getComputedStyle(parent).display).toBe('flex');
+  expect(getComputedStyle(parent).flexDirection).toBe('row');
+  expect(getComputedStyle(row(0)).position).toBe('absolute');
+  // jsdom has no layout engine. Verify the shipped flex sizing, not a stubbed viewport width.
+  const style = getComputedStyle(host);
+  expect(style.flexBasis).toBe('100%');
+  expect(style.flexGrow).toBe('1');
+  expect(style.flexShrink).toBe('1');
+  expect(style.minInlineSize).toBe('0px');
+});
+
+it('keeps a distant keyboard destination in view through measurement until the user scrolls', () => {
+  const destination = 2500;
+  let destinationHeight = 56;
+  const size = (index: number) => index === destination ? destinationHeight
+    : index >= destination - 20 && index < destination ? 56 : ROW;
+  const layout = geometry({ size });
+  const data = records(5000).map((entry, id) => ({ id, name: id === destination ? 'Jump' : entry.name }));
+  const interaction = gestures({ pointer: '/id', held: 0, canClear: () => true });
+  render(show(list(text('/name')), data, interaction));
+  act(() => active().focus());
+  expect(row(destination)).toBeUndefined();
+  expect(selected()).toBe(row(0));
+  expect(key(active(), 'j')).toBe(false);
+
+  const target = row(destination);
+  const expectRevealed = () => {
+    const bounds = viewport().getBoundingClientRect();
+    const box = target.getBoundingClientRect();
+    expect(box.top).toBeGreaterThanOrEqual(bounds.top);
+    expect(box.bottom).toBeLessThanOrEqual(bounds.bottom);
+    expect(document.activeElement).toBe(target);
+    expect(active()).toBe(target);
+    expect(target.hasAttribute('aria-current')).toBe(false);
+    expect(items().length).toBeLessThanOrEqual(26);
+  };
+  layout.notify();
+  expectRevealed();
+
+  fireEvent.scroll(viewport()); // Delivery of the scroll event from our own reveal.
+  destinationHeight = 84;
+  layout.notify();
+  expectRevealed();
+
+  scroll(0);
+  destinationHeight = 112;
+  layout.notify();
+  expect(viewport().scrollTop).toBe(0);
+  expect(target.getBoundingClientRect().top).toBeGreaterThan(viewport().getBoundingClientRect().bottom);
+  expect(document.activeElement).toBe(target);
+  expect(active()).toBe(target);
+  expect(selected()).toBe(row(0));
+  expect(items().length).toBeLessThanOrEqual(26);
+  expect(interaction.send).not.toHaveBeenCalled();
 });
 
 it('measures alternating border boxes, anchors past a disclosure resize and pins a focused link', () => {
@@ -292,6 +369,54 @@ it('roves all six movement keys and searches only first displayed text with pref
   expect(outer.scrollTop).toBe(ROW);
 });
 
+it('falls through unclaimed descendant keys without taking native or plain row keys', () => {
+  const interaction = gestures({ pointer: '/id', canClear: () => true });
+  const view = list({ node: 'stack', children: [
+    { ...text('/name'), on: { key: { x: copy('child'), Enter: copy('child Enter') } } },
+    { node: 'section', title: 'Disclosure', children: [text('Details')] },
+    { node: 'link', label: 'Link', url: '/url' },
+    { ...list(text('/name')), items: '/nested' },
+  ] }, { click: copy('activate'), key: {
+    x: copy('wrong owner'), y: copy('item'), 'Ctrl+ArrowDown': copy('modified'),
+    ArrowDown: copy('wrong navigation'), Enter: copy('wrong activation'), Escape: copy('wrong clear'),
+  } });
+  render(show(view, [
+    { name: 'Alpha', url: '#details', nested: [{ name: 'Nested' }] },
+    { name: 'Beta', url: '#details', nested: [{ name: 'Nested' }] },
+  ], interaction));
+  const outer = screen.getAllByTestId('view-list')[0]!;
+  const [first, second] = outer.querySelectorAll<HTMLLIElement>(':scope > ul > li');
+  const piece = within(first!).getByText('Alpha');
+  act(() => piece.focus());
+  expect(document.activeElement).toBe(piece);
+  expect(key(piece, 'x')).toBe(false);
+  expect(key(piece, 'y')).toBe(false);
+  expect(key(piece, 'ArrowDown', { ctrlKey: true })).toBe(false);
+  expect(key(piece, 'Enter')).toBe(false);
+  for (const unclaimed of ['ArrowDown', 'Escape', 'b']) expect(key(piece, unclaimed)).toBe(true);
+  expect(document.activeElement).toBe(piece);
+  for (const child of [
+    within(first!).getByText('Disclosure'),
+    within(first!).getByRole('link'),
+    within(first!).getByText('Nested').closest('li')!,
+  ]) {
+    act(() => child.focus());
+    expect(document.activeElement).toBe(child);
+    expect(key(child, 'y')).toBe(true);
+  }
+  act(() => first!.focus());
+  expect(key(first!, 'ArrowDown')).toBe(false);
+  expect(document.activeElement).toBe(second);
+  expect(key(second!, 'Enter')).toBe(false);
+  expect(key(second!, 'Escape')).toBe(false);
+  const action = (key: string, value: string) => ({ kind: 'actions', trigger: { kind: 'key', key }, actions: copy(value) });
+  expect(interaction.send.mock.calls.map(([request]) => request)).toEqual([
+    action('x', 'child'), action('y', 'item'), action('Ctrl+ArrowDown', 'modified'),
+    action('Enter', 'child Enter'), action('Enter', 'activate'),
+    { kind: 'clear_selection', trigger: { kind: 'key', key: 'Escape' } },
+  ]);
+});
+
 it('keeps item provenance and nearest link/collection ownership on same-label updates', () => {
   const interaction = gestures({ pointer: '/ref', canClear: () => true });
   const view = { node: 'stack', on: { click: copy('outer') }, children: [list({
@@ -407,6 +532,42 @@ it('reveals the first held structural match on replacement/append, independently
   rerender(show(view, [...noMatch, duplicate], interaction));
   expect(selected()).toBeNull();
   expect(document.activeElement).toBe(link);
+});
+
+it('re-reveals held selection on same-key committed data, not equivalent clock work or scrolling', () => {
+  const layout = geometry();
+  const view = list({ node: 'row', children: [
+    text('/name'), { node: 'link', label: 'Read', url: '/url' },
+  ] }, { click: copy('/detail') });
+  const data = records(80).map((entry, id) => ({ ...entry, id, url: '#details', detail: 'old' }));
+  const interaction = gestures({ pointer: '/id', held: 55, canClear: () => true });
+  const { rerender } = render(show(view, data, interaction));
+  const host = viewport();
+  const owner = row(0);
+  const link = within(owner).getByRole('link');
+  act(() => link.focus());
+  expect(indexOf(selected()!)).toBe(55);
+  expect(onScreen()).toContain(55);
+
+  scroll(0);
+  layout.notify();
+  expect(host.scrollTop).toBe(0);
+  expect(selected()).toBeNull();
+  rerender(show(view, data, interaction, 60_000));
+  expect(host.scrollTop).toBe(0);
+  const equivalent = data.map((entry) => ({ ...entry }));
+  rerender(show(view, equivalent, interaction, 120_000));
+  expect(host.scrollTop).toBe(0);
+
+  const refreshed = equivalent.map((entry) => entry.id === 55 ? { ...entry, detail: 'new' } : entry);
+  rerender(show(view, refreshed, interaction, 120_000));
+  expect(viewport()).toBe(host);
+  expect(host.scrollTop).toBe((55 - 3) * ROW);
+  expect(selected()).toBe(row(55));
+  expect(onScreen()).toContain(55);
+  expect(document.activeElement).toBe(link);
+  expect(active()).toBe(owner);
+  expect(interaction.send).not.toHaveBeenCalled();
 });
 
 it('reveals a remeasured selection only when it was in view, without moving active focus', () => {

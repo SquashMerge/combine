@@ -66,6 +66,10 @@
   overflow-anchor: none;
 }
 
+.combine-view__row > .combine-view__list-scroll {
+  flex: 1 1 100%;
+}
+
 .combine-view__list {
   position: relative;
   list-style: none;
