@@ -18,20 +18,21 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, ClientMessage,
-    DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind, GetPanelResult,
-    PanelLifetime, PanelState, ParamSource, RefreshKind, Renderer, RequestId, ResultMark, TermId,
-    UnwatchLayout, WatchLayout, WireMessage,
+    ClosePanel, DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
+    GetPanelResult, PanelLifetime, PanelState, ParamSource, PluginAvailability, RefreshKind,
+    Renderer, ReopenPanel, RequestId, ResultMark, TermId, UnwatchLayout, WatchLayout, WireMessage,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::core::{
     descriptor_hash, panel_result, records_file, ColumnSpec, Descriptor, DescriptorSpec, LastGood,
     PanelCreate, RecordTypeRegistry, ResultKind, RunDescriptor, TrustView, RESULT_MAX_BYTES,
+    TRIMMED_REASON,
 };
 use combined::model::{
     parse_space_settings, plugin_hash, Lifetime, Millis, Origin, PanelBody, PluginInstall, Release,
     Scope, SpaceId, TrustFile,
 };
-use combined::ports::{HostTrust, RecordSchema};
+use combined::ports::{DiagramFailure, DiagramVerdict, FailureCode, HostTrust, RecordSchema};
 use combined::testing::{attach, HeldLoaderEngine, ShortTempDir, WireClient};
 use panel_support::{markdown, named, WAIT};
 use plugin_support::{
@@ -340,6 +341,172 @@ fn a_pending_kind_request_is_fenced_by_watch_identity() {
 }
 
 #[test]
+fn switching_directly_to_another_listed_space_and_back_retires_the_first_watch() {
+    let mut world = World::flushing(Duration::from_millis(500));
+    let other = ShortTempDir::new();
+    world.rig.spawn_terminal_in(other.path());
+    world.rig.wait_listed(other.path());
+    let other = SpaceId(other.path().to_str().unwrap().to_owned());
+    install_dot_panel(&world, DOTS);
+    world.watch_entry("dots", |panel| panel.state == PanelState::Untrusted);
+    let mut other_watcher = world.rig.client();
+    panel_support::watch_panels(&mut other_watcher, &other, 1);
+    let mut raw = PausedClient::watching(&world);
+    let hash = dot_hash(DOTS);
+    let watch = |request, space: &SpaceId| {
+        ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(request),
+            space: space.0.clone(),
+        })
+    };
+    let ask = |request| {
+        ClientMessage::GetKind(GetKind {
+            request: RequestId(request),
+            hash: hash.clone(),
+        })
+    };
+    raw.send(&[ask(20), watch(21, &other)]);
+    let mut listed_other = false;
+    loop {
+        match raw.recv() {
+            DaemonMessage::Layout(reply) if reply.request == Some(RequestId(21)) => {
+                assert_eq!(reply.layout.space, other.0);
+                listed_other = true;
+            }
+            DaemonMessage::Error(error) => {
+                assert_eq!(error.request, Some(RequestId(20)));
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+                assert_eq!(error.message, "the connection isn't watching that space");
+                break;
+            }
+            DaemonMessage::Kind(reply) => panic!("a retired watch answered: {reply:?}"),
+            _ => {}
+        }
+    }
+    assert!(listed_other, "the switch must be to a listed space");
+    raw.send(&[ask(22)]);
+    loop {
+        match raw.recv() {
+            DaemonMessage::Error(error) => {
+                assert_eq!(error.request, Some(RequestId(22)));
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+                assert_eq!(error.message, "the kind definition is not available");
+                break;
+            }
+            DaemonMessage::Kind(reply) => panic!("another space answered: {reply:?}"),
+            _ => {}
+        }
+    }
+
+    raw.send(&[
+        watch(23, &world.space),
+        ask(24),
+        watch(25, &other),
+        watch(26, &world.space),
+        ask(27),
+    ]);
+    let mut refused = false;
+    loop {
+        match raw.recv() {
+            DaemonMessage::Error(error) => {
+                assert_eq!(error.request, Some(RequestId(24)));
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+                assert_eq!(error.message, "the connection isn't watching that space");
+                refused = true;
+            }
+            DaemonMessage::Kind(reply) => {
+                assert_eq!(reply.request, RequestId(27));
+                assert_eq!(reply.definition.as_str(), DOTS);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(refused);
+}
+
+#[test]
+fn kind_batches_release_their_slots_and_keep_materialized_replies_behind_a_blocked_writer() {
+    for overflow in [false, true] {
+        let mut world = World::flushing(Duration::from_millis(250));
+        world.panel("p", "jira@1/log");
+        install_dot_panel(&world, DOTS);
+        world.watch_entry("dots", |panel| panel.state == PanelState::Untrusted);
+        world.run_to_result("p", 0, &big_log_result());
+        let id = announced(&world, "p").result_id;
+        let hash = dot_hash(DOTS);
+        let ask = |request| {
+            ClientMessage::GetKind(GetKind {
+                request: RequestId(request),
+                hash: hash.clone(),
+            })
+        };
+        let mut paused = PausedClient::watching(&world);
+        while !matches!(paused.recv(), DaemonMessage::SpacePlugins(_)) {}
+        let stats = world.rig.server.stats();
+        let connections = stats.connections();
+        paused.send(&[paused.pull(10, id)]);
+        paused.wait_for_bytes();
+        // The large pull has started but does not fit in the socket's buffers. Leave its
+        // writer blocked and let one whole Kind batch transfer into the writer channel.
+        let at = stats.flushes();
+        paused.send(&(20..36).map(ask).collect::<Vec<_>>());
+        assert!(combined::testing::wait_until(WAIT, || stats.flushes() > at));
+        paused.send(&(40..56).map(ask).collect::<Vec<_>>());
+        assert_eq!(world.kind(&hash).unwrap().definition.as_str(), DOTS);
+        assert_eq!(
+            stats.connections(),
+            connections,
+            "a transferred batch no longer occupies panel-control slots"
+        );
+
+        if overflow {
+            paused.send(&[ask(56)]);
+            assert!(
+                combined::testing::wait_until(WAIT, || stats.connections() < connections),
+                "the full writer channel did not let an extra request escape the control backlog"
+            );
+            continue;
+        }
+
+        world.trust.uninstall(&Scope::Host, "shapes");
+        world.entry_until("dots", |panel| {
+            panel
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == "kind_missing")
+        });
+        assert!(world.kind(&hash).is_err());
+        assert_eq!(stats.connections(), connections);
+        let mut kinds = Vec::new();
+        let mut refused = Vec::new();
+        let mut pulled = false;
+        while kinds.len() + refused.len() < 32 {
+            match paused.recv() {
+                DaemonMessage::PanelResult(reply) => {
+                    assert_eq!(reply.request, RequestId(10));
+                    pulled = true;
+                }
+                DaemonMessage::Kind(reply) => {
+                    assert!(pulled);
+                    assert_eq!(reply.hash, hash);
+                    assert_eq!(reply.definition.as_str(), DOTS);
+                    kinds.push(reply.request.0);
+                }
+                DaemonMessage::Error(error) => {
+                    assert_eq!(error.code, ErrorCode::InvalidRequest);
+                    assert_eq!(error.message, "the kind definition is not available");
+                    refused.push(error.request.unwrap().0);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(kinds, (20..36).collect::<Vec<_>>());
+        assert_eq!(refused, (40..56).collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn kind_replies_share_the_unflushed_panel_control_limit() {
     let world = World::flushing(Duration::from_millis(500));
     let mut raw = PausedClient::watching(&world);
@@ -455,6 +622,283 @@ fn a_same_space_definition_stays_available_until_the_last_result_is_evicted() {
         "the kind definition is not available"
     );
     assert_eq!(world.kind(&new_hash).unwrap().definition.as_str(), changed);
+}
+
+#[test]
+fn closing_a_fill_leaves_no_lookup_source_in_a_skipped_folder_and_reopen_restores_it() {
+    let mut world = World::start();
+    install_dot_panel(&world, DOTS);
+    world.write(
+        "panels/skipped/panel.json",
+        r#"{"version":2,"plugin":"drawing@1/dots"}"#,
+    );
+    let listed = |panels: &combine_protocol::Panels| {
+        panels
+            .panels
+            .iter()
+            .any(|p| p.id == "dots" && p.state == PanelState::Untrusted)
+            && panels.skipped.iter().any(|p| p.panel == "skipped")
+    };
+    let mut ready = world.watch();
+    if !listed(&ready) {
+        ready = world.panels_until(listed);
+    }
+    let dot = entry(&ready, "dots");
+    let hash = &dot.plugin.as_ref().unwrap().kind.as_ref().unwrap().hash;
+    assert_eq!(world.kind(hash).unwrap().definition.as_str(), DOTS);
+
+    let request = world.request();
+    world.client.send(&ClientMessage::ClosePanel(ClosePanel {
+        request,
+        space: world.space.0.clone(),
+        panel: "dots".to_owned(),
+        revision: dot.revision,
+    }));
+    let closed = world.panels_until(|panels| panels.closed.iter().any(|p| p.id == "dots"));
+    assert!(closed.panels.is_empty());
+    assert!(closed.skipped.iter().any(|p| p.panel == "skipped"));
+    assert_eq!(
+        expect_error(world.kind(hash), ErrorCode::InvalidRequest),
+        "the kind definition is not available"
+    );
+
+    let request = world.request();
+    world.client.send(&ClientMessage::ReopenPanel(ReopenPanel {
+        request,
+        space: world.space.0.clone(),
+        panel: "dots".to_owned(),
+        tile: None,
+    }));
+    let reopened = world.entry_until("dots", |panel| {
+        panel.plugin.as_ref().is_some_and(|p| p.kind.is_some())
+    });
+    assert_eq!(reopened.plugin.unwrap().kind.unwrap().hash, *hash);
+    assert_eq!(world.kind(hash).unwrap().definition.as_str(), DOTS);
+}
+
+#[test]
+fn a_fill_omitted_to_fit_the_listing_frame_still_answers_kind_lookup() {
+    let mut world = World::start();
+    install_dot_panel(&world, DOTS);
+    // Put the fill after enough failed diagrams to exhaust the real list frame.
+    world
+        .rig
+        .check
+        .answer_all(Ok(DiagramVerdict::Failed(DiagramFailure {
+            code: FailureCode::Syntax,
+            message: "\u{1}".repeat(1_024),
+            line: Some(u32::MAX),
+            column: Some(u32::MAX),
+            snippet: Some("\u{1}".repeat(1_024)),
+        })));
+    let title = "\\\"".repeat(1_024);
+    for index in 0..99 {
+        let id = format!("{index:a>255}");
+        world.write(
+            &format!("panels/{id}/panel.json"),
+            &format!(r#"{{"version":1,"renderer":"mermaid","title":"{title}"}}"#),
+        );
+        world.write(&format!("panels/{id}/content.md"), "x");
+    }
+    let is_trimmed = |panels: &combine_protocol::Panels| {
+        panels
+            .skipped
+            .iter()
+            .any(|p| p.panel == "dots" && p.reason == TRIMMED_REASON)
+    };
+    let mut trimmed = world.watch();
+    if !is_trimmed(&trimmed) {
+        trimmed = world.panels_until(is_trimmed);
+    }
+    assert!(!trimmed.panels.iter().any(|p| p.id == "dots"));
+    let hash = dot_hash(DOTS);
+    assert_eq!(world.kind(&hash).unwrap().definition.as_str(), DOTS);
+}
+
+fn install_fixture(
+    config: &std::path::Path,
+    file: &TrustFile,
+    name: &str,
+    files: &[(&str, &str)],
+) -> TrustFile {
+    let refs: Vec<_> = files
+        .iter()
+        .map(|(path, text)| (*path, text.as_bytes()))
+        .collect();
+    let hash = plugin_hash(&refs);
+    for (path, text) in files {
+        let dest = config.join("plugins").join(&hash).join(path);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(dest, text).unwrap();
+    }
+    let file = file
+        .with_install(PluginInstall {
+            scope: Scope::Host,
+            name: name.to_owned(),
+            release: Release::parse("1.0.0").unwrap(),
+            hash,
+            at_ms: 1,
+        })
+        .unwrap();
+    std::fs::write(config.join("trust.json"), file.encode()).unwrap();
+    file
+}
+
+fn message_until(client: &WireClient, select: impl Fn(&DaemonMessage) -> bool) -> DaemonMessage {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let message = client.recv_waiting(deadline.saturating_duration_since(Instant::now()));
+        if select(&message) {
+            return message;
+        }
+    }
+}
+
+#[test]
+fn a_structurally_invalid_kind_on_daemon_load_keeps_the_dependents_exact_grey_result() {
+    let config = ShortTempDir::new();
+    let file = install_fixture(
+        config.path(),
+        &TrustFile::empty(),
+        "drawing",
+        &[
+            ("plugin.json", FILL_PLUGIN),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    install_fixture(
+        config.path(),
+        &file,
+        "shapes",
+        &[("plugin.json", KIND_PLUGIN), ("kinds/dot.json", DOTS)],
+    );
+    let trust = FsHostTrust::unwatched(config.path(), Arc::new(|_| {}));
+    let engine = HeldLoaderEngine::new();
+    let rig = panel_support::PanelRig::with_config(panel_support::PanelServerConfig {
+        host_trust: Some(trust.clone()),
+        loader_engine: Some(Arc::new(engine.clone())),
+        ..panel_support::PanelServerConfig::default()
+    });
+    rig.spawn_terminal();
+    rig.wait_listed(std::path::Path::new(&rig.space.0));
+    rig.store.write_outside(
+        &rig.space,
+        "panels/dots/panel.json",
+        plugin_support::panel_json("drawing@1/dots").into_bytes(),
+    );
+    let mut client = rig.client();
+    let (_, initial) = panel_support::watch_panels(&mut client, &rig.space, 1);
+    if !initial
+        .panels
+        .iter()
+        .any(|p| p.id == "dots" && p.state == PanelState::Untrusted)
+    {
+        message_until(&client, |m| {
+            matches!(m, DaemonMessage::Panels(p) if
+            p.panels.iter().any(|p| p.id == "dots" && p.state == PanelState::Untrusted))
+        });
+    }
+    client.send(&ClientMessage::GetExecutionManifest(GetExecutionManifest {
+        request: RequestId(2),
+        space: rig.space.0.clone(),
+        panel: "dots".to_owned(),
+    }));
+    let DaemonMessage::ExecutionManifest(manifest) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::ExecutionManifest(m) if m.request == RequestId(2)),
+    ) else {
+        unreachable!()
+    };
+    trust
+        .record(combined::model::ManifestApproval {
+            hash: manifest.manifest_hash,
+            space: rig.space.0.clone(),
+            panel: "dots".to_owned(),
+            origin: Origin::User,
+            at_ms: as_of_ms(),
+            settings: BTreeMap::new(),
+        })
+        .unwrap();
+    assert!(engine.wait_for_runs(1));
+    let text = r#"[{"x":42}]"#;
+    engine.finish(0, Ok(HeldLoaderEngine::returned(text, finished_ms())));
+    let DaemonMessage::Panels(good) = message_until(&client, |m| {
+        matches!(m, DaemonMessage::Panels(p) if
+        p.panels.iter().any(|p| p.plugin.as_ref().is_some_and(|plugin| plugin.announcement.is_some())))
+    }) else {
+        unreachable!()
+    };
+    let id = entry(&good, "dots")
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .as_ref()
+        .unwrap()
+        .result_id;
+    let hash = dot_hash(DOTS);
+
+    install_fixture(
+        config.path(),
+        &trust.current().file,
+        "shapes",
+        &[
+            ("plugin.json", KIND_PLUGIN),
+            ("kinds/dot.json", r#"{"version":2}"#),
+        ],
+    );
+    trust.reread();
+    let reason = "the kind shapes/dot: /version must be 1";
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let listing = client
+            .space_plugins(deadline.saturating_duration_since(Instant::now()))
+            .expect("plugin listing");
+        let declaring = listing.plugins.iter().find(|p| p.name == "shapes").unwrap();
+        if declaring.availability == PluginAvailability::PluginUnavailable {
+            assert!(declaring.message.as_deref().unwrap().contains(reason));
+            break;
+        }
+    }
+    let DaemonMessage::Panels(grey) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::Panels(p) if p.panels.iter().any(|p| p.error.as_ref().is_some_and(|e| e.code == "kind_missing"))),
+    ) else {
+        unreachable!()
+    };
+    let dependent = entry(&grey, "dots");
+    let error = dependent.error.as_ref().unwrap();
+    assert_eq!(error.code, "kind_missing");
+    assert!(error.message.contains(reason), "{error:?}");
+    let plug = dependent.plugin.as_ref().unwrap();
+    assert!(plug.kind.is_none());
+    let kept = plug.announcement.as_ref().unwrap();
+    assert_eq!((kept.result_id, kept.mark), (id, ResultMark::Failed));
+    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request: RequestId(3),
+        space: rig.space.0.clone(),
+        panel: "dots".to_owned(),
+        result_id: id,
+    }));
+    let DaemonMessage::PanelResult(result) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::PanelResult(r) if r.request == RequestId(3)),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(result.kind_hash.as_deref(), Some(hash.as_str()));
+    assert_eq!(result.result.as_str(), text);
+    client.send(&ClientMessage::GetKind(GetKind {
+        request: RequestId(4),
+        hash,
+    }));
+    let DaemonMessage::Kind(reply) = message_until(
+        &client,
+        |m| matches!(m, DaemonMessage::Kind(k) if k.request == RequestId(4)),
+    ) else {
+        unreachable!()
+    };
+    assert_eq!(reply.definition.as_str(), DOTS);
 }
 
 fn announced(world: &World, id: &str) -> combine_protocol::ResultAnnouncement {

@@ -84,6 +84,16 @@ impl Rig {
     }
 
     fn holding(list: &str, results_max_bytes: usize) -> Rig {
+        let mut rig = Self::loading(list, results_max_bytes);
+        for file in [SpaceFile::Settings, SpaceFile::Lock] {
+            rig.sched
+                .apply_space_file(&rig.space, file, stored(None), Millis(NOW), WALL);
+        }
+        rig.step();
+        rig
+    }
+
+    fn loading(list: &str, results_max_bytes: usize) -> Rig {
         let trust = FixedHostTrust::new();
         trust.install(
             Scope::Host,
@@ -121,10 +131,6 @@ impl Rig {
         };
         rig.sync();
         rig.sched.add_space(&space);
-        for file in [SpaceFile::Settings, SpaceFile::Lock] {
-            rig.sched
-                .apply_space_file(&space, file, stored(None), Millis(NOW), WALL);
-        }
         rig.step();
         rig
     }
@@ -278,6 +284,118 @@ fn only_settled_active_fills_are_current_lookup_sources() {
     }
     rig.panels(&[]);
     assert_eq!(fills(&rig), None);
+}
+
+#[test]
+fn an_initial_fill_is_not_advertised_until_both_inputs_load() {
+    let list = base_list();
+    let hash = kind_hash("acme/list", 1, &list);
+    let mut rig = Rig::loading(&list, RESULTS_MAX_BYTES);
+    rig.panels(&[("p", "jira@2/fills")]);
+    for file in [SpaceFile::Settings, SpaceFile::Lock] {
+        let announcement = &rig.sched.announcements(&rig.space)["p"];
+        assert_eq!(announcement.state, PanelState::Validating);
+        assert!(announcement.kind.is_none());
+        assert!(rig.sched.kind_definition(&rig.space, &hash).is_none());
+        rig.sched
+            .apply_space_file(&rig.space, file, stored(None), Millis(NOW), WALL);
+    }
+    let announcement = &rig.sched.announcements(&rig.space)["p"];
+    assert_eq!(announcement.state, PanelState::Untrusted);
+    assert_eq!(announcement.kind.as_ref().unwrap().hash, hash);
+    assert_eq!(
+        rig.sched
+            .kind_definition(&rig.space, &hash)
+            .unwrap()
+            .as_str(),
+        list
+    );
+}
+
+#[test]
+fn rejected_fills_neither_advertise_nor_serve_a_definition() {
+    let list = base_list();
+    let hash = kind_hash("acme/list", 1, &list);
+    let mut rig = Rig::new(&list);
+    let absent = |rig: &Rig, code: ProblemCode| {
+        let p = &rig.sched.announcements(&rig.space)["p"];
+        assert_eq!(p.state, PanelState::Failed);
+        assert_eq!(p.error.as_ref().unwrap().0, code.as_str());
+        assert!(p.kind.is_none());
+        assert!(rig.sched.kind_definition(&rig.space, &hash).is_none());
+    };
+    rig.panels(&[("p", "jira@2/no-such-type")]);
+    absent(&rig, ProblemCode::UnknownPanelType);
+    rig.panels(&[("p", "jira@1/fills")]);
+    absent(&rig, ProblemCode::PluginWrongMajor);
+    rig.panels(&[("p", "jira@2/fills")]);
+    assert_eq!(
+        rig.sched.announcements(&rig.space)["p"]
+            .kind
+            .as_ref()
+            .unwrap()
+            .hash,
+        hash
+    );
+    let bad_lock = |name, release| {
+        format!(
+            r#"{{"version":1,"plugins":{{"{name}":{{"release":"{release}","hash":"{}"}}}}}}"#,
+            "0".repeat(64)
+        )
+    };
+    for (name, release, code) in [
+        ("jira", "2.0.0", ProblemCode::LockfileMismatch),
+        ("acme", "1.0.0", ProblemCode::KindMissing),
+    ] {
+        rig.sched.apply_space_file(
+            &rig.space,
+            SpaceFile::Lock,
+            stored(Some(&bad_lock(name, release))),
+            Millis(NOW),
+            WALL,
+        );
+        absent(&rig, code);
+    }
+    rig.sched
+        .apply_space_file(&rig.space, SpaceFile::Lock, stored(None), Millis(NOW), WALL);
+    let jira = rig
+        .trust
+        .current()
+        .plugins
+        .iter()
+        .find(|p| p.install.name == "jira")
+        .unwrap()
+        .install
+        .hash
+        .clone();
+    rig.trust.break_plugin(&jira, "unreadable approved copy");
+    rig.sync();
+    absent(&rig, ProblemCode::PluginUnavailable);
+
+    rig.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", JIRA),
+            ("l.js", LOADER),
+            ("kinds/detail.json", DETAIL),
+        ],
+    );
+    rig.trust.uninstall(&Scope::Host, "acme");
+    rig.sync();
+    absent(&rig, ProblemCode::KindMissing);
+    let no_list = ACME.replace(r#","kinds":["list"]"#, "");
+    rig.trust
+        .install(Scope::Host, &[("plugin.json", &no_list), ("l.js", LOADER)]);
+    rig.sync();
+    absent(&rig, ProblemCode::KindMissing);
+    rig.reinstall_acme(&list);
+    assert_eq!(
+        rig.sched
+            .kind_definition(&rig.space, &hash)
+            .unwrap()
+            .as_str(),
+        list
+    );
 }
 
 #[test]
