@@ -341,6 +341,9 @@ export interface BoundRow {
 }
 
 export type BindResult = { ok: true; tree: BoundNode | null } | { ok: false; errors: ViewError[] };
+type ObservedBindResult =
+  | { ok: true; tree: BoundNode | null; relativeUntilMs: number | null }
+  | Extract<BindResult, { ok: false }>;
 
 const MESSAGE_LIST = 'must be a list';
 const MESSAGE_SCALAR = 'must be a string, number, boolean or null';
@@ -457,8 +460,12 @@ function formatInstant(ms: number, zone: Zone, dateOnly: boolean): string {
 }
 
 /** The records table's age text (`agoText` in src/model/records.ts). */
-function formatRelative(thenMs: number, nowMs: number): string {
-  const age = nowMs - thenMs;
+function formatRelative(thenMs: number, run: Run): string {
+  if (run.relativeUntilMs !== undefined) {
+    const boundary = thenMs + MINUTE_MS;
+    run.relativeUntilMs = Math.max(run.relativeUntilMs ?? boundary, boundary);
+  }
+  const age = run.inputs.now_ms - thenMs;
   if (age < MINUTE_MS) return 'just now';
   if (age < HOUR_MS) return Math.floor(age / MINUTE_MS) + ' min ago';
   if (age < 48 * HOUR_MS) return Math.floor(age / HOUR_MS) + ' h ago';
@@ -513,6 +520,7 @@ interface Run {
   inputs: BindInputs;
   bindings: Map<string, Binding>;
   pointers: Map<string, string[]>;
+  relativeUntilMs?: number | null;
 }
 
 /** A scalar's text; null and absent are empty. Anything else is an error at `path`. */
@@ -535,7 +543,7 @@ function formatValue(
     const ms = parseInstant(value);
     if (ms === null) throw stop(path, MESSAGE_TIME);
     return name === 'relative'
-      ? formatRelative(ms, run.inputs.now_ms)
+      ? formatRelative(ms, run)
       : formatInstant(ms, run.inputs.zone, arg === 'date');
   }
   if (name === 'number') {
@@ -769,7 +777,7 @@ function bindTime(run: Run, ctx: Context, node: { [name: string]: unknown }): Bo
     if (ms === null) throw stop(path, MESSAGE_TIME);
     text =
       format === 'relative'
-        ? formatRelative(ms, run.inputs.now_ms)
+        ? formatRelative(ms, run)
         : formatInstant(ms, run.inputs.zone, format === 'date');
   }
   return withOn({ node: 'time', format, text }, bindOn(run, ctx, member(node, 'on')));
@@ -899,17 +907,26 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
  * Binds a checked view to a result's records. The first binder error comes back in `errors`; bad
  * inputs and a view the check would refuse throw, since they are programmer errors.
  */
-export function bindView(view: unknown, records: readonly unknown[], inputs: BindInputs): BindResult {
+export function bindView(view: unknown, records: readonly unknown[], inputs: BindInputs): BindResult;
+export function bindView(
+  view: unknown, records: readonly unknown[], inputs: BindInputs, observeRelative: true,
+): ObservedBindResult;
+export function bindView(
+  view: unknown, records: readonly unknown[], inputs: BindInputs, observeRelative = false,
+): BindResult | ObservedBindResult {
   if (!Array.isArray(records)) throw new TypeError('records must be an array');
   if (typeof inputs.now_ms !== 'number' || !isFinite(inputs.now_ms)) {
     throw new RangeError('now_ms must be a finite number');
   }
   if (typeof inputs.zone !== 'function') zoneOffset(inputs.zone, 0);
-  if (isObject(view) && Object.keys(view).length === 0) return { ok: true, tree: null };
-  const run: Run = { records, inputs, bindings: new Map(), pointers: new Map() };
+  const run: Run = {
+    records, inputs, bindings: new Map(), pointers: new Map(),
+    relativeUntilMs: observeRelative ? null : undefined,
+  };
   const top: Context = { value: records[0], path: ['0'], top: true };
   try {
-    return { ok: true, tree: bindNode(run, top, view) };
+    const tree = isObject(view) && Object.keys(view).length === 0 ? null : bindNode(run, top, view);
+    return observeRelative ? { ok: true, tree, relativeUntilMs: run.relativeUntilMs ?? null } : { ok: true, tree };
   } catch (error) {
     const found = error instanceof Error ? stops.get(error) : undefined;
     if (found === undefined) throw error;

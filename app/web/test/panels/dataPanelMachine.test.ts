@@ -166,7 +166,9 @@ describe('a plugin panel', () => {
       { kind: 'fetched', token: 1, content: resultContent('5') },
       { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } },
     );
-    const refresh = run(first.state, sync(pluginEntry('6')));
+    const refresh = run(first.state, sync(pluginEntry('6', {
+      plugin: { kind: { id: 'jira/issues', hash: 'cd'.repeat(32) } },
+    })));
     const candidate = resultContent('6');
     const unmatched = run(refresh.state, {
       kind: 'fetched',
@@ -174,8 +176,8 @@ describe('a plugin panel', () => {
       content: { ...candidate, kindHash: 'ab'.repeat(32) },
     });
 
-    // The list currently names no kind. The exact result still must not draw as an ordinary log.
-    expect(kinds(unmatched.effects)).not.toContain('render');
+    // The current fill differs. The exact result's own hash is the only lookup key.
+    expect(unmatched.effects).toEqual([{ kind: 'fetchKind', token: 3, hash: 'ab'.repeat(32) }]);
     expect(unmatched.state.plugin.drawn).toBe(first.state.plugin.drawn);
   });
 

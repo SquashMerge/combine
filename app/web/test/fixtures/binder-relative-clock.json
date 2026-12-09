@@ -1,0 +1,66 @@
+[
+  {
+    "name": "relative time uses the normalized instant",
+    "view": { "node": "time", "value": "/at" },
+    "records": [{ "at": "1970-01-01T01:00:05.012345+01:00" }],
+    "relativeUntilMs": 65012
+  },
+  {
+    "name": "nested templates keep the latest instant across records and substitutions",
+    "view": {
+      "node": "list",
+      "item": {
+        "node": "list", "items": "/history",
+        "item": { "node": "text", "value": "{/first:relative} and {/last:relative}" }
+      }
+    },
+    "records": [
+      { "history": [{ "first": 3000, "last": 12003.75 }, { "first": 1000 }] },
+      { "history": [{ "first": 2000, "last": 7000 }] }
+    ],
+    "relativeUntilMs": 72003
+  },
+  {
+    "name": "relative table cells",
+    "view": {
+      "node": "table",
+      "columns": [{ "label": "Age", "cell": { "node": "time", "value": "/at" } }]
+    },
+    "records": [{ "at": -5 }, { "at": 19000 }],
+    "relativeUntilMs": 79000
+  },
+  {
+    "name": "relative Markdown",
+    "view": { "node": "markdown", "value": "**Seen {/at:relative}**" },
+    "records": [{ "at": 88001 }],
+    "relativeUntilMs": 148001
+  },
+  {
+    "name": "no relative input when missing, null or absolute",
+    "view": {
+      "node": "stack",
+      "children": [
+        { "node": "time", "value": "/missing" },
+        { "node": "text", "value": "{/absent:relative|n/a} {/nil:relative|n/a} {/at:time}" },
+        { "node": "time", "format": "date", "value": "/at" }
+      ]
+    },
+    "records": [{ "nil": null, "at": 123456789 }],
+    "relativeUntilMs": null
+  },
+  {
+    "name": "empty tree",
+    "view": {},
+    "records": [],
+    "relativeUntilMs": null
+  },
+  {
+    "name": "a failed bind publishes no observation",
+    "view": {
+      "node": "stack",
+      "children": [{ "node": "time", "value": "/at" }, { "node": "time", "value": "/bad" }]
+    },
+    "records": [{ "at": 500, "bad": "not an instant" }],
+    "errorPointer": "/0/bad"
+  }
+]

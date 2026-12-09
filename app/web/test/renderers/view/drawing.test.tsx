@@ -196,6 +196,48 @@ it('rebinds relative and absolute time with the caller’s clock and zone', () =
   expect(container.querySelector('[datetime]')).toBeNull();
 });
 
+it('reports committed readiness without mounting the tree, then observes relative inputs on reveal', async () => {
+  const requests = markdownRequests();
+  const view = {
+    node: 'stack', children: [
+      { node: 'markdown', value: '**Seen {/epoch:relative}**' },
+      { node: 'time', value: '/epoch' },
+    ],
+  };
+  const records = [{ epoch: 0 }];
+  const readiness = vi.fn();
+  const relative = vi.fn();
+  const draw = (preparing: boolean, nowMs: number) => (
+    <View
+      view={view}
+      records={records}
+      nowMs={nowMs}
+      zone={0}
+      preparing={preparing}
+      onReadiness={preparing ? readiness : undefined}
+      onRelativeBoundary={relative}
+    />
+  );
+  const { container, rerender } = render(draw(true, 59_000));
+  expect(readiness.mock.calls).toEqual([[{ status: 'pending' }]]);
+  expect(relative).not.toHaveBeenCalled();
+  expect(container.childElementCount).toBe(0);
+  await act(() => requests[0]!.finish(fragment('Prepared just now')));
+  expect(readiness.mock.calls).toEqual([[{ status: 'pending' }], [{ status: 'ready', empty: false }]]);
+  expect(container.childElementCount).toBe(0);
+  expect(relative).not.toHaveBeenCalled();
+
+  rerender(draw(false, 59_000));
+  expect(container.querySelector('time')?.textContent).toBe('just now');
+  expect(screen.getByText('Prepared just now')).toBeTruthy();
+  expect(relative.mock.calls).toEqual([[60_000]]);
+  rerender(draw(false, 60_000));
+  expect(requests.map(({ source }) => source)).toEqual(['**Seen just now**', '**Seen 1 min ago**']);
+  expect(container.querySelector('time')?.textContent).toBe('1 min ago');
+  expect(readiness).toHaveBeenCalledTimes(2);
+  expect(relative.mock.calls).toEqual([[60_000]]);
+});
+
 it('keeps null, literal empty slots and step 2 errors distinct', () => {
   const { container, rerender } = render(<View view={{}} records={[]} nowMs={0} zone={0} />);
   expect(container.childNodes).toHaveLength(0);

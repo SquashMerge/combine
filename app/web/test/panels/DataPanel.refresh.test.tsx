@@ -1,5 +1,5 @@
-import { act, render, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
@@ -13,7 +13,11 @@ import type {
   PluginPanel,
   ResultAnnouncement,
 } from '../../src/model/panels';
-import { parseDescriptor, parseResult } from '../../src/model/records';
+import { PanelRequestError } from '../../src/model/panels';
+import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
+import * as lazy from '../../src/renderers/lazy';
+
+vi.mock(import('../../src/renderers/lazy'), { spy: true });
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 
@@ -182,7 +186,7 @@ function watch(section: HTMLElement): Seen {
 
 function mount(entry: PanelEntry) {
   const port = new MemoryPanelPort();
-  const props = (next: PanelEntry, session: number): DataPanelProps => ({
+  const props = (next: PanelEntry, session: number, overrides?: Partial<DataPanelProps>): DataPanelProps => ({
     hostId: HOST,
     space: '/work',
     panelId: 'p',
@@ -192,11 +196,13 @@ function mount(entry: PanelEntry) {
     connected: true,
     now: () => NOW,
     port,
+    ...overrides,
   });
   const view = render(<DataPanel {...props(entry, 1)} />);
   return {
     port,
-    rerender: (next: PanelEntry, session = 1) => view.rerender(<DataPanel {...props(next, session)} />),
+    rerender: (next: PanelEntry, session = 1, overrides?: Partial<DataPanelProps>) =>
+      view.rerender(<DataPanel {...props(next, session, overrides)} />),
     section: () => view.container.querySelector('section.data-panel') as HTMLElement,
   };
 }
@@ -220,7 +226,42 @@ function expectKept(seen: Seen, section: HTMLElement, rows: string): void {
   expect(section.querySelector(rows)).not.toBeNull();
 }
 
-afterEach(() => document.body.replaceChildren());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  document.body.replaceChildren();
+});
+
+const HASH_A = 'ab'.repeat(32);
+const HASH_B = 'cd'.repeat(32);
+const OWN = 'jira/customers@1';
+
+function ownResult(id: string, hash: string, customer: string): PanelResultContent {
+  const result = parseResult([{ customer }]);
+  if (result === null) throw new Error('bad result');
+  return { ...resultContent(id, 1, [], OWN), result, kindHash: hash };
+}
+
+function ownDefinition(view: JsonObject): JsonObject {
+  return { record: { type: 'object', properties: { customer: { type: 'string' } } }, view };
+}
+
+function kindEntry(id: string, hash: string): PanelEntry {
+  return pluginEntry(id, { plugin: { kind: { id: 'jira/customers', hash } } });
+}
+
+function gate() {
+  let open = (): void => { throw new Error('gate is not set'); };
+  const promise = new Promise<void>((resolve) => { open = resolve; });
+  return { open, promise };
+}
+
+const preparedTree: JsonObject = {
+  node: 'section', title: 'Customer details', children: [
+    { node: 'table', columns: [{ label: 'Customer', cell: { node: 'text', value: '/customer' } }] },
+    { node: 'markdown', value: '**{/customer}** <img src=x onerror=alert(1)>' },
+  ],
+};
 
 describe('a data panel refreshing', () => {
   it('a_plugin_log_refresh_never_renders_empty_or_loading', async () => {
@@ -247,6 +288,178 @@ describe('a data panel refreshing', () => {
     expect(mounted.section().querySelector('[role="log"]')).toBe(shown);
     expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(2);
     expect(mounted.section().textContent).not.toContain('line 2');
+    expect(shown?.closest('.data-panel-content')?.getAttribute('data-greyed')).toBe('true');
+    await act(async () => mounted.port.kindSends[0]?.reject(new PanelRequestError('invalid_request', 'definition gone')));
+    expect(screen.getByRole('alert').textContent).toContain("Couldn't load the newer result: definition gone");
+    expect(mounted.section().querySelector('[role="log"]')).toBe(shown);
+    expect(shown?.closest('.data-panel-content')?.getAttribute('data-greyed')).toBe('true');
+  });
+
+  it.each(['table first', 'Markdown first'])('prepares the actual modules offscreen (%s), then reveals at zero size', async (order) => {
+    const actual = await vi.importActual<typeof lazy>('../../src/renderers/lazy');
+    const tableGate = gate();
+    const markdownGate = gate();
+    const table = vi.mocked(lazy.loadRecordsTable).mockImplementationOnce(async () => {
+      const [factory] = await Promise.all([actual.loadRecordsTable(), tableGate.promise]);
+      return factory;
+    });
+    const markdown = vi.mocked(lazy.renderSource).mockImplementationOnce(async (...args) => {
+      const [sanitized] = await Promise.all([actual.renderSource(...args), markdownGate.promise]);
+      return sanitized;
+    });
+    const mounted = await shownPlugin(resultContent('5'));
+    const old = screen.getByRole('log');
+    const focus = screen.getByRole('button', { name: 'Pause log' });
+    focus.focus();
+    const seen = watch(mounted.section());
+    vi.stubGlobal('ResizeObserver', class {
+      observe() {}
+      disconnect() {}
+    });
+    const height = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(0);
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(0);
+    table.mockClear();
+    markdown.mockClear();
+
+    mounted.rerender(kindEntry('6', HASH_B));
+    await act(async () => mounted.port.resultSends[1]?.resolve(ownResult('6', HASH_A, 'Ada')));
+    expect(mounted.port.kindSends[0]?.hash).toBe(HASH_A);
+    await act(async () => mounted.port.kindSends[0]?.resolve(ownDefinition(preparedTree)));
+    const staging = screen.getByTestId('kind-result-view');
+    const stillPreparing = () => {
+      expect(staging.hasAttribute('hidden')).toBe(true);
+      expect(staging.hasAttribute('inert')).toBe(true);
+      expect(staging.childElementCount).toBe(0);
+      expect(screen.queryByTestId('view-table')).toBeNull();
+      expect(screen.queryByText('Loading Markdown…')).toBeNull();
+      expect(screen.getByRole('log')).toBe(old);
+      expect(document.activeElement).toBe(focus);
+    };
+    stillPreparing();
+    const finishTable = () => act(async () => { tableGate.open(); await table.mock.results[0]?.value; });
+    const finishMarkdown = () => act(async () => { markdownGate.open(); await markdown.mock.results[0]?.value; });
+    const [first, last] = order === 'table first' ? [finishTable, finishMarkdown] : [finishMarkdown, finishTable];
+    await first();
+    stillPreparing();
+    await last();
+
+    expect(screen.getByTestId('kind-result-view')).toBe(staging);
+    expect(staging.dataset.viewPhase).toBe('drawn');
+    expect(staging.hasAttribute('inert')).toBe(false);
+    expect(screen.getByText('Ada', { selector: 'strong' })).toBeTruthy();
+    expect(staging.querySelector('img,[onerror]')).toBeNull();
+    expect(screen.queryByRole('log')).toBeNull();
+    expect(screen.queryByRole('grid')).toBeNull();
+    expectKept(seen, mounted.section(), '[data-testid="view-markdown"]');
+
+    const details = staging.querySelector('details')!;
+    details.open = false;
+    height.mockReturnValue(100);
+    width.mockReturnValue(450);
+    fireEvent(details, new Event('toggle'));
+    expect(screen.queryByRole('grid')).toBeNull();
+    details.open = true;
+    fireEvent(details, new Event('toggle'));
+    expect(screen.getByRole('gridcell').textContent).toBe('Ada');
+    expect(table).toHaveBeenCalledTimes(1);
+    expect(markdown).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses a matching definition only in the live panel session and ignores lookups retired by reconnect or identity', async () => {
+    const mounted = mount(kindEntry('5', HASH_A));
+    const definition = ownDefinition({ node: 'text', value: '/customer' });
+    const { port } = mounted;
+    await act(async () => port.resultSends[0]?.resolve(ownResult('5', HASH_A, 'previous')));
+    await act(async () => port.kindSends[0]?.resolve(definition));
+    const previous = screen.getByText('previous');
+    mounted.rerender(kindEntry('5', HASH_B));
+    expect(screen.getByText('previous')).toBe(previous);
+    expect(port.resultSends).toHaveLength(1);
+    mounted.rerender(kindEntry('6', HASH_B));
+    await act(async () => port.resultSends[1]?.resolve(ownResult('6', HASH_A, 'same definition')));
+    expect(port.kindSends.map(({ hash }) => hash)).toEqual([HASH_A]);
+    expect(screen.getByText('same definition')).toBeTruthy();
+    expect(previous.isConnected).toBe(false);
+
+    mounted.rerender(kindEntry('7', HASH_B));
+    await act(async () => port.resultSends[2]?.resolve(ownResult('7', HASH_B, 'retired lookup')));
+    mounted.rerender(kindEntry('7', HASH_B), 2, { connected: false });
+    expect(screen.getByText('same definition')).toBeTruthy();
+    mounted.rerender(kindEntry('6', HASH_B), 2);
+    await act(async () => port.resultSends[3]?.resolve(ownResult('6', HASH_A, 'new session')));
+    expect(port.kindSends.map(({ hash }) => hash)).toEqual([HASH_A, HASH_B, HASH_A]);
+    await act(async () => port.kindSends[1]?.resolve(definition));
+    expect(screen.queryByText('retired lookup')).toBeNull();
+    expect(screen.getByText('same definition')).toBeTruthy();
+    await act(async () => port.kindSends[2]?.resolve(definition));
+    expect(screen.getByText('new session')).toBeTruthy();
+
+    mounted.rerender(kindEntry('7', HASH_B), 2);
+    await act(async () => port.resultSends[4]?.resolve(ownResult('7', HASH_B, 'retired space')));
+    const other = { hostId: 'host-2' as HostId, space: '/other' };
+    mounted.rerender(kindEntry('7', HASH_B), 2, other);
+    expect(screen.queryByText('new session')).toBeNull();
+    await act(async () => port.resultSends[5]?.resolve({
+      ...ownResult('7', HASH_B, 'other space'), space: other.space,
+    }));
+    expect(port.kindSends[4]).toMatchObject({ hostId: other.hostId, hash: HASH_B });
+    await act(async () => port.kindSends[4]?.resolve(definition));
+    await act(async () => port.kindSends[3]?.resolve(definition));
+    expect(screen.queryByText('retired space')).toBeNull();
+    expect(screen.getByText('other space')).toBeTruthy();
+  });
+
+  it('keeps the grey kind draw on current Step 3 failure and discards superseded preparation', async () => {
+    const actual = await vi.importActual<typeof lazy>('../../src/renderers/lazy');
+    const superseded = gate();
+    const markdown = vi.mocked(lazy.renderSource).mockImplementationOnce(async (...args) => {
+      const [sanitized] = await Promise.all([actual.renderSource(...args), superseded.promise]);
+      return sanitized;
+    });
+    markdown.mockClear();
+    const mounted = mount(kindEntry('5', HASH_A));
+    const { port } = mounted;
+    await act(async () => port.resultSends[0]?.resolve(ownResult('5', HASH_A, 'old customer')));
+    await act(async () => port.kindSends[0]?.resolve(ownDefinition({ node: 'text', value: '/customer' })));
+    const old = screen.getByTestId('kind-result-view');
+    const age = mounted.section().querySelector('.data-panel-detail')?.textContent;
+
+    mounted.rerender(kindEntry('6', HASH_B));
+    await act(async () => port.resultSends[1]?.resolve(ownResult('6', HASH_B, 'obsolete customer')));
+    await act(async () => port.kindSends[1]?.resolve(ownDefinition({ node: 'markdown', value: '/customer' })));
+    const obsolete = screen.getAllByTestId('kind-result-view').find((node) => node !== old);
+    expect(obsolete?.dataset.viewPhase).toBe('preparing');
+    expect(old.dataset.greyed).toBe('true');
+    expect(mounted.section().querySelector('.data-panel-detail')?.textContent).toBe(age);
+
+    mounted.rerender(kindEntry('7', HASH_B));
+    expect(obsolete?.isConnected).toBe(false);
+    await act(async () => port.resultSends[2]?.resolve(ownResult('7', HASH_B, 'x'.repeat(204_801))));
+    await act(async () => port.kindSends[2]?.resolve(ownDefinition({ node: 'markdown', value: '/customer' })));
+    expect((await screen.findByRole('alert')).textContent).toContain('Step 3 /text: Markdown: The source is larger');
+    await act(async () => { superseded.open(); await markdown.mock.results[0]?.value; });
+    expect(screen.getByTestId('kind-result-view')).toBe(old);
+    expect(old.textContent).toBe('old customer');
+    expect(old.dataset.greyed).toBe('true');
+
+    mounted.rerender(pluginEntry('5', {
+      state: 'failed',
+      error: {
+        code: 'kind_missing', message: 'This panel fills jira/customers@1: kind no longer installed',
+        line: null, column: null, snippet: null,
+      },
+      announce: { mark: 'failed', asOfMs: NOW - 600_000, recordsCapped: true },
+    }));
+    expect(screen.getByText('Kind missing')).toBeTruthy();
+    expect(screen.getByText(/kind no longer installed/)).toBeTruthy();
+    expect(screen.getByTestId('kind-result-view')).toBe(old);
+    expect(old.dataset.greyed).toBe('true');
+    expect(mounted.section().querySelector('.data-panel-detail')?.textContent).toBe(age);
+    expect(screen.queryByText(/Showing the first/)).toBeNull();
+    expect(port.kindSends).toHaveLength(3);
+
+    mounted.rerender(pluginEntry(null));
+    expect(screen.queryByTestId('kind-result-view')).toBeNull();
   });
 
   it('a_refresh_keeps_focus_on_the_log_scroller_and_never_takes_it_from_outside', async () => {

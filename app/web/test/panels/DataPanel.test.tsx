@@ -1,7 +1,7 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
-import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
+import { DataPanel, type DataPanelProps, type DrawRecords } from '../../src/panels/DataPanel';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { PanelRequestError } from '../../src/model/panels';
@@ -16,8 +16,13 @@ import type {
   ResultAnnouncement,
 } from '../../src/model/panels';
 import { parseDescriptor, parseResult } from '../../src/model/records';
+import type { RenderOutcome } from '../../src/model/render';
+import * as lazy from '../../src/renderers/lazy';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
+const KIND_HASH = 'a1'.repeat(32);
+
+vi.mock(import('../../src/renderers/lazy'), { spy: true });
 
 function descriptor(recordType = 'combine/log@1') {
   const parsed = parseDescriptor({ record_type: recordType });
@@ -175,7 +180,12 @@ function mount(entry: PanelEntry, overrides: Partial<DataPanelProps> = {}) {
 
 const state = (section: HTMLElement) => section.getAttribute('data-view-state');
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.mocked(lazy.renderSource).mockReset();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 describe('DataPanel', () => {
   it('draws_a_plugin_result_by_record_type', async () => {
@@ -365,6 +375,154 @@ describe('DataPanel', () => {
     expect(port.resultSends).toHaveLength(1);
   });
 
+  describe('a kind View', () => {
+    const fill = { plugin: { kind: { id: 'jira/customer', hash: KIND_HASH } } };
+
+    it.each(['log', 'chart'])('rejects a %s View at Step 2 instead of drawing the registry default', async (node) => {
+      const draw = vi.fn<DrawRecords>();
+      const { port, section } = mount(pluginEntry('5', fill), { draw });
+      await act(async () => port.resultSends[0]?.resolve({ ...resultContent('5'), kindHash: KIND_HASH }));
+      await act(async () => port.kindSends[0]?.resolve({ record: 'combine/log@1', view: { node } }));
+      expect(screen.getByRole('alert').textContent).toContain(`Step 2 /node: the view at /node names ${node}`);
+      expect(state(section())).toBe('render-failed');
+      expect(draw).not.toHaveBeenCalled();
+      expect(screen.queryByRole('log')).toBeNull();
+    });
+
+    it('reports a rejected table factory as Step 3 with no legacy fallback', async () => {
+      vi.mocked(lazy.loadRecordsTable).mockRejectedValueOnce(new Error('module unavailable'));
+      const draw = vi.fn<DrawRecords>();
+      const { port, section } = mount(pluginEntry('5', fill), { draw });
+      await act(async () => port.resultSends[0]?.resolve({ ...resultContent('5'), kindHash: KIND_HASH }));
+      await act(async () => port.kindSends[0]?.resolve({
+        record: 'combine/log@1',
+        view: { node: 'table', columns: [{ label: 'Message', cell: { node: 'text', value: '/text' } }] },
+      }));
+      expect((await screen.findByRole('alert')).textContent).toContain('Step 3 "" (root): The records table renderer is not available.');
+      expect(state(section())).toBe('render-failed');
+      expect(draw).not.toHaveBeenCalled();
+    });
+
+    it('reports a failed relative binding as Step 2 at the result pointer', async () => {
+      const { port, section } = mount(pluginEntry('5', fill));
+      await act(async () => port.resultSends[0]?.resolve({ ...resultContent('5'), kindHash: KIND_HASH }));
+      await act(async () => port.kindSends[0]?.resolve({
+        record: 'combine/log@1', view: { node: 'time', value: '/text' },
+      }));
+      expect(screen.getByRole('alert').textContent).toContain('Step 2 /0/text: the result at /0/text must be an RFC 3339 time');
+      expect(state(section())).toBe('render-failed');
+      expect(screen.queryByRole('log')).toBeNull();
+    });
+
+    it.each([
+      ['own schema', { type: 'object' }, 'jira/log@1'],
+      ['no shipped renderer', 'combine/detail@1', 'combine/detail@1'],
+    ] as const)('uses no default for an empty View with %s', async (_label, record, recordType) => {
+      const draw = vi.fn<DrawRecords>();
+      const { port, section } = mount(pluginEntry('5', fill), { draw });
+      await act(async () => port.resultSends[0]?.resolve({ ...resultContent('5', 2, [], recordType), kindHash: KIND_HASH }));
+      await act(async () => port.kindSends[0]?.resolve({ record, view: {} }));
+      expect(screen.getByText('This kind has no default renderer.')).toBeTruthy();
+      expect(state(section())).toBe('current');
+      expect(draw).not.toHaveBeenCalled();
+    });
+
+    it('updates the live table and sanitized Markdown on shared second and minute ticks without reopening the draw', async () => {
+      const actual = await vi.importActual<typeof lazy>('../../src/renderers/lazy');
+      const tableAsset = actual.loadRecordsTable();
+      const renderMarkdown = vi.mocked(lazy.renderSource);
+      renderMarkdown.mockClear();
+      const pending = new Map<string, (outcome: RenderOutcome) => void>();
+      renderMarkdown.mockImplementation(async (renderer, source) => {
+        if (source.includes('1 min ago') || source.includes('2 min ago') || source.includes('3 min ago')) {
+          return new Promise((resolve) => pending.set(source, resolve));
+        }
+        return actual.renderSource(renderer, source);
+      });
+      await tableAsset;
+
+      vi.useFakeTimers();
+      vi.setSystemTime(58_500);
+      vi.stubGlobal('ResizeObserver', class {
+        observe() {}
+        disconnect() {}
+      });
+      vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(140);
+      vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(600);
+      const { port, section } = mount(pluginEntry('5', fill));
+      const result = parseResult([{ at: 0, customer: 'Ada' }])!;
+      await act(async () => port.resultSends[0]?.resolve({
+        ...resultContent('5', 1, [], 'jira/customer@1'), result, kindHash: KIND_HASH,
+      }));
+      await act(async () => port.kindSends[0]?.resolve({
+        record: { type: 'object' },
+        view: { node: 'stack', children: [
+          { node: 'table', columns: [
+            { label: 'Customer', cell: { node: 'text', value: '/customer' }, filter: true },
+            { label: 'Age', cell: { node: 'time', value: '/at' } },
+          ] },
+          { node: 'markdown', value: '**Seen {/at:relative}**' },
+        ] },
+      }));
+      await act(async () => { await renderMarkdown.mock.results[0]?.value; });
+      const drawn = screen.getByTestId('kind-result-view');
+      const grid = screen.getByRole('grid');
+      const ageCell = within(grid).getAllByRole('gridcell')[1]!;
+      expect(ageCell.textContent).toBe('just now');
+      expect(screen.getByText('Seen just now')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Filter Customer' }));
+      const dialog = screen.getByRole('dialog');
+      const search = within(dialog).getByRole('searchbox');
+      search.focus();
+      fireEvent.input(search, { target: { value: 'Ada' } });
+
+      const stable = () => {
+        expect(screen.getByTestId('kind-result-view')).toBe(drawn);
+        expect(drawn.dataset.viewPhase).toBe('drawn');
+        expect(screen.getByRole('grid')).toBe(grid);
+        expect(screen.getByRole('dialog')).toBe(dialog);
+        expect(document.activeElement).toBe(search);
+        expect(state(section())).toBe('current');
+        expect(port.resultSends).toHaveLength(1);
+        expect(port.kindSends).toHaveLength(1);
+      };
+      const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await advance(500);
+      expect(renderMarkdown.mock.calls).toEqual([['markdown', '**Seen just now**']]);
+      expect(ageCell.textContent).toBe('just now');
+      await advance(1_000);
+      expect(within(grid).getAllByRole('gridcell')[1]?.textContent).toBe('1 min ago');
+      expect(screen.getByText('Loading Markdown…')).toBeTruthy();
+      stable();
+
+      await advance(60_000);
+      expect(within(grid).getAllByRole('gridcell')[1]?.textContent).toBe('2 min ago');
+      const stale = await actual.renderSource('markdown', '**Obsolete batch**');
+      await act(() => pending.get('**Seen 1 min ago**')?.(stale));
+      expect(screen.queryByText('Obsolete batch')).toBeNull();
+      expect(screen.getByText('Loading Markdown…')).toBeTruthy();
+      const fresh = await actual.renderSource('markdown', '**Seen 2 min ago**');
+      await act(() => pending.get('**Seen 2 min ago**')?.(fresh));
+      expect(screen.getByText('Seen 2 min ago')).toBeTruthy();
+      stable();
+
+      await advance(60_000);
+      await act(() => pending.get('**Seen 3 min ago**')?.({ ok: false, error: { message: 'sanitizer refused' } }));
+      expect(screen.getByRole('alert').textContent).toContain('Step 3/children/1/text: Markdown: sanitizer refused');
+      expect(within(grid).getAllByRole('gridcell')[1]?.textContent).toBe('3 min ago');
+      stable();
+
+      await advance(60_000);
+      await act(async () => { await renderMarkdown.mock.results.at(-1)?.value; });
+      expect(screen.getByText('Seen 4 min ago')).toBeTruthy();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(renderMarkdown.mock.calls.map(([, source]) => source)).toEqual([
+        '**Seen just now**', '**Seen 1 min ago**', '**Seen 2 min ago**', '**Seen 3 min ago**', '**Seen 4 min ago**',
+      ]);
+      stable();
+    });
+  });
+
   it('draws a static records panel and reports the render', async () => {
     const entry: PanelEntry = { kind: 'listed', summary: staticSummary('3') };
     const { port, section } = mount(entry);
@@ -410,6 +568,20 @@ describe('DataPanel', () => {
       expect(mounted.section().querySelector('.records-log')).toBe(log);
       expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(2);
       expect(toggle(mounted.section()).getAttribute('aria-label')).toBe('Resume log, 3 new lines');
+    });
+
+    it('can resume the last held log while the next result is still being fetched', async () => {
+      const mounted = await shownLog(2);
+      fireEvent.click(screen.getByRole('button', { name: 'Pause log' }));
+      mounted.rerender(pluginEntry('6'));
+      await act(async () => mounted.port.resultSends[1]?.resolve(resultContent('6', 3)));
+      await screen.findByRole('button', { name: 'Resume log, 1 new line' });
+      mounted.rerender(pluginEntry('7'));
+      fireEvent.click(screen.getByRole('button', { name: 'Resume log, 1 new line' }));
+      expect(screen.getByText('line 2')).toBeTruthy();
+      expect(screen.getByText(/loading newer/)).toBeTruthy();
+      await act(async () => mounted.port.resultSends[2]?.resolve(resultContent('7', 4)));
+      expect(await screen.findByText('line 3')).toBeTruthy();
     });
 
     it('holds_a_new_result_while_paused_by_scrolling', async () => {
@@ -571,6 +743,61 @@ describe('DataPanel', () => {
       expect(section().textContent).toContain('new 2');
       expect(section().textContent).toContain('2 lines dropped');
       expect(port.resultSends).toHaveLength(1);
+    });
+
+    it('buffers until a matching exact empty View selects Log and keeps pause and append controls', async () => {
+      const { port, section } = mount(pluginEntry('5'));
+      const append = (from: string, count: number) => act(() => port.emitAppend(
+        HOST, '/work', 'p', '5' as DecimalU64, from as DecimalU64, records(Number(from), count),
+      ));
+      await act(async () => port.resultSends[0]?.resolve({ ...resultContent('5'), kindHash: KIND_HASH }));
+      append('0', 3);
+      expect(screen.queryByRole('log')).toBeNull();
+      await act(async () => port.kindSends[0]?.resolve({ record: 'combine/log@1', view: {} }));
+      await screen.findByRole('log');
+      expect(lineCount(section())).toBe(5);
+      fireEvent.click(screen.getByRole('button', { name: 'Pause log' }));
+      append('3', 1);
+      expect(lineCount(section())).toBe(5);
+      fireEvent.click(screen.getByRole('button', { name: 'Resume log, 1 new line' }));
+      expect(lineCount(section())).toBe(6);
+      expect(port.resultSends).toHaveLength(1);
+    });
+
+    it('resyncs a nonempty View by exact base, ignores duplicates, and rejects a new hash for the same ID', async () => {
+      const { port } = mount(pluginEntry('5'));
+      const append = (resultId: string, from: string, text: string) => act(() => port.emitAppend(
+        HOST, '/work', 'p', resultId as DecimalU64, from as DecimalU64, [{ text }],
+      ));
+      const base = { ...resultContent('5'), kindHash: KIND_HASH };
+      await act(async () => port.resultSends[0]?.resolve(base));
+      await act(async () => port.kindSends[0]?.resolve({
+        record: 'combine/log@1', view: { node: 'list', item: { node: 'text', value: '/text' } },
+      }));
+      const first = screen.getByTestId('kind-result-view');
+      expect(screen.queryByRole('log')).toBeNull();
+      append('6', '0', 'not our result');
+      expect(port.resultSends).toHaveLength(1);
+      append('5', '0', 'no direct append');
+      expect(port.resultSends[1]?.resultId).toBe('5');
+      expect(screen.queryByText('no direct append')).toBeNull();
+      await act(async () => port.resultSends[1]?.resolve(base));
+      expect(screen.getByTestId('kind-result-view')).toBe(first);
+
+      append('5', '0', 'still no direct append');
+      const advanced = { ...base, result: logResult(3), appended: '1' as DecimalU64 };
+      await act(async () => port.resultSends[2]?.resolve(advanced));
+      expect(screen.getByText('line 2')).toBeTruthy();
+      expect(port.kindSends).toHaveLength(1);
+      const second = screen.getByTestId('kind-result-view');
+      append('5', '0', 'duplicate');
+      expect(port.resultSends).toHaveLength(3);
+      append('5', '1', 'new tail');
+      await act(async () => port.resultSends[3]?.resolve({ ...advanced, kindHash: 'b2'.repeat(32) }));
+      expect(screen.getByRole('alert').textContent).toContain('The kind of this result changed.');
+      expect(second.dataset.greyed).toBe('true');
+      expect(screen.getByTestId('kind-result-view')).toBe(second);
+      expect(port.kindSends).toHaveLength(1);
     });
 
     it('ignores_an_append_for_another_panel_or_result', async () => {

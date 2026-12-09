@@ -35,7 +35,7 @@ export function useMarkdown(inputs: readonly MarkdownInput[]): BatchResult | nul
   return settled?.batch === batch ? settled.result : null;
 }
 
-export function Markdown({ fragment }: { fragment?: DocumentFragment }) {
+export function Markdown({ fragment, pending }: { fragment?: DocumentFragment; pending: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const host = ref.current;
@@ -47,7 +47,7 @@ export function Markdown({ fragment }: { fragment?: DocumentFragment }) {
   return (
     <div className="combine-view__markdown" data-testid="view-markdown">
       <div ref={ref} />
-      {fragment === undefined && <p role="status">Loading Markdown…</p>}
+      {fragment === undefined && pending && <p role="status">Loading Markdown…</p>}
     </div>
   );
 }

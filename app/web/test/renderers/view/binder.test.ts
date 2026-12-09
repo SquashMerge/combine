@@ -146,6 +146,28 @@ describe('conformance fixtures', () => {
   });
 });
 
+describe('opt-in relative clock observation', () => {
+  type ClockFixture = { name: string; view: unknown; records: unknown[] } &
+    ({ relativeUntilMs: number | null } | { errorPointer: string });
+  const cases = JSON.parse(
+    readFileSync(resolve(import.meta.dirname, '../../fixtures/binder-relative-clock.json'), 'utf8'),
+  ) as ClockFixture[];
+
+  it.each(cases)('$name', (fixture) => {
+    const { view, records } = fixture;
+    const inputs = { now_ms: 250, zone: 0 };
+    const legacy = bindView(view, records, inputs);
+    const observed = bindView(view, records, inputs, true);
+    if ('errorPointer' in fixture) {
+      expect(observed).toMatchObject({ ok: false, errors: [{ pointer: fixture.errorPointer }] });
+      expect(observed).toEqual(legacy);
+    } else {
+      expect(legacy.ok).toBe(true);
+      expect(observed).toEqual({ ...legacy, relativeUntilMs: fixture.relativeUntilMs });
+    }
+  });
+});
+
 describe('bound values are text', () => {
   afterEach(() => {
     vi.useRealTimers();
