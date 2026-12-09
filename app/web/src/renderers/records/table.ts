@@ -780,7 +780,7 @@ export function drawTable(
     return node;
   }
 
-  function paint(force: boolean): void {
+  function paint(force: boolean, restoreFocus = true): void {
     if (inactive()) return;
     const [from, to] = visibleRange();
     const pinned = pendingClick === undefined ? -1 : orderedKeys.indexOf(pendingClick.rowId);
@@ -808,7 +808,7 @@ export function drawTable(
     rowNodes = next;
     if (collection === undefined) place(nodes);
     else place(nodes, body, nodes.find((node) => node.contains(focused)) ?? null);
-    if (!hadFocus || inactive()) return;
+    if (!restoreFocus || !hadFocus || inactive()) return;
     if (collection !== undefined && (body.contains(focused) || document.activeElement !== document.body)) return;
     // With no row left to hold it, the focus goes to the free-text box, still inside the table.
     if (order.length > 0) focusActive();
@@ -1048,7 +1048,8 @@ export function drawTable(
     // Dispatch can synchronously replace or hide this draw.
     const current = currentSite(node);
     if (current?.row !== site.row || current.rowId !== site.rowId || !viewElementIsLive(node)) {
-      if (!controlsInactive()) paint(false);
+      // Retire a painted click pin even if this draw can no longer take focus or handle scroll.
+      paint(false, false);
       return;
     }
     collection.typeAhead.reset();

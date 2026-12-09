@@ -858,6 +858,69 @@ it('does not revive or focus a row filtered out during its click dispatch', asyn
   expect(document.activeElement).toBe(previous);
 });
 
+it.each(['disabled', 'inert'])('retires a painted click pin when dispatch leaves the table %s', async (blocker) => {
+  viewport();
+  const first = 15;
+  const last = 99;
+  const view = {
+    ...table([text('Item', '/name')]),
+    on: { click: [{ type: 'select', value: '/value' }] },
+  };
+  const records = Array.from({ length: 100 }, (_, i) => ({
+    name: `item ${i}`, value: i === first || i === last ? 'shared' : String(i),
+  }));
+  let enabled = true;
+  const send = vi.fn<(request: ViewGestureRequest) => void>();
+  const draw = (held?: string) => (
+    <>
+      <button type="button">Outside</button>
+      {interactive(view, records, {
+        enabled: () => enabled, send, selection: { pointer: '/value', held, canClear: () => false },
+      })}
+    </>
+  );
+  const { rerender } = render(draw());
+  const tableGrid = await screen.findByRole('grid');
+  const paintedRows = () => within(tableGrid).getAllByTestId('view-table-row');
+  const tableScroller = scroller();
+  scroll((last - 1) * 28);
+  const previous = activeRow();
+  const clicked = screen.getByRole('row', { name: `item ${last}` });
+  expect(Number.parseFloat(clicked.style.top) - tableScroller.scrollTop).toBe(28);
+  expect(clicked.tabIndex).toBe(-1);
+  const outside = screen.getByRole('button', { name: 'Outside' });
+  outside.focus();
+  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+  let revealedRows: HTMLElement[] = [];
+  send.mockImplementationOnce(() => {
+    flushSync(() => rerender(draw('shared')));
+    expect(tableScroller.scrollTop).toBe(first * 28);
+    revealedRows = paintedRows();
+    expect(revealedRows).toHaveLength(25); // Window, old active row and temporary click pin.
+    expect(revealedRows).toContain(previous);
+    expect(revealedRows).toContain(clicked);
+    expect(clicked.tabIndex).toBe(-1);
+    if (blocker === 'disabled') enabled = false;
+    else screen.getByTestId('view-table').setAttribute('inert', '');
+  });
+
+  expect(fireEvent.click(clicked)).toBe(false);
+  expect(send).toHaveBeenCalledExactlyOnceWith({
+    kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'select', value: `/${last}/value` }],
+  });
+  expect(clicked.isConnected).toBe(false);
+  expect(focus).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(outside);
+  expect(tableGrid.isConnected).toBe(true);
+  expect(tableScroller.scrollTop).toBe(first * 28);
+  const settled = paintedRows();
+  expect(settled).toHaveLength(24); // Window plus one active row, with no later scroll or resize.
+  expect(settled).toEqual(revealedRows.filter((row) => row !== clicked));
+  expect(settled.filter((row) => row.tabIndex === 0)).toEqual([previous]);
+  expect(settled.filter((row) => row.getAttribute('aria-selected') === 'true').map((row) => row.textContent))
+    .toEqual([`item ${first}`]);
+});
+
 it('pins the focused descendant through a reordered paint, manual scroll and resize', async () => {
   const box = viewport();
   const interaction = gestures();
