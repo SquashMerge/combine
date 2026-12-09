@@ -3,7 +3,7 @@ import type { TableSession } from '../model/tableSession';
 import type { RenderOutcome, Renderer, RendererName } from '../model/render';
 import type { RecordsDescriptor, RecordsResult } from '../model/records';
 import { failure, failureFrom } from './outcome';
-import type { renderRecords as drawRecords } from './records/render';
+import type { drawViewTable, renderRecords as drawRecords } from './records/render';
 
 export const RECORDS_THROUGH_DATA_PANEL = 'records panels draw through the data panel';
 
@@ -45,6 +45,15 @@ interface RecordsOptions {
   table?: TableSession<DocumentFragment>;
 }
 
+const loadRecords = () => import('./records/render');
+
+export type RecordsTableFactory = typeof drawViewTable;
+
+/** Loads the table factory and its stylesheet through the records entry. */
+export async function loadRecordsTable(): Promise<RecordsTableFactory> {
+  return (await loadRecords()).drawViewTable;
+}
+
 /** Draws a records result, loading the records renderer on first use. Never rejects. */
 export async function renderRecords(
   descriptor: RecordsDescriptor,
@@ -53,7 +62,7 @@ export async function renderRecords(
 ): Promise<RenderOutcome> {
   let draw: typeof drawRecords;
   try {
-    draw = (await import('./records/render')).renderRecords;
+    draw = (await loadRecords()).renderRecords;
   } catch {
     return failure(NOT_AVAILABLE.records);
   }

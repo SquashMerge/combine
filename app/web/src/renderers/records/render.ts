@@ -7,13 +7,16 @@ import {
   tableColumns,
   tableRow,
   viewKind,
+  type Column,
   type RecordsDescriptor,
   type RecordsResult,
+  type TableRow,
 } from '../../model/records';
-import { failure, failureFrom, wrapFragment } from '../outcome';
+import { failure, failureFrom } from '../outcome';
 import { drawChart } from './chart';
 import { drawLog } from './log';
 import { drawTable } from './table';
+import type { LiveTable, ViewTableOptions } from './table';
 import './records.css';
 
 interface RecordsOptions {
@@ -24,6 +27,23 @@ interface RecordsOptions {
   logPause?: LogPause<DocumentFragment>;
   /** Where a table's view state and live table live, so they outlast this drawing. */
   table?: TableSession<DocumentFragment>;
+}
+
+function wrapRecords(content: HTMLElement): HTMLElement {
+  const root = document.createElement('div');
+  root.className = 'combine-records';
+  root.append(content);
+  return root;
+}
+
+/** Draws a table with local controls inside the ordinary records sizing wrapper. */
+export function drawViewTable(
+  columns: readonly Column[],
+  rows: readonly TableRow[],
+  options: ViewTableOptions,
+): { root: HTMLElement; live: LiveTable } {
+  const live = drawTable(columns, rows, options);
+  return { root: wrapRecords(live.root), live };
 }
 
 /** Draws a result by its record type: Table, Log or Chart. Every string is drawn as text. */
@@ -56,9 +76,8 @@ export async function renderRecords(
       case null:
         return failure(`Records of type ${displayCell(descriptor.recordType)} can't be drawn.`);
     }
-    const fragment = document.createDocumentFragment();
-    fragment.append(content);
-    const wrapped = wrapFragment('combine-records', fragment);
+    const wrapped = document.createDocumentFragment();
+    wrapped.append(wrapRecords(content));
     options.logPause?.bind(wrapped);
     options.table?.bind(wrapped);
     return { ok: true, fragment: wrapped };
