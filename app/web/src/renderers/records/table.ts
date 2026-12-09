@@ -330,6 +330,10 @@ export function drawTable(
     const focused = (rebuild || presentation !== undefined) && head.contains(activeElement)
       ? activeElement?.getAttribute('data-focus-id') ?? null
       : null;
+    // A replacement at the same ordinal can reuse the focus ID, but not its focus.
+    const retiredFocus = focused !== null && removed !== undefined && headers.some(
+      ({ column, node }) => removed.has(column.id) && node.contains(activeElement),
+    );
     if (rebuild) buildHeaders(removed);
     if (!rebuild || removed?.size) {
       headers.forEach((header, i) => {
@@ -350,7 +354,7 @@ export function drawTable(
       }
     }
     if (focused !== null) {
-      const control = [...head.querySelectorAll<HTMLElement>('[data-focus-id]')].find(
+      const control = retiredFocus ? undefined : [...head.querySelectorAll<HTMLElement>('[data-focus-id]')].find(
         (node) => node.dataset.focusId === focused && node.tabIndex >= 0,
       );
       if (control !== undefined) {
