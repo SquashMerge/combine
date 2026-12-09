@@ -166,7 +166,9 @@ describe('a plugin panel', () => {
       { kind: 'fetched', token: 1, content: resultContent('5') },
       { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } },
     );
-    const refresh = run(first.state, sync(pluginEntry('6')));
+    const refresh = run(first.state, sync(pluginEntry('6', {
+      plugin: { kind: { id: 'jira/issues', hash: 'cd'.repeat(32) } },
+    })));
     const candidate = resultContent('6');
     const unmatched = run(refresh.state, {
       kind: 'fetched',
@@ -174,8 +176,8 @@ describe('a plugin panel', () => {
       content: { ...candidate, kindHash: 'ab'.repeat(32) },
     });
 
-    // The list currently names no kind. The exact result still must not draw as an ordinary log.
-    expect(kinds(unmatched.effects)).not.toContain('render');
+    // The current fill differs. The exact result's own hash is the only lookup key.
+    expect(unmatched.effects).toEqual([{ kind: 'fetchKind', token: 3, hash: 'ab'.repeat(32) }]);
     expect(unmatched.state.plugin.drawn).toBe(first.state.plugin.drawn);
   });
 
@@ -520,12 +522,12 @@ describe('appends to a log panel', () => {
       initialState(),
       sync(pluginEntry('5')),
       { kind: 'fetched', token: 1, content: resultContent('5') },
-      append('5', 0, lines(0, 3)),
+      append('5', 0, lines(0, 3), '4'),
     );
     expect(rendering.effects.map((e) => e.kind)).toEqual(['fetchResult', 'render']);
     const held = run(rendering.state, { kind: 'held', token: 2 });
-    expect(held.effects).toEqual([{ kind: 'append', resultId: '5', records: lines(0, 3), linesDropped: '0' }]);
-    expect(held.state.held?.plugin?.drawn?.appended).toBe('3');
+    expect(held.effects).toEqual([{ kind: 'append', resultId: '5', records: lines(0, 3) }]);
+    expect(held.state.held?.plugin?.drawn).toMatchObject({ appended: '3', linesDropped: '4' });
   });
 
   it('keeps at most 5,000 buffered records, the oldest batches out', () => {

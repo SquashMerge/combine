@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
 import { type PanelEntry, PanelRequestError } from '../model/panels';
@@ -8,12 +8,14 @@ import type { RenderOutcome } from '../model/render';
 import { TABLE_VIEW_SAVE_MS, TableSession } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
+import { KindResultView } from './KindResultView';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph } from './StateGlyph';
 import {
   type DataState,
   type Effect,
   type Input,
+  type PreparedView,
   decide,
   initialState,
 } from './dataPanelMachine';
@@ -65,10 +67,14 @@ const NO_RECORDS = "The host sent no records for this panel.";
 
 /**
  * Draws a records panel, plugin or static: a header saying in a glyph and a word what state it is
- * in, then its result as a table, a log or a chart. `hostId`, `space` and `panelId` are fixed for
- * its lifetime: key it by `${hostId}/${space}/${panelId}`.
+ * in, then its kind View or default records renderer. Each panel identity owns its requests and
+ * the lifetime of its draws.
  */
-export function DataPanel({
+export function DataPanel(props: DataPanelProps) {
+  return <DataPanelInstance key={JSON.stringify([props.hostId, props.space, props.panelId])} {...props} />;
+}
+
+function DataPanelInstance({
   hostId,
   space,
   panelId,
@@ -121,8 +127,9 @@ export function DataPanel({
 
   const dispatch = useCallback((input: Input): void => {
     const decision = decide(current.current, input);
+    if (decision.state === current.current && decision.effects.length === 0) return;
     current.current = decision.state;
-    setState(decision.state);
+    if (input.kind !== 'unmount') setState(decision.state);
     for (const effect of decision.effects) run(effect);
 
     /**
@@ -175,12 +182,30 @@ export function DataPanel({
         case 'fetchResult':
           port.fetchResult(hostId, space, panelId, effect.resultId, effect.urgent).then(
             (fetched) => {
-              if ('linesDropped' in fetched) logPause.current?.setLinesDropped(Number(fetched.linesDropped));
-              dispatch({ kind: 'fetched', token: effect.token, content: fetched });
+              if (fetched.space !== space || fetched.panel !== panelId) {
+                failed(effect.token)(new Error('The result reply did not match the requested panel.'));
+              } else {
+                dispatch({ kind: 'fetched', token: effect.token, content: fetched });
+              }
             },
             failed(effect.token),
           );
           return;
+        case 'fetchKind':
+          port.fetchKind(hostId, effect.hash).then(
+            (definition) => dispatch({ kind: 'kindFetched', token: effect.token, hash: effect.hash, definition }),
+            failed(effect.token),
+          );
+          return;
+        case 'noDefault': {
+          const fragment = document.createDocumentFragment();
+          const notice = document.createElement('p');
+          notice.className = 'data-panel-status';
+          notice.textContent = 'This kind has no default renderer.';
+          fragment.append(notice);
+          dispatch({ kind: 'rendered', token: effect.token, outcome: { ok: true, fragment } });
+          return;
+        }
         case 'render': {
           const { descriptor, result, stream } = effect;
           const drawn =
@@ -193,6 +218,8 @@ export function DataPanel({
                   ...(tables.current === null ? {} : { table: tables.current }),
                 });
           void drawn.then((outcome) => {
+            if (current.current.plugin.rendering?.token !== effect.token &&
+                current.current.view.rendering?.token !== effect.token) return;
             const presented = (): void => dispatch({ kind: 'rendered', token: effect.token, outcome });
             if (outcome.ok) {
               logPause.current?.stamp(
@@ -212,7 +239,7 @@ export function DataPanel({
         }
         case 'append':
           logPause.current?.append(Number(effect.resultId), effect.records);
-          logPause.current?.setLinesDropped(Number(effect.linesDropped));
+          if (effect.linesDropped !== undefined) logPause.current?.setLinesDropped(Number(effect.linesDropped));
           return;
         case 'report':
           port
@@ -241,6 +268,7 @@ export function DataPanel({
             return;
           }
           logPause.current?.arrive(effect.fragment);
+          if (effect.linesDropped !== undefined) logPause.current?.setLinesDropped(Number(effect.linesDropped));
           if (tables.current?.present(effect.fragment) === true) return;
           replaceContent(effect.fragment);
         }
@@ -248,18 +276,23 @@ export function DataPanel({
     }
   }, []);
 
+  const prepared = useCallback((token: number, outcome: PreparedView) => {
+    dispatch({ kind: 'prepared', token, outcome });
+  }, [dispatch]);
+
   useEffect(() => {
     resync.current = () => dispatch({ kind: 'resync' });
   }, [dispatch]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!connected) return;
     let unsubscribe: (() => void) | null = null;
     let closed = false;
     port
       .onPanelsEvent((event) => {
-        if (event.kind !== 'append' || event.hostId !== hostId || event.space !== space || event.panel !== panelId) {
-          return;
-        }
+        if (closed || current.current.session !== session || event.hostId !== hostId) return;
+        if (event.kind === 'disconnected') dispatch({ kind: 'disconnected' });
+        if (event.kind !== 'append' || event.space !== space || event.panel !== panelId) return;
         dispatch({
           kind: 'append',
           resultId: event.resultId,
@@ -279,9 +312,9 @@ export function DataPanel({
       closed = true;
       unsubscribe?.();
     };
-  }, [dispatch, port, hostId, space, panelId]);
+  }, [dispatch, port, hostId, space, panelId, session, connected]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     dispatch({ kind: 'sync', entry, session, connected, focused });
   }, [dispatch, entry, session, connected, focused]);
 
@@ -289,7 +322,7 @@ export function DataPanel({
     if (storedTable !== undefined) tables.current?.seed(storedTable);
   }, [storedTable]);
 
-  useEffect(
+  useLayoutEffect(
     () => () => {
       dispatch({ kind: 'unmount' });
       // Clearing closes an open Columns popover, which keeps a column name being typed; the flush saves it.
@@ -307,6 +340,15 @@ export function DataPanel({
   }, [onShownRevision, shownRevision]);
 
   const view = dataView(state, entry, panelId, nowMs);
+  const shown = state.plugin.drawn?.view;
+  const rendering = state.plugin.rendering;
+  // Child readiness runs before our layout sync. Do not commit a candidate for the previous
+  // announcement or session, even if its last asset settled in this very render.
+  const preparing = connected && entry.kind === 'listed' && entry.summary.state !== 'untrusted' &&
+    rendering?.drawn.session === session && entry.summary.plugin?.announcement?.resultId === rendering.resultId
+    ? rendering.preparing
+    : undefined;
+  const views = [shown, preparing].flatMap((draw) => draw == null ? [] : [draw]);
   return (
     <section className="data-panel" data-panel-id={panelId} data-view-state={view.state}>
       {view.word !== null && (
@@ -355,11 +397,21 @@ export function DataPanel({
           {notice}
         </p>
       ))}
+      {views.map((draw) => (
+        <KindResultView
+          key={draw.token}
+          draw={draw}
+          preparing={draw === preparing}
+          visible={draw === shown && view.content}
+          greyed={draw === shown && view.greyed}
+          onPrepared={prepared}
+        />
+      ))}
       <div
-        className="data-panel-content"
+        className={shown == null ? 'data-panel-content' : undefined}
         ref={content}
-        hidden={!view.content}
-        data-greyed={view.greyed ? 'true' : undefined}
+        hidden={shown != null || !view.content}
+        data-greyed={shown == null && view.greyed ? 'true' : undefined}
       />
     </section>
   );
