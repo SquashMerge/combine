@@ -18,14 +18,14 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     read_message, write_message, ApprovePanel, Attach, AttachRequestOptions, ClientMessage,
-    DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetPanelResult,
+    DaemonMessage, Display, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind, GetPanelResult,
     PanelLifetime, PanelState, ParamSource, RefreshKind, Renderer, RequestId, ResultMark, TermId,
-    WatchLayout, WireMessage,
+    UnwatchLayout, WatchLayout, WireMessage,
 };
 use combined::adapters::fs::host_trust::FsHostTrust;
 use combined::core::{
     descriptor_hash, panel_result, records_file, ColumnSpec, Descriptor, DescriptorSpec, LastGood,
-    PanelCreate, RecordTypeRegistry, TrustView, RESULT_MAX_BYTES,
+    PanelCreate, RecordTypeRegistry, ResultKind, RunDescriptor, TrustView, RESULT_MAX_BYTES,
 };
 use combined::model::{
     parse_space_settings, plugin_hash, Lifetime, Millis, Origin, PanelBody, PluginInstall, Release,
@@ -40,6 +40,422 @@ use plugin_support::{
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
+
+const KIND_PLUGIN: &str = r#"{"version":1,"name":"shapes","release":"1.0.0","kinds":["dot"]}"#;
+const FILL_PLUGIN: &str = r#"{"version":1,"name":"drawing","release":"1.0.0","panels":{
+"dots":{"title":"Dots","kind":"shapes@1/dot","loader":"l.js"},
+"alternate":{"title":"Other dots","kind":"shapes@1/dot","loader":"l.js"}}}"#;
+const DOTS: &str = r#"{"version":1,"title":"Dots","record":{"type":"object","required":["x"],"properties":{"x":{"type":"integer"}}},"view":{}}"#;
+
+fn install_dot_kind(world: &World, definition: &str) {
+    world.trust.install(
+        Scope::Host,
+        &[("plugin.json", KIND_PLUGIN), ("kinds/dot.json", definition)],
+    );
+}
+
+fn install_dot_panel(world: &World, definition: &str) {
+    install_dot_kind(world, definition);
+    world.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", FILL_PLUGIN),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    world.panel("dots", "drawing@1/dots");
+}
+
+fn dot_hash(definition: &str) -> String {
+    combined::core::parse_kind(
+        combined::model::KindId::parse("shapes/dot").unwrap(),
+        1,
+        definition.as_bytes(),
+    )
+    .unwrap()
+    .kind_hash()
+    .to_owned()
+}
+
+#[test]
+fn a_listed_fill_and_a_retained_result_can_name_different_definitions() {
+    let mut world = World::start();
+    let wide = format!(
+        "{}{} }}",
+        &DOTS[..DOTS.len() - 1],
+        " ".repeat(65_536 - DOTS.len() - 1)
+    );
+    assert_eq!(wide.len(), 65_536);
+    let first_hash = dot_hash(&wide);
+    install_dot_panel(&world, &wide);
+    let ready = world.watch_entry("dots", |panel| panel.state == PanelState::Untrusted);
+    let fill = ready.plugin.unwrap().kind.unwrap();
+    assert_eq!(fill.id, "shapes/dot");
+    assert_eq!(fill.hash, first_hash);
+    assert_eq!(world.kind(&first_hash).unwrap().definition.as_str(), wide);
+
+    world.run_to_result("dots", 0, r#"[{"x":1}]"#);
+    let first = announced(&world, "dots").result_id;
+    assert_eq!(
+        world.result("dots", first).unwrap().kind_hash.as_deref(),
+        Some(first_hash.as_str())
+    );
+
+    let changed = DOTS.replace("Dots", "New dots");
+    let new_hash = dot_hash(&changed);
+    install_dot_kind(&world, &changed);
+    let new = world
+        .entry_until("dots", |panel| {
+            panel
+                .plugin
+                .as_ref()
+                .and_then(|plugin| plugin.kind.as_ref())
+                .is_some_and(|kind| kind.hash == new_hash)
+        })
+        .plugin
+        .unwrap();
+    assert_eq!(new.announcement.unwrap().result_id, first);
+    assert_eq!(world.kind(&new_hash).unwrap().definition.as_str(), changed);
+    let old = world.result("dots", first).unwrap();
+    assert_eq!(old.kind_hash.as_deref(), Some(first_hash.as_str()));
+    assert_eq!(old.descriptor.record_type, "shapes/dot@1");
+    assert_eq!(
+        (old.descriptor.columns, old.descriptor.x_axis),
+        (None, None)
+    );
+    assert_eq!(world.kind(&first_hash).unwrap().definition.as_str(), wide);
+
+    assert!(world.engine.wait_for_runs(2));
+    world.finish(1, r#"[{"x":2}]"#);
+    let next = announced(&world, "dots").result_id;
+    assert_ne!(next, first);
+    assert_eq!(
+        world.result("dots", next).unwrap().kind_hash.as_deref(),
+        Some(new_hash.as_str())
+    );
+    expect_error(world.result("dots", first), ErrorCode::ResultGone);
+    assert_eq!(
+        expect_error(world.kind(&first_hash), ErrorCode::InvalidRequest),
+        "the kind definition is not available"
+    );
+
+    world.trust.uninstall(&Scope::Host, "shapes");
+    let grey = world
+        .entry_until("dots", |panel| {
+            panel
+                .error
+                .as_ref()
+                .is_some_and(|error| error.code == "kind_missing")
+        })
+        .plugin
+        .unwrap();
+    assert_eq!(grey.kind, None);
+    assert_eq!(grey.announcement.unwrap().mark, ResultMark::Failed);
+    assert_eq!(
+        world.result("dots", next).unwrap().kind_hash.as_deref(),
+        Some(new_hash.as_str())
+    );
+    assert_eq!(world.kind(&new_hash).unwrap().definition.as_str(), changed);
+    let after_restart = DOTS.replace("Dots", "Other dots");
+    let after_restart_hash = dot_hash(&after_restart);
+    install_dot_kind(&world, &after_restart);
+    world.entry_until("dots", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .and_then(|p| p.kind.as_ref())
+            .is_some_and(|kind| kind.hash == after_restart_hash)
+    });
+    assert!(
+        world.kind(&new_hash).is_ok(),
+        "the live daemon still owns the old result"
+    );
+    world.rig.restart();
+    world.client = world.rig.client();
+    world.watch_entry("dots", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .and_then(|p| p.kind.as_ref())
+            .is_some_and(|kind| kind.hash == after_restart_hash)
+    });
+    assert_eq!(
+        expect_error(world.kind(&new_hash), ErrorCode::InvalidRequest),
+        "the kind definition is not available"
+    );
+    assert_eq!(
+        world.kind(&after_restart_hash).unwrap().definition.as_str(),
+        after_restart
+    );
+}
+
+#[test]
+fn own_scheduled_load_uses_the_resolved_schema_before_post_run_faults() {
+    let mut world = World::start();
+    install_dot_panel(&world, DOTS);
+    world.watch();
+    world.approve_directly("dots");
+    assert!(world.engine.wait_for_runs(1));
+    let request = world.engine.run(0).request;
+    let Some(RecordSchema::Kind {
+        record_type,
+        schema,
+    }) = request.record_schema
+    else {
+        panic!("expected a kind schema");
+    };
+    assert_eq!(record_type, "shapes/dot@1");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&schema).unwrap(),
+        serde_json::from_str::<serde_json::Value>(DOTS).unwrap()["record"]
+    );
+    assert!(!request.may_stream);
+    world.finish(
+        0,
+        r#"{"type":"shapes/dot@1","records":[{"x":1},{"x":"bad"},{}],"unexpected":true}"#,
+    );
+    let failed = world.entry_until("dots", |panel| panel.state == PanelState::Failed);
+    let error = failed.error.unwrap();
+    assert_eq!(error.code, "invalid_output");
+    assert!(
+        error.message.contains("record 1") && error.message.contains("integer"),
+        "{}",
+        error.message
+    );
+    world.refresh("dots");
+    assert!(world.engine.wait_for_runs(2));
+    let capped = serde_json::Value::Array(vec![json!({"x": 1}); 1_000]).to_string();
+    world.finish(1, &capped);
+    let kept = announced(&world, "dots");
+    assert!(kept.records_capped);
+    assert_eq!((kept.records, kept.bytes), (1_000, capped.len() as u64));
+}
+
+#[test]
+fn kind_hash_errors_are_correlated_but_bad_request_shapes_close() {
+    let mut world = World::start();
+    let error = world.kind(&"A".repeat(64)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.attachment, None);
+    assert_eq!(
+        error.message,
+        "the kind hash must be 64 lowercase hexadecimal digits"
+    );
+    assert_eq!(
+        expect_error(world.kind(&"a".repeat(64)), ErrorCode::InvalidRequest),
+        "the connection isn't watching that space"
+    );
+    world.watch();
+    assert_eq!(
+        expect_error(world.kind(&"a".repeat(64)), ErrorCode::InvalidRequest),
+        "the kind definition is not available"
+    );
+
+    let mut raw = UnixStream::connect(&world.rig.socket).unwrap();
+    raw.set_read_timeout(Some(WAIT)).unwrap();
+    combine_protocol::client_handshake(&mut raw.try_clone().unwrap(), &mut raw).unwrap();
+    let json = br#"{"type":"get_kind","request":91,"hash":null}"#;
+    raw.write_all(&((json.len() + 1) as u32).to_be_bytes())
+        .unwrap();
+    raw.write_all(&[1]).unwrap();
+    raw.write_all(json).unwrap();
+    let Some(DaemonMessage::Error(error)) = read_message(&mut raw).unwrap() else {
+        panic!("expected malformed error");
+    };
+    assert_eq!(
+        (error.code, error.request, error.attachment),
+        (ErrorCode::Malformed, None, None)
+    );
+    assert!(read_message::<DaemonMessage, _>(&mut raw)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn a_pending_kind_request_is_fenced_by_watch_identity() {
+    let mut world = World::flushing(Duration::from_millis(500));
+    install_dot_panel(&world, DOTS);
+    world.watch_entry("dots", |panel| panel.state == PanelState::Untrusted);
+    let hash = dot_hash(DOTS);
+    let ask = |request| {
+        ClientMessage::GetKind(GetKind {
+            request: RequestId(request),
+            hash: hash.clone(),
+        })
+    };
+    let watch = |request| {
+        ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(request),
+            space: world.space.0.clone(),
+        })
+    };
+    let mut raw = PausedClient::watching(&world);
+    // Finish the initial batch, then supply consecutive commands before the next flush.
+    raw.send(&[
+        ask(20),
+        watch(21),
+        ask(22),
+        ClientMessage::UnwatchLayout(UnwatchLayout {}),
+        ask(23),
+        watch(24),
+        ask(25),
+    ]);
+    let mut replies = Vec::new();
+    while replies.len() < 4 {
+        match raw.recv() {
+            DaemonMessage::Kind(reply) => {
+                assert_eq!(reply.definition.as_str(), DOTS);
+                replies.push((reply.request, true));
+            }
+            DaemonMessage::Error(error) => {
+                assert_eq!(error.code, ErrorCode::InvalidRequest);
+                assert_eq!(error.message, "the connection isn't watching that space");
+                replies.push((error.request.unwrap(), false));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        replies,
+        [
+            (RequestId(20), false),
+            (RequestId(22), false),
+            (RequestId(23), false),
+            (RequestId(25), true)
+        ]
+    );
+
+    raw.send(&[ask(26), watch(27)]);
+    loop {
+        match raw.recv() {
+            DaemonMessage::Kind(reply) => {
+                assert_eq!(reply.request, RequestId(26));
+                assert_eq!(reply.hash, hash);
+                break;
+            }
+            DaemonMessage::Error(error) => panic!("same watch was renewed: {error:?}"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn kind_replies_share_the_unflushed_panel_control_limit() {
+    let world = World::flushing(Duration::from_millis(500));
+    let mut raw = PausedClient::watching(&world);
+    let messages: Vec<_> = (20..37)
+        .map(|n| {
+            let request = RequestId(n);
+            if n % 2 == 0 {
+                ClientMessage::GetKind(GetKind {
+                    request,
+                    hash: "bad".to_owned(),
+                })
+            } else {
+                ClientMessage::GetExecutionManifest(GetExecutionManifest {
+                    request,
+                    space: world.space.0.clone(),
+                    panel: "absent".to_owned(),
+                })
+            }
+        })
+        .collect();
+    raw.send(&messages);
+    while let Some(reply) = read_message::<DaemonMessage, _>(&mut raw.stream).unwrap() {
+        assert!(
+            !matches!(reply, DaemonMessage::Kind(_) | DaemonMessage::Error(_)),
+            "{reply:?}"
+        );
+    }
+}
+
+#[test]
+fn kind_controls_follow_terminal_commands_and_precede_data_and_the_exact_pull() {
+    let mut world = World::flushing(Duration::from_millis(500));
+    install_dot_panel(&world, DOTS);
+    world.watch();
+    world.run_to_result("dots", 0, r#"[{"x":1}]"#);
+    let id = announced(&world, "dots").result_id;
+    let mut raw = PausedClient::watching(&world);
+    raw.attach(&world.term);
+    let hash = dot_hash(DOTS);
+    world.rig.control.emit(&world.term, b"before the result");
+    raw.send(&[
+        ClientMessage::GetKind(GetKind {
+            request: RequestId(21),
+            hash,
+        }),
+        ClientMessage::EndSubscription(combine_protocol::EndSubscription {
+            request: RequestId(22),
+            space: world.space.0.clone(),
+            terminal: world.term.clone(),
+        }),
+        ClientMessage::GetPanelResult(GetPanelResult {
+            request: RequestId(23),
+            space: world.space.0.clone(),
+            panel: "dots".to_owned(),
+            result_id: id,
+        }),
+    ]);
+    let mut seen = Vec::new();
+    loop {
+        match raw.recv() {
+            DaemonMessage::SubscriptionEnded(reply) if reply.request == RequestId(22) => {
+                seen.push("terminal")
+            }
+            DaemonMessage::Kind(reply) if reply.request == RequestId(21) => seen.push("kind"),
+            DaemonMessage::Data(data) if data.bytes.as_slice() == b"before the result" => {
+                seen.push("data");
+            }
+            DaemonMessage::PanelResult(reply) if reply.request == RequestId(23) => {
+                seen.push("result");
+                break;
+            }
+            DaemonMessage::Error(error) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(seen, ["terminal", "kind", "data", "result"]);
+}
+
+#[test]
+fn a_same_space_definition_stays_available_until_the_last_result_is_evicted() {
+    let charge = DOTS.len() + 64 + 2;
+    let mut world = World::holding(2 * charge);
+    install_dot_panel(&world, DOTS);
+    world.panel("other-dots", "drawing@1/alternate");
+    world.panel("pressure-one", "jira@1/log");
+    world.panel("pressure-two", "jira@1/rows");
+    world.watch();
+    for (index, panel) in ["dots", "other-dots"].into_iter().enumerate() {
+        world.run_to_result(panel, index, "[]");
+        announced(&world, panel);
+    }
+
+    let old_hash = dot_hash(DOTS);
+    let changed = DOTS.replace("Dots", "Pips");
+    let new_hash = dot_hash(&changed);
+    install_dot_kind(&world, &changed);
+    world.entry_until("dots", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .and_then(|p| p.kind.as_ref())
+            .is_some_and(|kind| kind.hash == new_hash)
+    });
+    assert!(world.engine.wait_for_runs(4));
+    let pressure = format!("[{}]", " ".repeat(charge - 2));
+    world.run_to_result("pressure-one", 4, &pressure);
+    announced(&world, "pressure-one");
+    assert_eq!(world.kind(&old_hash).unwrap().definition.as_str(), DOTS);
+    world.run_to_result("pressure-two", 5, &pressure);
+    announced(&world, "pressure-two");
+    assert_eq!(
+        expect_error(world.kind(&old_hash), ErrorCode::InvalidRequest),
+        "the kind definition is not available"
+    );
+    assert_eq!(world.kind(&new_hash).unwrap().definition.as_str(), changed);
+}
 
 fn announced(world: &World, id: &str) -> combine_protocol::ResultAnnouncement {
     world
@@ -641,7 +1057,11 @@ fn the_largest_result_reply_fits_one_frame() {
         bytes: text.len(),
         text: Arc::from(text.as_str()),
         descriptor_hash: descriptor_hash(&descriptor),
-        descriptor: Arc::new(descriptor),
+        descriptor: Arc::new(RunDescriptor::Registry(descriptor)),
+        kind: Some(ResultKind {
+            hash: "0".repeat(64),
+            definition: combine_protocol::KindDefinition::new("{}".to_owned()).unwrap(),
+        }),
         event: None,
         recent_through: None,
     };

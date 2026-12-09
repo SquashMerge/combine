@@ -8,14 +8,14 @@ use std::sync::Arc;
 use combine_protocol::{HostId, PanelState, TermId};
 use combined::core::PluginPanelEntry;
 use combined::core::{
-    descriptor_hash, render, select, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote,
-    ConnectionId, DependentCacheLimits, EventBus, EventLimits, IdSource, LastGoodMark,
-    ManifestRefusal, NonNullSelectionValue, PanelFolder, PanelRead, PanelStore, PanelTiming,
-    PluginPanelStatus, ProblemCode, ProjectOrder, RecordTypeRegistry, RefreshRefusal,
-    ResultRefusal, RunOrder, RunOutcome, RunTicket, ScheduledResult, Scheduler, SchedulerEffect,
-    SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectionOperation, SelectionStore,
-    TriggerEvent, UserApproval, EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX,
-    RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    render, select, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ConnectionId,
+    DependentCacheLimits, EventBus, EventLimits, IdSource, LastGoodMark, ManifestRefusal,
+    NonNullSelectionValue, PanelFolder, PanelRead, PanelStore, PanelTiming, PluginPanelStatus,
+    ProblemCode, ProjectOrder, RecordTypeRegistry, RefreshRefusal, ResultRefusal, RunDescriptor,
+    RunOrder, RunOutcome, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
+    SchedulerSettings, SchedulerTiming, SelectionOperation, SelectionStore, TriggerEvent,
+    UserApproval, EVENT_RUN_GAP_MS, JUMP_STREAK_MAX, PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES,
+    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 use combined::model::{
     ContentHash, EventCursor, EventSource, Millis, Origin, PluginPanelFile, PluginRef, Provenance,
@@ -80,6 +80,10 @@ const B: ConnectionId = ConnectionId(2);
 const C: ConnectionId = ConnectionId(3);
 
 fn install_focus(trust: &FixedHostTrust, loader: &str) -> String {
+    install_focus_with_detail(trust, loader, DETAIL)
+}
+
+fn install_focus_with_detail(trust: &FixedHostTrust, loader: &str, detail: &str) -> String {
     trust.install(
         Scope::Host,
         &[
@@ -88,7 +92,7 @@ fn install_focus(trust: &FixedHostTrust, loader: &str) -> String {
             ("kinds/set-pr.json", SET_PR),
             ("kinds/set-issue.json", SET_ISSUE),
             ("kinds/set-other.json", SET_OTHER),
-            ("kinds/detail.json", DETAIL),
+            ("kinds/detail.json", detail),
         ],
     )
 }
@@ -242,7 +246,7 @@ impl SelectionRig {
 
     fn finish_setters(&mut self) {
         for run in self.rig.take_runs() {
-            assert_eq!(run.descriptor.record_type.name(), "combine/log@1");
+            assert_eq!(run.descriptor.name(), "combine/log@1");
             self.finish(&run, "[]");
         }
     }
@@ -911,11 +915,101 @@ fn s2_clear_fences_even_if_the_same_turn_restores_the_same_input() {
 }
 
 #[test]
+fn s2_shared_budget_charges_definitions_and_keeps_oldest_out_order() {
+    let mut settings = spec();
+    settings.limits.results_max_bytes = 2 + 64 + SET_PR.len();
+    let mut s = SelectionRig::new(settings, DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("a", "prs"), ("b", "prs")]);
+    let runs = s.rig.take_runs();
+    assert_eq!(runs.len(), 2);
+    s.finish(&runs[0], "[]");
+    let first = s.rig.sched.last_good(&space, &runs[0].panel).unwrap();
+    assert_eq!(first.bytes, 2);
+    assert_eq!(first.kind.as_ref().unwrap().definition.as_str(), SET_PR);
+    s.finish(&runs[1], "[ ]");
+    assert!(s.rig.sched.last_good(&space, &runs[1].panel).is_none());
+    assert!(s.rig.sched.last_good(&space, &runs[0].panel).is_some());
+    s.rig
+        .sched
+        .refresh(&space, &runs[1].panel, Millis(s.rig.now))
+        .unwrap();
+    s.rig.step();
+    let replacement = s.only_run();
+    s.finish(&replacement, "[]");
+    assert!(s.rig.sched.last_good(&space, &runs[0].panel).is_none());
+    assert_eq!(
+        s.rig
+            .sched
+            .last_good(&space, &replacement.panel)
+            .unwrap()
+            .result_id,
+        2
+    );
+}
+
+#[test]
+fn s2_own_schema_and_definition_are_sealed_with_the_dependent_run() {
+    let mut s = SelectionRig::new(
+        spec(),
+        DependentCacheLimits {
+            max_bytes: 3_000,
+            max_entries: 256,
+        },
+    );
+    let detail = DETAIL
+        .replace(
+            r#""combine/pull_request@1""#,
+            r#"{"type":"object","required":["x"],"properties":{"x":{"type":"integer"}}}"#,
+        )
+        .replace(
+            r#""view":{}"#,
+            &format!(r#""view":{{{}}}"#, " ".repeat(1_500)),
+        );
+    install_focus_with_detail(&s.rig.trust, LOADER, &detail);
+    s.rig.sync_trust();
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+    let first = s.only_run();
+    assert!(
+        matches!(first.record_schema(), Some(combined::ports::RecordSchema::Kind { record_type, .. })
+        if record_type == "focus/detail@1")
+    );
+    s.finish(&first, r#"[{"x":"no"}]"#);
+    assert_eq!(s.result_id(&space, "detail", A), None);
+
+    let good = s.refresh_client(&space, "detail", A);
+    s.finish(&good, r#"[{"x":1}]"#);
+    let id = s.result_id(&space, "detail", A).unwrap();
+    let kept = s
+        .rig
+        .sched
+        .current_client_result(&space, "detail", A, id)
+        .unwrap();
+    assert_eq!(kept.kind.as_ref().unwrap().definition.as_str(), detail);
+    assert_eq!(kept.descriptor.name(), "focus/detail@1");
+
+    let oversized = s.refresh_client(&space, "detail", A);
+    s.finish(&oversized, &format!(r#"[{{"x":2{}}}]"#, " ".repeat(1_600)));
+    assert_eq!(
+        s.result_id(&space, "detail", A),
+        Some(id),
+        "definition bytes alone took the replacement over budget"
+    );
+    assert!(s
+        .rig
+        .sched
+        .retained_client_result(&space, "detail", A, id)
+        .is_ok());
+}
+
+#[test]
 fn s2_dependent_cache_evicts_deterministically() {
     let mut s = SelectionRig::new(
         spec(),
         DependentCacheLimits {
-            max_bytes: 1_400,
+            max_bytes: 2_000,
             max_entries: 2,
         },
     );
@@ -946,7 +1040,7 @@ fn s2_dependent_cache_evicts_deterministically() {
     assert_eq!(s.result_id(&space, "detail", C), Some(second_id));
     assert_eq!(s.rig.bus.ring_len(&space), 2);
     let oversized = s.refresh_client(&space, "detail", A);
-    s.finish(&oversized, &format!("[{}]", " ".repeat(1_400)));
+    s.finish(&oversized, &format!("[{}]", " ".repeat(2_000)));
     assert_eq!(s.result_id(&space, "detail", A), Some(first_id));
     assert_eq!(s.result_id(&space, "detail", B), Some(second_id));
     assert_eq!(s.rig.bus.ring_len(&space), 2);
@@ -2602,7 +2696,10 @@ fn the_run_carries_the_approved_loader_params_and_capabilities() {
     assert_eq!(&*order.loader, LOADER);
     assert_eq!(order.params, r#"{"limit":100,"project":"PROJ"}"#);
     assert_eq!(order.allowed_cli, ["jira-search"]);
-    assert_eq!(order.descriptor.plugin.as_deref(), Some("jira"));
+    let RunDescriptor::Registry(descriptor) = &order.descriptor else {
+        panic!("expected a registry descriptor");
+    };
+    assert_eq!(descriptor.plugin.as_deref(), Some("jira"));
     let trust = rig.status(&a, "p").trust.unwrap();
     assert!(trust.approved && trust.origin == Some(Origin::User));
 }
@@ -3818,9 +3915,9 @@ fn a_result_gets_an_id_a_hash_and_the_as_of_of_its_run() {
     let second = rig.sched.last_good(&a, &runs[1].panel).unwrap();
     assert_eq!((first.result_id, second.result_id), (1, 2));
     assert_eq!((first.as_of_unix_ms, second.as_of_unix_ms), (70, 80));
-    assert_eq!(first.descriptor_hash, descriptor_hash(&first.descriptor));
+    assert_eq!(first.descriptor_hash, first.descriptor.hash());
     assert_eq!(first.descriptor_hash.len(), 64);
-    assert_eq!(first.descriptor.record_type.name(), "combine/issue@1");
+    assert_eq!(first.descriptor.name(), "combine/issue@1");
 }
 
 #[test]

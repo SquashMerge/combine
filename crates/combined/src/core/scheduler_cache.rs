@@ -36,7 +36,7 @@ pub struct RetainedResult<T> {
     pub result_id: u64,
     pub finished_at: Millis,
     pub outcome: RetainedOutcome,
-    /// The caller's result, whose `AsRef<str>` gives the output JSON.
+    /// The caller's result.
     pub value: T,
 }
 
@@ -138,6 +138,7 @@ impl<T: AsRef<str>> DependentCache<T> {
 
     /// Plans admission without changing the cache. The exclusive borrow keeps the plan valid
     /// until commit, and dropping it preserves all held results.
+    #[cfg(feature = "test-support")]
     pub fn prepare(
         &mut self,
         space: SpaceId,
@@ -162,15 +163,15 @@ impl<T: AsRef<str>> DependentCache<T> {
         self.prepare_sized(space, panel, canonical_input, result, output_bytes)
     }
 
-    fn prepare_sized(
+    pub(super) fn prepare_sized(
         &mut self,
         space: SpaceId,
         panel: String,
         canonical_input: String,
         result: RetainedResult<T>,
-        output_bytes: usize,
+        retained_bytes: usize,
     ) -> Option<PreparedDependentResult<'_, T>> {
-        let bytes = output_bytes
+        let bytes = retained_bytes
             .checked_add(canonical_input.len())?
             .checked_add(space.0.len())?
             .checked_add(panel.len())?

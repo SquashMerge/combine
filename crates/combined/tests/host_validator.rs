@@ -72,7 +72,11 @@ async fn a_kind_schema_refusal_is_invalid_output_with_its_index_and_pointer() {
         record_type: "acme/note@1".to_owned(),
         schema: Arc::from(KEY_SCHEMA),
     };
-    let done = run(&loader(r#"[{ key: "a" }, { key: 2 }]"#), Some(schema)).await;
+    let done = run(
+        &loader(r#"{ type: "acme/note@1", records: [{ key: "a" }, { key: 2 }, {}], extra: true }"#),
+        Some(schema.clone()),
+    )
+    .await;
     let refused = refusal(done.output);
     assert_eq!(refused.index, Some(1));
     assert_eq!(refused.pointer, "/key");
@@ -80,6 +84,12 @@ async fn a_kind_schema_refusal_is_invalid_output_with_its_index_and_pointer() {
         refused.summary,
         "record 1: the value at the pointer must be a string"
     );
+    let wrong_type = run(
+        &loader(r#"{ type: "other", records: [{ key: 2 }] }"#),
+        Some(schema),
+    )
+    .await;
+    assert!(matches!(wrong_type.output, LoaderOutput::Returned(_)));
 }
 
 #[tokio::test]

@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, CreatedBy, DaemonMessage, DroppedNotice, EndTerminal,
-    ErrorCode, ErrorMessage, GetExecutionManifest, GetPanel, GetPanelResult, HostId,
-    JsonRpcMessage, Layout, Mcp, McpOpen, McpOpened, PanelApproved, PanelClosed, PanelReopened,
-    PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson, RemoveTerminal, RenderStatus,
-    Renderer, ReopenPanel, ReportRender, RequestId, SpacePlugins, SubscriptionDelivery, TermId,
+    ErrorCode, ErrorMessage, GetExecutionManifest, GetKind, GetPanel, GetPanelResult, HostId,
+    JsonRpcMessage, Kind, KindDefinition, Layout, Mcp, McpOpen, McpOpened, PanelApproved,
+    PanelClosed, PanelReopened, PanelResultAppend, PanelState, Panels, PinPanel, RecordsJson,
+    RemoveTerminal, RenderStatus, Renderer, ReopenPanel, ReportRender, RequestId, SpacePlugins,
+    SubscriptionDelivery, TermId, WireMessage,
 };
 use futures::future::{abortable, AbortHandle, Aborted, BoxFuture};
 use futures::stream::{BoxStream, FuturesUnordered};
@@ -39,21 +40,22 @@ use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     check_emit, classify_topic, dropped_notice, empty_with_errors_summary,
-    execution_manifest_reply, finish_run, layout_snapshot, loader_events, merge_listened,
-    ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
-    panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer, render,
-    resolve_caller, select, space_plugins, status_push, ActionEffect, ActionFacts, ActionTicket,
-    AppendMessage, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ClientRender, ConnectionId,
-    CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Descriptor, Driver,
+    execution_manifest_reply, finish_run, finish_scheduled_run, layout_snapshot, loader_events,
+    merge_listened, ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply,
+    panel_result, panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer,
+    render, resolve_caller, select, space_plugins, status_push, ActionEffect, ActionFacts,
+    ActionTicket, AppendMessage, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ClientRender,
+    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver,
     EmitRefusal, EventBus, EventDelivery, EventStreams, LayoutEffect, LayoutOp, Layouts,
     ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError, PanelApiError, PanelCreate,
     PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends, PluginPanelStatus,
     ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry, RefreshRefusal, Refreshed,
-    RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDone, RunInputs, RunOrder,
-    RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SendTicket,
-    SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal,
-    SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList,
-    UserApproval, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE, MANIFEST_STILL_READING, PANELS_DIR,
+    RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDescriptor, RunDone,
+    RunInputs, RunOrder, RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler,
+    SchedulerEffect, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush,
+    StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions,
+    TerminalList, TopicList, UserApproval, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE,
+    MANIFEST_STILL_READING, PANELS_DIR,
 };
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
 use crate::model::{
@@ -152,7 +154,7 @@ struct ConnState {
     /// The connection's MCP channel, once its `mcp_open` was accepted. Dropping it closes the
     /// channel.
     mcp: Option<McpLink>,
-    /// Replies to `get_panel`, in the order they arose.
+    /// Panel control replies, in the order they arose.
     panel_out: VecDeque<PanelOut>,
     /// The `get_panel_result` requests not answered yet. A flush answers the oldest one, after
     /// the connection's terminal output, once the writer has written the answer before it.
@@ -186,6 +188,8 @@ struct ConnState {
     /// The request of a `watch_layout` whose answer has not been flushed. No `panels` push
     /// precedes that answer.
     watch_unanswered: Option<RequestId>,
+    /// Changes only when the active watch changes space or ends.
+    watch_generation: u64,
     /// Replies to `mcp_open` and `mcp`, in the order they arose.
     mcp_out: VecDeque<DaemonMessage>,
     /// The connection's MCP channel thread has ended.
@@ -195,7 +199,7 @@ struct ConnState {
     closing: bool,
 }
 
-/// A reply owed to a `get_panel`.
+/// A reply owed on the panel control lane.
 enum PanelOut {
     /// Answered from the store when it is flushed.
     Get {
@@ -209,9 +213,16 @@ enum PanelOut {
         space: SpaceId,
         panel: String,
     },
+    Kind(KindOut),
     Error(ErrorMessage),
     /// A reply that is already complete.
     Answer(DaemonMessage),
+}
+
+struct KindOut {
+    get: GetKind,
+    space: Option<SpaceId>,
+    watch_generation: u64,
 }
 
 /// A `get_panel_result` waiting for its flush.
@@ -889,6 +900,7 @@ async fn run_order(
     events: LoaderEvents,
     fence: RunFence,
 ) -> RunDone {
+    let record_schema = order.record_schema();
     let RunOrder {
         ticket,
         space,
@@ -898,30 +910,39 @@ async fn run_order(
         params,
         allowed_cli,
         descriptor,
+        kind,
         ..
     } = order;
-    let inputs = RunInputs {
-        source: Arc::clone(&loader),
-        params: Arc::from(params.as_str()),
-        descriptor: descriptor.clone(),
+    let (may_stream, inputs) = match &descriptor {
+        RunDescriptor::Registry(descriptor) => (
+            descriptor.record_type == RecordType::Log,
+            Some(Box::new(RunInputs {
+                source: Arc::clone(&loader),
+                params: Arc::from(params.as_str()),
+                descriptor: descriptor.clone(),
+            })),
+        ),
+        RunDescriptor::Own(_) => (false, None),
     };
     let request = LoaderRequest {
         source: loader.to_string(),
         params,
         allowed_cli: Some(allowed_cli),
         events,
-        may_stream: descriptor.record_type == RecordType::Log,
-        record_schema: Some(descriptor.record_type.record_schema()),
+        may_stream,
+        record_schema,
     };
     match engine.run_scheduled(space.clone(), request, fence).await {
         Ok(run) => RunDone::Finished {
             ticket,
-            result: Box::new(scheduled_result(&descriptor, &run)),
+            result: Box::new(scheduled_result(&run, |registry| {
+                finish_scheduled_run(registry, &descriptor, kind.as_deref(), &run)
+            })),
             space,
             panel,
             generation,
             stream: run.stream.clone(),
-            inputs: Box::new(inputs),
+            inputs,
         },
         Err(LoaderEngineError::Busy { .. }) => RunDone::Busy { ticket },
         Err(LoaderEngineError::Cancelled) => RunDone::Skipped { ticket },
@@ -931,7 +952,7 @@ async fn run_order(
             panel,
             generation,
             stream: None,
-            inputs: Box::new(inputs),
+            inputs,
             result: Box::new(ScheduledResult {
                 finished_unix_ms: wall.now_unix_ms(),
                 outcome: RunOutcome::Failed,
@@ -957,7 +978,9 @@ fn project(wall: &dyn WallClock, order: ProjectOrder, input: ProjectionInput) ->
         stream: None,
     };
     Projected {
-        result: scheduled_result(&order.descriptor, &run),
+        result: scheduled_result(&run, |registry| {
+            finish_run(registry, &order.descriptor, &run)
+        }),
         through: input.through,
         order,
     }
@@ -965,7 +988,10 @@ fn project(wall: &dyn WallClock, order: ProjectOrder, input: ProjectionInput) ->
 
 /// What a finished run came to, in the daemon's own words: the loader's message never leaves
 /// the engine's reply.
-fn scheduled_result(descriptor: &Descriptor, run: &LoaderRun) -> ScheduledResult {
+fn scheduled_result(
+    run: &LoaderRun,
+    finish: impl FnOnce(&RecordTypeRegistry) -> RunReport,
+) -> ScheduledResult {
     let failed = |code: &str, message: String| ScheduledResult {
         finished_unix_ms: run.finished_ms,
         outcome: RunOutcome::Failed,
@@ -985,7 +1011,7 @@ fn scheduled_result(descriptor: &Descriptor, run: &LoaderRun) -> ScheduledResult
             )
         }
     };
-    match finish_run(registry, descriptor, run) {
+    match finish(registry) {
         RunReport::Failed(failure) => failed(failure.code.as_str(), failure.summary),
         RunReport::Valid(valid) => {
             let outcome = match valid.outcome() {
@@ -1197,7 +1223,9 @@ impl Server {
                                 let key = StreamKey { space, panel };
                                 match (before != after, after) {
                                     (true, Some(id)) => {
-                                        self.stream_result_landed(key, id, stream, *inputs)
+                                        if let Some(inputs) = inputs {
+                                            self.stream_result_landed(key, id, stream, *inputs);
+                                        }
                                     }
                                     // The panel's newest run brought no new result: a reload
                                     // of this generation or older that its stream waits on
@@ -1345,6 +1373,7 @@ impl Server {
                 panels_stale: false,
                 panels_loading_sent: false,
                 watch_unanswered: None,
+                watch_generation: 0,
                 mcp: None,
                 mcp_out: VecDeque::new(),
                 mcp_ended: false,
@@ -1376,8 +1405,12 @@ impl Server {
                         self.watch_layout(conn, watch.request, watch.space, now)
                     }
                     ClientMessage::UnwatchLayout(_) => {
+                        let was_watching = self.layouts.watched(conn).is_some();
                         self.layouts.unwatch(conn, now);
                         if let Some(state) = self.conns.get_mut(&conn) {
+                            if was_watching {
+                                state.watch_generation = state.watch_generation.wrapping_add(1);
+                            }
                             state.watch_unanswered = None;
                             state.stream_appends.clear();
                         }
@@ -1402,6 +1435,7 @@ impl Server {
                     }
                     ClientMessage::GetPanel(get) => self.get_panel(conn, get),
                     ClientMessage::GetPanelResult(get) => self.get_panel_result(conn, get),
+                    ClientMessage::GetKind(get) => self.get_kind(conn, get),
                     ClientMessage::GetExecutionManifest(get) => {
                         self.get_execution_manifest(conn, get)
                     }
@@ -1710,10 +1744,14 @@ impl Server {
             state.stream_appends.clear();
         }
         let watched = space.clone();
+        let changed = self.layouts.watched(conn) != Some(&space);
         match self.layouts.watch(conn, space, request.0, known, now) {
             Ok(()) => {
                 self.scheduler.add_space(&watched);
                 if let Some(state) = self.conns.get_mut(&conn) {
+                    if changed {
+                        state.watch_generation = state.watch_generation.wrapping_add(1);
+                    }
                     state.plugins_sent = None;
                     state.plugins_stale = false;
                 }
@@ -1862,7 +1900,7 @@ impl Server {
         }
     }
 
-    /// Queues a `get_panel` reply for `conn`, and disconnects it when it has left more than
+    /// Queues a panel control reply for `conn`, and disconnects it when it has left more than
     /// `watch_answer_limit` of them unread.
     fn queue_panel_out(&mut self, conn: ConnectionId, item: PanelOut) {
         let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) else {
@@ -1923,6 +1961,20 @@ impl Server {
             panel: get.panel,
             result_id: get.result_id,
         });
+    }
+
+    fn get_kind(&mut self, conn: ConnectionId, get: GetKind) {
+        let Some(state) = self.conns.get(&conn) else {
+            return;
+        };
+        self.queue_panel_out(
+            conn,
+            PanelOut::Kind(KindOut {
+                get,
+                space: self.layouts.watched(conn).cloned(),
+                watch_generation: state.watch_generation,
+            }),
+        );
     }
 
     /// Queues the answer to a `get_execution_manifest`, read from the scheduler when it is
@@ -3808,6 +3860,13 @@ impl Server {
                         &space,
                         &panel,
                     ),
+                    PanelOut::Kind(ask) => kind_answer(
+                        ask,
+                        watched,
+                        state.watch_generation,
+                        &self.terminals,
+                        &self.scheduler,
+                    ),
                     PanelOut::Error(error) => DaemonMessage::Error(error),
                     PanelOut::Answer(message) => message,
                 });
@@ -3911,6 +3970,62 @@ fn plugin_target(
 
 fn no_manifest_yet(panel: &str, why: &str) -> String {
     format!("the panel {panel} has no execution manifest yet: {why}")
+}
+
+fn kind_answer(
+    ask: KindOut,
+    watched: Option<&SpaceId>,
+    watch_generation: u64,
+    terminals: &TerminalList,
+    scheduler: &Scheduler,
+) -> DaemonMessage {
+    let KindOut {
+        get: GetKind { request, hash },
+        space,
+        watch_generation: admitted,
+    } = ask;
+    let invalid =
+        |message: &str| DaemonMessage::Error(invalid_request(request, message.to_owned()));
+    if !is_hex_hash(&hash) {
+        return invalid("the kind hash must be 64 lowercase hexadecimal digits");
+    }
+    let not_watching = || invalid("the connection isn't watching that space");
+    let Some(space) = space else {
+        return not_watching();
+    };
+    if !terminals.space_listed(&space) {
+        return DaemonMessage::Error(ErrorMessage {
+            code: ErrorCode::UnknownSpace,
+            message: "the host lists no such space".to_owned(),
+            request: Some(request),
+            attachment: None,
+        });
+    }
+    if watched != Some(&space) || watch_generation != admitted {
+        return not_watching();
+    }
+    let Some(definition) = scheduler.kind_definition(&space, &hash) else {
+        return invalid("the kind definition is not available");
+    };
+    kind_reply(request, hash, definition.clone())
+}
+
+fn kind_reply(request: RequestId, hash: String, definition: KindDefinition) -> DaemonMessage {
+    let reply = DaemonMessage::Kind(Kind {
+        request,
+        hash,
+        definition,
+    });
+    if reply.encode().is_ok() {
+        reply
+    } else {
+        DaemonMessage::Error(ErrorMessage {
+            code: ErrorCode::Internal,
+            message: "the kind definition is larger than one frame".to_owned(),
+            request: Some(request),
+            attachment: None,
+        })
+    }
 }
 
 /// The answer to a `get_panel_result`, read from the scheduler at the flush.
@@ -4139,6 +4254,66 @@ fn layout_message(
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_outsize_kind_reply_is_a_correlated_internal_error() {
+        let request = RequestId(23);
+        let definition = KindDefinition::new(format!(
+            "{{\"view\":{{}}{}}}",
+            " ".repeat(combine_protocol::MAX_FRAME_LEN as usize),
+        ))
+        .unwrap();
+        assert_eq!(
+            kind_reply(request, "a".repeat(64), definition),
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::Internal,
+                message: "the kind definition is larger than one frame".to_owned(),
+                request: Some(request),
+                attachment: None,
+            }),
+        );
+    }
+
+    #[test]
+    fn a_vanished_captured_space_beats_a_changed_watch_at_flush() {
+        struct NoGit;
+        impl crate::ports::GitProbe for NoGit {
+            fn git_entry(&self, _: &str) -> crate::ports::GitEntry {
+                crate::ports::GitEntry::Absent
+            }
+        }
+        let terminals = TerminalList::new(
+            Box::new(NoGit),
+            combine_protocol::BackendInfo {
+                id: "test".to_owned(),
+                instance: None,
+            },
+        );
+        let scheduler = Scheduler::new(crate::core::SchedulerSettings::production());
+        let reply = kind_answer(
+            KindOut {
+                get: GetKind {
+                    request: RequestId(27),
+                    hash: "a".repeat(64),
+                },
+                space: Some(SpaceId("/work/vanished".to_owned())),
+                watch_generation: 1,
+            },
+            Some(&SpaceId("/work/other".to_owned())),
+            2,
+            &terminals,
+            &scheduler,
+        );
+        assert_eq!(
+            reply,
+            DaemonMessage::Error(ErrorMessage {
+                code: ErrorCode::UnknownSpace,
+                message: "the host lists no such space".to_owned(),
+                request: Some(RequestId(27)),
+                attachment: None,
+            })
+        );
+    }
+
     fn order(ticket: u64) -> RunOrder {
         RunOrder {
             ticket: RunTicket(ticket),
@@ -4156,7 +4331,9 @@ mod tests {
                 x_axis: None,
                 plugin: None,
             })
+            .map(RunDescriptor::Registry)
             .expect("a descriptor"),
+            kind: None,
             trigger: None,
             declared: Arc::from(Vec::<String>::new()),
             recent_through: None,

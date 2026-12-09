@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetExecutionManifest, GetPanelResult,
-    PanelResult, PanelResultAppend, RequestId, UnwatchLayout,
+    ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
+    GetPanelResult, PanelResult, PanelResultAppend, RequestId, UnwatchLayout,
 };
 use combined::core::StreamLimits;
 use combined::model::{Scope, SpaceId};
@@ -200,6 +200,7 @@ impl Rig {
         self.pick(WAIT, |message| {
             let answers = match message {
                 DaemonMessage::PanelResult(result) => result.request == request,
+                DaemonMessage::Kind(kind) => kind.request == request,
                 DaemonMessage::ExecutionManifest(manifest) => manifest.request == request,
                 DaemonMessage::Error(error) => error.request == Some(request),
                 _ => false,
@@ -366,6 +367,81 @@ fn watching_the_layout_starts_the_stream_and_unwatching_stops_it() {
         "the stream stopped before its grace: {:?}",
         unwatched.elapsed()
     );
+}
+
+#[test]
+fn a_kind_log_ring_extends_its_exact_base_but_does_not_own_the_definition() {
+    const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.0.0","capabilities":{"cli":["tail"]},
+       "panels":{"log":{"title":"Log","kind":"logs@1/messages","loader":"l.js"}}}"#;
+    const KINDS: &str = r#"{"version":1,"name":"logs","release":"1.0.0","kinds":["messages"]}"#;
+    const DEFINITION: &str =
+        r#"{"version":1,"title":"Messages","record":"combine/log@1","view": {}}"#;
+    let mut rig = Rig::start_with_plugin(
+        &approve_all(ENTRY),
+        short_grace(),
+        &[("plugin.json", PLUGIN), ("l.js", LOADER)],
+    );
+    rig.trust.install(
+        Scope::Host,
+        &[("plugin.json", KINDS), ("kinds/messages.json", DEFINITION)],
+    );
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    assert!(rig.engine.run(0).request.may_stream);
+    let base = rig.result(1).unwrap();
+    let hash = base.kind_hash.unwrap();
+    assert_eq!(base.descriptor.record_type, "combine/log@1");
+    rig.feed("first");
+    let append = rig.next_append(WAIT).expect("an append");
+    assert_eq!((append.result_id, append.from_seq), (1, 0));
+    let derived = rig.result(1).unwrap();
+    assert_eq!(derived.kind_hash.as_deref(), Some(hash.as_ref()));
+    assert_eq!(derived.descriptor, base.descriptor);
+    assert_eq!(derived.appended, 1);
+
+    // Drop the ring independently of its base. Replace the current fill too,
+    // so only the retained base can answer the old hash.
+    rig.settings.set_text(ENTRY).unwrap();
+    assert!(rig.cancelled(1));
+    let changed = DEFINITION.replace("Messages", "New messages");
+    rig.trust.install(
+        Scope::Host,
+        &[("plugin.json", KINDS), ("kinds/messages.json", &changed)],
+    );
+    assert!(rig.engine.wait_for_runs(2));
+    let stopped = rig.result(1).unwrap();
+    assert_eq!(stopped.appended, 0);
+    assert_eq!(stopped.kind_hash.as_deref(), Some(hash.as_ref()));
+    let ask_kind = |rig: &mut Rig| {
+        let request = rig.request();
+        rig.client.send(&ClientMessage::GetKind(GetKind {
+            request,
+            hash: hash.to_string(),
+        }));
+        rig.answer(request)
+    };
+    let DaemonMessage::Kind(kept) = ask_kind(&mut rig) else {
+        panic!("stopping a ring must not release its base definition");
+    };
+    assert_eq!(kept.definition.as_str(), DEFINITION);
+
+    rig.finish_with_stream(1, false);
+    rig.pick(WAIT, |message| {
+        let DaemonMessage::Panels(panels) = message else {
+            return None;
+        };
+        panels.panels.iter().find_map(|panel| {
+            let result = panel.plugin.as_ref()?.announcement.as_ref()?;
+            (panel.id == rig.panel && result.result_id == 2).then_some(())
+        })
+    })
+    .expect("the new base was not announced");
+    assert_eq!(rig.result(1).unwrap_err().code, ErrorCode::ResultGone);
+    let DaemonMessage::Error(error) = ask_kind(&mut rig) else {
+        panic!("rebasing must not keep the obsolete definition");
+    };
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the kind definition is not available");
 }
 
 #[test]

@@ -2,10 +2,12 @@
 //! Combine rules on top of it, the caps, and the run codes (SPEC.md, Loader output).
 
 use combined::core::{
-    check_result, empty_with_errors_summary, finish_run, format_rfc3339_ms, ColumnSpec, Descriptor,
-    DescriptorSpec, InvalidOutput, RecordTypeRegistry, ResultOutcome, RunReport, ValidResult,
-    FIRST_ERROR_CHARS_MAX, PANEL_ERROR_TEXT_MAX,
+    check_result, empty_with_errors_summary, finish_run, finish_scheduled_run, format_rfc3339_ms,
+    kind_descriptor, parse_kind, ColumnSpec, Descriptor, DescriptorSpec, InvalidOutput,
+    RecordTypeRegistry, ResultOutcome, RunReport, ValidResult, FIRST_ERROR_CHARS_MAX,
+    PANEL_ERROR_TEXT_MAX, RECORD_MAX_BYTES, RESULT_MAX_BYTES,
 };
+use combined::model::KindId;
 use combined::ports::{
     LoaderFailure, LoaderOutput, LoaderRun, RunErrorCode, Trace, TraceEntry, TraceKind,
     TraceOutcome, NOT_APPROVED,
@@ -1413,6 +1415,135 @@ fn run_of(output: LoaderOutput) -> LoaderRun {
         finished_ms: NOW,
         stream: None,
     }
+}
+
+fn own_kind(paged: bool) -> combined::core::Kind {
+    let mut definition = json!({
+        "version": 1, "title": "Own", "view": {},
+        "record": {
+            "type": "object", "properties": {"key": {"type": "string"}}
+        }
+    });
+    if paged {
+        definition["paging"] = json!({"mode": "append", "key": "/key"});
+    }
+    let id = KindId::new(&"p".repeat(32), &"k".repeat(32)).unwrap();
+    parse_kind(id, 999_999_999, definition.to_string().as_bytes()).unwrap()
+}
+
+fn own_report(kind: &combined::core::Kind, text: impl Into<String>) -> RunReport {
+    let descriptor = kind_descriptor("producer", kind);
+    finish_scheduled_run(
+        registry(),
+        &descriptor,
+        Some(kind),
+        &run_of(LoaderOutput::Returned(text.into())),
+    )
+}
+
+#[test]
+fn own_envelopes_keep_initial_paging_metadata_without_registry_rules() {
+    let bare = r#"[{"key":"a","links":1,"ext":"own"},{"key":"a"}]"#;
+    let plain = own_kind(false);
+    let paged = own_kind(true);
+    assert_eq!(paged.record_type_name().len(), 75);
+    assert!(matches!(own_report(&plain, bare), RunReport::Valid(_)));
+    let mut envelope = json!({"type": plain.record_type_name(), "records": serde_json::from_str::<Value>(bare).unwrap()});
+    assert!(matches!(
+        own_report(&plain, envelope.to_string()),
+        RunReport::Valid(_)
+    ));
+    assert_eq!(
+        failure(own_report(&paged, envelope.to_string()))
+            .pointer
+            .as_deref(),
+        Some("/page")
+    );
+    assert!(failure(own_report(&paged, bare))
+        .summary
+        .contains("bare array"));
+    envelope["page"] = json!({"next_cursor":"next", "truncated":true});
+    let RunReport::Valid(result) = own_report(&paged, envelope.to_string()) else {
+        panic!("expected the initial page");
+    };
+    assert_eq!(result.records.len(), 2, "unique keys are not checked in K3");
+    assert_eq!(result.page, Some(envelope["page"].clone()));
+    assert_eq!(
+        failure(own_report(&plain, envelope.to_string()))
+            .pointer
+            .as_deref(),
+        Some("/page")
+    );
+    envelope["type"] = json!("wrong");
+    assert_eq!(
+        failure(own_report(&paged, envelope.to_string()))
+            .pointer
+            .as_deref(),
+        Some("/type")
+    );
+    let registry_error = check_value(
+        &descriptor(&spec("combine/log@1")),
+        &json!({"type": paged.record_type_name(), "records": []}),
+    )
+    .unwrap_err();
+    assert_eq!(registry_error.pointer, "/type");
+    assert!(registry_error.summary.contains("64"));
+}
+
+#[test]
+fn own_result_limits_are_inclusive_and_measure_escaped_bytes() {
+    let kind = own_kind(false);
+    let record = |n| format!(r#"{{"key":"{}"}}"#, "\\n".repeat(n));
+    let record_at_limit = record((RECORD_MAX_BYTES - record(0).len()) / 2);
+    assert_eq!(record_at_limit.len(), RECORD_MAX_BYTES);
+    assert!(matches!(
+        own_report(&kind, format!("[{record_at_limit}]")),
+        RunReport::Valid(_)
+    ));
+    let too_big = format!("[{}]", record((RECORD_MAX_BYTES - record(0).len()) / 2 + 1));
+    assert!(failure(own_report(&kind, too_big)).summary.contains("8192"));
+
+    let many = |n| Value::Array(vec![json!({}); n]).to_string();
+    assert!(matches!(
+        own_report(&kind, many(1_000)),
+        RunReport::Valid(_)
+    ));
+    assert!(failure(own_report(&kind, many(1_001)))
+        .summary
+        .contains("1000"));
+
+    let raw = |n| format!("[{}]", " ".repeat(n - 2));
+    assert!(matches!(
+        own_report(&kind, raw(RESULT_MAX_BYTES)),
+        RunReport::Valid(_)
+    ));
+    assert!(failure(own_report(&kind, raw(RESULT_MAX_BYTES + 1)))
+        .summary
+        .contains("983040"));
+    let nested = |n| format!(r#"[{{"x":{}0{}}}]"#, "[".repeat(n), "]".repeat(n));
+    assert!(matches!(own_report(&kind, nested(30)), RunReport::Valid(_)));
+    assert!(failure(own_report(&kind, nested(31)))
+        .summary
+        .contains("32 levels"));
+}
+
+#[test]
+fn own_schema_reports_the_first_record_before_envelope_and_count_checks() {
+    let kind = own_kind(false);
+    let mut records = vec![json!({}); 1_001];
+    records[0] = json!({"data": "x".repeat(RECORD_MAX_BYTES)});
+    records[1] = json!({"key":12});
+    records[2] = json!({"key":false});
+    let mut envelope = json!({"type": kind.record_type_name(), "records":records, "other":true});
+    let rejected = failure(own_report(&kind, envelope.to_string()));
+    assert_eq!(rejected.index, Some(1));
+    assert_eq!(rejected.pointer.as_deref(), Some("/key"));
+    assert_eq!(failure(own_report(&kind, "[")).index, None);
+    envelope.as_object_mut().unwrap().remove("other");
+    envelope["type"] = json!("wrong");
+    let rejected = failure(own_report(&kind, envelope.to_string()));
+    assert_eq!(rejected.index, None);
+    assert_eq!(rejected.pointer.as_deref(), Some("/type"));
 }
 
 fn failure(report: RunReport) -> combined::core::RunFailure {

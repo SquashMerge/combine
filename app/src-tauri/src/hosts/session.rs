@@ -171,6 +171,7 @@ impl SessionPhase for LivePhase {
                         DaemonMessage::PanelResult(result) => {
                             events.panel_reply(host_id, PanelReply::Result(result));
                         }
+                        DaemonMessage::Kind(_) => {}
                         DaemonMessage::PanelResultAppend(append) => {
                             events.panel_result_append(host_id, &append);
                         }
@@ -1364,6 +1365,7 @@ mod tests {
             panel: "prs".to_string(),
             result_id: 3,
             descriptor_hash: "ab".repeat(32),
+            kind_hash: None,
             descriptor: ResultDescriptor {
                 record_type: "combine/row@1".to_string(),
                 columns: None,
