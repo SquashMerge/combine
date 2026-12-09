@@ -760,7 +760,7 @@ it('reveals only the first held duplicate after sorting and filtering without mo
   expect(interaction.send).not.toHaveBeenCalled();
 });
 
-it('keeps the first duplicate revealed when a click synchronously publishes validated selection', async () => {
+it.each(['active', 'inactive'] as const)('reveals the first duplicate on synchronous selection (%s row)', async (initial) => {
   viewport();
   const first = 15;
   const last = 99;
@@ -780,7 +780,11 @@ it('keeps the first duplicate revealed when a click synchronously publishes vali
     const intake: NonNullable<ViewActionContext['selection']>['intake'] = (candidate) => {
       intakeCalls(candidate);
       if (candidate !== 'shared') return 'refused';
+      expect(document.activeElement).toBe(search());
+      expect(scroller().scrollTop).toBe((last - 1) * 28);
       flushSync(() => setHeld(candidate));
+      expect(scroller().scrollTop).toBe(first * 28);
+      expect(document.activeElement).toBe(search());
       return 'accepted';
     };
     const dispatcher = createViewActionDispatcher(() => ({
@@ -798,11 +802,16 @@ it('keeps the first duplicate revealed when a click synchronously publishes vali
   }
   render(<Owner />);
   await screen.findByRole('grid');
-  activeRow().focus();
-  press(activeRow(), 'End');
+  if (initial === 'active') {
+    activeRow().focus();
+    press(activeRow(), 'End');
+  } else scroll((last - 1) * 28);
   const clicked = screen.getByRole('row', { name: `item ${last}` });
-  expect(activeRow()).toBe(clicked);
+  if (initial === 'active') expect(activeRow()).toBe(clicked);
+  else expect(activeRow()).toBe(screen.getByRole('row', { name: 'item 0' }));
+  expect(clicked.tabIndex).toBe(initial === 'active' ? 0 : -1);
   expect(scroller().scrollTop).toBe((last - 1) * 28);
+  expect(Number.parseFloat(clicked.style.top) - scroller().scrollTop).toBe(28);
   search().focus();
   expect(within(grid()).queryByRole('row', { selected: true })).toBeNull();
   expect(intakeCalls).not.toHaveBeenCalled();
@@ -810,14 +819,43 @@ it('keeps the first duplicate revealed when a click synchronously publishes vali
 
   expect(fireEvent.click(clicked)).toBe(false);
   expect(scroller().scrollTop).toBe(first * 28);
-  expect(within(grid()).getAllByRole('row', { selected: true }))
-    .toEqual([screen.getByRole('row', { name: `item ${first}` })]);
-  expect(activeRow()).toBe(clicked);
+  const firstMatch = screen.getByRole('row', { name: `item ${first}` });
+  expect(Number.parseFloat(firstMatch.style.top) - scroller().scrollTop).toBe(0);
+  expect(within(grid()).getAllByRole('row', { selected: true })).toEqual([firstMatch]);
+  expect(rows().filter((row) => row.tabIndex === 0)).toEqual([clicked]);
   expect(document.activeElement).toBe(clicked);
   expect(intakeCalls).toHaveBeenCalledExactlyOnceWith('shared');
   expect(send).toHaveBeenCalledExactlyOnceWith({
     kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'select', value: `/${last}/candidate` }],
   });
+});
+
+it('does not revive or focus a row filtered out during its click dispatch', async () => {
+  viewport();
+  const view = { ...table([text('Item', '/name')]), on: { click: copy('/name') } };
+  const records = [{ name: 'keep first' }, { name: 'remove' }, { name: 'keep last' }];
+  const interaction = gestures();
+  render(interactive(view, records, interaction));
+  await screen.findByRole('grid');
+  const previous = activeRow();
+  previous.focus();
+  const clicked = screen.getByRole('row', { name: 'remove' });
+  const focusClicked = vi.spyOn(clicked, 'focus');
+  expect(clicked.tabIndex).toBe(-1);
+  interaction.send.mockImplementationOnce(() => {
+    type(search(), 'keep');
+    expect(clicked.isConnected).toBe(false);
+  });
+
+  expect(fireEvent.click(clicked)).toBe(false);
+  expect(interaction.send).toHaveBeenCalledExactlyOnceWith({
+    kind: 'actions', trigger: { kind: 'click' }, actions: copy('remove'),
+  });
+  expect(focusClicked).not.toHaveBeenCalled();
+  expect(clicked.isConnected).toBe(false);
+  expect(rowLabels()).toEqual(['keep first', 'keep last']);
+  expect(rows().filter((row) => row.tabIndex === 0)).toEqual([previous]);
+  expect(document.activeElement).toBe(previous);
 });
 
 it('pins the focused descendant through a reordered paint, manual scroll and resize', async () => {

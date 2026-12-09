@@ -212,6 +212,7 @@ export function drawTable(
   let keyboardReveal: { top: number } | null = null;
   /** The rows last painted, by row identity, each with what its cells show. */
   let rowNodes = new Map<string, { node: HTMLElement; shows: string }>();
+  let pendingClick: (CollectionSite & { node: HTMLElement }) | undefined;
 
   const currentColumn = (id: string) => draw.columns.find((column) => column.id === id);
   const canFilter = (column: Column) => presentation?.column(column).filterable ?? true;
@@ -782,7 +783,12 @@ export function drawTable(
   function paint(force: boolean): void {
     if (inactive()) return;
     const [from, to] = visibleRange();
-    const key = `${from}:${to}:${active}`;
+    const pinned = pendingClick === undefined ? -1 : orderedKeys.indexOf(pendingClick.rowId);
+    const keepClicked = pendingClick !== undefined && pinned >= 0 && pinned !== active && (pinned < from || pinned >= to)
+      && siteAt(pinned)?.row === pendingClick.row && pendingClick.node.parentElement === body
+      && rowNodes.get(pendingClick.rowId)?.node === pendingClick.node
+      && !controlsInactive() && viewElementIsLive(pendingClick.node);
+    const key = keepClicked ? `${from}:${to}:${active}:${pinned}` : `${from}:${to}:${active}`;
     if (!force && key === painted) return;
     painted = key;
     const focused = document.activeElement;
@@ -791,6 +797,10 @@ export function drawTable(
     for (let p = from; p < to; p += 1) positions.push(p);
     if (order.length > 0 && !positions.includes(active)) {
       positions.push(active);
+      positions.sort((a, b) => a - b);
+    }
+    if (keepClicked) {
+      positions.push(pinned);
       positions.sort((a, b) => a - b);
     }
     const next = new Map<string, { node: HTMLElement; shows: string }>();
@@ -1022,12 +1032,25 @@ export function drawTable(
     if (trigger === null || node === null || !ownsViewEvent(node, event)) return;
     const site = currentSite(node);
     if (site === undefined) return;
+    if (trigger.kind !== 'click') {
+      collection.pointer(site, event);
+      return;
+    }
     const before = selectionReveals;
-    collection.pointer(site, event);
-    if (trigger.kind !== 'click') return;
+    // Intake can move the paint window before we know whether the clicked row can take focus.
+    const previousClick = pendingClick;
+    pendingClick = { ...site, node };
+    try {
+      collection.pointer(site, event);
+    } finally {
+      pendingClick = previousClick;
+    }
     // Dispatch can synchronously replace or hide this draw.
     const current = currentSite(node);
-    if (current?.row !== site.row || !viewElementIsLive(node)) return;
+    if (current?.row !== site.row || current.rowId !== site.rowId || !viewElementIsLive(node)) {
+      if (!controlsInactive()) paint(false);
+      return;
+    }
     collection.typeAhead.reset();
     // If intake published held selection during dispatch, keep its reveal but focus the clicked row.
     setActive(current.position, true, selectionReveals === before ? 'pointer' : 'focus');
