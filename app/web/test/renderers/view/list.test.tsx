@@ -547,18 +547,22 @@ it('keeps the clicked row focused and the first match visible for synchronous an
   function expectReveal(first: number, clicked: HTMLLIElement) {
     expect(onScreen()).toContain(first);
     expect(within(track()).getAllByRole('listitem', { current: true })).toEqual([row(first)]);
-    expect(active()).toBe(clicked);
+    expect(items().filter((item) => item.tabIndex === 0)).toEqual([clicked]);
     expect(document.activeElement).toBe(clicked);
+    expect(items().length).toBeLessThanOrEqual(HEIGHT / ROW + 20 + 1);
   }
 
   const { rerender } = render(<Owner />);
-  key(active(), 'End');
+  const initial = row(0);
+  scroll((data.length - HEIGHT / ROW) * ROW);
   const sync = row(lastSync);
-  expect(active()).toBe(sync); // The click target survives the synchronous reveal in the pinned slot.
-  act(() => sync.blur());
+  expect(onScreen()).toContain(lastSync);
+  expect(active()).toBe(initial);
+  expect(sync.tabIndex).toBe(-1);
   expect(intakeCalls).not.toHaveBeenCalled();
   expect(fireEvent.click(sync)).toBe(false);
   expectReveal(firstSync, sync);
+  expect(initial.isConnected).toBe(false);
   expect(intakeCalls).toHaveBeenCalledExactlyOnceWith('sync');
 
   const first = row(firstSync);

@@ -206,7 +206,7 @@ export function ViewList({ items, records, drawItem }: {
     const next = Math.min(items.length - 1, Math.max(0, index));
     const item = items[next];
     if (item === undefined) return;
-    adopt(next);
+    if (origin === 'keyboard') adopt(next);
     host.scrollTop = reveal(offsets, next, host.scrollTop, host.clientHeight);
     keyboardReveal.current = origin === 'keyboard' ? { at: item.at, top: host.scrollTop } : null;
     readViewport();
@@ -225,6 +225,8 @@ export function ViewList({ items, records, drawItem }: {
       const trigger = viewPointerTrigger(event);
       if (trigger === null) return;
       const before = heldReveals.current;
+      // Use the active slot for the clicked row before intake can move the window.
+      if (trigger.kind === 'click') adopt(index);
       dispatchViewEvent(interaction, item.on, event);
       if (trigger.kind === 'click' && row.parentElement === list && row.dataset.viewIndex === String(index)
         && row.dataset.viewAt === item.at && viewElementIsLive(row)) {
@@ -232,7 +234,6 @@ export function ViewList({ items, records, drawItem }: {
         if (heldReveals.current === before) move(index, 'pointer');
         else {
           // Intake revealed a new held match during dispatch. Focus the clicked row without undoing it.
-          adopt(index);
           focusPending.current = false;
           row.focus(NO_SCROLL);
         }
