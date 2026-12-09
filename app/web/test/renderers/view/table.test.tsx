@@ -2,10 +2,12 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import { createViewActionDispatcher } from '../../../src/panels/viewActionDispatcher';
 import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
 import type { RecordsTableFactory } from '../../../src/renderers/lazy';
 import type { Column, TableNode } from '../../../src/renderers/view/schema';
 import { View } from '../../../src/renderers/view/View';
+import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 
 vi.mock(import('../../../src/renderers/lazy'), { spy: true });
 
@@ -29,15 +31,19 @@ function viewport() {
   const observers = new Map<Element, () => void>();
   const disconnect = vi.fn();
   vi.stubGlobal('ResizeObserver', class {
-    target?: Element;
+    targets = new Set<Element>();
     constructor(private readonly notify: () => void) {}
     observe(target: Element) {
-      this.target = target;
+      this.targets.add(target);
       observers.set(target, this.notify);
+    }
+    unobserve(target: Element) {
+      this.targets.delete(target);
+      observers.delete(target);
     }
     disconnect() {
       disconnect();
-      if (this.target !== undefined) observers.delete(this.target);
+      for (const target of this.targets) this.unobserve(target);
     }
   });
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
@@ -69,6 +75,16 @@ function show(view: unknown, records: readonly unknown[], nowMs = 0, zone = 0) {
   return <View view={view} records={records} nowMs={nowMs} zone={zone} fallback={<p>Default renderer</p>} />;
 }
 
+function gestures(selection?: ViewInteraction['selection']) {
+  return { enabled: () => true, send: vi.fn<(request: ViewGestureRequest) => void>(), selection };
+}
+
+function interactive(view: unknown, records: readonly unknown[], interaction: ViewInteraction) {
+  return <View view={view} records={records} nowMs={0} zone={0} interaction={interaction} />;
+}
+
+const copy = (value: string) => [{ type: 'copy', value }];
+
 const grid = () => screen.getByRole('grid');
 const wrapper = () => screen.getByTestId('view-table').querySelector<HTMLElement>(':scope > .combine-records')!;
 const rows = () => within(grid()).getAllByRole('row').slice(1);
@@ -82,6 +98,17 @@ const columns = () => screen.getByRole('button', { name: 'Columns' });
 const chooser = () => within(screen.getByRole('dialog', { name: 'Columns' }));
 const press = (target: Element, key: string) => fireEvent.keyDown(target, { key });
 const type = (target: HTMLElement, value: string) => fireEvent.input(target, { target: { value } });
+const activeRow = () => within(grid()).getAllByTestId('view-table-row').find((row) => row.tabIndex === 0)!;
+const scroll = (top: number) => {
+  scroller().scrollTop = top;
+  fireEvent.scroll(scroller());
+};
+
+function keyAt(target: HTMLElement, key: string, timeStamp: number, options?: KeyboardEventInit) {
+  const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...options });
+  Object.defineProperty(event, 'timeStamp', { value: timeStamp });
+  return fireEvent(target, event);
+}
 
 function showFilter(label: string) {
   const name = `Filter ${label}`;
@@ -233,6 +260,529 @@ it('draws the rich table fixture through native controls and preserves equal ric
   expect(within(rows()[0]!).getAllByRole('gridcell')[0]).toBe(ref);
   expect(wrapper().querySelector('[href],[data-combine-open-url],[data-row-key],.records-row-link')).toBeNull();
   expect(vi.mocked(renderSource).mock.calls).toEqual([]);
+});
+
+it('dispatches the current URL and bound actions once without replacing the focused cell', async () => {
+  viewport();
+  const factory = await watchTableMount();
+  const openUrl = vi.fn();
+  const view = {
+    node: 'table',
+    on: { click: copy('/action'), context_menu: copy('wrong link menu'), double_click: copy('wrong link double') },
+    columns: [{ label: 'Item', cell: { node: 'link', label: '/name', url: '/url' } }],
+  };
+  const first = { name: 'Issue', url: 'https://example.test/old', action: 'old-id' };
+  const next = { ...first, url: 'https://example.test/new', action: 'new-id' };
+  const dispatcher = createViewActionDispatcher(() => ({ records: [], openUrl }));
+  const interaction = gestures();
+  interaction.send.mockImplementation((request) => {
+    if (request.kind === 'actions') dispatcher.dispatch(request.trigger, request.actions);
+  });
+  const { rerender } = render(interactive(view, [first], interaction));
+  const link = await screen.findByRole('link', { name: 'Issue' });
+  const row = rows()[0]!;
+  const cell = within(row).getByRole('gridcell');
+  expect(link.outerHTML).toBe('<span class="combine-view__link-label" role="link" tabindex="0">Issue</span>');
+  link.focus();
+  expect(fireEvent.click(link)).toBe(false);
+  expect(press(link, 'Enter')).toBe(false);
+  expect(fireEvent.doubleClick(link)).toBe(true);
+  expect(fireEvent.contextMenu(link)).toBe(true);
+  fireEvent.click(row);
+  const urlActions = (url: string) => [{ type: 'open_url', url }];
+  expect(interaction.send.mock.calls.flat()).toEqual([
+    { kind: 'actions', trigger: { kind: 'click' }, actions: urlActions(first.url) },
+    { kind: 'actions', trigger: { kind: 'key', key: 'Enter' }, actions: urlActions(first.url) },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'copy', value: first.action }] },
+  ]);
+  expect(openUrl.mock.calls).toEqual([[first.url], [first.url]]);
+  interaction.send.mockClear();
+  link.focus();
+  rerender(interactive(view, [next], interaction));
+  expect(factory.mock.results[0]!.value.live.update).not.toHaveBeenCalled();
+  expect(rows()[0]).toBe(row);
+  expect(within(row).getByRole('gridcell')).toBe(cell);
+  expect(screen.getByRole('link', { name: 'Issue' })).toBe(link);
+  expect(document.activeElement).toBe(link);
+  expect(interaction.send).not.toHaveBeenCalled();
+  expect(fireEvent.click(link)).toBe(false);
+  expect(press(link, 'Enter')).toBe(false);
+  fireEvent.click(row);
+  expect(interaction.send.mock.calls.flat()).toEqual([
+    { kind: 'actions', trigger: { kind: 'click' }, actions: urlActions(next.url) },
+    { kind: 'actions', trigger: { kind: 'key', key: 'Enter' }, actions: urlActions(next.url) },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'copy', value: next.action }] },
+  ]);
+  expect(openUrl.mock.calls).toEqual([[first.url], [first.url], [next.url], [next.url]]);
+});
+
+it('routes the live sorted and filtered row with exact pointer and key triggers', async () => {
+  viewport();
+  const interaction = gestures({ pointer: '/name', canClear: () => true });
+  const view = {
+    ...table([text('Item', '/name', { sort: '/rank', filter: true })]),
+    on: {
+      click: copy('/id'), double_click: copy('/double'), context_menu: copy('/menu'),
+      key: { 'Ctrl+Shift+x': copy('/key'), Enter: copy('wrong Enter'), Escape: copy('wrong Escape') },
+    },
+  };
+  const records = [
+    { name: 'exclude', rank: 0, id: 'wrong 0', double: 'wrong 0', menu: 'wrong 0', key: 'wrong 0' },
+    { name: 'keep second', rank: 2, id: 'wrong 1', double: 'wrong 1', menu: 'wrong 1', key: 'wrong 1' },
+    { name: 'keep first', rank: 1, id: 'old', double: 'double third', menu: 'menu third', key: 'key third' },
+  ];
+  const { rerender } = render(interactive(view, records, interaction));
+  await screen.findByRole('grid');
+  rerender(interactive(view, records.map((record) => record.rank === 1 ? { ...record, id: 'third' } : record), interaction));
+  fireEvent.click(headers()[0]!);
+  type(search(), 'keep');
+  expect(rowLabels()).toEqual(['keep first', 'keep second']);
+  const [first, second] = rows();
+  expect(fireEvent.doubleClick(first!)).toBe(false);
+  expect(fireEvent.contextMenu(first!, { button: 2, ctrlKey: true })).toBe(false);
+  expect(document.activeElement).not.toBe(first);
+  fireEvent.click(first!, { button: 2 });
+  fireEvent.click(first!, { shiftKey: true });
+  expect(document.activeElement).toBe(first);
+  expect(activeRow()).toBe(first);
+  expect(fireEvent.keyDown(first!, { key: 'X', ctrlKey: true, shiftKey: true, code: 'KeyY' })).toBe(false);
+  expect(press(first!, 'Enter')).toBe(false);
+  expect(fireEvent.keyDown(first!, { key: 'Enter', repeat: true })).toBe(true);
+  expect(fireEvent.keyDown(first!, { key: 'Escape', isComposing: true })).toBe(true);
+  expect(press(first!, 'Escape')).toBe(false);
+  fireEvent.contextMenu(second!);
+  expect(document.activeElement).toBe(first);
+  expect(interaction.send.mock.calls.flat()).toEqual([
+    { kind: 'actions', trigger: { kind: 'double_click' }, actions: copy('double third') },
+    { kind: 'actions', trigger: { kind: 'context_menu' }, actions: copy('menu third') },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: copy('third') },
+    { kind: 'actions', trigger: { kind: 'key', key: 'Ctrl+Shift+x' }, actions: copy('key third') },
+    { kind: 'actions', trigger: { kind: 'key', key: 'Enter' }, actions: copy('third') },
+    { kind: 'clear_selection', trigger: { kind: 'key', key: 'Escape' } },
+    { kind: 'actions', trigger: { kind: 'context_menu' }, actions: copy('wrong 1') },
+  ]);
+});
+
+it('gives presented pieces nearest actions while both native copy chords copy displayed text first', async () => {
+  viewport();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  const interaction = gestures({ pointer: '/secret', canClear: () => true });
+  const actions = {
+    click: copy('/secret'),
+    key: { Enter: copy('cell Enter'), x: copy('/secret'), 'Ctrl+c': copy('wrong copy'), 'Meta+c': copy('wrong copy') },
+  };
+  const view = {
+    node: 'table',
+    on: {
+      click: copy('row'), key: {
+        x: copy('wrong owner'), y: copy('row fallback'), ArrowDown: copy('wrong movement'),
+        Enter: copy('wrong Enter'), Escape: copy('wrong Escape'), 'Meta+c': copy('wrong copy'),
+      },
+    },
+    columns: [
+      { label: 'Title', cell: { node: 'text', value: '/title', on: actions } },
+      { label: 'Badge', cell: { node: 'badge', value: '/badge', on: { click: copy('badge') } } },
+      { label: 'Chips', cell: { node: 'chips', value: '/chips', on: { click: copy('chips') } } },
+      { label: 'Time', cell: { node: 'time', value: '/time', on: { click: copy('time') } } },
+    ],
+  };
+  const data = { title: UNSAFE, badge: 'good', chips: ['one', '<b>two</b>'], time: 0, secret: 'old' };
+  const { rerender } = render(interactive(view, [data], interaction));
+  await screen.findByRole('grid');
+  const row = rows()[0]!;
+  const [title, badge, chips, time] = within(row).getAllByRole('gridcell');
+  const piece = title!.firstElementChild as HTMLElement;
+  piece.focus();
+  for (const target of [piece, badge!.firstElementChild!, within(chips!).getByText('<b>two</b>'), time!.firstElementChild!]) {
+    expect(fireEvent.click(target)).toBe(false);
+    expect(document.activeElement).toBe(piece);
+  }
+  expect(press(piece, 'Enter')).toBe(false);
+  expect(press(piece, 'y')).toBe(false);
+  for (const unclaimed of ['ArrowDown', 'Escape', 'b']) expect(press(piece, unclaimed)).toBe(true);
+  const chord = (target: Element, modifier: 'ctrlKey' | 'metaKey') => fireEvent.keyDown(target, { key: 'c', [modifier]: true });
+  expect(chord(piece, 'ctrlKey')).toBe(false);
+  expect(chord(row, 'metaKey')).toBe(false);
+  expect(writeText.mock.calls).toEqual(Array.from({ length: 2 }, () => [`${UNSAFE}\tgood\tone, <b>two</b>\tjust now`]));
+  rerender(interactive(view, [{ ...data, secret: 'new' }], interaction));
+  expect(document.activeElement).toBe(piece);
+  expect(press(piece, 'x')).toBe(false);
+  expect(interaction.send.mock.calls.flat()).toEqual([
+    ...['old', 'badge', 'chips', 'time'].map((value) => ({ kind: 'actions', trigger: { kind: 'click' }, actions: copy(value) })),
+    { kind: 'actions', trigger: { kind: 'key', key: 'Enter' }, actions: copy('cell Enter') },
+    { kind: 'actions', trigger: { kind: 'key', key: 'y' }, actions: copy('row fallback') },
+    { kind: 'actions', trigger: { kind: 'key', key: 'x' }, actions: copy('new') },
+  ]);
+  expect(wrapper().querySelector('img,b,[href],[onclick],[data-combine-open-url]')).toBeNull();
+});
+
+it('roves all six keys and searches only the first shown authored text column in current order', async () => {
+  viewport();
+  const interaction = gestures();
+  const view = {
+    ...table([
+      { label: 'Link', cell: { node: 'link', label: 'x link projection', url: '/url' } },
+      { label: 'Badge', cell: { node: 'badge', value: 'y badge projection' } },
+      text('First', '/first', { sort: '/rank' }),
+      text('Second', '/second'),
+    ]),
+    on: { key: { q: copy('authored'), 'Ctrl+ArrowDown': copy('modified') } },
+  };
+  const records = ['Alpha', 'Beta', 'Beech', 'Bravo', 'Echo', 'Zulu'].map((first, rank) => ({
+    first, rank, url: 'https://example.test/link', second: ['Nothing', 'Fable keep', 'Sage', 'Fern keep', 'Other', 'Next'][rank],
+  }));
+  const { rerender } = render(interactive(view, records, interaction));
+  await screen.findByRole('grid');
+  const expectActive = (name: string) => {
+    expect(document.activeElement).toBe(activeRow());
+    expect(within(grid()).getAllByTestId('view-table-row').filter((row) => row.tabIndex === 0)).toHaveLength(1);
+    expect(activeRow().textContent).toContain(name);
+  };
+  activeRow().focus();
+  for (const [key, name, top] of [
+    ['ArrowDown', 'Beta', 0], ['ArrowUp', 'Alpha', 0], ['PageDown', 'Beech', 28],
+    ['PageUp', 'Alpha', 0], ['End', 'Zulu', 112], ['Home', 'Alpha', 0],
+  ] as const) {
+    expect(fireEvent.keyDown(activeRow(), { key, repeat: key === 'ArrowDown' })).toBe(false);
+    expectActive(name);
+    expect(scroller().scrollTop).toBe(top);
+  }
+  expect(fireEvent.keyDown(activeRow(), { key: 'ArrowDown', ctrlKey: true })).toBe(false);
+  expectActive('Alpha');
+  expect(keyAt(activeRow(), 'b', 0)).toBe(false);
+  expectActive('Beta');
+  expect(keyAt(activeRow(), 'E', 100, { shiftKey: true })).toBe(false);
+  expectActive('Beech');
+  expect(keyAt(activeRow(), 'b', 200)).toBe(false); // "beb" misses; try "b".
+  expectActive('Bravo');
+  press(activeRow(), 'End');
+  expect(keyAt(activeRow(), 'a', 300)).toBe(false);
+  expectActive('Alpha');
+  expect(keyAt(activeRow(), 'e', 900)).toBe(false); // "ae" has expired.
+  expectActive('Echo');
+  for (const key of ['x', 'y', 'f']) expect(keyAt(activeRow(), key, 1500)).toBe(true);
+  for (const options of [{ repeat: true }, { isComposing: true }, { altKey: true }]) {
+    expect(keyAt(activeRow(), 'z', 1600, options)).toBe(true);
+  }
+  expect(keyAt(activeRow(), 'q', 1700)).toBe(false);
+  expectActive('Echo');
+  expect(interaction.send.mock.calls.flat()).toEqual([
+    { kind: 'actions', trigger: { kind: 'key', key: 'Ctrl+ArrowDown' }, actions: copy('modified') },
+    { kind: 'actions', trigger: { kind: 'key', key: 'q' }, actions: copy('authored') },
+  ]);
+  keyAt(activeRow(), 'b', 2300);
+  expectActive('Beta');
+  rerender(interactive(view, [...records], interaction));
+  keyAt(activeRow(), 'e', 2350);
+  expectActive('Echo'); // Data replacement reset "b".
+  fireEvent.click(headers()[2]!);
+  fireEvent.click(headers()[2]!);
+  press(activeRow(), 'Home');
+  keyAt(activeRow(), 'b', 2500);
+  expectActive('Bravo');
+  type(search(), 'keep');
+  keyAt(activeRow(), 'b', 2600);
+  expectActive('Beta');
+  type(search(), '');
+  fireEvent.click(columns());
+  fireEvent.click(chooser().getByRole('checkbox', { name: 'First' }));
+  fireEvent.click(columns());
+  press(activeRow(), 'Home');
+  expect(keyAt(activeRow(), 'f', 2700)).toBe(false);
+  expectActive('Fable keep');
+});
+
+it('never routes an unclaimed Escape or table controls through selection or ancestor actions', async () => {
+  viewport();
+  const interaction = gestures();
+  const escape = vi.fn();
+  const all = { click: copy('outer'), key: { Escape: copy('wrong Escape'), Enter: copy('outer Enter') } };
+  const view = { node: 'stack', on: all, children: [{
+    ...table([text('Visible', '/value', { filter: true, sort: '/value' })]),
+    on: { ...all, click: copy('row') },
+  }] };
+  const records = [{ value: 'item' }];
+  const panel = (interaction: ViewInteraction) => (
+    <div onKeyDown={(event) => { if (event.key === 'Escape' && !event.defaultPrevented) escape(); }}>
+      {interactive(view, records, interaction)}
+    </div>
+  );
+  const { rerender } = render(panel(interaction));
+  await screen.findByRole('grid');
+  activeRow().focus();
+  expect(press(activeRow(), 'Escape')).toBe(true);
+  expect(escape).toHaveBeenCalledTimes(1);
+  rerender(panel({ ...interaction, selection: { pointer: '/value', canClear: () => false } }));
+  expect(press(activeRow(), 'Escape')).toBe(true);
+  expect(escape).toHaveBeenCalledTimes(2);
+  rerender(panel({ ...interaction, selection: { pointer: '/value', canClear: () => true } }));
+  expect(press(activeRow(), 'Escape')).toBe(false);
+  expect(interaction.send.mock.calls.flat()).toEqual([
+    { kind: 'clear_selection', trigger: { kind: 'key', key: 'Escape' } },
+  ]);
+  interaction.send.mockClear();
+  search().focus();
+  press(search(), 'Escape');
+  press(search(), 'Enter');
+  expect(escape).toHaveBeenCalledTimes(3);
+  press(resize('Visible'), 'ArrowRight');
+  press(resize('Visible'), 'Enter');
+  press(resize('Visible'), 'Escape');
+  const popup = showFilter('Visible');
+  const contains = within(popup).getByRole('searchbox');
+  contains.focus();
+  press(contains, 'Escape');
+  expect(popup.isConnected).toBe(false);
+  expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Filter Visible' }));
+  fireEvent.click(columns());
+  fireEvent.click(chooser().getByRole('button', { name: 'Rename Visible' }));
+  const draft = chooser().getByRole('textbox', { name: 'Rename Visible' });
+  type(draft, 'Not committed');
+  press(draft, 'Escape');
+  expect(chooser().queryByRole('textbox')).toBeNull();
+  press(chooser().getByRole('button', { name: 'Rename Visible' }), 'Escape');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(document.activeElement).toBe(columns());
+  expect(interaction.send).not.toHaveBeenCalled();
+});
+
+it('isolates a nested table from its list item and authored ancestor, including while loading', async () => {
+  viewport();
+  const interaction = gestures();
+  const view = { node: 'stack', on: { click: copy('outer') }, children: [{
+    node: 'list',
+    on: { click: copy('item'), key: { x: copy('item key') } },
+    item: { node: 'stack', children: [
+      { node: 'text', value: '/label' },
+      { ...table([text('Nested', '/name')]), items: '/entries', on: { key: { y: copy('/name') } } },
+    ] },
+  }] };
+  render(interactive(view, [{ label: 'List item', entries: [{ name: 'Table row' }] }], interaction));
+  const loading = within(screen.getByTestId('view-table')).getByRole('status');
+  fireEvent.click(loading);
+  expect(press(loading, 'x')).toBe(true);
+  expect(interaction.send).not.toHaveBeenCalled();
+  await screen.findByRole('grid');
+  const row = rows()[0]!;
+  expect(fireEvent.click(row)).toBe(true);
+  expect(document.activeElement).toBe(row);
+  expect(press(row, 'x')).toBe(true);
+  expect(press(row, 'y')).toBe(false);
+  fireEvent.click(screen.getByText('List item'));
+  const listItem = screen.getByRole('listitem');
+  expect(document.activeElement).toBe(listItem);
+  expect(press(listItem, 'x')).toBe(false);
+  expect(interaction.send.mock.calls.flat()).toEqual([
+    { kind: 'actions', trigger: { kind: 'key', key: 'y' }, actions: copy('Table row') },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: copy('item') },
+    { kind: 'actions', trigger: { kind: 'key', key: 'x' }, actions: copy('item key') },
+  ]);
+});
+
+it('keeps staged and retired table sites inert and commits same-label updates after reveal', async () => {
+  const box = viewport();
+  const interaction = gestures({ pointer: '/name', canClear: () => true });
+  const view = { node: 'section', title: 'Detail', on: { click: copy('outer') }, children: [{
+    ...table([
+      { label: 'Link', cell: { node: 'link', label: '/name', url: '/url' } },
+      text('Sortable', '/name', { sort: '/name' }),
+    ]),
+    on: { click: copy('/id') },
+  }] };
+  const before = { name: 'Stable', url: 'https://example.test/old', id: 'before' };
+  const after = { name: 'Stable', url: 'https://example.test/new', id: 'after' };
+  const draw = (record: typeof before, hidden = false) => <div hidden={hidden}>{interactive(view, [record], interaction)}</div>;
+  const { rerender, unmount } = render(draw(before));
+  const link = await screen.findByRole('link', { name: 'Stable' });
+  const row = rows()[0]!;
+  const header = headers()[1]!;
+  const details = screen.getByText('Detail').closest('details')!;
+  const toggle = (open: boolean) => {
+    details.open = open;
+    fireEvent(details, new Event('toggle'));
+  };
+  const tryActivation = () => {
+    fireEvent.click(link);
+    press(link, 'Enter');
+    fireEvent.click(row);
+    press(row, 'Escape');
+  };
+  toggle(false);
+  tryActivation();
+  fireEvent.click(header);
+  expect(header.getAttribute('aria-sort')).toBe('none');
+  box.resize({ width: 0 });
+  rerender(draw(after));
+  toggle(true);
+  tryActivation(); // An open disclosure does not commit without positive geometry.
+  expect(interaction.send).not.toHaveBeenCalled();
+  box.resize({ width: 640 });
+  expect(rows()[0]).toBe(row);
+  expect(screen.getByRole('link', { name: 'Stable' })).toBe(link);
+  rerender(draw(after, true));
+  expect(link.isConnected).toBe(true);
+  tryActivation();
+  expect(interaction.send).not.toHaveBeenCalled();
+
+  rerender(draw(after));
+  fireEvent.click(link);
+  fireEvent.click(row);
+  expect(interaction.send.mock.calls.flat()).toEqual([
+    { kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'open_url', url: 'https://example.test/new' }] },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: copy('after') },
+  ]);
+  const notify = [...box.observers.values()];
+  unmount();
+  for (const callback of notify) callback();
+  fireEvent.click(link);
+  press(row, 'Enter');
+  expect(interaction.send).toHaveBeenCalledTimes(2);
+});
+
+it('reveals only the first held duplicate after sorting and filtering without moving active focus', async () => {
+  viewport();
+  const interaction = gestures();
+  const view = table([
+    { label: 'Item', cell: { node: 'link', label: '/name', url: '/url' } },
+    text('Rank', '/rank', { sort: '/rank' }),
+  ]);
+  const records = Array.from({ length: 120 }, (_, rank) => ({
+    rank, name: rank === 32 ? 'first match' : rank === 86 ? 'second match' : `item ${rank}`,
+    url: 'https://example.test/link', ref: rank === 32 || rank === 86 ? { n: [0, false], k: 'held' } : { k: rank },
+  }));
+  const { rerender } = render(interactive(view, records, interaction));
+  await screen.findByRole('grid');
+  const link = screen.getByRole('link', { name: 'item 2' });
+  link.focus();
+  const focusedRow = link.closest('[role="row"]');
+  const selection = { ...interaction, selection: {
+    pointer: '/ref', held: { k: 'held', n: [0, false] }, canClear: () => true,
+  } };
+  const expectSelected = (label: string) => {
+    const marked = within(grid()).getAllByRole('row', { selected: true });
+    expect(marked).toHaveLength(1);
+    expect(within(marked[0]!).getByRole('link', { name: label })).toBeTruthy();
+  };
+  scroll(20 * 28);
+  rerender(interactive(view, records, selection));
+  expectSelected('first match');
+  expect(scroller().scrollTop).toBe(31 * 28);
+  expect(document.activeElement).toBe(link);
+  expect(activeRow()).toBe(focusedRow);
+  expect(rows().length).toBeLessThanOrEqual(24);
+  fireEvent.click(headers()[1]!); // Ascending, same first match and scroll.
+  expectSelected('first match');
+  expect(scroller().scrollTop).toBe(31 * 28);
+  fireEvent.click(headers()[1]!); // Descending, rank 86 now at position 33.
+  expectSelected('second match');
+  expect(scroller().scrollTop).toBe(32 * 28);
+  expect(document.activeElement).toBe(link);
+  expect(activeRow()).toBe(focusedRow);
+  type(search(), 'first match');
+  expectSelected('first match');
+  expect(scroller().scrollTop).toBe(0);
+  expect(document.activeElement).toBe(activeRow()); // The focused row was genuinely filtered out.
+  type(search(), 'no matching item');
+  expect(within(grid()).queryByRole('row', { selected: true })).toBeNull();
+  expect(document.activeElement).toBe(search());
+  type(search(), '');
+  expectSelected('second match');
+  expect(document.activeElement).toBe(search());
+  expect(interaction.send).not.toHaveBeenCalled();
+});
+
+it('pins the focused descendant through a reordered paint, manual scroll and resize', async () => {
+  const box = viewport();
+  const interaction = gestures();
+  const view = table([
+    text('Rank', '/rank', { sort: '/rank' }),
+    { label: 'Link', cell: { node: 'link', label: '/name', url: '/url' } },
+  ]);
+  const records = Array.from({ length: 100 }, (_, i) => ({
+    rank: i === 4 ? 1.5 : i, name: `item ${i}`, url: 'https://example.test/link',
+  }));
+  render(interactive(view, records, interaction));
+  await screen.findByRole('grid');
+  const link = screen.getByRole('link', { name: 'item 4' });
+  const row = link.closest('[role="row"]');
+  link.focus();
+  expect(activeRow()).toBe(row);
+  expect(document.activeElement).toBe(link);
+  expect(scroller().scrollTop).toBe(0); // Focusin does not reveal an overscanned row.
+  fireEvent.click(headers()[0]!);
+  expect(rows()[2]).toBe(row);
+  expect(document.activeElement).toBe(link);
+  scroll(60 * 28);
+  expect(rows()[0]).toBe(row); // The one active-row exception, not a second window.
+  expect(rows()).toHaveLength(24);
+  box.resize({ scroller: 56 });
+  expect(rows()).toHaveLength(23);
+  expect(activeRow()).toBe(row);
+  expect(document.activeElement).toBe(link);
+  expect(scroller().scrollTop).toBe(60 * 28);
+  expect(interaction.send).not.toHaveBeenCalled();
+});
+
+it('corrects keyboard reveal for a smaller viewport without snapping on later manual scroll', async () => {
+  const box = viewport();
+  const view = table([text('Name', '/name')]);
+  const records = Array.from({ length: 100 }, (_, i) => ({ name: `item ${i}` }));
+  render(interactive(view, records, gestures()));
+  await screen.findByRole('grid');
+  activeRow().focus();
+  press(activeRow(), 'End');
+  const tail = activeRow();
+  expect(tail.textContent).toBe('item 99');
+  expect(scroller().scrollTop).toBe(98 * 28);
+  box.resize({ scroller: 56 });
+  expect(scroller().scrollTop).toBe(99 * 28);
+  expect(document.activeElement).toBe(tail);
+  scroll(20 * 28);
+  box.resize({ scroller: 84 });
+  expect(scroller().scrollTop).toBe(20 * 28);
+  expect(document.activeElement).toBe(tail);
+});
+
+it('reveals held selection again on equal-key data and relevant geometry, not manual scroll or clock work', async () => {
+  const box = viewport();
+  const factory = await watchTableMount();
+  const interaction = gestures({ pointer: '/held', held: true, canClear: () => true });
+  const view = table([text('Name', '/name')]);
+  const records = Array.from({ length: 100 }, (_, i) => ({ name: `item ${i}`, held: i === 70, extra: 0 }));
+  const draw = (records: readonly unknown[], nowMs = 0) =>
+    <View view={view} records={records} nowMs={nowMs} zone={0} interaction={interaction} />;
+  const { rerender } = render(draw(records));
+  await screen.findByRole('grid');
+  const focused = activeRow();
+  focused.focus();
+  const selected = () => within(grid()).queryByRole('row', { selected: true });
+  expect(selected()?.textContent).toBe('item 70');
+  expect(scroller().scrollTop).toBe(69 * 28);
+  box.resize({ scroller: 56 });
+  expect(scroller().scrollTop).toBe(70 * 28);
+  scroll(20 * 28);
+  expect(selected()).toBeNull();
+  box.resize({ scroller: 84 });
+  rerender(draw(records, 60_000));
+  rerender(draw(records.map((record) => ({ ...record })), 60_000));
+  expect(scroller().scrollTop).toBe(20 * 28);
+  expect(selected()).toBeNull();
+  const changed = records.map((record) => record.held ? { ...record, extra: 1 } : record);
+  rerender(draw(changed));
+  expect(selected()?.textContent).toBe('item 70');
+  expect(scroller().scrollTop).toBe(69 * 28);
+  expect(factory.mock.results[0]!.value.live.update).not.toHaveBeenCalled();
+  const staged = changed.map((record, i) => ({ ...record, held: i === 90 }));
+  box.resize({ width: 0 });
+  rerender(draw(staged));
+  expect(scroller().scrollTop).toBe(69 * 28);
+  box.resize({ width: 640 });
+  expect(selected()?.textContent).toBe('item 90');
+  expect(scroller().scrollTop).toBe(89 * 28);
+  expect(document.activeElement).toBe(focused);
+  expect(activeRow()).toBe(focused);
+  expect(interaction.send).not.toHaveBeenCalled();
 });
 
 it('uses all six piece tones in cells, and a tone or kind change invalidates only the affected row', async () => {

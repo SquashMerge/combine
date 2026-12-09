@@ -25,6 +25,9 @@ import {
   withoutFilters,
 } from '../../model/tableView';
 import type { TableViewState } from '../../model/tableView';
+import type { createTypeAhead } from '../view/collectionKeys';
+import { claimViewEvent, ownsViewEvent, plainViewKey, viewElementIsLive, viewPointerTrigger } from '../view/viewEvents';
+import type { ViewEvent, ViewKeyIntent } from '../view/viewEvents';
 import {
   FILTER_BUTTON_CLASS,
   RESIZE_CLASS,
@@ -62,11 +65,29 @@ export interface TablePresentation {
     rowId: string;
     column: Column;
     columnIndex: number;
-  }): { key: string; draw(owner: Document): Node | null } | undefined;
+  }): {
+    key: string;
+    draw(owner: Document, defer?: (event: ViewEvent) => boolean): Node | null;
+    sync?(content: HTMLElement): void;
+  } | undefined;
   column(column: Column): {
     filterable: boolean;
     compare?: (left: TableRow, right: TableRow, descending: boolean) => number;
   };
+  collection?: {
+    enabled(): boolean;
+    pointer(site: CollectionSite, event: MouseEvent): boolean;
+    key(site: CollectionSite, event: KeyboardEvent, intent: ViewKeyIntent): boolean;
+    textColumn(shown: readonly Column[]): string | undefined;
+    matchesSelection(site: CollectionSite): boolean;
+    typeAhead: ReturnType<typeof createTypeAhead>;
+  };
+}
+
+interface CollectionSite {
+  row: TableRow;
+  rowId: string;
+  position: number;
 }
 
 type CellPresentation = ReturnType<TablePresentation['cell']>;
@@ -99,6 +120,8 @@ export interface LiveTable extends TableHandle {
   update(draw: TableDraw, invalidations?: TableInvalidations): void;
   /** Repaint using the current layout and controls, including after attachment. */
   setView(view?: TableViewState): void;
+  /** Update the hooked collection's held selection and retained cell interactions. */
+  syncSelection(reveal?: boolean): void;
 }
 
 interface Sort {
@@ -178,7 +201,14 @@ export function drawTable(
   let shownAt: number[] = [];
   let templateText = '';
   let disposed = false;
+  const collection = presentation?.collection;
   const inactive = () => presentation !== undefined && disposed;
+  const controlsInactive = () => inactive() || collection?.enabled() === false;
+  let selected: CollectionSite | undefined;
+  let viewportHeight = 0;
+  let orderedKeys: string[] = [];
+  let searchColumn: string | undefined;
+  let keyboardReveal: { top: number } | null = null;
   /** The rows last painted, by row identity, each with what its cells show. */
   let rowNodes = new Map<string, { node: HTMLElement; shows: string }>();
 
@@ -187,7 +217,7 @@ export function drawTable(
   const canSort = (column: Column) => presentation === undefined || presentation.column(column).compare !== undefined;
 
   function canCycle(id: string): boolean {
-    if (inactive()) return false;
+    if (controlsInactive()) return false;
     if (presentation === undefined) return true;
     const column = shown.find((candidate) => candidate.id === id);
     return column !== undefined && canSort(column);
@@ -395,7 +425,7 @@ export function drawTable(
     const controlId = controlIds?.get(column.id);
     const currentHeader = () => inactive() || controlIds?.get(column.id) !== controlId
       ? undefined : headers.find((header) => header.node === node);
-    const canUseHeader = () => presentation === undefined || currentHeader() !== undefined;
+    const canUseHeader = () => !controlsInactive() && (presentation === undefined || currentHeader() !== undefined);
     const handle = resizeHandle(column, name, {
       width: () => {
         if (presentation === undefined) return widthOf(column, node);
@@ -465,7 +495,7 @@ export function drawTable(
   }
 
   function togglePopover(id: string): void {
-    if (inactive()) return;
+    if (controlsInactive()) return;
     let header = filterHeader(id);
     if (header === undefined) return;
     if (popover?.columnId === id) {
@@ -484,7 +514,7 @@ export function drawTable(
     const column = currentColumn(id) ?? header.column;
     const changeFilter = (next: (state: TableViewState) => TableViewState, contains = false): void => {
       if (presentation !== undefined) {
-        if (inactive() || popover !== opened) return;
+        if (controlsInactive() || popover !== opened) return;
         const current = shown.find((candidate) => candidate.id === id);
         if (current === undefined || !canFilter(current) || (contains && !offersContains(current.kind))) return;
       }
@@ -556,7 +586,7 @@ export function drawTable(
   }
 
   function toggleChooser(): void {
-    if (inactive()) return;
+    if (controlsInactive()) return;
     if (chooser !== null) {
       closeChooser(false);
       return;
@@ -565,7 +595,7 @@ export function drawTable(
     closePopover(false);
     if (!canOpenOrRestore()) return;
     let closingDraft: ((id: string, name: string) => void) | undefined;
-    const ownsChooser = () => !inactive() && chooser === owned;
+    const ownsChooser = () => !controlsInactive() && chooser === owned;
     const opened = openColumnsPopover({
       root,
       opener: columnsButton,
@@ -591,7 +621,7 @@ export function drawTable(
         if (presentation === undefined || next !== state) change(next, 'update');
       },
       onRename: (id, name) => {
-        if (inactive()) return;
+        if (controlsInactive()) return;
         if (presentation === undefined || ownsChooser()) renameColumn(id, name);
         else closingDraft?.(id, name);
       },
@@ -644,6 +674,29 @@ export function drawTable(
     return height === 0 ? UNMEASURED_PAGE : Math.max(1, Math.floor(height / ROW_HEIGHT) - 1);
   }
 
+  function siteAt(position: number): CollectionSite | undefined {
+    const index = order[position];
+    if (index === undefined) return undefined;
+    const row = draw.rows[index];
+    return row === undefined ? undefined : { row, rowId: draw.keys[index] ?? `#${index}`, position };
+  }
+
+  function currentSite(node: HTMLElement): CollectionSite | undefined {
+    if (node.parentElement !== body || !collection?.enabled()) return undefined;
+    const site = siteAt(Number(node.dataset.position));
+    return site !== undefined && rowNodes.get(site.rowId)?.node === node ? site : undefined;
+  }
+
+  function eventRow(target: EventTarget | null): HTMLElement | null {
+    const element = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+    const row = element?.closest<HTMLElement>('[data-position]');
+    return row?.parentElement === body ? row : null;
+  }
+
+  function isCopy(event: ViewEvent): boolean {
+    return event instanceof KeyboardEvent && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c';
+  }
+
   /** Everything a row's node shows apart from its place: equal for two rows that draw the same. */
   function rowShows(index: number, descriptors: readonly CellPresentation[] | undefined): string {
     const row = draw.rows[index] as TableRow;
@@ -667,6 +720,7 @@ export function drawTable(
     const row = draw.rows[index] as TableRow;
     const node = el('div', row.url === null ? 'records-row' : 'records-row records-row-link');
     node.setAttribute('role', 'row');
+    if (collection !== undefined) node.dataset.testid = 'view-table-row';
     for (const [i, c] of shownAt.entries()) {
       const cell = row.cells[c];
       if (cell === undefined) continue;
@@ -674,7 +728,11 @@ export function drawTable(
       node2.setAttribute('role', 'gridcell');
       const custom = descriptors?.[i];
       if (custom !== undefined) {
-        const content = custom.draw(node2.ownerDocument);
+        const owner = node2.ownerDocument;
+        const content = collection === undefined ? custom.draw(owner) : custom.draw(owner, (event) =>
+          isCopy(event) || node2.parentElement !== node || event.currentTarget !== node2.firstElementChild
+          || currentSite(node) === undefined,
+        );
         if (content !== null) node2.append(content);
       } else if (cell.state !== null) node2.append(stateNode(cell.state, cell.detail));
       else node2.textContent = texts[index]?.[c] ?? '';
@@ -699,6 +757,16 @@ export function drawTable(
     const shows = rowShows(index, descriptors);
     const last = rowNodes.get(identity);
     const node = last !== undefined && last.shows === shows ? last.node : buildRow(index, descriptors);
+    if (collection !== undefined) {
+      if (node === last?.node) {
+        descriptors?.forEach((descriptor, i) => {
+          const content = node.children[i]?.firstElementChild;
+          if (content instanceof HTMLElement) descriptor?.sync?.(content);
+        });
+      }
+      const isSelected = String(position === selected?.position);
+      if (node.getAttribute('aria-selected') !== isSelected) node.setAttribute('aria-selected', isSelected);
+    }
     painted.set(identity, { node, shows });
     const rowIndex = String(position + 2);
     if (node.getAttribute('aria-rowindex') !== rowIndex) node.setAttribute('aria-rowindex', rowIndex);
@@ -716,7 +784,8 @@ export function drawTable(
     const key = `${from}:${to}:${active}`;
     if (!force && key === painted) return;
     painted = key;
-    const hadFocus = body.contains(document.activeElement);
+    const focused = document.activeElement;
+    const hadFocus = body.contains(focused);
     const positions: number[] = [];
     for (let p = from; p < to; p += 1) positions.push(p);
     if (order.length > 0 && !positions.includes(active)) {
@@ -726,8 +795,10 @@ export function drawTable(
     const next = new Map<string, { node: HTMLElement; shows: string }>();
     const nodes = positions.map((position) => rowElement(position, next));
     rowNodes = next;
-    place(nodes);
+    if (collection === undefined) place(nodes);
+    else place(nodes, body, nodes.find((node) => node.contains(focused)) ?? null);
     if (!hadFocus || inactive()) return;
+    if (collection !== undefined && (body.contains(focused) || document.activeElement !== document.body)) return;
     // With no row left to hold it, the focus goes to the free-text box, still inside the table.
     if (order.length > 0) focusActive();
     else filter.focus(NO_SCROLL);
@@ -783,13 +854,76 @@ export function drawTable(
     }
   }
 
-  function setActive(position: number, focus: boolean): void {
+  /** Reveal just enough of the fixed-height row, without modifying active state or focus. */
+  function revealPosition(position: number): void {
+    const height = scroller.clientHeight;
+    if (height === 0) return;
+    const top = position * ROW_HEIGHT;
+    // The sticky header occupies one row of the viewport.
+    const bottom = top - Math.max(0, height - 2 * ROW_HEIGHT);
+    const scroll = Math.max(bottom, Math.min(scroller.scrollTop, top));
+    if (scroll !== scroller.scrollTop) scroller.scrollTop = scroll;
+  }
+
+  function setActive(position: number, focus: boolean, source?: 'key' | 'pointer' | 'focus'): void {
     if (order.length === 0) return;
     active = Math.min(order.length - 1, Math.max(0, position));
     activeKey = draw.keys[order[active] as number] ?? null;
-    ensureVisible();
+    if (collection === undefined) ensureVisible();
+    else {
+      if (source !== 'focus') revealPosition(active);
+      keyboardReveal = source === 'key' ? { top: scroller.scrollTop } : null;
+    }
     paint(true);
     if (focus) focusActive();
+  }
+
+  function syncHeld(): boolean {
+    if (collection === undefined) return false;
+    const previous = selected;
+    selected = undefined;
+    for (let position = 0; position < order.length; position += 1) {
+      const site = siteAt(position);
+      if (site !== undefined && collection.matchesSelection(site)) {
+        selected = site;
+        break;
+      }
+    }
+    return previous?.rowId !== selected?.rowId || previous?.position !== selected?.position;
+  }
+
+  function refreshCollection(cause: 'user' | 'update'): void {
+    if (collection === undefined) return;
+    const keys = order.map((index) => draw.keys[index] ?? `#${index}`);
+    const column = collection.textColumn(shown);
+    const orderChanged = orderedKeys.length !== keys.length || orderedKeys.some((key, i) => key !== keys[i]);
+    if (orderChanged || searchColumn !== column) {
+      collection.typeAhead.reset();
+      keyboardReveal = null;
+    }
+    orderedKeys = keys;
+    searchColumn = column;
+    const selectionChanged = syncHeld();
+    if (cause === 'user') {
+      collection.typeAhead.reset();
+      keyboardReveal = null;
+      if (selected === undefined) scroller.scrollTop = 0;
+    }
+    const height = scroller.clientHeight;
+    const resized = viewportHeight !== height;
+    const top = scroller.scrollTop;
+    const selectedTop = (selected?.position ?? 0) * ROW_HEIGHT;
+    const wasVisible = selectedTop < top + viewportHeight - ROW_HEIGHT && selectedTop + ROW_HEIGHT > top;
+    const keyboard = keyboardReveal;
+    if (selected !== undefined && (selectionChanged || orderChanged || cause === 'user'
+      || (resized && keyboard === null && (viewportHeight === 0 || wasVisible)))) {
+      revealPosition(selected.position);
+      keyboardReveal = null;
+    } else if (resized && keyboard?.top === top && body.contains(document.activeElement)) {
+      revealPosition(active);
+      keyboard.top = scroller.scrollTop;
+    }
+    viewportHeight = height;
   }
 
   /** `user` is a filter, sort or free-text change, which starts the list at the top; `update` is not. */
@@ -827,7 +961,7 @@ export function drawTable(
       if (!button.disabled) markFiltered(button, columnName(v, column), isFiltered(v, column));
     }
     const found =
-      cause === 'update' && activeKey !== null
+      (cause === 'update' || collection !== undefined) && activeKey !== null
         ? order.findIndex((index) => draw.keys[index] === activeKey)
         : -1;
     active = found >= 0 ? found : Math.min(active, Math.max(0, order.length - 1));
@@ -839,7 +973,8 @@ export function drawTable(
     empty.textContent = order.length > 0 ? '' : all.length === 0 ? 'No records' : 'No matching rows';
     empty.hidden = order.length > 0;
     clear.hidden = !anyFiltered(v, cols) && filter.value.trim() === '';
-    if (cause === 'user') scroller.scrollTop = 0;
+    if (cause === 'user' && collection === undefined) scroller.scrollTop = 0;
+    refreshCollection(cause);
     refreshPopover();
     paint(true);
   }
@@ -850,17 +985,120 @@ export function drawTable(
     if (url !== null) onOpen(url);
   }
 
-  filter.addEventListener('input', () => refresh('user'));
+  filter.addEventListener('input', () => {
+    if (!controlsInactive()) refresh('user');
+  });
   columnsButton.addEventListener('click', toggleChooser);
   clear.addEventListener('click', () => {
-    if (inactive()) return;
+    if (controlsInactive()) return;
     const inside = root.contains(document.activeElement);
     filter.value = '';
     change(withoutFilters(view()));
     if (inside && !inactive()) filter.focus(NO_SCROLL);
   });
-  scroller.addEventListener('scroll', () => paint(false));
+  scroller.addEventListener('scroll', () => {
+    if (collection?.enabled() === false) return;
+    if (keyboardReveal?.top !== scroller.scrollTop) keyboardReveal = null;
+    paint(false);
+  });
+
+  function collectionPointer(event: MouseEvent): void {
+    if (collection === undefined) return;
+    const trigger = viewPointerTrigger(event);
+    const node = eventRow(event.target);
+    if (trigger === null || node === null || !ownsViewEvent(node, event)) return;
+    const site = currentSite(node);
+    if (site === undefined) return;
+    collection.pointer(site, event);
+    if (trigger.kind !== 'click') return;
+    // Dispatch can synchronously replace or hide this draw.
+    const current = currentSite(node);
+    if (current?.row !== site.row || !viewElementIsLive(node)) return;
+    collection.typeAhead.reset();
+    setActive(current.position, true, 'pointer');
+  }
+
+  function movement(key: string, position: number): number | undefined {
+    switch (key) {
+      case 'ArrowDown': return position + 1;
+      case 'ArrowUp': return position - 1;
+      case 'Home': return 0;
+      case 'End': return order.length - 1;
+      case 'PageDown': return position + pageSize();
+      case 'PageUp': return position - pageSize();
+    }
+  }
+
+  function copyShown(event: KeyboardEvent, position: number): void {
+    const cells = texts[order[position] as number];
+    if (cells === undefined) return;
+    event.preventDefault();
+    const copied = shownAt.map((c) => cells[c] ?? '');
+    navigator.clipboard?.writeText(copied.join('\t')).catch(() => undefined);
+  }
+
+  function collectionKey(event: KeyboardEvent): void {
+    if (collection === undefined || event.defaultPrevented) return;
+    const node = eventRow(event.target);
+    if (node === null) return;
+    if (isCopy(event)) {
+      const site = currentSite(node);
+      if (site !== undefined && event.target instanceof Element && viewElementIsLive(event.target)) {
+        copyShown(event, site.position);
+      }
+      return;
+    }
+    if (!ownsViewEvent(node, event)) return;
+    const site = currentSite(node);
+    if (site === undefined) return;
+    const onRow = event.target === node;
+    if (plainViewKey(event)) {
+      const next = movement(event.key, site.position);
+      if (next !== undefined) {
+        if (onRow) {
+          collection.typeAhead.reset();
+          claimViewEvent(event);
+          setActive(next, true, 'key');
+        }
+        return;
+      }
+      if (event.key === 'Enter' || event.key === 'Escape') {
+        if (onRow && !event.repeat) {
+          collection.typeAhead.reset();
+          collection.key(site, event, event.key === 'Enter' ? 'activate' : 'clear');
+        }
+        return;
+      }
+    }
+    if (collection.key(site, event, 'authored') || !onRow || searchColumn === undefined) return;
+    const column = draw.columns.findIndex(({ id }) => id === searchColumn);
+    const match = collection.typeAhead.find(event, site.position, order.length, (index) =>
+      texts[order[index] as number]?.[column]);
+    if (match !== -1) {
+      claimViewEvent(event);
+      setActive(match, true, 'key');
+    }
+  }
+
+  if (collection !== undefined) {
+    body.addEventListener('dblclick', collectionPointer);
+    body.addEventListener('contextmenu', collectionPointer);
+    body.addEventListener('focusin', (event) => {
+      const node = eventRow(event.target);
+      if (node === null || !(event.target instanceof Element) || !viewElementIsLive(event.target)) return;
+      const site = currentSite(node);
+      if (site !== undefined && site.position !== active) {
+        collection.typeAhead.reset();
+        setActive(site.position, false, 'focus');
+      }
+    });
+  }
+
   body.addEventListener('click', (event) => {
+    if (collection !== undefined) {
+      collectionPointer(event);
+      return;
+    }
     if (inactive()) return;
     const row = (event.target as Element).closest<HTMLElement>('[data-position]');
     if (row === null) return;
@@ -869,41 +1107,20 @@ export function drawTable(
     open(position);
   });
   body.addEventListener('keydown', (event) => {
+    if (collection !== undefined) {
+      collectionKey(event);
+      return;
+    }
     if (inactive()) return;
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c') {
-      const cells = texts[order[active] as number];
-      if (cells === undefined) return;
-      event.preventDefault();
-      const copied = shownAt.map((c) => cells[c] ?? '');
-      navigator.clipboard?.writeText(copied.join('\t')).catch(() => undefined);
+    if (isCopy(event)) {
+      copyShown(event, active);
       return;
     }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
-    switch (event.key) {
-      case 'ArrowDown':
-        setActive(active + 1, true);
-        break;
-      case 'ArrowUp':
-        setActive(active - 1, true);
-        break;
-      case 'Home':
-        setActive(0, true);
-        break;
-      case 'End':
-        setActive(order.length - 1, true);
-        break;
-      case 'PageDown':
-        setActive(active + pageSize(), true);
-        break;
-      case 'PageUp':
-        setActive(active - pageSize(), true);
-        break;
-      case 'Enter':
-        open(active);
-        break;
-      default:
-        return;
-    }
+    const next = movement(event.key, active);
+    if (next !== undefined) setActive(next, true);
+    else if (event.key === 'Enter') open(active);
+    else return;
     event.preventDefault();
   });
 
@@ -934,6 +1151,15 @@ export function drawTable(
       if (inactive()) return;
       layout();
       refresh('update');
+    },
+    syncSelection(reveal = true) {
+      if (inactive() || collection === undefined) return;
+      const changed = syncHeld();
+      if (selected !== undefined && (reveal || changed)) {
+        revealPosition(selected.position);
+        keyboardReveal = null;
+      }
+      paint(true);
     },
     dispose() {
       if (presentation !== undefined) {
