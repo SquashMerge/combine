@@ -1,0 +1,438 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import { View } from '../../../src/renderers/view/View';
+import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
+
+const HEIGHT = 112;
+const ROW = 28;
+const text = (value: string) => ({ node: 'text', value });
+const list = (item: unknown, on?: unknown) => ({ node: 'list', item, ...(on === undefined ? {} : { on }) });
+const copy = (value: string) => [{ type: 'copy', value }];
+const records = (count: number) => Array.from({ length: count }, (_, i) => ({ name: `Item ${i}` }));
+
+function show(view: unknown, rows: readonly unknown[], interaction?: ViewInteraction, nowMs = 0) {
+  return <View view={view} records={rows} nowMs={nowMs} zone={0} interaction={interaction} />;
+}
+
+function geometry({ observe = true, height = HEIGHT, width = 640, size = () => ROW }:
+  { observe?: boolean; height?: number; width?: number; size?: (index: number) => number } = {}) {
+  const dimensions = { height, width };
+  const observers = new Map<ResizeObserverCallback, Set<Element>>();
+  const disconnect = vi.fn();
+  vi.stubGlobal('ResizeObserver', observe ? class {
+    private targets = new Set<Element>();
+    constructor(private notify: ResizeObserverCallback) { observers.set(notify, this.targets); }
+    observe(element: Element) { this.targets.add(element); }
+    unobserve(element: Element) { this.targets.delete(element); }
+    disconnect() { disconnect(); observers.delete(this.notify); }
+  } : undefined);
+
+  const clientSize = (name: 'clientHeight' | 'clientWidth', dimension: 'height' | 'width') => {
+    const fallback = Object.getOwnPropertyDescriptor(HTMLElement.prototype, name)
+      ?? Object.getOwnPropertyDescriptor(Element.prototype, name);
+    vi.spyOn(HTMLElement.prototype, name, 'get').mockImplementation(function (this: HTMLElement) {
+      return this.isConnected && this.classList.contains('combine-view__list-scroll')
+        ? dimensions[dimension] : fallback?.get?.call(this);
+    });
+  };
+  clientSize('clientHeight', 'height');
+  clientSize('clientWidth', 'width');
+  const rect = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (!this.isConnected || !this.classList.contains('combine-view__list-item')) return rect.call(this);
+    return new DOMRect(0, 0, dimensions.width, size(Number(this.dataset.viewIndex)));
+  });
+  return {
+    dimensions, observers, disconnect,
+    notify: () => act(() => {
+      for (const [notify, targets] of observers) {
+        const entries = [...targets].map((target) => ({ target })) as ResizeObserverEntry[];
+        notify(entries, {} as ResizeObserver);
+      }
+    }),
+  };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  document.head.querySelector('style[data-test-view-list]')?.remove();
+});
+
+const viewport = () => screen.getByTestId('view-list') as HTMLDivElement;
+const track = () => viewport().querySelector<HTMLUListElement>(':scope > ul')!;
+const items = () => [...track().children] as HTMLLIElement[];
+const indexOf = (item: HTMLElement) => Number(item.dataset.viewIndex);
+const row = (index: number) => items().find((item) => indexOf(item) === index)!;
+const active = () => track().querySelector<HTMLLIElement>(':scope > li[tabindex="0"]')!;
+const selected = () => track().querySelector<HTMLLIElement>(':scope > li[aria-current="true"]');
+const top = (item: HTMLElement) => parseFloat(item.style.top);
+const onScreen = (size: (index: number) => number = () => ROW) => items().filter((item) => {
+  const start = top(item);
+  return start + size(indexOf(item)) > viewport().scrollTop && start < viewport().scrollTop + viewport().clientHeight;
+}).map(indexOf);
+
+function scroll(top: number) {
+  viewport().scrollTop = top;
+  fireEvent.scroll(viewport());
+}
+
+function key(element: HTMLElement, key: string, options: KeyboardEventInit = {}, timeStamp?: number) {
+  const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key, ...options });
+  if (timeStamp !== undefined) Object.defineProperty(event, 'timeStamp', { value: timeStamp });
+  return fireEvent(element, event);
+}
+
+function gestures(selection?: ViewInteraction['selection']) {
+  return { enabled: () => true, send: vi.fn<(request: ViewGestureRequest) => void>(), selection };
+}
+
+it('keeps a bounded DOM and the correct visible indices at three stops across 5,000 public View records', () => {
+  const layout = geometry();
+  const style = document.createElement('style');
+  style.dataset.testViewList = '';
+  style.textContent = readFileSync(resolve(import.meta.dirname, '../../../src/renderers/view/view.css'), 'utf8');
+  document.head.append(style);
+  const { unmount } = render(show(list(text('/name')), records(5000)));
+  expect(viewport().firstElementChild).toBe(screen.getByRole('list'));
+  expect(getComputedStyle(viewport()).overflow).toBe('auto');
+  const scrollRule = [...style.sheet!.cssRules].find((rule): rule is CSSStyleRule =>
+    rule instanceof CSSStyleRule && rule.selectorText === '.combine-view__list-scroll');
+  expect(scrollRule?.style.getPropertyValue('max-block-size')).toBe('min(24rem, 50vh)');
+  expect(getComputedStyle(track()).position).toBe('relative');
+  expect(getComputedStyle(track()).listStyle).toBe('none');
+  expect(track().style.height).toBe(`${5000 * ROW}px`);
+  expect(getComputedStyle(row(0)).position).toBe('absolute');
+  expect(getComputedStyle(row(0)).minBlockSize).toBe('28px');
+  expect(getComputedStyle(row(0)).boxSizing).toBe('border-box');
+
+  const first = row(1);
+  let middle: HTMLElement | undefined;
+  for (const start of [0, 2500, 4996]) {
+    scroll(start * ROW);
+    layout.notify();
+    expect(onScreen()).toEqual([start, start + 1, start + 2, start + 3]);
+    expect(items().length).toBeLessThanOrEqual(26);
+    expect(items().every((item) => item.localName === 'li')).toBe(true);
+    expect(row(start).textContent).toBe(`Item ${start}`);
+    expect(row(start).getAttribute('aria-posinset')).toBe(String(start + 1));
+    expect(row(start).getAttribute('aria-setsize')).toBe('5000');
+    if (start === 2500) {
+      middle = row(start);
+      expect(first.isConnected).toBe(false);
+    }
+  }
+  expect(middle?.isConnected).toBe(false);
+  expect(row(4999).textContent).toBe('Item 4999');
+  expect(active()).toBe(row(0));
+  expect([...layout.observers.values()][0]?.size).toBe(items().length + 1);
+  unmount();
+  expect(layout.disconnect).toHaveBeenCalledOnce();
+  expect(layout.observers.size).toBe(0);
+});
+
+it('measures alternating border boxes, anchors past a disclosure resize and pins a focused link', () => {
+  let collapsed = false;
+  const size = (index: number) => index === 3 && collapsed ? 28 : index % 2 ? 56 : 28;
+  const layout = geometry({ size });
+  const entries = records(80).map((entry, index) => ({ ...entry, url: `https://example.test/${index}` }));
+  const view = list({ node: 'section', title: '/name', children: [{ node: 'link', label: 'Details', url: '/url' }] });
+  const interaction = gestures();
+  render(show(view, entries, interaction));
+  expect(top(row(3))).toBe(112);
+  expect(top(row(4))).toBe(168);
+  expect(onScreen(size)).toEqual([0, 1, 2]);
+  scroll(168);
+  const anchored = row(4);
+  const target = within(row(3)).getByText('Item 3');
+  expect(target.parentElement?.hasAttribute('open')).toBe(true);
+  fireEvent.click(target);
+  expect(target.parentElement?.hasAttribute('open')).toBe(false);
+  collapsed = true;
+  layout.notify();
+  expect(row(4)).toBe(anchored);
+  expect(viewport().scrollTop).toBe(140);
+  expect(top(anchored)).toBe(viewport().scrollTop);
+
+  act(() => anchored.focus());
+  key(anchored, 'PageDown');
+  expect(document.activeElement).toBe(row(7));
+  key(row(7), 'PageUp');
+  expect(document.activeElement).toBe(anchored);
+
+  const link = within(anchored).getByRole('link', { name: 'Details' });
+  act(() => link.focus());
+  scroll(1400);
+  layout.notify();
+  expect(active()).toBe(anchored);
+  expect(document.activeElement).toBe(link);
+  expect(onScreen(size)[0]).toBeGreaterThan(20);
+  expect(items().length).toBeLessThanOrEqual(26);
+  expect(interaction.send).not.toHaveBeenCalled();
+});
+
+it('invalidates retired heights on width and template changes but retains geometry for equal action-only redraws', () => {
+  let narrow = false;
+  let earlyBox = 56;
+  const layout = geometry({ size: (index) => index === 2 ? earlyBox : narrow ? 56 : 28 });
+  const data = records(80).map((entry) => ({ ...entry, action: 'old' }));
+  const view = list(text('/name'), { click: copy('/action') });
+  const interaction = gestures();
+  const { rerender } = render(show(view, data, interaction));
+  expect(top(row(3))).toBe(112);
+  expect(track().style.height).toBe(`${81 * ROW}px`);
+  const early = row(2);
+  scroll(42 * ROW);
+  expect(early.isConnected).toBe(false);
+  earlyBox = 0;
+  rerender(show(view, data.map((entry) => ({ ...entry, action: 'new' })), interaction, 60_000));
+  expect(track().style.height).toBe(`${81 * ROW}px`);
+
+  narrow = true;
+  layout.dimensions.width = 320;
+  layout.notify();
+  expect(onScreen(() => 56)[0]).toBe(41);
+  scroll(0);
+  expect(top(row(3))).toBe(140); // Zero measurement falls back to 28, not the old 56px box.
+  expect(early.isConnected).toBe(false);
+  expect(row(2)).not.toBe(early);
+
+  // The previously measured middle has retired. A visually different template must not reuse it.
+  narrow = false;
+  rerender(show(list({ node: 'badge', value: '/name' }), data, interaction));
+  expect(track().style.height).toBe(`${80 * ROW}px`);
+  expect(interaction.send).not.toHaveBeenCalled();
+});
+
+it('uses estimates without an observer, clamps reduced data, and keeps just one extra active row', () => {
+  const layout = geometry({ observe: false, height: 0, size: () => 56 });
+  const view = list(text('/name'));
+  const { rerender } = render(show(view, records(60)));
+  expect(items()).toHaveLength(40);
+  act(() => active().focus());
+  key(active(), 'PageDown');
+  expect(document.activeElement).toBe(row(10));
+  key(active(), 'End');
+  expect(active()).toBe(row(59));
+  expect(items()).toHaveLength(41);
+  expect(track().style.height).toBe(`${60 * ROW}px`);
+  expect(document.activeElement).toBe(row(59));
+
+  layout.dimensions.height = HEIGHT;
+  scroll(10 * ROW);
+  expect(onScreen()).toEqual([10, 11, 12, 13]);
+  expect(active()).toBe(row(59));
+  expect(items().length).toBeLessThanOrEqual(26);
+  rerender(show(view, records(5)));
+  expect(indexOf(active())).toBe(4);
+  expect(document.activeElement).toBe(active());
+  expect(track().style.height).toBe(`${5 * ROW}px`);
+  expect(layout.observers.size).toBe(0);
+});
+
+it('roves all six movement keys and searches only first displayed text with prefix, wrap and reset', () => {
+  geometry({ observe: false });
+  const interaction = gestures();
+  const view = list({ node: 'row', children: [
+    { node: 'badge', value: '/badge' },
+    { node: 'list', items: '/nested', item: text('/text') },
+    text('/name'), text('/secondary'),
+  ] }, { key: { 'Ctrl+ArrowDown': copy('authored'), q: copy('exact key') } });
+  const names = ['Almond', 'Beta', 'Beacon', 'Bison', 'Echo', 'Quartz', 'Zulu', 'Alpine', 'Iris', 'Plum'];
+  const records = names.map((name) => ({
+    name, badge: 'x', secondary: 'y', nested: [{ text: 'n' }],
+  }));
+  const { rerender } = render(show(view, records, interaction));
+  // Use the outer viewport: the nested list's first text is not part of the search.
+  const outer = screen.getAllByTestId('view-list')[0]!;
+  const current = () => outer.querySelector<HTMLLIElement>(':scope > ul > li[tabindex="0"]')!;
+  const expectIndex = (index: number) => {
+    expect(indexOf(current())).toBe(index);
+    expect(document.activeElement).toBe(current());
+    expect(outer.querySelectorAll(':scope > ul > li[tabindex="0"]')).toHaveLength(1);
+  };
+  act(() => current().focus());
+  for (const [press, index, scrollTop] of [
+    ['ArrowDown', 1, 0], ['ArrowUp', 0, 0], ['PageDown', 4, 28],
+    ['PageUp', 0, 0], ['End', 9, 168], ['Home', 0, 0],
+  ] as const) {
+    expect(key(current(), press, { repeat: press === 'ArrowDown' })).toBe(false);
+    expectIndex(index);
+    expect(outer.scrollTop).toBe(scrollTop);
+  }
+  key(current(), 'ArrowDown', { ctrlKey: true });
+  expectIndex(0);
+  expect(key(current(), 'b', {}, 0)).toBe(false);
+  expectIndex(1);
+  expect(key(current(), 'E', { shiftKey: true }, 100)).toBe(false);
+  expectIndex(2);
+  expect(key(current(), 'b', {}, 200)).toBe(false); // No "beb"; retry "b" alone.
+  expectIndex(3);
+  key(current(), 'End');
+  expect(key(current(), 'a', {}, 300)).toBe(false);
+  expectIndex(0);
+  expect(key(current(), 'p', {}, 900)).toBe(false); // "ap" expired.
+  expectIndex(9);
+  for (const character of ['x', 'y', 'n']) expect(key(current(), character, {}, 1550)).toBe(true);
+  expect(key(current(), 'z', { repeat: true })).toBe(true);
+  expect(key(current(), 'z', { isComposing: true })).toBe(true);
+  expect(key(current(), 'z', { altKey: true })).toBe(true);
+  expect(key(current(), 'q', {}, 1700)).toBe(false);
+  expectIndex(9);
+  expect(interaction.send.mock.calls.map(([{ trigger }]) => trigger)).toEqual([
+    { kind: 'key', key: 'Ctrl+ArrowDown' }, { kind: 'key', key: 'q' },
+  ]);
+  key(current(), 'b', {}, 2200);
+  expectIndex(1);
+  rerender(show(view, [...records], interaction));
+  key(current(), 'e', {}, 2250);
+  expectIndex(4);
+  expect(outer.scrollTop).toBe(ROW);
+});
+
+it('keeps item provenance and nearest link/collection ownership on same-label updates', () => {
+  const interaction = gestures({ pointer: '/ref', canClear: () => true });
+  const view = { node: 'stack', on: { click: copy('outer') }, children: [list({
+    node: 'row', children: [
+      text('/name'),
+      { node: 'link', label: 'Read', url: '/url' },
+      { ...list(text('/name')), items: '/nested' },
+    ],
+  }, {
+    click: copy('/name'), double_click: copy('double'), context_menu: copy('menu'),
+    key: { Enter: copy('wrong'), Escape: copy('wrong'), 'Ctrl+Shift+x': copy('modified') },
+  })] };
+  const entries = [
+    { name: 'One', url: 'https://example.test/one', nested: [{ name: 'Nested' }] },
+    { name: 'Two', url: 'https://example.test/two' },
+  ];
+  const { rerender } = render(show(view, entries, interaction));
+  const outer = screen.getAllByTestId('view-list')[0]!;
+  const first = outer.querySelector<HTMLLIElement>(':scope > ul > li')!;
+  const link = within(first).getByRole('link', { name: 'Read' });
+  expect(fireEvent.click(first, { ctrlKey: true })).toBe(false);
+  expect(document.activeElement).toBe(first);
+  fireEvent.doubleClick(first);
+  fireEvent.contextMenu(first);
+  key(first, 'X', { ctrlKey: true, shiftKey: true, code: 'KeyQ' });
+  key(first, 'Enter');
+  key(first, 'Escape');
+  fireEvent.click(within(first).getByText('Nested'));
+  const nested = within(first).getByText('Nested').closest('li')!;
+  expect(document.activeElement).toBe(nested);
+  act(() => link.focus());
+  expect(first.tabIndex).toBe(0);
+  expect(fireEvent.click(link)).toBe(false);
+  expect(key(link, 'Enter')).toBe(false);
+  fireEvent.doubleClick(link);
+  fireEvent.contextMenu(link);
+  fireEvent.click(link, { button: 1 });
+  key(link, 'Enter', { repeat: true });
+  key(link, 'Enter', { isComposing: true });
+  key(link, 'Enter', { metaKey: true });
+
+  const url = 'https://example.test/new';
+  rerender(show(view, [{ ...entries[0], url }, entries[1]], interaction));
+  expect(within(first).getByRole('link', { name: 'Read' })).toBe(link);
+  expect(document.activeElement).toBe(link);
+  fireEvent.click(link);
+  key(link, 'Enter');
+  fireEvent.click(within(outer.querySelectorAll(':scope > ul > li')[1] as HTMLElement).getByRole('link'));
+  const request = (trigger: unknown, actions: unknown) => ({ kind: 'actions', trigger, actions });
+  expect(interaction.send.mock.calls.map(([request]) => request)).toEqual([
+    request({ kind: 'click' }, copy('One')),
+    request({ kind: 'double_click' }, copy('double')),
+    request({ kind: 'context_menu' }, copy('menu')),
+    request({ kind: 'key', key: 'Ctrl+Shift+x' }, copy('modified')),
+    request({ kind: 'key', key: 'Enter' }, copy('One')),
+    { kind: 'clear_selection', trigger: { kind: 'key', key: 'Escape' } },
+    request({ kind: 'click' }, [{ type: 'open_url', url: entries[0]!.url }]),
+    request({ kind: 'key', key: 'Enter' }, [{ type: 'open_url', url: entries[0]!.url }]),
+    request({ kind: 'click' }, [{ type: 'open_url', url }]),
+    request({ kind: 'key', key: 'Enter' }, [{ type: 'open_url', url }]),
+    request({ kind: 'click' }, [{ type: 'open_url', url: entries[1]!.url }]),
+  ]);
+});
+
+it('reveals the first held structural match on replacement/append, independently of a focused descendant', () => {
+  geometry({ observe: false });
+  const view = list({
+    node: 'row', children: [text('/name'), { node: 'link', label: 'Read', url: '/url' }],
+  }, { click: [{ type: 'select', value: '/candidate' }], key: { Escape: copy('wrong') } });
+  const data = records(80).map(({ name }, index) => ({
+    name, url: 'https://example.test/', ref: { id: index, tags: [false, 0] }, candidate: index,
+  }));
+  const interaction = gestures({ pointer: '/ref', canClear: () => false });
+  const { rerender } = render(show(view, data, interaction));
+  const link = within(row(1)).getByRole('link');
+  const owner = row(1);
+  act(() => link.focus());
+  expect(active()).toBe(owner);
+  fireEvent.click(row(0));
+  expect(interaction.send).toHaveBeenLastCalledWith({
+    kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'select', value: '/0/candidate' }],
+  });
+  expect(selected()).toBeNull();
+  expect(key(row(0), 'Escape')).toBe(true);
+  act(() => link.focus());
+  const held = { tags: [false, 0], id: 55 };
+  const updated = { ...interaction, selection: { pointer: '/ref', held, canClear: () => true } };
+  const duplicate = { ...data[70]!, ref: data[55]!.ref };
+  const more = data.map((item, index) => index === 70 ? duplicate : item);
+  rerender(show(view, more, updated));
+  expect(indexOf(selected()!)).toBe(55);
+  expect(onScreen()).toContain(55);
+  expect(viewport().scrollTop).toBe((55 - 3) * ROW);
+  expect(document.activeElement).toBe(link);
+  expect(active()).toBe(owner);
+  expect(interaction.send).toHaveBeenCalledOnce();
+
+  scroll(0);
+  rerender(show(view, more, updated, 60_000));
+  expect(viewport().scrollTop).toBe(0);
+  expect(document.activeElement).toBe(link);
+  const noMatch = data.slice(0, 40);
+  rerender(show(view, noMatch, updated));
+  expect(selected()).toBeNull();
+  rerender(show(view, [...noMatch, duplicate], updated));
+  expect(indexOf(selected()!)).toBe(40);
+  expect(onScreen()).toContain(40);
+  expect(document.activeElement).toBe(link);
+  expect(interaction.send).toHaveBeenCalledOnce();
+  key(owner, 'Escape');
+  expect(interaction.send).toHaveBeenLastCalledWith({ kind: 'clear_selection', trigger: { kind: 'key', key: 'Escape' } });
+  expect(indexOf(selected()!)).toBe(40);
+  rerender(show(view, [...noMatch, duplicate], interaction));
+  expect(selected()).toBeNull();
+  expect(document.activeElement).toBe(link);
+});
+
+it('reveals a remeasured selection only when it was in view, without moving active focus', () => {
+  let chosenHeight = ROW;
+  const size = (index: number) => index === 8 ? chosenHeight : ROW;
+  const layout = geometry({ size });
+  const data = records(60).map((entry, id) => ({ ...entry, id }));
+  const interaction = gestures({ pointer: '/id', held: 8, canClear: () => true });
+  render(show(list(text('/name')), data, interaction));
+  const focus = row(0);
+  act(() => focus.focus());
+  expect(viewport().scrollTop).toBe(5 * ROW);
+  expect(selected()).toBe(row(8));
+
+  chosenHeight = 2 * ROW;
+  layout.notify();
+  expect(viewport().scrollTop).toBe(6 * ROW);
+  expect(onScreen(size)).toContain(8);
+  expect(document.activeElement).toBe(focus);
+  expect(active()).toBe(focus);
+
+  scroll(0);
+  chosenHeight = 3 * ROW;
+  layout.notify();
+  expect(viewport().scrollTop).toBe(0);
+  expect(selected()).toBe(row(8));
+  expect(document.activeElement).toBe(focus);
+  expect(interaction.send).not.toHaveBeenCalled();
+});

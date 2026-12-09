@@ -7,6 +7,7 @@ import { loadRecordsTable, renderSource } from '../../../src/renderers/lazy';
 import { errorText } from '../../../src/renderers/view/binder';
 import type { BoundNode, ViewError } from '../../../src/renderers/view/binder';
 import { View } from '../../../src/renderers/view/View';
+import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 
 vi.mock(import('../../../src/renderers/lazy'), { spy: true });
 
@@ -34,8 +35,8 @@ const FALLBACK = <p>Default renderer</p>;
 const UNSAFE = '<img src=x onerror=alert(1)>';
 const PAYLOAD = '<script>private payload</script>';
 
-function show(view: unknown, records: readonly unknown[] = [{}]) {
-  return <View view={view} records={records} nowMs={0} zone={0} fallback={FALLBACK} />;
+function show(view: unknown, records: readonly unknown[] = [{}], interaction?: ViewInteraction) {
+  return <View view={view} records={records} nowMs={0} zone={0} fallback={FALLBACK} interaction={interaction} />;
 }
 
 function tableViewport() {
@@ -70,16 +71,21 @@ function verify(node: BoundNode, root: Element, covered: Set<string>): void {
       expect(root.className).toBe('combine-view__empty');
       expect(root.textContent).toBe(node.text);
       break;
-    case 'list':
-      expect(root.localName).toBe('ul');
-      expect(root.children).toHaveLength(node.items.length);
+    case 'list': {
+      expect(root.className).toBe('combine-view__list-scroll');
+      const track = root.firstElementChild!;
+      expect(track.localName).toBe('ul');
+      expect(track.getAttribute('role')).toBe('list');
+      expect(track.children).toHaveLength(node.items.length);
       node.items.forEach(({ item }, i) => {
-        const li = root.children[i]!;
+        const li = track.children[i] as HTMLElement;
         expect(li.localName).toBe('li');
-        expect(li.getAttributeNames()).toEqual([]);
+        expect(li.tabIndex).toBe(i === 0 ? 0 : -1);
+        expect(li.style.top).toBe(`${i * 28}px`);
         children(li, [item]);
       });
       break;
+    }
     case 'fields':
       expect(root.localName).toBe('dl');
       expect(root.children).toHaveLength(node.fields.length * 2);
@@ -375,7 +381,194 @@ it('renders literal titles, duplicate field labels, chips and link labels with n
   expect(vi.mocked(renderSource).mock.calls).toEqual([['markdown', source]]);
 });
 
-it('mounts only real sanitized Markdown; approved markers are inert even on a direct gesture', async () => {
+it('routes standalone link click and Enter through the current URL on the same element', () => {
+  const send = vi.fn();
+  const interaction = { enabled: () => true, send };
+  const view = { node: 'link', label: 'Read report', url: '/url' };
+  const oldUrl = 'https://example.test/old';
+  const url = 'https://example.test/new';
+  const { container, rerender } = render(show(view, [{ url: oldUrl }], interaction));
+  const link = screen.getByRole('link', { name: 'Read report' });
+  expect(link.localName).toBe('span');
+  expect(link.getAttributeNames().sort()).toEqual(['class', 'role', 'tabindex']);
+  expect(link.tabIndex).toBe(0);
+  link.focus();
+  expect(fireEvent.click(link)).toBe(false);
+  expect(fireEvent.keyDown(link, { key: 'Enter' })).toBe(false);
+  rerender(show(view, [{ url }], interaction));
+  expect(screen.getByRole('link', { name: 'Read report' })).toBe(link);
+  expect(document.activeElement).toBe(link);
+  expect(fireEvent.click(link)).toBe(false);
+  expect(fireEvent.keyDown(link, { key: 'Enter' })).toBe(false);
+  expect(send.mock.calls.map(([request]) => request)).toEqual([
+    { kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'open_url', url: oldUrl }] },
+    { kind: 'actions', trigger: { kind: 'key', key: 'Enter' }, actions: [{ type: 'open_url', url: oldUrl }] },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'open_url', url }] },
+    { kind: 'actions', trigger: { kind: 'key', key: 'Enter' }, actions: [{ type: 'open_url', url }] },
+  ]);
+  expect(container.innerHTML).not.toContain('https://');
+});
+
+const actions = (value: string) => [{ type: 'copy', value }];
+const interactionSpy = () => ({ enabled: () => true, send: vi.fn<(request: ViewGestureRequest) => void>() });
+
+it('uses the nearest matching native trigger for nodes and pieces, preserving disclosure defaults', () => {
+  const interaction = interactionSpy();
+  const view = { node: 'stack', on: { click: actions('outer'), context_menu: actions('outer menu') }, children: [
+    { node: 'row', on: {
+      click: actions('row'), double_click: actions('row double'),
+      key: { 'Ctrl+Alt+Shift+Meta+x': actions('chord'), Space: actions('space') },
+    }, children: [
+      { node: 'text', value: 'Text', on: { click: actions('/current') } },
+      { node: 'badge', value: 'Badge', on: { click: actions('badge') } },
+      { node: 'chips', value: '/chips', on: { click: actions('chips') } },
+      { node: 'time', value: '/date', on: { click: actions('time') } },
+      { node: 'section', title: 'Disclosure', on: { click: actions('section') }, children: [
+        { node: 'text', value: 'Inside', on: { click: actions('inside') } },
+      ] },
+    ] },
+    { node: 'section', title: 'Heading', collapsible: false, on: { click: actions('heading') }, children: [] },
+  ] };
+  const data = { current: 'text old', date: 0, chips: ['chip'] };
+  const { container, rerender, unmount } = render(show(view, [data], interaction));
+  const row = container.querySelector('.combine-view__row')!;
+  const text = screen.getByText('Text');
+  const summary = screen.getByText('Disclosure');
+  const inside = screen.getByText('Inside');
+  expect(fireEvent.mouseOver(text)).toBe(true);
+  expect(interaction.send).not.toHaveBeenCalled();
+  expect(fireEvent.click(row, { button: 1 })).toBe(true);
+  expect(fireEvent.click(text, { ctrlKey: true })).toBe(false);
+  expect(fireEvent.doubleClick(text)).toBe(false);
+  expect(fireEvent.contextMenu(text, { button: 2 })).toBe(false);
+  expect(fireEvent.click(screen.getByText('Badge'))).toBe(false);
+  expect(fireEvent.click(screen.getByText('chip'))).toBe(false);
+  expect(fireEvent.click(container.querySelector('time')!)).toBe(false);
+  expect(row.getAttribute('tabindex')).toBe('0');
+  expect(fireEvent.keyDown(row, {
+    key: 'X', code: 'KeyQ', ctrlKey: true, altKey: true, shiftKey: true, metaKey: true,
+  })).toBe(false);
+  expect(fireEvent.keyDown(row, { key: ' ', code: 'KeyQ' })).toBe(false);
+  expect(fireEvent.keyDown(row, { key: ' ', repeat: true })).toBe(true);
+  expect(fireEvent.keyDown(row, { key: ' ', isComposing: true })).toBe(true);
+  expect(fireEvent.keyDown(row, { key: 'Enter', code: 'Space' })).toBe(true);
+  expect(fireEvent.click(summary)).toBe(true);
+  expect(summary.parentElement?.hasAttribute('open')).toBe(false);
+  expect(fireEvent.click(inside)).toBe(true);
+  expect(fireEvent.keyDown(summary, { key: 'Enter' })).toBe(true);
+  fireEvent.click(screen.getByRole('heading', { name: 'Heading' }));
+
+  rerender(show(view, [{ ...data, current: 'text new' }], interaction));
+  expect(screen.getByText('Text')).toBe(text);
+  expect(summary.parentElement?.hasAttribute('open')).toBe(false);
+  fireEvent.click(text);
+  row.setAttribute('inert', '');
+  fireEvent.click(text);
+  row.removeAttribute('inert');
+  unmount();
+  fireEvent.click(text);
+
+  expect(interaction.send.mock.calls.map(([request]) => request)).toEqual([
+    { kind: 'actions', trigger: { kind: 'click' }, actions: actions('text old') },
+    { kind: 'actions', trigger: { kind: 'double_click' }, actions: actions('row double') },
+    { kind: 'actions', trigger: { kind: 'context_menu' }, actions: actions('outer menu') },
+    ...['badge', 'chips', 'time'].map((name) => ({ kind: 'actions', trigger: { kind: 'click' }, actions: actions(name) })),
+    { kind: 'actions', trigger: { kind: 'key', key: 'Ctrl+Alt+Shift+Meta+x' }, actions: actions('chord') },
+    { kind: 'actions', trigger: { kind: 'key', key: 'Space' }, actions: actions('space') },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: actions('section') },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: actions('heading') },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: actions('text new') },
+  ]);
+});
+
+it('gives field pieces priority but lets field labels reach the field root', () => {
+  const interaction = interactionSpy();
+  const view = { node: 'fields', on: { click: actions('field') }, fields: [
+    { label: 'Details', value: { node: 'link', label: 'Open', url: '/url' } },
+    { label: 'Details', value: { node: 'text', value: '/value', on: { click: actions('piece') } } },
+  ] };
+  const before = { url: 'https://example.test/first', value: 'Literal <script>' };
+  const { rerender } = render(show(view, [before], interaction));
+  const link = screen.getByRole('link', { name: 'Open' });
+  fireEvent.click(screen.getAllByText('Details')[0]!);
+  fireEvent.click(screen.getByText('Literal <script>'));
+  expect(fireEvent.click(link)).toBe(false);
+  expect(fireEvent.keyDown(link, { key: 'Enter' })).toBe(false);
+  expect(fireEvent.contextMenu(link)).toBe(true);
+  const url = 'https://example.test/replaced';
+  rerender(show(view, [{ ...before, url }], interaction));
+  expect(screen.getByRole('link', { name: 'Open' })).toBe(link);
+  expect(fireEvent.click(link)).toBe(false);
+  expect(fireEvent.keyDown(link, { key: 'Enter' })).toBe(false);
+  expect(interaction.send.mock.calls.map(([request]) => request)).toEqual([
+    { kind: 'actions', trigger: { kind: 'click' }, actions: actions('field') },
+    { kind: 'actions', trigger: { kind: 'click' }, actions: actions('piece') },
+    ...[before.url, url].flatMap((url) => [
+      { kind: 'actions', trigger: { kind: 'click' }, actions: [{ type: 'open_url', url }] },
+      { kind: 'actions', trigger: { kind: 'key', key: 'Enter' }, actions: [{ type: 'open_url', url }] },
+    ]),
+  ]);
+});
+
+it('only acts on ready Markdown content and siblings, never on loading, empty, fallback or error UI', async () => {
+  const interaction = interactionSpy();
+  const requests = markdownRequests();
+  const on = { click: actions('outer'), key: { Enter: actions('outer') } };
+  const view = { node: 'stack', on, children: [
+    { node: 'list', items: '/missing', item: { node: 'text', value: 'Item' },
+      empty: { node: 'empty', text: 'Nothing here' } },
+    { node: 'markdown', value: '/source', on: { click: actions('Markdown content') } },
+    { node: 'text', value: 'Ready sibling' },
+  ] };
+  const { rerender } = render(show(view, [{ source: 'pending' }], interaction));
+  gestures(screen.getByRole('status'));
+  gestures(screen.getByText('Nothing here'));
+  expect(interaction.send).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Ready sibling'));
+  expect(interaction.send).toHaveBeenCalledExactlyOnceWith({
+    kind: 'actions', trigger: { kind: 'click' }, actions: actions('outer'),
+  });
+  interaction.send.mockClear();
+
+  const rendered = document.createDocumentFragment();
+  const strong = document.createElement('strong');
+  strong.textContent = 'Rendered emphasis';
+  rendered.append(strong);
+  await act(async () => requests[0]!.finish({ ok: true, fragment: rendered }));
+  expect(fireEvent.click(screen.getByText('Rendered emphasis'))).toBe(false);
+  expect(interaction.send).toHaveBeenCalledExactlyOnceWith({
+    kind: 'actions', trigger: { kind: 'click' }, actions: actions('Markdown content'),
+  });
+  interaction.send.mockClear();
+
+  rerender(show(view, [{ source: 'broken' }], interaction));
+  await act(async () => requests[1]!.finish(failed('Cannot render')));
+  expect(screen.getByRole('alert').textContent).toContain('Step 3');
+  gestures(screen.getByRole('alert'));
+  rerender(show({ node: 'reserved' }, [], interaction));
+  expect(screen.getByRole('alert').textContent).toContain('Step 2');
+  gestures(screen.getByRole('alert'));
+  rerender(show({}, [], interaction));
+  gestures(screen.getByText('Default renderer'));
+  expect(interaction.send).not.toHaveBeenCalled();
+});
+
+it('keeps the lazy table loading root out of its surrounding authored action scope', async () => {
+  let reject!: (error: Error) => void;
+  vi.mocked(loadRecordsTable).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+  const interaction = interactionSpy();
+  render(show({ node: 'stack', on: { click: actions('outer'), key: { Enter: actions('outer') } }, children: [
+    { node: 'table', columns: [{ label: 'Item', cell: { node: 'text', value: 'Item' } }] },
+  ] }, [{}], interaction));
+  gestures(screen.getByText('Loading table…'));
+  expect(interaction.send).not.toHaveBeenCalled();
+  await act(async () => reject(new Error('table unavailable')));
+  expect(screen.getByRole('alert').textContent).toContain('Step 3');
+  gestures(screen.getByRole('alert'));
+  expect(interaction.send).not.toHaveBeenCalled();
+});
+
+it('mounts only real sanitized Markdown; approved markers are inert without the K3 host', async () => {
   const assertInert = watchEffects();
   const png = 'data:image/png;base64,iVBORw0KGgo=';
   const source = [
@@ -418,14 +611,16 @@ function fragment(text: string): RenderOutcome {
 const markdown = { node: 'markdown', value: '/source' };
 const failed = (message: string): RenderOutcome => ({ ok: false, error: { message, line: 2, column: 4 } });
 
-it('reports a real oversized Markdown input at its bound-tree pointer', async () => {
+it('reports a real oversized Markdown input outside the mounted list window at its bound-tree pointer', async () => {
   const view = { node: 'stack', children: [
     { node: 'text', value: 'Other content' },
     { node: 'list', items: '/items', item: markdown },
   ] };
-  render(show(view, [{ items: [{ source: 'small' }, { source: 'x'.repeat(204_801) }] }]));
+  const items = Array.from({ length: 41 }, (_, index) => ({ source: index === 40 ? 'x'.repeat(204_801) : 'small' }));
+  render(show(view, [{ items }]));
+  expect(screen.getAllByRole('listitem')).toHaveLength(40);
   const alert = await screen.findByRole('alert');
-  expect(alert.textContent).toBe('Step 3/children/1/items/1/item/text: Markdown: The source is larger than 204,800 bytes.');
+  expect(alert.textContent).toBe('Step 3/children/1/items/40/item/text: Markdown: The source is larger than 204,800 bytes.');
   expect(screen.queryByText('Other content')).toBeNull();
   expect(screen.queryByText('small')).toBeNull();
   expect(screen.queryByText('Default renderer')).toBeNull();
