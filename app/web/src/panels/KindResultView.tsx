@@ -1,19 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { OpenUrlPort } from '../ipc/port';
 import { View, type ViewReadiness } from '../renderers/view/View';
+import type { ViewInteraction } from '../renderers/view/viewInteraction';
 import type { KindDraw, PreparedView } from './dataPanelMachine';
 import { attachRenderedLinks } from './renderedLinks';
+import { createViewActionDispatcher } from './viewActionDispatcher';
+import type { ViewActionContext } from './viewActionDispatcher';
 import { subscribeViewClock } from './viewClock';
 
 const localZone = (instantMs: number): number => -new Date(instantMs).getTimezoneOffset();
 
-export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, onPrepared }: {
+export interface KindViewActions {
+  isShown(): boolean;
+  readSession(): Pick<ViewActionContext, 'selection' | 'setState' | 'refresh'> | null;
+  selection?: ViewInteraction['selection'];
+}
+
+export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, onPrepared, actions }: {
   draw: KindDraw;
   preparing: boolean;
   visible: boolean;
   greyed: boolean;
   openUrlPort: OpenUrlPort;
   onPrepared: (token: number, outcome: PreparedView) => void;
+  actions?: KindViewActions;
 }) {
   const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -28,6 +38,34 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
     if (preparing || !visible || element === null) return;
     return attachRenderedLinks(element, openUrlPort);
   }, [openUrlPort, preparing, visible]);
+
+  const committed = useRef({ draw, preparing, visible, openUrlPort, actions });
+  useLayoutEffect(() => {
+    committed.current = { draw, preparing, visible, openUrlPort, actions };
+  }, [draw, preparing, visible, openUrlPort, actions]);
+  const enabled = useCallback(() => {
+    const { visible, preparing, actions } = committed.current;
+    const element = content.current;
+    return visible && !preparing && element?.isConnected === true && !element.hidden && actions?.isShown() === true;
+  }, []);
+  const dispatcher = useMemo(() => createViewActionDispatcher(() => {
+    if (!enabled()) return null;
+    const { draw, openUrlPort, actions } = committed.current;
+    return {
+      records: draw.content.result.records,
+      openUrl: (url) => openUrlPort.openUrl(url),
+      copy: (value) => navigator.clipboard?.writeText(value),
+      ...actions?.readSession(),
+    };
+  }), [enabled]);
+  const interaction = useMemo((): ViewInteraction => ({
+    enabled,
+    selection: actions?.selection,
+    send(request) {
+      if (request.kind === 'actions') dispatcher.dispatch(request.trigger, request.actions);
+      else dispatcher.clearSelection(request.trigger);
+    },
+  }), [enabled, dispatcher, actions?.selection]);
 
   const ready = useCallback((readiness: ViewReadiness) => {
     if (readiness.status === 'pending') return;
@@ -58,6 +96,7 @@ export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, 
         preparing={preparing}
         onReadiness={preparing ? ready : undefined}
         onRelativeBoundary={preparing ? undefined : setBoundary}
+        interaction={interaction}
       />
     </div>
   );

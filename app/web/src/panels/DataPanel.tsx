@@ -8,7 +8,9 @@ import type { RenderOutcome } from '../model/render';
 import { TABLE_VIEW_SAVE_MS, TableSession } from '../model/tableSession';
 import { failure } from '../renderers/outcome';
 import { renderRecords } from '../renderers/lazy';
-import { KindResultView } from './KindResultView';
+import { STATE_KEY } from '../renderers/view/schema';
+import type { SelectionValue, ViewTrigger } from '../renderers/view/viewInteraction';
+import { KindResultView, type KindViewActions } from './KindResultView';
 import { MarkedTextView } from './MarkedTextView';
 import { StateGlyph } from './StateGlyph';
 import {
@@ -21,6 +23,7 @@ import {
 } from './dataPanelMachine';
 import { PENDING_COPY, dataView } from './dataPanelView';
 import { useNow } from './useNow';
+import type { SelectionIntakeResult } from './viewActionDispatcher';
 import { INERT_OPEN_URL } from './ViewPanel';
 import './dataPanel.css';
 
@@ -34,6 +37,18 @@ export type DrawRecords = (
     table?: TableSession<DocumentFragment>;
   },
 ) => Promise<RenderOutcome>;
+
+export interface ViewDrawIdentity {
+  hostId: HostId;
+  space: string;
+  panelId: string;
+  session: number;
+  resultId: DecimalU64;
+  kindHash: string;
+  drawToken: number;
+}
+
+export type ViewSelectionChange = ViewDrawIdentity & { key: string; value: SelectionValue | null; reason: 'gesture' };
 
 export interface DataPanelProps {
   hostId: HostId;
@@ -59,6 +74,13 @@ export interface DataPanelProps {
   storedTable?: unknown;
   /** Told the table view state to store, or null to remove it. Called 500 ms after the last change. */
   onTableView?: (value: JsonObject | null) => void;
+  viewSelection?: {
+    scope: Pick<ViewDrawIdentity, 'hostId' | 'space' | 'session'>;
+    held?: ReadonlyMap<string, SelectionValue>;
+    requestSelection(request: ViewSelectionChange): SelectionIntakeResult | Promise<SelectionIntakeResult>;
+  };
+  onViewStateChange?: (request: { key: string; value: string; trigger: ViewTrigger }) => void | Promise<void>;
+  onViewRefreshRequest?: (request: ViewDrawIdentity & { trigger: ViewTrigger }) => void | Promise<void>;
   now?: () => number;
   draw?: DrawRecords;
 }
@@ -88,6 +110,9 @@ function DataPanelInstance({
   onShownRevision,
   storedTable,
   onTableView,
+  viewSelection,
+  onViewStateChange,
+  onViewRefreshRequest,
   now = Date.now,
   draw = renderRecords,
 }: DataPanelProps) {
@@ -124,6 +149,12 @@ function DataPanelInstance({
   const live = useRef({ hostId, space, panelId, port, draw, openUrlPort, now });
   live.current = { hostId, space, panelId, port, draw, openUrlPort, now };
   const nowMs = useNow(now);
+  const sessionProps = useRef({ session, connected, viewSelection, onViewStateChange, onViewRefreshRequest });
+  const viewState = useRef(new Map<string, string>());
+  useLayoutEffect(() => {
+    if (sessionProps.current.session !== session) viewState.current.clear();
+    sessionProps.current = { session, connected, viewSelection, onViewStateChange, onViewRefreshRequest };
+  }, [session, connected, viewSelection, onViewStateChange, onViewRefreshRequest]);
 
   const dispatch = useCallback((input: Input): void => {
     const decision = decide(current.current, input);
@@ -340,7 +371,58 @@ function DataPanelInstance({
   }, [onShownRevision, shownRevision]);
 
   const view = dataView(state, entry, panelId, nowMs);
-  const shown = state.plugin.drawn?.view;
+  const drawn = state.plugin.drawn;
+  const shown = drawn?.view;
+  let viewActions: KindViewActions | undefined;
+  if (drawn !== null && shown != null && view.content) {
+    const identity: ViewDrawIdentity = {
+      hostId, space, panelId, session: drawn.session, resultId: drawn.resultId,
+      kindHash: shown.kind.hash, drawToken: shown.token,
+    };
+    const declared = shown.kind.definition.selection;
+    const setter = declared !== null && typeof declared === 'object' && !Array.isArray(declared)
+      && 'sets' in declared && 'value' in declared
+      && typeof declared.sets === 'string' && STATE_KEY.test(declared.sets) && typeof declared.value === 'string'
+      ? { key: declared.sets, pointer: declared.value } : undefined;
+    const isShown = () => !current.current.closed && current.current.plugin.drawn === drawn;
+    const sessionIsLive = () => {
+      const props = sessionProps.current;
+      const machine = current.current;
+      return isShown() && props.connected && machine.connected
+        && props.session === drawn.session && machine.session === drawn.session;
+    };
+    const matchesScope = (selection: DataPanelProps['viewSelection']) => selection !== undefined
+      && selection.scope.hostId === hostId && selection.scope.space === space && selection.scope.session === drawn.session;
+    const readSession: KindViewActions['readSession'] = () => {
+      if (!sessionIsLive()) return null;
+      const props = sessionProps.current;
+      const intake = props.viewSelection;
+      return {
+        selection: setter !== undefined && intake !== undefined && matchesScope(intake) ? {
+          key: setter.key,
+          intake: (value) => sessionIsLive()
+            ? intake.requestSelection({ ...identity, key: setter.key, value, reason: 'gesture' }) : 'refused',
+        } : undefined,
+        setState(key, value, trigger) {
+          if (!sessionIsLive()) return;
+          viewState.current.set(key, value);
+          return props.onViewStateChange?.({ key, value, trigger });
+        },
+        refresh: props.onViewRefreshRequest === undefined ? undefined
+          : (trigger) => { if (sessionIsLive()) return props.onViewRefreshRequest?.({ ...identity, trigger }); },
+      };
+    };
+    viewActions = {
+      isShown,
+      readSession,
+      selection: setter !== undefined && matchesScope(viewSelection) && connected && state.connected
+          && session === drawn.session && state.session === drawn.session ? {
+        pointer: setter.pointer,
+        held: viewSelection?.held?.get(setter.key),
+        canClear: () => readSession()?.selection !== undefined,
+      } : undefined,
+    };
+  }
   const rendering = state.plugin.rendering;
   // Child readiness runs before our layout sync. Do not commit a candidate for the previous
   // announcement or session, even if its last asset settled in this very render.
@@ -406,6 +488,7 @@ function DataPanelInstance({
           greyed={draw === shown && view.greyed}
           openUrlPort={openUrlPort ?? INERT_OPEN_URL}
           onPrepared={prepared}
+          actions={draw === shown ? viewActions : undefined}
         />
       ))}
       <div

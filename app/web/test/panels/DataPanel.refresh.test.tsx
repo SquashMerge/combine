@@ -1,7 +1,8 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { DataPanel, type DataPanelProps } from '../../src/panels/DataPanel';
+import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import type { DecimalU64 } from '../../src/model/ids';
 import type {
@@ -185,7 +186,7 @@ function watch(section: HTMLElement): Seen {
   return seen;
 }
 
-function mount(entry: PanelEntry, port = new MemoryPanelPort()) {
+function mount(entry: PanelEntry, port = new MemoryPanelPort(), initial?: Partial<DataPanelProps>) {
   const props = (next: PanelEntry, session: number, overrides?: Partial<DataPanelProps>): DataPanelProps => ({
     hostId: HOST,
     space: '/work',
@@ -198,11 +199,11 @@ function mount(entry: PanelEntry, port = new MemoryPanelPort()) {
     port,
     ...overrides,
   });
-  const view = render(<DataPanel {...props(entry, 1)} />);
+  const view = render(<DataPanel {...props(entry, 1, initial)} />);
   return {
     port,
     rerender: (next: PanelEntry, session = 1, overrides?: Partial<DataPanelProps>) =>
-      view.rerender(<DataPanel {...props(next, session, overrides)} />),
+      view.rerender(<DataPanel {...props(next, session, { ...initial, ...overrides })} />),
     section: () => view.container.querySelector('section.data-panel') as HTMLElement,
   };
 }
@@ -529,6 +530,204 @@ describe('a data panel refreshing', () => {
     expect(screen.getByText('current customer')).toBeTruthy();
     expect(old.isConnected).toBe(false);
     expect(mounted.section().querySelector('.data-panel-detail')?.textContent).toBe('· updated just now');
+  });
+
+  it('fences session effects to the exact shown draw, including reconnect with a reused result ID', async () => {
+    const actual = await vi.importActual<typeof lazy>('../../src/renderers/lazy');
+    const pendingAsset = gate();
+    vi.mocked(lazy.renderSource).mockImplementationOnce(async (...args) => {
+      await pendingAsset.promise;
+      return actual.renderSource(...args);
+    });
+    const port = new MemoryPanelPort();
+    const open = new MemoryOpenUrlPort();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', { clipboard: { writeText } });
+    const onViewRefreshRequest = vi.fn();
+    const onViewStateChange = vi.fn();
+    const requestSelection = vi.fn(() => 'accepted' as const);
+    const selection = (session: number, value: string): NonNullable<DataPanelProps['viewSelection']> => ({
+      scope: { hostId: HOST, space: '/work', session },
+      held: new Map([['old_customer', value], ['new_customer', value]]),
+      requestSelection,
+    });
+    const firstEntry = kindEntry('5', HASH_A);
+    const panel = mount(firstEntry, port, {
+      openUrlPort: open, onViewRefreshRequest, onViewStateChange, viewSelection: selection(1, 'old'),
+    });
+    const oldUrl = 'https://example.test/last-good';
+    const newUrl = 'https://example.test/reconnected';
+    const result = (id: string, hash: string, customer: string, url: string) => ({
+      ...ownResult(id, hash, customer),
+      result: parseResult([{ customer, url }])!,
+    });
+    const definition = (key: string) => ({
+      ...ownDefinition({ node: 'list', item: { node: 'text', value: '/customer' }, on: {
+        click: [
+          { type: 'open_url', url: '/url' }, { type: 'copy', value: '/customer' },
+          { type: 'select', value: '/customer' }, { type: 'refresh' },
+          { type: 'set_state', key: 'local', value: '/customer' },
+        ],
+      } }),
+      selection: { sets: key, value: '/customer', schema: { type: 'string' } },
+    });
+    await act(async () => port.resultSends[0]?.resolve(result('5', HASH_A, 'old', oldUrl)));
+    await act(async () => port.kindSends[0]?.resolve(definition('old_customer')));
+    const previous = screen.getByTestId('kind-result-view');
+    const row = within(previous).getByRole('listitem');
+    expect(row.getAttribute('aria-current')).toBe('true');
+    expect(onViewRefreshRequest).not.toHaveBeenCalled();
+
+    panel.rerender({ kind: 'loading' });
+    expect(previous.hidden).toBe(true);
+    fireEvent.click(row);
+    fireEvent.keyDown(row, { key: 'Enter' });
+    expect(open.urls).toEqual([]);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(onViewRefreshRequest).not.toHaveBeenCalled();
+    expect(onViewStateChange).not.toHaveBeenCalled();
+    expect(requestSelection).not.toHaveBeenCalled();
+
+    const candidate = kindEntry('6', HASH_B);
+    panel.rerender(candidate);
+    await act(async () => port.resultSends[1]?.resolve(result('6', HASH_B, 'candidate', newUrl)));
+    await act(async () => port.kindSends[1]?.resolve(ownDefinition({
+      node: 'markdown', value: '**{/customer}**', on: { click: [{ type: 'refresh' }] },
+    })));
+    const staged = panel.section().querySelector<HTMLElement>('[data-view-phase="preparing"]')!;
+    expect(staged.hidden).toBe(true);
+    expect(staged.childElementCount).toBe(0);
+    fireEvent.click(staged);
+    fireEvent.keyDown(staged, { key: 'Enter' });
+    expect(onViewRefreshRequest).not.toHaveBeenCalled();
+    expect(requestSelection).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(row, { key: 'Enter' });
+    const shown = { hostId: HOST, space: '/work', panelId: 'p', session: 1, resultId: '5', kindHash: HASH_A, drawToken: 2 };
+    expect(onViewRefreshRequest).toHaveBeenCalledExactlyOnceWith({ ...shown, trigger: { kind: 'key', key: 'Enter' } });
+    expect(onViewStateChange).toHaveBeenCalledExactlyOnceWith({
+      key: 'local', value: 'old', trigger: { kind: 'key', key: 'Enter' },
+    });
+    expect(requestSelection).toHaveBeenCalledExactlyOnceWith({ ...shown, key: 'old_customer', value: 'old', reason: 'gesture' });
+    expect(open.urls).toEqual([oldUrl]);
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('old');
+    expect(port.resultSends).toHaveLength(2);
+
+    // The machine retires the candidate before receiving new props.
+    act(() => port.emit({ kind: 'disconnected', hostId: HOST }));
+    expect(staged.isConnected).toBe(false);
+    expect(previous.hidden).toBe(false);
+    fireEvent.click(row);
+    expect(fireEvent.keyDown(row, { key: 'Escape' })).toBe(true);
+    expect(row.getAttribute('aria-current')).toBeNull();
+    panel.rerender(candidate, 1, { connected: false });
+    fireEvent.click(row);
+    expect(port.resultSends).toHaveLength(2);
+
+    const reconnected = kindEntry('5', HASH_C);
+    panel.rerender(reconnected, 2, { viewSelection: selection(2, 'new') });
+    await waitFor(() => expect(port.resultSends).toHaveLength(3));
+    await act(async () => port.resultSends[2]?.resolve(result('5', HASH_C, 'new', newUrl)));
+    expect(screen.getByTestId('kind-result-view')).toBe(previous);
+    expect(previous.hidden).toBe(false);
+    fireEvent.contextMenu(row);
+    fireEvent.keyDown(row, { key: 'Enter' });
+    expect(open.urls).toEqual([oldUrl, oldUrl, oldUrl, oldUrl]);
+    expect(writeText.mock.calls).toEqual([['old'], ['old'], ['old'], ['old']]);
+    expect(onViewRefreshRequest).toHaveBeenCalledOnce();
+    expect(onViewStateChange).toHaveBeenCalledOnce();
+    expect(requestSelection).toHaveBeenCalledOnce();
+
+    await act(async () => port.kindSends[2]?.resolve(definition('new_customer')));
+    await act(async () => pendingAsset.open());
+    expect(previous.isConnected).toBe(false);
+    expect(staged.isConnected).toBe(false);
+    fireEvent.click(row);
+    fireEvent.keyDown(row, { key: 'Enter' });
+    fireEvent.click(staged);
+    expect(onViewRefreshRequest).toHaveBeenCalledOnce();
+    expect(onViewStateChange).toHaveBeenCalledOnce();
+    expect(requestSelection).toHaveBeenCalledOnce();
+    expect(open.urls).toHaveLength(4);
+    expect(writeText).toHaveBeenCalledTimes(4);
+
+    const live = screen.getByRole('listitem');
+    expect(live.textContent).toBe('new');
+    expect(live.getAttribute('aria-current')).toBe('true');
+    const identity = { ...shown, session: 2, kindHash: HASH_C, drawToken: 6 };
+    fireEvent.click(live);
+    expect(onViewRefreshRequest).toHaveBeenNthCalledWith(2, { ...identity, trigger: { kind: 'click' } });
+    expect(onViewStateChange).toHaveBeenNthCalledWith(2, { key: 'local', value: 'new', trigger: { kind: 'click' } });
+    expect(requestSelection).toHaveBeenNthCalledWith(2, { ...identity, key: 'new_customer', value: 'new', reason: 'gesture' });
+    expect(open.urls).toHaveLength(5);
+    expect(open.urls.at(-1)).toBe(newUrl);
+    expect(writeText).toHaveBeenLastCalledWith('new');
+    expect(port.resultSends).toHaveLength(3);
+    expect([...port.sends, ...port.creates, ...port.actions]).toEqual([]);
+  });
+
+  it('keeps held selection above keyed draws and reveals a matching appended row without stealing focus', async () => {
+    vi.stubGlobal('ResizeObserver', undefined);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.isConnected && this.classList.contains('combine-view__list-scroll') ? 112 : 0;
+    });
+    const port = new MemoryPanelPort();
+    const requestSelection = vi.fn(() => 'refused' as const);
+    const onViewRefreshRequest = vi.fn();
+    const onViewStateChange = vi.fn();
+    const viewSelection = {
+      scope: { hostId: HOST, space: '/work', session: 1 },
+      held: new Map([['selected_customer', 'held']]),
+      requestSelection,
+    };
+    const panel = mount(kindEntry('5', HASH_A), port, { viewSelection, onViewRefreshRequest, onViewStateChange });
+    const definition = {
+      ...ownDefinition({
+        node: 'list', item: { node: 'text', value: '/customer' },
+        on: { appear: { do: [{ type: 'refresh' }] }, click: [{ type: 'select', value: '/customer' }] },
+      }),
+      selection: { sets: 'selected_customer', value: '/ref', schema: { type: 'string' } },
+    };
+    const rows = Array.from({ length: 50 }, (_, index) => ({ customer: `Customer ${index}`, ref: `ref-${index}` }));
+    const appended = { customer: 'Appended match', ref: 'held' };
+    const result = (id: string, records: readonly unknown[], count = '0') => ({
+      ...ownResult(id, HASH_A, 'unused'),
+      result: parseResult(records)!,
+      appended: count as DecimalU64,
+    });
+    const current = () => panel.section().querySelector('[aria-current="true"]');
+    await act(async () => port.resultSends[0]?.resolve(result('5', [appended, ...rows])));
+    await act(async () => port.kindSends[0]?.resolve(definition));
+    const first = screen.getByTestId('kind-result-view');
+    expect(current()?.textContent).toBe('Appended match');
+    const { unmount } = render(<button type="button">Outside the panel</button>);
+    const outside = screen.getByRole('button', { name: 'Outside the panel' });
+    outside.focus();
+
+    panel.rerender(kindEntry('6', HASH_A));
+    expect(screen.getByTestId('kind-result-view')).toBe(first);
+    expect(current()?.textContent).toBe('Appended match');
+    await act(async () => port.resultSends[1]?.resolve(result('6', rows)));
+    const second = screen.getByTestId('kind-result-view');
+    expect(second).not.toBe(first);
+    expect(current()).toBeNull();
+    expect(document.activeElement).toBe(outside);
+
+    act(() => port.emitAppend(HOST, '/work', 'p', '6' as DecimalU64, '0' as DecimalU64, [appended]));
+    expect(port.resultSends[2]?.resultId).toBe('6');
+    expect(current()).toBeNull();
+    await act(async () => port.resultSends[2]?.resolve(result('6', [...rows, appended], '1')));
+    expect(screen.getByTestId('kind-result-view')).not.toBe(second);
+    expect(current()?.textContent).toBe('Appended match');
+    expect(current()?.getAttribute('aria-posinset')).toBe('51');
+    expect(screen.getByTestId('view-list').scrollTop).toBe(47 * 28);
+    expect(document.activeElement).toBe(outside);
+    expect(port.resultSends).toHaveLength(3);
+    expect(port.kindSends).toHaveLength(1);
+    expect(requestSelection).not.toHaveBeenCalled();
+    expect(onViewRefreshRequest).not.toHaveBeenCalled();
+    expect(onViewStateChange).not.toHaveBeenCalled();
+    unmount();
   });
 
   it('keeps the grey kind draw on current Step 3 failure and discards superseded preparation', async () => {

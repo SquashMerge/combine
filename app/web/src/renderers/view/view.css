@@ -55,6 +55,56 @@
 .combine-view__danger { color: var(--danger); }
 .combine-view__muted { color: var(--text-muted); }
 
+.combine-view__action-boundary {
+  display: contents;
+}
+
+.combine-view__list-scroll {
+  max-block-size: min(24rem, 50vh);
+  min-inline-size: 0;
+  overflow: auto;
+  overflow-anchor: none;
+}
+
+/* Absolute list items give neither the viewport nor its wrappers intrinsic width. */
+.combine-view__row > .combine-view__list-scroll,
+.combine-view__row > :is(.combine-view__row, .combine-view__stack, .combine-view__section):has(.combine-view__list-scroll) {
+  flex: 1 1 100%;
+  min-inline-size: 0;
+}
+
+.combine-view__list {
+  position: relative;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.combine-view__list > .combine-view__list-item {
+  position: absolute;
+  inset-inline: 0;
+  box-sizing: border-box;
+  min-block-size: 28px;
+  margin: 0;
+}
+
+.combine-view__list-item[aria-current="true"],
+.combine-view__table .records-row[aria-selected="true"] {
+  background: var(--selection);
+}
+
+.combine-view__list-item:focus-visible,
+.combine-view__link-label[role="link"]:focus-visible {
+  outline: 2px solid var(--lavender);
+  outline-offset: -2px;
+}
+
+.combine-view__link-label[role="link"] {
+  color: var(--lavender);
+  cursor: pointer;
+  text-decoration: underline;
+}
+
 .combine-view__table {
   display: flex;
   flex-direction: column;

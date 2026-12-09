@@ -1,6 +1,8 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { RenderError } from '../../model/render';
 import { renderSource } from '../lazy';
+import type { BoundOn } from './binder';
+import { useViewActions, ViewInteractionContext } from './viewEvents';
 
 export type MarkdownInput = readonly [pointer: string, text: string];
 type BatchResult =
@@ -35,8 +37,14 @@ export function useMarkdown(inputs: readonly MarkdownInput[]): BatchResult | nul
   return settled?.batch === batch ? settled.result : null;
 }
 
-export function Markdown({ fragment, pending }: { fragment?: DocumentFragment; pending: boolean }) {
+export function Markdown({ fragment, pending, on }: {
+  fragment?: DocumentFragment;
+  pending: boolean;
+  on?: BoundOn;
+}) {
   const ref = useRef<HTMLDivElement>(null);
+  const interaction = useContext(ViewInteractionContext);
+  const site = useViewActions<HTMLDivElement>(on, interaction, fragment === undefined);
   useLayoutEffect(() => {
     const host = ref.current;
     if (host === null || fragment === undefined) return;
@@ -45,7 +53,7 @@ export function Markdown({ fragment, pending }: { fragment?: DocumentFragment; p
   }, [fragment]);
 
   return (
-    <div className="combine-view__markdown" data-testid="view-markdown">
+    <div className="combine-view__markdown" data-testid="view-markdown" {...site}>
       <div ref={ref} />
       {fragment === undefined && pending && <p role="status">Loading Markdown…</p>}
     </div>

@@ -1,7 +1,9 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
-import { DataPanel, type DataPanelProps, type DrawRecords } from '../../src/panels/DataPanel';
+import { DataPanel, type DataPanelProps, type DrawRecords, type ViewSelectionChange } from '../../src/panels/DataPanel';
+import type { SelectionIntakeResult } from '../../src/panels/viewActionDispatcher';
 import * as viewClock from '../../src/panels/viewClock';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
@@ -402,8 +404,10 @@ describe('DataPanel', () => {
       }));
       await act(async () => port.kindSends[0]?.resolve({
         record: { type: 'object' },
-        view: { node: 'stack', children: [
-          { node: 'markdown', value: '/markdown' },
+        view: { node: 'stack', on: {
+          click: [{ type: 'open_url', url: '/url' }], key: { Enter: [{ type: 'open_url', url: '/url' }] },
+        }, children: [
+          { node: 'markdown', value: '/markdown', on: { click: [{ type: 'open_url', url: '/url' }] } },
           { node: 'link', label: 'Authored link', url: '/url' },
         ] },
       }));
@@ -433,28 +437,181 @@ describe('DataPanel', () => {
       expect(relative.hasAttribute('data-combine-open-url')).toBe(false);
       expect(relative.hasAttribute('href')).toBe(false);
       expect(relative.hasAttribute('tabindex')).toBe(false);
-      const authored = screen.getByText('Authored link');
+      const authored = screen.getByRole('link', { name: 'Authored link' });
       expect(authored.localName).toBe('span');
-      fireEvent.click(relative);
-      fireEvent.keyDown(relative, { key: 'Enter' });
-      fireEvent.click(authored);
-      fireEvent.keyDown(authored, { key: 'Enter' });
-      expect(screen.getAllByRole('link')).toEqual([link]);
+      expect(authored.getAttributeNames().sort()).toEqual(['class', 'role', 'tabindex']);
+      expect(fireEvent.click(relative)).toBe(false);
+      expect(fireEvent.keyDown(relative, { key: 'Enter' })).toBe(false);
       expect(open.urls).toEqual([url, url]);
+      expect(fireEvent.click(authored)).toBe(false);
+      expect(fireEvent.keyDown(authored, { key: 'Enter' })).toBe(false);
+      expect(screen.getAllByRole('link')).toEqual([link, authored]);
+      expect(open.urls).toEqual([url, url, url, url]);
 
       rerender({ kind: 'loading' });
       expect(wrapper.hasAttribute('hidden')).toBe(true);
       expect(wrapper.contains(link)).toBe(true);
       fireEvent.click(link);
       fireEvent.keyDown(link, { key: 'Enter' });
-      expect(open.urls).toEqual([url, url]);
+      fireEvent.click(authored);
+      fireEvent.keyDown(authored, { key: 'Enter' });
+      expect(open.urls).toEqual([url, url, url, url]);
 
       rerender(entry);
       expect(screen.getByRole('link', { name: 'Customer docs' })).toBe(link);
       fireEvent.click(link);
-      expect(open.urls).toEqual([url, url, url]);
+      expect(open.urls).toEqual([url, url, url, url, url]);
       fireEvent.keyDown(link, { key: 'Enter' });
-      expect(open.urls).toEqual([url, url, url, url]);
+      expect(open.urls).toEqual([url, url, url, url, url, url]);
+    });
+
+    it('forwards exact gestures and shown data while only the validating owner publishes selection', async () => {
+      const entry = pluginEntry('5', fill);
+      const port = new MemoryPanelPort();
+      const scope = { hostId: HOST, space: '/work', session: 1 };
+      const key = 'selected_customer';
+      const chosen = { id: 2 };
+      const refused = { id: 3 };
+      const outcomes = [
+        ['agreed and valid', 'accepted'],
+        ['no setter at intake', 'refused'],
+        ['schemas disagree', 'refused'],
+        ['schema fails', 'refused'],
+        ['over byte limit', 'refused'],
+        ['clear with a setter despite disagreement', 'accepted'],
+        ['clear while empty', 'accepted'],
+      ] as const;
+      let gestureOrder = 0;
+      const validate = vi.fn<(request: ViewSelectionChange) => SelectionIntakeResult>();
+      for (const [, outcome] of outcomes) validate.mockReturnValueOnce(outcome);
+      const onViewStateChange = vi.fn();
+      const onViewRefreshRequest = vi.fn();
+      const onTableView = vi.fn();
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      vi.stubGlobal('navigator', { clipboard: { writeText } });
+      const openUrl = vi.fn().mockRejectedValue(new Error('URL refused'));
+      function Owner() {
+        const [held, setHeld] = useState<NonNullable<DataPanelProps['viewSelection']>['held']>();
+        return (
+          <DataPanel hostId={HOST} space="/work" panelId="p" session={1} entry={entry} connected focused port={port}
+            now={() => NOW} openUrlPort={{ openUrl }} onTableView={onTableView}
+            onViewStateChange={onViewStateChange} onViewRefreshRequest={onViewRefreshRequest}
+            viewSelection={{
+              scope, held,
+              requestSelection(request) {
+                const outcome = validate(request);
+                if (outcome === 'accepted') {
+                  gestureOrder++;
+                  setHeld(request.value === null ? new Map() : new Map([[request.key, request.value]]));
+                }
+                return outcome;
+              },
+            }}
+          />
+        );
+      }
+      render(<Owner />);
+      const literalUrl = ' https://example.test/customer ';
+      const literalCopy = '  report\n';
+      const result = parseResult([
+        { name: 'First', candidate: chosen, ref: { id: 1 }, url: literalUrl, copy_text: literalCopy },
+        { name: 'Second', candidate: refused, ref: chosen, url: literalUrl, copy_text: '' },
+      ])!;
+      await act(async () => port.resultSends[0]?.resolve({
+        ...resultContent('5', 2, [], 'jira/customer@1'), result, kindHash: KIND_HASH,
+      }));
+      await act(async () => port.kindSends[0]?.resolve({
+        record: { type: 'object' },
+        selection: { sets: key, value: '/ref', schema: { type: 'object' } },
+        view: { node: 'list', item: { node: 'text', value: '/name' }, on: {
+          click: [
+            { type: 'open_url', url: '/url' }, { type: 'copy', value: '/copy_text' },
+            { type: 'select', value: '/candidate' }, { type: 'set_state', key: 'table', value: '/name' },
+            { type: 'refresh' },
+          ],
+          key: { Escape: [{ type: 'set_state', key: 'wrong', value: 'wrong' }] },
+        } },
+      }));
+      const identity = { ...scope, panelId: 'p', resultId: '5', kindHash: KIND_HASH, drawToken: 2 };
+      const [first, second] = screen.getAllByRole('listitem') as [HTMLElement, HTMLElement];
+      expect(screen.getByTestId('kind-result-view').dataset.viewPhase).toBe('drawn');
+      expect(validate).not.toHaveBeenCalled();
+      expect(onViewRefreshRequest).not.toHaveBeenCalled();
+      expect(first.getAttribute('aria-current')).toBeNull();
+      expect(second.getAttribute('aria-current')).toBeNull();
+
+      expect(fireEvent.click(first)).toBe(false);
+      expect(validate).toHaveBeenNthCalledWith(1, { ...identity, key, value: chosen, reason: 'gesture' });
+      expect(openUrl).toHaveBeenCalledExactlyOnceWith(literalUrl);
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(literalCopy);
+      expect(onViewStateChange).toHaveBeenCalledExactlyOnceWith({ trigger: { kind: 'click' }, key: 'table', value: 'First' });
+      expect(onViewRefreshRequest).toHaveBeenCalledExactlyOnceWith({ ...identity, trigger: { kind: 'click' } });
+      expect(document.activeElement).toBe(first);
+      expect(second.getAttribute('aria-current')).toBe('true');
+
+      for (const [index, [scenario]] of outcomes.slice(1, -2).entries()) {
+        expect(fireEvent.keyDown(second, { key: 'Enter' }), scenario).toBe(false);
+        expect(validate, scenario).toHaveBeenNthCalledWith(index + 2, {
+          ...identity, key, value: refused, reason: 'gesture',
+        });
+        expect(second.getAttribute('aria-current'), scenario).toBe('true');
+        expect(gestureOrder, scenario).toBe(1);
+      }
+      expect(writeText).toHaveBeenLastCalledWith('');
+      expect(onViewRefreshRequest).toHaveBeenLastCalledWith({ ...identity, trigger: { kind: 'key', key: 'Enter' } });
+      expect(onViewStateChange).toHaveBeenLastCalledWith({
+        trigger: { kind: 'key', key: 'Enter' }, key: 'table', value: 'Second',
+      });
+      expect(fireEvent.keyDown(first, { key: 'Escape' })).toBe(false);
+      expect(second.getAttribute('aria-current')).toBeNull();
+      expect(document.activeElement).toBe(first);
+      expect(fireEvent.keyDown(first, { key: 'Escape' })).toBe(false);
+      expect(validate.mock.calls.slice(5)).toEqual([
+        [{ ...identity, key, value: null, reason: 'gesture' }],
+        [{ ...identity, key, value: null, reason: 'gesture' }],
+      ]);
+      expect(gestureOrder).toBe(3);
+      expect(onViewStateChange).toHaveBeenCalledTimes(5);
+      expect(onViewRefreshRequest).toHaveBeenCalledTimes(5);
+      expect(onTableView).not.toHaveBeenCalled();
+      expect(port.resultSends).toHaveLength(1);
+      expect(port.kindSends).toHaveLength(1);
+      expect([...port.sends, ...port.actions, ...port.creates]).toEqual([]);
+    });
+
+    it.each(['no intake', 'unmatched scope', 'no setter'])('keeps Escape and refresh inert without eligibility (%s)', async (reason) => {
+      const requestSelection = vi.fn(() => 'accepted' as const);
+      const onViewStateChange = vi.fn();
+      const { port } = mount(pluginEntry('5', fill), {
+        onViewStateChange,
+        viewSelection: reason === 'no intake' ? undefined : {
+          scope: { hostId: HOST, space: '/work', session: reason === 'unmatched scope' ? 2 : 1 },
+          held: new Map([['selected_customer', 0]]),
+          requestSelection,
+        },
+      });
+      const result = parseResult([{ value: 0 }])!;
+      await act(async () => port.resultSends[0]?.resolve({
+        ...resultContent('5', 1, [], 'jira/customer@1'), result, kindHash: KIND_HASH,
+      }));
+      await act(async () => port.kindSends[0]?.resolve({
+        record: { type: 'object' },
+        ...(reason === 'no setter' ? {} : { selection: { sets: 'selected_customer', value: '/value', schema: {} } }),
+        view: {
+          node: 'list', item: { node: 'text', value: 'Item' }, on: {
+            click: [{ type: 'select', value: '/value' }, { type: 'refresh' }],
+            key: { Escape: [{ type: 'set_state', key: 'wrong', value: 'wrong' }] },
+          },
+        },
+      }));
+      const row = screen.getByRole('listitem');
+      expect(row.hasAttribute('aria-current')).toBe(false);
+      expect(fireEvent.click(row)).toBe(false);
+      expect(fireEvent.keyDown(row, { key: 'Escape' })).toBe(true);
+      expect(requestSelection).not.toHaveBeenCalled();
+      expect(onViewStateChange).not.toHaveBeenCalled();
+      expect(port.resultSends).toHaveLength(1);
+      expect([...port.sends, ...port.actions, ...port.creates]).toEqual([]);
     });
 
     it.each(['log', 'chart'])('rejects a %s View at Step 2 instead of drawing the registry default', async (node) => {
@@ -564,14 +721,18 @@ describe('DataPanel', () => {
 
       vi.useFakeTimers();
       vi.setSystemTime(58_500);
-      const mounted = mount(pluginEntry('5', fill));
+      const onViewRefreshRequest = vi.fn();
+      const onViewStateChange = vi.fn();
+      const mounted = mount(pluginEntry('5', fill), { onViewRefreshRequest, onViewStateChange });
       const { port } = mounted;
       await act(async () => port.resultSends[0]?.resolve({
         ...resultContent('5', 1, [], 'jira/customer@1'), kindHash: KIND_HASH, result: parseResult([{ at: 0 }])!,
       }));
       await act(async () => port.kindSends[0]?.resolve({
         record: { type: 'object' },
-        view: { node: 'markdown', value: '**Seen {/at:relative}**' },
+        view: { node: 'markdown', value: '**Seen {/at:relative}**', on: {
+          appear: { do: [{ type: 'refresh' }] }, disappear: { do: [{ type: 'set_state', key: 'seen', value: 'gone' }] },
+        } },
       }));
       const staging = screen.getByTestId('kind-result-view');
       expect(staging.dataset.viewPhase).toBe('preparing');
@@ -598,6 +759,8 @@ describe('DataPanel', () => {
       await advance(60_000);
       expect(samples).toEqual([60_500]);
       expect(markdown).toHaveBeenCalledTimes(2);
+      expect(onViewRefreshRequest).not.toHaveBeenCalled();
+      expect(onViewStateChange).not.toHaveBeenCalled();
     });
 
     it('updates the live table and sanitized Markdown on shared second and minute ticks without reopening the draw', async () => {
