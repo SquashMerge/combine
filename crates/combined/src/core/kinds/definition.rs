@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use combine_protocol::KindDefinition;
 use serde_json::{json, Value};
 
 use crate::core::canonical::{canonical_json, sha256_hex};
@@ -59,11 +60,20 @@ pub struct Kind {
     id: KindId,
     major: u32,
     definition: Value,
+    raw_definition: KindDefinition,
     record: KindRecord,
     selection: Option<KindSelection>,
     paging: Option<Paging>,
     kind_hash: String,
     contract_hash: String,
+}
+
+impl PartialEq for Kind {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.major == other.major
+            && self.raw_definition == other.raw_definition
+    }
 }
 
 impl Kind {
@@ -78,6 +88,10 @@ impl Kind {
     /// The kind file as JSON.
     pub fn definition(&self) -> &Value {
         &self.definition
+    }
+
+    pub fn raw_definition(&self) -> &KindDefinition {
+        &self.raw_definition
     }
 
     pub fn title(&self) -> &str {
@@ -257,6 +271,12 @@ fn parse(id: &KindId, major: u32, bytes: &[u8]) -> Result<Kind, KindRefusal> {
     }
 
     let definition = parsed.to_value();
+    let raw_definition = serde_json::from_slice(bytes).map_err(|error| {
+        KindRefusal::Strict(StrictJsonError::Json {
+            line: error.line(),
+            column: error.column(),
+        })
+    })?;
     let member = |name: &str| definition.get(name).cloned().unwrap_or(Value::Null);
     let contract = json!({
         "paging": member("paging"),
@@ -269,6 +289,7 @@ fn parse(id: &KindId, major: u32, bytes: &[u8]) -> Result<Kind, KindRefusal> {
         kind_hash: sha256_hex(&canonical_json(&definition)),
         contract_hash: sha256_hex(&canonical_json(&contract)),
         definition,
+        raw_definition,
         record,
         selection,
         paging,

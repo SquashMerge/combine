@@ -6,14 +6,14 @@ use serde::Deserialize;
 
 use crate::client::{
     Ack, ApprovePanel, Attach, AutomaticReply, ClientMessage, ClosePanel, CreateAndPlace, Detach,
-    EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetPanel, GetPanelResult, Hello,
-    ImageData, Input, ListTemplates, McpOpen, MutateLayout, PasteImage, PinPanel, RemoveTerminal,
-    ReopenPanel, ReportRender, RequestOwnership, Resize, Resume, SaveSetting, SendPrompt,
-    SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetKind, GetPanel, GetPanelResult,
+    Hello, ImageData, Input, ListTemplates, McpOpen, MutateLayout, PasteImage, PinPanel,
+    RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, Resize, Resume, SaveSetting,
+    SendPrompt, SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
 };
 use crate::daemon::{
     Attached, Closed, DaemonMessage, Data, ErrorMessage, ExecutionManifest, Facts, Gap,
-    ImagePasted, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed,
+    ImagePasted, Kind, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed,
     PanelCreated, PanelPinned, PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent,
     Resized, Resumed, Resynced, SettingSaved, Spawned, Started, SubscriptionEnded, Templates,
     TerminalEnded, TerminalRemoved, Terminals, Welcome,
@@ -216,6 +216,7 @@ impl sealed::Sealed for ClientMessage {
                     "spawn_terminal" => Self::SpawnTerminal(parse::<SpawnTerminal>(text)?),
                     "get_panel" => Self::GetPanel(parse::<GetPanel>(text)?),
                     "get_panel_result" => Self::GetPanelResult(parse::<GetPanelResult>(text)?),
+                    "get_kind" => Self::GetKind(parse::<GetKind>(text)?),
                     "get_execution_manifest" => {
                         Self::GetExecutionManifest(parse::<GetExecutionManifest>(text)?)
                     }
@@ -296,6 +297,7 @@ impl sealed::Sealed for DaemonMessage {
                     "panels" => Self::Panels(parse::<Panels>(text)?),
                     "panel" => Self::Panel(parse::<Panel>(text)?),
                     "panel_result" => Self::PanelResult(parse::<PanelResult>(text)?),
+                    "kind" => Self::Kind(parse::<Kind>(text)?),
                     "panel_result_append" => {
                         Self::PanelResultAppend(parse::<PanelResultAppend>(text)?)
                     }

@@ -26,7 +26,7 @@ fn paste() -> PasteImage {
 
 #[test]
 fn the_limits_are_spec_s() {
-    assert_eq!(PROTOCOL_VERSION, 18);
+    assert_eq!(PROTOCOL_VERSION, 19);
     assert_eq!(MAX_IMAGE_PASTE_BYTES, 8_000_000);
     assert_eq!(MAX_IMAGE_CHUNK, MAX_INPUT_CHUNK);
     assert_eq!(MAX_IMAGE_CHUNK, (1 << 20) - 1 - 8);

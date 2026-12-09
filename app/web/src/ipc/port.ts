@@ -12,6 +12,7 @@ import type {
   RenderReport,
   ScalarValue,
 } from '../model/panels';
+import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
 import type { ActionSession, PromptOutcome } from '../model/terminalActions';
 
@@ -134,6 +135,8 @@ export interface PanelPort {
     resultId: DecimalU64,
     urgent: boolean,
   ): Promise<PanelResultContent>;
+  /** The host's exact kind definition for `hash`; rejects with PanelRequestError. */
+  fetchKind(hostId: HostId, hash: string): Promise<JsonObject>;
   /** What approving a plugin panel would approve; rejects with PanelRequestError. */
   fetchExecutionManifest(hostId: HostId, space: string, panel: string): Promise<ExecutionManifest>;
   /** Approves the manifest with `manifestHash`, the one the sheet showed; resolves when the daemon says it is recorded; rejects with PanelRequestError (code `manifest_changed` when the manifest moved on). */

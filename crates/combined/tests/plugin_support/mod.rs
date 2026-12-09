@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     ApprovePanel, ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, ExecutionManifest,
-    GetExecutionManifest, GetPanelResult, Layout, PanelResult, PanelSummary, Panels, RequestId,
-    TermId,
+    GetExecutionManifest, GetKind, GetPanelResult, Kind, Layout, PanelResult, PanelSummary, Panels,
+    RequestId, TermId,
 };
 use combined::core::{SchedulerLimits, SchedulerSettings};
 use combined::model::{Scope, SpaceId, ACTIVE_TERMINAL_TAB};
@@ -312,6 +312,19 @@ impl World {
         }
     }
 
+    pub fn kind(&mut self, hash: &str) -> Result<Kind, ErrorMessage> {
+        let request = self.request();
+        self.client.send(&ClientMessage::GetKind(GetKind {
+            request,
+            hash: hash.to_owned(),
+        }));
+        match self.answer(request) {
+            DaemonMessage::Kind(kind) => Ok(kind),
+            DaemonMessage::Error(error) => Err(error),
+            other => panic!("expected a kind or an error, got {other:?}"),
+        }
+    }
+
     /// `approve_panel` on the world's client, answered: the hash that came back, or the error.
     pub fn approve_with(&mut self, panel: &str, hash: &str) -> Result<String, ErrorMessage> {
         let request = self.request();
@@ -336,6 +349,7 @@ impl World {
         self.next(&self.client, WAIT, |message| {
             let answers = match message {
                 DaemonMessage::PanelResult(result) => result.request == request,
+                DaemonMessage::Kind(kind) => kind.request == request,
                 DaemonMessage::ExecutionManifest(manifest) => manifest.request == request,
                 DaemonMessage::PanelApproved(approved) => approved.request == request,
                 DaemonMessage::Panel(panel) => panel.request == request,

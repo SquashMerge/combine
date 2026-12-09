@@ -75,6 +75,7 @@ function pluginSummary(
     lifetime: 'persistent',
     plugin: {
       reference: 'jira@1/log',
+      kind: null,
       refresh: { policy: 'interval', intervalSecs: 60 },
       manifestHash: 'abc',
       announcement: resultId === null ? null : announcement(resultId, options.announce),
@@ -98,6 +99,7 @@ function resultContent(
     panel: 'p',
     resultId: resultId as DecimalU64,
     descriptorHash: 'h',
+    kindHash: null,
     descriptor: descriptor(recordType),
     result: logResult(count, errors, recordType),
     appended: '0' as DecimalU64,
@@ -157,6 +159,28 @@ const sync = (entry: PanelEntry, session = 1, connected = true): Input => ({
 const kinds = (effects: Effect[]) => effects.map((effect) => effect.kind);
 
 describe('a plugin panel', () => {
+  it('never sends a result with an unmatched kind hash to the kindless renderer', () => {
+    const first = run(
+      initialState(),
+      sync(pluginEntry('5')),
+      { kind: 'fetched', token: 1, content: resultContent('5') },
+      { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } },
+    );
+    const refresh = run(first.state, sync(pluginEntry('6', {
+      plugin: { kind: { id: 'jira/issues', hash: 'cd'.repeat(32) } },
+    })));
+    const candidate = resultContent('6');
+    const unmatched = run(refresh.state, {
+      kind: 'fetched',
+      token: 3,
+      content: { ...candidate, kindHash: 'ab'.repeat(32) },
+    });
+
+    // The current fill differs. The exact result's own hash is the only lookup key.
+    expect(unmatched.effects).toEqual([{ kind: 'fetchKind', token: 3, hash: 'ab'.repeat(32) }]);
+    expect(unmatched.state.plugin.drawn).toBe(first.state.plugin.drawn);
+  });
+
   it('fetches the announced result once, and draws it', () => {
     const first = run(initialState(), sync(pluginEntry('5')), sync(pluginEntry('5')));
     expect(first.effects).toEqual([{ kind: 'fetchResult', token: 1, resultId: '5', urgent: false }]);
@@ -498,12 +522,12 @@ describe('appends to a log panel', () => {
       initialState(),
       sync(pluginEntry('5')),
       { kind: 'fetched', token: 1, content: resultContent('5') },
-      append('5', 0, lines(0, 3)),
+      append('5', 0, lines(0, 3), '4'),
     );
     expect(rendering.effects.map((e) => e.kind)).toEqual(['fetchResult', 'render']);
     const held = run(rendering.state, { kind: 'held', token: 2 });
-    expect(held.effects).toEqual([{ kind: 'append', resultId: '5', records: lines(0, 3), linesDropped: '0' }]);
-    expect(held.state.held?.plugin?.drawn?.appended).toBe('3');
+    expect(held.effects).toEqual([{ kind: 'append', resultId: '5', records: lines(0, 3) }]);
+    expect(held.state.held?.plugin?.drawn).toMatchObject({ appended: '3', linesDropped: '4' });
   });
 
   it('keeps at most 5,000 buffered records, the oldest batches out', () => {

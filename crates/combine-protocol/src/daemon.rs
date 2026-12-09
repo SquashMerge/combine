@@ -1,10 +1,13 @@
 //! Daemon-to-client messages.
 
-use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
-use crate::codec::floor_char_boundary;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
+
+use crate::codec::{bad_json, floor_char_boundary};
 use crate::display::Display;
-use crate::error::EncodeError;
+use crate::error::{DecodeError, EncodeError};
 use crate::frame::{MAX_DATA_CHUNK, MAX_ERROR_DETAIL};
 use crate::ids::{
     AttachmentId, BackendGeneration, Cursor, HostId, OwnershipGeneration, RequestId, Seq, TermId,
@@ -264,10 +267,67 @@ pub struct PanelResult {
     pub panel: String,
     pub result_id: u64,
     pub descriptor_hash: String,
+    /// The producing kind, independent of the panel's current fill.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub kind_hash: Option<Box<str>>,
     pub descriptor: ResultDescriptor,
     pub result: ResultJson,
     pub appended: u64,
     pub lines_dropped: u64,
+}
+
+/// An exact JSON object span, without decoding into a tree or escaping the text again.
+#[derive(Debug, Clone)]
+pub struct KindDefinition(Arc<RawValue>);
+
+impl KindDefinition {
+    pub fn new(json: String) -> Result<Self, DecodeError> {
+        let raw = RawValue::from_string(json).map_err(|e| bad_json(&e))?;
+        Self::from_raw(raw).map_err(|detail| DecodeError::BadJson {
+            detail: detail.to_owned(),
+        })
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.get()
+    }
+
+    fn from_raw(raw: Box<RawValue>) -> Result<Self, &'static str> {
+        if raw.get().starts_with('{') {
+            Ok(Self(raw.into()))
+        } else {
+            Err("a kind definition must be a JSON object")
+        }
+    }
+}
+
+impl PartialEq for KindDefinition {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for KindDefinition {}
+
+impl Serialize for KindDefinition {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for KindDefinition {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_raw(Box::<RawValue>::deserialize(deserializer)?)
+            .map_err(<D::Error as serde::de::Error>::custom)
+    }
+}
+
+/// Answers a `get_kind` with the accepted definition for that hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kind {
+    pub request: RequestId,
+    pub hash: String,
+    pub definition: KindDefinition,
 }
 
 /// Records streamed onto a plugin panel's result `result_id`, a push with no request. The
@@ -538,6 +598,7 @@ pub enum DaemonMessage {
     Panels(Panels),
     Panel(Panel),
     PanelResult(PanelResult),
+    Kind(Kind),
     PanelResultAppend(PanelResultAppend),
     ExecutionManifest(ExecutionManifest),
     PanelApproved(PanelApproved),
@@ -582,6 +643,7 @@ impl DaemonMessage {
             Self::Panels(_) => "panels",
             Self::Panel(_) => "panel",
             Self::PanelResult(_) => "panel_result",
+            Self::Kind(_) => "kind",
             Self::PanelResultAppend(_) => "panel_result_append",
             Self::ExecutionManifest(_) => "execution_manifest",
             Self::PanelApproved(_) => "panel_approved",

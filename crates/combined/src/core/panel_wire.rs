@@ -18,7 +18,7 @@ use crate::core::plugin_listing::{
     ListedAvailability, ListedPlugin, ListedType, SettingsView, SpaceListing,
 };
 use crate::core::plugins::{events_param_schema, EVENTS_REFERENCE};
-use crate::core::records_panel::{records_parts, result_descriptor};
+use crate::core::records_panel::{records_parts, run_result_descriptor};
 use crate::core::scheduler::{AnnouncedResult, LastGood, ManifestView, PanelAnnouncement};
 use crate::core::streams::StreamResult;
 use crate::model::{
@@ -66,6 +66,7 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
                 None,
                 Some(PluginPanel {
                     reference: file.reference.to_string(),
+                    kind: None,
                     refresh: None,
                     manifest_hash: None,
                     announcement: None,
@@ -92,6 +93,7 @@ pub fn panel_summary(view: &PanelView, announcement: Option<&PanelAnnouncement>)
 fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
     PluginPanel {
         reference: announced.reference.clone(),
+        kind: announced.kind.clone(),
         refresh: announced.policy.as_ref().map(|policy| match policy {
             RefreshPolicy::Interval { secs } => PanelRefresh {
                 policy: RefreshKind::Interval,
@@ -308,7 +310,8 @@ pub fn panel_result(
         panel: panel.to_owned(),
         result_id: good.result_id,
         descriptor_hash: good.descriptor_hash.clone(),
-        descriptor: result_descriptor(&good.descriptor),
+        kind_hash: good.kind.as_ref().map(|kind| kind.hash.as_str().into()),
+        descriptor: run_result_descriptor(&good.descriptor),
         result,
         appended,
         lines_dropped,

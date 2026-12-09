@@ -36,19 +36,20 @@ mod terminals;
 
 pub use client::{
     Ack, ApprovePanel, Attach, AttachRequestOptions, AutomaticReply, ClientMessage, ClosePanel,
-    CreateAndPlace, Detach, EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetPanel,
-    GetPanelResult, Hello, ImageData, ImageFormat, Input, ListTemplates, McpOpen, MutateLayout,
-    PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, Resize,
-    Resume, SaveSetting, SendPrompt, SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout,
-    WatchTerminals, MAX_IMAGE_PASTE_BYTES,
+    CreateAndPlace, Detach, EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetKind,
+    GetPanel, GetPanelResult, Hello, ImageData, ImageFormat, Input, ListTemplates, McpOpen,
+    MutateLayout, PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
+    RequestOwnership, Resize, Resume, SaveSetting, SendPrompt, SetDisplay, SpawnTerminal,
+    UnwatchLayout, WatchLayout, WatchTerminals, MAX_IMAGE_PASTE_BYTES,
 };
 pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, ExecutionManifest,
-    Facts, Fidelity, Gap, ImagePasted, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved,
-    PanelClosed, PanelCreated, PanelPinned, PanelReopened, PanelResult, PanelResultAppend, Panels,
-    PromptOutcome, PromptSent, Resized, Resumed, Resynced, SettingSaved, Spawned, Started,
-    SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    Facts, Fidelity, Gap, ImagePasted, Kind, KindDefinition, Layout, Lost, McpOpened, Ownership,
+    Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelReopened, PanelResult,
+    PanelResultAppend, Panels, PromptOutcome, PromptSent, Resized, Resumed, Resynced, SettingSaved,
+    Spawned, Started, SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals,
+    Welcome,
 };
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
@@ -67,8 +68,8 @@ pub use ids::{
 pub use layout::{DroppedNotice, LayoutNode, LayoutOp, LayoutSnapshot, Ratio, SplitDirection};
 pub use mcp::{JsonRpcMessage, Mcp, McpCaller};
 pub use panels::{
-    ClosedPanel, CreatedBy, PanelError, PanelLifetime, PanelRefresh, PanelState, PanelSummary,
-    PluginPanel, RefreshKind, RenderStatus, Renderer,
+    ClosedPanel, CreatedBy, PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelState,
+    PanelSummary, PluginPanel, RefreshKind, RenderStatus, Renderer,
 };
 pub use plugins::{
     CreateParams, PanelTypeListing, ParamListing, ParamType, PluginAvailability, PluginEntry,

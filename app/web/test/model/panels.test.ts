@@ -40,6 +40,7 @@ describe('parsePanelsChanged', () => {
     expect(prs?.renderer).toBe('records');
     expect(prs?.plugin).toEqual({
       reference: 'gh@1/prs',
+      kind: null,
       refresh: { policy: 'interval', intervalSecs: 60 },
       manifestHash: 'cd'.repeat(32),
       announcement: {
@@ -58,6 +59,7 @@ describe('parsePanelsChanged', () => {
     });
     expect(fresh?.plugin).toEqual({
       reference: 'gh@1/issues',
+      kind: { id: 'gh/issues', hash: 'ef'.repeat(32) },
       refresh: null,
       manifestHash: null,
       announcement: null,
@@ -71,7 +73,7 @@ describe('parsePanelsChanged', () => {
     expect(result.result.descriptor).toMatchObject({ recordType: 'combine/row@1', xAxis: null });
     expect(result.result.descriptor.columns?.map((column) => column.id)).toEqual(['title', 'state']);
     expect(result.result.result.records).toEqual([{ title: 'Fix it', state: 'open' }]);
-    expect(result.result).toMatchObject({ appended: '12', linesDropped: '3' });
+    expect(result.result).toMatchObject({ appended: '12', linesDropped: '3', kindHash: null });
     expect(parsePanelsChanged(fixture.manifest)).toEqual({
       kind: 'manifest',
       hostId: 'host-1',
@@ -94,6 +96,66 @@ describe('parsePanelsChanged', () => {
       space: '/work',
       panel: 'prs',
       manifestHash: 'cd'.repeat(32),
+    });
+  });
+
+  it('requires explicit nullable kind fields in plugin entries and pull results', () => {
+    const list = fixture.plugins['list'] as { panels: { plugin: Record<string, unknown> }[] };
+    const [entry] = list.panels;
+    if (entry === undefined) throw new Error('a plugin entry');
+    const { kind: _kind, ...withoutKind } = entry.plugin;
+    const withPlugin = (plugin: object) => ({
+      ...fixture.plugins,
+      list: { ...list, panels: [{ ...entry, plugin }] },
+    });
+    expect(() => parsePanelsChanged(withPlugin(withoutKind))).toThrow('plugin.kind');
+    for (const kind of [[], 1, {}, { id: 1 }, { id: 'gh/issues', hash: 'EF'.repeat(32) }]) {
+      expect(() => parsePanelsChanged(withPlugin({ ...withoutKind, kind }))).toThrow('plugin.kind');
+    }
+    const { kindHash: _hash, ...withoutHash } = fixture.result['result'] as Record<string, unknown>;
+    expect(() => parsePanelsChanged({ ...fixture.result, result: withoutHash })).toThrow('result.kindHash');
+    for (const kindHash of [[], 1, 'ab', 'AB'.repeat(32), `${'a'.repeat(64)}\n`]) {
+      expect(() => parsePanelsChanged({
+        ...fixture.result,
+        result: { ...withoutHash, kindHash },
+      })).toThrow('result.kindHash');
+    }
+    expect(parsePanelsChanged(fixture.kindResult)).toMatchObject({
+      kind: 'result',
+      hostId: 'host-1',
+      request: '20',
+      result: {
+        panel: 'fresh',
+        resultId: '9007199254740994',
+        kindHash: 'ef'.repeat(32),
+        descriptor: { recordType: 'combine/log@1' },
+        result: { records: [{ at: '2026-01-01T00:00:00Z', text: 'Issue opened' }] },
+        appended: '0',
+        linesDropped: '0',
+      },
+    });
+  });
+
+  it('checks a kind reply envelope and leaves the payload unchecked', () => {
+    expect(parsePanelsChanged(fixture.kind)).toEqual({
+      kind: 'kind',
+      hostId: 'host-1',
+      request: '1',
+      hash: 'ef'.repeat(32),
+      definitionJson: '{"version":1, "title":"Issues", "record":"combine/log@1", "view":{}}',
+    });
+    expect(parsePanelsChanged(fixture.kindError)).toEqual({
+      kind: 'error',
+      hostId: 'host-1',
+      request: '21',
+      code: 'invalid_request',
+      message: 'the kind definition is not available',
+    });
+    expect(() => parsePanelsChanged({ ...fixture.kind, hostId: 1 })).toThrow('hostId');
+    expect(() => parsePanelsChanged({ ...fixture.kind, request: 1 })).toThrow('decimal u64');
+    expect(parsePanelsChanged({ ...fixture.kind, hash: 1, definitionJson: '[' })).toMatchObject({
+      hash: 1,
+      definitionJson: '[',
     });
   });
 
@@ -138,6 +200,9 @@ describe('parsePanelsChanged', () => {
       'loading',
       'panel',
       'result',
+      'kindResult',
+      'kind',
+      'kindError',
       'manifest',
       'approved',
       'error',

@@ -674,7 +674,7 @@ fn the_largest_kept_strings_stay_within_the_live_bound() {
     // A result is kept as raw text, so a result as long as the frame costs its text once, plus the
     // frame's own bytes: no tree, and no escaping of the text.
     let panel_result = full_control_frame(
-        r#"{"type":"panel_result","request":1,"space":"s","panel":"p","result_id":1,"descriptor_hash":"h","descriptor":{"record_type":"combine/log@1","columns":null,"x_axis":null},"appended":0,"lines_dropped":0,"result":["#,
+        r#"{"type":"panel_result","request":1,"space":"s","panel":"p","result_id":1,"descriptor_hash":"h","kind_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","descriptor":{"record_type":"combine/log@1","columns":null,"x_axis":null},"appended":0,"lines_dropped":0,"result":["#,
         |_| "0,".to_owned(),
         "0]",
     );

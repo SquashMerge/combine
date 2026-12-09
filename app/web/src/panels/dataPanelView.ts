@@ -104,7 +104,11 @@ const LOADING: Partial<DataView> = { glyph: 'half-ring', word: 'Loading…' };
  * The notices of the result `meta` describes. `announcement` is a plugin panel's, of that same
  * result, whose `recordsCapped` decides the "showing first" line; null for a static panel.
  */
-function noticesOf(meta: ResultMeta | null, announcement: ResultAnnouncement | null): string[] {
+function noticesOf(
+  meta: ResultMeta | null,
+  announcement: ResultAnnouncement | null,
+  hasTable = meta !== null && viewKind(meta.recordType) === 'table',
+): string[] {
   if (meta === null) return [];
   const notices: string[] = [];
   const partial = partialNotice(meta.errors);
@@ -112,9 +116,9 @@ function noticesOf(meta: ResultMeta | null, announcement: ResultAnnouncement | n
   if (announcement !== null) {
     if (announcement.recordsCapped) {
       notices.push(showingFirst(announcement.records));
-      if (viewKind(meta.recordType) === 'table') notices.push(LOADED_ROWS_COPY);
+      if (hasTable) notices.push(LOADED_ROWS_COPY);
     }
-  } else if (viewKind(meta.recordType) === 'table' && meta.records === TABLE_RECORD_CAP) {
+  } else if (hasTable && meta.records === TABLE_RECORD_CAP) {
     notices.push(showingFirst(TABLE_RECORD_CAP), LOADED_ROWS_COPY);
   }
   return notices;
@@ -168,12 +172,12 @@ function staticView(state: DataState, entry: PanelEntry, id: string, nowMs: numb
 }
 
 /**
- * The announcement that describes the drawn result: the newest one when it names that result in
- * the same host session, so a changed mark shows at once; else the one it was pulled under.
+ * A kind draw keeps the pulled result's age and notices; only its mark can change without a new
+ * draw. For legacy draws, use the list metadata as before when it describes the same result.
  */
 function describing(drawn: DrawnResult, announcement: ResultAnnouncement | null, session: number): ResultAnnouncement {
   return announcement !== null && announcement.resultId === drawn.resultId && drawn.session === session
-    ? announcement
+    ? (drawn.kind === null ? announcement : { ...drawn.announcement, mark: announcement.mark })
     : drawn.announcement;
 }
 
@@ -189,16 +193,38 @@ function replacement(
 ): Pick<DataView, 'lines' | 'pending'> {
   const { resultId } = announcement;
   const { session } = state;
-  if (drawn.resultId === resultId && drawn.session === session) return { lines: [], pending: false };
   const { fetching, rendering, failed } = state.plugin;
+  const same = drawn.resultId === resultId && drawn.session === session;
   if (failed !== null && failed.resultId === resultId && failed.session === session) {
     const what = failed.stage === 'draw' ? 'draw' : 'load';
-    return { lines: [{ text: `Couldn't ${what} the newer result: ${failed.message}`, alert: true }], pending: false };
+    const result = same ? 'the result' : 'the newer result';
+    return { lines: [{ text: `Couldn't ${what} ${result}: ${shownError(failed.message)}`, alert: true }], pending: false };
   }
+  if (same) return { lines: [], pending: false };
   const pending =
     (fetching !== null && fetching.resultId === resultId && fetching.session === session) ||
     (rendering !== null && rendering.resultId === resultId && rendering.drawn.session === session);
   return { lines: [], pending };
+}
+
+function unshownFailure(state: DataState, announcement: ResultAnnouncement): {
+  state: 'render-failed' | 'fetch-failed';
+  line: DataLine;
+} | null {
+  const { shown, failed } = state.plugin;
+  if (shown !== null && !shown.ok && shown.resultId === announcement.resultId && shown.session === state.session) {
+    return {
+      state: 'render-failed',
+      line: { text: `Couldn't draw this panel: ${shownError(shown.message ?? '')}`, alert: true },
+    };
+  }
+  if (failed !== null && failed.resultId === announcement.resultId && failed.session === state.session) {
+    return {
+      state: 'fetch-failed',
+      line: { text: `Couldn't load the result: ${shownError(failed.message)}`, alert: true },
+    };
+  }
+  return null;
 }
 
 function pluginView(
@@ -207,9 +233,9 @@ function pluginView(
   plugin: PluginPanel,
   nowMs: number,
 ): DataView {
-  const shown = state.plugin.shown;
   const { announcement } = plugin;
   const { drawn } = state.plugin;
+  const firstFailure = announcement !== null && drawn === null ? unshownFailure(state, announcement) : null;
   const raw = summary.error?.message ?? null;
   const message = raw === null ? null : shownError(raw);
   if (summary.state === 'untrusted') {
@@ -232,54 +258,54 @@ function pluginView(
     if (code === 'kind_missing') {
       const lines: DataLine[] = message === null ? [] : [{ text: message, alert: false }];
       if (announcement !== null && drawn !== null) {
+        const described = describing(drawn, announcement, state.session);
         const newer = replacement(state, drawn, announcement);
         return base('kind-missing', {
           glyph: 'square',
           word: 'Kind missing',
+          detail: `· ${updatedAgo(described.asOfMs, nowMs)}`,
           lines: [...lines, ...newer.lines],
           pending: newer.pending,
           greyed: true,
           content: true,
-          notices: noticesOf(drawn.meta, describing(drawn, announcement, state.session)),
+          notices: noticesOf(drawn.meta, described, drawn.hasTable),
         });
       }
+      if (firstFailure !== null) lines.push(firstFailure.line);
       return base('kind-missing', { glyph: 'square', word: 'Kind missing', lines });
     }
     if (announcement !== null && drawn !== null) {
+      const described = describing(drawn, announcement, state.session);
       const newer = replacement(state, drawn, announcement);
       return base('last-run-failed', {
         glyph: 'cross',
         word: 'Last run failed',
+        detail: drawn.kind === null ? null : `· ${updatedAgo(described.asOfMs, nowMs)}`,
         lines: [{ text: `Couldn't refresh: ${message ?? 'the last run failed'}`, alert: true }, ...newer.lines],
         pending: newer.pending,
         greyed: true,
         content: true,
-        notices: noticesOf(drawn.meta, describing(drawn, announcement, state.session)),
+        notices: noticesOf(drawn.meta, described, drawn.hasTable),
       });
     }
+    const lines: DataLine[] = message === null ? [] : [{ text: message, alert: true }];
+    if (firstFailure !== null) lines.push(firstFailure.line);
     return base('failed', {
       glyph: 'cross',
       word: 'Failed',
-      lines: message === null ? [] : [{ text: message, alert: true }],
+      lines,
     });
   }
   if (announcement === null) return base('loading', LOADING);
-  const { failed, gone } = state.plugin;
   if (drawn === null) {
-    if (shown !== null && !shown.ok) {
-      return base('render-failed', {
+    if (firstFailure !== null) {
+      return base(firstFailure.state, {
         glyph: 'cross',
         word: 'Failed',
-        lines: [{ text: `Couldn't draw this panel: ${shown.message ?? ''}`, alert: true }],
+        lines: [firstFailure.line],
       });
     }
-    if (failed !== null && failed.resultId === announcement.resultId) {
-      return base('fetch-failed', {
-        glyph: 'cross',
-        word: 'Failed',
-        lines: [{ text: `Couldn't load the result: ${failed.message}`, alert: true }],
-      });
-    }
+    const { gone } = state.plugin;
     if (gone !== null && gone.resultId === announcement.resultId && gone.session === state.session) {
       return base('dropped', { lines: [{ text: DROPPED_COPY, alert: false }] });
     }
@@ -287,10 +313,15 @@ function pluginView(
   }
   const described = describing(drawn, announcement, state.session);
   const stale = isStale(described.mark, plugin.refresh?.intervalSecs ?? null, described.finishedMs, nowMs);
+  const newer = replacement(state, drawn, announcement);
+  const kindRefresh =
+    drawn.kind !== null || plugin.kind != null || state.plugin.fetching?.content != null ||
+    state.plugin.rendering?.drawn.kind != null || state.plugin.failed?.kindResult === true;
   const common = {
     content: true,
-    notices: noticesOf(drawn.meta, described),
-    ...replacement(state, drawn, announcement),
+    greyed: described.mark === 'failed' || (kindRefresh && (newer.pending || newer.lines.length > 0)),
+    notices: noticesOf(drawn.meta, described, drawn.hasTable),
+    ...newer,
   };
   const ago = `· ${updatedAgo(described.asOfMs, nowMs)}`;
   if (stale) return base('stale', { glyph: 'dashed-ring', word: 'Stale', detail: ago, ...common });

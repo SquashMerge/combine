@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use super::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
 use super::records::{
     check_result, ColumnSpec, ColumnType, Descriptor, DescriptorSpec, InvalidOutput, RecordType,
-    RecordTypeRegistry, XAxis,
+    RecordTypeRegistry, RunDescriptor, XAxis,
 };
 
 /// The latest `as_of` a records panel's result may name, 9999-12-31T23:59:59.999Z: a records panel
@@ -64,6 +64,17 @@ struct PartsDescriptor {
 
 /// The wire form of a checked descriptor: the columns of a row result, the x axis of a series
 /// result, `null` otherwise.
+pub(super) fn run_result_descriptor(descriptor: &RunDescriptor) -> ResultDescriptor {
+    match descriptor {
+        RunDescriptor::Registry(descriptor) => result_descriptor(descriptor),
+        RunDescriptor::Own(descriptor) => ResultDescriptor {
+            record_type: descriptor.name().to_owned(),
+            columns: None,
+            x_axis: None,
+        },
+    }
+}
+
 pub fn result_descriptor(descriptor: &Descriptor) -> ResultDescriptor {
     ResultDescriptor {
         record_type: descriptor.record_type.name().to_owned(),

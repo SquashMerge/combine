@@ -18,10 +18,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use combine_protocol::{
-    ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetExecutionManifest, GetPanelResult,
-    PanelResult, PanelResultAppend, RequestId, UnwatchLayout,
+    ClientMessage, DaemonMessage, ErrorCode, ErrorMessage, GetExecutionManifest, GetKind,
+    GetPanelResult, PanelResult, PanelResultAppend, RequestId, UnwatchLayout,
 };
-use combined::core::StreamLimits;
+use combined::core::{SchedulerSettings, StreamLimits};
 use combined::model::{Scope, SpaceId};
 use combined::ports::{
     LoaderEngineError, LoaderOutput, LoaderRun, SettingsWatch, StreamEnd, StreamLine,
@@ -45,6 +45,10 @@ const READER_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
  "panels":{"log":{"title":"Log","kind":"jira@1/detail","loader":"l.js"}}}"#;
 const READER_KIND: &str = r#"{"version":1,"title":"Log detail","record":"combine/log@1",
  "selection":{"reads":"picked"},"view":{}}"#;
+const KIND_LOG_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.0.0","capabilities":{"cli":["tail"]},
+ "panels":{"log":{"title":"Log","kind":"logs@1/messages","loader":"l.js"}}}"#;
+const LOG_KINDS: &str = r#"{"version":1,"name":"logs","release":"1.0.0","kinds":["messages"]}"#;
+const LOG_KIND: &str = r#"{"version":1,"title":"Messages","record":"combine/log@1","view": {}}"#;
 
 /// A server with a plugin panel `p` whose loader run is held, a stream entry and the fakes.
 struct Rig {
@@ -79,6 +83,15 @@ impl Rig {
     }
 
     fn start_with_plugin(entries: &str, limits: StreamLimits, files: &[(&str, &str)]) -> Rig {
+        Self::start_with_scheduler(entries, limits, files, SchedulerSettings::production())
+    }
+
+    fn start_with_scheduler(
+        entries: &str,
+        limits: StreamLimits,
+        files: &[(&str, &str)],
+        scheduler: SchedulerSettings,
+    ) -> Rig {
         let trust = Arc::new(FixedHostTrust::new());
         let plugin_hash = trust.install(Scope::Host, files);
         let engine = HeldLoaderEngine::new();
@@ -93,6 +106,7 @@ impl Rig {
             stream_runner: Some(runner.clone()),
             stream_lane: Some(Arc::new(lane.clone())),
             stream_limits: Some(limits),
+            scheduler: Some(scheduler),
             ..PanelServerConfig::default()
         });
         rig.spawn_terminal();
@@ -200,6 +214,7 @@ impl Rig {
         self.pick(WAIT, |message| {
             let answers = match message {
                 DaemonMessage::PanelResult(result) => result.request == request,
+                DaemonMessage::Kind(kind) => kind.request == request,
                 DaemonMessage::ExecutionManifest(manifest) => manifest.request == request,
                 DaemonMessage::Error(error) => error.request == Some(request),
                 _ => false,
@@ -366,6 +381,186 @@ fn watching_the_layout_starts_the_stream_and_unwatching_stops_it() {
         "the stream stopped before its grace: {:?}",
         unwatched.elapsed()
     );
+}
+
+#[test]
+fn a_kind_log_ring_extends_its_exact_base_but_does_not_own_the_definition() {
+    let mut rig = Rig::start_with_plugin(
+        &approve_all(ENTRY),
+        short_grace(),
+        &[("plugin.json", KIND_LOG_PLUGIN), ("l.js", LOADER)],
+    );
+    rig.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", LOG_KINDS),
+            ("kinds/messages.json", LOG_KIND),
+        ],
+    );
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    assert!(rig.engine.run(0).request.may_stream);
+    let base = rig.result(1).unwrap();
+    let hash = base.kind_hash.unwrap();
+    assert_eq!(base.descriptor.record_type, "combine/log@1");
+    rig.feed("first");
+    let append = rig.next_append(WAIT).expect("an append");
+    assert_eq!((append.result_id, append.from_seq), (1, 0));
+    let derived = rig.result(1).unwrap();
+    assert_eq!(derived.kind_hash.as_deref(), Some(hash.as_ref()));
+    assert_eq!(derived.descriptor, base.descriptor);
+    assert_eq!(derived.appended, 1);
+
+    // Drop the ring independently of its base. Replace the current fill too,
+    // so only the retained base can answer the old hash.
+    rig.settings.set_text(ENTRY).unwrap();
+    assert!(rig.cancelled(1));
+    let changed = LOG_KIND.replace("Messages", "New messages");
+    rig.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", LOG_KINDS),
+            ("kinds/messages.json", &changed),
+        ],
+    );
+    assert!(rig.engine.wait_for_runs(2));
+    let stopped = rig.result(1).unwrap();
+    assert_eq!(stopped.appended, 0);
+    assert_eq!(stopped.kind_hash.as_deref(), Some(hash.as_ref()));
+    let ask_kind = |rig: &mut Rig| {
+        let request = rig.request();
+        rig.client.send(&ClientMessage::GetKind(GetKind {
+            request,
+            hash: hash.to_string(),
+        }));
+        rig.answer(request)
+    };
+    let DaemonMessage::Kind(kept) = ask_kind(&mut rig) else {
+        panic!("stopping a ring must not release its base definition");
+    };
+    assert_eq!(kept.definition.as_str(), LOG_KIND);
+
+    rig.finish_with_stream(1, false);
+    rig.pick(WAIT, |message| {
+        let DaemonMessage::Panels(panels) = message else {
+            return None;
+        };
+        panels.panels.iter().find_map(|panel| {
+            let result = panel.plugin.as_ref()?.announcement.as_ref()?;
+            (panel.id == rig.panel && result.result_id == 2).then_some(())
+        })
+    })
+    .expect("the new base was not announced");
+    assert_eq!(rig.result(1).unwrap_err().code, ErrorCode::ResultGone);
+    let DaemonMessage::Error(error) = ask_kind(&mut rig) else {
+        panic!("rebasing must not keep the obsolete definition");
+    };
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the kind definition is not available");
+}
+
+#[test]
+fn a_live_kind_log_ring_cannot_keep_replaced_or_evicted_bases() {
+    let mut scheduler = SchedulerSettings::production();
+    scheduler.limits.results_max_bytes = log_result(0).len() + LOG_KIND.len() + 64;
+    let mut rig = Rig::start_with_scheduler(
+        &approve_all(ENTRY),
+        short_grace(),
+        &[("plugin.json", KIND_LOG_PLUGIN), ("l.js", LOADER)],
+        scheduler,
+    );
+    let install = |rig: &Rig, definition: &str| {
+        rig.trust.install(
+            Scope::Host,
+            &[
+                ("plugin.json", LOG_KINDS),
+                ("kinds/messages.json", definition),
+            ],
+        );
+    };
+    let ask = |rig: &mut Rig, hash: &str| {
+        let request = rig.request();
+        rig.client.send(&ClientMessage::GetKind(GetKind {
+            request,
+            hash: hash.to_owned(),
+        }));
+        rig.answer(request)
+    };
+    let assert_gone = |rig: &mut Rig, id, hash: &str| {
+        assert_eq!(rig.result(id).unwrap_err().code, ErrorCode::ResultGone);
+        let DaemonMessage::Error(error) = ask(rig, hash) else {
+            panic!("the derivative kept definition {hash} after losing base {id}");
+        };
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(error.message, "the kind definition is not available");
+    };
+    let assert_live = |rig: &mut Rig, id, text| {
+        rig.feed(text);
+        let append = rig.next_append(WAIT).expect("the ring is still live");
+        assert_eq!((append.result_id, append.from_seq), (id, 0));
+        let result = rig.result(id).unwrap();
+        assert_eq!(result.appended, 1);
+        result.kind_hash.unwrap()
+    };
+
+    install(&rig, LOG_KIND);
+    rig.land(false);
+    assert!(rig.runner.wait_for_starts(1));
+    let first_hash = assert_live(&mut rig, 1, "old ring");
+    let second = LOG_KIND.replace("Messages", "Second!!");
+    install(&rig, &second);
+    assert!(rig.engine.wait_for_runs(2));
+    assert_eq!(rig.result(1).unwrap().appended, 1);
+    let DaemonMessage::Kind(old) = ask(&mut rig, &first_hash) else {
+        panic!("the live ring still has its original base");
+    };
+    assert_eq!(old.definition.as_str(), LOG_KIND);
+
+    rig.finish_with_stream(1, false);
+    rig.pick(WAIT, |message| match message {
+        DaemonMessage::Panels(panels) => panels.panels.iter().find_map(|p| {
+            (p.id == rig.panel && p.plugin.as_ref()?.announcement.as_ref()?.result_id == 2)
+                .then_some(())
+        }),
+        _ => None,
+    })
+    .expect("the same command should take the replacement base");
+    assert_gone(&mut rig, 1, &first_hash);
+    let second_hash = assert_live(&mut rig, 2, "rebased ring");
+    assert_ne!(first_hash, second_hash);
+    assert_eq!(rig.runner.starts().len(), 1, "rebase kept the process");
+
+    let third = LOG_KIND.replace("Messages", "Third!!!");
+    install(&rig, &third);
+    assert!(rig.engine.wait_for_runs(3));
+    let streaming = rig.panel.clone();
+    rig.place_and_approve();
+    assert!(rig.engine.wait_for_runs(4));
+    assert_ne!(rig.panel, streaming);
+    let competitor = std::mem::replace(&mut rig.panel, streaming);
+    assert_eq!(rig.result(2).unwrap().appended, 1);
+    let DaemonMessage::Kind(old) = ask(&mut rig, &second_hash) else {
+        panic!("the second base is still retained before eviction");
+    };
+    assert_eq!(old.definition.as_str(), second);
+
+    rig.engine.finish(
+        3,
+        Ok(HeldLoaderEngine::returned(
+            &log_result(0),
+            plugin_support::finished_ms(),
+        )),
+    );
+    rig.pick(WAIT, |message| match message {
+        DaemonMessage::Panels(panels) => panels.panels.iter().find_map(|p| {
+            (p.id == competitor && p.plugin.as_ref()?.announcement.as_ref()?.result_id == 3)
+                .then_some(())
+        }),
+        _ => None,
+    })
+    .expect("the competing panel evicted the last base");
+    assert_gone(&mut rig, 2, &second_hash);
+    assert!(rig.cancelled(1));
 }
 
 #[test]
