@@ -1,23 +1,33 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { OpenUrlPort } from '../ipc/port';
 import { View, type ViewReadiness } from '../renderers/view/View';
 import type { KindDraw, PreparedView } from './dataPanelMachine';
+import { attachRenderedLinks } from './renderedLinks';
 import { subscribeViewClock } from './viewClock';
 
 const localZone = (instantMs: number): number => -new Date(instantMs).getTimezoneOffset();
 
-export function KindResultView({ draw, preparing, visible, greyed, onPrepared }: {
+export function KindResultView({ draw, preparing, visible, greyed, openUrlPort, onPrepared }: {
   draw: KindDraw;
   preparing: boolean;
   visible: boolean;
   greyed: boolean;
+  openUrlPort: OpenUrlPort;
   onPrepared: (token: number, outcome: PreparedView) => void;
 }) {
+  const content = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(Date.now);
   const [boundary, setBoundary] = useState<number | null>(null);
   useEffect(() => {
     if (preparing || !visible || boundary === null) return;
     return subscribeViewClock(boundary, setNowMs);
   }, [boundary, preparing, visible]);
+
+  useEffect(() => {
+    const element = content.current;
+    if (preparing || !visible || element === null) return;
+    return attachRenderedLinks(element, openUrlPort);
+  }, [openUrlPort, preparing, visible]);
 
   const ready = useCallback((readiness: ViewReadiness) => {
     if (readiness.status === 'pending') return;
@@ -32,6 +42,7 @@ export function KindResultView({ draw, preparing, visible, greyed, onPrepared }:
 
   return (
     <div
+      ref={content}
       className={preparing ? undefined : 'data-panel-content'}
       data-testid="kind-result-view"
       data-view-phase={preparing ? 'preparing' : 'drawn'}

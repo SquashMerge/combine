@@ -404,6 +404,7 @@ function DataPanelInstance({
           preparing={draw === preparing}
           visible={draw === shown && view.content}
           greyed={draw === shown && view.greyed}
+          openUrlPort={openUrlPort ?? INERT_OPEN_URL}
           onPrepared={prepared}
         />
       ))}

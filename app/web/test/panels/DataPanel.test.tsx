@@ -381,6 +381,82 @@ describe('DataPanel', () => {
   describe('a kind View', () => {
     const fill = { plugin: { kind: { id: 'jira/customer', hash: KIND_HASH } } };
 
+    it('opens only revealed sanitized Markdown links once per click or Enter', async () => {
+      const actual = await vi.importActual<typeof lazy>('../../src/renderers/lazy');
+      let reveal!: () => void;
+      const gate = new Promise<void>((resolve) => { reveal = resolve; });
+      vi.mocked(lazy.renderSource).mockImplementationOnce(async (...args) => {
+        const [outcome] = await Promise.all([actual.renderSource(...args), gate]);
+        return outcome;
+      });
+      const open = new MemoryOpenUrlPort();
+      const entry = pluginEntry('5', fill);
+      const { port, rerender } = mount(entry, { openUrlPort: open });
+      const url = 'https://example.test/customer';
+      const result = parseResult([{
+        markdown: `[Customer docs](${url}) [Relative link](/docs) [Unsafe link](javascript:alert(1))`,
+        url,
+      }])!;
+      await act(async () => port.resultSends[0]?.resolve({
+        ...resultContent('5', 1, [], 'jira/customer@1'), result, kindHash: KIND_HASH,
+      }));
+      await act(async () => port.kindSends[0]?.resolve({
+        record: { type: 'object' },
+        view: { node: 'stack', children: [
+          { node: 'markdown', value: '/markdown' },
+          { node: 'link', label: 'Authored link', url: '/url' },
+        ] },
+      }));
+      const wrapper = screen.getByTestId('kind-result-view');
+      expect(wrapper.dataset.viewPhase).toBe('preparing');
+      expect(wrapper.hasAttribute('hidden')).toBe(true);
+      expect(wrapper.hasAttribute('inert')).toBe(true);
+      expect(wrapper.childElementCount).toBe(0);
+      expect(open.urls).toEqual([]);
+
+      reveal();
+      const link = await screen.findByRole('link', { name: 'Customer docs' });
+      expect(wrapper.contains(link)).toBe(true);
+      expect(wrapper.dataset.viewPhase).toBe('drawn');
+      expect(link.getAttribute('data-combine-open-url')).toBe(url);
+      expect(link.hasAttribute('href')).toBe(false);
+      expect(link.getAttribute('tabindex')).toBe('0');
+      fireEvent.click(link);
+      expect(open.urls).toEqual([url]);
+      link.focus();
+      expect(document.activeElement).toBe(link);
+      fireEvent.keyDown(link, { key: 'Enter' });
+      expect(open.urls).toEqual([url, url]);
+
+      const relative = screen.getByText('Relative link');
+      expect(relative.localName).toBe('a');
+      expect(relative.hasAttribute('data-combine-open-url')).toBe(false);
+      expect(relative.hasAttribute('href')).toBe(false);
+      expect(relative.hasAttribute('tabindex')).toBe(false);
+      const authored = screen.getByText('Authored link');
+      expect(authored.localName).toBe('span');
+      fireEvent.click(relative);
+      fireEvent.keyDown(relative, { key: 'Enter' });
+      fireEvent.click(authored);
+      fireEvent.keyDown(authored, { key: 'Enter' });
+      expect(screen.getAllByRole('link')).toEqual([link]);
+      expect(open.urls).toEqual([url, url]);
+
+      rerender({ kind: 'loading' });
+      expect(wrapper.hasAttribute('hidden')).toBe(true);
+      expect(wrapper.contains(link)).toBe(true);
+      fireEvent.click(link);
+      fireEvent.keyDown(link, { key: 'Enter' });
+      expect(open.urls).toEqual([url, url]);
+
+      rerender(entry);
+      expect(screen.getByRole('link', { name: 'Customer docs' })).toBe(link);
+      fireEvent.click(link);
+      expect(open.urls).toEqual([url, url, url]);
+      fireEvent.keyDown(link, { key: 'Enter' });
+      expect(open.urls).toEqual([url, url, url, url]);
+    });
+
     it.each(['log', 'chart'])('rejects a %s View at Step 2 instead of drawing the registry default', async (node) => {
       const draw = vi.fn<DrawRecords>();
       const { port, section } = mount(pluginEntry('5', fill), { draw });
