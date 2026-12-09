@@ -1,7 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { useState } from 'react';
+import { flushSync } from 'react-dom';
 import { afterEach, expect, it, vi } from 'vitest';
+import { createViewActionDispatcher } from '../../../src/panels/viewActionDispatcher';
 import { View } from '../../../src/renderers/view/View';
 import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
 
@@ -500,6 +503,90 @@ it('keeps item provenance and nearest link/collection ownership on same-label up
     request({ kind: 'key', key: 'Enter' }, [{ type: 'open_url', url }]),
     request({ kind: 'click' }, [{ type: 'open_url', url: entries[1]!.url }]),
   ]);
+});
+
+it('keeps the clicked row focused and the first match visible for synchronous and deferred intake', () => {
+  geometry({ observe: false });
+  const firstSync = 15;
+  const firstDeferred = 30;
+  const lastDeferred = 80;
+  const lastSync = 99;
+  const view = list(text('/name'), { click: [{ type: 'select', value: '/ref' }] });
+  const data = records(100).map((entry, index) => ({
+    ...entry,
+    ref: index === firstSync || index === lastSync ? 'sync'
+      : index === firstDeferred || index === lastDeferred ? 'deferred' : null,
+  }));
+  const intakeCalls = vi.fn<(candidate: unknown) => void>();
+  let publishDeferred: (() => void) | undefined;
+
+  function Owner({ selectable = true }: { selectable?: boolean }) {
+    const [held, setHeld] = useState<'sync' | 'deferred'>();
+    const dispatcher = createViewActionDispatcher(() => ({
+      records: data,
+      selection: {
+        key: 'item',
+        intake(candidate) {
+          intakeCalls(candidate);
+          if (candidate === 'sync') flushSync(() => setHeld(candidate));
+          else if (candidate === 'deferred') publishDeferred = () => setHeld(candidate);
+          else return 'refused';
+          return 'accepted';
+        },
+      },
+    }));
+    return show(selectable ? view : list(text('/name')), data, {
+      enabled: () => true,
+      selection: { pointer: '/ref', held, canClear: () => false },
+      send(request) {
+        if (request.kind === 'actions') dispatcher.dispatch(request.trigger, request.actions);
+      },
+    });
+  }
+
+  function expectReveal(first: number, clicked: HTMLLIElement) {
+    expect(onScreen()).toContain(first);
+    expect(within(track()).getAllByRole('listitem', { current: true })).toEqual([row(first)]);
+    expect(active()).toBe(clicked);
+    expect(document.activeElement).toBe(clicked);
+  }
+
+  const { rerender } = render(<Owner />);
+  key(active(), 'End');
+  const sync = row(lastSync);
+  expect(active()).toBe(sync); // The click target survives the synchronous reveal in the pinned slot.
+  act(() => sync.blur());
+  expect(intakeCalls).not.toHaveBeenCalled();
+  expect(fireEvent.click(sync)).toBe(false);
+  expectReveal(firstSync, sync);
+  expect(intakeCalls).toHaveBeenCalledExactlyOnceWith('sync');
+
+  const first = row(firstSync);
+  expect(fireEvent.click(first)).toBe(false);
+  expectReveal(firstSync, first);
+  expect(intakeCalls.mock.calls).toEqual([['sync'], ['sync']]);
+
+  scroll(lastDeferred * ROW);
+  const deferred = row(lastDeferred);
+  expect(fireEvent.click(deferred)).toBe(false);
+  expect(onScreen()).toContain(lastDeferred);
+  expect(active()).toBe(deferred);
+  expect(document.activeElement).toBe(deferred);
+  expect(selected()).toBeNull();
+  expect(intakeCalls.mock.calls).toEqual([['sync'], ['sync'], ['deferred']]);
+  act(() => publishDeferred!());
+  expectReveal(firstDeferred, deferred);
+  expect(intakeCalls).toHaveBeenCalledTimes(3);
+
+  rerender(<Owner selectable={false} />);
+  act(() => deferred.blur());
+  expect(active()).toBe(deferred);
+  expect(onScreen()).not.toContain(lastDeferred);
+  expect(fireEvent.click(deferred)).toBe(true);
+  expect(onScreen()).toContain(lastDeferred);
+  expect(active()).toBe(deferred);
+  expect(document.activeElement).toBe(deferred);
+  expect(intakeCalls).toHaveBeenCalledTimes(3);
 });
 
 it('reveals the first held structural match on replacement/append, independently of a focused descendant', () => {
