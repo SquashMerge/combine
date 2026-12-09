@@ -147,22 +147,43 @@ it('keeps a bounded DOM and the correct visible indices at three stops across 5,
   expect(layout.observers.size).toBe(0);
 });
 
-it('gives a horizontal View row list a flex basis independent of its absolute items', () => {
+const untitledSection = { node: 'section', title: '', collapsible: false };
+
+it.each([
+  { name: 'viewport', wrappers: [] },
+  { name: 'row', wrappers: [{ node: 'row' }] },
+  { name: 'stack', wrappers: [{ node: 'stack' }] },
+  { name: 'section', wrappers: [untitledSection] },
+  { name: 'chain of wrappers', wrappers: [untitledSection, { node: 'row' }, { node: 'stack' }, untitledSection] },
+])('sizes a list-bearing $name at every horizontal View row boundary', ({ wrappers }) => {
   installViewStyles();
-  render(show({ node: 'row', children: [text('Label'), list(text('/name'))] }, records(2)));
-  const host = viewport();
-  const parent = host.parentElement!;
-  expect(parent.classList.contains('combine-view__row')).toBe(true);
-  expect(parent.children).toHaveLength(2);
-  expect(getComputedStyle(parent).display).toBe('flex');
-  expect(getComputedStyle(parent).flexDirection).toBe('row');
+  const wrapped = wrappers.reduceRight<unknown>((child, wrapper) => ({ ...wrapper, children: [child] }), list(text('/name')));
+  const { container } = render(show({
+    node: 'row', children: [text('Label'), { node: 'stack', children: [text('Aside')] }, wrapped],
+  }, records(2)));
+  const outer = container.firstElementChild!;
+  expect(outer.children).toHaveLength(3);
+  for (const [index, label] of ['Label', 'Aside'].entries()) {
+    const sibling = outer.children[index]!;
+    expect(sibling.textContent).toBe(label);
+    expect(getComputedStyle(sibling)).toMatchObject({ flexGrow: '0', flexBasis: 'auto' });
+  }
   expect(getComputedStyle(row(0)).position).toBe('absolute');
-  // jsdom has no layout engine. Verify the shipped flex sizing, not a stubbed viewport width.
-  const style = getComputedStyle(host);
-  expect(style.flexBasis).toBe('100%');
-  expect(style.flexGrow).toBe('1');
-  expect(style.flexShrink).toBe('1');
-  expect(style.minInlineSize).toBe('0px');
+
+  // jsdom has no layout engine. Check the applied flex sizing, not a stubbed viewport width.
+  let boundaries = 0;
+  for (let child: HTMLElement = viewport(); child !== outer; child = child.parentElement!) {
+    const parent = child.parentElement!;
+    if (!parent.classList.contains('combine-view__row')) continue;
+    boundaries++;
+    expect(getComputedStyle(parent)).toMatchObject({ display: 'flex', flexDirection: 'row' });
+    const style = getComputedStyle(child);
+    expect(style.flexBasis).toBe('100%');
+    expect(style.flexGrow).toBe('1');
+    expect(style.flexShrink).toBe('1');
+    expect(style.minInlineSize).toBe('0px');
+  }
+  expect(boundaries).toBe(1 + wrappers.filter(({ node }) => node === 'row').length);
 });
 
 it('keeps a distant keyboard destination in view through measurement until the user scrolls', () => {
