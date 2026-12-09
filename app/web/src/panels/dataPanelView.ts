@@ -104,7 +104,11 @@ const LOADING: Partial<DataView> = { glyph: 'half-ring', word: 'Loading…' };
  * The notices of the result `meta` describes. `announcement` is a plugin panel's, of that same
  * result, whose `recordsCapped` decides the "showing first" line; null for a static panel.
  */
-function noticesOf(meta: ResultMeta | null, announcement: ResultAnnouncement | null): string[] {
+function noticesOf(
+  meta: ResultMeta | null,
+  announcement: ResultAnnouncement | null,
+  hasTable = meta !== null && viewKind(meta.recordType) === 'table',
+): string[] {
   if (meta === null) return [];
   const notices: string[] = [];
   const partial = partialNotice(meta.errors);
@@ -112,9 +116,9 @@ function noticesOf(meta: ResultMeta | null, announcement: ResultAnnouncement | n
   if (announcement !== null) {
     if (announcement.recordsCapped) {
       notices.push(showingFirst(announcement.records));
-      if (viewKind(meta.recordType) === 'table') notices.push(LOADED_ROWS_COPY);
+      if (hasTable) notices.push(LOADED_ROWS_COPY);
     }
-  } else if (viewKind(meta.recordType) === 'table' && meta.records === TABLE_RECORD_CAP) {
+  } else if (hasTable && meta.records === TABLE_RECORD_CAP) {
     notices.push(showingFirst(TABLE_RECORD_CAP), LOADED_ROWS_COPY);
   }
   return notices;
@@ -264,7 +268,7 @@ function pluginView(
           pending: newer.pending,
           greyed: true,
           content: true,
-          notices: noticesOf(drawn.meta, described),
+          notices: noticesOf(drawn.meta, described, drawn.hasTable),
         });
       }
       if (firstFailure !== null) lines.push(firstFailure.line);
@@ -281,7 +285,7 @@ function pluginView(
         pending: newer.pending,
         greyed: true,
         content: true,
-        notices: noticesOf(drawn.meta, described),
+        notices: noticesOf(drawn.meta, described, drawn.hasTable),
       });
     }
     const lines: DataLine[] = message === null ? [] : [{ text: message, alert: true }];
@@ -316,7 +320,7 @@ function pluginView(
   const common = {
     content: true,
     greyed: described.mark === 'failed' || (kindRefresh && (newer.pending || newer.lines.length > 0)),
-    notices: noticesOf(drawn.meta, described),
+    notices: noticesOf(drawn.meta, described, drawn.hasTable),
     ...newer,
   };
   const ago = `· ${updatedAgo(described.asOfMs, nowMs)}`;

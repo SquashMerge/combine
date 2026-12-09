@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { HostId } from '../../src/model/ids';
 import { DataPanel, type DataPanelProps, type DrawRecords } from '../../src/panels/DataPanel';
+import * as viewClock from '../../src/panels/viewClock';
 import { MemoryOpenUrlPort } from '../support/memoryOpenUrlPort';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 import { PanelRequestError } from '../../src/model/panels';
@@ -23,6 +24,7 @@ const NOW = Date.parse('2026-12-01T12:00:00Z');
 const KIND_HASH = 'a1'.repeat(32);
 
 vi.mock(import('../../src/renderers/lazy'), { spy: true });
+vi.mock(import('../../src/panels/viewClock'), { spy: true });
 
 function descriptor(recordType = 'combine/log@1') {
   const parsed = parseDescriptor({ record_type: recordType });
@@ -182,6 +184,7 @@ const state = (section: HTMLElement) => section.getAttribute('data-view-state');
 
 afterEach(() => {
   vi.mocked(lazy.renderSource).mockReset();
+  vi.mocked(viewClock.subscribeViewClock).mockReset();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -425,6 +428,100 @@ describe('DataPanel', () => {
       expect(screen.getByText('This kind has no default renderer.')).toBeTruthy();
       expect(state(section())).toBe('current');
       expect(draw).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['jira/issue@1', {}, false],
+      ['jira/customers@1', {
+        node: 'table',
+        columns: [{ label: 'Customer', filter: true, cell: { node: 'text', value: '/customer' } }],
+      }, true],
+    ] as const)('shows table-specific cap copy only when the kind draws a table (%s)', async (recordType, view, hasTable) => {
+      vi.stubGlobal('ResizeObserver', class {
+        observe() {}
+        disconnect() {}
+      });
+      vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(600);
+      vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(140);
+      const { port } = mount(pluginEntry('5', { ...fill, announce: { recordsCapped: true, records: 1_000 } }));
+      const result = parseResult(Array.from({ length: 1_000 }, (_, i) => ({ customer: `Customer ${i}` })))!;
+      await act(async () => port.resultSends[0]?.resolve({
+        ...resultContent('5', 1, [], recordType), result, kindHash: KIND_HASH,
+      }));
+      await act(async () => port.kindSends[0]?.resolve({
+        record: { type: 'object', properties: { customer: { type: 'string' } } }, view,
+      }));
+      if (hasTable) {
+        expect(await screen.findByRole('grid')).toBeTruthy();
+        expect(screen.getByText('Filters and sort apply to the loaded rows only.')).toBeTruthy();
+      } else {
+        expect(screen.getByText('This kind has no default renderer.')).toBeTruthy();
+        expect(screen.queryByText('Filters and sort apply to the loaded rows only.')).toBeNull();
+      }
+      expect(screen.getByText('Showing the first 1,000 records.')).toBeTruthy();
+    });
+
+    it('reveals the prepared relative snapshot before sampling a fresh clock and unsubscribes when retired', async () => {
+      const actualLazy = await vi.importActual<typeof lazy>('../../src/renderers/lazy');
+      const actualClock = await vi.importActual<typeof viewClock>('../../src/panels/viewClock');
+      await actualLazy.renderSource('markdown', 'Warm up Markdown');
+      let open = (): void => { throw new Error('gate is not set'); };
+      const asset = new Promise<void>((resolve) => { open = resolve; });
+      const markdown = vi.mocked(lazy.renderSource).mockImplementationOnce(async (...args) => {
+        const [outcome] = await Promise.all([actualLazy.renderSource(...args), asset]);
+        return outcome;
+      });
+      markdown.mockClear();
+      const atSubscribe: (string | null)[] = [];
+      const samples: number[] = [];
+      const stop = vi.fn();
+      const subscribe = vi.mocked(viewClock.subscribeViewClock).mockImplementationOnce((boundary, notify) => {
+        atSubscribe.push(screen.getByText('Seen just now').closest('[data-testid="kind-result-view"]')
+          ?.getAttribute('data-view-phase') ?? null);
+        const unsubscribe = actualClock.subscribeViewClock(boundary, (sample) => {
+          samples.push(sample);
+          notify(sample);
+        });
+        return () => { unsubscribe(); stop(); };
+      });
+      subscribe.mockClear();
+
+      vi.useFakeTimers();
+      vi.setSystemTime(58_500);
+      const mounted = mount(pluginEntry('5', fill));
+      const { port } = mounted;
+      await act(async () => port.resultSends[0]?.resolve({
+        ...resultContent('5', 1, [], 'jira/customer@1'), kindHash: KIND_HASH, result: parseResult([{ at: 0 }])!,
+      }));
+      await act(async () => port.kindSends[0]?.resolve({
+        record: { type: 'object' },
+        view: { node: 'markdown', value: '**Seen {/at:relative}**' },
+      }));
+      const staging = screen.getByTestId('kind-result-view');
+      expect(staging.dataset.viewPhase).toBe('preparing');
+      expect(staging.childElementCount).toBe(0);
+      const advance = (milliseconds: number) => act(async () => { await vi.advanceTimersByTimeAsync(milliseconds); });
+      await advance(2_000);
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(markdown.mock.calls).toEqual([['markdown', '**Seen just now**']]);
+
+      await act(async () => { open(); await markdown.mock.results[0]?.value; });
+      await act(async () => { await markdown.mock.results[1]?.value; });
+      expect(screen.getByTestId('kind-result-view')).toBe(staging);
+      expect(atSubscribe).toEqual(['drawn']);
+      expect(subscribe).toHaveBeenCalledExactlyOnceWith(60_000, expect.any(Function));
+      expect(samples).toEqual([60_500]);
+      expect(screen.getByText('Seen 1 min ago')).toBeTruthy();
+      expect(markdown.mock.calls).toEqual([
+        ['markdown', '**Seen just now**'], ['markdown', '**Seen 1 min ago**'],
+      ]);
+
+      mounted.rerender(pluginEntry(null));
+      expect(staging.isConnected).toBe(false);
+      expect(stop).toHaveBeenCalledTimes(1);
+      await advance(60_000);
+      expect(samples).toEqual([60_500]);
+      expect(markdown).toHaveBeenCalledTimes(2);
     });
 
     it('updates the live table and sanitized Markdown on shared second and minute ticks without reopening the draw', async () => {
@@ -762,6 +859,45 @@ describe('DataPanel', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Resume log, 1 new line' }));
       expect(lineCount(section())).toBe(6);
       expect(port.resultSends).toHaveLength(1);
+    });
+
+    it('keeps the old rows, age, and drop notice until the held registry Log is resumed', async () => {
+      const mounted = mount(pluginEntry('5', { announce: { asOfMs: NOW - 300_000 } }));
+      const { port, section } = mounted;
+      await act(async () => port.resultSends[0]?.resolve({
+        ...resultContent('5'), kindHash: KIND_HASH, linesDropped: '2' as DecimalU64,
+      }));
+      await act(async () => port.kindSends[0]?.resolve({ record: 'combine/log@1', view: {} }));
+      const log = await screen.findByRole('log');
+      const age = () => section().querySelector('.data-panel-detail')?.textContent;
+      expect(screen.getByText('2 lines dropped')).toBeTruthy();
+      expect(age()).toBe('· updated 5 min ago');
+      fireEvent.click(screen.getByRole('button', { name: 'Pause log' }));
+      mounted.rerender(pluginEntry('6'));
+      const append = (from: string, text: string, dropped: string) => act(() => port.emitAppend(
+        HOST, '/work', 'p', '6' as DecimalU64, from as DecimalU64, [{ text }], dropped as DecimalU64,
+      ));
+      append('0', 'buffered before hold', '8');
+      await act(async () => port.resultSends[1]?.resolve({
+        ...resultContent('6', 4), kindHash: KIND_HASH, linesDropped: '7' as DecimalU64,
+      }));
+      await screen.findByRole('button', { name: 'Resume log, 3 new lines' });
+      append('1', 'buffered while held', '9');
+
+      expect(screen.getByRole('log')).toBe(log);
+      expect(lineCount(section())).toBe(2);
+      expect(screen.getByText('2 lines dropped')).toBeTruthy();
+      expect(screen.queryByText('9 lines dropped')).toBeNull();
+      expect(age()).toBe('· updated 5 min ago');
+      fireEvent.click(screen.getByRole('button', { name: 'Resume log, 4 new lines' }));
+      expect(screen.getByRole('log')).not.toBe(log);
+      expect(lineCount(section())).toBe(6);
+      expect(screen.getByText('buffered before hold')).toBeTruthy();
+      expect(screen.getByText('buffered while held')).toBeTruthy();
+      expect(screen.getByText('9 lines dropped')).toBeTruthy();
+      expect(screen.queryByText('2 lines dropped')).toBeNull();
+      expect(age()).toBe('· updated just now');
+      expect(port.resultSends).toHaveLength(2);
     });
 
     it('resyncs a nonempty View by exact base, ignores duplicates, and rejects a new hash for the same ID', async () => {

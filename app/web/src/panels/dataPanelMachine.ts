@@ -41,6 +41,7 @@ export interface DrawnResult {
   linesDropped: DecimalU64;
   kind: MatchedKind | null;
   view: KindDraw | null;
+  hasTable: boolean;
 }
 
 interface MatchedKind {
@@ -55,7 +56,7 @@ export interface KindDraw {
 }
 
 export type PreparedView =
-  | { kind: 'view' }
+  | { kind: 'view'; hasTable: boolean }
   | { kind: 'empty' }
   | { kind: 'failed'; message: string };
 
@@ -148,8 +149,8 @@ export type Effect =
       /** Which stream result the draw shows and how far it is; null for a static panel. */
       stream: { resultId: DecimalU64; appended: DecimalU64 } | null;
     }
-  /** Draw `records` onto the shown log of result `resultId`, and show `linesDropped`. */
-  | { kind: 'append'; resultId: DecimalU64; records: JsonObject[]; linesDropped: DecimalU64 }
+  /** Append or buffer log records. Only a batch for the shown result updates its drop notice. */
+  | { kind: 'append'; resultId: DecimalU64; records: JsonObject[]; linesDropped?: DecimalU64 }
   | { kind: 'report'; shown: Shown }
   | { kind: 'clear' }
   | { kind: 'show'; fragment: DocumentFragment | null; linesDropped?: DecimalU64 }
@@ -335,6 +336,7 @@ function startDraw(
     linesDropped: content.linesDropped,
     kind,
     view: null,
+    hasTable: kind === null && viewKind(content.descriptor.recordType) === 'table',
   };
   const preparing = kind === null ? undefined : { token, kind, content };
   return {
@@ -358,16 +360,17 @@ function pluginPrepared(state: DataState, token: number, outcome: PreparedView):
   if (rendering?.token !== token || rendering.preparing === undefined) return { state, effects: [] };
   const { preparing } = rendering;
   if (outcome.kind === 'failed') return pluginRendered(state, token, { ok: false, error: { message: outcome.message } });
-  if (outcome.kind === 'view') return presentPlugin(state, { ...rendering.drawn, view: preparing }, { kind: 'clear' });
+  if (outcome.kind === 'view') {
+    return presentPlugin(state, { ...rendering.drawn, view: preparing, hasTable: outcome.hasTable }, { kind: 'clear' });
+  }
 
   const { content, kind } = preparing;
   // Only a checked null tree reaches here. Own record schemas never have a registry default.
-  const effect = typeof kind.definition.record === 'string' && viewKind(content.descriptor.recordType) !== null
-    ? renderRecords(token, content)
-    : { kind: 'noDefault' as const, token };
+  const fallback = typeof kind.definition.record === 'string' ? viewKind(content.descriptor.recordType) : null;
+  const drawn = { ...rendering.drawn, hasTable: fallback === 'table' };
   return {
-    state: { ...state, plugin: { ...state.plugin, rendering: { ...rendering, preparing: undefined } } },
-    effects: [effect],
+    state: { ...state, plugin: { ...state.plugin, rendering: { ...rendering, drawn, preparing: undefined } } },
+    effects: [fallback === null ? { kind: 'noDefault', token } : renderRecords(token, content)],
   };
 }
 
@@ -490,7 +493,12 @@ function alignAppend(state: DataState, batch: BufferedAppend): Decision {
   });
   return {
     state: advanced,
-    effects: [{ kind: 'append', resultId: batch.resultId, records, linesDropped: batch.linesDropped }],
+    effects: [{
+      kind: 'append',
+      resultId: batch.resultId,
+      records,
+      ...(state.held?.plugin == null ? { linesDropped: batch.linesDropped } : {}),
+    }],
   };
 }
 

@@ -223,7 +223,7 @@ it('reports committed readiness without mounting the tree, then observes relativ
   expect(relative).not.toHaveBeenCalled();
   expect(container.childElementCount).toBe(0);
   await act(() => requests[0]!.finish(fragment('Prepared just now')));
-  expect(readiness.mock.calls).toEqual([[{ status: 'pending' }], [{ status: 'ready', empty: false }]]);
+  expect(readiness.mock.calls).toEqual([[{ status: 'pending' }], [{ status: 'ready', empty: false, hasTable: false }]]);
   expect(container.childElementCount).toBe(0);
   expect(relative).not.toHaveBeenCalled();
 

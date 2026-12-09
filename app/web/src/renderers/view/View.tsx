@@ -148,7 +148,7 @@ interface Diagnostic {
 type ViewFailure = { status: 'failed'; step: 2 | 3; errors: readonly Diagnostic[] };
 export type ViewReadiness =
   | { status: 'pending' }
-  | { status: 'ready'; empty: boolean }
+  | { status: 'ready'; empty: boolean; hasTable: boolean }
   | ViewFailure;
 
 function Alert({ step, errors }: ViewFailure) {
@@ -200,7 +200,7 @@ export function View({ view, records, nowMs, zone, fallback, preparing, onReadin
     if ((inputs.table !== null && table === null) || (inputs.markdown.length > 0 && markdown === null)) {
       return { status: 'pending' };
     }
-    return { status: 'ready', empty: tree === null };
+    return { status: 'ready', empty: tree === null, hasTable: inputs.table !== null };
   }, [bound, errors, inputs, markdown, table, tree]);
   useLayoutEffect(() => {
     onReadiness?.(readiness);

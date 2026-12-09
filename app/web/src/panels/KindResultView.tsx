@@ -26,7 +26,7 @@ export function KindResultView({ draw, preparing, visible, greyed, onPrepared }:
       const pointer = error?.pointer || '"" (root)';
       onPrepared(draw.token, { kind: 'failed', message: `Step ${readiness.step} ${pointer}: ${error?.message ?? ''}` });
     } else {
-      onPrepared(draw.token, { kind: readiness.empty ? 'empty' : 'view' });
+      onPrepared(draw.token, readiness.empty ? { kind: 'empty' } : { kind: 'view', hasTable: readiness.hasTable });
     }
   }, [draw.token, onPrepared]);
 

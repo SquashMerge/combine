@@ -10,6 +10,7 @@ import type {
   PanelResultContent,
   PanelState,
   PanelSummary,
+  PanelsEvent,
   PluginPanel,
   ResultAnnouncement,
 } from '../../src/model/panels';
@@ -184,8 +185,7 @@ function watch(section: HTMLElement): Seen {
   return seen;
 }
 
-function mount(entry: PanelEntry) {
-  const port = new MemoryPanelPort();
+function mount(entry: PanelEntry, port = new MemoryPanelPort()) {
   const props = (next: PanelEntry, session: number, overrides?: Partial<DataPanelProps>): DataPanelProps => ({
     hostId: HOST,
     space: '/work',
@@ -234,6 +234,7 @@ afterEach(() => {
 
 const HASH_A = 'ab'.repeat(32);
 const HASH_B = 'cd'.repeat(32);
+const HASH_C = 'ef'.repeat(32);
 const OWN = 'jira/customers@1';
 
 function ownResult(id: string, hash: string, customer: string): PanelResultContent {
@@ -246,8 +247,8 @@ function ownDefinition(view: JsonObject): JsonObject {
   return { record: { type: 'object', properties: { customer: { type: 'string' } } }, view };
 }
 
-function kindEntry(id: string, hash: string): PanelEntry {
-  return pluginEntry(id, { plugin: { kind: { id: 'jira/customers', hash } } });
+function kindEntry(id: string, hash: string, announce?: Partial<ResultAnnouncement>): PanelEntry {
+  return pluginEntry(id, { plugin: { kind: { id: 'jira/customers', hash } }, announce });
 }
 
 function gate() {
@@ -407,6 +408,127 @@ describe('a data panel refreshing', () => {
     await act(async () => port.kindSends[3]?.resolve(definition));
     expect(screen.queryByText('retired space')).toBeNull();
     expect(screen.getByText('other space')).toBeTruthy();
+  });
+
+  it.each(['retired reply first', 'current reply first'])('draws only the current matched pair (%s)', async (order) => {
+    const mounted = mount(kindEntry('5', HASH_A));
+    const { port } = mounted;
+    await act(async () => port.resultSends[0]?.resolve(ownResult('5', HASH_A, 'last good')));
+    await act(async () => port.kindSends[0]?.resolve(ownDefinition({ node: 'text', value: '/customer' })));
+    const old = screen.getByText('last good');
+
+    const result = (id: string, hash: string, retired: string, current: string) => ({
+      ...ownResult(id, hash, 'wrong definition'),
+      result: parseResult([{ customer: 'wrong definition', retired, current }])!,
+    });
+    mounted.rerender(kindEntry('6', HASH_B));
+    await act(async () => port.resultSends[1]?.resolve(result('6', HASH_B, 'retired pair', 'wrong result')));
+    mounted.rerender(kindEntry('7', HASH_B));
+    const oldStillShown = () => {
+      expect(screen.getByText('last good')).toBe(old);
+      expect(old.closest('[data-testid="kind-result-view"]')?.getAttribute('data-greyed')).toBe('true');
+      expect(screen.queryByText(/^(retired pair|wrong definition|wrong result|mixed pair)$/)).toBeNull();
+    };
+    const retiredReply = () => act(async () => port.kindSends[1]?.resolve(
+      ownDefinition({ node: 'text', value: '/retired' }),
+    ));
+    oldStillShown();
+    if (order === 'retired reply first') {
+      await retiredReply();
+      oldStillShown();
+    }
+
+    await act(async () => port.resultSends[2]?.resolve(result('7', HASH_C, 'mixed pair', 'current pair')));
+    expect(port.kindSends.map(({ hash }) => hash)).toEqual([HASH_A, HASH_B, HASH_C]);
+    oldStillShown();
+    await act(async () => port.kindSends[2]?.resolve(ownDefinition({ node: 'text', value: '/current' })));
+    const current = screen.getByText('current pair');
+    expect(old.isConnected).toBe(false);
+    expect(current.closest('[data-testid="kind-result-view"]')?.hasAttribute('data-greyed')).toBe(false);
+    if (order === 'current reply first') await retiredReply();
+    expect(screen.getByText('current pair')).toBe(current);
+    expect(screen.queryByText(/^(retired pair|wrong definition|wrong result|mixed pair)$/)).toBeNull();
+  });
+
+  it('ignores queued appends from a retired listener when the live session reuses the result ID', async () => {
+    const port = new MemoryPanelPort();
+    const listen = vi.spyOn(port, 'onPanelsEvent');
+    const entry = kindEntry('5', HASH_A);
+    const mounted = mount(entry, port);
+    const definition = { record: 'combine/log@1', view: {} };
+    const result = { ...resultContent('5'), kindHash: HASH_A };
+    await act(async () => port.resultSends[0]?.resolve(result));
+    await act(async () => port.kindSends[0]?.resolve(definition));
+    const old = await screen.findByRole('log');
+    const retired = listen.mock.calls[0]![0];
+
+    mounted.rerender(entry, 2, { connected: false });
+    mounted.rerender(entry, 2);
+    await act(async () => port.resultSends[1]?.resolve({ ...result, result: logResult(3) }));
+    await act(async () => port.kindSends[1]?.resolve(definition));
+    await waitFor(() => expect(screen.getByRole('log')).not.toBe(old));
+    const live = screen.getByRole('log');
+    expect(port.listenerCount()).toBe(1);
+    const append = (from: string, text: string): Extract<PanelsEvent, { kind: 'append' }> => ({
+      kind: 'append', hostId: HOST, space: '/work', panel: 'p', resultId: result.resultId,
+      fromSeq: from as DecimalU64, records: [{ text }], linesDropped: '0' as DecimalU64,
+    });
+    act(() => {
+      retired(append('0', 'retired line'));
+      retired(append('4', 'retired gap'));
+    });
+    expect(live.querySelectorAll('.records-log-line')).toHaveLength(3);
+    expect(port.resultSends).toHaveLength(2);
+
+    act(() => port.emit(append('0', 'live line')));
+    expect(screen.getByText('live line')).toBeTruthy();
+    expect(port.resultSends).toHaveLength(2);
+    act(() => port.emit(append('4', 'live gap')));
+    expect(port.resultSends[2]?.resultId).toBe(result.resultId);
+  });
+
+  it.each([
+    ['a newer announcement', '7', 1],
+    ['a reconnect with a reused ID', '6', 2],
+  ] as const)('keeps the previous draw when an asset settles in the same commit as %s', async (_label, nextId, session) => {
+    const actual = await vi.importActual<typeof lazy>('../../src/renderers/lazy');
+    const asset = gate();
+    const markdown = vi.mocked(lazy.renderSource).mockImplementationOnce(async (...args) => {
+      const [sanitized] = await Promise.all([actual.renderSource(...args), asset.promise]);
+      return sanitized;
+    });
+    markdown.mockClear();
+    const mounted = mount(kindEntry('5', HASH_A, { asOfMs: NOW - 600_000 }));
+    const { port } = mounted;
+    const text = ownDefinition({ node: 'text', value: '/customer' });
+    await act(async () => port.resultSends[0]?.resolve(ownResult('5', HASH_A, 'last coherent customer')));
+    await act(async () => port.kindSends[0]?.resolve(text));
+    const old = screen.getByTestId('kind-result-view');
+    expect(mounted.section().querySelector('.data-panel-detail')?.textContent).toBe('· updated 10 min ago');
+
+    mounted.rerender(kindEntry('6', HASH_B, { recordsCapped: true, records: 1_000 }));
+    await act(async () => port.resultSends[1]?.resolve(ownResult('6', HASH_B, 'retired customer')));
+    await act(async () => port.kindSends[1]?.resolve(ownDefinition({ node: 'markdown', value: '/customer' })));
+    expect(mounted.section().querySelector('[data-view-phase="preparing"]')).not.toBeNull();
+
+    await act(async () => {
+      asset.open();
+      await markdown.mock.results[0]?.value;
+      // Let the batch enqueue its state update, but keep both updates in this act's commit.
+      await Promise.resolve();
+      mounted.rerender(kindEntry(nextId, HASH_A), session);
+    });
+    expect(screen.getByTestId('kind-result-view')).toBe(old);
+    expect(old.dataset.greyed).toBe('true');
+    expect(mounted.section().querySelector('.data-panel-detail')?.textContent).toBe('· updated 10 min ago');
+    expect(screen.queryByText('retired customer')).toBeNull();
+    expect(screen.queryByText(/Showing the first/)).toBeNull();
+
+    await act(async () => port.resultSends[2]?.resolve(ownResult(nextId, HASH_A, 'current customer')));
+    if (session === 2) await act(async () => port.kindSends[2]?.resolve(text));
+    expect(screen.getByText('current customer')).toBeTruthy();
+    expect(old.isConnected).toBe(false);
+    expect(mounted.section().querySelector('.data-panel-detail')?.textContent).toBe('· updated just now');
   });
 
   it('keeps the grey kind draw on current Step 3 failure and discards superseded preparation', async () => {

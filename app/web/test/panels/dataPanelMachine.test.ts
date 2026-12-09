@@ -522,12 +522,12 @@ describe('appends to a log panel', () => {
       initialState(),
       sync(pluginEntry('5')),
       { kind: 'fetched', token: 1, content: resultContent('5') },
-      append('5', 0, lines(0, 3)),
+      append('5', 0, lines(0, 3), '4'),
     );
     expect(rendering.effects.map((e) => e.kind)).toEqual(['fetchResult', 'render']);
     const held = run(rendering.state, { kind: 'held', token: 2 });
-    expect(held.effects).toEqual([{ kind: 'append', resultId: '5', records: lines(0, 3), linesDropped: '0' }]);
-    expect(held.state.held?.plugin?.drawn?.appended).toBe('3');
+    expect(held.effects).toEqual([{ kind: 'append', resultId: '5', records: lines(0, 3) }]);
+    expect(held.state.held?.plugin?.drawn).toMatchObject({ appended: '3', linesDropped: '4' });
   });
 
   it('keeps at most 5,000 buffered records, the oldest batches out', () => {

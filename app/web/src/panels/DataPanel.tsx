@@ -239,7 +239,7 @@ function DataPanelInstance({
         }
         case 'append':
           logPause.current?.append(Number(effect.resultId), effect.records);
-          logPause.current?.setLinesDropped(Number(effect.linesDropped));
+          if (effect.linesDropped !== undefined) logPause.current?.setLinesDropped(Number(effect.linesDropped));
           return;
         case 'report':
           port
@@ -341,7 +341,13 @@ function DataPanelInstance({
 
   const view = dataView(state, entry, panelId, nowMs);
   const shown = state.plugin.drawn?.view;
-  const preparing = state.plugin.rendering?.preparing;
+  const rendering = state.plugin.rendering;
+  // Child readiness runs before our layout sync. Do not commit a candidate for the previous
+  // announcement or session, even if its last asset settled in this very render.
+  const preparing = connected && entry.kind === 'listed' && entry.summary.state !== 'untrusted' &&
+    rendering?.drawn.session === session && entry.summary.plugin?.announcement?.resultId === rendering.resultId
+    ? rendering.preparing
+    : undefined;
   const views = [shown, preparing].flatMap((draw) => draw == null ? [] : [draw]);
   return (
     <section className="data-panel" data-panel-id={panelId} data-view-state={view.state}>
