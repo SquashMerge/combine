@@ -1,10 +1,14 @@
-# Combine — Spec (rev 98)
+# Combine — Spec (rev 99)
 
 Updated 2026-12-09
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 98 (#226: View action dispatch):**
+
+- **Link activation.** The marked-link rule applies to sanitized Markdown and SVG. Authored View links and actions go through the action dispatcher.
 
 **Changes from rev 97 (#227: kinds on the wire):**
 
@@ -2289,7 +2293,7 @@ Several actions can be listed in order, 1 to 8 for a trigger. Unknown action typ
   - It refuses an empty URL, whitespace at either end and any C0 control character, without trimming.
   - It parses with the WHATWG URL parser (`url` 2.5.9) and allows only `https:` and `http:`, after the parser lowercases the scheme. Anything else is refused, including `javascript:`, `data:`, `file:` and other app schemes.
   - An allowed URL is passed in serialized form as the single argument of `/usr/bin/open`, with no shell. The URL opens in the system browser, and the webview never navigates.
-  - The webview calls it only from a click or an Enter press on a marked link, prevents the default action, and treats a refusal as a silent no-op.
+  - For links in sanitized Markdown and SVG, the webview calls `open_url` only from a click or an Enter press on a marked link and prevents the default action. Authored View link pieces send `open_url` through the action dispatcher on click or Enter; authored `open_url` actions follow the direct-gesture rule above. A refusal is a silent no-op, and neither path navigates the webview.
 - **Images.** The client never loads remote URLs. That keeps the webview's CSP at `img-src 'self' data:`, and applies the same rule to `image`, `avatar`, Templates, Markdown and SVG. In Markdown and SVG a `data:` image is kept only for `image/png`, `image/jpeg`, `image/gif` and `image/webp`; any other image, including `data:image/svg+xml`, remote, protocol-relative, relative and reference-style images whose target isn't such a URL, is removed with its element.
 - **IPC.** The CSP's `connect-src` allows only Tauri's IPC, `ipc: http://ipc.localhost`. That is a local channel, not the network. Raw-byte commands need it: without it they fall back to `postMessage`, which carries only JSON.
   - A remote image reaches a panel only as a `data:` URL that its loader fetched through an approved source, such as an allowlisted CLI or an approved MCP tool.
