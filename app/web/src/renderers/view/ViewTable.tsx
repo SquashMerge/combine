@@ -1,10 +1,13 @@
-import { useLayoutEffect, useMemo, useRef } from 'react';
+import { useContext, useLayoutEffect, useMemo, useRef } from 'react';
 import type { Column, TableRow } from '../../model/records';
 import type { TableDraw } from '../../model/tableSession';
 import type { RecordsTableFactory } from '../lazy';
 import { resolvePointer } from './binder';
-import type { BoundNode } from './binder';
-import { drawPiece, isPiece, pieceKey, pieceText } from './pieces';
+import type { BoundNode, BoundOn } from './binder';
+import { createTypeAhead, matchesViewSelection, sameSelectionValue } from './collectionKeys';
+import { drawPiece, isPiece, pieceKey, pieceText, syncPieceInteraction } from './pieces';
+import type { PieceNode } from './pieces';
+import { dispatchViewEvent, viewElementIsLive, ViewInteractionContext } from './viewEvents';
 
 type TableNode = Extract<BoundNode, { node: 'table' }>;
 type Presentation = Parameters<RecordsTableFactory>[2]['presentation'];
@@ -31,12 +34,17 @@ function compareKeys(left: SortKey, right: SortKey, descending: boolean): number
   return descending && order !== 0 ? -order : order;
 }
 
-type ProjectedCell = NonNullable<ReturnType<Presentation['cell']>>;
 type ColumnPolicy = ReturnType<Presentation['column']>;
+
+interface ProjectedRow {
+  on?: BoundOn;
+  pieces: readonly { key: string; piece: PieceNode }[];
+}
 
 interface Projection {
   draw: TableDraw;
-  cells: ReadonlyMap<string, readonly ProjectedCell[]>;
+  rows: ReadonlyMap<string, ProjectedRow>;
+  textColumns: ReadonlySet<string>;
   policies: ReadonlyMap<string, ColumnPolicy>;
   key: string;
 }
@@ -74,20 +82,21 @@ function project(node: TableNode, records: readonly unknown[]): Projection {
     filter,
     sort,
   }));
-  const rows = node.rows.map(({ at, cells }) => {
+  const rows = node.rows.map(({ at, cells, on }) => {
     const sortKeys = columns.map(({ sort }) =>
       sort === undefined ? null : sortKey(resolvePointer(records, at + sort)),
     );
-    const pieces: ProjectedCell[] = [];
+    const pieces = cells.map((piece) => {
+      if (!isPiece(piece)) throw new Error('Expected a bound table piece');
+      return { key: pieceKey(piece), piece };
+    });
     const native: TableRow = {
       url: null,
-      cells: cells.map((piece) => {
-        if (!isPiece(piece)) throw new Error('Expected a bound table piece');
-        pieces.push({ key: pieceKey(piece), draw: (owner) => drawPiece(owner, piece) });
-        return { kind: 'text', text: pieceText(piece), time: null, state: null, detail: '' };
-      }),
+      cells: pieces.map(({ piece }) => (
+        { kind: 'text', text: pieceText(piece), time: null, state: null, detail: '' }
+      )),
     };
-    return { at, native, sortKeys, pieces };
+    return { at, native, sortKeys, pieces, on };
   });
   const orderKeys = new Map(rows.map(({ native, sortKeys }) => [native, sortKeys]));
   const policies = new Map(columns.map(({ native, filter, sort }, index): [string, ColumnPolicy] => [
@@ -106,7 +115,10 @@ function project(node: TableNode, records: readonly unknown[]): Projection {
       keys: rows.map(({ at }) => at),
       nowMs: 0,
     },
-    cells: new Map(rows.map(({ at, pieces }) => [at, pieces])),
+    rows: new Map(rows.map((row) => [row.at, row])),
+    textColumns: new Set(columns
+      .filter((_, index) => rows[0]?.pieces[index]?.piece.node === 'text')
+      .map(({ native }) => native.id)),
     policies,
     key: JSON.stringify([
       columns.map(({ native, filter, sort }) => [native.label, filter, sort !== undefined]),
@@ -130,33 +142,87 @@ export function ViewTable({ node, records, factory }: {
   records: readonly unknown[];
   factory: RecordsTableFactory | null;
 }) {
+  const interaction = useContext(ViewInteractionContext);
+  const hooked = interaction !== undefined;
   const hostRef = useRef<HTMLDivElement>(null);
-  const pending = useRef<Projection | null>(null);
-  const sync = useRef<((repaint: boolean) => void) | null>(null);
   const projection = useMemo(() => project(node, records), [node, records]);
+  const snapshot = useMemo(() => ({ projection, records, interaction }), [projection, records, interaction]);
+  const pending = useRef(snapshot);
+  const sync = useRef<((repaint: boolean) => void) | null>(null);
 
   useLayoutEffect(() => {
-    pending.current = projection;
+    pending.current = snapshot;
     sync.current?.(false);
-  }, [projection]);
+  }, [snapshot]);
 
   useLayoutEffect(() => {
     const host = hostRef.current;
     if (host === null || factory === null) return;
     const disclosures = enclosingDisclosures(host);
     let table: ReturnType<RecordsTableFactory> | null = null;
+    // Comparators and drawing descriptors stay with the native rows; gestures can advance
+    // independently when a commit changes only action arguments or selection.
     let displayed: Projection | null = null;
+    let committed: typeof snapshot | null = null;
     let invalidations: PendingInvalidations | undefined;
+    let waitingForLayout = false;
     let disposed = false;
+    let visibilityObserver: MutationObserver | null = null;
+    const hasGeometry = () => disclosures.every((details) => details.open)
+      && host.clientWidth > 0 && host.clientHeight > 0;
+    const typeAhead = createTypeAhead();
     const presentation: Presentation = {
-      cell: ({ rowId, columnIndex }) => displayed?.cells.get(rowId)?.[columnIndex],
+      cell: ({ rowId, columnIndex }) => {
+        const cell = displayed?.rows.get(rowId)?.pieces[columnIndex];
+        if (cell === undefined) return undefined;
+        const { key, piece } = cell;
+        if (!hooked) return { key, draw: (owner) => drawPiece(owner, piece) };
+        const current = () => {
+          const interaction = committed?.interaction;
+          const piece = committed?.projection.rows.get(rowId)?.pieces[columnIndex]?.piece;
+          return interaction !== undefined && piece !== undefined ? { piece, interaction } : undefined;
+        };
+        return {
+          key,
+          draw: (owner, defer) => drawPiece(owner, piece, { current, defer }),
+          sync: (element) => syncPieceInteraction(element, current()),
+        };
+      },
       column: ({ id }) => displayed?.policies.get(id) ?? { filterable: false },
+      collection: hooked ? {
+        enabled: () => !disposed && !waitingForLayout && hasGeometry() && viewElementIsLive(host)
+          && committed?.interaction?.enabled() === true,
+        pointer: ({ rowId }, event) =>
+          dispatchViewEvent(committed?.interaction, committed?.projection.rows.get(rowId)?.on, event),
+        key: ({ rowId }, event, intent) =>
+          dispatchViewEvent(committed?.interaction, committed?.projection.rows.get(rowId)?.on, event, intent),
+        textColumn: (shown) => shown.find(({ id }) => displayed?.textColumns.has(id))?.id,
+        matchesSelection: ({ rowId }) => committed !== null &&
+          matchesViewSelection(committed.records, committed.interaction?.selection, rowId),
+        typeAhead,
+      } : undefined,
     };
 
     const update = (repaint: boolean) => {
-      const next = pending.current;
-      if (disposed || next === null) return;
-      if (disclosures.some((details) => !details.open) || host.clientWidth <= 0 || host.clientHeight <= 0) {
+      if (disposed) return;
+      const snapshot = pending.current;
+      const next = snapshot.projection;
+      const hidden = hooked && !viewElementIsLive(host);
+      if (hidden && visibilityObserver === null) {
+        // A reveal can leave the host's box unchanged. Watch only its visibility inputs
+        // while a draw is staged; disclosure and size changes have their own listeners.
+        visibilityObserver = new MutationObserver(() => update(true));
+        for (let element: Element | null = host; element !== null; element = element.parentElement) {
+          visibilityObserver.observe(element, {
+            attributes: true, attributeFilter: ['class', 'style', 'hidden', 'inert'],
+          });
+        }
+      } else if (!hidden && visibilityObserver !== null) {
+        visibilityObserver.disconnect();
+        visibilityObserver = null;
+      }
+      if (!hasGeometry() || hidden) {
+        waitingForLayout = true;
         if (!repaint && displayed !== null) {
           // Keep only state retirements from hidden commits, not their clock or data projections.
           invalidations = rememberInvalidations(invalidations, displayed, next);
@@ -164,6 +230,16 @@ export function ViewTable({ node, records, factory }: {
         return;
       }
 
+      const previous = committed;
+      const before = previous?.interaction?.selection;
+      const selection = snapshot.interaction?.selection;
+      const dataReplaced = previous?.records !== snapshot.records;
+      const reveal = hooked && (waitingForLayout || before?.pointer !== selection?.pointer
+        || !sameSelectionValue(before?.held, selection?.held)
+        || (selection?.held !== undefined && dataReplaced && !sameSelectionValue(previous?.records, snapshot.records)));
+      waitingForLayout = false;
+      if (dataReplaced) typeAhead.reset();
+      committed = snapshot;
       if (table === null) {
         displayed = next;
         const { columns, rows, keys, nowMs } = next.draw;
@@ -175,8 +251,10 @@ export function ViewTable({ node, records, factory }: {
         invalidations = undefined;
         displayed = next;
         table.live.update(next.draw, retired);
-      } else if (repaint) {
-        table.live.setView();
+        if (reveal) table.live.syncSelection();
+      } else {
+        if (repaint) table.live.setView();
+        if (hooked && (reveal || (!repaint && snapshot !== previous))) table.live.syncSelection(reveal);
       }
     };
 
@@ -189,14 +267,16 @@ export function ViewTable({ node, records, factory }: {
     return () => {
       disposed = true;
       observer.disconnect();
+      visibilityObserver?.disconnect();
       disclosures.forEach((details) => details.removeEventListener('toggle', onSizeOrToggle));
       sync.current = null;
       displayed = null;
+      committed = null;
       table?.live.dispose();
       table?.root.remove();
       table = null;
     };
-  }, [factory]);
+  }, [factory, hooked]);
 
   return (
     <div className="combine-view__table" data-testid="view-table" ref={hostRef}>
