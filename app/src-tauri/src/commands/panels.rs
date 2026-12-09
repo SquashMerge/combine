@@ -1194,6 +1194,7 @@ mod tests {
                     PanelState::Validated,
                     PluginPanel {
                         reference: "gh@1/prs".to_string(),
+                        kind: None,
                         refresh: Some(PanelRefresh {
                             policy: RefreshKind::Interval,
                             interval_secs: Some(60),
@@ -1221,6 +1222,7 @@ mod tests {
                     PanelState::Untrusted,
                     PluginPanel {
                         reference: "gh@1/issues".to_string(),
+                        kind: None,
                         refresh: None,
                         manifest_hash: None,
                         announcement: None,
@@ -1240,6 +1242,7 @@ mod tests {
             panel: "prs".to_string(),
             result_id: 9_007_199_254_740_993,
             descriptor_hash: "ab".repeat(32),
+            kind_hash: None,
             descriptor: ResultDescriptor {
                 record_type: "combine/row@1".to_string(),
                 columns: Some(vec![

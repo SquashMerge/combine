@@ -150,15 +150,16 @@ pub use plugins::{
 };
 pub use records::{
     check_result, check_result_records, descriptor_canonical, descriptor_hash,
-    empty_with_errors_summary, finish_lines_run, finish_run, format_rfc3339_ms, parse_rfc3339_ms,
-    valid_url, Column, ColumnSpec, ColumnType, Descriptor, DescriptorRefusal, DescriptorSpec,
-    InvalidOutput, Paging, PagingMode, RecordType, RecordTypeRegistry, ResultOutcome, RunFailure,
-    RunReport, Schema, SchemaError, SchemaRefusal, SchemaRoot, ValidResult, Violation, XAxis,
-    CELLS_MAX, CELL_TEXT_MAX_BYTES, CHECK_STATES, EXT_MAX_BYTES, FIRST_ERROR_CHARS_MAX,
-    ISSUE_STATES, LIMITED_SCHEMA_DEPTH_MAX, LIMITED_SCHEMA_ENUM_MAX,
-    LIMITED_SCHEMA_PATTERN_MAX_BYTES, LIMITED_SCHEMA_PROPERTIES_MAX, LIMITED_SCHEMA_TEXT_MAX_BYTES,
-    POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES, RESULT_MAX_BYTES, RESULT_MAX_DEPTH,
-    SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX, TAG_MAX_BYTES,
+    empty_with_errors_summary, finish_lines_run, finish_run, finish_scheduled_run,
+    format_rfc3339_ms, parse_rfc3339_ms, valid_url, Column, ColumnSpec, ColumnType, Descriptor,
+    DescriptorRefusal, DescriptorSpec, InvalidOutput, Paging, PagingMode, RecordType,
+    RecordTypeRegistry, ResultOutcome, RunDescriptor, RunFailure, RunReport, Schema, SchemaError,
+    SchemaRefusal, SchemaRoot, ValidResult, Violation, XAxis, CELLS_MAX, CELL_TEXT_MAX_BYTES,
+    CHECK_STATES, EXT_MAX_BYTES, FIRST_ERROR_CHARS_MAX, ISSUE_STATES, LIMITED_SCHEMA_DEPTH_MAX,
+    LIMITED_SCHEMA_ENUM_MAX, LIMITED_SCHEMA_PATTERN_MAX_BYTES, LIMITED_SCHEMA_PROPERTIES_MAX,
+    LIMITED_SCHEMA_TEXT_MAX_BYTES, POINTER_MAX_BYTES, PULL_REQUEST_STATES, RECORD_MAX_BYTES,
+    RESULT_MAX_BYTES, RESULT_MAX_DEPTH, SCHEMA_KEYWORDS, TABLE_RECORDS_MAX, TAGS_MAX,
+    TAG_MAX_BYTES,
 };
 pub use records_panel::{
     check_records_file, records_file, records_parts, result_descriptor,
@@ -171,8 +172,8 @@ pub use render_status::{
 pub use scheduler::{
     AnnouncedResult, ApproveRefusal, CreateRefusal, LastGood, LastGoodMark, LastGoodStatus,
     LastRun, ManifestRefusal, ManifestView, PanelAnnouncement, PluginPanelStatus, Priority,
-    ProjectOrder, RefreshRefusal, Refreshed, ResultRefusal, RunDone, RunOrder, RunOutcome,
-    RunStatus, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
+    ProjectOrder, RefreshRefusal, Refreshed, ResultKind, ResultRefusal, RunDone, RunOrder,
+    RunOutcome, RunStatus, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
     SchedulerSettings, SchedulerTiming, TrustStatus, UserApproval, APPROVAL_OVERLAY_MAX,
     BUSY_RETRY_MS, JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES,
     SPEC_HOST_RUNS, SPEC_SPACE_RUNS,

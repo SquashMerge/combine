@@ -24,63 +24,89 @@ pub fn resolve_panel_kinds(
     lock: &LockInput<'_>,
     index: &KindIndex,
 ) -> Result<PanelKinds, Problem> {
-    let panel = resolved.panel_type;
-    let Some(reference) = &panel.kind else {
-        return Ok(PanelKinds::none());
-    };
-    let kind_of = |reference: &KindRef| {
-        find_kind(
-            reference,
-            (&resolved.plugin, resolved.install),
-            space,
-            plugins,
-            lock,
-            index,
-        )
-    };
-    let missing = |message: String| Problem::new(ProblemCode::KindMissing, message);
-
-    let filled = kind_of(reference).map_err(|reason| {
-        missing(format!(
-            "This panel fills {reference}, which isn't installed on this host: {reason}"
-        ))
-    })?;
-    let mut reads: Vec<ManifestRead> = Vec::new();
-    match &panel.reads {
-        Some(references) => {
-            let mut earlier: Vec<(&KindRef, String)> = Vec::new();
-            for reference in references {
-                let kind = kind_of(reference).map_err(|reason| {
-                    missing(format!(
-                        "This panel follows {reference}, which isn't installed on this host: {reason}"
-                    ))
-                })?;
-                let read = ManifestRead::reference(reference, &kind).ok_or_else(|| {
-                    missing(format!(
-                        "This panel follows {reference}, whose kind sets no key"
-                    ))
-                })?;
-                let ManifestRead::Reference { key, .. } = &read else {
-                    unreachable!("a reference read is a Reference");
-                };
-                if let Some((first, _)) = earlier.iter().find(|(_, other)| other == key) {
-                    return Err(missing(format!(
-                        "This panel follows {reference}, which sets {key} as {first} does"
-                    )));
-                }
-                earlier.push((reference, key.clone()));
-                reads.push(read);
-            }
-        }
-        None if !matches!(panel.refresh, RefreshPolicy::OnEvent { .. }) => {
-            reads.extend(ManifestRead::default_of(&filled));
-        }
-        None => {}
-    }
+    let (filled, reads) = resolved.panel_kinds(space, plugins, lock, index);
     Ok(PanelKinds {
-        filled: Some(filled),
-        reads,
+        filled,
+        reads: reads?,
     })
+}
+
+impl Resolved<'_> {
+    /// Keep an accepted fill even when a later follow prevents execution.
+    pub(crate) fn panel_kinds(
+        &self,
+        space: &str,
+        plugins: &[LoadedPlugin],
+        lock: &LockInput<'_>,
+        index: &KindIndex,
+    ) -> (Option<Arc<Kind>>, Result<Vec<ManifestRead>, Problem>) {
+        let panel = self.panel_type;
+        let Some(reference) = &panel.kind else {
+            return (None, Ok(Vec::new()));
+        };
+        let kind_of = |reference: &KindRef| {
+            find_kind(
+                reference,
+                (&self.plugin, self.install),
+                space,
+                plugins,
+                lock,
+                index,
+            )
+        };
+        let filled = match kind_of(reference) {
+            Ok(filled) => filled,
+            Err(reason) => {
+                return (
+                    None,
+                    Err(kind_missing(format!(
+                "This panel fills {reference}, which isn't installed on this host: {reason}"
+            ))),
+                )
+            }
+        };
+        let reads = match &panel.reads {
+            Some(references) => explicit_reads(references, kind_of),
+            None if matches!(panel.refresh, RefreshPolicy::OnEvent { .. }) => Ok(Vec::new()),
+            None => Ok(ManifestRead::default_of(&filled).into_iter().collect()),
+        };
+        (Some(filled), reads)
+    }
+}
+
+fn explicit_reads(
+    references: &[KindRef],
+    kind_of: impl Fn(&KindRef) -> Result<Arc<Kind>, String>,
+) -> Result<Vec<ManifestRead>, Problem> {
+    let mut reads: Vec<ManifestRead> = Vec::new();
+    let mut earlier: Vec<(&KindRef, String)> = Vec::new();
+    for reference in references {
+        let kind = kind_of(reference).map_err(|reason| {
+            kind_missing(format!(
+                "This panel follows {reference}, which isn't installed on this host: {reason}"
+            ))
+        })?;
+        let read = ManifestRead::reference(reference, &kind).ok_or_else(|| {
+            kind_missing(format!(
+                "This panel follows {reference}, whose kind sets no key"
+            ))
+        })?;
+        let ManifestRead::Reference { key, .. } = &read else {
+            unreachable!("a reference read is a Reference");
+        };
+        if let Some((first, _)) = earlier.iter().find(|(_, other)| other == key) {
+            return Err(kind_missing(format!(
+                "This panel follows {reference}, which sets {key} as {first} does"
+            )));
+        }
+        earlier.push((reference, key.clone()));
+        reads.push(read);
+    }
+    Ok(reads)
+}
+
+fn kind_missing(message: String) -> Problem {
+    Problem::new(ProblemCode::KindMissing, message)
 }
 
 /// One reference, resolved for `space` from the panel type of `owner`, a plugin and its install.

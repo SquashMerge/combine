@@ -850,6 +850,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 panel: s("issues"),
                 result_id: 7,
                 descriptor_hash: s(HASH),
+                kind_hash: Some(HASH.into()),
                 descriptor: ResultDescriptor {
                     record_type: s("combine/issue@1"),
                     columns: None,
@@ -860,7 +861,7 @@ pub fn daemon_goldens() -> Vec<(&'static str, DaemonMessage, Vec<u8>)> {
                 lines_dropped: 0,
             }),
             control_frame(&format!(
-                r#"{{"type":"panel_result","request":21,"space":"/Users/me/src/trellis","panel":"issues","result_id":7,"descriptor_hash":"{HASH}","descriptor":{{"record_type":"combine/issue@1","columns":null,"x_axis":null}},"result":{ISSUES_RESULT},"appended":0,"lines_dropped":0}}"#
+                r#"{{"type":"panel_result","request":21,"space":"/Users/me/src/trellis","panel":"issues","result_id":7,"descriptor_hash":"{HASH}","kind_hash":"{HASH}","descriptor":{{"record_type":"combine/issue@1","columns":null,"x_axis":null}},"result":{ISSUES_RESULT},"appended":0,"lines_dropped":0}}"#
             )),
         ),
         (

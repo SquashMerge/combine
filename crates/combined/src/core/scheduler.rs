@@ -20,7 +20,7 @@ use super::event_triggers::{
     check_payload, compile_triggers, payload_passes, trigger_listeners, CompiledTrigger, EventGate,
     GateDecision, TableEntry, TriggerCursor, TriggerEvent, TriggerListeners, TriggerRejection,
 };
-use super::kinds::{find_kind, resolve_panel_kinds, KindIndex};
+use super::kinds::{find_kind, resolve_panel_kinds, Kind, KindIndex};
 use super::panel_store::{PanelApiError, PluginPanelEntry, SelectionIncarnation};
 use super::params::{check_panel_params, resolve_params, ParamLevel, ResolvedParam, SettingsInput};
 use super::plugin_listing::{list_plugins, SettingsView, SpaceListing};
@@ -29,7 +29,7 @@ use super::plugins::{
     is_events_reference, kind_descriptor, panel_descriptor, resolve, Availability, LockInput,
     PluginFacts, Resolved,
 };
-use super::records::{descriptor_hash, Descriptor, Schema, TABLE_RECORDS_MAX};
+use super::records::{Descriptor, RunDescriptor, Schema, TABLE_RECORDS_MAX};
 use super::scheduler_cache::{
     DependentCache, DependentCacheLimits, RetainedOutcome, RetainedResult,
 };
@@ -49,9 +49,10 @@ use crate::model::{
     SpaceSettings,
 };
 use crate::ports::{
-    HostTrustSnapshot, LoadedPlugin, StoreError, StoredFile, StreamRequest, ENGINE_CONCURRENCY,
+    HostTrustSnapshot, LoadedPlugin, RecordSchema, StoreError, StoredFile, StreamRequest,
+    ENGINE_CONCURRENCY,
 };
-use combine_protocol::PanelState;
+use combine_protocol::{KindDefinition, PanelKind, PanelState};
 
 /// How many loader runs SPEC.md lets a host run at once.
 pub const SPEC_HOST_RUNS: usize = 8;
@@ -59,7 +60,7 @@ pub const SPEC_HOST_RUNS: usize = 8;
 pub const SPEC_SPACE_RUNS: usize = 3;
 /// The most runs that wait for a permit; past that the oldest lowest-priority run is deferred.
 pub const QUEUE_MAX: usize = 64;
-/// The most bytes of last good result text the host holds.
+/// The most bytes of shared last good results and their definitions the host holds.
 pub const RESULTS_MAX_BYTES: usize = 134_217_728;
 /// The most approvals the daemon holds in memory until trust.json shows them.
 pub const APPROVAL_OVERLAY_MAX: usize = 4_096;
@@ -149,7 +150,9 @@ pub struct RunOrder {
     pub params: String,
     /// The CLI labels the plugin declares.
     pub allowed_cli: Vec<String>,
-    pub descriptor: Descriptor,
+    pub descriptor: RunDescriptor,
+    /// The accepted fill at dispatch, not the one the panel may resolve later.
+    pub kind: Option<Arc<Kind>>,
     /// The event that started the run, with the envelope captured when it was admitted; `None`
     /// for an initial load, an interval refresh or a request. Boxed so a [`SchedulerEffect`]
     /// stays small.
@@ -161,6 +164,15 @@ pub struct RunOrder {
     pub recent_through: Option<EventCursor>,
     /// Present only on the selection-aware scheduler.
     pub s2: Option<S2RunOrder>,
+}
+
+impl RunOrder {
+    pub fn record_schema(&self) -> Option<RecordSchema> {
+        match &self.descriptor {
+            RunDescriptor::Registry(descriptor) => Some(descriptor.record_type.record_schema()),
+            RunDescriptor::Own(_) => self.kind.as_deref().map(Kind::record_schema),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,7 +202,8 @@ impl PartialEq for Instance {
 pub struct ScheduledValidation {
     instance: Instance,
     ticket: RunTicket,
-    descriptor: Arc<Descriptor>,
+    descriptor: Arc<RunDescriptor>,
+    kind: Option<Arc<Kind>>,
 }
 
 /// The result of checking a loader reply against its dispatched descriptor.
@@ -207,8 +220,12 @@ pub(in crate::core) struct ValidatedRefresh {
 }
 
 impl ScheduledValidation {
-    pub(in crate::core) fn descriptor(&self) -> &Descriptor {
+    pub(in crate::core) fn descriptor(&self) -> &RunDescriptor {
         &self.descriptor
+    }
+
+    pub(in crate::core) fn kind(&self) -> Option<&Kind> {
+        self.kind.as_deref()
     }
 
     pub(in crate::core) fn seal(
@@ -354,7 +371,7 @@ pub enum RunDone {
         /// What the run asked to stream (`ctx.cli.stream`), if it did.
         stream: Option<StreamRequest>,
         /// What a stream's lines runs need of the run.
-        inputs: Box<RunInputs>,
+        inputs: Option<Box<RunInputs>>,
     },
     /// The engine had no place for the run.
     Busy { ticket: RunTicket },
@@ -394,12 +411,30 @@ pub struct LastGood {
     pub text: Arc<str>,
     pub bytes: usize,
     /// What the result is drawn by, and its hash.
-    pub descriptor: Arc<Descriptor>,
+    pub descriptor: Arc<RunDescriptor>,
     pub descriptor_hash: String,
+    pub kind: Option<ResultKind>,
     /// The event that started the run that made the result.
     pub event: Option<EventCursor>,
     /// The ring head that run could read up to.
     pub recent_through: Option<EventCursor>,
+}
+
+/// The wire identity and definition retained by a result, without its run's schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResultKind {
+    pub hash: String,
+    pub definition: KindDefinition,
+}
+
+impl LastGood {
+    fn retained_bytes(&self) -> usize {
+        self.bytes
+            + self
+                .kind
+                .as_ref()
+                .map_or(0, |kind| kind.hash.len() + kind.definition.as_str().len())
+    }
 }
 
 impl AsRef<str> for LastGood {
@@ -543,6 +578,7 @@ pub struct PanelAnnouncement {
     pub reference: String,
     pub policy: Option<RefreshPolicy>,
     pub manifest_hash: Option<String>,
+    pub kind: Option<PanelKind>,
     pub result: Option<AnnouncedResult>,
 }
 
@@ -722,7 +758,7 @@ enum LaunchKind {
 
 /// What a panel does when it is due, once its evaluation is runnable.
 struct Launch {
-    descriptor: Descriptor,
+    descriptor: RunDescriptor,
     kind: LaunchKind,
     /// The panel's `on_event` triggers with their schemas loaded; empty for any other policy.
     triggers: Arc<[CompiledTrigger]>,
@@ -742,7 +778,7 @@ struct Evaluation {
     /// change to it re-runs the panel; the approval and the last good result follow `hash`.
     input: Option<String>,
     reads: Vec<String>,
-    kind_hash: Option<String>,
+    fill: Option<Arc<Kind>>,
     approved: Option<Origin>,
     /// Current resolved parameters for rechecking a missing-kind fallback. Present only if
     /// everything we could resolve still matches the last approved dependent manifest.
@@ -777,7 +813,7 @@ impl Evaluation {
             hash: None,
             input: None,
             reads: Vec::new(),
-            kind_hash: None,
+            fill: None,
             approved: None,
             fallback_params: None,
             unapproved: Vec::new(),
@@ -796,7 +832,7 @@ impl Evaluation {
             hash: None,
             input: None,
             reads: Vec::new(),
-            kind_hash: None,
+            fill: None,
             approved: None,
             fallback_params: None,
             unapproved: Vec::new(),
@@ -976,7 +1012,7 @@ fn effective_input(
     Some(Arc::from(canonical_json(&json!({
         "revision": revision,
         "manifest": eval.hash,
-        "kind": eval.kind_hash,
+        "kind": eval.fill.as_ref().map(|kind| kind.kind_hash()),
         "params": manifest.params,
         "state": selection.map(|selection| &selection.state),
         "last": selection.and_then(|selection| selection.last.as_ref()),
@@ -1057,7 +1093,8 @@ struct SpaceSched {
 struct Ran {
     generation: u64,
     manifest_hash: String,
-    descriptor: Arc<Descriptor>,
+    descriptor: Arc<RunDescriptor>,
+    kind: Option<Arc<Kind>>,
     event: Option<EventCursor>,
     recent_through: Option<EventCursor>,
 }
@@ -1069,7 +1106,8 @@ struct RunSlot {
     /// The run's place in its priority, kept for an engine Busy push-back.
     stamp: u64,
     manifest_hash: String,
-    descriptor: Arc<Descriptor>,
+    descriptor: Arc<RunDescriptor>,
+    kind: Option<Arc<Kind>>,
     /// Whether [`SchedulerEffect::Cancel`] went out for it.
     withdrawn: bool,
     /// The event the run was admitted for, kept for a push-back.
@@ -1089,6 +1127,7 @@ impl RunSlot {
             generation: self.generation,
             manifest_hash: self.manifest_hash.clone(),
             descriptor: Arc::clone(&self.descriptor),
+            kind: self.kind.clone(),
             event: self.trigger.as_ref().map(|trigger| trigger.cursor),
             recent_through: self.recent_through,
         }
@@ -1205,20 +1244,29 @@ fn evaluate(
     };
     let policy = Some(resolved.panel_type.refresh.clone());
     let settings = settings_input(&sp.settings);
-    let panel_kinds = match resolve_panel_kinds(&resolved, &space.0, &trust.plugins, &lock, kinds) {
-        Ok(panel_kinds) => panel_kinds,
+    let (fill, reads) = resolved.panel_kinds(&space.0, &trust.plugins, &lock, kinds);
+    let panel_kinds = match reads {
+        Ok(reads) => PanelKinds {
+            filled: fill.clone(),
+            reads,
+        },
         Err(problem) => {
             let fallback_params = entry.approved_manifest.as_ref().and_then(|prior| {
                 prior.fallback_params(file, &resolved, settings, &trust.plugins, &lock, kinds)
             });
             let mut stopped = Evaluation::stopped(resolved.facts, policy, problem);
             stopped.fallback_params = fallback_params;
+            stopped.fill = fill;
             return stopped;
         }
     };
     let resolution = match resolve_params(&resolved.panel_type.params, &file.params, settings) {
         Ok(resolution) => resolution,
-        Err(problem) => return Evaluation::stopped(resolved.facts, policy, problem),
+        Err(problem) => {
+            let mut stopped = Evaluation::stopped(resolved.facts, policy, problem);
+            stopped.fill = fill;
+            return stopped;
+        }
     };
     let manifest = &resolved.plugin.manifest;
     let unusable = |why: String| {
@@ -1230,15 +1278,14 @@ fn evaluate(
             ),
         )
     };
-    let described = match (&resolved.panel_type.kind, &panel_kinds.filled) {
-        (Some(reference), Some(kind)) => {
-            kind_descriptor(&manifest.name, &resolved.panel_type_name, reference, kind)
-        }
-        _ => panel_descriptor(
+    let described = match &fill {
+        Some(kind) => Ok(kind_descriptor(&manifest.name, kind)),
+        None => panel_descriptor(
             &manifest.name,
             &resolved.panel_type_name,
             resolved.panel_type,
-        ),
+        )
+        .map(RunDescriptor::Registry),
     };
     let descriptor = match described {
         Ok(descriptor) => descriptor,
@@ -1274,12 +1321,7 @@ fn evaluate(
     let execution =
         ExecutionManifest::from_resolution(&space.0, &resolved, &resolution, &panel_kinds);
     let hash = execution.manifest_hash();
-    let kind_hash = panel_kinds
-        .filled
-        .as_ref()
-        .map(|kind| kind.kind_hash())
-        .map(str::to_owned);
-    let input = input_hash(&hash, kind_hash.as_deref());
+    let input = input_hash(&hash, fill.as_ref().map(|kind| kind.kind_hash()));
     let reads = panel_kinds
         .reads
         .iter()
@@ -1303,7 +1345,7 @@ fn evaluate(
         hash: Some(hash),
         input: Some(input),
         reads,
-        kind_hash,
+        fill,
         approved,
         fallback_params: None,
         problem,
@@ -1392,13 +1434,13 @@ fn evaluate_events(file: &PluginPanelFile) -> Evaluation {
         hash: Some(events_params_digest(&resolution.json)),
         input: Some(events_params_digest(&resolution.json)),
         reads: Vec::new(),
-        kind_hash: None,
+        fill: None,
         approved: None,
         fallback_params: None,
         unapproved: Vec::new(),
         problem: None,
         launch: Some(Launch {
-            descriptor,
+            descriptor: RunDescriptor::Registry(descriptor),
             kind: LaunchKind::Projection {
                 keep: usize::try_from(keep).unwrap_or(usize::MAX),
                 patterns: Arc::from(patterns.clone()),
@@ -2513,6 +2555,7 @@ impl Scheduler {
         // The withdrawals go out before the read, so every run of the space that hasn't
         // started is fenced before the read can begin.
         self.withdraw_space(space);
+        self.note_space(space);
         if read {
             self.effects.push(SchedulerEffect::ReadSpaceFile {
                 space: space.clone(),
@@ -3037,6 +3080,28 @@ impl Scheduler {
         self.announced.get(space).unwrap_or(&NO_ANNOUNCEMENTS)
     }
 
+    /// Retained shared results take priority over active fills. This reflects the space's
+    /// actual panels, not what fit in a connection's last list frame.
+    pub fn kind_definition(&self, space: &SpaceId, hash: &str) -> Option<&KindDefinition> {
+        let sp = self.spaces.get(space)?;
+        sp.panels
+            .values()
+            .filter_map(|panel| {
+                let good = panel.last_good.as_ref()?;
+                let kind = good.kind.as_ref().filter(|kind| kind.hash == hash)?;
+                Some((good.result_id, &kind.definition))
+            })
+            .max_by_key(|(id, _)| *id)
+            .map(|(_, definition)| definition)
+            .or_else(|| {
+                sp.panels.values().find_map(|panel| {
+                    active_fill(sp, panel)
+                        .filter(|kind| kind.kind_hash() == hash)
+                        .map(Kind::raw_definition)
+                })
+            })
+    }
+
     /// The spaces whose announcements changed since the last call.
     pub fn take_wire_changes(&mut self) -> Vec<SpaceId> {
         std::mem::take(&mut self.wire_changed).into_iter().collect()
@@ -3139,7 +3204,12 @@ impl Scheduler {
             .map(|sp| {
                 sp.panels
                     .iter()
-                    .map(|(id, panel)| (id.clone(), announcement_of(id, panel)))
+                    .map(|(id, panel)| {
+                        (
+                            id.clone(),
+                            announcement_of(id, panel, active_fill(sp, panel)),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -3537,7 +3607,10 @@ impl Scheduler {
                 .and_then(|eval| eval.launch.as_ref())
                 .and_then(|launch| match &launch.kind {
                     LaunchKind::Projection { patterns, keep } => {
-                        Some((launch.descriptor.clone(), Arc::clone(patterns), *keep))
+                        let RunDescriptor::Registry(descriptor) = &launch.descriptor else {
+                            return None;
+                        };
+                        Some((descriptor.clone(), Arc::clone(patterns), *keep))
                     }
                     LaunchKind::Loader { .. } => None,
                 })
@@ -3707,6 +3780,7 @@ impl Scheduler {
         };
         let manifest_hash = eval.hash.clone().unwrap_or_default();
         let descriptor = Arc::new(launch.descriptor.clone());
+        let kind = eval.fill.clone();
         let loader = Arc::clone(loader);
         let params = params_json.clone();
         let allowed_cli = allowed_cli.clone();
@@ -3730,6 +3804,7 @@ impl Scheduler {
                 instance: selection.instance.clone(),
                 ticket,
                 descriptor: Arc::clone(&descriptor),
+                kind: kind.clone(),
             },
         });
         let order = RunOrder {
@@ -3742,6 +3817,7 @@ impl Scheduler {
             params,
             allowed_cli,
             descriptor: (*descriptor).clone(),
+            kind: kind.clone(),
             trigger: trigger.clone().map(Box::new),
             declared,
             recent_through,
@@ -3760,6 +3836,7 @@ impl Scheduler {
                 stamp,
                 manifest_hash,
                 descriptor,
+                kind,
                 withdrawn: false,
                 trigger,
                 recent_through,
@@ -4021,7 +4098,7 @@ impl Scheduler {
             });
         let topic = event.as_ref().map(|event| event.topic);
         let prepared = if slot.key.audience == Audience::Shared {
-            let Some(evict) = self.plan_shared_result(key, good.bytes) else {
+            let Some(evict) = self.plan_shared_result(key, good.retained_bytes()) else {
                 return false;
             };
             let Ok(prepared) = prepare_refresh(&mut self.spaces, slot, event, now, publication)
@@ -4036,7 +4113,8 @@ impl Scheduler {
             else {
                 return false;
             };
-            let Some(admission) = selection.cache.prepare(
+            let retained_bytes = good.retained_bytes();
+            let Some(admission) = selection.cache.prepare_sized(
                 key.0.clone(),
                 key.1.clone(),
                 input.to_string(),
@@ -4050,6 +4128,7 @@ impl Scheduler {
                     },
                     value: good,
                 },
+                retained_bytes,
             ) else {
                 return false;
             };
@@ -4129,7 +4208,7 @@ impl Scheduler {
         let mut result = result;
         if result.outcome != RunOutcome::Failed {
             let mut good = last_good(&ran, &result, now);
-            if let Some(evict) = self.plan_shared_result(key, good.bytes) {
+            if let Some(evict) = self.plan_shared_result(key, good.retained_bytes()) {
                 if let Some(id) = checked_id(&mut self.next_result_id) {
                     good.result_id = id;
                     self.keep_shared_result(key, good, evict);
@@ -4190,7 +4269,8 @@ impl Scheduler {
             let ran = Ran {
                 generation: order.generation,
                 manifest_hash,
-                descriptor: Arc::new(order.descriptor.clone()),
+                descriptor: Arc::new(RunDescriptor::Registry(order.descriptor.clone())),
+                kind: None,
                 event: order.trigger,
                 recent_through: through,
             };
@@ -4222,7 +4302,7 @@ impl Scheduler {
                     (space != &key.0 || id != &key.1)
                         .then_some(panel.last_good.as_ref())
                         .flatten()
-                        .map(|good| (good.finished_at, space, id, good.bytes))
+                        .map(|good| (good.finished_at, space, id, good.retained_bytes()))
                 })
             })
         };
@@ -4488,8 +4568,12 @@ fn last_good(ran: &Ran, result: &ScheduledResult, now: Millis) -> LastGood {
         errors: result.errors,
         bytes: text.len(),
         text,
-        descriptor_hash: descriptor_hash(&ran.descriptor),
+        descriptor_hash: ran.descriptor.hash(),
         descriptor: Arc::clone(&ran.descriptor),
+        kind: ran.kind.as_deref().map(|kind| ResultKind {
+            hash: kind.kind_hash().to_owned(),
+            definition: kind.raw_definition().clone(),
+        }),
         event: ran.event,
         recent_through: ran.recent_through,
     }
@@ -4647,7 +4731,17 @@ fn manifest_of(panel: &PanelSched) -> Result<(&Evaluation, &ExecutionManifest, &
     }
 }
 
-fn announcement_of(id: &str, panel: &PanelSched) -> PanelAnnouncement {
+fn active_fill<'a>(space: &SpaceSched, panel: &'a PanelSched) -> Option<&'a Kind> {
+    if !space.inputs_current()
+        || matches!(space.settings.state, SlotState::Unusable(_))
+        || matches!(space.lock.state, SlotState::Unusable(_))
+    {
+        return None;
+    }
+    panel.eval.as_ref()?.fill.as_deref()
+}
+
+fn announcement_of(id: &str, panel: &PanelSched, fill: Option<&Kind>) -> PanelAnnouncement {
     let eval = panel.eval.as_ref().filter(|eval| !eval.pending);
     let state = eval.map_or(PanelState::Validating, |eval| wire_state(eval, panel));
     let failed_last = panel
@@ -4669,12 +4763,11 @@ fn announcement_of(id: &str, panel: &PanelSched) -> PanelAnnouncement {
         result_id: good.result_id,
         generation: good.generation,
         descriptor_hash: good.descriptor_hash.clone(),
-        record_type: good.descriptor.record_type.name().to_owned(),
+        record_type: good.descriptor.name().to_owned(),
         bytes: good.bytes as u64,
         records: good.records.unwrap_or(0) as u64,
         errors: good.errors.unwrap_or(0) as u64,
-        records_capped: good.descriptor.record_type.is_table()
-            && good.records == Some(TABLE_RECORDS_MAX),
+        records_capped: good.descriptor.is_table() && good.records == Some(TABLE_RECORDS_MAX),
         as_of_unix_ms: good.as_of_unix_ms,
         finished_unix_ms: good.finished_unix_ms,
         failed: eval.is_some_and(is_kind_missing)
@@ -4692,6 +4785,10 @@ fn announcement_of(id: &str, panel: &PanelSched) -> PanelAnnouncement {
         manifest_hash: eval
             .filter(|eval| eval.facts.availability != Some(Availability::BuiltIn))
             .and_then(|eval| eval.hash.clone()),
+        kind: fill.map(|kind| PanelKind {
+            id: kind.id().to_string(),
+            hash: kind.kind_hash().to_owned(),
+        }),
         result,
     }
 }

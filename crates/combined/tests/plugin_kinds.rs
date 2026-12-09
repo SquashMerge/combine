@@ -9,8 +9,7 @@ use combined::core::{
     ProblemCode, SettingsInput,
 };
 use combined::model::{
-    parse_plugin_manifest, ApprovedPlugin, KindRef, ParamSchema, PluginInstall, PluginRef, Release,
-    Scope,
+    parse_plugin_manifest, ApprovedPlugin, ParamSchema, PluginInstall, PluginRef, Release, Scope,
 };
 use combined::ports::LoadedPlugin;
 
@@ -602,8 +601,9 @@ fn a_registry_kind_gets_a_descriptor_with_its_record_type_and_paging() {
     ];
     let index = indexed(&plugins);
     let kind = index.plugin_kind(&"a".repeat(64), "list").unwrap();
-    let reference = KindRef::parse("acme@1/list").unwrap();
-    let descriptor = kind_descriptor("jira", "p", &reference, &kind).unwrap();
+    let combined::core::RunDescriptor::Registry(descriptor) = kind_descriptor("jira", &kind) else {
+        panic!("expected a registry descriptor");
+    };
     let paging = kind.paging().cloned();
     assert!(paging.is_some());
     assert_eq!(
@@ -614,8 +614,7 @@ fn a_registry_kind_gets_a_descriptor_with_its_record_type_and_paging() {
 }
 
 #[test]
-fn an_own_record_schema_kind_gets_the_refusal_text() {
-    let reference = KindRef::parse("acme@1/own").unwrap();
+fn an_own_record_schema_kind_gets_its_own_descriptor() {
     let mut plugin = acme('a', &setter("selected_issue", r#"{"type":"object"}"#));
     if let Ok(approved) = &mut plugin.approved {
         Arc::make_mut(approved)
@@ -624,9 +623,8 @@ fn an_own_record_schema_kind_gets_the_refusal_text() {
     }
     let index = indexed(&[plugin]);
     let kind = index.plugin_kind(&"a".repeat(64), "own").unwrap();
-    let error = kind_descriptor("jira", "p", &reference, &kind).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "panel: panels.p fills acme@1/own, which has its own record schema; this release runs only panels whose kind names a registry record type"
-    );
+    let descriptor = kind_descriptor("jira", &kind);
+    assert_eq!(descriptor.name(), "acme/own@1");
+    assert!(descriptor.is_table());
+    assert!(matches!(descriptor, combined::core::RunDescriptor::Own(_)));
 }

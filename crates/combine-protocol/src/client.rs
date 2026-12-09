@@ -191,6 +191,13 @@ pub struct GetPanelResult {
     pub result_id: u64,
 }
 
+/// Asks for an exact definition available in the connection's watched space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetKind {
+    pub request: RequestId,
+    pub hash: String,
+}
+
 /// Asks for the execution manifest of a plugin panel: what approving it would approve. The daemon
 /// answers `execution_manifest` carrying this `request`, or an `error` with `unknown_space`,
 /// `unknown_panel`, `invalid_request` (a space the connection doesn't watch, a panel that runs no
@@ -435,6 +442,7 @@ pub enum ClientMessage {
     SpawnTerminal(SpawnTerminal),
     GetPanel(GetPanel),
     GetPanelResult(GetPanelResult),
+    GetKind(GetKind),
     GetExecutionManifest(GetExecutionManifest),
     ApprovePanel(ApprovePanel),
     CreateAndPlace(CreateAndPlace),
@@ -481,6 +489,7 @@ impl ClientMessage {
             Self::SpawnTerminal(_) => "spawn_terminal",
             Self::GetPanel(_) => "get_panel",
             Self::GetPanelResult(_) => "get_panel_result",
+            Self::GetKind(_) => "get_kind",
             Self::GetExecutionManifest(_) => "get_execution_manifest",
             Self::ApprovePanel(_) => "approve_panel",
             Self::CreateAndPlace(_) => "create_and_place",

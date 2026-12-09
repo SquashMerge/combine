@@ -2,17 +2,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use super::descriptor::{ColumnType, Descriptor, XAxis};
+use super::descriptor::{ColumnType, Descriptor, OwnDescriptor, RunDescriptor, XAxis};
 use super::registry::{
     RecordType, RecordTypeRegistry, CHECK_STATES, ISSUE_STATES, PULL_REQUEST_STATES,
 };
-use super::schema::{child, valid_url, Schema, Violation};
+use super::schema::{child, valid_url, Schema, SchemaError, Violation};
 use super::time::{format_rfc3339_ms, parse_rfc3339, parse_rfc3339_ms};
+use crate::core::kinds::{Kind, KindRecord};
 use crate::core::panel_file::{clip_text, PANEL_ERROR_TEXT_MAX};
 use crate::core::scheduler::{
     RunOutcome, ScheduledResult, ScheduledValidation, ValidatedRefresh,
@@ -94,6 +95,49 @@ pub fn finish_run(
     descriptor: &Descriptor,
     run: &LoaderRun,
 ) -> RunReport {
+    finish_with(run, |text, finished, default| {
+        check_result_as_of(
+            registry,
+            Declaration::Registry(descriptor),
+            text,
+            finished,
+            default,
+        )
+    })
+}
+
+/// Reports the outcome of a scheduled loader against its admitted declaration.
+pub fn finish_scheduled_run(
+    registry: &RecordTypeRegistry,
+    descriptor: &RunDescriptor,
+    kind: Option<&Kind>,
+    run: &LoaderRun,
+) -> RunReport {
+    match descriptor {
+        RunDescriptor::Registry(descriptor) => finish_run(registry, descriptor, run),
+        RunDescriptor::Own(descriptor) => {
+            let Some(KindRecord::Own(schema)) = kind.map(Kind::record) else {
+                return finish_with(run, |_, _, _| {
+                    Err(root("the run has no admitted record schema".to_owned()))
+                });
+            };
+            finish_with(run, |text, finished, default| {
+                check_result_as_of(
+                    registry,
+                    Declaration::Own(descriptor, schema),
+                    text,
+                    finished,
+                    default,
+                )
+            })
+        }
+    }
+}
+
+fn finish_with(
+    run: &LoaderRun,
+    check: impl FnOnce(&str, u64, u64) -> Result<ValidResult, InvalidOutput>,
+) -> RunReport {
     let invalid = |summary: &str| {
         RunReport::Failed(RunFailure {
             code: RunErrorCode::InvalidOutput,
@@ -134,7 +178,7 @@ pub fn finish_run(
                 .trace
                 .sources_as_of_ms()
                 .map_or(run.finished_ms, |oldest| oldest.min(run.finished_ms));
-            match check_result_as_of(registry, descriptor, text, run.finished_ms, default_ms) {
+            match check(text, run.finished_ms, default_ms) {
                 Ok(valid) => RunReport::Valid(valid),
                 Err(refused) => RunReport::Failed(RunFailure {
                     code: RunErrorCode::InvalidOutput,
@@ -171,7 +215,7 @@ impl ScheduledValidation {
             )
         };
         let descriptor = self.descriptor();
-        let valid = match finish_run(registry, descriptor, run) {
+        let valid = match finish_scheduled_run(registry, descriptor, self.kind(), run) {
             RunReport::Failed(error) => return failed(error.code.as_str(), error.summary),
             RunReport::Valid(valid) => valid,
         };
@@ -191,9 +235,12 @@ impl ScheduledValidation {
         let as_of_unix_ms = parse_rfc3339_ms(&valid.as_of)
             .and_then(|ms| u64::try_from(ms).ok())
             .unwrap_or(run.finished_ms);
-        let topic = match descriptor.record_type {
-            RecordType::Issue => Some(RefreshedTopic::Issue),
-            RecordType::PullRequest => Some(RefreshedTopic::PullRequest),
+        let topic = match descriptor {
+            RunDescriptor::Registry(descriptor) => match descriptor.record_type {
+                RecordType::Issue => Some(RefreshedTopic::Issue),
+                RecordType::PullRequest => Some(RefreshedTopic::PullRequest),
+                _ => None,
+            },
             _ => None,
         };
         let count = valid.records.len();
@@ -242,15 +289,23 @@ pub fn check_result_records(
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Ok(());
     };
-    let records = match &value {
+    validate_records(schema, record_type, &value)
+}
+
+fn validate_records(
+    schema: &Schema,
+    record_type: &str,
+    value: &Value,
+) -> Result<(), InvalidOutput> {
+    let records = match value {
         Value::Array(records) => records,
         Value::Object(envelope)
             if envelope.get("type").and_then(Value::as_str) == Some(record_type) =>
         {
-            match envelope.get("records") {
-                Some(Value::Array(records)) => records,
-                _ => return Ok(()),
-            }
+            let Some(Value::Array(records)) = envelope.get("records") else {
+                return Ok(());
+            };
+            records
         }
         _ => return Ok(()),
     };
@@ -617,7 +672,31 @@ pub fn check_result(
     text: &str,
     finished_ms: u64,
 ) -> Result<ValidResult, InvalidOutput> {
-    check_result_as_of(registry, descriptor, text, finished_ms, finished_ms)
+    check_result_as_of(
+        registry,
+        Declaration::Registry(descriptor),
+        text,
+        finished_ms,
+        finished_ms,
+    )
+}
+
+enum Declaration<'a> {
+    Registry(&'a Descriptor),
+    Own(&'a OwnDescriptor, &'a Schema),
+}
+
+fn own_envelope(registry: &RecordTypeRegistry) -> Result<&'static Schema, InvalidOutput> {
+    const OWN_TYPE_MAX_BYTES: usize = 75;
+    static ENVELOPE: OnceLock<Result<Schema, SchemaError>> = OnceLock::new();
+    ENVELOPE
+        .get_or_init(|| {
+            let mut schema = registry.envelope().json().clone();
+            schema["properties"]["type"]["maxLength"] = OWN_TYPE_MAX_BYTES.into();
+            Schema::from_value(schema)
+        })
+        .as_ref()
+        .map_err(|_| root("the own record envelope could not be loaded".to_owned()))
 }
 
 /// [`check_result`] with the `as_of` a result gets when the loader names none: `default_ms`,
@@ -625,7 +704,7 @@ pub fn check_result(
 /// `finished_ms`.
 fn check_result_as_of(
     registry: &RecordTypeRegistry,
-    descriptor: &Descriptor,
+    declaration: Declaration<'_>,
     text: &str,
     finished_ms: u64,
     default_ms: u64,
@@ -644,11 +723,23 @@ fn check_result_as_of(
     let value: Value = serde_json::from_str(text).map_err(|_| {
         lone_surrogate(text).unwrap_or_else(|| root("the result isn't valid JSON".to_owned()))
     })?;
+    let (declared, paged, registry_descriptor) = match declaration {
+        Declaration::Registry(descriptor) => (
+            descriptor.record_type.name(),
+            descriptor.paging.is_some(),
+            Some(descriptor),
+        ),
+        Declaration::Own(descriptor, schema) => {
+            // Keep the isolate's ordering even when the engine hands back unchecked text.
+            validate_records(schema, descriptor.name(), &value)?;
+            (descriptor.name(), descriptor.paging().is_some(), None)
+        }
+    };
 
     let default_as_of = format_rfc3339_ms(default_ms);
     let (records, page, as_of, errors) = match value {
         Value::Array(records) => {
-            if descriptor.paging.is_some() {
+            if paged {
                 return Err(root(
                     "a bare array of records is allowed only without paging: return {type, records, page}"
                         .to_owned(),
@@ -657,21 +748,22 @@ fn check_result_as_of(
             (records, None, default_as_of, Vec::new())
         }
         Value::Object(_) => {
-            registry
-                .envelope()
-                .validate(&value)
-                .map_err(envelope_violation)?;
+            let schema = if registry_descriptor.is_none() {
+                own_envelope(registry)?
+            } else {
+                registry.envelope()
+            };
+            schema.validate(&value).map_err(envelope_violation)?;
             let Value::Object(mut envelope) = value else {
                 unreachable!("the arm matched an object")
             };
-            let declared = descriptor.record_type.name();
             if envelope.get("type").and_then(Value::as_str) != Some(declared) {
                 return Err(envelope_violation(at(
                     "/type",
                     &format!("must be the declared record type, {declared}"),
                 )));
             }
-            match (descriptor.paging.is_some(), envelope.contains_key("page")) {
+            match (paged, envelope.contains_key("page")) {
                 (true, false) => {
                     return Err(envelope_violation(at(
                         "/page",
@@ -717,7 +809,8 @@ fn check_result_as_of(
         }
     };
 
-    if descriptor.record_type.is_table() && records.len() > TABLE_RECORDS_MAX {
+    let record_type = registry_descriptor.map(|descriptor| descriptor.record_type);
+    if record_type.is_none_or(RecordType::is_table) && records.len() > TABLE_RECORDS_MAX {
         return Err(envelope_violation(at(
             "/records",
             &format!(
@@ -727,7 +820,7 @@ fn check_result_as_of(
         )));
     }
 
-    if descriptor.record_type == RecordType::Series && records.len() > SERIES_POINTS_MAX {
+    if record_type == Some(RecordType::Series) && records.len() > SERIES_POINTS_MAX {
         return Err(envelope_violation(at(
             "/records",
             &format!(
@@ -737,9 +830,18 @@ fn check_result_as_of(
         )));
     }
 
-    let mut seen = Seen::default();
-    for (index, record) in records.iter().enumerate() {
-        check_record(registry, descriptor, index, record, &mut seen)?;
+    match registry_descriptor {
+        Some(descriptor) => {
+            let mut seen = Seen::default();
+            for (index, record) in records.iter().enumerate() {
+                check_record(registry, descriptor, index, record, &mut seen)?;
+            }
+        }
+        None => {
+            for (index, record) in records.iter().enumerate() {
+                check_record_size(index, record)?;
+            }
+        }
     }
     Ok(ValidResult {
         records,
@@ -758,13 +860,7 @@ struct Seen {
     points: HashSet<(String, String)>,
 }
 
-fn check_record(
-    registry: &RecordTypeRegistry,
-    descriptor: &Descriptor,
-    index: usize,
-    record: &Value,
-    seen: &mut Seen,
-) -> Result<(), InvalidOutput> {
+fn check_record_size(index: usize, record: &Value) -> Result<(), InvalidOutput> {
     let size = serde_json::to_string(record).map_or(0, |text| text.len());
     if size > RECORD_MAX_BYTES {
         return Err(InvalidOutput {
@@ -775,6 +871,17 @@ fn check_record(
             ),
         });
     }
+    Ok(())
+}
+
+fn check_record(
+    registry: &RecordTypeRegistry,
+    descriptor: &Descriptor,
+    index: usize,
+    record: &Value,
+    seen: &mut Seen,
+) -> Result<(), InvalidOutput> {
+    check_record_size(index, record)?;
     let record_type = descriptor.record_type;
     registry
         .schema(record_type)

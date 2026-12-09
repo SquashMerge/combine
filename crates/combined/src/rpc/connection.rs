@@ -199,6 +199,9 @@ fn write_one<W: Write>(out: &mut W, message: &DaemonMessage) -> Result<(), Write
                 DaemonMessage::PanelResult(result) => {
                     ("the result".to_string(), Some(result.request))
                 }
+                DaemonMessage::Kind(kind) => {
+                    ("the kind definition".to_string(), Some(kind.request))
+                }
                 DaemonMessage::ExecutionManifest(manifest) => {
                     ("the execution manifest".to_string(), Some(manifest.request))
                 }
@@ -343,6 +346,7 @@ mod tests {
             panel: "p".to_string(),
             result_id: 1,
             descriptor_hash: "h".to_string(),
+            kind_hash: None,
             descriptor: ResultDescriptor {
                 record_type: "combine/log@1".to_string(),
                 columns: None,

@@ -512,6 +512,13 @@ impl Core {
                 Some(get.request),
                 None,
             ),
+            ClientMessage::GetKind(get) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                UNEXPECTED_PANEL,
+                Some(get.request),
+                None,
+            ),
             ClientMessage::GetExecutionManifest(get) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

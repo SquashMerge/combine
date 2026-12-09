@@ -80,6 +80,20 @@ impl Rig {
     /// `acme` with its `list` kind as `list`, and `jira` with a panel `fills` that fills
     /// `acme@1/list` and a panel `follows` that follows it, both in the space `/work/p`.
     fn new(list: &str) -> Rig {
+        Self::holding(list, RESULTS_MAX_BYTES)
+    }
+
+    fn holding(list: &str, results_max_bytes: usize) -> Rig {
+        let mut rig = Self::loading(list, results_max_bytes);
+        for file in [SpaceFile::Settings, SpaceFile::Lock] {
+            rig.sched
+                .apply_space_file(&rig.space, file, stored(None), Millis(NOW), WALL);
+        }
+        rig.step();
+        rig
+    }
+
+    fn loading(list: &str, results_max_bytes: usize) -> Rig {
         let trust = FixedHostTrust::new();
         trust.install(
             Scope::Host,
@@ -104,7 +118,7 @@ impl Rig {
                     host_permits: 4,
                     space_permits: 4,
                     queue_max: QUEUE_MAX,
-                    results_max_bytes: RESULTS_MAX_BYTES,
+                    results_max_bytes,
                 },
                 timing: SchedulerTiming {
                     busy_retry_ms: 1_000,
@@ -117,10 +131,6 @@ impl Rig {
         };
         rig.sync();
         rig.sched.add_space(&space);
-        for file in [SpaceFile::Settings, SpaceFile::Lock] {
-            rig.sched
-                .apply_space_file(&space, file, stored(None), Millis(NOW), WALL);
-        }
         rig.step();
         rig
     }
@@ -216,6 +226,326 @@ impl Rig {
     fn generation(&self, id: &str) -> u64 {
         self.status(id).run.unwrap().generation
     }
+}
+
+fn kind_hash(id: &str, major: u32, text: &str) -> String {
+    combined::core::parse_kind(
+        combined::model::KindId::parse(id).unwrap(),
+        major,
+        text.as_bytes(),
+    )
+    .unwrap()
+    .kind_hash()
+    .to_owned()
+}
+
+#[test]
+fn only_settled_active_fills_are_current_lookup_sources() {
+    let list = base_list();
+    let hash = kind_hash("acme/list", 1, &list);
+    let mut rig = Rig::new(&list);
+    rig.panels(&[("p", "jira@2/follows"), ("plain", "acme@1/issues")]);
+    assert!(
+        rig.sched.kind_definition(&rig.space, &hash).is_none(),
+        "a followed-only kind is not current"
+    );
+    assert!(rig.sched.announcements(&rig.space)["plain"].kind.is_none());
+    rig.panels(&[("p", "jira@2/fills")]);
+    let fills = |rig: &Rig| {
+        rig.sched
+            .kind_definition(&rig.space, &hash)
+            .map(|d| d.as_str().to_owned())
+    };
+    assert_eq!(rig.status("p").state, PanelState::Untrusted);
+    assert_eq!(fills(&rig).as_deref(), Some(list.as_str()));
+    assert!(rig
+        .sched
+        .kind_definition(&SpaceId("/work/other".to_owned()), &hash)
+        .is_none());
+
+    for file in [SpaceFile::Settings, SpaceFile::Lock] {
+        rig.sched.take_wire_changes();
+        rig.sched.space_file_changed(&rig.space, file);
+        assert!(rig.sched.announcements(&rig.space)["p"].kind.is_none());
+        assert_eq!(fills(&rig), None);
+        assert_eq!(rig.sched.take_wire_changes(), [rig.space.clone()]);
+        rig.sched.apply_space_file(
+            &rig.space,
+            file,
+            stored(Some("not JSON")),
+            Millis(NOW),
+            WALL,
+        );
+        assert!(rig.sched.announcements(&rig.space)["p"].kind.is_none());
+        assert_eq!(fills(&rig), None);
+        rig.sched
+            .apply_space_file(&rig.space, file, stored(None), Millis(NOW), WALL);
+        assert_eq!(fills(&rig).as_deref(), Some(list.as_str()));
+    }
+    rig.panels(&[]);
+    assert_eq!(fills(&rig), None);
+}
+
+#[test]
+fn an_initial_fill_is_not_advertised_until_both_inputs_load() {
+    let list = base_list();
+    let hash = kind_hash("acme/list", 1, &list);
+    let mut rig = Rig::loading(&list, RESULTS_MAX_BYTES);
+    rig.panels(&[("p", "jira@2/fills")]);
+    for file in [SpaceFile::Settings, SpaceFile::Lock] {
+        let announcement = &rig.sched.announcements(&rig.space)["p"];
+        assert_eq!(announcement.state, PanelState::Validating);
+        assert!(announcement.kind.is_none());
+        assert!(rig.sched.kind_definition(&rig.space, &hash).is_none());
+        rig.sched
+            .apply_space_file(&rig.space, file, stored(None), Millis(NOW), WALL);
+    }
+    let announcement = &rig.sched.announcements(&rig.space)["p"];
+    assert_eq!(announcement.state, PanelState::Untrusted);
+    assert_eq!(announcement.kind.as_ref().unwrap().hash, hash);
+    assert_eq!(
+        rig.sched
+            .kind_definition(&rig.space, &hash)
+            .unwrap()
+            .as_str(),
+        list
+    );
+}
+
+#[test]
+fn rejected_fills_neither_advertise_nor_serve_a_definition() {
+    let list = base_list();
+    let hash = kind_hash("acme/list", 1, &list);
+    let mut rig = Rig::new(&list);
+    let absent = |rig: &Rig, code: ProblemCode| {
+        let p = &rig.sched.announcements(&rig.space)["p"];
+        assert_eq!(p.state, PanelState::Failed);
+        assert_eq!(p.error.as_ref().unwrap().0, code.as_str());
+        assert!(p.kind.is_none());
+        assert!(rig.sched.kind_definition(&rig.space, &hash).is_none());
+    };
+    rig.panels(&[("p", "jira@2/no-such-type")]);
+    absent(&rig, ProblemCode::UnknownPanelType);
+    rig.panels(&[("p", "jira@1/fills")]);
+    absent(&rig, ProblemCode::PluginWrongMajor);
+    rig.panels(&[("p", "jira@2/fills")]);
+    assert_eq!(
+        rig.sched.announcements(&rig.space)["p"]
+            .kind
+            .as_ref()
+            .unwrap()
+            .hash,
+        hash
+    );
+    let bad_lock = |name, release| {
+        format!(
+            r#"{{"version":1,"plugins":{{"{name}":{{"release":"{release}","hash":"{}"}}}}}}"#,
+            "0".repeat(64)
+        )
+    };
+    for (name, release, code) in [
+        ("jira", "2.0.0", ProblemCode::LockfileMismatch),
+        ("acme", "1.0.0", ProblemCode::KindMissing),
+    ] {
+        rig.sched.apply_space_file(
+            &rig.space,
+            SpaceFile::Lock,
+            stored(Some(&bad_lock(name, release))),
+            Millis(NOW),
+            WALL,
+        );
+        absent(&rig, code);
+    }
+    rig.sched
+        .apply_space_file(&rig.space, SpaceFile::Lock, stored(None), Millis(NOW), WALL);
+    let jira = rig
+        .trust
+        .current()
+        .plugins
+        .iter()
+        .find(|p| p.install.name == "jira")
+        .unwrap()
+        .install
+        .hash
+        .clone();
+    rig.trust.break_plugin(&jira, "unreadable approved copy");
+    rig.sync();
+    absent(&rig, ProblemCode::PluginUnavailable);
+
+    rig.trust.install(
+        Scope::Host,
+        &[
+            ("plugin.json", JIRA),
+            ("l.js", LOADER),
+            ("kinds/detail.json", DETAIL),
+        ],
+    );
+    rig.trust.uninstall(&Scope::Host, "acme");
+    rig.sync();
+    absent(&rig, ProblemCode::KindMissing);
+    let no_list = ACME.replace(r#","kinds":["list"]"#, "");
+    rig.trust
+        .install(Scope::Host, &[("plugin.json", &no_list), ("l.js", LOADER)]);
+    rig.sync();
+    absent(&rig, ProblemCode::KindMissing);
+    rig.reinstall_acme(&list);
+    assert_eq!(
+        rig.sched
+            .kind_definition(&rig.space, &hash)
+            .unwrap()
+            .as_str(),
+        list
+    );
+}
+
+#[test]
+fn a_failed_follow_does_not_hide_an_accepted_fill() {
+    let mut rig = Rig::new(&base_list());
+    rig.trust.uninstall(&Scope::Host, "acme");
+    rig.sync();
+    rig.panels(&[("p", "jira@2/follows")]);
+    let hash = kind_hash("jira/detail", 2, DETAIL);
+    assert_eq!(
+        rig.status("p").problem.unwrap().code,
+        ProblemCode::KindMissing
+    );
+    let current = rig.sched.announcements(&rig.space)["p"]
+        .kind
+        .as_ref()
+        .unwrap();
+    assert_eq!(current.hash, hash);
+    assert_eq!(
+        rig.sched
+            .kind_definition(&rig.space, &hash)
+            .unwrap()
+            .as_str(),
+        DETAIL
+    );
+    assert!(rig.runs.is_empty());
+}
+
+#[test]
+fn invalid_parameters_do_not_hide_an_accepted_fill() {
+    let list = base_list();
+    let hash = kind_hash("acme/list", 1, &list);
+    let mut rig = Rig::new(&list);
+    rig.sched.set_panels(
+        &rig.space,
+        vec![PluginPanelEntry {
+            id: "p".to_owned(),
+            revision: 1,
+            file: PluginPanelFile {
+                reference: PluginRef::parse("jira@2/fills").unwrap(),
+                params: BTreeMap::from([("undeclared".to_owned(), serde_json::json!(1))]),
+            },
+            created_by: None,
+        }],
+        Millis(NOW),
+        WALL,
+    );
+    assert_eq!(
+        rig.status("p").problem.unwrap().code,
+        ProblemCode::InvalidParams
+    );
+    assert_eq!(
+        rig.sched.announcements(&rig.space)["p"]
+            .kind
+            .as_ref()
+            .unwrap()
+            .hash,
+        hash
+    );
+    rig.step();
+    assert!(rig.runs.is_empty());
+}
+
+#[test]
+fn a_definition_lookup_prefers_the_newest_retained_bytes_even_for_the_same_hash() {
+    let list = base_list();
+    let hash = kind_hash("acme/list", 1, &list);
+    let mut rig = Rig::new(&list);
+    rig.panels(&[("p", "jira@2/fills"), ("q", "jira@2/fills")]);
+    rig.approve_all();
+    rig.finish_runs();
+    let spaced = list.replace(r#""title":"List""#, r#""title" : "List""#);
+    assert_ne!(list, spaced);
+    assert_eq!(hash, kind_hash("acme/list", 1, &spaced));
+    rig.reinstall_acme(&format!("\t{spaced}\r\n"));
+    assert!(
+        rig.runs.is_empty(),
+        "a different spelling did not change the input hash"
+    );
+    assert_eq!(
+        rig.sched
+            .kind_definition(&rig.space, &hash)
+            .unwrap()
+            .as_str(),
+        list
+    );
+    rig.sched.refresh(&rig.space, "q", Millis(NOW)).unwrap();
+    rig.step();
+    rig.finish_runs();
+    assert_eq!(
+        rig.sched
+            .kind_definition(&rig.space, &hash)
+            .unwrap()
+            .as_str(),
+        spaced
+    );
+    rig.panels(&[("p", "jira@2/fills")]);
+    assert_eq!(
+        rig.sched
+            .kind_definition(&rig.space, &hash)
+            .unwrap()
+            .as_str(),
+        list
+    );
+}
+
+#[test]
+fn legacy_shared_admission_charges_exact_definition_and_hash_bytes() {
+    let list = base_list();
+    let charge = list.len() + 64 + 2;
+    for budget in [charge - 1, charge] {
+        let mut rig = Rig::holding(&list, budget);
+        rig.panels(&[("p", "jira@2/fills")]);
+        rig.approve_all();
+        rig.finish_runs();
+        let kept = rig.sched.last_good(&rig.space, "p");
+        assert_eq!(kept.is_some(), budget == charge);
+        if let Some(good) = kept {
+            assert_eq!(good.bytes, 2);
+            assert_eq!(good.kind.as_ref().unwrap().definition.as_str(), list);
+        }
+    }
+}
+
+#[test]
+fn last_owner_release_makes_an_obsolete_hash_unavailable() {
+    let list = base_list();
+    let initial_hash = kind_hash("acme/list", 1, &list);
+    let mut rig = Rig::holding(&list, 2 * (list.len() + 64 + 2));
+    rig.panels(&[("p", "jira@2/fills"), ("q", "jira@2/fills")]);
+    rig.approve_all();
+    rig.finish_runs();
+    assert!(rig.sched.last_good(&rig.space, "p").is_some());
+    assert!(rig.sched.last_good(&rig.space, "q").is_some());
+    rig.reinstall_acme(&list.replace("List", "Next"));
+    let mut runs = std::mem::take(&mut rig.runs);
+    assert_eq!(runs.len(), 2);
+    // Keep each replacement at the same charge as the initial result.
+    rig.sched
+        .apply_run(runs.remove(0).ticket, ok_result(), Millis(NOW));
+    assert!(rig
+        .sched
+        .kind_definition(&rig.space, &initial_hash)
+        .is_some());
+    rig.sched
+        .apply_run(runs.remove(0).ticket, ok_result(), Millis(NOW));
+    assert!(rig
+        .sched
+        .kind_definition(&rig.space, &initial_hash)
+        .is_none());
 }
 
 #[test]
@@ -324,6 +654,34 @@ fn a_view_only_change_to_a_filled_kind_reruns_without_approval() {
         status.run.unwrap().last_good.is_some(),
         "the last good result is kept"
     );
+}
+
+#[test]
+fn an_overtaken_kind_run_cannot_publish_its_own_or_the_new_fill_definition() {
+    let original = base_list();
+    let mut rig = Rig::running(&original, "p", "jira@2/fills");
+    let first = rig.sched.last_good(&rig.space, "p").unwrap().clone();
+    let intermediate = original.replace("List", "Intermediate");
+    rig.reinstall_acme(&intermediate);
+    let late = rig.runs.remove(0);
+
+    let newest = original.replace("List", "Newest");
+    rig.reinstall_acme(&newest);
+    let next = rig.runs.remove(0);
+    assert_ne!(
+        late.kind.as_ref().unwrap().kind_hash(),
+        next.kind.as_ref().unwrap().kind_hash()
+    );
+    rig.sched.apply_run(late.ticket, ok_result(), Millis(NOW));
+    assert_eq!(rig.sched.last_good(&rig.space, "p"), Some(&first));
+    assert!(rig
+        .sched
+        .kind_definition(&rig.space, late.kind.as_ref().unwrap().kind_hash())
+        .is_none());
+    rig.sched.apply_run(next.ticket, ok_result(), Millis(NOW));
+    let kept = rig.sched.last_good(&rig.space, "p").unwrap();
+    assert_eq!(kept.result_id, first.result_id + 1);
+    assert_eq!(kept.kind.as_ref().unwrap().definition.as_str(), newest);
 }
 
 #[test]

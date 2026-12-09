@@ -704,6 +704,33 @@ fn stream_attachment_marks_each_stream_message() {
 }
 
 #[test]
+fn kind_request_and_definition_round_trip() {
+    let request = RequestId(u64::MAX);
+    let get = ClientMessage::GetKind(GetKind {
+        request,
+        hash: s(HASH),
+    });
+    let bytes = control_frame(&format!(
+        r#"{{"type":"get_kind","request":18446744073709551615,"hash":"{HASH}"}}"#
+    ));
+    assert_eq!(get.encode().unwrap(), bytes);
+    assert_eq!(ClientMessage::decode(&bytes).unwrap(), (get, bytes.len()));
+
+    let definition = r#"{ "view" : {}, "title":"\u0041" }"#;
+    let reply = DaemonMessage::Kind(Kind {
+        request,
+        hash: s(HASH),
+        definition: KindDefinition::new(s(definition)).unwrap(),
+    });
+    let bytes = control_frame(&format!(
+        r#"{{"type":"kind","request":18446744073709551615,"hash":"{HASH}","definition":{definition}}}"#
+    ));
+    assert_eq!(reply.cursor(), None);
+    assert_eq!(reply.encode().unwrap(), bytes);
+    assert_eq!(DaemonMessage::decode(&bytes).unwrap(), (reply, bytes.len()));
+}
+
+#[test]
 fn json_whitespace_is_accepted() {
     let frame = control_frame(&format!(
         " \n{{ \"type\" : \"hello\" , \"protocol_version\" : {PROTOCOL_VERSION} }}\r\n\t"

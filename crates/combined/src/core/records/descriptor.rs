@@ -80,6 +80,60 @@ pub struct Descriptor {
     pub plugin: Option<String>,
 }
 
+/// A scheduled loader's checked descriptor. Static files, MCP and `onLines` use only
+/// the registry descriptor; a kind's own type can be admitted only through resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunDescriptor {
+    Registry(Descriptor),
+    Own(OwnDescriptor),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnDescriptor {
+    name: String,
+    paging: Option<Paging>,
+}
+
+impl RunDescriptor {
+    pub(crate) fn own(name: String, paging: Option<Paging>) -> Self {
+        Self::Own(OwnDescriptor { name, paging })
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Registry(descriptor) => descriptor.record_type.name(),
+            Self::Own(descriptor) => descriptor.name(),
+        }
+    }
+
+    pub fn is_table(&self) -> bool {
+        match self {
+            Self::Registry(descriptor) => descriptor.record_type.is_table(),
+            Self::Own(_) => true,
+        }
+    }
+
+    pub fn hash(&self) -> String {
+        match self {
+            Self::Registry(descriptor) => descriptor_hash(descriptor),
+            Self::Own(descriptor) => ContentHash(
+                Sha256::digest(descriptor_json("null", descriptor.name(), "null")).into(),
+            )
+            .to_hex(),
+        }
+    }
+}
+
+impl OwnDescriptor {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn paging(&self) -> Option<&Paging> {
+        self.paging.as_ref()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnSpec<'a> {
     pub id: &'a str,
@@ -227,9 +281,13 @@ pub fn descriptor_canonical(descriptor: &Descriptor) -> String {
         Some(XAxis::Category) => "\"category\"",
         None => "null",
     };
+    descriptor_json(&columns, descriptor.record_type.name(), x_axis)
+}
+
+fn descriptor_json(columns: &str, name: &str, x_axis: &str) -> String {
     format!(
         "{{\"columns\":{columns},\"record_type\":{},\"x_axis\":{x_axis}}}",
-        json_text(descriptor.record_type.name())
+        json_text(name)
     )
 }
 

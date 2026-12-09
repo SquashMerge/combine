@@ -159,6 +159,7 @@ impl IpcTerminalEvent {
             | DaemonMessage::Panels(_)
             | DaemonMessage::Panel(_)
             | DaemonMessage::PanelResult(_)
+            | DaemonMessage::Kind(_)
             | DaemonMessage::PanelResultAppend(_)
             | DaemonMessage::ExecutionManifest(_)
             | DaemonMessage::PanelApproved(_)
@@ -1306,6 +1307,7 @@ mod tests {
             json!({
                 "type": "panel_result", "request": 21, "space": space, "panel": "issues",
                 "result_id": 7, "descriptor_hash": "0".repeat(64),
+                "kind_hash": null,
                 "descriptor": { "record_type": "combine/log@1", "columns": null, "x_axis": null },
                 "result": { "type": "combine/log@1", "records": [] },
                 "appended": 0, "lines_dropped": 0

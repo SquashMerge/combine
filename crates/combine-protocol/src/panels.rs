@@ -3,7 +3,8 @@
 //!
 //! Panel and space IDs are opaque strings the daemon validates, not the codec.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
 use crate::results::ResultAnnouncement;
 
@@ -118,6 +119,29 @@ pub struct PanelRefresh {
     pub interval_secs: Option<u32>,
 }
 
+/// The active fill, independent of the kind that produced the last good result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelKind {
+    pub id: String,
+    pub hash: String,
+}
+
+fn optional_panel_kind<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PanelKind>, D::Error> {
+    let Some(raw) = Option::<Box<RawValue>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if !raw.get().starts_with('{') {
+        return Err(serde::de::Error::custom(
+            "a panel kind must be a JSON object or null",
+        ));
+    }
+    serde_json::from_str(raw.get())
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 /// What a plugin panel adds to its `panels` entry. `reference` is
 /// `<plugin>@<major>/<panel type>`. `refresh` and `manifest_hash` are `null`
 /// until the daemon has read the panel's plugin, and `announcement` is `null`
@@ -125,6 +149,8 @@ pub struct PanelRefresh {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginPanel {
     pub reference: String,
+    #[serde(deserialize_with = "optional_panel_kind")]
+    pub kind: Option<PanelKind>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub refresh: Option<PanelRefresh>,
     #[serde(deserialize_with = "Deserialize::deserialize")]

@@ -11,11 +11,11 @@ use sha2::{Digest, Sha256};
 use super::event_delivery::{PATTERNS_MAX, PATTERN_MAX_BYTES};
 use super::event_triggers::check_on_event;
 use super::kinds::{Kind, KindRecord};
-use super::records::{ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry};
+use super::records::{ColumnSpec, Descriptor, DescriptorSpec, RecordTypeRegistry, RunDescriptor};
 use super::trust::{Problem, ProblemCode};
 use crate::model::{
-    ApprovedPlugin, ContentHash, KindRef, LockEntry, ManifestError, ManifestErrorKind, PanelType,
-    ParamKind, ParamProperty, ParamSchema, PluginInstall, PluginLock, PluginManifest, PluginRef,
+    ApprovedPlugin, ContentHash, LockEntry, ManifestError, ManifestErrorKind, PanelType, ParamKind,
+    ParamProperty, ParamSchema, PluginInstall, PluginLock, PluginManifest, PluginRef,
     RefreshPolicy, Release, Scope, EVENTS_KEEP_DEFAULT, EVENTS_KEEP_MAX,
 };
 use crate::ports::LoadedPlugin;
@@ -118,23 +118,15 @@ pub fn panel_descriptor(
     .map_err(|refusal| shape(&refusal.message()))
 }
 
-/// The descriptor of a panel type that fills `kind`, which `reference` names: the kind's record
-/// type and paging. A kind with its own record schema has none in this release.
-pub fn kind_descriptor(
-    plugin_name: &str,
-    panel_type: &str,
-    reference: &KindRef,
-    kind: &Kind,
-) -> Result<Descriptor, ManifestError> {
+/// The descriptor of a panel type that fills an accepted kind.
+pub fn kind_descriptor(plugin_name: &str, kind: &Kind) -> RunDescriptor {
     match kind.record() {
-        KindRecord::Registry(record_type) => Ok(Descriptor::of_kind(
+        KindRecord::Registry(record_type) => RunDescriptor::Registry(Descriptor::of_kind(
             *record_type,
             kind.paging().cloned(),
             Some(plugin_name),
         )),
-        KindRecord::Own(_) => Err(refuse(format!(
-            "panels.{panel_type} fills {reference}, which has its own record schema; this release runs only panels whose kind names a registry record type"
-        ))),
+        KindRecord::Own(_) => RunDescriptor::own(kind.record_type_name(), kind.paging().cloned()),
     }
 }
 

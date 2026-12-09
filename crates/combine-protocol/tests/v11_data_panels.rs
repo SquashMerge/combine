@@ -8,7 +8,7 @@ use combine_protocol::*;
 use common::*;
 use serde_json::json;
 
-const PLUGIN_ENTRY: &str = r#"{"id":"issues","title":"Issues","renderer":"records","revision":12,"state":"validated","error":null,"created_by":{"type":"user"},"lifetime":"persistent","plugin":{"reference":"jira@1/issue-list","refresh":{"policy":"interval","interval_secs":120},"manifest_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","announcement":{"result_id":7,"generation":3,"descriptor_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","record_type":"combine/issue@1","bytes":48213,"records":96,"errors":0,"records_capped":false,"as_of_ms":1796112000000,"finished_ms":1796112001234,"mark":"current"}}}"#;
+const PLUGIN_ENTRY: &str = r#"{"id":"issues","title":"Issues","renderer":"records","revision":12,"state":"validated","error":null,"created_by":{"type":"user"},"lifetime":"persistent","plugin":{"reference":"jira@1/issue-list","kind":{"id":"combine/issue","hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},"refresh":{"policy":"interval","interval_secs":120},"manifest_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","announcement":{"result_id":7,"generation":3,"descriptor_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","record_type":"combine/issue@1","bytes":48213,"records":96,"errors":0,"records_capped":false,"as_of_ms":1796112000000,"finished_ms":1796112001234,"mark":"current"}}}"#;
 
 fn plugin_entry() -> PanelSummary {
     PanelSummary {
@@ -22,6 +22,10 @@ fn plugin_entry() -> PanelSummary {
         lifetime: PanelLifetime::Persistent,
         plugin: Some(PluginPanel {
             reference: s("jira@1/issue-list"),
+            kind: Some(PanelKind {
+                id: s("combine/issue"),
+                hash: s(HASH),
+            }),
             refresh: Some(PanelRefresh {
                 policy: RefreshKind::Interval,
                 interval_secs: Some(120),
@@ -87,12 +91,14 @@ fn a_plugin_entry_may_have_nothing_announced_yet() {
         "/panels/0/plugin",
         Some(json!({
             "reference": "jira@1/issue-list",
+            "kind": null,
             "refresh": null,
             "manifest_hash": null,
             "announcement": null,
         })),
     );
     let plugin = decoded_panels(&bare).panels.remove(0).plugin.unwrap();
+    assert_eq!(plugin.kind, None);
     assert_eq!(plugin.refresh, None);
     assert_eq!(plugin.manifest_hash, None);
     assert_eq!(plugin.announcement, None);
@@ -124,7 +130,13 @@ fn a_manual_refresh_has_a_null_interval() {
 fn every_field_of_the_plugin_entry_is_required() {
     let base = panels_with(PLUGIN_ENTRY);
     daemon_detail(&patched(&base, "/panels/0/plugin", None));
-    for field in ["reference", "refresh", "manifest_hash", "announcement"] {
+    for field in [
+        "reference",
+        "kind",
+        "refresh",
+        "manifest_hash",
+        "announcement",
+    ] {
         daemon_detail(&patched(&base, &format!("/panels/0/plugin/{field}"), None));
     }
     for field in ["policy", "interval_secs"] {
@@ -156,6 +168,28 @@ fn every_field_of_the_plugin_entry_is_required() {
 }
 
 #[test]
+fn nullable_kind_fields_reject_wrong_types() {
+    let base = panels_with(PLUGIN_ENTRY);
+    for bad in [
+        json!(1),
+        json!([]),
+        json!(["combine/issue", HASH]),
+        json!({"id":"combine/issue"}),
+        json!({"id":1,"hash":HASH}),
+    ] {
+        daemon_detail(&patched(&base, "/panels/0/plugin/kind", Some(bad)));
+    }
+    let base = golden_json("panel_result");
+    assert_eq!(
+        decoded_result(&patched(&base, "/kind_hash", Some(json!(null)))).kind_hash,
+        None
+    );
+    for bad in [json!(false), json!({"hash": HASH}), json!([])] {
+        daemon_detail(&patched(&base, "/kind_hash", Some(bad)));
+    }
+}
+
+#[test]
 fn unknown_enum_values_are_malformed() {
     let base = panels_with(PLUGIN_ENTRY);
     daemon_detail(&patched(&base, "/panels/0/renderer", Some(json!("table"))));
@@ -177,6 +211,7 @@ fn panel_result_round_trips_and_keeps_its_text() {
     let reply = decoded_result(&json);
     assert_eq!(reply.result_id, 7);
     assert_eq!(reply.descriptor_hash, HASH);
+    assert_eq!(reply.kind_hash.as_deref(), Some(HASH));
     assert_eq!(reply.result.as_str(), ISSUES_RESULT);
     assert_eq!(
         DaemonMessage::PanelResult(reply).encode().unwrap(),
@@ -230,6 +265,7 @@ fn panel_result_needs_every_field() {
         "panel",
         "result_id",
         "descriptor_hash",
+        "kind_hash",
         "descriptor",
         "result",
         "appended",
