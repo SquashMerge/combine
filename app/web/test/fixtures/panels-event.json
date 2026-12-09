@@ -133,6 +133,7 @@
           "lifetime": "persistent",
           "plugin": {
             "reference": "gh@1/prs",
+            "kind": null,
             "refresh": {
               "policy": "interval",
               "intervalSecs": 60
@@ -166,6 +167,10 @@
           "lifetime": "persistent",
           "plugin": {
             "reference": "gh@1/issues",
+            "kind": {
+              "id": "gh/issues",
+              "hash": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+            },
             "refresh": null,
             "manifestHash": null,
             "announcement": null
@@ -214,6 +219,7 @@
       "panel": "prs",
       "resultId": "9007199254740993",
       "descriptorHash": "abababababababababababababababababababababababababababababababab",
+      "kindHash": null,
       "descriptor": {
         "record_type": "combine/row@1",
         "columns": [
@@ -245,6 +251,45 @@
       "appended": "12",
       "linesDropped": "3"
     }
+  },
+  "kindResult": {
+    "kind": "result",
+    "hostId": "host-1",
+    "request": "20",
+    "result": {
+      "space": "/work",
+      "panel": "fresh",
+      "resultId": "9007199254740994",
+      "descriptorHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "kindHash": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "descriptor": {
+        "record_type": "combine/log@1",
+        "columns": null,
+        "x_axis": null
+      },
+      "result": {
+        "type": "combine/log@1",
+        "records": [{ "at": "2026-01-01T00:00:00Z", "text": "Issue opened" }]
+      },
+      "recordBytes": [51],
+      "envelopeBytes": 37,
+      "appended": "0",
+      "linesDropped": "0"
+    }
+  },
+  "kind": {
+    "kind": "kind",
+    "hostId": "host-1",
+    "request": "1",
+    "hash": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+    "definitionJson": "{\"version\":1, \"title\":\"Issues\", \"record\":\"combine/log@1\", \"view\":{}}"
+  },
+  "kindError": {
+    "kind": "error",
+    "hostId": "host-1",
+    "request": "21",
+    "code": "invalid_request",
+    "message": "the kind definition is not available"
   },
   "manifest": {
     "kind": "manifest",

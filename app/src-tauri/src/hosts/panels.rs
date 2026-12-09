@@ -1,8 +1,8 @@
-//! Where a host's panel traffic goes besides the list: get_panel, get_panel_result, get_execution_manifest, approve_panel, close_panel, pin_panel, reopen_panel, create_and_place and save_setting replies, and refusals.
+//! Where a host's panel replies go, including refusals and the end of a session.
 
 use combine_protocol::{
-    ErrorCode, ExecutionManifest, Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
-    PanelReopened, PanelResult, RequestId, SettingSaved,
+    ErrorCode, ExecutionManifest, Kind, Panel, PanelApproved, PanelClosed, PanelCreated,
+    PanelPinned, PanelReopened, PanelResult, RequestId, SettingSaved,
 };
 
 /// One thing a host's daemon said about a panel request, or the end of the session that could
@@ -12,6 +12,8 @@ pub enum PanelReply {
     Panel(Panel),
     /// The daemon sent a plugin panel's current result.
     Result(PanelResult),
+    /// The daemon sent the definition for a requested kind hash.
+    Kind(Kind),
     /// The daemon sent what approving a plugin panel would approve.
     Manifest(ExecutionManifest),
     /// The daemon recorded an approval.

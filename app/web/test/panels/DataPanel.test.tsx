@@ -74,6 +74,7 @@ function pluginSummary(
     lifetime: 'persistent',
     plugin: {
       reference: 'jira@1/log',
+      kind: null,
       refresh: { policy: 'interval', intervalSecs: 60 },
       manifestHash: 'abc',
       announcement: resultId === null ? null : announcement(resultId, options.announce),
@@ -97,6 +98,7 @@ function resultContent(
     panel: 'p',
     resultId: resultId as DecimalU64,
     descriptorHash: 'h',
+    kindHash: null,
     descriptor: descriptor(recordType),
     result: logResult(count, errors, recordType),
     appended: '0' as DecimalU64,

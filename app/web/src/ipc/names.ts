@@ -32,6 +32,7 @@ export const OPEN_URL_COMMAND = 'open_url';
 export const PANELS_EVENT = 'panels-changed';
 export const GET_PANEL_COMMAND = 'get_panel';
 export const GET_PANEL_RESULT_COMMAND = 'get_panel_result';
+export const GET_KIND_COMMAND = 'get_kind';
 export const GET_EXECUTION_MANIFEST_COMMAND = 'get_execution_manifest';
 export const APPROVE_PANEL_COMMAND = 'approve_panel';
 export const REPORT_RENDER_COMMAND = 'report_render';

@@ -1,13 +1,14 @@
 //! Tauri commands and the event for a space's panels: the list that rides the layout watch,
-//! fetched panel sources, pulled results and execution manifests, approvals, closing, pinning and
-//! reopening a panel, creating and placing one, saving a space setting, the space's plugin
-//! listing, and the render status the webview reports back. Request IDs, revisions,
-//! result IDs and generations cross as `DecimalU64`.
+//! fetched panel sources, pulled results, kind definitions and execution manifests, approvals,
+//! closing, pinning and reopening a panel, creating and placing one, saving a space setting,
+//! the space's plugin listing, and the render status the webview reports back. Request IDs,
+//! revisions, result IDs and generations cross as `DecimalU64`.
 //!
 //! A loader's result and a records panel's descriptor and result cross unchanged, as the raw JSON
 //! the daemon sent (descriptors keep their snake_case names), which the webview draws as text.
-//! An execution manifest's text, parameters, IDs and keys cross unchanged too, because the
-//! webview shows them as written and names the hash back in `approve_panel`.
+//! Kind definitions cross as their original JSON text. An execution manifest's text, parameters,
+//! IDs and keys cross unchanged too, because the webview shows them as written and names the hash
+//! back in `approve_panel`.
 //!
 //! Panel IDs, space IDs and panel sources cross unchanged, because the webview names them back
 //! to the daemon and draws the source as written. An error's snippet is a piece of that source,
@@ -15,10 +16,10 @@
 
 use combine_protocol::{
     ApprovePanel, ClientMessage, ClosePanel, ClosedPanel, CreateAndPlace, CreateParams, CreatedBy,
-    ErrorCode, ExecutionManifest, GetExecutionManifest, GetPanel, GetPanelResult, HostId,
-    ManifestParam, Panel, PanelError, PanelLifetime, PanelRefresh, PanelResult, PanelResultAppend,
-    PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType, PinPanel,
-    PluginAvailability, PluginEntry, PluginPanel, PluginScope, RecordsJson, RefreshKind,
+    ErrorCode, ExecutionManifest, GetExecutionManifest, GetKind, GetPanel, GetPanelResult, HostId,
+    ManifestParam, Panel, PanelError, PanelKind, PanelLifetime, PanelRefresh, PanelResult,
+    PanelResultAppend, PanelState, PanelSummary, PanelTypeListing, Panels, ParamListing, ParamType,
+    PinPanel, PluginAvailability, PluginEntry, PluginPanel, PluginScope, RecordsJson, RefreshKind,
     RenderStatus, Renderer, ReopenPanel, ReportRender, ResultAnnouncement, ResultDescriptor,
     ResultJson, ResultMark, SaveSetting, ScalarValue, SettingsListing, SettingsState, SkippedPanel,
     SkippedPlugin, SpacePlugins, StringFormat,
@@ -139,6 +140,7 @@ impl From<ResultAnnouncement> for IpcResultAnnouncement {
 #[serde(rename_all = "camelCase")]
 pub struct IpcPluginPanel {
     pub reference: String,
+    pub kind: Option<PanelKind>,
     pub refresh: Option<IpcPanelRefresh>,
     pub manifest_hash: Option<String>,
     pub announcement: Option<IpcResultAnnouncement>,
@@ -148,6 +150,7 @@ impl From<PluginPanel> for IpcPluginPanel {
     fn from(plugin: PluginPanel) -> Self {
         IpcPluginPanel {
             reference: display_text(&plugin.reference),
+            kind: plugin.kind,
             refresh: plugin.refresh.map(Into::into),
             manifest_hash: plugin.manifest_hash.map(|hash| display_text(&hash)),
             announcement: plugin.announcement.map(Into::into),
@@ -293,6 +296,7 @@ pub struct IpcPanelResult {
     pub panel: String,
     pub result_id: DecimalU64,
     pub descriptor_hash: String,
+    pub kind_hash: Option<Box<str>>,
     pub descriptor: ResultDescriptor,
     pub result: ResultJson,
     /// As on [`IpcPanelContent`].
@@ -312,6 +316,7 @@ impl From<PanelResult> for IpcPanelResult {
             panel: result.panel,
             result_id: DecimalU64(result.result_id),
             descriptor_hash: display_text(&result.descriptor_hash),
+            kind_hash: result.kind_hash,
             descriptor: result.descriptor,
             result: result.result,
             record_bytes,
@@ -526,6 +531,12 @@ pub enum IpcPanelsEvent {
         request: DecimalU64,
         result: IpcPanelResult,
     },
+    Kind {
+        host_id: String,
+        request: DecimalU64,
+        hash: String,
+        definition_json: String,
+    },
     Manifest {
         host_id: String,
         request: DecimalU64,
@@ -646,6 +657,12 @@ pub fn reply_event(host_id: &HostId, reply: PanelReply) -> IpcPanelsEvent {
             host_id,
             request: result.request.into(),
             result: result.into(),
+        },
+        PanelReply::Kind(kind) => IpcPanelsEvent::Kind {
+            host_id,
+            request: kind.request.into(),
+            hash: kind.hash,
+            definition_json: kind.definition.as_str().to_owned(),
         },
         PanelReply::Manifest(manifest) => IpcPanelsEvent::Manifest {
             host_id,
@@ -970,6 +987,23 @@ pub fn get_panel_result(
     get_result(&service.outbound(), host_id, space, panel, result_id)
 }
 
+/// Asks a host for the exact definition of `hash`. The reply arrives as a `panels-changed`
+/// event; the return value is the request ID it carries.
+#[tauri::command]
+pub fn get_kind(
+    service: State<'_, HostsService>,
+    host_id: String,
+    hash: String,
+) -> Result<DecimalU64, String> {
+    service
+        .outbound()
+        .send(&HostId(host_id), RequestKind::Panel, |request| {
+            ClientMessage::GetKind(GetKind { request, hash })
+        })
+        .map(Into::into)
+        .map_err(|err| err.to_string())
+}
+
 /// Asks a host what approving a plugin panel would approve. The manifest arrives as a
 /// `panels-changed` event; the return value is the request ID it carries.
 #[tauri::command]
@@ -1089,8 +1123,8 @@ mod tests {
     use std::sync::Arc;
 
     use combine_protocol::{
-        ColumnKind, PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelReopened,
-        ParamSource, RequestId, ResultColumn, SettingSaved,
+        ColumnKind, Kind, KindDefinition, PanelApproved, PanelClosed, PanelCreated, PanelPinned,
+        PanelReopened, ParamSource, RequestId, ResultColumn, SettingSaved,
     };
     use serde_json::{json, Value};
 
@@ -1222,7 +1256,10 @@ mod tests {
                     PanelState::Untrusted,
                     PluginPanel {
                         reference: "gh@1/issues".to_string(),
-                        kind: None,
+                        kind: Some(PanelKind {
+                            id: "gh/issues".to_string(),
+                            hash: "ef".repeat(32),
+                        }),
                         refresh: None,
                         manifest_hash: None,
                         announcement: None,
@@ -1288,6 +1325,29 @@ mod tests {
         }
     }
 
+    fn kind_result() -> PanelResult {
+        PanelResult {
+            request: RequestId(20),
+            space: "/work".to_string(),
+            panel: "fresh".to_string(),
+            result_id: 9_007_199_254_740_994,
+            descriptor_hash: "cd".repeat(32),
+            kind_hash: Some("ef".repeat(32).into_boxed_str()),
+            descriptor: ResultDescriptor {
+                record_type: "combine/log@1".to_string(),
+                columns: None,
+                x_axis: None,
+            },
+            result: ResultJson::new(
+                r#"{"type":"combine/log@1","records":[{"at":"2026-01-01T00:00:00Z","text":"Issue opened"}]}"#
+                    .to_string(),
+            )
+            .expect("result"),
+            appended: 0,
+            lines_dropped: 0,
+        }
+    }
+
     #[test]
     fn ipc_contract_names_match_fixture() {
         let contract = fixture("ipc-contract.json");
@@ -1301,6 +1361,7 @@ mod tests {
             contract["commands"]["getPanelResult"],
             stringify!(get_panel_result)
         );
+        assert_eq!(contract["commands"]["getKind"], stringify!(get_kind));
         assert_eq!(
             contract["commands"]["getExecutionManifest"],
             stringify!(get_execution_manifest)
@@ -1493,6 +1554,36 @@ mod tests {
                 reply_event(&host, PanelReply::Result(pulled_result())),
             ),
             (
+                "kindResult",
+                reply_event(&host, PanelReply::Result(kind_result())),
+            ),
+            (
+                "kind",
+                reply_event(
+                    &host,
+                    PanelReply::Kind(Kind {
+                        request: RequestId(1),
+                        hash: "ef".repeat(32),
+                        definition: KindDefinition::new(
+                            r#"{"version":1, "title":"Issues", "record":"combine/log@1", "view":{}}"#
+                                .to_string(),
+                        )
+                        .expect("definition"),
+                    }),
+                ),
+            ),
+            (
+                "kindError",
+                reply_event(
+                    &host,
+                    PanelReply::Error {
+                        request: RequestId(21),
+                        code: ErrorCode::InvalidRequest,
+                        message: "the kind definition is not available".to_string(),
+                    },
+                ),
+            ),
+            (
                 "manifest",
                 reply_event(&host, PanelReply::Manifest(pulled_manifest())),
             ),
@@ -1569,6 +1660,9 @@ mod tests {
                 "created",
                 "disconnected",
                 "error",
+                "kind",
+                "kindError",
+                "kindResult",
                 "list",
                 "loading",
                 "manifest",

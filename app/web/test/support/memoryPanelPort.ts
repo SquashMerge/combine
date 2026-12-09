@@ -36,6 +36,14 @@ export interface ResultSend {
   reject: (error: PanelRequestError) => void;
 }
 
+/** One `get_kind` call, left unanswered until the test settles it. */
+export interface KindSend {
+  hostId: HostId;
+  hash: string;
+  resolve: (definition: JsonObject) => void;
+  reject: (error: PanelRequestError) => void;
+}
+
 /** One `get_execution_manifest` call, left unanswered until the test settles it. */
 export interface ManifestSend {
   hostId: HostId;
@@ -89,6 +97,7 @@ export interface SaveSend {
 export class MemoryPanelPort implements PanelPort {
   readonly sends: RawSend[] = [];
   readonly resultSends: ResultSend[] = [];
+  readonly kindSends: KindSend[] = [];
   readonly manifestSends: ManifestSend[] = [];
   readonly actions: PanelAction[] = [];
   readonly creates: CreateSend[] = [];
@@ -149,6 +158,12 @@ export class MemoryPanelPort implements PanelPort {
   fetchExecutionManifest(hostId: HostId, space: string, panel: string): Promise<ExecutionManifest> {
     return new Promise<ExecutionManifest>((resolve, reject) => {
       this.manifestSends.push({ hostId, space, panel, resolve, reject });
+    });
+  }
+
+  fetchKind(hostId: HostId, hash: string): Promise<JsonObject> {
+    return new Promise<JsonObject>((resolve, reject) => {
+      this.kindSends.push({ hostId, hash, resolve, reject });
     });
   }
 
@@ -223,6 +238,9 @@ export class MemoryPanelPort implements PanelPort {
       for (const send of this.resultSends.filter((s) => s.hostId === event.hostId)) {
         send.reject(new PanelRequestError(null, 'The host disconnected.'));
       }
+      for (const send of this.kindSends.filter((s) => s.hostId === event.hostId)) {
+        send.reject(new PanelRequestError(null, 'The host disconnected.'));
+      }
       for (const send of this.sends.filter((s) => s.hostId === event.hostId)) {
         send.reject(new PanelRequestError(null, 'The host disconnected.'));
       }
@@ -283,6 +301,9 @@ export type PanelsFixture = Record<
   | 'loading'
   | 'panel'
   | 'result'
+  | 'kindResult'
+  | 'kind'
+  | 'kindError'
   | 'manifest'
   | 'approved'
   | 'closed'

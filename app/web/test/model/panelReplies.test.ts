@@ -9,6 +9,7 @@ import {
   PanelRequestError,
   PanelReplies,
   type PanelsChanged,
+  parsePanelsChanged,
 } from '../../src/model/panels';
 
 const req = (n: number) => String(n) as DecimalU64;
@@ -165,7 +166,7 @@ describe('PanelReplies', () => {
 
   it('waitResult_resolves_with_the_result_and_refuses_another_reply', async () => {
     const replies = new PanelReplies();
-    const result = { space: '/work', panel: 'p', resultId: '5' as DecimalU64 } as PanelResultContent;
+    const result = { space: '/work', panel: 'p', resultId: '5' as DecimalU64, kindHash: null } as PanelResultContent;
     const waiting = replies.waitResult('h1', req(1));
     replies.onEvent({ kind: 'result', hostId: 'h1', request: req(1), result });
     await expect(waiting).resolves.toBe(result);
@@ -173,6 +174,40 @@ describe('PanelReplies', () => {
     await expect(replies.waitResult('h1', req(2))).rejects.toMatchObject({
       message: 'The host sent an unexpected reply.',
     });
+  });
+
+  it('only parses a definition once its host and request match', async () => {
+    const replies = new PanelReplies();
+    const hash = 'ab'.repeat(32);
+    const definitionJson = '{"view":{}}';
+    const parse = vi.spyOn(JSON, 'parse');
+    const definition = (hostId: string, request: number) =>
+      parsePanelsChanged({ kind: 'kind', hostId, request: req(request), hash, definitionJson });
+    try {
+      const waiting = replies.waitKind('h1', req(1), hash);
+      replies.onEvent(definition('h2', 1));
+      replies.onEvent(definition('h1', 2));
+      expect(parse).not.toHaveBeenCalledWith(definitionJson);
+      replies.onEvent(definition('h1', 1));
+      await expect(waiting).resolves.toEqual({ view: {} });
+      expect(parse.mock.calls.filter(([text]) => text === definitionJson)).toHaveLength(1);
+      await expect(replies.waitKind('h1', req(2), hash)).resolves.toEqual({ view: {} });
+      expect(parse.mock.calls.filter(([text]) => text === definitionJson)).toHaveLength(2);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
+  it('applies the same early reply limit and timeout to definitions', async () => {
+    const replies = new PanelReplies();
+    const hash = 'ab'.repeat(32);
+    for (let n = 1; n <= EARLY_PANEL_REPLY_LIMIT + 1; n += 1) {
+      replies.onEvent({ kind: 'kind', hostId: 'h1', request: req(n), hash, definitionJson: '{}' });
+    }
+    const dropped = expect(replies.waitKind('h1', req(1), hash)).rejects.toThrow('No reply from the host within 30 s.');
+    await expect(replies.waitKind('h1', req(EARLY_PANEL_REPLY_LIMIT + 1), hash)).resolves.toEqual({});
+    await vi.advanceTimersByTimeAsync(PANEL_FETCH_TIMEOUT_MS);
+    await dropped;
   });
 
   it('waitManifest_resolves_with_the_manifest_and_carries_the_daemons_error', async () => {

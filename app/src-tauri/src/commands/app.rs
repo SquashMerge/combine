@@ -49,6 +49,7 @@ macro_rules! with_commands {
             open_url::open_url,
             panels::get_panel,
             panels::get_panel_result,
+            panels::get_kind,
             panels::get_execution_manifest,
             panels::approve_panel,
             panels::close_panel,
@@ -150,8 +151,23 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
-    use serde_json::Value;
+    use combine_protocol::{ClientMessage, ErrorCode, GetKind, HostId, LayoutSnapshot, RequestId};
+    use combined::testing::ShortTempDir;
+    use serde_json::{json, Value};
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+    use tauri::webview::InvokeRequest;
+    use tauri::WebviewWindowBuilder;
+
+    use super::*;
+    use crate::hosts::model::HostsSnapshot;
+    use crate::hosts::outbound::{Outgoing, RequestKind};
+    use crate::hosts::service::SnapshotSink;
+    use crate::hosts::session::LayoutSink;
+    use crate::hosts::spawn::{SpawnReply, SpawnSink};
 
     macro_rules! command_paths {
         ($($($segment:ident)::+),+) => {
@@ -165,14 +181,18 @@ mod tests {
     #[cfg(feature = "csp-probe")]
     const PATHS: &[&str] = &with_commands!(command_paths!, super::csp_probe::csp_probe_report);
 
-    #[test]
-    fn registered_commands_are_the_ipc_contract_commands() {
+    fn ipc_contract() -> Value {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../web/test/fixtures/ipc-contract.json"
         );
         let text = std::fs::read_to_string(path).expect("fixture is readable");
-        let fixture: Value = serde_json::from_str(&text).expect("fixture is JSON");
+        serde_json::from_str(&text).expect("fixture is JSON")
+    }
+
+    #[test]
+    fn registered_commands_are_the_ipc_contract_commands() {
+        let fixture = ipc_contract();
         let named: Vec<&str> = fixture["commands"]
             .as_object()
             .expect("commands")
@@ -210,5 +230,76 @@ mod tests {
             vec![probe]
         };
         assert_eq!(unregistered, expected, "not registered");
+    }
+
+    struct Ignore;
+
+    impl LayoutSink for Ignore {
+        fn layout(&self, _: &HostId, _: Option<RequestId>, _: LayoutSnapshot) {}
+        fn layout_error(&self, _: &HostId, _: RequestId, _: ErrorCode, _: String) {}
+        fn layout_disconnected(&self, _: &HostId) {}
+    }
+
+    impl SpawnSink for Ignore {
+        fn spawn_reply(&self, _: &HostId, _: SpawnReply) {}
+    }
+
+    impl SnapshotSink for Ignore {
+        fn publish(&self, _: &HostsSnapshot) {}
+    }
+
+    #[test]
+    fn get_kind_invoke_queues_a_panel_request_and_acks_with_its_decimal_id() {
+        let contract = ipc_contract();
+        let args = &contract["getKindInvoke"]["args"];
+        let host = HostId(args["hostId"].as_str().expect("host ID").to_string());
+        let hash = args["hash"].as_str().expect("hash").to_string();
+        let data = ShortTempDir::new();
+        let deps = ServiceDeps::system(
+            Arc::new(Ignore),
+            Arc::new(Ignore),
+            Arc::new(TauriTerminalSink::default()),
+        );
+        let service = HostsService::start(data.path(), deps, Arc::new(Ignore));
+        let outbound = service.outbound();
+        let (tx, rx) = mpsc::channel();
+        let _registered = outbound.register(&host, tx);
+        let app = mock_builder()
+            .invoke_handler(with_commands!(generate_handler!))
+            .build(mock_context(noop_assets()))
+            .expect("a mock app");
+        app.manage(service);
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("a mock window");
+        let response = get_ipc_response(
+            &window,
+            InvokeRequest {
+                cmd: contract["commands"]["getKind"]
+                    .as_str()
+                    .expect("command name")
+                    .to_string(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: "tauri://localhost".parse().expect("a URL"),
+                body: InvokeBody::Json(args.clone()),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("get_kind is queued")
+        .deserialize::<Value>()
+        .expect("JSON ack");
+
+        assert_eq!(response, contract["getKindInvoke"]["ack"]);
+        assert_eq!(response, json!("1"));
+        let request = RequestId(1);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(30))
+                .expect("a queued message"),
+            Outgoing::Message(ClientMessage::GetKind(GetKind { request, hash }))
+        );
+        assert_eq!(outbound.kind_of(&host, request), Some(RequestKind::Panel));
+        app.state::<HostsService>().stop();
     }
 }

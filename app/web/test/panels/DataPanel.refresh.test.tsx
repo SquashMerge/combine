@@ -72,6 +72,7 @@ function pluginSummary(
     lifetime: 'persistent',
     plugin: {
       reference: 'jira@1/log',
+      kind: null,
       refresh: { policy: 'interval', intervalSecs: 60 },
       manifestHash: 'abc',
       announcement: resultId === null ? null : announcement(resultId, options.announce),
@@ -95,6 +96,7 @@ function resultContent(
     panel: 'p',
     resultId: resultId as DecimalU64,
     descriptorHash: 'h',
+    kindHash: null,
     descriptor: descriptor(recordType),
     result: logResult(count, errors, recordType),
     appended: '0' as DecimalU64,
@@ -231,6 +233,20 @@ describe('a data panel refreshing', () => {
     act(() => mounted.port.resultSends[1]?.resolve(resultContent('6', 3)));
     await waitFor(() => expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(3));
     expectKept(seen, mounted.section(), '.records-log-line');
+  });
+
+  it('keeps the existing log while the next result has no matched kind definition', async () => {
+    const mounted = await shownPlugin(resultContent('5'));
+    const shown = mounted.section().querySelector('[role="log"]');
+    const hash = 'ab'.repeat(32);
+    mounted.rerender(pluginEntry('6', { plugin: { kind: { id: 'jira/issues', hash } } }));
+    await waitFor(() => expect(mounted.port.resultSends).toHaveLength(2));
+    await act(async () => {
+      mounted.port.resultSends[1]?.resolve({ ...resultContent('6', 3), kindHash: hash });
+    });
+    expect(mounted.section().querySelector('[role="log"]')).toBe(shown);
+    expect(mounted.section().querySelectorAll('.records-log-line')).toHaveLength(2);
+    expect(mounted.section().textContent).not.toContain('line 2');
   });
 
   it('a_refresh_keeps_focus_on_the_log_scroller_and_never_takes_it_from_outside', async () => {

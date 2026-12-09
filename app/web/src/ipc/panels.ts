@@ -16,6 +16,7 @@ import {
   CLOSE_PANEL_COMMAND,
   CREATE_AND_PLACE_COMMAND,
   GET_EXECUTION_MANIFEST_COMMAND,
+  GET_KIND_COMMAND,
   GET_PANEL_COMMAND,
   GET_PANEL_RESULT_COMMAND,
   PANELS_EVENT,
@@ -37,8 +38,8 @@ export function createTauriPanelPort(): PanelPort {
   const replies = new PanelReplies();
   const listeners = new Set<(event: PanelsEvent) => void>();
   let listening: Promise<unknown> | null = null;
-  // Request ids restart in each host session, so an invoke that began before a disconnect must not
-  // register a wait, or take a reply, under an id a later session is using.
+  // An invoke that began before a disconnect must not register a wait or take a reply in the
+  // next session, even if the same request ID appears there.
   const generations = new Map<string, number>();
   const generation = (hostId: string): number => generations.get(hostId) ?? 0;
 
@@ -150,6 +151,18 @@ export function createTauriPanelPort(): PanelPort {
     fetchPanel: (hostId, space, panel, urgent) => queue.fetch(hostId, space, panel, urgent),
     fetchResult: (hostId, space, panel, resultId, urgent) =>
       resultQueue.fetch(hostId, space, panel, urgent, resultId),
+    async fetchKind(hostId, hash) {
+      await ensureListening();
+      const started = generation(hostId);
+      let id;
+      try {
+        id = parseDecimalU64(await invoke(GET_KIND_COMMAND, { hostId, hash }));
+      } catch (error) {
+        throw new PanelRequestError(null, failureText(error));
+      }
+      if (generation(hostId) !== started) throw new PanelRequestError(null, 'The host disconnected.');
+      return replies.waitKind(hostId, id, hash);
+    },
     fetchExecutionManifest: fetchManifest,
     approvePanel: (hostId, space, panel, manifestHash) =>
       act(APPROVE_PANEL_COMMAND, hostId, { hostId, space, panel, manifestHash }),

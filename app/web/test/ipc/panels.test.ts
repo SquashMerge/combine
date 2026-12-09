@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTauriPanelPort } from '../../src/ipc/panels';
 import type { DecimalU64, HostId } from '../../src/model/ids';
@@ -9,6 +11,9 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 const fixture = loadPanelsEventFixture();
+const { getKindInvoke } = JSON.parse(
+  readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8'),
+) as { getKindInvoke: { args: { hostId: HostId; hash: string }; ack: string } };
 const host = 'host-1' as HostId;
 const REVISION = '9007199254740993' as DecimalU64;
 const RESULT = '9007199254740993' as DecimalU64;
@@ -49,6 +54,7 @@ describe('createTauriPanelPort', () => {
     await port.onPanelsEvent((event) => seen.push(event));
     emit(fixture.list);
     emit(fixture.panel);
+    emit(fixture.kind);
     emit(fixture.error);
     emit(fixture.disconnected);
     expect(seen.map((event) => event.kind)).toEqual(['list', 'disconnected']);
@@ -438,7 +444,7 @@ describe('createTauriPanelPort', () => {
       });
       const port = createTauriPanelPort();
       const result = await port.fetchResult(host, '/work', 'prs', RESULT, true);
-      expect(result).toMatchObject({ panel: 'prs', resultId: RESULT });
+      expect(result).toMatchObject({ panel: 'prs', resultId: RESULT, kindHash: null });
       expect(invoke).toHaveBeenCalledWith('get_panel_result', {
         hostId: host,
         space: '/work',
@@ -518,6 +524,111 @@ describe('createTauriPanelPort', () => {
       await expect(port.approvePanel(host, '/work', 'prs', 'cd'.repeat(32))).rejects.toMatchObject({
         code: 'manifest_changed',
       });
+    });
+  });
+
+  describe('kind definitions', () => {
+    const { args, ack } = getKindInvoke;
+
+    it('listens before invoking get_kind and matches the early reply to its decimal ACK', async () => {
+      invoke.mockImplementationOnce(async (command: string) => {
+        order.push(`invoke:${command}`);
+        emit(fixture.kind);
+        return ack;
+      });
+      const port = createTauriPanelPort();
+      await expect(port.fetchKind(args.hostId, args.hash)).resolves.toEqual({
+        version: 1, title: 'Issues', record: 'combine/log@1', view: {},
+      });
+      expect(invoke).toHaveBeenCalledExactlyOnceWith('get_kind', args);
+      expect(order).toEqual(['listen:panels-changed', 'listen-resolved', 'invoke:get_kind']);
+    });
+
+    it.each([true, false])('validates matched kind payloads with early reply = %s', async (early) => {
+      const port = createTauriPanelPort();
+      for (const [payload, message] of [
+        [{ hash: undefined }, 'the kind definition reply is invalid'],
+        [{ hash: 'EF'.repeat(32) }, 'the kind definition reply is invalid'],
+        [{ definitionJson: undefined }, 'the kind definition reply is invalid'],
+        [{ definitionJson: { view: {} } }, 'the kind definition reply is invalid'],
+        [{ definitionJson: 'not JSON: private text' }, 'the kind definition reply is invalid'],
+        [{ definitionJson: 'null' }, 'the kind definition reply is invalid'],
+        [{ definitionJson: '[]' }, 'the kind definition reply is invalid'],
+        [{ definitionJson: '1' }, 'the kind definition reply is invalid'],
+        // The hash mismatch must be diagnosed before trying to parse the foreign text.
+        [{ hash: 'ab'.repeat(32), definitionJson: 'not JSON: private text' }, 'the kind reply did not match the requested hash'],
+      ] as const) {
+        const reply = { ...fixture.kind, ...payload };
+        invoke.mockClear();
+        invoke.mockImplementationOnce(async () => {
+          if (early) emit(reply);
+          return ack;
+        });
+        const rejected = expect(port.fetchKind(args.hostId, args.hash)).rejects.toMatchObject({
+          code: null,
+          message,
+        });
+        if (!early) {
+          await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+          emit(reply);
+        }
+        await rejected;
+      }
+    });
+
+    it('passes through a daemon refusal and rejects a numeric ACK', async () => {
+      const port = createTauriPanelPort();
+      invoke.mockImplementationOnce(async () => {
+        emit(fixture.kindError);
+        return '21';
+      });
+      await expect(port.fetchKind(args.hostId, args.hash)).rejects.toMatchObject({
+        code: 'invalid_request',
+        message: 'the kind definition is not available',
+      });
+      invoke.mockResolvedValueOnce(1);
+      await expect(port.fetchKind(args.hostId, args.hash)).rejects.toMatchObject({
+        code: null,
+        message: 'expected a decimal u64 string, got number',
+      });
+    });
+
+    it('drops early replies on disconnect and a late ACK cannot take a new session reply', async () => {
+      const port = createTauriPanelPort();
+      let oldAck!: (id: string) => void;
+      let newAck!: (id: string) => void;
+      invoke.mockImplementationOnce(() => new Promise<string>((resolve) => { oldAck = resolve; }));
+      const old = expect(port.fetchKind(args.hostId, args.hash)).rejects.toMatchObject({
+        message: 'The host disconnected.',
+      });
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+      emit({ ...fixture.kind, definitionJson: '{"retired":true}' });
+      emit(fixture.disconnected);
+
+      invoke.mockImplementationOnce(() => new Promise<string>((resolve) => { newAck = resolve; }));
+      const current = port.fetchKind(args.hostId, args.hash);
+      const observed = vi.fn();
+      void current.then(observed, observed);
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+      newAck(ack);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(observed).not.toHaveBeenCalled();
+
+      oldAck(ack);
+      await old;
+      emit(fixture.kind);
+      await expect(current).resolves.toMatchObject({ title: 'Issues' });
+    });
+
+    it('rejects an acknowledged kind request when its host disconnects', async () => {
+      invoke.mockResolvedValueOnce(ack);
+      const port = createTauriPanelPort();
+      const pending = expect(port.fetchKind(args.hostId, args.hash)).rejects.toMatchObject({
+        message: 'The host disconnected.',
+      });
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledOnce());
+      emit(fixture.disconnected);
+      await pending;
     });
   });
 });
