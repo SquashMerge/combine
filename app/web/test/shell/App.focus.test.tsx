@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ClientState, type ClientSpaceState, defaultClientState } from '../../src/model/clientState';
 import type { BackendView, HostsSnapshot, TerminalSummary } from '../../src/model/hosts';
@@ -17,10 +17,11 @@ import {
   connectionEvent,
   cursor,
   gapEvent,
+  ownershipEvent,
   startedEvent,
 } from '../support/memoryTerminalPort';
-import { HOST_A, host, snapshot, space, terminal } from '../support/snapshots';
-import { installTerminalDom } from '../support/terminalDom';
+import { HOST_A, agent, host, snapshot, space, terminal } from '../support/snapshots';
+import { FakeResizeObserver, installTerminalDom } from '../support/terminalDom';
 
 // Selecting a space or a terminal puts the keyboard focus in the terminal (#295), and nothing
 // automatic ever does.
@@ -809,5 +810,132 @@ describe('App focus request checked as it is claimed (#295)', () => {
     });
     expect(fake.instances[1]?.focused).toBe(true);
     expect(stream.commands('focus')).toEqual([{ op: 'focus', attachment: '8' }]);
+  });
+});
+
+// The same two user actions also take input from another viewer (#311); nothing else does.
+describe('App selection takes input (#311)', () => {
+  /** Another viewer's attachment, outside this window. */
+  const OTHER = 99;
+
+  /** Measures every terminal tile at 800x340, which fits 100x20 cells. */
+  function sizeTerminalViews(): void {
+    act(() => {
+      for (const view of document.querySelectorAll('.terminal-view')) FakeResizeObserver.resize(view, 800, 340);
+    });
+  }
+
+  /** The attach answers, another viewer owns the terminal, and `started` creates the instance. */
+  async function liveOwnedByOther(stream: MemoryTerminalStream, attachment: number): Promise<void> {
+    sizeTerminalViews();
+    act(() => {
+      stream.emit(attachedEvent(1, attachment));
+      stream.emit(ownershipEvent(attachment, 4, OTHER));
+      stream.emit(startedEvent(cursor(attachment, 1, 0)));
+    });
+    await act(async () => {});
+  }
+
+  const claims = (stream: MemoryTerminalStream) =>
+    stream.sent.filter((command) => command.op === 'resize' || command.op === 'requestOwnership');
+
+  const takesInput = (attachment: number) => [
+    { op: 'resize', attachment: String(attachment), size: { cols: 100, rows: 20 }, ownershipGeneration: '4' },
+    { op: 'requestOwnership', attachment: String(attachment), ifVacant: null },
+  ];
+
+  it('clicking a space takes input for the terminal its focused tile shows: resize, then request_ownership', async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp();
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    await clickSpace('beta');
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-3');
+    await liveOwnedByOther(stream, 8);
+    expect(claims(stream)).toEqual(takesInput(8));
+    expect(fake.instances.at(-1)?.focused).toBe(true);
+  });
+
+  it('picking a terminal from the follow-active dropdown takes input for it', async () => {
+    const { terminalPort, fake } = await mountApp();
+    const oldStream = await streamFor(terminalPort, 'term-1');
+    await goLive(fake, oldStream, 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    await liveOwnedByOther(stream, 8);
+    expect(claims(stream)).toEqual(takesInput(8));
+    expect(claims(oldStream)).toEqual([]);
+  });
+
+  it("picking a terminal from a pinned tab's dropdown takes input for it once the re-pin is shown", async () => {
+    const { layoutPort, terminalPort, fake } = await mountApp({ layout: layoutOf(ALPHA, tile('main', [pin('term-1')])) });
+    await goLive(fake, await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.change(screen.getByTestId('terminal-switcher'), { target: { value: 'term-2' } });
+    await act(async () => {});
+    act(() => layoutPort.push(HOST_A, layoutOf(ALPHA, tile('main', [pin('term-2')]), '2'), '2' as DecimalU64));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-2');
+    await liveOwnedByOther(stream, 8);
+    expect(claims(stream)).toEqual(takesInput(8));
+  });
+
+  it('clicking the selected space whose terminal this panel already owns sends neither', async () => {
+    const { terminalPort, fake } = await mountApp();
+    const stream = await streamFor(terminalPort, 'term-1');
+    await goLive(fake, stream, 7);
+    sizeTerminalViews();
+    act(() => stream.emit(ownershipEvent(7, 4, 7)));
+    await act(async () => {});
+    await clickSpace('alpha');
+    expect(fake.instances[0]?.focused).toBe(true);
+    expect(claims(stream)).toEqual([]);
+  });
+
+  it('clicking the selected space whose live terminal another viewer owns takes input at once', async () => {
+    const { terminalPort } = await mountApp();
+    const stream = await streamFor(terminalPort, 'term-1');
+    await liveOwnedByOther(stream, 7);
+    expect(claims(stream)).toEqual([]);
+    await clickSpace('alpha');
+    expect(claims(stream)).toEqual(takesInput(7));
+  });
+
+  it('restoring the last space at start takes no input', async () => {
+    const { terminalPort } = await mountApp();
+    const stream = await streamFor(terminalPort, 'term-1');
+    await liveOwnedByOther(stream, 7);
+    expect(claims(stream)).toEqual([]);
+  });
+
+  it('selecting a space from the palette takes no input', async () => {
+    const { layoutPort, terminalPort } = await mountApp();
+    await liveOwnedByOther(await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const palette = await screen.findByRole('dialog', { name: 'Command palette' });
+    fireEvent.change(within(palette).getByRole('combobox'), { target: { value: 'beta' } });
+    fireEvent.keyDown(within(palette).getByRole('combobox'), { key: 'Enter' });
+    await act(async () => {});
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-3');
+    await liveOwnedByOther(stream, 8);
+    expect(claims(stream)).toEqual([]);
+  });
+
+  it('opening a terminal from a notice takes no input', async () => {
+    const blocked = [terminal('term-3', 'shell', 'sh', 'running', agent('blocked'))];
+    const { layoutPort, terminalPort } = await mountApp({ hosts: hostsOf(blocked) });
+    await liveOwnedByOther(await streamFor(terminalPort, 'term-1'), 7);
+    fireEvent.click(await screen.findByText('Blocked: shell'));
+    await act(async () => {});
+    await waitFor(() => expect(layoutWatches(layoutPort)).toBe(2));
+    act(() => layoutPort.push(HOST_A, followActive(BETA)));
+    await act(async () => {});
+    const stream = await streamFor(terminalPort, 'term-3');
+    await liveOwnedByOther(stream, 8);
+    expect(claims(stream)).toEqual([]);
   });
 });

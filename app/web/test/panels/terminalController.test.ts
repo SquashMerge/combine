@@ -3,7 +3,7 @@ import type { TermId } from '../../src/model/ids';
 import { parseTermId } from '../../src/model/ids';
 import { ImageRefusedError, type ClipboardImageRead } from '../../src/model/imagePaste';
 import { DEFAULT_LOOK, displayColours, resolveLook, type TerminalLook } from '../../src/model/look';
-import { AttachmentMachine } from '../../src/panels/attachmentMachine';
+import { AttachmentMachine, REVEAL_CAP_MS } from '../../src/panels/attachmentMachine';
 import { FocusRequest } from '../../src/panels/focusRequest';
 import { TerminalController } from '../../src/panels/terminalController';
 import { displayFrom } from '../../src/renderers/terminal/geometry';
@@ -749,6 +749,280 @@ describe('terminalController requested focus (#295)', () => {
     await started(t);
     expect(newer.pending).toBe(false);
     expect(t.fake.instances[0]?.focused).toBe(true);
+  });
+});
+
+describe('terminalController selection takes input and shows the final size (#311)', () => {
+  let windowFocused = true;
+  beforeEach(() => {
+    windowFocused = true;
+    vi.spyOn(document, 'hasFocus').mockImplementation(() => windowFocused);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** The PTY's size before this panel takes it: herdr-core's headless size. */
+  const PTY = { cols: 200, rows: 120 };
+  const FIT = { cols: 100, rows: 20 };
+
+  /** Shown, measured to fit 100x20, and attaching, as a panel just mounted for a choice. */
+  async function attaching(t: Rig, { focused = false } = {}): Promise<void> {
+    t.controller.setContainerSize(800, 340);
+    t.controller.setFocused(focused);
+    await t.open();
+    t.controller.setVisible(true);
+  }
+
+  async function started(t: Rig, size = PTY): Promise<void> {
+    t.stream().emit(startedEvent(cursor(7, 1, 0), size));
+    await Promise.resolve();
+  }
+
+  const claims = (t: Rig) => t.ops().filter((op) => op === 'resize' || op === 'requestOwnership');
+
+  it('the cause: the instance is created at the size `started` names, and only the claim resizes it', async () => {
+    const t = rig();
+    await attaching(t, { focused: true });
+    expect(t.stream().commands('attach')[0]).toMatchObject({ options: FIT });
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 1, null));
+    // The claim goes at the first `ownership`, before `started`.
+    expect(t.stream().commands('resize')).toEqual([
+      { op: 'resize', attachment: '7', size: FIT, ownershipGeneration: '1' },
+    ]);
+    expect(t.stream().commands('requestOwnership')).toEqual([
+      { op: 'requestOwnership', attachment: '7', ifVacant: '1' },
+    ]);
+    await started(t);
+    const instance = t.fake.instances[0]!;
+    expect(instance.size).toEqual(PTY);
+    expect(t.controller.getView()).toMatchObject({ ptySize: PTY, held: true });
+    // The first paint, at the old size, is written unseen.
+    t.stream().emit(dataEvent(cursor(7, 1, 1), 'first paint'));
+    instance.completeAll();
+    expect(t.controller.getView().held).toBe(true);
+    t.stream().emit(ownershipEvent(7, 2, 7));
+    expect(t.controller.getView().held).toBe(true);
+    t.stream().emit(resizedEvent(cursor(7, 1, 2), FIT.cols, FIT.rows));
+    expect(instance.resizes).toEqual([FIT]);
+    // At the fit size, but the redraw for it isn't written yet.
+    expect(t.controller.getView().held).toBe(true);
+    t.stream().emit(dataEvent(cursor(7, 1, 3), 'redraw'));
+    expect(t.controller.getView().held).toBe(true);
+    instance.completeAll();
+    expect(t.controller.getView()).toMatchObject({ ptySize: FIT, held: false, letterboxed: false });
+  });
+
+  it("a choice on a terminal another viewer owns takes input at the first ownership: resize, then request_ownership with no if_vacant", async () => {
+    const t = rig();
+    await attaching(t);
+    t.controller.requestFocus(new FocusRequest());
+    t.stream().emit(attachedEvent(1, 7));
+    expect(claims(t)).toEqual([]);
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    expect(claims(t)).toEqual(['resize', 'requestOwnership']);
+    expect(t.stream().commands('resize')).toEqual([
+      { op: 'resize', attachment: '7', size: FIT, ownershipGeneration: '4' },
+    ]);
+    expect(t.stream().commands('requestOwnership')).toEqual([
+      { op: 'requestOwnership', attachment: '7', ifVacant: null },
+    ]);
+    await started(t);
+    const instance = t.fake.instances[0]!;
+    expect(instance.focused).toBe(true);
+    expect(t.controller.getView().held).toBe(true);
+    t.stream().emit(ownershipEvent(7, 5, 7));
+    t.stream().emit(resizedEvent(cursor(7, 1, 1), FIT.cols, FIT.rows));
+    t.stream().emit(dataEvent(cursor(7, 1, 2), 'redraw'));
+    instance.completeAll();
+    expect(t.controller.getView()).toMatchObject({ held: false, ownership: 'self' });
+    // Used up: a later owner change takes nothing back.
+    t.stream().emit(ownershipEvent(7, 6, 9));
+    expect(claims(t)).toEqual(['resize', 'requestOwnership']);
+  });
+
+  it('a choice whose ownership comes after started takes input once the instance took the focus', async () => {
+    const t = rig();
+    await attaching(t);
+    t.controller.requestFocus(new FocusRequest());
+    t.stream().emit(attachedEvent(1, 7));
+    await started(t);
+    expect(t.fake.instances[0]?.focused).toBe(true);
+    expect(t.controller.getView().held).toBe(true);
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    expect(t.stream().commands('requestOwnership')).toEqual([
+      { op: 'requestOwnership', attachment: '7', ifVacant: null },
+    ]);
+    expect(t.controller.getView().held).toBe(true);
+  });
+
+  it('a choice on a live panel that another viewer owns takes input at once, after the focus', async () => {
+    const t = rig();
+    await goLiveWithOwner(t, 9, 4);
+    t.controller.setContainerSize(800, 340);
+    t.controller.requestFocus(new FocusRequest());
+    expect(t.ops().filter((op) => op === 'focus' || op === 'resize' || op === 'requestOwnership')).toEqual([
+      'focus',
+      'resize',
+      'requestOwnership',
+    ]);
+    expect(t.stream().commands('requestOwnership')).toEqual([
+      { op: 'requestOwnership', attachment: '7', ifVacant: null },
+    ]);
+  });
+
+  it('a choice on a terminal this panel already owns sends neither resize nor request_ownership', async () => {
+    const t = rig();
+    await goLiveWithOwner(t, 7, 4);
+    t.controller.setContainerSize(800, 340);
+    t.controller.requestFocus(new FocusRequest());
+    expect(t.fake.instances[0]?.focused).toBe(true);
+    expect(claims(t)).toEqual([]);
+  });
+
+  it('a choice on a terminal with no owner leaves it to the conditional claim', async () => {
+    const unfocused = rig();
+    await attaching(unfocused);
+    unfocused.controller.requestFocus(new FocusRequest());
+    unfocused.stream().emit(attachedEvent(1, 7));
+    unfocused.stream().emit(ownershipEvent(7, 4, null));
+    expect(claims(unfocused)).toEqual([]);
+
+    const focused = rig();
+    await attaching(focused, { focused: true });
+    focused.controller.requestFocus(new FocusRequest());
+    focused.stream().emit(attachedEvent(1, 7));
+    focused.stream().emit(ownershipEvent(7, 4, null));
+    expect(focused.stream().commands('requestOwnership')).toEqual([
+      { op: 'requestOwnership', attachment: '7', ifVacant: '4' },
+    ]);
+  });
+
+  it('without a choice a terminal another viewer owns is left alone and shown at once, letterboxed', async () => {
+    const t = rig();
+    await attaching(t, { focused: true });
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    await started(t);
+    expect(claims(t)).toEqual([]);
+    expect(t.controller.getView()).toMatchObject({ held: false, letterboxed: true, ptySize: PTY });
+  });
+
+  it('a held instance is revealed after the cap with no resized', async () => {
+    const t = rig();
+    await attaching(t, { focused: true });
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 1, null));
+    await started(t);
+    expect(t.controller.getView().held).toBe(true);
+    vi.advanceTimersByTime(REVEAL_CAP_MS - 1);
+    expect(t.controller.getView().held).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(t.controller.getView()).toMatchObject({ held: false, ptySize: PTY });
+  });
+
+  it('a claim another viewer overtakes reveals at once, letterboxed at its size', async () => {
+    const t = rig();
+    await attaching(t, { focused: true });
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 1, null));
+    await started(t);
+    expect(t.controller.getView().held).toBe(true);
+    t.stream().emit(ownershipEvent(7, 2, 9));
+    expect(t.controller.getView()).toMatchObject({ held: false, letterboxed: true });
+  });
+
+  it('a PTY already at the fit size is revealed once its first paint is written', async () => {
+    const t = rig();
+    await attaching(t, { focused: true });
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 1, null));
+    await started(t, FIT);
+    t.stream().emit(dataEvent(cursor(7, 1, 1), 'first paint'));
+    t.fake.instances[0]!.completeAll();
+    expect(t.controller.getView().held).toBe(true);
+    t.stream().emit(ownershipEvent(7, 2, 7));
+    expect(t.controller.getView().held).toBe(false);
+  });
+
+  it('a rebuilt instance is never held', async () => {
+    const t = rig();
+    await attaching(t, { focused: true });
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 1, 9));
+    await started(t);
+    expect(t.controller.getView().held).toBe(false);
+    t.stream().emit(startedEvent(cursor(7, 2, 0), PTY));
+    await Promise.resolve();
+    expect(t.fake.instances).toHaveLength(2);
+    expect(t.controller.getView().held).toBe(false);
+  });
+
+  it('a request that lapsed before the first ownership takes no input', async () => {
+    const t = rig();
+    await attaching(t);
+    t.controller.requestFocus(new FocusRequest());
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    expect(claims(t)).toEqual([]);
+  });
+
+  it('a request that no longer stands by the newest events takes no input', async () => {
+    const t = rig();
+    await attaching(t);
+    let stands = true;
+    t.controller.requestFocus(new FocusRequest(undefined, () => stands));
+    t.stream().emit(attachedEvent(1, 7));
+    stands = false;
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    expect(claims(t)).toEqual([]);
+  });
+
+  it('a request that found the focus elsewhere takes no input', async () => {
+    const t = rig();
+    await attaching(t);
+    t.controller.requestFocus(new FocusRequest());
+    t.stream().emit(attachedEvent(1, 7));
+    windowFocused = false;
+    await started(t);
+    expect(t.fake.instances[0]?.focused).toBe(false);
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    expect(claims(t)).toEqual([]);
+  });
+
+  it('a gap before the first started retires the choice: the automatic reattach takes no input', async () => {
+    const t = rig();
+    await attaching(t);
+    t.controller.requestFocus(new FocusRequest());
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(gapEvent(7, null));
+    t.stream().emit(attachedEvent(2, 8));
+    t.stream().emit(ownershipEvent(8, 4, 9));
+    expect(claims(t)).toEqual([]);
+  });
+
+  it('a reconnect takes no input', async () => {
+    const t = rig();
+    await attaching(t);
+    t.controller.requestFocus(new FocusRequest());
+    t.port.setConnected(HOST_ID, false);
+    t.port.setConnected(HOST_ID, true);
+    t.stream().emit(attachedEvent(2, 7));
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    expect(claims(t)).toEqual([]);
+  });
+
+  it('dropFocusRequest withdraws the choice', async () => {
+    const t = rig();
+    await attaching(t);
+    const request = new FocusRequest();
+    t.controller.requestFocus(request);
+    t.controller.dropFocusRequest(request);
+    t.stream().emit(attachedEvent(1, 7));
+    t.stream().emit(ownershipEvent(7, 4, 9));
+    expect(claims(t)).toEqual([]);
   });
 });
 

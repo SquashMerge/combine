@@ -91,6 +91,7 @@ function sameView(a: PanelView, b: PanelView): boolean {
     a.letterboxed === b.letterboxed &&
     a.stale === b.stale &&
     a.hasInstance === b.hasInstance &&
+    a.held === b.held &&
     sameStatus(a.status, b.status) &&
     a.fidelity === b.fidelity &&
     a.outputSkipped === b.outputSkipped &&
@@ -141,6 +142,12 @@ export class TerminalController {
   private attaches = 0;
   /** The attach a waiting focus request is for: the one in flight when it came, else the next one. */
   private focusAttach = 0;
+  /**
+   * The request whose choice the machine holds to take input at its attach's first `ownership`
+   * (#311). It outlives the focus claim, which may come first, and is checked again as each
+   * `ownership` arrives.
+   */
+  private selectRequest: FocusRequest | null = null;
 
   constructor(private readonly options: TerminalControllerOptions) {
     this.look = options.look ?? DEFAULT_LOOK.terminal;
@@ -205,27 +212,35 @@ export class TerminalController {
    * the host isn't connected takes none, so no later reattach or reconnect does: an instance kept
    * through a drop would carry DOM focus into the reconnect's instance (see `refocus`). A newer request
    * replaces an older one, which is cancelled.
+   *
+   * The same choice takes input (#311) for the same attach, at its first `ownership`, if another
+   * viewer has it then, while the request still stands or took the focus. A live instance's choice
+   * takes input only once it has taken the focus.
    */
   requestFocus(request: FocusRequest): void {
     if (this.focusRequest !== request) this.focusRequest?.cancel();
     const { phase, connected } = this.view;
     if (this.stopped || (this.stream !== null && !connected) || (this.adapter === null && phase === 'ended')) {
       this.focusRequest = null;
+      this.dropSelection();
       request.cancel();
       return;
     }
     this.focusRequest = request;
     if (this.adapter !== null) {
-      this.takeRequestedFocus();
+      this.dropSelection();
+      if (this.takeRequestedFocus()) this.selectInput(request);
       return;
     }
     const inFlight = phase === 'attaching' || phase === 'live' || phase === 'resuming';
     this.focusAttach = inFlight ? this.attaches : this.attaches + 1;
+    this.selectInput(request);
   }
 
   /** Cancels a request this panel holds or held: its panel no longer shows the terminal it was for. */
   dropFocusRequest(request: FocusRequest): void {
     if (this.focusRequest === request) this.focusRequest = null;
+    if (this.selectRequest === request) this.dropSelection();
     request.cancel();
   }
 
@@ -305,6 +320,7 @@ export class TerminalController {
     try {
       for (let next = this.inputs.shift(); next !== undefined; next = this.inputs.shift()) {
         if (next.kind === 'event' && !this.answersOutstandingRequest(next.event)) continue;
+        if (next.kind === 'event' && next.event.type === 'ownership') this.checkSelection();
         for (const effect of this.machine.handle(next)) this.run(effect);
         this.refresh();
         this.keepFocusRequest(next);
@@ -493,12 +509,40 @@ export class TerminalController {
    * The request ends either way. DOM focus sends `focus`, which makes this viewer herdr-core's
    * active one and takes the PTY size: right after the user's own action.
    */
-  private takeRequestedFocus(): void {
+  private takeRequestedFocus(): boolean {
     const request = this.focusRequest;
-    if (request === null) return;
+    if (request === null) return false;
     this.focusRequest = null;
-    if (this.adapter !== null && this.host !== null && request.claim(this.host)) this.adapter.focus();
-    else request.cancel();
+    if (this.adapter !== null && this.host !== null && request.claim(this.host)) {
+      this.adapter.focus();
+      return true;
+    }
+    request.cancel();
+    if (this.selectRequest === request) this.dropSelection();
+    return false;
+  }
+
+  /** The machine holds the user's choice to take input at its attach's first `ownership` (#311). */
+  private selectInput(request: FocusRequest): void {
+    this.selectRequest = request;
+    this.dispatch({ kind: 'selectInput' });
+  }
+
+  private dropSelection(): void {
+    if (this.selectRequest === null) return;
+    this.selectRequest = null;
+    this.dispatch({ kind: 'dropSelectInput' });
+  }
+
+  /**
+   * Before an `ownership` reaches the machine, a choice whose request has since lapsed, or no
+   * longer stands by the newest events, is withdrawn: the user may have moved on.
+   */
+  private checkSelection(): void {
+    const request = this.selectRequest;
+    if (request === null || request.chosen) return;
+    this.selectRequest = null;
+    for (const effect of this.machine.handle({ kind: 'dropSelectInput' })) this.run(effect);
   }
 
   /**
@@ -518,6 +562,7 @@ export class TerminalController {
   private abandonFocusRequest(): void {
     const request = this.focusRequest;
     this.focusRequest = null;
+    if (request !== null && this.selectRequest === request) this.dropSelection();
     request?.cancel();
   }
 
