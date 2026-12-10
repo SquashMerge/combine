@@ -204,7 +204,7 @@ fn unknown_enum_values_are_malformed() {
     daemon_detail(&patched(
         &base,
         "/panels/0/plugin/announcement/mark",
-        Some(json!("stale")),
+        Some(json!("unknown")),
     ));
 }
 
