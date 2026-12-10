@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use combine_protocol::{
     AttachmentId, ClientMessage, CloseReason, Cursor, DaemonMessage, Detach, ErrorCode, HostId,
-    RequestId, Resume, TermId, WatchTerminals,
+    RequestId, Resume, SelectionJson, SelectionReason, SetSelection, TermId, WatchTerminals,
 };
 use combined::rpc::ServeOptions;
 use combined::testing::{FakeBackend, FakeConfig};
@@ -175,7 +175,7 @@ fn combined_connect_relays_only_frames_and_exits_0_when_the_daemon_closes() {
     let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
 
     let (mut bridge, welcome) = BridgeClient::open(&scratch, &socket);
-    assert_eq!(welcome.protocol_version, 19);
+    assert_eq!(welcome.protocol_version, 20);
     // An undecodable frame makes the daemon answer and close; stdin stays open.
     bridge.send_bytes(&frame(1, b"not json"));
     match bridge.recv() {
@@ -206,7 +206,7 @@ fn combined_connect_without_a_daemon_fails_on_stderr_only() {
 }
 
 #[test]
-fn v18_client_through_combined_connect_gets_version_mismatch() {
+fn v19_client_through_combined_connect_gets_version_mismatch() {
     let scratch = ShortTempDir::new();
     let (backend, _control) = FakeBackend::new(FakeConfig::default());
     let _server = fake_server(&scratch, "d", backend, HOST, ServeOptions::default());
@@ -214,18 +214,53 @@ fn v18_client_through_combined_connect_gets_version_mismatch() {
 
     let mut bridge = BridgeClient::spawn(&scratch, &socket);
     bridge.send(&ClientMessage::Hello(combine_protocol::Hello {
-        protocol_version: 18,
+        protocol_version: 19,
     }));
     match bridge.recv() {
         DaemonMessage::Error(error) => {
             assert_eq!(error.code, ErrorCode::VersionMismatch);
             assert_eq!(
                 error.message,
-                "protocol version mismatch: client 18, daemon 19"
+                "protocol version mismatch: client 19, daemon 20"
             );
         }
         other => panic!("expected an error, got {other:?}"),
     }
+    assert_eq!(bridge.wait_exit().code(), Some(0));
+}
+
+#[test]
+fn selection_request_gets_a_correlated_error_until_selection_is_available() {
+    let scratch = ShortTempDir::new();
+    let (backend, _control) = FakeBackend::new(FakeConfig::default());
+    let _server = fake_server(&scratch, "d", backend, HOST, ServeOptions::default());
+    let socket = DaemonPaths::in_scratch(&scratch, "d").socket;
+    let (mut bridge, _) = BridgeClient::open(&scratch, &socket);
+
+    bridge.send(&ClientMessage::SetSelection(SetSelection {
+        request: RequestId(4),
+        space: "/workspace".into(),
+        key: "selected_issue".into(),
+        value: SelectionJson::new("null".into()).unwrap(),
+        reason: SelectionReason::Gesture,
+        expected: None,
+    }));
+    let DaemonMessage::Error(error) = bridge.recv() else {
+        panic!("expected a selection refusal");
+    };
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.request, Some(RequestId(4)));
+    assert_eq!(error.attachment, None);
+    assert_eq!(error.message, "selection is not available");
+
+    bridge.send(&ClientMessage::WatchTerminals(WatchTerminals {
+        request: RequestId(5),
+    }));
+    assert!(matches!(
+        bridge.recv(),
+        DaemonMessage::Terminals(list) if list.request == Some(RequestId(5))
+    ));
+    bridge.close_stdin();
     assert_eq!(bridge.wait_exit().code(), Some(0));
 }
 

@@ -5,7 +5,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
-use crate::codec::bad_json;
+use crate::codec::{bad_json, deserialize_present, is_false};
 use crate::error::DecodeError;
 
 const NOT_ARRAY: &str = "records must be a JSON array";
@@ -52,20 +52,28 @@ pub struct ResultDescriptor {
     pub x_axis: Option<XAxis>,
 }
 
-/// Whether the run after a result failed.
+/// Whether a retained result is current, behind a failed run, or stale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultMark {
     Current,
     Failed,
+    Stale,
 }
 
 /// What a plugin panel's `panels` entry says about its current result: enough to ask for it with
-/// `get_panel_result` and to describe it, with no records. Every field is required.
+/// `get_panel_result` and to describe it, with no records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResultAnnouncement {
     pub result_id: u64,
+    /// The generation that produced the retained result, not necessarily the current target.
     pub generation: u64,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_generation: Option<u64>,
     pub descriptor_hash: String,
     pub record_type: String,
     pub bytes: u64,
@@ -75,6 +83,9 @@ pub struct ResultAnnouncement {
     pub as_of_ms: u64,
     pub finished_ms: u64,
     pub mark: ResultMark,
+    /// True only for a current loader publication by this target, not a reused result.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fresh_publication: bool,
 }
 
 /// A result: one JSON object or array, kept as the exact JSON text it arrived as. It is written

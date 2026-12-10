@@ -437,6 +437,22 @@ describe('createTauriPanelPort', () => {
   });
 
   describe('data panels', () => {
+    it('delivers an exact target generation separately from the producing generation', async () => {
+      const port = createTauriPanelPort();
+      const seen: PanelsEvent[] = [];
+      await port.onPanelsEvent((event) => seen.push(event));
+      emit(fixture.plugins);
+
+      const [event] = seen;
+      if (event?.kind !== 'list') throw new Error('a list');
+      const retained = event.list.panels.find((panel) => panel.id === 'retained');
+      expect(retained?.plugin?.announcement).toMatchObject({
+        generation: '4',
+        targetGeneration: '18446744073709551615',
+        mark: 'stale',
+      });
+    });
+
     it('fetchResult invokes get_panel_result with the result ID and resolves with the result', async () => {
       invoke.mockImplementation(async () => {
         queueMicrotask(() => emit(fixture.result));

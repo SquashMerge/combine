@@ -34,6 +34,7 @@ fn plugin_entry() -> PanelSummary {
             announcement: Some(ResultAnnouncement {
                 result_id: 7,
                 generation: 3,
+                target_generation: None,
                 descriptor_hash: s(HASH),
                 record_type: s("combine/issue@1"),
                 bytes: 48213,
@@ -43,7 +44,9 @@ fn plugin_entry() -> PanelSummary {
                 as_of_ms: 1_796_112_000_000,
                 finished_ms: 1_796_112_001_234,
                 mark: ResultMark::Current,
+                fresh_publication: false,
             }),
+            selection_empty: false,
         }),
     }
 }
@@ -201,7 +204,7 @@ fn unknown_enum_values_are_malformed() {
     daemon_detail(&patched(
         &base,
         "/panels/0/plugin/announcement/mark",
-        Some(json!("stale")),
+        Some(json!("unknown")),
     ));
 }
 

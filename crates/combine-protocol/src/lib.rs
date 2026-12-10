@@ -39,17 +39,19 @@ pub use client::{
     CreateAndPlace, Detach, EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetKind,
     GetPanel, GetPanelResult, Hello, ImageData, ImageFormat, Input, ListTemplates, McpOpen,
     MutateLayout, PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender,
-    RequestOwnership, Resize, Resume, SaveSetting, SendPrompt, SetDisplay, SpawnTerminal,
-    UnwatchLayout, WatchLayout, WatchTerminals, MAX_IMAGE_PASTE_BYTES,
+    RequestOwnership, Resize, Resume, SaveSetting, SelectionJson, SelectionReason, SendPrompt,
+    SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    MAX_IMAGE_PASTE_BYTES,
 };
 pub use codec::WireMessage;
 pub use daemon::{
     Attached, CloseReason, Closed, DaemonMessage, Data, ErrorCode, ErrorMessage, ExecutionManifest,
     Facts, Fidelity, Gap, ImagePasted, Kind, KindDefinition, Layout, Lost, McpOpened, Ownership,
     Panel, PanelApproved, PanelClosed, PanelCreated, PanelPinned, PanelReopened, PanelResult,
-    PanelResultAppend, Panels, PromptOutcome, PromptSent, Resized, Resumed, Resynced, SettingSaved,
-    Spawned, Started, SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals,
-    Welcome,
+    PanelResultAppend, Panels, PromptOutcome, PromptSent, Resized, Resumed, Resynced,
+    SelectionClearReason, SelectionCleared, SelectionRefusalCode, SelectionSet,
+    SelectionSetOutcome, SettingSaved, Spawned, Started, SubscriptionEnded, Templates,
+    TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 pub use display::Display;
 pub use error::{DecodeError, EncodeError, ReadError, WriteError};
