@@ -160,7 +160,10 @@ function onFocusOut(event: Event): void {
 function onScroll(): void {
   if (active === null) return;
   if (active.trigger === 'hover') clear();
-  else if (active.element !== undefined) place(active.site, active.element);
+  else if (active.element !== undefined) {
+    if (viewElementIsLive(active.site)) place(active.site, active.element);
+    else clear();
+  }
 }
 
 const listeners: readonly (readonly [string, (event: Event) => void])[] = [

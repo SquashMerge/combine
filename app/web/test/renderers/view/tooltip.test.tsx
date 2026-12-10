@@ -329,6 +329,16 @@ describe('AC1', () => {
     expect(tooltip()).not.toBeNull();
   });
 
+  it('a scroll clears a keyboard tooltip whose node is no longer shown', () => {
+    render(interactive(link, RECORDS, gestures()));
+    const label = q('.combine-view__link-label');
+    keyboardFocus(label);
+    expect(tooltip()).not.toBeNull();
+    label.setAttribute('hidden', '');
+    fireEvent.scroll(document.body);
+    expect(tooltip()).toBeNull();
+  });
+
   it('a keyboard tooltip stays while the pointer hovers another node', () => {
     render(interactive({
       node: 'stack', children: [link, { node: 'text', value: '/t', tooltip: 'Other' }],
@@ -429,6 +439,9 @@ describe('AC3', () => {
   ));
   it("the cell piece's own tooltip wins over the full value", () => cellShows(
     column({ node: 'text', value: '/t', tooltip: 'Own' }), records, 'Own',
+  ));
+  it('a cell tooltip that binds to empty falls back to the full value', () => cellShows(
+    column({ node: 'text', value: '/t', tooltip: '{/missing}' }), records, LONG,
   ));
 
   it('the gridcell has no title', async () => {
