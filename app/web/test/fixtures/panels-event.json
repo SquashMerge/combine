@@ -142,6 +142,7 @@
             "announcement": {
               "resultId": "9007199254740993",
               "generation": "4",
+              "targetGeneration": "4",
               "descriptorHash": "abababababababababababababababababababababababababababababababab",
               "recordType": "combine/row@1",
               "bytes": 2048,
@@ -150,7 +151,8 @@
               "recordsCapped": false,
               "asOfMs": 1767225600000,
               "finishedMs": 1767225601500,
-              "mark": "current"
+              "mark": "current",
+              "freshPublication": true
             }
           }
         },
@@ -174,6 +176,64 @@
             "refresh": null,
             "manifestHash": null,
             "announcement": null
+          }
+        },
+        {
+          "id": "retained",
+          "title": "Pull requests",
+          "renderer": "records",
+          "revision": "3",
+          "state": "validated",
+          "error": null,
+          "createdBy": {
+            "type": "user"
+          },
+          "lifetime": "persistent",
+          "plugin": {
+            "reference": "gh@1/prs",
+            "kind": null,
+            "refresh": {
+              "policy": "interval",
+              "intervalSecs": 60
+            },
+            "manifestHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "announcement": {
+              "resultId": "9007199254740993",
+              "generation": "4",
+              "targetGeneration": "18446744073709551615",
+              "descriptorHash": "abababababababababababababababababababababababababababababababab",
+              "recordType": "combine/row@1",
+              "bytes": 2048,
+              "records": 12,
+              "errors": 1,
+              "recordsCapped": false,
+              "asOfMs": 1767225600000,
+              "finishedMs": 1767225601500,
+              "mark": "stale"
+            }
+          }
+        },
+        {
+          "id": "empty",
+          "title": "Pull requests",
+          "renderer": "records",
+          "revision": "3",
+          "state": "validated",
+          "error": null,
+          "createdBy": {
+            "type": "user"
+          },
+          "lifetime": "persistent",
+          "plugin": {
+            "reference": "gh@1/prs",
+            "kind": null,
+            "refresh": {
+              "policy": "interval",
+              "intervalSecs": 60
+            },
+            "manifestHash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+            "announcement": null,
+            "selectionEmpty": true
           }
         }
       ],

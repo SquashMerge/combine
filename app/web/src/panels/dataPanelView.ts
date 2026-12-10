@@ -312,7 +312,8 @@ function pluginView(
     return base('loading', LOADING);
   }
   const described = describing(drawn, announcement, state.session);
-  const stale = isStale(described.mark, plugin.refresh?.intervalSecs ?? null, described.finishedMs, nowMs);
+  const ageMark = described.mark === 'stale' ? 'current' : described.mark;
+  const stale = isStale(ageMark, plugin.refresh?.intervalSecs ?? null, described.finishedMs, nowMs);
   const newer = replacement(state, drawn, announcement);
   const kindRefresh =
     drawn.kind !== null || plugin.kind != null || state.plugin.fetching?.content != null ||

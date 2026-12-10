@@ -36,16 +36,18 @@ describe('parsePanelsChanged', () => {
   it('parses_a_plugin_panel_and_its_announcement', () => {
     const pushed = parsePanelsChanged(fixture.plugins);
     if (pushed.kind !== 'list') throw new Error('a list');
-    const [prs, fresh] = pushed.list.panels;
+    const [prs, fresh, retained, empty] = pushed.list.panels;
     expect(prs?.renderer).toBe('records');
     expect(prs?.plugin).toEqual({
       reference: 'gh@1/prs',
       kind: null,
       refresh: { policy: 'interval', intervalSecs: 60 },
       manifestHash: 'cd'.repeat(32),
+      selectionEmpty: false,
       announcement: {
         resultId: '9007199254740993',
         generation: '4',
+        targetGeneration: '4',
         descriptorHash: 'ab'.repeat(32),
         recordType: 'combine/row@1',
         bytes: 2048,
@@ -55,6 +57,7 @@ describe('parsePanelsChanged', () => {
         asOfMs: 1767225600000,
         finishedMs: 1767225601500,
         mark: 'current',
+        freshPublication: true,
       },
     });
     expect(fresh?.plugin).toEqual({
@@ -63,7 +66,58 @@ describe('parsePanelsChanged', () => {
       refresh: null,
       manifestHash: null,
       announcement: null,
+      selectionEmpty: false,
     });
+    expect(retained?.plugin).toMatchObject({
+      selectionEmpty: false,
+      announcement: {
+        resultId: '9007199254740993',
+        generation: '4',
+        targetGeneration: '18446744073709551615',
+        mark: 'stale',
+        freshPublication: false,
+      },
+    });
+    expect(empty?.plugin).toMatchObject({ selectionEmpty: true, announcement: null });
+  });
+
+  function pluginEvent() {
+    const list = fixture.plugins['list'] as { panels: { plugin: { announcement: Record<string, unknown> } }[] };
+    const [entry] = list.panels;
+    if (entry === undefined) throw new Error('a plugin entry');
+    return {
+      plugin: entry.plugin,
+      withPlugin: (plugin: object) => ({
+        ...fixture.plugins,
+        list: { ...list, panels: [{ ...entry, plugin }] },
+      }),
+    };
+  }
+
+  it('fills absent booleans and leaves an independent failed result without a target', () => {
+    const { plugin, withPlugin } = pluginEvent();
+    const { targetGeneration: _target, freshPublication: _fresh, ...announcement } = plugin.announcement;
+    const parsed = parsePanelsChanged(withPlugin({ ...plugin, announcement: { ...announcement, mark: 'failed' } }));
+    if (parsed.kind !== 'list') throw new Error('a list');
+    const independent = parsed.list.panels[0]?.plugin;
+    expect(independent).toMatchObject({
+      selectionEmpty: false,
+      announcement: { mark: 'failed', freshPublication: false },
+    });
+    expect(independent?.announcement).not.toHaveProperty('targetGeneration');
+  });
+
+  it('rejects malformed selection and publication metadata', () => {
+    const { plugin, withPlugin } = pluginEvent();
+    const withAnnouncement = (patch: Record<string, unknown>) =>
+      withPlugin({ ...plugin, announcement: { ...plugin.announcement, ...patch } });
+    for (const targetGeneration of [4, null, '18446744073709551616']) {
+      expect(() => parsePanelsChanged(withAnnouncement({ targetGeneration }))).toThrow('decimal u64');
+    }
+    expect(() => parsePanelsChanged(withAnnouncement({ freshPublication: 'true' }))).toThrow('freshPublication');
+    expect(() => parsePanelsChanged(withAnnouncement({ mark: 'unknown' }))).toThrow('mark');
+    expect(() => parsePanelsChanged(withPlugin({ ...plugin, selectionEmpty: 'true' }))).toThrow('selectionEmpty');
+    expect(() => parsePanelsChanged(withPlugin({ ...plugin, selectionEmpty: true }))).toThrow('announcement must be null');
   });
 
   it('parses_a_pulled_result_a_manifest_and_an_approval', () => {

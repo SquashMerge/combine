@@ -107,6 +107,8 @@ impl From<PanelRefresh> for IpcPanelRefresh {
 pub struct IpcResultAnnouncement {
     pub result_id: DecimalU64,
     pub generation: DecimalU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_generation: Option<DecimalU64>,
     pub descriptor_hash: String,
     pub record_type: String,
     pub bytes: u64,
@@ -116,6 +118,12 @@ pub struct IpcResultAnnouncement {
     pub as_of_ms: u64,
     pub finished_ms: u64,
     pub mark: ResultMark,
+    #[serde(skip_serializing_if = "is_false")]
+    pub fresh_publication: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl From<ResultAnnouncement> for IpcResultAnnouncement {
@@ -123,6 +131,7 @@ impl From<ResultAnnouncement> for IpcResultAnnouncement {
         IpcResultAnnouncement {
             result_id: DecimalU64(announcement.result_id),
             generation: DecimalU64(announcement.generation),
+            target_generation: announcement.target_generation.map(DecimalU64),
             descriptor_hash: display_text(&announcement.descriptor_hash),
             record_type: display_text(&announcement.record_type),
             bytes: announcement.bytes,
@@ -132,6 +141,7 @@ impl From<ResultAnnouncement> for IpcResultAnnouncement {
             as_of_ms: announcement.as_of_ms,
             finished_ms: announcement.finished_ms,
             mark: announcement.mark,
+            fresh_publication: announcement.fresh_publication,
         }
     }
 }
@@ -144,6 +154,8 @@ pub struct IpcPluginPanel {
     pub refresh: Option<IpcPanelRefresh>,
     pub manifest_hash: Option<String>,
     pub announcement: Option<IpcResultAnnouncement>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub selection_empty: bool,
 }
 
 impl From<PluginPanel> for IpcPluginPanel {
@@ -153,7 +165,12 @@ impl From<PluginPanel> for IpcPluginPanel {
             kind: plugin.kind,
             refresh: plugin.refresh.map(Into::into),
             manifest_hash: plugin.manifest_hash.map(|hash| display_text(&hash)),
-            announcement: plugin.announcement.map(Into::into),
+            announcement: if plugin.selection_empty {
+                None
+            } else {
+                plugin.announcement.map(Into::into)
+            },
+            selection_empty: plugin.selection_empty,
         }
     }
 }
@@ -1217,7 +1234,7 @@ mod tests {
             lifetime: PanelLifetime::Persistent,
             plugin: Some(plugin),
         };
-        Panels {
+        let mut listing = Panels {
             request: None,
             space: "/work".to_string(),
             panels: vec![
@@ -1237,6 +1254,7 @@ mod tests {
                         announcement: Some(ResultAnnouncement {
                             result_id: 9_007_199_254_740_993,
                             generation: 4,
+                            target_generation: Some(4),
                             descriptor_hash: "ab".repeat(32),
                             record_type: "combine/row@1".to_string(),
                             bytes: 2048,
@@ -1246,7 +1264,9 @@ mod tests {
                             as_of_ms: 1_767_225_600_000,
                             finished_ms: 1_767_225_601_500,
                             mark: ResultMark::Current,
+                            fresh_publication: true,
                         }),
+                        selection_empty: false,
                     },
                 ),
                 summary(
@@ -1263,13 +1283,29 @@ mod tests {
                         refresh: None,
                         manifest_hash: None,
                         announcement: None,
+                        selection_empty: false,
                     },
                 ),
             ],
             closed: Vec::new(),
             skipped: Vec::new(),
             error: None,
-        }
+        };
+        let mut retained = listing.panels[0].clone();
+        retained.id = "retained".to_string();
+        let plugin = retained.plugin.as_mut().unwrap();
+        let announcement = plugin.announcement.as_mut().unwrap();
+        announcement.target_generation = Some(u64::MAX);
+        announcement.mark = ResultMark::Stale;
+        announcement.fresh_publication = false;
+
+        let mut empty = retained.clone();
+        empty.id = "empty".to_string();
+        let plugin = empty.plugin.as_mut().unwrap();
+        plugin.announcement = None;
+        plugin.selection_empty = true;
+        listing.panels.extend([retained, empty]);
+        listing
     }
 
     fn pulled_result() -> PanelResult {
@@ -1485,6 +1521,27 @@ mod tests {
                 reason: None,
             },
         }
+    }
+
+    #[test]
+    fn independent_plugin_omits_selection_metadata_from_a_failed_announcement() {
+        let mut panels = plugin_list();
+        panels.panels.truncate(1);
+        let plugin = panels.panels[0].plugin.as_mut().unwrap();
+        let announcement = plugin.announcement.as_mut().unwrap();
+        announcement.target_generation = None;
+        announcement.mark = ResultMark::Failed;
+        announcement.fresh_publication = false;
+
+        let event = list_event(&HostId("host-1".to_string()), panels);
+        let event = serde_json::to_value(event).expect("the event is JSON");
+        let plugin = &event["list"]["panels"][0]["plugin"];
+        let announcement = &plugin["announcement"];
+        assert!(plugin.get("selectionEmpty").is_none());
+        assert_eq!(announcement["mark"], "failed");
+        assert_eq!(announcement["generation"], "4");
+        assert!(announcement.get("targetGeneration").is_none());
+        assert!(announcement.get("freshPublication").is_none());
     }
 
     #[test]

@@ -165,6 +165,8 @@ impl IpcTerminalEvent {
             | DaemonMessage::PanelApproved(_)
             | DaemonMessage::PanelCreated(_)
             | DaemonMessage::SettingSaved(_)
+            | DaemonMessage::SelectionSet(_)
+            | DaemonMessage::SelectionCleared(_)
             | DaemonMessage::SpacePlugins(_)
             | DaemonMessage::PanelClosed(_)
             | DaemonMessage::PanelPinned(_)

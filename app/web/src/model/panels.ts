@@ -34,12 +34,13 @@ export interface PanelRefresh {
   intervalSecs: number | null;
 }
 
-export type ResultMark = 'current' | 'failed';
+export type ResultMark = 'current' | 'failed' | 'stale';
 
 /** What a plugin panel's entry says about its current result; it carries no records. */
 export interface ResultAnnouncement {
   resultId: DecimalU64;
   generation: DecimalU64;
+  targetGeneration?: DecimalU64;
   descriptorHash: string;
   recordType: string;
   bytes: number;
@@ -49,6 +50,8 @@ export interface ResultAnnouncement {
   asOfMs: number;
   finishedMs: number;
   mark: ResultMark;
+  /** Missing on older callers; the parser supplies false. */
+  freshPublication?: boolean;
 }
 
 /** `reference` is `<plugin>@<major>/<panel type>`. */
@@ -58,6 +61,8 @@ export interface PluginPanel {
   refresh: PanelRefresh | null;
   manifestHash: string | null;
   announcement: ResultAnnouncement | null;
+  /** Missing on older callers; the parser supplies false. */
+  selectionEmpty?: boolean;
 }
 
 /** The currently resolved fill, which need not have produced the last good result. */
@@ -371,6 +376,10 @@ function bool(value: unknown, what: string): boolean {
   return value;
 }
 
+function omittedFalse(value: unknown, what: string): boolean {
+  return value === undefined ? false : bool(value, what);
+}
+
 function parseRefresh(value: unknown, what: string): PanelRefresh | null {
   if (value === null) return null;
   const r = asRecord(value, what);
@@ -385,12 +394,14 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
   if (value === null) return null;
   const r = asRecord(value, what);
   const mark = r['mark'];
-  if (mark !== 'current' && mark !== 'failed') {
-    throw new ModelError(`${what}.mark must be "current" or "failed"`);
+  if (mark !== 'current' && mark !== 'failed' && mark !== 'stale') {
+    throw new ModelError(`${what}.mark must be "current", "failed" or "stale"`);
   }
+  const targetGeneration = r['targetGeneration'];
   return {
     resultId: parseDecimalU64(r['resultId']),
     generation: parseDecimalU64(r['generation']),
+    ...(targetGeneration === undefined ? {} : { targetGeneration: parseDecimalU64(targetGeneration) }),
     descriptorHash: str(r['descriptorHash'], `${what}.descriptorHash`),
     recordType: str(r['recordType'], `${what}.recordType`),
     bytes: count(r['bytes'], `${what}.bytes`),
@@ -400,18 +411,24 @@ function parseAnnouncement(value: unknown, what: string): ResultAnnouncement | n
     asOfMs: count(r['asOfMs'], `${what}.asOfMs`),
     finishedMs: count(r['finishedMs'], `${what}.finishedMs`),
     mark,
+    freshPublication: omittedFalse(r['freshPublication'], `${what}.freshPublication`),
   };
 }
 
 function parsePlugin(value: unknown, what: string): PluginPanel | null {
   if (value === null || value === undefined) return null;
   const r = asRecord(value, what);
+  const selectionEmpty = omittedFalse(r['selectionEmpty'], `${what}.selectionEmpty`);
+  if (selectionEmpty && r['announcement'] !== null) {
+    throw new ModelError(`${what}.announcement must be null when selectionEmpty is true`);
+  }
   return {
     reference: str(r['reference'], `${what}.reference`),
     kind: parsePanelKind(r['kind'], `${what}.kind`),
     refresh: parseRefresh(r['refresh'], `${what}.refresh`),
     manifestHash: nullableStr(r['manifestHash'], `${what}.manifestHash`),
     announcement: parseAnnouncement(r['announcement'], `${what}.announcement`),
+    selectionEmpty,
   };
 }
 
