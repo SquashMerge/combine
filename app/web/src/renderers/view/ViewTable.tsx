@@ -6,8 +6,8 @@ import { resolvePointer } from './binder';
 import type { BoundNode, BoundOn } from './binder';
 import { createTypeAhead, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { drawPiece, isPiece, pieceKey, pieceText, syncPieceInteraction } from './pieces';
-import type { PieceNode } from './pieces';
-import { useViewTooltipOn } from './tooltip';
+import type { PieceInteraction, PieceNode } from './pieces';
+import { refreshViewTooltip, useViewTooltipOn } from './tooltip';
 import { dispatchViewEvent, viewElementIsLive, ViewInteractionContext } from './viewEvents';
 
 type TableNode = Extract<BoundNode, { node: 'table' }>;
@@ -173,20 +173,36 @@ export function ViewTable({ node, records, factory }: {
     const hasGeometry = () => disclosures.every((details) => details.open)
       && host.clientWidth > 0 && host.clientHeight > 0;
     const typeAhead = createTypeAhead();
+    // Each drawn cell piece until the table drops its row: then its tooltip site retires.
+    const drawn = new Map<HTMLElement, () => void>();
+    const retireDropped = (all: boolean) => {
+      for (const [element, retire] of drawn) {
+        if (!all && element.isConnected) continue;
+        drawn.delete(element);
+        retire();
+      }
+    };
     const presentation: Presentation = {
       cell: ({ rowId, columnIndex }) => {
         const cell = displayed?.rows.get(rowId)?.pieces[columnIndex];
         if (cell === undefined) return undefined;
         const { key, piece } = cell;
-        if (!hooked) return { key, draw: (owner) => drawPiece(owner, piece, undefined, true) };
+        // The key leaves tooltips out, so a tooltip-only change keeps the row and reads the latest here.
+        const latest = () => committed?.projection.rows.get(rowId)?.pieces[columnIndex]?.piece;
+        const draw = (owner: Document, adapter?: PieceInteraction) => {
+          const { element, retire } = drawPiece(owner, piece, adapter, { latest, cell: true });
+          drawn.set(element, retire);
+          return element;
+        };
+        if (!hooked) return { key, draw: (owner) => draw(owner) };
         const current = () => {
           const interaction = committed?.interaction;
-          const piece = committed?.projection.rows.get(rowId)?.pieces[columnIndex]?.piece;
+          const piece = latest();
           return interaction !== undefined && piece !== undefined ? { piece, interaction } : undefined;
         };
         return {
           key,
-          draw: (owner, defer) => drawPiece(owner, piece, { current, defer }, true),
+          draw: (owner, defer) => draw(owner, { current, defer }),
           sync: (element) => syncPieceInteraction(element, current()),
         };
       },
@@ -258,6 +274,8 @@ export function ViewTable({ node, records, factory }: {
         if (repaint) table.live.setView();
         if (hooked && (reveal || (!repaint && snapshot !== previous))) table.live.syncSelection(reveal);
       }
+      retireDropped(false);
+      refreshViewTooltip(host);
     };
 
     const onSizeOrToggle = () => update(true);
@@ -277,6 +295,7 @@ export function ViewTable({ node, records, factory }: {
       table?.live.dispose();
       table?.root.remove();
       table = null;
+      retireDropped(true);
     };
   }, [factory, hooked]);
 

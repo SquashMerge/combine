@@ -74,12 +74,15 @@ function viewport() {
   });
 }
 
-function clipCells(longText: string) {
+function clipCellsWhen(clipped: (cell: HTMLElement) => boolean) {
   const fallback = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth')!;
   vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(function (this: HTMLElement) {
-    return this.classList.contains('records-cell') && this.textContent?.includes(longText) === true
-      ? 2000 : fallback.get!.call(this);
+    return this.classList.contains('records-cell') && clipped(this) ? 2000 : fallback.get!.call(this);
   });
+}
+
+function clipCells(longText: string) {
+  clipCellsWhen((cell) => cell.textContent?.includes(longText) === true);
 }
 
 const tooltip = () => document.querySelector<HTMLElement>('.combine-view__tooltip');
@@ -369,6 +372,22 @@ describe('AC1', () => {
     expect(element.style.top).toMatch(/px$/);
   });
 
+  it('a removed piece takes its shown tooltip with it while another View stays mounted', () => {
+    const other = render(show({ node: 'text', value: '/t', tooltip: 'Other' }));
+    const { container, rerender } = render(show({
+      node: 'stack', children: [{ node: 'text', value: '/t', tooltip: 'Hi' }],
+    }));
+    vi.useFakeTimers();
+    hover(container.querySelector('.combine-view__text')!);
+    advance(500);
+    expect(tooltip()?.textContent).toBe('Hi');
+    // No mouse or focus event follows: the piece's own retirement clears it.
+    rerender(show({ node: 'stack', children: [] }));
+    expect(container.querySelector('.combine-view__text')).toBeNull();
+    expect(tooltip()).toBeNull();
+    expect(other.container.querySelector('.combine-view__text')).not.toBeNull();
+  });
+
   it('removes the tooltip when the View unmounts', () => {
     const { unmount } = render(show({ node: 'text', value: '/t', tooltip: 'Hi' }));
     vi.useFakeTimers();
@@ -377,6 +396,39 @@ describe('AC1', () => {
     expect(tooltip()).not.toBeNull();
     unmount();
     expect(tooltip()).toBeNull();
+  });
+});
+
+describe('a tooltip-only change keeps the element', () => {
+  const link = (tooltip: string) => ({ node: 'link', label: '/t', url: '/url', tooltip });
+
+  it('a focused link keeps focus and its open tooltip takes the new text', () => {
+    const interaction = gestures();
+    const { rerender } = render(interactive(link('Old {/t}'), RECORDS, interaction));
+    const label = q('.combine-view__link-label');
+    keyboardFocus(label);
+    expect(tooltip()?.textContent).toBe('Old one');
+    rerender(interactive(link('New {/t}'), RECORDS, interaction));
+    expect(q('.combine-view__link-label')).toBe(label);
+    expect(document.activeElement).toBe(label);
+    expect(tooltip()?.textContent).toBe('New one');
+    expect(label.getAttribute('aria-describedby')).toBe(VIEW_TOOLTIP_ID);
+  });
+
+  it('a focused link in an interactive table cell keeps focus and its open tooltip takes the new text', async () => {
+    viewport();
+    const interaction = gestures();
+    const table = (tooltip: string) => ({ node: 'table', columns: [{ label: 'L', cell: link(tooltip) }] });
+    const { rerender } = render(interactive(table('Old {/t}'), RECORDS, interaction));
+    const label = await screen.findByRole('link', { name: 'one' });
+    const row = q('[role="row"][data-position]');
+    keyboardFocus(label);
+    expect(tooltip()?.textContent).toBe('Old one');
+    rerender(interactive(table('New {/t}'), RECORDS, interaction));
+    expect(q('[role="row"][data-position]')).toBe(row);
+    expect(screen.getByRole('link', { name: 'one' })).toBe(label);
+    expect(document.activeElement).toBe(label);
+    expect(tooltip()?.textContent).toBe('New one');
   });
 });
 
@@ -432,6 +484,14 @@ describe('AC3', () => {
     else expect(tooltip()?.textContent).toBe(expected);
   }
 
+  async function cellHover(view: unknown, rows: readonly unknown[], clipped: () => boolean) {
+    viewport();
+    clipCellsWhen(clipped);
+    render(show(view, rows));
+    await screen.findByRole('grid');
+    vi.useFakeTimers();
+  }
+
   it('a clipped text cell shows its full text', () => cellShows(column({ node: 'text', value: '/t' }), records, LONG));
   it('a cell that fits shows none', () => cellShows(column({ node: 'text', value: '/t' }), [{ t: 'short' }], null));
   it('a clipped chips cell shows its chips joined by ", "', () => cellShows(
@@ -443,6 +503,65 @@ describe('AC3', () => {
   it('a cell tooltip that binds to empty falls back to the full value', () => cellShows(
     column({ node: 'text', value: '/t', tooltip: '{/missing}' }), records, LONG,
   ));
+
+  it('hovering the gridcell itself, padding included, shows the default, not the table tooltip', async () => {
+    await cellHover({ ...column({ node: 'text', value: '/t' }), tooltip: 'Table' }, records, () => true);
+    hover(q('[role="gridcell"]'));
+    advance(500);
+    expect(tooltip()?.textContent).toBe(LONG);
+    expect(q('[role="gridcell"] > *').getAttribute('aria-describedby')).toBe(VIEW_TOOLTIP_ID);
+  });
+
+  it("an authored cell tooltip still wins when the gridcell is hovered", async () => {
+    await cellHover(column({ node: 'text', value: '/t', tooltip: 'Own' }), records, () => true);
+    hover(q('[role="gridcell"]'));
+    advance(500);
+    expect(tooltip()?.textContent).toBe('Own');
+  });
+
+  it('a cell that becomes clipped during the delay shows its full value at 500 ms', async () => {
+    let clipped = false;
+    await cellHover(column({ node: 'text', value: '/t' }), records, () => clipped);
+    hover(q('[role="gridcell"]'));
+    advance(250);
+    clipped = true;
+    advance(249);
+    expect(tooltip()).toBeNull();
+    advance(1);
+    expect(tooltip()?.textContent).toBe(LONG);
+  });
+
+  it('a cell clipped at entry that fits by 500 ms shows nothing', async () => {
+    let clipped = true;
+    await cellHover(column({ node: 'text', value: '/t' }), records, () => clipped);
+    hover(q('[role="gridcell"] > *'));
+    clipped = false;
+    advance(1000);
+    expect(tooltip()).toBeNull();
+  });
+
+  it("over a cell that fits when the delay ends, the table's own tooltip shows", async () => {
+    let clipped = true;
+    await cellHover({ ...column({ node: 'text', value: '/t' }), tooltip: 'Table' }, records, () => clipped);
+    hover(q('[role="gridcell"]'));
+    clipped = false;
+    advance(500);
+    expect(tooltip()?.textContent).toBe('Table');
+    // Moving onto the piece inside the same cell keeps it: the cell is still what the pointer is over.
+    hover(q('[role="gridcell"] > *'));
+    expect(tooltip()?.textContent).toBe('Table');
+  });
+
+  it('keyboard focus on a link in a clipped cell shows the full label', async () => {
+    viewport();
+    clipCells(LONG);
+    render(interactive(column({ node: 'link', label: '/t', url: '/url' }), records, gestures()));
+    const label = await screen.findByRole('link', { name: LONG });
+    keyboardFocus(label);
+    expect(tooltip()?.textContent).toBe(LONG);
+    expect(document.activeElement).toBe(label);
+    expect(q('[role="gridcell"]').hasAttribute('tabindex')).toBe(false);
+  });
 
   it('the gridcell has no title', async () => {
     viewport();
