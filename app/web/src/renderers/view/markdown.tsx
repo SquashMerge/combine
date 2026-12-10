@@ -2,6 +2,7 @@ import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { RenderError } from '../../model/render';
 import { renderSource } from '../lazy';
 import type { BoundOn } from './binder';
+import { useViewTooltip } from './tooltip';
 import { useViewActions, ViewInteractionContext } from './viewEvents';
 
 export type MarkdownInput = readonly [pointer: string, text: string];
@@ -37,14 +38,16 @@ export function useMarkdown(inputs: readonly MarkdownInput[]): BatchResult | nul
   return settled?.batch === batch ? settled.result : null;
 }
 
-export function Markdown({ fragment, pending, on }: {
+export function Markdown({ fragment, pending, on, tooltip }: {
   fragment?: DocumentFragment;
   pending: boolean;
   on?: BoundOn;
+  tooltip?: string | undefined;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const interaction = useContext(ViewInteractionContext);
   const site = useViewActions<HTMLDivElement>(on, interaction, fragment === undefined);
+  const tooltipRef = useViewTooltip<HTMLDivElement>(() => tooltip ?? '', site.ref);
   useLayoutEffect(() => {
     const host = ref.current;
     if (host === null || fragment === undefined) return;
@@ -53,7 +56,7 @@ export function Markdown({ fragment, pending, on }: {
   }, [fragment]);
 
   return (
-    <div className="combine-view__markdown" data-testid="view-markdown" {...site}>
+    <div className="combine-view__markdown" data-testid="view-markdown" ref={tooltipRef} tabIndex={site.tabIndex}>
       <div ref={ref} />
       {fragment === undefined && pending && <p role="status">Loading Markdown…</p>}
     </div>

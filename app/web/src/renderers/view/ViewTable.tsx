@@ -7,6 +7,7 @@ import type { BoundNode, BoundOn } from './binder';
 import { createTypeAhead, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { drawPiece, isPiece, pieceKey, pieceText, syncPieceInteraction } from './pieces';
 import type { PieceNode } from './pieces';
+import { useViewTooltipOn } from './tooltip';
 import { dispatchViewEvent, viewElementIsLive, ViewInteractionContext } from './viewEvents';
 
 type TableNode = Extract<BoundNode, { node: 'table' }>;
@@ -145,6 +146,7 @@ export function ViewTable({ node, records, factory }: {
   const interaction = useContext(ViewInteractionContext);
   const hooked = interaction !== undefined;
   const hostRef = useRef<HTMLDivElement>(null);
+  useViewTooltipOn(hostRef, () => node.tooltip ?? '');
   const projection = useMemo(() => project(node, records), [node, records]);
   const snapshot = useMemo(() => ({ projection, records, interaction }), [projection, records, interaction]);
   const pending = useRef(snapshot);
@@ -176,7 +178,7 @@ export function ViewTable({ node, records, factory }: {
         const cell = displayed?.rows.get(rowId)?.pieces[columnIndex];
         if (cell === undefined) return undefined;
         const { key, piece } = cell;
-        if (!hooked) return { key, draw: (owner) => drawPiece(owner, piece) };
+        if (!hooked) return { key, draw: (owner) => drawPiece(owner, piece, undefined, true) };
         const current = () => {
           const interaction = committed?.interaction;
           const piece = committed?.projection.rows.get(rowId)?.pieces[columnIndex]?.piece;
@@ -184,7 +186,7 @@ export function ViewTable({ node, records, factory }: {
         };
         return {
           key,
-          draw: (owner, defer) => drawPiece(owner, piece, { current, defer }),
+          draw: (owner, defer) => drawPiece(owner, piece, { current, defer }, true),
           sync: (element) => syncPieceInteraction(element, current()),
         };
       },
