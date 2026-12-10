@@ -1,6 +1,5 @@
-//! `combine approvals`: lists the CLI allowlist in settings.json, and records or removes the
-//! user's approval of an entry's definition. The user approves in their own terminal, after
-//! seeing the definition. Only this module writes settings.json.
+//! Terminal-only CLI source and MCP server/tool grants in settings.json. Agent discovery
+//! proposes snapshots; only a confirmed host write makes one a stored, approved definition.
 
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
@@ -10,8 +9,12 @@ use serde_json::Value;
 
 use crate::host_files;
 use crate::settings::{
-    self, ArgWord, Entry, EntryState, Settings, Slot, SourceMode, SETTINGS_MAX_BYTES,
+    self, ArgWord, Entry, EntryState, McpLaunch, McpServer, Settings, Slot, SourceMode,
+    SETTINGS_MAX_BYTES,
 };
+
+pub mod mcp_discovery;
+use mcp_discovery::{Family, Inputs, Proposal};
 
 /// What `combine approvals` was asked to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +22,31 @@ pub enum ApprovalsAction {
     List,
     Approve(String),
     Revoke(String),
+    Mcp(McpAction),
+}
+
+/// MCP grants are deliberately separate from the legacy CLI-source namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpAction {
+    List {
+        project: Option<PathBuf>,
+    },
+    Approve {
+        name: String,
+        proposal: bool,
+        label: Option<String>,
+        from: Option<Family>,
+        project: Option<PathBuf>,
+    },
+    Revoke(String),
+    ApproveTool {
+        label: String,
+        tool: String,
+    },
+    RevokeTool {
+        label: String,
+        tool: String,
+    },
 }
 
 /// Why a question to the user got no answer.
@@ -192,14 +220,6 @@ fn read(path: &Path) -> io::Result<Loaded> {
     }
 }
 
-fn same(a: &Loaded, b: &Loaded) -> bool {
-    match (a, b) {
-        (Loaded::Missing, Loaded::Missing) => true,
-        (Loaded::Text(a), Loaded::Text(b)) => a == b,
-        _ => false,
-    }
-}
-
 /// Replaces `approvals` in the original text and writes the file through a temp file and a
 /// rename: the temp file is written and synced first, then `original` is confirmed to still be
 /// what the file holds, then it is renamed over it. The settings lock is held from the temp
@@ -213,29 +233,53 @@ fn write_approvals(
     let Loaded::Text(text) = original else {
         return Err(WriteFailure::Changed);
     };
-    let mut value: Value = serde_json::from_str(text).map_err(|e| WriteFailure::Io(e.into()))?;
-    let Some(object) = value.as_object_mut() else {
-        return Err(WriteFailure::Changed);
+    let settings = settings::parse(text).map_err(|_| WriteFailure::Changed)?;
+    let mut value = write_document(original, &settings);
+    value["approvals"] = serde_json::to_value(approvals).map_err(|e| WriteFailure::Io(e.into()))?;
+    write_value(path, original, &value)
+}
+
+fn write_document(original: &Loaded, settings: &Settings) -> Value {
+    let mut value = match original {
+        Loaded::Missing => serde_json::json!({"version":1}),
+        Loaded::Text(text) => serde_json::from_str(text).expect("accepted settings"),
     };
-    object.insert(
-        "approvals".to_string(),
-        serde_json::to_value(approvals).map_err(|e| WriteFailure::Io(e.into()))?,
-    );
+    if value.get("approvals").is_some() {
+        value["approvals"] = serde_json::to_value(kept_approvals(settings)).expect("CLI approvals");
+    }
+    if let Some(approvals) = value
+        .pointer_mut("/mcp/approvals")
+        .and_then(Value::as_object_mut)
+    {
+        approvals.retain(|label, _| settings.mcp().server(label).is_some());
+    }
+    value
+}
+
+fn write_value(path: &Path, original: &Loaded, value: &Value) -> Result<(), WriteFailure> {
     let mut bytes = serde_json::to_string_pretty(&value).map_err(|e| WriteFailure::Io(e.into()))?;
     bytes.push('\n');
     if bytes.len() > SETTINGS_MAX_BYTES {
         return Err(WriteFailure::TooLarge);
     }
-    let lock = host_files::lock_beside(path, SETTINGS_LOCK).map_err(WriteFailure::Io)?;
-    let staged = host_files::stage_0600(path, bytes.as_bytes()).map_err(WriteFailure::Io)?;
-    let now = read(path).map_err(WriteFailure::Io)?;
-    let result = if same(original, &now) {
-        staged.commit().map_err(WriteFailure::Io)
-    } else {
-        Err(WriteFailure::Changed)
+    // Validate the complete reciprocal write before creating a lock or staging file.
+    settings::parse(&bytes).map_err(|_| WriteFailure::Changed)?;
+    let observed = match original {
+        Loaded::Missing => None,
+        Loaded::Text(text) => Some(text.as_bytes()),
     };
-    drop(lock);
-    result
+    match host_files::replace_if_unchanged(
+        path,
+        SETTINGS_LOCK,
+        observed,
+        bytes.as_bytes(),
+        SETTINGS_MAX_BYTES,
+    )
+    .map_err(WriteFailure::Io)?
+    {
+        true => Ok(()),
+        false => Err(WriteFailure::Changed),
+    }
 }
 
 enum WriteFailure {
@@ -264,7 +308,11 @@ impl Session<'_> {
         original: &Loaded,
         approvals: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), u8> {
-        match write_approvals(self.path, original, approvals) {
+        self.write_result(write_approvals(self.path, original, approvals))
+    }
+
+    fn write_result(&mut self, result: Result<(), WriteFailure>) -> Result<(), u8> {
+        match result {
             Ok(()) => Ok(()),
             Err(WriteFailure::Changed) => {
                 self.complain("settings.json changed while this ran, so it was not written; run the command again");
@@ -293,6 +341,29 @@ pub fn run(
     confirm: &mut dyn Confirm,
     out: &mut dyn Write,
     err: &mut dyn Write,
+) -> u8 {
+    run_inner(action, path, confirm, out, err, None)
+}
+
+/// Explicit discovery inputs for callers that must not consult the host environment.
+pub fn run_with_inputs(
+    action: &ApprovalsAction,
+    path: &Path,
+    confirm: &mut dyn Confirm,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    inputs: &Inputs,
+) -> u8 {
+    run_inner(action, path, confirm, out, err, Some(inputs))
+}
+
+fn run_inner(
+    action: &ApprovalsAction,
+    path: &Path,
+    confirm: &mut dyn Confirm,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    inputs: Option<&Inputs>,
 ) -> u8 {
     let mut session = Session { path, out, err };
     let original = match read(path) {
@@ -323,6 +394,9 @@ pub fn run(
             approve(&mut session, confirm, &original, &settings, label)
         }
         ApprovalsAction::Revoke(label) => revoke(&mut session, &original, &settings, label),
+        ApprovalsAction::Mcp(action) => {
+            run_mcp(&mut session, confirm, &original, &settings, action, inputs)
+        }
     }
 }
 
@@ -417,6 +491,412 @@ fn kept_approvals(settings: &Settings) -> std::collections::BTreeMap<String, Str
         .collect()
 }
 
+fn env_names(server: &McpServer) -> String {
+    match &server.launch {
+        McpLaunch::Stdio { env, .. } => format!(
+            "env: [{}]",
+            env.keys()
+                .map(|name| quote_word(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        McpLaunch::Http { bearer_env, .. } => format!(
+            "bearer_env: {}",
+            bearer_env
+                .as_deref()
+                .map(quote_word)
+                .unwrap_or_else(|| "none".into())
+        ),
+    }
+}
+
+fn proposal_metadata(proposal: &Proposal, settings: &Settings) -> String {
+    let origins = proposal
+        .origins
+        .iter()
+        .map(|o| o.display())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut text = format!(
+        "source {}: {}\n  origins: {origins}\n  comparison_hash: {}\n",
+        quote_word(&proposal.name),
+        if proposal.normalized.is_ok() {
+            "supported"
+        } else {
+            "unsupported"
+        },
+        proposal.comparison_hash.as_deref().unwrap_or("unavailable"),
+    );
+    match &proposal.normalized {
+        Ok(server) => {
+            text.push_str(&format!("  {}\n", env_names(server)));
+            if settings::valid_label(&proposal.name) {
+                let server = proposal
+                    .at_label(&proposal.name)
+                    .expect("valid default label");
+                let (stored_match, state) = match settings.mcp().server(&proposal.name) {
+                    Some(stored) if stored.definition_hash == server.definition_hash => {
+                        ("same", settings.mcp().state(stored))
+                    }
+                    Some(_) => ("changed", EntryState::Changed),
+                    None => ("absent", EntryState::Pending),
+                };
+                text.push_str(&format!(
+                    "  definition_hash: {}; state: {}; stored_match: {stored_match}; {}\n",
+                    server.definition_hash,
+                    state.as_str(),
+                    if state == EntryState::Approved {
+                        "approved stored snapshot"
+                    } else {
+                        "unapproved proposal"
+                    },
+                ));
+            } else {
+                text.push_str("  source name is not a storage label; use --as <label>\n");
+            }
+        }
+        Err(reason) => {
+            if let Some(names) = &proposal.env_names {
+                text.push_str(&format!(
+                    "  env: [{}]\n",
+                    names
+                        .iter()
+                        .map(|name| quote_word(name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if let Some(name) = &proposal.bearer_env {
+                text.push_str(&format!("  bearer_env: {}\n", quote_word(name)));
+            }
+            text.push_str(&format!(
+                "  reason: {}; cannot import this entry\n",
+                quote_word(reason)
+            ));
+        }
+    }
+    text
+}
+
+/// Detailed grant payload. Only `Confirm` receives this text, never list or refusal output.
+fn display_mcp(server: &McpServer) -> String {
+    let mut shown = format!("MCP server {}\n", quote_word(&server.label));
+    match &server.launch {
+        McpLaunch::Stdio {
+            program,
+            args,
+            env,
+            cwd,
+        } => {
+            let mut words = env
+                .iter()
+                .map(|(k, v)| format!("{}={}", quote_word(k), quote_word(v)))
+                .collect::<Vec<_>>();
+            words.push(quote_word(program));
+            words.extend(args.iter().map(|arg| quote_word(arg)));
+            shown.push_str(&format!(
+                "  transport: stdio\n  {}\n  cwd: {}\n",
+                words.join(" "),
+                quote_word(cwd)
+            ));
+        }
+        McpLaunch::Http { url, bearer_env } => {
+            shown.push_str(&format!(
+                "  transport: http\n  url: {}\n  bearer_env: {}\n",
+                quote_word(url),
+                bearer_env
+                    .as_deref()
+                    .map(quote_word)
+                    .unwrap_or_else(|| "none".into())
+            ));
+        }
+    }
+    shown.push_str(&format!(
+        "  timeout_ms: {}; ttl_ms: {} (Combine defaults for proposals)\n  definition_hash: {}\n",
+        server.timeout_ms, server.ttl_ms, server.definition_hash,
+    ));
+    shown
+}
+
+fn confirmation(session: &mut Session, confirm: &mut dyn Confirm, shown: &str) -> Result<(), u8> {
+    match confirm.confirm(shown) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            session.complain("not approved; settings.json is unchanged");
+            Err(1)
+        }
+        Err(ConfirmError::NoTerminal) => {
+            session.complain(
+                "approve asks on a terminal, and none is attached: run it in your own shell",
+            );
+            Err(2)
+        }
+        Err(ConfirmError::Io(_)) => {
+            session.complain("cannot ask on the terminal");
+            Err(2)
+        }
+    }
+}
+
+fn mcp_document(original: &Loaded, settings: &Settings) -> Value {
+    let mut document = write_document(original, settings);
+    let root = document.as_object_mut().expect("accepted settings object");
+    let mcp = root
+        .entry("mcp")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .expect("accepted MCP object");
+    mcp.entry("servers")
+        .or_insert_with(|| serde_json::json!([]));
+    mcp.entry("approvals")
+        .or_insert_with(|| serde_json::json!({}));
+    document
+}
+
+fn persist_mcp(session: &mut Session, original: &Loaded, document: &Value) -> u8 {
+    match session.write_result(write_value(session.path, original, document)) {
+        Ok(()) => 0,
+        Err(code) => code,
+    }
+}
+
+fn run_mcp(
+    session: &mut Session,
+    confirm: &mut dyn Confirm,
+    original: &Loaded,
+    settings: &Settings,
+    action: &McpAction,
+    inputs: Option<&Inputs>,
+) -> u8 {
+    let project = match action {
+        McpAction::List { project }
+        | McpAction::Approve {
+            proposal: true,
+            project,
+            ..
+        } => Some(project.as_deref()),
+        _ => None,
+    };
+    let discovery = if let Some(project) = project {
+        let captured;
+        let inputs = match inputs {
+            Some(inputs) => inputs,
+            None => {
+                captured = match Inputs::capture() {
+                    Ok(inputs) => inputs,
+                    Err(_) => {
+                        session.complain("cannot capture discovery inputs");
+                        return 2;
+                    }
+                };
+                &captured
+            }
+        };
+        match mcp_discovery::discover(project, inputs) {
+            Ok(discovery) => {
+                for line in &discovery.diagnostics {
+                    session.complain(line);
+                }
+                Some(discovery)
+            }
+            Err(reason) => {
+                session.complain(reason);
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+    match action {
+        McpAction::List { .. } => {
+            session.say("stored MCP servers:");
+            for server in settings.mcp().servers() {
+                session.say(&format!(
+                    "{}: {}; transport: {}; tools: [{}]; {}; definition_hash: {}",
+                    quote_word(&server.label),
+                    settings.mcp().state(server).as_str(),
+                    server.transport().as_str(),
+                    settings
+                        .mcp()
+                        .effective_tools(server)
+                        .iter()
+                        .map(|t| quote_word(t))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    env_names(server),
+                    server.definition_hash,
+                ));
+            }
+            session.say("discovered MCP proposals:");
+            let proposals =
+                mcp_discovery::variants(&discovery.expect("list discovery").proposals, None);
+            for proposal in &proposals {
+                session.say(proposal_metadata(proposal, settings).trim_end());
+                if proposals.iter().filter(|p| p.name == proposal.name).count() > 1 {
+                    session.say("  ambiguous source; use --from claude|opencode");
+                }
+            }
+            0
+        }
+        McpAction::Approve {
+            name,
+            proposal,
+            label,
+            from,
+            ..
+        } => {
+            let (server, provenance) = if *proposal {
+                let variants = mcp_discovery::variants(
+                    &discovery.expect("proposal discovery").proposals,
+                    *from,
+                );
+                let selected = variants
+                    .iter()
+                    .filter(|p| p.name == *name)
+                    .collect::<Vec<_>>();
+                if selected.len() != 1 || selected[0].normalized.is_err() {
+                    session.complain(&format!("cannot select source {} in {}; use --from claude|opencode for supported family variants",
+                        quote_word(name), from.map(Family::as_str).unwrap_or("all families")));
+                    for variant in selected {
+                        session.complain(proposal_metadata(variant, settings).trim_end());
+                    }
+                    return 1;
+                }
+                let effective = label.as_deref().unwrap_or(name);
+                if !settings::valid_label(effective) {
+                    session.complain("source name is not a storage label; use --as <label>");
+                    return if label.is_some() { 2 } else { 1 };
+                }
+                let selected = selected[0];
+                let server = match selected.at_label(effective) {
+                    Ok(server) => server,
+                    Err(reason) => {
+                        session.complain(reason);
+                        return 1;
+                    }
+                };
+                let provenance = format!(
+                    "source {}\n  origins: {}\n",
+                    quote_word(name),
+                    selected
+                        .origins
+                        .iter()
+                        .map(|o| o.display())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                );
+                (server, provenance)
+            } else {
+                let Some(server) = settings.mcp().server(name) else {
+                    session.complain("settings.json has no MCP server at that label");
+                    return 1;
+                };
+                (server.clone(), String::new())
+            };
+            if settings.mcp().server(&server.label).is_some_and(|stored| {
+                stored.definition_hash == server.definition_hash
+                    && settings.mcp().state(stored) == EntryState::Approved
+            }) {
+                session.say(&format!(
+                    "{} is already approved",
+                    quote_word(&server.label)
+                ));
+                return 0;
+            }
+            if settings.mcp().server(&server.label).is_none()
+                && settings.mcp().servers().len() >= settings::MCP_SERVERS_MAX
+            {
+                session.complain("mcp.servers already holds 16 definitions");
+                return 1;
+            }
+            if let Err(code) = confirmation(session, confirm, &(provenance + &display_mcp(&server)))
+            {
+                return code;
+            }
+            let mut document = mcp_document(original, settings);
+            if *proposal {
+                let servers = document["mcp"]["servers"]
+                    .as_array_mut()
+                    .expect("servers array");
+                let value =
+                    serde_json::from_str(&server.canonical_json()).expect("canonical server");
+                if let Some(index) = servers
+                    .iter()
+                    .position(|value| value["label"].as_str() == Some(&server.label))
+                {
+                    servers[index] = value;
+                } else {
+                    servers.push(value);
+                }
+            }
+            document["mcp"]["approvals"][&server.label] =
+                serde_json::json!({"hash":server.definition_hash, "tools":[]});
+            persist_mcp(session, original, &document)
+        }
+        McpAction::Revoke(label) => {
+            if !settings.mcp().approvals().contains_key(label) {
+                session.complain("MCP server has no approval");
+                return 1;
+            }
+            let mut document = mcp_document(original, settings);
+            document["mcp"]["approvals"]
+                .as_object_mut()
+                .expect("approvals object")
+                .remove(label);
+            persist_mcp(session, original, &document)
+        }
+        McpAction::ApproveTool { label, tool } | McpAction::RevokeTool { label, tool } => {
+            if !settings::valid_mcp_tool(tool) {
+                session.complain("invalid MCP tool name");
+                return 2;
+            }
+            let Some(approval) = settings.mcp().approvals().get(label) else {
+                session.complain("MCP server has no approval");
+                return 1;
+            };
+            let mut tools = approval.tools.clone();
+            if matches!(action, McpAction::ApproveTool { .. }) {
+                let Some(server) = settings
+                    .mcp()
+                    .server(label)
+                    .filter(|server| settings.mcp().state(server) == EntryState::Approved)
+                else {
+                    session.complain(
+                        "approve the current MCP server definition before granting a tool",
+                    );
+                    return 1;
+                };
+                if tools.iter().any(|name| name == tool) {
+                    return 0;
+                }
+                if tools.len() >= settings::MCP_TOOLS_MAX {
+                    session.complain("MCP server already has 64 approved tools");
+                    return 1;
+                }
+                let shown = format!("MCP tool {}\n  label: {}\n  definition_hash: {}\n  No live catalog check is performed.\n",
+                    quote_word(tool), quote_word(label), server.definition_hash);
+                if let Err(code) = confirmation(session, confirm, &shown) {
+                    return code;
+                }
+                tools.push(tool.clone());
+                tools.sort();
+            } else {
+                let before = tools.len();
+                tools.retain(|name| name != tool);
+                if before == tools.len() {
+                    session.complain("MCP tool has no approval");
+                    return 1;
+                }
+            }
+            let mut document = mcp_document(original, settings);
+            if let Some(approval) = document["mcp"]["approvals"].get_mut(label) {
+                approval["tools"] = serde_json::json!(tools);
+            }
+            persist_mcp(session, original, &document)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -506,5 +986,23 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "{left:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_creation_compares_absence_after_staging_and_keeps_a_competing_file() {
+        let dir = combined::testing::ShortTempDir::new();
+        let path = dir.path().join("settings.json");
+        let outside = path.clone();
+        let competing = "{\"version\":1,\"cli\":[]}\n";
+        host_files::staging::during(move || std::fs::write(outside, competing).unwrap());
+        let outcome = write_value(&path, &Loaded::Missing, &serde_json::json!({"version":1}));
+        assert!(matches!(outcome, Err(WriteFailure::Changed)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), competing);
+        assert!(settings_lock_path(&path).exists());
+        assert!(!std::fs::read_dir(dir.path()).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".tmp")));
     }
 }

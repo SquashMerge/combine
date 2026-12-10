@@ -54,6 +54,26 @@ pub fn lock_beside(path: &Path, lock_name: &str) -> io::Result<File> {
     Ok(lock)
 }
 
+/// Stages a replacement under the writer lock, then compares the observed bytes (or
+/// observed absence) immediately before committing. A losing writer leaves the target alone.
+pub fn replace_if_unchanged(
+    path: &Path,
+    lock_name: &str,
+    original: Option<&[u8]>,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> io::Result<bool> {
+    std::fs::create_dir_all(parent_dir(path))?;
+    let _lock = lock_beside(path, lock_name)?;
+    let staged = stage_0600(path, bytes)?;
+    let now = read_bytes(path, max_bytes)?;
+    if now.as_deref() != original {
+        return Ok(false);
+    }
+    staged.commit()?;
+    Ok(true)
+}
+
 /// At most `max_bytes` + 1 bytes of the file, so a caller's size check still sees a file that is
 /// too large, or `None` when there is none. Only a regular file is read: the open doesn't wait
 /// on a FIFO (`O_NONBLOCK`), and the opened file's type is checked before anything is read, as

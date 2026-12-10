@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 combine-protocol = { path = "../combine-protocol" }
+jsonc-parser = { version = "=0.34.2", default-features = false, features = ["serde"] }
 libc = "=0.2.191"
 regex = "=1.13.2"
 serde = { version = "=1.0.229", features = ["derive"] }
