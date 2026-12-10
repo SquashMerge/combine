@@ -952,3 +952,71 @@ fn proposed_mcp_validation_refuses_bad_selected_labels_and_launches() {
         "schema"
     );
 }
+
+#[test]
+fn actual_cli_and_mcp_writes_preserve_each_others_accepted_branches_and_parser_parity() {
+    use combine_cli::approvals::{self, ApprovalsAction, Confirm, ConfirmError, McpAction};
+    use combined::testing::ShortTempDir;
+    struct Yes;
+    impl Confirm for Yes {
+        fn confirm(&mut self, _: &str) -> Result<bool, ConfirmError> {
+            Ok(true)
+        }
+    }
+    let dir = ShortTempDir::new();
+    let path = dir.path().join("settings.json");
+    let mut http = mcp_http();
+    http["label"] = json!("remote");
+    let original = json!({
+        "version":1, "cli":[full_entry()],
+        "approvals":{"cli-orphan":HASH},
+        "mcp":{"servers":[mcp_stdio("sample"), http],
+            "approvals":{"mcp-orphan":{"hash":HASH,"tools":["orphan.tool"]}}}
+    });
+    std::fs::write(&path, original.to_string()).unwrap();
+    let mut previous = original;
+    for action in [
+        ApprovalsAction::Approve("git-log".into()),
+        ApprovalsAction::Mcp(McpAction::Approve {
+            name: "sample".into(),
+            proposal: false,
+            label: None,
+            from: None,
+            project: None,
+        }),
+        ApprovalsAction::Mcp(McpAction::ApproveTool {
+            label: "sample".into(),
+            tool: "issues.read".into(),
+        }),
+        ApprovalsAction::Revoke("git-log".into()),
+        ApprovalsAction::Mcp(McpAction::RevokeTool {
+            label: "sample".into(),
+            tool: "issues.read".into(),
+        }),
+        ApprovalsAction::Mcp(McpAction::Revoke("sample".into())),
+    ] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            approvals::run(&action, &path, &mut Yes, &mut out, &mut err),
+            0,
+            "{action:?}: {}",
+            String::from_utf8_lossy(&err)
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let current: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(current["cli"], previous["cli"]);
+        assert_eq!(current["mcp"]["servers"], previous["mcp"]["servers"]);
+        if matches!(action, ApprovalsAction::Mcp(_)) {
+            assert_eq!(current["approvals"], previous["approvals"]);
+        } else if previous["mcp"]["approvals"].get("mcp-orphan").is_none() {
+            assert_eq!(current["mcp"]["approvals"], previous["mcp"]["approvals"]);
+        }
+        assert!(current["approvals"].get("cli-orphan").is_none());
+        assert!(current["mcp"]["approvals"].get("mcp-orphan").is_none());
+        let parsed = assert_mcp_parity(&text);
+        assert!(parsed.orphans().is_empty());
+        assert!(parsed.mcp().orphans().is_empty());
+        assert_eq!(cli_summary(&text), daemon_summary(&text));
+        previous = current;
+    }
+}
