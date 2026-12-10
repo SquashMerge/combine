@@ -96,11 +96,17 @@ export interface SaveSend {
 
 /** A panel port over a real PanelFetchQueue, with a raw `get_panel` send the test can answer. */
 export class MemoryPanelPort implements PanelPort {
+  nativeSession = '1' as DecimalU64;
+  watchRequest = '1' as DecimalU64;
   readonly selections: SelectionMutation[] = [];
+  onSelection: ((mutation: SelectionMutation) => void) | null = null;
+  selectionError: Error | null = null;
 
   setSelection(mutation: SelectionMutation): Promise<DecimalU64> {
     this.selections.push(mutation);
-    return Promise.resolve(String(this.selections.length) as DecimalU64);
+    this.onSelection?.(mutation);
+    return this.selectionError === null ? Promise.resolve(String(this.selections.length) as DecimalU64)
+      : Promise.reject(this.selectionError);
   }
   readonly sends: RawSend[] = [];
   readonly resultSends: ResultSend[] = [];
@@ -230,7 +236,7 @@ export class MemoryPanelPort implements PanelPort {
     records: JsonObject[],
     linesDropped: DecimalU64 = '0' as DecimalU64,
   ): void {
-    this.emit({ kind: 'append', nativeSession: '1' as DecimalU64, hostId, space, panel, resultId, fromSeq, records, linesDropped });
+    this.emit({ kind: 'append', nativeSession: this.nativeSession, hostId, space, panel, resultId, fromSeq, records, linesDropped });
   }
 
   reportRender(hostId: HostId, report: RenderReport): Promise<boolean> {
@@ -240,6 +246,7 @@ export class MemoryPanelPort implements PanelPort {
 
   emit(event: PanelsEvent): void {
     if (event.kind === 'disconnected') {
+      this.nativeSession = (BigInt(event.nativeSession) + 1n).toString() as DecimalU64;
       this.queue.disconnected(event.hostId as HostId);
       this.resultQueue.disconnected(event.hostId as HostId);
       for (const send of this.resultSends.filter((s) => s.hostId === event.hostId)) {

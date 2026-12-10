@@ -58,6 +58,7 @@ describe('parseResult', () => {
     expect(parseResult([{ a: 1 }, 'x', null])).toEqual({
       records: [{ a: 1 }],
       errors: [],
+      outcome: 'ok',
       asOf: null,
       envelopeBytes: '{"type":"combine/log@1","records":[]}'.length,
     });
@@ -72,6 +73,7 @@ describe('parseResult', () => {
     });
     expect(result).toEqual({
       records: [{ key: 'k' }],
+      outcome: 'partial',
       errors: [{ source: 'jira', code: 'rate_limited', message: 'm' }],
       asOf: Date.parse('2026-12-01T09:00:00.000Z'),
       // What the daemon's result text holds besides the records, as its log retention counts it.

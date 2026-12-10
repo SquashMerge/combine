@@ -243,7 +243,7 @@ function pluginSync(state: DataState, summary: PanelSummary, plugin: PluginPanel
   const { announcement } = plugin;
   if (announcement === null) {
     // A revoked or never-run panel shows no result.
-    if (isEmpty(state.plugin)) return { state, effects };
+    if (isEmpty(state.plugin) && state.held?.plugin == null) return { state, effects };
     effects.push({ kind: 'clear' });
     return { state: { ...state, plugin: initialPlugin(), meta: null, pendingMeta: null, held: null }, effects };
   }
@@ -283,6 +283,9 @@ function pluginFetched(state: DataState, token: number, content: PanelContent | 
   if (fetching?.token !== token || fetching.content !== undefined || !isResult(content)) return { state, effects: [] };
   if (content.resultId !== fetching.resultId) {
     return pluginFetchFailed(state, token, 'The result reply did not match the requested result.', null);
+  }
+  if (content.descriptorHash !== fetching.announcement.descriptorHash) {
+    return pluginFetchFailed(state, token, 'The result descriptor did not match its announcement.', null);
   }
   const drawn = newestDrawn(state);
   const previous = drawn?.session === fetching.session ? drawn : null;

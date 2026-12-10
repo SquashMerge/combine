@@ -64,6 +64,7 @@ function hostsPortOf(): MemoryHostsPort {
 
 async function mount(panelPort: MemoryPanelPort, hostsPort: MemoryHostsPort = hostsPortOf()) {
   const layoutPort = new MemoryLayoutPort();
+  layoutPort.onWatch = (_host, _space, request) => { panelPort.watchRequest = request; };
   render(
     <App
       terminalPort={new MemoryTerminalPort()}
@@ -98,7 +99,7 @@ describe('App with panels', () => {
     );
     const list = parsePanelsChanged(fixture.list);
     if (list.kind !== 'list') throw new Error('a list');
-    act(() => panelPort.emit({ ...list, hostId: HOST_A, list: { ...list.list, space: PATH } }));
+    act(() => panelPort.emit({ ...list, request: panelPort.watchRequest, hostId: HOST_A, list: { ...list.list, space: PATH } }));
     await waitFor(() =>
       expect(document.querySelector('[data-tile-id="t1"] section.view-panel')?.getAttribute('data-view-state')).toBe('rendered'),
     );
@@ -147,7 +148,9 @@ describe('App with panels', () => {
     await waitFor(() => expect(panelPort.reports).toHaveLength(1));
     act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     expect(states()).toEqual(['rendered']);
-    act(() => panelPort.emit(list));
+    await act(async () => {});
+    act(() => layoutPort.push(HOST_A, layoutOf(tiles(1))));
+    act(() => panelPort.emit({ ...list, nativeSession: panelPort.nativeSession, request: panelPort.watchRequest }));
     await waitFor(() => expect(panelPort.reports).toHaveLength(2));
     expect(panelPort.sends).toHaveLength(1);
   });
@@ -805,9 +808,9 @@ describe('App records modal and approval', () => {
   const emitList = (panelPort: MemoryPanelPort, panels: PanelSummary[]) =>
     act(() =>
       panelPort.emit({
-        kind: 'list', nativeSession: '1' as DecimalU64,
+        kind: 'list', nativeSession: panelPort.nativeSession,
         hostId: HOST_A,
-        request: null,
+        request: panelPort.watchRequest,
         list: { space: PATH, panels, closedPanels: [], skipped: [], error: null },
       }),
     );

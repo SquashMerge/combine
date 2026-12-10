@@ -915,6 +915,7 @@ export function tabLabelMarked(list: PanelList | null, id: string): MarkedText {
  * connection ends; it is not the terminal stream's epoch.
  */
 export interface SpacePanelsView {
+  nativeSession?: DecimalU64;
   session: number;
   connected: boolean;
   list: PanelList | null;

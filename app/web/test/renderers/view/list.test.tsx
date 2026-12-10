@@ -682,6 +682,27 @@ it('re-reveals held selection on same-key committed data, not equivalent clock w
   expect(interaction.send).not.toHaveBeenCalled();
 });
 
+it('reordered_nested_held_object_keys_neither_change_the_match_nor_trigger_reveal', () => {
+  geometry({ observe: false });
+  const view = list(text('/name'), { click: [{ type: 'select', value: '/ref' }] });
+  const data = records(80).map((entry, id) => ({
+    ...entry, ref: { id, nested: { a: [false, 0], b: 'x' } },
+  }));
+  const interaction = gestures({
+    pointer: '/ref', held: { nested: { b: 'x', a: [false, 0] }, id: 55 }, canClear: () => true,
+  });
+  const { rerender } = render(show(view, data, interaction));
+  expect(indexOf(selected()!)).toBe(55);
+  scroll(0);
+  rerender(show(view, data, {
+    ...interaction, selection: {
+      pointer: '/ref', held: { id: 55, nested: { a: [false, 0], b: 'x' } }, canClear: () => true,
+    },
+  }));
+  expect(viewport().scrollTop).toBe(0);
+  expect(interaction.send).not.toHaveBeenCalled();
+});
+
 it('reveals a remeasured selection only when it was in view, without moving active focus', () => {
   let chosenHeight = ROW;
   const size = (index: number) => index === 8 ? chosenHeight : ROW;
