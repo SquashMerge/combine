@@ -166,10 +166,14 @@ describe('agentBadge', () => {
 });
 
 describe('observeAgents', () => {
-  it('the first live snapshot of a host sets the baseline and fires nothing, even for a blocked terminal', () => {
-    const result = observeAgents(NO_BASELINE, mac({ t1: 'blocked' }), nobody);
-    expect(result.fired).toEqual([]);
+  it('the first live snapshot of a host fires for each agent already blocked or error, and sets the baseline', () => {
+    const result = observeAgents(NO_BASELINE, mac({ t1: 'blocked', t2: 'idle', t3: 'error', t4: null }), nobody);
+    expect(result.fired.map((n) => [n.terminalId, n.state, n.kind, n.connection])).toEqual([
+      ['t1', 'blocked', 'permission', '1'],
+      ['t3', 'error', null, '1'],
+    ]);
     expect(result.baseline.get(HOST_A)?.states.get('t1' as TermId)).toBe('blocked');
+    expect(observeAgents(result.baseline, mac({ t1: 'blocked', t2: 'idle', t3: 'error', t4: null }), nobody).fired).toEqual([]);
   });
 
   it('a transition into blocked or error fires once', () => {
@@ -193,23 +197,49 @@ describe('observeAgents', () => {
     expect(observeAgents(base, mac({ t1: 'idle', t2: 'blocked' }), nobody).fired.map((n) => n.terminalId)).toEqual(['t2']);
   });
 
-  it('a new connectionNumber baselines again without an intervening not-live snapshot', () => {
-    const base = observeAgents(NO_BASELINE, mac({ t1: 'working' }, '1'), nobody).baseline;
-    const next = observeAgents(base, mac({ t1: 'blocked' }, '2'), nobody);
-    expect(next.fired).toEqual([]);
-    expect(next.baseline.get(HOST_A)?.number).toBe('2');
-    expect(observeAgents(next.baseline, mac({ t1: 'working' }, '2'), nobody).fired).toEqual([]);
-    expect(observeAgents(next.baseline, mac({ t1: 'error' }, '2'), nobody).fired).toHaveLength(1);
+  it('a new connection compares with the last snapshot of the old one', () => {
+    const base = observeAgents(NO_BASELINE, mac({ t1: 'working', t2: 'blocked' }, '1'), nobody).baseline;
+    const next = observeAgents(base, mac({ t1: 'blocked', t2: 'blocked' }, '2'), nobody);
+    // t1 turned blocked while the host was away; t2 stayed blocked and isn't announced again.
+    expect(next.fired.map((n) => [n.terminalId, n.connection])).toEqual([['t1', '2']]);
+    expect(observeAgents(next.baseline, mac({ t1: 'blocked', t2: 'blocked' }, '2'), nobody).fired).toEqual([]);
+    expect(observeAgents(next.baseline, mac({ t1: 'error', t2: 'blocked' }, '2'), nobody).fired).toHaveLength(1);
   });
 
-  it('a connected host without its list is not live', () => {
+  it('a host keeps its baseline while it is disconnected, so a reconnect announces only changes', () => {
+    const base = observeAgents(NO_BASELINE, mac({ t1: 'blocked', t2: 'working' }, '1'), nobody).baseline;
+    const away = snapshot([
+      host('mac', HOST_A, dropped, [space(HOST_A, PATH, [terminal('t1', 'n', 'n', 'running', agent('blocked'))])]),
+    ]);
+    const during = observeAgents(base, away, nobody);
+    expect(during.fired).toEqual([]);
+    expect(during.baseline.get(HOST_A)).toBe(base.get(HOST_A));
+    const back = observeAgents(during.baseline, mac({ t1: 'blocked', t2: 'blocked' }, '2'), nobody);
+    expect(back.fired.map((n) => n.terminalId)).toEqual(['t2']);
+  });
+
+  it('a connected host without its list is not live: it fires nothing and keeps its baseline', () => {
     const waiting = mac({ t1: 'blocked' }, '1', { spacesLive: false });
     const result = observeAgents(NO_BASELINE, waiting, nobody);
+    expect(result.fired).toEqual([]);
     expect(result.baseline.size).toBe(0);
     const base = observeAgents(NO_BASELINE, mac({ t1: 'working' }), nobody).baseline;
-    expect(observeAgents(base, waiting, nobody).baseline.size).toBe(0);
-    const dropHost = snapshot([host('mac', HOST_A, dropped, [space(HOST_A, PATH, [terminal('t1', 'n', 'n', 'running', agent('blocked'))])])]);
-    expect(observeAgents(base, dropHost, nobody).baseline.size).toBe(0);
+    const kept = observeAgents(base, waiting, nobody);
+    expect(kept.fired).toEqual([]);
+    expect(kept.baseline.get(HOST_A)).toBe(base.get(HOST_A));
+  });
+
+  it('a host that is no longer configured drops its baseline', () => {
+    const base = observeAgents(NO_BASELINE, mac({ t1: 'blocked' }), nobody).baseline;
+    expect(observeAgents(base, snapshot([]), nobody).baseline.size).toBe(0);
+  });
+
+  it('a replacement backend counts as a first snapshot, since its terminal IDs are new', () => {
+    const on = (instance: string, state: AgentState) =>
+      mac({ t1: state }, '1', { backend: { id: 'herdr-core', instance } });
+    const base = observeAgents(NO_BASELINE, on('core-a', 'blocked'), nobody).baseline;
+    expect(observeAgents(base, on('core-a', 'blocked'), nobody).fired).toEqual([]);
+    expect(observeAgents(base, on('core-b', 'blocked'), nobody).fired.map((n) => n.terminalId)).toEqual(['t1']);
   });
 
   it('the skipped terminal fires nothing', () => {
