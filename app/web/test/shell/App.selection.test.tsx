@@ -104,6 +104,60 @@ describe('App selection authority', () => {
     app.unmount();
   });
 
+  it.each([
+    ['loading', PANELS_LOADING],
+    ['list_error', 'cannot list panels'],
+  ] as const)('buffered_valid_then_%s_waits_for_new_authority', async (_name, error) => {
+    const panels = new MemoryPanelPort();
+    const layout = new MemoryLayoutPort();
+    let watched = (): void => {};
+    layout.watchGate = new Promise<void>((resolve) => { watched = resolve; });
+    layout.onWatch = (_host, _space, request) => {
+      panels.emit({ kind: 'list', hostId: HOST_A, nativeSession: NATIVE, request, list: list() });
+      panels.emit({ kind: 'list', hostId: HOST_A, nativeSession: NATIVE, request: null, list: list(error) });
+    };
+    const app = await mount({ panels, layout });
+    expect(panels.selections).toHaveLength(0);
+    await act(async () => watched());
+    expect(panels.selections).toHaveLength(0);
+    expect(app.state.writes.filter((write) => write.kind === 'space')).toHaveLength(0);
+    app.authority(null, false);
+    expect(panels.selections).toHaveLength(1);
+    expect(panels.selections[0]).toMatchObject({ reason: 'restore', nativeSession: NATIVE, valueJson: VALUE });
+  });
+
+  it.each(['after_return', 'synchronous'] as const)(
+    'buffered_valid_lists_do_not_release_known_rejection_%s', async (replyTiming) => {
+      const panels = new MemoryPanelPort();
+      const layout = new MemoryLayoutPort();
+      let watched = (): void => {};
+      layout.watchGate = new Promise<void>((resolve) => { watched = resolve; });
+      layout.onWatch = (_host, _space, request) => {
+        panels.emit({ kind: 'list', hostId: HOST_A, nativeSession: NATIVE, request, list: list() });
+        panels.emit({ kind: 'list', hostId: HOST_A, nativeSession: NATIVE, request: null, list: list() });
+      };
+      if (replyTiming === 'synchronous') panels.onSelection = (mutation) => {
+        if (panels.selections.length === 1) panels.emit({
+          ...mutation, kind: 'selection_reply', outcome: 'unavailable',
+          code: 'invalid_request', message: "the space's selection bindings are still loading; try again",
+        });
+      };
+      const app = await mount({ panels, layout });
+      expect(panels.selections).toHaveLength(0);
+      await act(async () => watched());
+      expect(panels.selections).toHaveLength(1);
+      const first = panels.selections[0]!;
+      if (replyTiming === 'after_return') unavailable(panels, first);
+      expect(panels.selections).toHaveLength(1);
+      expect(app.state.writes.filter((write) => write.kind === 'space')).toHaveLength(0);
+      expect(screen.queryByText('selection dropped')).toBeNull();
+      app.authority(null, false);
+      expect(panels.selections).toHaveLength(2);
+      expect(panels.selections[1]).toMatchObject({ ...first, mutation: expect.any(String) });
+      expect(panels.selections[1]!.mutation).not.toBe(first.mutation);
+    },
+  );
+
   it('a_newer_valid_list_since_send_can_release_a_known_rejection_immediately', async () => {
     const { panels, authority } = await mount();
     authority();

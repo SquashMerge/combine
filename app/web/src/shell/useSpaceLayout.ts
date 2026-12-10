@@ -126,7 +126,7 @@ export function useSpaceLayout(
     nativeSession: DecimalU64 | null;
     early: Extract<PanelsEvent, { kind: 'list' }>[];
   }>({ request: null, nativeSession: null, early: [] });
-  const routeList = useRef<(event: Extract<PanelsEvent, { kind: 'list' }>) => void>(() => undefined);
+  const routeLists = useRef<(events: readonly Extract<PanelsEvent, { kind: 'list' }>[]) => void>(() => undefined);
   const nativeSessions = useRef(new Map<string, DecimalU64>());
   const retiredSessions = useRef(new Map<string, DecimalU64>());
   const [reconnect, setReconnect] = useState(0);
@@ -231,7 +231,7 @@ export function useSpaceLayout(
           panelWatch.current.request = request;
           const lists = panelWatch.current.early;
           panelWatch.current.early = [];
-          for (const list of lists) routeList.current(list);
+          routeLists.current(lists);
           const early = earlyErrors.current.get(request);
           earlyErrors.current.clear();
           if (early !== undefined) setError(early);
@@ -379,32 +379,38 @@ export function useSpaceLayout(
         panelWatch.current.early.push(event);
         return;
       }
-      routeList.current(event);
+      routeLists.current([event]);
     };
 
-    routeList.current = (event): void => {
+    routeLists.current = (events): void => {
       const target = watched.current;
-      if (!active || target === null || event.hostId !== target.hostId) return;
-      const retired = retiredSessions.current.get(event.hostId);
-      if ((retired !== undefined && compareDecimalU64(event.nativeSession, retired) <= 0)
-          || nativeSessions.current.get(event.hostId) !== event.nativeSession) return;
-      if (event.list.space !== target.path) return;
-      const watch = panelWatch.current;
-      if (event.request !== null && event.request !== watch.request) return;
-      if (event.request === watch.request) watch.nativeSession = event.nativeSession;
-      const correlated = watch.nativeSession === event.nativeSession;
-      const loading = isLoadingList(event.list);
-      const list = loading ? null : event.list;
-      selectionRef.current?.onAuthority(target, event.nativeSession,
-        correlated && list?.error === null ? list : null);
-      // A listing error also marks a partial list: a failed scratch or project listing, or panels
-      // trimmed to fit one frame.
-      updatePanelsHeld((current) =>
-        loading && current !== null && current.hostId === target.hostId && current.space === target.path && current.list !== null
-          ? { ...current, authoritative: false }
-          : { hostId: target.hostId, space: target.path, list, nativeSession: event.nativeSession,
-              connected: true, authoritative: correlated && list !== null && list.error === null },
-      );
+      if (!active || target === null) return;
+      let latest: { nativeSession: DecimalU64; list: PanelList | null } | null = null;
+      for (const event of events) {
+        if (event.hostId !== target.hostId) continue;
+        const retired = retiredSessions.current.get(event.hostId);
+        if ((retired !== undefined && compareDecimalU64(event.nativeSession, retired) <= 0)
+            || nativeSessions.current.get(event.hostId) !== event.nativeSession) continue;
+        if (event.list.space !== target.path) continue;
+        const watch = panelWatch.current;
+        if (event.request !== null && event.request !== watch.request) continue;
+        if (event.request === watch.request) watch.nativeSession = event.nativeSession;
+        const correlated = watch.nativeSession === event.nativeSession;
+        const loading = isLoadingList(event.list);
+        const list = loading ? null : event.list;
+        latest = { nativeSession: event.nativeSession, list: correlated && list?.error === null ? list : null };
+        // A listing error also marks a partial list: a failed scratch or project listing, or panels
+        // trimmed to fit one frame.
+        updatePanelsHeld((current) =>
+          loading && current !== null && current.hostId === target.hostId && current.space === target.path && current.list !== null
+            ? { ...current, authoritative: false }
+            : { hostId: target.hostId, space: target.path, list, nativeSession: event.nativeSession,
+                connected: true, authoritative: correlated && list !== null && list.error === null },
+        );
+      }
+      // Settle the entire received backlog before a send (or its synchronous reply) can drain
+      // selection. No intermediate list is current authority or evidence received since that send.
+      if (latest !== null) selectionRef.current?.onAuthority(target, latest.nativeSession, latest.list);
     };
 
     panelPort.onPanelsEvent(handle).then(
