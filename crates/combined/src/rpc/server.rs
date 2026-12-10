@@ -4690,6 +4690,266 @@ fn layout_message(
 mod tests {
     use super::*;
 
+    mod create_guard_tests {
+        use super::*;
+        use std::cell::Cell;
+
+        use combine_protocol::CreatedBy;
+        use serde_json::json;
+
+        use crate::core::{
+            IdSource, PanelTiming, SaveEnd, SaveReport, SaveTicket, MAX_PANELS, PANEL_FILE,
+            PANEL_MAX_BYTES,
+        };
+        use crate::model::{PluginPanelFile, PluginRef};
+        use crate::ports::{DirListing, EntryKind, ListedEntry, ScratchListing, StoreError};
+
+        struct CountingIds(u64);
+
+        impl IdSource for CountingIds {
+            fn take_id(&mut self) -> u64 {
+                self.0 += 1;
+                self.0
+            }
+        }
+
+        fn listing(names: Vec<String>) -> DirListing {
+            DirListing {
+                entries: names
+                    .into_iter()
+                    .map(|name| ListedEntry {
+                        name,
+                        kind: EntryKind::Directory,
+                    })
+                    .collect(),
+                truncated: false,
+            }
+        }
+
+        fn fixture() -> (PanelStore, SpaceId, CountingIds) {
+            let space = SpaceId("/work/guard".to_owned());
+            let mut panels = PanelStore::new(PanelTiming::default());
+            panels.start(Millis(0));
+            panels.add_space(&space, Millis(0));
+            panels.apply_scratch_listing(
+                Ok(ScratchListing {
+                    dirs: Vec::new(),
+                    truncated: false,
+                }),
+                Millis(0),
+            );
+            panels.apply_listing(&space, Ok(Some(listing(Vec::new()))), Millis(0));
+            assert!(panels.list(&space).is_ok());
+            panels.take_effects();
+            panels.take_events_and_notes();
+            (panels, space, CountingIds(100))
+        }
+
+        fn candidate() -> PanelCreate {
+            PanelCreate {
+                id: None,
+                lifetime: Lifetime::Persistent,
+                body: PanelBody::Plugin(PluginPanelFile {
+                    reference: PluginRef::parse("focus@1/detail").unwrap(),
+                    params: BTreeMap::new(),
+                }),
+                title: Some("Detail".to_owned()),
+                idempotency_key: Some("detail".to_owned()),
+                created_by: Some(CreatedBy::User),
+                placement: Some("tile-1".to_owned()),
+                content: String::new(),
+            }
+        }
+
+        fn conflict() -> PanelApiError {
+            PanelApiError::InvalidPluginField {
+                field: "plugin",
+                why: "the space already has a kind that sets selected_issue with another schema"
+                    .to_owned(),
+            }
+        }
+
+        fn save_ticket(effects: Vec<PanelEffect>) -> SaveTicket {
+            effects
+                .into_iter()
+                .find_map(|effect| match effect {
+                    PanelEffect::Save { ticket, .. } => Some(ticket),
+                    _ => None,
+                })
+                .expect("the create must ask to save")
+        }
+
+        #[test]
+        fn prospective_guard_follows_preliminary_checks_and_draws_no_ids_or_effects() {
+            for case in ["invalid_id", "occupied_id", "limit", "oversize", "conflict"] {
+                let (mut panels, space, mut ids) = fixture();
+                let mut create = candidate();
+                match case {
+                    "invalid_id" => create.id = Some("../not-a-panel".to_owned()),
+                    "occupied_id" => {
+                        create.id = Some("occupied".to_owned());
+                        panels.apply_listing(
+                            &space,
+                            Ok(Some(listing(vec!["occupied".to_owned()]))),
+                            Millis(0),
+                        );
+                    }
+                    "limit" => panels.apply_listing(
+                        &space,
+                        Ok(Some(listing(
+                            (0..MAX_PANELS).map(|i| format!("p-{i}")).collect(),
+                        ))),
+                        Millis(0),
+                    ),
+                    "oversize" => {
+                        let PanelBody::Plugin(file) = &mut create.body else {
+                            unreachable!()
+                        };
+                        file.params.insert(
+                            "value".to_owned(),
+                            json!("x".repeat(PANEL_MAX_BYTES as usize)),
+                        );
+                    }
+                    _ => {}
+                }
+                panels.take_effects();
+                panels.take_events_and_notes();
+                let before = panels.list(&space).unwrap();
+                let members = panels.plugin_panels(&space);
+                let called = Cell::new(0);
+                let error = panels
+                    .create_guarded(&space, create, Millis(1), 1, &mut ids, |_| {
+                        called.set(called.get() + 1);
+                        Err(conflict())
+                    })
+                    .unwrap_err();
+                match case {
+                    "invalid_id" => assert!(matches!(error, PanelApiError::InvalidId { .. })),
+                    "occupied_id" => assert_eq!(
+                        error,
+                        PanelApiError::IdTaken {
+                            id: "occupied".to_owned()
+                        }
+                    ),
+                    "limit" => assert_eq!(
+                        error,
+                        PanelApiError::PanelLimit {
+                            count: MAX_PANELS,
+                            limit: MAX_PANELS
+                        }
+                    ),
+                    "oversize" => assert!(matches!(
+                        error,
+                        PanelApiError::InvalidPluginField {
+                            field: "params",
+                            ..
+                        }
+                    )),
+                    _ => assert_eq!(error, conflict()),
+                }
+                assert_eq!(called.get(), usize::from(case == "conflict"), "{case}");
+                assert_eq!(ids.0, 100, "{case}");
+                assert_eq!(panels.list(&space).unwrap(), before, "{case}");
+                assert_eq!(panels.plugin_panels(&space), members, "{case}");
+                assert!(panels.take_effects().is_empty(), "{case}");
+                let (events, notes) = panels.take_events_and_notes();
+                assert!(events.is_empty() && notes.is_empty(), "{case}");
+            }
+        }
+
+        #[test]
+        fn prospective_guard_does_not_revalidate_live_idempotent_creates() {
+            let (mut panels, space, mut ids) = fixture();
+            let made = panels
+                .create_guarded(&space, candidate(), Millis(1), 1, &mut ids, |_| Ok(()))
+                .unwrap();
+            assert!(made.created);
+            let original = made.view;
+            let save = save_ticket(panels.take_effects());
+            panels.take_events_and_notes();
+            let issued = ids.0;
+            for failed in [false, true] {
+                if failed {
+                    panels.apply_saved(
+                        save,
+                        SaveReport {
+                            written: Vec::new(),
+                            end: SaveEnd::Failed {
+                                file: PANEL_FILE,
+                                error: StoreError::ReadOnly("denied".to_owned()),
+                            },
+                        },
+                        Millis(3),
+                    );
+                    assert!(panels
+                        .get(&space, &original.id)
+                        .unwrap()
+                        .0
+                        .file_error
+                        .is_some());
+                    panels.take_effects();
+                    panels.take_events_and_notes();
+                }
+                assert_eq!(
+                    panels.create_landing(&space, &original.id, original.revision),
+                    CreateLanding::Writing
+                );
+                let mut retry = candidate();
+                retry.body = PanelBody::Plugin(PluginPanelFile {
+                    reference: PluginRef::parse("focus@1/conflict").unwrap(),
+                    params: BTreeMap::new(),
+                });
+                retry.placement = Some("other".to_owned());
+                let retried = panels
+                    .create_guarded(&space, retry, Millis(4), 4, &mut ids, |_| {
+                        panic!("a pending or failed live retry must not call the guard")
+                    })
+                    .unwrap();
+                assert!(!retried.created);
+                assert_eq!(retried.view.id, original.id);
+                assert_eq!(retried.view.revision, original.revision);
+                assert_eq!(retried.view.file, original.file);
+                assert_eq!(ids.0, issued);
+                assert!(panels.take_effects().is_empty());
+                let (events, notes) = panels.take_events_and_notes();
+                assert!(events.is_empty() && notes.is_empty());
+            }
+            panels.tick(Millis(5_003), 5_003);
+            let retry = save_ticket(panels.take_effects());
+            panels.apply_saved(
+                retry,
+                SaveReport {
+                    written: Vec::new(),
+                    end: SaveEnd::Conflict { file: PANEL_FILE },
+                },
+                Millis(5_004),
+            );
+            assert_eq!(
+                panels.create_landing(&space, &original.id, original.revision),
+                CreateLanding::Lost
+            );
+            panels.take_effects();
+            panels.take_events_and_notes();
+            let before = panels.list(&space).unwrap();
+            let called = Cell::new(false);
+            let result =
+                panels.create_guarded(&space, candidate(), Millis(5_005), 5_005, &mut ids, |_| {
+                    called.set(true);
+                    Err(conflict())
+                });
+            assert_eq!(result.unwrap_err(), conflict());
+            assert!(
+                called.get(),
+                "a record that gave way cannot win the live retry lookup"
+            );
+            assert_eq!(ids.0, issued);
+            assert_eq!(panels.list(&space).unwrap(), before);
+            assert!(panels.take_effects().is_empty());
+            let (events, notes) = panels.take_events_and_notes();
+            assert!(events.is_empty() && notes.is_empty());
+        }
+    }
+
     #[cfg(feature = "test-support")]
     #[test]
     fn checked_publication_reservation_failure_preserves_the_draw_before_maintenance() {
