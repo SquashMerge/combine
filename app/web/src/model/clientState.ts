@@ -19,7 +19,8 @@ export interface ClientSpaceState {
   focusedTile: string | null;
   activeTerminal: TermId | null;
   activeTabs: Dict<string>;
-  groupState: unknown;
+  /** Canonical daemon JSON text; native state files hold the corresponding JSON values. */
+  selectionState?: Dict<string>;
   viewState?: Dict<Dict<unknown>>;
 }
 
@@ -57,7 +58,7 @@ function nullableStr(value: unknown, what: string): string | null {
 }
 
 export function emptySpaceState(spaceId: string): ClientSpaceState {
-  return { spaceId, focusedTile: null, activeTerminal: null, activeTabs: emptyDict(), groupState: {} };
+  return { spaceId, focusedTile: null, activeTerminal: null, activeTabs: emptyDict() };
 }
 
 export function defaultClientState(error: string | null = null): ClientState {
@@ -77,8 +78,14 @@ function parseSpaceState(value: unknown, what: string): ClientSpaceState {
     focusedTile: nullableStr(r['focusedTile'], `${what}.focusedTile`),
     activeTerminal: terminal === null ? null : (str(terminal, `${what}.activeTerminal`) as TermId),
     activeTabs,
-    groupState: r['groupState'],
   };
+  if (r['selectionState'] !== undefined) {
+    const selection = emptyDict<string>();
+    for (const [key, text] of Object.entries(asRecord(r['selectionState'], `${what}.selectionState`))) {
+      selection[key] = str(text, `${what}.selectionState.${key}`);
+    }
+    if (Object.keys(selection).length > 0) state.selectionState = selection;
+  }
   const viewState = parseViewState(r['viewState'], `${what}.viewState`);
   if (viewState !== undefined) state.viewState = viewState;
   return state;

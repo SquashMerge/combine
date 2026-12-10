@@ -40,7 +40,7 @@ function saved(focusedTile: string | null, activeTabs: Record<string, string>): 
     ...defaultClientState(),
     lastSpace: { spaceId: PATH, selectedAtMs: '5' as DecimalU64 },
     spaces: {
-      [PATH]: { spaceId: PATH, focusedTile, activeTerminal: null, activeTabs, groupState: {} },
+      [PATH]: { spaceId: PATH, focusedTile, activeTerminal: null, activeTabs },
     },
   };
 }
@@ -265,8 +265,8 @@ describe('App dropping a stored active tab', () => {
       ...defaultClientState(),
       lastSpace: { spaceId: PATH, selectedAtMs: '5' as DecimalU64 },
       spaces: {
-        [PATH]: { spaceId: PATH, focusedTile: null, activeTerminal: null, activeTabs: {}, groupState: {} },
-        [BETA]: { spaceId: BETA, focusedTile: null, activeTerminal: null, activeTabs: { t1: 'p2' }, groupState: {} },
+        [PATH]: { spaceId: PATH, focusedTile: null, activeTerminal: null, activeTabs: {} },
+        [BETA]: { spaceId: BETA, focusedTile: null, activeTerminal: null, activeTabs: { t1: 'p2' } },
       },
     };
     const { layoutPort } = await mount(state);

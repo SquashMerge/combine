@@ -40,7 +40,7 @@ function record(n: number): JsonObject {
 /** The `append` events the app emits for the ring's appends, with or without its lengths. */
 function appendEvents(withBytes = true): unknown[] {
   return fixture.appendRecordBytes.map((bytes, b) => ({
-    kind: 'append',
+    kind: 'append', nativeSession: '1',
     hostId: 'host-1',
     space: '/work',
     panel: 'log',
@@ -61,7 +61,7 @@ function appendedRecords(event: unknown): JsonObject[] {
 /** The base the stream started from: the ring's text of no records. */
 async function drawBase(pause: LogPause<DocumentFragment>): Promise<HTMLElement> {
   const event = parsePanelsChanged({
-    kind: 'result',
+    kind: 'result', nativeSession: '1',
     hostId: 'host-1',
     request: '1',
     result: {
@@ -116,7 +116,7 @@ describe('log retention against the daemon ring', () => {
   it('parses the pulled result with the ring\'s own byte count', () => {
     const records = ringTail.map((_, i) => record(fixture.lines - fixture.ringKept + i));
     const event = parsePanelsChanged({
-      kind: 'result',
+      kind: 'result', nativeSession: '1',
       hostId: 'host-1',
       request: '2',
       result: {

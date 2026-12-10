@@ -40,7 +40,7 @@ function list(path: string, error: string | null = null, ids: string[] = ['a']):
 }
 
 const listEvent = (path: string, l: PanelList = list(path), hostId: HostId = HOST_A): PanelsEvent => ({
-  kind: 'list',
+  kind: 'list', nativeSession: '1' as DecimalU64,
   hostId,
   request: null,
   list: l,
@@ -133,7 +133,7 @@ describe('useSpaceLayout panels', () => {
     act(() => panelPort.emit(listEvent('/src/two')));
     act(() => panelPort.emit(listEvent('/src/one', list('/src/one'), 'other-host' as HostId)));
     expect(view.result.current.panels).toEqual({ session: 0, connected: false, list: null, authoritative: false });
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: 'other-host' }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: 'other-host' }));
     expect(view.result.current.panels?.session).toBe(0);
   });
 
@@ -153,7 +153,7 @@ describe('useSpaceLayout panels', () => {
     const view = mount(new MemoryLayoutPort(), panelPort);
     await settle();
     act(() => panelPort.emit(listEvent('/src/one')));
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     expect(view.result.current.panels).toMatchObject({ session: 1, connected: false, list: { space: '/src/one' } });
     view.rerender({ hosts: hosts(false), selected: ONE });
     expect(view.result.current.panels).toMatchObject({ session: 1, connected: false, list: { space: '/src/one' } });
@@ -210,7 +210,7 @@ describe('useSpaceLayout panels', () => {
     await settle();
     act(() => layoutPort.push(HOST_A, layout('/src/one')));
     act(() => panelPort.emit(listEvent('/src/one')));
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     act(() => layoutPort.emit({ kind: 'disconnected', hostId: HOST_A }));
     expect(view.result.current.currentPanels(ONE)).toBeNull();
     expect(view.result.current.currentSnapshot(ONE)).toBeNull();
@@ -248,7 +248,7 @@ describe('useSpaceLayout panels', () => {
     const view = mount(new MemoryLayoutPort(), panelPort);
     await settle();
     act(() => panelPort.emit(pluginsEvent('/src/one')));
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     expect(view.result.current.plugins).toBeNull();
     expect(view.result.current.currentPlugins(ONE)).toBeNull();
     act(() => panelPort.emit(pluginsEvent('/src/one')));

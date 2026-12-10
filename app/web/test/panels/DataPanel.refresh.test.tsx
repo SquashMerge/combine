@@ -471,7 +471,7 @@ describe('a data panel refreshing', () => {
     const live = screen.getByRole('log');
     expect(port.listenerCount()).toBe(1);
     const append = (from: string, text: string): Extract<PanelsEvent, { kind: 'append' }> => ({
-      kind: 'append', hostId: HOST, space: '/work', panel: 'p', resultId: result.resultId,
+      kind: 'append', nativeSession: '1' as DecimalU64, hostId: HOST, space: '/work', panel: 'p', resultId: result.resultId,
       fromSeq: from as DecimalU64, records: [{ text }], linesDropped: '0' as DecimalU64,
     });
     act(() => {
@@ -614,7 +614,7 @@ describe('a data panel refreshing', () => {
     expect(port.resultSends).toHaveLength(2);
 
     // The machine retires the candidate before receiving new props.
-    act(() => port.emit({ kind: 'disconnected', hostId: HOST }));
+    act(() => port.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST }));
     expect(staged.isConnected).toBe(false);
     expect(previous.hidden).toBe(false);
     fireEvent.click(row);

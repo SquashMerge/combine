@@ -24,6 +24,7 @@ import {
   REOPEN_PANEL_COMMAND,
   REPORT_RENDER_COMMAND,
   SAVE_SETTING_COMMAND,
+  SET_SELECTION_COMMAND,
 } from './names';
 import type { PanelPort } from './port';
 
@@ -127,7 +128,9 @@ export function createTauriPanelPort(): PanelPort {
           parsed.kind === 'list' ||
           parsed.kind === 'space_plugins' ||
           parsed.kind === 'disconnected' ||
-          parsed.kind === 'append'
+          parsed.kind === 'append' ||
+          parsed.kind === 'selection_reply' ||
+          parsed.kind === 'selection_cleared'
         ) {
           for (const listener of [...listeners]) listener(parsed);
         }
@@ -141,6 +144,7 @@ export function createTauriPanelPort(): PanelPort {
   }
 
   return {
+    setSelection: (mutation) => send(SET_SELECTION_COMMAND, mutation.hostId, { ...mutation }),
     async onPanelsEvent(listener) {
       await ensureListening();
       listeners.add(listener);

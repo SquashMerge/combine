@@ -27,7 +27,7 @@ function saved(): ClientState {
   return {
     ...defaultClientState(),
     lastSpace: { spaceId: PATH, selectedAtMs: '5' as DecimalU64 },
-    spaces: { [PATH]: { spaceId: PATH, focusedTile: null, activeTerminal: null, activeTabs: {}, groupState: {} } },
+    spaces: { [PATH]: { spaceId: PATH, focusedTile: null, activeTerminal: null, activeTabs: {} } },
   };
 }
 
@@ -120,7 +120,7 @@ describe('App with panels', () => {
     const ids = Array.from({ length: 24 }, (_, n) => `p${n}`);
     act(() =>
       panelPort.emit({
-        kind: 'list',
+        kind: 'list', nativeSession: '1' as DecimalU64,
         hostId: HOST_A,
         request: null,
         list: { space: PATH, panels: ids.map((id) => summary(id)), closedPanels: [], skipped: [], error: null },
@@ -138,14 +138,14 @@ describe('App with panels', () => {
     const layoutPort = await mount(panelPort);
     act(() => layoutPort.push(HOST_A, layoutOf(tiles(1))));
     const list = {
-      kind: 'list' as const,
+      kind: 'list' as const, nativeSession: '1' as DecimalU64,
       hostId: HOST_A,
       request: null,
       list: { space: PATH, panels: [summary('p0')], closedPanels: [], skipped: [], error: null },
     };
     act(() => panelPort.emit(list));
     await waitFor(() => expect(panelPort.reports).toHaveLength(1));
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     expect(states()).toEqual(['rendered']);
     act(() => panelPort.emit(list));
     await waitFor(() => expect(panelPort.reports).toHaveLength(2));
@@ -176,7 +176,7 @@ describe('App panel placement and close', () => {
     );
     act(() =>
       panelPort.emit({
-        kind: 'list',
+        kind: 'list', nativeSession: '1' as DecimalU64,
         hostId: HOST_A,
         request: null,
         list: {
@@ -204,7 +204,7 @@ describe('App panel placement and close', () => {
   // A pointer click, as opposed to the keyboard-made one (`detail` 0) a held palette key can cause.
   const press = (name: string) => fireEvent.click(button(name), { detail: 1 });
   const listOf = (panels: PanelSummary[], closedPanels: ClosedPanel[] = []): PanelsEvent => ({
-    kind: 'list',
+    kind: 'list', nativeSession: '1' as DecimalU64,
     hostId: HOST_A,
     request: null,
     list: { space: PATH, panels, closedPanels, skipped: [], error: null },
@@ -805,7 +805,7 @@ describe('App records modal and approval', () => {
   const emitList = (panelPort: MemoryPanelPort, panels: PanelSummary[]) =>
     act(() =>
       panelPort.emit({
-        kind: 'list',
+        kind: 'list', nativeSession: '1' as DecimalU64,
         hostId: HOST_A,
         request: null,
         list: { space: PATH, panels, closedPanels: [], skipped: [], error: null },
@@ -897,7 +897,7 @@ describe('App records modal and approval', () => {
     await waitFor(() => expect(dialog()).toBeTruthy());
     act(() => {
       layoutPort.emit({ kind: 'disconnected', hostId: HOST_A });
-      panelPort.emit({ kind: 'disconnected', hostId: HOST_A });
+      panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A });
       hostsPort.setConnection('mac', { kind: 'reconnecting', attempt: 1 });
     });
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());

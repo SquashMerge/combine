@@ -32,7 +32,6 @@ function stored(overrides: Partial<ClientSpaceState> = {}): ClientSpaceState {
     focusedTile: 't1',
     activeTerminal: '7' as TermId,
     activeTabs: { t1: 'p2' },
-    groupState: {},
     ...overrides,
   };
 }
@@ -40,6 +39,19 @@ function stored(overrides: Partial<ClientSpaceState> = {}): ClientSpaceState {
 const terminals = new Set(['7', '8']);
 
 describe('parseClientState', () => {
+  it('keeps exact selection text through complete state field changes', () => {
+    const selectionState = { selected_issue: '{"id":18446744073709551615,"ratio":-0.0}' };
+    const state = parseClientState({
+      version: 1, lastSpace: null, error: null,
+      spaces: { '/work': { ...stored(), selectionState } },
+    });
+    const space = state.spaces['/work']!;
+    expect(space.selectionState).toEqual(selectionState);
+    expect(withPanelView(space, 'p1', 'table', { version: 1 }).selectionState).toEqual(selectionState);
+    expect(withoutActiveTabs(space, ['t1']).selectionState).toEqual(selectionState);
+    expect(prunePanelViews(space, new Set()).selectionState).toEqual(selectionState);
+  });
+
   it('reads the shared fixture without a number round trip', () => {
     const file = resolve(import.meta.dirname, '..', 'fixtures', 'client-state.json');
     const state = parseClientState(JSON.parse(readFileSync(file, 'utf8')));

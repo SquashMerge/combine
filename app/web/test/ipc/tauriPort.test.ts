@@ -138,7 +138,7 @@ describe('createTauriClientStatePort', () => {
       focusedTile: null,
       activeTerminal: '7' as TermId,
       activeTabs: {},
-      groupState: {},
+      selectionState: { selected_issue: '{"id":18446744073709551615,"number":-0.0}' },
     };
     await port.setSpaceState(hostId, '/work/a', state);
     await port.setLastSpace(hostId, '/work/a', '18446744073709551615' as DecimalU64);

@@ -28,7 +28,7 @@ function list(path: string, error: string | null = null, ids: string[] = ['a']):
 }
 
 const listEvent = (path: string, l: PanelList = list(path), hostId: HostId = HOST_A): PanelsEvent => ({
-  kind: 'list',
+  kind: 'list', nativeSession: '1' as DecimalU64,
   hostId,
   request: null,
   list: l,
@@ -51,7 +51,7 @@ describe('useSpaceLayout after a reconnect', () => {
     const view = mount(new MemoryLayoutPort(), panelPort);
     await settle();
     act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a', 'b']))));
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     expect(view.result.current.panels).toMatchObject({ session: 1, connected: false });
     act(() => panelPort.emit(loading('/src/one')));
     expect(view.result.current.panels?.list?.panels.map((panel) => panel.id)).toEqual(['a', 'b']);
@@ -81,7 +81,7 @@ describe('useSpaceLayout after a reconnect', () => {
     expect(view.result.current.panels).toMatchObject({ connected: true, authoritative: false });
     expect(view.result.current.panels?.list?.panels.map((panel) => panel.id)).toEqual(['a', 'b']);
     act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a', 'b']))));
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     expect(authoritative()).toBe(false);
     act(() => panelPort.emit(loading('/src/one')));
     expect(authoritative()).toBe(false);

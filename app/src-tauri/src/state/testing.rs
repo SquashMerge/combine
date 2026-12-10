@@ -59,7 +59,10 @@ pub fn space_state(space_id: &str) -> ClientSpaceState {
         focused_tile: Some("t1".to_string()),
         active_terminal: Some("7".to_string()),
         active_tabs: BTreeMap::from([("t1".to_string(), "p2".to_string())]),
-        group_state: json!({ "opaque": [1, 2] }),
+        selection_state: BTreeMap::from([(
+            "selected_issue".to_string(),
+            json!({ "opaque": [1, 2] }),
+        )]),
         view_state: BTreeMap::new(),
     }
 }
