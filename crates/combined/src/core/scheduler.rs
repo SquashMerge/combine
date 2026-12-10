@@ -42,6 +42,7 @@ use super::trust::{
     PanelKinds, Problem, ProblemCode, TrustView,
 };
 use crate::model::EventTrigger;
+pub use crate::model::SelectionContext;
 use crate::model::{
     parse_plugin_lock, parse_space_settings, ContentHash, EventAncestor, EventCursor,
     ManifestApproval, Millis, Origin, PluginLock, PluginPanelFile, Provenance,
@@ -179,12 +180,6 @@ impl RunOrder {
 pub struct S2RunOrder {
     pub selection: Option<Box<SelectionContext>>,
     pub validation: ScheduledValidation,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SelectionContext {
-    pub state: BTreeMap<String, Value>,
-    pub last: Option<String>,
 }
 
 /// Identity is ownership of the allocation, not the value inside it. Outstanding turns and

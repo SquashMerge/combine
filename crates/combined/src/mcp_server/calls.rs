@@ -1812,6 +1812,7 @@ impl McpServer {
         let request = LoaderRequest {
             source,
             params: params.to_owned(),
+            selection: None,
             allowed_cli: None,
             events: LoaderEvents::default(),
             may_stream: false,

@@ -1476,6 +1476,7 @@ fn hold_workers(
                     combined::ports::LoaderRequest {
                         source: r#"export default async function load(ctx) { try { await ctx.cli.run("w"); } catch (e) {} return []; }"#.to_owned(),
                         params: "{}".to_owned(),
+                        selection: None,
                         allowed_cli: None,
                         events: combined::ports::LoaderEvents::default(),
                         may_stream: false,

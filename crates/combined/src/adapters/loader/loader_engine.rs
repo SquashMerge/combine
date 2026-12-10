@@ -408,13 +408,14 @@ impl LoaderEngine for QuickJsLoaderEngine {
     }
 
     /// Maps `lines` through the loader's `onLines` export. The run is never allowed a CLI
-    /// source, a stream or an event, whatever `request` says.
+    /// source, a stream, an event or selection context, whatever `request` says.
     async fn run_lines(
         &self,
         request: LoaderRequest,
         lines: String,
     ) -> Result<LoaderRun, LoaderEngineError> {
         let request = LoaderRequest {
+            selection: None,
             allowed_cli: Some(Vec::new()),
             events: LoaderEvents::default(),
             may_stream: false,
@@ -426,13 +427,14 @@ impl LoaderEngine for QuickJsLoaderEngine {
 
     /// Maps `lines` through the loader's `onLines` export for `run_loader`: on `run_loader`'s
     /// places and the loader pool, never the stream lane's, under the lane's time limit. The
-    /// run is never allowed a CLI source, a stream or an event.
+    /// run is never allowed a CLI source, a stream, an event or selection context.
     async fn run_loader_lines(
         &self,
         request: LoaderRequest,
         lines: String,
     ) -> Result<LoaderRun, LoaderEngineError> {
         let request = LoaderRequest {
+            selection: None,
             allowed_cli: Some(Vec::new()),
             events: LoaderEvents::default(),
             may_stream: false,
@@ -992,6 +994,7 @@ mod tests {
         LoaderRequest {
             source: format!("export default async function load(ctx) {{ {body} }}"),
             params: "{}".to_owned(),
+            selection: None,
             allowed_cli: None,
             events: LoaderEvents::default(),
             may_stream: false,
@@ -1343,6 +1346,7 @@ mod tests {
         LoaderRequest {
             source: String::new(),
             params: "{}".to_owned(),
+            selection: None,
             allowed_cli: None,
             events: LoaderEvents::default(),
             may_stream: false,

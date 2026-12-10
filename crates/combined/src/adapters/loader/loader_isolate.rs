@@ -38,7 +38,8 @@ use crate::ports::{
 /// parsed lines. The limits in `events.recent` are `EVENTS_KEEP_DEFAULT`,
 /// `EVENTS_KEEP_MAX` and `ON_EVENT_MAX`. The runner answers a promise of the loader's
 /// result as JSON text: `undefined` for no value, `null` when writing it ran out of stack,
-/// `false` for anything else JSON can't hold. Its ninth argument, `recordCheck`, is the host
+/// `false` for anything else JSON can't hold. Scheduled loads also get a deep-frozen selection
+/// snapshot as `ctx.state` and `ctx.selection`. Its ninth argument, `recordCheck`, is the host
 /// validator's function or `null`: when it isn't `null`, the runner calls it once with the text
 /// `JSON.stringify` gave, and answers that same text.
 ///
@@ -178,7 +179,7 @@ const RUNNER_SOURCE: &str = r#"(function () {
       },
     });
   }
-  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck) {
+  return function run(load, paramsText, eventText, cliHost, eventsOn, eventsRecent, streamHost, linesText, recordCheck, selectionText) {
     const triggered = parse(eventText);
     let event = null;
     if (triggered !== null) {
@@ -187,10 +188,15 @@ const RUNNER_SOURCE: &str = r#"(function () {
       deepFreeze(event);
     }
     const members = { params: deepFreeze(parse(paramsText)), cli: cliOf(cliHost, streamHost), event, events: eventsOf(event, eventsOn, eventsRecent) };
+    if (selectionText != null) {
+      const selection = deepFreeze(parse(selectionText));
+      members.state = selection.state;
+      members.selection = freeze({ last: selection.last });
+    }
     const ctx = new ProxyOf(freeze(members), {
       __proto__: null,
       get(target, key, receiver) {
-        if (typeof key === "string" && apply(hasOwn, ABSENT, [key])) {
+        if (typeof key === "string" && apply(hasOwn, ABSENT, [key]) && !apply(hasOwn, target, [key])) {
           throw new Type("ctx." + key + " isn't available: in this release a loader's ctx has only params, cli, event and events");
         }
         return get(target, key, receiver);
@@ -772,7 +778,14 @@ fn run_in<'js>(
         },
         None => Value::new_null(ctx.clone()),
     };
-    let mut arguments = Args::new(ctx.clone(), 9);
+    let selection_text = request
+        .selection
+        .as_ref()
+        .filter(|_| lines.is_none())
+        .map(|selection| {
+            serde_json::json!({ "state": selection.state, "last": selection.last }).to_string()
+        });
+    let mut arguments = Args::new(ctx.clone(), 10);
     let pushed = arguments
         .push_arg(load)
         .and_then(|()| arguments.push_arg(request.params.as_str()))
@@ -782,7 +795,8 @@ fn run_in<'js>(
         .and_then(|()| arguments.push_arg(recent))
         .and_then(|()| arguments.push_arg(stream))
         .and_then(|()| arguments.push_arg(lines_arg))
-        .and_then(|()| arguments.push_arg(record_check));
+        .and_then(|()| arguments.push_arg(record_check))
+        .and_then(|()| arguments.push_arg(selection_text.as_deref()));
     if let Err(error) = pushed {
         return Raw::Threw(Stage::Setup, caught_from(ctx, error));
     }
@@ -963,6 +977,7 @@ mod tests {
         LoaderRequest {
             source: source.to_owned(),
             params: "{}".to_owned(),
+            selection: None,
             allowed_cli: None,
             events: LoaderEvents::default(),
             may_stream: false,
@@ -1163,6 +1178,61 @@ export default async function load(ctx) { return value; }"#,
     }
 
     #[test]
+    fn a_reused_runtime_does_not_carry_selection_between_runs() {
+        use crate::model::SelectionContext;
+        use serde_json::json;
+
+        let _serial = serial();
+        let mut state = IsolateState::new(low());
+        let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
+        let held = [
+            ("selected_issue".to_owned(), json!({"id": "held"})),
+            ("selected_pr".to_owned(), json!(false)),
+        ]
+        .into();
+        let selections = [
+            Some(SelectionContext {
+                state: held,
+                last: Some("selected_pr".to_owned()),
+            }),
+            Some(SelectionContext::default()),
+            Some(SelectionContext {
+                state: [("selected_issue".to_owned(), json!({"id": "restored"}))].into(),
+                last: None,
+            }),
+            None,
+            Some(SelectionContext::default()),
+        ];
+        for selection in selections {
+            let request = LoaderRequest {
+                selection: selection.clone(),
+                ..request(
+                    r#"export default function load(ctx) {
+  let state = "unavailable";
+  try { state = ctx.state; } catch (e) { if (!(e instanceof TypeError)) throw e; }
+  return { state, selection: ctx.selection ?? null, keys: Object.keys(ctx).sort() };
+}"#,
+                )
+            };
+            let (output, _) = state.run(&request, &sources, None).expect("a run");
+            let seen: serde_json::Value = serde_json::from_str(&returned(output)).expect("JSON");
+            let expected = match selection {
+                Some(selection) => json!({
+                    "state": selection.state,
+                    "selection": {"last": selection.last},
+                    "keys": ["cli", "event", "events", "params", "selection", "state"],
+                }),
+                None => json!({
+                    "state": "unavailable", "selection": null,
+                    "keys": ["cli", "event", "events", "params"],
+                }),
+            };
+            assert_eq!(seen, expected);
+        }
+        assert_eq!(state.builds, 1);
+    }
+
+    #[test]
     fn a_run_finishing_past_its_deadline_is_a_time_limit_and_the_runtime_is_rebuilt() {
         let _serial = serial();
         native_stall::close();
@@ -1346,9 +1416,20 @@ export default async function load(ctx) { return value; }"#,
         let sources: Arc<dyn CliSources> = Arc::new(NoCliSources);
         let request = LoaderRequest {
             record_schema: Some(kind_schema()),
+            selection: Some(crate::model::SelectionContext {
+                state: [(
+                    "selected_issue".to_owned(),
+                    serde_json::json!({"id": "held"}),
+                )]
+                .into(),
+                last: Some("selected_issue".to_owned()),
+            }),
             ..request(
                 "export default async function load(ctx) { return []; }\n\
-                 export async function onLines(ctx, lines) { return [{ key: 5 }]; }",
+                 export async function onLines(ctx, lines) {\n\
+                   if ('state' in ctx || 'selection' in ctx) throw new Error('selection leaked');\n\
+                   return [{ key: 5 }];\n\
+                 }",
             )
         };
         let (output, _, _) = state
