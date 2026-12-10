@@ -193,10 +193,14 @@ export interface AgentNotice {
   kind: AgentKind | null;
 }
 
-/** What each live host's terminals were doing in the last snapshot of its current connection. */
+/**
+ * What each host's terminals were doing in the last live snapshot this window received from it,
+ * on whichever connection, and the backend instance that reported them. A host keeps its entry
+ * while it is disconnected, so a reconnect compares with what the window last knew.
+ */
 export type NoticeBaseline = ReadonlyMap<
   HostId,
-  { number: DecimalU64; states: ReadonlyMap<TermId, AgentState | null> }
+  { instance: string | null; states: ReadonlyMap<TermId, AgentState | null> }
 >;
 
 export const NO_BASELINE: NoticeBaseline = new Map();
@@ -212,28 +216,36 @@ function* liveTerminals(
 }
 
 /**
- * Compares a snapshot with the last one of the same connection and returns a notice for each
- * terminal that turned blocked or error. A host's first live snapshot, or the first of a new
- * connection, only sets what later snapshots are compared with. `skip` names terminals the
- * viewer is already looking at: they raise nothing, but their state is still recorded.
+ * Returns a notice for each terminal that is blocked or error now and wasn't in that state in
+ * the last live snapshot this window had of its host, on any connection to the same backend
+ * instance. So a host's first live snapshot raises one for each agent already blocked or error,
+ * and a reconnect raises one only for an agent whose state changed while the host was away; a
+ * replacement backend counts as a first snapshot, since its terminal IDs are new. `skip` names
+ * terminals the viewer is already looking at: they raise nothing, but their state is still
+ * recorded.
  */
 export function observeAgents(
   baseline: NoticeBaseline,
   snapshot: HostsSnapshot,
   skip: (key: string) => boolean,
 ): { baseline: NoticeBaseline; fired: AgentNotice[] } {
-  const next = new Map<HostId, { number: DecimalU64; states: Map<TermId, AgentState | null> }>();
+  const next = new Map<HostId, { instance: string | null; states: ReadonlyMap<TermId, AgentState | null> }>();
   const fired: AgentNotice[] = [];
   for (const host of snapshot.hosts) {
-    if (!isLive(host) || host.hostId === null) continue;
+    if (host.hostId === null) continue;
     const before = baseline.get(host.hostId);
-    const known = before !== undefined && before.number === host.connectionNumber;
+    if (!isLive(host)) {
+      if (before !== undefined) next.set(host.hostId, before);
+      continue;
+    }
+    const instance = instanceOf(host);
+    const known = before !== undefined && before.instance === instance ? before.states : undefined;
     const states = new Map<TermId, AgentState | null>();
     for (const { hostId, space, terminal } of liveTerminals(host)) {
       const state = terminal.agent?.state ?? null;
       states.set(terminal.id, state);
-      if (!known || (state !== 'blocked' && state !== 'error')) continue;
-      if ((before.states.get(terminal.id) ?? null) === state) continue;
+      if (state !== 'blocked' && state !== 'error') continue;
+      if ((known?.get(terminal.id) ?? null) === state) continue;
       const key = terminalKey(hostId, terminal.id);
       if (skip(key)) continue;
       fired.push({
@@ -248,7 +260,7 @@ export function observeAgents(
         kind: terminal.agent?.kind ?? null,
       });
     }
-    next.set(host.hostId, { number: host.connectionNumber, states });
+    next.set(host.hostId, { instance, states });
   }
   return { baseline: next, fired };
 }
