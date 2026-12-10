@@ -57,6 +57,7 @@ macro_rules! with_commands {
             panels::reopen_panel,
             panels::create_and_place,
             panels::save_setting,
+            panels::set_selection,
             panels::report_render,
             terminal_actions::end_terminal,
             terminal_actions::remove_terminal,
@@ -249,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn get_kind_invoke_queues_a_panel_request_and_acks_with_its_decimal_id() {
+    fn panel_invokes_queue_before_ack_and_refuse_a_retired_selection_registration() {
         let contract = ipc_contract();
         let args = &contract["getKindInvoke"]["args"];
         let host = HostId(args["hostId"].as_str().expect("host ID").to_string());
@@ -263,7 +264,7 @@ mod tests {
         let service = HostsService::start(data.path(), deps, Arc::new(Ignore));
         let outbound = service.outbound();
         let (tx, rx) = mpsc::channel();
-        let _registered = outbound.register(&host, tx);
+        let registration = outbound.register(&host, tx);
         let app = mock_builder()
             .invoke_handler(with_commands!(generate_handler!))
             .build(mock_context(noop_assets()))
@@ -300,6 +301,61 @@ mod tests {
             Outgoing::Message(ClientMessage::GetKind(GetKind { request, hash }))
         );
         assert_eq!(outbound.kind_of(&host, request), Some(RequestKind::Panel));
+        let selection_args = &contract["setSelectionInvoke"]["args"];
+        assert_eq!(
+            selection_args["nativeSession"],
+            registration.generation().to_string()
+        );
+        let queued = get_ipc_response(
+            &window,
+            InvokeRequest {
+                cmd: "set_selection".to_string(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: InvokeBody::Json(selection_args.clone()),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("selection queued")
+        .deserialize::<Value>()
+        .unwrap();
+        assert_eq!(queued, contract["setSelectionInvoke"]["ack"]);
+        let selection = rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        match selection {
+            Outgoing::Message(ClientMessage::SetSelection(selection)) => {
+                assert_eq!(selection.request, RequestId(2));
+                assert_eq!(selection.space, "/work");
+                assert_eq!(selection.key, "selected_issue");
+                assert_eq!(selection.value.as_str(), r#"{"id":18446744073709551615}"#);
+                assert_eq!(selection.reason, combine_protocol::SelectionReason::Gesture);
+                assert_eq!(selection.expected, None);
+            }
+            other => panic!("expected selection, got {other:?}"),
+        }
+        assert_eq!(
+            outbound.kind_of(&host, RequestId(2)),
+            Some(RequestKind::Selection)
+        );
+        drop(registration);
+        let refused = get_ipc_response(
+            &window,
+            InvokeRequest {
+                cmd: "set_selection".to_string(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: InvokeBody::Json(selection_args.clone()),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(
+            refused.is_err(),
+            "a retired native registration cannot enqueue"
+        );
+        assert!(rx.try_recv().is_err());
         app.state::<HostsService>().stop();
     }
 }

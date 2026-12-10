@@ -130,7 +130,6 @@ describe('App', () => {
                   focusedTile: null,
                   activeTerminal: activeTerminal as TermId,
                   activeTabs: {},
-                  groupState: {},
                 },
               },
       };
@@ -324,7 +323,7 @@ describe('App', () => {
               focusedTile: 'tile',
               activeTerminal: 't2' as TermId,
               activeTabs: { tile: 'p1' },
-              groupState: { keep: true },
+              selectionState: { selected_issue: '"keep"' },
             },
           },
         };
@@ -334,7 +333,7 @@ describe('App', () => {
         expect(port.writes.find((write) => write.kind === 'space')).toMatchObject({
           kind: 'space',
           path: '/src/alpha',
-          state: { focusedTile: 'tile', activeTabs: { tile: 'p1' }, groupState: { keep: true }, activeTerminal: 't1' },
+          state: { focusedTile: 'tile', activeTabs: { tile: 'p1' }, selectionState: { selected_issue: '"keep"' }, activeTerminal: 't1' },
         });
         expect(port.writes.filter((write) => write.kind === 'last')).toHaveLength(2);
       });

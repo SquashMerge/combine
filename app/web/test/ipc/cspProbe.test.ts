@@ -7,7 +7,7 @@ import {
 } from '../../src/ipc/cspProbe';
 import type { PanelPort } from '../../src/ipc/port';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { RenderReport } from '../../src/model/panels';
+import type { RenderReport, SelectionMutation } from '../../src/model/panels';
 import { MemoryPanelPort } from '../support/memoryPanelPort';
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -48,6 +48,18 @@ afterEach(() => {
 });
 
 describe('withCspProbe', () => {
+  it('forwards selection invokes without adding render evidence', async () => {
+    const inner = new MemoryPanelPort();
+    const port = withCspProbe(inner, install({ panels: 1, violations: [], count: 0, notify: null }));
+    const mutation: SelectionMutation = {
+      hostId: host, nativeSession: '1' as DecimalU64, space: '/background', mutation: 'restore-1',
+      key: 'selected_issue', valueJson: '{"id":18446744073709551615}', reason: 'restore',
+    };
+    await expect(port.setSelection(mutation)).resolves.toBe('1');
+    expect(inner.selections).toEqual([mutation]);
+    expect(inner.reports).toEqual([]);
+    expect(invoke).not.toHaveBeenCalled();
+  });
   it('is_inert_without_the_flag', async () => {
     const port = new MemoryPanelPort();
     const ready = vi.fn();

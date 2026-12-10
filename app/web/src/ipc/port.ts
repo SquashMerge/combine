@@ -11,6 +11,7 @@ import type {
   PanelsEvent,
   RenderReport,
   ScalarValue,
+  SelectionMutation,
 } from '../model/panels';
 import type { JsonObject } from '../model/records';
 import type { SpawnSource, SpawnedTerminal, TemplateList } from '../model/spawn';
@@ -124,6 +125,8 @@ export interface OpenUrlPort {
 }
 
 export interface PanelPort {
+  /** Resolves once queued, not applied. Outcomes arrive on onPanelsEvent. */
+  setSelection(mutation: SelectionMutation): Promise<DecimalU64>;
   onPanelsEvent(listener: (event: PanelsEvent) => void): Promise<Unsubscribe>;
   /** Through the host's PanelFetchQueue; rejects with PanelRequestError. */
   fetchPanel(hostId: HostId, space: string, panel: string, urgent: boolean): Promise<PanelContent>;

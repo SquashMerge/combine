@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTauriPanelPort } from '../../src/ipc/panels';
 import type { DecimalU64, HostId } from '../../src/model/ids';
-import type { PanelsEvent } from '../../src/model/panels';
+import type { PanelsEvent, SelectionMutation } from '../../src/model/panels';
 import { loadPanelsEventFixture } from '../support/memoryPanelPort';
 
 const { invoke, listen } = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
@@ -48,6 +48,50 @@ const panelReply = (request: string, id = 'notes') => ({
 });
 
 describe('createTauriPanelPort', () => {
+  it('queues the fixture selection after listening and delivers an early outcome to all listeners', async () => {
+    const contract = JSON.parse(readFileSync(resolve(import.meta.dirname, '..', 'fixtures', 'ipc-contract.json'), 'utf8')) as {
+      setSelectionInvoke: { args: SelectionMutation; ack: string };
+    };
+    const port = createTauriPanelPort();
+    const first: PanelsEvent[] = [];
+    const second: PanelsEvent[] = [];
+    await port.onPanelsEvent((event) => first.push(event));
+    await port.onPanelsEvent((event) => second.push(event));
+    invoke.mockImplementation(async (command: string) => {
+      order.push(`invoke:${command}`);
+      emit(fixture.selectionApplied);
+      expect(first).toHaveLength(1);
+      return contract.setSelectionInvoke.ack;
+    });
+    await expect(port.setSelection(contract.setSelectionInvoke.args)).resolves.toBe('2');
+    expect(invoke).toHaveBeenCalledWith('set_selection', contract.setSelectionInvoke.args);
+    expect(order).toEqual(['listen:panels-changed', 'listen-resolved', 'invoke:set_selection']);
+    emit(fixture.selectionUnavailable);
+    emit({ ...fixture.selectionCleared, space: '/background', nativeSession: '9007199254740993' });
+    expect(first).toEqual(second);
+    expect(first[0]).toMatchObject({ outcome: 'applied', valueJson: '{"id":18446744073709551615}' });
+    expect(first[1]).toMatchObject({ outcome: 'unavailable', code: 'invalid_request', message: "the connection isn't watching that space" });
+    expect(first[2]).toMatchObject({ kind: 'selection_cleared', space: '/background', nativeSession: '9007199254740993' });
+  });
+
+  it('forwards conditional-clear text unchanged and does not turn invoke failure into a semantic outcome', async () => {
+    const port = createTauriPanelPort();
+    const seen: PanelsEvent[] = [];
+    await port.onPanelsEvent((event) => seen.push(event));
+    invoke.mockResolvedValueOnce('7');
+    const mutation: SelectionMutation = {
+      hostId: host, nativeSession: '1' as DecimalU64, space: '/work', mutation: 'clear-1',
+      key: 'selected_issue', valueJson: null, reason: 'cleared',
+      expectedJson: '{"id":18446744073709551615,"number":-0.0}',
+    };
+    await expect(port.setSelection(mutation)).resolves.toBe('7');
+    expect(invoke).toHaveBeenLastCalledWith('set_selection', mutation);
+    expect(seen).toEqual([]);
+    invoke.mockRejectedValueOnce('not connected');
+    await expect(port.setSelection(mutation)).rejects.toMatchObject({ code: null, message: 'not connected' });
+    expect(seen).toEqual([]);
+  });
+
   it('delivers lists and disconnects to listeners, and no replies', async () => {
     const port = createTauriPanelPort();
     const seen: PanelsEvent[] = [];

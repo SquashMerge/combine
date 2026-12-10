@@ -14,6 +14,7 @@ import {
   type RenderReport,
   type ScalarValue,
   type SpacePlugins,
+  type SelectionMutation,
 } from '../../src/model/panels';
 
 type Listener = (event: PanelsEvent) => void;
@@ -95,6 +96,12 @@ export interface SaveSend {
 
 /** A panel port over a real PanelFetchQueue, with a raw `get_panel` send the test can answer. */
 export class MemoryPanelPort implements PanelPort {
+  readonly selections: SelectionMutation[] = [];
+
+  setSelection(mutation: SelectionMutation): Promise<DecimalU64> {
+    this.selections.push(mutation);
+    return Promise.resolve(String(this.selections.length) as DecimalU64);
+  }
   readonly sends: RawSend[] = [];
   readonly resultSends: ResultSend[] = [];
   readonly kindSends: KindSend[] = [];
@@ -223,7 +230,7 @@ export class MemoryPanelPort implements PanelPort {
     records: JsonObject[],
     linesDropped: DecimalU64 = '0' as DecimalU64,
   ): void {
-    this.emit({ kind: 'append', hostId, space, panel, resultId, fromSeq, records, linesDropped });
+    this.emit({ kind: 'append', nativeSession: '1' as DecimalU64, hostId, space, panel, resultId, fromSeq, records, linesDropped });
   }
 
   reportRender(hostId: HostId, report: RenderReport): Promise<boolean> {
@@ -285,7 +292,7 @@ export class MemoryPanelPort implements PanelPort {
       this.maxOutstanding = Math.max(this.maxOutstanding, this.outstanding);
       if (this.outstanding > this.daemonLimit) {
         this.tripped = true;
-        this.emit({ kind: 'disconnected', hostId });
+        this.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId });
         return;
       }
       const answer = this.answers?.(panel);
@@ -295,6 +302,11 @@ export class MemoryPanelPort implements PanelPort {
 }
 
 export type PanelsFixture = Record<
+  | 'selectionApplied'
+  | 'selectionIgnored'
+  | 'selectionRefused'
+  | 'selectionUnavailable'
+  | 'selectionCleared'
   | 'list'
   | 'push'
   | 'plugins'

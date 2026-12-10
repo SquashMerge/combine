@@ -193,6 +193,7 @@ describe('parsePanelsChanged', () => {
   it('checks a kind reply envelope and leaves the payload unchecked', () => {
     expect(parsePanelsChanged(fixture.kind)).toEqual({
       kind: 'kind',
+      nativeSession: '1',
       hostId: 'host-1',
       request: '1',
       hash: 'ef'.repeat(32),
@@ -216,6 +217,7 @@ describe('parsePanelsChanged', () => {
   it('parses_an_append_and_refuses_records_that_are_not_objects', () => {
     expect(parsePanelsChanged(fixture.append)).toEqual({
       kind: 'append',
+      nativeSession: '1',
       hostId: 'host-1',
       space: '/work',
       panel: 'log',
@@ -248,6 +250,11 @@ describe('parsePanelsChanged', () => {
 
   it('parses_every_kind_of_the_shared_fixture', () => {
     expect(Object.keys(fixture)).toEqual([
+      'selectionApplied',
+      'selectionIgnored',
+      'selectionRefused',
+      'selectionUnavailable',
+      'selectionCleared',
       'list',
       'push',
       'plugins',
@@ -310,7 +317,16 @@ describe('parsePanelsChanged', () => {
       space: '/work',
       panel: 'old',
     });
-    expect(parsePanelsChanged(fixture.disconnected)).toEqual({ kind: 'disconnected', hostId: 'host-1' });
+    expect(parsePanelsChanged(fixture.disconnected)).toEqual({ kind: 'disconnected', hostId: 'host-1', nativeSession: '1' });
+  });
+
+  it('keeps selection values as canonical text and distinguishes operational errors', () => {
+    for (const name of ['selectionApplied', 'selectionIgnored', 'selectionRefused', 'selectionUnavailable', 'selectionCleared'] as const) {
+      expect(parsePanelsChanged(fixture[name])).toEqual(fixture[name]);
+    }
+    expect(() => parsePanelsChanged({ ...fixture.selectionApplied, nativeSession: 1 })).toThrow();
+    expect(() => parsePanelsChanged({ ...fixture.selectionApplied, valueJson: {} })).toThrow();
+    expect(() => parsePanelsChanged({ ...fixture.selectionCleared, reason: 'gesture' })).toThrow();
   });
 
   it('parses lifetime, closed and pinned', () => {

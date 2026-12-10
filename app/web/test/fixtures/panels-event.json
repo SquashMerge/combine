@@ -1,6 +1,31 @@
 {
+  "selectionApplied": {
+    "kind": "selection_reply", "hostId": "host-1", "nativeSession": "1",
+    "space": "/work", "mutation": "gesture-1", "key": "selected_issue",
+    "outcome": "applied", "valueJson": "{\"id\":18446744073709551615}"
+  },
+  "selectionIgnored": {
+    "kind": "selection_reply", "hostId": "host-1", "nativeSession": "1",
+    "space": "/work", "mutation": "gesture-1", "key": "selected_issue",
+    "outcome": "ignored", "valueJson": null
+  },
+  "selectionRefused": {
+    "kind": "selection_reply", "hostId": "host-1", "nativeSession": "1",
+    "space": "/work", "mutation": "gesture-1", "key": "selected_issue",
+    "outcome": "refused", "code": "unknown_key", "message": "the space has no setter"
+  },
+  "selectionUnavailable": {
+    "kind": "selection_reply", "hostId": "host-1", "nativeSession": "1",
+    "space": "/work", "mutation": "gesture-1", "key": "selected_issue",
+    "outcome": "unavailable", "code": "invalid_request", "message": "the connection isn't watching that space"
+  },
+  "selectionCleared": {
+    "kind": "selection_cleared", "hostId": "host-1", "nativeSession": "1",
+    "space": "/work", "key": "selected_issue", "reason": "no_setter"
+  },
   "list": {
     "kind": "list",
+    "nativeSession": "1",
     "hostId": "host-1",
     "request": "7",
     "list": {
@@ -58,6 +83,7 @@
   },
   "push": {
     "kind": "list",
+    "nativeSession": "1",
     "hostId": "host-1",
     "request": null,
     "list": {
@@ -115,6 +141,7 @@
   },
   "plugins": {
     "kind": "list",
+    "nativeSession": "1",
     "hostId": "host-1",
     "request": null,
     "list": {
@@ -244,6 +271,7 @@
   },
   "loading": {
     "kind": "list",
+    "nativeSession": "1",
     "hostId": "host-1",
     "request": "8",
     "list": {
@@ -272,6 +300,7 @@
   },
   "result": {
     "kind": "result",
+    "nativeSession": "1",
     "hostId": "host-1",
     "request": "14",
     "result": {
@@ -314,6 +343,7 @@
   },
   "kindResult": {
     "kind": "result",
+    "nativeSession": "1",
     "hostId": "host-1",
     "request": "20",
     "result": {
@@ -339,6 +369,7 @@
   },
   "kind": {
     "kind": "kind",
+    "nativeSession": "1",
     "hostId": "host-1",
     "request": "1",
     "hash": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
@@ -538,10 +569,12 @@
   },
   "disconnected": {
     "kind": "disconnected",
+    "nativeSession": "1",
     "hostId": "host-1"
   },
   "append": {
     "kind": "append",
+    "nativeSession": "1",
     "hostId": "host-1",
     "space": "/work",
     "panel": "log",

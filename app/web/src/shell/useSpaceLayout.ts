@@ -331,7 +331,7 @@ export function useSpaceLayout(
         }));
         return;
       }
-      if (event.kind === 'append') return;
+      if (event.kind !== 'list') return;
       if (event.list.space !== target.path) return;
       const loading = isLoadingList(event.list);
       const list = loading ? null : event.list;

@@ -205,6 +205,17 @@ impl HostEvents for Inner {
         self.deps.layout_sink.panels(host_id, panels);
     }
 
+    fn session_panels(
+        &self,
+        host_id: &HostId,
+        native_session: u64,
+        event: super::panels::SessionPanels,
+    ) {
+        self.deps
+            .layout_sink
+            .session_panels(host_id, native_session, event);
+    }
+
     fn space_plugins(&self, host_id: &HostId, plugins: SpacePlugins) {
         self.deps.layout_sink.space_plugins(host_id, plugins);
     }

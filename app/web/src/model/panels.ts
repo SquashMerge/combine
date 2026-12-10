@@ -240,10 +240,10 @@ export interface SpacePlugins {
 }
 
 export type PanelsChanged =
-  | { kind: 'list'; hostId: string; request: DecimalU64 | null; list: PanelList }
+  | { kind: 'list'; hostId: string; nativeSession: DecimalU64; request: DecimalU64 | null; list: PanelList }
   | { kind: 'panel'; hostId: string; request: DecimalU64; panel: PanelContent }
-  | { kind: 'result'; hostId: string; request: DecimalU64; result: PanelResultContent }
-  | { kind: 'kind'; hostId: string; request: DecimalU64; hash: unknown; definitionJson: unknown }
+  | { kind: 'result'; hostId: string; nativeSession: DecimalU64; request: DecimalU64; result: PanelResultContent }
+  | { kind: 'kind'; hostId: string; nativeSession: DecimalU64; request: DecimalU64; hash: unknown; definitionJson: unknown }
   | { kind: 'manifest'; hostId: string; request: DecimalU64; manifest: ExecutionManifest }
   | { kind: 'approved'; hostId: string; request: DecimalU64; space: string; panel: string; manifestHash: string }
   | { kind: 'closed' | 'pinned' | 'reopened'; hostId: string; request: DecimalU64; space: string; panel: string }
@@ -254,6 +254,7 @@ export type PanelsChanged =
   | {
       kind: 'append';
       hostId: string;
+      nativeSession: DecimalU64;
       space: string;
       panel: string;
       resultId: DecimalU64;
@@ -261,9 +262,34 @@ export type PanelsChanged =
       records: JsonObject[];
       linesDropped: DecimalU64;
     }
-  | { kind: 'disconnected'; hostId: string };
+  | { kind: 'disconnected'; hostId: string; nativeSession: DecimalU64 }
+  | SelectionReply
+  | { kind: 'selection_cleared'; hostId: string; nativeSession: DecimalU64; space: string; key: string; reason: 'no_setter' | 'schema_changed' | 'schema_disagreement' };
 
-export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' }>;
+export type SelectionReply = {
+  kind: 'selection_reply';
+  hostId: string;
+  nativeSession: DecimalU64;
+  space: string;
+  mutation: string;
+  key: string;
+} & (
+  | { outcome: 'applied' | 'ignored'; valueJson: string | null }
+  | { outcome: 'refused' | 'unavailable'; code: string; message: string }
+);
+
+export interface SelectionMutation {
+  hostId: HostId;
+  nativeSession: DecimalU64;
+  space: string;
+  mutation: string;
+  key: string;
+  valueJson: string | null;
+  reason: 'gesture' | 'cleared' | 'restore';
+  expectedJson?: string;
+}
+
+export type PanelsEvent = Extract<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' }>;
 
 /** What the host sends for a space whose panels it has not read yet. */
 export const PANELS_LOADING = "the space's panels are loading";
@@ -714,6 +740,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       return {
         kind: 'list',
         hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
         request: r['request'] === null ? null : parseDecimalU64(r['request']),
         list: parseList(r['list']),
       };
@@ -728,6 +755,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       return {
         kind: 'result',
         hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
         request: parseDecimalU64(r['request']),
         result: parseResultContent(r['result']),
       };
@@ -735,6 +763,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       return {
         kind: 'kind',
         hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
         request: parseDecimalU64(r['request']),
         hash: r['hash'],
         definitionJson: r['definitionJson'],
@@ -801,6 +830,7 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
       return {
         kind: 'append',
         hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
         space: str(r['space'], 'panels event.space'),
         panel: str(r['panel'], 'panels event.panel'),
         resultId: parseDecimalU64(r['resultId']),
@@ -809,7 +839,34 @@ export function parsePanelsChanged(json: unknown): PanelsChanged {
         linesDropped: parseDecimalU64(r['linesDropped']),
       };
     case 'disconnected':
-      return { kind: 'disconnected', hostId };
+      return { kind: 'disconnected', hostId, nativeSession: parseDecimalU64(r['nativeSession']) };
+    case 'selection_reply': {
+      const base = {
+        kind: 'selection_reply' as const, hostId,
+        nativeSession: parseDecimalU64(r['nativeSession']),
+        space: str(r['space'], 'selection reply.space'),
+        mutation: str(r['mutation'], 'selection reply.mutation'),
+        key: str(r['key'], 'selection reply.key'),
+      };
+      const outcome = r['outcome'];
+      if (outcome === 'applied' || outcome === 'ignored') {
+        return { ...base, outcome, valueJson: r['valueJson'] === null ? null : str(r['valueJson'], 'selection reply.valueJson') };
+      }
+      if (outcome === 'refused' || outcome === 'unavailable') {
+        return { ...base, outcome, code: str(r['code'], 'selection reply.code'), message: str(r['message'], 'selection reply.message') };
+      }
+      throw new ModelError('invalid selection reply outcome');
+    }
+    case 'selection_cleared': {
+      const reason = r['reason'];
+      if (reason !== 'no_setter' && reason !== 'schema_changed' && reason !== 'schema_disagreement') {
+        throw new ModelError('invalid selection clear reason');
+      }
+      return {
+        kind: 'selection_cleared', hostId, nativeSession: parseDecimalU64(r['nativeSession']),
+        space: str(r['space'], 'selection clear.space'), key: str(r['key'], 'selection clear.key'), reason,
+      };
+    }
     default:
       throw new ModelError('panels event.kind must be "list", "panel", "result", "kind", "manifest", "approved", "closed", "pinned", "reopened", "space_plugins", "created", "setting_saved", "error", "append" or "disconnected"');
   }
@@ -883,7 +940,7 @@ export class PanelRequestError extends Error {
 export const PANEL_FETCH_TIMEOUT_MS = 30_000;
 export const EARLY_PANEL_REPLY_LIMIT = 32;
 
-type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' }>;
+type ReplyEvent = Exclude<PanelsChanged, { kind: 'list' | 'space_plugins' | 'disconnected' | 'append' | 'selection_reply' | 'selection_cleared' }>;
 
 interface PendingWait {
   hostId: string;
@@ -993,7 +1050,7 @@ export class PanelReplies {
   }
 
   onEvent(event: PanelsChanged): void {
-    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append') return;
+    if (event.kind === 'list' || event.kind === 'space_plugins' || event.kind === 'append' || event.kind === 'selection_reply' || event.kind === 'selection_cleared') return;
     if (event.kind === 'disconnected') {
       for (const [key, wait] of [...this.pending]) {
         if (wait.hostId !== event.hostId) continue;

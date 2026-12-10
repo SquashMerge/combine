@@ -66,6 +66,8 @@ function content(id: string): PanelContent {
   };
 }
 
+const SELECTION_STATE = { selected_issue: '{"id":18446744073709551615,"nested":{"a":[1.0]}}' };
+
 function stored(viewState?: ClientSpaceState['viewState']): ClientState {
   return {
     ...defaultClientState(),
@@ -76,7 +78,7 @@ function stored(viewState?: ClientSpaceState['viewState']): ClientState {
         focusedTile: null,
         activeTerminal: null,
         activeTabs: {},
-        groupState: {},
+        selectionState: SELECTION_STATE,
         ...(viewState === undefined ? {} : { viewState }),
       },
     },
@@ -112,7 +114,7 @@ async function mount(state: ClientState, panels: PanelList | null = list(['rec']
 }
 
 const emitList = (panelPort: MemoryPanelPort, panels: PanelList) =>
-  act(() => panelPort.emit({ kind: 'list', hostId: HOST_A, request: null, list: panels }));
+  act(() => panelPort.emit({ kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null, list: panels }));
 
 const table = () => document.querySelector('[data-tile-id="t1"] .records-table') as HTMLElement;
 const names = () =>
@@ -149,6 +151,7 @@ describe('App table view state', () => {
     expect(writes(clientStatePort)).toHaveLength(0);
     await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1), SAVED);
     expect(lastWrite(clientStatePort).viewState).toEqual(view({ version: 1, filters: { status: { values: ['Done'] } } }));
+    expect(lastWrite(clientStatePort).selectionState).toEqual(SELECTION_STATE);
     await waitFor(() => expect(names()).toEqual(['beta']));
   });
 
@@ -181,7 +184,7 @@ describe('App table view state', () => {
       SAVED,
     );
     const before = table();
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     emitList(panelPort, list([], { error: PANELS_LOADING }));
     emitList(panelPort, list(['rec']));
     await waitFor(() => expect(names()).toHaveLength(3));
@@ -214,7 +217,7 @@ describe('App table view state', () => {
     const { panelPort } = await mount(stored(view({ version: 1, filters: { status: { values: ['Done'] } } })));
     await waitFor(() => expect(names()).toEqual(['beta']));
     const before = table();
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     emitList(panelPort, list([], { error: PANELS_LOADING }));
     expect(table()).toBe(before);
     expect(names()).toEqual(['beta']);
@@ -233,7 +236,7 @@ describe('App table view state', () => {
       const entry = { table: { version: 1, widths: { name: 200 } } };
       const { panelPort, clientStatePort } = await mount(stored({ rec: entry, other: entry }), list(['rec', 'other']));
       await waitFor(() => expect(names()).toHaveLength(3));
-      act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+      act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
       emitList(panelPort, list([], { error: PANELS_LOADING }));
       emitList(panelPort, list(['rec'], extra));
       widen();
@@ -246,7 +249,7 @@ describe('App table view state', () => {
     const entry = { table: { version: 1, widths: { name: 200 } } };
     const { panelPort, clientStatePort } = await mount(stored({ rec: entry, gone: entry }), list(['rec']));
     await waitFor(() => expect(names()).toHaveLength(3));
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     emitList(panelPort, list([], { error: PANELS_LOADING }));
     widen();
     await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1), SAVED);
@@ -297,6 +300,7 @@ describe('App table view state', () => {
       const write = writes(clientStatePort)[0];
       if (write?.kind !== 'space') throw new Error('no space write');
       expect(write.path).toBe(PATH);
+      expect(write.state.selectionState).toEqual(SELECTION_STATE);
       expect(write.state.viewState).toEqual({
         other: { table: { version: 1, widths: { status: 90 } }, keep: 1 },
         rec: { table: { version: 1, widths: { name: expect.any(Number) } } },
@@ -322,6 +326,7 @@ describe('App table view state', () => {
       await act(async () => clientStatePort.resolve(HOST_A, { ...stored(), lastSpace: null }));
       await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1));
       expect(lastWrite(clientStatePort).viewState).toEqual({ rec: { table: { version: 1, widths: { name: 136, status: 136 } } } });
+      expect(lastWrite(clientStatePort).selectionState).toEqual(SELECTION_STATE);
     });
 
     it('a_queued_removal_wins_over_the_loaded_state_and_seeds_the_default_view', async () => {

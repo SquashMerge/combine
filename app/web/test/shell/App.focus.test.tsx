@@ -47,7 +47,7 @@ function hostsOf(beta: TerminalSummary[] = BETA_TERMINALS, revision = '1'): Host
 }
 
 function spaceState(path: string, activeTerminal: string | null): ClientSpaceState {
-  return { spaceId: path, focusedTile: null, activeTerminal: activeTerminal as TermId | null, activeTabs: {}, groupState: {} };
+  return { spaceId: path, focusedTile: null, activeTerminal: activeTerminal as TermId | null, activeTabs: {} };
 }
 
 function stored(betaActive: string | null = 'term-3'): ClientState {
