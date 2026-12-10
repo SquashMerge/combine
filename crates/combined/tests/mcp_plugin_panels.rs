@@ -9,6 +9,7 @@ mod common;
 mod daemon_support;
 mod mcp_support;
 mod panel_support;
+mod plugin_support;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -211,6 +212,170 @@ fn failed_run(message: &str) -> LoaderRun {
 fn quiet() {
     std::thread::sleep(Duration::from_millis(300));
 }
+
+fn default_selection_status_never_borrows_a_client_run(era: Era) {
+    use combine_protocol::{
+        ClientMessage, DaemonMessage, RequestId, SelectionJson, SelectionReason, SetSelection,
+    };
+    let mut world = plugin_support::World::selection();
+    let mut wire = McpWire::open(&world.rig, cwd_caller(&world.rig), era);
+    world
+        .client
+        .send(&ClientMessage::SetSelection(SetSelection {
+            request: RequestId(800),
+            space: world.space.0.clone(),
+            key: "selected_issue".to_owned(),
+            value: SelectionJson::new(
+                json!({"backend":"github","site":"github.com","scope":"demo/project","id":"7"})
+                    .to_string(),
+            )
+            .unwrap(),
+            reason: SelectionReason::Gesture,
+            expected: None,
+        }));
+    world
+        .next(&world.client, WAIT, |message| match message {
+            DaemonMessage::SelectionSet(reply) if reply.request == RequestId(800) => {
+                Some(reply.clone())
+            }
+            _ => None,
+        })
+        .expect("the client selection was not accepted");
+    assert!(world.engine.wait_for_runs(3));
+    for finished in [false, true] {
+        if finished {
+            world.finish(2, &plugin_support::log_result(1));
+            world.entry_until("detail", |panel| {
+                panel
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugin.announcement.is_some())
+            });
+        }
+        let status = wire.tool("panel_status", json!({"panel":"detail"}));
+        assert!(!status.is_error, "{status:?}");
+        let run = &status.body["run"];
+        assert_eq!(run["policy"], "manual");
+        assert_eq!(run["generation"], 0);
+        assert_eq!(run["dropped"], 0);
+        assert_eq!(
+            (
+                run["queued"].as_bool(),
+                run["deferred"].as_bool(),
+                run["running"].as_bool()
+            ),
+            (Some(false), Some(false), Some(false))
+        );
+        for field in ["last", "last_good", "stream"] {
+            assert_eq!(run[field], Value::Null, "{field}");
+        }
+        assert_ne!(status.body["state"], "fetching");
+        let listed = wire.tool("list_panels", json!({}));
+        let detail = listed.body["panels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|panel| panel["panel"] == "detail")
+            .unwrap();
+        assert_eq!(&detail["run"], run);
+    }
+    let refused = wire.tool("refresh_panel", json!({"panel":"detail"}));
+    assert!(refused.is_error);
+    assert_eq!(
+        refused.body["error"],
+        json!({
+            "code":"invalid_field", "field":"input", "message":"followed input is required"
+        })
+    );
+    let issues = wire.tool("panel_status", json!({"panel":"issues"}));
+    let (_, panels) = world.rewatch();
+    let announced = panels
+        .panels
+        .iter()
+        .find(|panel| panel.id == "issues")
+        .unwrap()
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        issues.body["run"]["last_good"]["result_id"],
+        announced.result_id.to_string()
+    );
+}
+
+both_eras!(default_selection_status_never_borrows_a_client_run);
+
+fn prospective_selection_conflicts_refuse_both_fill_and_explicit_read_creates(era: Era) {
+    let world = plugin_support::World::selection();
+    let mut wire = McpWire::open(&world.rig, cwd_caller(&world.rig), era);
+    let before = world.rig.panels.list(&world.space).unwrap().panels.len();
+    let approvals = world.trust.recorded().len();
+    for plugin in [
+        "choices@1/wrong-fill",
+        "reader@1/wrong-read",
+        "choices@1/wrong-event",
+    ] {
+        let result = wire.tool("create_panel", json!({"plugin":plugin,"placement":"main"}));
+        assert!(result.is_error, "{plugin}: {result:?}");
+        assert_eq!(
+            result.body["error"],
+            json!({
+                "code":"invalid_field", "field":"plugin",
+                "message":"the space already has a kind that sets selected_issue with another schema"
+            })
+        );
+    }
+    assert_eq!(
+        world.rig.panels.list(&world.space).unwrap().panels.len(),
+        before
+    );
+    assert_eq!(world.trust.recorded().len(), approvals);
+    let unresolved = wire.tool(
+        "create_panel",
+        json!({"plugin":"reader@1/unresolved","id":"unresolved"}),
+    );
+    assert!(
+        !unresolved.is_error,
+        "unresolved membership does not invent a conflicting slot: {unresolved:?}"
+    );
+}
+
+both_eras!(prospective_selection_conflicts_refuse_both_fill_and_explicit_read_creates);
+
+fn failed_but_live_idempotent_create_skips_prospective_admission_and_placement(era: Era) {
+    let mut world = plugin_support::World::selection();
+    let mut wire = McpWire::open(&world.rig, cwd_caller(&world.rig), era);
+    let approvals = world.trust.recorded().len();
+    world.rig.store.set_read_only(&world.space, true);
+    let first = wire.tool(
+        "create_panel",
+        json!({
+            "plugin":"choices@1/issues","id":"live","idempotency_key":"live","placement":"main"
+        }),
+    );
+    assert!(!first.is_error, "{first:?}");
+    let revision = first.body["revision"].clone();
+    assert_eq!(first.body["panel"], "live");
+    assert_eq!(plugin_support::layout_names(&world.rewatch().0), ["live"]);
+    let again = wire.tool("create_panel", json!({
+        "plugin":"choices@1/wrong-fill","id":"another","idempotency_key":"live","placement":"other"
+    }));
+    assert!(
+        !again.is_error,
+        "a failed-but-live same-key retry is not a new membership: {again:?}"
+    );
+    assert_eq!(again.body["panel"], "live");
+    assert_eq!(again.body["revision"], revision);
+    assert_eq!(plugin_support::layout_names(&world.rewatch().0), ["live"]);
+    assert_eq!(world.trust.recorded().len(), approvals);
+    assert!(world.rig.panels.get(&world.space, "another").is_err());
+    world.rig.store.set_read_only(&world.space, false);
+}
+
+both_eras!(failed_but_live_idempotent_create_skips_prospective_admission_and_placement);
 
 fn a_repo_panel_json_is_untrusted_until_approved(era: Era) {
     let mut world = World::start(era);

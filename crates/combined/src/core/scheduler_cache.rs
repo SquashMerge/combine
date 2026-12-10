@@ -63,6 +63,17 @@ pub struct DependentCache<T> {
 }
 
 impl<T: AsRef<str>> DependentCache<T> {
+    pub(super) fn values_in_space<'a>(
+        &'a self,
+        space: &SpaceId,
+    ) -> impl Iterator<Item = &'a RetainedResult<T>> {
+        let space = space.clone();
+        self.by_id
+            .values()
+            .filter(move |entry| entry.space == space)
+            .map(|entry| &entry.result)
+    }
+
     pub fn new(limits: DependentCacheLimits) -> Self {
         Self {
             limits: DependentCacheLimits {

@@ -40,21 +40,23 @@ use super::socket::BoundSocket;
 use super::{until_shutdown, ServeOptions, ServerParts, ServerStats};
 use crate::core::{
     check_emit, classify_topic, dropped_notice, empty_with_errors_summary,
-    execution_manifest_reply, finish_run, finish_scheduled_run, layout_snapshot, loader_events,
-    merge_listened, ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply,
-    panel_result, panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer,
-    render, resolve_caller, select, space_plugins, status_push, ActionEffect, ActionFacts,
-    ActionTicket, AppendMessage, AppendTime, ApproveRefusal, BuiltIn, BuiltInNote, ClientRender,
-    ConnectionId, CreateLanding, DeleteFailure, DeliveryEffect, DeliveryFacts, Departure, Driver,
-    EmitRefusal, EventBus, EventDelivery, EventStreams, LayoutEffect, LayoutOp, Layouts,
-    ListChange, ListenedTopic, Listeners, ManifestRefusal, MutateError, PanelApiError, PanelCreate,
-    PanelEffect, PanelEvent, PanelList, PanelStore, PanelView, PendingAppends, PluginPanelStatus,
-    ProjectOrder, ProjectionInput, RecordType, RecordTypeRegistry, RefreshRefusal, Refreshed,
-    RenderRecorded, RenderStatuses, ResultOutcome, ResultRefusal, RunDescriptor, RunDone,
-    RunInputs, RunOrder, RunOutcome, RunReport, RunTicket, ScheduledResult, Scheduler,
-    SchedulerEffect, SendTicket, SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush,
-    StreamKey, SubscribeRefusal, SubscribeRequest, Subscribed, TerminalAction, TerminalActions,
-    TerminalList, TopicList, UserApproval, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE,
+    execution_manifest_reply, finish_run, layout_snapshot, loader_events, merge_listened,
+    ops_from_wire, panel_error_code, panel_folder_refusal, panel_reply, panel_result,
+    panels_loading, panels_message, parse_rfc3339_ms, payload_type, pin_answer, render,
+    resolve_caller, select, space_plugins, status_push, AcceptedSelectionTurn, ActionEffect,
+    ActionFacts, ActionTicket, AppendMessage, AppendTime, ApproveRefusal, AutomaticClear, BuiltIn,
+    BuiltInNote, ClearReason, ClientRender, ConnectionId, CreateLanding, DeleteFailure,
+    DeliveryEffect, DeliveryFacts, Departure, Driver, EmitRefusal, EventBus, EventDelivery,
+    EventStreams, LayoutEffect, LayoutOp, Layouts, ListChange, ListenedTopic, Listeners,
+    ManifestRefusal, MutateError, NonNullSelectionValue, PanelApiError, PanelCreate, PanelEffect,
+    PanelEvent, PanelList, PanelStore, PanelView, PendingAppends, PluginPanelStatus, ProjectOrder,
+    ProjectionInput, RecordType, RecordTypeRegistry, RefreshRefusal, Refreshed, RenderRecorded,
+    RenderStatuses, ResultOutcome, RunDescriptor, RunDone, RunInputs, RunOrder, RunOutcome,
+    RunReport, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SelectedEvent,
+    SelectionOperation, SelectionOutcome, SelectionRefusal, SelectionStore, SendTicket,
+    SpaceListing, SpawnEffect, SpawnTicket, Spawns, StatusPush, StreamKey, SubscribeRefusal,
+    SubscribeRequest, Subscribed, TerminalAction, TerminalActions, TerminalList, TopicList,
+    UserApproval, ValidatedScheduledCompletion, WatchError, BUILT_IN_TOPICS, LAYOUT_FILE,
     MANIFEST_STILL_READING, PANELS_DIR,
 };
 use crate::mcp_server::{id_in_flight_reply, prescan, CancelKey, McpAudit, McpOptions, Prescan};
@@ -156,6 +158,7 @@ struct ConnState {
     mcp: Option<McpLink>,
     /// Panel control replies, in the order they arose.
     panel_out: VecDeque<PanelOut>,
+    selection_out: VecDeque<DaemonMessage>,
     /// The `get_panel_result` requests not answered yet. A flush answers the oldest one, after
     /// the connection's terminal output, once the writer has written the answer before it.
     /// With `results_unwritten`, at most [`RESULT_REQUESTS_MAX`].
@@ -185,6 +188,7 @@ struct ConnState {
     /// The connection's last `panels` message was the loading form, so it is owed another once
     /// the space has loaded.
     panels_loading_sent: bool,
+    result_offers: BTreeMap<String, (u64, u64, u64)>,
     /// The request of a `watch_layout` whose answer has not been flushed. No `panels` push
     /// precedes that answer.
     watch_unanswered: Option<RequestId>,
@@ -231,6 +235,15 @@ struct ResultOut {
     space: SpaceId,
     panel: String,
     result_id: u64,
+    watch_generation: u64,
+    offer: Option<(u64, u64, u64)>,
+}
+
+#[derive(Clone, Copy)]
+struct PanelReadWorld<'a> {
+    panels: &'a PanelStore,
+    scheduler: &'a Scheduler,
+    now: Millis,
 }
 
 /// An `approve_panel` whose trust write has ended.
@@ -512,6 +525,8 @@ struct Server {
     host_trust: Arc<dyn HostTrust>,
     /// Which plugin panels' loaders run, when and with what: core decides, this loop runs them.
     scheduler: Scheduler,
+    selections: SelectionStore,
+    accepted_selections: BTreeMap<SpaceId, AcceptedSelectionTurn>,
     /// How a spawned loader run reports back; the loop keeps a sender so the receiver stays open.
     runs_tx: mpsc::UnboundedSender<RunDone>,
     runs: mpsc::UnboundedReceiver<RunDone>,
@@ -760,7 +775,9 @@ pub async fn serve_watched(
         image_pastes_open: 0,
         paste_names: 0,
         host_trust,
-        scheduler: Scheduler::new(scheduler_settings),
+        scheduler: Scheduler::new_selection_aware(scheduler_settings, Default::default()),
+        selections: SelectionStore::new().map_err(|error| ServeError::State(error.to_string()))?,
+        accepted_selections: BTreeMap::new(),
         runs_tx,
         runs,
         stream_host,
@@ -910,10 +927,10 @@ async fn run_order(
         params,
         allowed_cli,
         descriptor,
-        kind,
         s2,
         ..
     } = order;
+    let shared = s2.selection.is_none();
     let (may_stream, inputs) = match &descriptor {
         RunDescriptor::Registry(descriptor) => (
             descriptor.record_type == RecordType::Log,
@@ -928,11 +945,7 @@ async fn run_order(
     let request = LoaderRequest {
         source: loader.to_string(),
         params,
-        selection: Some(
-            s2.and_then(|order| order.selection)
-                .map(|selection| *selection)
-                .unwrap_or_default(),
-        ),
+        selection: Some(s2.selection.map(|selection| *selection).unwrap_or_default()),
         allowed_cli: Some(allowed_cli),
         events,
         may_stream,
@@ -941,34 +954,28 @@ async fn run_order(
     match engine.run_scheduled(space.clone(), request, fence).await {
         Ok(run) => RunDone::Finished {
             ticket,
-            result: Box::new(scheduled_result(&run, |registry| {
-                finish_scheduled_run(registry, &descriptor, kind.as_deref(), &run)
-            })),
+            result: Box::new(match RecordTypeRegistry::shipped() {
+                Ok(registry) => s2.validation.validate(registry, &run),
+                Err(_) => s2.validation.unavailable(run.finished_ms),
+            }),
+            shared,
             space,
             panel,
             generation,
-            stream: run.stream.clone(),
+            stream: run.stream.clone().map(Box::new),
             inputs,
         },
         Err(LoaderEngineError::Busy { .. }) => RunDone::Busy { ticket },
         Err(LoaderEngineError::Cancelled) => RunDone::Skipped { ticket },
         Err(LoaderEngineError::Unavailable(_)) => RunDone::Finished {
             ticket,
+            shared,
             space,
             panel,
             generation,
             stream: None,
             inputs,
-            result: Box::new(ScheduledResult {
-                finished_unix_ms: wall.now_unix_ms(),
-                outcome: RunOutcome::Failed,
-                code: Some("loader_unavailable".to_owned()),
-                message: Some("the loader engine isn't running".to_owned()),
-                records: None,
-                errors: None,
-                as_of_unix_ms: None,
-                text: None,
-            }),
+            result: Box::new(s2.validation.unavailable(wall.now_unix_ms())),
         },
     }
 }
@@ -984,7 +991,7 @@ fn project(wall: &dyn WallClock, order: ProjectOrder, input: ProjectionInput) ->
         stream: None,
     };
     Projected {
-        result: scheduled_result(&run, |registry| {
+        result: projection_result(&run, |registry| {
             finish_run(registry, &order.descriptor, &run)
         }),
         through: input.through,
@@ -992,9 +999,8 @@ fn project(wall: &dyn WallClock, order: ProjectOrder, input: ProjectionInput) ->
     }
 }
 
-/// What a finished run came to, in the daemon's own words: the loader's message never leaves
-/// the engine's reply.
-fn scheduled_result(
+/// Checks a rendered Events projection without treating it as a loader publication.
+fn projection_result(
     run: &LoaderRun,
     finish: impl FnOnce(&RecordTypeRegistry) -> RunReport,
 ) -> ScheduledResult {
@@ -1052,6 +1058,35 @@ fn scheduled_result(
     }
 }
 
+fn reserved_epoch(core: &mut crate::core::Core, ids: &mut IdReservation) -> Option<u64> {
+    let high_water = core.high_water();
+    let next = high_water.checked_add(1)?;
+    // Core's counter must also be able to advance after issuing the epoch.
+    next.checked_add(1)?;
+    if next > ids.reserved_through() {
+        ids.keep_ahead(high_water).ok()?;
+    }
+    if next > ids.reserved_through() {
+        return None;
+    }
+    Some(core.take_id())
+}
+
+fn with_scheduled_publication<T>(
+    scheduler: &mut Scheduler,
+    bus: &mut EventBus,
+    core: &mut crate::core::Core,
+    ids: &mut IdReservation,
+    wall: u64,
+    apply: impl FnOnce(&mut Scheduler, crate::core::PublicationContext<'_>) -> T,
+) -> T {
+    let mut reserve = || reserved_epoch(core, ids);
+    apply(
+        scheduler,
+        Scheduler::publication_context(bus, wall, &mut reserve),
+    )
+}
+
 async fn next_item<T>(watch: &mut Option<BoxStream<'static, T>>) -> Option<T> {
     match watch {
         Some(stream) => stream.next().await,
@@ -1078,6 +1113,254 @@ fn lane_result<T>(result: Result<T, JoinError>, cancelled: &str) -> Result<T, Se
 }
 
 impl Server {
+    fn begin_selection_changes(&mut self) {
+        for space in self.scheduler.selection_spaces() {
+            self.scheduler.invalidate_selection(&space);
+        }
+    }
+
+    fn accept_selection_changes(&mut self) {
+        for space in self.scheduler.selection_spaces() {
+            if !self.scheduler.selection_dirty(&space) && !self.scheduler_dirty.contains(&space) {
+                continue;
+            }
+            self.scheduler_dirty.remove(&space);
+            self.scheduler.set_panels(
+                &space,
+                self.panels.plugin_panels(&space),
+                self.clock.now(),
+                self.wall.now_unix_ms(),
+            );
+            let Some(turn) =
+                self.selections
+                    .scheduling_turn(&space, &self.panels, &mut self.scheduler)
+            else {
+                continue;
+            };
+            let batch = turn.seal();
+            if let Some((accepted, reports)) = self
+                .scheduler
+                .accept_selection_turn(batch, self.clock.now())
+            {
+                self.accepted_selections.insert(space.clone(), accepted);
+                for report in reports {
+                    self.selection_clear(report);
+                }
+            }
+        }
+    }
+
+    fn selection_clear(&mut self, report: AutomaticClear) {
+        self.mark_panel_watchers(&report.space);
+        if let Some(selected) = report.selected_event() {
+            self.publish_selected(selected);
+        }
+        self.queue_selection(
+            report.connection,
+            DaemonMessage::SelectionCleared(combine_protocol::SelectionCleared {
+                space: report.space.0,
+                key: report.key,
+                reason: match report.reason {
+                    ClearReason::LastSetterLost => combine_protocol::SelectionClearReason::NoSetter,
+                    ClearReason::AgreementLost => {
+                        combine_protocol::SelectionClearReason::SchemaDisagreement
+                    }
+                    ClearReason::AgreedSchemaChanged => {
+                        combine_protocol::SelectionClearReason::SchemaChanged
+                    }
+                },
+            }),
+        );
+    }
+
+    fn publish_selected(&mut self, event: SelectedEvent) {
+        let at = self.append_time();
+        self.bus.publish_selected(event, at, self.driver.core_mut());
+    }
+
+    fn queue_selection(&mut self, conn: ConnectionId, message: DaemonMessage) {
+        let Some(state) = self.conns.get_mut(&conn).filter(|state| !state.closing) else {
+            return;
+        };
+        state.selection_out.push_back(message);
+        if self.client_replies_held(conn) > self.options.watch_answer_limit {
+            self.driver.core_mut().disconnect(conn, self.clock.now());
+            self.remove(conn);
+        }
+    }
+
+    fn retire_selection(&mut self, conn: ConnectionId) {
+        self.selections
+            .disconnect_scheduling(&mut self.scheduler, conn);
+        if let Some(state) = self.conns.get_mut(&conn) {
+            state.selection_out.clear();
+        }
+    }
+
+    fn release_selection_changes(&mut self) {
+        if !self.accepted_selections.is_empty() {
+            let loading: Vec<_> = self
+                .accepted_selections
+                .keys()
+                .filter(|space| !self.scheduler.selection_loaded(space))
+                .cloned()
+                .collect();
+            let accepted = std::mem::take(&mut self.accepted_selections).into_values();
+            let now = self.clock.now();
+            with_scheduled_publication(
+                &mut self.scheduler,
+                &mut self.bus,
+                self.driver.core_mut(),
+                &mut self.ids,
+                self.wall.now_unix_ms(),
+                |scheduler, publication| {
+                    scheduler.release_selection_turns(accepted, now, publication)
+                },
+            );
+            for space in loading {
+                if self.scheduler.selection_loaded(&space) {
+                    self.mark_panel_watchers(&space);
+                }
+            }
+        }
+    }
+
+    fn complete_run(
+        &mut self,
+        ticket: RunTicket,
+        completion: ValidatedScheduledCompletion,
+        now: Millis,
+    ) {
+        with_scheduled_publication(
+            &mut self.scheduler,
+            &mut self.bus,
+            self.driver.core_mut(),
+            &mut self.ids,
+            self.wall.now_unix_ms(),
+            |scheduler, publication| {
+                scheduler.apply_run_with_events(ticket, completion, now, publication)
+            },
+        );
+    }
+
+    fn set_selection(&mut self, conn: ConnectionId, set: combine_protocol::SetSelection) {
+        use combine_protocol::{
+            SelectionJson, SelectionReason, SelectionRefusalCode, SelectionSet, SelectionSetOutcome,
+        };
+        let space = SpaceId(set.space.clone());
+        let operational = if !self.terminals.space_listed(&space) {
+            Some((ErrorCode::UnknownSpace, "the host lists no such space"))
+        } else if self.layouts.watched(conn) != Some(&space) {
+            Some((
+                ErrorCode::InvalidRequest,
+                "the connection isn't watching that space",
+            ))
+        } else if !self.scheduler.selection_ready(&space) {
+            Some((
+                ErrorCode::InvalidRequest,
+                "the space's selection bindings are still loading; try again",
+            ))
+        } else {
+            None
+        };
+        if let Some((code, message)) = operational {
+            self.queue_selection(
+                conn,
+                DaemonMessage::Error(ErrorMessage {
+                    request: Some(set.request),
+                    attachment: None,
+                    code,
+                    message: message.to_owned(),
+                }),
+            );
+            return;
+        }
+        let value = serde_json::from_str(set.value.as_str())
+            .ok()
+            .and_then(NonNullSelectionValue::from_json);
+        let operation = match set.reason {
+            SelectionReason::Gesture => SelectionOperation::Gesture(value),
+            SelectionReason::Restore => match value {
+                Some(value) => SelectionOperation::Restore(value),
+                None => return,
+            },
+            SelectionReason::Cleared => {
+                let expected = set
+                    .expected
+                    .as_ref()
+                    .and_then(|value| serde_json::from_str(value.as_str()).ok())
+                    .and_then(NonNullSelectionValue::from_json);
+                let Some(expected) = expected else { return };
+                SelectionOperation::Cleared { expected }
+            }
+        };
+        let Some(mut turn) =
+            self.selections
+                .scheduling_turn(&space, &self.panels, &mut self.scheduler)
+        else {
+            return;
+        };
+        let Some(outcome) = turn.apply(conn, &set.key, operation) else {
+            return;
+        };
+        let held = turn
+            .held_value(conn, &set.key)
+            .map_or("null", NonNullSelectionValue::canonical)
+            .to_owned();
+        let batch = turn.seal();
+        let Some((accepted, reports)) = self
+            .scheduler
+            .accept_selection_turn(batch, self.clock.now())
+        else {
+            return;
+        };
+        self.accepted_selections.insert(space.clone(), accepted);
+        for report in reports {
+            self.selection_clear(report);
+        }
+        let outcome = match outcome {
+            SelectionOutcome::Applied { selected, .. } => {
+                if let Some(selected) = selected {
+                    self.publish_selected(selected);
+                }
+                let Ok(value) = SelectionJson::new(held) else {
+                    return;
+                };
+                SelectionSetOutcome::Applied { value }
+            }
+            SelectionOutcome::Refused(refusal) => SelectionSetOutcome::Refused {
+                code: match refusal {
+                    SelectionRefusal::NoSetter => SelectionRefusalCode::UnknownKey,
+                    SelectionRefusal::Disagrees { .. } => SelectionRefusalCode::SchemaDisagreement,
+                    _ => SelectionRefusalCode::SchemaMismatch,
+                },
+                message: match &refusal {
+                    SelectionRefusal::InvalidSchema(_) => {
+                        "the selection does not match the key's schema".to_owned()
+                    }
+                    _ => refusal.to_string(),
+                },
+            },
+            _ => {
+                let Ok(value) = SelectionJson::new(held) else {
+                    return;
+                };
+                SelectionSetOutcome::Ignored { value }
+            }
+        };
+        self.queue_selection(
+            conn,
+            DaemonMessage::SelectionSet(SelectionSet {
+                request: set.request,
+                space: set.space,
+                key: set.key,
+                outcome,
+            }),
+        );
+        self.mark_panel_watchers(&space);
+        self.release_selection_changes();
+    }
+
     async fn run(&mut self, shutdown: impl Future<Output = ()>) -> Result<(), ServeError> {
         tokio::pin!(shutdown);
         let clock = self.clock;
@@ -1217,20 +1500,26 @@ impl Server {
                             generation,
                             stream,
                             inputs,
+                            shared,
                         } => {
                             self.run_fences.remove(&ticket);
                             let before = self.scheduler.last_good_id(&space, &panel);
-                            self.scheduler.apply_run(ticket, *result, now);
+                            self.complete_run(ticket, *result, now);
                             let after = self.scheduler.last_good_id(&space, &panel);
                             // A run a newer request overtook answers nothing: the newer run will.
                             let newest =
                                 self.scheduler.panel_generation(&space, &panel) == Some(generation);
-                            if let Ok(panel) = PanelId::new(panel) {
+                            if let (true, Ok(panel)) = (shared, PanelId::new(panel)) {
                                 let key = StreamKey { space, panel };
                                 match (before != after, after) {
                                     (true, Some(id)) => {
                                         if let Some(inputs) = inputs {
-                                            self.stream_result_landed(key, id, stream, *inputs);
+                                            self.stream_result_landed(
+                                                key,
+                                                id,
+                                                stream.map(|stream| *stream),
+                                                *inputs,
+                                            );
                                         }
                                     }
                                     // The panel's newest run brought no new result: a reload
@@ -1285,7 +1574,9 @@ impl Server {
                 }
                 Wake::Panel => {
                     self.panel_armed = false;
+                    self.begin_selection_changes();
                     self.panels.tick(self.clock.now(), self.wall.now_unix_ms());
+                    self.accept_selection_changes();
                 }
                 Wake::PanelCall(Some(call)) => self.panel_call(call),
                 Wake::PanelCall(None) => self.panel_calls = None,
@@ -1308,6 +1599,7 @@ impl Server {
                 Wake::Housekeeping => self.driver.core_mut().tick(self.clock.now()),
                 Wake::WatchRetry => self.retry_watches(),
             }
+            self.accept_selection_changes();
             self.settle().await?;
         }
     }
@@ -1367,6 +1659,7 @@ impl Server {
                 spawn_out: VecDeque::new(),
                 terminal_out: VecDeque::new(),
                 panel_out: VecDeque::new(),
+                selection_out: VecDeque::new(),
                 result_out: VecDeque::new(),
                 results_unwritten,
                 stream_appends: BTreeMap::new(),
@@ -1378,6 +1671,7 @@ impl Server {
                 plugins_sent: None,
                 panels_stale: false,
                 panels_loading_sent: false,
+                result_offers: BTreeMap::new(),
                 watch_unanswered: None,
                 watch_generation: 0,
                 mcp: None,
@@ -1386,6 +1680,7 @@ impl Server {
                 closing: false,
             },
         );
+        self.scheduler.observe_selection_transport(conn);
         self.stats.admitted();
     }
 
@@ -1419,6 +1714,7 @@ impl Server {
                             }
                             state.watch_unanswered = None;
                             state.stream_appends.clear();
+                            state.result_offers.clear();
                         }
                     }
                     ClientMessage::MutateLayout(mutate) => self.mutate_layout(conn, mutate, now),
@@ -1442,6 +1738,7 @@ impl Server {
                     ClientMessage::GetPanel(get) => self.get_panel(conn, get),
                     ClientMessage::GetPanelResult(get) => self.get_panel_result(conn, get),
                     ClientMessage::GetKind(get) => self.get_kind(conn, get),
+                    ClientMessage::SetSelection(set) => self.set_selection(conn, set),
                     ClientMessage::GetExecutionManifest(get) => {
                         self.get_execution_manifest(conn, get)
                     }
@@ -1516,10 +1813,12 @@ impl Server {
                 }
             }
             ConnEvent::Malformed(conn, text) => {
+                self.retire_selection(conn);
                 self.driver.core_mut().disconnect(conn, now);
                 self.layouts.unwatch(conn, now);
                 if let Some(state) = self.conns.get_mut(&conn) {
                     state.stream_appends.clear();
+                    state.result_offers.clear();
                 }
                 self.spawns.disconnect(conn);
                 self.terminal_actions.disconnect(conn);
@@ -1543,6 +1842,7 @@ impl Server {
                 state.spawn_out.clear();
                 state.terminal_out.clear();
                 state.panel_out.clear();
+                state.selection_out.clear();
                 state.result_out.clear();
                 state.approvals = 0;
                 state.plugins_stale = false;
@@ -1748,16 +2048,17 @@ impl Server {
         if let Some(state) = self.conns.get_mut(&conn) {
             state.watch_unanswered = Some(request);
             state.stream_appends.clear();
+            state.result_offers.clear();
         }
         let watched = space.clone();
-        let changed = self.layouts.watched(conn) != Some(&space);
         match self.layouts.watch(conn, space, request.0, known, now) {
             Ok(()) => {
                 self.scheduler.add_space(&watched);
+                if self.scheduler.activate_selection_transport(conn) {
+                    self.accept_selection_changes();
+                }
                 if let Some(state) = self.conns.get_mut(&conn) {
-                    if changed {
-                        state.watch_generation = state.watch_generation.wrapping_add(1);
-                    }
+                    state.watch_generation = state.watch_generation.wrapping_add(1);
                     state.plugins_sent = None;
                     state.plugins_stale = false;
                 }
@@ -1961,11 +2262,18 @@ impl Server {
             self.queue_panel_out(conn, PanelOut::Error(invalid_request(get.request, message)));
             return;
         }
+        let offer = state
+            .result_offers
+            .get(&get.panel)
+            .copied()
+            .filter(|offer| offer.2 == get.result_id);
         state.result_out.push_back(ResultOut {
             request: get.request,
             space: SpaceId(get.space),
             panel: get.panel,
             result_id: get.result_id,
+            watch_generation: state.watch_generation,
+            offer,
         });
     }
 
@@ -2176,7 +2484,7 @@ impl Server {
     /// The panel replies `conn` is owed or has left unread.
     fn client_replies_held(&self, conn: ConnectionId) -> usize {
         let unread = self.conns.get(&conn).map_or(0, |state| {
-            state.panel_out.len() + state.approvals + state.saves
+            state.panel_out.len() + state.selection_out.len() + state.approvals + state.saves
         });
         let waiting = self
             .panel_deferred
@@ -2202,6 +2510,7 @@ impl Server {
 
     fn run_client_panel_call(&mut self, call: ClientPanelCall) {
         let now = self.clock.now();
+        self.begin_selection_changes();
         let refused = match call.kind {
             ClientPanelKind::Close { revision } => {
                 let result = self
@@ -2218,6 +2527,7 @@ impl Server {
             }
         };
         self.client_answers.push(ClientAnswer { call, refused });
+        self.accept_selection_changes();
         self.pump_panels();
     }
 
@@ -2345,6 +2655,7 @@ impl Server {
     /// Forgets the connection and closes its socket, which ends both its threads. It does
     /// nothing for a connection already removed.
     fn remove(&mut self, conn: ConnectionId) {
+        self.retire_selection(conn);
         self.layouts.unwatch(conn, self.clock.now());
         self.spawns.disconnect(conn);
         self.terminal_actions.disconnect(conn);
@@ -2402,6 +2713,7 @@ impl Server {
                 || !state.spawn_out.is_empty()
                 || !state.terminal_out.is_empty()
                 || !state.panel_out.is_empty()
+                || !state.selection_out.is_empty()
                 || !state.result_out.is_empty()
                 || (state.panels_stale && state.watch_unanswered.is_none())
                 || (state.plugins_stale && state.watch_unanswered.is_none())
@@ -2857,6 +3169,8 @@ impl Server {
                 );
             }
         }
+        self.accept_selection_changes();
+        self.release_selection_changes();
         let effects = withdraw_first(self.scheduler.drain_effects(), &mut self.run_fences);
         for effect in effects {
             match effect {
@@ -2970,6 +3284,17 @@ impl Server {
     /// A call is only taken while the lane is idle.
     fn panel_call(&mut self, call: PanelCall) {
         let now = self.clock.now();
+        let mutating = matches!(
+            &call,
+            PanelCall::Create { .. }
+                | PanelCall::Update { .. }
+                | PanelCall::Remove { .. }
+                | PanelCall::Close { .. }
+                | PanelCall::Pin { .. }
+        );
+        if mutating {
+            self.begin_selection_changes();
+        }
         let answer = match call {
             PanelCall::Create {
                 space,
@@ -3163,6 +3488,9 @@ impl Server {
             }
         };
         self.panel_answers.push(answer);
+        if mutating {
+            self.accept_selection_changes();
+        }
     }
 
     fn create_panel(
@@ -3189,9 +3517,16 @@ impl Server {
             }
             PanelBody::Plugin(_) | PanelBody::Static(_) => None,
         };
-        let result =
-            self.panels
-                .create_with_outcome(&space, create, now, wall_ms, self.driver.core_mut());
+        let selections = &self.selections;
+        let scheduler = &self.scheduler;
+        let result = self.panels.create_guarded(
+            &space,
+            create,
+            now,
+            wall_ms,
+            self.driver.core_mut(),
+            |file| selections.check_create(&space, file, scheduler),
+        );
         if let Ok(outcome) = &result {
             if outcome.created {
                 self.place(&space, &outcome.view, now);
@@ -3484,6 +3819,7 @@ impl Server {
     /// the panel store while the lane is busy.
     fn apply_lane_outcome(&mut self, outcome: LaneOutcome) {
         let now = self.clock.now();
+        self.begin_selection_changes();
         match outcome {
             LaneOutcome::Watched { space, result } => self.watched(&space, result),
             LaneOutcome::Listed { space, listing } => {
@@ -3501,19 +3837,23 @@ impl Server {
                 self.panels.apply_deleted(ticket, report, now)
             }
         }
+        self.accept_selection_changes();
     }
 
     /// A file under `.workspace/` of `space` changed. It is applied at once when the lane is
     /// idle, and when it is next idle otherwise.
     fn panel_change(&mut self, space: SpaceId, path: String) {
         if self.panel_lane_idle() {
+            self.begin_selection_changes();
             self.panels.apply_change(&space, &path, self.clock.now());
+            self.accept_selection_changes();
         } else {
             self.panel_deferred.push_back(Deferred::Change(space, path));
         }
     }
 
     fn apply_check(&mut self, done: CheckDone) {
+        self.begin_selection_changes();
         self.panels.apply_check(
             &done.space,
             &done.panel,
@@ -3521,12 +3861,15 @@ impl Server {
             done.result,
             self.clock.now(),
         );
+        self.accept_selection_changes();
     }
 
     fn apply_deferred(&mut self, item: Deferred) {
         match item {
             Deferred::Change(space, path) => {
-                self.panels.apply_change(&space, &path, self.clock.now())
+                self.begin_selection_changes();
+                self.panels.apply_change(&space, &path, self.clock.now());
+                self.accept_selection_changes();
             }
             Deferred::Check(done) => self.apply_check(done),
             Deferred::AddSpaces => self.add_terminal_spaces(self.clock.now()),
@@ -3661,6 +4004,8 @@ impl Server {
             for conn in self.driver.take_disconnects() {
                 self.remove(conn);
             }
+            self.accept_selection_changes();
+            self.release_selection_changes();
             self.pump_deliveries();
             self.mark_active_spaces();
             self.scheduler.pull_events(&self.bus, self.clock.now());
@@ -3710,9 +4055,14 @@ impl Server {
         self.stats.flush_pass(gap);
         let max_bytes = self.options.max_pull_bytes;
         let wall_ms = self.wall.now_unix_ms();
+        let panel_world = PanelReadWorld {
+            panels: &self.panels,
+            scheduler: &self.scheduler,
+            now,
+        };
         let conns: Vec<ConnectionId> = self.conns.keys().copied().collect();
-        // Each space's `panels` body is built once per pass and given each connection's request.
-        let mut bodies: BTreeMap<SpaceId, (Panels, bool)> = BTreeMap::new();
+        // Cache each connection's selected overlay for this pass, independently of its request.
+        let mut bodies: BTreeMap<(SpaceId, ConnectionId), (Panels, bool)> = BTreeMap::new();
         // Each space's plugin listing is built once per pass too.
         let mut listings: BTreeMap<SpaceId, SpaceListing> = BTreeMap::new();
         for conn in conns {
@@ -3765,9 +4115,9 @@ impl Server {
                                 state.panels_stale = false;
                                 panels_answered = true;
                                 batch.push(DaemonMessage::Panels(panels_for(
-                                    &self.panels,
-                                    &self.scheduler,
+                                    panel_world,
                                     &mut bodies,
+                                    conn,
                                     state,
                                     &space,
                                     Some(request),
@@ -3803,9 +4153,9 @@ impl Server {
             ) {
                 if let Some(space) = watched {
                     batch.push(DaemonMessage::Panels(panels_for(
-                        &self.panels,
-                        &self.scheduler,
+                        panel_world,
                         &mut bodies,
+                        conn,
                         state,
                         space,
                         None,
@@ -3827,9 +4177,15 @@ impl Server {
                 state.plugins_stale = false;
             }
             if state.watch_unanswered.is_none() {
+                batch.extend(state.selection_out.drain(..));
                 for (key, mut queue) in std::mem::take(&mut state.stream_appends) {
                     for append in queue.drain() {
-                        batch.extend(append_message(&key, append));
+                        if self.layouts.watched(conn) == Some(&key.space)
+                            && self.scheduler.streamable_id(&key.space, key.panel.as_str())
+                                == Some(append.result_id)
+                        {
+                            batch.extend(append_message(&key, append));
+                        }
                     }
                 }
             }
@@ -3902,11 +4258,12 @@ impl Server {
                 results = 1;
                 state.results_unwritten.fetch_add(1, Ordering::SeqCst);
                 batch.push(result_answer(
-                    &self.panels,
+                    panel_world,
                     &self.layouts,
-                    &self.scheduler,
+                    &self.terminals,
                     self.stream_host.as_ref(),
                     conn,
+                    state.watch_generation,
                     ask,
                 ));
             }
@@ -4036,18 +4393,26 @@ fn kind_reply(request: RequestId, hash: String, definition: KindDefinition) -> D
 
 /// The answer to a `get_panel_result`, read from the scheduler at the flush.
 fn result_answer(
-    panels: &PanelStore,
+    world: PanelReadWorld<'_>,
     layouts: &Layouts,
-    scheduler: &Scheduler,
+    terminals: &TerminalList,
     streams: Option<&StreamHost>,
     conn: ConnectionId,
+    watch_generation: u64,
     ask: ResultOut,
 ) -> DaemonMessage {
+    let PanelReadWorld {
+        panels,
+        scheduler,
+        now,
+    } = world;
     let ResultOut {
         request,
         space,
         panel,
         result_id,
+        watch_generation: admitted_watch,
+        offer,
     } = ask;
     let refused = |code, message| {
         DaemonMessage::Error(ErrorMessage {
@@ -4058,27 +4423,60 @@ fn result_answer(
         })
     };
     let no_result = || format!("the panel {panel} has no loader result; get_panel fetches it");
+    if !terminals.space_listed(&space) {
+        return refused(
+            ErrorCode::UnknownSpace,
+            "the host lists no such space".to_owned(),
+        );
+    }
     if let Err((code, message)) = plugin_target(panels, layouts, conn, &space, &panel, no_result) {
         return refused(code, message);
     }
-    let stream = PanelId::new(panel.as_str()).ok().and_then(|panel| {
-        streams?.result(
-            &StreamKey {
-                space: space.clone(),
-                panel,
-            },
-            result_id,
-        )
+    let announcements = scheduler.client_announcements(&space, conn, now);
+    let actual = announcements.get(&panel).and_then(|announced| {
+        let result = announced.result.as_ref()?;
+        let revision = panels.get(&space, &panel).ok()?.0.revision;
+        Some((
+            revision,
+            result.target_generation.unwrap_or(result.generation),
+            result.result_id,
+        ))
     });
-    match scheduler.current_result(&space, &panel, result_id) {
-        Ok(good) => match panel_result(request, &space, &panel, good, stream) {
+    if offer.is_none() || offer != actual || admitted_watch != watch_generation {
+        return refused(
+            ErrorCode::ResultGone,
+            format!("the result {result_id} is no longer the panel's current result"),
+        );
+    }
+    let dependent = scheduler.is_dependent(&space, &panel);
+    let stream = (!dependent)
+        .then(|| PanelId::new(panel.as_str()).ok())
+        .flatten()
+        .and_then(|panel| {
+            streams?.result(
+                &StreamKey {
+                    space: space.clone(),
+                    panel,
+                },
+                result_id,
+            )
+        });
+    let good = if dependent {
+        scheduler
+            .current_client_result(&space, &panel, conn, result_id)
+            .ok()
+    } else {
+        scheduler.current_result(&space, &panel, result_id).ok()
+    };
+    match good {
+        Some(good) => match panel_result(request, &space, &panel, good, stream) {
             Ok(result) => DaemonMessage::PanelResult(result),
             Err(detail) => refused(
                 ErrorCode::Internal,
                 format!("the result of panel {panel} can't be sent: {detail}"),
             ),
         },
-        Err(ResultRefusal::NotPluginPanel | ResultRefusal::Gone) => refused(
+        None => refused(
             ErrorCode::ResultGone,
             format!("the result {result_id} is no longer the panel's current result"),
         ),
@@ -4197,27 +4595,59 @@ fn same_listing(a: Option<&SpacePlugins>, b: Option<&SpacePlugins>) -> bool {
 /// The `panels` message for `space` with `request`, and whether it is the loading form, which
 /// the connection is then owed a replacement for.
 fn panels_for(
-    panels: &PanelStore,
-    scheduler: &Scheduler,
-    bodies: &mut BTreeMap<SpaceId, (Panels, bool)>,
+    world: PanelReadWorld<'_>,
+    bodies: &mut BTreeMap<(SpaceId, ConnectionId), (Panels, bool)>,
+    conn: ConnectionId,
     state: &mut ConnState,
     space: &SpaceId,
     request: Option<RequestId>,
 ) -> Panels {
+    let PanelReadWorld {
+        panels,
+        scheduler,
+        now,
+    } = world;
     let (body, loading) = bodies
-        .entry(space.clone())
-        .or_insert_with(|| panels_body(panels, scheduler, space));
+        .entry((space.clone(), conn))
+        .or_insert_with(|| panels_body(panels, scheduler, space, conn, now));
     state.panels_loading_sent = *loading;
+    state.result_offers = body
+        .panels
+        .iter()
+        .filter_map(|panel| {
+            let result = panel.plugin.as_ref()?.announcement.as_ref()?;
+            Some((
+                panel.id.clone(),
+                (
+                    panel.revision,
+                    result.target_generation.unwrap_or(result.generation),
+                    result.result_id,
+                ),
+            ))
+        })
+        .collect();
     Panels {
         request,
         ..body.clone()
     }
 }
 
-fn panels_body(panels: &PanelStore, scheduler: &Scheduler, space: &SpaceId) -> (Panels, bool) {
+fn panels_body(
+    panels: &PanelStore,
+    scheduler: &Scheduler,
+    space: &SpaceId,
+    conn: ConnectionId,
+    now: Millis,
+) -> (Panels, bool) {
     match panels.list(space) {
+        Ok(_) if !scheduler.selection_loaded(space) => (panels_loading(None, space), true),
         Ok(list) => (
-            panels_message(None, space, list, scheduler.announcements(space)),
+            panels_message(
+                None,
+                space,
+                list,
+                &scheduler.client_announcements(space, conn, now),
+            ),
             false,
         ),
         Err(PanelApiError::SpaceLoading | PanelApiError::UnknownSpace) => {
@@ -4260,6 +4690,155 @@ fn layout_message(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn checked_publication_reservation_failure_preserves_the_draw_before_maintenance() {
+        use crate::core::{Core, CoreConfig, PluginPanelEntry, SchedulerSettings};
+        use crate::model::{PluginPanelFile, PluginRef, Scope};
+        use crate::testing::{FakeBackend, FakeConfig, FixedHostTrust, ShortTempDir};
+
+        let dir = ShortTempDir::new();
+        let path = dir.path().join("ids.json");
+        let (mut ids, _) = IdReservation::start(&path).unwrap();
+        let ceiling = ids.reserved_through();
+        let (backend, _) = FakeBackend::new(FakeConfig::default());
+        let mut core = Core::new(
+            CoreConfig {
+                id_base: ceiling,
+                ..CoreConfig::default()
+            },
+            backend.capabilities(),
+        )
+        .unwrap();
+        core.take_id();
+        assert_eq!(core.high_water(), ceiling);
+
+        let trust = FixedHostTrust::new();
+        trust.install(Scope::Host, &[
+            ("plugin.json", r#"{"version":1,"name":"focus","release":"1.0.0","panels":{"issues":{"title":"Issues","produces":"combine/issue@1","loader":"l.js","paging":{"mode":"snapshot","key":"/ref"}}}}"#),
+            ("l.js", "export default function load() { return []; }"),
+        ]);
+        let space = SpaceId("/work/reservation".to_owned());
+        let mut scheduler =
+            Scheduler::new_selection_aware(SchedulerSettings::production(), Default::default());
+        scheduler.trust_changed(trust.current(), Millis(1), 1);
+        scheduler.add_space(&space);
+        for file in [SpaceFile::Settings, SpaceFile::Lock] {
+            scheduler.apply_space_file(&space, file, Ok(None), Millis(1), 1);
+        }
+        scheduler.set_panels(
+            &space,
+            vec![PluginPanelEntry {
+                id: "issues".to_owned(),
+                revision: 7,
+                file: PluginPanelFile {
+                    reference: PluginRef::parse("focus@1/issues").unwrap(),
+                    params: BTreeMap::new(),
+                },
+                created_by: None,
+            }],
+            Millis(1),
+            1,
+        );
+        let manifest = scheduler.statuses(&space, Millis(1))[0]
+            .trust
+            .as_ref()
+            .unwrap()
+            .manifest_hash
+            .clone();
+        trust.approve(&manifest, &space.0, "issues", BTreeMap::new());
+        scheduler.trust_changed(trust.current(), Millis(1), 1);
+        let first = scheduler
+            .drain_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                SchedulerEffect::Run(order) => Some(order),
+                _ => None,
+            })
+            .unwrap();
+        let registry = RecordTypeRegistry::shipped().unwrap();
+        let empty = r#"{"type":"combine/issue@1","records":[],"page":{"next_cursor":null,"truncated":false}}"#;
+        let first_completion = first.s2.validation.validate(
+            registry,
+            &LoaderRun {
+                output: LoaderOutput::Returned(empty.to_owned()),
+                trace: Trace::default(),
+                finished_ms: 1,
+                stream: None,
+            },
+        );
+        let mut seed_bus = EventBus::new(HostId("seed".to_owned()), Default::default());
+        scheduler.apply_run_with_events(
+            first.ticket,
+            first_completion,
+            Millis(1),
+            Scheduler::publication_context(&mut seed_bus, 1, &mut || Some(9)),
+        );
+        let old = scheduler
+            .last_good(&space, "issues")
+            .unwrap_or_else(|| {
+                panic!(
+                    "the checked seed did not publish: {:?}",
+                    scheduler.statuses(&space, Millis(1))
+                )
+            })
+            .clone();
+        scheduler.refresh(&space, "issues", Millis(2)).unwrap();
+        let second = scheduler
+            .drain_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                SchedulerEffect::Run(order) => Some(order),
+                _ => None,
+            })
+            .unwrap();
+        let completion = second.s2.validation.validate(
+            registry,
+            &LoaderRun {
+                output: LoaderOutput::Returned(empty.to_owned()),
+                trace: Trace::default(),
+                finished_ms: 2,
+                stream: None,
+            },
+        );
+        let mut bus = EventBus::new(HostId("actual".to_owned()), Default::default());
+        assert!(bus.head(&space).is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        with_scheduled_publication(
+            &mut scheduler,
+            &mut bus,
+            &mut core,
+            &mut ids,
+            2,
+            |scheduler, publication| {
+                scheduler.apply_run_with_events(second.ticket, completion, Millis(2), publication)
+            },
+        );
+        assert_eq!(
+            core.high_water(),
+            ceiling,
+            "a failed reservation must not draw an epoch"
+        );
+        assert_eq!(ids.reserved_through(), ceiling);
+        assert!(bus.head(&space).is_none());
+        assert!(bus.read(&space, None).events.is_empty());
+        let status = scheduler.statuses(&space, Millis(2)).remove(0);
+        assert_eq!(
+            status.run.unwrap().last.unwrap().code.as_deref(),
+            Some("result_unavailable")
+        );
+        assert_eq!(scheduler.last_good(&space, "issues"), Some(&old));
+        assert_eq!(
+            scheduler.current_result(&space, "issues", old.result_id),
+            Ok(&old)
+        );
+        assert!(
+            ids.keep_ahead(core.high_water()).is_err(),
+            "normal maintenance sees the same actual I/O fault"
+        );
+    }
+
     #[test]
     fn an_outsize_kind_reply_is_a_correlated_internal_error() {
         let request = RequestId(23);
@@ -4294,7 +4873,10 @@ mod tests {
                 instance: None,
             },
         );
-        let scheduler = Scheduler::new(crate::core::SchedulerSettings::production());
+        let scheduler = Scheduler::new_selection_aware(
+            crate::core::SchedulerSettings::production(),
+            Default::default(),
+        );
         let reply = kind_answer(
             KindOut {
                 get: GetKind {
@@ -4320,31 +4902,57 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "test-support")]
     fn order(ticket: u64) -> RunOrder {
-        RunOrder {
-            ticket: RunTicket(ticket),
-            space: SpaceId("/work/a".to_owned()),
-            panel: format!("p{ticket}"),
-            generation: 1,
-            manifest_hash: String::new(),
-            loader: Arc::from("export default function load() { return []; }"),
-            params: "{}".to_owned(),
-            allowed_cli: Vec::new(),
-            descriptor: crate::core::Descriptor::check(&crate::core::DescriptorSpec {
-                record_type: "combine/log@1",
-                paging: None,
-                columns: None,
-                x_axis: None,
-                plugin: None,
-            })
-            .map(RunDescriptor::Registry)
-            .expect("a descriptor"),
-            kind: None,
-            trigger: None,
-            declared: Arc::from(Vec::<String>::new()),
-            recent_through: None,
-            s2: None,
+        use crate::core::{PluginPanelEntry, SchedulerSettings};
+        use crate::model::{PluginPanelFile, PluginRef, Scope};
+        use crate::testing::FixedHostTrust;
+        let trust = FixedHostTrust::new();
+        trust.install(Scope::Host, &[
+            ("plugin.json", r#"{"version":1,"name":"focus","release":"1.0.0","panels":{"log":{"title":"Log","produces":"combine/log@1","loader":"l.js"}}}"#),
+            ("l.js", "export default function load() { return []; }"),
+        ]);
+        let space = SpaceId("/work/a".to_owned());
+        let mut scheduler =
+            Scheduler::new_selection_aware(SchedulerSettings::production(), Default::default());
+        scheduler.add_space(&space);
+        for file in [SpaceFile::Settings, SpaceFile::Lock] {
+            scheduler.apply_space_file(&space, file, Ok(None), Millis(1), 1);
         }
+        scheduler.trust_changed(trust.current(), Millis(1), 1);
+        scheduler.set_panels(
+            &space,
+            (1..=ticket)
+                .map(|id| PluginPanelEntry {
+                    id: format!("p{id}"),
+                    revision: id,
+                    file: PluginPanelFile {
+                        reference: PluginRef::parse("focus@1/log").unwrap(),
+                        params: BTreeMap::new(),
+                    },
+                    created_by: None,
+                })
+                .collect(),
+            Millis(1),
+            1,
+        );
+        for status in scheduler.statuses(&space, Millis(1)) {
+            trust.approve(
+                &status.trust.unwrap().manifest_hash,
+                &space.0,
+                &status.panel,
+                BTreeMap::new(),
+            );
+        }
+        scheduler.trust_changed(trust.current(), Millis(1), 1);
+        scheduler
+            .drain_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                SchedulerEffect::Run(order) if order.ticket == RunTicket(ticket) => Some(order),
+                _ => None,
+            })
+            .unwrap()
     }
 
     #[cfg(feature = "test-support")]
@@ -4382,6 +4990,7 @@ mod tests {
     /// starting it: the worker tries to start the moment the batch's read is launched, and
     /// run 2, dispatched and withdrawn in the same batch, tries the moment it is spawned.
     /// Neither may start: every fence the batch closes is closed before anything launches.
+    #[cfg(feature = "test-support")]
     #[test]
     fn a_batch_closes_its_fences_before_any_read_or_run_launches() {
         let paused = RunFence::new();

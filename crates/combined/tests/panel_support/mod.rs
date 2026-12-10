@@ -658,6 +658,38 @@ pub fn watch_panels(client: &mut WireClient, space: &SpaceId, request: u64) -> (
     (layout, panels)
 }
 
+/// Waits past earlier queued pushes for a replacement watch, keeping its answer pair strict.
+pub fn rewatch_panels(client: &mut WireClient, space: &SpaceId, request: u64) -> (Layout, Panels) {
+    let request = RequestId(request);
+    client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request,
+        space: space.0.clone(),
+    }));
+    let deadline = Instant::now() + WAIT;
+    let layout = loop {
+        match client
+            .recv_within(deadline.saturating_duration_since(Instant::now()))
+            .expect("the replacement watch was not answered")
+        {
+            DaemonMessage::Layout(layout) if layout.request == Some(request) => break layout,
+            DaemonMessage::Error(error) if error.request == Some(request) => panic!("{error:?}"),
+            DaemonMessage::Panels(panels) if panels.request == Some(request) => {
+                panic!("the replacement panels preceded their layout")
+            }
+            _ => {}
+        }
+    };
+    let panels = match client
+        .recv_within(deadline.saturating_duration_since(Instant::now()))
+        .expect("the replacement panels were not answered")
+    {
+        DaemonMessage::Panels(panels) => panels,
+        other => panic!("expected panels immediately after the replacement layout, got {other:?}"),
+    };
+    assert_eq!(panels.request, Some(request));
+    (layout, panels)
+}
+
 /// The next `panels` message, skipping any other. `None` when none arrives within `within`.
 pub fn next_panels(client: &WireClient, within: Duration) -> Option<Panels> {
     let deadline = Instant::now() + within;

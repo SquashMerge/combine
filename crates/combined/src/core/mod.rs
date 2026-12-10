@@ -172,11 +172,12 @@ pub use render_status::{
     RENDER_STATUS_MAX_PER_CONNECTION,
 };
 pub use scheduler::{
-    AnnouncedResult, ApproveRefusal, CreateRefusal, LastGood, LastGoodMark, LastGoodStatus,
-    LastRun, ManifestRefusal, ManifestView, PanelAnnouncement, PluginPanelStatus, Priority,
-    ProjectOrder, RefreshRefusal, Refreshed, ResultKind, ResultRefusal, RunDone, RunOrder,
-    RunOutcome, RunStatus, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
-    SchedulerSettings, SchedulerTiming, TrustStatus, UserApproval, APPROVAL_OVERLAY_MAX,
+    AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, ClientView, CreateRefusal, LastGood,
+    LastGoodMark, LastGoodStatus, LastRun, ManifestRefusal, ManifestView, PanelAnnouncement,
+    PluginPanelStatus, Priority, ProjectOrder, PublicationContext, RefreshRefusal, Refreshed,
+    ResultKind, ResultRefusal, RunDone, RunOrder, RunOutcome, RunStatus, RunTicket,
+    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
+    SchedulerTiming, TrustStatus, UserApproval, ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX,
     BUSY_RETRY_MS, JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES,
     SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };

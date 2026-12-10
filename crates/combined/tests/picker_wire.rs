@@ -6,8 +6,11 @@
 
 mod common;
 mod daemon_support;
+mod mcp_era;
+mod mcp_support;
 mod panel_support;
 mod picker_support;
+mod plugin_support;
 
 use std::time::{Duration, Instant};
 
@@ -35,6 +38,81 @@ fn ready() -> Picker {
     picker.watch();
     picker.settled_listing();
     picker
+}
+
+#[test]
+fn picker_prospective_guard_checks_fill_and_explicit_reads_before_any_create() {
+    let mut world = plugin_support::World::selection();
+    let before = world.rig.list_ids();
+    let approvals = world.trust.recorded().len();
+    for (i, plugin) in [
+        "choices@1/wrong-fill",
+        "reader@1/wrong-read",
+        "choices@1/wrong-event",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = RequestId(800 + i as u64);
+        world
+            .client
+            .send(&ClientMessage::CreateAndPlace(CreateAndPlace {
+                request,
+                space: world.space.0.clone(),
+                plugin: plugin.to_owned(),
+                params: Default::default(),
+                title: None,
+                tile: Some("main".to_owned()),
+            }));
+        let error = world
+            .next(&world.client, WAIT, |message| match message {
+                DaemonMessage::Error(error) if error.request == Some(request) => {
+                    Some(error.clone())
+                }
+                _ => None,
+            })
+            .expect("a conflicting picker create must be refused");
+        assert_eq!(error.code, ErrorCode::InvalidRequest);
+        assert_eq!(
+            error.message,
+            "the space already has a kind that sets selected_issue with another schema"
+        );
+        assert_eq!(world.rig.list_ids(), before);
+        assert_eq!(world.trust.recorded().len(), approvals);
+        assert!(world.placed(0).is_empty());
+    }
+}
+
+#[test]
+fn picker_prospective_guard_waits_for_the_winning_lock_read() {
+    let (base, store) = plugin_support::World::stalling();
+    let mut world = plugin_support::World::selection_in(base);
+    let stall = store.stall(&world.space, "plugins.lock.json");
+    world.write("plugins.lock.json", r#"{"version":1,"plugins":{}}"#);
+    assert!(wait_until(WAIT, || store.entered()));
+    let request = RequestId(810);
+    world
+        .client
+        .send(&ClientMessage::CreateAndPlace(CreateAndPlace {
+            request,
+            space: world.space.0.clone(),
+            plugin: "reader@1/wrong-read".to_owned(),
+            params: Default::default(),
+            title: None,
+            tile: None,
+        }));
+    let error = world
+        .next(&world.client, WAIT, |message| match message {
+            DaemonMessage::Error(error) if error.request == Some(request) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("a candidate cannot use the old lock pins while their replacement is pending");
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "the space's selection bindings are still loading; try again"
+    );
+    stall.release();
 }
 
 /// A picker whose first reads have landed and found what `setup` wrote.

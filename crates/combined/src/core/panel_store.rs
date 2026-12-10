@@ -280,6 +280,7 @@ pub enum PanelEvent {
 pub enum PanelApiError {
     UnknownSpace,
     SpaceLoading,
+    SelectionLoading,
     UnknownPanel {
         id: String,
     },
@@ -349,6 +350,8 @@ impl fmt::Display for PanelApiError {
             PanelApiError::SpaceLoading => {
                 f.write_str("the space's panels are still being read; try again")
             }
+            PanelApiError::SelectionLoading =>
+                f.write_str("the space's selection bindings are still loading; try again"),
             PanelApiError::UnknownPanel { id } => write!(f, "the space has no panel {id}"),
             PanelApiError::Removed { id } => write!(f, "the panel {id} was removed"),
             PanelApiError::ReadOnly => {
@@ -1251,6 +1254,7 @@ impl SpaceState {
         create: PanelCreate,
         ids: &mut dyn IdSource,
         wall_ms: u64,
+        guard: impl FnOnce(&PluginPanelFile) -> Result<(), PanelApiError>,
     ) -> Result<(PanelView, bool), PanelApiError> {
         if let Some(detail) = &self.listing_failed {
             return Err(PanelApiError::ListingFailed {
@@ -1307,38 +1311,6 @@ impl SpaceState {
                 return Ok((self.view_of(id, rec), false));
             }
         }
-        let id = match create.id {
-            Some(id) => {
-                if let Some(why) = panel_folder_refusal(&id) {
-                    return Err(PanelApiError::InvalidId { why });
-                }
-                if self.id_taken(&id) {
-                    return Err(PanelApiError::IdTaken { id });
-                }
-                id
-            }
-            None => loop {
-                let id = format!("panel-{}", ids.take_id());
-                if !self.id_taken(&id) && valid_panel_folder(&id) {
-                    break id;
-                }
-            },
-        };
-        let count = self.count();
-        if count >= MAX_PANELS {
-            return Err(PanelApiError::PanelLimit {
-                count,
-                limit: MAX_PANELS,
-            });
-        }
-        if let Some(renderer) = create.body.renderer() {
-            let encoded = panel_reply_len(&self.id, &id, renderer, &create.content);
-            if encoded > MAX_FRAME_LEN as usize {
-                return Err(PanelApiError::TooLarge { encoded });
-            }
-        }
-
-        let revision = ids.take_id();
         let file = ViewPanelFile {
             body: create.body,
             title: create.title,
@@ -1346,9 +1318,54 @@ impl SpaceState {
             created_by: create.created_by,
             placement: create.placement,
         };
-        if matches!(file.body, PanelBody::Plugin(_)) {
-            plugin_file_size(&file, "params")?;
+        if let Some(id) = &create.id {
+            if let Some(why) = panel_folder_refusal(id) {
+                return Err(PanelApiError::InvalidId { why });
+            }
+            if self.id_taken(id) {
+                return Err(PanelApiError::IdTaken { id: id.clone() });
+            }
         }
+        let plugin = matches!(file.body, PanelBody::Plugin(_));
+        if plugin {
+            let count = self.count();
+            if count >= MAX_PANELS {
+                return Err(PanelApiError::PanelLimit {
+                    count,
+                    limit: MAX_PANELS,
+                });
+            }
+            plugin_file_size(&file, "params")?;
+            if let PanelBody::Plugin(candidate) = &file.body {
+                guard(candidate)?;
+            }
+        }
+        let id = match create.id {
+            Some(id) => id,
+            None => loop {
+                let id = format!("panel-{}", ids.take_id());
+                if !self.id_taken(&id) && valid_panel_folder(&id) {
+                    break id;
+                }
+            },
+        };
+        if !plugin {
+            let count = self.count();
+            if count >= MAX_PANELS {
+                return Err(PanelApiError::PanelLimit {
+                    count,
+                    limit: MAX_PANELS,
+                });
+            }
+        }
+        if let Some(renderer) = file.body.renderer() {
+            let encoded = panel_reply_len(&self.id, &id, renderer, &create.content);
+            if encoded > MAX_FRAME_LEN as usize {
+                return Err(PanelApiError::TooLarge { encoded });
+            }
+        }
+
+        let revision = ids.take_id();
         let content = match file.body {
             PanelBody::Static(_) => create.content,
             PanelBody::Plugin(_) => String::new(),
@@ -2767,12 +2784,28 @@ impl PanelStore {
         &mut self,
         space: &SpaceId,
         create: PanelCreate,
-        _now: Millis,
+        now: Millis,
         wall_ms: u64,
         ids: &mut dyn IdSource,
     ) -> Result<CreateOutcome, PanelApiError> {
+        self.create_guarded(space, create, now, wall_ms, ids, |_| Ok(()))
+    }
+
+    /// Checks prospective plugin membership after ordinary validation and live retries,
+    /// but before allocating either identity or producing any store effect.
+    pub fn create_guarded(
+        &mut self,
+        space: &SpaceId,
+        create: PanelCreate,
+        _now: Millis,
+        wall_ms: u64,
+        ids: &mut dyn IdSource,
+        guard: impl FnOnce(&PluginPanelFile) -> Result<(), PanelApiError>,
+    ) -> Result<CreateOutcome, PanelApiError> {
         let result = self
-            .in_space(space, |state, out| state.create(out, create, ids, wall_ms))
+            .in_space(space, |state, out| {
+                state.create(out, create, ids, wall_ms, guard)
+            })
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
         result.map(|(view, created)| CreateOutcome { view, created })
@@ -3385,5 +3418,168 @@ impl PanelStore {
                 source: rec.source.clone(),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod create_guard_tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    struct CountingIds(u64);
+
+    impl IdSource for CountingIds {
+        fn take_id(&mut self) -> u64 {
+            self.0 += 1;
+            self.0
+        }
+    }
+
+    fn fixture() -> (PanelStore, SpaceId, CountingIds) {
+        let space = SpaceId("/work/guard".to_owned());
+        let mut panels = PanelStore::new(PanelTiming::default());
+        let mut state = SpaceState::new(space.clone(), PanelTiming::default());
+        state.listed = true;
+        state.loaded = true;
+        panels.spaces.insert(space.clone(), state);
+        panels.out.scratch.listed = true;
+        (panels, space, CountingIds(100))
+    }
+
+    fn candidate() -> PanelCreate {
+        PanelCreate {
+            id: None,
+            lifetime: Lifetime::Persistent,
+            body: PanelBody::Plugin(PluginPanelFile {
+                reference: PluginRef::parse("focus@1/detail").unwrap(),
+                params: BTreeMap::new(),
+            }),
+            title: Some("Detail".to_owned()),
+            idempotency_key: Some("detail".to_owned()),
+            created_by: Some(CreatedBy::User),
+            placement: Some("tile-1".to_owned()),
+            content: String::new(),
+        }
+    }
+
+    fn conflict() -> PanelApiError {
+        PanelApiError::InvalidPluginField {
+            field: "plugin",
+            why: "the space already has a kind that sets selected_issue with another schema"
+                .to_owned(),
+        }
+    }
+
+    #[test]
+    fn prospective_guard_follows_preliminary_checks_and_draws_no_ids_or_effects() {
+        for case in ["invalid_id", "occupied_id", "limit", "oversize", "conflict"] {
+            let (mut panels, space, mut ids) = fixture();
+            let mut create = candidate();
+            match case {
+                "invalid_id" => create.id = Some("../not-a-panel".to_owned()),
+                "occupied_id" => {
+                    create.id = Some("occupied".to_owned());
+                    panels
+                        .spaces
+                        .get_mut(&space)
+                        .unwrap()
+                        .folders
+                        .insert("occupied".to_owned(), FolderState::Panel);
+                }
+                "limit" => {
+                    for i in 0..MAX_PANELS {
+                        panels
+                            .spaces
+                            .get_mut(&space)
+                            .unwrap()
+                            .folders
+                            .insert(format!("p-{i}"), FolderState::Panel);
+                    }
+                }
+                "oversize" => {
+                    let PanelBody::Plugin(file) = &mut create.body else {
+                        unreachable!()
+                    };
+                    file.params.insert(
+                        "value".to_owned(),
+                        json!("x".repeat(PANEL_MAX_BYTES as usize)),
+                    );
+                }
+                _ => {}
+            }
+            let records = panels.spaces[&space].records.len();
+            let folders = panels.spaces[&space].folders.len();
+            let called = Cell::new(0);
+            let result = panels.create_guarded(&space, create, Millis(1), 1, &mut ids, |_| {
+                called.set(called.get() + 1);
+                Err(conflict())
+            });
+            assert!(result.is_err(), "{case}");
+            assert_eq!(called.get(), usize::from(case == "conflict"), "{case}");
+            if case == "conflict" {
+                assert_eq!(result.unwrap_err(), conflict());
+            }
+            assert_eq!(ids.0, 100, "{case}");
+            assert_eq!(panels.spaces[&space].records.len(), records, "{case}");
+            assert_eq!(panels.spaces[&space].folders.len(), folders, "{case}");
+            assert!(panels.take_effects().is_empty(), "{case}");
+            assert!(panels.take_events_and_notes().0.is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn prospective_guard_does_not_revalidate_live_idempotent_creates() {
+        let (mut panels, space, mut ids) = fixture();
+        let made = panels
+            .create_guarded(&space, candidate(), Millis(1), 1, &mut ids, |_| Ok(()))
+            .unwrap();
+        assert!(made.created);
+        let original = made.view;
+        panels.take_effects();
+        panels.take_events_and_notes();
+        let issued = ids.0;
+        for failed in [false, true] {
+            if failed {
+                let record = panels
+                    .spaces
+                    .get_mut(&space)
+                    .unwrap()
+                    .records
+                    .get_mut(&original.id)
+                    .unwrap();
+                record.state = PanelState::Failed;
+                record.save_failed = true;
+                record.save_retry_at = Some(Millis(10));
+            }
+            let retried = panels
+                .create_guarded(&space, candidate(), Millis(2), 2, &mut ids, |_| {
+                    panic!("a pending or failed live retry must not call the guard")
+                })
+                .unwrap();
+            assert!(!retried.created);
+            assert_eq!(retried.view.id, original.id);
+            assert_eq!(retried.view.revision, original.revision);
+            assert_eq!(ids.0, issued);
+            assert!(panels.take_effects().is_empty());
+            assert!(panels.take_events_and_notes().0.is_empty());
+        }
+        panels.in_space(&space, |state, out| {
+            state.create_gives_way(out, &original.id)
+        });
+        panels.take_effects();
+        panels.take_events_and_notes();
+        let called = Cell::new(false);
+        let result = panels.create_guarded(&space, candidate(), Millis(3), 3, &mut ids, |_| {
+            called.set(true);
+            Err(conflict())
+        });
+        assert_eq!(result.unwrap_err(), conflict());
+        assert!(
+            called.get(),
+            "a record that gave way no longer wins the live retry lookup"
+        );
+        assert_eq!(ids.0, issued);
+        assert!(panels.take_effects().is_empty());
     }
 }

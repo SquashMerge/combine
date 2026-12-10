@@ -344,7 +344,8 @@ struct ServerWorld<'a> {
 
 impl StreamWorld for ServerWorld<'_> {
     fn watched(&self, key: &StreamKey) -> bool {
-        !self.layouts.subscribers(&key.space).is_empty()
+        !self.scheduler.is_dependent(&key.space, key.panel.as_str())
+            && !self.layouts.subscribers(&key.space).is_empty()
             && self.layouts.is_placed(&key.space, &key.panel)
     }
 
@@ -373,6 +374,13 @@ impl Server {
     /// A refused reload gives its place back, so the streams are checked again until no reload
     /// is refused: each refusal makes its stream wait, so this ends.
     pub(super) fn sync_streams(&mut self) -> bool {
+        for state in self.conns.values_mut() {
+            state.stream_appends.retain(|key, _| {
+                self.scheduler
+                    .streamable_id(&key.space, key.panel.as_str())
+                    .is_some()
+            });
+        }
         let mut asked = false;
         loop {
             let Some(host) = self.stream_host.as_mut() else {
@@ -468,6 +476,13 @@ impl Server {
             if let Some(host) = &self.stream_host {
                 let limits = host.limits();
                 for append in &appends {
+                    if self
+                        .scheduler
+                        .streamable_id(&append.key.space, append.key.panel.as_str())
+                        != Some(append.result_id)
+                    {
+                        continue;
+                    }
                     for conn in self.layouts.subscribers(&append.key.space) {
                         if let Some(state) = self.conns.get_mut(&conn).filter(|s| !s.closing) {
                             state
@@ -483,6 +498,9 @@ impl Server {
         let now = self.clock.now();
         let (mut asked, mut refused) = (false, false);
         for key in reloads {
+            if self.scheduler.is_dependent(&key.space, key.panel.as_str()) {
+                continue;
+            }
             let refreshed = self.scheduler.refresh(&key.space, key.panel.as_str(), now);
             let Some(host) = self.stream_host.as_mut() else {
                 continue;
@@ -531,6 +549,9 @@ impl Server {
             settings: host.settings(),
         };
         for status in statuses {
+            if self.scheduler.is_dependent(space, &status.panel) {
+                continue;
+            }
             let Some(run) = status.run.as_mut() else {
                 continue;
             };
