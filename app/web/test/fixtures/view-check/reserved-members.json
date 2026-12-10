@@ -1,6 +1,6 @@
 {
   "name": "reserved-members",
-  "description": "animate and tooltip are reserved; their content is not checked.",
+  "description": "animate is reserved and its content is not checked; tooltip is a binding since V7 #246.",
   "view": {
     "node": "stack",
     "animate": {
@@ -19,11 +19,6 @@
       "at": "view",
       "pointer": "/animate",
       "message": "is reserved for animations (V9, issue 248)"
-    },
-    {
-      "at": "view",
-      "pointer": "/children/0/tooltip",
-      "message": "is reserved for tooltips (V7, issue 246)"
     }
   ]
 }

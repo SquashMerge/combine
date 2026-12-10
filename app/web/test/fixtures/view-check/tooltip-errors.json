@@ -1,0 +1,43 @@
+{
+  "name": "tooltip-errors",
+  "description": "tooltip is a binding: a non-string is a wrong type and a bad template is a bad binding, reported in member order.",
+  "view": {
+    "node": "stack",
+    "children": [
+      {
+        "node": "text",
+        "value": "/t",
+        "tooltip": 1
+      },
+      {
+        "node": "stack",
+        "tooltip": "{/t",
+        "children": [
+          {
+            "node": "link",
+            "label": "/t",
+            "url": "/url",
+            "tooltip": "{/t"
+          }
+        ]
+      }
+    ]
+  },
+  "errors": [
+    {
+      "at": "view",
+      "pointer": "/children/0/tooltip",
+      "message": "must be a string"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/children/0/tooltip",
+      "message": "isn't a valid template: has a { with no }"
+    },
+    {
+      "at": "view",
+      "pointer": "/children/1/tooltip",
+      "message": "isn't a valid template: has a { with no }"
+    }
+  ]
+}
