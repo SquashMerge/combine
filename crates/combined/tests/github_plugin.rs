@@ -386,6 +386,7 @@ async fn run_panel(
     let request = LoaderRequest {
         source: file_text(&panel_type.loader),
         params: params.to_string(),
+        selection: None,
         allowed_cli: Some(manifest.capabilities.clone()),
         events: LoaderEvents::default(),
         may_stream: false,

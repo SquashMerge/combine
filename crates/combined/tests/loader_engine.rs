@@ -8,6 +8,7 @@ use std::time::Duration;
 use combined::adapters::loader::{
     DiagramLimits, LoaderLimits, PeleDiagramCheck, QuickJsLoaderEngine, LOADER_QUEUE,
 };
+use combined::model::SelectionContext;
 use combined::ports::{
     DiagramCheck, DiagramVerdict, LoaderEngine, LoaderEngineError, LoaderEvents, LoaderFailure,
     LoaderOutput, LoaderRequest, RecentEvent, RunErrorCode, RunFence, TriggerContext, WallClock,
@@ -48,6 +49,7 @@ fn request(source: &str, params: &str) -> LoaderRequest {
     LoaderRequest {
         source: source.to_owned(),
         params: params.to_owned(),
+        selection: None,
         allowed_cli: None,
         events: combined::ports::LoaderEvents::default(),
         may_stream: false,
@@ -204,6 +206,53 @@ return {
             "added": true,
             "c": 2,
             "params": { "a": { "b": [1, { "c": 2 }] } },
+        })
+    );
+}
+
+#[tokio::test]
+async fn scheduled_selection_is_a_deep_frozen_snapshot() {
+    let source = body(
+        r#"const state = ctx.state;
+let nested = false;
+let appended = false;
+let added = false;
+let last = false;
+try { state.selected_issue.items[0].ref.id = "changed"; } catch (e) { nested = e instanceof TypeError; }
+try { state.selected_issue.items.push({}); } catch (e) { appended = e instanceof TypeError; }
+try { state.absent = 1; } catch (e) { added = e instanceof TypeError; }
+try { ctx.selection.last = null; } catch (e) { last = e instanceof TypeError; }
+return {
+  state, selection: ctx.selection,
+  frozen: [ctx, state, state.selected_issue, state.selected_issue.items,
+    state.selected_issue.items[0], state.selected_issue.items[0].ref, ctx.selection].map(Object.isFrozen),
+  nested, appended, added, last,
+  absent: !("absent" in state), unrelated: !("unrelated" in state),
+  connection: !("connection" in ctx.selection),
+};"#,
+    );
+    let selection = SelectionContext {
+        state: [(
+            "selected_issue".to_owned(),
+            json!({"items": [{"ref": {"id": "held"}}]}),
+        )]
+        .into(),
+        last: Some("selected_issue".to_owned()),
+    };
+    let mut request = request(&source, "{}");
+    request.selection = Some(selection.clone());
+    let run = engine()
+        .run_scheduled(space(), request, RunFence::new())
+        .await
+        .expect("a scheduled run");
+    let result: Value = serde_json::from_str(&text(run.output)).expect("JSON");
+    assert_eq!(
+        result,
+        json!({
+            "state": selection.state, "selection": {"last": "selected_issue"},
+            "frozen": [true, true, true, true, true, true, true],
+            "nested": true, "appended": true, "added": true, "last": true,
+            "absent": true, "unrelated": true, "connection": true,
         })
     );
 }
@@ -1011,6 +1060,40 @@ fn calling(label: &str) -> LoaderRequest {
 
 fn space() -> combined::model::SpaceId {
     combined::model::SpaceId("/work".to_owned())
+}
+
+#[tokio::test]
+async fn a_held_scheduled_run_keeps_its_owned_selection_snapshot() {
+    let gate = Arc::new(Gate::default());
+    let engine = gated(&gate);
+    let mut selection = SelectionContext {
+        state: [("selected_issue".to_owned(), json!({"id": "admitted"}))].into(),
+        last: Some("selected_issue".to_owned()),
+    };
+    let expected = selection.clone();
+    let mut request = request(
+        &body(
+            r#"try { await ctx.cli.run("hold"); } catch (e) {}
+return { state: ctx.state, selection: ctx.selection };"#,
+        ),
+        "{}",
+    );
+    request.selection = Some(selection.clone());
+    let mut running = Box::pin(engine.run_scheduled(space(), request, RunFence::new()));
+    tokio::select! {
+        _ = gate.entered_within(1) => {}
+        result = &mut running => panic!("the run ended before release: {result:?}"),
+    }
+    selection.state.clear();
+    selection.last = None;
+    gate.open();
+    let run = running.await.expect("the held run finishes");
+    let seen: Value = serde_json::from_str(&text(run.output)).expect("JSON");
+    assert_eq!(
+        seen,
+        json!({"state": expected.state, "selection": {"last": expected.last}})
+    );
+    assert_eq!(selection, SelectionContext::default());
 }
 
 #[tokio::test]

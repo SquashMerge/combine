@@ -43,6 +43,8 @@ mod terminal_actions;
 mod terminal_list;
 mod trust;
 
+pub use crate::model::SelectionContext;
+
 pub use caller::{resolve_caller, CallerMatch, ResolvedCaller};
 pub use canonical::{canonical_json, sha256_hex};
 pub use config::{ConfigError, CoreConfig, EVENT_OVERHEAD};

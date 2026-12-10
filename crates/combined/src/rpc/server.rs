@@ -911,6 +911,7 @@ async fn run_order(
         allowed_cli,
         descriptor,
         kind,
+        s2,
         ..
     } = order;
     let (may_stream, inputs) = match &descriptor {
@@ -927,6 +928,11 @@ async fn run_order(
     let request = LoaderRequest {
         source: loader.to_string(),
         params,
+        selection: Some(
+            s2.and_then(|order| order.selection)
+                .map(|selection| *selection)
+                .unwrap_or_default(),
+        ),
         allowed_cli: Some(allowed_cli),
         events,
         may_stream,
@@ -4339,6 +4345,37 @@ mod tests {
             recent_through: None,
             s2: None,
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn shared_orders_send_an_empty_selection_snapshot() {
+        use futures::FutureExt;
+
+        use crate::model::SelectionContext;
+        use crate::testing::{FakeWallClock, HeldLoaderEngine};
+
+        let engine = HeldLoaderEngine::new();
+        let wall = FakeWallClock::new(1);
+        let mut running = Box::pin(run_order(
+            &engine,
+            &wall,
+            order(1),
+            LoaderEvents::default(),
+            RunFence::new(),
+        ));
+        assert!((&mut running).now_or_never().is_none());
+        let held = engine.run(0);
+        assert!(held.scheduled);
+        assert_eq!(held.space, Some(SpaceId("/work/a".to_owned())));
+        assert_eq!(held.request.selection, Some(SelectionContext::default()));
+        engine.finish(0, Err(LoaderEngineError::Cancelled));
+        assert!(matches!(
+            running.await,
+            RunDone::Skipped {
+                ticket: RunTicket(1)
+            }
+        ));
     }
 
     /// The server's order for one batch, with a worker paused between receiving run 1 and
