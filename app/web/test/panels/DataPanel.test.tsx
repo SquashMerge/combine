@@ -500,7 +500,7 @@ describe('DataPanel', () => {
               scope, held,
               requestSelection(request) {
                 const outcome = validate(request);
-                if (outcome === 'accepted') {
+                if (outcome === 'accepted' && request.reason === 'gesture') {
                   gestureOrder++;
                   setHeld(request.value === null ? new Map() : new Map([[request.key, request.value]]));
                 }
@@ -541,7 +541,7 @@ describe('DataPanel', () => {
       expect(second.getAttribute('aria-current')).toBeNull();
 
       expect(fireEvent.click(first)).toBe(false);
-      expect(validate).toHaveBeenNthCalledWith(1, { ...identity, key, value: chosen, reason: 'gesture' });
+      expect(validate).toHaveBeenNthCalledWith(1, { ...identity, key, value: chosen, reason: 'gesture', applicable: expect.any(Function) });
       expect(openUrl).toHaveBeenCalledExactlyOnceWith(literalUrl);
       expect(writeText).toHaveBeenCalledExactlyOnceWith(literalCopy);
       expect(onViewStateChange).toHaveBeenCalledExactlyOnceWith({ trigger: { kind: 'click' }, key: 'table', value: 'First' });
@@ -552,7 +552,7 @@ describe('DataPanel', () => {
       for (const [index, [scenario]] of outcomes.slice(1, -2).entries()) {
         expect(fireEvent.keyDown(second, { key: 'Enter' }), scenario).toBe(false);
         expect(validate, scenario).toHaveBeenNthCalledWith(index + 2, {
-          ...identity, key, value: refused, reason: 'gesture',
+          ...identity, key, value: refused, reason: 'gesture', applicable: expect.any(Function),
         });
         expect(second.getAttribute('aria-current'), scenario).toBe('true');
         expect(gestureOrder, scenario).toBe(1);
@@ -567,8 +567,8 @@ describe('DataPanel', () => {
       expect(document.activeElement).toBe(first);
       expect(fireEvent.keyDown(first, { key: 'Escape' })).toBe(false);
       expect(validate.mock.calls.slice(5)).toEqual([
-        [{ ...identity, key, value: null, reason: 'gesture' }],
-        [{ ...identity, key, value: null, reason: 'gesture' }],
+        [{ ...identity, key, value: null, reason: 'gesture', applicable: expect.any(Function) }],
+        [{ ...identity, key, value: null, reason: 'gesture', applicable: expect.any(Function) }],
       ]);
       expect(gestureOrder).toBe(3);
       expect(onViewStateChange).toHaveBeenCalledTimes(5);

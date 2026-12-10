@@ -95,6 +95,7 @@ async function mount(state: ClientState, panels: PanelList | null = list(['rec']
   const panelPort = new MemoryPanelPort();
   panelPort.autoAnswer((panel) => content(panel));
   const layoutPort = new MemoryLayoutPort();
+  layoutPort.onWatch = (_host, _space, request) => { panelPort.watchRequest = request; };
   const clientStatePort = new MemoryClientStatePort(new Map<HostId, ClientState>([[HOST_A, state]]));
   render(
     <App
@@ -114,7 +115,10 @@ async function mount(state: ClientState, panels: PanelList | null = list(['rec']
 }
 
 const emitList = (panelPort: MemoryPanelPort, panels: PanelList) =>
-  act(() => panelPort.emit({ kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null, list: panels }));
+  act(() => panelPort.emit({
+    kind: 'list', nativeSession: panelPort.nativeSession, hostId: HOST_A,
+    request: panelPort.watchRequest, list: panels,
+  }));
 
 const table = () => document.querySelector('[data-tile-id="t1"] .records-table') as HTMLElement;
 const names = () =>
@@ -247,7 +251,7 @@ describe('App table view state', () => {
 
   it('a_loading_list_after_a_reconnect_never_prunes_view_state', async () => {
     const entry = { table: { version: 1, widths: { name: 200 } } };
-    const { panelPort, clientStatePort } = await mount(stored({ rec: entry, gone: entry }), list(['rec']));
+    const { panelPort, clientStatePort, layoutPort } = await mount(stored({ rec: entry, gone: entry }), list(['rec']));
     await waitFor(() => expect(names()).toHaveLength(3));
     act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
     emitList(panelPort, list([], { error: PANELS_LOADING }));
@@ -255,6 +259,7 @@ describe('App table view state', () => {
     await waitFor(() => expect(writes(clientStatePort)).toHaveLength(1), SAVED);
     expect(Object.keys(lastWrite(clientStatePort).viewState ?? {}).sort()).toEqual(['gone', 'rec']);
     // A fresh, complete, error-free list is authoritative again.
+    act(() => layoutPort.push(HOST_A, layout));
     emitList(panelPort, list(['rec']));
     widen();
     await waitFor(() => expect(writes(clientStatePort)).toHaveLength(2), SAVED);
@@ -266,6 +271,7 @@ describe('App table view state', () => {
       const panelPort = new MemoryPanelPort();
       panelPort.autoAnswer((panel) => content(panel));
       const layoutPort = new MemoryLayoutPort();
+      layoutPort.onWatch = (_host, _space, request) => { panelPort.watchRequest = request; };
       const clientStatePort = new DeferredClientStatePort();
       render(
         <App

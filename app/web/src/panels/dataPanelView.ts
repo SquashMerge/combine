@@ -9,6 +9,7 @@ export type DataViewState =
   | 'missing'
   | 'skipped'
   | 'loading'
+  | 'empty'
   | 'untrusted'
   | 'missing-plugin'
   | 'kind-missing'
@@ -296,7 +297,8 @@ function pluginView(
       lines,
     });
   }
-  if (announcement === null) return base('loading', LOADING);
+  if (announcement === null) return plugin.selectionEmpty === true
+    ? base('empty', { word: 'Empty' }) : base('loading', LOADING);
   if (drawn === null) {
     if (firstFailure !== null) {
       return base(firstFailure.state, {

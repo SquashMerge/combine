@@ -15,6 +15,12 @@ import { type SpaceKey, spaceKeyId } from '../model/space';
 
 const NOT_CONNECTED = 'not connected';
 
+export interface SelectionLifecycle {
+  onEvent(event: PanelsEvent): void;
+  onWatch(space: SpaceKey | null): void;
+  onAuthority(space: SpaceKey, nativeSession: DecimalU64, list: PanelList | null): void;
+}
+
 export interface SpaceLayoutView {
   snapshot: LayoutSnapshot | null;
   notice: string | null;
@@ -82,6 +88,7 @@ interface PanelsHeld {
    * one kept through a disconnect or a loading list, and it is complete and error-free.
    */
   authoritative: boolean;
+  nativeSession?: DecimalU64;
 }
 
 interface PluginsHeld {
@@ -110,7 +117,20 @@ export function useSpaceLayout(
   selected: SpaceKey | null,
   newTileId?: () => string,
   panelPort?: PanelPort,
+  selection?: SelectionLifecycle,
 ): SpaceLayoutView {
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const panelWatch = useRef<{
+    request: DecimalU64 | null;
+    nativeSession: DecimalU64 | null;
+    early: Extract<PanelsEvent, { kind: 'list' }>[];
+  }>({ request: null, nativeSession: null, early: [] });
+  const routeList = useRef<(event: Extract<PanelsEvent, { kind: 'list' }>) => void>(() => undefined);
+  const nativeSessions = useRef(new Map<string, DecimalU64>());
+  const retiredSessions = useRef(new Map<string, DecimalU64>());
+  const [reconnect, setReconnect] = useState(0);
+  const watchedReconnect = useRef(0);
   const [held, setHeld] = useState<Held | null>(null);
   // Mirrors of `held` and `panelsHeld`, written in the event handlers before the state is set, so a
   // click handler sees what has been received even before React renders it.
@@ -173,7 +193,10 @@ export function useSpaceLayout(
     }
     // Set before the watch goes out, so a reply that comes back at once is routed to it.
     watched.current = next;
-    if (next !== null && (prev === null || prev.hostId !== next.hostId || prev.path !== next.path)) {
+    if (next !== null && (prev === null || prev.hostId !== next.hostId || prev.path !== next.path || watchedReconnect.current !== reconnect)) {
+      watchedReconnect.current = reconnect;
+      selectionRef.current?.onWatch(next);
+      panelWatch.current = { request: null, nativeSession: null, early: [] };
       queue.current?.onDisconnected();
       updatePanelsHeld((current) =>
         current !== null && current.hostId === next.hostId && current.space === next.path
@@ -205,6 +228,10 @@ export function useSpaceLayout(
         (request) => {
           if (watchGeneration.current !== generation) return;
           watchRequest.current = request;
+          panelWatch.current.request = request;
+          const lists = panelWatch.current.early;
+          panelWatch.current.early = [];
+          for (const list of lists) routeList.current(list);
           const early = earlyErrors.current.get(request);
           earlyErrors.current.clear();
           if (early !== undefined) setError(early);
@@ -215,6 +242,8 @@ export function useSpaceLayout(
       );
     }
     if (next === null) {
+      selectionRef.current?.onWatch(null);
+      panelWatch.current = { request: null, nativeSession: null, early: [] };
       watchGeneration.current += 1;
       if (prev !== null) endLayoutSession();
       queue.current?.onDisconnected();
@@ -227,12 +256,13 @@ export function useSpaceLayout(
         current === null || !current.connected ? current : { ...current, connected: false },
       );
     }
-  }, [port, watchHost, watchPath, newTileId, updateHeld, updatePanelsHeld, updatePluginsHeld, endLayoutSession]);
+  }, [port, watchHost, watchPath, reconnect, newTileId, updateHeld, updatePanelsHeld, updatePluginsHeld, endLayoutSession]);
 
   useEffect(
     () => () => {
       const prev = watched.current;
       watched.current = null;
+      selectionRef.current?.onWatch(null);
       watchGeneration.current += 1;
       if (prev !== null) port.unwatchLayout(prev.hostId).catch(() => undefined);
     },
@@ -304,9 +334,22 @@ export function useSpaceLayout(
     let unsubscribe: (() => void) | null = null;
 
     const handle = (event: PanelsEvent): void => {
+      if (!active) return;
+      selectionRef.current?.onEvent(event);
+      if ('nativeSession' in event) {
+        const retired = retiredSessions.current.get(event.hostId);
+        const live = nativeSessions.current.get(event.hostId);
+        if ((retired !== undefined && compareDecimalU64(event.nativeSession, retired) <= 0)
+            || (live !== undefined && compareDecimalU64(event.nativeSession, live) < 0)) return;
+        nativeSessions.current.set(event.hostId, event.nativeSession);
+        if (event.kind === 'disconnected') retiredSessions.current.set(event.hostId, event.nativeSession);
+      }
       const target = watched.current;
-      if (!active || target === null || event.hostId !== target.hostId) return;
+      if (target === null || event.hostId !== target.hostId) return;
       if (event.kind === 'disconnected') {
+        panelWatch.current = { request: null, nativeSession: null, early: [] };
+        selectionRef.current?.onAuthority(target, event.nativeSession, null);
+        setReconnect((value) => value + 1);
         panelsSessionRef.current += 1;
         setPanelsSession(panelsSessionRef.current);
         updatePanelsHeld((current) =>
@@ -332,15 +375,35 @@ export function useSpaceLayout(
         return;
       }
       if (event.kind !== 'list') return;
+      if (panelWatch.current.request === null) {
+        panelWatch.current.early.push(event);
+        return;
+      }
+      routeList.current(event);
+    };
+
+    routeList.current = (event): void => {
+      const target = watched.current;
+      if (!active || target === null || event.hostId !== target.hostId) return;
+      const retired = retiredSessions.current.get(event.hostId);
+      if ((retired !== undefined && compareDecimalU64(event.nativeSession, retired) <= 0)
+          || nativeSessions.current.get(event.hostId) !== event.nativeSession) return;
       if (event.list.space !== target.path) return;
+      const watch = panelWatch.current;
+      if (event.request !== null && event.request !== watch.request) return;
+      if (event.request === watch.request) watch.nativeSession = event.nativeSession;
+      const correlated = watch.nativeSession === event.nativeSession;
       const loading = isLoadingList(event.list);
       const list = loading ? null : event.list;
+      selectionRef.current?.onAuthority(target, event.nativeSession,
+        correlated && list?.error === null ? list : null);
       // A listing error also marks a partial list: a failed scratch or project listing, or panels
       // trimmed to fit one frame.
       updatePanelsHeld((current) =>
         loading && current !== null && current.hostId === target.hostId && current.space === target.path && current.list !== null
           ? { ...current, authoritative: false }
-          : { hostId: target.hostId, space: target.path, list, connected: true, authoritative: list !== null && list.error === null },
+          : { hostId: target.hostId, space: target.path, list, nativeSession: event.nativeSession,
+              connected: true, authoritative: correlated && list !== null && list.error === null },
       );
     };
 
@@ -443,6 +506,7 @@ export function useSpaceLayout(
       connected,
       list: held?.list ?? null,
       authoritative: connected && (held?.authoritative ?? false),
+      ...(held?.nativeSession === undefined ? {} : { nativeSession: held.nativeSession }),
     };
   }, [panelPort, selected, panelsHeld, panelsSession]);
 

@@ -233,6 +233,40 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
+describe('selection-empty withdrawal at result ingress', () => {
+  it('withdraws_the_draw_kind_and_append_work_immediately_and_rejects_late_replies', async () => {
+    const panel = mount(kindEntry('5', HASH_A));
+    await act(async () => panel.port.resultSends[0]!.resolve(ownResult('5', HASH_A, 'Ada')));
+    await act(async () => panel.port.kindSends[0]!.resolve(ownDefinition({
+      node: 'list', item: { node: 'text', value: '/customer' },
+    })));
+    expect(screen.getByText('Ada')).toBeTruthy();
+    panel.rerender(kindEntry('6', HASH_B));
+    await act(async () => panel.port.resultSends[1]!.resolve(ownResult('6', HASH_B, 'Late')));
+    expect(panel.port.kindSends).toHaveLength(2);
+    const empty = pluginEntry(null, { plugin: { kind: { id: 'jira/customers', hash: HASH_B }, selectionEmpty: true } });
+    panel.rerender(empty);
+    expect(state(panel.section())).toBe('empty');
+    expect(screen.queryByText('Ada')).toBeNull();
+    expect(panel.port.resultSends).toHaveLength(2);
+    act(() => panel.port.emitAppend(HOST, '/work', 'p', '6' as DecimalU64, '0' as DecimalU64, [{ customer: 'Append' }]));
+    await act(async () => panel.port.kindSends[1]!.resolve(ownDefinition({
+      node: 'list', item: { node: 'text', value: '/customer' },
+    })));
+    expect(state(panel.section())).toBe('empty');
+    expect(screen.queryByText('Late')).toBeNull();
+    expect(screen.queryByText('Append')).toBeNull();
+  });
+
+  it('null_without_empty_still_loads_and_a_successful_zero_record_result_is_a_normal_draw', async () => {
+    const panel = mount(pluginEntry(null));
+    expect(state(panel.section())).toBe('loading');
+    panel.rerender(pluginEntry('5'));
+    await act(async () => panel.port.resultSends[0]!.resolve(resultContent('5', 0)));
+    await waitFor(() => expect(state(panel.section())).toBe('current'));
+  });
+});
+
 const HASH_A = 'ab'.repeat(32);
 const HASH_B = 'cd'.repeat(32);
 const HASH_C = 'ef'.repeat(32);
@@ -608,7 +642,9 @@ describe('a data panel refreshing', () => {
     expect(onViewStateChange).toHaveBeenCalledExactlyOnceWith({
       key: 'local', value: 'old', trigger: { kind: 'key', key: 'Enter' },
     });
-    expect(requestSelection).toHaveBeenCalledExactlyOnceWith({ ...shown, key: 'old_customer', value: 'old', reason: 'gesture' });
+    expect(requestSelection).toHaveBeenCalledExactlyOnceWith({
+      ...shown, key: 'old_customer', value: 'old', reason: 'gesture', applicable: expect.any(Function),
+    });
     expect(open.urls).toEqual([oldUrl]);
     expect(writeText).toHaveBeenCalledExactlyOnceWith('old');
     expect(port.resultSends).toHaveLength(2);
@@ -658,7 +694,9 @@ describe('a data panel refreshing', () => {
     fireEvent.click(live);
     expect(onViewRefreshRequest).toHaveBeenNthCalledWith(2, { ...identity, trigger: { kind: 'click' } });
     expect(onViewStateChange).toHaveBeenNthCalledWith(2, { key: 'local', value: 'new', trigger: { kind: 'click' } });
-    expect(requestSelection).toHaveBeenNthCalledWith(2, { ...identity, key: 'new_customer', value: 'new', reason: 'gesture' });
+    expect(requestSelection).toHaveBeenNthCalledWith(2, {
+      ...identity, key: 'new_customer', value: 'new', reason: 'gesture', applicable: expect.any(Function),
+    });
     expect(open.urls).toHaveLength(5);
     expect(open.urls.at(-1)).toBe(newUrl);
     expect(writeText).toHaveBeenLastCalledWith('new');

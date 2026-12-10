@@ -61,6 +61,19 @@ export function emptySpaceState(spaceId: string): ClientSpaceState {
   return { spaceId, focusedTile: null, activeTerminal: null, activeTabs: emptyDict() };
 }
 
+/** Patch one acknowledged selection without changing any other part of the complete space state. */
+export function withSelection(state: ClientSpaceState, key: string, value: string | null): ClientSpaceState {
+  const current = state.selectionState;
+  if ((current === undefined ? undefined : dictGet(current, key)) === (value ?? undefined)) return state;
+  const selectionState = emptyDict<string>();
+  for (const [name, text] of Object.entries(current ?? {})) {
+    if (name !== key) selectionState[name] = text;
+  }
+  if (value !== null) selectionState[key] = value;
+  const { selectionState: _old, ...rest } = state;
+  return Object.keys(selectionState).length === 0 ? rest : { ...rest, selectionState };
+}
+
 export function defaultClientState(error: string | null = null): ClientState {
   return { version: 1, lastSpace: null, spaces: emptyDict(), error };
 }

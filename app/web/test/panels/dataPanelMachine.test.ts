@@ -342,6 +342,24 @@ describe('a plugin panel', () => {
     expect(run(cleared.state, sync(pluginEntry(null))).effects).toEqual([]);
   });
 
+  it('selection_empty_also_withdraws_a_first_paused_draw_and_its_buffered_appends', () => {
+    const held = run(initialState(),
+      sync(pluginEntry('5')),
+      { kind: 'fetched', token: 1, content: resultContent('5') },
+      { kind: 'held', token: 2 },
+    );
+    expect(held.state.held?.plugin?.resultId).toBe('5');
+    const cleared = run(held.state, sync(pluginEntry(null, { plugin: { selectionEmpty: true } })));
+    expect(cleared.effects).toEqual([{ kind: 'clear' }]);
+    expect(cleared.state.held).toBeNull();
+    const late = run(cleared.state,
+      { kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() } },
+      { kind: 'append', resultId: '5' as DecimalU64, fromSeq: '0' as DecimalU64, records: [{ text: 'late' }], linesDropped: '0' as DecimalU64 },
+    );
+    expect(late.state.plugin.drawn).toBeNull();
+    expect(late.effects).toEqual([]);
+  });
+
   it('never fetches a plugin panel through get_panel', () => {
     const { effects } = run(initialState(), sync(pluginEntry('5')));
     expect(kinds(effects)).not.toContain('fetchPanel');

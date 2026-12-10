@@ -39,7 +39,7 @@ function list(path: string, error: string | null = null, ids: string[] = ['a']):
   };
 }
 
-const listEvent = (path: string, l: PanelList = list(path), hostId: HostId = HOST_A): PanelsEvent => ({
+const listEvent = (path: string, l: PanelList = list(path), hostId: HostId = HOST_A): Extract<PanelsEvent, { kind: 'list' }> => ({
   kind: 'list', nativeSession: '1' as DecimalU64,
   hostId,
   request: null,
@@ -121,7 +121,7 @@ describe('useSpaceLayout panels', () => {
     const view = mount(new MemoryLayoutPort(), panelPort);
     await settle();
     act(() => panelPort.emit(listEvent('/src/one', list('/src/one', PANELS_LOADING))));
-    expect(view.result.current.panels).toEqual({ session: 0, connected: true, list: null, authoritative: false });
+    expect(view.result.current.panels).toMatchObject({ session: 0, connected: true, list: null, authoritative: false });
     act(() => panelPort.emit(listEvent('/src/one')));
     expect(view.result.current.panels?.list?.panels).toHaveLength(1);
   });
@@ -160,7 +160,9 @@ describe('useSpaceLayout panels', () => {
     view.rerender({ hosts: hosts(true), selected: ONE });
     await settle();
     expect(view.result.current.panels).toMatchObject({ connected: false, list: { space: '/src/one' } });
-    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a', 'b']))));
+    act(() => panelPort.emit({
+      ...listEvent('/src/one', list('/src/one', null, ['a', 'b'])), nativeSession: '2' as DecimalU64,
+    }));
     expect(view.result.current.panels).toMatchObject({ session: 1, connected: true });
     expect(view.result.current.panels?.list?.panels).toHaveLength(2);
   });
