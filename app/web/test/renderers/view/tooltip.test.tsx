@@ -1,0 +1,461 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { View } from '../../../src/renderers/view/View';
+import {
+  placeViewTooltip, VIEW_TOOLTIP_DELAY_MS, VIEW_TOOLTIP_ID,
+} from '../../../src/renderers/view/tooltip';
+import type { ViewGestureRequest, ViewInteraction } from '../../../src/renderers/view/viewInteraction';
+
+const HEIGHT = 112;
+const ROW = 28;
+const RECORDS = [{ t: 'one', at: '2026-12-10T00:00:00Z', tags: ['a', 'b'], url: 'https://example.com' }];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+function show(view: unknown, records: readonly unknown[] = RECORDS) {
+  return <View view={view} records={records} nowMs={Date.parse('2026-12-10T00:00:00Z')} zone={0} />;
+}
+
+function gestures(selection?: ViewInteraction['selection']) {
+  return { enabled: () => true, send: vi.fn<(request: ViewGestureRequest) => void>(), selection };
+}
+
+function interactive(view: unknown, records: readonly unknown[], interaction: ViewInteraction) {
+  return <View view={view} records={records} nowMs={0} zone={0} interaction={interaction} />;
+}
+
+function geometry({ height = HEIGHT, width = 640 } = {}) {
+  vi.stubGlobal('ResizeObserver', class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  const clientSize = (name: 'clientHeight' | 'clientWidth', value: number) => {
+    const fallback = Object.getOwnPropertyDescriptor(HTMLElement.prototype, name)
+      ?? Object.getOwnPropertyDescriptor(Element.prototype, name);
+    vi.spyOn(HTMLElement.prototype, name, 'get').mockImplementation(function (this: HTMLElement) {
+      return this.isConnected && this.classList.contains('combine-view__list-scroll')
+        ? value : fallback?.get?.call(this);
+    });
+  };
+  clientSize('clientHeight', height);
+  clientSize('clientWidth', width);
+  const rect = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    if (this.isConnected) {
+      if (this.classList.contains('combine-view__list-scroll')) return new DOMRect(0, 0, width, height);
+      if (this.classList.contains('combine-view__list-item')) {
+        const host = this.parentElement!.parentElement!;
+        return new DOMRect(0, parseFloat(this.style.top) - host.scrollTop, width, ROW);
+      }
+    }
+    return rect.call(this);
+  });
+}
+
+function viewport() {
+  const size = { width: 640, height: 120, scroller: 84 };
+  vi.stubGlobal('ResizeObserver', class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.isConnected ? size.width : 0;
+  });
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(function (this: HTMLElement) {
+    if (!this.isConnected) return 0;
+    if (this.classList.contains('records-scroller')) return size.scroller;
+    return this.classList.contains('combine-view__table') ? size.height : 0;
+  });
+}
+
+function clipCells(longText: string) {
+  const fallback = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth')!;
+  vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains('records-cell') && this.textContent?.includes(longText) === true
+      ? 2000 : fallback.get!.call(this);
+  });
+}
+
+const tooltip = () => document.querySelector<HTMLElement>('.combine-view__tooltip');
+const advance = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+const hover = (element: Element) => fireEvent.mouseOver(element);
+const keyboardFocus = (element: HTMLElement) => {
+  fireEvent.keyDown(document.body, { key: 'Tab' });
+  act(() => element.focus());
+};
+const q = (selector: string) => document.querySelector<HTMLElement>(selector)!;
+
+async function hoverShows(site: () => Element, text: string) {
+  vi.useFakeTimers();
+  hover(site());
+  advance(VIEW_TOOLTIP_DELAY_MS - 1);
+  expect(tooltip()).toBeNull();
+  advance(1);
+  expect(tooltip()?.textContent).toBe(text);
+  expect(site().getAttribute('aria-describedby')).toBe(VIEW_TOOLTIP_ID);
+}
+
+interface Site {
+  name: string;
+  view: unknown;
+  records?: readonly unknown[];
+  site: string;
+  text: string;
+  layout?: 'list' | 'table';
+}
+
+const piece = (node: string, extra: object) => ({ node, ...extra });
+const SITES: Site[] = [
+  { name: 'stack', view: { node: 'stack', tooltip: 'Stack {/t}', children: [] }, site: '.combine-view__stack', text: 'Stack one' },
+  { name: 'row', view: { node: 'row', tooltip: 'Row {/t}', children: [] }, site: '.combine-view__row', text: 'Row one' },
+  {
+    name: 'section (collapsible)', view: { node: 'section', title: 'S', tooltip: 'Sec {/t}', children: [] },
+    site: 'details.combine-view__section', text: 'Sec one',
+  },
+  {
+    name: 'section', view: { node: 'section', title: 'S', collapsible: false, tooltip: 'Sec {/t}', children: [] },
+    site: 'section.combine-view__section', text: 'Sec one',
+  },
+  {
+    name: 'empty',
+    view: { node: 'list', item: { node: 'text', value: '/t' }, empty: { node: 'empty', text: 'None', tooltip: 'Nothing yet' } },
+    records: [], site: '.combine-view__empty', text: 'Nothing yet', layout: 'list',
+  },
+  {
+    name: 'empty in a field',
+    view: {
+      node: 'fields',
+      fields: [{ label: 'L', value: { node: 'text', value: '/t', empty: { node: 'empty', text: '—', tooltip: 'No value' } } }],
+    },
+    records: [], site: 'dd .combine-view__empty', text: 'No value',
+  },
+  {
+    name: 'fields',
+    view: { node: 'fields', tooltip: 'Fields {/t}', fields: [{ label: 'L', value: { node: 'text', value: '/t' } }] },
+    site: 'dl.combine-view__fields', text: 'Fields one',
+  },
+  {
+    name: 'markdown', view: { node: 'markdown', value: 'Body', tooltip: 'Md {/t}' },
+    site: '[data-testid="view-markdown"]', text: 'Md one',
+  },
+  {
+    name: 'list', view: { node: 'list', tooltip: 'List {/t}', item: { node: 'text', value: '/t' } },
+    site: '[data-testid="view-list"]', text: 'List one', layout: 'list',
+  },
+  {
+    name: 'list item row', view: { node: 'list', item: { node: 'text', value: '/t', tooltip: 'Item {/t}' } },
+    site: 'li.combine-view__list-item', text: 'Item one', layout: 'list',
+  },
+  {
+    name: 'table',
+    view: { node: 'table', tooltip: 'Table {/t}', columns: [{ label: 'T', cell: { node: 'text', value: '/t' } }] },
+    site: '[data-testid="view-table"]', text: 'Table one', layout: 'table',
+  },
+  {
+    name: 'table cell',
+    view: { node: 'table', columns: [{ label: 'T', cell: { node: 'text', value: '/t', tooltip: 'Cell {/t}' } }] },
+    site: '[role="gridcell"] .combine-view__text', text: 'Cell one', layout: 'table',
+  },
+  { name: 'text', view: piece('text', { value: '/t', tooltip: 'Text {/t}' }), site: '.combine-view__text', text: 'Text one' },
+  { name: 'badge', view: piece('badge', { value: '/t', tooltip: 'Badge {/t}' }), site: '.combine-view__badge', text: 'Badge one' },
+  {
+    name: 'chips', view: piece('chips', { value: '/tags', tooltip: 'Tags {/tags:join}' }),
+    site: '.combine-view__chips', text: 'Tags a, b',
+  },
+  {
+    name: 'time', view: piece('time', { value: '/at', format: 'date', tooltip: 'Due {/at:time(date)}' }),
+    site: 'time.combine-view__time', text: 'Due 2026-12-10',
+  },
+  {
+    name: 'link', view: piece('link', { label: '/t', url: '/url', tooltip: 'Link {/t}' }),
+    site: '.combine-view__link-label', text: 'Link one',
+  },
+];
+
+async function settle(site: Site) {
+  if (site.layout === 'list') geometry();
+  if (site.layout === 'table') viewport();
+  render(show(site.view, site.records));
+  if (site.layout === 'table') await screen.findByRole('grid');
+  if (site.name === 'markdown') await waitFor(() => expect(screen.queryByText('Loading Markdown…')).toBeNull());
+}
+
+describe('every node kind draws its site', () => {
+  it.each(SITES)('$name', async (site) => {
+    await settle(site);
+    await hoverShows(() => q(site.site), site.text);
+  });
+});
+
+describe('AC1', () => {
+  const link = { node: 'link', label: '/t', url: '/url', tooltip: 'Link {/t}' };
+
+  it('shows a piece tooltip 500 ms after the pointer comes over it, not before', async () => {
+    render(show({ node: 'text', value: '/t', tooltip: 'Hi {/t}' }));
+    await hoverShows(() => q('.combine-view__text'), 'Hi one');
+  });
+
+  it('hides when the pointer leaves, and restores aria-describedby', () => {
+    render(show({ node: 'text', value: '/t', tooltip: 'Hi' }));
+    const text = q('.combine-view__text');
+    text.setAttribute('aria-describedby', 'note');
+    vi.useFakeTimers();
+    hover(text);
+    advance(500);
+    expect(text.getAttribute('aria-describedby')).toBe(`note ${VIEW_TOOLTIP_ID}`);
+    fireEvent.mouseOut(text, { relatedTarget: null });
+    expect(tooltip()).toBeNull();
+    expect(text.getAttribute('aria-describedby')).toBe('note');
+  });
+
+  it('shows at once on keyboard focus of a link, and focus stays on the link', () => {
+    render(interactive(link, RECORDS, gestures()));
+    const label = q('.combine-view__link-label');
+    keyboardFocus(label);
+    expect(tooltip()?.textContent).toBe('Link one');
+    expect(document.activeElement).toBe(label);
+  });
+
+  it('keyboard focus during a pending hover shows at once', () => {
+    render(interactive(link, RECORDS, gestures()));
+    const label = q('.combine-view__link-label');
+    vi.useFakeTimers();
+    hover(label);
+    expect(tooltip()).toBeNull();
+    keyboardFocus(label);
+    expect(tooltip()?.textContent).toBe('Link one');
+    advance(500);
+    expect(document.querySelectorAll('.combine-view__tooltip')).toHaveLength(1);
+  });
+
+  it('keyboard focus describes the focused element and restores its previous value', () => {
+    render(interactive(
+      { node: 'stack', tooltip: 'Stack {/t}', children: [{ node: 'link', label: 'x', url: '/url' }] },
+      RECORDS, gestures(),
+    ));
+    const label = q('.combine-view__link-label');
+    label.setAttribute('aria-describedby', 'note');
+    keyboardFocus(label);
+    expect(tooltip()?.textContent).toBe('Stack one');
+    expect(label.getAttribute('aria-describedby')).toBe(`note ${VIEW_TOOLTIP_ID}`);
+    expect(q('.combine-view__stack').hasAttribute('aria-describedby')).toBe(false);
+    fireEvent.keyDown(label, { key: 'Escape' });
+    expect(label.getAttribute('aria-describedby')).toBe('note');
+  });
+
+  it('list item row keyboard focus', () => {
+    geometry();
+    render(show({ node: 'list', item: { node: 'text', value: '/t', tooltip: 'Item {/t}' } }));
+    keyboardFocus(q('li.combine-view__list-item'));
+    expect(tooltip()?.textContent).toBe('Item one');
+  });
+
+  it('section tooltip on summary keyboard focus', () => {
+    render(show({ node: 'section', title: 'S', tooltip: 'Sec {/t}', children: [] }));
+    keyboardFocus(q('summary'));
+    expect(tooltip()?.textContent).toBe('Sec one');
+  });
+
+  it('ignores focus that follows a pointer press', () => {
+    render(interactive(link, RECORDS, gestures()));
+    const label = q('.combine-view__link-label');
+    fireEvent.mouseDown(label);
+    act(() => label.focus());
+    expect(tooltip()).toBeNull();
+  });
+
+  it('adds no Tab stops', () => {
+    render(show({
+      node: 'stack', tooltip: 'S', children: [{ node: 'text', value: '/t', tooltip: 'T' }],
+    }));
+    expect(q('.combine-view__text').hasAttribute('tabindex')).toBe(false);
+    expect(q('.combine-view__stack').hasAttribute('tabindex')).toBe(false);
+  });
+
+  it('Escape still clears the selection', () => {
+    geometry();
+    const interaction = gestures({ pointer: '/t', canClear: () => true });
+    render(interactive({ node: 'list', item: { node: 'text', value: '/t', tooltip: 'Item {/t}' } }, RECORDS, interaction));
+    const row = q('li.combine-view__list-item');
+    keyboardFocus(row);
+    expect(tooltip()).not.toBeNull();
+    // The collection claims this Escape itself; the tooltip layer must not.
+    fireEvent.keyDown(row, { key: 'Escape' });
+    expect(tooltip()).toBeNull();
+    expect(interaction.send).toHaveBeenCalledWith({ kind: 'clear_selection', trigger: { kind: 'key', key: 'Escape' } });
+  });
+
+  it('does not consume Escape', () => {
+    render(interactive(link, RECORDS, gestures()));
+    const label = q('.combine-view__link-label');
+    keyboardFocus(label);
+    expect(fireEvent.keyDown(label, { key: 'Escape' })).toBe(true);
+    expect(tooltip()).toBeNull();
+  });
+
+  it('a pointer press hides it until the pointer leaves', () => {
+    render(show({ node: 'stack', tooltip: 'S', children: [{ node: 'text', value: '/t', tooltip: 'T' }] }));
+    const text = q('.combine-view__text');
+    vi.useFakeTimers();
+    hover(text);
+    advance(500);
+    fireEvent.mouseDown(text);
+    expect(tooltip()).toBeNull();
+    hover(text);
+    advance(1000);
+    expect(tooltip()).toBeNull();
+    hover(q('.combine-view__stack'));
+    advance(500);
+    expect(tooltip()?.textContent).toBe('S');
+  });
+
+  it('a scroll hides a hover tooltip and keeps a keyboard one', () => {
+    render(interactive(link, RECORDS, gestures()));
+    const label = q('.combine-view__link-label');
+    vi.useFakeTimers();
+    hover(label);
+    advance(500);
+    fireEvent.scroll(document.body);
+    expect(tooltip()).toBeNull();
+    fireEvent.mouseOut(label, { relatedTarget: null });
+    keyboardFocus(label);
+    fireEvent.scroll(document.body);
+    expect(tooltip()).not.toBeNull();
+  });
+
+  it('a keyboard tooltip stays while the pointer hovers another node', () => {
+    render(interactive({
+      node: 'stack', children: [link, { node: 'text', value: '/t', tooltip: 'Other' }],
+    }, RECORDS, gestures()));
+    keyboardFocus(q('.combine-view__link-label'));
+    vi.useFakeTimers();
+    hover(q('.combine-view__text'));
+    advance(1000);
+    expect(tooltip()?.textContent).toBe('Link one');
+  });
+
+  it('innermost site with text wins', () => {
+    render(show({ node: 'stack', tooltip: 'Outer', children: [{ node: 'text', value: '/t', tooltip: 'Inner' }] }));
+    vi.useFakeTimers();
+    hover(q('.combine-view__text'));
+    advance(500);
+    expect(tooltip()?.textContent).toBe('Inner');
+  });
+
+  it('mounts on document.body and positions through CSSOM', () => {
+    render(show({ node: 'text', value: '/t', tooltip: 'Hi' }));
+    vi.useFakeTimers();
+    hover(q('.combine-view__text'));
+    advance(500);
+    const element = tooltip()!;
+    expect(element.parentElement).toBe(document.body);
+    expect(element.style.left).toMatch(/px$/);
+    expect(element.style.top).toMatch(/px$/);
+  });
+
+  it('removes the tooltip when the View unmounts', () => {
+    const { unmount } = render(show({ node: 'text', value: '/t', tooltip: 'Hi' }));
+    vi.useFakeTimers();
+    hover(q('.combine-view__text'));
+    advance(500);
+    expect(tooltip()).not.toBeNull();
+    unmount();
+    expect(tooltip()).toBeNull();
+  });
+});
+
+describe('AC2', () => {
+  const view = { node: 'text', value: '/t', tooltip: '/m' };
+
+  it('a markup-looking value shows as text, with no elements', () => {
+    const unsafe = '<img src=x onerror=alert(1)>';
+    render(show(view, [{ t: 'x', m: unsafe }]));
+    vi.useFakeTimers();
+    hover(q('.combine-view__text'));
+    advance(500);
+    const element = tooltip()!;
+    expect(element.textContent).toBe(unsafe);
+    expect(element.childNodes).toHaveLength(1);
+    expect(element.firstChild?.nodeType).toBe(Node.TEXT_NODE);
+    expect(element.querySelector('img')).toBeNull();
+  });
+
+  it('cuts text over 1,000 code points to 999 and …', () => {
+    render(show(view, [{ t: 'x', m: '😀'.repeat(1001) }]));
+    vi.useFakeTimers();
+    hover(q('.combine-view__text'));
+    advance(500);
+    expect([...tooltip()!.textContent!]).toHaveLength(1000);
+    expect(tooltip()!.textContent!.endsWith('…')).toBe(true);
+    expect(tooltip()!.textContent!.startsWith('😀'.repeat(999))).toBe(true);
+  });
+
+  it('empty bound text shows no tooltip', () => {
+    render(show(view, [{ t: 'x', m: '' }]));
+    vi.useFakeTimers();
+    hover(q('.combine-view__text'));
+    advance(1000);
+    expect(tooltip()).toBeNull();
+  });
+});
+
+describe('AC3', () => {
+  const LONG = 'a very long value';
+  const records = [{ t: LONG, tags: ['p', 'q'] }];
+  const column = (cell: object) => ({ node: 'table', columns: [{ label: 'T', cell }] });
+
+  async function cellShows(view: unknown, rows: readonly unknown[], expected: string | null) {
+    viewport();
+    clipCells(LONG);
+    render(show(view, rows));
+    await screen.findByRole('grid');
+    vi.useFakeTimers();
+    hover(q('[role="gridcell"] > *'));
+    advance(500);
+    if (expected === null) expect(tooltip()).toBeNull();
+    else expect(tooltip()?.textContent).toBe(expected);
+  }
+
+  it('a clipped text cell shows its full text', () => cellShows(column({ node: 'text', value: '/t' }), records, LONG));
+  it('a cell that fits shows none', () => cellShows(column({ node: 'text', value: '/t' }), [{ t: 'short' }], null));
+  it('a clipped chips cell shows its chips joined by ", "', () => cellShows(
+    column({ node: 'chips', value: '/tags' }), [{ tags: [LONG, 'q'] }], `${LONG}, q`,
+  ));
+  it("the cell piece's own tooltip wins over the full value", () => cellShows(
+    column({ node: 'text', value: '/t', tooltip: 'Own' }), records, 'Own',
+  ));
+
+  it('the gridcell has no title', async () => {
+    viewport();
+    render(show(column({ node: 'text', value: '/t' }), records));
+    await screen.findByRole('grid');
+    expect(q('[role="gridcell"]').hasAttribute('title')).toBe(false);
+  });
+});
+
+describe('placeViewTooltip', () => {
+  const size = { width: 100, height: 20 };
+  const view = { width: 400, height: 300 };
+
+  it('below', () => {
+    expect(placeViewTooltip({ left: 50, top: 10, bottom: 30 }, size, view)).toEqual({ left: 50, top: 34 });
+  });
+  it('flips above', () => {
+    expect(placeViewTooltip({ left: 50, top: 270, bottom: 290 }, size, view)).toEqual({ left: 50, top: 246 });
+  });
+  it('clamps right', () => {
+    expect(placeViewTooltip({ left: 390, top: 10, bottom: 30 }, size, view).left).toBe(296);
+  });
+  it('wider than the window', () => {
+    expect(placeViewTooltip({ left: 50, top: 10, bottom: 30 }, { width: 500, height: 20 }, view).left).toBe(4);
+  });
+  it('clamps top', () => {
+    expect(placeViewTooltip({ left: 0, top: 5, bottom: 295 }, size, view).top).toBe(4);
+  });
+});

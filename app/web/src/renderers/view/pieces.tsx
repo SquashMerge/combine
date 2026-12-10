@@ -4,6 +4,7 @@ import {
   claimViewEvent, dispatchViewEvent, listenToViewEvents, plainViewKey,
   registerViewLink, viewKeyTabIndex, viewPointerTrigger, ViewInteractionContext,
 } from './viewEvents';
+import { registerViewTooltip } from './tooltip';
 import type { ViewEvent } from './viewEvents';
 import type { ViewGesture, ViewInteraction } from './viewInteraction';
 
@@ -40,13 +41,16 @@ export function pieceText(piece: PieceNode): string {
 
 /** Only what affects drawing, not URLs or action arguments. */
 export function pieceKey(piece: PieceNode): string {
-  switch (piece.node) {
-    case 'text':
-    case 'badge': return JSON.stringify([piece.node, piece.text, piece.tone]);
-    case 'chips': return JSON.stringify([piece.node, piece.texts]);
-    case 'time': return JSON.stringify([piece.node, piece.text, piece.format]);
-    case 'link': return JSON.stringify([piece.node, piece.label]);
-  }
+  const base = ((): unknown[] => {
+    switch (piece.node) {
+      case 'text':
+      case 'badge': return [piece.node, piece.text, piece.tone];
+      case 'chips': return [piece.node, piece.texts];
+      case 'time': return [piece.node, piece.text, piece.format];
+      case 'link': return [piece.node, piece.label];
+    }
+  })();
+  return JSON.stringify(piece.tooltip === undefined ? base : [...base, piece.tooltip]);
 }
 
 function drawVisualPiece(owner: Document, piece: PieceNode): HTMLElement {
@@ -95,8 +99,17 @@ export function syncPieceInteraction(element: HTMLElement, current: ReturnType<P
   }
 }
 
-export function drawPiece(owner: Document, piece: PieceNode, adapter?: PieceInteraction): HTMLElement {
+function clippedCellText(element: HTMLElement, piece: PieceNode): string {
+  const box = element.parentElement;
+  return box !== null && box.scrollWidth > box.clientWidth ? pieceText(piece) : '';
+}
+
+export function drawPiece(
+  owner: Document, piece: PieceNode, adapter?: PieceInteraction, cell = false,
+): HTMLElement {
   const element = drawVisualPiece(owner, piece);
+  if (cell) registerViewTooltip(element, () => piece.tooltip ?? clippedCellText(element, piece));
+  else if (piece.tooltip !== undefined) registerViewTooltip(element, () => piece.tooltip ?? '');
   if (adapter !== undefined) {
     syncPieceInteraction(element, adapter.current());
     listenToViewEvents(element, (event) => {

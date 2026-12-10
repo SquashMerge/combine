@@ -4,6 +4,7 @@ import { resolvePointer } from './binder';
 import type { BoundItem, BoundNode } from './binder';
 import { createTypeAhead, firstCollectionText, matchesViewSelection, sameSelectionValue } from './collectionKeys';
 import { isPiece, pieceKey } from './pieces';
+import { useViewTooltip, useViewTooltipOn } from './tooltip';
 import {
   claimViewEvent, dispatchViewEvent, plainViewKey, useViewBoundary, useViewEvents,
   viewElementIsLive, viewPointerTrigger, ViewInteractionContext,
@@ -142,16 +143,22 @@ function reveal(offsets: readonly number[], index: number, top: number, height: 
   return Math.max(Math.min(start, end), Math.min(top, Math.max(start, end)));
 }
 
-export function ViewList({ items, records, drawItem }: {
+export function ViewList({ items, records, tooltip, drawItem }: {
   items: readonly BoundItem[];
   records: readonly unknown[];
+  tooltip?: string | undefined;
   drawItem(item: BoundNode, index: number): ReactNode;
 }) {
   const interaction = useContext(ViewInteractionContext);
   const selection = interaction?.selection;
   const viewport = useViewBoundary<HTMLDivElement>();
+  useViewTooltipOn(viewport, () => tooltip ?? '');
   const keys = useMemo(() => new Map(items.map(({ at, item }) => [at, JSON.stringify(shows(item))])), [items]);
   const positions = useMemo(() => new Map(items.map(({ at }, index) => [at, index])), [items]);
+  const rowTooltip = useViewTooltip<HTMLLIElement>((li) => {
+    const index = positions.get(li.dataset.viewAt ?? '');
+    return (index === undefined ? undefined : items[index]?.item.tooltip) ?? '';
+  });
   const { geometry, measureAttached, readViewport } = useGeometry(viewport, keys);
   const offsets = useMemo(() => {
     const next = [0];
@@ -372,6 +379,7 @@ export function ViewList({ items, records, drawItem }: {
           return (
             <li
               key={at}
+              ref={rowTooltip}
               role="listitem"
               aria-posinset={index + 1}
               aria-setsize={items.length}
