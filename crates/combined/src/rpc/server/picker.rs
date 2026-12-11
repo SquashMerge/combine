@@ -47,6 +47,24 @@ impl ClientCreateCall {
 }
 
 impl Server {
+    #[cfg(all(test, feature = "test-support"))]
+    pub(super) fn test_create_for_user(
+        &mut self,
+        conn: ConnectionId,
+        space: SpaceId,
+        file: PluginPanelFile,
+    ) -> Result<(String, u64), (ErrorCode, String)> {
+        self.create_for_user(ClientCreateCall {
+            conn,
+            request: RequestId(901),
+            space,
+            reference: file.reference,
+            params: file.params,
+            title: None,
+            tile: Some("main".to_owned()),
+        })
+    }
+
     /// Queues an error for a panel request.
     fn refuse_request(
         &mut self,
@@ -177,9 +195,18 @@ impl Server {
         };
         let now = self.clock.now();
         let wall_ms = self.wall.now_unix_ms();
+        let selections = &self.selections;
+        let scheduler = &self.scheduler;
         let outcome = self
             .panels
-            .create_with_outcome(&space, create, now, wall_ms, self.driver.core_mut())
+            .create_guarded(
+                &space,
+                create,
+                now,
+                wall_ms,
+                self.driver.core_mut(),
+                |file| selections.check_create(&space, file, scheduler),
+            )
             .map_err(|error| refusal_of(&error))?;
         let view = outcome.view;
         if outcome.created {

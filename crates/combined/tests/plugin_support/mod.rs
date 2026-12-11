@@ -102,6 +102,70 @@ pub struct World {
 }
 
 impl World {
+    /// Two independent registry setters and a reader from another plugin. The wrong-schema
+    /// declarations are installed but contribute nothing until a test tries to create one.
+    pub fn selection() -> World {
+        Self::selection_in(World::start())
+    }
+
+    pub fn selection_in(mut world: World) -> World {
+        let reference = combined::core::RecordTypeRegistry::shipped()
+            .unwrap()
+            .schema(combined::core::RecordType::Issue)
+            .json()["properties"]["ref"]
+            .clone();
+        let kind = |record: &str, key: &str, schema: Value| {
+            json!({
+                "version":1, "title":"Choices", "record":record,
+                "selection":{"sets":key,"value":"/ref","schema":schema}, "view":{}
+            })
+            .to_string()
+        };
+        let issues = kind("combine/issue@1", "selected_issue", reference.clone());
+        let prs = kind("combine/pull_request@1", "selected_pr", reference);
+        let wrong = kind("combine/log@1", "selected_issue", json!({"type":"string"}));
+        world.trust.install(Scope::Host, &[
+            ("plugin.json", r#"{"version":1,"name":"choices","release":"1.0.0","kinds":["issue","pr","wrong"],"panels":{
+                "issues":{"title":"Issues","kind":"choices@1/issue","loader":"l.js"},
+                "prs":{"title":"Pull requests","kind":"choices@1/pr","loader":"l.js"},
+                "wrong-fill":{"title":"Wrong fill","kind":"choices@1/wrong","loader":"l.js"},
+                "wrong-event":{"title":"Wrong event fill","kind":"choices@1/wrong","loader":"l.js","refresh":{"on_event":[{"topic":"terminal.*"}]}}
+            }}"#),
+            ("l.js", LOADER), ("kinds/issue.json", &issues),
+            ("kinds/pr.json", &prs), ("kinds/wrong.json", &wrong),
+        ]);
+        world.trust.install(Scope::Host, &[
+            ("plugin.json", r#"{"version":1,"name":"reader","release":"1.0.0","kinds":["detail"],"panels":{
+                "detail":{"title":"Detail","kind":"reader@1/detail","reads":["choices@1/issue"],"loader":"l.js"},
+                "pr-detail":{"title":"PR detail","kind":"reader@1/detail","reads":["choices@1/pr"],"loader":"l.js"},
+                "both":{"title":"Both","kind":"reader@1/detail","reads":["choices@1/issue","choices@1/pr"],"loader":"l.js"},
+                "wrong-read":{"title":"Wrong read","kind":"reader@1/detail","reads":["choices@1/wrong"],"loader":"l.js"},
+                "unresolved":{"title":"Unresolved","kind":"missing@1/detail","loader":"l.js"}
+            }}"#),
+            ("l.js", LOADER),
+            ("kinds/detail.json", r#"{"version":1,"title":"Detail","record":"combine/log@1","view":{}}"#),
+        ]);
+        world.panel("issues", "choices@1/issues");
+        world.panel("prs", "choices@1/prs");
+        world.panel("detail", "reader@1/detail");
+        world.watch_entry("detail", |panel| {
+            panel.state == combine_protocol::PanelState::Untrusted
+        });
+        for panel in ["issues", "prs", "detail"] {
+            world.approve_directly(panel);
+        }
+        assert!(world.engine.wait_for_runs(2));
+        world.finish(0, "[]");
+        world.finish(1, "[]");
+        world.entry_until("detail", |panel| {
+            panel
+                .plugin
+                .as_ref()
+                .is_some_and(|plugin| plugin.selection_empty)
+        });
+        world
+    }
+
     pub fn start() -> World {
         World::serving(wire_options())
     }
@@ -197,6 +261,12 @@ impl World {
     /// `watch_layout` on the world's client: the `panels` that follows the answer.
     pub fn watch(&mut self) -> Panels {
         watch_panels(&mut self.client, &self.space, 1).1
+    }
+
+    /// A correlated replacement watch, after pushes from earlier work may already be queued.
+    pub fn rewatch(&mut self) -> (Layout, Panels) {
+        let request = self.request();
+        crate::panel_support::rewatch_panels(&mut self.client, &self.space, request.0)
     }
 
     /// The next message `pick` takes, within `within`; other messages are dropped.

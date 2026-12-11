@@ -3,7 +3,6 @@
 //! the refresh a save causes. Every test drives `Scheduler` with explicit times.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use combine_protocol::PanelState;
 use combined::core::{
@@ -94,6 +93,8 @@ struct Rig {
     spaces: Vec<SpaceId>,
     runs: Vec<RunOrder>,
     other: Vec<SchedulerEffect>,
+    bus: combined::core::EventBus,
+    epoch: u64,
 }
 
 impl Rig {
@@ -101,7 +102,7 @@ impl Rig {
         let trust = FixedHostTrust::new();
         let plugin_hash = trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
         let mut rig = Rig {
-            sched: Scheduler::new(settings(limits)),
+            sched: Scheduler::new_selection_aware(settings(limits), Default::default()),
             trust,
             plugin_hash,
             now: 1_000,
@@ -110,6 +111,11 @@ impl Rig {
             spaces: Vec::new(),
             runs: Vec::new(),
             other: Vec::new(),
+            bus: combined::core::EventBus::new(
+                combine_protocol::HostId("test".to_owned()),
+                Default::default(),
+            ),
+            epoch: 1,
         };
         rig.sync_trust();
         rig
@@ -223,18 +229,26 @@ impl Rig {
     }
 
     fn finish(&mut self, order: &RunOrder) {
-        use combined::core::{RunOutcome, ScheduledResult};
-        let result = ScheduledResult {
-            finished_unix_ms: self.wall,
-            outcome: RunOutcome::Ok,
-            code: None,
-            message: None,
-            records: Some(1),
-            errors: Some(0),
-            as_of_unix_ms: Some(self.wall),
-            text: Some(Arc::from("[]")),
-        };
-        self.sched.apply_run(order.ticket, result, Millis(self.now));
+        use combined::core::RecordTypeRegistry;
+        use combined::ports::{LoaderOutput, LoaderRun, Trace};
+        let completion = order.s2.validation.validate(
+            RecordTypeRegistry::shipped().unwrap(),
+            &LoaderRun {
+                output: LoaderOutput::Returned("[]".to_owned()),
+                trace: Trace::default(),
+                finished_ms: self.wall,
+                stream: None,
+            },
+        );
+        self.sched.apply_run_with_events(
+            order.ticket,
+            completion,
+            Millis(self.now),
+            Scheduler::publication_context(&mut self.bus, self.wall, &mut || {
+                self.epoch += 1;
+                Some(self.epoch)
+            }),
+        );
         self.step();
     }
 }

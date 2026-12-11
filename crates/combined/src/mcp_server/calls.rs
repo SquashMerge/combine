@@ -373,6 +373,7 @@ struct LastRunJson<'a> {
 
 #[derive(Serialize)]
 struct LastGoodJson {
+    result_id: String,
     generation: u64,
     finished_ms: u64,
     records: Option<usize>,
@@ -530,6 +531,7 @@ fn last_run_json(last: &LastRun) -> LastRunJson<'_> {
 
 fn last_good_json(good: &LastGoodStatus) -> LastGoodJson {
     LastGoodJson {
+        result_id: good.result_id.to_string(),
         generation: good.generation,
         finished_ms: good.finished_unix_ms,
         records: good.records,
@@ -901,6 +903,9 @@ fn refresh_error(refusal: RefreshRefusal, panel: &str, api: &dyn PanelApi) -> To
         }
         RefreshRefusal::PluginUnavailable(message) => ToolError::new("plugin_unavailable", message),
         RefreshRefusal::InvalidParams(message) => ToolError::new("invalid_params", message),
+        RefreshRefusal::FollowedInputRequired => {
+            ToolError::invalid_field("input", "followed input is required")
+        }
     }
 }
 

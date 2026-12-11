@@ -194,7 +194,8 @@ impl Rig {
         let mut panels = PanelStore::new(PanelTiming::default());
         panels.start(NOW);
         panels.add_space(&space, NOW);
-        let mut scheduler = Scheduler::new(SchedulerSettings::production());
+        let mut scheduler =
+            Scheduler::new_selection_aware(SchedulerSettings::production(), Default::default());
         scheduler.add_space(&space);
         Self {
             space,

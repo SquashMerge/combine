@@ -108,7 +108,7 @@ fn plugin_panel(announced: &PanelAnnouncement) -> PluginPanel {
         }),
         manifest_hash: announced.manifest_hash.clone(),
         announcement: announced.result.as_ref().map(result_announcement),
-        selection_empty: false,
+        selection_empty: announced.selection_empty,
     }
 }
 
@@ -116,7 +116,7 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
     ResultAnnouncement {
         result_id: result.result_id,
         generation: result.generation,
-        target_generation: None,
+        target_generation: result.target_generation,
         descriptor_hash: result.descriptor_hash.clone(),
         record_type: result.record_type.clone(),
         bytes: result.bytes,
@@ -127,10 +127,12 @@ fn result_announcement(result: &AnnouncedResult) -> ResultAnnouncement {
         finished_ms: result.finished_unix_ms,
         mark: if result.failed {
             ResultMark::Failed
+        } else if result.stale {
+            ResultMark::Stale
         } else {
             ResultMark::Current
         },
-        fresh_publication: false,
+        fresh_publication: result.fresh_publication,
     }
 }
 
@@ -364,6 +366,7 @@ pub fn panel_error_code(error: &PanelApiError) -> ErrorCode {
         PanelApiError::StalePanel { .. } => ErrorCode::StalePanel,
         PanelApiError::NotReopened { .. } => ErrorCode::InvalidRequest,
         PanelApiError::SpaceLoading
+        | PanelApiError::SelectionLoading
         | PanelApiError::Removed { .. }
         | PanelApiError::ReadOnly
         | PanelApiError::InvalidId { .. }

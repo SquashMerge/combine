@@ -230,7 +230,7 @@ fn v19_client_through_combined_connect_gets_version_mismatch() {
 }
 
 #[test]
-fn selection_request_gets_a_correlated_error_until_selection_is_available() {
+fn an_unlisted_selection_request_is_correlated_and_leaves_the_bridge_live() {
     let scratch = ShortTempDir::new();
     let (backend, _control) = FakeBackend::new(FakeConfig::default());
     let _server = fake_server(&scratch, "d", backend, HOST, ServeOptions::default());
@@ -248,10 +248,10 @@ fn selection_request_gets_a_correlated_error_until_selection_is_available() {
     let DaemonMessage::Error(error) = bridge.recv() else {
         panic!("expected a selection refusal");
     };
-    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.code, ErrorCode::UnknownSpace);
     assert_eq!(error.request, Some(RequestId(4)));
     assert_eq!(error.attachment, None);
-    assert_eq!(error.message, "selection is not available");
+    assert_eq!(error.message, "the host lists no such space");
 
     bridge.send(&ClientMessage::WatchTerminals(WatchTerminals {
         request: RequestId(5),

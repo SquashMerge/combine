@@ -193,6 +193,23 @@ fn finish_with(
 }
 
 impl ScheduledValidation {
+    /// Engine failure still carries this dispatch's seal, but no refreshed descriptor.
+    pub fn unavailable(&self, finished_ms: u64) -> ValidatedScheduledCompletion {
+        self.seal(
+            ScheduledResult {
+                finished_unix_ms: finished_ms,
+                outcome: RunOutcome::Failed,
+                code: Some("loader_unavailable".to_owned()),
+                message: Some("the loader engine isn't running".to_owned()),
+                records: None,
+                errors: None,
+                as_of_unix_ms: None,
+                text: None,
+            },
+            None,
+        )
+    }
+
     /// Checks a terminal loader reply once, against the descriptor sealed at dispatch.
     pub fn validate(
         &self,
