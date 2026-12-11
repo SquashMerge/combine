@@ -150,8 +150,12 @@ impl SelectionRig {
     }
 
     fn read(&mut self, space: &SpaceId, id: &str, kind: &str) {
-        self.rig.sched.invalidate_selection(space);
         let panel = format!(r#"{{"version":1,"plugin":"focus@1/{kind}"}}"#);
+        self.read_file(space, id, &panel);
+    }
+
+    fn read_file(&mut self, space: &SpaceId, id: &str, panel: &str) {
+        self.rig.sched.invalidate_selection(space);
         self.panels.apply_read(
             &PanelFolder::Workspace {
                 space: space.clone(),
@@ -160,7 +164,7 @@ impl SelectionRig {
             PANEL_FILE,
             PanelRead::Found {
                 hash: ContentHash(Sha256::digest(panel.as_bytes()).into()),
-                bytes: panel.into_bytes(),
+                bytes: panel.as_bytes().to_vec(),
             },
             Millis(self.rig.now),
             &mut self.rig.ids,
@@ -721,11 +725,13 @@ fn s2_explicit_status_uses_matching_input_across_audiences() {
         status
     };
     check(&s, client.generation, None);
-    assert!(s
-        .rig
-        .sched
-        .explicit_status(&space, "detail", pr_state(999), None)
-        .is_err());
+    assert_eq!(
+        s.rig
+            .sched
+            .explicit_status(&space, "detail", pr_state(999), None)
+            .unwrap(),
+        combined::core::ExplicitStatus::NoMatch
+    );
     s.finish(&client, "[ ]");
     check(&s, client.generation, Some(RunOutcome::Ok));
     assert!(s.rig.take_runs().is_empty());
@@ -825,6 +831,315 @@ fn s2_explicit_status_uses_matching_input_across_audiences() {
 }
 
 #[test]
+fn selected_status_distinguishes_empty_unavailable_unready_and_exhausted() {
+    use combined::core::{SelectionContext, SelectionRefreshRefusal, StatusSelector};
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    let now = Millis(s.rig.now);
+    assert!(matches!(
+        s.rig
+            .sched
+            .selected_status(&space, "detail", StatusSelector::Connection(A), now),
+        Err(combined::core::PanelApiError::SelectionLoading)
+    ));
+    s.turn(&space, vec![]);
+    let empty = s
+        .rig
+        .sched
+        .selected_status(&space, "detail", StatusSelector::Connection(A), now)
+        .unwrap()
+        .unwrap();
+    let run = empty.run.unwrap();
+    assert!(!run.queued && !run.deferred && !run.running);
+    assert!(run.last.is_none() && run.last_good.is_none() && run.stream.is_none());
+    assert_eq!(run.dropped, 0);
+    let input = SelectionContext {
+        state: pr_state(123),
+        last: None,
+    };
+    let absent = s
+        .rig
+        .sched
+        .selected_status(&space, "detail", StatusSelector::Input(input.clone()), now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(absent.run.as_ref().unwrap().generation, 0);
+    assert!(absent.run.unwrap().last_good.is_none());
+    assert!(
+        s.rig.take_runs().is_empty(),
+        "selected reads must never admit work"
+    );
+    s.rig.sched.seed_selection_counters(&space, 0, u64::MAX);
+    assert_eq!(
+        s.rig
+            .sched
+            .refresh_explicit(&space, "detail", input.state, input.last, now),
+        Err(SelectionRefreshRefusal::Exhausted)
+    );
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.seed_selection_counters(&space, 0, 10);
+    s.listing(
+        &space,
+        &[
+            ("selector", EntryKind::Directory),
+            ("detail", EntryKind::Symlink),
+        ],
+    );
+    s.turn(&space, vec![]);
+    let unavailable = s
+        .rig
+        .sched
+        .selected_status(&space, "detail", StatusSelector::Connection(A), now)
+        .unwrap()
+        .unwrap();
+    let run = unavailable.run.unwrap();
+    assert_eq!(run.generation, 0);
+    assert!(!run.queued && !run.deferred && !run.running);
+    assert!(run.last.is_none() && run.last_good.is_none());
+    assert!(matches!(
+        s.rig
+            .sched
+            .selected_status(&space, "detail", StatusSelector::Connection(B), now),
+        Err(combined::core::PanelApiError::InvalidPluginField {
+            field: "connection",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn explicit_status_reports_only_its_queued_or_deferred_attempt() {
+    use combined::core::{SelectionContext, StatusSelector};
+    let mut s = SelectionRig::new(limits(1, 1, 1), DependentCacheLimits::default());
+    let space = s.load(
+        "/work/a",
+        &[
+            ("selector", "prs"),
+            ("first", "primary"),
+            ("second", "primary"),
+            ("shared", "plain"),
+        ],
+    );
+    for run in s.rig.take_runs() {
+        s.finish(&run, "[]");
+    }
+    for run in s.rig.take_runs() {
+        s.finish(&run, "[]");
+    }
+    s.turn(&space, vec![]);
+    s.rig.refresh(&space, "shared").unwrap();
+    let shared = s.only_run();
+    let now = Millis(s.rig.now);
+    let mut generations = BTreeMap::new();
+    for panel in ["first", "second"] {
+        let refreshed = s
+            .rig
+            .sched
+            .refresh_explicit(&space, panel, pr_state(123), None, now)
+            .unwrap();
+        generations.insert(panel, refreshed.generation);
+    }
+    for (panel, queued, deferred) in [("first", false, true), ("second", true, false)] {
+        let status = s
+            .rig
+            .sched
+            .selected_status(
+                &space,
+                panel,
+                StatusSelector::Input(SelectionContext {
+                    state: pr_state(123),
+                    last: None,
+                }),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        let run = status.run.unwrap();
+        assert_eq!(run.generation, generations[panel]);
+        assert_eq!(
+            (run.queued, run.deferred, run.running),
+            (queued, deferred, false)
+        );
+        assert_eq!(
+            run.policy,
+            combined::model::RefreshPolicy::Interval { secs: 10 }
+        );
+        assert!(run.last.is_none() && run.last_good.is_none() && run.stream.is_none());
+        assert_eq!(run.dropped, 0);
+        assert_eq!(
+            s.rig
+                .sched
+                .statuses(&space, now)
+                .iter()
+                .find(|status| status.panel == panel)
+                .unwrap()
+                .run
+                .as_ref()
+                .unwrap()
+                .generation,
+            0
+        );
+    }
+    assert!(s.rig.take_runs().is_empty());
+    s.finish(&shared, "[]");
+    let first = s.only_run();
+    assert_eq!(first.panel, "first");
+    s.finish(&first, "[]");
+    let second = s.only_run();
+    assert_eq!(second.panel, "second");
+}
+
+#[test]
+fn explicit_status_matches_the_admitted_revision_manifest_kind_and_resolved_params() {
+    for change in ["revision", "manifest", "kind", "params"] {
+        let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+        let mut manifest: Value = serde_json::from_str(SELECTION_PLUGIN).unwrap();
+        manifest["panels"]["prs"]["kind"] = json!("draw@1/set-pr");
+        manifest["panels"]["primary"]["kind"] = json!("draw@1/detail");
+        manifest["panels"]["primary"]["params"] = json!({
+            "type":"object","additionalProperties":false,
+            "properties":{"limit":{"type":"integer","default":20}}
+        });
+        let manifest = manifest.to_string();
+        install_focus_manifest(&s.rig.trust, &manifest, LOADER, DETAIL);
+        install_changed_fills(&mut s, SET_PR, DETAIL);
+        let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+        s.finish_setters();
+        assert!(s.rig.sched.connect_selection(A));
+        s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+        let original = s.only_run();
+        let original_revision = s.rig.status(&space, "detail").revision;
+        assert_eq!(original.params, r#"{"limit":20}"#);
+        assert_eq!(run_state(&original), (&pr_state(123), None));
+        assert!(original.trigger.is_none());
+        s.finish(&original, "[]");
+        let old_id = s.result_id(&space, "detail", A).unwrap();
+        assert!(s
+            .rig
+            .sched
+            .explicit_result(&space, "detail", pr_state(123), None, old_id)
+            .is_ok());
+        match change {
+            "revision" => s.read_file(
+                &space,
+                "detail",
+                r#"{"version":1,"plugin":"focus@1/primary","title":"Retitled"}"#,
+            ),
+            "params" => s.read_file(
+                &space,
+                "detail",
+                r#"{"version":1,"plugin":"focus@1/primary","params":{"limit":21}}"#,
+            ),
+            "manifest" => {
+                install_focus_manifest(
+                    &s.rig.trust,
+                    &manifest,
+                    "export default function load() { return []; }",
+                    DETAIL,
+                );
+                s.rig.sync_trust();
+            }
+            "kind" => install_changed_fills(
+                &mut s,
+                SET_PR,
+                &DETAIL.replace("Detail", "New presentation"),
+            ),
+            _ => unreachable!(),
+        }
+        s.rig.sched.set_panels(
+            &space,
+            s.panels.plugin_panels(&space),
+            Millis(s.rig.now),
+            s.rig.wall,
+        );
+        s.rig.approve_all();
+        s.turn(&space, vec![]);
+        let mut current = None;
+        for run in s.rig.take_runs() {
+            if run.panel == "detail" {
+                assert!(
+                    current.replace(run).is_none(),
+                    "{change}: duplicate detail admission"
+                );
+            } else {
+                s.finish(&run, "[]");
+            }
+        }
+        let current = current.expect("the changed full input must be admitted");
+        let current_revision = s.rig.status(&space, "detail").revision;
+        assert_eq!(run_state(&current), run_state(&original));
+        match change {
+            "revision" => {
+                assert!(current_revision > original_revision);
+                assert_eq!(current.manifest_hash, original.manifest_hash);
+                assert_eq!(current.params, original.params);
+                assert_eq!(
+                    current.kind.as_ref().unwrap().kind_hash(),
+                    original.kind.as_ref().unwrap().kind_hash()
+                );
+            }
+            "manifest" => {
+                assert_eq!(current_revision, original_revision);
+                assert_ne!(current.manifest_hash, original.manifest_hash);
+                assert_eq!(current.params, original.params);
+                assert_eq!(
+                    current.kind.as_ref().unwrap().kind_hash(),
+                    original.kind.as_ref().unwrap().kind_hash()
+                );
+            }
+            "kind" => {
+                assert_eq!(current_revision, original_revision);
+                assert_eq!(current.manifest_hash, original.manifest_hash);
+                assert_eq!(current.params, original.params);
+                assert_ne!(
+                    current.kind.as_ref().unwrap().kind_hash(),
+                    original.kind.as_ref().unwrap().kind_hash()
+                );
+            }
+            "params" => {
+                assert_eq!(current.params, r#"{"limit":21}"#);
+                assert_ne!(current.manifest_hash, original.manifest_hash);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            s.rig
+                .sched
+                .explicit_result(&space, "detail", pr_state(123), None, old_id)
+                .is_err(),
+            "{change}: old input was reused"
+        );
+        let status = s
+            .rig
+            .sched
+            .explicit_status(&space, "detail", pr_state(123), None)
+            .unwrap();
+        let combined::core::ExplicitStatus::Attempt { status, .. } = status else {
+            panic!("{change}: the new attempt must be selected");
+        };
+        assert_eq!(status.generation, current.generation);
+        assert!(
+            status.last.is_none() && status.last_good.is_none(),
+            "{change}: borrowed old metadata"
+        );
+        s.finish(&current, "[]");
+        let published = s
+            .rig
+            .sched
+            .explicit_status(&space, "detail", pr_state(123), None)
+            .unwrap();
+        let combined::core::ExplicitStatus::Attempt { status, .. } = published else {
+            panic!("{change}: the completed attempt must be selected");
+        };
+        let good = status.last_good.unwrap();
+        assert_ne!(good.result_id, old_id);
+        assert_eq!(good.generation, current.generation);
+    }
+}
+
+#[test]
 fn s2_late_pr_cannot_replace_current_client_result() {
     let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
     let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
@@ -867,11 +1182,13 @@ fn s2_late_pr_cannot_replace_current_client_result() {
     );
     assert_eq!(s.rig.sched.next_deadline(), deadline);
     assert_eq!(s.rig.bus.head(&space), head);
-    assert!(s
-        .rig
-        .sched
-        .explicit_status(&space, "detail", pr_state(123), pr_last())
-        .is_err());
+    assert_eq!(
+        s.rig
+            .sched
+            .explicit_status(&space, "detail", pr_state(123), pr_last())
+            .unwrap(),
+        combined::core::ExplicitStatus::NoMatch
+    );
     assert!(s.rig.take_runs().is_empty());
 }
 

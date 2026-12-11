@@ -3,6 +3,7 @@
 //! results and the audit lines.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -20,8 +21,9 @@ use crate::core::{
     DescriptorSpec, EmitRefusal, EventLimits, LastGoodStatus, LastRun, PanelApiError, PanelCreate,
     PanelUpdate, PanelView, PatternRefusal, PluginPanelStatus, Problem, RecordTypeRegistry,
     RefreshRefusal, ResolvedParam, ResultOutcome, RunFailure, RunOutcome, RunReport, RunStatus,
-    SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult, BUILT_IN_TOPICS,
-    PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
+    SelectedStatusRefusal, SelectionContext, SelectionReadRefusal, SelectionRefreshRefusal,
+    StatusSelector, SubscribeRefusal, TopicInfo, TopicRefusal, TrustStatus, ValidResult,
+    BUILT_IN_TOPICS, PANEL_ID_MAX_BYTES, TOPIC_MAX_BYTES, VERIFIED_APPS,
 };
 use crate::model::{
     valid_param_name, ArgWord, EventCursor, Lifetime, PanelBody, PluginPanelFile, PluginRef,
@@ -44,7 +46,8 @@ const RECORDS_ENVELOPE_RULE: &str =
     "records must be a result envelope {type, records, as_of, errors}";
 const PARAMS_NAME_RULE: &str =
     "has a name that isn't 1 to 64 bytes of a-z, 0-9 and _, starting with a letter";
-const REFRESH_ARGUMENTS: &str = "refresh_panel takes {panel}: a string, and no other field";
+const REFRESH_ARGUMENTS: &str =
+    "refresh_panel takes {panel,input?}: panel a string, input {state,last?}, and no other field";
 const NOT_A_PLUGIN_PANEL: &str =
     "the panel is a Mermaid or Markdown panel; only a plugin panel has a loader to run";
 const SPACE_LOADING: &str =
@@ -174,6 +177,76 @@ struct ShowArgs {
 struct StatusArgs {
     panel: Option<String>,
     revision: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    connection: Option<NonZeroU64>,
+    #[serde(default, deserialize_with = "present")]
+    input: Option<FollowedInputArgs>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FollowedInputArgs {
+    #[serde(deserialize_with = "followed_state")]
+    state: BTreeMap<String, serde_json::Value>,
+    last: Option<String>,
+}
+
+impl FollowedInputArgs {
+    fn context(self) -> Result<SelectionContext, ToolError> {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|key| !self.state.contains_key(key))
+        {
+            return Err(ToolError::invalid(
+                "input.last must name a supplied state key",
+            ));
+        }
+        Ok(SelectionContext {
+            state: self.state,
+            last: self.last,
+        })
+    }
+}
+
+/// Bound the map before inserting and reject repeated keys, rather than letting a map
+/// deserializer silently replace an earlier value. Values use serde_json's direct number path.
+fn followed_state<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, serde_json::Value>, D::Error> {
+    struct StateVisitor;
+    impl<'de> serde::de::Visitor<'de> for StateVisitor {
+        type Value = BTreeMap<String, serde_json::Value>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("one to four unique followed keys with non-null JSON values")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            use serde::de::Error;
+            let mut state = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if state.len() == 4 || !valid_param_name(&key) || state.contains_key(&key) {
+                    return Err(A::Error::custom(
+                        "input.state requires one to four unique valid keys",
+                    ));
+                }
+                let value = map.next_value::<serde_json::Value>()?;
+                if value.is_null() {
+                    return Err(A::Error::custom("input.state values must not be null"));
+                }
+                state.insert(key, value);
+            }
+            if state.is_empty() {
+                return Err(A::Error::custom("input.state must not be empty"));
+            }
+            Ok(state)
+        }
+    }
+    deserializer.deserialize_map(StateVisitor)
 }
 
 #[derive(Deserialize)]
@@ -200,6 +273,8 @@ struct UnsubscribeArgs {}
 #[serde(deny_unknown_fields)]
 struct RefreshArgs {
     panel: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    input: Option<FollowedInputArgs>,
 }
 
 #[derive(Deserialize)]
@@ -1378,36 +1453,39 @@ impl McpServer {
         let Some(panel) = args.panel else {
             return ToolError::required("panel").reply();
         };
-        let view = match api.status(&panel) {
-            Ok(view) => view,
-            Err(error) => return ToolError::api(&error).reply(),
+        let selector = match (args.connection, args.input) {
+            (Some(_), Some(_)) => {
+                return ToolError::invalid("connection and input are mutually exclusive").reply()
+            }
+            (Some(connection), None) => {
+                StatusSelector::Connection(crate::core::ConnectionId(connection.get()))
+            }
+            (None, Some(input)) => match input.context() {
+                Ok(input) => StatusSelector::Input(input),
+                Err(error) => return error.reply(),
+            },
+            (None, None) => StatusSelector::Default,
         };
-        let seen = match shown(api, view) {
-            Ok(seen) => seen,
-            Err(error) => return ToolError::api(&error).reply(),
-        };
-        let view = &seen.view;
-        match args.revision {
-            Some(asked) if asked > view.revision => ToolError::new(
+        match api.selected_status(&panel, args.revision, selector) {
+            Err(SelectedStatusRefusal::Api(error)) => ToolError::api(&error).reply(),
+            Err(SelectedStatusRefusal::UnknownRevision { asked, current }) => ToolError::new(
                 "unknown_revision",
                 format!(
                     "the panel {panel} has no revision {asked}; its current revision is {}",
-                    view.revision
+                    current
                 ),
             )
             .reply(),
-            asked => match api.render_status(&panel) {
-                Ok(renders) => Reply {
-                    text: panel_json(
-                        &seen,
-                        asked.is_some_and(|asked| asked < view.revision),
-                        Some(&renders),
-                        true,
-                    ),
+            Ok(status) => {
+                let seen = Shown {
+                    view: status.view,
+                    scheduled: status.scheduled,
+                };
+                Reply {
+                    text: panel_json(&seen, status.superseded, Some(&status.renders), true),
                     is_error: false,
-                },
-                Err(error) => ToolError::api(&error).reply(),
-            },
+                }
+            }
         }
     }
 
@@ -1699,7 +1777,11 @@ impl McpServer {
         let Some(panel) = args.panel else {
             return refused(ToolError::required("panel"), None);
         };
-        match api.refresh(&panel) {
+        let input = match args.input.map(FollowedInputArgs::context).transpose() {
+            Ok(input) => input,
+            Err(error) => return refused(error, Some(panel)),
+        };
+        match api.refresh_selected(&panel, input) {
             Ok(refreshed) => {
                 let text = to_json(&RefreshedJson {
                     panel: &refreshed.panel,
@@ -1720,7 +1802,26 @@ impl McpServer {
                     entry,
                 )
             }
-            Err(refusal) => refused(refresh_error(refusal, &panel, api), Some(panel)),
+            Err(refusal) => {
+                let error = match refusal {
+                    SelectionRefreshRefusal::Evaluation(refusal) => {
+                        refresh_error(refusal, &panel, api)
+                    }
+                    SelectionRefreshRefusal::Input(SelectionReadRefusal::NotReady) => {
+                        ToolError::api(&PanelApiError::SelectionLoading)
+                    }
+                    SelectionRefreshRefusal::Input(_) => {
+                        ToolError::invalid_field("input", "invalid followed input for this panel")
+                    }
+                    SelectionRefreshRefusal::Busy => {
+                        ToolError::new("busy", "an explicit refresh is already in flight")
+                    }
+                    SelectionRefreshRefusal::Exhausted => {
+                        ToolError::new("internal", "the scheduler cannot admit a run")
+                    }
+                };
+                refused(error, Some(panel))
+            }
         }
     }
 

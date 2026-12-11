@@ -3354,6 +3354,17 @@ impl Server {
             PanelCall::Status { space, id, reply } => {
                 PanelAnswer::View(reply, self.panels.get(&space, &id).map(|(view, _)| view))
             }
+            PanelCall::SelectedStatus {
+                space,
+                id,
+                revision,
+                selector,
+                reply,
+            } => {
+                let result = self.selected_panel_status(&space, &id, revision, selector);
+                drop(reply.send(Ok(result)));
+                return;
+            }
             PanelCall::Get { space, id, reply } => {
                 let result = self
                     .panels
@@ -3474,6 +3485,16 @@ impl Server {
                 panel,
                 reply,
             } => PanelAnswer::Refreshed(reply, self.refresh_panel(&space, &panel)),
+            PanelCall::RefreshSelected {
+                space,
+                panel,
+                input,
+                reply,
+            } => {
+                let result = self.refresh_selected_panel(&space, &panel, input);
+                drop(reply.send(Ok(result)));
+                return;
+            }
             #[cfg(feature = "test-support")]
             PanelCall::ReadDelivery { reply } => {
                 drop(reply.send(Ok(self.delivery.view())));
@@ -3570,6 +3591,76 @@ impl Server {
         }
         self.sync_scheduler_space(space);
         Ok(self.scheduler.refresh(space, panel, self.clock.now()))
+    }
+
+    fn selected_panel_status(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        revision: Option<u64>,
+        selector: crate::core::StatusSelector,
+    ) -> Result<crate::core::SelectedPanelStatus, crate::core::SelectedStatusRefusal> {
+        use crate::core::{SelectedPanelStatus, SelectedStatusRefusal};
+        let (view, _) = self
+            .panels
+            .get(space, panel)
+            .map_err(SelectedStatusRefusal::Api)?;
+        if let Some(asked) = revision.filter(|asked| *asked > view.revision) {
+            return Err(SelectedStatusRefusal::UnknownRevision {
+                asked,
+                current: view.revision,
+            });
+        }
+        self.sync_scheduler_space(space);
+        let mut scheduled = self
+            .scheduler
+            .selected_status(space, panel, selector, self.clock.now())
+            .map_err(SelectedStatusRefusal::Api)?;
+        if view.state == PanelState::Removed || view.file.body.renderer().is_some() {
+            scheduled = None;
+        }
+        if let Some(status) = &mut scheduled {
+            self.add_stream_status(space, std::slice::from_mut(status));
+        }
+        Ok(SelectedPanelStatus {
+            superseded: revision.is_some_and(|asked| asked < view.revision),
+            view,
+            scheduled,
+            renders: self.render.render_status(space, panel),
+        })
+    }
+
+    fn refresh_selected_panel(
+        &mut self,
+        space: &SpaceId,
+        panel: &str,
+        input: Option<crate::core::SelectionContext>,
+    ) -> Result<Refreshed, crate::core::SelectionRefreshRefusal> {
+        use crate::core::SelectionRefreshRefusal;
+        let evaluation = |error| SelectionRefreshRefusal::Evaluation(RefreshRefusal::Api(error));
+        let (view, _) = self.panels.get(space, panel).map_err(evaluation)?;
+        if view.state == PanelState::Removed {
+            return Err(evaluation(PanelApiError::Removed { id: view.id }));
+        }
+        if view.file.body.renderer().is_some() {
+            return Err(SelectionRefreshRefusal::Evaluation(
+                RefreshRefusal::NotPluginPanel,
+            ));
+        }
+        self.sync_scheduler_space(space);
+        match input {
+            Some(input) => self.scheduler.refresh_explicit(
+                space,
+                panel,
+                input.state,
+                input.last,
+                self.clock.now(),
+            ),
+            None => self
+                .scheduler
+                .refresh(space, panel, self.clock.now())
+                .map_err(SelectionRefreshRefusal::Evaluation),
+        }
     }
 
     /// Tells the scheduler of the space's plugin panels now, if they changed since it was told.

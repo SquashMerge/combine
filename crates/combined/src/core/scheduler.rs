@@ -276,11 +276,39 @@ pub enum ExplicitStatus {
     Attempt {
         generation: u64,
         last: Option<LastRun>,
+        status: Box<RunStatus>,
     },
     Retained {
         result_id: u64,
         outcome: RunOutcome,
+        last_good: LastGoodStatus,
     },
+    NoMatch,
+}
+
+/// A status read selects no target, a live app's target, or an exact followed input.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum StatusSelector {
+    #[default]
+    Default,
+    Connection(ConnectionId),
+    Input(SelectionContext),
+}
+
+/// The store, evaluation, target and render facts captured by one server-loop read.
+#[derive(Debug)]
+pub struct SelectedPanelStatus {
+    pub view: super::PanelView,
+    pub scheduled: Option<PluginPanelStatus>,
+    pub renders: Vec<super::ClientRender>,
+    pub superseded: bool,
+}
+
+/// Revision lookup precedes selector validation; it cannot be reconstructed from a later read.
+#[derive(Debug)]
+pub enum SelectedStatusRefusal {
+    Api(PanelApiError),
+    UnknownRevision { asked: u64, current: u64 },
 }
 
 /// An Events panel's projection to make.
@@ -994,14 +1022,18 @@ impl ClientView {
 impl ExplicitStatus {
     pub fn attempt(&self) -> Option<(u64, Option<&LastRun>)> {
         match self {
-            Self::Attempt { generation, last } => Some((*generation, last.as_ref())),
+            Self::Attempt {
+                generation, last, ..
+            } => Some((*generation, last.as_ref())),
             _ => None,
         }
     }
 
     pub fn retained(&self) -> Option<(u64, RunOutcome)> {
         match self {
-            Self::Retained { result_id, outcome } => Some((*result_id, *outcome)),
+            Self::Retained {
+                result_id, outcome, ..
+            } => Some((*result_id, *outcome)),
             _ => None,
         }
     }
@@ -2553,26 +2585,139 @@ impl Scheduler {
             .max_by_key(|target| target.generation);
         if let Some(target) = newest {
             let generation = target.generation;
+            let good = target
+                .drawn
+                .and_then(|id| self.selection.cache.get(space, panel, &input, id))
+                .or_else(|| self.selection.cache.newest(space, panel, &input));
+            let last = target
+                .last
+                .as_ref()
+                .filter(|last| last.generation == generation)
+                .cloned();
+            let last_good = good.map(|hit| {
+                let mark = if last
+                    .as_ref()
+                    .is_some_and(|last| last.outcome == RunOutcome::Failed)
+                {
+                    LastGoodMark::Failed
+                } else if target.fresh_result == Some(hit.result_id) {
+                    LastGoodMark::Current
+                } else {
+                    LastGoodMark::Stale
+                };
+                last_good_status(&hit.value, mark)
+            });
+            let status = RunStatus {
+                policy: entry
+                    .eval
+                    .as_ref()
+                    .and_then(|eval| eval.policy.clone())
+                    .unwrap_or(RefreshPolicy::Manual),
+                generation,
+                queued: target.queued.is_some(),
+                deferred: target.deferred.is_some(),
+                running: target.running.is_some(),
+                dropped: 0,
+                last: last.clone(),
+                last_good,
+                stream: None,
+            };
             return Ok(ExplicitStatus::Attempt {
                 generation,
-                last: target
-                    .last
-                    .as_ref()
-                    .filter(|last| last.generation == generation)
-                    .cloned(),
+                last,
+                status: Box::new(status),
             });
         }
-        self.selection
+        Ok(self
+            .selection
             .cache
             .newest(space, panel, &input)
             .map(|hit| ExplicitStatus::Retained {
                 result_id: hit.result_id,
+                last_good: last_good_status(&hit.value, LastGoodMark::Stale),
                 outcome: match hit.outcome {
                     RetainedOutcome::Ok => RunOutcome::Ok,
                     RetainedOutcome::Partial => RunOutcome::Partial,
                 },
             })
-            .ok_or(SelectionReadRefusal::Gone)
+            .unwrap_or(ExplicitStatus::NoMatch))
+    }
+
+    /// Reads evaluated facts and overlays only the selected target. It neither schedules work
+    /// nor changes selection rank or cache ownership.
+    pub fn selected_status(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        selector: StatusSelector,
+        now: Millis,
+    ) -> Result<Option<PluginPanelStatus>, PanelApiError> {
+        if let StatusSelector::Connection(connection) = &selector {
+            if !self.selection_connected(*connection) {
+                return Err(PanelApiError::InvalidPluginField {
+                    field: "connection",
+                    why: "not a live app connection".to_owned(),
+                });
+            }
+        }
+        let entry = self
+            .spaces
+            .get(space)
+            .and_then(|space| space.panels.get(panel));
+        let mut status = entry.map(|entry| status_of(panel, entry, now));
+        let invalid_input = || PanelApiError::InvalidPluginField {
+            field: "input",
+            why: "invalid followed input for this panel".to_owned(),
+        };
+        match selector {
+            StatusSelector::Default => {}
+            StatusSelector::Connection(connection)
+                if entry.is_some_and(|entry| entry.dependent) =>
+            {
+                match self.client_view(space, panel, connection, now) {
+                    ClientView::NotReady => return Err(PanelApiError::SelectionLoading),
+                    ClientView::Eligible { status: run, .. } => {
+                        if let Some(status) = &mut status {
+                            overlay_selected_run(status, *run);
+                        }
+                    }
+                    ClientView::Empty { generation } => {
+                        if let Some(run) = status.as_mut().and_then(|status| status.run.as_mut()) {
+                            run.generation = generation.unwrap_or(0);
+                        }
+                    }
+                    ClientView::Disconnected | ClientView::Unavailable => {}
+                }
+            }
+            StatusSelector::Connection(_) => {}
+            StatusSelector::Input(input) => {
+                if entry.is_none_or(|entry| !entry.dependent) {
+                    return Err(invalid_input());
+                }
+                let explicit = self
+                    .explicit_status(space, panel, input.state, input.last)
+                    .map_err(|error| match error {
+                        SelectionReadRefusal::NotReady => PanelApiError::SelectionLoading,
+                        _ => invalid_input(),
+                    })?;
+                if let Some(status) = &mut status {
+                    match explicit {
+                        ExplicitStatus::Attempt { status: run, .. } => {
+                            overlay_selected_run(status, *run);
+                        }
+                        ExplicitStatus::Retained { last_good, .. } => {
+                            if let Some(mut run) = status.run.take() {
+                                run.generation = last_good.generation;
+                                run.last_good = Some(last_good);
+                                overlay_selected_run(status, run);
+                            }
+                        }
+                        ExplicitStatus::NoMatch => {}
+                    }
+                }
+            }
+        }
+        Ok(status)
     }
 
     pub fn refresh_for_connection(
@@ -2617,8 +2762,14 @@ impl Scheduler {
         now: Millis,
     ) -> Result<Refreshed, SelectionRefreshRefusal> {
         let key = (space.clone(), panel.to_owned());
-        self.refreshable(&key)
+        let entry = self
+            .refreshable(&key)
             .map_err(SelectionRefreshRefusal::Evaluation)?;
+        if !entry.dependent {
+            return Err(SelectionRefreshRefusal::Input(
+                SelectionReadRefusal::InvalidInput,
+            ));
+        }
         let (incarnation, context, input) = self
             .explicit_input(&key, state, last)
             .map_err(SelectionRefreshRefusal::Input)?;
@@ -4802,6 +4953,38 @@ fn status_of(id: &str, panel: &PanelSched, now: Millis) -> PluginPanelStatus {
     }
 }
 
+fn last_good_status(good: &LastGood, mark: LastGoodMark) -> LastGoodStatus {
+    LastGoodStatus {
+        result_id: good.result_id,
+        generation: good.generation,
+        finished_unix_ms: good.finished_unix_ms,
+        records: good.records,
+        errors: good.errors,
+        mark,
+        event: good.event,
+        recent_through: good.recent_through,
+    }
+}
+
+fn overlay_selected_run(status: &mut PluginPanelStatus, run: RunStatus) {
+    if status.problem.is_none() {
+        status.state = if run.queued || run.deferred || run.running {
+            PanelState::Fetching
+        } else if run
+            .last
+            .as_ref()
+            .is_some_and(|last| last.outcome == RunOutcome::Failed)
+        {
+            PanelState::Failed
+        } else if run.last_good.is_some() || run.last.is_some() {
+            PanelState::Validated
+        } else {
+            PanelState::Validating
+        };
+    }
+    status.run = Some(run);
+}
+
 fn run_status(
     target: &TargetState,
     policy: RefreshPolicy,
@@ -4824,22 +5007,16 @@ fn run_status(
             || matches!(policy, RefreshPolicy::OnEvent { .. } if dropped > 0)
             || matches!(policy, RefreshPolicy::Interval { secs }
                 if now.0.saturating_sub(good.finished_at.0) >= u64::from(secs) * 1_000);
-        LastGoodStatus {
-            result_id: good.result_id,
-            generation: good.generation,
-            finished_unix_ms: good.finished_unix_ms,
-            records: good.records,
-            errors: good.errors,
-            event: good.event,
-            recent_through: good.recent_through,
-            mark: if failed {
+        last_good_status(
+            good,
+            if failed {
                 LastGoodMark::Failed
             } else if stale {
                 LastGoodMark::Stale
             } else {
                 LastGoodMark::Current
             },
-        }
+        )
     });
     RunStatus {
         policy,

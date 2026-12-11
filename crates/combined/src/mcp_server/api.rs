@@ -6,7 +6,8 @@ use super::CancelKey;
 use crate::core::{
     ClientRender, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal, EventStreamSpec,
     PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView, PluginPanelStatus,
-    RefreshRefusal, Refreshed, SubscribeRefusal, Subscribed, TopicList,
+    RefreshRefusal, Refreshed, SelectedPanelStatus, SelectedStatusRefusal, SelectionContext,
+    SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed, TopicList,
 };
 use crate::model::EventCursor;
 use crate::ports::{LoaderEngineError, LoaderRequest, LoaderRun, SourceCatalog};
@@ -17,6 +18,41 @@ pub trait PanelApi {
     fn update(&self, id: &str, update: PanelUpdate) -> Result<PanelView, PanelApiError>;
     fn remove(&self, id: &str) -> Result<PanelView, PanelApiError>;
     fn status(&self, id: &str) -> Result<PanelView, PanelApiError>;
+    /// A coherent status read, including revision, evaluation and selected run facts.
+    fn selected_status(
+        &self,
+        id: &str,
+        revision: Option<u64>,
+        selector: StatusSelector,
+    ) -> Result<SelectedPanelStatus, SelectedStatusRefusal> {
+        let view = self.status(id).map_err(SelectedStatusRefusal::Api)?;
+        if let Some(asked) = revision.filter(|asked| *asked > view.revision) {
+            return Err(SelectedStatusRefusal::UnknownRevision {
+                asked,
+                current: view.revision,
+            });
+        }
+        if selector != StatusSelector::Default {
+            return Err(SelectedStatusRefusal::Api(PanelApiError::Stopped));
+        }
+        let scheduled = if view.file.body.renderer().is_none()
+            && view.state != combine_protocol::PanelState::Removed
+        {
+            self.plugin_panels()
+                .map_err(SelectedStatusRefusal::Api)?
+                .into_iter()
+                .find(|status| status.panel == id)
+        } else {
+            None
+        };
+        let renders = self.render_status(id).map_err(SelectedStatusRefusal::Api)?;
+        Ok(SelectedPanelStatus {
+            superseded: revision.is_some_and(|asked| asked < view.revision),
+            view,
+            scheduled,
+            renders,
+        })
+    }
     fn list(&self) -> Result<PanelList, PanelApiError>;
     /// What each connected client last reported drawing of the panel, in connection order.
     fn render_status(&self, id: &str) -> Result<Vec<ClientRender>, PanelApiError>;
@@ -77,6 +113,19 @@ pub trait PanelApi {
         Err(RefreshRefusal::Api(PanelApiError::UnknownPanel {
             id: panel.to_owned(),
         }))
+    }
+    fn refresh_selected(
+        &self,
+        panel: &str,
+        input: Option<SelectionContext>,
+    ) -> Result<Refreshed, SelectionRefreshRefusal> {
+        if input.is_some() {
+            return Err(SelectionRefreshRefusal::Input(
+                crate::core::SelectionReadRefusal::InvalidInput,
+            ));
+        }
+        self.refresh(panel)
+            .map_err(SelectionRefreshRefusal::Evaluation)
     }
     /// Runs one loader in the loader engine and waits for it; makes no panel.
     fn run_loader(&self, _request: LoaderRequest) -> Result<LoaderRun, LoaderEngineError> {
