@@ -4847,6 +4847,15 @@ mod tests {
 
         impl Rig {
             async fn new() -> Self {
+                let reference = RecordTypeRegistry::shipped()
+                    .unwrap()
+                    .schema(RecordType::Issue)
+                    .json()["properties"]["ref"]
+                    .clone();
+                Self::with_issue_selection_schema(reference).await
+            }
+
+            async fn with_issue_selection_schema(schema: Value) -> Self {
                 let dir = ShortTempDir::new();
                 let space = SpaceId(dir.path().join("work").to_str().unwrap().to_owned());
                 std::fs::create_dir_all(&space.0).unwrap();
@@ -4866,14 +4875,9 @@ mod tests {
                 let store = Arc::new(MemoryFileStore::new());
                 let trust = Arc::new(FixedHostTrust::new());
                 let engine = HeldLoaderEngine::new();
-                let reference = RecordTypeRegistry::shipped()
-                    .unwrap()
-                    .schema(RecordType::Issue)
-                    .json()["properties"]["ref"]
-                    .clone();
                 let setter = json!({
                     "version":1, "title":"Issues", "record":"combine/issue@1", "view":{},
-                    "selection":{"sets":"selected_issue","value":"/ref","schema":reference}
+                    "selection":{"sets":"selected_issue","value":"/ref","schema":schema}
                 })
                 .to_string();
                 let wrong = json!({
@@ -5039,14 +5043,53 @@ mod tests {
                 id: &str,
                 reason: combine_protocol::SelectionReason,
             ) {
-                self.server.handle_event(ConnEvent::Message(conn,
+                let value = json!({
+                    "backend":"github","site":"github.com","scope":"demo/project","id":id
+                });
+                self.select_issue_value(conn, value.to_string(), reason);
+            }
+
+            fn select_issue_value(
+                &mut self,
+                conn: ConnectionId,
+                value: String,
+                reason: combine_protocol::SelectionReason,
+            ) {
+                self.server.handle_event(ConnEvent::Message(
+                    conn,
                     ClientMessage::SetSelection(combine_protocol::SetSelection {
-                        request: RequestId(900), space: self.space.0.clone(),
+                        request: RequestId(900),
+                        space: self.space.0.clone(),
                         key: "selected_issue".to_owned(),
-                        value: combine_protocol::SelectionJson::new(json!({
-                            "backend":"github","site":"github.com","scope":"demo/project","id":id
-                        }).to_string()).unwrap(), reason, expected: None,
-                    })));
+                        value: combine_protocol::SelectionJson::new(value).unwrap(),
+                        reason,
+                        expected: None,
+                    }),
+                ));
+            }
+
+            fn detail_announcement(
+                &self,
+                conn: ConnectionId,
+                now: Millis,
+            ) -> combine_protocol::ResultAnnouncement {
+                let (panels, loading) = panels_body(
+                    &self.server.panels,
+                    &self.server.scheduler,
+                    &self.space,
+                    conn,
+                    now,
+                );
+                assert!(!loading && panels.error.is_none());
+                panels
+                    .panels
+                    .into_iter()
+                    .find(|panel| panel.id == "detail")
+                    .unwrap()
+                    .plugin
+                    .unwrap()
+                    .announcement
+                    .unwrap()
             }
 
             fn approve(&mut self) {
@@ -5542,26 +5585,7 @@ mod tests {
             assert_eq!(first.panel, "detail");
             rig.complete(&first);
 
-            let announcement = |rig: &Rig, now| {
-                let (panels, loading) = panels_body(
-                    &rig.server.panels,
-                    &rig.server.scheduler,
-                    &rig.space,
-                    conn,
-                    now,
-                );
-                assert!(!loading && panels.error.is_none());
-                panels
-                    .panels
-                    .into_iter()
-                    .find(|panel| panel.id == "detail")
-                    .unwrap()
-                    .plugin
-                    .unwrap()
-                    .announcement
-                    .unwrap()
-            };
-            let published = announcement(&rig, rig.server.clock.now());
+            let published = rig.detail_announcement(conn, rig.server.clock.now());
             assert_eq!(published.mark, ResultMark::Current);
             assert!(published.fresh_publication);
 
@@ -5570,7 +5594,7 @@ mod tests {
             let interval_run = rig.orders().pop().unwrap();
             assert_eq!(interval_run.panel, "detail");
             assert_eq!(interval_run.s2.selection, first.s2.selection);
-            let interval = announcement(&rig, due);
+            let interval = rig.detail_announcement(conn, due);
             assert_eq!(interval.result_id, published.result_id);
             assert_eq!(interval.target_generation, Some(interval_run.generation));
             assert_ne!(interval.target_generation, Some(interval.generation));
@@ -5588,7 +5612,7 @@ mod tests {
 
             rig.select(conn, "8", SelectionReason::Gesture);
             rig.server.release_selection_changes();
-            let selected = announcement(&rig, due);
+            let selected = rig.detail_announcement(conn, due);
             assert_eq!(selected.result_id, published.result_id);
             assert_ne!(selected.target_generation, interval.target_generation);
             assert_eq!(selected.mark, ResultMark::Stale);
@@ -5601,10 +5625,51 @@ mod tests {
                 "8"
             );
             rig.complete(&changed);
-            let refreshed = announcement(&rig, due);
+            let refreshed = rig.detail_announcement(conn, due);
             assert_ne!(refreshed.result_id, published.result_id);
             assert_eq!(refreshed.mark, ResultMark::Current);
             assert!(refreshed.fresh_publication);
+        }
+
+        #[tokio::test]
+        async fn panels_mark_a_canonically_changed_selection_stale() {
+            use combine_protocol::{ResultMark, SelectionReason};
+
+            let mut rig = Rig::with_issue_selection_schema(json!({"type":"number"})).await;
+            rig.ready();
+            let conn = rig.connect();
+            rig.watch(conn, 1);
+            rig.approve();
+            rig.orders();
+            rig.select_issue_value(conn, "0.0".to_owned(), SelectionReason::Gesture);
+            rig.server.release_selection_changes();
+            let first = rig.orders().pop().unwrap();
+            assert_eq!(first.panel, "detail");
+            rig.complete(&first);
+            let published = rig.detail_announcement(conn, rig.server.clock.now());
+            assert_eq!(published.mark, ResultMark::Current);
+
+            rig.select_issue_value(conn, "0e0".to_owned(), SelectionReason::Gesture);
+            rig.server.release_selection_changes();
+            assert!(
+                rig.orders().is_empty(),
+                "equal canonical input needs no new run"
+            );
+            let unchanged = rig.detail_announcement(conn, rig.server.clock.now());
+            assert_eq!(
+                unchanged, published,
+                "same canonical selection stays current"
+            );
+
+            rig.select_issue_value(conn, "-0.0".to_owned(), SelectionReason::Gesture);
+            rig.server.release_selection_changes();
+            let next = rig.orders().pop().unwrap();
+            assert_eq!(next.panel, "detail");
+            let pending = rig.detail_announcement(conn, rig.server.clock.now());
+            assert_eq!(pending.result_id, published.result_id);
+            assert_eq!(pending.target_generation, Some(next.generation));
+            assert_ne!(pending.target_generation, published.target_generation);
+            assert_eq!(pending.mark, ResultMark::Stale);
         }
 
         #[tokio::test]

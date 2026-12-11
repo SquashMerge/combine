@@ -1047,21 +1047,33 @@ fn checked_id(next: &mut u64) -> Option<u64> {
     Some(id)
 }
 
+fn selection_input(selection: Option<&SelectionContext>) -> serde_json::Map<String, Value> {
+    let state = selection.map(|selection| &selection.state);
+    let last = selection.and_then(|selection| selection.last.as_ref());
+    [
+        ("state".to_owned(), json!(state)),
+        ("last".to_owned(), json!(last)),
+    ]
+    .into_iter()
+    .collect()
+}
+
 fn effective_input(
     eval: &Evaluation,
     revision: u64,
     selection: Option<&SelectionContext>,
 ) -> Option<Arc<str>> {
     let manifest = eval.manifest.as_ref()?;
-    Some(Arc::from(canonical_json(&json!({
-        "revision": revision,
-        "manifest": eval.hash,
-        "kind": eval.fill.as_ref().map(|kind| kind.kind_hash()),
-        "params": manifest.params,
-        "state": selection.map(|selection| &selection.state),
-        "last": selection.and_then(|selection| selection.last.as_ref()),
-        "page": null,
-    }))))
+    let kind = eval.fill.as_ref().map(|kind| kind.kind_hash());
+    let mut input = selection_input(selection);
+    input.extend([
+        ("revision".to_owned(), json!(revision)),
+        ("manifest".to_owned(), json!(eval.hash)),
+        ("kind".to_owned(), json!(kind)),
+        ("params".to_owned(), json!(manifest.params)),
+        ("page".to_owned(), Value::Null),
+    ]);
+    Some(Arc::from(canonical_json(&Value::Object(input))))
 }
 
 impl PanelSched {
@@ -2335,7 +2347,13 @@ impl Scheduler {
             .selection
             .as_ref()
             .is_some_and(|previous| !previous.state.is_empty());
-        if target.drawn.is_some() && target.selection.as_ref() != Some(context) {
+        // An unchanged effective key already proves selection equality. Compare just its
+        // selection fields otherwise, including when a fallback lacks an effective key.
+        if target.drawn.is_some()
+            && (input.is_none() || target.effective_input != input)
+            && canonical_json(&Value::Object(selection_input(target.selection.as_ref())))
+                != canonical_json(&Value::Object(selection_input(Some(context))))
+        {
             target.drawn_selection_stale = true;
         }
         target.selection = Some(context.clone());
