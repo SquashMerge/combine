@@ -506,6 +506,9 @@ const SHELL_READY: &str = "combine-shell-ready";
 /// a login shell. The lane pins that to `/bin/zsh` with a `ZDOTDIR` of its own, so the test
 /// never depends on the user's shell or startup files; a user's real shell is the same
 /// choice with their own `SHELL`. Only the fake covered the plain shell before.
+/// The group the plain shell is started in: no herdr app runs on the lane core to adopt it.
+const LANE_GROUP: &str = "combine-lane-group";
+
 async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String> {
     let backend = target.backend();
     let mut events = backend.watch().await.map_err(|e| e.to_string())?;
@@ -513,6 +516,9 @@ async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String
     let mut spec = target.spawn_spec(&cwd, 80, 24);
     spec.argv = Vec::new();
     spec.env.clear();
+    // As the daemon spawns into a herdr-managed space: the group goes to the core as the
+    // `herdr.space` label and reads back as the same group.
+    spec.group = Some(LANE_GROUP.to_string());
     let term = backend
         .spawn(spec)
         .await
@@ -539,6 +545,21 @@ async fn plain_shell_scenario(target: &mut HerdrCoreTarget) -> Result<(), String
     };
     if listed.state != TermState::Running {
         return Err(format!("list() shows the shell {:?}", listed.state));
+    }
+    for (what, group) in [("created", &info.group), ("listed", &listed.group)] {
+        if group.as_ref().map(|g| g.key.as_str()) != Some(LANE_GROUP) {
+            return Err(format!(
+                "the shell was {what} in the group {group:?}, expected {LANE_GROUP:?}"
+            ));
+        }
+    }
+    if listed.labels.get("herdr.space").map(String::as_str) != Some(LANE_GROUP)
+        || listed.labels.contains_key("herdr.tab")
+    {
+        return Err(format!(
+            "the shell's labels are {:?}, expected herdr.space={LANE_GROUP} and no herdr.tab",
+            listed.labels
+        ));
     }
     // The backend chose the program for the empty argv: the lane's pinned shell.
     if listed.argv.first().map(String::as_str) != Some(LANE_SHELL) {

@@ -445,6 +445,52 @@ mod tests {
         assert_eq!(ClientStateStore::load(path).1, LoadOutcome::Loaded);
     }
 
+    #[test]
+    fn retired_group_state_is_skipped_for_every_json_shape_beside_exact_selection_values() {
+        for legacy in [
+            "null",
+            "true",
+            "7",
+            r#""opaque""#,
+            "[1,2]",
+            r#"{"nested":[{"unread":1e400}]}"#,
+        ] {
+            for selected in [false, true] {
+                let dir = TestDir::new();
+                let path = client_state_path(dir.path(), ID_A).unwrap();
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let selection = if selected {
+                    r#","selection_state":{"selected_issue":{"id":18446744073709551615,"ratio":-0.0}}"#
+                } else {
+                    ""
+                };
+                let text = format!(
+                    r#"{{"version":1,"last_space":null,"spaces":{{"/work":{{"space_id":"s","focused_tile":null,"active_terminal":null,"active_tabs":{{}},"group_state":{legacy}{selection}}}}}}}"#
+                );
+                fs::write(&path, &text).unwrap();
+                let (store, outcome) = ClientStateStore::load(path.clone());
+                assert_eq!(outcome, LoadOutcome::Loaded, "{legacy}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), text, "no eager rewrite");
+                let snapshot = store.snapshot();
+                let state = &snapshot.spaces["/work"];
+                assert_eq!(state.selection_state.len(), usize::from(selected));
+                if selected {
+                    assert_eq!(
+                        serde_json::to_string(&state.selection_state["selected_issue"]).unwrap(),
+                        r#"{"id":18446744073709551615,"ratio":-0.0}"#
+                    );
+                }
+                store.set_last_space(last_space("s", 42)).unwrap();
+                let rewritten = fs::read_to_string(&path).unwrap();
+                assert!(!rewritten.contains("group_state"));
+                assert_eq!(rewritten.contains("selection_state"), selected);
+                let (reopened, outcome) = ClientStateStore::load(path);
+                assert_eq!(outcome, LoadOutcome::Loaded);
+                assert_eq!(reopened.snapshot().spaces, snapshot.spaces);
+            }
+        }
+    }
+
     fn view_state() -> BTreeMap<String, BTreeMap<String, Value>> {
         BTreeMap::from([(
             "p1".to_string(),
@@ -703,12 +749,15 @@ mod tests {
         assert!(!store.path().exists());
     }
 
-    /// A space state whose `group_state` string makes the file, with `store`'s current contents,
+    /// A space state whose selection string makes the file, with `store`'s current contents,
     /// exactly `target` bytes long.
     fn space_state_sized(store: &ClientStateStore, key: &str, target: u64) -> ClientSpaceState {
         let sized = |filler: usize| {
             let mut state = space_state("big");
-            state.group_state = serde_json::json!({ "filler": "x".repeat(filler) });
+            state.selection_state = BTreeMap::from([(
+                "selected_issue".to_string(),
+                serde_json::json!({ "filler": "x".repeat(filler) }),
+            )]);
             let mut file = store.snapshot();
             file.spaces.insert(key.to_string(), state.clone());
             let len = serde_json::to_vec_pretty(&file).expect("serialize").len() as u64 + 1;

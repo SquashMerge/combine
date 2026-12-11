@@ -372,6 +372,7 @@ fn spawn_in(backend: &Arc<combined::testing::FakeBackend>, cwd: &Path) {
         labels: Default::default(),
         cols: 80,
         rows: 24,
+        group: None,
     };
     futures::executor::block_on(TerminalBackend::spawn(&**backend, spec)).unwrap();
 }

@@ -43,6 +43,8 @@ mod terminal_actions;
 mod terminal_list;
 mod trust;
 
+pub use crate::model::SelectionContext;
+
 pub use caller::{resolve_caller, CallerMatch, ResolvedCaller};
 pub use canonical::{canonical_json, sha256_hex};
 pub use config::{ConfigError, CoreConfig, EVENT_OVERHEAD};
@@ -170,20 +172,22 @@ pub use render_status::{
     RENDER_STATUS_MAX_PER_CONNECTION,
 };
 pub use scheduler::{
-    AnnouncedResult, ApproveRefusal, CreateRefusal, LastGood, LastGoodMark, LastGoodStatus,
-    LastRun, ManifestRefusal, ManifestView, PanelAnnouncement, PluginPanelStatus, Priority,
-    ProjectOrder, RefreshRefusal, Refreshed, ResultKind, ResultRefusal, RunDone, RunOrder,
-    RunOutcome, RunStatus, RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits,
-    SchedulerSettings, SchedulerTiming, TrustStatus, UserApproval, APPROVAL_OVERLAY_MAX,
-    BUSY_RETRY_MS, JUMP_STREAK_MAX, MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES,
-    SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
+    AcceptedSelectionTurn, AnnouncedResult, ApproveRefusal, ClientView, CreateRefusal,
+    ExplicitStatus, LastGood, LastGoodMark, LastGoodStatus, LastRun, ManifestRefusal, ManifestView,
+    PanelAnnouncement, PluginPanelStatus, Priority, ProjectOrder, PublicationContext,
+    RefreshRefusal, Refreshed, ResultKind, ResultRefusal, RunDone, RunOrder, RunOutcome, RunStatus,
+    RunTicket, ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
+    SchedulerTiming, SelectedPanelStatus, SelectedStatusRefusal, SelectionReadRefusal,
+    SelectionRefreshRefusal, StatusSelector, TrustStatus, UserApproval,
+    ValidatedScheduledCompletion, APPROVAL_OVERLAY_MAX, BUSY_RETRY_MS, JUMP_STREAK_MAX,
+    MANIFEST_STILL_READING, QUEUE_MAX, RESULTS_MAX_BYTES, SPEC_HOST_RUNS, SPEC_SPACE_RUNS,
 };
 #[cfg(feature = "test-support")]
 pub use scheduler_cache::{DependentCache, DependentCacheLimits, RetainedOutcome, RetainedResult};
 pub use selection::{
     AutomaticClear, ClearReason, NonNullSelectionValue, NotLoaded, RefKey, SelectedEvent,
     SelectionInitError, SelectionOperation, SelectionOutcome, SelectionRefusal, SelectionStore,
-    SelectionTurn, SelectionView, SelectionViewError,
+    SelectionTurn, SelectionView, SelectionViewError, SELECTION_VALUE_MAX_BYTES,
 };
 pub use settings_edit::{
     check_setting, edit_setting, same_setting_value, SaveRefusal, SettingEdit,

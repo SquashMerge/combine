@@ -6,7 +6,9 @@ use tokio::sync::{mpsc, oneshot};
 use crate::core::{
     ClientRender, ConnectionId, EmitRefusal, EventPoll, EventStreamOpened, EventStreamRefusal,
     EventStreamSpec, PanelApiError, PanelCreate, PanelList, PanelUpdate, PanelView,
-    PluginPanelStatus, RefreshRefusal, Refreshed, SubscribeRefusal, Subscribed, TopicList,
+    PluginPanelStatus, RefreshRefusal, Refreshed, SelectedPanelStatus, SelectedStatusRefusal,
+    SelectionContext, SelectionRefreshRefusal, StatusSelector, SubscribeRefusal, Subscribed,
+    TopicList,
 };
 #[cfg(feature = "test-support")]
 use crate::core::{DeliveryView, EventRead};
@@ -51,6 +53,15 @@ pub enum PanelCall {
         space: SpaceId,
         id: String,
         reply: oneshot::Sender<Result<PanelView, PanelApiError>>,
+    },
+    SelectedStatus {
+        space: SpaceId,
+        id: String,
+        revision: Option<u64>,
+        selector: StatusSelector,
+        reply: oneshot::Sender<
+            Result<Result<SelectedPanelStatus, SelectedStatusRefusal>, PanelApiError>,
+        >,
     },
     /// Answers with the panel and its served source.
     Get {
@@ -130,6 +141,12 @@ pub enum PanelCall {
         space: SpaceId,
         panel: String,
         reply: oneshot::Sender<Result<Result<Refreshed, RefreshRefusal>, PanelApiError>>,
+    },
+    RefreshSelected {
+        space: SpaceId,
+        panel: String,
+        input: Option<SelectionContext>,
+        reply: oneshot::Sender<Result<Result<Refreshed, SelectionRefreshRefusal>, PanelApiError>>,
     },
     /// Answers with what event delivery holds: the way tests read it.
     #[cfg(feature = "test-support")]
@@ -243,6 +260,23 @@ impl PanelHandle {
             id: id.to_owned(),
             reply,
         })
+    }
+
+    pub fn selected_status(
+        &self,
+        space: &SpaceId,
+        id: &str,
+        revision: Option<u64>,
+        selector: StatusSelector,
+    ) -> Result<SelectedPanelStatus, SelectedStatusRefusal> {
+        self.call(|reply| PanelCall::SelectedStatus {
+            space: space.clone(),
+            id: id.to_owned(),
+            revision,
+            selector,
+            reply,
+        })
+        .map_err(SelectedStatusRefusal::Api)?
     }
 
     pub fn get(&self, space: &SpaceId, id: &str) -> Result<(PanelView, String), PanelApiError> {
@@ -369,6 +403,21 @@ impl PanelHandle {
             reply,
         })
         .map_err(RefreshRefusal::Api)?
+    }
+
+    pub fn refresh_selected(
+        &self,
+        space: &SpaceId,
+        panel: &str,
+        input: Option<SelectionContext>,
+    ) -> Result<Refreshed, SelectionRefreshRefusal> {
+        self.call(|reply| PanelCall::RefreshSelected {
+            space: space.clone(),
+            panel: panel.to_owned(),
+            input,
+            reply,
+        })
+        .map_err(|error| SelectionRefreshRefusal::Evaluation(RefreshRefusal::Api(error)))?
     }
 
     /// What event delivery holds, for tests.

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { OpenUrlPort, PanelPort } from '../ipc/port';
 import type { DecimalU64, HostId } from '../model/ids';
-import { type PanelEntry, PanelRequestError } from '../model/panels';
+import { type PanelEntry, type PanelResultContent, type ResultAnnouncement, PanelRequestError } from '../model/panels';
 import { LogPause } from '../model/logPause';
 import type { JsonObject, RecordsDescriptor, RecordsResult } from '../model/records';
 import type { RenderOutcome } from '../model/render';
@@ -48,7 +48,17 @@ export interface ViewDrawIdentity {
   drawToken: number;
 }
 
-export type ViewSelectionChange = ViewDrawIdentity & { key: string; value: SelectionValue | null; reason: 'gesture' };
+export type ViewSelectionChange = ViewDrawIdentity & (
+  | { key: string; value: SelectionValue | null; reason: 'gesture'; applicable?: () => boolean }
+  | {
+      reason: 'refresh';
+      content: PanelResultContent;
+      announcement: ResultAnnouncement;
+      /** Resolves only with the kind paired to this pull, never the newest panel fill. */
+      kind: Promise<JsonObject | null>;
+      applicable: () => boolean;
+    }
+);
 
 export interface DataPanelProps {
   hostId: HostId;
@@ -57,6 +67,7 @@ export interface DataPanelProps {
   focused: boolean;
   entry: PanelEntry;
   session: number;
+  nativeSession?: DecimalU64;
   connected: boolean;
   port: PanelPort;
   openUrlPort?: OpenUrlPort;
@@ -103,6 +114,7 @@ function DataPanelInstance({
   focused,
   entry,
   session,
+  nativeSession,
   connected,
   port,
   openUrlPort,
@@ -118,6 +130,12 @@ function DataPanelInstance({
 }: DataPanelProps) {
   const [state, setState] = useState<DataState>(initialState);
   const current = useRef(state);
+  const entryRef = useRef(entry);
+  entryRef.current = entry;
+  const nativeRef = useRef(nativeSession);
+  nativeRef.current = nativeSession;
+  const coherentKinds = useRef(new Map<number, (kind: JsonObject | null) => void>());
+  const appendedResults = useRef(new Set<string>());
   const content = useRef<HTMLDivElement>(null);
   // A log's pause outlives each drawing of it: a result that arrives while paused is held here.
   // Its `onResync` reaches `dispatch` through `resync`, which is set once `dispatch` exists.
@@ -152,7 +170,10 @@ function DataPanelInstance({
   const sessionProps = useRef({ session, connected, viewSelection, onViewStateChange, onViewRefreshRequest });
   const viewState = useRef(new Map<string, string>());
   useLayoutEffect(() => {
-    if (sessionProps.current.session !== session) viewState.current.clear();
+    if (sessionProps.current.session !== session) {
+      viewState.current.clear();
+      appendedResults.current.clear();
+    }
     sessionProps.current = { session, connected, viewSelection, onViewStateChange, onViewRefreshRequest };
   }, [session, connected, viewSelection, onViewStateChange, onViewRefreshRequest]);
 
@@ -160,6 +181,17 @@ function DataPanelInstance({
     const decision = decide(current.current, input);
     if (decision.state === current.current && decision.effects.length === 0) return;
     current.current = decision.state;
+    for (const [token, resolve] of coherentKinds.current) {
+      const fetching = decision.state.plugin.fetching;
+      const rendering = decision.state.plugin.rendering;
+      if (rendering !== null && fetching?.token !== token) {
+        resolve(rendering.drawn.kind?.definition ?? null);
+        coherentKinds.current.delete(token);
+      } else if (fetching?.token !== token) {
+        resolve(null);
+        coherentKinds.current.delete(token);
+      }
+    }
     if (input.kind !== 'unmount') setState(decision.state);
     for (const effect of decision.effects) run(effect);
 
@@ -210,18 +242,48 @@ function DataPanelInstance({
             failed(effect.token),
           );
           return;
-        case 'fetchResult':
+        case 'fetchResult': {
+          const registration = nativeRef.current;
           port.fetchResult(hostId, space, panelId, effect.resultId, effect.urgent).then(
             (fetched) => {
+              if (nativeRef.current !== registration) return;
               if (fetched.space !== space || fetched.panel !== panelId) {
                 failed(effect.token)(new Error('The result reply did not match the requested panel.'));
               } else {
+                const fetching = current.current.plugin.fetching;
+                const latest = entryRef.current;
+                const offered = latest.kind === 'listed' ? latest.summary.plugin?.announcement : null;
+                if (fetching?.token === effect.token && offered?.freshPublication === true && offered.mark === 'current'
+                    && fetching.announcement.freshPublication === true && fetching.announcement.mark === 'current'
+                    && offered.generation === fetching.announcement.generation
+                    && offered.targetGeneration === fetching.announcement.targetGeneration
+                    && offered.resultId === fetched.resultId && fetched.descriptorHash === offered.descriptorHash
+                    && sessionProps.current.viewSelection !== undefined) {
+                  const kind = new Promise<JsonObject | null>((resolve) => coherentKinds.current.set(effect.token, resolve));
+                  const sameOffer = (): boolean => {
+                    const entry = entryRef.current;
+                    const next = entry.kind === 'listed' ? entry.summary.plugin?.announcement : null;
+                    return !current.current.closed && nativeRef.current === registration
+                      && current.current.connected && current.current.session === fetching.session
+                      && !appendedResults.current.has(offered.resultId)
+                      && next != null && next.resultId === offered.resultId
+                      && next.generation === offered.generation && next.targetGeneration === offered.targetGeneration
+                      && next.descriptorHash === offered.descriptorHash && next.mark === 'current'
+                      && next.freshPublication === true;
+                  };
+                  void sessionProps.current.viewSelection?.requestSelection({
+                    hostId, space, panelId, session: fetching.session, resultId: fetched.resultId,
+                    kindHash: fetched.kindHash ?? '', drawToken: effect.token,
+                    reason: 'refresh', content: fetched, announcement: offered, kind, applicable: sameOffer,
+                  });
+                }
                 dispatch({ kind: 'fetched', token: effect.token, content: fetched });
               }
             },
             failed(effect.token),
           );
           return;
+        }
         case 'fetchKind':
           port.fetchKind(hostId, effect.hash).then(
             (definition) => dispatch({ kind: 'kindFetched', token: effect.token, hash: effect.hash, definition }),
@@ -322,8 +384,10 @@ function DataPanelInstance({
     port
       .onPanelsEvent((event) => {
         if (closed || current.current.session !== session || event.hostId !== hostId) return;
+        if ('nativeSession' in event && nativeSession !== undefined && event.nativeSession !== nativeSession) return;
         if (event.kind === 'disconnected') dispatch({ kind: 'disconnected' });
         if (event.kind !== 'append' || event.space !== space || event.panel !== panelId) return;
+        appendedResults.current.add(event.resultId);
         dispatch({
           kind: 'append',
           resultId: event.resultId,
@@ -343,7 +407,7 @@ function DataPanelInstance({
       closed = true;
       unsubscribe?.();
     };
-  }, [dispatch, port, hostId, space, panelId, session, connected]);
+  }, [dispatch, port, hostId, space, panelId, session, nativeSession, connected]);
 
   useLayoutEffect(() => {
     dispatch({ kind: 'sync', entry, session, connected, focused });
@@ -401,7 +465,7 @@ function DataPanelInstance({
         selection: setter !== undefined && intake !== undefined && matchesScope(intake) ? {
           key: setter.key,
           intake: (value) => sessionIsLive()
-            ? intake.requestSelection({ ...identity, key: setter.key, value, reason: 'gesture' }) : 'refused',
+            ? intake.requestSelection({ ...identity, key: setter.key, value, reason: 'gesture', applicable: sessionIsLive }) : 'refused',
         } : undefined,
         setState(key, value, trigger) {
           if (!sessionIsLive()) return;

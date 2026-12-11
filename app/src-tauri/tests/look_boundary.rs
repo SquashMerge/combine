@@ -99,7 +99,7 @@ fn the_look_reaches_no_daemon() {
 
 #[test]
 fn the_wire_is_unchanged() {
-    assert_eq!(combine_protocol::PROTOCOL_VERSION, 19);
+    assert_eq!(combine_protocol::PROTOCOL_VERSION, 20);
     let web_shape = json!({
         "foreground": "#d2d4d9",
         "background": "#17191d",

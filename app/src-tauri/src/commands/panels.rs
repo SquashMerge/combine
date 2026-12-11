@@ -31,7 +31,7 @@ use tauri::{AppHandle, Emitter, Runtime, State};
 use super::spawn::IpcSkippedPanel;
 use crate::hosts::model::DecimalU64;
 use crate::hosts::outbound::{Outbound, RequestKind};
-use crate::hosts::panels::PanelReply;
+use crate::hosts::panels::{PanelReply, SelectionOutcome, SessionPanels};
 use crate::hosts::record_bytes::{array_bytes, result_bytes, ResultBytes};
 use crate::hosts::service::HostsService;
 use crate::hosts::text::{display_text, is_blank, panel_error_text};
@@ -107,6 +107,8 @@ impl From<PanelRefresh> for IpcPanelRefresh {
 pub struct IpcResultAnnouncement {
     pub result_id: DecimalU64,
     pub generation: DecimalU64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_generation: Option<DecimalU64>,
     pub descriptor_hash: String,
     pub record_type: String,
     pub bytes: u64,
@@ -116,6 +118,12 @@ pub struct IpcResultAnnouncement {
     pub as_of_ms: u64,
     pub finished_ms: u64,
     pub mark: ResultMark,
+    #[serde(skip_serializing_if = "is_false")]
+    pub fresh_publication: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl From<ResultAnnouncement> for IpcResultAnnouncement {
@@ -123,6 +131,7 @@ impl From<ResultAnnouncement> for IpcResultAnnouncement {
         IpcResultAnnouncement {
             result_id: DecimalU64(announcement.result_id),
             generation: DecimalU64(announcement.generation),
+            target_generation: announcement.target_generation.map(DecimalU64),
             descriptor_hash: display_text(&announcement.descriptor_hash),
             record_type: display_text(&announcement.record_type),
             bytes: announcement.bytes,
@@ -132,6 +141,7 @@ impl From<ResultAnnouncement> for IpcResultAnnouncement {
             as_of_ms: announcement.as_of_ms,
             finished_ms: announcement.finished_ms,
             mark: announcement.mark,
+            fresh_publication: announcement.fresh_publication,
         }
     }
 }
@@ -144,6 +154,8 @@ pub struct IpcPluginPanel {
     pub refresh: Option<IpcPanelRefresh>,
     pub manifest_hash: Option<String>,
     pub announcement: Option<IpcResultAnnouncement>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub selection_empty: bool,
 }
 
 impl From<PluginPanel> for IpcPluginPanel {
@@ -153,7 +165,12 @@ impl From<PluginPanel> for IpcPluginPanel {
             kind: plugin.kind,
             refresh: plugin.refresh.map(Into::into),
             manifest_hash: plugin.manifest_hash.map(|hash| display_text(&hash)),
-            announcement: plugin.announcement.map(Into::into),
+            announcement: if plugin.selection_empty {
+                None
+            } else {
+                plugin.announcement.map(Into::into)
+            },
+            selection_empty: plugin.selection_empty,
         }
     }
 }
@@ -518,6 +535,7 @@ impl From<SpacePlugins> for IpcSpacePlugins {
 pub enum IpcPanelsEvent {
     List {
         host_id: String,
+        native_session: DecimalU64,
         request: Option<DecimalU64>,
         list: IpcPanelList,
     },
@@ -528,11 +546,13 @@ pub enum IpcPanelsEvent {
     },
     Result {
         host_id: String,
+        native_session: DecimalU64,
         request: DecimalU64,
         result: IpcPanelResult,
     },
     Kind {
         host_id: String,
+        native_session: DecimalU64,
         request: DecimalU64,
         hash: String,
         definition_json: String,
@@ -574,6 +594,7 @@ pub enum IpcPanelsEvent {
     },
     Append {
         host_id: String,
+        native_session: DecimalU64,
         space: String,
         panel: String,
         result_id: DecimalU64,
@@ -606,7 +627,117 @@ pub enum IpcPanelsEvent {
     },
     Disconnected {
         host_id: String,
+        native_session: DecimalU64,
     },
+    SelectionReply {
+        host_id: String,
+        native_session: DecimalU64,
+        space: String,
+        mutation: String,
+        key: String,
+        #[serde(flatten)]
+        outcome: IpcSelectionOutcome,
+    },
+    SelectionCleared {
+        host_id: String,
+        native_session: DecimalU64,
+        space: String,
+        key: String,
+        reason: combine_protocol::SelectionClearReason,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "outcome",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum IpcSelectionOutcome {
+    Applied {
+        value_json: Option<String>,
+    },
+    Ignored {
+        value_json: Option<String>,
+    },
+    Refused {
+        code: combine_protocol::SelectionRefusalCode,
+        message: String,
+    },
+    Unavailable {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+pub fn session_event(
+    host_id: &HostId,
+    native_session: u64,
+    event: SessionPanels,
+) -> IpcPanelsEvent {
+    match event {
+        SessionPanels::List(list) => list_event(host_id, native_session, list),
+        SessionPanels::Reply(reply) => reply_event(host_id, native_session, reply),
+        SessionPanels::Append(append) => append_event(host_id, native_session, append),
+        SessionPanels::SelectionReply { pending, outcome } => selection_reply_event(
+            host_id,
+            native_session,
+            pending.space,
+            pending.mutation,
+            pending.key,
+            outcome,
+        ),
+        SessionPanels::SelectionCleared(clear) => IpcPanelsEvent::SelectionCleared {
+            host_id: host_id.0.clone(),
+            native_session: DecimalU64(native_session),
+            space: clear.space,
+            key: clear.key,
+            reason: clear.reason,
+        },
+    }
+}
+
+fn selection_reply_event(
+    host_id: &HostId,
+    native_session: u64,
+    space: String,
+    mutation: String,
+    key: String,
+    outcome: SelectionOutcome,
+) -> IpcPanelsEvent {
+    use combine_protocol::SelectionSetOutcome;
+    let text = |value: combine_protocol::SelectionJson| {
+        (!value.is_null()).then(|| value.as_str().to_owned())
+    };
+    let outcome = match outcome {
+        SelectionOutcome::Semantic(SelectionSetOutcome::Applied { value }) => {
+            IpcSelectionOutcome::Applied {
+                value_json: text(value),
+            }
+        }
+        SelectionOutcome::Semantic(SelectionSetOutcome::Ignored { value }) => {
+            IpcSelectionOutcome::Ignored {
+                value_json: text(value),
+            }
+        }
+        SelectionOutcome::Semantic(SelectionSetOutcome::Refused { code, message }) => {
+            IpcSelectionOutcome::Refused {
+                code,
+                message: display_text(&message),
+            }
+        }
+        SelectionOutcome::Unavailable { code, message } => {
+            IpcSelectionOutcome::Unavailable { code, message }
+        }
+    };
+    IpcPanelsEvent::SelectionReply {
+        host_id: host_id.0.clone(),
+        native_session: DecimalU64(native_session),
+        space,
+        mutation,
+        key,
+        outcome,
+    }
 }
 
 fn split_counts(counted: Option<ResultBytes>) -> (Option<Vec<u32>>, Option<u32>) {
@@ -616,9 +747,10 @@ fn split_counts(counted: Option<ResultBytes>) -> (Option<Vec<u32>>, Option<u32>)
     }
 }
 
-pub fn list_event(host_id: &HostId, panels: Panels) -> IpcPanelsEvent {
+pub fn list_event(host_id: &HostId, native_session: u64, panels: Panels) -> IpcPanelsEvent {
     IpcPanelsEvent::List {
         host_id: host_id.0.clone(),
+        native_session: DecimalU64(native_session),
         request: panels.request.map(Into::into),
         list: panels.into(),
     }
@@ -632,9 +764,14 @@ pub fn space_plugins_event(host_id: &HostId, plugins: SpacePlugins) -> IpcPanels
     }
 }
 
-pub fn append_event(host_id: &HostId, append: PanelResultAppend) -> IpcPanelsEvent {
+pub fn append_event(
+    host_id: &HostId,
+    native_session: u64,
+    append: PanelResultAppend,
+) -> IpcPanelsEvent {
     IpcPanelsEvent::Append {
         host_id: host_id.0.clone(),
+        native_session: DecimalU64(native_session),
         space: append.space,
         panel: append.panel,
         result_id: DecimalU64(append.result_id),
@@ -645,7 +782,7 @@ pub fn append_event(host_id: &HostId, append: PanelResultAppend) -> IpcPanelsEve
     }
 }
 
-pub fn reply_event(host_id: &HostId, reply: PanelReply) -> IpcPanelsEvent {
+pub fn reply_event(host_id: &HostId, native_session: u64, reply: PanelReply) -> IpcPanelsEvent {
     let host_id = host_id.0.clone();
     match reply {
         PanelReply::Panel(panel) => IpcPanelsEvent::Panel {
@@ -655,11 +792,13 @@ pub fn reply_event(host_id: &HostId, reply: PanelReply) -> IpcPanelsEvent {
         },
         PanelReply::Result(result) => IpcPanelsEvent::Result {
             host_id,
+            native_session: DecimalU64(native_session),
             request: result.request.into(),
             result: result.into(),
         },
         PanelReply::Kind(kind) => IpcPanelsEvent::Kind {
             host_id,
+            native_session: DecimalU64(native_session),
             request: kind.request.into(),
             hash: kind.hash,
             definition_json: kind.definition.as_str().to_owned(),
@@ -717,7 +856,10 @@ pub fn reply_event(host_id: &HostId, reply: PanelReply) -> IpcPanelsEvent {
             code,
             message,
         },
-        PanelReply::Disconnected => IpcPanelsEvent::Disconnected { host_id },
+        PanelReply::Disconnected => IpcPanelsEvent::Disconnected {
+            host_id,
+            native_session: DecimalU64(native_session),
+        },
     }
 }
 
@@ -974,6 +1116,44 @@ pub fn get_panel(
     get(&service.outbound(), host_id, space, panel)
 }
 
+/// Queues a selection on exactly the native registration named by the webview. The semantic
+/// or operational outcome arrives on the existing ordered panels event stream.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn set_selection(
+    service: State<'_, HostsService>,
+    host_id: String,
+    native_session: DecimalU64,
+    space: String,
+    mutation: String,
+    key: String,
+    value_json: Option<String>,
+    reason: combine_protocol::SelectionReason,
+    expected_json: Option<String>,
+) -> Result<DecimalU64, String> {
+    let value =
+        combine_protocol::SelectionJson::new(value_json.unwrap_or_else(|| "null".to_string()))
+            .map_err(|error| error.to_string())?;
+    let expected = expected_json
+        .map(combine_protocol::SelectionJson::new)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    service
+        .outbound()
+        .send_selection(&HostId(host_id), native_session.0, mutation, |request| {
+            combine_protocol::SetSelection {
+                request,
+                space,
+                key,
+                value,
+                reason,
+                expected,
+            }
+        })
+        .map(Into::into)
+        .map_err(|error| error.to_string())
+}
+
 /// Asks a host for a plugin panel's current result, as announced under `result_id`. The result
 /// arrives as a `panels-changed` event; the return value is the request ID it carries.
 #[tauri::command]
@@ -1217,7 +1397,7 @@ mod tests {
             lifetime: PanelLifetime::Persistent,
             plugin: Some(plugin),
         };
-        Panels {
+        let mut listing = Panels {
             request: None,
             space: "/work".to_string(),
             panels: vec![
@@ -1237,6 +1417,7 @@ mod tests {
                         announcement: Some(ResultAnnouncement {
                             result_id: 9_007_199_254_740_993,
                             generation: 4,
+                            target_generation: Some(4),
                             descriptor_hash: "ab".repeat(32),
                             record_type: "combine/row@1".to_string(),
                             bytes: 2048,
@@ -1246,7 +1427,9 @@ mod tests {
                             as_of_ms: 1_767_225_600_000,
                             finished_ms: 1_767_225_601_500,
                             mark: ResultMark::Current,
+                            fresh_publication: true,
                         }),
+                        selection_empty: false,
                     },
                 ),
                 summary(
@@ -1263,13 +1446,29 @@ mod tests {
                         refresh: None,
                         manifest_hash: None,
                         announcement: None,
+                        selection_empty: false,
                     },
                 ),
             ],
             closed: Vec::new(),
             skipped: Vec::new(),
             error: None,
-        }
+        };
+        let mut retained = listing.panels[0].clone();
+        retained.id = "retained".to_string();
+        let plugin = retained.plugin.as_mut().unwrap();
+        let announcement = plugin.announcement.as_mut().unwrap();
+        announcement.target_generation = Some(u64::MAX);
+        announcement.mark = ResultMark::Stale;
+        announcement.fresh_publication = false;
+
+        let mut empty = retained.clone();
+        empty.id = "empty".to_string();
+        let plugin = empty.plugin.as_mut().unwrap();
+        plugin.announcement = None;
+        plugin.selection_empty = true;
+        listing.panels.extend([retained, empty]);
+        listing
     }
 
     fn pulled_result() -> PanelResult {
@@ -1384,6 +1583,10 @@ mod tests {
             contract["commands"]["saveSetting"],
             stringify!(save_setting)
         );
+        assert_eq!(
+            contract["commands"]["setSelection"],
+            stringify!(set_selection)
+        );
     }
 
     fn space_plugins() -> SpacePlugins {
@@ -1488,6 +1691,27 @@ mod tests {
     }
 
     #[test]
+    fn independent_plugin_omits_selection_metadata_from_a_failed_announcement() {
+        let mut panels = plugin_list();
+        panels.panels.truncate(1);
+        let plugin = panels.panels[0].plugin.as_mut().unwrap();
+        let announcement = plugin.announcement.as_mut().unwrap();
+        announcement.target_generation = None;
+        announcement.mark = ResultMark::Failed;
+        announcement.fresh_publication = false;
+
+        let event = list_event(&HostId("host-1".to_string()), 1, panels);
+        let event = serde_json::to_value(event).expect("the event is JSON");
+        let plugin = &event["list"]["panels"][0]["plugin"];
+        let announcement = &plugin["announcement"];
+        assert!(plugin.get("selectionEmpty").is_none());
+        assert_eq!(announcement["mark"], "failed");
+        assert_eq!(announcement["generation"], "4");
+        assert!(announcement.get("targetGeneration").is_none());
+        assert!(announcement.get("freshPublication").is_none());
+    }
+
+    #[test]
     fn panels_event_shapes_match_fixture() {
         let fixture = fixture("panels-event.json");
         let host = HostId("host-1".to_string());
@@ -1500,15 +1724,31 @@ mod tests {
             error: Some("the space's panels are loading".to_string()),
         };
         let events = [
-            ("list", list_event(&host, list(Some(7)))),
-            ("push", list_event(&host, list(None))),
-            ("plugins", list_event(&host, plugin_list())),
-            ("loading", list_event(&host, loading)),
-            ("panel", reply_event(&host, PanelReply::Panel(notes(9)))),
+            ("selectionApplied", selection_reply_event(&host, 1, "/work".into(), "gesture-1".into(), "selected_issue".into(), SelectionOutcome::Semantic(combine_protocol::SelectionSetOutcome::Applied {
+                value: combine_protocol::SelectionJson::new(r#"{"id":18446744073709551615}"#.into()).unwrap(),
+            }))),
+            ("selectionIgnored", selection_reply_event(&host, 1, "/work".into(), "gesture-1".into(), "selected_issue".into(), SelectionOutcome::Semantic(combine_protocol::SelectionSetOutcome::Ignored {
+                value: combine_protocol::SelectionJson::new("null".into()).unwrap(),
+            }))),
+            ("selectionRefused", selection_reply_event(&host, 1, "/work".into(), "gesture-1".into(), "selected_issue".into(), SelectionOutcome::Semantic(combine_protocol::SelectionSetOutcome::Refused {
+                code: combine_protocol::SelectionRefusalCode::UnknownKey, message: "the space has no setter".into(),
+            }))),
+            ("selectionUnavailable", selection_reply_event(&host, 1, "/work".into(), "gesture-1".into(), "selected_issue".into(), SelectionOutcome::Unavailable {
+                code: ErrorCode::InvalidRequest, message: "the connection isn't watching that space".into(),
+            })),
+            ("selectionCleared", session_event(&host, 1, SessionPanels::SelectionCleared(combine_protocol::SelectionCleared {
+                space: "/work".into(), key: "selected_issue".into(), reason: combine_protocol::SelectionClearReason::NoSetter,
+            }))),
+            ("list", list_event(&host, 1, list(Some(7)))),
+            ("push", list_event(&host, 1, list(None))),
+            ("plugins", list_event(&host, 1, plugin_list())),
+            ("loading", list_event(&host, 1, loading)),
+            ("panel", reply_event(&host, 1, PanelReply::Panel(notes(9)))),
             (
                 "error",
                 reply_event(
                     &host,
+                    1,
                     PanelReply::Error {
                         request: RequestId(10),
                         code: ErrorCode::UnknownPanel,
@@ -1520,6 +1760,7 @@ mod tests {
                 "closed",
                 reply_event(
                     &host,
+                    1,
                     PanelReply::Closed(PanelClosed {
                         request: RequestId(11),
                         space: "/work".to_string(),
@@ -1531,6 +1772,7 @@ mod tests {
                 "pinned",
                 reply_event(
                     &host,
+                    1,
                     PanelReply::Pinned(PanelPinned {
                         request: RequestId(12),
                         space: "/work".to_string(),
@@ -1542,6 +1784,7 @@ mod tests {
                 "reopened",
                 reply_event(
                     &host,
+                    1,
                     PanelReply::Reopened(PanelReopened {
                         request: RequestId(13),
                         space: "/work".to_string(),
@@ -1551,16 +1794,17 @@ mod tests {
             ),
             (
                 "result",
-                reply_event(&host, PanelReply::Result(pulled_result())),
+                reply_event(&host, 1, PanelReply::Result(pulled_result())),
             ),
             (
                 "kindResult",
-                reply_event(&host, PanelReply::Result(kind_result())),
+                reply_event(&host, 1, PanelReply::Result(kind_result())),
             ),
             (
                 "kind",
                 reply_event(
                     &host,
+                    1,
                     PanelReply::Kind(Kind {
                         request: RequestId(1),
                         hash: "ef".repeat(32),
@@ -1576,6 +1820,7 @@ mod tests {
                 "kindError",
                 reply_event(
                     &host,
+                    1,
                     PanelReply::Error {
                         request: RequestId(21),
                         code: ErrorCode::InvalidRequest,
@@ -1585,12 +1830,13 @@ mod tests {
             ),
             (
                 "manifest",
-                reply_event(&host, PanelReply::Manifest(pulled_manifest())),
+                reply_event(&host, 1, PanelReply::Manifest(pulled_manifest())),
             ),
             (
                 "approved",
                 reply_event(
                     &host,
+                    1,
                     PanelReply::Approved(PanelApproved {
                         request: RequestId(16),
                         space: "/work".to_string(),
@@ -1603,6 +1849,7 @@ mod tests {
                 "created",
                 reply_event(
                     &host,
+                    1,
                     PanelReply::Created(PanelCreated {
                         request: RequestId(18),
                         space: "/work".to_string(),
@@ -1614,6 +1861,7 @@ mod tests {
                 "settingSaved",
                 reply_event(
                     &host,
+                    1,
                     PanelReply::SettingSaved(SettingSaved {
                         request: RequestId(19),
                         space: "/work".to_string(),
@@ -1626,6 +1874,7 @@ mod tests {
                 "append",
                 append_event(
                     &host,
+                    1,
                     PanelResultAppend {
                         space: "/work".to_string(),
                         panel: "log".to_string(),
@@ -1640,7 +1889,7 @@ mod tests {
                 ),
             ),
             ("spacePlugins", space_plugins_event(&host, space_plugins())),
-            ("disconnected", reply_event(&host, PanelReply::Disconnected)),
+            ("disconnected", reply_event(&host, 1, PanelReply::Disconnected)),
         ];
         for (name, event) in events {
             assert_eq!(
@@ -1672,6 +1921,11 @@ mod tests {
                 "push",
                 "reopened",
                 "result",
+                "selectionApplied",
+                "selectionCleared",
+                "selectionIgnored",
+                "selectionRefused",
+                "selectionUnavailable",
                 "settingSaved",
                 "spacePlugins"
             ]
@@ -1701,6 +1955,7 @@ mod tests {
         panel.result = Some(Box::new(ResultJson::new(text.clone()).expect("result")));
         let event = serde_json::to_value(reply_event(
             &HostId("h".to_string()),
+            1,
             PanelReply::Panel(panel),
         ))
         .expect("json");
@@ -1711,6 +1966,7 @@ mod tests {
         result.result = ResultJson::new(text).expect("result");
         let event = serde_json::to_value(reply_event(
             &HostId("h".to_string()),
+            1,
             PanelReply::Result(result),
         ))
         .expect("json");
@@ -1726,7 +1982,7 @@ mod tests {
             lines_dropped: 0,
         };
         let event =
-            serde_json::to_value(append_event(&HostId("h".to_string()), append)).expect("json");
+            serde_json::to_value(append_event(&HostId("h".to_string()), 1, append)).expect("json");
         assert_eq!(event["recordBytes"], json!(lens));
         assert!(event.get("envelopeBytes").is_none());
     }
@@ -1735,6 +1991,7 @@ mod tests {
     fn a_panel_with_no_result_carries_no_record_bytes() {
         let event = serde_json::to_value(reply_event(
             &HostId("h".to_string()),
+            1,
             PanelReply::Panel(notes(9)),
         ))
         .expect("json");
@@ -1839,7 +2096,7 @@ mod tests {
                 column: None,
                 snippet: None,
             });
-            let event = serde_json::to_value(list_event(&HostId("h".to_string()), panels))
+            let event = serde_json::to_value(list_event(&HostId("h".to_string()), 1, panels))
                 .expect("the event is JSON");
             event["list"]["panels"][0]["error"]["message"]
                 .as_str()

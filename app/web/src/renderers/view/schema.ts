@@ -47,14 +47,15 @@ function members(
   return new Map(entries);
 }
 
+const TOOLTIP = ['tooltip', member('binding')] as const;
 const ON = ['on', member('on')] as const;
 const EMPTY = ['empty', member('empty')] as const;
 const ITEMS = ['items', member('pointer', 'in_item')] as const;
 const PAGING = ['paging', member('paging')] as const;
 
 export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
-  ['stack', { members: members([['children', member('nodes', true)], ON, EMPTY]) }],
-  ['row', { members: members([['children', member('nodes', true)], ON, EMPTY]) }],
+  ['stack', { members: members([['children', member('nodes', true)], TOOLTIP, ON, EMPTY]) }],
+  ['row', { members: members([['children', member('nodes', true)], TOOLTIP, ON, EMPTY]) }],
   [
     'section',
     {
@@ -62,32 +63,39 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
         ['title', member('binding', true)],
         ['children', member('nodes', true)],
         ['collapsible', member('boolean')],
+        TOOLTIP,
         ON,
         EMPTY,
       ]),
     },
   ],
-  ['empty', { members: members([['text', member('text', true)]]) }],
+  ['empty', { members: members([['text', member('text', true)], TOOLTIP]) }],
   [
     'list',
     {
-      members: members([['item', member('node', true)], ITEMS, PAGING, ON, EMPTY]),
+      members: members([['item', member('node', true)], ITEMS, PAGING, TOOLTIP, ON, EMPTY]),
       itemTemplate: 'item',
     },
   ],
   [
     'table',
     {
-      members: members([['columns', member('columns', true)], ITEMS, PAGING, ON, EMPTY]),
+      members: members([['columns', member('columns', true)], ITEMS, PAGING, TOOLTIP, ON, EMPTY]),
       itemTemplate: 'columns',
     },
   ],
-  ['fields', { members: members([['fields', member('fields', true)], ON, EMPTY]) }],
-  ['markdown', { members: members([['value', member('binding', true)], ON, EMPTY]) }],
+  ['fields', { members: members([['fields', member('fields', true)], TOOLTIP, ON, EMPTY]) }],
+  ['markdown', { members: members([['value', member('binding', true)], TOOLTIP, ON, EMPTY]) }],
   [
     'text',
     {
-      members: members([['value', member('binding', true)], ['tone', member('tone')], ON, EMPTY]),
+      members: members([
+        ['value', member('binding', true)],
+        ['tone', member('tone')],
+        TOOLTIP,
+        ON,
+        EMPTY,
+      ]),
     },
   ],
   [
@@ -97,18 +105,20 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
         ['value', member('binding', true)],
         ['tones', member('tones')],
         ['tone', member('tone')],
+        TOOLTIP,
         ON,
         EMPTY,
       ]),
     },
   ],
-  ['chips', { members: members([['value', member('pointer', true)], ON, EMPTY]) }],
+  ['chips', { members: members([['value', member('pointer', true)], TOOLTIP, ON, EMPTY]) }],
   [
     'time',
     {
       members: members([
         ['value', member('pointer', true)],
         ['format', member('time_format')],
+        TOOLTIP,
         ON,
         EMPTY,
       ]),
@@ -120,6 +130,7 @@ export const NODES: ReadonlyMap<string, NodeSpec> = new Map<string, NodeSpec>([
       members: members([
         ['label', member('binding', true)],
         ['url', member('pointer', true)],
+        TOOLTIP,
         EMPTY,
       ]),
     },
@@ -140,7 +151,6 @@ export const UNSUPPORTED_NODES: ReadonlyMap<string, string> = new Map([
 
 /** Reserved node members, each with the feature and ticket that will take it. */
 export const RESERVED_MEMBERS: ReadonlyMap<string, string> = new Map([
-  ['tooltip', 'tooltips (V7, issue 246)'],
   ['animate', 'animations (V9, issue 248)'],
   ['timer', 'timers (V8, issue 247)'],
   ['countdown', 'countdowns (V8, issue 247)'],
@@ -244,6 +254,7 @@ export interface TextNode {
   node: 'text';
   value: string;
   tone?: Tone;
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }
@@ -252,12 +263,14 @@ export interface BadgeNode {
   value: string;
   tones?: { [text: string]: Tone };
   tone?: Tone;
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }
 export interface ChipsNode {
   node: 'chips';
   value: string;
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }
@@ -265,6 +278,7 @@ export interface TimeNode {
   node: 'time';
   value: string;
   format?: TimeFormat;
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }
@@ -272,6 +286,7 @@ export interface LinkNode {
   node: 'link';
   label: string;
   url: string;
+  tooltip?: string;
   empty?: EmptyNode;
 }
 export type Piece = TextNode | BadgeNode | ChipsNode | TimeNode | LinkNode;
@@ -279,16 +294,19 @@ export type Piece = TextNode | BadgeNode | ChipsNode | TimeNode | LinkNode;
 export interface EmptyNode {
   node: 'empty';
   text: string;
+  tooltip?: string;
 }
 export interface StackNode {
   node: 'stack';
   children: ViewNode[];
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }
 export interface RowNode {
   node: 'row';
   children: ViewNode[];
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }
@@ -297,6 +315,7 @@ export interface SectionNode {
   title: string;
   children: ViewNode[];
   collapsible?: boolean;
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }
@@ -305,6 +324,7 @@ export interface ListNode {
   item: ViewNode;
   items?: string;
   paging?: Paging;
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }
@@ -319,6 +339,7 @@ export interface TableNode {
   columns: Column[];
   items?: string;
   paging?: Paging;
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }
@@ -329,12 +350,14 @@ export interface Field {
 export interface FieldsNode {
   node: 'fields';
   fields: Field[];
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }
 export interface MarkdownNode {
   node: 'markdown';
   value: string;
+  tooltip?: string;
   on?: On;
   empty?: EmptyNode;
 }

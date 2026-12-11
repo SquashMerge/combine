@@ -24,6 +24,7 @@ import {
   REPORT_RENDER_COMMAND,
   RETRY_HOST_COMMAND,
   SAVE_SETTING_COMMAND,
+  SET_SELECTION_COMMAND,
   SEND_PROMPT_COMMAND,
   SET_CLIENT_SPACE_STATE_COMMAND,
   SET_HOST_COLLAPSED_COMMAND,
@@ -91,6 +92,7 @@ const contract = JSON.parse(
     reopenPanel: string;
     createAndPlace: string;
     saveSetting: string;
+    setSelection: string;
     sendPrompt: string;
     endSubscription: string;
     cspProbeReport: string;
@@ -138,6 +140,7 @@ it('matches the shared ipc contract fixture', () => {
   expect(REOPEN_PANEL_COMMAND).toBe(contract.commands.reopenPanel);
   expect(CREATE_AND_PLACE_COMMAND).toBe(contract.commands.createAndPlace);
   expect(SAVE_SETTING_COMMAND).toBe(contract.commands.saveSetting);
+  expect(SET_SELECTION_COMMAND).toBe(contract.commands.setSelection);
   expect(SEND_PROMPT_COMMAND).toBe(contract.commands.sendPrompt);
   expect(END_SUBSCRIPTION_COMMAND).toBe(contract.commands.endSubscription);
   expect(CSP_PROBE_REPORT_COMMAND).toBe(contract.commands.cspProbeReport);

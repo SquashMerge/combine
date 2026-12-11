@@ -95,6 +95,7 @@ fn request(body: &str) -> LoaderRequest {
     LoaderRequest {
         source: format!("export default async function load(ctx) {{ {body} }}"),
         params: "{}".to_owned(),
+        selection: None,
         allowed_cli: None,
         events: combined::ports::LoaderEvents::default(),
         may_stream: false,

@@ -355,6 +355,10 @@ describe('palette and panel header', () => {
     });
   });
 
+  it('keeps a held instance unseen but in place, so it paints and can take the focus (#311)', () => {
+    expect(declarations('.terminal-view[data-held="true"] .terminal-view__viewport')).toEqual({ opacity: '0' });
+  });
+
   it('shows the overlay chip raised', () => {
     expect(declarations('.terminal-view__overlay')).toMatchObject({
       background: 'var(--raised)',
@@ -395,7 +399,7 @@ describe('focus and opacity', () => {
     }
   });
 
-  it('uses opacity only for disabled controls, the offline tile, the stale screen and the greyed last good result', () => {
+  it('uses opacity only for disabled controls, the offline tile, the stale screen, a held instance and the greyed last good result', () => {
     const used = rules
       .filter((r) => r.declarations['opacity'] !== undefined)
       .map((r) => `${r.selector} = ${r.declarations['opacity']}`)
@@ -404,6 +408,7 @@ describe('focus and opacity', () => {
       [
         '.data-panel-content[data-greyed] = var(--disabled-opacity)',
         '.layout[data-offline] .tile = 0.85',
+        '.terminal-view[data-held="true"] .terminal-view__viewport = 0',
         '.terminal-view__viewport[data-dimmed="true"] = 0.4',
         'button:disabled, button[aria-disabled="true"] = var(--disabled-opacity)',
       ].sort(),

@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use combine_protocol::{
     ClientMessage, DroppedNotice, ErrorCode, HostId, LayoutNode, LayoutOp, LayoutSnapshot,
-    MutateLayout, PanelResultAppend, Panels, Ratio, RequestId, SpacePlugins, SplitDirection,
-    UnwatchLayout, WatchLayout,
+    MutateLayout, Ratio, RequestId, SpacePlugins, SplitDirection, UnwatchLayout, WatchLayout,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime, State, Wry};
@@ -14,7 +13,7 @@ use tauri::{AppHandle, Emitter, Runtime, State, Wry};
 use super::{panels, terminal_actions};
 use crate::hosts::model::DecimalU64;
 use crate::hosts::outbound::{Outbound, RequestKind};
-use crate::hosts::panels::PanelReply;
+use crate::hosts::panels::SessionPanels;
 use crate::hosts::service::HostsService;
 use crate::hosts::session::LayoutSink;
 use crate::hosts::terminal_actions::TerminalActionReply;
@@ -255,24 +254,19 @@ impl<R: Runtime> LayoutSink for TauriLayoutSink<R> {
         self.emit(disconnected_event(host_id));
     }
 
-    fn panels(&self, host_id: &HostId, panels: Panels) {
-        panels::emit(&self.0, panels::list_event(host_id, panels));
+    fn session_panels(&self, host_id: &HostId, native_session: u64, event: SessionPanels) {
+        panels::emit(
+            &self.0,
+            panels::session_event(host_id, native_session, event),
+        );
     }
 
     fn space_plugins(&self, host_id: &HostId, plugins: SpacePlugins) {
         panels::emit(&self.0, panels::space_plugins_event(host_id, plugins));
     }
 
-    fn panel_reply(&self, host_id: &HostId, reply: PanelReply) {
-        panels::emit(&self.0, panels::reply_event(host_id, reply));
-    }
-
     fn terminal_action_reply(&self, host_id: &HostId, reply: TerminalActionReply) {
         terminal_actions::emit(&self.0, terminal_actions::reply_event(host_id, reply));
-    }
-
-    fn panel_result_append(&self, host_id: &HostId, append: &PanelResultAppend) {
-        panels::emit(&self.0, panels::append_event(host_id, append.clone()));
     }
 }
 
@@ -627,11 +621,16 @@ mod tests {
                 records: RecordsJson::new(r#"[{"text":"tail"}]"#.to_string()).expect("records"),
                 lines_dropped: 2,
             };
-            TauriLayoutSink(app.handle().clone()).panel_result_append(&host, &append);
+            TauriLayoutSink(app.handle().clone()).session_panels(
+                &host,
+                1,
+                crate::hosts::panels::SessionPanels::Append(append.clone()),
+            );
             let payload = events
                 .recv_timeout(Duration::from_secs(5))
                 .expect("the append was emitted");
-            let expected = serde_json::to_value(panels::append_event(&host, append)).expect("json");
+            let expected =
+                serde_json::to_value(panels::append_event(&host, 1, append)).expect("json");
             assert_eq!(payload, expected);
             assert_eq!(payload["kind"], "append");
             assert_eq!(payload["resultId"], "9007199254740993");

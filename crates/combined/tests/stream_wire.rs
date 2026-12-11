@@ -41,8 +41,9 @@ const ENTRY: &str =
     r#"{"version":1,"cli":[{"label":"tail","program":"/usr/bin/tail","mode":"stream"}]}"#;
 const QUIET: Duration = Duration::from_millis(500);
 const READER_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
- "capabilities":{"cli":["tail"]},"kinds":["detail"],
- "panels":{"log":{"title":"Log","kind":"jira@1/detail","loader":"l.js"}}}"#;
+ "capabilities":{"cli":["tail"]},"kinds":["detail","choice"],
+ "panels":{"log":{"title":"Log","kind":"jira@1/detail","loader":"l.js"},
+ "choices":{"title":"Choices","kind":"jira@1/choice","loader":"choices.js"}}}"#;
 const READER_KIND: &str = r#"{"version":1,"title":"Log detail","record":"combine/log@1",
  "selection":{"reads":"picked"},"view":{}}"#;
 const KIND_LOG_PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.0.0","capabilities":{"cli":["tail"]},
@@ -208,6 +209,21 @@ impl Rig {
     fn land(&mut self, on_lines: bool) {
         self.place_and_approve();
         self.finish_with_stream(0, on_lines);
+        self.pick(WAIT, |message| match message {
+            DaemonMessage::Panels(panels)
+                if panels.panels.iter().any(|panel| {
+                    panel.id == self.panel
+                        && panel
+                            .plugin
+                            .as_ref()
+                            .is_some_and(|plugin| plugin.announcement.is_some())
+                }) =>
+            {
+                Some(())
+            }
+            _ => None,
+        })
+        .expect("the stream base was not offered");
     }
 
     fn answer(&self, request: RequestId) -> DaemonMessage {
@@ -264,6 +280,8 @@ impl Rig {
     }
 
     fn result(&mut self, result_id: u64) -> Result<PanelResult, ErrorMessage> {
+        let watch = self.request();
+        panel_support::rewatch_panels(&mut self.client, &self.space, watch.0);
         let request = self.request();
         self.client
             .send(&ClientMessage::GetPanelResult(GetPanelResult {
@@ -311,34 +329,204 @@ impl Rig {
     fn rewatch(&mut self) {
         while self.client.recv_within(Duration::from_millis(60)).is_some() {}
         let request = self.request();
-        watch_panels(&mut self.client, &self.space, request.0);
+        panel_support::rewatch_panels(&mut self.client, &self.space, request.0);
     }
 }
 
 #[test]
-fn s2_legacy_k2_log_reader_reloads_shared_stream() {
-    let mut rig = Rig::start_with_plugin(
-        &approve_all(ENTRY),
-        short_grace(),
-        &[
-            ("plugin.json", READER_PLUGIN),
-            ("l.js", LOADER),
-            ("kinds/detail.json", READER_KIND),
-        ],
+fn a_real_dependent_stream_call_publishes_only_a_snapshot_and_keeps_source_checks() {
+    use combine_protocol::{SelectionJson, SelectionReason, SetSelection};
+    use combined::adapters::fs::project_dirs::FsProjectDirs;
+    use combined::core::{SourceBroker, SourceParts};
+    use combined::ports::{CliSources, StreamRefusal};
+    use combined::testing::{FakeMonotonic, FakeSourceRunner, FakeWallClock};
+
+    let trust = Arc::new(FixedHostTrust::new());
+    trust.install(Scope::Host, &[
+        ("plugin.json", READER_PLUGIN),
+        ("l.js", r#"export default async function load(ctx) {
+            ctx.cli.stream("tail", {});
+            return [{at:"2023-11-14T22:13:20.000Z",text:ctx.state.picked}];
+        }"#),
+        ("choices.js", "export default function load() { return []; }"),
+        ("kinds/detail.json", READER_KIND),
+        ("kinds/choice.json", r#"{"version":1,"title":"Choice","record":"combine/log@1","selection":{"sets":"picked","value":"/text","schema":{"type":"string"}},"view":{}}"#),
+    ]);
+    let settings = Arc::new(FixedSettings::loaded(&approve_all(ENTRY)));
+    let commands = Arc::new(FakeSourceRunner::new());
+    let runner = Arc::new(FakeStreamRunner::new());
+    let sources = Arc::new(SourceBroker::new(SourceParts {
+        settings: settings.clone(),
+        runner: commands.clone(),
+        dirs: Arc::new(FsProjectDirs),
+        clock: Arc::new(FakeMonotonic::new(0)),
+        wall: Arc::new(FakeWallClock::new(plugin_support::finished_ms())),
+    }));
+    assert!(matches!(
+        sources.check_stream("tail", r#"{"unexpected":true}"#),
+        Err(StreamRefusal::BadArgs)
+    ));
+    let rig = PanelRig::with_config(PanelServerConfig {
+        options: wire_options(),
+        host_trust: Some(trust),
+        sources: Some(sources),
+        settings: Some(settings.clone()),
+        stream_runner: Some(runner.clone()),
+        stream_limits: Some(short_grace()),
+        ..PanelServerConfig::default()
+    });
+    rig.spawn_terminal();
+    let mut mcp = McpWire::open(&rig, cwd_caller(&rig), Era::Legacy);
+    mcp.wait_loaded();
+    for (id, plugin) in [("choices", "jira@1/choices"), ("detail", "jira@1/log")] {
+        let created = mcp.tool("create_panel", json!({"id":id,"plugin":plugin}));
+        assert!(!created.is_error, "{created:?}");
+    }
+    let mut client = rig.client();
+    watch_panels(&mut client, &rig.space, 1);
+    client.send(&ClientMessage::SetSelection(SetSelection {
+        request: RequestId(2),
+        space: rig.space.0.clone(),
+        key: "picked".to_owned(),
+        value: SelectionJson::new(r#""held""#.to_owned()).unwrap(),
+        reason: SelectionReason::Gesture,
+        expected: None,
+    }));
+    let mut offered = None;
+    let mut last_panels = None;
+    let ready = wait_until(WAIT, || {
+        let (_, panels) = panel_support::rewatch_panels(&mut client, &rig.space, 3);
+        offered = panels
+            .panels
+            .iter()
+            .find(|panel| panel.id == "detail")
+            .and_then(|panel| panel.plugin.as_ref()?.announcement.clone());
+        last_panels = Some(panels);
+        offered.is_some()
+    });
+    assert!(
+        ready,
+        "the dependent stream snapshot did not publish: {last_panels:?}"
     );
+    let offered = offered.unwrap();
+    assert!(offered.fresh_publication);
+    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request: RequestId(4),
+        space: rig.space.0.clone(),
+        panel: "detail".to_owned(),
+        result_id: offered.result_id,
+    }));
+    let result = loop {
+        if let DaemonMessage::PanelResult(result) = client.recv() {
+            if result.request == RequestId(4) {
+                break result;
+            }
+        }
+    };
+    assert_eq!((result.appended, result.lines_dropped), (0, 0));
+    let body: Value = serde_json::from_str(result.result.as_str()).unwrap();
+    assert_eq!(body.as_array().unwrap()[0]["text"], "held");
+    assert!(
+        runner.starts().is_empty(),
+        "a dependent stream request must not start a process"
+    );
+    assert_eq!(commands.starts(), 0);
+    client.send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    while client.recv_within(QUIET).is_some() {}
+    let (_, panels) = panel_support::rewatch_panels(&mut client, &rig.space, 5);
+    let after = panels
+        .panels
+        .iter()
+        .find(|panel| panel.id == "detail")
+        .unwrap()
+        .plugin
+        .as_ref()
+        .unwrap()
+        .announcement
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        after.result_id, offered.result_id,
+        "rewatching cannot reload a nonexistent dependent ring"
+    );
+    assert!(runner.starts().is_empty());
+    for era in [Era::Legacy, Era::Modern] {
+        let mut explicit = McpWire::open(&rig, cwd_caller(&rig), era);
+        let args =
+            json!({"panel":"detail","input":{"state":{"picked":"explicit"},"last":"picked"}});
+        let refreshed = explicit.tool("refresh_panel", args.clone());
+        assert!(!refreshed.is_error, "{refreshed:?}");
+        let mut result_id = None;
+        assert!(wait_until(WAIT, || {
+            let status = explicit.tool("panel_status", args.clone());
+            assert_eq!(status.body["run"]["stream"], Value::Null);
+            assert_eq!(status.body["run"]["dropped"], 0);
+            result_id = status.body["run"]["last_good"]["result_id"]
+                .as_str()
+                .map(str::to_owned);
+            status.body["run"]["last"]["generation"] == refreshed.body["generation"]
+                && status.body["run"]["last"]["outcome"] == "ok"
+                && result_id.is_some()
+        }));
+        assert_ne!(result_id.unwrap(), offered.result_id.to_string());
+        let (_, panels) = panel_support::rewatch_panels(&mut client, &rig.space, 8);
+        let client_result = panels
+            .panels
+            .iter()
+            .find(|panel| panel.id == "detail")
+            .and_then(|panel| panel.plugin.as_ref()?.announcement.as_ref())
+            .unwrap();
+        assert_eq!(client_result.result_id, offered.result_id);
+        assert!(
+            runner.starts().is_empty(),
+            "explicit streaming loads are snapshots too"
+        );
+        assert_eq!(commands.starts(), 0);
+    }
+    settings.set_text(ENTRY).unwrap();
+    client.send(&ClientMessage::SetSelection(SetSelection {
+        request: RequestId(6),
+        space: rig.space.0.clone(),
+        key: "picked".to_owned(),
+        value: SelectionJson::new(r#""changed""#.to_owned()).unwrap(),
+        reason: SelectionReason::Gesture,
+        expected: None,
+    }));
+    assert!(
+        wait_until(WAIT, || {
+            let (_, panels) = panel_support::rewatch_panels(&mut client, &rig.space, 7);
+            panels
+                .panels
+                .iter()
+                .find(|panel| panel.id == "detail")
+                .and_then(|panel| panel.error.as_ref())
+                .is_some_and(|error| error.code == "not_approved")
+        }),
+        "the real dependent loader still observes source approval refusals"
+    );
+    assert!(runner.starts().is_empty());
+}
+
+#[test]
+fn a_shared_stream_is_retired_when_its_panel_becomes_dependent() {
+    let mut rig = Rig::approved();
     rig.land(false);
     assert!(rig.runner.wait_for_starts(1));
-    rig.unwatch_until_stopped(1);
+    while rig.client.recv_within(Duration::from_millis(60)).is_some() {}
+    rig.trust.install(Scope::Host, &[
+        ("plugin.json", READER_PLUGIN), ("l.js", LOADER),
+        ("choices.js", LOADER), ("kinds/detail.json", READER_KIND),
+        ("kinds/choice.json", r#"{"version":1,"title":"Choice","record":"combine/log@1","selection":{"sets":"picked","value":"/text","schema":{"type":"string"}},"view":{}}"#),
+    ]);
+    assert!(rig.cancelled(1));
+    while rig.client.recv_within(Duration::from_millis(60)).is_some() {}
+    rig.feed("a retired stream generation");
+    assert!(rig.next_append(QUIET).is_none());
     rig.rewatch();
-    assert!(
-        rig.engine.wait_for_runs(2),
-        "rewatching the K2 reader must reload without S1"
-    );
-    rig.finish_with_stream(1, false);
-    assert!(
-        rig.runner.wait_for_starts(2),
-        "the shared stream restarts from the reload"
-    );
+    assert_eq!(rig.runner.starts().len(), 1);
+    let status = rig.mcp.tool("panel_status", json!({"panel":rig.panel}));
+    assert_eq!(status.body["run"]["stream"], Value::Null);
+    assert_eq!(status.body["run"]["last_good"], Value::Null);
 }
 
 fn count(append: &PanelResultAppend) -> u64 {
@@ -965,6 +1153,22 @@ fn panel_status_shows_where_the_stream_stands() {
     assert_eq!(running["retry_in_ms"], Value::Null);
     assert_eq!(running["lines_dropped"], 0);
     assert_eq!(running.as_object().unwrap().len(), 6, "{running}");
+    let runs = rig.engine.runs();
+    let refused = rig.mcp.tool(
+        "refresh_panel",
+        json!({
+            "panel":rig.panel.clone(), "input":{"state":{"picked":"not followed"}}
+        }),
+    );
+    assert_eq!(
+        refused.body["error"],
+        json!({
+            "code":"invalid_field", "field":"input",
+            "message":"invalid followed input for this panel"
+        })
+    );
+    assert_eq!(stream_status(&mut rig, |_| true), running);
+    assert_eq!(rig.engine.runs(), runs);
 
     // A step of the wall clock doesn't move the start.
     rig.rig.wall.advance(3_600_000);

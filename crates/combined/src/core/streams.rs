@@ -1072,6 +1072,7 @@ impl Streams {
                     request: LoaderRequest {
                         source: entry.inputs.source.to_string(),
                         params: entry.inputs.params.to_string(),
+                        selection: None,
                         allowed_cli: Some(Vec::new()),
                         events: LoaderEvents::default(),
                         may_stream: false,

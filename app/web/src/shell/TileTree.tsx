@@ -24,7 +24,7 @@ import { MarkedTextView } from '../panels/MarkedTextView';
 import type { FocusRequest } from '../panels/focusRequest';
 import { goneMarked } from '../panels/panelText';
 import { TerminalPanel } from '../panels/TerminalPanel';
-import { DataPanel } from '../panels/DataPanel';
+import { DataPanel, type DataPanelProps } from '../panels/DataPanel';
 import { ViewPanel } from '../panels/ViewPanel';
 import type { XtermAdapterFactory } from '../renderers/terminal/adapter';
 import type { CloseOpener } from './closeQuestion';
@@ -85,6 +85,7 @@ interface TileTreeProps {
   storedTable?: (panel: string) => unknown;
   /** Stores a table panel's view state for the space, or removes it with null. */
   onTableView?: (space: SpaceKey, panel: string, value: JsonObject | null) => void;
+  viewSelection?: DataPanelProps['viewSelection'];
   /** Panels with a close or pin in flight. */
   busyPanels?: ReadonlySet<string>;
   /** Why the tree is the last layout seen, if it is; its edit controls are disabled. */
@@ -306,6 +307,7 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
     onReviewApprove,
     storedTable,
     onTableView,
+    viewSelection,
     busyPanels,
     offline = null,
     readOnly,
@@ -495,6 +497,8 @@ function Node({ node, closable, openTabs, ...rest }: NodeProps) {
               <DataPanel
                 key={key}
                 {...common}
+                {...(panels?.nativeSession === undefined ? {} : { nativeSession: panels.nativeSession })}
+                {...(viewSelection === undefined ? {} : { viewSelection })}
                 {...(onReviewApprove === undefined ? {} : { onReviewApprove })}
                 {...(storedTable === undefined ? {} : { storedTable: storedTable(active) })}
                 {...(onTableView === undefined

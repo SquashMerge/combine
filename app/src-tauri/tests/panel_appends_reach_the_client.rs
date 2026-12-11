@@ -131,6 +131,7 @@ fn appended_lines_of_a_streaming_panel_reach_the_client_through_the_service() {
         labels: Default::default(),
         cols: 80,
         rows: 24,
+        group: None,
     };
     futures::executor::block_on(TerminalBackend::spawn(&*backend, spec)).expect("seed a terminal");
     let space = SpaceId(work.to_string_lossy().into_owned());

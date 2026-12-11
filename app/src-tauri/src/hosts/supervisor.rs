@@ -132,6 +132,20 @@ impl Clock for SystemClock {
 }
 
 pub trait HostEvents: Send + Sync {
+    fn session_panels(
+        &self,
+        host_id: &HostId,
+        _native_session: u64,
+        event: super::panels::SessionPanels,
+    ) {
+        use super::panels::SessionPanels;
+        match event {
+            SessionPanels::List(list) => self.panels(host_id, list),
+            SessionPanels::Reply(reply) => self.panel_reply(host_id, reply),
+            SessionPanels::Append(append) => self.panel_result_append(host_id, &append),
+            SessionPanels::SelectionReply { .. } | SessionPanels::SelectionCleared(_) => {}
+        }
+    }
     fn connection(&self, name: &str, state: ConnectionState);
     fn host_id(&self, name: &str, host_id: &HostId);
     /// The seam S4 uses to publish a host's spaces.

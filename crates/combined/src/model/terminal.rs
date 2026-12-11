@@ -49,6 +49,19 @@ pub struct TermGroup {
     pub tab_name: Option<String>,
 }
 
+/// The longest group key a terminal can carry; a longer one counts as none.
+pub const GROUP_KEY_MAX_BYTES: usize = 1024;
+
+impl TermGroup {
+    /// Whether `key` can name a group: at most [`GROUP_KEY_MAX_BYTES`] and not blank (only
+    /// whitespace and control characters). Keys are untrusted text: one that fails is never
+    /// grouped by, and never written onto a new terminal.
+    pub fn usable_key(key: &str) -> bool {
+        key.len() <= GROUP_KEY_MAX_BYTES
+            && key.chars().any(|c| !c.is_whitespace() && !c.is_control())
+    }
+}
+
 /// The longest foreground folder a terminal keeps; a longer one counts as none.
 pub const FOREGROUND_CWD_MAX_BYTES: usize = 4096;
 
@@ -86,6 +99,11 @@ pub struct SpawnSpec {
     pub labels: BTreeMap<String, String>,
     pub cols: u16,
     pub rows: u16,
+    /// The group to start the terminal in: the key of a terminal manager's group, so the
+    /// manager shows the new terminal with the group's others. `None` starts it in no group.
+    /// The backend's adapter writes it the way its manager reads groups; a key
+    /// [`TermGroup::usable_key`] refuses is never written.
+    pub group: Option<String>,
 }
 
 /// A change after `watch()` was called.

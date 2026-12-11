@@ -1,9 +1,30 @@
 //! Where a host's panel replies go, including refusals and the end of a session.
 
+use super::outbound::PendingSelection;
 use combine_protocol::{
     ErrorCode, ExecutionManifest, Kind, Panel, PanelApproved, PanelClosed, PanelCreated,
-    PanelPinned, PanelReopened, PanelResult, RequestId, SettingSaved,
+    PanelPinned, PanelReopened, PanelResult, RequestId, SelectionCleared, SelectionSetOutcome,
+    SettingSaved,
 };
+
+/// Ordered, registration-scoped panel traffic, independent of the currently watched space.
+#[derive(Debug, Clone)]
+pub enum SessionPanels {
+    List(combine_protocol::Panels),
+    Reply(PanelReply),
+    Append(combine_protocol::PanelResultAppend),
+    SelectionReply {
+        pending: PendingSelection,
+        outcome: SelectionOutcome,
+    },
+    SelectionCleared(SelectionCleared),
+}
+
+#[derive(Debug, Clone)]
+pub enum SelectionOutcome {
+    Semantic(SelectionSetOutcome),
+    Unavailable { code: ErrorCode, message: String },
+}
 
 /// One thing a host's daemon said about a panel request, or the end of the session that could
 /// still answer one.

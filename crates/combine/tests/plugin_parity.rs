@@ -1865,6 +1865,8 @@ fn event_rows() -> Vec<EventRow> {
     let ob = || json!({ "type": "object" });
     vec![
         event_ok("an exact built-in", json!([{ "topic": "agent.status" }])),
+        event_ok("issue.selected built-in", json!([{ "topic": "issue.selected" }])),
+        event_ok("pull_request.selected built-in", json!([{ "topic": "pull_request.selected" }])),
         event_ok("agent.*", json!([{ "topic": "agent.*" }])),
         event_ok("terminal.*", json!([{ "topic": "terminal.*" }])),
         event_ok("panel.*", json!([{ "topic": "panel.*" }])),
@@ -1945,8 +1947,6 @@ fn event_rows() -> Vec<EventRow> {
         event_no("an exact name cut short", json!([{ "topic": "terminal.cr" }]), names_none(0)),
         event_no("foo.bar", json!([{ "topic": "foo.bar" }]), names_none(0)),
         event_no("space.*", json!([{ "topic": "space.*" }]), names_none(0)),
-        event_no("issue.selected is not registered", json!([{ "topic": "issue.selected" }]), names_none(0)),
-        event_no("pull_request.selected is not registered", json!([{ "topic": "pull_request.selected" }]), names_none(0)),
         event_no("plugin/x/y", json!([{ "topic": "plugin/x/y" }]), names_none(0)),
         event_no("foo/*", json!([{ "topic": "foo/*" }]), names_none(0)),
         event_no("a built-in name with a tail", json!([{ "topic": "agent.status.x.*" }]), names_none(0)),
@@ -2056,7 +2056,7 @@ fn both_know_every_built_in_topic() {
         .collect();
     assert_eq!(
         names.len(),
-        16,
+        18,
         "a topic added to the daemon needs the CLI's copy"
     );
     for name in names {

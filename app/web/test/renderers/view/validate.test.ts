@@ -51,6 +51,7 @@ describe('view-check fixtures', () => {
       'empty-view',
       'reserved-timer-gesture',
       'items-required-in-item-template',
+      'valid-tooltip',
     ]) {
       expect(stems).toContain(stem);
     }
@@ -162,8 +163,8 @@ describe('error classes', () => {
     ],
     [
       'reserved member',
-      { ...LEAF, tooltip: 'x' },
-      [err('/tooltip', 'is reserved for tooltips (V7, issue 246)')],
+      { ...LEAF, animate: {} },
+      [err('/animate', 'is reserved for animations (V9, issue 248)')],
     ],
     [
       'reserved action',
@@ -347,7 +348,6 @@ describe('gesture-only matrix', () => {
 describe('reserved', () => {
   it.each([
     ['animate', { enter: 'fade' }, 'animations (V9, issue 248)'],
-    ['tooltip', '{/t}', 'tooltips (V7, issue 246)'],
     ['timer', { every_ms: 1000 }, 'timers (V8, issue 247)'],
     ['countdown', { until: '/due' }, 'countdowns (V8, issue 247)'],
   ])('refuses the member %s and ignores its content', (member, content, what) => {

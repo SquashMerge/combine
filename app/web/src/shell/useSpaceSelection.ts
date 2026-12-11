@@ -1,0 +1,391 @@
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import type { PanelPort } from '../ipc/port';
+import { storedSpaceState, type ClientState } from '../model/clientState';
+import { compareDecimalU64, type DecimalU64, type HostId } from '../model/ids';
+import type { PanelList, PanelsEvent, SelectionMutation, SelectionReply } from '../model/panels';
+import { spaceKeyId, type SpaceKey } from '../model/space';
+import type { DataPanelProps, ViewSelectionChange } from '../panels/DataPanel';
+import type { SelectionIntakeResult } from '../panels/viewActionDispatcher';
+import { resolvePointer } from '../renderers/view/binder';
+import { sameSelectionValue } from '../renderers/view/collectionKeys';
+import type { SelectionValue } from '../renderers/view/viewInteraction';
+import type { SelectionLifecycle } from './useSpaceLayout';
+
+const SETTLEMENT_MS = 15_000;
+const WATCH_REJECTION = "the connection isn't watching that space";
+const READY_REJECTION = "the space's selection bindings are still loading; try again";
+
+interface Intent {
+  key: string;
+  valueJson: string | null;
+  reason: SelectionMutation['reason'];
+  version: number;
+  clearEpoch: number;
+  panel?: string;
+  expectedJson?: string;
+  applicable: () => boolean;
+  afterAuthority?: number;
+}
+
+interface SpaceSession {
+  space: SpaceKey;
+  nativeSession: DecimalU64;
+  authority: number | null;
+  revision: number;
+  restored: boolean;
+  queue: Intent[];
+  flight: { intent: Intent; mutation: string; authority: number; timer: ReturnType<typeof setTimeout> } | null;
+  values: Map<string, string>;
+  versions: Map<string, number>;
+  clears: Map<string, number>;
+  owners: Map<string, { panel: string; version: number }>;
+  consumed: Set<string>;
+}
+
+interface SelectionPorts {
+  port: PanelPort | undefined;
+  states: RefObject<ReadonlyMap<HostId, ClientState>>;
+  save(space: SpaceKey, key: string, value: string | null): void;
+  changed(): void;
+  dropped(): void;
+}
+
+/** Registration-scoped intent, not optimistic state. Only replies and live clears reach disk. */
+class SpaceSelections implements SelectionLifecycle {
+  private readonly sessions = new Map<string, DecimalU64>();
+  private readonly retired = new Map<string, DecimalU64>();
+  private readonly spaces = new Map<string, SpaceSession>();
+  private nextMutation = 0;
+  private watched: SpaceKey | null = null;
+
+  constructor(private readonly ports: () => SelectionPorts) {}
+
+  private saved(space: SpaceKey): Readonly<Record<string, string>> | undefined {
+    const host = this.ports().states.current.get(space.hostId);
+    return host === undefined ? undefined : storedSpaceState(host, space.path)?.selectionState ?? {};
+  }
+
+  private retire(hostId: string): void {
+    for (const [id, state] of this.spaces) {
+      if (state.space.hostId !== hostId) continue;
+      if (state.flight !== null) clearTimeout(state.flight.timer);
+      for (const intent of state.queue) this.deferred.delete(intent);
+      if (state.flight !== null) this.deferred.delete(state.flight.intent);
+      this.spaces.delete(id);
+    }
+  }
+
+  private live(hostId: string, nativeSession: DecimalU64): boolean {
+    const retired = this.retired.get(hostId);
+    const current = this.sessions.get(hostId);
+    if ((retired !== undefined && compareDecimalU64(nativeSession, retired) <= 0)
+        || (current !== undefined && compareDecimalU64(nativeSession, current) < 0)) return false;
+    if (current !== nativeSession) {
+      this.retire(hostId);
+      this.sessions.set(hostId, nativeSession);
+    }
+    return true;
+  }
+
+  private get(space: SpaceKey, nativeSession: DecimalU64): SpaceSession {
+    const id = spaceKeyId(space);
+    let state = this.spaces.get(id);
+    if (state === undefined) {
+      state = {
+        space, nativeSession, authority: null, revision: 0, restored: false,
+        queue: [], flight: null, values: new Map(), versions: new Map(), clears: new Map(),
+        owners: new Map(), consumed: new Set(),
+      };
+      this.spaces.set(id, state);
+    }
+    return state;
+  }
+
+  onWatch = (space: SpaceKey | null): void => {
+    if (this.watched !== null) {
+      const previous = this.spaces.get(spaceKeyId(this.watched));
+      if (previous !== undefined) previous.authority = null;
+    }
+    this.watched = space;
+  };
+
+  onAuthority = (space: SpaceKey, nativeSession: DecimalU64, list: PanelList | null): void => {
+    if (!this.live(space.hostId, nativeSession)) return;
+    const state = this.get(space, nativeSession);
+    state.authority = list === null ? null : ++state.revision;
+    this.drain(state);
+    this.ports().changed();
+  };
+
+  onEvent = (event: PanelsEvent): void => {
+    if (!('nativeSession' in event)) return;
+    if (event.kind === 'selection_reply') {
+      if (this.sessions.get(event.hostId) === event.nativeSession) this.reply(event);
+      return;
+    }
+    if (!this.live(event.hostId, event.nativeSession)) return;
+    if (event.kind === 'disconnected') {
+      this.retired.set(event.hostId, event.nativeSession);
+      this.retire(event.hostId);
+      this.ports().changed();
+    } else if (event.kind === 'selection_cleared') {
+      const space = { hostId: event.hostId as HostId, path: event.space };
+      const state = this.get(space, event.nativeSession);
+      state.clears.set(event.key, (state.clears.get(event.key) ?? 0) + 1);
+      state.versions.set(event.key, (state.versions.get(event.key) ?? 0) + 1);
+      state.values.delete(event.key);
+      state.owners.delete(event.key);
+      state.queue = state.queue.filter((intent) => {
+        if (intent.key !== event.key) return true;
+        this.deferred.delete(intent);
+        return false;
+      });
+      this.ports().save(space, event.key, null);
+      this.ports().changed();
+    }
+  };
+
+  loaded = (): void => {
+    for (const state of this.spaces.values()) this.drain(state);
+  };
+
+  dispose = (): void => {
+    for (const state of this.spaces.values()) {
+      if (state.flight !== null) clearTimeout(state.flight.timer);
+    }
+    this.spaces.clear();
+    this.sessions.clear();
+    this.deferred.clear();
+  };
+
+  private applicable(state: SpaceSession, intent: Intent): boolean {
+    return this.spaces.get(spaceKeyId(state.space)) === state
+      && (state.clears.get(intent.key) ?? 0) === intent.clearEpoch && intent.applicable();
+  }
+
+  private drain(state: SpaceSession): void {
+    const { port } = this.ports();
+    if (port === undefined || state.authority === null || state.flight !== null) return;
+    const saved = this.saved(state.space);
+    if (saved === undefined) return;
+    if (!state.restored) {
+      state.restored = true;
+      const restores = Object.keys(saved).sort().map((key): Intent => {
+        const valueJson = saved[key]!;
+        return {
+          key, valueJson, reason: 'restore', version: state.versions.get(key) ?? 0,
+          clearEpoch: state.clears.get(key) ?? 0,
+          applicable: () => this.saved(state.space)?.[key] === valueJson,
+        };
+      });
+      state.queue.unshift(...restores);
+    }
+    while (state.queue.length > 0) {
+      const intent = state.queue[0]!;
+      if (!this.applicable(state, intent)) {
+        state.queue.shift();
+        this.deferred.delete(intent);
+        continue;
+      }
+      if (intent.afterAuthority !== undefined && state.authority <= intent.afterAuthority) return;
+      state.queue.shift();
+      const mutation = `selection-${++this.nextMutation}`;
+      const timer = setTimeout(() => {
+        if (state.flight?.mutation !== mutation) return;
+        state.flight = null; // Unknown application: never retry this mutation.
+        this.deferred.delete(intent);
+        this.drain(state);
+        this.ports().changed();
+      }, SETTLEMENT_MS);
+      state.flight = { intent, mutation, authority: state.authority, timer };
+      // Correlation exists before invoke, so even a synchronous native reply can settle it.
+      void port.setSelection({
+        hostId: state.space.hostId, space: state.space.path, nativeSession: state.nativeSession,
+        mutation, key: intent.key, valueJson: intent.valueJson, reason: intent.reason,
+        ...(intent.expectedJson === undefined ? {} : { expectedJson: intent.expectedJson }),
+      }).catch(() => {
+        if (state.flight?.mutation !== mutation) return;
+        clearTimeout(timer);
+        state.flight = null;
+        this.deferred.delete(intent);
+        this.drain(state);
+        this.ports().changed();
+      });
+      return;
+    }
+  }
+
+  private reply(reply: SelectionReply): void {
+    const state = this.spaces.get(spaceKeyId({ hostId: reply.hostId as HostId, path: reply.space }));
+    const flight = state?.flight;
+    if (state === undefined || flight == null || flight.mutation !== reply.mutation || flight.intent.key !== reply.key) return;
+    clearTimeout(flight.timer);
+    state.flight = null;
+    const { intent } = flight;
+    const stillApplicable = this.applicable(state, intent);
+    if (reply.outcome === 'unavailable') {
+      if (stillApplicable && reply.code === 'invalid_request'
+          && (reply.message === WATCH_REJECTION || reply.message === READY_REJECTION)) {
+        intent.afterAuthority = flight.authority;
+        state.queue.unshift(intent);
+      }
+    } else if (reply.outcome === 'refused') {
+      this.ports().dropped();
+      // A queued gesture has no acknowledged value yet. Only changed saved text or a live clear
+      // can make this restore's cleanup obsolete; an accepted gesture writes its own value later.
+      if (stillApplicable && intent.reason === 'restore') {
+        state.values.delete(intent.key);
+        state.owners.delete(intent.key);
+        this.ports().save(state.space, intent.key, null);
+      }
+    } else if ('valueJson' in reply && (state.clears.get(intent.key) ?? 0) === intent.clearEpoch) {
+      const text = reply.valueJson;
+      if (text === null) {
+        state.values.delete(intent.key);
+        state.owners.delete(intent.key);
+      } else {
+        state.values.set(intent.key, text);
+        if (reply.outcome === 'applied' && intent.reason === 'gesture' && intent.panel !== undefined) {
+          state.owners.set(intent.key, { panel: intent.panel, version: intent.version });
+        }
+      }
+      this.ports().save(state.space, intent.key, text);
+    }
+    if (reply.outcome !== 'unavailable') {
+      const deferred = this.deferred.get(intent);
+      this.deferred.delete(intent);
+      deferred?.();
+    } else if (!state.queue.includes(intent)) this.deferred.delete(intent);
+    this.drain(state);
+    this.ports().changed();
+  }
+
+  private refresh(state: SpaceSession, request: Extract<ViewSelectionChange, { reason: 'refresh' }>): void {
+    const { announcement, content } = request;
+    if (state.authority === null || !request.applicable() || announcement.freshPublication !== true || announcement.mark !== 'current'
+        || announcement.resultId !== content.resultId || announcement.descriptorHash !== content.descriptorHash) return;
+    const id = JSON.stringify([request.panelId, content.resultId]);
+    if (state.consumed.has(id)) return;
+    state.consumed.add(id);
+    // Capture at the pull's first arrival, before waiting for its paired kind. A later gesture
+    // cannot turn an old publication into absence evidence.
+    const versions = new Map(state.versions);
+    const values = new Map(state.values);
+    const owners = new Map(state.owners);
+    const pending = [state.flight?.intent, ...state.queue].filter((intent): intent is Intent =>
+      intent !== undefined && intent.reason === 'gesture');
+    void request.kind.then((kind) => {
+      if (kind === null || !request.applicable() || this.spaces.get(spaceKeyId(state.space)) !== state) return;
+      const selection = kind.selection;
+      if (selection === null || typeof selection !== 'object' || Array.isArray(selection)) return;
+      const { sets: key, value: pointer } = selection as Record<string, unknown>;
+      if (typeof key !== 'string' || typeof pointer !== 'string') return;
+      const result = content.result;
+      const paged = kind.paging !== undefined && kind.paging !== null;
+      const complete = paged
+        ? result.page != null && result.page.nextCursor === null && result.page.truncated === false
+        : result.page === undefined;
+      if (!complete || result.outcome !== 'ok' || result.errors.length !== 0
+          || announcement.errors !== 0 || announcement.recordsCapped
+          || content.appended !== '0' || content.linesDropped !== '0') return;
+      const waiting = pending.filter((intent) => intent.key === key).at(-1);
+      const version = versions.get(key) ?? 0;
+      const owner = owners.get(key);
+      const ownerVersion = waiting?.version ?? owner?.version;
+      const text = waiting === undefined ? values.get(key) : waiting.valueJson;
+      if (text === undefined || text === null || (waiting === undefined
+          ? owner?.panel !== request.panelId : waiting.panel !== request.panelId)) return;
+      let held: unknown;
+      try { held = JSON.parse(text); } catch { return; }
+      if (result.records.some((record) => {
+        try {
+          const value = resolvePointer(record, pointer);
+          return value !== null && value !== undefined && sameSelectionValue(value, held);
+        } catch { return false; }
+      })) return;
+      const applicable = (): boolean => {
+        const currentOwner = state.owners.get(key);
+        const currentText = state.values.get(key);
+        if (!request.applicable() || currentOwner?.panel !== request.panelId || currentOwner.version !== ownerVersion
+            || (state.versions.get(key) ?? 0) !== version || currentText === undefined) return false;
+        try { return sameSelectionValue(JSON.parse(currentText), held); } catch { return false; }
+      };
+      const enqueue = (): void => {
+        if (!applicable()) return;
+        const expectedJson = state.values.get(key)!;
+        state.queue.push({
+          key, valueJson: null, expectedJson, reason: 'cleared', version,
+          clearEpoch: state.clears.get(key) ?? 0,
+          applicable: () => applicable() && state.values.get(key) === expectedJson,
+        });
+        this.drain(state);
+      };
+      if (waiting === undefined) enqueue();
+      else if (state.flight?.intent === waiting || state.queue.includes(waiting)) {
+        // The candidate belongs only to the gesture already pending at arrival. Wait for its
+        // acknowledgement, without keeping a candidate for any gesture captured later.
+        this.deferred.set(waiting, enqueue);
+      } else enqueue();
+    });
+  }
+
+  private readonly deferred = new Map<Intent, () => void>();
+
+  request = (space: SpaceKey, request: ViewSelectionChange): SelectionIntakeResult => {
+    const nativeSession = this.sessions.get(space.hostId);
+    if (nativeSession === undefined || request.hostId !== space.hostId || request.space !== space.path) return 'refused';
+    const state = this.get(space, nativeSession);
+    if (request.reason === 'refresh') {
+      this.refresh(state, request);
+      return 'accepted';
+    }
+    if (request.applicable?.() === false) return 'refused';
+    const version = (state.versions.get(request.key) ?? 0) + 1;
+    state.versions.set(request.key, version);
+    state.queue.push({
+      key: request.key, valueJson: request.value === null ? null : JSON.stringify(request.value),
+      reason: 'gesture', version, panel: request.panelId,
+      clearEpoch: state.clears.get(request.key) ?? 0,
+      applicable: request.applicable ?? (() => true),
+    });
+    this.drain(state);
+    this.ports().changed();
+    return 'accepted';
+  };
+
+  view = (space: SpaceKey, session: number): NonNullable<DataPanelProps['viewSelection']> => {
+    const held = new Map<string, SelectionValue>();
+    const state = this.spaces.get(spaceKeyId(space));
+    for (const [key, text] of state?.values ?? []) {
+      try {
+        const value: unknown = JSON.parse(text);
+        if (value != null) held.set(key, value);
+      } catch { /* Invalid saved text cannot be a parsed held value. */ }
+    }
+    return {
+      scope: { hostId: space.hostId, space: space.path, session }, held,
+      requestSelection: (request) => this.request(space, request),
+    };
+  };
+}
+
+export function useSpaceSelection(
+  port: PanelPort | undefined,
+  states: ReadonlyMap<HostId, ClientState>,
+  statesRef: RefObject<ReadonlyMap<HostId, ClientState>>,
+  save: SelectionPorts['save'],
+) {
+  const [, changed] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
+  const ports = useRef<SelectionPorts>({
+    port, states: statesRef, save, changed: () => changed((n) => n + 1), dropped: () => setNotice('selection dropped'),
+  });
+  ports.current = { ...ports.current, port, states: statesRef, save };
+  const [controller] = useState(() => new SpaceSelections(() => ports.current));
+  useEffect(() => { controller.loaded(); }, [controller, states]);
+  useEffect(() => () => controller.dispose(), [controller]);
+  return useMemo(() => ({
+    onEvent: controller.onEvent, onWatch: controller.onWatch, onAuthority: controller.onAuthority,
+    view: controller.view, notice,
+  }), [controller, notice]);
+}

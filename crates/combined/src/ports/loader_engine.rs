@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::model::{json_len, EventCursor, SpaceId};
+use crate::model::{json_len, EventCursor, SelectionContext, SpaceId};
 use crate::ports::cli_sources::{SourceCatalog, StreamSpec};
 
 /// The most bytes of loader source a run takes.
@@ -125,6 +125,9 @@ pub struct LoaderRequest {
     pub source: String,
     /// `params` is the JSON text of an object.
     pub params: String,
+    /// Scheduled loads expose this snapshot as `ctx.state` and `ctx.selection`.
+    /// Standalone and `onLines` runs have no selection context.
+    pub selection: Option<SelectionContext>,
     /// The CLI source labels the run may call: `None` filters nothing, `Some` answers every
     /// other label as not approved, before the sources hear of it.
     pub allowed_cli: Option<Vec<String>>,

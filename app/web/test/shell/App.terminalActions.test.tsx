@@ -57,7 +57,6 @@ function stored(): ClientState {
         focusedTile: null,
         activeTerminal: null,
         activeTabs: {},
-        groupState: {},
       },
     },
   };

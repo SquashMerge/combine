@@ -30,6 +30,7 @@ fn request(source: &str, record_schema: Option<RecordSchema>) -> LoaderRequest {
     LoaderRequest {
         source: source.to_owned(),
         params: "{}".to_owned(),
+        selection: None,
         allowed_cli: None,
         events: LoaderEvents::default(),
         may_stream: false,

@@ -8,6 +8,7 @@ import { Markdown, useMarkdown } from './markdown';
 import type { MarkdownInput } from './markdown';
 import { isPiece, Piece } from './pieces';
 import { validateView } from './validate';
+import { useViewTooltip, useViewTooltipLayer, useViewTooltipOn } from './tooltip';
 import { useViewActions, useViewBoundary, ViewInteractionContext } from './viewEvents';
 import type { ViewInteraction } from './viewInteraction';
 import { ViewList } from './ViewList';
@@ -74,8 +75,9 @@ interface Drawing {
   markdownFailed: boolean;
 }
 
-function Empty({ text }: { text: string }) {
+function Empty({ text, tooltip }: { text: string; tooltip?: string | undefined }) {
   const ref = useViewBoundary<HTMLSpanElement>();
+  useViewTooltipOn(ref, () => tooltip ?? '');
   return <span className="combine-view__empty" ref={ref}>{text}</span>;
 }
 
@@ -91,6 +93,7 @@ function DrawNode({ node, path, drawing }: {
 }): ReactElement {
   const interaction = useContext(ViewInteractionContext);
   const site = useViewActions<HTMLElement>('on' in node ? node.on : undefined, interaction);
+  const ref = useViewTooltip<HTMLElement>(() => node.tooltip ?? '', site.ref);
   function children(nodes: readonly BoundNode[]) {
     return nodes.map((child, i) => (
       <DrawNode key={i} node={child} path={`${path}/children/${i}`} drawing={drawing} />
@@ -98,38 +101,38 @@ function DrawNode({ node, path, drawing }: {
   }
   switch (node.node) {
     case 'stack':
-      return <div className="combine-view__stack" {...site}>{children(node.children)}</div>;
+      return <div className="combine-view__stack" ref={ref} tabIndex={site.tabIndex}>{children(node.children)}</div>;
     case 'row':
-      return <div className="combine-view__row" {...site}>{children(node.children)}</div>;
+      return <div className="combine-view__row" ref={ref} tabIndex={site.tabIndex}>{children(node.children)}</div>;
     case 'section':
       return node.collapsible ? (
-        <details className="combine-view__section" open {...site}>
+        <details className="combine-view__section" open ref={ref} tabIndex={site.tabIndex}>
           <summary className="combine-view__title">{node.title}</summary>
           <div className="combine-view__stack">{children(node.children)}</div>
         </details>
       ) : (
-        <section className="combine-view__section" {...site}>
+        <section className="combine-view__section" ref={ref} tabIndex={site.tabIndex}>
           <h2 className="combine-view__title">{node.title}</h2>
           <div className="combine-view__stack">{children(node.children)}</div>
         </section>
       );
     case 'empty':
-      return <Empty text={node.text} />;
+      return <Empty text={node.text} tooltip={node.tooltip} />;
     case 'list':
       return (
-        <ViewList items={node.items} records={drawing.records} drawItem={(item, index) => (
+        <ViewList items={node.items} tooltip={node.tooltip} records={drawing.records} drawItem={(item, index) => (
           <DrawNode node={item} path={`${path}/items/${index}/item`} drawing={drawing} />
         )} />
       );
     case 'fields':
       return (
-        <dl className="combine-view__fields" {...site}>
+        <dl className="combine-view__fields" ref={ref} tabIndex={site.tabIndex}>
           {node.fields.map(({ label, value }, i) => (
             <Fragment key={i}>
               <dt>{label}</dt>
               <dd>
                 {isPiece(value) ? <Piece piece={value} />
-                  : value.node === 'empty' && <Empty text={value.text} />}
+                  : value.node === 'empty' && <Empty text={value.text} tooltip={value.tooltip} />}
               </dd>
             </Fragment>
           ))}
@@ -140,7 +143,7 @@ function DrawNode({ node, path, drawing }: {
       return interaction === undefined ? table : <ActionBoundary>{table}</ActionBoundary>;
     }
     case 'markdown':
-      return <Markdown fragment={drawing.fragments?.get(`${path}/text`)} pending={!drawing.markdownFailed} on={node.on} />;
+      return <Markdown fragment={drawing.fragments?.get(`${path}/text`)} pending={!drawing.markdownFailed} on={node.on} tooltip={node.tooltip} />;
     case 'text':
     case 'badge':
     case 'chips':
@@ -182,6 +185,7 @@ function diagnostic(error: ViewError): Diagnostic {
 export function View({
   view, records, nowMs, zone, fallback, preparing, onReadiness, onRelativeBoundary, interaction,
 }: ViewProps) {
+  useViewTooltipLayer();
   const errors = useMemo(() => validateView(view), [view]);
   const bound = useMemo(
     () => errors.length === 0 ? bindView(view, records, { now_ms: nowMs, zone }, true) : null,

@@ -130,7 +130,6 @@ describe('App', () => {
                   focusedTile: null,
                   activeTerminal: activeTerminal as TermId,
                   activeTabs: {},
-                  groupState: {},
                 },
               },
       };
@@ -229,14 +228,16 @@ describe('App', () => {
       expect(clientStatePort.writes).toHaveLength(2);
       expect(clientStatePort.writes[1]).toMatchObject({ kind: 'space', path: '/src/mimir', state: { activeTerminal: 't3' } });
       fireEvent.click(document.querySelector('[data-term-id="t4"] button') as Element);
+      // A complete replacement already in flight settles before this key's next snapshot is sent.
+      await act(async () => {});
       expect(clientStatePort.writes).toHaveLength(4);
-      expect(clientStatePort.writes[2]).toMatchObject({
+      expect(clientStatePort.writes[3]).toMatchObject({
         kind: 'space',
         hostId: HOST_B,
         path: '/src/mimir',
         state: { activeTerminal: 't4' },
       });
-      expect(clientStatePort.writes[3]).toMatchObject({ kind: 'last', selectedAtMs: '1002' });
+      expect(clientStatePort.writes[2]).toMatchObject({ kind: 'last', selectedAtMs: '1002' });
       expect(document.querySelector('[data-term-id="t4"][aria-current="true"]')).not.toBeNull();
     });
 
@@ -324,7 +325,7 @@ describe('App', () => {
               focusedTile: 'tile',
               activeTerminal: 't2' as TermId,
               activeTabs: { tile: 'p1' },
-              groupState: { keep: true },
+              selectionState: { selected_issue: '"keep"' },
             },
           },
         };
@@ -334,7 +335,7 @@ describe('App', () => {
         expect(port.writes.find((write) => write.kind === 'space')).toMatchObject({
           kind: 'space',
           path: '/src/alpha',
-          state: { focusedTile: 'tile', activeTabs: { tile: 'p1' }, groupState: { keep: true }, activeTerminal: 't1' },
+          state: { focusedTile: 'tile', activeTabs: { tile: 'p1' }, selectionState: { selected_issue: '"keep"' }, activeTerminal: 't1' },
         });
         expect(port.writes.filter((write) => write.kind === 'last')).toHaveLength(2);
       });
@@ -371,7 +372,7 @@ describe('App', () => {
         await act(async () => port.resolve(HOST_B, defaultClientState()));
         fireEvent.click(screen.getByRole('button', { name: 'alpha' }));
         await act(async () => new Promise((done) => setTimeout(done, 20)));
-        fireEvent.click(document.querySelector('[data-term-id="t1"] button') as Element);
+        fireEvent.click(document.querySelector('[data-term-id="t2"] button') as Element);
         expect((await screen.findByRole('alert')).textContent).toContain('Cannot save client state for mac: disk full');
         await act(async () => new Promise((done) => setTimeout(done, 20)));
         expect(screen.getByRole('alert').textContent).toContain('Cannot save client state for mac: disk full');

@@ -303,7 +303,7 @@ export interface BoundOn {
   disappear?: BoundVisibility;
 }
 
-export type BoundNode =
+export type BoundNode = (
   | { node: 'stack' | 'row'; children: BoundNode[]; on?: BoundOn }
   | {
       node: 'section';
@@ -320,7 +320,8 @@ export type BoundNode =
   | { node: 'text' | 'badge'; text: string; tone: Tone; on?: BoundOn }
   | { node: 'chips'; texts: string[]; on?: BoundOn }
   | { node: 'time'; format: TimeFormat; text: string; on?: BoundOn }
-  | { node: 'link'; label: string; url: string };
+  | { node: 'link'; label: string; url: string }
+) & { tooltip?: string };
 
 export interface BoundItem {
   at: string;
@@ -503,7 +504,7 @@ function formatBytes(n: number): string {
   return text + ' ' + (BYTE_UNITS[k] ?? 'B');
 }
 
-function truncateText(text: string, length: number): string {
+export function truncateText(text: string, length: number): string {
   const points = Array.from(text);
   if (points.length <= length) return text;
   return points.slice(0, length - 1).join('') + '…';
@@ -705,6 +706,17 @@ function bindOn(run: Run, ctx: Context, on: unknown): BoundOn | undefined {
   return out;
 }
 
+function bindTooltip(run: Run, ctx: Context, node: { [name: string]: unknown }): string | undefined {
+  if (member(node, 'tooltip') === undefined) return undefined;
+  const text = bindText(run, ctx, needString(node, 'tooltip'));
+  return text === '' ? undefined : text;
+}
+
+function withTooltip<T extends object>(bound: T, tooltip: string | undefined): T {
+  if (tooltip !== undefined) (bound as { tooltip?: string }).tooltip = tooltip;
+  return bound;
+}
+
 function withOn<T extends object>(bound: T, on: BoundOn | undefined): T {
   if (on !== undefined) (bound as { on?: BoundOn }).on = on;
   return bound;
@@ -780,7 +792,8 @@ function bindTime(run: Run, ctx: Context, node: { [name: string]: unknown }): Bo
         ? formatRelative(ms, run)
         : formatInstant(ms, run.inputs.zone, format === 'date');
   }
-  return withOn({ node: 'time', format, text }, bindOn(run, ctx, member(node, 'on')));
+  const tooltip = bindTooltip(run, ctx, node);
+  return withTooltip(withOn({ node: 'time', format, text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
 }
 
 function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): BoundNode {
@@ -793,41 +806,56 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
   switch (kind) {
     case 'stack':
     case 'row': {
+      const tooltip = bindTooltip(run, ctx, node);
       const on = bindOn(run, ctx, member(node, 'on'));
-      return withOn({ node: kind, children: bindChildren(run, ctx, member(node, 'children')) }, on);
+      return withTooltip(
+        withOn({ node: kind, children: bindChildren(run, ctx, member(node, 'children')) }, on),
+        tooltip,
+      );
     }
     case 'section': {
       const title = bindText(run, ctx, needString(node, 'title'));
+      const tooltip = bindTooltip(run, ctx, node);
       const on = bindOn(run, ctx, member(node, 'on'));
       const collapsible = member(node, 'collapsible');
-      return withOn(
-        {
-          node: 'section',
-          title,
-          collapsible: typeof collapsible === 'boolean' ? collapsible : DEFAULT_COLLAPSIBLE,
-          children: bindChildren(run, ctx, member(node, 'children')),
-        },
-        on,
+      return withTooltip(
+        withOn(
+          {
+            node: 'section',
+            title,
+            collapsible: typeof collapsible === 'boolean' ? collapsible : DEFAULT_COLLAPSIBLE,
+            children: bindChildren(run, ctx, member(node, 'children')),
+          },
+          on,
+        ),
+        tooltip,
       );
     }
     case 'empty':
-      return { node: 'empty', text: needString(node, 'text') };
+      return withTooltip(
+        { node: 'empty', text: needString(node, 'text') },
+        bindTooltip(run, ctx, node),
+      );
     case 'list': {
       const collected = collect(run, ctx, node);
       if (collected.length === 0) {
         const empty = bindEmpty(run, ctx, node);
         if (empty !== null) return empty;
       }
+      const tooltip = bindTooltip(run, ctx, node);
       const template = member(node, 'item');
       const on = member(node, 'on');
-      return {
-        node: 'list',
-        paging: pagingOf(node),
-        items: collected.map((entry) => {
-          const item = bindNode(run, entry.ctx, template);
-          return withOn({ at: entry.at, item }, bindOn(run, entry.ctx, on));
-        }),
-      };
+      return withTooltip(
+        {
+          node: 'list',
+          paging: pagingOf(node),
+          items: collected.map((entry) => {
+            const item = bindNode(run, entry.ctx, template);
+            return withOn({ at: entry.at, item }, bindOn(run, entry.ctx, on));
+          }),
+        },
+        tooltip,
+      );
     }
     case 'table': {
       const collected = collect(run, ctx, node);
@@ -835,44 +863,54 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
         const empty = bindEmpty(run, ctx, node);
         if (empty !== null) return empty;
       }
+      const tooltip = bindTooltip(run, ctx, node);
       const columns = needList(member(node, 'columns')).map(needObject);
       const on = member(node, 'on');
-      return {
-        node: 'table',
-        paging: pagingOf(node),
-        columns: columns.map((column) => {
-          const bound: BoundColumn = {
-            label: needString(column, 'label'),
-            filter: member(column, 'filter') === true ? true : DEFAULT_FILTER,
-          };
-          const sort = member(column, 'sort');
-          if (sort !== undefined) bound.sort = needString(column, 'sort');
-          return bound;
-        }),
-        rows: collected.map((entry) => {
-          const cells = columns.map((column) => bindNode(run, entry.ctx, member(column, 'cell')));
-          return withOn({ at: entry.at, cells }, bindOn(run, entry.ctx, on));
-        }),
-      };
+      return withTooltip(
+        {
+          node: 'table',
+          paging: pagingOf(node),
+          columns: columns.map((column) => {
+            const bound: BoundColumn = {
+              label: needString(column, 'label'),
+              filter: member(column, 'filter') === true ? true : DEFAULT_FILTER,
+            };
+            const sort = member(column, 'sort');
+            if (sort !== undefined) bound.sort = needString(column, 'sort');
+            return bound;
+          }),
+          rows: collected.map((entry) => {
+            const cells = columns.map((column) => bindNode(run, entry.ctx, member(column, 'cell')));
+            return withOn({ at: entry.at, cells }, bindOn(run, entry.ctx, on));
+          }),
+        },
+        tooltip,
+      );
     }
     case 'fields': {
+      const tooltip = bindTooltip(run, ctx, node);
       const on = bindOn(run, ctx, member(node, 'on'));
       const fields = needList(member(node, 'fields')).map((field) => {
         const f = needObject(field);
         return { label: needString(f, 'label'), value: bindNode(run, ctx, member(f, 'value')) };
       });
-      return withOn({ node: 'fields', fields }, on);
+      return withTooltip(withOn({ node: 'fields', fields }, on), tooltip);
     }
     case 'markdown': {
       const text = bindText(run, ctx, needString(node, 'value'));
-      return withOn({ node: 'markdown', text }, bindOn(run, ctx, member(node, 'on')));
+      const tooltip = bindTooltip(run, ctx, node);
+      return withTooltip(withOn({ node: 'markdown', text }, bindOn(run, ctx, member(node, 'on'))), tooltip);
     }
     case 'text': {
       const text = bindText(run, ctx, needString(node, 'value'));
       const tone = member(node, 'tone');
-      return withOn(
-        { node: 'text', text, tone: tone === undefined ? DEFAULT_TONE : (needString(node, 'tone') as Tone) },
-        bindOn(run, ctx, member(node, 'on')),
+      const tooltip = bindTooltip(run, ctx, node);
+      return withTooltip(
+        withOn(
+          { node: 'text', text, tone: tone === undefined ? DEFAULT_TONE : (needString(node, 'tone') as Tone) },
+          bindOn(run, ctx, member(node, 'on')),
+        ),
+        tooltip,
       );
     }
     case 'badge': {
@@ -884,20 +922,21 @@ function bindNode(run: Run, ctx: Context, view: unknown, isEmpty = false): Bound
         const table = needObject(tones);
         if (hasOwn.call(table, text)) tone = table[text] as Tone;
       }
-      return withOn({ node: 'badge', text, tone }, bindOn(run, ctx, member(node, 'on')));
+      const tooltip = bindTooltip(run, ctx, node);
+      return withTooltip(withOn({ node: 'badge', text, tone }, bindOn(run, ctx, member(node, 'on'))), tooltip);
     }
     case 'chips': {
       const texts = bindChips(run, ctx, needString(node, 'value'));
-      return withOn({ node: 'chips', texts }, bindOn(run, ctx, member(node, 'on')));
+      const tooltip = bindTooltip(run, ctx, node);
+      return withTooltip(withOn({ node: 'chips', texts }, bindOn(run, ctx, member(node, 'on'))), tooltip);
     }
     case 'time':
       return bindTime(run, ctx, node);
-    case 'link':
-      return {
-        node: 'link',
-        label: bindText(run, ctx, needString(node, 'label')),
-        url: pointerText(run, ctx, needString(node, 'url')),
-      };
+    case 'link': {
+      const label = bindText(run, ctx, needString(node, 'label'));
+      const url = pointerText(run, ctx, needString(node, 'url'));
+      return withTooltip({ node: 'link', label, url }, bindTooltip(run, ctx, node));
+    }
     default:
       throw badView();
   }

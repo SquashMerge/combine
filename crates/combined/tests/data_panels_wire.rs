@@ -78,6 +78,29 @@ fn dot_hash(definition: &str) -> String {
     .to_owned()
 }
 
+fn kind_on(
+    world: &World,
+    client: &mut WireClient,
+    request: u64,
+    hash: &str,
+) -> Result<combine_protocol::Kind, ErrorMessage> {
+    client.send(&ClientMessage::GetKind(GetKind {
+        request: RequestId(request),
+        hash: hash.to_owned(),
+    }));
+    world
+        .next(client, WAIT, |message| match message {
+            DaemonMessage::Kind(reply) if reply.request == RequestId(request) => {
+                Some(Ok(reply.clone()))
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(request)) => {
+                Some(Err(error.clone()))
+            }
+            _ => None,
+        })
+        .expect("the kind lookup must settle")
+}
+
 #[test]
 fn a_listed_fill_and_a_retained_result_can_name_different_definitions() {
     let mut world = World::start();
@@ -329,12 +352,14 @@ fn a_pending_kind_request_is_fenced_by_watch_identity() {
     raw.send(&[ask(26), watch(27)]);
     loop {
         match raw.recv() {
-            DaemonMessage::Kind(reply) => {
-                assert_eq!(reply.request, RequestId(26));
+            DaemonMessage::Error(error) if error.request == Some(RequestId(26)) => {
+                panic!("a same-space renewal preserves the captured read: {error:?}");
+            }
+            DaemonMessage::Kind(reply) if reply.request == RequestId(26) => {
                 assert_eq!(reply.hash, hash);
+                assert_eq!(reply.definition.as_str(), DOTS);
                 break;
             }
-            DaemonMessage::Error(error) => panic!("same watch was renewed: {error:?}"),
             _ => {}
         }
     }
@@ -899,6 +924,1510 @@ fn a_structurally_invalid_kind_on_daemon_load_keeps_the_dependents_exact_grey_re
         unreachable!()
     };
     assert_eq!(reply.definition.as_str(), DOTS);
+}
+
+fn selection_ref(id: &str) -> serde_json::Value {
+    json!({"backend":"github","site":"github.com","scope":"demo/project","id":id})
+}
+
+fn set_selection(
+    space: &SpaceId,
+    client: &mut WireClient,
+    request: u64,
+    key: &str,
+    value: serde_json::Value,
+    reason: combine_protocol::SelectionReason,
+    expected: Option<serde_json::Value>,
+) -> combine_protocol::SelectionSetOutcome {
+    let request = RequestId(request);
+    client.send(&ClientMessage::SetSelection(
+        combine_protocol::SetSelection {
+            request,
+            space: space.0.clone(),
+            key: key.to_owned(),
+            value: combine_protocol::SelectionJson::new(value.to_string()).unwrap(),
+            reason,
+            expected: expected
+                .map(|value| combine_protocol::SelectionJson::new(value.to_string()).unwrap()),
+        },
+    ));
+    let DaemonMessage::SelectionSet(reply) = message_until(
+        client,
+        |message| matches!(message, DaemonMessage::SelectionSet(reply) if reply.request == request),
+    ) else {
+        unreachable!()
+    };
+    reply.outcome
+}
+
+fn selection_snapshot(
+    space: &SpaceId,
+    client: &mut WireClient,
+    request: u64,
+) -> combine_protocol::Panels {
+    let request = RequestId(request);
+    client.send(&ClientMessage::WatchLayout(WatchLayout {
+        request,
+        space: space.0.clone(),
+    }));
+    let DaemonMessage::Panels(first) = message_until(
+        client,
+        |message| matches!(message, DaemonMessage::Panels(panels) if panels.request == Some(request)),
+    ) else {
+        unreachable!()
+    };
+    if first.error.is_none() {
+        first
+    } else {
+        let DaemonMessage::Panels(panels) = message_until(
+            client,
+            |message| matches!(message, DaemonMessage::Panels(panels) if panels.error.is_none()),
+        ) else {
+            unreachable!()
+        };
+        panels
+    }
+}
+
+fn selection_offer(
+    space: &SpaceId,
+    client: &mut WireClient,
+    request: u64,
+) -> combine_protocol::ResultAnnouncement {
+    let panels = selection_snapshot(space, client, request);
+    let offered = |panels: &combine_protocol::Panels| {
+        entry(panels, "detail")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .announcement
+            .clone()
+    };
+    offered(&panels).unwrap_or_else(|| {
+        let DaemonMessage::Panels(panels) = message_until(client, |message| match message {
+            DaemonMessage::Panels(panels) => offered(panels).is_some(),
+            _ => false,
+        }) else {
+            unreachable!()
+        };
+        offered(&panels).unwrap()
+    })
+}
+
+fn selected_pull(
+    space: &SpaceId,
+    client: &mut WireClient,
+    request: u64,
+    result_id: u64,
+) -> Result<combine_protocol::PanelResult, ErrorMessage> {
+    let request = RequestId(request);
+    client.send(&ClientMessage::GetPanelResult(GetPanelResult {
+        request,
+        space: space.0.clone(),
+        panel: "detail".to_owned(),
+        result_id,
+    }));
+    match message_until(client, |message| match message {
+        DaemonMessage::PanelResult(result) => result.request == request,
+        DaemonMessage::Error(error) => error.request == Some(request),
+        _ => false,
+    }) {
+        DaemonMessage::PanelResult(result) => Ok(result),
+        DaemonMessage::Error(error) => Err(error),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn distinct_clients_get_only_their_own_checked_detail_and_offers() {
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    let mut world = World::selection();
+    let mut b = world.rig.client();
+    selection_snapshot(&world.space, &mut b, 700);
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            701,
+            "selected_issue",
+            selection_ref("7"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut b,
+            702,
+            "selected_issue",
+            selection_ref("8"),
+            Reason::Gesture,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    assert!(world.engine.wait_for_runs(4));
+    for (run, id) in [(2, "7"), (3, "8")] {
+        let context = world.engine.run(run).request.selection.unwrap();
+        assert_eq!(
+            context.state,
+            BTreeMap::from([("selected_issue".to_owned(), selection_ref(id))])
+        );
+        assert_eq!(context.last.as_deref(), Some("selected_issue"));
+    }
+    let a_text = log_result(1);
+    let b_text = log_result(2);
+    world.finish(2, &a_text);
+    world.finish(3, &b_text);
+    let a = selection_offer(&world.space, &mut world.client, 703);
+    let b_offer = selection_offer(&world.space, &mut b, 704);
+    assert_ne!(a.result_id, b_offer.result_id);
+    assert!(a.fresh_publication && b_offer.fresh_publication);
+    assert_eq!(a.target_generation, Some(a.generation));
+    assert_eq!(b_offer.target_generation, Some(b_offer.generation));
+    assert_eq!(
+        selected_pull(&world.space, &mut world.client, 705, a.result_id)
+            .unwrap()
+            .result
+            .as_str(),
+        a_text
+    );
+    assert_eq!(
+        selected_pull(&world.space, &mut b, 706, b_offer.result_id)
+            .unwrap()
+            .result
+            .as_str(),
+        b_text
+    );
+    expect_error(
+        selected_pull(&world.space, &mut b, 707, a.result_id),
+        ErrorCode::ResultGone,
+    );
+
+    let ignored = set_selection(
+        &world.space,
+        &mut world.client,
+        708,
+        "selected_issue",
+        json!(null),
+        Reason::Cleared,
+        Some(selection_ref("old")),
+    );
+    let Outcome::Ignored { value } = ignored else {
+        panic!("a stale expectation must be ignored")
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(value.as_str()).unwrap(),
+        selection_ref("7")
+    );
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            709,
+            "selected_issue",
+            json!(null),
+            Reason::Cleared,
+            Some(selection_ref("7"))
+        ),
+        Outcome::Applied { .. }
+    ));
+    let empty = selection_snapshot(&world.space, &mut world.client, 710);
+    let detail = entry(&empty, "detail").plugin.as_ref().unwrap();
+    assert!(detail.selection_empty);
+    assert!(detail.announcement.is_none());
+    expect_error(
+        selected_pull(&world.space, &mut world.client, 711, a.result_id),
+        ErrorCode::ResultGone,
+    );
+    assert_eq!(
+        selection_offer(&world.space, &mut b, 712).result_id,
+        b_offer.result_id
+    );
+
+    set_selection(
+        &world.space,
+        &mut world.client,
+        713,
+        "selected_issue",
+        selection_ref("7"),
+        Reason::Gesture,
+        None,
+    );
+    let reused = selection_offer(&world.space, &mut world.client, 714);
+    assert_eq!(reused.result_id, a.result_id);
+    assert!(
+        !reused.fresh_publication,
+        "reattaching a retained ID is not fresh evidence"
+    );
+    assert_eq!(reused.mark, ResultMark::Stale);
+}
+
+#[test]
+fn successful_layout_watches_activate_observed_transports_in_either_order() {
+    use combine_protocol::{
+        SelectionJson, SelectionReason, SelectionSetOutcome, SetSelection, WatchLayout,
+    };
+    let world = World::selection();
+    let mut earlier = world.rig.client();
+    let mut later = world.rig.client();
+    selection_snapshot(&world.space, &mut later, 810);
+    earlier.send(&ClientMessage::WatchLayout(WatchLayout {
+        request: RequestId(811),
+        space: "/not/a/listed/space".to_owned(),
+    }));
+    world
+        .next(&earlier, WAIT, |message| match message {
+            DaemonMessage::Error(error) if error.request == Some(RequestId(811)) => {
+                assert_eq!(error.code, ErrorCode::UnknownSpace);
+                Some(())
+            }
+            _ => None,
+        })
+        .expect("a refused watch must answer without activating the transport");
+    earlier.send(&ClientMessage::SetSelection(SetSelection {
+        request: RequestId(812),
+        space: world.space.0.clone(),
+        key: "selected_issue".to_owned(),
+        value: SelectionJson::new(selection_ref("7").to_string()).unwrap(),
+        reason: SelectionReason::Gesture,
+        expected: None,
+    }));
+    world
+        .next(&earlier, WAIT, |message| match message {
+            DaemonMessage::Error(error) if error.request == Some(RequestId(812)) => {
+                assert_eq!(error.message, "the connection isn't watching that space");
+                Some(())
+            }
+            _ => None,
+        })
+        .expect("a hello and refused watch confer no selection authority");
+    selection_snapshot(&world.space, &mut earlier, 813);
+    for (client, request, id) in [(&mut earlier, 814, "7"), (&mut later, 815, "8")] {
+        assert!(matches!(
+            set_selection(
+                &world.space,
+                client,
+                request,
+                "selected_issue",
+                selection_ref(id),
+                SelectionReason::Gesture,
+                None
+            ),
+            SelectionSetOutcome::Applied { .. }
+        ));
+    }
+    assert!(world.engine.wait_for_runs(4));
+    assert_eq!(
+        world.engine.run(2).request.selection.unwrap().state["selected_issue"],
+        selection_ref("7")
+    );
+    assert_eq!(
+        world.engine.run(3).request.selection.unwrap().state["selected_issue"],
+        selection_ref("8")
+    );
+}
+
+#[test]
+fn clearing_a_selection_retires_a_real_late_reply_before_same_value_restore() {
+    use combine_protocol::{SelectionReason as Reason, SelectionSetOutcome as Outcome};
+    let mut world = World::selection();
+    set_selection(
+        &world.space,
+        &mut world.client,
+        720,
+        "selected_issue",
+        selection_ref("7"),
+        Reason::Gesture,
+        None,
+    );
+    assert!(world.engine.wait_for_runs(3));
+    set_selection(
+        &world.space,
+        &mut world.client,
+        721,
+        "selected_issue",
+        json!(null),
+        Reason::Gesture,
+        None,
+    );
+    let cleared = selection_snapshot(&world.space, &mut world.client, 722);
+    assert!(
+        entry(&cleared, "detail")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .selection_empty
+    );
+    let outcome = set_selection(
+        &world.space,
+        &mut world.client,
+        723,
+        "selected_issue",
+        selection_ref("7"),
+        Reason::Restore,
+        None,
+    );
+    assert!(matches!(outcome, Outcome::Applied { .. }));
+    world.finish(2, &log_result(1));
+    assert!(world.engine.wait_for_runs(4));
+    let pending = selection_snapshot(&world.space, &mut world.client, 724);
+    let detail = entry(&pending, "detail").plugin.as_ref().unwrap();
+    assert!(!detail.selection_empty);
+    assert!(
+        detail.announcement.is_none(),
+        "the retired loader cannot republish its draw after recovery"
+    );
+    let context = world.engine.run(3).request.selection.unwrap();
+    assert_eq!(context.last, None, "a restore never ranks a key");
+    world.finish(3, &log_result(2));
+    let current = selection_offer(&world.space, &mut world.client, 725);
+    assert!(current.fresh_publication);
+    assert_eq!(
+        selected_pull(&world.space, &mut world.client, 726, current.result_id)
+            .unwrap()
+            .result
+            .as_str(),
+        log_result(2)
+    );
+}
+
+#[test]
+fn last_pr_setter_clears_each_holder_including_an_unwatched_client() {
+    use combine_protocol::{
+        SelectionReason as Reason, SelectionRefusalCode, SelectionSetOutcome as Outcome,
+    };
+    let mut world = World::selection();
+    let mut b = world.rig.client();
+    let mut empty = world.rig.client();
+    selection_snapshot(&world.space, &mut b, 730);
+    selection_snapshot(&world.space, &mut empty, 731);
+    for (client, request, id) in [(&mut world.client, 732, "7"), (&mut b, 733, "8")] {
+        set_selection(
+            &world.space,
+            client,
+            request,
+            "selected_pr",
+            selection_ref(id),
+            Reason::Gesture,
+            None,
+        );
+    }
+    world
+        .client
+        .send(&ClientMessage::UnwatchLayout(UnwatchLayout {}));
+    world.client.send(&ClientMessage::SetSelection(
+        combine_protocol::SetSelection {
+            request: RequestId(739),
+            space: world.space.0.clone(),
+            key: "selected_pr".to_owned(),
+            value: combine_protocol::SelectionJson::new("null".to_owned()).unwrap(),
+            reason: Reason::Gesture,
+            expected: None,
+        },
+    ));
+    let unwatched = world
+        .next(&world.client, WAIT, |message| match message {
+            DaemonMessage::Error(error) if error.request == Some(RequestId(739)) => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+        .expect("an unwatched selection must be refused before application");
+    assert_eq!(unwatched.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        unwatched.message,
+        "the connection isn't watching that space"
+    );
+    world.rig.panels.close(&world.space, "prs").unwrap();
+    let null_selected = |event: &combined::model::BusEvent| {
+        event.topic == "pull_request.selected"
+            && serde_json::from_str::<serde_json::Value>(&event.payload).unwrap()["value"].is_null()
+    };
+    let events = world.rig.wait_events(&world.space, |events| {
+        events.iter().filter(|event| null_selected(event)).count() == 2
+    });
+    let clears: Vec<_> = events.iter().filter(|event| null_selected(event)).collect();
+    assert_ne!(clears[0].source, clears[1].source);
+    for event in &clears {
+        assert!(matches!(
+            event.source,
+            combined::model::EventSource::Client { .. }
+        ));
+        assert_eq!(event.provenance, combined::model::Provenance::Automatic);
+        assert!(event.cause.is_none());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&event.payload).unwrap(),
+            json!({"key":"selected_pr","value":null})
+        );
+    }
+    for client in [&world.client, &b] {
+        let clear = world
+            .next(client, WAIT, |message| match message {
+                DaemonMessage::SelectionCleared(clear) if clear.key == "selected_pr" => {
+                    Some(clear.clone())
+                }
+                _ => None,
+            })
+            .expect("each live holder gets its own clear, even without a watch");
+        assert_eq!(
+            clear.reason,
+            combine_protocol::SelectionClearReason::NoSetter
+        );
+    }
+    assert!(world
+        .next(&empty, QUIET, |message| match message {
+            DaemonMessage::SelectionCleared(clear) => Some(clear.clone()),
+            _ => None,
+        })
+        .is_none());
+    let mut replacement = world.rig.client();
+    selection_snapshot(&world.space, &mut replacement, 734);
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut replacement,
+            735,
+            "selected_pr",
+            selection_ref("7"),
+            Reason::Restore,
+            None
+        ),
+        Outcome::Refused {
+            code: SelectionRefusalCode::UnknownKey,
+            ..
+        }
+    ));
+    b.send(&ClientMessage::ReopenPanel(ReopenPanel {
+        request: RequestId(736),
+        space: world.space.0.clone(),
+        panel: "prs".to_owned(),
+        tile: None,
+    }));
+    world
+        .next(&b, WAIT, |message| match message {
+            DaemonMessage::PanelReopened(reply) if reply.request == RequestId(736) => {
+                Some(reply.clone())
+            }
+            _ => None,
+        })
+        .expect("reopen was not answered");
+    selection_snapshot(&world.space, &mut replacement, 737);
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut replacement,
+            738,
+            "selected_pr",
+            selection_ref("7"),
+            Reason::Restore,
+            None
+        ),
+        Outcome::Applied { .. }
+    ));
+    let after = world.rig.events(&world.space, None);
+    assert_eq!(
+        after
+            .events
+            .iter()
+            .filter(|event| event.topic == "pull_request.selected")
+            .count(),
+        4,
+        "two gestures and two automatic clears; neither restore appends an event"
+    );
+}
+
+#[test]
+fn a_checked_dependent_reply_waits_through_a_superseded_lock_read() {
+    use combine_protocol::{SelectionJson, SelectionReason, SetSelection};
+    let (base, store) = World::stalling();
+    let mut world = World::selection_in(base);
+    set_selection(
+        &world.space,
+        &mut world.client,
+        750,
+        "selected_issue",
+        selection_ref("7"),
+        SelectionReason::Gesture,
+        None,
+    );
+    assert!(world.engine.wait_for_runs(3));
+    let first = store.stall(&world.space, "plugins.lock.json");
+    world.write("plugins.lock.json", r#"{"version":1,"plugins":{}}"#);
+    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    world
+        .client
+        .send(&ClientMessage::SetSelection(SetSelection {
+            request: RequestId(751),
+            space: world.space.0.clone(),
+            key: "selected_issue".to_owned(),
+            value: SelectionJson::new(selection_ref("8").to_string()).unwrap(),
+            reason: SelectionReason::Gesture,
+            expected: None,
+        }));
+    let error = world
+        .next(&world.client, WAIT, |message| match message {
+            DaemonMessage::Error(error) if error.request == Some(RequestId(751)) => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+        .expect("a pending input must prove non-application");
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "the space's selection bindings are still loading; try again"
+    );
+    let text = log_result(1);
+    world.finish(2, &text);
+    let pending = selection_snapshot(&world.space, &mut world.client, 752);
+    let detail = entry(&pending, "detail").plugin.as_ref().unwrap();
+    assert!(!detail.selection_empty);
+    assert!(detail.announcement.is_none());
+    world.write("plugins.lock.json", "{ \"version\":1,\"plugins\":{} }\n");
+    world.panels_until(|panels| panels.request.is_none());
+    let winning = store.stall(&world.space, "plugins.lock.json");
+    first.release();
+    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    let still_pending = selection_snapshot(&world.space, &mut world.client, 753);
+    assert!(
+        entry(&still_pending, "detail")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .announcement
+            .is_none(),
+        "the superseded answer cannot release the held terminal reply"
+    );
+    winning.release();
+    let published = selection_offer(&world.space, &mut world.client, 754);
+    assert!(published.fresh_publication);
+    assert_eq!(published.finished_ms, finished_ms());
+    assert_eq!(
+        selected_pull(&world.space, &mut world.client, 755, published.result_id)
+            .unwrap()
+            .result
+            .as_str(),
+        text
+    );
+    let before = world.engine.runs();
+    assert!(matches!(
+        set_selection(
+            &world.space,
+            &mut world.client,
+            756,
+            "selected_issue",
+            selection_ref("7"),
+            SelectionReason::Restore,
+            None
+        ),
+        combine_protocol::SelectionSetOutcome::Ignored { .. }
+    ));
+    assert_eq!(
+        world.engine.runs(),
+        before,
+        "the rejected gesture did not change the held input or its rank"
+    );
+}
+
+#[test]
+fn semantic_selection_refusals_preserve_the_held_value_and_same_value_rank_is_not_an_event() {
+    use combine_protocol::{
+        SelectionReason as Reason, SelectionRefusalCode as Code, SelectionSetOutcome as Outcome,
+    };
+    let mut world = World::selection();
+    set_selection(
+        &world.space,
+        &mut world.client,
+        760,
+        "selected_issue",
+        selection_ref("7"),
+        Reason::Gesture,
+        None,
+    );
+    assert!(world.engine.wait_for_runs(3));
+    for (request, key, value, code) in [
+        (761, "unknown", selection_ref("8"), Code::UnknownKey),
+        (
+            762,
+            "selected_issue",
+            json!("not a reference"),
+            Code::SchemaMismatch,
+        ),
+        (
+            763,
+            "selected_issue",
+            json!({"oversize":"x".repeat(4_096)}),
+            Code::SchemaMismatch,
+        ),
+    ] {
+        let outcome = set_selection(
+            &world.space,
+            &mut world.client,
+            request,
+            key,
+            value,
+            Reason::Gesture,
+            None,
+        );
+        let Outcome::Refused {
+            code: actual,
+            message,
+        } = outcome
+        else {
+            panic!("the invalid selection was accepted")
+        };
+        assert_eq!(actual, code);
+        assert!(message.len() < 512);
+    }
+    let Outcome::Ignored { value } = set_selection(
+        &world.space,
+        &mut world.client,
+        764,
+        "selected_issue",
+        json!(null),
+        Reason::Cleared,
+        Some(selection_ref("8")),
+    ) else {
+        panic!("a refused proposal changed the held value")
+    };
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(value.as_str()).unwrap(),
+        selection_ref("7")
+    );
+    set_selection(
+        &world.space,
+        &mut world.client,
+        765,
+        "selected_issue",
+        selection_ref("7"),
+        Reason::Gesture,
+        None,
+    );
+    assert_eq!(
+        world.engine.runs(),
+        3,
+        "refusals and an unchanged sole-key rank cannot admit another detail run"
+    );
+    let before = world.rig.events(&world.space, None);
+    assert_eq!(
+        before
+            .events
+            .iter()
+            .filter(|event| event.topic == "issue.selected")
+            .count(),
+        1
+    );
+    world.panel("conflicting", "choices@1/wrong-fill");
+    let clear = world
+        .next(&world.client, WAIT, |message| match message {
+            DaemonMessage::SelectionCleared(clear) if clear.key == "selected_issue" => {
+                Some(clear.clone())
+            }
+            _ => None,
+        })
+        .expect("an external incompatible member must clear the prior agreement");
+    assert_eq!(
+        clear.reason,
+        combine_protocol::SelectionClearReason::SchemaDisagreement
+    );
+    let refused = set_selection(
+        &world.space,
+        &mut world.client,
+        766,
+        "selected_issue",
+        selection_ref("7"),
+        Reason::Gesture,
+        None,
+    );
+    let Outcome::Refused { code, message } = refused else {
+        panic!("the disagreement was ignored")
+    };
+    assert_eq!(code, Code::SchemaDisagreement);
+    assert_eq!(
+        message,
+        "the space already has a kind that sets selected_issue with another schema"
+    );
+    assert!(
+        matches!(
+            set_selection(
+                &world.space,
+                &mut world.client,
+                767,
+                "selected_issue",
+                json!(null),
+                Reason::Gesture,
+                None
+            ),
+            Outcome::Applied { .. }
+        ),
+        "a null gesture needs a setter, not an agreement"
+    );
+    world.finish(2, &log_result(1));
+    let empty = selection_snapshot(&world.space, &mut world.client, 768);
+    assert!(
+        entry(&empty, "detail")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .selection_empty
+    );
+    let after = world.rig.events(&world.space, None);
+    let selected: Vec<_> = after
+        .events
+        .iter()
+        .filter(|event| event.topic == "issue.selected")
+        .collect();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(
+        selected[1].provenance,
+        combined::model::Provenance::Automatic
+    );
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&selected[1].payload).unwrap()["value"].is_null()
+    );
+}
+
+#[test]
+fn layout_loading_is_not_selection_authority_and_the_first_ready_list_accepts_restore() {
+    use combine_protocol::{SelectionJson, SelectionReason, SetSelection};
+    let (base, store) = World::stalling();
+    let world = World::selection_in(base);
+    let project = world.rig.dir.path().join("second-project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let space = SpaceId(project.to_str().unwrap().to_owned());
+    world.rig.store.write_quiet(
+        &space,
+        "panels/issues/panel.json",
+        br#"{"version":1,"plugin":"choices@1/issues"}"#.to_vec(),
+    );
+    let loading = store.stall_list(&space, "panels");
+    world.rig.spawn_terminal_in(&project);
+    assert!(daemon_support::wait_until(WAIT, || store.entered()));
+    let mut client = world.rig.client();
+    let (_, panels) = panel_support::watch_panels(&mut client, &space, 780);
+    assert!(panels.error.is_some());
+    client.send(&ClientMessage::SetSelection(SetSelection {
+        request: RequestId(781),
+        space: space.0.clone(),
+        key: "selected_issue".to_owned(),
+        value: SelectionJson::new(selection_ref("7").to_string()).unwrap(),
+        reason: SelectionReason::Restore,
+        expected: None,
+    }));
+    let error = world
+        .next(&client, WAIT, |message| match message {
+            DaemonMessage::Error(error) if error.request == Some(RequestId(781)) => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+        .expect("a loading space must refuse before applying the restore");
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "the space's selection bindings are still loading; try again"
+    );
+    loading.release();
+    world
+        .next(&client, WAIT, |message| match message {
+            DaemonMessage::Panels(panels)
+                if panels.space == space.0
+                    && panels.error.is_none()
+                    && panels.panels.iter().any(|panel| panel.id == "issues") =>
+            {
+                Some(panels.clone())
+            }
+            _ => None,
+        })
+        .expect("the first accepted bindings must re-arm the watcher without a layout edit");
+    assert!(matches!(
+        set_selection(
+            &space,
+            &mut client,
+            782,
+            "selected_issue",
+            selection_ref("7"),
+            SelectionReason::Restore,
+            None
+        ),
+        combine_protocol::SelectionSetOutcome::Applied { .. }
+    ));
+    assert!(world
+        .rig
+        .events(&space, None)
+        .events
+        .iter()
+        .all(|event| event.topic != "issue.selected"));
+}
+
+#[test]
+fn closing_transports_retire_real_dependent_work_without_emitting_a_clear() {
+    use combine_protocol::SelectionReason;
+    for malformed in [false, true] {
+        let world = World::selection();
+        let mut departing = world.rig.client();
+        selection_snapshot(&world.space, &mut departing, 790);
+        set_selection(
+            &world.space,
+            &mut departing,
+            791,
+            "selected_issue",
+            selection_ref("8"),
+            SelectionReason::Gesture,
+            None,
+        );
+        assert!(world.engine.wait_for_runs(3));
+        if malformed {
+            let json = br#"{"type":"set_selection","request":792,"space":"missing","key":"selected_issue","reason":"gesture"}"#;
+            let mut frame = ((json.len() + 1) as u32).to_be_bytes().to_vec();
+            frame.push(1);
+            frame.extend_from_slice(json);
+            departing.send_bytes(&frame);
+        } else {
+            departing.shutdown_write();
+        }
+        assert!(
+            daemon_support::wait_until(WAIT, || world.engine.cancelled(2)),
+            "retirement must fence work before a closing writer is drained"
+        );
+        world.finish(2, &log_result(1));
+        let mut replacement = world.rig.client();
+        let empty = selection_snapshot(&world.space, &mut replacement, 793);
+        assert!(
+            entry(&empty, "detail")
+                .plugin
+                .as_ref()
+                .unwrap()
+                .selection_empty
+        );
+        set_selection(
+            &world.space,
+            &mut replacement,
+            794,
+            "selected_issue",
+            selection_ref("8"),
+            SelectionReason::Restore,
+            None,
+        );
+        assert!(world.engine.wait_for_runs(4));
+        assert_eq!(world.engine.run(3).request.selection.unwrap().last, None);
+        let pending = selection_snapshot(&world.space, &mut replacement, 795);
+        assert!(entry(&pending, "detail")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .announcement
+            .is_none());
+        world.finish(3, &log_result(2));
+        let result = selection_offer(&world.space, &mut replacement, 796);
+        assert!(result.fresh_publication);
+        assert_eq!(
+            selected_pull(&world.space, &mut replacement, 797, result.result_id)
+                .unwrap()
+                .result
+                .as_str(),
+            log_result(2)
+        );
+        let events = world.rig.events(&world.space, None);
+        assert_eq!(
+            events
+                .events
+                .iter()
+                .filter(|event| event.topic == "issue.selected")
+                .count(),
+            1,
+            "disconnect and restore are not selected events"
+        );
+    }
+}
+
+#[test]
+fn a_queued_pull_cannot_gain_a_new_offer_when_clear_and_reselection_reuse_its_id() {
+    use combine_protocol::{SelectionJson, SelectionReason, SelectionSetOutcome, SetSelection};
+    let mut world = World::selection_in(World::flushing(Duration::from_millis(500)));
+    set_selection(
+        &world.space,
+        &mut world.client,
+        800,
+        "selected_issue",
+        selection_ref("7"),
+        SelectionReason::Gesture,
+        None,
+    );
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, &log_result(1));
+    let offered = selection_offer(&world.space, &mut world.client, 801);
+    world
+        .client
+        .send(&ClientMessage::GetPanelResult(GetPanelResult {
+            request: RequestId(802),
+            space: world.space.0.clone(),
+            panel: "detail".to_owned(),
+            result_id: offered.result_id,
+        }));
+    for (request, value) in [(803, json!(null)), (804, selection_ref("7"))] {
+        world
+            .client
+            .send(&ClientMessage::SetSelection(SetSelection {
+                request: RequestId(request),
+                space: world.space.0.clone(),
+                key: "selected_issue".to_owned(),
+                value: SelectionJson::new(value.to_string()).unwrap(),
+                reason: SelectionReason::Gesture,
+                expected: None,
+            }));
+    }
+    let mut order = Vec::new();
+    loop {
+        match world.client.recv() {
+            DaemonMessage::Panels(panels) if panels.space == world.space.0 => {
+                let result = entry(&panels, "detail")
+                    .plugin
+                    .as_ref()
+                    .unwrap()
+                    .announcement
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(result.result_id, offered.result_id);
+                assert_ne!(result.target_generation, offered.target_generation);
+                assert!(!result.fresh_publication);
+                order.push("panels");
+            }
+            DaemonMessage::SelectionSet(reply) if reply.request == RequestId(803) => {
+                let SelectionSetOutcome::Applied { value } = reply.outcome else {
+                    panic!("clear was not accepted")
+                };
+                assert!(value.is_null());
+                order.push("clear");
+            }
+            DaemonMessage::SelectionSet(reply) if reply.request == RequestId(804) => {
+                assert!(matches!(reply.outcome, SelectionSetOutcome::Applied { .. }));
+                order.push("gesture");
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(802)) => {
+                assert_eq!(error.code, ErrorCode::ResultGone);
+                order.push("gone");
+                break;
+            }
+            DaemonMessage::PanelResult(result) if result.request == RequestId(802) => {
+                panic!("a pull captured before withdrawal gained a later offer")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(order, ["panels", "clear", "gesture", "gone"]);
+}
+
+#[test]
+fn queued_selected_pull_is_fenced_by_a_replacement_watch_even_with_the_same_offer() {
+    use combine_protocol::{SelectionReason, WatchLayout};
+    for change in ["replacement", "unwatch", "away-back"] {
+        let mut world = World::selection_in(World::flushing(Duration::from_millis(500)));
+        let other = ShortTempDir::new();
+        world.rig.spawn_terminal_in(other.path());
+        world.rig.wait_listed(other.path());
+        set_selection(
+            &world.space,
+            &mut world.client,
+            820,
+            "selected_issue",
+            selection_ref("7"),
+            SelectionReason::Gesture,
+            None,
+        );
+        assert!(world.engine.wait_for_runs(3));
+        world.finish(2, &log_result(1));
+        let offered = selection_offer(&world.space, &mut world.client, 821);
+        assert!(selected_pull(&world.space, &mut world.client, 822, offered.result_id).is_ok());
+        let mut messages = vec![ClientMessage::GetPanelResult(GetPanelResult {
+            request: RequestId(823),
+            space: world.space.0.clone(),
+            panel: "detail".to_owned(),
+            result_id: offered.result_id,
+        })];
+        match change {
+            "unwatch" => messages.push(ClientMessage::UnwatchLayout(UnwatchLayout {})),
+            "away-back" => messages.push(ClientMessage::WatchLayout(WatchLayout {
+                request: RequestId(826),
+                space: other.path().to_str().unwrap().to_owned(),
+            })),
+            _ => {}
+        }
+        messages.push(ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(824),
+            space: world.space.0.clone(),
+        }));
+        let mut bytes = Vec::new();
+        for message in messages {
+            write_message(&mut bytes, &message).unwrap();
+        }
+        world.client.send_bytes(&bytes);
+        let deadline = Instant::now() + WAIT;
+        let mut reoffered = false;
+        loop {
+            let message = world
+                .client
+                .recv_within(deadline.saturating_duration_since(Instant::now()))
+                .expect("the replacement watch and queued pull must settle");
+            match message {
+                DaemonMessage::Panels(panels) if panels.request == Some(RequestId(824)) => {
+                    let result = entry(&panels, "detail")
+                        .plugin
+                        .as_ref()
+                        .unwrap()
+                        .announcement
+                        .as_ref()
+                        .unwrap();
+                    assert_eq!(result.result_id, offered.result_id);
+                    assert_eq!(result.target_generation, offered.target_generation);
+                    reoffered = true;
+                }
+                DaemonMessage::Error(error) if error.request == Some(RequestId(823)) => {
+                    assert_eq!(error.code, ErrorCode::ResultGone);
+                    assert!(reoffered, "the new offer precedes the refused old pull");
+                    break;
+                }
+                DaemonMessage::PanelResult(result) if result.request == RequestId(823) => {
+                    panic!("the old queued pull borrowed the replacement watch's offer");
+                }
+                _ => {}
+            }
+        }
+        assert!(selected_pull(&world.space, &mut world.client, 825, offered.result_id).is_ok());
+    }
+}
+
+#[test]
+fn kind_lookup_only_reaches_the_requesters_live_dependent_draw() {
+    use combine_protocol::SelectionReason;
+    let mut world = World::selection();
+    // Change the filled kind's install, not the approved execution plugin. Changing the
+    // loader's own manifest would correctly purge its old cache on approval revocation.
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                &FILL_PLUGIN.replace(
+                    r#""kind":"shapes@1/dot","loader":"l.js""#,
+                    r#""kind":"shapes@1/dot","reads":["choices@1/issue"],"loader":"l.js""#,
+                ),
+            ),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    install_dot_kind(&world, DOTS);
+    world.panel("detail", "drawing@1/dots");
+    world.entry_until("detail", |panel| panel.state == PanelState::Untrusted);
+    world.approve_directly("detail");
+    set_selection(
+        &world.space,
+        &mut world.client,
+        830,
+        "selected_issue",
+        selection_ref("7"),
+        SelectionReason::Gesture,
+        None,
+    );
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, r#"[{"x":1}]"#);
+    let offer = selection_offer(&world.space, &mut world.client, 831);
+    let result = selected_pull(&world.space, &mut world.client, 832, offer.result_id).unwrap();
+    let hash = result.kind_hash.unwrap();
+    let original = world.kind(&hash).unwrap().definition;
+    let mut other = world.rig.client();
+    selection_snapshot(&world.space, &mut other, 840);
+    assert_eq!(
+        kind_on(&world, &mut other, 841, &hash).unwrap().definition,
+        original,
+        "a current fill remains available without a dependent draw"
+    );
+    install_dot_kind(&world, &DOTS.replace("Dots", "Replacement dots"));
+    world.entry_until("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .and_then(|plugin| plugin.kind.as_ref())
+            .is_some_and(|kind| kind.hash.as_str() != hash.as_ref())
+    });
+    world.approve_directly("detail");
+    assert!(world.engine.wait_for_runs(4));
+    assert_eq!(
+        world.kind(&hash).unwrap().definition,
+        original,
+        "the requester can resolve its retained draw after the active fill changes"
+    );
+    let error = kind_on(&world, &mut other, 842, &hash).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the kind definition is not available");
+    assert_eq!(
+        kind_on(
+            &world,
+            &mut other,
+            843,
+            &dot_hash(&DOTS.replace("Dots", "Replacement dots"))
+        )
+        .unwrap()
+        .definition
+        .as_str(),
+        DOTS.replace("Dots", "Replacement dots"),
+        "another watcher still has the active-fill fallback"
+    );
+    set_selection(
+        &world.space,
+        &mut world.client,
+        833,
+        "selected_issue",
+        json!(null),
+        SelectionReason::Gesture,
+        None,
+    );
+    let empty = selection_snapshot(&world.space, &mut world.client, 834);
+    let detail = entry(&empty, "detail").plugin.as_ref().unwrap();
+    assert!(detail.selection_empty && detail.announcement.is_none());
+    let error = world.kind(&hash).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the kind definition is not available");
+    assert_eq!(
+        selected_pull(&world.space, &mut world.client, 835, offer.result_id)
+            .unwrap_err()
+            .code,
+        ErrorCode::ResultGone,
+        "cache ownership outlives the view, but does not authorize a pull or kind lookup"
+    );
+    install_dot_kind(&world, DOTS);
+    world.entry_until("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .and_then(|plugin| plugin.kind.as_ref())
+            .is_some_and(|kind| kind.hash.as_str() == hash.as_ref())
+    });
+    set_selection(
+        &world.space,
+        &mut world.client,
+        836,
+        "selected_issue",
+        selection_ref("7"),
+        SelectionReason::Gesture,
+        None,
+    );
+    let restored = selection_offer(&world.space, &mut world.client, 837);
+    assert_eq!(
+        restored.result_id, offer.result_id,
+        "withdrawing the view did not evict its bytes"
+    );
+    assert_eq!(world.kind(&hash).unwrap().definition, original);
+    world.rig.panels.close(&world.space, "detail").unwrap();
+    world.panels_until(|panels| panels.closed.iter().any(|panel| panel.id == "detail"));
+    let error = world.kind(&hash).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the kind definition is not available");
+}
+
+#[test]
+fn shared_result_pulls_do_not_acquire_the_selected_offer_watch_fence() {
+    let mut world = World::flushing(Duration::from_millis(500));
+    install_dot_panel(&world, DOTS);
+    world.watch_entry("dots", |panel| panel.state == PanelState::Untrusted);
+    world.run_to_result("dots", 0, r#"[{"x":1}]"#);
+    let id = announced(&world, "dots").result_id;
+    let mut raw = PausedClient::watching(&world);
+    let pull = |request| {
+        ClientMessage::GetPanelResult(GetPanelResult {
+            request: RequestId(request),
+            space: world.space.0.clone(),
+            panel: "dots".to_owned(),
+            result_id: id,
+        })
+    };
+    let watch = |request| {
+        ClientMessage::WatchLayout(WatchLayout {
+            request: RequestId(request),
+            space: world.space.0.clone(),
+        })
+    };
+    raw.send(&[pull(20), watch(21)]);
+    loop {
+        match raw.recv() {
+            DaemonMessage::PanelResult(reply) if reply.request == RequestId(20) => {
+                assert_eq!(reply.result_id, id);
+                break;
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(20)) => {
+                panic!("a shared pull was fenced by watch renewal: {error:?}");
+            }
+            _ => {}
+        }
+    }
+    raw.send(&[
+        ClientMessage::UnwatchLayout(UnwatchLayout {}),
+        pull(22),
+        watch(23),
+    ]);
+    loop {
+        match raw.recv() {
+            DaemonMessage::PanelResult(reply) if reply.request == RequestId(22) => {
+                assert_eq!(reply.result_id, id);
+                break;
+            }
+            DaemonMessage::Error(error) if error.request == Some(RequestId(22)) => {
+                panic!("a shared pull must use the watch at flush: {error:?}");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn an_explicit_targets_old_kind_is_not_a_watchers_retained_draw() {
+    let mut world = World::selection();
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                &FILL_PLUGIN.replace(
+                    r#""kind":"shapes@1/dot","loader":"l.js""#,
+                    r#""kind":"shapes@1/dot","reads":["choices@1/issue"],"loader":"l.js""#,
+                ),
+            ),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    install_dot_kind(&world, DOTS);
+    world.panel("detail", "drawing@1/dots");
+    world.entry_until("detail", |panel| panel.state == PanelState::Untrusted);
+    world.approve_directly("detail");
+    let mut mcp = mcp_support::McpWire::open(
+        &world.rig,
+        mcp_support::cwd_caller(&world.rig),
+        mcp_era::Era::Legacy,
+    );
+    mcp.wait_loaded();
+    let args = json!({"panel":"detail","input":{"state":{"selected_issue":selection_ref("9")}}});
+    let refresh = mcp.tool("refresh_panel", args.clone());
+    assert!(!refresh.is_error, "{refresh:?}");
+    assert!(world.engine.wait_for_runs(3));
+    world.finish(2, r#"[{"x":9}]"#);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = mcp.tool("panel_status", args.clone());
+        if status.body["run"]["last_good"].is_object() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the explicit result must publish: {status:?}"
+        );
+    }
+    let hash = dot_hash(DOTS);
+    assert_eq!(world.kind(&hash).unwrap().definition.as_str(), DOTS);
+    install_dot_kind(&world, &DOTS.replace("Dots", "Replacement dots"));
+    world.entry_until("detail", |panel| {
+        panel
+            .plugin
+            .as_ref()
+            .and_then(|plugin| plugin.kind.as_ref())
+            .is_some_and(|kind| kind.hash.as_str() != hash)
+    });
+    let error = world.kind(&hash).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "the kind definition is not available");
+    let empty = selection_snapshot(&world.space, &mut world.client, 850);
+    assert!(
+        entry(&empty, "detail")
+            .plugin
+            .as_ref()
+            .unwrap()
+            .selection_empty
+    );
+}
+
+#[test]
+fn shared_retained_kind_bytes_precede_a_newer_dependent_draw_then_the_active_fill() {
+    use combine_protocol::SelectionReason;
+    let mut world = World::selection();
+    // Only dots follows selection; alternate remains a shared fill of the same kind.
+    world.trust.install(
+        Scope::Host,
+        &[
+            (
+                "plugin.json",
+                &FILL_PLUGIN.replacen(
+                    r#""kind":"shapes@1/dot","loader":"l.js""#,
+                    r#""kind":"shapes@1/dot","reads":["choices@1/issue"],"loader":"l.js""#,
+                    1,
+                ),
+            ),
+            ("l.js", plugin_support::LOADER),
+        ],
+    );
+    install_dot_kind(&world, DOTS);
+    world.panel("shared", "drawing@1/alternate");
+    world.entry_until("shared", |panel| panel.state == PanelState::Untrusted);
+    world.run_to_result("shared", 2, r#"[{"x":1}]"#);
+    let hash = dot_hash(DOTS);
+    let dependent_bytes = DOTS.replace(r#""title":"Dots""#, r#""title" : "Dots""#);
+    assert_eq!(hash, dot_hash(&dependent_bytes));
+    install_dot_kind(&world, &dependent_bytes);
+    world.panel("detail", "drawing@1/dots");
+    world.entry_until("detail", |panel| panel.state == PanelState::Untrusted);
+    world.approve_directly("detail");
+    set_selection(
+        &world.space,
+        &mut world.client,
+        860,
+        "selected_issue",
+        selection_ref("7"),
+        SelectionReason::Gesture,
+        None,
+    );
+    assert!(world.engine.wait_for_runs(4));
+    world.finish(3, r#"[{"x":2}]"#);
+    selection_offer(&world.space, &mut world.client, 861);
+    assert_eq!(
+        world.kind(&hash).unwrap().definition.as_str(),
+        DOTS,
+        "a newer dependent result cannot override the shared retained category"
+    );
+    world.rig.panels.close(&world.space, "shared").unwrap();
+    world.panels_until(|panels| panels.closed.iter().any(|panel| panel.id == "shared"));
+    let active_bytes = DOTS.replace(r#""view":{}"#, r#""view" : {}"#);
+    install_dot_kind(&world, &active_bytes);
+    // The unchanged hash does not cause a new load, so the draw still owns the second spelling.
+    let mut other = world.rig.client();
+    selection_snapshot(&world.space, &mut other, 864);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if kind_on(&world, &mut other, 865, &hash)
+            .unwrap()
+            .definition
+            .as_str()
+            == active_bytes
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the replacement fill must be accepted"
+        );
+    }
+    assert_eq!(
+        world.kind(&hash).unwrap().definition.as_str(),
+        dependent_bytes,
+        "the requester's retained draw precedes the current fill"
+    );
+    set_selection(
+        &world.space,
+        &mut world.client,
+        862,
+        "selected_issue",
+        json!(null),
+        SelectionReason::Gesture,
+        None,
+    );
+    selection_snapshot(&world.space, &mut world.client, 863);
+    assert_eq!(world.kind(&hash).unwrap().definition.as_str(), active_bytes);
+}
+
+#[test]
+fn checked_registry_publications_reserve_the_first_ring_and_restart_above_its_ceiling() {
+    let mut world = World::selection();
+    // The tested incarnation starts with the existing inventory, approvals and terminal
+    // list. No live terminal-created event, MCP poll or subscription primes its ring.
+    world.rig.restart();
+    assert!(world.engine.wait_for_runs(4));
+    let before = world.rig.events(&world.space, None);
+    assert_eq!(before.epoch, None);
+    assert!(before.events.is_empty());
+    for run in 2..4 {
+        let Some(RecordSchema::Registry(record_type)) = world.engine.run(run).request.record_schema
+        else {
+            panic!("the real admitted list must carry its registry schema");
+        };
+        let record = match record_type.as_str() {
+            "combine/issue@1" => json!({
+                "ref":selection_ref("7"),"title":"Issue","state":"Open","native_state":"open",
+                "url":"https://example.test/issue","assignees":[],"labels":[],
+                "updated_at":"2023-11-14T22:13:20.000Z"
+            }),
+            "combine/pull_request@1" => json!({
+                "ref":selection_ref("8"),"title":"PR","state":"Open","author":"user",
+                "url":"https://example.test/pr","head":"topic","base":"main",
+                "updated_at":"2023-11-14T22:13:20.000Z"
+            }),
+            other => panic!("unexpected scheduled type {other}"),
+        };
+        world.finish(
+            run,
+            &json!({"type":record_type,"records":[record],"as_of":"2023-11-14T22:13:20.500Z"})
+                .to_string(),
+        );
+    }
+    let events = world
+        .rig
+        .wait_events(&world.space, |events| events.len() == 2);
+    assert_eq!(
+        events.iter().map(|event| event.seq).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    let mut topics: Vec<_> = events.iter().map(|event| event.topic.as_str()).collect();
+    topics.sort_unstable();
+    assert_eq!(topics, ["issue.refreshed", "pull_request.refreshed"]);
+    for event in &events {
+        assert_eq!(event.source, combined::model::EventSource::Daemon);
+        assert_eq!(event.provenance, combined::model::Provenance::Automatic);
+        assert!(event.cause.is_none());
+        let payload: serde_json::Value = serde_json::from_str(&event.payload).unwrap();
+        assert_eq!(payload["count"], 1);
+        assert_eq!(payload["truncated"], false);
+        assert_eq!(
+            payload["refs"],
+            json!([selection_ref(if event.topic == "issue.refreshed" {
+                "7"
+            } else {
+                "8"
+            })])
+        );
+    }
+    let read = world.rig.events(&world.space, None);
+    let epoch = read.epoch.unwrap();
+    let ids_path = world.rig.dir.path().join("p/data/ids.json");
+    let ids: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ids_path).unwrap()).unwrap();
+    let ceiling = ids["ids_reserved_through"].as_u64().unwrap();
+    assert!(
+        epoch <= ceiling,
+        "the epoch was covered by an actual durable reservation"
+    );
+    assert_eq!(
+        read.epoch,
+        world.rig.events(&world.space, None).epoch,
+        "both publications share one ring"
+    );
+
+    world.rig.restart();
+    assert!(world.engine.wait_for_runs(6));
+    assert_eq!(world.rig.events(&world.space, None).epoch, None);
+    world.finish(4, "[]");
+    let events = world
+        .rig
+        .wait_events(&world.space, |events| events.len() == 1);
+    assert_eq!(events[0].seq, 1);
+    let restarted = world.rig.events(&world.space, None).epoch.unwrap();
+    assert!(restarted > ceiling);
+    let ids: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ids_path).unwrap()).unwrap();
+    assert!(restarted <= ids["ids_reserved_through"].as_u64().unwrap());
+    world.finish(5, "[]");
+    world
+        .rig
+        .wait_events(&world.space, |events| events.len() == 2);
+    assert_eq!(world.rig.events(&world.space, None).epoch, Some(restarted));
 }
 
 fn announced(world: &World, id: &str) -> combine_protocol::ResultAnnouncement {

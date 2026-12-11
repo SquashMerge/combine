@@ -8,20 +8,26 @@
  * one that had the focus when it was made, or when the window loses the focus, even if it gets it
  * back before the terminal is ready. Taking the focus also needs the window to have it, and
  * the focus to be where the request found it, on the page body or nowhere, or already in the panel.
- * Only a user action makes one, so nothing automatic ever moves the focus this way.
+ * Only a user action makes one, so nothing automatic ever moves the focus this way. The same
+ * choice takes input from another viewer (#311) while it stands (see `chosen`).
  */
 export class FocusRequest {
   private live = true;
+  /** It was claimed and the panel took the focus. */
+  private taken = false;
   private readonly origin: Element | null;
 
   /**
    * `onEnd` runs once, when the request is claimed, lapses or is cancelled. `stands` says, as the
    * request is claimed, whether what it was made for still holds by the newest events received,
-   * which may not have been rendered yet.
+   * which may not have been rendered yet. `latest` says whether no selection has been made since
+   * this one, in any tile or by any other means (#311); it fences the choice even after the
+   * request completed.
    */
   constructor(
     private readonly onEnd: () => void = () => undefined,
     private readonly stands: () => boolean = () => true,
+    private readonly latest: () => boolean = () => true,
   ) {
     this.origin = document.activeElement;
     document.addEventListener('pointerdown', this.lapse, true);
@@ -32,6 +38,25 @@ export class FocusRequest {
   /** Whether it may still take the focus. */
   get pending(): boolean {
     return this.live;
+  }
+
+  /**
+   * Whether the user's choice it carries still stands, so that choice may take input (#311): no
+   * selection has been made since, and the request is pending and still stands by the newest
+   * events, or it was claimed and took the focus. A request that lapsed, was cancelled or found the
+   * focus elsewhere takes no input either.
+   */
+  get chosen(): boolean {
+    if (!this.latest()) return false;
+    return this.live ? this.stands() : this.taken;
+  }
+
+  /**
+   * It ended because a panel claimed it and took the focus: it completed, it wasn't withdrawn. Its
+   * choice may still take input at its attach's first `ownership` (#311).
+   */
+  get tookFocus(): boolean {
+    return this.taken;
   }
 
   /** Ends it without taking the focus. Later calls do nothing. */
@@ -55,7 +80,8 @@ export class FocusRequest {
     this.cancel();
     if (!stands || !document.hasFocus()) return false;
     const active = document.activeElement;
-    return active === null || active === document.body || active === this.origin || host.contains(active);
+    this.taken = active === null || active === document.body || active === this.origin || host.contains(active);
+    return this.taken;
   }
 
   private readonly lapse = (): void => {

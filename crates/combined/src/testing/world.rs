@@ -342,6 +342,16 @@ impl World {
         }
         let address = format!("t{}", self.next_address);
         self.next_address += 1;
+        // As a manager's adapter does: a usable group key puts the new terminal in that group,
+        // with no names until the manager gives it some.
+        let group = spec
+            .group
+            .filter(|key| TermGroup::usable_key(key))
+            .map(|key| TermGroup {
+                key,
+                space_name: None,
+                tab_name: None,
+            });
         let terminal = Terminal {
             address: address.clone(),
             cwd: spec.cwd,
@@ -352,7 +362,7 @@ impl World {
             title: None,
             agent: None,
             foreground_cwd: None,
-            group: None,
+            group,
             running: true,
             fidelity: if self.crashed {
                 Fidelity::Inexact
