@@ -12,6 +12,7 @@ One Tauri window shows one herdr or Rex space at a time: its agent terminals plu
 - **A plugin panel is not a terminal panel.** A `panel.json` with a `plugin` key is skipped as `not a terminal panel`, checked with `renderer` and before `content`.
 - **What `skipped` holds.** A `templates` reply's `skipped` lists only folders that could have been a terminal template and failed: a symlinked folder, a missing, unreadable, oversized or non-regular file, bad JSON, a file that isn't an object, a missing or unsupported version, an `id` that doesn't match, a terminal panel with a bad field, and a refused `cwd`. Panels of another kind (a view panel, a plugin panel, a `content.type` other than `terminal`) are left out. The daemon filters them in its listing; the menu and the chooser are unchanged.
 - **No wire or protocol change.** The message shape and the protocol version are unchanged. A `spawn_terminal` naming a panel of another kind is still refused with `unknown_template`, as before. The `templates` example now shows a terminal panel with a bad field in `skipped`.
+- **#315 confirmed live.** After rev 104's release, a terminal started with Add terminal in a herdr space showed up in the herdr app as another tab of that space. The app kept the tab the user was on: adoption doesn't move its focus. The new tab is unnamed, as expected (#318).
 
 **Changes from rev 103 (#315: Add terminal starts herdr tabs in herdr's spaces):**
 
