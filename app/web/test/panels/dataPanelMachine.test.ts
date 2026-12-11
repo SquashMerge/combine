@@ -148,7 +148,7 @@ function run(state: DataState, ...inputs: Input[]): { state: DataState; effects:
   return { state: current, effects };
 }
 
-const sync = (entry: PanelEntry, session = 1, connected = true): Input => ({
+const sync = (entry: PanelEntry, session = 1, connected = true): Extract<Input, { kind: 'sync' }> => ({
   kind: 'sync',
   entry,
   session,
@@ -221,7 +221,7 @@ describe('a plugin panel', () => {
       sync(pluginEntry('5')),
     );
     expect(gone.effects.map((e) => e.kind)).toEqual(['fetchResult']);
-    expect(gone.state.plugin.gone).toEqual({ resultId: '5', session: 1 });
+    expect(gone.state.plugin.gone).toEqual({ resultId: '5', session: 1, announcement: announcement('5') });
     const next = run(gone.state, sync(pluginEntry('6')));
     expect(kinds(next.effects)).toEqual(['fetchResult']);
     expect(next.state.plugin.gone).toBeNull();
@@ -238,6 +238,103 @@ describe('a plugin panel', () => {
     expect(restarted.state.plugin.gone).toBeNull();
   });
 
+  it('a_gone_offer_stays_quiet_until_its_target_changes_even_when_the_result_ID_is_reused', () => {
+    const original = pluginEntry('5', { announce: { targetGeneration: '1' as DecimalU64 } });
+    const gone = run(initialState(), sync(original), {
+      kind: 'fetchFailed', token: 1, message: 'gone', code: 'result_gone',
+    });
+    const unchanged = run(gone.state, sync(original), sync(pluginEntry('5', {
+      announce: { targetGeneration: '1' as DecimalU64, mark: 'stale', freshPublication: false },
+    })), sync(original));
+    expect(unchanged.effects).toEqual([]);
+    const replacement = pluginEntry('5', { announce: { targetGeneration: '3' as DecimalU64, mark: 'stale' } });
+    const retry = run(unchanged.state, sync(replacement), sync(replacement));
+    expect(retry.effects).toEqual([{ kind: 'fetchResult', token: 2, resultId: '5', urgent: false }]);
+    expect(retry.state.plugin.gone).toBeNull();
+    const stillGone = run(retry.state, {
+      kind: 'fetchFailed', token: 2, message: 'gone again', code: 'result_gone',
+    }, sync(replacement), sync(replacement));
+    expect(stillGone.effects).toEqual([]);
+    expect(stillGone.state.plugin.gone?.announcement.targetGeneration).toBe('3');
+  });
+
+  it.each(['result', 'gone', 'load failure', 'kind', 'kind failure'] as const)(
+    'reconciles_the_latest_reused_offer_when_the_old_pull_settles_with_%s', (settlement) => {
+      let pending = run(initialState(), sync(pluginEntry('5', {
+        announce: { targetGeneration: '1' as DecimalU64 },
+      }))).state;
+      const oldHash = 'ab'.repeat(32);
+      const nextHash = 'cd'.repeat(32);
+      if (settlement === 'kind' || settlement === 'kind failure') {
+        pending = run(pending, {
+          kind: 'fetched', token: 1, content: { ...resultContent('5'), kindHash: oldHash },
+        }).state;
+      }
+      const latest = pluginEntry('5', {
+        announce: { targetGeneration: '5' as DecimalU64, mark: 'stale', freshPublication: false },
+      });
+      const replaced = run(pending, sync(pluginEntry('5', {
+        announce: { targetGeneration: '3' as DecimalU64, mark: 'stale' },
+      })), { ...sync(latest), focused: true });
+      expect(replaced.effects).toEqual([]);
+      const reply: Input = settlement === 'result'
+        ? { kind: 'fetched', token: 1, content: resultContent('5') }
+        : settlement === 'kind'
+          ? { kind: 'kindFetched', token: 1, hash: oldHash, definition: { record: 'combine/log@1' } }
+          : { kind: 'fetchFailed', token: 1, message: 'old failure', code: settlement === 'gone' ? 'result_gone' : null };
+      const settled = run(replaced.state, reply);
+      expect(settled.effects).toEqual([{ kind: 'fetchResult', token: 2, resultId: '5', urgent: true }]);
+      expect(settled.state.plugin).toMatchObject({
+        failed: null, gone: null, rendering: null,
+        fetching: { token: 2, announcement: { targetGeneration: '5' } },
+      });
+      expect(run(settled.state, reply, sync(latest)).effects).toEqual([]);
+      const pulled = run(settled.state, {
+        kind: 'fetched', token: 2, content: { ...resultContent('5'), kindHash: nextHash },
+      });
+      expect(pulled.effects).toEqual([{ kind: 'fetchKind', token: 2, hash: nextHash }]);
+      const matched = run(pulled.state, {
+        kind: 'kindFetched', token: 2, hash: nextHash, definition: { record: 'combine/log@1' },
+      });
+      expect(matched.state.plugin.rendering?.drawn).toMatchObject({
+        announcement: { targetGeneration: '5' }, kind: { hash: nextHash },
+      });
+    },
+  );
+
+  it.each([
+    { targetGeneration: '3' as DecimalU64 },
+    { generation: '2' as DecimalU64 },
+    { descriptorHash: 'new-descriptor' },
+  ])('a_gone_pull_fences_each_offer_identity_field_%j', (announce) => {
+    const gone = run(initialState(), sync(pluginEntry('5')), {
+      kind: 'fetchFailed', token: 1, message: 'gone', code: 'result_gone',
+    });
+    const next = run(gone.state, sync(pluginEntry('5', { announce })));
+    expect(next.effects).toEqual([{ kind: 'fetchResult', token: 2, resultId: '5', urgent: false }]);
+    expect(next.state.plugin.gone).toBeNull();
+  });
+
+  it('a_retained_draw_can_be_reused_but_its_stream_resync_pulls_under_the_latest_offer', () => {
+    const shown = run(initialState(), sync(pluginEntry('5', {
+      announce: { targetGeneration: '1' as DecimalU64 },
+    })), { kind: 'fetched', token: 1, content: resultContent('5') }, {
+      kind: 'rendered', token: 2, outcome: { ok: true, fragment: document.createDocumentFragment() },
+    });
+    const latest = pluginEntry('5', {
+      announce: { targetGeneration: '3' as DecimalU64, mark: 'stale', freshPublication: false },
+    });
+    const reused = run(shown.state, sync(latest));
+    expect(reused.effects).toEqual([]);
+    expect(reused.state.plugin.drawn?.announcement.targetGeneration).toBe('1');
+    const resynced = run(reused.state, { kind: 'resync' });
+    expect(resynced.effects).toEqual([{ kind: 'fetchResult', token: 3, resultId: '5', urgent: false }]);
+    expect(resynced.state.plugin.fetching?.announcement.targetGeneration).toBe('3');
+    const pulled = run(resynced.state, { kind: 'fetched', token: 3, content: resultContent('5') });
+    expect(kinds(pulled.effects)).toEqual(['render']);
+    expect(pulled.state.plugin.rendering?.drawn.announcement.targetGeneration).toBe('3');
+  });
+
   it('keeps the drawn result and what describes it while a newer one is pulled', () => {
     const drawn = run(
       initialState(),
@@ -252,7 +349,9 @@ describe('a plugin panel', () => {
       code: null,
     });
     expect(newer.state.plugin.drawn).toMatchObject({ resultId: '5', announcement: { recordsCapped: false } });
-    expect(newer.state.plugin.failed).toEqual({ resultId: '6', session: 1, message: 'boom', stage: 'load' });
+    expect(newer.state.plugin.failed).toEqual({
+      resultId: '6', session: 1, message: 'boom', stage: 'load', announcement: announcement('6', { recordsCapped: true }),
+    });
   });
 
   describe('a replacement that fails to draw', () => {
@@ -273,8 +372,12 @@ describe('a plugin panel', () => {
       const failed = run(drawingSix(), { kind: 'rendered', token: 4, outcome: failure });
       expect(failed.effects).toEqual([]);
       expect(failed.state.plugin.drawn).toMatchObject({ resultId: '5', meta: { records: 2 } });
-      expect(failed.state.plugin.shown).toEqual({ resultId: '5', session: 1, ok: true, message: null });
-      expect(failed.state.plugin.failed).toEqual({ resultId: '6', session: 1, message: 'bad draw', stage: 'draw' });
+      expect(failed.state.plugin.shown).toEqual({
+        resultId: '5', session: 1, ok: true, message: null, announcement: announcement('5'),
+      });
+      expect(failed.state.plugin.failed).toEqual({
+        resultId: '6', session: 1, message: 'bad draw', stage: 'draw', announcement: announcement('6'),
+      });
       expect(failed.state.plugin.rendering).toBeNull();
       // It isn't pulled again for the same announcement.
       expect(run(failed.state, sync(pluginEntry('6'))).effects).toEqual([]);
@@ -305,7 +408,9 @@ describe('a plugin panel', () => {
     it('leaves a newer failed pull its own failure', () => {
       const pulling = run(drawingSix(), sync(pluginEntry('7')), { kind: 'fetchFailed', token: 5, message: 'timed out', code: null });
       const failed = run(pulling.state, { kind: 'rendered', token: 4, outcome: failure });
-      expect(failed.state.plugin.failed).toEqual({ resultId: '7', session: 1, message: 'timed out', stage: 'load' });
+      expect(failed.state.plugin.failed).toEqual({
+        resultId: '7', session: 1, message: 'timed out', stage: 'load', announcement: announcement('7'),
+      });
       expect(failed.state.plugin.drawn).toMatchObject({ resultId: '5' });
     });
 
@@ -318,7 +423,9 @@ describe('a plugin panel', () => {
       );
       expect(failed.effects.at(-1)).toEqual({ kind: 'show', fragment: null });
       expect(failed.state.plugin.drawn).toBeNull();
-      expect(failed.state.plugin.shown).toEqual({ resultId: '5', session: 1, ok: false, message: 'bad draw' });
+      expect(failed.state.plugin.shown).toEqual({
+        resultId: '5', session: 1, ok: false, message: 'bad draw', announcement: announcement('5'),
+      });
     });
   });
 

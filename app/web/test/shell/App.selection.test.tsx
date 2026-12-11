@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { defaultClientState, emptySpaceState, type ClientState } from '../../src/model/clientState';
 import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
-import { PANELS_LOADING, type PanelList, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
+import { PANELS_LOADING, PanelRequestError, type PanelList, type PanelResultContent, type PanelSummary, type ResultAnnouncement, type SelectionMutation } from '../../src/model/panels';
 import { parseDescriptor, parseResult, type JsonObject } from '../../src/model/records';
 import { App } from '../../src/shell/App';
 import { DeferredClientStatePort } from '../support/deferredClientStatePort';
@@ -311,6 +311,48 @@ async function lists(options: Parameters<typeof mount>[0] = {}, paged = false) {
 }
 
 describe('App selection through the existing V4 draw', () => {
+  it('pulls_a_reused_offer_after_panels_then_clear_and_reselection_replies_then_old_result_gone', async () => {
+    const app = await mount({ initial: saved({}) });
+    act(() => app.layout.push(HOST_A, tileLayout));
+    app.authority(null, true, [summary('a', '10'), summary('b', '20')]);
+    await waitFor(() => expect(app.panels.resultSends).toHaveLength(2));
+    const oldPull = app.panels.resultSends.find((send) => send.panel === 'a')!;
+    await act(async () => app.panels.resultSends.find((send) => send.panel === 'b')!.resolve(result('b', '20', [ROW])));
+    await act(async () => app.panels.kindSends[0]!.resolve(definition()));
+    const section = (panel: string) => document.querySelector(`section[data-panel-id="${panel}"]`) as HTMLElement;
+    const row = () => within(section('b')).getByText(ROW.title).closest('[role="listitem"]')!;
+    fireEvent.click(row());
+    applied(app.panels, app.panels.selections[0]!, VALUE);
+    fireEvent.keyDown(row(), { key: 'Escape' });
+    fireEvent.click(row());
+    const reused = summary('a', '10', {
+      targetGeneration: '3' as DecimalU64, mark: 'stale', freshPublication: false,
+    });
+    // The flush announces the replacement before acknowledging either selection or rejecting
+    // the pull captured before withdrawal (data_panels_wire.rs's clear/reselection ordering).
+    app.authority(null, false, [reused, summary('b', '20')]);
+    applied(app.panels, app.panels.selections[1]!);
+    applied(app.panels, app.panels.selections[2]!, VALUE);
+    expect(app.panels.resultSends).toHaveLength(2);
+    await act(async () => oldPull.reject(new PanelRequestError('result_gone', 'the old offer was withdrawn')));
+    await waitFor(() => expect(app.panels.resultSends).toHaveLength(3));
+    expect(app.panels.resultSends[2]).toMatchObject({ panel: 'a', resultId: '10' });
+    expect(section('a').getAttribute('data-view-state')).toBe('loading');
+    expect(section('b').getAttribute('data-view-state')).toBe('current');
+    app.authority(null, false, [reused, summary('b', '20')]);
+    expect(app.panels.resultSends).toHaveLength(3);
+    const retained = { ...ROW, title: 'Retained issue' };
+    await act(async () => app.panels.resultSends[2]!.resolve(result('a', '10', [retained])));
+    expect(app.panels.kindSends).toHaveLength(2);
+    expect(within(section('a')).queryByText(retained.title)).toBeNull();
+    await act(async () => app.panels.kindSends[1]!.resolve(definition()));
+    expect(within(section('a')).getByText(retained.title)).toBeTruthy();
+    expect(section('a').getAttribute('data-view-state')).toBe('stale');
+    expect(app.panels.selections).toHaveLength(3); // Cached reuse is never absence evidence.
+    app.authority(null, false, [reused, summary('b', '20')]);
+    expect(app.panels.resultSends).toHaveLength(3);
+  });
+
   it('restores_in_byte_order_before_early_gestures_and_never_restores_again_on_tab_switch', async () => {
     const app = await lists({ initial: saved({ selected_pr: '"pr"', selected_issue: VALUE }) });
     expect(app.panels.selections.map((send) => send.key)).toEqual(['selected_issue']);
@@ -370,6 +412,54 @@ describe('App selection through the existing V4 draw', () => {
     const writes = app.state.writes.filter((write) => write.kind === 'space');
     expect(writes.at(-1)).toMatchObject({ state: { selectionState: { selected_pr: '"pr"' } } });
     expect(writes.at(-1)?.kind === 'space' && writes.at(-1)!.state.selectionState).not.toHaveProperty('selected_issue');
+  });
+
+  it('a_refused_restore_is_dropped_even_when_a_same_key_gesture_queues_and_is_also_refused', async () => {
+    const app = await lists({ initial: saved({ selected_issue: VALUE, selected_pr: '"pr"' }) });
+    fireEvent.click(app.row('a'));
+    expect(app.panels.selections).toHaveLength(1);
+    act(() => app.panels.emit({
+      ...app.panels.selections[0]!, kind: 'selection_reply', outcome: 'refused',
+      code: 'schema_mismatch', message: 'invalid saved value',
+    }));
+    const writes = () => app.state.writes.filter((write) => write.kind === 'space');
+    expect(writes().at(-1)?.state.selectionState).toEqual({ selected_pr: '"pr"' });
+    expect(app.panels.selections[1]).toMatchObject({ reason: 'restore', key: 'selected_pr' });
+    applied(app.panels, app.panels.selections[1]!);
+    expect(app.panels.selections[2]).toMatchObject({ reason: 'gesture', key: 'selected_issue' });
+    act(() => app.panels.emit({
+      ...app.panels.selections[2]!, kind: 'selection_reply', outcome: 'refused',
+      code: 'schema_mismatch', message: 'invalid gesture value',
+    }));
+    expect(writes().at(-1)?.state.selectionState).toEqual({ selected_pr: '"pr"' });
+    expect(app.row('a').closest('[role="listitem"]')?.hasAttribute('aria-current')).toBe(false);
+    expect(screen.getByText('selection dropped')).toBeTruthy();
+
+    act(() => app.panels.emit({ kind: 'disconnected', hostId: HOST_A, nativeSession: NATIVE }));
+    await waitFor(() => expect(app.layout.calls.filter((call) => call.kind === 'watch')).toHaveLength(2));
+    app.authority(null, true, [summary('a', '10'), summary('b', '20')], '8' as DecimalU64);
+    expect(app.panels.selections.slice(3).map((send) => [send.reason, send.key])).toEqual([['restore', 'selected_pr']]);
+  });
+
+  it('an_accepted_gesture_queued_behind_a_refused_restore_writes_only_its_acknowledged_canonical_value', async () => {
+    const app = await lists({
+      initial: saved({ selected_issue: '{"backend":"linear","id":"0"}', selected_pr: '"pr"' }),
+    });
+    fireEvent.click(app.row('a'));
+    expect(app.panels.selections).toHaveLength(1);
+    act(() => app.panels.emit({
+      ...app.panels.selections[0]!, kind: 'selection_reply', outcome: 'refused',
+      code: 'schema_mismatch', message: 'invalid saved value',
+    }));
+    applied(app.panels, app.panels.selections[1]!);
+    await act(async () => {});
+    const writes = () => app.state.writes.filter((write) => write.kind === 'space');
+    expect(writes().at(-1)?.state.selectionState).toEqual({ selected_pr: '"pr"' });
+    expect(app.panels.selections[2]).toMatchObject({ reason: 'gesture', key: 'selected_issue' });
+    applied(app.panels, app.panels.selections[2]!, VALUE);
+    await act(async () => {});
+    expect(writes().at(-1)?.state.selectionState).toEqual({ selected_issue: VALUE, selected_pr: '"pr"' });
+    expect(app.row('a').closest('[role="listitem"]')?.getAttribute('aria-current')).toBe('true');
   });
 
   it('a_fresh_pull_announced_before_a_real_click_uses_the_value_and_owner_at_arrival', async () => {

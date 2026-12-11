@@ -231,12 +231,12 @@ class SpaceSelections implements SelectionLifecycle {
       }
     } else if (reply.outcome === 'refused') {
       this.ports().dropped();
-      if (stillApplicable) {
-        if (intent.reason === 'restore' && (state.versions.get(intent.key) ?? 0) === intent.version) {
-          state.values.delete(intent.key);
-          state.owners.delete(intent.key);
-          this.ports().save(state.space, intent.key, null);
-        }
+      // A queued gesture has no acknowledged value yet. Only changed saved text or a live clear
+      // can make this restore's cleanup obsolete; an accepted gesture writes its own value later.
+      if (stillApplicable && intent.reason === 'restore') {
+        state.values.delete(intent.key);
+        state.owners.delete(intent.key);
+        this.ports().save(state.space, intent.key, null);
       }
     } else if ('valueJson' in reply && (state.clears.get(intent.key) ?? 0) === intent.clearEpoch) {
       const text = reply.valueJson;
