@@ -308,7 +308,7 @@ fn backend_failure_is_spawn_failed() {
 }
 
 #[test]
-fn list_skips_invalid_oversized_and_view_panels_others_load() {
+fn list_skips_invalid_and_oversized_panels_leaves_out_view_panels() {
     let (rig, store) = Rig::in_memory();
     write_panel_memory(
         &store,
@@ -345,14 +345,95 @@ fn list_skips_invalid_oversized_and_view_panels_others_load() {
         .map(|t| t.panel.as_str())
         .collect();
     assert_eq!(names, ["good"]);
+    // The view panels (`viewer`, `diagram`) are another kind, not failed templates.
     let skipped: Vec<&str> = templates.skipped.iter().map(|s| s.panel.as_str()).collect();
-    assert_eq!(skipped, ["broken", "diagram", "huge", "viewer"]);
+    assert_eq!(skipped, ["broken", "huge"]);
     assert!(templates.skipped.iter().all(|s| !s.reason.is_empty()));
-    let diagram = templates.skipped.iter().find(|s| s.panel == "diagram");
-    assert_eq!(
-        diagram.map(|s| s.reason.as_str()),
-        Some("not a terminal panel")
+}
+
+#[test]
+fn list_leaves_out_plugin_and_view_panels_and_skips_only_failed_templates() {
+    let (rig, store) = Rig::in_memory();
+    write_panel_memory(
+        &store,
+        &rig.space,
+        "shell",
+        &terminal_panel_json(&["sh"], None),
     );
+    write_panel_memory(
+        &store,
+        &rig.space,
+        "bad-slot",
+        &panel_json_of(json!({
+            "version": 1,
+            "content": { "type": "terminal", "slot": "", "template": { "argv": ["sh"] } }
+        })),
+    );
+    write_panel_memory(
+        &store,
+        &rig.space,
+        "issues",
+        &panel_json_of(json!({
+            "version": 1,
+            "plugin": "issues@1/list",
+            "params": { "limit": 50 },
+            "title": "Issues"
+        })),
+    );
+    write_panel_memory(
+        &store,
+        &rig.space,
+        "notes",
+        &panel_json_of(json!({ "version": 1, "renderer": "markdown", "title": "Notes" })),
+    );
+    write_panel_memory(
+        &store,
+        &rig.space,
+        "other-kind",
+        &panel_json_of(json!({ "version": 1, "content": { "type": "markdown", "text": "hi" } })),
+    );
+    // A template whose `content.type` is missing or not a string is broken, not another kind.
+    write_panel_memory(
+        &store,
+        &rig.space,
+        "no-type",
+        &panel_json_of(json!({
+            "version": 1,
+            "content": { "slot": "agent", "template": { "argv": ["sh"] } }
+        })),
+    );
+    write_panel_memory(
+        &store,
+        &rig.space,
+        "num-type",
+        &panel_json_of(json!({
+            "version": 1,
+            "content": { "type": 3, "slot": "agent", "template": { "argv": ["sh"] } }
+        })),
+    );
+
+    let mut client = rig.client();
+    let templates = rig.list(&mut client, 1);
+    let names: Vec<&str> = templates
+        .templates
+        .iter()
+        .map(|t| t.panel.as_str())
+        .collect();
+    assert_eq!(names, ["shell"]);
+    let skipped: Vec<(&str, &str)> = templates
+        .skipped
+        .iter()
+        .map(|s| (s.panel.as_str(), s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        skipped.iter().map(|s| s.0).collect::<Vec<_>>(),
+        ["bad-slot", "no-type", "num-type"],
+        "{skipped:?}"
+    );
+    assert!(skipped[0].1.starts_with("content.slot "), "{skipped:?}");
+    assert_eq!(skipped[1].1, "content.type must be a string", "{skipped:?}");
+    assert_eq!(skipped[2].1, "content.type must be a string", "{skipped:?}");
+    assert_eq!(templates.error, None);
 }
 
 #[test]

@@ -85,7 +85,13 @@ fn bad_json_and_non_object_skipped() {
 fn view_panel_is_not_a_terminal_panel() {
     let view = panel(json!({ "type": "view", "url": "x" }));
     assert_eq!(parse(&view), Err(PanelSkip::NotTerminal));
-    assert_eq!(parse(&panel(json!({}))), Err(PanelSkip::NotTerminal));
+    // No string `content.type` is a broken panel, not another kind.
+    assert!(field("content.type")(
+        &parse(&panel(json!({}))).unwrap_err()
+    ));
+    assert!(field("content.type")(
+        &parse(&panel(json!({ "type": 3, "slot": "a" }))).unwrap_err()
+    ));
     assert!(field("content")(&parse(&panel(json!("x"))).unwrap_err()));
     assert!(field("content")(
         &parse(&json!({ "version": 1 })).unwrap_err()
@@ -100,6 +106,19 @@ fn a_view_panel_json_is_not_a_terminal_panel() {
     assert_eq!(PanelSkip::NotView.to_string(), "not a view panel");
     let with_content = json!({ "version": 1, "renderer": "markdown", "content": {} });
     assert_eq!(parse(&with_content), Err(PanelSkip::NotTerminal));
+}
+
+#[test]
+fn a_plugin_panel_json_is_not_a_terminal_panel() {
+    // A plugin panel has `plugin` and no `content`: it is another kind, not a bad field.
+    let plugin = json!({ "version": 1, "plugin": "issues@1/list", "params": { "limit": 50 } });
+    assert_eq!(parse(&plugin), Err(PanelSkip::NotTerminal));
+    let titled = json!({ "version": 1, "id": "p", "title": "Issues", "plugin": "issues@1/list" });
+    assert_eq!(parse(&titled), Err(PanelSkip::NotTerminal));
+    // `plugin` wins even beside a terminal `content`.
+    let mut both = terminal(json!({ "argv": ["sh"] }));
+    both["plugin"] = json!("issues@1/list");
+    assert_eq!(parse(&both), Err(PanelSkip::NotTerminal));
 }
 
 #[test]
