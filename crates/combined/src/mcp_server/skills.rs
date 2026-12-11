@@ -53,7 +53,7 @@ static PANELS: [SkillFile; 1] = [SkillFile {
     text: include_str!("skills/panels/SKILL.md"),
 }];
 
-static LOADERS: [SkillFile; 8] = [
+static LOADERS: [SkillFile; 11] = [
     SkillFile {
         path: "SKILL.md",
         mime_type: MARKDOWN,
@@ -68,6 +68,15 @@ static LOADERS: [SkillFile; 8] = [
     schema_file("references/check.json", RecordType::Check.schema_text()),
     schema_file("references/log.json", RecordType::Log.schema_text()),
     schema_file("references/series.json", RecordType::Series.schema_text()),
+    schema_file(
+        "references/issue_detail.json",
+        RecordType::IssueDetail.schema_text(),
+    ),
+    schema_file(
+        "references/pull_request_detail.json",
+        RecordType::PullRequestDetail.schema_text(),
+    ),
+    schema_file("references/diff.json", RecordType::Diff.schema_text()),
     schema_file(
         "references/envelope.json",
         RecordTypeRegistry::ENVELOPE_SCHEMA_TEXT,
@@ -91,7 +100,7 @@ static SKILLS: [Skill; 4] = [
     Skill {
         path: "combine/panels",
         name: "panels",
-        description: "Show Mermaid diagrams and Markdown notes as Combine panels next to this terminal, fix a failed diagram with update_panel until it is validated, and show records as a table, log or chart in a window over the app. Use it to draw a diagram, keep a note beside the code, show data, or repair, place or remove a panel.",
+        description: "Show Mermaid diagrams and Markdown notes as Combine panels next to this terminal, fix a failed diagram with update_panel until it is validated, and show supported records as a table, log or chart in a window over the app. Detail and diff types have no default records view. Use it to draw a diagram, keep a note beside the code, show data, or repair, place or remove a panel.",
         files: &PANELS,
     },
     Skill {

@@ -1,4 +1,4 @@
-//! Combine's six record types and the registry that holds their schemas.
+//! Combine's record types and the registry that holds their schemas.
 
 use std::sync::OnceLock;
 
@@ -16,7 +16,7 @@ pub const CHECK_STATES: [&str; 6] = [
     "Skipped",
 ];
 
-/// One of the six record types the daemon ships.
+/// A record type the daemon ships.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecordType {
     Row,
@@ -25,16 +25,22 @@ pub enum RecordType {
     Check,
     Log,
     Series,
+    IssueDetail,
+    PullRequestDetail,
+    Diff,
 }
 
 impl RecordType {
-    pub const ALL: [RecordType; 6] = [
+    pub const ALL: [RecordType; 9] = [
         RecordType::Row,
         RecordType::Issue,
         RecordType::PullRequest,
         RecordType::Check,
         RecordType::Log,
         RecordType::Series,
+        RecordType::IssueDetail,
+        RecordType::PullRequestDetail,
+        RecordType::Diff,
     ];
 
     /// The registry name, such as `combine/row@1`.
@@ -46,6 +52,9 @@ impl RecordType {
             RecordType::Check => "combine/check@1",
             RecordType::Log => "combine/log@1",
             RecordType::Series => "combine/series@1",
+            RecordType::IssueDetail => "combine/issue_detail@1",
+            RecordType::PullRequestDetail => "combine/pull_request_detail@1",
+            RecordType::Diff => "combine/diff@1",
         }
     }
 
@@ -63,6 +72,9 @@ impl RecordType {
             RecordType::Check => "check",
             RecordType::Log => "log",
             RecordType::Series => "series",
+            RecordType::IssueDetail => "issue_detail",
+            RecordType::PullRequestDetail => "pull_request_detail",
+            RecordType::Diff => "diff",
         }
     }
 
@@ -83,6 +95,19 @@ impl RecordType {
             RecordType::Check => include_str!("schemas/check.json"),
             RecordType::Log => include_str!("schemas/log.json"),
             RecordType::Series => include_str!("schemas/series.json"),
+            RecordType::IssueDetail => include_str!("schemas/issue_detail.json"),
+            RecordType::PullRequestDetail => include_str!("schemas/pull_request_detail.json"),
+            RecordType::Diff => include_str!("schemas/diff.json"),
+        }
+    }
+
+    /// A larger compact JSON cap than the default, if this type needs one.
+    pub fn record_max_bytes_override(self) -> Option<usize> {
+        match self {
+            RecordType::IssueDetail | RecordType::PullRequestDetail | RecordType::Diff => {
+                Some(262_144)
+            }
+            _ => None,
         }
     }
 
@@ -104,14 +129,20 @@ impl RecordType {
 
     /// Whether each record may carry `links`.
     pub fn has_links(self) -> bool {
-        matches!(self, RecordType::Issue | RecordType::PullRequest)
+        matches!(
+            self,
+            RecordType::Issue
+                | RecordType::PullRequest
+                | RecordType::IssueDetail
+                | RecordType::PullRequestDetail
+        )
     }
 }
 
-/// The schemas of the six types and of the result envelope, loaded once.
+/// The schemas of the shipped types and of the result envelope, loaded once.
 #[derive(Debug)]
 pub struct RecordTypeRegistry {
-    schemas: [Schema; 6],
+    schemas: [Schema; RecordType::ALL.len()],
     envelope: Schema,
 }
 
@@ -155,6 +186,9 @@ fn build() -> Result<RecordTypeRegistry, SchemaError> {
             Schema::load(RecordType::Check.schema_text())?,
             Schema::load(RecordType::Log.schema_text())?,
             Schema::load(RecordType::Series.schema_text())?,
+            Schema::load(RecordType::IssueDetail.schema_text())?,
+            Schema::load(RecordType::PullRequestDetail.schema_text())?,
+            Schema::load(RecordType::Diff.schema_text())?,
         ],
         envelope: Schema::load(RecordTypeRegistry::ENVELOPE_SCHEMA_TEXT)?,
     })

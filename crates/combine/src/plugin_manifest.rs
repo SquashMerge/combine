@@ -1285,7 +1285,7 @@ pub fn json_len(text: &str) -> usize {
         .sum()
 }
 
-const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1";
+const PRODUCES: &str = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1";
 
 fn refuse(detail: String) -> ManifestError {
     fail(ManifestErrorKind::Panel, detail)
@@ -1372,7 +1372,10 @@ fn check_descriptor(
     let record_type = produces;
     let is_row = record_type == "combine/row@1";
     let is_series = record_type == "combine/series@1";
-    let is_table = !is_series && record_type != "combine/log@1";
+    let is_table = matches!(
+        record_type,
+        "combine/row@1" | "combine/issue@1" | "combine/pull_request@1" | "combine/check@1"
+    );
     let refusal = check_columns(is_row, columns.as_deref())
         .or_else(|| check_x_axis(is_series, x_axis))
         .or_else(|| check_paging(record_type, is_table, paging))
@@ -1446,7 +1449,12 @@ fn check_x_axis(is_series: bool, x_axis: Option<&str>) -> Option<String> {
 fn check_paging(record_type: &str, is_table: bool, paging: Option<(&str, &str)>) -> Option<String> {
     let (mode, key) = paging?;
     if !is_table {
-        return Some("combine/log@1 and combine/series@1 take no paging".to_owned());
+        return Some(match record_type {
+            "combine/log@1" | "combine/series@1" => {
+                "combine/log@1 and combine/series@1 take no paging".to_owned()
+            }
+            _ => format!("{record_type} takes no paging"),
+        });
     }
     if !matches!(mode, "append" | "snapshot") {
         return Some("paging mode is append or snapshot".to_owned());

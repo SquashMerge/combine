@@ -21,13 +21,16 @@ pub const KIND_FILE_MAX_BYTES: usize = 65_536;
 
 /// The record types a daemon ships, as a kind file's `record` and a panel type's `produces`
 /// name them.
-pub const RECORD_TYPES: [&str; 6] = [
+pub const RECORD_TYPES: [&str; 9] = [
     "combine/row@1",
     "combine/issue@1",
     "combine/pull_request@1",
     "combine/check@1",
     "combine/log@1",
     "combine/series@1",
+    "combine/issue_detail@1",
+    "combine/pull_request_detail@1",
+    "combine/diff@1",
 ];
 
 /// The record types whose descriptor needs columns or an x axis, which a kind can't declare.
