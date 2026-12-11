@@ -42,9 +42,14 @@ const pin = (id: string): string => {
   return tab;
 };
 
-function hostsOf(beta: TerminalSummary[] = BETA_TERMINALS, revision = '1'): HostsSnapshot {
+function hostsOf(
+  beta: TerminalSummary[] = BETA_TERMINALS,
+  revision = '1',
+  alpha: TerminalSummary[] = ALPHA_TERMINALS,
+  backend: BackendView = BACKEND,
+): HostsSnapshot {
   return snapshot(
-    [host('mac', HOST_A, connected, [space(HOST_A, ALPHA, ALPHA_TERMINALS), space(HOST_A, BETA, beta)], BACKEND)],
+    [host('mac', HOST_A, connected, [space(HOST_A, ALPHA, alpha), space(HOST_A, BETA, beta)], backend)],
     revision,
   );
 }
@@ -282,6 +287,29 @@ describe('App focus for an existing terminal picked in the tile chooser (#322)',
     const instance = await goLive(fake, stream, 8);
     expect(instance.focused).toBe(false);
     expect(stream.commands('focus')).toEqual([]);
+  });
+
+  it.each([
+    ['moved to another space', () => hostsOf([...BETA_TERMINALS, ALPHA_TERMINALS[1] as TerminalSummary], '2', [ALPHA_TERMINALS[0] as TerminalSummary])],
+    ['gone', () => hostsOf(BETA_TERMINALS, '2', [ALPHA_TERMINALS[0] as TerminalSummary])],
+    ['listed by another backend instance', () => hostsOf(BETA_TERMINALS, '2', ALPHA_TERMINALS, { id: 'herdr-core', instance: 'core-b' })],
+  ])('a row drawn before its terminal was %s places nothing and moves no focus', async (_case, next) => {
+    const mounted = await mountApp({ layout: besideEmpty(), withSpawn: true });
+    const side = within(document.querySelector('[data-tile-id="side"]') as HTMLElement);
+    fireEvent.click(side.getByRole('button', { name: 'Add panel' }), { detail: 1 });
+    fireEvent.click(document.querySelector('[data-chooser-option="herdr"]') as HTMLElement, { detail: 1 });
+    await act(async () => {});
+    const row = document.querySelector('[data-chooser-option="terminal:term-2"]') as HTMLElement;
+    row.focus();
+    const before = mounted.layoutPort.calls.length;
+    // The hosts update reaches the app, and the click comes before React draws it.
+    mounted.hostsPort.push(next());
+    expect(row.isConnected).toBe(true);
+    fireEvent.click(row, { detail: 1 });
+    expect(mounted.layoutPort.calls).toHaveLength(before);
+    await act(async () => {});
+    expect(mounted.layoutPort.calls).toHaveLength(before);
+    expect(document.activeElement === row || !row.isConnected).toBe(true);
   });
 
   it('a terminal another tile already pins is marked and places nothing', async () => {
