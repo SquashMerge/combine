@@ -109,6 +109,7 @@ impl Target for FakeTarget {
             labels: Default::default(),
             cols,
             rows,
+            group: None,
         }
     }
 

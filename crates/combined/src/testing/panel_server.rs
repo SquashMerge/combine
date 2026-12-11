@@ -329,6 +329,7 @@ impl PanelServer {
             labels: BTreeMap::new(),
             cols: 80,
             rows: 24,
+            group: None,
         };
         futures::executor::block_on(TerminalBackend::spawn(&*self.backend, spec)).unwrap()
     }

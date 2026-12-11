@@ -311,6 +311,12 @@ impl TerminalList {
         self.spaces.contains(space)
     }
 
+    /// The group a terminal started in `space` joins, if the space's terminals are in one
+    /// (`Spaces::spawn_group`).
+    pub fn space_group(&self, space: &SpaceId) -> Option<String> {
+        self.spaces.spawn_group(space).map(str::to_string)
+    }
+
     /// The IDs of the listed spaces, sorted.
     pub fn space_ids(&self) -> Vec<SpaceId> {
         self.spaces

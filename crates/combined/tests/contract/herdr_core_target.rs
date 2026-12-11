@@ -642,6 +642,7 @@ impl Target for HerdrCoreTarget {
             .collect(),
             cols,
             rows,
+            group: None,
         }
     }
 
