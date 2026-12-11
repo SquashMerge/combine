@@ -79,7 +79,6 @@ describe('App look', () => {
                       focusedTile: null,
                       activeTerminal: 'term-1' as TermId,
                       activeTabs: {},
-                      groupState: {},
                     },
                   },
                 },

@@ -901,6 +901,31 @@ impl EventBus {
         }
     }
 
+    /// S1 supplies the classification and affected holder. Like other built-ins, selected
+    /// events bypass rate limits and drop an exhausted append without coalescing.
+    pub fn publish_selected(
+        &mut self,
+        event: super::selection::SelectedEvent,
+        at: AppendTime,
+        ids: &mut dyn IdSource,
+    ) {
+        let payload = json_text(&event.payload);
+        if let Ok(append) = self.prepare_append(
+            &event.space,
+            NewEvent {
+                topic: event.topic.to_owned(),
+                source: event.source,
+                provenance: event.provenance,
+                cause: None,
+                payload,
+            },
+            at,
+            |_| Ok(ids.take_id()),
+        ) {
+            append.commit();
+        }
+    }
+
     /// A terminal still listed left `space` for another space. As at its end there, whatever
     /// status waits is dropped, a null status is appended when the last one the bus appended
     /// wasn't null, and its status slot goes, so nothing of it is appended there later. The

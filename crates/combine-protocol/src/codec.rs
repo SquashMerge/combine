@@ -2,21 +2,22 @@
 
 use std::fmt::{self, Write as _};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::client::{
-    Ack, ApprovePanel, Attach, AutomaticReply, ClientMessage, ClosePanel, CreateAndPlace, Detach,
-    EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetKind, GetPanel, GetPanelResult,
-    Hello, ImageData, Input, ListTemplates, McpOpen, MutateLayout, PasteImage, PinPanel,
-    RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, Resize, Resume, SaveSetting,
-    SendPrompt, SetDisplay, SpawnTerminal, UnwatchLayout, WatchLayout, WatchTerminals,
+    validate_selection_key, Ack, ApprovePanel, Attach, AutomaticReply, ClientMessage, ClosePanel,
+    CreateAndPlace, Detach, EndSubscription, EndTerminal, Focus, GetExecutionManifest, GetKind,
+    GetPanel, GetPanelResult, Hello, ImageData, Input, ListTemplates, McpOpen, MutateLayout,
+    PasteImage, PinPanel, RemoveTerminal, ReopenPanel, ReportRender, RequestOwnership, Resize,
+    Resume, SaveSetting, SendPrompt, SetDisplay, SetSelection, SpawnTerminal, UnwatchLayout,
+    WatchLayout, WatchTerminals,
 };
 use crate::daemon::{
     Attached, Closed, DaemonMessage, Data, ErrorMessage, ExecutionManifest, Facts, Gap,
     ImagePasted, Kind, Layout, Lost, McpOpened, Ownership, Panel, PanelApproved, PanelClosed,
     PanelCreated, PanelPinned, PanelReopened, PanelResult, PanelResultAppend, Panels, PromptSent,
-    Resized, Resumed, Resynced, SettingSaved, Spawned, Started, SubscriptionEnded, Templates,
-    TerminalEnded, TerminalRemoved, Terminals, Welcome,
+    Resized, Resumed, Resynced, SelectionCleared, SelectionSet, SettingSaved, Spawned, Started,
+    SubscriptionEnded, Templates, TerminalEnded, TerminalRemoved, Terminals, Welcome,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{
@@ -155,8 +156,27 @@ fn control_tag(payload: &[u8]) -> Result<(&str, String), DecodeError> {
     Ok((text, tag.type_name))
 }
 
-fn parse<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, DecodeError> {
+pub(crate) fn parse<'a, T: Deserialize<'a>>(text: &'a str) -> Result<T, DecodeError> {
     serde_json::from_str(text).map_err(|e| bad_json(&e))
+}
+
+/// For an omittable field: decode a present value as `T`, not as a nullable `Option<T>`.
+pub(crate) fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+pub(crate) fn is_false(value: &bool) -> bool {
+    !value
+}
+
+fn invalid_shape(detail: &'static str) -> EncodeError {
+    EncodeError::Json {
+        detail: detail.to_owned(),
+    }
 }
 
 fn to_json<T: serde::Serialize>(message: &T) -> Result<(u8, Vec<u8>), EncodeError> {
@@ -223,6 +243,7 @@ impl sealed::Sealed for ClientMessage {
                     "approve_panel" => Self::ApprovePanel(parse::<ApprovePanel>(text)?),
                     "create_and_place" => Self::CreateAndPlace(parse::<CreateAndPlace>(text)?),
                     "save_setting" => Self::SaveSetting(parse::<SaveSetting>(text)?),
+                    "set_selection" => Self::SetSelection(SetSelection::decode(text)?),
                     "report_render" => Self::ReportRender(parse::<ReportRender>(text)?),
                     "close_panel" => Self::ClosePanel(parse::<ClosePanel>(text)?),
                     "pin_panel" => Self::PinPanel(parse::<PinPanel>(text)?),
@@ -273,6 +294,10 @@ impl sealed::Sealed for ClientMessage {
                 &[m.attachment.0, m.epoch.0, m.ownership_generation.0],
                 &m.bytes,
             )),
+            Self::SetSelection(m) => {
+                m.validate().map_err(invalid_shape)?;
+                to_json(self)
+            }
             _ => to_json(self),
         }
     }
@@ -294,7 +319,11 @@ impl sealed::Sealed for DaemonMessage {
                     "layout" => Self::Layout(parse::<Layout>(text)?),
                     "templates" => Self::Templates(parse::<Templates>(text)?),
                     "spawned" => Self::Spawned(parse::<Spawned>(text)?),
-                    "panels" => Self::Panels(parse::<Panels>(text)?),
+                    "panels" => {
+                        let panels: Panels = parse(text)?;
+                        check_selection_empty(&panels).map_err(|detail| bad_json(&detail))?;
+                        Self::Panels(panels)
+                    }
                     "panel" => Self::Panel(parse::<Panel>(text)?),
                     "panel_result" => Self::PanelResult(parse::<PanelResult>(text)?),
                     "kind" => Self::Kind(parse::<Kind>(text)?),
@@ -307,6 +336,8 @@ impl sealed::Sealed for DaemonMessage {
                     "panel_approved" => Self::PanelApproved(parse::<PanelApproved>(text)?),
                     "panel_created" => Self::PanelCreated(parse::<PanelCreated>(text)?),
                     "setting_saved" => Self::SettingSaved(parse::<SettingSaved>(text)?),
+                    "selection_set" => Self::SelectionSet(SelectionSet::decode(text)?),
+                    "selection_cleared" => Self::SelectionCleared(SelectionCleared::decode(text)?),
                     "space_plugins" => Self::SpacePlugins(parse::<SpacePlugins>(text)?),
                     "panel_closed" => Self::PanelClosed(parse::<PanelClosed>(text)?),
                     "panel_pinned" => Self::PanelPinned(parse::<PanelPinned>(text)?),
@@ -346,12 +377,31 @@ impl sealed::Sealed for DaemonMessage {
 
     fn to_frame(&self) -> Result<(u8, Vec<u8>), EncodeError> {
         match self {
-            Self::Data(m) => Ok(binary(
-                KIND_DATA,
-                &[m.cursor.attachment.0, m.cursor.epoch.0, m.cursor.seq.0],
-                &m.bytes,
-            )),
-            _ => to_json(self),
+            Self::Data(m) => {
+                return Ok(binary(
+                    KIND_DATA,
+                    &[m.cursor.attachment.0, m.cursor.epoch.0, m.cursor.seq.0],
+                    &m.bytes,
+                ));
+            }
+            Self::Panels(m) => check_selection_empty(m).map_err(invalid_shape)?,
+            Self::SelectionSet(m) => validate_selection_key(&m.key).map_err(invalid_shape)?,
+            Self::SelectionCleared(m) => validate_selection_key(&m.key).map_err(invalid_shape)?,
+            _ => {}
         }
+        to_json(self)
+    }
+}
+
+fn check_selection_empty(panels: &Panels) -> Result<(), &'static str> {
+    if panels.panels.iter().any(|panel| {
+        panel
+            .plugin
+            .as_ref()
+            .is_some_and(|plugin| plugin.selection_empty && plugin.announcement.is_some())
+    }) {
+        Err("a selection-empty panel cannot announce a result")
+    } else {
+        Ok(())
     }
 }

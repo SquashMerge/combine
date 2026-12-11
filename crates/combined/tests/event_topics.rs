@@ -11,7 +11,7 @@ use combined::core::{
 use combined::model::SpaceId;
 use serde_json::{json, Value};
 
-const TOPICS: [&str; 16] = [
+const TOPICS: [&str; 18] = [
     "agent.status",
     "agent.turn",
     "terminal.created",
@@ -26,7 +26,9 @@ const TOPICS: [&str; 16] = [
     "panel.removed",
     "panel.pinned",
     "layout.changed",
+    "issue.selected",
     "issue.refreshed",
+    "pull_request.selected",
     "pull_request.refreshed",
 ];
 
@@ -218,6 +220,48 @@ fn s2_refreshed_catalogue_schema_and_types() {
 }
 
 #[test]
+fn selected_catalogue_payloads_use_the_registry_ref_and_an_explicit_null_clear() {
+    for (topic, registry) in [
+        (
+            "issue.selected",
+            include_str!("../src/core/records/schemas/issue.json"),
+        ),
+        (
+            "pull_request.selected",
+            include_str!("../src/core/records/schemas/pull_request.json"),
+        ),
+    ] {
+        let payload = schema(topic);
+        let registry: Value = serde_json::from_str(registry).unwrap();
+        assert_eq!(
+            payload["properties"]["value"]["anyOf"][1],
+            registry["properties"]["ref"]
+        );
+        assert_eq!(payload["required"], json!(["key", "value"]));
+        assert_eq!(payload["additionalProperties"], false);
+        assert_eq!(
+            payload["properties"]["value"]["anyOf"][0],
+            json!({"type":"null"})
+        );
+        assert_eq!(
+            payload["properties"]["value"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let checked = Schema::from_value(registry["properties"]["ref"].clone()).unwrap();
+        checked
+            .validate(&json!({
+                "backend":"github","site":"github.com","scope":"demo/project","id":"7"
+            }))
+            .unwrap();
+        assert!(checked.validate(&json!({"id":"7"})).is_err());
+        assert!(line_of(topic).contains("{ key: string; value: Ref | null }"));
+    }
+}
+
+#[test]
 fn the_fixed_types_name_every_state_word() {
     for word in [
         "idle",
@@ -262,10 +306,13 @@ fn listened_agent_topics_follow_sorted_with_no_schema() {
             listened("agent/B"),
         ],
     );
-    assert_eq!(list.topics.len(), 19);
-    let tail: Vec<&str> = list.topics[16..].iter().map(|t| t.topic.as_str()).collect();
+    assert_eq!(list.topics.len(), TOPICS.len() + 3);
+    let tail: Vec<&str> = list.topics[TOPICS.len()..]
+        .iter()
+        .map(|t| t.topic.as_str())
+        .collect();
     assert_eq!(tail, ["agent/B", "agent/a", "agent/b"]);
-    for info in &list.topics[16..] {
+    for info in &list.topics[TOPICS.len()..] {
         assert_eq!(info.owner, "agent");
         assert_eq!(info.schema, None);
         assert_eq!(info.description, AGENT_TOPIC_DESCRIPTION);
@@ -321,8 +368,8 @@ fn a_listened_built_in_is_merged_not_listed_twice() {
     assert_eq!(status.len(), 1);
     assert_eq!(status[0].listeners.agents, ["fake:t"]);
     assert_eq!(status[0].owner, "daemon");
-    assert_eq!(list.topics[16].topic, "agent/a");
-    assert_eq!(list.topics[17].topic, "agent/b");
+    assert_eq!(list.topics[TOPICS.len()].topic, "agent/a");
+    assert_eq!(list.topics[TOPICS.len() + 1].topic, "agent/b");
 }
 
 fn ts(text: &str) -> String {

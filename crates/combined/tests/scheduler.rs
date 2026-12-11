@@ -44,6 +44,8 @@ const PLUGIN: &str = r#"{"version":1,"name":"jira","release":"1.2.0",
     "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}}}}}}"#;
 
 const LOADER: &str = "export default function load(ctx) { return ctx.params; }";
+const EMPTY_ISSUES: &str =
+    r#"{"type":"combine/issue@1","records":[],"page":{"next_cursor":null,"truncated":false}}"#;
 
 const SELECTION_PLUGIN: &str = r#"{
  "version":1,"name":"focus","release":"1.0.0",
@@ -148,8 +150,12 @@ impl SelectionRig {
     }
 
     fn read(&mut self, space: &SpaceId, id: &str, kind: &str) {
-        self.rig.sched.invalidate_selection(space);
         let panel = format!(r#"{{"version":1,"plugin":"focus@1/{kind}"}}"#);
+        self.read_file(space, id, &panel);
+    }
+
+    fn read_file(&mut self, space: &SpaceId, id: &str, panel: &str) {
+        self.rig.sched.invalidate_selection(space);
         self.panels.apply_read(
             &PanelFolder::Workspace {
                 space: space.clone(),
@@ -158,7 +164,7 @@ impl SelectionRig {
             PANEL_FILE,
             PanelRead::Found {
                 hash: ContentHash(Sha256::digest(panel.as_bytes()).into()),
-                bytes: panel.into_bytes(),
+                bytes: panel.as_bytes().to_vec(),
             },
             Millis(self.rig.now),
             &mut self.rig.ids,
@@ -235,7 +241,7 @@ impl SelectionRig {
         output: LoaderOutput,
         reserve_epoch: &mut dyn FnMut() -> Option<u64>,
     ) {
-        let completion = order.s2.as_ref().unwrap().validation.validate(
+        let completion = order.s2.validation.validate(
             self.registry,
             &LoaderRun {
                 output,
@@ -317,7 +323,7 @@ fn pr_last() -> Option<String> {
 }
 
 fn run_state(run: &RunOrder) -> (&BTreeMap<String, Value>, Option<&str>) {
-    let selection = run.s2.as_ref().unwrap().selection.as_ref().unwrap();
+    let selection = run.s2.selection.as_ref().unwrap();
     (&selection.state, selection.last.as_deref())
 }
 
@@ -342,14 +348,125 @@ fn pull_request_record(id: &str) -> Value {
 }
 
 #[test]
+fn observed_transports_activate_once_in_watch_order_not_allocation_order() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.rig.open("/work/transports");
+    assert!(s.rig.sched.observe_selection_transport(A));
+    assert!(s.rig.sched.observe_selection_transport(B));
+    assert!(matches!(
+        s.rig.sched.client_view(&space, "detail", A, Millis(1)),
+        combined::core::ClientView::Disconnected
+    ));
+    assert!(s.rig.sched.activate_selection_transport(B));
+    assert!(s.rig.sched.activate_selection_transport(A));
+    assert!(!s.rig.sched.activate_selection_transport(A));
+    assert!(!s.rig.sched.observe_selection_transport(A));
+    s.selections.disconnect_scheduling(&mut s.rig.sched, A);
+    assert!(!s.rig.sched.activate_selection_transport(A));
+    assert!(!s.rig.sched.connect_selection(A));
+    assert!(matches!(
+        s.rig.sched.client_view(&space, "detail", B, Millis(1)),
+        combined::core::ClientView::NotReady
+    ));
+}
+
+#[test]
+fn accepted_turns_fence_held_replies_before_release_even_when_input_recovers() {
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    s.rig.sched.connect_selection(A);
+    let space = s.load("/work/accepted", &[("prs", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    s.turn(&space, vec![(A, "picked_pr", gesture(picked_pr(1)))]);
+    let old = s.only_run();
+    s.rig.sched.invalidate_selection(&space);
+    s.finish(&old, "[]");
+    assert_eq!(s.result_id(&space, "detail", A), None);
+
+    let mut turn = s
+        .selections
+        .scheduling_turn(&space, &s.panels, &mut s.rig.sched)
+        .unwrap();
+    turn.apply(A, "picked_pr", gesture(Value::Null));
+    assert!(turn.held_value(A, "picked_pr").is_none());
+    let batch = turn.seal();
+    let duplicate = batch.clone();
+    let (withdrawn, reports) = s
+        .rig
+        .sched
+        .accept_selection_turn(batch, Millis(s.rig.now))
+        .unwrap();
+    assert!(reports.is_empty());
+    assert!(s
+        .rig
+        .sched
+        .accept_selection_turn(duplicate, Millis(s.rig.now))
+        .is_none());
+    assert_eq!(s.result_id(&space, "detail", A), None);
+
+    let mut turn = s
+        .selections
+        .scheduling_turn(&space, &s.panels, &mut s.rig.sched)
+        .unwrap();
+    turn.apply(A, "picked_pr", restore(picked_pr(1)));
+    assert_eq!(
+        turn.held_value(A, "picked_pr").unwrap().json(),
+        &picked_pr(1)
+    );
+    assert_eq!(
+        turn.apply(A, "picked_pr", restore(picked_pr(2))),
+        Some(combined::core::SelectionOutcome::IgnoredOccupied)
+    );
+    assert_eq!(
+        turn.held_value(A, "picked_pr").unwrap().json(),
+        &picked_pr(1)
+    );
+    let batch = turn.seal();
+    let (recovered, _) = s
+        .rig
+        .sched
+        .accept_selection_turn(batch, Millis(s.rig.now))
+        .unwrap();
+    s.rig.step();
+    assert!(
+        s.rig.take_runs().is_empty(),
+        "acceptance cannot dispatch dependent work"
+    );
+    assert!(!s.rig.sched.release_selection_turn(
+        withdrawn,
+        Millis(s.rig.now),
+        Scheduler::publication_context(&mut s.rig.bus, s.rig.wall, &mut || Some(
+            s.rig.ids.take_id()
+        )),
+    ));
+    assert_eq!(s.result_id(&space, "detail", A), None);
+    assert!(s.rig.sched.release_selection_turn(
+        recovered,
+        Millis(s.rig.now),
+        Scheduler::publication_context(&mut s.rig.bus, s.rig.wall, &mut || Some(
+            s.rig.ids.take_id()
+        )),
+    ));
+    s.rig.step();
+    let current = s.only_run();
+    assert_ne!(current.ticket, old.ticket);
+    assert_eq!(run_state(&current).0, &pr_state(1));
+    s.finish(&old, "[]");
+    assert_eq!(
+        s.result_id(&space, "detail", A),
+        None,
+        "a retired reply cannot revive after recovery"
+    );
+    s.finish(&current, "[]");
+    assert!(s.result_id(&space, "detail", A).is_some());
+}
+
+#[test]
 fn s2_background_independent() {
     let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
     let space = s.load("/work/a", &[("list", "list"), ("listener", "listen")]);
     let runs = s.rig.take_runs();
     assert_eq!(runs.len(), 2);
-    assert!(runs
-        .iter()
-        .all(|run| run.s2.as_ref().unwrap().selection.is_none()));
+    assert!(runs.iter().all(|run| run.s2.selection.is_none()));
     let list = runs.iter().find(|run| run.panel == "list").unwrap();
     let listener = runs.iter().find(|run| run.panel == "listener").unwrap();
     s.finish(list, "[]");
@@ -453,7 +570,10 @@ fn s2_background_connected() {
         )
     );
     assert!(s.rig.sched.panel_generation(&space, "detail").is_none());
-    assert!(s.rig.status(&space, "detail").run.is_none());
+    let default = s.rig.status(&space, "detail").run.unwrap();
+    assert_eq!(default.generation, 0);
+    assert!(!default.queued && !default.deferred && !default.running);
+    assert!(default.last.is_none() && default.last_good.is_none());
 }
 
 #[test]
@@ -532,7 +652,7 @@ fn s2_background_agent_explicit() {
     let now = Millis(s.rig.now);
     assert!(matches!(
         s.rig.refresh(&space, "detail"),
-        Err(RefreshRefusal::InvalidParams(_))
+        Err(RefreshRefusal::FollowedInputRequired)
     ));
     assert!(s
         .rig
@@ -605,18 +725,20 @@ fn s2_explicit_status_uses_matching_input_across_audiences() {
         status
     };
     check(&s, client.generation, None);
-    assert!(s
-        .rig
-        .sched
-        .explicit_status(&space, "detail", pr_state(999), None)
-        .is_err());
+    assert_eq!(
+        s.rig
+            .sched
+            .explicit_status(&space, "detail", pr_state(999), None)
+            .unwrap(),
+        combined::core::ExplicitStatus::NoMatch
+    );
     s.finish(&client, "[ ]");
     check(&s, client.generation, Some(RunOutcome::Ok));
     assert!(s.rig.take_runs().is_empty());
     assert!(
         matches!(
             s.rig.refresh(&space, "detail"),
-            Err(RefreshRefusal::InvalidParams(_))
+            Err(RefreshRefusal::FollowedInputRequired)
         ),
         "an input-less agent refresh must not borrow the client's selection"
     );
@@ -709,6 +831,315 @@ fn s2_explicit_status_uses_matching_input_across_audiences() {
 }
 
 #[test]
+fn selected_status_distinguishes_empty_unavailable_unready_and_exhausted() {
+    use combined::core::{SelectionContext, SelectionRefreshRefusal, StatusSelector};
+    let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+    let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+    s.finish_setters();
+    assert!(s.rig.sched.connect_selection(A));
+    let now = Millis(s.rig.now);
+    assert!(matches!(
+        s.rig
+            .sched
+            .selected_status(&space, "detail", StatusSelector::Connection(A), now),
+        Err(combined::core::PanelApiError::SelectionLoading)
+    ));
+    s.turn(&space, vec![]);
+    let empty = s
+        .rig
+        .sched
+        .selected_status(&space, "detail", StatusSelector::Connection(A), now)
+        .unwrap()
+        .unwrap();
+    let run = empty.run.unwrap();
+    assert!(!run.queued && !run.deferred && !run.running);
+    assert!(run.last.is_none() && run.last_good.is_none() && run.stream.is_none());
+    assert_eq!(run.dropped, 0);
+    let input = SelectionContext {
+        state: pr_state(123),
+        last: None,
+    };
+    let absent = s
+        .rig
+        .sched
+        .selected_status(&space, "detail", StatusSelector::Input(input.clone()), now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(absent.run.as_ref().unwrap().generation, 0);
+    assert!(absent.run.unwrap().last_good.is_none());
+    assert!(
+        s.rig.take_runs().is_empty(),
+        "selected reads must never admit work"
+    );
+    s.rig.sched.seed_selection_counters(&space, 0, u64::MAX);
+    assert_eq!(
+        s.rig
+            .sched
+            .refresh_explicit(&space, "detail", input.state, input.last, now),
+        Err(SelectionRefreshRefusal::Exhausted)
+    );
+    assert!(s.rig.take_runs().is_empty());
+    s.rig.sched.seed_selection_counters(&space, 0, 10);
+    s.listing(
+        &space,
+        &[
+            ("selector", EntryKind::Directory),
+            ("detail", EntryKind::Symlink),
+        ],
+    );
+    s.turn(&space, vec![]);
+    let unavailable = s
+        .rig
+        .sched
+        .selected_status(&space, "detail", StatusSelector::Connection(A), now)
+        .unwrap()
+        .unwrap();
+    let run = unavailable.run.unwrap();
+    assert_eq!(run.generation, 0);
+    assert!(!run.queued && !run.deferred && !run.running);
+    assert!(run.last.is_none() && run.last_good.is_none());
+    assert!(matches!(
+        s.rig
+            .sched
+            .selected_status(&space, "detail", StatusSelector::Connection(B), now),
+        Err(combined::core::PanelApiError::InvalidPluginField {
+            field: "connection",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn explicit_status_reports_only_its_queued_or_deferred_attempt() {
+    use combined::core::{SelectionContext, StatusSelector};
+    let mut s = SelectionRig::new(limits(1, 1, 1), DependentCacheLimits::default());
+    let space = s.load(
+        "/work/a",
+        &[
+            ("selector", "prs"),
+            ("first", "primary"),
+            ("second", "primary"),
+            ("shared", "plain"),
+        ],
+    );
+    for run in s.rig.take_runs() {
+        s.finish(&run, "[]");
+    }
+    for run in s.rig.take_runs() {
+        s.finish(&run, "[]");
+    }
+    s.turn(&space, vec![]);
+    s.rig.refresh(&space, "shared").unwrap();
+    let shared = s.only_run();
+    let now = Millis(s.rig.now);
+    let mut generations = BTreeMap::new();
+    for panel in ["first", "second"] {
+        let refreshed = s
+            .rig
+            .sched
+            .refresh_explicit(&space, panel, pr_state(123), None, now)
+            .unwrap();
+        generations.insert(panel, refreshed.generation);
+    }
+    for (panel, queued, deferred) in [("first", false, true), ("second", true, false)] {
+        let status = s
+            .rig
+            .sched
+            .selected_status(
+                &space,
+                panel,
+                StatusSelector::Input(SelectionContext {
+                    state: pr_state(123),
+                    last: None,
+                }),
+                now,
+            )
+            .unwrap()
+            .unwrap();
+        let run = status.run.unwrap();
+        assert_eq!(run.generation, generations[panel]);
+        assert_eq!(
+            (run.queued, run.deferred, run.running),
+            (queued, deferred, false)
+        );
+        assert_eq!(
+            run.policy,
+            combined::model::RefreshPolicy::Interval { secs: 10 }
+        );
+        assert!(run.last.is_none() && run.last_good.is_none() && run.stream.is_none());
+        assert_eq!(run.dropped, 0);
+        assert_eq!(
+            s.rig
+                .sched
+                .statuses(&space, now)
+                .iter()
+                .find(|status| status.panel == panel)
+                .unwrap()
+                .run
+                .as_ref()
+                .unwrap()
+                .generation,
+            0
+        );
+    }
+    assert!(s.rig.take_runs().is_empty());
+    s.finish(&shared, "[]");
+    let first = s.only_run();
+    assert_eq!(first.panel, "first");
+    s.finish(&first, "[]");
+    let second = s.only_run();
+    assert_eq!(second.panel, "second");
+}
+
+#[test]
+fn explicit_status_matches_the_admitted_revision_manifest_kind_and_resolved_params() {
+    for change in ["revision", "manifest", "kind", "params"] {
+        let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
+        let mut manifest: Value = serde_json::from_str(SELECTION_PLUGIN).unwrap();
+        manifest["panels"]["prs"]["kind"] = json!("draw@1/set-pr");
+        manifest["panels"]["primary"]["kind"] = json!("draw@1/detail");
+        manifest["panels"]["primary"]["params"] = json!({
+            "type":"object","additionalProperties":false,
+            "properties":{"limit":{"type":"integer","default":20}}
+        });
+        let manifest = manifest.to_string();
+        install_focus_manifest(&s.rig.trust, &manifest, LOADER, DETAIL);
+        install_changed_fills(&mut s, SET_PR, DETAIL);
+        let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
+        s.finish_setters();
+        assert!(s.rig.sched.connect_selection(A));
+        s.turn(&space, vec![(A, "picked_pr", restore(picked_pr(123)))]);
+        let original = s.only_run();
+        let original_revision = s.rig.status(&space, "detail").revision;
+        assert_eq!(original.params, r#"{"limit":20}"#);
+        assert_eq!(run_state(&original), (&pr_state(123), None));
+        assert!(original.trigger.is_none());
+        s.finish(&original, "[]");
+        let old_id = s.result_id(&space, "detail", A).unwrap();
+        assert!(s
+            .rig
+            .sched
+            .explicit_result(&space, "detail", pr_state(123), None, old_id)
+            .is_ok());
+        match change {
+            "revision" => s.read_file(
+                &space,
+                "detail",
+                r#"{"version":1,"plugin":"focus@1/primary","title":"Retitled"}"#,
+            ),
+            "params" => s.read_file(
+                &space,
+                "detail",
+                r#"{"version":1,"plugin":"focus@1/primary","params":{"limit":21}}"#,
+            ),
+            "manifest" => {
+                install_focus_manifest(
+                    &s.rig.trust,
+                    &manifest,
+                    "export default function load() { return []; }",
+                    DETAIL,
+                );
+                s.rig.sync_trust();
+            }
+            "kind" => install_changed_fills(
+                &mut s,
+                SET_PR,
+                &DETAIL.replace("Detail", "New presentation"),
+            ),
+            _ => unreachable!(),
+        }
+        s.rig.sched.set_panels(
+            &space,
+            s.panels.plugin_panels(&space),
+            Millis(s.rig.now),
+            s.rig.wall,
+        );
+        s.rig.approve_all();
+        s.turn(&space, vec![]);
+        let mut current = None;
+        for run in s.rig.take_runs() {
+            if run.panel == "detail" {
+                assert!(
+                    current.replace(run).is_none(),
+                    "{change}: duplicate detail admission"
+                );
+            } else {
+                s.finish(&run, "[]");
+            }
+        }
+        let current = current.expect("the changed full input must be admitted");
+        let current_revision = s.rig.status(&space, "detail").revision;
+        assert_eq!(run_state(&current), run_state(&original));
+        match change {
+            "revision" => {
+                assert!(current_revision > original_revision);
+                assert_eq!(current.manifest_hash, original.manifest_hash);
+                assert_eq!(current.params, original.params);
+                assert_eq!(
+                    current.kind.as_ref().unwrap().kind_hash(),
+                    original.kind.as_ref().unwrap().kind_hash()
+                );
+            }
+            "manifest" => {
+                assert_eq!(current_revision, original_revision);
+                assert_ne!(current.manifest_hash, original.manifest_hash);
+                assert_eq!(current.params, original.params);
+                assert_eq!(
+                    current.kind.as_ref().unwrap().kind_hash(),
+                    original.kind.as_ref().unwrap().kind_hash()
+                );
+            }
+            "kind" => {
+                assert_eq!(current_revision, original_revision);
+                assert_eq!(current.manifest_hash, original.manifest_hash);
+                assert_eq!(current.params, original.params);
+                assert_ne!(
+                    current.kind.as_ref().unwrap().kind_hash(),
+                    original.kind.as_ref().unwrap().kind_hash()
+                );
+            }
+            "params" => {
+                assert_eq!(current.params, r#"{"limit":21}"#);
+                assert_ne!(current.manifest_hash, original.manifest_hash);
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            s.rig
+                .sched
+                .explicit_result(&space, "detail", pr_state(123), None, old_id)
+                .is_err(),
+            "{change}: old input was reused"
+        );
+        let status = s
+            .rig
+            .sched
+            .explicit_status(&space, "detail", pr_state(123), None)
+            .unwrap();
+        let combined::core::ExplicitStatus::Attempt { status, .. } = status else {
+            panic!("{change}: the new attempt must be selected");
+        };
+        assert_eq!(status.generation, current.generation);
+        assert!(
+            status.last.is_none() && status.last_good.is_none(),
+            "{change}: borrowed old metadata"
+        );
+        s.finish(&current, "[]");
+        let published = s
+            .rig
+            .sched
+            .explicit_status(&space, "detail", pr_state(123), None)
+            .unwrap();
+        let combined::core::ExplicitStatus::Attempt { status, .. } = published else {
+            panic!("{change}: the completed attempt must be selected");
+        };
+        let good = status.last_good.unwrap();
+        assert_ne!(good.result_id, old_id);
+        assert_eq!(good.generation, current.generation);
+    }
+}
+
+#[test]
 fn s2_late_pr_cannot_replace_current_client_result() {
     let mut s = SelectionRig::new(spec(), DependentCacheLimits::default());
     let space = s.load("/work/a", &[("selector", "prs"), ("detail", "primary")]);
@@ -751,11 +1182,13 @@ fn s2_late_pr_cannot_replace_current_client_result() {
     );
     assert_eq!(s.rig.sched.next_deadline(), deadline);
     assert_eq!(s.rig.bus.head(&space), head);
-    assert!(s
-        .rig
-        .sched
-        .explicit_status(&space, "detail", pr_state(123), pr_last())
-        .is_err());
+    assert_eq!(
+        s.rig
+            .sched
+            .explicit_status(&space, "detail", pr_state(123), pr_last())
+            .unwrap(),
+        combined::core::ExplicitStatus::NoMatch
+    );
     assert!(s.rig.take_runs().is_empty());
 }
 
@@ -1100,7 +1533,7 @@ fn s2_own_schema_and_definition_are_sealed_with_the_dependent_run() {
     let producing = good.kind.as_ref().unwrap();
     let hash = producing.kind_hash().to_owned();
     assert_eq!(hash.len(), 64);
-    let selection = good.s2.as_ref().unwrap().selection.as_ref().unwrap();
+    let selection = good.s2.selection.as_ref().unwrap();
     let canonical = combined::core::canonical_json(&json!({
         "revision": s.rig.status(&space, "detail").revision,
         "manifest": good.manifest_hash,
@@ -1498,7 +1931,7 @@ fn s2_reader_to_shared_waits_for_agreement() {
         let shared = s.only_run();
         assert_eq!(shared.panel, "detail");
         assert!(shared.generation > dependent.generation);
-        assert!(shared.s2.unwrap().selection.is_none());
+        assert!(shared.s2.selection.is_none());
     }
 }
 
@@ -2445,6 +2878,7 @@ struct Rig {
     now: u64,
     wall: u64,
     revision: u64,
+    inventory: BTreeMap<(SpaceId, String), PluginPanelEntry>,
     spaces: Vec<SpaceId>,
     runs: Vec<RunOrder>,
     projects: Vec<ProjectOrder>,
@@ -2456,7 +2890,7 @@ impl Rig {
         let trust = FixedHostTrust::new();
         let plugin_hash = trust.install(Scope::Host, &[("plugin.json", PLUGIN), ("l.js", LOADER)]);
         let mut rig = Rig {
-            sched: Scheduler::new(settings),
+            sched: Scheduler::new_selection_aware(settings, Default::default()),
             bus: EventBus::new(HostId("host".to_owned()), EventLimits::default()),
             ids: Ids(100),
             trust,
@@ -2464,6 +2898,7 @@ impl Rig {
             now: 1_000,
             wall: 5_000_000,
             revision: 0,
+            inventory: BTreeMap::new(),
             spaces: Vec::new(),
             runs: Vec::new(),
             projects: Vec::new(),
@@ -2493,6 +2928,12 @@ impl Rig {
         for space in &self.spaces {
             for status in self.sched.statuses(space, Millis(self.now)) {
                 let Some(run) = &status.run else { continue };
+                if self.sched.is_dependent(space, &status.panel) {
+                    assert_eq!(run.generation, 0);
+                    assert!(!run.queued && !run.deferred && !run.running);
+                    assert!(run.last.is_none() && run.last_good.is_none());
+                    continue;
+                }
                 let runnable = status.problem.is_none() && status.trust.is_some();
                 if runnable && run.last.is_none() {
                     assert!(
@@ -2551,10 +2992,22 @@ impl Rig {
 
     fn panels(&mut self, space: &SpaceId, list: &[(&str, &str, Params<'_>)]) {
         self.revision += 1;
-        let entries = list
-            .iter()
-            .map(|(id, reference, params)| self.entry(id, reference, params))
-            .collect();
+        let mut entries = Vec::new();
+        for (id, reference, params) in list {
+            let key = (space.clone(), (*id).to_owned());
+            let mut entry = self.entry(id, reference, params);
+            if let Some(previous) = self
+                .inventory
+                .get(&key)
+                .filter(|previous| previous.file == entry.file)
+            {
+                entry.revision = previous.revision;
+            }
+            self.inventory.insert(key, entry.clone());
+            entries.push(entry);
+        }
+        self.inventory
+            .retain(|(at, id), _| at != space || list.iter().any(|(keep, _, _)| id == keep));
         if !self.spaces.contains(space) {
             self.spaces.push(space.clone());
         }
@@ -2634,11 +3087,38 @@ impl Rig {
     }
 
     fn finish(&mut self, order: &RunOrder) {
-        self.finish_with(order, ok_result("[]", self.wall));
+        self.finish_with(order, ok_result(EMPTY_ISSUES, self.wall));
     }
 
     fn finish_with(&mut self, order: &RunOrder, result: ScheduledResult) {
-        self.sched.apply_run(order.ticket, result, Millis(self.now));
+        let output = if result.outcome == RunOutcome::Failed {
+            LoaderOutput::Failed(combined::ports::LoaderFailure {
+                code: combined::ports::RunErrorCode::LoaderError,
+                summary: result
+                    .message
+                    .unwrap_or_else(|| "the test loader failed".to_owned()),
+                loader_message: None,
+            })
+        } else {
+            LoaderOutput::Returned(result.text.as_deref().unwrap_or("[]").to_owned())
+        };
+        let completion = order.s2.validation.validate(
+            RecordTypeRegistry::shipped().unwrap(),
+            &LoaderRun {
+                output,
+                trace: Trace::default(),
+                finished_ms: result.finished_unix_ms,
+                stream: None,
+            },
+        );
+        self.sched.apply_run_with_events(
+            order.ticket,
+            completion,
+            Millis(self.now),
+            Scheduler::publication_context(&mut self.bus, self.wall, &mut || {
+                Some(self.ids.take_id())
+            }),
+        );
         self.step();
     }
 
@@ -3384,7 +3864,7 @@ fn every_runnable_panel_without_a_last_run_has_a_run_pending() {
             if guard % 3 == 0 {
                 failed_result(1)
             } else {
-                ok_result("x", 1)
+                ok_result(EMPTY_ISSUES, 1)
             },
         );
     }
@@ -4017,7 +4497,7 @@ fn the_last_good_is_hidden_when_the_manifest_changes() {
 #[test]
 fn last_good_results_stay_within_256_mib() {
     let mut settings = spec();
-    settings.limits.results_max_bytes = 100;
+    settings.limits.results_max_bytes = (EMPTY_ISSUES.len() + 40) * 2;
     let mut rig = Rig::new(settings);
     let a = rig.open("/work/a");
     rig.panels(
@@ -4030,7 +4510,7 @@ fn last_good_results_stay_within_256_mib() {
     );
     rig.approve_all();
     let runs = rig.take_runs();
-    let text = "x".repeat(40);
+    let text = format!("{EMPTY_ISSUES}{}", " ".repeat(40));
     for (n, order) in runs.iter().enumerate() {
         rig.now = 10 + n as u64;
         rig.finish_with(order, ok_result(&text, 1));
@@ -4053,8 +4533,8 @@ fn a_result_gets_an_id_a_hash_and_the_as_of_of_its_run() {
     );
     rig.approve_all();
     let runs = rig.take_runs();
-    rig.finish_with(&runs[0], ok_result("[]", 70));
-    let mut unreadable = ok_result("[]", 80);
+    rig.finish_with(&runs[0], ok_result(EMPTY_ISSUES, 70));
+    let mut unreadable = ok_result(EMPTY_ISSUES, 80);
     unreadable.as_of_unix_ms = None;
     rig.finish_with(&runs[1], unreadable);
 
@@ -4124,23 +4604,34 @@ fn announcements_change_only_with_what_a_client_is_shown() {
     assert!(rig.sched.take_wire_changes().is_empty());
 
     let run = rig.take_runs().remove(0);
-    rig.finish_with(&run, ok_result("[]", 77));
+    rig.finish_with(&run, ok_result(EMPTY_ISSUES, 77));
     assert_eq!(rig.sched.take_wire_changes(), std::slice::from_ref(&a));
     let done = &rig.sched.announcements(&a)["p"];
     assert_eq!(done.state, PanelState::Validated);
     let result = done.result.as_ref().unwrap();
-    assert_eq!((result.result_id, result.bytes), (1, 2));
-    assert_eq!((result.records, result.errors), (1, 0));
+    assert_eq!(
+        (result.result_id, result.bytes),
+        (1, EMPTY_ISSUES.len() as u64)
+    );
+    assert_eq!((result.records, result.errors), (0, 0));
     assert_eq!(result.record_type, "combine/issue@1");
     assert_eq!((result.as_of_unix_ms, result.finished_unix_ms), (77, 77));
     assert!(!result.records_capped && !result.failed);
 
-    // Being queued or running, a pause and a tick are not shown.
+    // A newer target withdraws freshness while keeping the old draw. Ticks add no push.
     rig.tick(2_000);
     rig.refresh(&a, "p").unwrap();
+    assert_eq!(rig.sched.take_wire_changes(), std::slice::from_ref(&a));
+    assert!(
+        !rig.sched.announcements(&a)["p"]
+            .result
+            .as_ref()
+            .unwrap()
+            .fresh_publication
+    );
     rig.tick(3_000);
     assert!(rig.sched.take_wire_changes().is_empty());
-    rig.finish_with(&rig.runs[0].clone(), ok_result("[]", 90));
+    rig.finish_with(&rig.runs[0].clone(), ok_result(EMPTY_ISSUES, 90));
     assert_eq!(rig.sched.take_wire_changes(), std::slice::from_ref(&a));
     assert_eq!(
         rig.sched.announcements(&a)["p"]
@@ -4209,7 +4700,7 @@ fn revocation_a_manifest_change_and_eviction_clear_the_announcement() {
 
     // An eviction clears the evicted panel's announcement, in its space.
     let mut settings = spec();
-    settings.limits.results_max_bytes = 100;
+    settings.limits.results_max_bytes = EMPTY_ISSUES.len() + 60;
     let mut rig = Rig::new(settings);
     let b = rig.open("/work/b");
     let c = rig.open("/work/c");
@@ -4217,7 +4708,7 @@ fn revocation_a_manifest_change_and_eviction_clear_the_announcement() {
     rig.panels(&c, &[("q", "jira@1/list", NONE)]);
     rig.approve_all();
     let runs = rig.take_runs();
-    let text = "x".repeat(60);
+    let text = format!("{EMPTY_ISSUES}{}", " ".repeat(60));
     rig.now = 10;
     rig.finish_with(&runs[0], ok_result(&text, 1));
     rig.now = 20;
@@ -4714,11 +5205,11 @@ fn a_matching_event_admits_a_jump_with_its_envelope() {
     let runs = rig.take_runs();
     assert_eq!(runs.len(), 1);
     let order = &runs[0];
-    let event = rig.bus.event(&a, 1).unwrap();
     let trigger = order
         .trigger
         .as_ref()
         .expect("an event run carries its event");
+    let event = rig.bus.event(&a, trigger.cursor.seq).unwrap();
     assert_eq!(trigger.cursor, rig.head(&a).unwrap());
     assert_eq!(trigger.cursor.seq, event.seq);
     assert_eq!(trigger.topic, "terminal.finished");
@@ -4979,13 +5470,14 @@ fn a_request_merging_with_a_queued_event_run_keeps_its_trigger() {
     rig.refresh(&a, "x").unwrap();
     let held = rig.take_runs().remove(0);
     rig.finished(&a);
+    let event = rig.head(&a).unwrap();
     rig.pull();
     assert!(rig.status(&a, "e").run.unwrap().queued);
     rig.refresh(&a, "e").unwrap();
     rig.finish(&held);
     let order = rig.take_runs().remove(0);
     assert_eq!(order.panel, "e");
-    assert_eq!(order.trigger.unwrap().cursor.seq, 1);
+    assert_eq!(order.trigger.unwrap().cursor, event);
 }
 
 #[test]
@@ -5036,10 +5528,11 @@ fn last_and_last_good_carry_event_and_recent_through() {
     rig.pull();
     rig.refresh(&a, "e").unwrap();
     let third = rig.take_runs().remove(0);
+    let through = rig.head(&a);
     rig.finish(&third);
     let last = rig.status(&a, "e").run.unwrap().last.unwrap();
     assert_eq!(last.event, None);
-    assert_eq!(last.recent_through, rig.head(&a));
+    assert_eq!(last.recent_through, through);
     assert!(last.recent_through.unwrap().seq > two.unwrap().seq);
 }
 
@@ -5494,9 +5987,12 @@ fn simulate(settings: SchedulerSettings, seed: u64, steps: usize) -> (usize, usi
                     read_asked.push(space.clone());
                     reads.push((space, file));
                 }
-                // A run is withdrawn only while in flight, and only once.
+                // A cancellation can precede a terminal reply in this same input batch.
+                // Its ticket must have been in flight, and may be withdrawn only once.
                 SchedulerEffect::Cancel(ticket) => {
-                    if !rig.runs.iter().any(|order| order.ticket == ticket) {
+                    if !tickets_before.contains(&ticket)
+                        && !rig.runs.iter().any(|order| order.ticket == ticket)
+                    {
                         fail(
                             step,
                             format!("{ticket:?} was withdrawn but isn't in flight"),
@@ -5785,7 +6281,8 @@ fn a_matching_event_orders_a_projection_without_queue_or_permits() {
     assert_eq!(orders.len(), 1, "ordered while the permit is taken");
     let order = &orders[0];
     assert_eq!(order.trigger, rig.head(&a));
-    assert_eq!(order.generation, first.generation + 1);
+    assert!(order.generation > first.generation);
+    assert_eq!(generation(&rig, &a, "e"), order.generation);
     let run = rig.status(&a, "e").run.unwrap();
     assert!(!run.queued && !run.deferred);
     rig.project(order);
@@ -5835,9 +6332,9 @@ fn a_late_projection_of_a_removed_panel_never_replaces_its_replacements_result()
     rig.pull();
     events_panel(&mut rig, &a, "agent/new", NONE);
     let replacement = rig.take_projects().remove(0);
-    assert_eq!(
-        replacement.generation, old.generation,
-        "the same ID starts again at the same generation"
+    assert!(
+        replacement.generation > old.generation,
+        "a replacement never reuses the previous target generation"
     );
     assert_ne!(replacement.ticket, old.ticket);
     rig.project(&replacement);

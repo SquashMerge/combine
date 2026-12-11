@@ -43,7 +43,6 @@ function stored(activeTerminal: string | null): ClientState {
               focusedTile: null,
               activeTerminal: activeTerminal as TermId,
               activeTabs: {},
-              groupState: {},
             },
           },
   };

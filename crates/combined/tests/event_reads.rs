@@ -77,7 +77,12 @@ fn s2_refreshed_filter_preserves_terminal_self_filter() {
     let agent = agents(&["agent/*"], own);
     assert!(!agent.admits(&event, None));
     assert!(!agent.admits(&agent_event("agent/issue.refreshed", own), None));
-    assert!(EventType::built_in("issue.selected").is_none());
+    for topic in ["issue.selected", "pull_request.selected"] {
+        assert_eq!(
+            EventType::built_in(topic).as_ref().map(EventType::name),
+            Some(topic)
+        );
+    }
 }
 
 #[test]

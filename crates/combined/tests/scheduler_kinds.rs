@@ -5,16 +5,20 @@
 //! `Scheduler` with explicit times.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use combine_protocol::PanelState;
+use combine_protocol::{HostId, PanelState};
 use combined::core::{
-    LastGoodMark, PluginPanelEntry, PluginPanelStatus, ProblemCode, RunOrder, RunOutcome,
-    ScheduledResult, Scheduler, SchedulerEffect, SchedulerLimits, SchedulerSettings,
-    SchedulerTiming, QUEUE_MAX, RESULTS_MAX_BYTES,
+    ConnectionId, EventBus, EventLimits, IdSource, LastGoodMark, NonNullSelectionValue,
+    PanelFolder, PanelRead, PanelStore, PanelTiming, PluginPanelEntry, PluginPanelStatus,
+    ProblemCode, RecordTypeRegistry, RunOrder, RunOutcome, Scheduler, SchedulerEffect,
+    SchedulerLimits, SchedulerSettings, SchedulerTiming, SelectionOperation, SelectionStore,
+    PANEL_FILE, QUEUE_MAX, RESULTS_MAX_BYTES,
 };
 use combined::model::{ContentHash, Millis, PluginPanelFile, PluginRef, Scope, SpaceFile, SpaceId};
-use combined::ports::{HostTrust, StoreError, StoreRevision, StoredFile};
+use combined::ports::{
+    DirListing, EntryKind, HostTrust, ListedEntry, LoaderOutput, LoaderRun, StoreError,
+    StoreRevision, StoredFile, Trace,
+};
 use combined::testing::FixedHostTrust;
 use sha2::{Digest, Sha256};
 
@@ -38,13 +42,17 @@ const ACME: &str = r#"{"version":1,"name":"acme","release":"1.0.0","kinds":["lis
 const ACME_TWO: &str = r#"{"version":1,"name":"acme","release":"2.0.0","kinds":["list"],
 "panels":{"issues":{"title":"Issues","produces":"combine/issue@1","loader":"l.js"}}}"#;
 
-const JIRA: &str = r#"{"version":1,"name":"jira","release":"2.0.0","kinds":["detail"],
+const JIRA: &str = r#"{"version":1,"name":"jira","release":"2.0.0","kinds":["detail","seed"],
 "panels":{
- "fills":{"title":"Fills","kind":"acme@1/list","loader":"l.js"},
+  "fills":{"title":"Fills","kind":"acme@1/list","loader":"l.js"},
+  "fixture-setter":{"title":"Fixture setter","kind":"jira@2/seed","loader":"l.js"},
  "default-reader":{"title":"Default reader","kind":"jira@2/detail","loader":"l.js","refresh":{"interval_secs":10}},
  "follows":{"title":"Follows","kind":"jira@2/detail","reads":["acme@1/list"],"loader":"l.js"}}}"#;
 
 const DETAIL: &str = r#"{"version":1,"title":"Detail","record":"combine/issue@1","selection":{"reads":"selected_issue"},"view":{}}"#;
+const SEED: &str = r#"{"version":1,"title":"Fixture setter","record":"combine/log@1","selection":{"sets":"selected_issue","value":"/message","schema":{"type":"object"}},"view":{}}"#;
+const EMPTY_ISSUES: &str =
+    r#"{"page":{"next_cursor":null,"truncated":false},"records":[],"type":"combine/issue@1"}"#;
 
 struct Rig {
     sched: Scheduler,
@@ -52,6 +60,20 @@ struct Rig {
     space: SpaceId,
     revision: u64,
     runs: Vec<RunOrder>,
+    bus: EventBus,
+    epoch: u64,
+    panels: PanelStore,
+    selections: SelectionStore,
+    ids: Ids,
+    seed_selection: bool,
+}
+
+struct Ids(u64);
+impl IdSource for Ids {
+    fn take_id(&mut self) -> u64 {
+        self.0 += 1;
+        self.0
+    }
 }
 
 fn stored(text: Option<&str>) -> Result<Option<StoredFile>, StoreError> {
@@ -61,19 +83,6 @@ fn stored(text: Option<&str>) -> Result<Option<StoredFile>, StoreError> {
         hash: ContentHash(Sha256::digest(text.as_bytes()).into()),
         read_only: false,
     }))
-}
-
-fn ok_result() -> ScheduledResult {
-    ScheduledResult {
-        finished_unix_ms: WALL,
-        outcome: RunOutcome::Ok,
-        code: None,
-        message: None,
-        records: Some(0),
-        errors: Some(0),
-        as_of_unix_ms: Some(WALL),
-        text: Some(Arc::from("[]")),
-    }
 }
 
 impl Rig {
@@ -109,36 +118,87 @@ impl Rig {
                 ("plugin.json", JIRA),
                 ("l.js", LOADER),
                 ("kinds/detail.json", DETAIL),
+                ("kinds/seed.json", SEED),
             ],
         );
         let space = SpaceId("/work/p".to_owned());
         let mut rig = Rig {
-            sched: Scheduler::new(SchedulerSettings {
-                limits: SchedulerLimits {
-                    host_permits: 4,
-                    space_permits: 4,
-                    queue_max: QUEUE_MAX,
-                    results_max_bytes,
+            sched: Scheduler::new_selection_aware(
+                SchedulerSettings {
+                    limits: SchedulerLimits {
+                        host_permits: 4,
+                        space_permits: 4,
+                        queue_max: QUEUE_MAX,
+                        results_max_bytes,
+                    },
+                    timing: SchedulerTiming {
+                        busy_retry_ms: 1_000,
+                    },
                 },
-                timing: SchedulerTiming {
-                    busy_retry_ms: 1_000,
-                },
-            }),
+                Default::default(),
+            ),
             trust,
             space: space.clone(),
             revision: 0,
             runs: Vec::new(),
+            bus: EventBus::new(HostId("test".to_owned()), EventLimits::default()),
+            epoch: 1,
+            panels: PanelStore::new(PanelTiming::default()),
+            selections: SelectionStore::new().unwrap(),
+            ids: Ids(100),
+            seed_selection: false,
         };
         rig.sync();
         rig.sched.add_space(&space);
+        rig.sched.connect_selection(ConnectionId(1));
+        rig.panels.start(Millis(NOW));
+        rig.panels.add_space(&space, Millis(NOW));
         rig.step();
         rig
     }
 
     fn step(&mut self) {
-        for effect in self.sched.drain_effects() {
-            if let SchedulerEffect::Run(order) = effect {
-                self.runs.push(order);
+        loop {
+            if self.sched.selection_dirty(&self.space) {
+                let mut turn = self
+                    .selections
+                    .scheduling_turn(&self.space, &self.panels, &mut self.sched)
+                    .unwrap();
+                if self.seed_selection {
+                    let operation = SelectionOperation::Restore(
+                        NonNullSelectionValue::from_json(serde_json::json!({"id":"1"})).unwrap(),
+                    );
+                    if turn
+                        .apply(ConnectionId(1), "selected_issue", operation)
+                        .is_some()
+                    {
+                        self.seed_selection = false;
+                    }
+                }
+                let batch = turn.seal();
+                self.sched
+                    .apply_selection_turn(
+                        batch,
+                        Millis(NOW),
+                        Scheduler::publication_context(&mut self.bus, WALL, &mut || {
+                            self.epoch += 1;
+                            Some(self.epoch)
+                        }),
+                    )
+                    .unwrap();
+            }
+            let effects = self.sched.drain_effects();
+            if effects.is_empty() {
+                break;
+            }
+            for effect in effects {
+                if let SchedulerEffect::Run(order) = effect {
+                    if order.panel == "fixture-setter" {
+                        self.finish_order(&order);
+                    } else {
+                        self.runs.push(order);
+                    }
+                }
             }
         }
         self.sched.queue_consistency().unwrap();
@@ -152,29 +212,82 @@ impl Rig {
 
     fn panels(&mut self, list: &[(&str, &str)]) {
         self.revision += 1;
-        let entries = list
+        let mut members = list.to_vec();
+        if list
             .iter()
-            .map(|(id, reference)| PluginPanelEntry {
-                id: (*id).to_owned(),
-                revision: self.revision,
-                file: PluginPanelFile {
-                    reference: PluginRef::parse(reference).unwrap(),
-                    params: BTreeMap::new(),
+            .any(|(_, reference)| matches!(*reference, "jira@2/follows" | "jira@2/default-reader"))
+        {
+            members.push(("fixture-setter", "jira@2/fixture-setter"));
+            self.seed_selection = true;
+        }
+        self.sched.invalidate_selection(&self.space);
+        let previous = self.panels.plugin_panels(&self.space);
+        self.panels.apply_listing(
+            &self.space,
+            Ok(Some(DirListing {
+                entries: members
+                    .iter()
+                    .map(|(id, _)| ListedEntry {
+                        name: (*id).to_owned(),
+                        kind: EntryKind::Directory,
+                    })
+                    .collect(),
+                truncated: false,
+            })),
+            Millis(NOW),
+        );
+        for entry in previous
+            .iter()
+            .filter(|entry| !members.iter().any(|(id, _)| *id == entry.id))
+        {
+            self.panels.apply_read(
+                &PanelFolder::Workspace {
+                    space: self.space.clone(),
+                    panel: entry.id.clone(),
                 },
-                created_by: None,
-            })
-            .collect();
+                PANEL_FILE,
+                PanelRead::Missing,
+                Millis(NOW),
+                &mut self.ids,
+            );
+        }
+        for (id, reference) in members {
+            let text = format!(r#"{{"version":1,"plugin":"{reference}"}}"#);
+            self.panels.apply_read(
+                &PanelFolder::Workspace {
+                    space: self.space.clone(),
+                    panel: id.to_owned(),
+                },
+                PANEL_FILE,
+                PanelRead::Found {
+                    hash: ContentHash(Sha256::digest(text.as_bytes()).into()),
+                    bytes: text.into_bytes(),
+                },
+                Millis(NOW),
+                &mut self.ids,
+            );
+        }
+        let entries = self.panels.plugin_panels(&self.space);
         self.sched
             .set_panels(&self.space, entries, Millis(NOW), WALL);
         self.step();
     }
 
     fn status(&self, id: &str) -> PluginPanelStatus {
-        self.sched
+        let mut status = self
+            .sched
             .statuses(&self.space, Millis(NOW))
             .into_iter()
             .find(|status| status.panel == id)
-            .unwrap_or_else(|| panic!("no panel {id}"))
+            .unwrap_or_else(|| panic!("no panel {id}"));
+        if self.sched.is_dependent(&self.space, id) {
+            status.run = self
+                .sched
+                .client_view(&self.space, id, ConnectionId(1), Millis(NOW))
+                .status()
+                .cloned();
+        }
+        status
     }
 
     fn approve_all(&mut self) {
@@ -195,9 +308,43 @@ impl Rig {
     /// Finishes every run in flight with a good result.
     fn finish_runs(&mut self) {
         for order in std::mem::take(&mut self.runs) {
-            self.sched.apply_run(order.ticket, ok_result(), Millis(NOW));
+            self.finish_order(&order);
             self.step();
         }
+    }
+
+    fn finish_order(&mut self, order: &RunOrder) {
+        let paged = match &order.descriptor {
+            combined::core::RunDescriptor::Registry(descriptor) => descriptor.paging.is_some(),
+            combined::core::RunDescriptor::Own(descriptor) => descriptor.paging().is_some(),
+        };
+        let text = if paged {
+            serde_json::json!({
+                "type": order.descriptor.name(), "records": [],
+                "page": {"next_cursor": null, "truncated": false}
+            })
+            .to_string()
+        } else {
+            "[]".to_owned()
+        };
+        let completion = order.s2.validation.validate(
+            RecordTypeRegistry::shipped().unwrap(),
+            &LoaderRun {
+                output: LoaderOutput::Returned(text),
+                trace: Trace::default(),
+                finished_ms: WALL,
+                stream: None,
+            },
+        );
+        self.sched.apply_run_with_events(
+            order.ticket,
+            completion,
+            Millis(NOW),
+            Scheduler::publication_context(&mut self.bus, WALL, &mut || {
+                self.epoch += 1;
+                Some(self.epoch)
+            }),
+        );
     }
 
     /// The panel `id` placed, approved and holding a last good result.
@@ -503,9 +650,9 @@ fn a_definition_lookup_prefers_the_newest_retained_bytes_even_for_the_same_hash(
 }
 
 #[test]
-fn legacy_shared_admission_charges_exact_definition_and_hash_bytes() {
+fn shared_admission_charges_exact_definition_and_hash_bytes() {
     let list = base_list();
-    let charge = list.len() + 64 + 2;
+    let charge = list.len() + 64 + EMPTY_ISSUES.len();
     for budget in [charge - 1, charge] {
         let mut rig = Rig::holding(&list, budget);
         rig.panels(&[("p", "jira@2/fills")]);
@@ -514,7 +661,7 @@ fn legacy_shared_admission_charges_exact_definition_and_hash_bytes() {
         let kept = rig.sched.last_good(&rig.space, "p");
         assert_eq!(kept.is_some(), budget == charge);
         if let Some(good) = kept {
-            assert_eq!(good.bytes, 2);
+            assert_eq!(good.bytes, EMPTY_ISSUES.len());
             assert_eq!(good.kind.as_ref().unwrap().definition.as_str(), list);
         }
     }
@@ -524,7 +671,7 @@ fn legacy_shared_admission_charges_exact_definition_and_hash_bytes() {
 fn last_owner_release_makes_an_obsolete_hash_unavailable() {
     let list = base_list();
     let initial_hash = kind_hash("acme/list", 1, &list);
-    let mut rig = Rig::holding(&list, 2 * (list.len() + 64 + 2));
+    let mut rig = Rig::holding(&list, 2 * (list.len() + 64 + EMPTY_ISSUES.len()));
     rig.panels(&[("p", "jira@2/fills"), ("q", "jira@2/fills")]);
     rig.approve_all();
     rig.finish_runs();
@@ -534,14 +681,12 @@ fn last_owner_release_makes_an_obsolete_hash_unavailable() {
     let mut runs = std::mem::take(&mut rig.runs);
     assert_eq!(runs.len(), 2);
     // Keep each replacement at the same charge as the initial result.
-    rig.sched
-        .apply_run(runs.remove(0).ticket, ok_result(), Millis(NOW));
+    rig.finish_order(&runs.remove(0));
     assert!(rig
         .sched
         .kind_definition(&rig.space, &initial_hash)
         .is_some());
-    rig.sched
-        .apply_run(runs.remove(0).ticket, ok_result(), Millis(NOW));
+    rig.finish_order(&runs.remove(0));
     assert!(rig
         .sched
         .kind_definition(&rig.space, &initial_hash)
@@ -549,7 +694,7 @@ fn last_owner_release_makes_an_obsolete_hash_unavailable() {
 }
 
 #[test]
-fn s2_legacy_k2_readers_keep_shared_runs_and_reads() {
+fn dependent_readers_use_client_targets_and_keep_default_status_neutral() {
     let mut rig = Rig::new(&base_list());
     rig.panels(&[
         ("explicit", "jira@2/follows"),
@@ -557,41 +702,63 @@ fn s2_legacy_k2_readers_keep_shared_runs_and_reads() {
     ]);
     rig.approve_all();
     assert_eq!(rig.runs.len(), 2);
-    assert!(rig.runs.iter().all(|run| run.s2.is_none()));
+    assert!(rig.runs.iter().all(|run| run.s2.selection.is_some()));
     rig.finish_runs();
     for panel in ["explicit", "default"] {
-        let id = rig.sched.last_good_id(&rig.space, panel).unwrap();
+        let id = rig
+            .sched
+            .client_view(&rig.space, panel, ConnectionId(1), Millis(NOW))
+            .result_id()
+            .unwrap();
         assert_eq!(
             rig.sched
-                .current_result(&rig.space, panel, id)
+                .current_client_result(&rig.space, panel, ConnectionId(1), id)
                 .unwrap()
                 .text
                 .as_ref(),
             "[]"
         );
         assert_eq!(
-            rig.sched.announcements(&rig.space)[panel]
+            rig.sched
+                .client_announcements(&rig.space, ConnectionId(1), Millis(NOW))[panel]
                 .result
                 .as_ref()
                 .unwrap()
                 .result_id,
             id
         );
-        assert_eq!(rig.sched.streamable_id(&rig.space, panel), Some(id));
+        assert_eq!(rig.sched.streamable_id(&rig.space, panel), None);
+        assert!(rig.sched.current_result(&rig.space, panel, id).is_err());
+        let default = rig
+            .sched
+            .statuses(&rig.space, Millis(NOW))
+            .into_iter()
+            .find(|status| status.panel == panel)
+            .unwrap()
+            .run
+            .unwrap();
+        assert_eq!(default.generation, 0);
+        assert!(!default.queued && !default.deferred && !default.running);
+        assert_eq!(default.dropped, 0);
+        assert!(default.last.is_none() && default.last_good.is_none() && default.stream.is_none());
     }
+    assert_eq!(
+        rig.sched.refresh(&rig.space, "explicit", Millis(NOW)),
+        Err(combined::core::RefreshRefusal::FollowedInputRequired)
+    );
     rig.sched
-        .refresh(&rig.space, "explicit", Millis(NOW))
+        .refresh_for_connection(&rig.space, "explicit", ConnectionId(1), Millis(NOW))
         .unwrap();
     rig.step();
     assert_eq!(rig.runs.len(), 1);
     assert_eq!(rig.runs[0].panel, "explicit");
-    assert!(rig.runs[0].s2.is_none());
+    assert!(rig.runs[0].s2.selection.is_some());
     rig.finish_runs();
     rig.sched.tick(Millis(NOW + 10_000));
     rig.step();
     assert_eq!(rig.runs.len(), 1);
     assert_eq!(rig.runs[0].panel, "default");
-    assert!(rig.runs[0].s2.is_none());
+    assert!(rig.runs[0].s2.selection.is_some());
     rig.finish_runs();
     assert_eq!(
         rig.status("default").run.unwrap().last.unwrap().outcome,
@@ -672,13 +839,13 @@ fn an_overtaken_kind_run_cannot_publish_its_own_or_the_new_fill_definition() {
         late.kind.as_ref().unwrap().kind_hash(),
         next.kind.as_ref().unwrap().kind_hash()
     );
-    rig.sched.apply_run(late.ticket, ok_result(), Millis(NOW));
+    rig.finish_order(&late);
     assert_eq!(rig.sched.last_good(&rig.space, "p"), Some(&first));
     assert!(rig
         .sched
         .kind_definition(&rig.space, late.kind.as_ref().unwrap().kind_hash())
         .is_none());
-    rig.sched.apply_run(next.ticket, ok_result(), Millis(NOW));
+    rig.finish_order(&next);
     let kept = rig.sched.last_good(&rig.space, "p").unwrap();
     assert_eq!(kept.result_id, first.result_id + 1);
     assert_eq!(kept.kind.as_ref().unwrap().definition.as_str(), newest);
@@ -748,7 +915,10 @@ fn assert_kind_missing(rig: &Rig, id: &str, message: &str) {
         .and_then(|run| run.last_good.as_ref())
         .expect("the last good result is kept");
     assert_eq!(good.mark, LastGoodMark::Failed);
-    let announced = &rig.sched.announcements(&rig.space)[id];
+    let announcements = rig
+        .sched
+        .client_announcements(&rig.space, ConnectionId(1), Millis(NOW));
+    let announced = &announcements[id];
     assert_eq!(announced.state, PanelState::Failed);
     assert_eq!(
         announced.error,
@@ -756,10 +926,17 @@ fn assert_kind_missing(rig: &Rig, id: &str, message: &str) {
     );
     let result = announced.result.as_ref().expect("the result is announced");
     assert!(result.failed, "the announcement greys the result");
-    assert!(rig
-        .sched
-        .current_result(&rig.space, id, result.result_id)
-        .is_ok());
+    if rig.sched.is_dependent(&rig.space, id) {
+        assert!(rig
+            .sched
+            .current_client_result(&rig.space, id, ConnectionId(1), result.result_id)
+            .is_ok());
+    } else {
+        assert!(rig
+            .sched
+            .current_result(&rig.space, id, result.result_id)
+            .is_ok());
+    }
 }
 
 #[test]
@@ -802,15 +979,35 @@ fn the_kinds_plugin_at_another_major_gives_kind_missing() {
 }
 
 #[test]
-fn a_followed_kind_missing_gives_kind_missing() {
+fn a_followed_kind_removal_empties_the_client_and_keeps_the_kind_missing_problem() {
     let mut rig = Rig::running(&base_list(), "p", "jira@2/follows");
+    let old = rig
+        .sched
+        .client_view(&rig.space, "p", ConnectionId(1), Millis(NOW))
+        .result_id()
+        .unwrap();
     rig.trust.uninstall(&Scope::Host, "acme");
     rig.sync();
-    assert_kind_missing(
-        &rig,
-        "p",
-        "This panel follows acme@1/list, which isn't installed on this host: the plugin acme isn't installed",
-    );
+    let status = rig.status("p");
+    let problem = status.problem.unwrap();
+    assert_eq!(problem.code, ProblemCode::KindMissing);
+    assert_eq!(problem.message,
+        "This panel follows acme@1/list, which isn't installed on this host: the plugin acme isn't installed");
+    assert_eq!(status.state, PanelState::Failed);
+    assert!(rig.runs.is_empty());
+    assert!(rig
+        .sched
+        .client_view(&rig.space, "p", ConnectionId(1), Millis(NOW))
+        .is_empty());
+    assert!(rig
+        .sched
+        .current_client_result(&rig.space, "p", ConnectionId(1), old)
+        .is_err());
+    let announced = rig
+        .sched
+        .client_announcements(&rig.space, ConnectionId(1), Millis(NOW));
+    assert_eq!(announced["p"].state, PanelState::Failed);
+    assert!(announced["p"].result.is_none());
 }
 
 #[test]

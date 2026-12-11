@@ -5,7 +5,7 @@ use combine_protocol::{CreatedBy, HostId, PanelError, PanelState, Renderer, Term
 use combined::core::{
     check_emit, classify_topic, AppendTime, BuiltIn, BuiltInNote, EmitRefusal, EventBus,
     EventLimits, IdSource, ListenedTopic, Listeners, StatusChange, TokenBucket, TopicRefusal,
-    BUILT_IN_PAYLOAD_MAX, BUILT_IN_TEXT_MAX, CUT_MARK, TOPIC_MAX_BYTES,
+    BUILT_IN_PAYLOAD_MAX, BUILT_IN_TEXT_MAX, BUILT_IN_TOPICS, CUT_MARK, TOPIC_MAX_BYTES,
 };
 use combined::model::{
     AgentKind, AgentState, AgentStatus, BusEvent, EventCursor, EventSource, Millis, Provenance,
@@ -894,6 +894,77 @@ fn the_payload_cap_is_16384_bytes_of_json_text_checked_first() {
 }
 
 #[test]
+fn selected_descriptors_keep_holder_source_order_and_builtin_capacity_policy() {
+    let project = space("selected");
+    let selected = combined::core::SelectedEvent {
+        topic: "pull_request.selected",
+        space: project.clone(),
+        source: EventSource::Client { connection: 7 },
+        provenance: Provenance::Gesture,
+        cause: None,
+        v: 1,
+        payload: serde_json::json!({"key":"selected_pr","value":{
+            "backend":"github","site":"github.com","scope":"demo/project","id":"7"
+        }}),
+    };
+    let limits = EventLimits {
+        append_burst: 0,
+        appends_per_sec: 0,
+        ..EventLimits::default()
+    };
+    let mut events = bus(limits);
+    let mut ids = Ids::new();
+    events.publish_selected(selected.clone(), at(1), &mut ids);
+    let mut cleared = selected.clone();
+    cleared.source = EventSource::Client { connection: 8 };
+    cleared.provenance = Provenance::Automatic;
+    cleared.payload = serde_json::json!({"key":"selected_pr","value":null});
+    events.publish_selected(cleared.clone(), at(2), &mut ids);
+    let read = events.read(&project, None);
+    assert_eq!(
+        read.events
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(read.events[0].source, selected.source);
+    assert_eq!(read.events[0].provenance, Provenance::Gesture);
+    assert_eq!(read.events[1].source, cleared.source);
+    assert_eq!(read.events[1].provenance, Provenance::Automatic);
+    assert!(read
+        .events
+        .iter()
+        .all(|event| event.cause.is_none() && event.v == 1));
+    assert_eq!(ids.drawn, 1, "only the first append creates a ring");
+
+    let mut full = bus(EventLimits {
+        ring_bytes: 1,
+        ..EventLimits::default()
+    });
+    let mut unused = Ids::new();
+    full.publish_selected(selected.clone(), at(1), &mut unused);
+    assert_eq!(
+        full.ring_len(&project),
+        1,
+        "built-ins preserve the newest event"
+    );
+    assert_eq!(unused.drawn, 1);
+    #[cfg(feature = "test-support")]
+    {
+        let mut exhausted = bus(EventLimits::default());
+        exhausted.seed_append_counters(&project, u64::MAX, 1);
+        let mut unused = Ids::new();
+        exhausted.publish_selected(selected, at(1), &mut unused);
+        assert_eq!(exhausted.ring_len(&project), 0);
+        assert_eq!(
+            unused.drawn, 0,
+            "an exhausted append does not draw an epoch"
+        );
+    }
+}
+
+#[test]
 fn nothing_refused_enters_the_ring() {
     let mut ids = Ids::new();
     let mut bus = bus(EventLimits::default());
@@ -1505,7 +1576,7 @@ fn topics_with_merges_built_in_listeners() {
         },
     ];
     let list = bus.topics_with(&s, &listened);
-    assert_eq!(list.topics.len(), 17);
+    assert_eq!(list.topics.len(), BUILT_IN_TOPICS.len() + 1);
     let state = list
         .topics
         .iter()
@@ -1519,7 +1590,7 @@ fn topics_with_merges_built_in_listeners() {
             .count(),
         1
     );
-    assert_eq!(list.topics[16].topic, "agent/x");
+    assert_eq!(list.topics[BUILT_IN_TOPICS.len()].topic, "agent/x");
 }
 
 fn empty_refresh() -> RefreshedEvent<'static> {

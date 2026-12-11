@@ -12,14 +12,15 @@ use serde_json::{json, Value};
 use super::canonical::canonical_json;
 use super::effects::ConnectionId;
 use super::kinds::{resolve_selection_kinds, Kind, KindRecord, SelectionKinds};
-use super::panel_store::{PanelStore, SelectionIncarnation};
+use super::panel_store::{PanelApiError, PanelStore, SelectionIncarnation};
 use super::records::{RecordType, RecordTypeRegistry, Schema, SchemaError, Violation};
 use super::scheduler::{Scheduler, SelectionContext, TurnToken};
 use super::trust::ManifestRead;
-use crate::model::{EventSource, Provenance, SpaceId};
+use crate::model::{EventSource, PluginPanelFile, Provenance, SpaceId};
 use crate::ports::TrustState;
 
-const VALUE_MAX_BYTES: usize = 4_096;
+/// The inclusive byte limit on one selection value's canonical JSON.
+pub const SELECTION_VALUE_MAX_BYTES: usize = 4_096;
 
 /// A parsed non-null value, compared by its canonical JSON rather than by `Value` equality.
 #[derive(Debug, Clone)]
@@ -312,10 +313,10 @@ impl KeyFacts<'_> {
 }
 
 fn check_value(schema: &Schema, value: &Value, bytes: usize) -> Result<(), SelectionRefusal> {
-    if bytes > VALUE_MAX_BYTES {
+    if bytes > SELECTION_VALUE_MAX_BYTES {
         return Err(SelectionRefusal::TooLarge {
             bytes,
-            limit: VALUE_MAX_BYTES,
+            limit: SELECTION_VALUE_MAX_BYTES,
         });
     }
     schema
@@ -456,6 +457,66 @@ pub struct SelectionStore {
 }
 
 impl SelectionStore {
+    /// A new member has no last-good bindings of its own. Compare each resolved candidate
+    /// slot against every accepted member slot, including hidden provisional removals.
+    pub fn check_create(
+        &self,
+        space: &SpaceId,
+        file: &PluginPanelFile,
+        scheduler: &Scheduler,
+    ) -> Result<(), PanelApiError> {
+        let Some((lock, trust, index)) = scheduler.selection_create_inputs(space, file)? else {
+            return Ok(());
+        };
+        let accepted = self
+            .spaces
+            .get(space)
+            .ok_or(PanelApiError::SelectionLoading)?;
+        let mut candidate = SelectionKinds::default();
+        if !matches!(trust.state, TrustState::Invalid(_)) {
+            resolve_selection_kinds(
+                &mut candidate,
+                &file.reference,
+                &space.0,
+                &trust.plugins,
+                lock.as_ref(),
+                index,
+            );
+        }
+        let slots = |kinds: &SelectionKinds| {
+            kinds
+                .filled()
+                .into_iter()
+                .chain(kinds.explicit_reads())
+                .filter_map(|kind| {
+                    let selection = kind.selection()?;
+                    Some((
+                        selection.sets()?.to_owned(),
+                        canonical_json(selection.schema()?.json()),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut touched: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (key, schema) in slots(&candidate) {
+            touched.entry(key).or_default().insert(schema);
+        }
+        for member in accepted.panels.values() {
+            for (key, schema) in slots(&member.kinds) {
+                if let Some(schemas) = touched.get_mut(&key) {
+                    schemas.insert(schema);
+                }
+            }
+        }
+        if let Some((key, _)) = touched.iter().find(|(_, schemas)| schemas.len() > 1) {
+            return Err(PanelApiError::InvalidPluginField {
+                field: "plugin",
+                why: SelectionRefusal::Disagrees { key: key.clone() }.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn new() -> Result<Self, SelectionInitError> {
         let registry = RecordTypeRegistry::shipped().map_err(SelectionInitError::Registry)?;
         let schema = |record| {
@@ -652,6 +713,21 @@ pub struct SchedulingSelectionTurn<'a> {
 }
 
 impl SchedulingSelectionTurn<'_> {
+    /// The actual post-operation slot, including ignored restores and conditional clears.
+    pub fn held_value(
+        &self,
+        connection: ConnectionId,
+        key: &str,
+    ) -> Option<&NonNullSelectionValue> {
+        self.ready
+            .as_ref()?
+            .clients
+            .get(&connection)?
+            .values
+            .get(key)
+            .map(|held| &held.value)
+    }
+
     /// Unknown connections and not-loaded spaces cannot accept input.
     pub fn apply(
         &mut self,

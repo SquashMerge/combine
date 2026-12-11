@@ -27,10 +27,10 @@ function list(path: string, error: string | null = null, ids: string[] = ['a']):
   };
 }
 
-const listEvent = (path: string, l: PanelList = list(path), hostId: HostId = HOST_A): PanelsEvent => ({
-  kind: 'list',
+const listEvent = (path: string, l: PanelList = list(path), hostId: HostId = HOST_A, session = '1', request = '1'): PanelsEvent => ({
+  kind: 'list', nativeSession: session as DecimalU64,
   hostId,
-  request: null,
+  request: request as DecimalU64,
   list: l,
 });
 
@@ -51,12 +51,13 @@ describe('useSpaceLayout after a reconnect', () => {
     const view = mount(new MemoryLayoutPort(), panelPort);
     await settle();
     act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a', 'b']))));
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
+    await settle();
     expect(view.result.current.panels).toMatchObject({ session: 1, connected: false });
-    act(() => panelPort.emit(loading('/src/one')));
+    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', PANELS_LOADING), HOST_A, '2', '2')));
     expect(view.result.current.panels?.list?.panels.map((panel) => panel.id)).toEqual(['a', 'b']);
     expect(view.result.current.panels).toMatchObject({ session: 1, connected: false });
-    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['c']))));
+    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['c']), HOST_A, '2', '2')));
     expect(view.result.current.panels).toMatchObject({ session: 1, connected: true });
     expect(view.result.current.panels?.list?.panels.map((panel) => panel.id)).toEqual(['c']);
   });
@@ -66,7 +67,7 @@ describe('useSpaceLayout after a reconnect', () => {
     const view = mount(new MemoryLayoutPort(), panelPort);
     await settle();
     act(() => panelPort.emit(loading('/src/one')));
-    expect(view.result.current.panels).toEqual({ session: 0, connected: true, list: null, authoritative: false });
+    expect(view.result.current.panels).toMatchObject({ session: 0, connected: true, list: null, authoritative: false });
   });
 
   it('only_a_fresh_complete_error_free_list_is_authoritative', async () => {
@@ -81,14 +82,15 @@ describe('useSpaceLayout after a reconnect', () => {
     expect(view.result.current.panels).toMatchObject({ connected: true, authoritative: false });
     expect(view.result.current.panels?.list?.panels.map((panel) => panel.id)).toEqual(['a', 'b']);
     act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a', 'b']))));
-    act(() => panelPort.emit({ kind: 'disconnected', hostId: HOST_A }));
+    act(() => panelPort.emit({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: HOST_A }));
+    await settle();
     expect(authoritative()).toBe(false);
     act(() => panelPort.emit(loading('/src/one')));
     expect(authoritative()).toBe(false);
     const failed: PanelList = { ...list('/src/one', null, ['a']), error: 'cannot list the scratch panels' };
-    act(() => panelPort.emit(listEvent('/src/one', failed)));
+    act(() => panelPort.emit(listEvent('/src/one', failed, HOST_A, '2', '2')));
     expect(view.result.current.panels).toMatchObject({ connected: true, authoritative: false });
-    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a']))));
+    act(() => panelPort.emit(listEvent('/src/one', list('/src/one', null, ['a']), HOST_A, '2', '2')));
     expect(authoritative()).toBe(true);
   });
 });

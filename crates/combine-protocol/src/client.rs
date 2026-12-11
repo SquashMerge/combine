@@ -1,8 +1,14 @@
 //! Client-to-daemon messages.
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
 
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
+
+use crate::codec::{bad_json, deserialize_present, parse};
 use crate::display::Display;
+use crate::error::DecodeError;
 use crate::ids::{AttachmentId, Cursor, Epoch, OwnershipGeneration, RequestId, TermId};
 use crate::layout::LayoutOp;
 use crate::mcp::{Mcp, McpCaller};
@@ -259,6 +265,193 @@ pub struct SaveSetting {
     pub expected: Option<ScalarValue>,
 }
 
+/// One selection value as exact JSON text, including `null` for a clear or an empty slot.
+#[derive(Debug, Clone)]
+pub struct SelectionJson(Box<RawValue>);
+
+impl SelectionJson {
+    pub fn new(json: String) -> Result<Self, DecodeError> {
+        let raw = RawValue::from_string(json).map_err(|e| bad_json(&e))?;
+        Self::from_raw(raw).map_err(|e| bad_json(&e))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.get()
+    }
+
+    pub fn is_null(&self) -> bool {
+        self.as_str() == "null"
+    }
+
+    fn from_raw(raw: Box<RawValue>) -> serde_json::Result<Self> {
+        // RawValue alone skips serde_json's recursion and numeric checks.
+        serde_json::from_str::<CheckedSelectionJson>(raw.get())?;
+        Ok(Self(raw))
+    }
+}
+
+impl PartialEq for SelectionJson {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SelectionJson {}
+
+impl Serialize for SelectionJson {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SelectionJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_raw(Box::<RawValue>::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+// Walk without allocating a JSON tree; let serde_json check strings, numbers and nesting.
+struct CheckedSelectionJson;
+
+impl<'de> Deserialize<'de> for CheckedSelectionJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for CheckedSelectionJson {
+    type Value = Self;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self, A::Error> {
+        while items.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<Self, A::Error> {
+        while entries.next_entry::<IgnoredAny, Self>()?.is_some() {}
+        Ok(self)
+    }
+}
+
+pub(crate) fn validate_selection_key(key: &str) -> Result<(), &'static str> {
+    if key.len() <= 64
+        && key.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        Ok(())
+    } else {
+        Err("a selection key must match [a-z][a-z0-9_]{0,63}")
+    }
+}
+
+/// The source of a selection change proposed by the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionReason {
+    Gesture,
+    Cleared,
+    Restore,
+}
+
+/// Sets or clears the connection's selection. The daemon answers `selection_set` or `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SetSelection {
+    pub request: RequestId,
+    pub space: String,
+    pub key: String,
+    pub value: SelectionJson,
+    pub reason: SelectionReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<SelectionJson>,
+}
+
+impl SetSelection {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            request: RequestId,
+            space: String,
+            key: String,
+            value: SelectionJson,
+            reason: SelectionReason,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            expected: Option<SelectionJson>,
+        }
+
+        let Frame {
+            _type: _,
+            request,
+            space,
+            key,
+            value,
+            reason,
+            expected,
+        } = parse(text)?;
+        let message = Self {
+            request,
+            space,
+            key,
+            value,
+            reason,
+            expected,
+        };
+        message.validate().map_err(|detail| bad_json(&detail))?;
+        Ok(message)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        validate_selection_key(&self.key)?;
+        match self.reason {
+            SelectionReason::Cleared
+                if !self.value.is_null()
+                    || self.expected.as_ref().is_none_or(SelectionJson::is_null) =>
+            {
+                Err("a conditional clear needs a null value and a non-null expected value")
+            }
+            SelectionReason::Cleared => Ok(()),
+            _ if self.expected.is_some() => Err("only a conditional clear may carry expected"),
+            SelectionReason::Restore if self.value.is_null() => {
+                Err("a restore needs a non-null value")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Reports whether this client drew a panel's revision. `error` says why when
 /// `status` is `render_failed`. It has no `request` and gets no reply, not
 /// even an `error`.
@@ -447,6 +640,7 @@ pub enum ClientMessage {
     ApprovePanel(ApprovePanel),
     CreateAndPlace(CreateAndPlace),
     SaveSetting(SaveSetting),
+    SetSelection(SetSelection),
     ReportRender(ReportRender),
     ClosePanel(ClosePanel),
     PinPanel(PinPanel),
@@ -494,6 +688,7 @@ impl ClientMessage {
             Self::ApprovePanel(_) => "approve_panel",
             Self::CreateAndPlace(_) => "create_and_place",
             Self::SaveSetting(_) => "save_setting",
+            Self::SetSelection(_) => "set_selection",
             Self::ReportRender(_) => "report_render",
             Self::ClosePanel(_) => "close_panel",
             Self::PinPanel(_) => "pin_panel",

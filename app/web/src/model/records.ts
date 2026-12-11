@@ -38,6 +38,9 @@ export interface RecordsResult {
    * (see `envelopeBytes`). Absent, a log counts a bare result's.
    */
   envelopeBytes?: number;
+  /** Replacement envelope evidence. Unknown or malformed page metadata is never complete. */
+  page?: { nextCursor: string | null; truncated: boolean } | null;
+  outcome?: 'ok' | 'partial' | 'failed';
 }
 
 /** The words of every state enum, by where they appear. */
@@ -145,15 +148,24 @@ function parseErrors(value: unknown): ResultError[] {
 /** A loader result: a bare array of records, or an envelope holding them. Null for anything else. */
 export function parseResult(value: unknown): RecordsResult | null {
   if (Array.isArray(value)) {
-    return { records: value.filter(isObject), errors: [], asOf: null, envelopeBytes: envelopeBytes(value) };
+    return { records: value.filter(isObject), errors: [], asOf: null, envelopeBytes: envelopeBytes(value), outcome: 'ok' };
   }
   if (!isObject(value) || !Array.isArray(value.records)) return null;
   const asOf = typeof value.as_of === 'string' ? Date.parse(value.as_of) : Number.NaN;
+  const errors = parseErrors(value.errors);
+  const page = value.page;
   return {
     records: value.records.filter(isObject),
-    errors: parseErrors(value.errors),
+    errors,
     asOf: Number.isNaN(asOf) ? null : asOf,
     envelopeBytes: envelopeBytes(value),
+    outcome: value.outcome === 'failed' || value.outcome === 'partial' ? value.outcome
+      : errors.length === 0 ? 'ok' : 'partial',
+    ...(page === undefined ? {} : {
+      page: isObject(page) && (page.next_cursor === null || typeof page.next_cursor === 'string')
+        && typeof page.truncated === 'boolean'
+        ? { nextCursor: page.next_cursor, truncated: page.truncated } : null,
+    }),
   };
 }
 

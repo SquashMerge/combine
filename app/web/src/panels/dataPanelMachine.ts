@@ -74,27 +74,40 @@ export interface BufferedAppend {
   linesDropped: DecimalU64;
 }
 
+interface ResultOffer {
+  resultId: DecimalU64;
+  session: number;
+  announcement: ResultAnnouncement;
+}
+
+/** A cached result may be offered again to a different target without changing its result ID. */
+export function matchesResultOffer(offer: ResultOffer, announcement: ResultAnnouncement, session: number): boolean {
+  return offer.session === session && offer.resultId === announcement.resultId
+    && offer.announcement.generation === announcement.generation
+    && offer.announcement.targetGeneration === announcement.targetGeneration
+    && offer.announcement.descriptorHash === announcement.descriptorHash;
+}
+
 /** A plugin panel's pulled result: `session` is the host session the pull was made in. */
 export interface PluginState {
-  fetching: {
+  /** The latest list to reconcile when a pull for an older offer settles. */
+  listed: { summary: PanelSummary; focused: boolean } | null;
+  fetching: (ResultOffer & {
     token: number;
-    resultId: DecimalU64;
-    session: number;
-    announcement: ResultAnnouncement;
     /** The exact pull awaiting its kind lookup. */
     content?: PanelResultContent;
-  } | null;
+  }) | null;
   rendering: { token: number; resultId: DecimalU64; drawn: DrawnResult; preparing?: KindDraw } | null;
-  shown: { resultId: DecimalU64; session: number; ok: boolean; message: string | null } | null;
+  shown: (ResultOffer & { ok: boolean; message: string | null }) | null;
   /** The last successful render actually presented in the panel. */
   drawn: DrawnResult | null;
   /** The announced result the daemon no longer holds: wait for the next announcement. */
-  gone: { resultId: DecimalU64; session: number } | null;
+  gone: ResultOffer | null;
   /**
    * The newest result that couldn't be pulled (`load`), or drawn over a result still on screen
-   * (`draw`). It isn't pulled again in the same host session.
+   * (`draw`). The same offer isn't pulled again in the same host session.
    */
-  failed: { resultId: DecimalU64; session: number; message: string; stage: 'load' | 'draw'; kindResult?: true } | null;
+  failed: (ResultOffer & { message: string; stage: 'load' | 'draw'; kindResult?: true }) | null;
   /** Appends that arrived for the result being fetched or rendered, oldest first. */
   appends: BufferedAppend[];
 }
@@ -165,7 +178,7 @@ export interface Decision {
 export const RESULT_GONE = 'result_gone';
 
 function initialPlugin(): PluginState {
-  return { fetching: null, rendering: null, shown: null, drawn: null, gone: null, failed: null, appends: [] };
+  return { listed: null, fetching: null, rendering: null, shown: null, drawn: null, gone: null, failed: null, appends: [] };
 }
 
 export function initialState(): DataState {
@@ -243,29 +256,38 @@ function pluginSync(state: DataState, summary: PanelSummary, plugin: PluginPanel
   const { announcement } = plugin;
   if (announcement === null) {
     // A revoked or never-run panel shows no result.
-    if (isEmpty(state.plugin)) return { state, effects };
+    if (isEmpty(state.plugin) && state.held?.plugin == null) return { state, effects };
     effects.push({ kind: 'clear' });
     return { state: { ...state, plugin: initialPlugin(), meta: null, pendingMeta: null, held: null }, effects };
   }
   if (!state.connected) return { state, effects };
+  state = { ...state, plugin: { ...state.plugin, listed: { summary, focused } } };
   const { resultId } = announcement;
   const { session } = state;
-  const active = state.plugin.fetching ?? state.plugin.rendering;
-  if (active != null && active.resultId !== resultId) state = retirePluginWork(state);
+  const { fetching: pulling, rendering: drawing } = state.plugin;
+  if ((pulling !== null && pulling.resultId !== resultId)
+      || (drawing !== null && !matchesResultOffer(drawing.drawn, announcement, session))) {
+    state = retirePluginWork(state);
+  }
   let next = state.plugin;
-  if (next.gone !== null && (next.gone.resultId !== resultId || next.gone.session !== session)) {
+  if (next.gone !== null && !matchesResultOffer(next.gone, announcement, session)) {
     next = { ...next, gone: null };
+  }
+  if (next.failed !== null && !matchesResultOffer(next.failed, announcement, session)) {
+    next = { ...next, failed: null };
   }
   const { shown, fetching, rendering, failed } = next;
   const covered =
     next.gone !== null ||
-    (shown !== null && shown.resultId === resultId && shown.session === session) ||
-    (fetching !== null && fetching.resultId === resultId && fetching.session === session) ||
-    (rendering !== null && rendering.resultId === resultId && rendering.drawn.session === session) ||
+    (shown !== null && shown.resultId === resultId && shown.session === session
+      && (shown.ok || matchesResultOffer(shown, announcement, session))) ||
+    (fetching !== null && matchesResultOffer(fetching, announcement, session)) ||
+    (rendering !== null && matchesResultOffer(rendering.drawn, announcement, session)) ||
     (state.held?.plugin?.resultId === resultId && state.held.plugin.drawn.session === session) ||
-    (failed !== null && failed.resultId === resultId && failed.session === session);
+    (failed !== null && matchesResultOffer(failed, announcement, session));
   if (summary.state === 'untrusted') return { state: retirePluginWork({ ...state, plugin: next, held: null }), effects };
-  if (covered) return { state: { ...state, plugin: next }, effects };
+  // The old pull cannot cover a replacement offer, but let it settle before pulling the same ID.
+  if (covered || fetching !== null) return { state: { ...state, plugin: next }, effects };
   const token = state.nextToken;
   effects.push({ kind: 'fetchResult', token, resultId, urgent: focused });
   return {
@@ -278,11 +300,25 @@ function pluginSync(state: DataState, summary: PanelSummary, plugin: PluginPanel
   };
 }
 
+function reconcilePull(state: DataState, fetching: NonNullable<PluginState['fetching']>): Decision | null {
+  const listed = state.plugin.listed;
+  const plugin = listed?.summary.plugin;
+  const announcement = plugin?.announcement;
+  if (listed == null || plugin == null || announcement == null
+      || matchesResultOffer(fetching, announcement, state.session)) return null;
+  return pluginSync(retirePluginWork(state), listed.summary, plugin, listed.focused);
+}
+
 function pluginFetched(state: DataState, token: number, content: PanelContent | PanelResultContent): Decision {
   const { fetching } = state.plugin;
   if (fetching?.token !== token || fetching.content !== undefined || !isResult(content)) return { state, effects: [] };
+  const replacement = reconcilePull(state, fetching);
+  if (replacement !== null) return replacement;
   if (content.resultId !== fetching.resultId) {
     return pluginFetchFailed(state, token, 'The result reply did not match the requested result.', null);
+  }
+  if (content.descriptorHash !== fetching.announcement.descriptorHash) {
+    return pluginFetchFailed(state, token, 'The result descriptor did not match its announcement.', null);
   }
   const drawn = newestDrawn(state);
   const previous = drawn?.session === fetching.session ? drawn : null;
@@ -307,6 +343,8 @@ function kindFetched(state: DataState, token: number, hash: string, definition: 
   const { fetching } = state.plugin;
   const content = fetching?.content;
   if (fetching?.token !== token || content?.kindHash !== hash) return { state, effects: [] };
+  const replacement = reconcilePull(state, fetching);
+  if (replacement !== null) return replacement;
   return startDraw(state, fetching, content, { hash, definition });
 }
 
@@ -377,14 +415,19 @@ function pluginPrepared(state: DataState, token: number, outcome: PreparedView):
 function pluginFetchFailed(state: DataState, token: number, message: string, code: string | null): Decision {
   const { fetching } = state.plugin;
   if (fetching?.token !== token) return { state, effects: [] };
+  const replacement = reconcilePull(state, fetching);
+  if (replacement !== null) return replacement;
+  const offer: ResultOffer = {
+    resultId: fetching.resultId, session: fetching.session, announcement: fetching.announcement,
+  };
   const plugin: PluginState =
     code === RESULT_GONE && fetching.content === undefined
-      ? { ...state.plugin, fetching: null, gone: { resultId: fetching.resultId, session: fetching.session } }
+      ? { ...state.plugin, fetching: null, gone: offer }
       : {
           ...state.plugin,
           fetching: null,
           failed: {
-            resultId: fetching.resultId, session: fetching.session, message, stage: 'load',
+            ...offer, message, stage: 'load',
             ...(fetching.content === undefined ? {} : { kindResult: true }),
           },
         };
@@ -409,6 +452,7 @@ function pluginRendered(state: DataState, token: number, outcome: RenderOutcome)
           appends: [],
           failed: {
             resultId: rendering.resultId, session: rendering.drawn.session, message: outcome.error.message, stage: 'draw',
+            announcement: rendering.drawn.announcement,
             ...(rendering.drawn.kind === null ? {} : { kindResult: true }),
           },
         },
@@ -423,7 +467,10 @@ function pluginRendered(state: DataState, token: number, outcome: RenderOutcome)
         ...state.plugin,
         rendering: null,
         appends: [],
-        shown: { resultId: rendering.resultId, session: rendering.drawn.session, ok: false, message: outcome.error.message },
+        shown: {
+          resultId: rendering.resultId, session: rendering.drawn.session, announcement: rendering.drawn.announcement,
+          ok: false, message: outcome.error.message,
+        },
       },
     },
     effects: [{ kind: 'show', fragment: null }],
@@ -440,7 +487,7 @@ function presentPlugin(state: DataState, drawn: DrawnResult, effect: Effect): De
 }
 
 function shownResult(drawn: DrawnResult): PluginState['shown'] {
-  return { resultId: drawn.resultId, session: drawn.session, ok: true, message: null };
+  return { resultId: drawn.resultId, session: drawn.session, announcement: drawn.announcement, ok: true, message: null };
 }
 
 /** The result a new append extends: the held draw when the log is paused, else the one on screen. */
@@ -505,13 +552,16 @@ function alignAppend(state: DataState, batch: BufferedAppend): Decision {
 /** Fetches `drawn`'s result again, as a background pull. */
 function pullAgain(state: DataState, drawn: DrawnResult): Decision {
   const token = state.nextToken;
+  const latest = state.plugin.listed?.summary.plugin?.announcement;
+  const announcement = latest != null && latest.resultId === drawn.resultId && drawn.session === state.session
+    ? latest : drawn.announcement;
   return {
     state: {
       ...state,
       nextToken: token + 1,
       plugin: {
         ...state.plugin,
-        fetching: { token, resultId: drawn.resultId, session: drawn.session, announcement: drawn.announcement },
+        fetching: { token, resultId: drawn.resultId, session: drawn.session, announcement },
       },
     },
     effects: [{ kind: 'fetchResult', token, resultId: drawn.resultId, urgent: false }],

@@ -155,6 +155,7 @@ impl Input {
         LoaderRequest {
             source: self.source.to_owned(),
             params: json!({ "n": self.records, "pad": self.pad }).to_string(),
+            selection: None,
             allowed_cli: None,
             events: combined::ports::LoaderEvents::default(),
             may_stream: false,

@@ -2,10 +2,12 @@
 
 use std::sync::Arc;
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
-use crate::codec::{bad_json, floor_char_boundary};
+use crate::client::{validate_selection_key, SelectionJson};
+use crate::codec::{bad_json, deserialize_present, floor_char_boundary, parse};
 use crate::display::Display;
 use crate::error::{DecodeError, EncodeError};
 use crate::frame::{MAX_DATA_CHUNK, MAX_ERROR_DETAIL};
@@ -392,6 +394,126 @@ pub struct SettingSaved {
     pub approved: bool,
 }
 
+/// Why the daemon refused a well-formed `set_selection` without changing the held value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionRefusalCode {
+    UnknownKey,
+    SchemaMismatch,
+    SchemaDisagreement,
+}
+
+/// A successful or ignored operation reports the value now held (`null` if none).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SelectionSetOutcome {
+    Applied {
+        value: SelectionJson,
+    },
+    Ignored {
+        value: SelectionJson,
+    },
+    Refused {
+        code: SelectionRefusalCode,
+        message: String,
+    },
+}
+
+/// The correlated semantic answer to `set_selection`. Operational failures use `error`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SelectionSet {
+    pub request: RequestId,
+    pub space: String,
+    pub key: String,
+    #[serde(flatten)]
+    pub outcome: SelectionSetOutcome,
+}
+
+impl SelectionSet {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Outcome {
+            Applied,
+            Ignored,
+            Refused,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            request: RequestId,
+            space: String,
+            key: String,
+            outcome: Outcome,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            value: Option<SelectionJson>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            code: Option<SelectionRefusalCode>,
+            #[serde(default, deserialize_with = "deserialize_present")]
+            message: Option<String>,
+        }
+
+        let frame: Frame = parse(text)?;
+        validate_selection_key(&frame.key).map_err(|detail| bad_json(&detail))?;
+        let outcome = match (frame.outcome, frame.value, frame.code, frame.message) {
+            (Outcome::Applied, Some(value), None, None) => SelectionSetOutcome::Applied { value },
+            (Outcome::Ignored, Some(value), None, None) => SelectionSetOutcome::Ignored { value },
+            (Outcome::Refused, None, Some(code), Some(message)) => {
+                SelectionSetOutcome::Refused { code, message }
+            }
+            _ => return Err(bad_json(&"selection reply fields do not match the outcome")),
+        };
+        Ok(Self {
+            request: frame.request,
+            space: frame.space,
+            key: frame.key,
+            outcome,
+        })
+    }
+}
+
+/// The binding change that cleared a previously held value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionClearReason {
+    NoSetter,
+    SchemaChanged,
+    SchemaDisagreement,
+}
+
+/// A push to the connection whose value was cleared, not a reply to a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SelectionCleared {
+    pub space: String,
+    pub key: String,
+    pub reason: SelectionClearReason,
+}
+
+impl SelectionCleared {
+    pub(crate) fn decode(text: &str) -> Result<Self, DecodeError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Frame {
+            #[serde(rename = "type")]
+            _type: IgnoredAny,
+            space: String,
+            key: String,
+            reason: SelectionClearReason,
+        }
+
+        let frame: Frame = parse(text)?;
+        validate_selection_key(&frame.key).map_err(|detail| bad_json(&detail))?;
+        Ok(Self {
+            space: frame.space,
+            key: frame.key,
+            reason: frame.reason,
+        })
+    }
+}
+
 /// The panel is closed, answering a `close_panel` with that `request`. It is
 /// control traffic.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -604,6 +726,8 @@ pub enum DaemonMessage {
     PanelApproved(PanelApproved),
     PanelCreated(PanelCreated),
     SettingSaved(SettingSaved),
+    SelectionSet(SelectionSet),
+    SelectionCleared(SelectionCleared),
     SpacePlugins(SpacePlugins),
     PanelClosed(PanelClosed),
     PanelPinned(PanelPinned),
@@ -649,6 +773,8 @@ impl DaemonMessage {
             Self::PanelApproved(_) => "panel_approved",
             Self::PanelCreated(_) => "panel_created",
             Self::SettingSaved(_) => "setting_saved",
+            Self::SelectionSet(_) => "selection_set",
+            Self::SelectionCleared(_) => "selection_cleared",
             Self::SpacePlugins(_) => "space_plugins",
             Self::PanelClosed(_) => "panel_closed",
             Self::PanelPinned(_) => "panel_pinned",
@@ -698,8 +824,10 @@ impl DaemonMessage {
     /// traffic (`welcome`, `attached`, `resumed`, a `gap` answering a resume,
     /// `ownership`, `error`, `terminals`, `layout`, `templates`, `spawned`,
     /// `panels`, `panel`, `panel_result`, `panel_result_append`, `execution_manifest`, `panel_approved`,
-    /// `panel_created`, `setting_saved`, `space_plugins`, `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
-    /// `prompt_sent`, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead of output.
+    /// `panel_created`, `setting_saved`, `selection_set`, `selection_cleared`, `space_plugins`,
+    /// `panel_closed`, `panel_pinned`, `panel_reopened`, `terminal_ended`, `terminal_removed`,
+    /// `prompt_sent`, `image_pasted`, `subscription_ended`, `mcp_opened` and `mcp`) is queued ahead
+    /// of output.
     pub fn stream_attachment(&self) -> Option<AttachmentId> {
         match self {
             Self::Gap(gap) if gap.request.is_none() => Some(gap.attachment),

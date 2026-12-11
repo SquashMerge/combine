@@ -73,13 +73,28 @@ describe('PanelReplies', () => {
     const replies = new PanelReplies();
     const wait = replies.wait('h1', req(1));
     replies.onEvent({
-      kind: 'list',
+      kind: 'list', nativeSession: '1' as DecimalU64,
       hostId: 'h1',
       request: req(1),
       list: { space: '/work', panels: [], closedPanels: [], skipped: [], error: null },
     });
     replies.onEvent(panel(1));
     await expect(wait).resolves.toBe(content);
+  });
+
+  it('does not let selection events enter the generic early-reply buffer', async () => {
+    const replies = new PanelReplies();
+    replies.onEvent(parsePanelsChanged({
+      kind: 'selection_reply', hostId: 'h1', nativeSession: '1', space: '/work',
+      mutation: '1', key: 'selected_issue', outcome: 'applied', valueJson: '"a"',
+    }));
+    replies.onEvent(parsePanelsChanged({
+      kind: 'selection_cleared', hostId: 'h1', nativeSession: '1', space: '/work',
+      key: 'selected_issue', reason: 'no_setter',
+    }));
+    const waiting = replies.wait('h1', req(1));
+    replies.onEvent(panel(1));
+    await expect(waiting).resolves.toMatchObject({ id: 'p' });
   });
 
   it('waitDone resolves closed and pinned and rejects errors and panel replies', async () => {
@@ -115,7 +130,7 @@ describe('PanelReplies', () => {
   it('a disconnect rejects a waitDone', async () => {
     const replies = new PanelReplies();
     const wait = replies.waitDone('h1', req(1));
-    replies.onEvent({ kind: 'disconnected', hostId: 'h1' });
+    replies.onEvent({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: 'h1' });
     await expect(wait).rejects.toMatchObject({ message: 'The host disconnected.' });
   });
 
@@ -134,7 +149,7 @@ describe('PanelReplies', () => {
     const mine = replies.wait('h1', req(1));
     const other = replies.wait('h2', req(1));
     replies.onEvent(panel(5));
-    replies.onEvent({ kind: 'disconnected', hostId: 'h1' });
+    replies.onEvent({ kind: 'disconnected', nativeSession: '1' as DecimalU64, hostId: 'h1' });
     await expect(mine).rejects.toMatchObject({ code: null, message: 'The host disconnected.' });
     replies.onEvent(panel(1, 'h2'));
     await expect(other).resolves.toBe(content);
@@ -168,7 +183,7 @@ describe('PanelReplies', () => {
     const replies = new PanelReplies();
     const result = { space: '/work', panel: 'p', resultId: '5' as DecimalU64, kindHash: null } as PanelResultContent;
     const waiting = replies.waitResult('h1', req(1));
-    replies.onEvent({ kind: 'result', hostId: 'h1', request: req(1), result });
+    replies.onEvent({ kind: 'result', nativeSession: '1' as DecimalU64, hostId: 'h1', request: req(1), result });
     await expect(waiting).resolves.toBe(result);
     replies.onEvent(panel(2));
     await expect(replies.waitResult('h1', req(2))).rejects.toMatchObject({
@@ -182,7 +197,7 @@ describe('PanelReplies', () => {
     const definitionJson = '{"view":{}}';
     const parse = vi.spyOn(JSON, 'parse');
     const definition = (hostId: string, request: number) =>
-      parsePanelsChanged({ kind: 'kind', hostId, request: req(request), hash, definitionJson });
+      parsePanelsChanged({ kind: 'kind', nativeSession: '1' as DecimalU64, hostId, request: req(request), hash, definitionJson });
     try {
       const waiting = replies.waitKind('h1', req(1), hash);
       replies.onEvent(definition('h2', 1));
@@ -202,7 +217,7 @@ describe('PanelReplies', () => {
     const replies = new PanelReplies();
     const hash = 'ab'.repeat(32);
     for (let n = 1; n <= EARLY_PANEL_REPLY_LIMIT + 1; n += 1) {
-      replies.onEvent({ kind: 'kind', hostId: 'h1', request: req(n), hash, definitionJson: '{}' });
+      replies.onEvent({ kind: 'kind', nativeSession: '1' as DecimalU64, hostId: 'h1', request: req(n), hash, definitionJson: '{}' });
     }
     const dropped = expect(replies.waitKind('h1', req(1), hash)).rejects.toThrow('No reply from the host within 30 s.');
     await expect(replies.waitKind('h1', req(EARLY_PANEL_REPLY_LIMIT + 1), hash)).resolves.toEqual({});

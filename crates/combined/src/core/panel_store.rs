@@ -280,6 +280,7 @@ pub enum PanelEvent {
 pub enum PanelApiError {
     UnknownSpace,
     SpaceLoading,
+    SelectionLoading,
     UnknownPanel {
         id: String,
     },
@@ -349,6 +350,8 @@ impl fmt::Display for PanelApiError {
             PanelApiError::SpaceLoading => {
                 f.write_str("the space's panels are still being read; try again")
             }
+            PanelApiError::SelectionLoading =>
+                f.write_str("the space's selection bindings are still loading; try again"),
             PanelApiError::UnknownPanel { id } => write!(f, "the space has no panel {id}"),
             PanelApiError::Removed { id } => write!(f, "the panel {id} was removed"),
             PanelApiError::ReadOnly => {
@@ -1251,6 +1254,7 @@ impl SpaceState {
         create: PanelCreate,
         ids: &mut dyn IdSource,
         wall_ms: u64,
+        guard: impl FnOnce(&PluginPanelFile) -> Result<(), PanelApiError>,
     ) -> Result<(PanelView, bool), PanelApiError> {
         if let Some(detail) = &self.listing_failed {
             return Err(PanelApiError::ListingFailed {
@@ -1307,38 +1311,6 @@ impl SpaceState {
                 return Ok((self.view_of(id, rec), false));
             }
         }
-        let id = match create.id {
-            Some(id) => {
-                if let Some(why) = panel_folder_refusal(&id) {
-                    return Err(PanelApiError::InvalidId { why });
-                }
-                if self.id_taken(&id) {
-                    return Err(PanelApiError::IdTaken { id });
-                }
-                id
-            }
-            None => loop {
-                let id = format!("panel-{}", ids.take_id());
-                if !self.id_taken(&id) && valid_panel_folder(&id) {
-                    break id;
-                }
-            },
-        };
-        let count = self.count();
-        if count >= MAX_PANELS {
-            return Err(PanelApiError::PanelLimit {
-                count,
-                limit: MAX_PANELS,
-            });
-        }
-        if let Some(renderer) = create.body.renderer() {
-            let encoded = panel_reply_len(&self.id, &id, renderer, &create.content);
-            if encoded > MAX_FRAME_LEN as usize {
-                return Err(PanelApiError::TooLarge { encoded });
-            }
-        }
-
-        let revision = ids.take_id();
         let file = ViewPanelFile {
             body: create.body,
             title: create.title,
@@ -1346,9 +1318,54 @@ impl SpaceState {
             created_by: create.created_by,
             placement: create.placement,
         };
-        if matches!(file.body, PanelBody::Plugin(_)) {
-            plugin_file_size(&file, "params")?;
+        if let Some(id) = &create.id {
+            if let Some(why) = panel_folder_refusal(id) {
+                return Err(PanelApiError::InvalidId { why });
+            }
+            if self.id_taken(id) {
+                return Err(PanelApiError::IdTaken { id: id.clone() });
+            }
         }
+        let plugin = matches!(file.body, PanelBody::Plugin(_));
+        if plugin {
+            let count = self.count();
+            if count >= MAX_PANELS {
+                return Err(PanelApiError::PanelLimit {
+                    count,
+                    limit: MAX_PANELS,
+                });
+            }
+            plugin_file_size(&file, "params")?;
+            if let PanelBody::Plugin(candidate) = &file.body {
+                guard(candidate)?;
+            }
+        }
+        let id = match create.id {
+            Some(id) => id,
+            None => loop {
+                let id = format!("panel-{}", ids.take_id());
+                if !self.id_taken(&id) && valid_panel_folder(&id) {
+                    break id;
+                }
+            },
+        };
+        if !plugin {
+            let count = self.count();
+            if count >= MAX_PANELS {
+                return Err(PanelApiError::PanelLimit {
+                    count,
+                    limit: MAX_PANELS,
+                });
+            }
+        }
+        if let Some(renderer) = file.body.renderer() {
+            let encoded = panel_reply_len(&self.id, &id, renderer, &create.content);
+            if encoded > MAX_FRAME_LEN as usize {
+                return Err(PanelApiError::TooLarge { encoded });
+            }
+        }
+
+        let revision = ids.take_id();
         let content = match file.body {
             PanelBody::Static(_) => create.content,
             PanelBody::Plugin(_) => String::new(),
@@ -2767,12 +2784,28 @@ impl PanelStore {
         &mut self,
         space: &SpaceId,
         create: PanelCreate,
-        _now: Millis,
+        now: Millis,
         wall_ms: u64,
         ids: &mut dyn IdSource,
     ) -> Result<CreateOutcome, PanelApiError> {
+        self.create_guarded(space, create, now, wall_ms, ids, |_| Ok(()))
+    }
+
+    /// Checks prospective plugin membership after ordinary validation and live retries,
+    /// but before allocating either identity or producing any store effect.
+    pub fn create_guarded(
+        &mut self,
+        space: &SpaceId,
+        create: PanelCreate,
+        _now: Millis,
+        wall_ms: u64,
+        ids: &mut dyn IdSource,
+        guard: impl FnOnce(&PluginPanelFile) -> Result<(), PanelApiError>,
+    ) -> Result<CreateOutcome, PanelApiError> {
         let result = self
-            .in_space(space, |state, out| state.create(out, create, ids, wall_ms))
+            .in_space(space, |state, out| {
+                state.create(out, create, ids, wall_ms, guard)
+            })
             .unwrap_or(Err(PanelApiError::UnknownSpace));
         self.finish();
         result.map(|(view, created)| CreateOutcome { view, created })

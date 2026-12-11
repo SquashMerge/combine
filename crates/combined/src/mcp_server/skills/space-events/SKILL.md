@@ -28,7 +28,7 @@ emit_event {"topic": "agent/handoff", "payload": {"step": "review", "ready": tru
 
 `list_event_topics` takes an optional `typescript` boolean.
 
-- It lists the built-in topics, with a JSON Schema and a description each: `agent.status`, `agent.turn`, `terminal.*`, `panel.*` and `layout.changed`.
+- It lists the built-in topics, with a JSON Schema and a description each: `agent.status`, `agent.turn`, `terminal.created`, `terminal.finished`, `terminal.lost`, `terminal.restarted`, `panel.created`, `panel.state`, `panel.rendered`, `panel.render_failed`, `panel.closed`, `panel.removed`, `panel.pinned`, `layout.changed`, `issue.selected`, `issue.refreshed`, `pull_request.selected` and `pull_request.refreshed`.
 - It then lists each `agent/` topic that a subscription or a panel trigger names exactly, with `listeners` holding `panels` (panel ids, Events panels included), `loaders` (the `<plugin>@<major>/<panel type>` references of panels that run a loader) and `agents` (the terminals whose subscription matches the topic).
 - With `typescript` true it adds a `.d.ts` text of the topics' payload types. An `agent/` topic is typed from the schemas of the triggers that match it, else `unknown`.
 - The reply stays under 768 KiB. Past that, the last `agent/` topics are left out and `truncated` is true.

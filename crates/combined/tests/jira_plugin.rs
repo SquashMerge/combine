@@ -445,6 +445,7 @@ async fn run_panel(params: Value, answer: CliAnswer) -> (RunReport, Vec<(String,
     let request = LoaderRequest {
         source: file_text(&panel_type.loader),
         params: params.to_string(),
+        selection: None,
         allowed_cli: Some(manifest.capabilities.clone()),
         events: LoaderEvents::default(),
         may_stream: false,

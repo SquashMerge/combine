@@ -547,6 +547,13 @@ impl Core {
                 Some(save.request),
                 None,
             ),
+            ClientMessage::SetSelection(set) => self.send_error(
+                connection,
+                ErrorCode::InvalidRequest,
+                "selection is not available",
+                Some(set.request),
+                None,
+            ),
             ClientMessage::ClosePanel(close) => self.send_error(
                 connection,
                 ErrorCode::InvalidRequest,

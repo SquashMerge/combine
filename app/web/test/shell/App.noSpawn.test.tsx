@@ -200,7 +200,7 @@ describe('App never spawns on its own', () => {
       a: { type: 'tile', id: 'a', panels: ['.active-terminal'], active: '.active-terminal' },
       b: { type: 'tile', id: 'b', panels: [pinned('t1')], active: pinned('t1') },
     });
-    act(() => panelPort.emit({ kind: 'list', hostId: HOST_A, request: null, list: { space: '/src/alpha', panels: [], closedPanels: [], skipped: [], error: null } }));
+    act(() => panelPort.emit({ kind: 'list', nativeSession: '1' as DecimalU64, hostId: HOST_A, request: null, list: { space: '/src/alpha', panels: [], closedPanels: [], skipped: [], error: null } }));
     await screen.findAllByTestId('terminal-panel');
     // A follow-active switch.
     const switchers = screen.getAllByTestId('terminal-switcher');

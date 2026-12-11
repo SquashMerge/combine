@@ -13,7 +13,7 @@ use combine_protocol::{
 
 use super::attachments::Attachments;
 use super::outbound::{Outbound, Outgoing, Registration, RequestKind, SendError};
-use super::panels::PanelReply;
+use super::panels::{PanelReply, SelectionOutcome, SessionPanels};
 use super::spawn::SpawnReply;
 use super::supervisor::{SessionEnd, SessionIo, SessionPhase};
 use super::terminal_actions::TerminalActionReply;
@@ -23,6 +23,14 @@ use super::text::display_text;
 /// Where a host's layout traffic goes, with the panel list that rides the layout watch and the
 /// replies to the watched space's end and remove. The methods mirror the layout and panel methods of [`HostEvents`](super::supervisor::HostEvents).
 pub trait LayoutSink: Send + Sync {
+    fn session_panels(&self, host_id: &HostId, _native_session: u64, event: SessionPanels) {
+        match event {
+            SessionPanels::List(list) => self.panels(host_id, list),
+            SessionPanels::Reply(reply) => self.panel_reply(host_id, reply),
+            SessionPanels::Append(append) => self.panel_result_append(host_id, &append),
+            SessionPanels::SelectionReply { .. } | SessionPanels::SelectionCleared(_) => {}
+        }
+    }
     fn layout(&self, host_id: &HostId, request: Option<RequestId>, snapshot: LayoutSnapshot);
     fn layout_error(&self, host_id: &HostId, request: RequestId, code: ErrorCode, message: String);
     fn layout_disconnected(&self, host_id: &HostId);
@@ -120,7 +128,12 @@ impl SessionPhase for LivePhase {
         // backend instance: a pinned panel must not attach or resume before it knows the
         // session's instance, whatever the registry still shows from the last session.
         let mut session: Option<u64> = None;
-        let panel_reply = |reply| registration.notify(|| events.panel_reply(host_id, reply));
+        let native_session = registration.generation();
+        let panel_reply = |reply| {
+            registration.notify(|| {
+                events.session_panels(host_id, native_session, SessionPanels::Reply(reply));
+            })
+        };
         thread::scope(|scope| {
             let writer_thread = scope.spawn(move || writer_loop(writer, rx));
             let end = if watch.is_err() {
@@ -163,7 +176,13 @@ impl SessionPhase for LivePhase {
                             events.layout(host_id, reply.request, reply.layout);
                         }
                         DaemonMessage::Panels(panels) => {
-                            registration.notify(|| events.panels(host_id, panels));
+                            registration.notify(|| {
+                                events.session_panels(
+                                    host_id,
+                                    native_session,
+                                    SessionPanels::List(panels),
+                                )
+                            });
                         }
                         DaemonMessage::SpacePlugins(plugins) => {
                             registration.notify(|| events.space_plugins(host_id, plugins));
@@ -178,7 +197,38 @@ impl SessionPhase for LivePhase {
                             panel_reply(PanelReply::Kind(kind));
                         }
                         DaemonMessage::PanelResultAppend(append) => {
-                            registration.notify(|| events.panel_result_append(host_id, &append));
+                            registration.notify(|| {
+                                events.session_panels(
+                                    host_id,
+                                    native_session,
+                                    SessionPanels::Append(append),
+                                )
+                            });
+                        }
+                        DaemonMessage::SelectionSet(reply) => {
+                            registration.selection_reply(
+                                reply.request,
+                                Some((&reply.space, &reply.key)),
+                                |pending| {
+                                    events.session_panels(
+                                        host_id,
+                                        native_session,
+                                        SessionPanels::SelectionReply {
+                                            pending,
+                                            outcome: SelectionOutcome::Semantic(reply.outcome),
+                                        },
+                                    );
+                                },
+                            );
+                        }
+                        DaemonMessage::SelectionCleared(clear) => {
+                            registration.notify(|| {
+                                events.session_panels(
+                                    host_id,
+                                    native_session,
+                                    SessionPanels::SelectionCleared(clear),
+                                )
+                            });
                         }
                         DaemonMessage::ExecutionManifest(manifest) => {
                             panel_reply(PanelReply::Manifest(manifest));
@@ -237,6 +287,19 @@ impl SessionPhase for LivePhase {
                         }
                         DaemonMessage::Error(error) => {
                             if let Some(request) = error.request {
+                                registration.selection_reply(request, None, |pending| {
+                                    events.session_panels(
+                                        host_id,
+                                        native_session,
+                                        SessionPanels::SelectionReply {
+                                            pending,
+                                            outcome: SelectionOutcome::Unavailable {
+                                                code: error.code,
+                                                message: display_text(error.trimmed_message()),
+                                            },
+                                        },
+                                    );
+                                });
                                 match self.outbound.kind_of(host_id, request) {
                                     Some(RequestKind::Layout) => events.layout_error(
                                         host_id,
@@ -275,7 +338,12 @@ impl SessionPhase for LivePhase {
                                             );
                                         }
                                     }
-                                    Some(RequestKind::Attach | RequestKind::Resume) | None => {}
+                                    Some(
+                                        RequestKind::Attach
+                                        | RequestKind::Resume
+                                        | RequestKind::Selection,
+                                    )
+                                    | None => {}
                                 }
                             }
                         }
@@ -288,7 +356,11 @@ impl SessionPhase for LivePhase {
             }
             registration.retire(|| {
                 events.layout_disconnected(host_id);
-                events.panel_reply(host_id, PanelReply::Disconnected);
+                events.session_panels(
+                    host_id,
+                    native_session,
+                    SessionPanels::Reply(PanelReply::Disconnected),
+                );
             });
             events.spawn_reply(host_id, SpawnReply::Disconnected);
             events.terminal_action_reply(host_id, TerminalActionReply::Disconnected);
@@ -440,6 +512,217 @@ mod tests {
         rig.ended
             .recv_timeout(WAIT)
             .expect("the session ends and joins its writer")
+    }
+
+    struct ScopedEvents(mpsc::Sender<(HostId, u64, SessionPanels)>);
+
+    impl HostEvents for ScopedEvents {
+        fn connection(&self, _: &str, _: ConnectionState) {}
+        fn host_id(&self, _: &str, _: &HostId) {}
+        fn spaces(&self, _: &HostId, _: Vec<SpaceView>, _: BackendView) {}
+        fn session_panels(&self, host: &HostId, native_session: u64, event: SessionPanels) {
+            self.0.send((host.clone(), native_session, event)).unwrap();
+        }
+    }
+
+    fn selection_request(request: RequestId) -> combine_protocol::SetSelection {
+        combine_protocol::SetSelection {
+            request,
+            space: "/background".into(),
+            key: "selected_issue".into(),
+            value: combine_protocol::SelectionJson::new(r#"{"id":18446744073709551615}"#.into())
+                .unwrap(),
+            reason: combine_protocol::SelectionReason::Restore,
+            expected: None,
+        }
+    }
+
+    #[test]
+    fn selection_early_reply_operational_error_and_background_clear_share_read_order() {
+        let (tx, rx) = mpsc::channel();
+        let mut rig = start(Arc::new(ScopedEvents(tx)));
+        read_client(&mut rig.daemon);
+        let host = host_id(HOST_A);
+        // No panels watch or list is needed for native registration authority.
+        let request = rig
+            .outbound
+            .send_selection(&host, 1, "restore-1".into(), selection_request)
+            .unwrap();
+        assert_eq!(
+            read_client(&mut rig.daemon),
+            ClientMessage::SetSelection(selection_request(request))
+        );
+        let reply = DaemonMessage::SelectionSet(combine_protocol::SelectionSet {
+            request,
+            space: "/background".into(),
+            key: "selected_issue".into(),
+            outcome: combine_protocol::SelectionSetOutcome::Applied {
+                value: selection_request(request).value,
+            },
+        });
+        write_message(&mut rig.daemon, &reply).unwrap();
+        write_message(&mut rig.daemon, &reply).unwrap();
+        let request = rig
+            .outbound
+            .send_selection(&host, 1, "gesture-2".into(), selection_request)
+            .unwrap();
+        read_client(&mut rig.daemon);
+        write_message(
+            &mut rig.daemon,
+            &error_for(
+                request,
+                ErrorCode::InvalidRequest,
+                "the connection isn't watching that space",
+            ),
+        )
+        .unwrap();
+        write_message(
+            &mut rig.daemon,
+            &error_for(request, ErrorCode::Internal, "duplicate"),
+        )
+        .unwrap();
+        write_message(
+            &mut rig.daemon,
+            &DaemonMessage::SelectionCleared(combine_protocol::SelectionCleared {
+                space: "/background".into(),
+                key: "selected_issue".into(),
+                reason: combine_protocol::SelectionClearReason::NoSetter,
+            }),
+        )
+        .unwrap();
+        assert_eq!(end_session(rig), SessionEnd::Closed);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            events.len(),
+            4,
+            "one-time demux and disconnect, no generic error echo"
+        );
+        assert!(events
+            .iter()
+            .all(|(id, session, _)| id == &host && *session == 1));
+        match &events[0].2 {
+            SessionPanels::SelectionReply {
+                pending,
+                outcome:
+                    SelectionOutcome::Semantic(combine_protocol::SelectionSetOutcome::Applied { value }),
+            } => {
+                assert_eq!(pending.mutation, "restore-1");
+                assert_eq!(pending.space, "/background");
+                assert_eq!(pending.key, "selected_issue");
+                assert_eq!(value.as_str(), r#"{"id":18446744073709551615}"#);
+            }
+            other => panic!("expected applied, got {other:?}"),
+        }
+        match &events[1].2 {
+            SessionPanels::SelectionReply {
+                pending,
+                outcome: SelectionOutcome::Unavailable { code, message },
+            } => {
+                assert_eq!(pending.mutation, "gesture-2");
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert_eq!(message, "the connection isn't watching that space");
+            }
+            other => panic!("expected operational error, got {other:?}"),
+        }
+        assert!(
+            matches!(&events[2].2, SessionPanels::SelectionCleared(clear) if clear.space == "/background")
+        );
+        assert!(matches!(
+            &events[3].2,
+            SessionPanels::Reply(PanelReply::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn all_panel_ingress_and_retirement_are_fenced_by_the_producing_registration() {
+        let (tx, rx) = mpsc::channel();
+        let events: Arc<dyn HostEvents> = Arc::new(ScopedEvents(tx));
+        let mut old = start(Arc::clone(&events));
+        read_client(&mut old.daemon);
+        let mut current = start_on(
+            events,
+            Arc::clone(&old.outbound),
+            Arc::clone(&old.attachments),
+            Arc::clone(&old.terminals),
+        );
+        read_client(&mut current.daemon);
+        let messages = [
+            DaemonMessage::Panels(Panels {
+                request: None,
+                space: "/background".into(),
+                panels: Vec::new(),
+                closed: Vec::new(),
+                skipped: Vec::new(),
+                error: None,
+            }),
+            DaemonMessage::Kind(Kind {
+                request: RequestId(3),
+                hash: "ab".repeat(32),
+                definition: KindDefinition::new("{}".into()).unwrap(),
+            }),
+            DaemonMessage::PanelResult(PanelResult {
+                request: RequestId(4),
+                space: "/background".into(),
+                panel: "p".into(),
+                result_id: 5,
+                descriptor_hash: "ab".repeat(32),
+                kind_hash: None,
+                descriptor: ResultDescriptor {
+                    record_type: "combine/row@1".into(),
+                    columns: None,
+                    x_axis: None,
+                },
+                result: ResultJson::new("[]".into()).unwrap(),
+                appended: 0,
+                lines_dropped: 0,
+            }),
+            DaemonMessage::PanelResultAppend(PanelResultAppend {
+                space: "/background".into(),
+                panel: "p".into(),
+                result_id: 5,
+                from_seq: 0,
+                records: RecordsJson::new("[]".into()).unwrap(),
+                lines_dropped: 0,
+            }),
+            DaemonMessage::SelectionCleared(combine_protocol::SelectionCleared {
+                space: "/background".into(),
+                key: "selected_issue".into(),
+                reason: combine_protocol::SelectionClearReason::NoSetter,
+            }),
+        ];
+        for message in &messages {
+            write_message(&mut old.daemon, message).unwrap();
+        }
+        old.daemon.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(old.ended.recv_timeout(WAIT).unwrap(), SessionEnd::Closed);
+        assert!(
+            rx.try_recv().is_err(),
+            "no list/reply/append/clear/disconnect from retired registration"
+        );
+        for message in &messages {
+            write_message(&mut current.daemon, message).unwrap();
+        }
+        assert_eq!(end_session(current), SessionEnd::Closed);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert_eq!(events.len(), 6);
+        assert!(events
+            .iter()
+            .all(|(host, session, _)| host == &host_id(HOST_A) && *session == 2));
+        assert!(matches!(&events[0].2, SessionPanels::List(list) if list.request.is_none()));
+        assert!(matches!(
+            &events[1].2,
+            SessionPanels::Reply(PanelReply::Kind(_))
+        ));
+        assert!(matches!(
+            &events[2].2,
+            SessionPanels::Reply(PanelReply::Result(_))
+        ));
+        assert!(matches!(&events[3].2, SessionPanels::Append(_)));
+        assert!(matches!(&events[4].2, SessionPanels::SelectionCleared(_)));
+        assert!(matches!(
+            &events[5].2,
+            SessionPanels::Reply(PanelReply::Disconnected)
+        ));
     }
 
     #[test]

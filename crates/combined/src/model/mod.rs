@@ -9,6 +9,7 @@ mod kind_id;
 mod layout;
 mod panel;
 mod plugin_manifest;
+mod selection;
 mod space;
 mod space_files;
 mod strict_json;
@@ -52,6 +53,7 @@ pub use plugin_manifest::{
     PLUGIN_BYTES_MAX, PLUGIN_DEPTH_MAX, PLUGIN_FILES_MAX, PLUGIN_FILE_MAX_BYTES,
     PLUGIN_MANIFEST_MAX_BYTES, PLUGIN_MANIFEST_VERSION, PLUGIN_PATH_MAX_BYTES, TITLE_MAX_BYTES,
 };
+pub use selection::SelectionContext;
 pub use space::{RootKind, Space, SpaceId};
 pub use space_files::{
     encode_space_settings, parse_plugin_lock, parse_space_settings, LockEntry, PluginLock,

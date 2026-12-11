@@ -16,6 +16,7 @@ import {
   withCollapsed,
   withPanelView,
   withSpaceOrder,
+  withSelection,
   withoutActiveTabs,
 } from '../../src/model/clientState';
 import { dictGet } from '../../src/model/dict';
@@ -32,14 +33,43 @@ function stored(overrides: Partial<ClientSpaceState> = {}): ClientSpaceState {
     focusedTile: 't1',
     activeTerminal: '7' as TermId,
     activeTabs: { t1: 'p2' },
-    groupState: {},
     ...overrides,
   };
 }
 
 const terminals = new Set(['7', '8']);
 
+describe('acknowledged selection patches', () => {
+  it('preserves_complete_space_fields_and_omits_the_last_removed_key', () => {
+    const base = stored({ viewState: { panel: { table: { version: 1 } } } });
+    const text = '{"id":18446744073709551615,"n":-0.0}';
+    const selected = withSelection(base, 'selected_issue', text);
+    expect(selected.selectionState?.['selected_issue']).toBe(text);
+    expect(selected.viewState).toBe(base.viewState);
+    expect(selected.activeTabs).toBe(base.activeTabs);
+    expect(selected.activeTerminal).toBe(base.activeTerminal);
+    expect(withSelection(selected, 'selected_issue', text)).toBe(selected);
+    const cleared = withSelection(selected, 'selected_issue', null);
+    expect(cleared).toEqual(base);
+    expect(Object.hasOwn(cleared, 'selectionState')).toBe(false);
+    expect(withSelection(cleared, 'selected_issue', null)).toBe(cleared);
+  });
+});
+
 describe('parseClientState', () => {
+  it('keeps exact selection text through complete state field changes', () => {
+    const selectionState = { selected_issue: '{"id":18446744073709551615,"ratio":-0.0}' };
+    const state = parseClientState({
+      version: 1, lastSpace: null, error: null,
+      spaces: { '/work': { ...stored(), selectionState } },
+    });
+    const space = state.spaces['/work']!;
+    expect(space.selectionState).toEqual(selectionState);
+    expect(withPanelView(space, 'p1', 'table', { version: 1 }).selectionState).toEqual(selectionState);
+    expect(withoutActiveTabs(space, ['t1']).selectionState).toEqual(selectionState);
+    expect(prunePanelViews(space, new Set()).selectionState).toEqual(selectionState);
+  });
+
   it('reads the shared fixture without a number round trip', () => {
     const file = resolve(import.meta.dirname, '..', 'fixtures', 'client-state.json');
     const state = parseClientState(JSON.parse(readFileSync(file, 'utf8')));

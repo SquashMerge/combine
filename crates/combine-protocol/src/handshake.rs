@@ -19,7 +19,7 @@ use crate::stream::{read_message, write_message};
 /// bumps it: a new message type, frame kind, enum value or field, or a changed
 /// or removed one. There is no negotiation: the daemon accepts exactly its own
 /// version.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// The client and daemon versions differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

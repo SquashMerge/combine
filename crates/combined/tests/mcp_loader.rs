@@ -411,6 +411,7 @@ fn a_valid_run_answers_ok_with_counts_and_a_sample(era: Era) {
         [LoaderRequest {
             source: "export default () => []".to_owned(),
             params: r#"{"a":1}"#.to_owned(),
+            selection: None,
             allowed_cli: None,
             events: combined::ports::LoaderEvents::default(),
             may_stream: false,

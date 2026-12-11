@@ -425,7 +425,7 @@ fn initialize_result(params: &InitializeParams) -> String {
 pub fn tool_error_code(error: &PanelApiError) -> &'static str {
     match error {
         PanelApiError::UnknownSpace => "unknown_space",
-        PanelApiError::SpaceLoading => "space_loading",
+        PanelApiError::SpaceLoading | PanelApiError::SelectionLoading => "space_loading",
         PanelApiError::UnknownPanel { .. } => "unknown_panel",
         PanelApiError::Removed { .. } => "removed",
         PanelApiError::StalePanel { .. } => "stale_panel",

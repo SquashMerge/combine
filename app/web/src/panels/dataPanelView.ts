@@ -2,13 +2,14 @@ import type { GlyphShape } from '../model/glyphs';
 import type { MarkedText } from '../model/markedText';
 import type { PanelEntry, PanelSummary, PluginPanel, ResultAnnouncement } from '../model/panels';
 import { displayCell, isStale, partialNotice, showingFirst, updatedAgo, viewKind } from '../model/records';
-import type { DataState, DrawnResult, ResultMeta } from './dataPanelMachine';
+import { matchesResultOffer, type DataState, type DrawnResult, type ResultMeta } from './dataPanelMachine';
 import { viewMarked, viewState } from './viewPanelMachine';
 
 export type DataViewState =
   | 'missing'
   | 'skipped'
   | 'loading'
+  | 'empty'
   | 'untrusted'
   | 'missing-plugin'
   | 'kind-missing'
@@ -195,7 +196,7 @@ function replacement(
   const { session } = state;
   const { fetching, rendering, failed } = state.plugin;
   const same = drawn.resultId === resultId && drawn.session === session;
-  if (failed !== null && failed.resultId === resultId && failed.session === session) {
+  if (failed !== null && matchesResultOffer(failed, announcement, session)) {
     const what = failed.stage === 'draw' ? 'draw' : 'load';
     const result = same ? 'the result' : 'the newer result';
     return { lines: [{ text: `Couldn't ${what} ${result}: ${shownError(failed.message)}`, alert: true }], pending: false };
@@ -212,13 +213,13 @@ function unshownFailure(state: DataState, announcement: ResultAnnouncement): {
   line: DataLine;
 } | null {
   const { shown, failed } = state.plugin;
-  if (shown !== null && !shown.ok && shown.resultId === announcement.resultId && shown.session === state.session) {
+  if (shown !== null && !shown.ok && matchesResultOffer(shown, announcement, state.session)) {
     return {
       state: 'render-failed',
       line: { text: `Couldn't draw this panel: ${shownError(shown.message ?? '')}`, alert: true },
     };
   }
-  if (failed !== null && failed.resultId === announcement.resultId && failed.session === state.session) {
+  if (failed !== null && matchesResultOffer(failed, announcement, state.session)) {
     return {
       state: 'fetch-failed',
       line: { text: `Couldn't load the result: ${shownError(failed.message)}`, alert: true },
@@ -296,7 +297,8 @@ function pluginView(
       lines,
     });
   }
-  if (announcement === null) return base('loading', LOADING);
+  if (announcement === null) return plugin.selectionEmpty === true
+    ? base('empty', { word: 'Empty' }) : base('loading', LOADING);
   if (drawn === null) {
     if (firstFailure !== null) {
       return base(firstFailure.state, {
@@ -306,13 +308,14 @@ function pluginView(
       });
     }
     const { gone } = state.plugin;
-    if (gone !== null && gone.resultId === announcement.resultId && gone.session === state.session) {
+    if (gone !== null && matchesResultOffer(gone, announcement, state.session)) {
       return base('dropped', { lines: [{ text: DROPPED_COPY, alert: false }] });
     }
     return base('loading', LOADING);
   }
   const described = describing(drawn, announcement, state.session);
-  const stale = isStale(described.mark, plugin.refresh?.intervalSecs ?? null, described.finishedMs, nowMs);
+  const stale = described.mark === 'stale'
+    || isStale(described.mark, plugin.refresh?.intervalSecs ?? null, described.finishedMs, nowMs);
   const newer = replacement(state, drawn, announcement);
   const kindRefresh =
     drawn.kind !== null || plugin.kind != null || state.plugin.fetching?.content != null ||

@@ -59,8 +59,10 @@ pub const AGENT_TOPIC_DESCRIPTION: &str = "An event agents in this space emit: f
 
 const REFRESHED_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["panel","count","as_of","refs","truncated"],"properties":{"panel":{"type":"string"},"count":{"type":"integer","minimum":0},"as_of":{"type":"string","format":"date-time"},"refs":{"type":"array","maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["backend","site","scope","id"],"properties":{"backend":{"type":"string","minLength":1,"maxLength":32,"pattern":"^[a-z0-9][a-z0-9_.-]*$"},"site":{"type":"string","minLength":1,"maxLength":253,"pattern":"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"},"scope":{"type":"string","minLength":1,"maxLength":256},"id":{"type":"string","minLength":1,"maxLength":128}}}},"truncated":{"type":"boolean"}}}"#;
 
-/// The 16 built-in topics, in catalogue order.
-pub const BUILT_IN_TOPICS: [BuiltInTopic; 16] = [
+const SELECTED_SCHEMA: &str = r#"{"type":"object","additionalProperties":false,"required":["key","value"],"properties":{"key":{"type":"string"},"value":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["backend","site","scope","id"],"properties":{"backend":{"type":"string","minLength":1,"maxLength":32,"pattern":"^[a-z0-9][a-z0-9_.-]*$"},"site":{"type":"string","minLength":1,"maxLength":253,"pattern":"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$"},"scope":{"type":"string","minLength":1,"maxLength":256},"id":{"type":"string","minLength":1,"maxLength":128}}}]}}}"#;
+
+/// The built-in topics, in catalogue order.
+pub const BUILT_IN_TOPICS: [BuiltInTopic; 18] = [
     BuiltInTopic {
         topic: "agent.status",
         description: "A terminal's agent status changed, to or from none included. status is null or the program's own report. Changes other than state or kind come at most once per 250 ms per terminal, and the latest status is always sent. msg and title are text from the program: untrusted data.",
@@ -132,9 +134,19 @@ pub const BUILT_IN_TOPICS: [BuiltInTopic; 16] = [
         schema: r##"{"type":"object","required":["layout_revision"],"properties":{"layout_revision":{"type":"integer","minimum":0}}}"##,
     },
     BuiltInTopic {
+        topic: "issue.selected",
+        description: "A client's held issue reference changed. value is null for a clear; a restore appends nothing.",
+        schema: SELECTED_SCHEMA,
+    },
+    BuiltInTopic {
         topic: RefreshedTopic::Issue.name(),
         description: "A panel published a new issue result. refs lists the first 20 records' references in result order; truncated means more records were published.",
         schema: REFRESHED_SCHEMA,
+    },
+    BuiltInTopic {
+        topic: "pull_request.selected",
+        description: "A client's held pull request reference changed. value is null for a clear; a restore appends nothing.",
+        schema: SELECTED_SCHEMA,
     },
     BuiltInTopic {
         topic: RefreshedTopic::PullRequest.name(),
@@ -167,7 +179,9 @@ export interface Topics {
   "panel.removed": { panel: string; revision: number };
   "panel.pinned": { panel: string; revision: number };
   "layout.changed": { layout_revision: number };
+  "issue.selected": { key: string; value: Ref | null };
   "issue.refreshed": { panel: string; count: number; as_of: string; refs: Ref[]; truncated: boolean };
+  "pull_request.selected": { key: string; value: Ref | null };
   "pull_request.refreshed": { panel: string; count: number; as_of: string; refs: Ref[]; truncated: boolean };
 "##;
 

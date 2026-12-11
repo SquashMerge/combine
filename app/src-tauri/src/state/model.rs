@@ -45,17 +45,47 @@ pub struct LastSpace {
     pub selected_at_ms: u64,
 }
 
-/// What the client remembers about one space. `group_state` is opaque: stored and returned, never read.
+/// What the client remembers about one space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "StoredSpaceState")]
 pub struct ClientSpaceState {
     pub space_id: String,
     pub focused_tile: Option<String>,
     pub active_terminal: Option<String>,
     pub active_tabs: BTreeMap<String, String>,
-    pub group_state: Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub selection_state: BTreeMap<String, Value>,
     /// Per panel, the client's view state by key (`table`: a records table's view state, #267).
     /// Stored and returned, never read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub view_state: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+/// Only the retired field is tolerated. Its value is skipped, not interpreted or retained.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSpaceState {
+    space_id: String,
+    focused_tile: Option<String>,
+    active_terminal: Option<String>,
+    active_tabs: BTreeMap<String, String>,
+    #[serde(default, rename = "group_state")]
+    _retired: serde::de::IgnoredAny,
+    #[serde(default)]
+    selection_state: BTreeMap<String, Value>,
+    #[serde(default)]
+    view_state: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+impl From<StoredSpaceState> for ClientSpaceState {
+    fn from(state: StoredSpaceState) -> Self {
+        Self {
+            space_id: state.space_id,
+            focused_tile: state.focused_tile,
+            active_terminal: state.active_terminal,
+            active_tabs: state.active_tabs,
+            selection_state: state.selection_state,
+            view_state: state.view_state,
+        }
+    }
 }

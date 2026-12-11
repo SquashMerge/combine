@@ -16,11 +16,14 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use combine_protocol::{ClientMessage, HostId, RequestId, WireMessage};
+use combine_protocol::{ClientMessage, HostId, RequestId, SetSelection, WireMessage};
 
 /// How many request kinds a slot remembers. The oldest is evicted first.
 const MAX_KINDS: usize = 1024;
+const MAX_SELECTIONS: usize = 16;
+const SELECTION_DEADLINE: Duration = Duration::from_secs(15);
 
 /// What a request was for, so its reply can be routed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +34,7 @@ pub enum RequestKind {
     Attach,
     Resume,
     Panel,
+    Selection,
     /// `end_terminal`, `remove_terminal`, `send_prompt`, `end_subscription` and `paste_image`.
     TerminalAction,
 }
@@ -105,6 +109,30 @@ impl fmt::Display for SendError {
 
 impl std::error::Error for SendError {}
 
+/// A selection's transport failure or exhausted per-registration correlation budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectionSendError {
+    Transport(SendError),
+    Busy,
+}
+
+impl From<SendError> for SelectionSendError {
+    fn from(error: SendError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl fmt::Display for SelectionSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(error) => error.fmt(f),
+            Self::Busy => f.write_str("too many pending selection requests"),
+        }
+    }
+}
+
+impl std::error::Error for SelectionSendError {}
+
 /// Why a second image paste to a host is refused while the first is still queued.
 pub const IMAGE_BUSY: &str = "an image is still being sent to this host; try again shortly";
 
@@ -120,6 +148,21 @@ struct SessionSlot {
     generation: u64,
     tx: Sender<Outgoing>,
     kinds: BTreeMap<u64, RequestKind>,
+    selections: BTreeMap<u64, PendingSelection>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingSelection {
+    pub mutation: String,
+    pub space: String,
+    pub key: String,
+    expires: Instant,
+}
+
+impl SessionSlot {
+    fn expire_selections(&mut self, now: Instant) {
+        self.selections.retain(|_, pending| pending.expires > now);
+    }
 }
 
 #[derive(Default)]
@@ -154,6 +197,7 @@ impl Outbound {
                 generation,
                 tx,
                 kinds: BTreeMap::new(),
+                selections: BTreeMap::new(),
             },
         );
         Registration {
@@ -161,6 +205,54 @@ impl Outbound {
             host_id: host_id.clone(),
             generation,
         }
+    }
+
+    /// Checks registration and installs correlation before the writer can expose the request.
+    /// A queued request is not an acknowledgement from the daemon.
+    pub fn send_selection(
+        &self,
+        host_id: &HostId,
+        native_session: u64,
+        mutation: String,
+        build: impl FnOnce(RequestId) -> SetSelection,
+    ) -> Result<RequestId, SelectionSendError> {
+        let mut state = self.state();
+        let State {
+            slots,
+            next_requests,
+            ..
+        } = &mut *state;
+        let slot = slots
+            .get_mut(&host_id.0)
+            .filter(|slot| slot.generation == native_session)
+            .ok_or(SendError::NotConnected)?;
+        let now = Instant::now();
+        slot.expire_selections(now);
+        if slot.selections.len() >= MAX_SELECTIONS {
+            return Err(SelectionSendError::Busy);
+        }
+        let next = next_requests.entry(host_id.0.clone()).or_insert(1);
+        let request = RequestId(*next);
+        let selection = build(request);
+        let pending = PendingSelection {
+            mutation,
+            space: selection.space.clone(),
+            key: selection.key.clone(),
+            expires: now + SELECTION_DEADLINE,
+        };
+        let message = ClientMessage::SetSelection(selection);
+        encodable(&message)?;
+        slot.selections.insert(request.0, pending);
+        if slot.tx.send(Outgoing::Message(message)).is_err() {
+            slot.selections.remove(&request.0);
+            return Err(SendError::NotConnected.into());
+        }
+        *next += 1;
+        slot.kinds.insert(request.0, RequestKind::Selection);
+        while slot.kinds.len() > MAX_KINDS {
+            slot.kinds.pop_first();
+        }
+        Ok(request)
     }
 
     /// Sends the message `build` makes for a fresh request ID, and remembers its `kind`.
@@ -177,6 +269,7 @@ impl Outbound {
             ..
         } = &mut *state;
         let slot = slots.get_mut(&host_id.0).ok_or(SendError::NotConnected)?;
+        slot.expire_selections(Instant::now());
         let next = next_requests.entry(host_id.0.clone()).or_insert(1);
         let request = RequestId(*next);
         let message = build(request);
@@ -209,6 +302,7 @@ impl Outbound {
             ..
         } = &mut *state;
         let slot = slots.get_mut(&host_id.0).ok_or(SendError::NotConnected)?;
+        slot.expire_selections(Instant::now());
         let budget = Arc::clone(image_budgets.entry(host_id.0.clone()).or_default());
         if budget
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -246,8 +340,12 @@ impl Outbound {
         message: ClientMessage,
     ) -> Result<(), SendError> {
         encodable(&message)?;
-        let state = self.state();
-        let slot = state.slots.get(&host_id.0).ok_or(SendError::NotConnected)?;
+        let mut state = self.state();
+        let slot = state
+            .slots
+            .get_mut(&host_id.0)
+            .ok_or(SendError::NotConnected)?;
+        slot.expire_selections(Instant::now());
         slot.tx
             .send(Outgoing::Message(message))
             .map_err(|_| SendError::NotConnected)
@@ -270,6 +368,32 @@ pub struct Registration {
 }
 
 impl Registration {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Consumes an answer once, on its producing registration, before emitting under the same
+    /// lock. Errors have no space/key; semantic answers must match both.
+    pub(super) fn selection_reply(
+        &self,
+        request: RequestId,
+        identity: Option<(&str, &str)>,
+        emit: impl FnOnce(PendingSelection),
+    ) {
+        let mut state = self.outbound.state();
+        if !self.is_current(&state) {
+            return;
+        }
+        let slot = state.slots.get_mut(&self.host_id.0).expect("current slot");
+        slot.expire_selections(Instant::now());
+        let Some(pending) = slot.selections.remove(&request.0) else {
+            return;
+        };
+        if identity.is_none_or(|(space, key)| pending.space == space && pending.key == key) {
+            emit(pending);
+        }
+    }
+
     fn is_current(&self, state: &State) -> bool {
         state
             .slots
@@ -313,6 +437,152 @@ mod tests {
 
     fn watch(request: RequestId) -> ClientMessage {
         ClientMessage::WatchTerminals(WatchTerminals { request })
+    }
+
+    fn selection(request: RequestId) -> SetSelection {
+        SetSelection {
+            request,
+            space: "/work".to_string(),
+            key: "selected_issue".to_string(),
+            value: combine_protocol::SelectionJson::new(
+                r#"{"id":18446744073709551615}"#.to_string(),
+            )
+            .unwrap(),
+            reason: combine_protocol::SelectionReason::Gesture,
+            expected: None,
+        }
+    }
+
+    #[test]
+    fn selection_send_is_registration_fenced_and_registered_before_an_early_reply() {
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (tx, rx) = mpsc::channel();
+        let old = outbound.register(&host, tx);
+        let (tx, current_rx) = mpsc::channel();
+        let current = outbound.register(&host, tx);
+        assert_eq!(
+            outbound.send_selection(&host, old.generation(), "old".into(), selection),
+            Err(SelectionSendError::Transport(SendError::NotConnected))
+        );
+        assert!(rx.try_recv().is_err());
+        let request = outbound
+            .send_selection(&host, current.generation(), "live".into(), selection)
+            .unwrap();
+        assert_eq!(
+            current_rx.try_recv().unwrap(),
+            Outgoing::Message(ClientMessage::SetSelection(selection(request)))
+        );
+        let mut mutations = Vec::new();
+        old.selection_reply(request, None, |pending| mutations.push(pending.mutation));
+        current.selection_reply(request, Some(("/work", "selected_issue")), |pending| {
+            mutations.push(pending.mutation)
+        });
+        current.selection_reply(request, None, |pending| mutations.push(pending.mutation));
+        assert_eq!(mutations, ["live"]);
+        let request = outbound
+            .send_selection(&host, current.generation(), "retire".into(), selection)
+            .unwrap();
+        current.retire(|| {});
+        current.selection_reply(request, None, |_| panic!("retired correlation"));
+        assert_eq!(
+            outbound.send_selection(&host, current.generation(), "late".into(), selection),
+            Err(SelectionSendError::Transport(SendError::NotConnected))
+        );
+    }
+
+    #[test]
+    fn selection_correlation_is_capped_expires_on_send_and_demux_and_checks_identity() {
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (tx, _rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        for n in 0..MAX_SELECTIONS {
+            outbound
+                .send_selection(&host, registration.generation(), n.to_string(), selection)
+                .unwrap();
+        }
+        assert_eq!(
+            outbound.send_selection(&host, registration.generation(), "over".into(), selection),
+            Err(SelectionSendError::Busy)
+        );
+        let expire = || {
+            let mut state = outbound.state();
+            for pending in state
+                .slots
+                .get_mut(&host.0)
+                .unwrap()
+                .selections
+                .values_mut()
+            {
+                pending.expires = Instant::now() - Duration::from_secs(1);
+            }
+        };
+        expire();
+        registration.selection_reply(RequestId(1), None, |_| panic!("expired reply"));
+        assert!(outbound.state().slots[&host.0].selections.is_empty());
+        let first = outbound
+            .send_selection(
+                &host,
+                registration.generation(),
+                "expired".into(),
+                selection,
+            )
+            .unwrap();
+        expire();
+        let second = outbound
+            .send_selection(&host, registration.generation(), "new".into(), selection)
+            .unwrap();
+        assert_eq!(outbound.state().slots[&host.0].selections.len(), 1);
+        registration.selection_reply(first, None, |_| panic!("expired reply"));
+        registration.selection_reply(second, Some(("/other", "selected_issue")), |_| {
+            panic!("wrong space")
+        });
+        registration.selection_reply(second, None, |_| panic!("already consumed"));
+        let third = outbound
+            .send_selection(
+                &host,
+                registration.generation(),
+                "wrong-key".into(),
+                selection,
+            )
+            .unwrap();
+        registration.selection_reply(third, Some(("/work", "selected_pr")), |_| {
+            panic!("wrong key")
+        });
+        assert!(outbound.state().slots[&host.0].selections.is_empty());
+    }
+
+    #[test]
+    fn a_failed_selection_encode_or_enqueue_leaves_no_correlation() {
+        let outbound = Arc::new(Outbound::default());
+        let host = host_id(HOST_A);
+        let (tx, rx) = mpsc::channel();
+        let registration = outbound.register(&host, tx);
+        let too_big =
+            outbound.send_selection(&host, registration.generation(), "big".into(), |request| {
+                SetSelection {
+                    space: "x".repeat(MAX_FRAME_LEN as usize + 1),
+                    ..selection(request)
+                }
+            });
+        assert!(matches!(
+            too_big,
+            Err(SelectionSendError::Transport(SendError::Unencodable(_)))
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(outbound.state().slots[&host.0].selections.is_empty());
+        drop(rx);
+        assert_eq!(
+            outbound.send_selection(&host, registration.generation(), "closed".into(), selection),
+            Err(SelectionSendError::Transport(SendError::NotConnected))
+        );
+        let state = outbound.state();
+        assert!(state.slots[&host.0].selections.is_empty());
+        assert!(!state.slots[&host.0]
+            .kinds
+            .values()
+            .any(|kind| *kind == RequestKind::Selection));
     }
 
     #[test]

@@ -43,7 +43,8 @@ pub struct ClientSpaceStateDto {
     pub focused_tile: Option<String>,
     pub active_terminal: Option<String>,
     pub active_tabs: BTreeMap<String, String>,
-    pub group_state: Value,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub selection_state: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub view_state: BTreeMap<String, BTreeMap<String, Value>>,
 }
@@ -55,22 +56,37 @@ impl From<ClientSpaceState> for ClientSpaceStateDto {
             focused_tile: s.focused_tile,
             active_terminal: s.active_terminal,
             active_tabs: s.active_tabs,
-            group_state: s.group_state,
+            selection_state: s
+                .selection_state
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        serde_json::to_string(&value).expect("a JSON value serializes"),
+                    )
+                })
+                .collect(),
             view_state: s.view_state,
         }
     }
 }
 
-impl From<ClientSpaceStateDto> for ClientSpaceState {
-    fn from(s: ClientSpaceStateDto) -> Self {
-        ClientSpaceState {
+impl TryFrom<ClientSpaceStateDto> for ClientSpaceState {
+    type Error = serde_json::Error;
+
+    fn try_from(s: ClientSpaceStateDto) -> Result<Self, Self::Error> {
+        Ok(ClientSpaceState {
             space_id: s.space_id,
             focused_tile: s.focused_tile,
             active_terminal: s.active_terminal,
             active_tabs: s.active_tabs,
-            group_state: s.group_state,
+            selection_state: s
+                .selection_state
+                .into_iter()
+                .map(|(key, text)| serde_json::from_str(&text).map(|value| (key, value)))
+                .collect::<Result<_, _>>()?,
             view_state: s.view_state,
-        }
+        })
     }
 }
 
@@ -117,8 +133,20 @@ pub fn set_client_space_state(
     path: String,
     state: ClientSpaceStateDto,
 ) -> Result<(), String> {
+    replace_space(&states, &host_id, &path, state)
+}
+
+fn replace_space(
+    states: &ClientStates,
+    host_id: &str,
+    path: &str,
+    state: ClientSpaceStateDto,
+) -> Result<(), String> {
+    let state = state
+        .try_into()
+        .map_err(|err: serde_json::Error| err.to_string())?;
     states
-        .set_space_state(&host_id, &path, state.into())
+        .set_space_state(host_id, path, state)
         .map_err(|err| err.to_string())
 }
 
@@ -171,6 +199,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn complete_dto_replacement_clears_omitted_selection_and_reopens_atomically() {
+        use combined::testing::ShortTempDir;
+        const ID_A: &str = "6a1d3c9e-2f4b-4e8a-b7c5-1d0e9f8a7b6c";
+        let dir = ShortTempDir::new();
+        let states = ClientStates::new(dir.path().to_owned());
+        let value = r#"{"id":18446744073709551615,"negative":-0.0,"nested":{"a":[1.0,true,null]}}"#;
+        let mut dto: ClientSpaceStateDto = serde_json::from_value(serde_json::json!({
+            "spaceId": "s", "focusedTile": "tile", "activeTerminal": "terminal",
+            "activeTabs": {"tile":"panel"}, "selectionState": {"selected_issue": value},
+            "viewState": {"panel": {"table": {"version":1}}}
+        }))
+        .unwrap();
+        replace_space(&states, ID_A, "/work", dto.clone()).unwrap();
+        let saved = ClientStateDto::from(
+            ClientStates::new(dir.path().to_owned())
+                .client_state(ID_A)
+                .unwrap(),
+        );
+        assert_eq!(
+            saved.spaces["/work"].selection_state["selected_issue"],
+            value
+        );
+        dto.selection_state
+            .insert("selected_pr".into(), "{bad".into());
+        assert!(replace_space(&states, ID_A, "/work", dto.clone()).is_err());
+        assert_eq!(
+            ClientStateDto::from(states.client_state(ID_A).unwrap()),
+            saved
+        );
+        let mut replacement = serde_json::to_value(dto).unwrap();
+        replacement
+            .as_object_mut()
+            .unwrap()
+            .remove("selectionState");
+        replacement["activeTerminal"] = serde_json::json!("new-terminal");
+        let dto = serde_json::from_value(replacement).unwrap();
+        replace_space(&states, ID_A, "/work", dto).unwrap();
+        let reopened = ClientStateDto::from(
+            ClientStates::new(dir.path().to_owned())
+                .client_state(ID_A)
+                .unwrap(),
+        );
+        let state = &reopened.spaces["/work"];
+        assert!(
+            state.selection_state.is_empty(),
+            "omission replaces rather than merges"
+        );
+        assert_eq!(state.active_terminal.as_deref(), Some("new-terminal"));
+        assert_eq!(state.focused_tile.as_deref(), Some("tile"));
+        assert_eq!(state.active_tabs["tile"], "panel");
+        assert_eq!(
+            state.view_state["panel"]["table"],
+            serde_json::json!({"version":1})
+        );
+        let json = serde_json::to_value(state).unwrap();
+        assert!(json.get("selectionState").is_none());
+        assert!(json.get("groupState").is_none());
+    }
+
+    #[test]
     fn dto_matches_fixture() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -191,7 +279,7 @@ mod tests {
                     focused_tile: Some("t1".to_string()),
                     active_terminal: Some("7".to_string()),
                     active_tabs: BTreeMap::from([("t1".to_string(), "p2".to_string())]),
-                    group_state: serde_json::json!({}),
+                    selection_state: BTreeMap::new(),
                     view_state: BTreeMap::new(),
                 },
             )]),
@@ -228,7 +316,7 @@ mod tests {
             focused_tile: Some("t1".to_string()),
             active_terminal: Some("7".to_string()),
             active_tabs: BTreeMap::from([("t1".to_string(), "p2".to_string())]),
-            group_state: serde_json::json!({}),
+            selection_state: BTreeMap::new(),
             view_state: BTreeMap::from([(
                 "p1".to_string(),
                 BTreeMap::from([("table".to_string(), table_view())]),
@@ -257,7 +345,7 @@ mod tests {
         space.as_object_mut().expect("object").remove("viewState");
         let without: ClientSpaceStateDto = serde_json::from_value(space).expect("reads");
         assert!(without.view_state.is_empty());
-        let state: ClientSpaceState = without.into();
+        let state: ClientSpaceState = without.try_into().expect("valid selection text");
         assert!(state.view_state.is_empty());
     }
 

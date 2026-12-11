@@ -167,7 +167,10 @@ mod tests {
             .set_last_space(ID_A, last_space("s1", 1))
             .expect("seed");
         let mut big = space_state("big");
-        big.group_state = serde_json::json!({ "filler": "x".repeat(1 << 20) });
+        big.selection_state = std::collections::BTreeMap::from([(
+            "selected_issue".to_string(),
+            serde_json::json!({ "filler": "x".repeat(1 << 20) }),
+        )]);
         let err = states
             .set_space_state(ID_A, "/big", big)
             .expect_err("over the limit");

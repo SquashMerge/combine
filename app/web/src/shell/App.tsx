@@ -16,6 +16,7 @@ import {
   withoutActiveTabs,
   withPanelView,
   withSpaceOrder,
+  withSelection,
 } from '../model/clientState';
 import { dictGet, dictWith, emptyDict } from '../model/dict';
 import { type DecimalU64, type HostId, type TermId, decimalU64FromBigInt } from '../model/ids';
@@ -89,6 +90,7 @@ import { type HostRail, SpaceRail } from './SpaceRail';
 import { READ_ONLY_TITLE, type TerminalFocus, TileTree } from './TileTree';
 import type { ActiveTerminals } from './TerminalList';
 import { useSpaceLayout } from './useSpaceLayout';
+import { useSpaceSelection } from './useSpaceSelection';
 import { useGlobalShortcut } from './useGlobalShortcut';
 import { type LookController, staticLookController } from './lookController';
 import { useAgentStatus } from './useAgentStatus';
@@ -371,6 +373,14 @@ export function App({
   // panel; the newest save for a panel wins. They are merged into the loaded state.
   const pendingTableViews = useRef(new Map<HostId, Map<string, PendingTableView>>());
   const replayTableViews = useRef<(hostId: HostId) => void>(() => undefined);
+  const pendingSpaceEdits = useRef(new Map<HostId, { space: SpaceKey; change: (state: ClientSpaceState) => ClientSpaceState }[]>());
+  const spaceWrites = useRef(new Map<string, {
+    revision: number;
+    writing: boolean;
+    waiters: { revision: number; resolve: () => void; reject: (cause: unknown) => void }[];
+  }>());
+  const loadingStates = useRef(new Set<HostId>());
+  const drainSpaceWrites = useRef(new Map<string, () => void>());
   // Rail choices (a space order, a collapse) made before their host's client state loaded. They are
   // shown at once and applied to the loaded state when it arrives.
   const pendingRail = useRef<ReadonlyMap<HostId, PendingRail>>(new Map());
@@ -501,6 +511,71 @@ export function App({
     );
   }, []);
 
+  // Native replaces the whole space. Every producer patches the synchronous latest state, and
+  // only this queue writes it: an older completion can never put a submitted snapshot back.
+  const writeSpace = useCallback((space: SpaceKey): Promise<void> => {
+    const id = spaceKeyId(space);
+    let queue = spaceWrites.current.get(id);
+    if (queue === undefined) {
+      queue = { revision: 0, writing: false, waiters: [] };
+      spaceWrites.current.set(id, queue);
+    }
+    const owned = queue;
+    const revision = ++owned.revision;
+    const completion = new Promise<void>((resolve, reject) => owned.waiters.push({ revision, resolve, reject }));
+    const drain = (): void => {
+      if (owned.writing || owned.waiters.length === 0 || loadingStates.current.has(space.hostId)) return;
+      const host = statesRef.current.get(space.hostId);
+      const state = storedSpaceState(host, space.path);
+      if (host === undefined || state === undefined || host.error !== null) return;
+      owned.writing = true;
+      const sent = owned.revision;
+      const settleWrite = (failed: boolean, cause?: unknown): void => {
+        owned.writing = false;
+        const done = owned.waiters.filter((waiter) => waiter.revision <= sent);
+        owned.waiters = owned.waiters.filter((waiter) => waiter.revision > sent);
+        for (const waiter of done) {
+          if (failed) waiter.reject(cause);
+          else waiter.resolve();
+        }
+        if (owned.revision > sent) drain();
+      };
+      clientStatePort.setSpaceState(space.hostId, space.path, state).then(
+        () => settleWrite(false),
+        (cause: unknown) => settleWrite(true, cause),
+      );
+    };
+    drainSpaceWrites.current.set(id, drain);
+    drain();
+    return completion;
+  }, [clientStatePort]);
+
+  const patchSpace = useCallback(
+    (space: SpaceKey, change: (state: ClientSpaceState) => ClientSpaceState): Promise<void> | null => {
+      const host = statesRef.current.get(space.hostId);
+      if (host === undefined) {
+        const edits = pendingSpaceEdits.current.get(space.hostId) ?? [];
+        edits.push({ space, change });
+        pendingSpaceEdits.current.set(space.hostId, edits);
+        return null;
+      }
+      const base = storedSpaceState(host, space.path) ?? emptySpaceState(space.path);
+      const next = change(base);
+      if (next === base) return null;
+      updateStates((all) => new Map(all).set(space.hostId, {
+        ...host, spaces: dictWith(host.spaces, space.path, next),
+      }));
+      return host.error === null ? writeSpace(space) : null;
+    },
+    [updateStates, writeSpace],
+  );
+
+  const saveSelection = useCallback((space: SpaceKey, key: string, value: string | null) => {
+    const write = patchSpace(space, (state) => withSelection(state, key, value));
+    if (write !== null) persist(write, space.hostId);
+  }, [patchSpace, persist]);
+  const selections = useSpaceSelection(panelPort, states, statesRef, saveSelection);
+
   /** Holds a rail choice made before the host's client state has loaded, and shows it. */
   const holdRail = useCallback((hostId: HostId, change: PendingRail) => {
     const held = { ...pendingRail.current.get(hostId), ...change };
@@ -536,32 +611,39 @@ export function App({
     ({ space, terminalId, selectedAtMs }: PendingSelection) => {
       const { hostId, path } = space;
       const current = statesRef.current.get(hostId) ?? defaultClientState();
-      const spaceState = dictGet(current.spaces, path) ?? emptySpaceState(path);
-      const nextSpace = terminalId === null ? spaceState : { ...spaceState, activeTerminal: terminalId };
       // Selecting a space or a terminal shows it: a collapsed host expands.
       const expand = isCollapsed(current);
       updateStates((all) =>
         new Map(all).set(hostId, {
           ...withCollapsed(current, false),
           lastSpace: { spaceId: path, selectedAtMs },
-          spaces: terminalId === null ? current.spaces : dictWith(current.spaces, path, nextSpace),
+          spaces: current.spaces,
         }),
       );
+      const terminalWrite = terminalId === null ? null : patchSpace(space, (state) =>
+        state.activeTerminal === terminalId ? state : { ...state, activeTerminal: terminalId });
       if (current.error !== null) return;
       // One outcome for all the writes, so the one that settles last can't clear another's error.
       const writes: Promise<void>[] = [];
-      if (terminalId !== null) writes.push(clientStatePort.setSpaceState(hostId, path, nextSpace));
+      if (terminalWrite !== null) writes.push(terminalWrite);
       writes.push(clientStatePort.setLastSpace(hostId, path, selectedAtMs));
       if (expand) writes.push(clientStatePort.setCollapsed(hostId, false));
       persist(Promise.all(writes).then(() => undefined), hostId);
     },
-    [clientStatePort, persist, updateStates],
+    [clientStatePort, patchSpace, persist, updateStates],
   );
 
   const settle = useCallback(
     (hostId: HostId, loaded: ClientState) => {
       if (!mounted.current) return;
+      loadingStates.current.add(hostId);
       updateStates((current) => new Map(current).set(hostId, loaded));
+      const edits = pendingSpaceEdits.current.get(hostId) ?? [];
+      pendingSpaceEdits.current.delete(hostId);
+      for (const { space, change } of edits) {
+        const write = patchSpace(space, change);
+        if (write !== null) persist(write, hostId);
+      }
       const replay = pending.current.get(hostId) ?? [];
       pending.current.delete(hostId);
       for (const selection of replay) applySelection(selection);
@@ -587,8 +669,10 @@ export function App({
           ...(collapsed === undefined ? {} : { collapsed }),
         });
       }
+      loadingStates.current.delete(hostId);
+      for (const drain of drainSpaceWrites.current.values()) drain();
     },
-    [applySelection, changeHostRail, updateStates, updateUnsettled],
+    [applySelection, changeHostRail, patchSpace, persist, updateStates, updateUnsettled],
   );
 
   useEffect(() => {
@@ -719,7 +803,7 @@ export function App({
     },
     [requestFocus, selectSpace],
   );
-  const layout = useSpaceLayout(layoutPort, snapshot, selected, newTileId, panelPort);
+  const layout = useSpaceLayout(layoutPort, snapshot, selected, newTileId, panelPort, selections);
 
   // useSpaceLayout drops its layout on any disconnect. Rendering the tree from the last layout of the
   // selected space keeps the terminal panel mounted through a host drop, so its controller reconnects
@@ -795,20 +879,15 @@ export function App({
 
   const changeSpaceState = useCallback(
     (space: SpaceKey, change: (state: ClientSpaceState) => ClientSpaceState) => {
-      const { hostId, path } = space;
-      const current = statesRef.current.get(hostId);
-      if (current === undefined) return;
-      const base = dictGet(current.spaces, path) ?? emptySpaceState(path);
-      const changed = change(base);
-      if (changed === base) return;
-      const keep = viewStateKeepRef.current;
-      const next = keep !== null && keep.space === spaceKeyId(space) ? prunePanelViews(changed, keep.ids) : changed;
-      updateStates((all) =>
-        new Map(all).set(hostId, { ...current, spaces: dictWith(current.spaces, path, next) }),
-      );
-      if (current.error === null) persist(clientStatePort.setSpaceState(hostId, path, next), hostId);
+      const write = patchSpace(space, (base) => {
+        const changed = change(base);
+        if (changed === base) return base;
+        const keep = viewStateKeepRef.current;
+        return keep !== null && keep.space === spaceKeyId(space) ? prunePanelViews(changed, keep.ids) : changed;
+      });
+      if (write !== null) persist(write, space.hostId);
     },
-    [clientStatePort, persist, updateStates],
+    [patchSpace, persist],
   );
 
   const storedTable = useCallback(
@@ -1730,7 +1809,7 @@ export function App({
       {shownLayout !== null && restoredTiles !== null && (
         <TileTree
           layout={shownLayout}
-          notice={layout.notice}
+          notice={selections.notice ?? layout.notice}
           error={layout.error}
           focusedTile={restoredTiles.focusedTile}
           activeTabs={restoredTiles.activeTabs}
@@ -1757,6 +1836,7 @@ export function App({
           onReviewApprove={(panel) => selected !== null && setApproveTarget({ space: selected, panel })}
           storedTable={storedTable}
           onTableView={saveTableView}
+          {...(selected === null ? {} : { viewSelection: selections.view(selected, layout.panels?.session ?? 0) })}
           {...(panelPort === undefined ? {} : { panelPort })}
           {...(openUrlPort === undefined ? {} : { openUrlPort })}
           {...(createAdapter === undefined ? {} : { createAdapter })}

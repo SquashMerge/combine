@@ -12,6 +12,8 @@ export class DeferredClientStatePort implements ClientStatePort {
   readonly loads: HostId[] = [];
   readonly writes: ClientStateWrite[] = [];
   failWrites: Error | null = null;
+  holdSpaceWrites = false;
+  readonly spaceCompletions: { resolve: () => void; reject: (cause: Error) => void }[] = [];
   private readonly gates = new Map<HostId, Gate>();
 
   load(hostId: HostId): Promise<ClientState> {
@@ -31,6 +33,9 @@ export class DeferredClientStatePort implements ClientStatePort {
 
   setSpaceState(hostId: HostId, path: string, state: ClientSpaceState): Promise<void> {
     this.writes.push({ kind: 'space', hostId, path, state });
+    if (this.holdSpaceWrites) return new Promise<void>((resolve, reject) => {
+      this.spaceCompletions.push({ resolve, reject });
+    });
     return this.failWrites === null ? Promise.resolve() : Promise.reject(this.failWrites);
   }
 

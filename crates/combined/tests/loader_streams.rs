@@ -108,6 +108,7 @@ fn loader(body: &str, extra: &str, may_stream: bool) -> LoaderRequest {
     LoaderRequest {
         source: format!("export default async function load(ctx) {{ {body} }}\n{extra}"),
         params: r#"{"pod":"web"}"#.to_owned(),
+        selection: None,
         allowed_cli: None,
         events: LoaderEvents::default(),
         may_stream,
@@ -388,6 +389,45 @@ async fn on_lines_gets_frozen_lines_and_its_records_come_back() {
         json!([{"at": "2026-01-01T00:00:00.000Z", "text": "one+two", "frozen": true}])
     );
     assert_eq!(run.stream, None);
+}
+
+#[tokio::test]
+async fn both_lines_entry_points_discard_selection_context() {
+    let sources = sources();
+    for sample in [false, true] {
+        let runner = if sample {
+            engine(&sources)
+        } else {
+            lane(&sources)
+        };
+        let mut request = loader(
+            "return [];",
+            r#"export function onLines(ctx, lines) {
+  let state = false;
+  try { ctx.state; } catch (e) { state = e instanceof TypeError; }
+  return { keys: Object.keys(ctx), state, selection: ctx.selection === undefined, lines };
+}"#,
+            false,
+        );
+        request.selection = Some(combined::model::SelectionContext {
+            state: [("selected_issue".to_owned(), json!({"id": "held"}))].into(),
+            last: Some("selected_issue".to_owned()),
+        });
+        let run = if sample {
+            runner.run_loader_lines(request, lines_text()).await
+        } else {
+            runner.run_lines(request, lines_text()).await
+        }
+        .expect("a lines run");
+        assert_eq!(
+            value(run.output),
+            json!({
+                "keys": ["params", "cli", "event", "events"],
+                "state": true, "selection": true,
+                "lines": serde_json::from_str::<Value>(&lines_text()).expect("JSON"),
+            })
+        );
+    }
 }
 
 #[tokio::test]

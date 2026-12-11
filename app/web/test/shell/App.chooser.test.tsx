@@ -96,7 +96,7 @@ function summary(id: string): PanelSummary {
 }
 
 const listEvent = (): PanelsEvent => ({
-  kind: 'list',
+  kind: 'list', nativeSession: '1' as DecimalU64,
   hostId: HOST_A,
   request: null,
   list: { space: PATH, panels: [summary('p2')], closedPanels: [], skipped: [], error: null },
@@ -107,7 +107,7 @@ function saved(): ClientState {
     ...defaultClientState(),
     lastSpace: { spaceId: PATH, selectedAtMs: '5' as DecimalU64 },
     spaces: {
-      [PATH]: { spaceId: PATH, focusedTile: 't1', activeTerminal: 'a1' as TermId, activeTabs: {}, groupState: {} },
+      [PATH]: { spaceId: PATH, focusedTile: 't1', activeTerminal: 'a1' as TermId, activeTabs: {} },
     },
   };
 }

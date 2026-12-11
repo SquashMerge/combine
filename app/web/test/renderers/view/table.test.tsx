@@ -1014,6 +1014,28 @@ it('reveals held selection again on equal-key data and relevant geometry, not ma
   expect(interaction.send).not.toHaveBeenCalled();
 });
 
+it('reordered_nested_held_object_keys_do_not_reveal_a_scrolled_away_table_match', async () => {
+  viewport();
+  const view = table([text('Name', '/name')]);
+  const records = Array.from({ length: 100 }, (_, id) => ({
+    name: `item ${id}`, ref: { id, nested: { a: [false, 0], b: 'x' } },
+  }));
+  const interaction = gestures({
+    pointer: '/ref', held: { nested: { b: 'x', a: [false, 0] }, id: 70 }, canClear: () => true,
+  });
+  const { rerender } = render(interactive(view, records, interaction));
+  await screen.findByRole('grid');
+  expect(within(grid()).getByRole('row', { selected: true }).textContent).toBe('item 70');
+  scroll(0);
+  rerender(interactive(view, records, {
+    ...interaction, selection: {
+      pointer: '/ref', held: { id: 70, nested: { a: [false, 0], b: 'x' } }, canClear: () => true,
+    },
+  }));
+  expect(scroller().scrollTop).toBe(0);
+  expect(interaction.send).not.toHaveBeenCalled();
+});
+
 it('uses all six piece tones in cells, and a tone or kind change invalidates only the affected row', async () => {
   viewport();
   const stylesheet = installTableStyles();
