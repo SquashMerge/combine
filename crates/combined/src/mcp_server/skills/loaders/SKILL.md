@@ -40,7 +40,7 @@ Plugin panel types run loaders on the daemon's scheduler: see `skill://combine/p
 
 A topic that is not a string, a handler that is not a function, or a list or limit out of range throws a `TypeError` first. Only then does an undeclared topic throw an `EventsError` with code `undeclared_topic`. `run_loader` declares no topics: there `ctx.event` is `null` and both methods throw `undeclared_topic`, so test event code through a panel.
 
-Reading `ctx.mcp`, `ctx.files`, `ctx.terminal`, `ctx.state`, `ctx.lib` or `ctx.page` throws.
+Reading `ctx.mcp`, `ctx.files`, `ctx.terminal`, `ctx.state` or `ctx.lib` throws. A panel that declares `paging` gets `ctx.page`, a deep-frozen `{ cursor }`: `cursor` is `null` for the first page and otherwise the cursor the previous page returned; `run_loader` with `paging` runs the first page. Without paging, reading `ctx.page` throws. Each record of a paged result must hold the paging key, and no two records of one result may share its value; a result that breaks this fails with `invalid_output`.
 
 ## Record types
 

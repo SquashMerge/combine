@@ -2547,6 +2547,7 @@ fn hold_workers(
                 futures::executor::block_on(engine.run_in(
                     space,
                     combined::ports::LoaderRequest {
+                        page: None,
                         source: r#"export default async function load(ctx) { try { await ctx.cli.run("w"); } catch (e) {} return []; }"#.to_owned(),
                         params: "{}".to_owned(),
                         selection: None,
