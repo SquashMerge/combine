@@ -1,0 +1,276 @@
+{
+  "name": "tooltip",
+  "description": "tooltip binds on every node kind, in the context of its node; empty text and an absent pointer leave it out, and a replaced node binds none.",
+  "view": {
+    "node": "stack",
+    "tooltip": "Stack {/title}",
+    "children": [
+      {
+        "node": "row",
+        "tooltip": "Row {/title}",
+        "children": []
+      },
+      {
+        "node": "section",
+        "title": "Section",
+        "tooltip": "Section {/title}",
+        "children": []
+      },
+      {
+        "node": "fields",
+        "tooltip": "Fields {/title}",
+        "fields": [
+          {
+            "label": "Title",
+            "value": {
+              "node": "text",
+              "value": "/title",
+              "tooltip": "Field {/title}"
+            }
+          }
+        ]
+      },
+      {
+        "node": "markdown",
+        "value": "Plain body",
+        "tooltip": "Markdown {/title}"
+      },
+      {
+        "node": "text",
+        "value": "/title",
+        "tooltip": "Text {/title}"
+      },
+      {
+        "node": "badge",
+        "value": "/title",
+        "tooltip": "Badge {/title}"
+      },
+      {
+        "node": "chips",
+        "value": "/tags",
+        "tooltip": "Tags {/tags:join}"
+      },
+      {
+        "node": "time",
+        "value": "/at",
+        "format": "date",
+        "tooltip": "Due {/at:time(date)}"
+      },
+      {
+        "node": "link",
+        "label": "/title",
+        "url": "/url",
+        "tooltip": "Link {/title}"
+      },
+      {
+        "node": "list",
+        "items": "/comments",
+        "tooltip": "List {/title}",
+        "item": {
+          "node": "text",
+          "value": "/title",
+          "tooltip": "Item {/title}"
+        }
+      },
+      {
+        "node": "table",
+        "items": "/comments",
+        "tooltip": "Table {/title}",
+        "columns": [
+          {
+            "label": "Title",
+            "cell": {
+              "node": "text",
+              "value": "/title",
+              "tooltip": "Cell {/title}"
+            }
+          }
+        ]
+      },
+      {
+        "node": "list",
+        "items": "/none",
+        "tooltip": "Replaced {/title}",
+        "item": {
+          "node": "text",
+          "value": "/title"
+        },
+        "empty": {
+          "node": "empty",
+          "text": "No items",
+          "tooltip": "Nothing for {/title}"
+        }
+      },
+      {
+        "node": "text",
+        "value": "/title",
+        "tooltip": "{/missing}"
+      }
+    ]
+  },
+  "records": [
+    {
+      "title": "Ship",
+      "at": "2026-12-10T00:00:00Z",
+      "tags": [
+        "a",
+        "b"
+      ],
+      "url": "https://example.com/1",
+      "comments": [
+        {
+          "title": "one"
+        },
+        {
+          "title": "two"
+        }
+      ]
+    }
+  ],
+  "inputs": {
+    "now_ms": 1796558400000,
+    "zone": 0
+  },
+  "expected": {
+    "tree": {
+      "node": "stack",
+      "tooltip": "Stack Ship",
+      "children": [
+        {
+          "node": "row",
+          "tooltip": "Row Ship",
+          "children": []
+        },
+        {
+          "node": "section",
+          "title": "Section",
+          "collapsible": true,
+          "tooltip": "Section Ship",
+          "children": []
+        },
+        {
+          "node": "fields",
+          "tooltip": "Fields Ship",
+          "fields": [
+            {
+              "label": "Title",
+              "value": {
+                "node": "text",
+                "text": "Ship",
+                "tone": "neutral",
+                "tooltip": "Field Ship"
+              }
+            }
+          ]
+        },
+        {
+          "node": "markdown",
+          "text": "Plain body",
+          "tooltip": "Markdown Ship"
+        },
+        {
+          "node": "text",
+          "text": "Ship",
+          "tone": "neutral",
+          "tooltip": "Text Ship"
+        },
+        {
+          "node": "badge",
+          "text": "Ship",
+          "tone": "neutral",
+          "tooltip": "Badge Ship"
+        },
+        {
+          "node": "chips",
+          "texts": [
+            "a",
+            "b"
+          ],
+          "tooltip": "Tags a, b"
+        },
+        {
+          "node": "time",
+          "format": "date",
+          "text": "2026-12-10",
+          "tooltip": "Due 2026-12-10"
+        },
+        {
+          "node": "link",
+          "label": "Ship",
+          "url": "https://example.com/1",
+          "tooltip": "Link Ship"
+        },
+        {
+          "node": "list",
+          "paging": "button",
+          "tooltip": "List Ship",
+          "items": [
+            {
+              "at": "/0/comments/0",
+              "item": {
+                "node": "text",
+                "text": "one",
+                "tone": "neutral",
+                "tooltip": "Item one"
+              }
+            },
+            {
+              "at": "/0/comments/1",
+              "item": {
+                "node": "text",
+                "text": "two",
+                "tone": "neutral",
+                "tooltip": "Item two"
+              }
+            }
+          ]
+        },
+        {
+          "node": "table",
+          "paging": "button",
+          "tooltip": "Table Ship",
+          "columns": [
+            {
+              "label": "Title",
+              "filter": false
+            }
+          ],
+          "rows": [
+            {
+              "at": "/0/comments/0",
+              "cells": [
+                {
+                  "node": "text",
+                  "text": "one",
+                  "tone": "neutral",
+                  "tooltip": "Cell one"
+                }
+              ]
+            },
+            {
+              "at": "/0/comments/1",
+              "cells": [
+                {
+                  "node": "text",
+                  "text": "two",
+                  "tone": "neutral",
+                  "tooltip": "Cell two"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "node": "empty",
+          "text": "No items",
+          "tooltip": "Nothing for Ship"
+        },
+        {
+          "node": "text",
+          "text": "Ship",
+          "tone": "neutral"
+        }
+      ]
+    }
+  }
+}

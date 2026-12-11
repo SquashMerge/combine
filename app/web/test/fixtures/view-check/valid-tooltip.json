@@ -1,0 +1,99 @@
+{
+  "name": "valid-tooltip",
+  "description": "tooltip on every node kind: an empty member, a list item template root, a table cell and a link.",
+  "view": {
+    "node": "stack",
+    "tooltip": "Stack {/t}",
+    "children": [
+      {
+        "node": "row",
+        "tooltip": "K row {/t}",
+        "children": []
+      },
+      {
+        "node": "section",
+        "tooltip": "K section {/t}",
+        "title": "S",
+        "children": [
+          {
+            "node": "text",
+            "tooltip": "K text {/t}",
+            "value": "/t"
+          }
+        ]
+      },
+      {
+        "node": "fields",
+        "tooltip": "K fields {/t}",
+        "fields": [
+          {
+            "label": "L",
+            "value": {
+              "node": "text",
+              "tooltip": "K text {/t}",
+              "value": "/t"
+            }
+          }
+        ]
+      },
+      {
+        "node": "markdown",
+        "tooltip": "K markdown {/t}",
+        "value": "/body"
+      },
+      {
+        "node": "badge",
+        "tooltip": "K badge {/t}",
+        "value": "/t"
+      },
+      {
+        "node": "chips",
+        "tooltip": "K chips {/t}",
+        "value": "/tags"
+      },
+      {
+        "node": "time",
+        "tooltip": "K time {/t}",
+        "value": "/at",
+        "format": "date"
+      },
+      {
+        "node": "link",
+        "tooltip": "K link {/t}",
+        "label": "/t",
+        "url": "/url"
+      },
+      {
+        "node": "list",
+        "tooltip": "List {/t}",
+        "items": "/comments",
+        "item": {
+          "node": "text",
+          "tooltip": "K text {/t}",
+          "value": "/t"
+        },
+        "empty": {
+          "node": "empty",
+          "tooltip": "K empty {/t}",
+          "text": "None"
+        }
+      },
+      {
+        "node": "table",
+        "tooltip": "Table {/t}",
+        "items": "/comments",
+        "columns": [
+          {
+            "label": "T",
+            "cell": {
+              "node": "text",
+              "tooltip": "K text {/t}",
+              "value": "/t"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "errors": []
+}

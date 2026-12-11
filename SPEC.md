@@ -1,10 +1,14 @@
-# Combine — Spec (rev 100)
+# Combine — Spec (rev 101)
 
-Updated 2026-12-09
+Updated 2026-12-10
 
 Combine is named for the combine harvester and for the verb: it combines every agent terminal, and the views agents build around them, into one window.
 
 One Tauri window shows one herdr or Rex space at a time: its agent terminals plus the panels agents build. A small daemon on each agent host (the home Mac mini, the work MBP) owns terminals, the agents' MCP server and panel loaders; the app is a client that reaches each daemon over SSH, or directly over a Unix socket on the same machine.
+
+**Changes from rev 100 (#246: tooltips):**
+
+- **Tooltips.** V7 lifts the reservation on `tooltip`. Every node takes it, a binding shown as plain text 500 ms after the pointer comes over the node and at once on keyboard focus, with no new Tab stops. A `table` cell too narrow for its content shows its full text by default. The protocol and the daemon are unchanged.
 
 **Changes from rev 99 (#308: notices for agents already blocked):**
 
@@ -2231,7 +2235,7 @@ A member's value is one of these:
 - A field is `{ label: text, value: piece }`.
 - `empty` holds an `empty` node, drawn instead of its node when the node has no data: a `list` or `table` with no items, or any node bound while the result holds no records. A view's `empty` node (Selection contract) is its root's `empty`. An `empty` node anywhere else is an error.
 - `children`, `fields` and `columns` may be empty lists.
-- Every node also has the reserved members `tooltip`, `animate`, `timer` and `countdown` (Animation, Timers, Tooltips). Any other member is an error.
+- Every node also takes `tooltip`, a binding (Tooltips), and has the reserved members `animate`, `timer` and `countdown` (Animation, Timers). Any other member is an error.
 
 *Bindings*
 - Values are JSON pointers into the record (`/title`, `/ref/id`), or small templates (`"{/ref/id} · {/native_state}"`). There is no expression language beyond pointer substitution, defaults (`{/native_priority|none}`) and the formatters `time`, `relative`, `number`, `bytes`, `join` and `truncate`.
@@ -2346,10 +2350,14 @@ Views stay outside the execution manifest, because these rules bound what any vi
   - Both are reserved until V8 #247: the view check refuses them, and reports a gesture-only action under `do` or `then` as a second error.
 - Notices can auto-dismiss after `dismiss_after_ms`.
 
-*Tooltips* (`tooltip: <template>` on any node)
-- They show on hover after a short delay, and on keyboard focus, so they are accessible.
-- They are text only and not interactive. Truncated cells show their full value as a tooltip by default.
-- Reserved until V7 #246: the view check refuses `tooltip`.
+*Tooltips* (`tooltip: <binding>` on any node, V7 #246)
+- **Text only.** A tooltip is its binding's text, set as text and never read as markup or Markdown. It holds no links or controls and takes no pointer events. Empty text means no tooltip. The client shows at most 1,000 code points, cutting longer text as `truncate(1000)` does.
+- **When it shows.** 500 ms after the pointer comes over its node, and at once on keyboard focus (focus that follows a key press, not a pointer press) on the node or inside it, even while its hover delay runs. The node is the innermost one with tooltip text under the pointer, or at or above the focused element. One tooltip shows at a time; one shown for keyboard focus stays while the pointer moves over other nodes.
+- **Focus.** Tooltips add no Tab stops, and showing one never moves focus. A node shows its tooltip on keyboard focus only when it or something inside it takes focus: a link, a node with `on.key`, a collapsible section's summary, a collection row. A list item's row also shows the tooltip of the item template's root. Other nodes show theirs on hover only.
+- **Hiding.** It hides when the pointer leaves its node, when focus leaves it, on a pointer press, on Escape, and on a scroll unless keyboard focus showed it, in which case it follows its node. Escape isn't consumed: it still clears a collection's selection and runs an `on.key` Escape action. After Escape or a press, the node's tooltip shows again only once the pointer moves to another node or focus moves.
+- **Accessibility.** The tooltip has `role="tooltip"`. While it shows, the element that showed it names it in `aria-describedby`: the focused element for keyboard focus, so a screen reader announces it with the focus, otherwise its node. That element's earlier `aria-describedby` comes back when it hides.
+- **Truncated cells.** A `table` cell whose content is wider than the cell, measured when the tooltip would show, has its full text as its tooltip by default: its piece's text, chips joined by `, `, a link's label. The whole cell, padding included, is the node for this default, and the pointer coming over it starts the delay whether or not it is clipped yet. If it fits when the delay ends, the table's own tooltip shows instead, or none. The cell piece's own `tooltip` replaces the default. Cells themselves take no focus, so a keyboard user reaches the default only through a focusable piece in the cell, a link or a piece with `on.key`. Nothing else in a view clips text, so nothing else has a default.
+- **Drawing.** The tooltip is drawn outside the panel's scroll and clip boxes, below its node or above it when the window has no room below. Its position is set through CSSOM properties, never a `style` attribute, and its look comes from the app's stylesheet.
 
 *Theming*
 - Nodes take semantic tones (`neutral`, `info`, `success`, `warning`, `danger`, `muted`), not colours. Tones map to the look's CSS variables (Look: themes and fonts), so every theme, light or dark, applies.
@@ -2371,7 +2379,7 @@ Views stay outside the execution manifest, because these rules bound what any vi
   | Unknown trigger | the member of `on` | `isn't a trigger` |
   | Bad key name | the member of `key` | `isn't a key name` |
   | Unknown action | its `type` | `names no action the view language has` |
-  | Reserved member | the member | `is reserved for tooltips (V7, issue 246)`, `animations (V9, issue 248)`, `timers (V8, issue 247)` or `countdowns (V8, issue 247)` |
+  | Reserved member | the member | `is reserved for animations (V9, issue 248)`, `timers (V8, issue 247)` or `countdowns (V8, issue 247)` |
   | Reserved action | its `type` | `names emit, which is reserved for plugin topics (E4, issue 245)` |
   | Gesture-only action | the action | `names <action>, which needs a user gesture, and <trigger> isn't one` |
   | Bad binding | the binding | `isn't a valid pointer: <reason>` or `isn't a valid template: <reason>`, the reason being a parse reason (`has a { with no }`, `has an unknown formatter`, `has text after a formatter`, …) or a formatter argument's (`time takes no argument but date`, `relative takes no argument`, `number takes a digit from 0 to 6`, `bytes takes no argument`, `truncate needs a length from 1 to 10000`) |
@@ -2381,7 +2389,7 @@ Views stay outside the execution manifest, because these rules bound what any vi
 
 *The bound tree* (`bindView`, V1 #217)
 - `bindView(view, records, { now_ms, zone })` binds a checked view to a result's records and returns `{ ok: true, tree }`, `tree` being `null` for the empty view, or `{ ok: false, errors: [<the first error>] }`.
-- A binder error is `{ "at": "result", "pointer", "message" }`, its pointer into the result's records, so its first step is the record's index, shown as `the result at <pointer> <message>` (`the result at /0/comments must be a list`). The messages are `must be a list`, `must be a string, number, boolean or null`, `must be an RFC 3339 time or epoch milliseconds`, `must be a number` and `must be a number, 0 or more`. The binder stops at the first, walking depth first: a node's own bindings, then its `on`, then its children, fields, items or rows; an item's template or a row's cells before its `on`; triggers and key names in UTF-16 code-unit order.
+- A binder error is `{ "at": "result", "pointer", "message" }`, its pointer into the result's records, so its first step is the record's index, shown as `the result at <pointer> <message>` (`the result at /0/comments must be a list`). The messages are `must be a list`, `must be a string, number, boolean or null`, `must be an RFC 3339 time or epoch milliseconds`, `must be a number` and `must be a number, 0 or more`. The binder stops at the first, walking depth first: a node's own bindings, its `tooltip` last, then its `on`, then its children, fields, items or rows; an item's template or a row's cells before its `on`; triggers and key names in UTF-16 code-unit order.
 
   | Node | Bound |
   |---|---|
@@ -2398,6 +2406,7 @@ Views stay outside the execution manifest, because these rules bound what any vi
   | `link` | `{ node, label, url }` |
 
 - A bound `on` has the view's triggers, a visibility trigger as `{ do, threshold, dwell_ms }` with the defaults filled in, and each action bound: `select` as `{ type, value: <the value's pointer into the result> }`, `open_url` as `{ type, url }`, `copy` as `{ type, value }`, `set_state` as `{ type, key, value }` and `refresh` as `{ type }`. `at` is an item's pointer into the result (`/3`, `/0/comments/2`). A node whose `empty` is drawn is replaced by the bound `empty` node; otherwise the `empty` member is left out.
+- A bound node has `tooltip`, its text, when its view node has a `tooltip` whose text isn't empty. A node replaced by its `empty` binds no `tooltip`.
 - **Bound values are strings:** every text, title, label, URL, chip, `at`, `sort` and action argument. Settings copied from the view keep their JSON type, with defaults filled in (`collapsible`, `paging`, `tone`, `format`, `filter`, `threshold`, `dwell_ms`). `select` carries the pointer, not the value: the dispatcher reads the value from the result when it runs (V4 #226), so the bound tree holds only text. A column's `sort` is as written; the client sorts by the value at the row's `at` followed by it.
 
 *Conformance fixtures*
