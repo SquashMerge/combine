@@ -3,6 +3,7 @@ import type { DecimalU64, TermId } from '../../src/model/ids';
 import type { LayoutSnapshot } from '../../src/model/layout';
 import type { LastAgent } from '../../src/model/lastAgent';
 import {
+  ALREADY_OPEN,
   DESCRIBE_MAX_LENGTH,
   NO_AGENT_TERMINAL,
   NO_FOCUSED_AGENT,
@@ -12,10 +13,12 @@ import {
   cleanDescription,
   describeOption,
   describeRequest,
+  existingTerminalRows,
   herdrOption,
   pinTarget,
   sameDescribe,
   sameRecipient,
+  UNPINNABLE,
 } from '../../src/model/tileChooser';
 import { agent, terminal } from '../support/snapshots';
 
@@ -124,5 +127,41 @@ describe('pinTarget', () => {
     expect(pinTarget(layout(), 't2', null, term('hc:t8'))).toEqual(fallback);
     expect(pinTarget(layout(), 't2', 'bad/instance', term('hc:t8'))).toEqual(fallback);
     expect(pinTarget(layout(), 't2', 'core-a', term('hc:t9'))).toEqual(fallback);
+  });
+});
+
+describe('existingTerminalRows', () => {
+  const held: LayoutSnapshot = {
+    space: '/work',
+    layoutRevision: '1' as DecimalU64,
+    root: {
+      type: 'split',
+      dir: 'h',
+      ratio: 0.5,
+      a: { type: 'tile', id: 't1', panels: ['.terminal/core-a/hc:t9', '.active-terminal'], active: null },
+      b: { type: 'tile', id: 't2', panels: [], active: null },
+    },
+    readOnly: false,
+    error: null,
+    dropped: null,
+  };
+  const pinned = terminal('hc:t9', 'claude', 'claude', 'running');
+  const free = terminal('hc:t8', 'zsh', 'zsh', 'idle');
+
+  it('keeps_the_rails_order_and_marks_a_terminal_a_tile_pins', () => {
+    const rows = existingTerminalRows([free, pinned], held, 'core-a');
+    expect(rows.map((row) => [row.terminal.id, row.reason])).toEqual([
+      ['hc:t8', null],
+      ['hc:t9', ALREADY_OPEN],
+    ]);
+  });
+
+  it('a_pin_on_another_backend_instance_does_not_count', () => {
+    expect(existingTerminalRows([pinned], held, 'core-b').map((row) => row.reason)).toEqual([null]);
+  });
+
+  it('with_no_backend_instance_or_no_layout_nothing_is_marked_open', () => {
+    expect(existingTerminalRows([pinned], held, null).map((row) => row.reason)).toEqual([UNPINNABLE]);
+    expect(existingTerminalRows([pinned], null, 'core-a').map((row) => row.reason)).toEqual([null]);
   });
 });
