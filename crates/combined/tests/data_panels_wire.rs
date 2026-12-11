@@ -3243,6 +3243,33 @@ fn records_capped_at_the_table_cap() {
 }
 
 #[test]
+fn a_diff_at_its_kind_result_cap_is_not_a_capped_table() {
+    let mut world = World::start();
+    install_dot_panel(
+        &world,
+        r#"{"version":1,"title":"File diffs","record":"combine/diff@1","paging":{"mode":"append","key":"/path"},"view":{}}"#,
+    );
+    world.watch();
+    let records = (0..1_000)
+        .map(|n| {
+            json!({
+                "path": format!("src/file-{n}"), "status": "Modified", "binary": false,
+                "additions": 0, "deletions": 0, "patch": "", "truncated": false
+            })
+        })
+        .collect::<Vec<_>>();
+    let result = json!({
+        "type": "combine/diff@1", "records": records,
+        "page": {"next_cursor": "next", "truncated": false},
+    });
+    world.run_to_result("dots", 0, &result.to_string());
+    let notice = announced(&world, "dots");
+    assert_eq!(notice.record_type, "combine/diff@1");
+    assert_eq!(notice.records, 1_000);
+    assert!(!notice.records_capped);
+}
+
+#[test]
 fn an_unapproved_panel_is_untrusted_with_its_hash() {
     let mut world = World::start();
     world.panel("p", "jira@1/log");

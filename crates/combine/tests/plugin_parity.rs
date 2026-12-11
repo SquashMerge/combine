@@ -379,7 +379,7 @@ fn rows() -> Vec<Row> {
     let issue = "panels.issue-list";
     let prop = "panels.issue-list.params.properties.limit";
     let p = "panels.issue-list.params";
-    let produces_list = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1";
+    let produces_list = "combine/row@1, combine/issue@1, combine/pull_request@1, combine/check@1, combine/log@1, combine/series@1, combine/issue_detail@1, combine/pull_request_detail@1, combine/diff@1";
     let subset = "has a keyword outside the parameter subset";
     let mut rows = vec![
         ok("the base manifest", with(|_| {})),
@@ -405,6 +405,9 @@ fn rows() -> Vec<Row> {
         ),
         ok("a row with columns", descriptor("combine/row@1", json!({ "columns": columns(32), "paging": { "mode": "append", "key": "/key" } }))),
         ok("a series with an x axis", descriptor("combine/series@1", json!({ "x_axis": "category" }))),
+        ok("an issue detail", descriptor("combine/issue_detail@1", json!({}))),
+        ok("a pull request detail", descriptor("combine/pull_request_detail@1", json!({}))),
+        ok("a diff", descriptor("combine/diff@1", json!({}))),
         ok("a log", descriptor("combine/log@1", json!({}))),
         // Rows 1 and 2.
         no("too large", long(65_537).into_bytes(), "too_large", "plugin.json is 65537 bytes; the limit is 65536"),
@@ -558,6 +561,10 @@ fn rows() -> Vec<Row> {
         no("a row with no columns and a paging", descriptor("combine/row@1", json!({ "paging": { "mode": "snapshot", "key": "/ref" } })), "panel", format!("{issue}: combine/row@1 needs columns: 1 to 32 of {{id, label, type}}")),
         no("paging on a series", descriptor("combine/series@1", json!({ "x_axis": "time", "paging": { "mode": "append", "key": "/key" } })), "panel", format!("{issue}: combine/log@1 and combine/series@1 take no paging")),
         no("paging on a log", descriptor("combine/log@1", json!({ "paging": { "mode": "append", "key": "/key" } })), "panel", format!("{issue}: combine/log@1 and combine/series@1 take no paging")),
+        no("paging on an issue detail", descriptor("combine/issue_detail@1", json!({ "paging": { "mode": "append", "key": "/ref" } })), "panel", format!("{issue}: combine/issue_detail@1 takes no paging")),
+        no("paging on a pull request detail", descriptor("combine/pull_request_detail@1", json!({ "paging": { "mode": "append", "key": "/ref" } })), "panel", format!("{issue}: combine/pull_request_detail@1 takes no paging")),
+        no("paging on a diff before mode and key", descriptor("combine/diff@1", json!({ "paging": { "mode": "page", "key": "/path" } })), "panel", format!("{issue}: combine/diff@1 takes no paging")),
+        no("x_axis before diff paging", descriptor("combine/diff@1", json!({ "x_axis": "time", "paging": { "mode": "append", "key": "/ref" } })), "panel", format!("{issue}: x_axis is only for combine/series@1")),
         no("/ref on a row", descriptor("combine/row@1", json!({ "columns": columns(1), "paging": { "mode": "snapshot", "key": "/ref" } })), "panel", format!("{issue}: paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1")),
         no("/key on an issue", with(|v| panel(v)["paging"] = json!({ "mode": "snapshot", "key": "/key" })), "panel", format!("{issue}: paging key is /key for combine/row@1 and /ref for combine/issue@1, combine/pull_request@1 and combine/check@1")),
         no("a paging mode", with(|v| panel(v)["paging"] = json!({ "mode": "page", "key": "/ref" })), "panel", format!("{issue}: paging mode is append or snapshot")),
